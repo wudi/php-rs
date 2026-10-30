@@ -332,6 +332,10 @@ pub fn parse_zipfile(all: &[u8], fname: &[u8], alias: Option<&[u8]>) -> Result<A
     }
     a.sig_flags = sig_flags;
     a.signature = signature;
+    // a zip with no stub is a plain data archive, as in `phar_parse_zipfile`
+    if a.find(b".phar/stub.php").is_none() {
+        a.is_data = true;
+    }
     apply_alias(&mut a, fname, alias, actual_alias);
     Ok(a)
 }
@@ -342,11 +346,13 @@ fn apply_alias(a: &mut Archive, fname: &[u8], explicit: Option<&[u8]>, actual: O
         Some(al) => {
             a.alias = al;
             a.is_temporary_alias = false;
+            a.alias_explicit = true;
         }
         None => match explicit.filter(|x| !x.is_empty()) {
             Some(x) => {
                 a.alias = x.to_vec();
                 a.is_temporary_alias = true;
+                a.alias_explicit = true;
             }
             None => {
                 a.alias = fname.to_vec();
@@ -481,7 +487,10 @@ pub fn flush_zip_stub(
                 x.timestamp = e.timestamp;
                 x.is_modified = false;
                 x.content = None;
-                x.offset = e.header_offset + 30 + e.filename.len() as u64 + 17;
+                // 30-byte local header, the name (plus a '/' for a dir) and the
+                // 18-byte "nu" extra field
+                x.offset =
+                    e.header_offset + 30 + (e.filename.len() + usize::from(e.is_dir)) as u64 + 18;
             });
     }
 
@@ -495,6 +504,8 @@ pub fn flush_zip_stub(
         let digest = create_signature(sig_flags, &body)?;
         let mut blob = Vec::new();
         put32(&mut blob, sig_flags);
+        // zip.c writes an 8-byte header: flags, then the signature length
+        put32(&mut blob, digest.len() as u32);
         blob.extend_from_slice(&digest);
         let e = Entry {
             filename: b".phar/signature.bin".to_vec(),

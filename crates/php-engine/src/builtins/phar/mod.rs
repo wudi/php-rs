@@ -104,6 +104,9 @@ pub struct Archive {
     pub fname: Vec<u8>,
     pub alias: Vec<u8>,
     pub is_temporary_alias: bool,
+    /// `alias` was given or stored, not just copied from `fname`; Zend's
+    /// `getAlias` compares pointers and only reports the former
+    pub alias_explicit: bool,
     pub manifest: Vec<Entry>,
     pub virtual_dirs: HashSet<Vec<u8>>,
     pub flags: u32,
@@ -134,6 +137,7 @@ impl Archive {
             fname,
             alias: Vec::new(),
             is_temporary_alias: true,
+            alias_explicit: false,
             manifest: Vec::new(),
             virtual_dirs: HashSet::new(),
             flags: 0,
@@ -510,12 +514,22 @@ pub fn parse(all: &[u8], fname: &[u8], alias: Option<&[u8]>) -> Result<Archive, 
                 )
             })?
         };
-        let mut a = parse_uncompressed(&raw, fname, alias)?;
+        // the wrapper hides the container: detect it again on the raw bytes
+        let mut a = if raw.starts_with(b"PK\x03\x04") {
+            zipfmt::parse_zipfile(&raw, fname, alias)?
+        } else if raw.len() >= 512 && tar::is_tar(&raw, fname) {
+            tar::parse_tarfile(&raw, fname, alias)?
+        } else {
+            parse_uncompressed(&raw, fname, alias)?
+        };
         a.compression = if all[0] == 0x1f {
             PHAR_FILE_COMPRESSED_GZ
         } else {
             PHAR_FILE_COMPRESSED_BZ2
         };
+        // `myphar->flags = compression` (tar.c:293), OR'd into the manifest
+        // flags for the phar format (phar.c:845)
+        a.flags |= a.compression;
         return Ok(a);
     }
     if all.starts_with(b"PK\x03\x04") {
@@ -661,10 +675,12 @@ fn parse_pharfile(
         }
         arch.alias = implicit.to_vec();
         arch.is_temporary_alias = false;
+        arch.alias_explicit = true;
         p += tmp_len;
     } else if let Some(a) = alias.filter(|a| !a.is_empty()) {
         arch.alias = a.to_vec();
         arch.is_temporary_alias = true;
+        arch.alias_explicit = true;
     } else {
         arch.alias = fname.to_vec();
         arch.is_temporary_alias = true;
@@ -1429,6 +1445,17 @@ pub fn read_file(fname: &[u8]) -> Option<Vec<u8>> {
     std::fs::read(std::ffi::OsStr::new(&bytes_to_str(fname))).ok()
 }
 
+/// The bytes entry offsets refer to. A whole-archive compressed file is
+/// decompressed once on open in Zend, so its offsets index this image.
+pub fn archive_image(fname: &[u8], compression: u32) -> Vec<u8> {
+    let raw = read_file(fname).unwrap_or_default();
+    match compression {
+        PHAR_FILE_COMPRESSED_GZ => crate::builtins::zlib::gunzip_bytes(&raw).unwrap_or(raw),
+        PHAR_FILE_COMPRESSED_BZ2 => crate::builtins::bz2::bunzip_bytes(&raw).unwrap_or(raw),
+        _ => raw,
+    }
+}
+
 /// Write `data` to `fname`.
 pub fn write_file(fname: &[u8], data: &[u8]) -> std::io::Result<()> {
     std::fs::write(std::ffi::OsStr::new(&bytes_to_str(fname)), data)
@@ -1551,12 +1578,21 @@ pub fn open_or_create(
     a.ext_len = ext_len_of(&full);
     if is_data {
         a.is_data = true;
-        a.is_tar = true;
+        // the extension picks the container, as phar_open_or_create_filename
+        // does before falling back to "assume tar format"
+        let ext = &fname[info.ext_start..info.ext_start + info.ext_len.max(0) as usize];
+        a.is_zip = ext.len() > 3
+            && ext
+                .iter()
+                .position(|&c| c == b'z')
+                .is_some_and(|z| ext.len() - z >= 3 && &ext[z + 1..z + 3] == b"ip");
+        a.is_tar = !a.is_zip;
         a.alias = Vec::new();
         a.is_temporary_alias = true;
     } else {
         a.alias = alias.map(|x| x.to_vec()).unwrap_or_else(|| full.clone());
         a.is_temporary_alias = alias.is_none();
+        a.alias_explicit = alias.is_some();
         if let Some(al) = alias.filter(|a| !a.is_empty())
             && vm.ext.phar.lookup_alias(al).is_some()
         {

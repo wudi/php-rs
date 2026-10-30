@@ -9,8 +9,9 @@ use std::rc::Rc;
 use super::stream as pstream;
 use super::{
     Archive, Entry, PHAR_ENT_COMPRESSED_BZ2, PHAR_ENT_COMPRESSED_GZ, PHAR_ENT_COMPRESSED_NONE,
-    PHAR_ENT_COMPRESSION_MASK, PHAR_FILE_COMPRESSED_BZ2, PHAR_FILE_COMPRESSED_GZ, PHAR_FORMAT_PHAR,
-    PHAR_FORMAT_TAR, PHAR_FORMAT_ZIP, flush, path_check, path_is_magic_phar, readonly,
+    PHAR_ENT_COMPRESSION_MASK, PHAR_FILE_COMPRESSED_BZ2, PHAR_FILE_COMPRESSED_GZ,
+    PHAR_FILE_COMPRESSION_MASK, PHAR_FORMAT_PHAR, PHAR_FORMAT_SAME, PHAR_FORMAT_TAR,
+    PHAR_FORMAT_ZIP, flush, path_check, path_is_magic_phar, readonly,
 };
 use crate::builtins::spl_directory::{self, with_fs};
 use crate::builtins::{BuiltinClass, arg, has_arg, this_obj};
@@ -69,7 +70,7 @@ fn throw_phar(vm: &mut Vm, msg: impl AsRef<str>) {
 /// the flags in force at that moment, so a caller that flips the flags
 /// (`compressFiles`, `decompressFiles`) must snapshot the data first.
 fn cache_contents(ar: &mut Archive, err: &mut Option<String>) {
-    let raw = super::read_file(&ar.fname).unwrap_or_default();
+    let raw = super::archive_image(&ar.fname, ar.compression);
     let fname = ar.fname.clone();
     for e in ar
         .manifest
@@ -127,12 +128,18 @@ fn construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     // `phar_split_fname`: the archive part, for RecursiveDirectoryIterator
     vm.ext.phar.cwd = vm.cwd.as_bytes().to_vec();
-    let (arch, entry) =
+    let (arch, entry, split) =
         match super::split_fname(&vm.ext.phar, &fname, if is_data { 0 } else { 1 }, true) {
-            Some(x) => x,
-            None => (fname.clone(), b"/".to_vec()),
+            Some((a, e)) => (a, e, true),
+            None => (fname.clone(), b"/".to_vec(), false),
         };
-    let real = crate::builtins::fs::expand_filepath(vm, &arch, None).unwrap_or(arch.clone());
+    // phar_split_fname resolves the archive path itself; when it failed the
+    // name is reported exactly as given (a relative or `phar://` string)
+    let real = if split {
+        crate::builtins::fs::expand_filepath(vm, &arch, None).unwrap_or(arch.clone())
+    } else {
+        arch
+    };
     let a = match super::open_or_create(vm, &real, alias.as_deref(), is_data, true) {
         Ok(a) => a,
         Err(msg) => {
@@ -439,7 +446,7 @@ fn get_stub(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
         let Some(stub) = ar.find(b".phar/stub.php") else {
             return Zval::Str(ZStr::empty());
         };
-        let raw = super::read_file(&ar.fname).unwrap_or_default();
+        let raw = super::archive_image(&ar.fname, ar.compression);
         return match super::entry_content(&raw, stub, &ar.fname) {
             Ok(c) => Zval::Str(ZStr::new(c)),
             Err(_) => {
@@ -449,7 +456,7 @@ fn get_stub(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             }
         };
     }
-    let raw = super::read_file(&ar.fname).unwrap_or_default();
+    let raw = super::archive_image(&ar.fname, ar.compression);
     let halt = ar.halt_offset as usize;
     if halt > raw.len() {
         drop(ar);
@@ -503,7 +510,7 @@ fn set_stub(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 /// Write a stub through `phar_flush_ex(user_stub)`.
 fn apply_stub(vm: &mut Vm, a: &Rc<RefCell<Archive>>, stub: &[u8]) {
-    let raw = super::read_file(&a.borrow().fname).unwrap_or_default();
+    let raw = super::archive_image(&a.borrow().fname, a.borrow().compression);
     let out = {
         let mut ar = a.borrow_mut();
         if ar.is_zip {
@@ -635,7 +642,7 @@ fn get_alias(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let ar = a.borrow();
-    if ar.alias != ar.fname && !ar.alias.is_empty() {
+    if ar.alias_explicit && !ar.alias.is_empty() {
         return Zval::Str(ZStr::from_slice(&ar.alias));
     }
     Zval::Null
@@ -700,6 +707,7 @@ fn set_alias(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     a.borrow_mut().alias = new_alias;
     a.borrow_mut().is_temporary_alias = false;
+    a.borrow_mut().alias_explicit = true;
     a.borrow_mut().is_modified = true;
     do_flush(vm, &a);
     if vm.exception.is_some() {
@@ -1390,7 +1398,12 @@ fn whole_archive_compression(vm: &mut Vm, args: &mut [Zval], compress: bool) -> 
     } else {
         None
     };
-    convert_archive(vm, &a, flags, ext.as_deref(), false)
+    let format = if a.borrow().is_tar {
+        PHAR_FORMAT_TAR
+    } else {
+        PHAR_FORMAT_PHAR
+    };
+    convert_archive(vm, &a, format, flags, ext.as_deref(), None)
 }
 
 /// `phar_convert_to_other`: write a sibling archive with a new compression and
@@ -1398,102 +1411,219 @@ fn whole_archive_compression(vm: &mut Vm, args: &mut [Zval], compress: bool) -> 
 fn convert_archive(
     vm: &mut Vm,
     source: &Rc<RefCell<Archive>>,
+    format: i64,
     flags: u32,
     ext: Option<&[u8]>,
-    to_data: bool,
+    data_override: Option<bool>,
 ) -> Zval {
-    let (src_fname, is_tar, is_zip, is_data) = {
+    let (src_fname, src_explicit_alias, src_meta, src_data, src_comp) = {
         let s = source.borrow();
-        (s.fname.clone(), s.is_tar, s.is_zip, s.is_data)
+        (
+            s.fname.clone(),
+            !s.is_temporary_alias,
+            s.metadata.clone(),
+            s.is_data,
+            s.compression,
+        )
     };
-    let mut new_name = src_fname.clone();
-    if let Some(x) = ext {
-        new_name.extend_from_slice(x);
-    } else if flags & PHAR_FILE_COMPRESSED_GZ != 0 {
-        new_name.extend_from_slice(b".gz");
-    } else if flags & PHAR_FILE_COMPRESSED_BZ2 != 0 {
-        new_name.extend_from_slice(b".bz2");
-    }
-    if new_name == src_fname {
-        // in place: just reload
-        let _ = to_data;
+    let is_tar = format == PHAR_FORMAT_TAR;
+    let is_zip = format == PHAR_FORMAT_ZIP;
+    let is_data = if format == PHAR_FORMAT_PHAR {
+        false
+    } else {
+        data_override.unwrap_or(src_data)
+    };
+    let ext = match ext {
+        Some(x) => x.to_vec(),
+        None => default_ext(is_zip, is_tar, is_data, flags),
+    };
+    if super::path_check(&ext).is_err() {
+        let msg = if is_data {
+            format!(
+                "data phar converted from \"{}\" has invalid extension {}",
+                e(&src_fname),
+                e(&ext)
+            )
+        } else {
+            format!(
+                "phar converted from \"{}\" has invalid extension {}",
+                e(&src_fname),
+                e(&ext)
+            )
+        };
+        throw_bad(vm, msg);
         return Zval::Null;
     }
-    // copy the manifest with fresh contents
-    let raw = super::read_file(&src_fname).unwrap_or_default();
-    let mut copy = {
-        let s = source.borrow();
-        Archive {
-            fname: new_name.clone(),
-            alias: s.alias.clone(),
-            is_temporary_alias: s.is_temporary_alias,
-            manifest: s.manifest.clone(),
-            virtual_dirs: s.virtual_dirs.clone(),
-            flags: 0,
-            halt_offset: s.halt_offset,
-            version: s.version.clone(),
-            sig_flags: s.sig_flags,
-            signature: None,
-            is_zip,
-            is_tar,
-            is_data,
-            is_modified: true,
-            is_writeable: true,
-            is_brandnew: true,
-            donotflush: false,
-            metadata: s.metadata.clone(),
-            min_timestamp: s.min_timestamp,
-            max_timestamp: s.max_timestamp,
-            ext_len: super::ext_len_of(&new_name),
-            compression: flags,
-        }
+    // `phar_rename_archive`: strip a known phar extension from the basename,
+    // then append the new one
+    let oldname = match src_fname.iter().rposition(|&c| c == b'/') {
+        Some(i) => src_fname[i + 1..].to_vec(),
+        None => src_fname.clone(),
     };
+    const PHAR_EXTS: [&[u8]; 12] = [
+        b".phar.tar.bz2",
+        b".phar.tar.gz",
+        b".phar.php",
+        b".phar.bz2",
+        b".phar.zip",
+        b".phar.tar",
+        b".phar.gz",
+        b".tar.bz2",
+        b".tar.gz",
+        b".phar",
+        b".tar",
+        b".zip",
+    ];
+    let mut basename = None;
+    for x in PHAR_EXTS {
+        if oldname.len() > x.len() && oldname.ends_with(x) {
+            basename = Some(oldname[..oldname.len() - x.len()].to_vec());
+            break;
+        }
+    }
+    let mut basename = basename.unwrap_or_else(|| {
+        let mut b = oldname.clone();
+        if let Some(i) = b.iter().rposition(|&c| c == b'.') {
+            b.truncate(i);
+        }
+        b
+    });
+    basename.push(b'.');
+    basename.extend_from_slice(ext.strip_prefix(b".").unwrap_or(&ext));
+    let mut newpath = src_fname[..src_fname.len() - oldname.len()].to_vec();
+    newpath.extend_from_slice(&basename);
+
+    // an archive already registered under the new name can only be this very
+    // one, and only when it holds no entries
+    let mut reused = false;
+    if let Some(pphar) = vm.ext.phar.lookup_fname(&newpath) {
+        if std::ptr::eq(Rc::as_ptr(&pphar), Rc::as_ptr(source))
+            && source.borrow().manifest.is_empty()
+        {
+            reused = true;
+        } else {
+            throw_bad(
+                vm,
+                format!(
+                    "Unable to add newly converted phar \"{}\" to the list of phars, a phar with that name already exists",
+                    e(&newpath)
+                ),
+            );
+            return Zval::Null;
+        }
+    }
+    if !reused && super::read_file(&newpath).is_some() {
+        throw_bad(
+            vm,
+            format!(
+                "phar \"{}\" exists and must be unlinked prior to conversion",
+                e(&newpath)
+            ),
+        );
+        return Zval::Null;
+    }
+    let info = super::detect_ext(
+        &vm.ext.phar,
+        &newpath,
+        if is_data { 0 } else { 1 },
+        true,
+        true,
+    );
+    if !info.ok {
+        let msg = if is_data {
+            format!(
+                "data phar \"{}\" has invalid extension {}",
+                e(&newpath),
+                e(&ext)
+            )
+        } else {
+            format!("phar \"{}\" has invalid extension {}", e(&newpath), e(&ext))
+        };
+        throw_bad(vm, msg);
+        return Zval::Null;
+    }
+
+    let raw = super::archive_image(&src_fname, src_comp);
+    let mut copy = Archive::new(newpath.clone());
+    copy.is_tar = is_tar;
+    copy.is_zip = is_zip;
+    copy.is_data = is_data;
+    copy.flags = flags;
+    copy.compression = flags;
+    copy.metadata = src_meta;
+    copy.is_modified = true;
+    copy.is_writeable = true;
+    // no stub comes across: the flush writes the target container's default
+    copy.is_brandnew = true;
+    copy.ext_len = if info.ext_len > 0 {
+        info.ext_len as usize
+    } else {
+        super::ext_len_of(&newpath)
+    };
+    // `phar_rename_archive`: a temporary alias is dropped, an explicit one is
+    // re-pointed at the new name (and stays temporary, so it is not written)
+    copy.alias = if src_explicit_alias && !is_data && !reused {
+        newpath.clone()
+    } else {
+        Vec::new()
+    };
+    copy.alias_explicit = !copy.alias.is_empty();
+    copy.is_temporary_alias = true;
+    copy.manifest = source.borrow().manifest.clone();
+    // the magic entries belong to the old container; the flush regenerates
+    copy.manifest.retain(|x| {
+        x.filename != b".phar/alias.txt" && !(x.filename == b".phar/stub.php" && (is_tar || is_zip))
+    });
+    let names: Vec<Vec<u8>> = copy.manifest.iter().map(|x| x.filename.clone()).collect();
+    for n in &names {
+        copy.add_virtual_dirs(n);
+    }
     for e in copy.manifest.iter_mut() {
         if e.content.is_none() && !e.is_dir {
             e.content = super::entry_content(&raw, e, &src_fname).ok();
         }
         e.is_modified = true;
+        e.header_offset = 0;
+        e.is_zip = is_zip;
+        e.is_tar = is_tar;
     }
-    let body = match super::flush_phar(&mut copy, &raw) {
+    let body = if is_zip {
+        super::zipfmt::flush_zip(&mut copy, &[])
+    } else if is_tar {
+        super::tar::flush_tar(&mut copy, &[])
+    } else {
+        super::flush_phar(&mut copy, &[])
+    };
+    let mut body = match body {
         Ok(b) => b,
         Err(m) => {
-            throw_phar(vm, m);
+            throw_bad(vm, m);
             return Zval::Null;
         }
     };
     // whole-archive compression wraps the finished image
-    let body = if flags & PHAR_FILE_COMPRESSED_GZ != 0 {
-        crate::builtins::zlib::gzip_bytes(&body)
+    if flags & PHAR_FILE_COMPRESSED_GZ != 0 {
+        body = crate::builtins::zlib::gzip_bytes(&body);
     } else if flags & PHAR_FILE_COMPRESSED_BZ2 != 0 {
-        crate::builtins::bz2::bzip_bytes(&body)
-    } else {
-        body
-    };
-    if let Err(err) = super::write_file(&new_name, &body) {
-        throw_phar(vm, format!("unable to open new phar for writing: {err}"));
+        body = crate::builtins::bz2::bzip_bytes(&body);
+    }
+    if let Err(err) = super::write_file(&newpath, &body) {
+        throw_bad(
+            vm,
+            format!(
+                "unable to open new phar \"{}\" for writing: {err}",
+                e(&newpath)
+            ),
+        );
         return Zval::Null;
     }
-    // the new archive is registered, and the object the caller gets points at it
-    let rc = match super::open_from_filename(vm, &new_name, None) {
-        Ok(a) => a,
-        Err(m) => {
-            throw_phar(vm, m);
-            return Zval::Null;
-        }
-    };
-    if flags & PHAR_FILE_COMPRESSED_GZ != 0 {
-        rc.borrow_mut().compression = PHAR_FILE_COMPRESSED_GZ;
-        rc.borrow_mut().flags |= PHAR_FILE_COMPRESSED_GZ;
-    }
-    if flags & PHAR_FILE_COMPRESSED_BZ2 != 0 {
-        rc.borrow_mut().compression = PHAR_FILE_COMPRESSED_BZ2;
-        rc.borrow_mut().flags |= PHAR_FILE_COMPRESSED_BZ2;
-    }
-    let class = if rc.borrow().is_data || to_data {
-        "PharData"
+    if reused {
+        *source.borrow_mut() = copy;
     } else {
-        "Phar"
-    };
+        vm.ext.phar.insert(Rc::new(RefCell::new(copy)));
+    }
+    // the object the caller gets points at the new archive
+    let class = if is_data { "PharData" } else { "Phar" };
     let Some(ce) = vm.find_class(class.as_bytes()) else {
         return Zval::Null;
     };
@@ -1503,12 +1633,51 @@ fn convert_archive(
     vm.call_method_by_name(
         &Zval::Obj(o.clone()),
         b"__construct",
-        vec![Zval::Str(ZStr::from_slice(&new_name))],
+        vec![Zval::Str(ZStr::from_slice(&newpath))],
     );
     if vm.exception.is_some() {
         return Zval::Null;
     }
     Zval::Obj(o)
+}
+
+/// `phar_rename_archive`'s default extension for the target container.
+fn default_ext(is_zip: bool, is_tar: bool, is_data: bool, flags: u32) -> Vec<u8> {
+    let comp = flags & PHAR_FILE_COMPRESSION_MASK;
+    let s: &[u8] = if is_zip {
+        if is_data { b"zip" } else { b"phar.zip" }
+    } else if is_tar {
+        match comp {
+            PHAR_FILE_COMPRESSED_GZ => {
+                if is_data {
+                    b"tar.gz"
+                } else {
+                    b"phar.tar.gz"
+                }
+            }
+            PHAR_FILE_COMPRESSED_BZ2 => {
+                if is_data {
+                    b"tar.bz2"
+                } else {
+                    b"phar.tar.bz2"
+                }
+            }
+            _ => {
+                if is_data {
+                    b"tar"
+                } else {
+                    b"phar.tar"
+                }
+            }
+        }
+    } else {
+        match comp {
+            PHAR_FILE_COMPRESSED_GZ => b"phar.gz",
+            PHAR_FILE_COMPRESSED_BZ2 => b"phar.bz2",
+            _ => b"phar",
+        }
+    };
+    s.to_vec()
 }
 
 fn convert_to_executable(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -1523,12 +1692,12 @@ fn convert_format(vm: &mut Vm, args: &mut [Zval], to_data: bool) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
-    let _format = if has_arg(args, 0) {
+    let format_arg = if has_arg(args, 0) && !arg(args, 0).is_null() {
         crate::vm::ops::to_long(&arg(args, 0))
     } else {
-        0
+        PHAR_FORMAT_SAME
     };
-    let _compression = if has_arg(args, 1) {
+    let method_arg = if has_arg(args, 1) && !arg(args, 1).is_null() {
         Some(crate::vm::ops::to_long(&arg(args, 1)))
     } else {
         None
@@ -1538,10 +1707,86 @@ fn convert_format(vm: &mut Vm, args: &mut [Zval], to_data: bool) -> Zval {
     } else {
         None
     };
-    // jumping between phar and tar/zip formats needs a writer for each; the
-    // common case is a conversion that keeps the container
-    let _ = to_data;
-    convert_archive(vm, &a, a.borrow().flags, ext.as_deref(), to_data)
+    let (is_tar, is_zip) = {
+        let s = a.borrow();
+        (s.is_tar, s.is_zip)
+    };
+    if !to_data && readonly(vm) {
+        throw_unexpected(
+            vm,
+            "Cannot write out executable phar archive, phar is read-only",
+        );
+        return Zval::Null;
+    }
+    let format = match format_arg {
+        PHAR_FORMAT_SAME | 9021976 => {
+            if is_tar {
+                PHAR_FORMAT_TAR
+            } else if is_zip {
+                PHAR_FORMAT_ZIP
+            } else if to_data {
+                throw_unexpected(
+                    vm,
+                    "Cannot write out data phar archive, use Phar::TAR or Phar::ZIP",
+                );
+                return Zval::Null;
+            } else {
+                PHAR_FORMAT_PHAR
+            }
+        }
+        PHAR_FORMAT_PHAR if to_data => {
+            throw_unexpected(
+                vm,
+                "Cannot write out data phar archive, use Phar::TAR or Phar::ZIP",
+            );
+            return Zval::Null;
+        }
+        PHAR_FORMAT_PHAR | PHAR_FORMAT_TAR | PHAR_FORMAT_ZIP => format_arg,
+        _ => {
+            throw_bad(
+                vm,
+                if to_data {
+                    "Unknown file format specified, please pass one of Phar::TAR or Phar::ZIP"
+                } else {
+                    "Unknown file format specified, please pass one of Phar::PHAR, Phar::TAR or Phar::ZIP"
+                },
+            );
+            return Zval::Null;
+        }
+    };
+    let carry = a.borrow().flags & PHAR_FILE_COMPRESSION_MASK;
+    let flags = match method_arg {
+        None | Some(9021976) => carry,
+        Some(0) => 0,
+        Some(x) if x == PHAR_ENT_COMPRESSED_GZ as i64 => {
+            if format == PHAR_FORMAT_ZIP {
+                throw_bad(
+                    vm,
+                    "Cannot compress entire archive with gzip, zip archives do not support whole-archive compression",
+                );
+                return Zval::Null;
+            }
+            PHAR_FILE_COMPRESSED_GZ
+        }
+        Some(x) if x == PHAR_ENT_COMPRESSED_BZ2 as i64 => {
+            if format == PHAR_FORMAT_ZIP {
+                throw_bad(
+                    vm,
+                    "Cannot compress entire archive with bz2, zip archives do not support whole-archive compression",
+                );
+                return Zval::Null;
+            }
+            PHAR_FILE_COMPRESSED_BZ2
+        }
+        Some(_) => {
+            throw_bad(
+                vm,
+                "Unknown compression specified, please pass one of Phar::GZ or Phar::BZ2",
+            );
+            return Zval::Null;
+        }
+    };
+    convert_archive(vm, &a, format, flags, ext.as_deref(), Some(to_data))
 }
 
 // ---- buildFromDirectory / buildFromIterator ----------------------------------------------
@@ -1862,7 +2107,7 @@ fn extract_to(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         Zval::Str(s) => Some(vec![s.as_bytes().to_vec()]),
         _ => None,
     };
-    let raw = super::read_file(&src).unwrap_or_default();
+    let raw = super::archive_image(&src, a.borrow().compression);
     let entries: Vec<Entry> = a.borrow().live_entries().cloned().collect();
     for ent in &entries {
         if let Some(sel) = &selected
@@ -1931,7 +2176,7 @@ fn entry_of(vm: &mut Vm) -> Option<(Rc<RefCell<Archive>>, Vec<u8>)> {
 fn entry_raw(vm: &mut Vm, a: &Rc<RefCell<Archive>>, name: &[u8]) -> Vec<u8> {
     let _ = vm;
     let ar = a.borrow();
-    let raw = super::read_file(&ar.fname).unwrap_or_default();
+    let raw = super::archive_image(&ar.fname, ar.compression);
     match ar.find(name) {
         Some(e) => super::entry_content(&raw, e, &ar.fname).unwrap_or_default(),
         None => Vec::new(),
@@ -2164,7 +2409,7 @@ fn set_entry_compression(
     flags: Option<u32>,
 ) -> Result<(), String> {
     let mut ar = a.borrow_mut();
-    let raw = super::read_file(&ar.fname).unwrap_or_default();
+    let raw = super::archive_image(&ar.fname, ar.compression);
     let fname = ar.fname.clone();
     let Some(e) = ar.find_mut(name) else {
         return Ok(());

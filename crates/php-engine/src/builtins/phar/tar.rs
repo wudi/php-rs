@@ -312,11 +312,13 @@ pub fn parse_tarfile(all: &[u8], fname: &[u8], alias: Option<&[u8]>) -> Result<A
         Some(al) => {
             a.alias = al;
             a.is_temporary_alias = false;
+            a.alias_explicit = true;
         }
         None => match alias.filter(|x| !x.is_empty()) {
             Some(x) => {
                 a.alias = x.to_vec();
                 a.is_temporary_alias = true;
+                a.alias_explicit = true;
             }
             None => {
                 a.alias = fname.to_vec();
@@ -401,6 +403,8 @@ pub fn flush_tar_stub(
         let digest = create_signature(sig_flags, &out)?;
         let mut blob = Vec::new();
         blob.extend_from_slice(&sig_flags.to_le_bytes());
+        // tar.c writes an 8-byte header: flags, then the signature length
+        blob.extend_from_slice(&(digest.len() as u32).to_le_bytes());
         blob.extend_from_slice(&digest);
         let mut hdr = [0u8; BLOCK];
         write_name(&mut hdr, b".phar/signature.bin");

@@ -9,8 +9,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::{
-    Archive, PHAR_ENT_PERM_MASK, entry_content, flush, path_check, path_is_magic_phar, read_file,
-    readonly,
+    Archive, PHAR_ENT_PERM_MASK, archive_image, entry_content, flush, path_check,
+    path_is_magic_phar, readonly,
 };
 use crate::builtins::streams::Opened;
 use crate::builtins::{fs, this_obj};
@@ -183,7 +183,7 @@ pub fn open(
                 return None;
             }
         };
-        let raw = read_file(&a.borrow().fname).unwrap_or_default();
+        let raw = archive_image(&a.borrow().fname, a.borrow().compression);
         let halt = a.borrow().halt_offset as usize;
         let stub = raw[..halt.min(raw.len())].to_vec();
         let mut o = Opened::new(
@@ -221,7 +221,7 @@ pub fn open(
         return None;
     }
     // read the entry up front: the whole archive image is the source
-    let raw = read_file(&a.borrow().fname).unwrap_or_default();
+    let raw = archive_image(&a.borrow().fname, a.borrow().compression);
     let data = if is_write {
         let existing = a.borrow().find(&name).cloned();
         match existing {
@@ -391,7 +391,10 @@ impl PharStream {
             vm.warn(e);
         }
         self.dirty = false;
-        self.raw = read_file(&self.archive.borrow().fname).unwrap_or_default();
+        self.raw = archive_image(
+            &self.archive.borrow().fname,
+            self.archive.borrow().compression,
+        );
     }
 }
 
