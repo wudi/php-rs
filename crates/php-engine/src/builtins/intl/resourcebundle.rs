@@ -376,9 +376,7 @@ pub fn dim_read(vm: &mut Vm, o: &ZObj, d: &Zval, _is: bool) -> Option<Zval> {
         return None;
     }
     match d.deref() {
-        Zval::Long(_) | Zval::Str(_) => {
-            Some(array_fetch(vm, o, d, true, 0).unwrap_or(Zval::Undef))
-        }
+        Zval::Long(_) | Zval::Str(_) => Some(array_fetch(vm, o, d, true, 0).unwrap_or(Zval::Undef)),
         v => {
             vm.type_error(format!(
                 "Cannot access offset of type {} on {}",
@@ -506,13 +504,7 @@ fn construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let old_level = vm.ext.intl.error_level;
     vm.ext.intl.use_exceptions = true;
     vm.ext.intl.error_level = 0;
-    ctor(
-        vm,
-        &o,
-        locale.as_deref(),
-        bundle.as_deref(),
-        fallback,
-    );
+    ctor(vm, &o, locale.as_deref(), bundle.as_deref(), fallback);
     vm.ext.intl.use_exceptions = old_exc;
     vm.ext.intl.error_level = old_level;
     Zval::Null
