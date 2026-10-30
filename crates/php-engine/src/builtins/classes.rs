@@ -657,7 +657,15 @@ pub fn object_bool_cast(o: &ZObj) -> bool {
     true
 }
 
-pub fn object_do_operation_number(_vm: &mut Vm, _o: &ZObj) -> Option<Num> {
+pub fn object_do_operation_number(vm: &mut Vm, o: &ZObj) -> Option<Num> {
+    // `zendi_try_convert_scalar_to_number`: cast_object(_IS_NUMBER) decides.
+    if super::simplexml::is_sxe(o) {
+        return match super::simplexml::properties::cast_number(vm, o, NumWant::Number) {
+            Some(Zval::Long(l)) => Some(Num::Long(l)),
+            Some(Zval::Double(d)) => Some(Num::Double(d)),
+            _ => None,
+        };
+    }
     // gmp has no do_operation_number path: only the full operator hook
     None
 }

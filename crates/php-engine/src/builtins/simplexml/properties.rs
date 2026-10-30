@@ -381,14 +381,15 @@ fn trim_bytes(b: &[u8]) -> Vec<u8> {
 }
 
 /// `sxe_prop_dim_write`. `value == None` is the `get_property_ptr_ptr` path:
-/// the element/attribute is created and there is no value to store.
+/// the element/attribute is created and there is no value to store. Returns
+/// the node the C code hands back through `pnewnode`, `None` on error.
 pub fn prop_dim_write(
     vm: &mut Vm,
     o: &ZObj,
     member: Option<&Zval>,
     value: Option<&Zval>,
     access_mode: AccessMode,
-) -> bool {
+) -> Option<*mut ffi::xmlNode> {
     let mut access_mode = access_mode;
     let mut member = member.cloned();
 
@@ -396,7 +397,7 @@ pub fn prop_dim_write(
         None => {
             if with(o, |d| d.iter_type.get()) == Some(IterType::AttrList) {
                 vm.plain_error("Cannot append to an attribute list");
-                return false;
+                return None;
             }
             access_mode = AccessMode::Elements;
         }
@@ -407,7 +408,7 @@ pub fn prop_dim_write(
                     Zval::Str(s) => s.as_bytes().to_vec(),
                     other => match vm.to_zstr(other) {
                         Some(s) => s.as_bytes().to_vec(),
-                        None => return false,
+                        None => return None,
                     },
                 };
                 // `php_trim(member, NULL, 0, 3)` over the converted member
@@ -419,7 +420,7 @@ pub fn prop_dim_write(
                         "element"
                     };
                     vm.value_error(format!("Cannot create {what} with an empty name"));
-                    return false;
+                    return None;
                 }
                 member = Some(bstr(&trimmed));
             }
@@ -437,11 +438,16 @@ pub fn prop_dim_write(
         .filter(|m| !is_long(m))
         .map(|m| zstr_bytes(vm, m));
 
+    let it = with(o, |d| d.iter_type.get()).unwrap_or(IterType::None);
+    // A numeric dimension always addresses the element list, whatever the
+    // access mode the call site passed (Zend's `long_dim` label).
+    if member_long.is_some() && it != IterType::AttrList {
+        access_mode = AccessMode::Elements;
+    }
     let mut node = match get_node(vm, o) {
         Some(n) => n,
-        None => return false,
+        None => return None,
     };
-    let it = with(o, |d| d.iter_type.get()).unwrap_or(IterType::None);
     let mut attr: *mut ffi::xmlNode = std::ptr::null_mut();
     let mut test = false;
 
@@ -462,7 +468,7 @@ pub fn prop_dim_write(
             let parent = dom::node_parent(node);
             if !parent.is_null() && dom::node_type(parent) == dom::XML_DOCUMENT_NODE {
                 vm.value_error("Cannot append to an attribute list");
-                return false;
+                return None;
             }
         }
         if access_mode == AccessMode::Attribs && node.is_null() && it == IterType::Element {
@@ -483,13 +489,13 @@ pub fn prop_dim_write(
             Zval::Long(_) | Zval::Bool(_) | Zval::Double(_) | Zval::Null | Zval::Str(_) => {
                 match vm.to_zstr(&v.deref()) {
                     Some(s) => value_str = Some(s.as_bytes().to_vec()),
-                    None => return false,
+                    None => return None,
                 }
             }
             Zval::Obj(vo) if vo.ce().lcname.as_bytes() == b"simplexmlelement" => {
                 match cast_string(vm, &vo) {
                     Some(s) => value_str = Some(s),
-                    None => return false,
+                    None => return None,
                 }
             }
             other => {
@@ -502,13 +508,13 @@ pub fn prop_dim_write(
                     "It's not possible to assign a complex type to {what}, {} given",
                     other.value_name()
                 ));
-                return false;
+                return None;
             }
         }
     }
 
     if node.is_null() {
-        return true;
+        return Some(std::ptr::null_mut());
     }
     if let Some(dr) = docref_of(o) {
         dr.bump();
@@ -529,7 +535,7 @@ pub fn prop_dim_write(
                         if let Some(vs) = &value_str {
                             set_attr_value(attr, vs);
                         }
-                        return true;
+                        return Some(attr);
                     }
                     nodendx += 1;
                 }
@@ -538,27 +544,31 @@ pub fn prop_dim_write(
             vm.warn(format!(
                 "Cannot change attribute number {off} when only {nodendx} attributes exist"
             ));
-            return true;
+            return Some(std::ptr::null_mut());
         }
         let n = match member_name.as_deref() {
             Some(n) => n,
-            None => return true,
+            None => return Some(std::ptr::null_mut()),
         };
         while !attr.is_null() {
             if matches(attr) && node_name_eq(attr, n) {
                 if let Some(vs) = &value_str {
                     set_attr_value(attr, vs);
                 }
-                return true;
+                return Some(attr);
             }
             attr = attr_next(attr);
         }
-        if let Some(vs) = &value_str {
-            let cname = cstr(n);
-            let cv = cstr(vs);
-            unsafe { ffi::xmlNewProp(node, cname.as_ptr(), cv.as_ptr()) };
-        }
-        return true;
+        let cname = cstr(n);
+        let cv = value_str.as_deref().map(cstr);
+        let created = unsafe {
+            ffi::xmlNewProp(
+                node,
+                cname.as_ptr(),
+                cv.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+            )
+        };
+        return Some(created.cast());
     }
 
     // SXE_ACCESS_ELEMENTS
@@ -567,19 +577,30 @@ pub fn prop_dim_write(
         (None, None) => {
             if is_attr_node {
                 vm.plain_error("Cannot create duplicate attribute");
-                return false;
+                return None;
             }
             if it == IterType::None {
                 if let Some(vs) = &value_str {
                     change_node_zval(node, vs);
                 }
+                Some(node)
+            } else {
+                // a child of an iterated element: append a sibling named
+                // after it (`xmlNewTextChild(mynode->parent, ...)`)
+                let created = new_text_child(
+                    mynode,
+                    dom::node_parent(mynode),
+                    dom::node_ns(mynode),
+                    &dom::node_name_bytes(mynode),
+                    value_str.as_deref(),
+                );
+                Some(created)
             }
-            true
         }
         (Some(off), _) => {
             if is_attr_node {
                 vm.plain_error("Cannot create duplicate attribute");
-                return false;
+                return None;
             }
             if it == IterType::None {
                 if off != 0 {
@@ -588,19 +609,19 @@ pub fn prop_dim_write(
                         "Cannot add element {} number {off} when only 0 such elements exist",
                         String::from_utf8_lossy(&nm)
                     ));
-                    return false;
+                    return None;
                 }
                 if let Some(vs) = &value_str {
                     change_node_zval(node, vs);
                 }
-                return true;
+                return Some(node);
             }
             let (target, cnt) = get_element_by_offset(o, off, node);
             if !target.is_null() {
                 if let Some(vs) = &value_str {
                     change_node_zval(target, vs);
                 }
-                return true;
+                return Some(target);
             }
             if off < 0 || cnt < off {
                 let nm = dom::node_name_bytes(mynode);
@@ -610,16 +631,16 @@ pub fn prop_dim_write(
                 ));
             }
             if off < 0 {
-                return false;
+                return None;
             }
-            new_text_child(
+            let created = new_text_child(
                 mynode,
                 dom::node_parent(mynode),
                 dom::node_ns(mynode),
                 &dom::node_name_bytes(mynode),
                 value_str.as_deref(),
             );
-            true
+            Some(created)
         }
         (None, Some(n)) => {
             // count the matching children
@@ -642,21 +663,21 @@ pub fn prop_dim_write(
                     clear_children(newnode);
                     change_node_zval(newnode, vs);
                 }
-                true
+                Some(newnode)
             } else if counter > 1 {
                 vm.warn("Cannot assign to an array of nodes (duplicate subnodes or attr detected)");
-                false
+                None
             } else {
                 // `xmlNewTextChild(mynode, NULL, name, value)`: mynode is the
                 // resolved element, whatever the iterator type
-                new_text_child(
+                let created = new_text_child(
                     mynode,
                     mynode,
                     std::ptr::null_mut(),
                     n,
                     value_str.as_deref(),
                 );
-                true
+                Some(created)
             }
         }
     }
@@ -670,7 +691,7 @@ fn new_text_child(
     ns: *mut ffi::xmlNs,
     name: &[u8],
     value: Option<&[u8]>,
-) {
+) -> *mut ffi::xmlNode {
     let cname = cstr(name);
     let cv = value.map(cstr);
     unsafe {
@@ -680,7 +701,7 @@ fn new_text_child(
             cname.as_ptr(),
             cv.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
         )
-    };
+    }
 }
 
 fn clear_children(node: *mut ffi::xmlNode) {
@@ -701,10 +722,27 @@ fn set_attr_value(attr: *mut ffi::xmlNode, value: &[u8]) {
     change_node_zval(attr, value);
 }
 
-/// `change_node_zval`: `xmlNodeSetContent` with the value.
+// `change_node_zval` needs libxml2's encoder; the dom layer links it already.
+unsafe extern "C" {
+    fn xmlEncodeEntitiesReentrant(doc: *mut ffi::xmlDoc, input: *const u8) -> *mut u8;
+    // libxml2 exports `xmlFree` as a function pointer, not a function.
+    static xmlFree: Option<unsafe extern "C" fn(*mut std::ffi::c_void)>;
+}
+
 fn change_node_zval(node: *mut ffi::xmlNode, value: &[u8]) {
+    // `xmlNodeSetContent` re-parses entities, so the value needs the same
+    // escaping Zend applies through `xmlEncodeEntitiesReentrant`.
     let c = cstr(value);
-    unsafe { ffi::xmlNodeSetContent(node, c.as_ptr()) };
+    let buffer =
+        unsafe { xmlEncodeEntitiesReentrant(ffi::php_dom_shim_node_doc(node), c.as_ptr()) };
+    if !buffer.is_null() {
+        unsafe {
+            ffi::xmlNodeSetContent(node, buffer);
+            if let Some(free) = xmlFree {
+                free(buffer.cast());
+            }
+        }
+    }
 }
 
 /// `sxe_prop_dim_exists`.
@@ -1291,38 +1329,77 @@ pub(crate) fn property_location(
         return Some(Loc::Err);
     }
     match mode {
-        // `ZEND_FETCH_OBJ_UNSET` on an intermediate segment: get_property_ptr_ptr
-        // returns NULL for a handler property, so the fetch falls back to
-        // read_property(BP_VAR_R). Only the *final* unset goes through
-        // `sxe_property_delete`.
         FetchMode::Ref | FetchMode::RefAssign => {
             vm.plain_error("Cannot assign by reference to overloaded object");
             Some(Loc::Err)
         }
-        m => {
-            let rmode = match m {
-                FetchMode::Rw | FetchMode::RwQuiet => ReadMode::Rw,
-                FetchMode::Unset => ReadMode::R,
-                _ => ReadMode::W,
-            };
+        // `ZEND_FETCH_OBJ_UNSET` on an intermediate segment: only the final
+        // unset goes through `sxe_property_delete`, so read without creating.
+        FetchMode::Unset => {
             let v = prop_dim_read(
                 vm,
                 o,
                 Some(&Zval::Str(name.clone())),
                 AccessMode::Elements,
-                rmode,
+                ReadMode::R,
             );
-            if vm.exception.is_some() {
-                return Some(Loc::Err);
-            }
-            if m == FetchMode::RwQuiet {
-                return Some(Loc::Temp(v));
-            }
-            if !matches!(v, Zval::Obj(_)) {
-                vm.notice(
-                    "Indirect modification of overloaded element of SimpleXMLElement has no effect",
+            Some(if vm.exception.is_some() {
+                Loc::Err
+            } else {
+                Loc::Temp(v)
+            })
+        }
+        m => {
+            let node = node_of(o);
+            let (_, found) = get_element_by_name(vm, o, node, name.as_bytes());
+            if found {
+                // get_property_ptr_ptr returns NULL; the engine falls back to
+                // read_property and writes through that temporary.
+                let rmode = if m == FetchMode::Rw || m == FetchMode::RwQuiet {
+                    ReadMode::Rw
+                } else {
+                    ReadMode::W
+                };
+                let v = prop_dim_read(
+                    vm,
+                    o,
+                    Some(&Zval::Str(name.clone())),
+                    AccessMode::Elements,
+                    rmode,
                 );
+                return Some(if vm.exception.is_some() {
+                    Loc::Err
+                } else {
+                    Loc::Temp(v)
+                });
             }
+            // `sxe_property_get_adr`: writing the missing element (with a NULL
+            // value) makes it exist, and that node becomes the temporary.
+            let mz = Zval::Str(name.clone());
+            let (ns, is_prefix) = iter_ns(o);
+            let created = match prop_dim_write(vm, o, Some(&mz), None, AccessMode::Elements) {
+                Some(n) => n,
+                None => return Some(Loc::Err),
+            };
+            let v = if created.is_null() {
+                let ce = o.ce().clone();
+                let no = vm.instantiate_raw(&ce);
+                with(&no, |d| {
+                    d.node.set(std::ptr::null_mut());
+                    *d.doc.borrow_mut() = docref_of(o);
+                });
+                Zval::Obj(no)
+            } else {
+                node_as_view(
+                    vm,
+                    o,
+                    created,
+                    IterType::None,
+                    None,
+                    ns.as_deref(),
+                    is_prefix,
+                )
+            };
             Some(Loc::Temp(v))
         }
     }
@@ -1334,7 +1411,7 @@ pub fn write_property(vm: &mut Vm, o: &ZObj, name: &ZStr, v: &Zval) -> Option<Op
         return None;
     }
     let m = Zval::Str(name.clone());
-    let ok = prop_dim_write(vm, o, Some(&m), Some(v), AccessMode::Elements);
+    let ok = prop_dim_write(vm, o, Some(&m), Some(v), AccessMode::Elements).is_some();
     Some(if ok && vm.exception.is_none() {
         Some(v.clone())
     } else {
