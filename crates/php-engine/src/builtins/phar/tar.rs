@@ -115,7 +115,8 @@ pub fn parse_tarfile(all: &[u8], fname: &[u8], alias: Option<&[u8]>) -> Result<A
         ));
     }
     let totalsize = all.len();
-    let old = &all[0..5] != b"ustar";
+    // tar.c:280 reads the ustar magic field, not the file's first bytes
+    let mut old = &all[257..262] != b"ustar";
     let mut a = Archive::new(fname.to_vec());
     a.is_tar = true;
     a.ext_len = super::ext_len_of(fname);
@@ -139,7 +140,16 @@ pub fn parse_tarfile(all: &[u8], fname: &[u8], alias: Option<&[u8]>) -> Result<A
         }
         let mut copy = hdr.to_vec();
         copy[148..156].copy_from_slice(b"        ");
-        let sum2 = checksum(&copy, if old { 257 } else { BLOCK });
+        let mut sum2 = checksum(&copy, if old { 257 } else { BLOCK }) as u64;
+        if old && sum2 != sum1 {
+            // a ustar tar that forgot to set its magic: retry over the full
+            // block (tar.c:311)
+            let sum3 = checksum(&copy, BLOCK) as u64;
+            if sum3 == sum1 {
+                sum2 = sum3;
+                old = false;
+            }
+        }
         let size = tar_number(&hdr[124..136]) as usize;
         let typeflag = hdr[156];
         let name = cstr(&hdr[0..100]);
