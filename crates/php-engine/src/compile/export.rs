@@ -536,6 +536,21 @@ fn stmt(s: &mut Vec<u8>, st: &Stmt, ind: usize) {
             s.push(b'\n');
             false
         }
+        StmtKind::Static(vars) => {
+            push(s, "static ");
+            for (i, v) in vars.iter().enumerate() {
+                if i > 0 {
+                    push(s, ", ");
+                }
+                s.push(b'$');
+                s.extend_from_slice(&v.name);
+                if let Some(init) = &v.init {
+                    push(s, " = ");
+                    ex(s, init, 0, ind);
+                }
+            }
+            true
+        }
         StmtKind::Const(items_) => {
             const_list(s, items_, ind);
             true
