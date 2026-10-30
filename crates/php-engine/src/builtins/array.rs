@@ -1192,16 +1192,26 @@ fn array_fill(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     // `zend_hash_init(zend_hash_check_size)`: a table over HT_MAX_SIZE aborts
     // before a single bucket is allocated (zend_hash.c:123)
-    let size = if start >= 0 && start < n {
-        start + n
-    } else {
-        n
-    };
+    let packed = start >= 0 && start < n;
+    let size = if packed { start + n } else { n };
     if size as u64 > HT_MAX_SIZE {
         vm.error(
             crate::vm::E::ERROR,
             format!("Possible integer overflow in memory allocation ({size} * 32 + 32)"),
         );
+        return Zval::Null;
+    }
+    // `array_finit_size_packed`/`_mixed` request the whole bucket array before
+    // storing anything (zend_hash.c:152/179), so a limit smaller than that one
+    // request aborts on entry instead of after millions of inserts. Packed
+    // tables have no hash slots: `HT_PACKED_SIZE_EX(size, HT_MIN_MASK)`.
+    let entries = (size as u64).max(HT_MIN_SIZE).next_power_of_two();
+    let request = if packed {
+        entries * 16 + 8
+    } else {
+        entries * 40
+    };
+    if crate::mem::demand(request as usize) {
         return Zval::Null;
     }
     let v = arg(args, 2);
@@ -2120,6 +2130,9 @@ fn array_uintersect_uassoc(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 // `>= IS_STRING` means "string-ish" (array.c:2933)
 /// `HT_MAX_SIZE` on a 64-bit build (zend_types.h:470).
 const HT_MAX_SIZE: u64 = 0x4000_0000;
+
+/// `HT_MIN_SIZE` (zend_types.h:453).
+const HT_MIN_SIZE: u64 = 8;
 
 const RANGE_LONG: u8 = 4;
 const RANGE_DOUBLE: u8 = 5;
