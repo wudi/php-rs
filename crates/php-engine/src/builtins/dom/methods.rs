@@ -676,6 +676,19 @@ pub fn m_append_child(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if !legacy_insert_valid(vm, &o, n, child) {
         return Zval::Bool(false);
     }
+    if node_type(child) == XML_ATTRIBUTE_NODE {
+        // `xmlAddChild` on an attribute replaces a same-named one and links
+        // it into the element's property list instead of the child list
+        let res = unsafe { ffi::xmlAddChild(n, child) };
+        if res.is_null() {
+            throw_err(vm, &o, DomErr::InvalidState);
+            return Zval::Bool(false);
+        }
+        if let Some(d) = docref_of(&o) {
+            d.bump();
+        }
+        return Zval::Obj(child_obj);
+    }
     pre_insert(&o, n, child, std::ptr::null_mut());
     if let Some(d) = docref_of(&o) {
         d.bump();
