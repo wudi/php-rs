@@ -64,6 +64,9 @@ pub struct AttrDecl {
     pub name: ZStr,
     pub args: Vec<(Option<ZStr>, CExpr)>,
     pub line: u32,
+    /// `zend_attribute.validation_error`: an internal validator's error held
+    /// back by `#[\DelayedTargetValidation]`, thrown by `newInstance()`
+    pub validation_error: Option<ZStr>,
 }
 
 #[derive(Clone, Debug)]

@@ -14,6 +14,7 @@ use super::{
     CResult, CaseDecl, ClassCtx, ClassDecl, Compiler, ConstDecl, FnCtx, FnKind, LoopVar, PropDecl,
     TraitRule, err, throw_err,
 };
+use crate::builtins::reflection::{target, target_names};
 use crate::class::cflags;
 use crate::constexpr::CExpr;
 use crate::func::{AttrDecl, Func, FuncBody, ParamInfo, acc};
@@ -441,7 +442,128 @@ impl<'e> Compiler<'e> {
 
     // ---- attributes ------------------------------------------------------------------------
 
-    pub(crate) fn compile_attrs(&mut self, attrs: &[Attribute]) -> CResult<Vec<AttrDecl>> {
+    /// `zend_compile_attributes` for `target` (`ZEND_ATTRIBUTE_TARGET_*`).
+    pub(crate) fn compile_attrs(
+        &mut self,
+        attrs: &[Attribute],
+        target: u32,
+        line: u32,
+    ) -> CResult<Vec<AttrDecl>> {
+        let mut v = self.compile_attr_list(attrs)?;
+        self.validate_attrs(&mut v, target, 0, None, line)?;
+        Ok(v)
+    }
+
+    /// The validation loop of `zend_compile_attributes`: target, repetition,
+    /// then the internal attribute's validator. `promoted` drops internal
+    /// attributes that only apply to the other half of a promoted parameter;
+    /// `class` is the class (name, cflags) a class-level list belongs to.
+    pub(crate) fn validate_attrs(
+        &mut self,
+        attrs: &mut Vec<AttrDecl>,
+        target: u32,
+        promoted: u32,
+        class: Option<(&ZStr, u32)>,
+        line: u32,
+    ) -> CResult<()> {
+        attrs.retain(|a| match internal_attr_flags(&a.name) {
+            Some(f) => target & f != 0 || promoted & f == 0,
+            None => true,
+        });
+        let delayed = attrs
+            .iter()
+            .any(|a| a.name.eq_ignore_ascii_case(b"DelayedTargetValidation"));
+        for i in 0..attrs.len() {
+            let Some(flags) = internal_attr_flags(&attrs[i].name) else {
+                continue;
+            };
+            let name = attrs[i].name.to_string_lossy();
+            let valid_target = target & flags != 0;
+            if !valid_target && !delayed {
+                return err(
+                    format!(
+                        "Attribute \"{name}\" cannot target {} (allowed targets: {})",
+                        target_names(target),
+                        target_names(flags)
+                    ),
+                    line,
+                );
+            }
+            if attrs
+                .iter()
+                .filter(|a| a.name.eq_ignore_ascii_case(&attrs[i].name))
+                .count()
+                > 1
+            {
+                return err(format!("Attribute \"{name}\" must not be repeated"), line);
+            }
+            if !valid_target {
+                continue;
+            }
+            if let Some(msg) = self.attr_validator(&attrs[i].name, target, class) {
+                if !delayed {
+                    return err(msg, line);
+                }
+                attrs[i].validation_error = Some(ZStr::from(msg.as_str()));
+            }
+        }
+        Ok(())
+    }
+
+    /// The `validator` of each internal attribute (zend_attributes.c).
+    fn attr_validator(
+        &self,
+        name: &ZStr,
+        target: u32,
+        class: Option<(&ZStr, u32)>,
+    ) -> Option<String> {
+        let lc = name.to_ascii_lowercase();
+        let (cname, cf) = class.map(|(n, f)| (n.c_str(), f)).unwrap_or_default();
+        let kind = if cf & cflags::TRAIT != 0 {
+            "trait"
+        } else if cf & cflags::INTERFACE != 0 {
+            "interface"
+        } else if cf & cflags::ENUM != 0 {
+            "enum"
+        } else {
+            "class"
+        };
+        match lc.as_bytes() {
+            b"attribute" => {
+                let what = if cf & (cflags::TRAIT | cflags::INTERFACE | cflags::ENUM) != 0 {
+                    kind
+                } else if cf & cflags::ABSTRACT != 0 {
+                    "abstract class"
+                } else {
+                    return None;
+                };
+                Some(format!("Cannot apply #[\\Attribute] to {what} {cname}"))
+            }
+            b"allowdynamicproperties" => {
+                let what = if cf & (cflags::TRAIT | cflags::INTERFACE) != 0 {
+                    kind
+                } else if cf & cflags::READONLY != 0 {
+                    "readonly class"
+                } else if cf & cflags::ENUM != 0 {
+                    "enum"
+                } else {
+                    return None;
+                };
+                Some(format!(
+                    "Cannot apply #[\\AllowDynamicProperties] to {what} {cname}"
+                ))
+            }
+            b"deprecated" if target == target::CLASS && cf & cflags::TRAIT == 0 => {
+                Some(format!("Cannot apply #[\\Deprecated] to {kind} {cname}"))
+            }
+            b"nodiscard" if self.cur_hook_prop.is_some() => {
+                Some("#[\\NoDiscard] is not supported for property hooks".to_string())
+            }
+            _ => None,
+        }
+    }
+
+    fn compile_attr_list(&mut self, attrs: &[Attribute]) -> CResult<Vec<AttrDecl>> {
         let mut out = Vec::new();
         for a in attrs {
             let name = self.resolve_class_name(&a.name, self.line)?;
@@ -486,6 +608,7 @@ impl<'e> Compiler<'e> {
                 name,
                 args,
                 line: a.line,
+                validation_error: None,
             });
         }
         Ok(out)
@@ -551,7 +674,10 @@ impl<'e> Compiler<'e> {
             } else {
                 required = i as u32 + 1;
             }
-            let attrs = self.compile_attrs(&p.attrs)?;
+            let raw_attrs = self.compile_attr_list(&p.attrs)?;
+            let mut attrs = raw_attrs.clone();
+            let promoted_tgt = if promoted { target::PROPERTY } else { 0 };
+            self.validate_attrs(&mut attrs, target::PARAMETER, promoted_tgt, None, line)?;
             let mut ty = None;
             let mut forced = false;
             if let Some(t) = &p.ty {
@@ -735,6 +861,15 @@ impl<'e> Compiler<'e> {
                     )?;
                     flags |= acc::HAS_HOOKS;
                 }
+                let mut prop_attrs = raw_attrs;
+                self.validate_attrs(
+                    &mut prop_attrs,
+                    target::PROPERTY,
+                    target::PARAMETER,
+                    None,
+                    line,
+                )?;
+                flags |= attrs_flags(&prop_attrs) & acc::OVERRIDE;
                 promoted_flags = flags;
                 promoted_out.push(PropDecl {
                     name: ZStr::from_slice(&p.name),
@@ -742,7 +877,7 @@ impl<'e> Compiler<'e> {
                     ty: pty,
                     default,
                     hooks,
-                    attrs: attrs.clone(),
+                    attrs: prop_attrs,
                     doc: p.doc.as_ref().map(|d| ZStr::from_slice(d)),
                     line,
                 });
@@ -1020,7 +1155,7 @@ impl<'e> Compiler<'e> {
         // free functions don't see the enclosing class scope
         let saved_classes = std::mem::take(&mut self.class_ctx);
         let saved_parent = self.cur_parent_name.take();
-        let attrs = self.compile_attrs(&d.attrs);
+        let attrs = self.compile_attrs(&d.attrs, target::FUNCTION, line);
         let r = attrs.and_then(|attrs| {
             let mut promoted = Vec::new();
             let mut f = self.compile_function_body(
@@ -1118,7 +1253,7 @@ impl<'e> Compiler<'e> {
             }
             uses.push((ZStr::from_slice(&u.name), u.by_ref));
         }
-        let attrs = self.compile_attrs(&c.attrs)?;
+        let attrs = self.compile_attrs(&c.attrs, target::FUNCTION, line)?;
         let mut promoted = Vec::new();
         let mut f = self.compile_function_body(
             FnKind::Closure,
@@ -1174,7 +1309,7 @@ impl<'e> Compiler<'e> {
         walk::arrow_fn_uses(&a.body, &mut names);
         names.retain(|n| !a.params.iter().any(|p| &p.name == n));
         let uses: Vec<(ZStr, bool)> = names.iter().map(|n| (ZStr::from_slice(n), false)).collect();
-        let attrs = self.compile_attrs(&a.attrs)?;
+        let attrs = self.compile_attrs(&a.attrs, target::FUNCTION, line)?;
         let mut promoted = Vec::new();
         let mut f = self.compile_function_body(
             FnKind::Arrow,
@@ -1338,7 +1473,7 @@ impl<'e> Compiler<'e> {
             return err(format!("Method {disp}() cannot be static"), line);
         }
         self.check_magic_method(&lc, m, &disp, flags, line)?;
-        let attrs = self.compile_attrs(&m.attrs)?;
+        let attrs = self.compile_attrs(&m.attrs, target::METHOD, line)?;
         self.cur_method_abstract = flags & acc::ABSTRACT != 0;
         let body: Vec<Stmt> = m.body.clone().unwrap_or_default();
         let mut f = self.compile_function_body(
@@ -1637,7 +1772,8 @@ impl<'e> Compiler<'e> {
                 f.body = FuncBody::None;
             }
             f.hook = Some((prop.clone(), is_set));
-            f.attrs = self.compile_attrs(&h.attrs)?;
+            f.attrs = self.compile_attrs(&h.attrs, target::METHOD, line)?;
+            f.flags |= attrs_flags(&f.attrs) & (acc::OVERRIDE | acc::DEPRECATED);
             out[is_set as usize] = Some(Rc::new(f));
         }
         self.cur_hook_prop = saved_prop;
@@ -1799,20 +1935,12 @@ impl<'e> Compiler<'e> {
             enum_backing = td.mask;
             flags |= cflags::BACKED_ENUM;
         }
-        let attrs = self.compile_attrs(&c.attrs)?;
-        if attrs
-            .iter()
-            .any(|a| a.name.eq_ignore_ascii_case(b"AllowDynamicProperties"))
-        {
-            if c.readonly {
-                return err(
-                    format!(
-                        "Cannot apply #[\\AllowDynamicProperties] to readonly class {}",
-                        name.to_string_lossy()
-                    ),
-                    line,
-                );
-            }
+        let mut attrs = self.compile_attr_list(&c.attrs)?;
+        self.validate_attrs(&mut attrs, target::CLASS, 0, Some((&name, flags)), line)?;
+        // the validator sets the flag only when it accepted the class
+        if attrs.iter().any(|a| {
+            a.name.eq_ignore_ascii_case(b"AllowDynamicProperties") && a.validation_error.is_none()
+        }) {
             flags |= cflags::ALLOW_DYNAMIC_PROPERTIES;
         }
         if attrs
@@ -1824,7 +1952,7 @@ impl<'e> Compiler<'e> {
         // `#[\Deprecated]` on the class itself: `use`ing it as a trait warns
         if attrs
             .iter()
-            .any(|a| a.name.eq_ignore_ascii_case(b"Deprecated"))
+            .any(|a| a.name.eq_ignore_ascii_case(b"Deprecated") && a.validation_error.is_none())
         {
             flags |= cflags::DEPRECATED;
         }
@@ -1970,7 +2098,8 @@ impl<'e> Compiler<'e> {
                         flags |= acc::ABSTRACT;
                     }
                     flags = finalize_prop_flags(flags);
-                    let attrs = self.compile_attrs(attrs)?;
+                    let attrs = self.compile_attrs(attrs, target::PROPERTY, self.line)?;
+                    flags |= attrs_flags(&attrs) & acc::OVERRIDE;
                     let td = match ty {
                         Some(t) => Some(self.compile_type(t, false, self.line)?.0),
                         None => None,
@@ -2119,7 +2248,9 @@ impl<'e> Compiler<'e> {
                             self.line,
                         );
                     }
-                    let attrs = self.compile_attrs(attrs)?;
+                    // reported on the first constant's line
+                    let at = cs.first().map_or(self.line, |k| k.value.line);
+                    let attrs = self.compile_attrs(attrs, target::CLASS_CONST, at)?;
                     let td = match ty {
                         Some(t) => Some(self.compile_type(t, false, self.line)?.0),
                         None => None,
@@ -2301,7 +2432,7 @@ impl<'e> Compiler<'e> {
                             self.line,
                         );
                     }
-                    let attrs = self.compile_attrs(attrs)?;
+                    let attrs = self.compile_attrs(attrs, target::CLASS_CONST, self.line)?;
                     let v = match value {
                         Some(v) => {
                             if c.backing_type.is_none() {
@@ -2407,6 +2538,22 @@ fn kind_word(k: ClassKind) -> &'static str {
         ClassKind::Trait => "trait",
         ClassKind::Enum => "enum",
     }
+}
+
+/// `ZEND_ATTRIBUTE_TARGET_*` flags of the internal attributes
+/// (`zend_internal_attribute_get`; none of them is repeatable).
+fn internal_attr_flags(name: &ZStr) -> Option<u32> {
+    use target::*;
+    Some(match name.to_ascii_lowercase().as_bytes() {
+        b"attribute" | b"allowdynamicproperties" => CLASS,
+        b"returntypewillchange" => METHOD,
+        b"sensitiveparameter" => PARAMETER,
+        b"override" => METHOD | PROPERTY,
+        b"deprecated" => METHOD | FUNCTION | CLASS_CONST | CONST | CLASS,
+        b"nodiscard" => METHOD | FUNCTION,
+        b"delayedtargetvalidation" => 127,
+        _ => return None,
+    })
 }
 
 fn attrs_flags(attrs: &[AttrDecl]) -> u32 {

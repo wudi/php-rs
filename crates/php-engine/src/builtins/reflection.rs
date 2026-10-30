@@ -6285,6 +6285,7 @@ fn rconst_get_attributes(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             name: ZStr::from("Deprecated"),
             args: Vec::new(),
             line: 0,
+            validation_error: None,
         });
     }
     attrs(vm, args, &list, c.filename.as_ref(), target::CONST)
