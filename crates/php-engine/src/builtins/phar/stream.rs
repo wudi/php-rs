@@ -27,6 +27,7 @@ pub struct PhpUrl {
 /// `phar_parse_url` (stream.c:62). `mode` decides the create/readonly check;
 /// `quiet` suppresses the logged errors the stat path asks for.
 pub fn parse_url(vm: &mut Vm, url: &[u8], mode: &[u8], quiet: bool) -> Result<PhpUrl, String> {
+    super::set_require_hash(vm.ini_on(b"phar.require_hash"));
     if mode.first() == Some(&b'a') {
         return Err("phar error: open mode append not supported".into());
     }

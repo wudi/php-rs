@@ -195,6 +195,8 @@ pub struct PharState {
     /// `phar.readonly` as set at startup (`readonly_orig`)
     pub readonly_orig: bool,
     pub require_hash_orig: bool,
+    /// `PHAR_G(require_hash)` for the parsers, which run without a `&Vm`
+    pub require_hash: bool,
     /// the VM cwd, refreshed before a lookup by name
     pub cwd: Vec<u8>,
 }
@@ -592,7 +594,7 @@ fn parse_pharfile(
         let (sf, sig) = read_signature(all, fname)?;
         sig_flags = sf;
         signature = Some(sig);
-    } else if require_hash_default() {
+    } else if state_require_hash() {
         return Err(err(fname, "does not have a signature"));
     }
 
@@ -759,11 +761,20 @@ fn parse_pharfile(
     Ok(arch)
 }
 
-/// The sig flags in effect while parsing a manifest without a signature;
-/// `phar.require_hash` is consulted by the caller through the VM, so parsing
-/// assumes the default and the wrapper re-checks.
-fn require_hash_default() -> bool {
-    true
+/// `PHAR_G(require_hash)` as the last `parse` call's VM saw it.
+fn state_require_hash() -> bool {
+    CURRENT_REQUIRE_HASH.with(|c| c.get())
+}
+
+thread_local! {
+    /// the `phar.require_hash` value the parsers consult (the VM refreshes it
+    /// on every entry point)
+    static CURRENT_REQUIRE_HASH: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Record the live `phar.require_hash` for the parsers.
+pub fn set_require_hash(v: bool) {
+    CURRENT_REQUIRE_HASH.with(|c| c.set(v));
 }
 
 /// Read the trailing signature block. Returns `(flags, hex digest)`.
@@ -1372,6 +1383,8 @@ pub fn register(vm: &mut Vm) {
     let rh = vm.ini_on(b"phar.require_hash");
     vm.ext.phar.readonly_orig = ro;
     vm.ext.phar.require_hash_orig = rh;
+    vm.ext.phar.require_hash = rh;
+    set_require_hash(rh);
 }
 
 /// `phar_open_from_filename`: reuse a cached archive, otherwise parse the file.
@@ -1380,6 +1393,7 @@ pub fn open_from_filename(
     fname: &[u8],
     alias: Option<&[u8]>,
 ) -> Result<Rc<RefCell<Archive>>, String> {
+    set_require_hash(vm.ini_on(b"phar.require_hash"));
     if let Some(a) = vm.ext.phar.get(fname) {
         return Ok(a);
     }
@@ -1403,6 +1417,7 @@ pub fn open_or_create(
     is_data: bool,
     report_errors: bool,
 ) -> Result<Rc<RefCell<Archive>>, String> {
+    set_require_hash(vm.ini_on(b"phar.require_hash"));
     let is_executable = if is_data { 0 } else { 1 };
     let info = detect_ext(&vm.ext.phar, fname, is_executable, false, true);
     let info = if info.ok {
