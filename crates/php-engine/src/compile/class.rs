@@ -677,7 +677,7 @@ impl<'e> Compiler<'e> {
             let raw_attrs = self.compile_attr_list(&p.attrs)?;
             let mut attrs = raw_attrs.clone();
             let promoted_tgt = if promoted { target::PROPERTY } else { 0 };
-            self.validate_attrs(&mut attrs, target::PARAMETER, promoted_tgt, None, line)?;
+            self.validate_attrs(&mut attrs, target::PARAMETER, promoted_tgt, None, p.line)?;
             let mut ty = None;
             let mut forced = false;
             if let Some(t) = &p.ty {
@@ -867,7 +867,7 @@ impl<'e> Compiler<'e> {
                     target::PROPERTY,
                     target::PARAMETER,
                     None,
-                    line,
+                    p.line,
                 )?;
                 flags |= attrs_flags(&prop_attrs) & acc::OVERRIDE;
                 promoted_flags = flags;
@@ -1253,7 +1253,7 @@ impl<'e> Compiler<'e> {
             }
             uses.push((ZStr::from_slice(&u.name), u.by_ref));
         }
-        let attrs = self.compile_attrs(&c.attrs, target::FUNCTION, line)?;
+        let attrs = self.compile_attrs(&c.attrs, target::FUNCTION, c.kw_line)?;
         let mut promoted = Vec::new();
         let mut f = self.compile_function_body(
             FnKind::Closure,
@@ -1309,7 +1309,7 @@ impl<'e> Compiler<'e> {
         walk::arrow_fn_uses(&a.body, &mut names);
         names.retain(|n| !a.params.iter().any(|p| &p.name == n));
         let uses: Vec<(ZStr, bool)> = names.iter().map(|n| (ZStr::from_slice(n), false)).collect();
-        let attrs = self.compile_attrs(&a.attrs, target::FUNCTION, line)?;
+        let attrs = self.compile_attrs(&a.attrs, target::FUNCTION, a.kw_line)?;
         let mut promoted = Vec::new();
         let mut f = self.compile_function_body(
             FnKind::Arrow,
@@ -1936,7 +1936,13 @@ impl<'e> Compiler<'e> {
             flags |= cflags::BACKED_ENUM;
         }
         let mut attrs = self.compile_attr_list(&c.attrs)?;
-        self.validate_attrs(&mut attrs, target::CLASS, 0, Some((&name, flags)), line)?;
+        self.validate_attrs(
+            &mut attrs,
+            target::CLASS,
+            0,
+            Some((&name, flags)),
+            c.kw_line,
+        )?;
         // the validator sets the flag only when it accepted the class
         if attrs.iter().any(|a| {
             a.name.eq_ignore_ascii_case(b"AllowDynamicProperties") && a.validation_error.is_none()
@@ -2098,7 +2104,9 @@ impl<'e> Compiler<'e> {
                         flags |= acc::ABSTRACT;
                     }
                     flags = finalize_prop_flags(flags);
-                    let attrs = self.compile_attrs(attrs, target::PROPERTY, self.line)?;
+                    // reported on the first property's line
+                    let at = ps.first().map_or(self.line, |p| p.line);
+                    let attrs = self.compile_attrs(attrs, target::PROPERTY, at)?;
                     flags |= attrs_flags(&attrs) & acc::OVERRIDE;
                     let td = match ty {
                         Some(t) => Some(self.compile_type(t, false, self.line)?.0),
@@ -2419,6 +2427,7 @@ impl<'e> Compiler<'e> {
                     doc,
                     name,
                     value,
+                    line: case_line,
                 } => {
                     if c.kind != ClassKind::Enum {
                         return err("Case can only be used in enums", self.line);
@@ -2432,7 +2441,7 @@ impl<'e> Compiler<'e> {
                             self.line,
                         );
                     }
-                    let attrs = self.compile_attrs(attrs, target::CLASS_CONST, self.line)?;
+                    let attrs = self.compile_attrs(attrs, target::CLASS_CONST, *case_line)?;
                     let v = match value {
                         Some(v) => {
                             if c.backing_type.is_none() {

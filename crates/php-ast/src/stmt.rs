@@ -206,6 +206,9 @@ pub struct ClassDecl {
     pub backing_type: Option<Type>,
     pub members: Vec<Member>,
     pub line: u32,
+    /// line of the class-kind keyword (`decl->start_lineno`; `line` is the
+    /// first token, which may be a modifier)
+    pub kw_line: u32,
     /// last line of the declaration (its closing `}`)
     pub end_line: u32,
     /// `zend_add_class_modifier` / `zend_add_anonymous_class_modifier` error
@@ -220,6 +223,8 @@ pub struct PropDecl {
     pub doc: Option<Bytes>,
     pub default: Option<Expr>,
     pub hooks: Option<Vec<PropertyHook>>,
+    /// line of the `$name` (`zend_compile_prop_decl` diagnostics)
+    pub line: u32,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -284,6 +289,8 @@ pub enum Member {
         doc: Option<Bytes>,
         name: Bytes,
         value: Option<Expr>,
+        /// line of the case name
+        line: u32,
     },
 }
 
