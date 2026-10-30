@@ -513,8 +513,8 @@ pub fn read_dir(vm: &mut Vm, url: &[u8]) -> Option<Vec<Vec<u8>>> {
     Some(lists_of(&ar, &buf))
 }
 
-/// `phar_make_dirstream`'s body: sorted names, `.` and `..` first when the
-/// directory is not the root.
+/// `phar_make_dirstream`'s body: sorted names. Phar's dirstream has no `.` or
+/// `..` entries, not even for a subdirectory.
 fn lists_of(a: &Archive, prefix: &[u8]) -> Vec<Vec<u8>> {
     let mut names: Vec<Vec<u8>> = Vec::new();
     for e in a.live_entries() {
@@ -531,13 +531,7 @@ fn lists_of(a: &Archive, prefix: &[u8]) -> Vec<Vec<u8>> {
         }
     }
     names.sort();
-    let mut out = Vec::new();
-    if !prefix.is_empty() {
-        out.push(b".".to_vec());
-        out.push(b"..".to_vec());
-    }
-    out.extend(names);
-    out
+    names
 }
 
 // ---- write operations --------------------------------------------------------------------
