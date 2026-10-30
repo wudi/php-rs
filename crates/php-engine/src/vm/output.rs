@@ -467,13 +467,30 @@ impl Vm {
         if let Some(b) = self.ob.get_mut(level) {
             b.disabled = false;
         }
-        // a handler that threw is disabled (main/output.c: FAILURE) and its
-        // buffer content passes through untouched
+        // a handler that threw is disabled (main/output.c: FAILURE): its
+        // buffer, plus whatever the exception handler echoed into it, becomes
+        // the output. With no execute data (shutdown) that handler runs here,
+        // inside zend_call_function's tail (GH-10695)
         if self.exception.is_some() {
             if let Some(b) = self.ob.get_mut(level) {
                 b.disabled = true;
             }
-            return data;
+            if self.in_shutdown {
+                let has_handler = !self.exception_handler.is_undef();
+                self.uncaught_exception();
+                if !has_handler {
+                    // zend_exception_error prints the report into the buffer
+                    // that is still active, then bails out: the buffer is
+                    // dropped, report included (main.c:1987)
+                    self.ob.clear();
+                    return Vec::new();
+                }
+            }
+            let mut out = data;
+            if let Some(b) = self.ob.get_mut(level) {
+                out.extend_from_slice(&std::mem::take(&mut b.data));
+            }
+            return out;
         }
         match r {
             Some(Zval::Bool(false)) => data,
@@ -522,17 +539,15 @@ impl Vm {
         });
     }
 
-    /// Flush every buffer at shutdown (`php_output_end_all`).
+    /// `php_output_end_all` (main/output.c:326).
     pub fn ob_end_all(&mut self) {
         while let Some(level) = self.ob.len().checked_sub(1) {
             let data = std::mem::take(&mut self.ob[level].data);
             let out = self.ob_apply_handler(level, data, OB_FINAL);
-            // a handler that throws here has no execute data, so Zend reports
-            // the exception as uncaught and bails out. The report is written
-            // while the throwing handler is still active, so it lands in that
-            // handler's buffer and is dropped with it (main.c:1987)
-            if self.exception.is_some() {
-                self.uncaught_exception();
+            // an exception nobody consumed bailed out of
+            // `php_output_stack_pop`, dropping every remaining buffer, the one
+            // that holds the report included (main.c:1987)
+            if self.exception.is_some() || self.bailout {
                 self.ob.clear();
                 break;
             }

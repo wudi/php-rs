@@ -1020,23 +1020,11 @@ fn des_crypt(key: &[u8], setting: &[u8]) -> Option<Vec<u8>> {
 
 pub static FUNCS: &[(&str, BuiltinFn)] = &[("crypt", crypt)];
 
-/// `PHP_FUNCTION(crypt)`.
-fn crypt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let pw = match arg(args, 0) {
-        Zval::Str(s) => s.to_vec(),
-        v => vm.zval_to_bytes_silent(&v),
-    };
-    let salt_in = match arg(args, 1) {
-        Zval::Str(s) => s.to_vec(),
-        v => vm.zval_to_bytes_silent(&v),
-    };
-    // Zend pads the salt with '$' to PHP_MAX_SALT_LEN before dispatching
-    let n = salt_in.len().min(MAX_SALT_LEN);
-    let mut salt = vec![b'$'; MAX_SALT_LEN];
-    salt[..n].copy_from_slice(&salt_in[..n]);
-    let salt = &salt[..n];
-
-    let out = if salt.starts_with(b"*0") || salt.starts_with(b"*1") {
+/// The crypt result for a setting, or None when it cannot be honoured. This
+/// is `php_crypt()`'s dispatch without the PHP-level "*0"/"*1" fallback, which
+/// `password_verify()` needs to tell "wrong password" from "bad setting".
+pub(crate) fn crypt_dispatch(pw: &[u8], salt: &[u8]) -> Option<Vec<u8>> {
+    if salt.starts_with(b"*0") || salt.starts_with(b"*1") {
         None
     } else if salt.starts_with(b"$1$") {
         Some(md5_crypt(&pw, salt))
@@ -1074,8 +1062,26 @@ fn crypt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         des_crypt(&pw, salt)
     } else {
         None
-    };
+    }
+}
 
+/// `PHP_FUNCTION(crypt)`.
+fn crypt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let pw = match arg(args, 0) {
+        Zval::Str(s) => s.to_vec(),
+        v => vm.zval_to_bytes_silent(&v),
+    };
+    let salt_in = match arg(args, 1) {
+        Zval::Str(s) => s.to_vec(),
+        v => vm.zval_to_bytes_silent(&v),
+    };
+    // Zend pads the salt with '$' to PHP_MAX_SALT_LEN before dispatching
+    let n = salt_in.len().min(MAX_SALT_LEN);
+    let mut salt = vec![b'$'; MAX_SALT_LEN];
+    salt[..n].copy_from_slice(&salt_in[..n]);
+    let salt = &salt[..n];
+
+    let out = crypt_dispatch(&pw, salt);
     match out {
         Some(o) => Zval::Str(ZStr::new(o)),
         None if salt.starts_with(b"*0") => Zval::Str(ZStr::new(b"*1".to_vec())),

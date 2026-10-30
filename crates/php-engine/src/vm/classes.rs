@@ -348,6 +348,28 @@ impl Vm {
                 );
                 return None;
             }
+            if tc.flags & cflags::DEPRECATED != 0 {
+                // `zend_use_of_deprecated_trait` (zend_inheritance.c:3545);
+                // the message names the class that uses the trait
+                if let Some((since, message)) = deprecation_suffix(&tc.attrs) {
+                    let mut msg = format!(
+                        "Trait {} used by {} is deprecated",
+                        tc.name.to_string_lossy(),
+                        name.to_string_lossy()
+                    );
+                    if !since.is_empty() {
+                        msg.push_str(&format!(" since {since}"));
+                    }
+                    if !message.is_empty() {
+                        msg.push_str(&format!(", {message}"));
+                    }
+                    let file = decl.filename.clone();
+                    self.error_at(E::USER_DEPRECATED, &msg, file, decl.line_start);
+                    if self.exception.is_some() {
+                        return None;
+                    }
+                }
+            }
             traits.push(tc);
         }
 
@@ -753,6 +775,12 @@ impl Vm {
         // inheritance checks + merge
         for (lc, f) in own {
             if let Some(pf) = b.methods.get(&lc).cloned() {
+                // a trait's abstract declaration is a requirement: when the
+                // inherited method satisfies it, the inherited one stays and
+                // the abstract never reaches the class (zend_inheritance.c:2384)
+                if f.is_abstract() && f.trait_scope.is_some() && !pf.is_abstract() {
+                    continue;
+                }
                 if !self.check_method_inheritance(&f, &pf, &name, decl) {
                     return None;
                 }
@@ -1526,6 +1554,9 @@ impl Vm {
             };
             defaults[i] = v;
         }
+        // xsltMaxDepth/xsltMaxVars are library globals, so ext/xsl fills the
+        // two XSLTProcessor limits in at object creation instead of the stub
+        crate::builtins::xsl::init_class_defaults(ce, &mut defaults);
         *ce.defaults.borrow_mut() = defaults;
         ce.defaults_ready.set(true);
     }

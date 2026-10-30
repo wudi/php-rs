@@ -79,6 +79,13 @@ that wrote it.
 **Trusting a reported test count.** Re-measure on master after merging. Agents
 have reported "67 passed" for a suite that measures 63 on the same tree.
 
+**Running several agents' suites at once.** A release build plus a test suite per
+agent saturates the machine: load reached 156 and the host became unusable
+twice. Keep one heavy command per agent, never a suite in parallel with a
+release build, and lower `-j` when more than one agent is active. A command that
+is slow under that load is not a hang — killing and relaunching it only adds
+another competing process.
+
 **Assuming the bottleneck is where the profile points.** A "frameless builtins"
 effort cut 23% off builtin calls — real, but the actual gap is that the
 interpreter is ~20× slow on *every* opcode, including an empty loop. Micro-

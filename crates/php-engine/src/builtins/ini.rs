@@ -963,7 +963,7 @@ fn get_var(vm: &mut Vm, name: &[u8], fallback: Option<V>) -> V {
 }
 
 /// C `atoi`, which is what `get_int_val` applies to an operand.
-fn atoi(s: &[u8]) -> i32 {
+pub(crate) fn atoi(s: &[u8]) -> i32 {
     let mut i = 0;
     while i < s.len() && matches!(s[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
         i += 1;

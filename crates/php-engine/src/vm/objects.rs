@@ -406,8 +406,19 @@ impl Vm {
                     o.slot_flags.borrow_mut()[i] |= SLOT_RO_INIT;
                 }
                 o.slot_flags.borrow_mut()[i] &= !(SLOT_UNSET | SLOT_REINIT);
-                let slot: *mut Zval = &mut o.props.borrow_mut()[i];
-                Some(self.assign_to_slot(slot, v))
+                // xsl_objects_write_property_with_validation: validate *after*
+                // the typed slot coerced the value, then put the old one back
+                let old = o.props.borrow()[i].clone();
+                // the guard must drop before write_property_rejected re-borrows
+                let r = {
+                    let mut props = o.props.borrow_mut();
+                    self.assign_to_slot(&mut props[i], v)
+                };
+                if crate::builtins::xsl::write_property_rejected(self, o, name, i) {
+                    o.props.borrow_mut()[i] = old;
+                    return None;
+                }
+                Some(r)
             }
             PropLookup::Dynamic => {
                 let exists = o
@@ -667,6 +678,10 @@ impl Vm {
             crate::builtins::serialize::incomplete_throw(self, o, "modify a property");
             return Loc::Err;
         }
+        // handlers that implement get_property_ptr_ptr themselves
+        if let Some(loc) = crate::builtins::classes::property_location_hook(self, o, name, mode) {
+            return loc;
+        }
         crate::builtins::classes::property_ptr_hook(self, o, name);
         if self.exception.is_some() || self.bailout {
             return Loc::Err;
@@ -675,6 +690,27 @@ impl Vm {
         let ce = o.ce().clone();
         match self.prop_lookup(&ce, name, scope.as_ref()) {
             PropLookup::Slot(i, info) => {
+                // a hooked property resolves through read_property, which runs
+                // the get hook instead of exposing the backing slot
+                // (zend_object_handlers.c:814)
+                if info.has_hooks() {
+                    if mode == FetchMode::Ref {
+                        return self.hooked_ref_location(o, &info);
+                    }
+                    let v = self.read_hooked_property(o, &info, name, false);
+                    if self.exception.is_some() {
+                        return Loc::Err;
+                    }
+                    if mode == FetchMode::W && !matches!(v, Zval::Obj(_)) {
+                        self.plain_error(format!(
+                            "Indirect modification of {}::${} is not allowed",
+                            ce.name.c_str(),
+                            name.to_string_lossy()
+                        ));
+                        return Loc::Err;
+                    }
+                    return Loc::Temp(v);
+                }
                 // `@virtual` properties have no backing slot: get_property_ptr_ptr
                 // returns NULL and everything goes through read_property
                 if info.is_virtual() && info.hooks[0].is_none() && info.hooks[1].is_none() {
@@ -779,6 +815,30 @@ impl Vm {
                         o.props.borrow_mut()[i] = Zval::Null;
                     }
                 }
+                // a hooked property resolves through read_property, which
+                // follows the get hook instead of exposing a slot
+                if info.hooks[0].is_some() || info.hooks[1].is_some() {
+                    let v = self.read_hooked_property(o, &info, name, false);
+                    if self.exception.is_some() {
+                        return Loc::Err;
+                    }
+                    if mode == FetchMode::RefAssign {
+                        // get_property_ptr_ptr(BP_VAR_W) gives up on a hooked
+                        // property and read_property's value is not bindable
+                        // (zend_execute.c:3678) -- but the get hook still runs
+                        self.plain_error("Cannot assign by reference to overloaded object");
+                        return Loc::Err;
+                    }
+                    if !matches!(v, Zval::Obj(_)) {
+                        self.plain_error(format!(
+                            "Indirect modification of {}::${} is not allowed",
+                            ce.name.c_str(),
+                            name.to_string_lossy()
+                        ));
+                        return Loc::Err;
+                    }
+                    return Loc::Temp(v);
+                }
                 let p: *mut Zval = &mut o.props.borrow_mut()[i];
                 Loc::Ptr(unsafe { follow(p, keep) })
             }
@@ -832,8 +892,23 @@ impl Vm {
                 Loc::Ptr(p)
             }
             PropLookup::Hooked(info) => {
+                if mode == FetchMode::Ref {
+                    return self.hooked_ref_location(o, &info);
+                }
+                // read_property runs the get hook, then refuses to expose a
+                // bindable slot (`zend_execute.c:3678`)
                 let v = self.read_hooked_property(o, &info, name, false);
                 if self.exception.is_some() {
+                    return Loc::Err;
+                }
+                // `$o->p =& $r` (RefAssign) and `$x = &$o->p` (Ref) both need
+                // the slot itself, which a hooked property does not have
+                if matches!(mode, FetchMode::RefAssign | FetchMode::Ref)
+                    && !info.hooks[0]
+                        .as_ref()
+                        .is_some_and(|g| g.flags & acc::RETURN_REFERENCE != 0)
+                {
+                    self.plain_error("Cannot assign by reference to overloaded object");
                     return Loc::Err;
                 }
                 if !matches!(v, Zval::Obj(_)) {
@@ -855,6 +930,23 @@ impl Vm {
                 Loc::Err
             }
         }
+    }
+
+    /// `$x = &$o->p` on a hooked property (ZEND_FETCH_REF): a `&get` hook
+    /// hands back its reference, any other value cannot be bound
+    /// (`zend_execute.c:3486`).
+    fn hooked_ref_location(&mut self, o: &ZObj, info: &Rc<PropInfo>) -> Loc {
+        let v = self.read_hooked_property(o, info, &info.name, false);
+        if self.exception.is_some() {
+            return Loc::Err;
+        }
+        if info.hooks[0].as_ref().is_some_and(|g| g.returns_ref())
+            && let Zval::Ref(r) = v
+        {
+            return Loc::Temp(Zval::Ref(r));
+        }
+        self.plain_error("Cannot assign by reference to overloaded object");
+        Loc::Err
     }
 
     fn magic_get_for_write(&mut self, o: &ZObj, name: &ZStr, quiet: bool) -> Loc {
@@ -892,6 +984,10 @@ impl Vm {
             let scope = self.scope_of(fi);
             let ce = o.ce().clone();
             match self.prop_lookup(&ce, name, scope.as_ref()) {
+                // a hooked property has no addressable slot: get_property_ptr_ptr
+                // gives up and read_property supplies the value, which the
+                // caller cannot bind (`zend_execute.c:3678`)
+                PropLookup::Slot(_, info) if mode != FetchMode::Ref && info.has_hooks() => {}
                 PropLookup::Slot(i, info) => {
                     let p: *mut Zval = &mut o.props.borrow_mut()[i];
                     return (Loc::Ptr(p), info.ty.clone().map(|_| info));

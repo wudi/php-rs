@@ -1122,7 +1122,9 @@ impl<'a> Parser<'a> {
                 None
             }
             Tok::Close => {
-                vm.warn("unserialize(): Unexpected end of serialized data");
+                // php_error_docref: the running function names the warning
+                let f = vm.current_function_name();
+                vm.warn(format!("{f}(): Unexpected end of serialized data"));
                 None
             }
             Tok::Fail => None,
@@ -1398,7 +1400,8 @@ impl<'a> Parser<'a> {
             Tok::Obj(custom, len) => self.object(vm, p, rval, start, cur, custom, len),
             Tok::Enum(len) => self.enumeration(vm, p, rval, start, cur, len),
             Tok::Close => {
-                vm.warn("unserialize(): Unexpected end of serialized data");
+                let f = vm.current_function_name();
+                vm.warn(format!("{f}(): Unexpected end of serialized data"));
                 false
             }
             Tok::Fail => false,

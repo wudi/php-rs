@@ -286,6 +286,9 @@ enum Table {
     /// `php_info_print_table_header(1, ...)` with no row after it (the
     /// mbstring licence banner)
     Header(String),
+    /// `php_info_print_box_start(0)` … `php_info_print_box_end()` (Phar's
+    /// credit box)
+    Box(Vec<&'static str>),
 }
 
 /// One `PHP_MINFO_FUNCTION`'s output: its tables, in the order the C function
@@ -463,6 +466,83 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
             ["SQLite Library", sqlite3_version()]
         ]
     );
+    section!(
+        "pgsql",
+        [
+            ["PostgreSQL Support", "enabled"],
+            [
+                "PostgreSQL (libpq) Version",
+                super::libpq::libpq_version_string()
+            ],
+            ["Multibyte character support", "enabled"],
+            [
+                "Active Persistent Links",
+                vm.ext.pgsql.num_persistent.to_string()
+            ],
+            ["Active Links", vm.ext.pgsql.num_links.to_string()]
+        ]
+    );
+    // PHP_MINFO_FUNCTION(mysqli): the sections interleave, mysqli before
+    // mysqlnd, matching `module_registry` order
+    section!(
+        "mysqli",
+        [
+            ["MysqlI Support", "enabled"],
+            [
+                "Client API library version",
+                format!("mysqlnd {PHP_VERSION}")
+            ],
+            ["Active Persistent Links", "0"],
+            ["Inactive Persistent Links", "0"],
+            ["Active Links", "0"]
+        ]
+    );
+    section!(
+        "mysqlnd",
+        [
+            ["mysqlnd", "enabled"],
+            ["Version", format!("mysqlnd {PHP_VERSION}")],
+            ["Compression", "supported"],
+            ["core SSL", "supported"],
+            ["extended SSL", "supported"],
+            ["Command buffer size", "4096"],
+            ["Read buffer size", "32768"],
+            ["Read timeout", "86400"],
+            ["Collecting statistics", "Yes"],
+            ["Collecting memory statistics", "No"],
+            ["Tracing", "n/a"],
+            [
+                "Loaded plugins",
+                "mysqlnd,debug_trace,auth_plugin_mysql_native_password,\
+auth_plugin_mysql_clear_password,auth_plugin_caching_sha2_password,\
+auth_plugin_sha256_password"
+            ],
+            ["API Extensions", "mysqli,pdo_mysql"]
+        ]
+    );
+    // PHP_MINFO_FUNCTION(phar): the rows, then the credit box, then its INI
+    // entries. The reference build has zlib, bz2 and native OpenSSL, so the
+    // "disabled (install ...)" arms are not reachable here.
+    v.push(Section {
+        module: "Phar",
+        tables: vec![
+            Table::Rows(vec![
+                row(&["Phar: PHP Archive support", "enabled"]),
+                row(&["Phar API version", super::phar::API_VERSION]),
+                row(&["Phar-based phar archives", "enabled"]),
+                row(&["Tar-based phar archives", "enabled"]),
+                row(&["ZIP-based phar archives", "enabled"]),
+                row(&["gzip compression", "enabled"]),
+                row(&["bzip2 compression", "enabled"]),
+                row(&["Native OpenSSL support", "enabled"]),
+            ]),
+            Table::Box(vec![
+                "Phar based on pear/PHP_Archive, original concept by Davey Shafik.",
+                "Phar fully realized by Gregory Beaver and Marcus Boerger.",
+                "Portions of tar implementation Copyright (c) 2003-2009 Tim Kientzle.",
+            ]),
+        ],
+    });
     section!("posix", [["POSIX support", "enabled"]]);
     // ext/random has no info_func but a version, so php_info_print_module
     // prints the Version row and then its (empty) INI table
@@ -491,6 +571,13 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
                 "Registered serializer handlers",
                 "php_serialize php php_binary "
             ]
+        ]
+    );
+    section!(
+        "SimpleXML",
+        [
+            ["SimpleXML support", "enabled"],
+            ["Schema support", "enabled"]
         ]
     );
     section!("sockets", [["Sockets Support", "enabled"]]);
@@ -541,6 +628,12 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
             ["libxml2 Version", constant_str(vm, "LIBXML_DOTTED_VERSION")]
         ]
     );
+    section!("xmlreader", [["XMLReader", "enabled"]]);
+    section!("xmlwriter", [["XMLWriter", "enabled"]]);
+    v.push(Section {
+        module: "xsl",
+        tables: vec![Table::Rows(xsl_rows())],
+    });
     v.push(Section {
         module: "zip",
         tables: vec![Table::Rows(zip_rows())],
@@ -821,6 +914,22 @@ fn pcre2_config_string(what: u32) -> String {
     let n = unsafe { pcre2_sys::pcre2_config_8(what, buf.as_mut_ptr() as *mut c_void) };
     let n = (n.max(1) as usize - 1).min(buf.len());
     String::from_utf8_lossy(&buf[..n]).into_owned()
+}
+
+/// `PHP_MINFO_FUNCTION(xsl)` (ext/xsl/php_xsl.c): libxslt reports its own and
+/// the libxml2 it was built against as `MMmmpp`.
+fn xsl_rows() -> Vec<Vec<String>> {
+    let dotted = |v: i32| format!("{}.{}.{}", v / 10000, v % 10000 / 100, v % 100);
+    let libxslt = unsafe { crate::builtins::xsl::ffi::php_xsl_shim_libxslt_version() };
+    let libxml = unsafe { crate::builtins::xsl::ffi::php_xsl_shim_libxml_version() };
+    vec![
+        row(&["XSL", "enabled"]),
+        row(&["libxslt Version", &dotted(libxslt)]),
+        row(&["libxslt compiled against libxml Version", &dotted(libxml)]),
+        row(&["EXSLT", "enabled"]),
+        // HAVE_XSL_EXSLT: LIBEXSLT_DOTTED_VERSION from the headers
+        row(&["libexslt Version", "0.8.20"]),
+    ]
 }
 
 /// `PHP_MINFO_FUNCTION(zip)` (ext/zip/php_zip.c). php-src prints both libzip
@@ -1142,6 +1251,19 @@ fn print_modules(p: &mut Printer) {
             p.put("</a></h2>\n");
         }
         for table in &s.tables {
+            // `box_start` has its own `table_start` (info.c), so it must not
+            // be wrapped in one
+            if let Table::Box(lines) = table {
+                p.box_start(false);
+                for (i, line) in lines.iter().enumerate() {
+                    if i > 0 {
+                        p.put(if p.text { "\n" } else { "<br />" });
+                    }
+                    p.put(line);
+                }
+                p.box_end();
+                continue;
+            }
             p.table_start();
             match table {
                 Table::Rows(rows) => {
@@ -1150,6 +1272,7 @@ fn print_modules(p: &mut Printer) {
                     }
                 }
                 Table::Header(h) => p.header(&[h]),
+                Table::Box(_) => unreachable!(),
             }
             p.table_end();
         }
@@ -1279,7 +1402,7 @@ fn render_ini(kind: IniKind, value: &str) -> Option<String> {
 }
 
 /// `zend_ini_parse_bool` (Zend/zend_ini.c:563).
-fn ini_parse_bool(v: &str) -> bool {
+pub(crate) fn ini_parse_bool(v: &str) -> bool {
     if matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on") {
         return true;
     }

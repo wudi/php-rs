@@ -288,6 +288,9 @@ pub fn var_dump_bytes(vm: &mut Vm, v: &Zval) -> Vec<u8> {
 }
 
 fn var_dump(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    // SimpleXML keeps the views a dump materialises alive until it finishes
+    // (see simplexml::dump_begin)
+    crate::builtins::simplexml::dump_begin();
     for a in args.iter() {
         let v = a.clone();
         let out = var_dump_bytes(vm, &v);
@@ -296,6 +299,7 @@ fn var_dump(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             break;
         }
     }
+    crate::builtins::simplexml::dump_end();
     Zval::Null
 }
 

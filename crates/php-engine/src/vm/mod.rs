@@ -340,10 +340,16 @@ pub struct Vm {
     pub error_reporting: i64,
     /// stack of (handler, mask)
     pub error_handlers: Vec<(Zval, i64)>,
+    /// `EG(user_exception_handler)`: the handler in force, Undef when none
+    pub exception_handler: Zval,
+    /// `EG(user_exception_handlers)`: the handlers `set_exception_handler`
+    /// saved, newest last (an Undef entry is a saved "no handler")
     pub exception_handlers: Vec<Zval>,
     pub in_error_handler: u32,
     /// the next user call is `set_exception_handler`'s (a top-level frame)
     pub exc_handler_call: bool,
+    /// `EG(exception_string_param_max_len)`: trace arguments truncate here
+    pub exception_param_max_len: i64,
     pub included: HashSet<ZStr>,
     pub included_order: Vec<ZStr>,
     pub ini: HashMap<ZStr, ZStr>,
@@ -402,6 +408,10 @@ pub struct Vm {
     /// `EG(stack_limit)`: address below which the stack counts as exhausted
     pub stack_limit: usize,
     pub assertions: i64,
+    /// `BG(page_*)`: the main script's stat, computed once by php_statpage
+    pub page_stat: Option<crate::builtins::fs::PageStat>,
+    /// `BG(realpath_cache)`: the requested paths realpath() resolved, in order
+    pub realpath_cache: Vec<Vec<u8>>,
     /// cached closures for first-class callables of builtin functions
     pub rand: crate::builtins::random::RandState,
     pub ext: crate::builtins::ExtState,
@@ -506,9 +516,11 @@ impl Vm {
             server_request: None,
             error_reporting: E::ALL,
             error_handlers: Vec::new(),
+            exception_handler: Zval::Undef,
             exception_handlers: Vec::new(),
             in_error_handler: 0,
             exc_handler_call: false,
+            exception_param_max_len: 15,
             included: HashSet::new(),
             included_order: Vec::new(),
             ini: HashMap::new(),
@@ -540,6 +552,8 @@ impl Vm {
             depth: 0,
             stack_limit: 0,
             assertions: 1,
+            page_stat: None,
+            realpath_cache: Vec::new(),
             rand: Default::default(),
             ext: Default::default(),
             halt_offsets: HashMap::new(),
@@ -642,7 +656,11 @@ impl Vm {
             i += 1;
             self.call_autoloader(&l, name);
             if self.exception.is_some() {
-                break;
+                // spl_perform_autoload returns NULL as soon as a loader throws,
+                // even if that loader went on to declare the class: the fetch
+                // fails with the loader's exception still pending
+                self.autoloading.remove(&lc);
+                return None;
             }
             if let Some(c) = self.classes.get(&lc) {
                 let c = c.clone();
@@ -1115,6 +1133,9 @@ impl Vm {
         want_retval: bool,
         direct: bool,
     ) -> Option<Zval> {
+        // libxml I/O callbacks (XMLWriter's stream output) need the VM while a
+        // native object is freed mid-script, when no builtin guard is active.
+        let _vm_guard = crate::builtins::xmlrw::VmGuard::enter(self);
         // a second script in the same request (the cli-server router followed
         // by its target): the finished router frame leaves its symbol table
         // behind, and the target attaches to it by name
@@ -1581,6 +1602,8 @@ impl Vm {
 
     /// Request shutdown: shutdown functions, destructors, output flush.
     pub fn shutdown(&mut self) {
+        // destructors here free native objects (XMLWriter flushes its stream)
+        let _vm_guard = crate::builtins::xmlrw::VmGuard::enter(self);
         let fatal = self.bailout;
         self.bailout = false;
         self.exiting = false;

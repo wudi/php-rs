@@ -265,7 +265,12 @@ fn attach_filters(
             vm.warn(format!("{fname}(): Unable to create filter ({name})"));
             continue;
         };
+        // filter.c:257: a factory that exists but fails to build warns
+        // "Unable to create or locate"; the php:// wrapper then adds its own
         let Some(filter) = super::filters::create(vm, name, &factory, &Zval::Null, *chain) else {
+            vm.warn(format!(
+                "{fname}(): Unable to create or locate filter \"{name}\""
+            ));
             vm.warn(format!("{fname}(): Unable to create filter ({name})"));
             continue;
         };
@@ -434,6 +439,22 @@ pub fn open_for_scanning(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Vec<u8
         };
     }
     open_for_read(vm, path, fname)
+}
+
+/// Read a stream resource to EOF (`php_stream_copy_to_mem(PHP_STREAM_COPY_ALL)`),
+/// or at most `limit` bytes.
+pub(crate) fn read_stream(vm: &mut Vm, v: &Zval, limit: Option<usize>) -> Option<Vec<u8>> {
+    let mut s = crate::resource::stream_of(vm, v)?;
+    let max = limit.unwrap_or(usize::MAX);
+    let mut out = Vec::new();
+    while out.len() < max {
+        match s.read_exact_up_to((max - out.len()).min(8192), vm) {
+            Some(b) if b.is_empty() => break,
+            Some(b) => out.extend_from_slice(&b),
+            None => return None,
+        }
+    }
+    Some(out)
 }
 
 /// `php_stream_open_wrapper_ex(path, "rb", REPORT_ERRORS, NULL, context)`.
@@ -860,6 +881,10 @@ pub(crate) fn open_wrapper_ex(
             o.wrapper_type = Some("ZLIB");
             o
         });
+    }
+    // the phar wrapper (ext/phar/stream.c)
+    if lower.starts_with(b"phar://") {
+        return super::phar::stream::open(vm, path, mode, readable, writable, fname);
     }
     // the zip wrapper (zip_stream.c:php_stream_zip_opener): no '#' means the
     // wrapper logs nothing and the caller reports "operation failed"
@@ -1683,8 +1708,11 @@ pub(crate) fn feof(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 pub(crate) fn fclose(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
+    // PHP_Z_PARAM_STREAM: anything that is not a resource fails ZPP itself
+    // with the generic message; a wrong resource is "not an open stream"
     let Zval::Resource(r) = &v else {
-        vm.arg_type_error(1, "must be an open stream resource");
+        let m = format!("must be of type resource, {} given", v.value_name());
+        vm.arg_type_error(1, &m);
         return Zval::Bool(false);
     };
     // userspace.c:569: a wrapper method that closes its own stream only warns;

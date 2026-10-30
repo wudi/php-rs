@@ -817,6 +817,9 @@ impl<'e> Compiler<'e> {
         by_ref: bool,
         body: &[Stmt],
         line: u32,
+        // line of the declaration's closing `}`; the implicit return is
+        // reported there (CG(zend_lineno) after the body). 0 = unknown.
+        end_line: u32,
         is_ctor: bool,
         promoted_out: &mut Vec<PropDecl>,
         uses: &[(ZStr, bool)],
@@ -942,16 +945,18 @@ impl<'e> Compiler<'e> {
                     let r = self.compile_stmts(body);
                     self.stmt_depth -= 1;
                     r?;
-                    // implicit return
-                    let end_line = self.line;
+                    // implicit return; Zend emits it after the body, so it
+                    // carries the closing brace's line (zend_compile.c:2705)
+                    let end_line = if end_line != 0 { end_line } else { self.line };
                     let f = self.cur();
+                    // mixed is included: "none returned" is not null
+                    // (zend_compile.c:2705)
                     let needs_verify = f.has_return_type
                         && !f.is_generator
-                        && f.return_type
-                            .as_ref()
-                            .is_some_and(|t| !t.is_void() && !t.is_mixed() || t.is_never());
+                        && f.return_type.as_ref().is_some_and(|t| !t.is_void());
                     if needs_verify {
                         // falls off the end: VERIFY_RETURN_TYPE with no value
+                        self.line = end_line;
                         let t = self.new_tmp();
                         self.emit(
                             Opcode::VerifyReturnType,
@@ -1027,6 +1032,7 @@ impl<'e> Compiler<'e> {
                 d.by_ref,
                 &d.body,
                 line,
+                d.end_line,
                 false,
                 &mut promoted,
                 &[],
@@ -1123,6 +1129,7 @@ impl<'e> Compiler<'e> {
             c.by_ref,
             &c.body,
             line,
+            0,
             false,
             &mut promoted,
             &uses,
@@ -1178,6 +1185,7 @@ impl<'e> Compiler<'e> {
             a.by_ref,
             &[],
             line,
+            0,
             false,
             &mut promoted,
             &uses,
@@ -1342,6 +1350,7 @@ impl<'e> Compiler<'e> {
             m.by_ref,
             &body,
             line,
+            m.end_line,
             is_ctor,
             promoted,
             &[],
@@ -1449,6 +1458,30 @@ impl<'e> Compiler<'e> {
                     line,
                 );
             }
+        }
+        // `zend_check_magic_method_public` is only a warning, and only for the
+        // magic methods whose Zend check list includes it (zend_API.c:2801)
+        if flags & acc::PUBLIC == 0
+            && matches!(
+                lc,
+                b"__get"
+                    | b"__set"
+                    | b"__isset"
+                    | b"__unset"
+                    | b"__call"
+                    | b"__callstatic"
+                    | b"__tostring"
+                    | b"__debuginfo"
+                    | b"__serialize"
+                    | b"__unserialize"
+                    | b"__set_state"
+                    | b"__invoke"
+                    | b"__sleep"
+                    | b"__wakeup"
+            )
+        {
+            let msg = format!("The magic method {disp}() must have public visibility");
+            self.compile_warning(2, msg, line); // E_WARNING
         }
         Ok(())
     }
@@ -1583,6 +1616,7 @@ impl<'e> Compiler<'e> {
                 h.by_ref,
                 &body,
                 line,
+                0,
                 false,
                 &mut promoted,
                 &[],
@@ -1786,6 +1820,13 @@ impl<'e> Compiler<'e> {
             .any(|a| a.name.eq_ignore_ascii_case(b"Attribute"))
         {
             flags |= cflags::ATTRIBUTE;
+        }
+        // `#[\Deprecated]` on the class itself: `use`ing it as a trait warns
+        if attrs
+            .iter()
+            .any(|a| a.name.eq_ignore_ascii_case(b"Deprecated"))
+        {
+            flags |= cflags::DEPRECATED;
         }
 
         // members
