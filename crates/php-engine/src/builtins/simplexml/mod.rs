@@ -60,6 +60,11 @@ pub struct SxeData {
     pub iter_data: RefCell<Zval>,
     /// the per-object XPath context (`sxe->xpath`), created lazily
     pub xpath: Cell<*mut ffi::xmlXPathContext>,
+    /// `sxe->properties`: the table `get_properties` (array cast, json,
+    /// var_export) built. Zend allocates it once and reuses it, so the views in
+    /// it live as long as the object does; the store free list and therefore
+    /// every later `var_dump` handle depend on that.
+    pub properties: RefCell<Option<crate::array::ZArray>>,
 }
 
 impl SxeData {
@@ -73,6 +78,7 @@ impl SxeData {
             iter_isprefix: Cell::new(false),
             iter_data: RefCell::new(Zval::Undef),
             xpath: Cell::new(std::ptr::null_mut()),
+            properties: RefCell::new(None),
         }
     }
 }
