@@ -140,13 +140,29 @@ fn set_backlog(fd: libc::c_int, backlog: i64) {
 
 fn parse_listen(addr: &str) -> Result<(String, u16), String> {
     let e = || format!("invalid listen address '{}'", addr);
+    let port_of = |p: &str| -> Result<u16, String> {
+        // `fpm_socket_af_inet_socket_by_addr`: atoi, then a 1..65535 range
+        // check with this message
+        let n: i64 = p.trim().parse().unwrap_or_else(|_| {
+            p.trim()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse()
+                .unwrap_or(0)
+        });
+        if !(1..=65535).contains(&n) {
+            return Err(format!("invalid port value '{}'", p));
+        }
+        Ok(n as u16)
+    };
     if let Some(rest) = addr.strip_prefix('[') {
         let (host, rest) = rest.split_once(']').ok_or_else(e)?;
         let port = rest.strip_prefix(':').ok_or_else(e)?;
-        return Ok((host.to_string(), port.parse().map_err(|_| e())?));
+        return Ok((host.to_string(), port_of(port)?));
     }
     let (host, port) = addr.rsplit_once(':').ok_or_else(e)?;
-    Ok((host.to_string(), port.parse().map_err(|_| e())?))
+    Ok((host.to_string(), port_of(port)?))
 }
 
 fn errno(e: &std::io::Error) -> i32 {
