@@ -802,7 +802,8 @@ impl Vm {
                     // ZEND_FETCH_OBJ_R always dereferences its result: only
                     // the `MakeRef` path needs the `&get` reference itself
                     self.set(fi, op.result, r.deref());
-                }            }
+                }
+            }
             FetchStaticPropR | FetchStaticPropIs | FetchStaticPropFuncArg => {
                 let is = op.code == FetchStaticPropIs;
                 if let Some((cell, _)) =

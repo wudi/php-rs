@@ -1012,7 +1012,8 @@ impl Vm {
     ) -> (Loc, Option<Rc<PropInfo>>) {
         let loc = self.property_location(fi, o, name, mode, keep);
         // property_location follows refs; we need the slot itself
-        if let Loc::Ptr(_) = loc {            let scope = self.scope_of(fi);
+        if let Loc::Ptr(_) = loc {
+            let scope = self.scope_of(fi);
             let ce = o.ce().clone();
             match self.prop_lookup(&ce, name, scope.as_ref()) {
                 PropLookup::Slot(i, info) => {
@@ -1266,22 +1267,38 @@ impl Vm {
                 .and_then(|d| d.get_str(name).cloned())
                 .map(|v| v.deref()),
             PropLookup::Hooked(info) => {
-                // `zend_std_has_property`: a backed hooked property has no
-                // slot state of its own — the get hook decides
+                // `zend_std_has_property` always takes the hooked branch:
+                // EXISTS is true for a virtual property, the get hook decides
+                // for isset/empty — except inside that property's own hook,
+                // where `zend_call_get_hook` falls back to the backing slot
+                if !check_empty {
+                    if info.is_virtual() {
+                        return true;
+                    }
+                    let i = info.slot as usize;
+                    let v = o.props.borrow()[i].clone();
+                    return !v.is_undef() && !v.deref().is_null();
+                }
                 if info.hooks[0].is_none() {
                     if info.is_virtual() {
-                        None
-                    } else {
-                        Some(Zval::Null)
+                        self.plain_error(format!(
+                            "Property {}::${} is write-only",
+                            o.class_name().c_str(),
+                            name.to_string_lossy()
+                        ));
+                        return false;
                     }
-                } else {
+                } else if !self.in_property_hook(o, name, false) {
                     let v = self.read_hooked_property(o, &info, name, true);
-                    return if check_empty {
-                        !super::ops::truthy(&v)
-                    } else {
-                        !v.is_null()
-                    };
+                    if self.exception.is_some() {
+                        return false;
+                    }
+                    return !v.deref().is_null();
                 }
+                // the backing slot (`goto try_again`)
+                let i = info.slot as usize;
+                let v = o.props.borrow()[i].clone();
+                return !v.is_undef() && !v.deref().is_null();
             }
             PropLookup::Wrong(_) => None,
         };

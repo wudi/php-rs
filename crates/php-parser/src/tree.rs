@@ -2985,7 +2985,13 @@ fn fully_dereferenceable(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
         zend_y::R_DEREFERENCEABLE_SCALAR => dereferenceable_scalar(ctx, &c[0], line),
         zend_y::R_CLASS_CONSTANT => class_constant(ctx, &c[0], line),
         zend_y::R_NEW_DEREFERENCEABLE => new_expr(ctx, &c[0], line),
-        _ => expr_node(ctx, &c[1]), // '(' expr ')'
+        // '(' expr ')' keeps `ZEND_PARENTHESIZED_STATIC_PROP`, so
+        // `(parent::$p)::get()` is a plain static call, not a parent hook call
+        _ => {
+            let inner = expr_node(ctx, &c[1]);
+            let line = inner.line;
+            expr(ExprKind::Parenthesized(boxed(inner)), line)
+        }
     }
 }
 

@@ -423,7 +423,9 @@ impl Vm {
                 if let Some(existing) = decl.props.iter().find(|p| p.name == *pn) {
                     // `zend_do_traits_property_binding`: a hooked property
                     // cannot be resolved by a class/trait redeclaration
-                    if existing.hooks.iter().any(|h| h.is_some()) || pi.hooks.iter().any(|h| h.is_some()) {
+                    if existing.hooks.iter().any(|h| h.is_some())
+                        || pi.hooks.iter().any(|h| h.is_some())
+                    {
                         self.link_error(
                             format!(
                                 "{} and {} define the same hooked property (${}) in the composition of {}. Conflict resolution between hooked properties is currently not supported. Class was composed",
@@ -634,9 +636,10 @@ impl Vm {
                             if ph.is_abstract() && property_has_operation(flags, i) {
                                 continue;
                             }
-                            let mut nf = (*ph).clone();
-                            nf.scope = Some(id);
-                            hooks[i] = Some(Rc::new(nf));
+                            // `zend_duplicate_function` keeps the parent's
+                            // scope, so the abstract method is reported as
+                            // `P::$prop::set`, not `C::$prop::set`
+                            hooks[i] = Some(ph);
                             continue;
                         };
                         if ph.flags & acc::PRIVATE != 0 {
@@ -690,9 +693,10 @@ impl Vm {
                     nf.scope = Some(id);
                     nf.trait_scope = Some(tid);
                     *h = Rc::new(nf);
-                } else if h.scope.is_some_and(|s| {
-                    crate::class::class_by_id(s).flags & cflags::TRAIT != 0
-                }) {
+                } else if h
+                    .scope
+                    .is_some_and(|s| crate::class::class_by_id(s).flags & cflags::TRAIT != 0)
+                {
                     let mut nf = (**h).clone();
                     nf.scope = Some(id);
                     *h = Rc::new(nf);
@@ -998,8 +1002,7 @@ impl Vm {
                             return None;
                         }
                         // `do_inherit_property`'s set-visibility check
-                        if let Some(e) =
-                            set_visibility_error(&pi, child.flags, &name, &child.name)
+                        if let Some(e) = set_visibility_error(&pi, child.flags, &name, &child.name)
                         {
                             self.link_error(e, decl);
                             return None;
