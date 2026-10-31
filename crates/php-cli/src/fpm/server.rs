@@ -726,7 +726,9 @@ fn handle(pool: &Pool, st: &mut WorkerState, conn: &mut Conn, req: FpmRequest) {
     // `fpm_stdio_flush_child` runs after the script; `fastcgi_finish_request`
     // marks its own flush earlier
     let mut pipe_data = std::mem::take(&mut *pipe_stderr.borrow_mut());
-    if vm.sapi_finished || flush_requested {
+    // The marker only exists on the pipe the master reads, which a pool has
+    // only with `catch_workers_output` (fpm_stdio_prepare_pipes)
+    if cfg.catch_workers_output && (vm.sapi_finished || flush_requested) {
         pipe_data.extend_from_slice(b"\0fscf\0");
     }
     // the master turns the pipe bytes into log lines (or drops them)
