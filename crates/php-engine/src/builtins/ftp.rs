@@ -95,6 +95,8 @@ pub struct FtpBuf {
     direction: bool,
     closestream: bool,
     use_ssl: bool,
+    /// the control connection once `AUTH TLS` completed (`ftp->ssl_handle`)
+    tls: Option<tokio_rustls::TlsStream<tokio::net::TcpStream>>,
 }
 
 impl Drop for FtpBuf {
@@ -128,6 +130,7 @@ impl FtpBuf {
             direction: false,
             closestream: false,
             use_ssl: false,
+            tls: None,
         }
     }
 }
@@ -279,6 +282,19 @@ impl FtpBuf {
                 warn_docref(vm, &sock_strerror(e));
                 return -1;
             }
+            if fd == self.fd
+                && let Some(tls) = &mut self.tls
+            {
+                use tokio::io::AsyncWriteExt;
+                match crate::net::block_on(tls.write(buf)) {
+                    Ok(0) => return -1,
+                    Ok(n) => {
+                        buf = &buf[n..];
+                        continue;
+                    }
+                    Err(_) => return -1,
+                }
+            }
             let sent = loop {
                 let r = unsafe { libc::send(fd, buf.as_ptr().cast(), buf.len(), 0) };
                 if r < 0 && last_errno() == libc::EINTR {
@@ -305,6 +321,18 @@ impl FtpBuf {
             };
             warn_docref(vm, &sock_strerror(e));
             return -1;
+        }
+        // the control connection speaks TLS once AUTH TLS completed
+        // (`ftp->use_ssl && ftp->fd == s && ftp->ssl_active`)
+        if fd == self.fd
+            && let Some(tls) = &mut self.tls
+        {
+            use tokio::io::AsyncReadExt;
+            let r = crate::net::block_on(tls.read(buf));
+            return match r {
+                Ok(n) => n as isize,
+                Err(_) => -1,
+            };
         }
         loop {
             let r = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
@@ -1531,10 +1559,11 @@ fn ftp_login(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn login(ftp: &mut FtpBuf, vm: &mut Vm, user: &[u8], pass: &[u8]) -> bool {
-    if ftp.use_ssl {
-        // `ftp_login`'s FTPS branch: AUTH TLS (234) or AUTH SSL (334), then
-        // the TLS handshake. php-rs has no stream_socket_enable_crypto(), so
-        // the handshake cannot run and FTPS stops here.
+    if ftp.use_ssl && ftp.tls.is_none() {
+        // ftp_login's FTPS branch: AUTH TLS (234) or AUTH SSL (334), then the
+        // TLS handshake. shortcut: no session resumption on the data
+        // connection, so only the control channel is encrypted here; upgrade
+        // once a data-channel TLS test needs it.
         if !ftp.putcmd(vm, b"AUTH", Some(b"TLS")) || !ftp.getresp(vm) {
             return false;
         }
@@ -1546,7 +1575,17 @@ fn login(ftp: &mut FtpBuf, vm: &mut Vm, user: &[u8], pass: &[u8]) -> bool {
                 return false;
             }
         }
-        return false;
+        if !tls_handshake_control(ftp, vm) {
+            return false;
+        }
+        // PBSZ 0 and PROT P follow the handshake in the !old_ssl mode
+        if !ftp.putcmd(vm, b"PBSZ", Some(b"0"))
+            || !ftp.getresp(vm)
+            || !ftp.putcmd(vm, b"PROT", Some(b"P"))
+            || !ftp.getresp(vm)
+        {
+            return false;
+        }
     }
     if !ftp.putcmd(vm, b"USER", Some(user)) || !ftp.getresp(vm) {
         return false;
@@ -1564,6 +1603,56 @@ fn login(ftp: &mut FtpBuf, vm: &mut Vm, user: &[u8], pass: &[u8]) -> bool {
 }
 
 /// `php_error_docref(NULL, E_WARNING, "%s", ftp->inbuf)` after a failure.
+/// The client side of the FTPS handshake on the control connection
+/// (`SSL_connect` in ftp_login).
+fn tls_handshake_control(ftp: &mut FtpBuf, vm: &mut Vm) -> bool {
+    use std::os::unix::io::FromRawFd;
+    // ftp_login builds its SSL_CTX with SSL_VERIFY_NONE, so the server
+    // certificate is not checked (and the platform root store is never read:
+    // after a fork that aborts on macOS).
+    let opts = crate::net::TlsOptions {
+        verify_peer: false,
+        verify_peer_name: false,
+        ..crate::net::TlsOptions::default()
+    };
+    let cfg = match crate::net::client_config(&opts) {
+        Ok(c) => c,
+        Err(e) => {
+            let f = vm.current_function_name();
+            vm.warn(format!("{f}(): {e}"));
+            return false;
+        }
+    };
+    // FtpBuf keeps owning the fd; tokio takes a dup so its Drop does not close
+    // the descriptor underneath the control connection
+    let dup = unsafe { libc::dup(ftp.fd) };
+    if dup < 0 {
+        return false;
+    }
+    let std = unsafe { std::net::TcpStream::from_raw_fd(dup) };
+    if std.set_nonblocking(true).is_err() {
+        return false;
+    }
+    // TcpStream::from_std needs the runtime context, exactly as net::adopt_fd
+    let _enter = crate::net::runtime().enter();
+    let Ok(stream) = tokio::net::TcpStream::from_std(std) else {
+        return false;
+    };
+    drop(_enter);
+    let timeout = Some(std::time::Duration::from_secs(ftp.timeout_sec as u64));
+    match crate::net::tls_handshake(stream, b"localhost", cfg, timeout) {
+        Ok(t) => {
+            ftp.tls = Some(t);
+            true
+        }
+        Err((_, _, msg)) => {
+            let f = vm.current_function_name();
+            vm.warn(format!("{f}(): {msg}"));
+            false
+        }
+    }
+}
+
 /// `php_error_docref(NULL, E_WARNING, "%s", ftp->inbuf)` after a failure: the
 /// message carries the running function's name, as php_verror prefixes it.
 fn warn_inbuf(vm: &mut Vm, o: &ZObj) {

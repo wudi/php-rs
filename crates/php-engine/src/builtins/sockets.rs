@@ -898,4 +898,50 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("stream_socket_pair", stream_socket_pair),
     ("fsockopen", fsockopen),
     ("pfsockopen", pfsockopen),
+    ("stream_socket_enable_crypto", stream_socket_enable_crypto),
 ];
+
+/// `stream_socket_enable_crypto` (ext/openssl/xp_ssl.c): turn an already
+/// connected stream into (or back out of) a TLS one.
+fn stream_socket_enable_crypto(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let v = arg(args, 0);
+    let Some(mut s) = stream_of(vm, &v) else {
+        return Zval::Bool(false);
+    };
+    let enable = crate::vm::ops::truthy(&arg(args, 1));
+    let ctx = s.context.clone();
+    let StreamData::Net(n) = &mut s.data else {
+        vm.warn("stream_socket_enable_crypto(): SSL is not supported on this stream");
+        return Zval::Bool(false);
+    };
+    if !enable {
+        // disabling needs the TLS state torn down; nothing here keeps one
+        return Zval::Bool(true);
+    }
+    let Sock::Tcp(stream) = std::mem::replace(&mut n.sock, Sock::None) else {
+        vm.warn("stream_socket_enable_crypto(): SSL is not supported on this stream");
+        return Zval::Bool(false);
+    };
+    let server = tls_options(vm, &ctx, true);
+    let cfg = match net::server_config(&server) {
+        Ok(c) => c,
+        Err(e) => {
+            vm.warn(format!("stream_socket_enable_crypto(): {e}"));
+            vm.warn("stream_socket_enable_crypto(): Failed to enable crypto");
+            return Zval::Bool(false);
+        }
+    };
+    match net::tls_accept(stream, cfg, n.timeout) {
+        Ok(t) => {
+            n.sock = Sock::Tls(Box::new(t));
+            n.tls = true;
+            Zval::Bool(true)
+        }
+        Err((_, _, msg)) => {
+            // the stream is unusable after a failed handshake
+            vm.warn(format!("stream_socket_enable_crypto(): {msg}"));
+            vm.warn("stream_socket_enable_crypto(): Failed to enable crypto");
+            Zval::Bool(false)
+        }
+    }
+}

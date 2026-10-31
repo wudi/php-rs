@@ -782,8 +782,13 @@ pub fn client_config(
     }
 
     let mut roots = tokio_rustls::rustls::RootCertStore::empty();
-    for c in rustls_native_certs::load_native_certs().certs {
-        let _ = roots.add(c);
+    // Loading the platform store shells out to Security.framework on macOS,
+    // which aborts after a fork() (the FTP tests fork a server); there a
+    // caller that turns verification off needs no roots at all.
+    if o.verify_peer || o.verify_peer_name {
+        for c in rustls_native_certs::load_native_certs().certs {
+            let _ = roots.add(c);
+        }
     }
     let provider = std::sync::Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
     let mut cfg = tokio_rustls::rustls::ClientConfig::builder_with_provider(provider.clone())
