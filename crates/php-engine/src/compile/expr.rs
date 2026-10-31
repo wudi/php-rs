@@ -462,7 +462,10 @@ impl<'e> Compiler<'e> {
                 // zend_compile_yield_from (zend_compile.c): the delegate's
                 // values would have to be forwarded by reference
                 if self.cur().returns_ref {
-                    return err("Cannot use \"yield from\" inside a by-reference generator", line);
+                    return err(
+                        "Cannot use \"yield from\" inside a by-reference generator",
+                        line,
+                    );
                 }
                 let v = self.compile_expr(a)?;
                 self.line = line;
