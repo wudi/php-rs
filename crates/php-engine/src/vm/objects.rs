@@ -340,8 +340,23 @@ impl Vm {
     /// `zend_lazy_object_must_init(obj) && (Z_PROP_FLAG_P(slot) & IS_PROP_LAZY)`:
     /// the slot named by a hooked property still needs initialization, and we
     /// are not inside that property's own hook.
-    fn lazy_slot_needs_init(&mut self, o: &ZObj, name: &ZStr) -> bool {
-        crate::builtins::lazy::must_init(o) && !self.in_property_hook(o, name, false)
+    fn lazy_in_hook(&mut self, o: &ZObj, name: &ZStr) -> bool {
+        self.in_property_hook(o, name, false)
+    }
+
+    /// The declared slot still carries `IS_PROP_LAZY`.
+    fn slot_lazy(o: &ZObj, info: &Rc<PropInfo>) -> bool {
+        o.slot_flags
+            .borrow()
+            .get(info.slot as usize)
+            .is_some_and(|f| f & crate::object::SLOT_LAZY != 0)
+    }
+
+    /// `must_init && (!prop_info || slot lazy)`: the read/write/unset paths
+    /// initialize only a lazily-tracked slot; a slot handled by
+    /// `skipLazyInitialization` acts like a normal uninitialized property.
+    fn must_init_slot(o: &ZObj, info: Option<&Rc<PropInfo>>) -> bool {
+        crate::builtins::lazy::must_init(o) && info.is_none_or(|i| Self::slot_lazy(o, i))
     }
 
     /// `uninit_error`: a lazy slot initializes the object (and the read is
@@ -355,7 +370,7 @@ impl Vm {
         is: bool,
         info: Option<&Rc<PropInfo>>,
     ) -> Zval {
-        if crate::builtins::lazy::must_init(o) {
+        if Self::must_init_slot(o, info) {
             // `guard_type` from zobj is re-set on the instance so its own
             // __get/__isset is not re-entered by the retry
             let guard = if Self::guard_active(o, name, GUARD_GET) {
@@ -473,8 +488,7 @@ impl Vm {
                 let cur_undef = o.props.borrow()[i].is_undef();
                 // an uninitialized lazy slot behaves like an unset one for
                 // __set(): the guard runs first (zend_std_write_property)
-                let lazy_undef =
-                    cur_undef && crate::builtins::lazy::must_init(o);
+                let lazy_undef = cur_undef && crate::builtins::lazy::must_init(o);
                 if (cur_undef && o.slot_flags.borrow()[i] & SLOT_UNSET != 0)
                     || (lazy_undef && !Self::guard_active(o, name, GUARD_SET))
                 {
@@ -809,7 +823,7 @@ impl Vm {
                     }
                     // a lazy slot initializes the object instead of failing
                     // (zend_std_get_property_ptr_ptr calls lazy_init first)
-                    if crate::builtins::lazy::must_init(o) {
+                    if Self::must_init_slot(o, Some(&info)) {
                         let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
                             return Loc::Err;
                         };
@@ -1266,12 +1280,12 @@ impl Vm {
             return self.isset_property_scoped(&inst, name, scope, check_empty);
         }
         let found = match self.prop_lookup(&ce, name, scope) {
-            PropLookup::Slot(i, _info) => {
+            PropLookup::Slot(i, info) => {
                 let v = o.props.borrow()[i].clone();
                 if !v.is_undef() {
                     Some(v.deref())
                 } else {
-                    let lazy = crate::builtins::lazy::must_init(o);
+                    let lazy = Self::must_init_slot(o, Some(&info));
                     if (lazy || o.slot_flags.borrow()[i] & SLOT_UNSET != 0)
                         && ce.magic.isset.is_some()
                         && !Self::guard_active(o, name, GUARD_ISSET)
@@ -1434,7 +1448,10 @@ impl Vm {
                         }
                     }
                 }
-                if undef && crate::builtins::lazy::must_init(o) {
+                if undef
+                    && crate::builtins::lazy::must_init(o)
+                    && Self::slot_lazy(o, &info)
+                {
                     let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
                         return;
                     };
@@ -1518,7 +1535,11 @@ impl Vm {
     ) -> Zval {
         // zend_std_read_property's uninit_error: a lazy backing slot that is
         // neither virtual nor in its own hook initializes the object first
-        if !info.is_virtual() && self.lazy_slot_needs_init(o, name) {
+        // (this runs before the get hook, as in zend_std_read_property)
+        if !info.is_virtual()
+            && Self::must_init_slot(o, Some(info))
+            && !self.lazy_in_hook(o, name)
+        {
             let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
                 return Zval::Null;
             };
@@ -1571,7 +1592,8 @@ impl Vm {
         let in_hook = self.in_property_hook(o, name, true);
         // zend_std_write_property's lazy_init: a lazy backing slot unsets the
         // object before the (simple) write
-        if !info.is_virtual() && self.lazy_slot_needs_init(o, name) {
+        if !info.is_virtual() && crate::builtins::lazy::must_init(o) && !self.lazy_in_hook(o, name)
+        {
             let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
                 return None;
             };
