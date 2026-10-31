@@ -2180,6 +2180,20 @@ impl<'e> Compiler<'e> {
                                 c.kind == ClassKind::Interface,
                             )?;
                             pflags |= acc::HAS_HOOKS;
+                            // `zend_verify_hooked_property`: an abstract
+                            // property needs at least one abstract hook
+                            if pflags & acc::ABSTRACT != 0
+                                && !hooks.iter().flatten().any(|h| h.is_abstract())
+                                && c.kind != ClassKind::Interface
+                            {
+                                return err(
+                                    format!(
+                                        "Abstract property {cn}::${pname} must specify at least one abstract hook"
+                                    ),
+                                    // `CG(zend_lineno)` is the last hook's line
+                                    p.hooks.as_ref().and_then(|h| h.last()).map_or(self.line, |h| h.line),
+                                );
+                            }
                             // `zend_verify_hooked_property` runs at compile
                             // time only for a class without a parent (a child
                             // may still lose VIRTUAL to its parent's slot);
