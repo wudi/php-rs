@@ -74,22 +74,27 @@ pub fn del_info(o: &ZObj) {
     INFOS.with(|s| s.borrow_mut().retain(|(x, _)| *x != h));
 }
 
-/// `zend_lazy_object_initialized`: a non-lazy object, or a lazy proxy with a
-/// real instance.
+/// `zend_lazy_object_initialized`: the UNINITIALIZED flag is gone. An
+/// initialized proxy keeps LAZY_PROXY, so it still forwards every slot access
+/// to its real instance.
 pub fn initialized(o: &ZObj) -> bool {
-    let f = o.flags();
-    if f & oflags::LAZY_UNINIT == 0 {
-        return true;
-    }
-    f & oflags::LAZY_PROXY != 0 && info(o).is_some_and(|i| i.borrow().instance.is_some())
+    o.flags() & oflags::LAZY_UNINIT == 0
 }
 
+/// `zend_object_is_lazy_uninitialized` (var_dump prefix, isUninitializedLazyObject).
 pub fn is_lazy_uninit(o: &ZObj) -> bool {
-    !initialized(o)
+    o.flags() & oflags::LAZY_UNINIT != 0
 }
 
+/// `zend_object_is_lazy`.
 pub fn is_lazy(o: &ZObj) -> bool {
     o.flags() & (oflags::LAZY_UNINIT | oflags::LAZY_PROXY) != 0
+}
+
+/// `zend_lazy_object_must_init`: any lazy object, including an initialized
+/// proxy, whose property accesses forward through `init_lazy`.
+pub fn must_init(o: &ZObj) -> bool {
+    is_lazy(o)
 }
 
 /// The real instance of an initialized proxy, or the object itself.
@@ -288,6 +293,11 @@ pub fn decr_lazy_props(o: &ZObj) -> bool {
     i.lazy_props == 0
 }
 
+/// `zend_lazy_object_initialize_on_serialize`: false with the skip flag.
+pub fn skip_on_serialize(o: &ZObj) -> bool {
+    info(o).is_some_and(|i| i.borrow().skip_on_serialize())
+}
+
 /// `zend_lazy_object_mark_as_initialized`: defaults, no initializer call.
 pub fn mark_as_initialized(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
     if !is_lazy(o) || initialized(o) {
@@ -321,10 +331,10 @@ pub fn init_lazy(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
     if !is_lazy(o) {
         return Some(o.clone());
     }
-    // already-initialized proxy: return the instance
+    // already-initialized proxy: return (and initialize) its instance
     if initialized(o) {
         let inst = get_instance(o);
-        if is_lazy(&inst) && !initialized(&inst) {
+        if must_init(&inst) {
             return init_lazy(vm, &inst);
         }
         return Some(inst);
@@ -385,21 +395,20 @@ fn init_proxy(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
         i.instance = Some(real.clone());
         i.initializer = Zval::Undef;
     }
+    // re-set LAZY_PROXY (the reentrancy guard cleared it): every slot access
+    // still goes through init_lazy, which now returns the real instance
     o.set_flag(oflags::LAZY_PROXY);
-    // drop the proxy's own properties: every access forwards to the instance
+    o.clear_flag(oflags::LAZY_UNINIT);
+    // drop the proxy's own properties: all accesses are delegated to the
+    // backing instance from now on
     *o.dyn_props.borrow_mut() = None;
     {
         let mut props = o.props.borrow_mut();
         let mut sflags = o.slot_flags.borrow_mut();
-        for (i, sf) in sflags.iter_mut().enumerate() {
-            if *sf & SLOT_LAZY != 0 {
-                if i < props.len() {
-                    props[i] = Zval::Undef;
-                }
-                // keep LAZY so isLazy() on an initialized proxy's own slot
-                // is irrelevant; the slot is "unset", not lazy-uninit
-                *sf &= !SLOT_LAZY;
-            }
+        let ce = o.ce().clone();
+        for i in 0..ce.slots.len().min(props.len()) {
+            props[i] = Zval::Undef;
+            sflags[i] = SLOT_LAZY;
         }
     }
     Some(real)
@@ -444,12 +453,14 @@ fn init_ghost(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
     let defaults = ce.defaults.borrow().clone();
     {
         let mut props = o.props.borrow_mut();
-        let sflags = o.slot_flags.borrow().clone();
-        for (i, sf) in sflags.iter().enumerate() {
+        let mut sflags = o.slot_flags.borrow_mut();
+        for (i, sf) in sflags.iter_mut().enumerate() {
             if *sf & SLOT_LAZY != 0 {
                 if let Some(d) = defaults.get(i) {
                     props[i] = d.clone();
                 }
+                // ZVAL_COPY_PROP: the default carries no IS_PROP_LAZY
+                *sf &= !SLOT_LAZY;
             }
         }
     }
@@ -534,7 +545,7 @@ pub fn gc_extra(handle: u32) -> Option<Zval> {
 
 /// `zend_lazy_object_clone`.
 pub fn clone_object(vm: &mut Vm, old: &ZObj) -> Option<ZObj> {
-    if !initialized(old) && init_lazy(vm, old).is_none() {
+    if is_lazy_uninit(old) && init_lazy(vm, old).is_none() {
         // the clone handler must return an object; it is discarded because of
         // the pending exception
         let o = vm.instantiate_raw(old.ce());
@@ -542,8 +553,9 @@ pub fn clone_object(vm: &mut Vm, old: &ZObj) -> Option<ZObj> {
         return Some(o);
     }
     if old.flags() & oflags::LAZY_PROXY == 0 {
+        // an initialized ghost is a plain object now
         let inst = get_instance(old);
-        return vm.clone_object(&inst);
+        return vm.clone_object_scoped(&inst, None);
     }
     // clone an initialized proxy: clone the proxy shell (no __clone) and the
     // real instance
@@ -572,7 +584,7 @@ pub fn clone_object(vm: &mut Vm, old: &ZObj) -> Option<ZObj> {
         let i = old_info.borrow();
         i.instance.clone()?
     };
-    let new_real = vm.clone_object(&real)?;
+    let new_real = vm.clone_object_scoped(&real, None)?;
     let _ = lazy_props;
     store_set(
         new_proxy.handle(),

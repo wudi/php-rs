@@ -332,7 +332,7 @@ impl Vm {
                 }
                 // plain object: visible properties
                 // (zend_vm_def.h FE_RESET_R: a lazy object initializes first)
-                if crate::builtins::lazy::is_lazy_uninit(&o)
+                if crate::builtins::lazy::must_init(&o)
                     && crate::builtins::lazy::init_lazy(self, &o).is_none()
                 {
                     return;

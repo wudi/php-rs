@@ -423,7 +423,11 @@ fn ser_object(vm: &mut Vm, buf: &mut Vec<u8>, o: &ZObj, st: &RefCell<SerState>) 
         }
     }
     let incomplete = ser_class_name(buf, o);
-    if crate::builtins::lazy::is_lazy_uninit(o) && crate::builtins::lazy::init_lazy(vm, o).is_none()
+    // zend_std_get_properties_for(ZEND_PROP_PURPOSE_SERIALIZE): initialize
+    // unless SKIP_INITIALIZATION_ON_SERIALIZE is set
+    if crate::builtins::lazy::is_lazy_uninit(o)
+        && !crate::builtins::lazy::skip_on_serialize(o)
+        && crate::builtins::lazy::init_lazy(vm, o).is_none()
     {
         return;
     }

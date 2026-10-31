@@ -317,21 +317,7 @@ impl Vm {
     /// the slot named by a hooked property still needs initialization, and we
     /// are not inside that property's own hook.
     fn lazy_slot_needs_init(&mut self, o: &ZObj, name: &ZStr) -> bool {
-        let ce = o.ce().clone();
-        let Some(info) = ce.props.get(name).cloned() else {
-            return false;
-        };
-        !crate::builtins::lazy::is_lazy_uninit(o)
-            || !self.slot_lazy(o, &info)
-            || self.in_property_hook(o, name, false)
-    }
-
-    /// The slot still carries `IS_PROP_LAZY`.
-    fn slot_lazy(&self, o: &ZObj, info: &Rc<PropInfo>) -> bool {
-        o.slot_flags
-            .borrow()
-            .get(info.slot as usize)
-            .is_some_and(|f| f & crate::object::SLOT_LAZY != 0)
+        !crate::builtins::lazy::must_init(o) || self.in_property_hook(o, name, false)
     }
 
     /// `uninit_error`: a lazy slot initializes the object (and the read is
@@ -345,7 +331,7 @@ impl Vm {
         is: bool,
         info: Option<&Rc<PropInfo>>,
     ) -> Zval {
-        if crate::builtins::lazy::is_lazy_uninit(o) {
+        if crate::builtins::lazy::must_init(o) {
             let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
                 return Zval::Null;
             };
@@ -455,10 +441,7 @@ impl Vm {
                     // a lazy property reached through __set() is a plain write
                     o.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_LAZY;
                 }
-                if cur_undef
-                    && crate::builtins::lazy::is_lazy_uninit(o)
-                    && self.slot_lazy(o, &info)
-                {
+                if cur_undef && crate::builtins::lazy::must_init(o) {
                     let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
                         return None;
                     };
@@ -506,7 +489,7 @@ impl Vm {
                         return Some(v);
                     }
                 }
-                if crate::builtins::lazy::is_lazy_uninit(o) {
+                if crate::builtins::lazy::must_init(o) {
                     let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
                         return None;
                     };
@@ -773,7 +756,7 @@ impl Vm {
                     }
                     // a lazy slot initializes the object instead of failing
                     // (zend_std_get_property_ptr_ptr calls lazy_init first)
-                    if self.slot_lazy(o, &info) && crate::builtins::lazy::is_lazy_uninit(o) {
+                    if crate::builtins::lazy::must_init(o) {
                         let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
                             return Loc::Err;
                         };
@@ -1203,13 +1186,12 @@ impl Vm {
             return self.isset_property_scoped(&inst, name, scope, check_empty);
         }
         let found = match self.prop_lookup(&ce, name, scope) {
-            PropLookup::Slot(i, info) => {
+            PropLookup::Slot(i, _info) => {
                 let v = o.props.borrow()[i].clone();
                 if !v.is_undef() {
                     Some(v.deref())
                 } else {
-                    let lazy = crate::builtins::lazy::is_lazy_uninit(o)
-                        && self.slot_lazy(o, &info);
+                    let lazy = crate::builtins::lazy::must_init(o);
                     if (lazy || o.slot_flags.borrow()[i] & SLOT_UNSET != 0)
                         && ce.magic.isset.is_some()
                         && !Self::guard_active(o, name, GUARD_ISSET)
@@ -1307,7 +1289,7 @@ impl Vm {
                 return true;
             }
         }
-        if crate::builtins::lazy::is_lazy_uninit(o) {
+        if crate::builtins::lazy::must_init(o) {
             let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
                 return false;
             };
@@ -1372,8 +1354,7 @@ impl Vm {
                         }
                     }
                 }
-                if undef && self.slot_lazy(o, &info) && crate::builtins::lazy::is_lazy_uninit(o)
-                {
+                if undef && crate::builtins::lazy::must_init(o) {
                     let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
                         return;
                     };
@@ -1420,7 +1401,7 @@ impl Vm {
                         return;
                     }
                 }
-                if crate::builtins::lazy::is_lazy_uninit(o) {
+                if crate::builtins::lazy::must_init(o) {
                     let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
                         return;
                     };
@@ -1932,8 +1913,14 @@ impl Vm {
                 }
             }
         }
+        let lazy = crate::builtins::lazy::is_lazy(o);
         if crate::builtins::lazy::is_lazy_uninit(o) {
             crate::builtins::lazy::init_lazy(self, o)?;
+        }
+        if lazy {
+            // zend_lazy_object_clone: a proxy clones the proxy shell and its
+            // real instance, and never calls __clone
+            return crate::builtins::lazy::clone_object(self, o);
         }
         let props = o.props.borrow().clone();
         let extra = crate::builtins::classes::clone_extra(self, o)?;
@@ -2025,7 +2012,7 @@ impl Vm {
     /// `for_debug` selects `ZEND_PROP_PURPOSE_DEBUG`, which does not
     /// initialize a lazy object; every other purpose does.
     pub fn object_std_props(&mut self, o: &ZObj, for_debug: bool) -> ZArray {
-        if crate::builtins::lazy::is_lazy_uninit(o) && !for_debug {
+        if crate::builtins::lazy::must_init(o) && !for_debug {
             if let Some(inst) = crate::builtins::lazy::init_lazy(self, o) {
                 return self.object_std_props(&inst, for_debug);
             }

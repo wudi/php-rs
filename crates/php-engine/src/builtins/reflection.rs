@@ -2669,7 +2669,7 @@ fn rprop_set_raw_value_no_lazy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             Some(v) => v,
             None => {
                 // the failed coercion leaves the property uninitialized again
-                if was_lazy && o.props.borrow()[i].is_undef() && lazy::is_lazy_uninit(&o) {
+                if was_lazy && o.props.borrow()[i].is_undef() && lazy::must_init(&o) {
                     o.slot_flags.borrow_mut()[i] |= crate::object::SLOT_LAZY;
                 }
                 return Zval::Null;
@@ -2681,7 +2681,7 @@ fn rprop_set_raw_value_no_lazy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let slot: *mut Zval = &mut o.props.borrow_mut()[i];
     vm.assign_to_slot(slot, v);
     if was_lazy && o.slot_flags.borrow()[i] & crate::object::SLOT_LAZY == 0
-        && lazy::is_lazy_uninit(&o)
+        && lazy::must_init(&o)
         && lazy::decr_lazy_props(&o)
     {
         lazy::realize(&o);
@@ -2719,7 +2719,7 @@ fn rprop_skip_lazy_init(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let default = ce.defaults.borrow().get(i).cloned().unwrap_or(Zval::Undef);
     o.props.borrow_mut()[i] = default;
     o.slot_flags.borrow_mut()[i] &= !(crate::object::SLOT_LAZY | crate::object::SLOT_UNSET);
-    if lazy::is_lazy_uninit(&o) && lazy::decr_lazy_props(&o) {
+    if lazy::must_init(&o) && lazy::decr_lazy_props(&o) {
         lazy::realize(&o);
     }
     Zval::Null
