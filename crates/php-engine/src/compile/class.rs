@@ -732,6 +732,8 @@ impl<'e> Compiler<'e> {
                         pty.as_ref(),
                         &cname,
                         line,
+                        flags,
+                        false,
                     )?;
                     flags |= acc::HAS_HOOKS;
                 }
@@ -1460,13 +1462,56 @@ impl<'e> Compiler<'e> {
         ty: Option<&TypeDecl>,
         cname: &ZStr,
         line: u32,
+        prop_flags: u32,
+        is_interface: bool,
     ) -> CResult<[Option<Rc<Func>>; 2]> {
         let mut out: [Option<Rc<Func>>; 2] = [None, None];
         let saved_prop = self.cur_hook_prop.replace(prop.clone());
+        // `zend_compile_property_hooks`' own checks run before the hook loop
+        if prop_flags & acc::READONLY != 0 {
+            self.cur_hook_prop = saved_prop;
+            return err("Hooked properties cannot be readonly", line);
+        }
+        if hooks.is_empty() {
+            self.cur_hook_prop = saved_prop;
+            return err("Property hook list must not be empty", line);
+        }
+        if prop_flags & acc::STATIC != 0 {
+            self.cur_hook_prop = saved_prop;
+            return err("Cannot declare hooks for static property", line);
+        }
         for h in hooks {
             if let Err(e) = check_modifiers(&h.modifiers) {
                 self.cur_hook_prop = saved_prop;
                 return Err(e);
+            }
+            // each hook reports on its own line, not the property's
+            let hline = if h.line == 0 { line } else { h.line };
+            // a hook is private only when it or its property is
+            let hook_private =
+                h.modifiers.private || (prop_flags & acc::PPP_MASK) == acc::PRIVATE;
+            let abstract_hook =
+                is_interface || (prop_flags & acc::ABSTRACT != 0 && matches!(h.body, HookBody::None));
+            if h.modifiers.is_final && hook_private {
+                self.cur_hook_prop = saved_prop;
+                return err("Property hook cannot be both final and private", hline);
+            }
+            if abstract_hook {
+                if !matches!(h.body, HookBody::None) {
+                    self.cur_hook_prop = saved_prop;
+                    return err("Abstract property hook cannot have body", hline);
+                }
+                if hook_private {
+                    self.cur_hook_prop = saved_prop;
+                    return err("Property hook cannot be both abstract and private", hline);
+                }
+                if h.modifiers.is_final {
+                    self.cur_hook_prop = saved_prop;
+                    return err("Property hook cannot be both abstract and final", hline);
+                }
+            } else if matches!(h.body, HookBody::None) {
+                self.cur_hook_prop = saved_prop;
+                return err("Non-abstract property hook must have a body", hline);
             }
             let lc = h.name.to_ascii_lowercase();
             let is_set = match lc.as_slice() {
@@ -1476,7 +1521,7 @@ impl<'e> Compiler<'e> {
                     self.cur_hook_prop = saved_prop;
                     return err(
                         format!(
-                            "Unknown hook \"{}\" for property {}::${}",
+                            "Unknown hook \"{}\" for property {}::${}, expected \"get\" or \"set\"",
                             String::from_utf8_lossy(&h.name),
                             cname.to_string_lossy(),
                             prop.to_string_lossy()
@@ -1492,8 +1537,54 @@ impl<'e> Compiler<'e> {
                         "Cannot redeclare property hook \"{}\"",
                         String::from_utf8_lossy(&lc)
                     ),
-                    line,
+                    hline,
                 );
+            }
+            if is_set && let Some(ps) = &h.params {
+                if ps.len() != 1 {
+                    self.cur_hook_prop = saved_prop;
+                    return err(
+                        format!(
+                            "{} hook of property {}::${} must accept exactly one parameters",
+                            String::from_utf8_lossy(&h.name),
+                            cname.to_string_lossy(),
+                            prop.to_string_lossy()
+                        ),
+                        hline,
+                    );
+                }
+                let pv = &ps[0];
+                let pn = String::from_utf8_lossy(&pv.name).into_owned();
+                for (bad, why) in [
+                    (pv.by_ref, "must not be pass-by-reference"),
+                    (pv.variadic, "must not be variadic"),
+                    (pv.default.is_some(), "must not have a default value"),
+                ] {
+                    if bad {
+                        self.cur_hook_prop = saved_prop;
+                        return err(
+                            format!(
+                                "Parameter ${pn} of {} hook {}::${} {why}",
+                                String::from_utf8_lossy(&h.name),
+                                cname.to_string_lossy(),
+                                prop.to_string_lossy()
+                            ),
+                            hline,
+                        );
+                    }
+                }
+                // `(prop_type_ast != NULL) != (value_param_ast->child[0] != NULL)`
+                if ty.is_some() != pv.ty.is_some() {
+                    self.cur_hook_prop = saved_prop;
+                    return err(
+                        format!(
+                            "Type of parameter ${pn} of hook {}::${}::set must be compatible with property type",
+                            cname.to_string_lossy(),
+                            prop.to_string_lossy()
+                        ),
+                        hline,
+                    );
+                }
             }
             let name = ZStr::from(format!(
                 "${}::{}",
@@ -1922,11 +2013,30 @@ impl<'e> Compiler<'e> {
                     if flags & acc::PPP_MASK == 0 {
                         flags |= acc::PUBLIC;
                     }
-                    if c.readonly && flags & acc::STATIC == 0 {
-                        flags |= acc::READONLY;
+                    // `zend_compile_prop_decl` checks these before the property loop
+                    if flags & acc::FINAL != 0 && flags & acc::PRIVATE != 0 {
+                        return err("Property cannot be both final and private", self.line);
                     }
                     if c.kind == ClassKind::Interface {
+                        if flags & acc::FINAL != 0 {
+                            return err("Property in interface cannot be final", self.line);
+                        }
+                        if flags & (acc::PROTECTED | acc::PRIVATE) != 0 {
+                            return err(
+                                "Property in interface cannot be protected or private",
+                                self.line,
+                            );
+                        }
+                        if flags & acc::ABSTRACT != 0 {
+                            return err(
+                                "Property in interface cannot be explicitly abstract. All interface members are implicitly abstract",
+                                self.line,
+                            );
+                        }
                         flags |= acc::ABSTRACT;
+                    }
+                    if c.readonly && flags & acc::STATIC == 0 {
+                        flags |= acc::READONLY;
                     }
                     flags = finalize_prop_flags(flags);
                     let attrs = self.compile_attrs(attrs)?;
@@ -2034,8 +2144,19 @@ impl<'e> Compiler<'e> {
                                 td.as_ref(),
                                 cname,
                                 self.line,
+                                pflags,
+                                c.kind == ClassKind::Interface,
                             )?;
                             pflags |= acc::HAS_HOOKS;
+                            // `zend_verify_hooked_property`
+                            if pflags & acc::VIRTUAL != 0 && default.is_some() {
+                                return err(
+                                    format!(
+                                        "Cannot specify default value for virtual hooked property {cn}::${pname}"
+                                    ),
+                                    self.line,
+                                );
+                            }
                         }
                         props.push(PropDecl {
                             name: ZStr::from_slice(&p.name),

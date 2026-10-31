@@ -1416,6 +1416,7 @@ fn property_hook(ctx: &Ctx, n: &PNode) -> PropertyHook {
         name,
         params,
         body,
+        line: ctx.line_of(n),
     }
 }
 
