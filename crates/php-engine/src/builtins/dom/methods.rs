@@ -1810,14 +1810,15 @@ pub enum ParentOp {
 }
 
 /// `dom_zvals_to_single_node`: the node list these methods operate on. One
-/// argument is that node (a string becomes a text node); several are packed
-/// into a temporary document fragment, without merging adjacent text.
+/// argument is that node (a string becomes a text node); any other count,
+/// including zero, is packed into a temporary document fragment, without
+/// merging adjacent text. `true` says the caller owns the returned fragment.
 fn convert_nodes(
     vm: &mut Vm,
     o: &ZObj,
     a: &[Zval],
     context: *mut ffi::xmlNode,
-) -> *mut ffi::xmlNode {
+) -> (*mut ffi::xmlNode, bool) {
     let docnode = if matches!(
         node_type(context),
         XML_DOCUMENT_NODE | XML_HTML_DOCUMENT_NODE
@@ -1843,12 +1844,12 @@ fn convert_nodes(
             Zval::Obj(x) => {
                 let n = node_of(&x).unwrap_or(std::ptr::null_mut());
                 adopt(vm, n);
-                n
+                (n, false)
             }
             other => {
                 let s = zstr_bytes(vm, &other);
                 let c = cstr(&s);
-                unsafe { ffi::xmlNewDocText(docnode, c.as_ptr()) }
+                (unsafe { ffi::xmlNewDocText(docnode, c.as_ptr()) }, false)
             }
         };
     }
@@ -1859,12 +1860,13 @@ fn convert_nodes(
                 let Some(n) = node_of(&x) else {
                     throw_err(vm, o, DomErr::InvalidState);
                     unsafe { ffi::php_dom_shim_free_temp_fragment(frag) };
-                    return std::ptr::null_mut();
+                    // already freed: the caller must not release it again
+                    return (std::ptr::null_mut(), false);
                 };
                 adopt(vm, n);
                 if !pre_insert_valid(vm, o, frag, n, std::ptr::null_mut()) {
                     unsafe { ffi::php_dom_shim_free_temp_fragment(frag) };
-                    return std::ptr::null_mut();
+                    return (std::ptr::null_mut(), false);
                 }
                 unsafe { ffi::php_dom_shim_pre_insert(frag, n, std::ptr::null_mut()) };
             }
@@ -1878,7 +1880,7 @@ fn convert_nodes(
             }
         }
     }
-    frag
+    (frag, true)
 }
 
 /// `dom_parent_node_append` / `prepend` / `replace_children`.
@@ -1889,12 +1891,10 @@ pub fn parent_node_op(vm: &mut Vm, a: &mut [Zval], op: ParentOp) -> Zval {
     if !check_node_list_types(vm, &o, a) {
         return Zval::Null;
     }
-    let single = convert_nodes(vm, &o, a, parent);
+    let (single, temp) = convert_nodes(vm, &o, a, parent);
     if single.is_null() {
         return Zval::Null;
     }
-    // many arguments are packed into a temporary fragment this call owns
-    let temp = a.len() > 1 && node_type(single) == XML_DOCUMENT_FRAG_NODE;
     if !pre_insert_valid(vm, &o, parent, single, std::ptr::null_mut()) {
         if temp {
             unsafe { ffi::php_dom_shim_free_temp_fragment(single) };
@@ -1996,18 +1996,20 @@ fn child_node_insert(vm: &mut Vm, a: &mut [Zval], before: bool) -> Zval {
     } else {
         anchor
     };
-    let frag = convert_nodes(vm, &o, a, parent);
+    let (frag, temp) = convert_nodes(vm, &o, a, parent);
     if frag.is_null() {
         return Zval::Null;
     }
     if !pre_insert_valid(vm, &o, parent, frag, insertion_point) {
-        if node_type(frag) == XML_DOCUMENT_FRAG_NODE {
+        if temp {
             unsafe { ffi::php_dom_shim_free_temp_fragment(frag) };
         }
         return Zval::Null;
     }
     unsafe { ffi::php_dom_shim_pre_insert(parent, frag, insertion_point) };
-    unsafe { ffi::php_dom_shim_free_temp_fragment(frag) };
+    if temp {
+        unsafe { ffi::php_dom_shim_free_temp_fragment(frag) };
+    }
     Zval::Null
 }
 
@@ -2030,19 +2032,21 @@ pub fn child_node_replace_with(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     {
         viable_next = node_next(viable_next);
     }
-    let frag = convert_nodes(vm, &o, a, parent);
+    let (frag, temp) = convert_nodes(vm, &o, a, parent);
     if frag.is_null() {
         return Zval::Null;
     }
     if !pre_insert_valid(vm, &o, parent, frag, viable_next) {
-        if node_type(frag) == XML_DOCUMENT_FRAG_NODE {
+        if temp {
             unsafe { ffi::php_dom_shim_free_temp_fragment(frag) };
         }
         return Zval::Null;
     }
     unsafe { ffi::xmlUnlinkNode(n) };
     unsafe { ffi::php_dom_shim_pre_insert(parent, frag, viable_next) };
-    unsafe { ffi::php_dom_shim_free_temp_fragment(frag) };
+    if temp {
+        unsafe { ffi::php_dom_shim_free_temp_fragment(frag) };
+    }
     Zval::Null
 }
 
