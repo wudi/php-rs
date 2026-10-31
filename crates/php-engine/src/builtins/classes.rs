@@ -688,6 +688,11 @@ fn object_properties_hook_inner(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Optio
 
 /// `ce->num_hooked_props`: the class declares (or inherited) a hooked property.
 pub(crate) fn hooked_props(o: &ZObj) -> bool {
+    // only a user-land class reaches zend_hooked_object_build_properties; an
+    // internal class with native properties keeps its own handler
+    if o.ce().flags & crate::class::cflags::INTERNAL != 0 {
+        return false;
+    }
     o.ce()
         .props
         .values()

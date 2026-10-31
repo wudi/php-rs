@@ -1279,6 +1279,12 @@ impl Vm {
                         ));
                         return false;
                     }
+                } else if self.in_property_hook(o, name, false) {
+                    // inside this property's own hook, `zend_call_get_hook`
+                    // falls back to the backing slot rather than re-entering
+                    let i = info.slot as usize;
+                    let v = o.props.borrow()[i].clone();
+                    return !v.is_undef() && !v.deref().is_null();
                 } else {
                     let g = info.hooks[0].clone();
                     let Some(v) = self.call_method_func(o.clone(), g.unwrap(), Vec::new()) else {
@@ -2028,20 +2034,24 @@ impl Vm {
     /// each hooked entry is read through read_property (and so runs the get
     /// hook) and in how a mangled private/protected name is presented.
     pub(crate) fn hooked_object_props(&mut self, o: &ZObj, purpose: HookedProps) -> ZArray {
-        self.hooked_object_props_ex(o, purpose, true)
+        ZArray::from_entries(
+            self.hooked_object_prop_entries(o, purpose, true, false)
+                .into_iter()
+                .collect(),
+        )
     }
 
-    /// `include_dynamic = false` is the hooked-object iterator's table.
-    pub(crate) fn hooked_object_props_ex(
+    /// The `(name, value)` pairs of `zho_build_properties_ex`; `keep_undef`
+    /// leaves an uninitialized typed slot in place (the DEBUG dump prints it
+    /// as "uninitialized(<type>)").
+    pub(crate) fn hooked_object_prop_entries(
         &mut self,
         o: &ZObj,
         purpose: HookedProps,
         include_dynamic: bool,
-    ) -> ZArray {
+        keep_undef: bool,
+    ) -> Vec<(Key, Zval)> {
         let call_hooks = purpose != HookedProps::Debug;
-        // a consumer that publishes plain names (var_export, get_object_vars)
-        // unmangles on its own side
-        let _ = purpose;
         let ce = o.ce().clone();
         // parents top to bottom
         let mut chain: Vec<Rc<ClassEntry>> = Vec::new();
@@ -2097,12 +2107,15 @@ impl Vm {
                         r.deref()
                     }
                 } else if info.has_hooks() && info.is_virtual() {
-                    // DEBUG: virtual properties are not in the backing table
+                    // a virtual property has no backing value to report
                     continue;
                 } else {
                     let v = o.props.borrow()[info.slot as usize].clone();
                     if v.is_undef() {
-                        continue;
+                        // DEBUG keeps an uninitialized typed slot
+                        if purpose != HookedProps::Debug || info.ty.is_none() {
+                            continue;
+                        }
                     }
                     v.deref()
                 };
@@ -2126,9 +2139,12 @@ impl Vm {
                 entries.push((s.clone(), v.clone()));
             }
         }
-        let mut out = ZArray::with_capacity(entries.len());
+        let mut out: Vec<(Key, Zval)> = Vec::with_capacity(entries.len());
         for (n, v) in entries {
-            out.set(Key::Str(n), v);
+            if !keep_undef && v.is_undef() {
+                continue;
+            }
+            out.push((Key::Str(n), v));
         }
         out
     }

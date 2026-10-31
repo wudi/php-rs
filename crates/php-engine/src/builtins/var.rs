@@ -43,6 +43,36 @@ pub(crate) fn debug_props(vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<Strin
             None => Vec::new(),
         };
     }
+    if super::classes::hooked_props(o) {
+        // `zend_std_get_properties_for(DEBUG)` reads the backing slots; an
+        // uninitialized typed slot stays in the table and prints as
+        // "uninitialized(<type>)" (php_object_property_dump)
+        let ce = o.ce().clone();
+        return vm
+            .hooked_object_prop_entries(
+                o,
+                crate::vm::objects::HookedProps::Debug,
+                true,
+                true,
+            )
+            .into_iter()
+            .map(|(k, v)| {
+                let ty = if v.is_undef() {
+                    let plain = match &k {
+                        Key::Str(s) => crate::vm::objects::unmangle(s.as_bytes()).1,
+                        _ => &[][..],
+                    };
+                    ce.props
+                        .get(&ZStr::from_slice(plain))
+                        .and_then(|i| i.ty.as_ref())
+                        .map(|t| t.to_string_plain())
+                } else {
+                    None
+                };
+                (k, v, ty)
+            })
+            .collect();
+    }
     if let Some(a) = super::classes::object_properties_hook(vm, o, true) {
         return a
             .iter()
@@ -52,17 +82,7 @@ pub(crate) fn debug_props(vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<Strin
     debug_props_std(vm, o)
 }
 
-pub(crate) fn debug_props_std(vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<String>)> {
-    if super::classes::hooked_props(o) {
-        // `zend_std_get_properties_for(DEBUG)` reads the backing slots:
-        // zho_build_properties_ex only consults the get hook for a virtual
-        // (slotless) property
-        return vm
-            .hooked_object_props(o, crate::vm::objects::HookedProps::Debug)
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone(), None))
-            .collect();
-    }
+pub(crate) fn debug_props_std(_vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<String>)> {
     let ce = o.ce().clone();
     let mut out = Vec::new();
     let props = o.props.borrow();
