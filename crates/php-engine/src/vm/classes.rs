@@ -614,6 +614,26 @@ impl Vm {
             {
                 flags &= !acc::VIRTUAL;
             }
+            // a child with a default value becomes backed by the parent slot
+            // (`do_inherit_property` clears VIRTUAL) unless the parent had no
+            // slot either: then VIRTUAL stays and
+            // `zend_verify_hooked_property` rejects the default
+            if flags & acc::VIRTUAL != 0
+                && pd.default.is_some()
+                && parent_info.as_ref().is_none_or(|p| {
+                    p.flags & (acc::PRIVATE | acc::CHANGED) != 0 || p.default.is_none()
+                })
+            {
+                self.link_error(
+                    format!(
+                        "Cannot specify default value for virtual hooked property {}::${}",
+                        name.to_string_lossy(),
+                        pd.name.to_string_lossy()
+                    ),
+                    decl,
+                );
+                return None;
+            }
             if is_static {
                 // a fresh static cell (redeclaration separates from the parent)
                 slot = b.statics.len() as u32;

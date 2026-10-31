@@ -2180,15 +2180,11 @@ impl<'e> Compiler<'e> {
                                 c.kind == ClassKind::Interface,
                             )?;
                             pflags |= acc::HAS_HOOKS;
-                            // `zend_verify_hooked_property` also drops VIRTUAL
-                            // once a default value gives the property a slot
-                            if pflags & acc::VIRTUAL != 0 && default.is_some() {
-                                pflags &= !acc::VIRTUAL;
-                            }
                             // `zend_verify_hooked_property` runs at compile
-                            // time only for a class without a parent; a child's
-                            // virtual flag may still be dropped by the parent.
-                            // abstract properties are only checked at link time.
+                            // time only for a class without a parent (a child
+                            // may still lose VIRTUAL to its parent's slot);
+                            // an abstract property is only checked at link time
+                            // so an unreached `assert()` body never reports.
                             if pflags & acc::VIRTUAL != 0
                                 && default.is_some()
                                 && pflags & acc::ABSTRACT == 0
@@ -2198,7 +2194,8 @@ impl<'e> Compiler<'e> {
                                     format!(
                                         "Cannot specify default value for virtual hooked property {cn}::${pname}"
                                     ),
-                                    self.line,
+                                    // `CG(zend_lineno)` is the last hook's line
+                                    p.hooks.as_ref().and_then(|h| h.last()).map_or(self.line, |h| h.line),
                                 );
                             }
                         }
