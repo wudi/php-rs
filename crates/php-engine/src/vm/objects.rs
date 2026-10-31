@@ -832,19 +832,52 @@ impl Vm {
                 Loc::Ptr(p)
             }
             PropLookup::Hooked(info) => {
+                // a virtual property has no slot at all; everything goes
+                // through read_property (zend_object_handlers.c:1540)
+                if info.is_virtual() {
+                    if info.hooks[0].is_none() {
+                        if mode != FetchMode::Unset {
+                            self.plain_error(format!(
+                                "Property {}::${} is write-only",
+                                ce.name.c_str(),
+                                name.to_string_lossy()
+                            ));
+                            return Loc::Err;
+                        }
+                        return Loc::Stop;
+                    }
+                    let v = self.read_hooked_property(o, &info, name, false);
+                    if self.exception.is_some() {
+                        return Loc::Err;
+                    }
+                    if mode == FetchMode::Unset {
+                        return Loc::Stop;
+                    }
+                    return self.hooked_read_result(o, name, mode, v);
+                }
+                // backed property: inside its own hook the backing slot is
+                // addressed directly (`zend_should_call_hook` is false),
+                // otherwise read_property runs the hook (zend_object_handlers.c:814)
+                if self.in_property_hook(o, name, !matches!(mode, FetchMode::RwQuiet)) {
+                    let i = info.slot as usize;
+                    let p: *mut Zval = &mut o.props.borrow_mut()[i];
+                    return Loc::Ptr(p);
+                }
                 let v = self.read_hooked_property(o, &info, name, false);
                 if self.exception.is_some() {
                     return Loc::Err;
                 }
-                if !matches!(v, Zval::Obj(_)) {
-                    self.plain_error(format!(
-                        "Indirect modification of {}::${} is not allowed",
-                        ce.name.c_str(),
-                        name.to_string_lossy()
-                    ));
-                    return Loc::Err;
+                if mode == FetchMode::Unset {
+                    return Loc::Stop;
                 }
-                Loc::Temp(v)
+                // a `&get` hook hands back a reference; ZVAL_DEREF exposes
+                // its target so `$o->p[0] = x` writes through it
+                if let Zval::Ref(r) = v {
+                    let q = r.0.val.as_ptr();
+                    keep.push(Keep::Ref(r));
+                    return Loc::Ptr(q);
+                }
+                self.hooked_read_result(o, name, mode, v)
             }
             PropLookup::Wrong(info) => {
                 if ce.magic.get.is_some() && !Self::guard_active(o, name, GUARD_GET) {
@@ -855,6 +888,25 @@ impl Vm {
                 Loc::Err
             }
         }
+    }
+
+    /// What `read_property`'s hooked branch leaves for a write-mode fetch
+    /// (`zend_object_handlers.c:829`/`:879`): a reference or an object is a
+    /// temporary the caller may write through, anything else is the
+    /// "Indirect modification" error. Read modes keep the plain value.
+    fn hooked_read_result(&mut self, o: &ZObj, name: &ZStr, mode: FetchMode, v: Zval) -> Loc {
+        if !matches!(mode, FetchMode::W | FetchMode::Rw | FetchMode::Unset) {
+            return Loc::Temp(v);
+        }
+        if matches!(v, Zval::Obj(_) | Zval::Ref(_)) {
+            return Loc::Temp(v);
+        }
+        self.plain_error(format!(
+            "Indirect modification of {}::${} is not allowed",
+            o.ce().name.c_str(),
+            name.to_string_lossy()
+        ));
+        Loc::Err
     }
 
     fn magic_get_for_write(&mut self, o: &ZObj, name: &ZStr, quiet: bool) -> Loc {
@@ -1137,8 +1189,10 @@ impl Vm {
                 .and_then(|d| d.get_str(name).cloned())
                 .map(|v| v.deref()),
             PropLookup::Hooked(info) => {
+                // `zend_std_has_property`: a backed hooked property has no
+                // slot state of its own — the get hook decides
                 if info.hooks[0].is_none() {
-                    None
+                    if info.is_virtual() { None } else { Some(Zval::Null) }
                 } else {
                     let v = self.read_hooked_property(o, &info, name, true);
                     return if check_empty {
@@ -1424,9 +1478,11 @@ impl Vm {
         }
     }
 
-    /// Is the current frame the given property's hook on this object?
+    /// `zend_is_in_hook`: the current frame is any hook of this property
+    /// (`prop_info->prototype == parent_info->prototype`) whose `$this` is
+    /// this object.
     fn in_property_hook(&self, o: &ZObj, name: &[u8], _set: bool) -> bool {
-        self.frames.iter().rev().take(4).any(|f| {
+        self.frames.iter().rev().take(8).any(|f| {
             f.func
                 .hook
                 .as_ref()

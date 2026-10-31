@@ -168,6 +168,13 @@ impl Vm {
             }
             other => return other,
         };
+        // `ZVAL_DEREF(container)`: a temporary reference (a `&get` hook's
+        // return, a magic `__get`) is written through to its target
+        let p = if matches!(unsafe { &*p }, Zval::Ref(_)) {
+            unsafe { follow(p, keep) }
+        } else {
+            p
+        };
         let z = unsafe { &mut *p };
         match z {
             Zval::Undef | Zval::Null => {
@@ -296,7 +303,19 @@ impl Vm {
         match v {
             Zval::Obj(o) => {
                 keep.push(Keep::Obj(o.clone()));
-                self.property_location(fi, &o, &name, mode, keep)
+                // `zend_fetch_dimension_address` on a hooked property: a
+                // read-only fetch only produces a temporary that has no
+                // lasting effect, everything else goes to read_property
+                let read_only = matches!(mode, FetchMode::RwQuiet);
+                let r = self.property_location(fi, &o, &name, mode, keep);
+                if read_only {
+                    return match r {
+                        Loc::Stop | Loc::Err => r,
+                        Loc::Ptr(p) => Loc::Temp(unsafe { (*p).clone() }),
+                        t => t,
+                    };
+                }
+                r
             }
             Zval::Ref(r) => {
                 let v = r.get();
