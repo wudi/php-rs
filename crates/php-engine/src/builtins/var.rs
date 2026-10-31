@@ -49,12 +49,7 @@ pub(crate) fn debug_props(vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<Strin
         // "uninitialized(<type>)" (php_object_property_dump)
         let ce = o.ce().clone();
         return vm
-            .hooked_object_prop_entries(
-                o,
-                crate::vm::objects::HookedProps::Debug,
-                true,
-                true,
-            )
+            .hooked_object_prop_entries(o, crate::vm::objects::HookedProps::Debug, true, true)
             .into_iter()
             .map(|(k, v)| {
                 let ty = if v.is_undef() {

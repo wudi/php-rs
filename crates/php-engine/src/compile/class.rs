@@ -2195,7 +2195,10 @@ impl<'e> Compiler<'e> {
                                         "Cannot specify default value for virtual hooked property {cn}::${pname}"
                                     ),
                                     // `CG(zend_lineno)` is the last hook's line
-                                    p.hooks.as_ref().and_then(|h| h.last()).map_or(self.line, |h| h.line),
+                                    p.hooks
+                                        .as_ref()
+                                        .and_then(|h| h.last())
+                                        .map_or(self.line, |h| h.line),
                                 );
                             }
                         }
