@@ -354,6 +354,10 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
     );
     section!("filter", [["Input Validation and Filtering", "enabled"]]);
     section!(
+        "ftp",
+        [["FTP support", "enabled"], ["FTPS support", "enabled"]]
+    );
+    section!(
         "gd",
         [
             ["GD Support", "enabled"],
