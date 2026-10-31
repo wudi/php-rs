@@ -504,8 +504,13 @@ impl Vm {
                             return Some(v);
                         }
                     }
-                    // a lazy property reached through __set() is a plain write
-                    o.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_LAZY;
+                    // on an uninitialized object, a lazy property reached
+                    // through __set() becomes a plain slot write; an
+                    // initialized proxy keeps its slots lazy so they keep
+                    // forwarding to the real instance
+                    if crate::builtins::lazy::is_lazy_uninit(o) {
+                        o.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_LAZY;
+                    }
                 }
                 if cur_undef && crate::builtins::lazy::must_init(o) {
                     let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
@@ -523,7 +528,10 @@ impl Vm {
                 if info.is_readonly() {
                     o.slot_flags.borrow_mut()[i] |= SLOT_RO_INIT;
                 }
-                o.slot_flags.borrow_mut()[i] &= !(SLOT_UNSET | SLOT_REINIT | crate::object::SLOT_LAZY);
+                o.slot_flags.borrow_mut()[i] &= !(SLOT_UNSET | SLOT_REINIT);
+                if crate::builtins::lazy::is_lazy_uninit(o) {
+                    o.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_LAZY;
+                }
                 let slot: *mut Zval = &mut o.props.borrow_mut()[i];
                 Some(self.assign_to_slot(slot, v))
             }

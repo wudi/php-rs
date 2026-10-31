@@ -569,17 +569,15 @@ pub fn clone_object(vm: &mut Vm, old: &ZObj) -> Option<ZObj> {
     };
     let new_proxy = vm.instantiate_raw(&ce);
     {
+        // `Z_PROP_FLAG = IS_PROP_UNINIT | IS_PROP_LAZY` for every declared
+        // property: the copied flags only cover the static-property indices
+        // (the flags table is indexed by the static order), which reflection
+        // never consults for instance slots
         let mut props = new_proxy.props.borrow_mut();
         let mut sflags = new_proxy.slot_flags.borrow_mut();
-        for (i, info) in ce.slots.iter().enumerate() {
-            if i >= props.len() {
-                break;
-            }
+        for i in 0..ce.slots.len().min(props.len()) {
             props[i] = Zval::Undef;
-            sflags[i] = 0;
-            if !info.is_static() {
-                sflags[i] |= SLOT_LAZY;
-            }
+            sflags[i] = SLOT_LAZY;
         }
     }
     let real = {
