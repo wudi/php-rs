@@ -1534,7 +1534,9 @@ impl Vm {
         match v {
             Zval::Arr(_) => v.clone(),
             Zval::Undef | Zval::Null => Zval::new_arr(),
-            Zval::Obj(o) => Zval::arr(self.object_to_array(o, false)),
+            // `(array)`: zend_get_properties_no_lazy_init, so a lazy object
+            // contributes its current (uninitialized) property table
+            Zval::Obj(o) => Zval::arr(self.object_to_array_no_init(o)),
             Zval::Ref(r) => {
                 let x = r.get();
                 self.to_array_cast(&x)

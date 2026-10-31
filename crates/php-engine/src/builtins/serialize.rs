@@ -412,6 +412,22 @@ fn ser_object(vm: &mut Vm, buf: &mut Vec<u8>, o: &ZObj, st: &RefCell<SerState>) 
                     return;
                 }
             };
+            // zend_get_properties_for(ZEND_PROP_PURPOSE_SERIALIZE) runs after
+            // __sleep(), which may itself have initialized the object
+            let resolved;
+            let o = if crate::builtins::lazy::is_lazy(o)
+                && !crate::builtins::lazy::skip_on_serialize(o)
+            {
+                match crate::builtins::lazy::init_lazy(vm, o) {
+                    Some(inst) => {
+                        resolved = inst;
+                        &resolved
+                    }
+                    None => return,
+                }
+            } else {
+                o
+            };
             let Some(props) = sleep_props(vm, o, &names) else {
                 return;
             };
@@ -422,15 +438,21 @@ fn ser_object(vm: &mut Vm, buf: &mut Vec<u8>, o: &ZObj, st: &RefCell<SerState>) 
             return;
         }
     }
+    // zend_std_get_properties(): an initialized proxy reports its instance's
+    // table; otherwise initialize unless SKIP_INITIALIZATION_ON_SERIALIZE
+    let resolved;
+    let o = if crate::builtins::lazy::must_init(o) && !crate::builtins::lazy::skip_on_serialize(o) {
+        match crate::builtins::lazy::init_lazy(vm, o) {
+            Some(inst) => {
+                resolved = inst;
+                &resolved
+            }
+            None => return,
+        }
+    } else {
+        o
+    };
     let incomplete = ser_class_name(buf, o);
-    // zend_std_get_properties_for(ZEND_PROP_PURPOSE_SERIALIZE): initialize
-    // unless SKIP_INITIALIZATION_ON_SERIALIZE is set
-    if crate::builtins::lazy::is_lazy_uninit(o)
-        && !crate::builtins::lazy::skip_on_serialize(o)
-        && crate::builtins::lazy::init_lazy(vm, o).is_none()
-    {
-        return;
-    }
     let entries = object_props(o);
     let mut count = entries.len();
     if count > 0 && incomplete {

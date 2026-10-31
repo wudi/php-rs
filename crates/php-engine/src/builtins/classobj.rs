@@ -622,9 +622,18 @@ fn get_object_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let scope = caller_scope(vm);
     let mut out = ZArray::new();
     let ce = o.ce().clone();
-    if crate::builtins::lazy::must_init(&o) {
-        let _ = crate::builtins::lazy::init_lazy(vm, &o);
-    }
+    let resolved;
+    let o = if crate::builtins::lazy::must_init(&o) {
+        match crate::builtins::lazy::init_lazy(vm, &o) {
+            Some(inst) => {
+                resolved = inst;
+                resolved
+            }
+            None => return Zval::Null,
+        }
+    } else {
+        o
+    };
     let props = o.props.borrow().clone();
     for info in &ce.slots {
         let v = &props[info.slot as usize];

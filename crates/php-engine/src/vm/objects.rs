@@ -2026,8 +2026,7 @@ impl Vm {
             }
             return self.object_std_props(o, true);
         }
-        // ZEND_PROP_PURPOSE_ARRAY_CAST / VAR_EXPORT / JSON all initialize a
-        // lazy object, then use the standard table
+        // ZEND_PROP_PURPOSE_VAR_EXPORT initializes a lazy object
         if crate::builtins::lazy::must_init(o) {
             let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
                 return ZArray::new();
@@ -2041,6 +2040,21 @@ impl Vm {
             return a;
         }
         self.object_std_props(o, false)
+    }
+
+    /// `zend_get_properties_no_lazy_init` as a mangled-name array: the
+    /// `(array)` cast (`ZEND_PROP_PURPOSE_ARRAY_CAST`).
+    pub fn object_to_array_no_init(&mut self, o: &ZObj) -> ZArray {
+        let a = self.object_props_no_init(o);
+        let mut out = ZArray::with_capacity(a.len());
+        for (k, v) in a.iter() {
+            let k = match k {
+                Key::Str(s) => Key::from_zstr(s),
+                k => k.clone(),
+            };
+            out.set(k, v.clone());
+        }
+        out
     }
 
     /// `zend_get_properties_no_lazy_init`: the property table without
