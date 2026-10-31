@@ -565,7 +565,7 @@ impl Parser {
                     "[{}:{}] Keys provided to field 'access.suppress_path' are ignored",
                     self.file, self.line
                 );
-                self.fail(msg, level::ERROR);
+                return Err(self.fail(msg, level::ERROR));
             }
             if !v.starts_with('/') {
                 let msg = format!(
@@ -601,7 +601,6 @@ impl Parser {
                     return Err(self.fail(msg, level::ERROR));
                 }
                 let value = expand(v)?;
-                // `fpm_conf_set_array` prepends, so `-tt` lists them reversed
                 self.cfg.pools[i].env.insert(
                     0,
                     KeyValue {
@@ -1463,7 +1462,7 @@ fn post_process(
 
 /// `fpm_conf_dump` (`-tt`): one line per setting, tab-indented, in the C
 /// source's field order.
-pub fn dump(cfg: &Config, log_level: i32) -> String {
+pub fn dump(cfg: &Config, log_level: i32, ini: &mut dyn FnMut(&str, &str) -> String) -> String {
     let mut o = String::new();
     let und = |x: &Option<String>| x.clone().unwrap_or_else(|| "undefined".to_string());
     let yes = |b: bool| if b { "yes" } else { "no" };
@@ -1548,7 +1547,8 @@ pub fn dump(cfg: &Config, log_level: i32) -> String {
         let _ = writeln!(o, "\tping.response = {}", und(&c.ping_response));
         let _ = writeln!(o, "\taccess.log = {}", und(&c.access_log));
         let _ = writeln!(o, "\taccess.format = {}", und(&c.access_format));
-        for p in &c.access_suppress_paths {
+        // `dump` walks the lists the way the C's prepend leaves them
+        for p in c.access_suppress_paths.iter().rev() {
             let _ = writeln!(o, "\taccess.suppress_path[] = {}", p);
         }
         let _ = writeln!(o, "\tslowlog = {}", und(&c.slowlog));
@@ -1594,14 +1594,19 @@ pub fn dump(cfg: &Config, log_level: i32) -> String {
                 .clone()
                 .unwrap_or_else(|| "undefined".to_string())
         );
-        for kv in &c.env {
+        for kv in c.env.iter().rev() {
             let _ = writeln!(o, "\tenv[{}] = {}", kv.key, kv.value);
         }
-        for kv in &c.php_values {
-            let _ = writeln!(o, "\tphp_value[{}] = {}", kv.key, kv.value);
+        for kv in c.php_values.iter().rev() {
+            let _ = writeln!(o, "\tphp_value[{}] = {}", kv.key, ini(&kv.key, &kv.value));
         }
-        for kv in &c.php_admin_values {
-            let _ = writeln!(o, "\tphp_admin_value[{}] = {}", kv.key, kv.value);
+        for kv in c.php_admin_values.iter().rev() {
+            let _ = writeln!(
+                o,
+                "\tphp_admin_value[{}] = {}",
+                kv.key,
+                ini(&kv.key, &kv.value)
+            );
         }
         let _ = writeln!(o, " ");
     }

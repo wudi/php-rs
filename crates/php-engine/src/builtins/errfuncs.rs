@@ -708,7 +708,7 @@ fn ini_constant(vm: &mut Vm, w: &[u8]) -> Vec<u8> {
 /// Zend's startup INI value scanner (`zend_ini_scanner.l` ST_VALUE) followed
 /// by the value grammar: string pieces concatenate, `|`, `&`, `^` (left fold)
 /// and `~`, `!` combine them as C `int`s.
-fn ini_eval(vm: &mut Vm, v: &[u8]) -> Vec<u8> {
+pub fn ini_eval(vm: &mut Vm, v: &[u8]) -> Vec<u8> {
     // BOOL_TRUE/BOOL_FALSE/NULL_NULL are only valid as the whole value, and
     // only unquoted (a quoted `"true"` is a plain TC_QUOTED_STRING)
     if !matches!(v.trim_ascii_start().first(), Some(b'"' | b'\'')) {

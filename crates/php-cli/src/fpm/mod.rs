@@ -335,7 +335,21 @@ fn test_config(loaded: &conf::Loaded, verbose: usize, log: &Log) -> i32 {
         return EXIT_CONFIG;
     }
     if verbose > 1 {
-        for line in conf::dump(&loaded.cfg, log.level()).lines() {
+        // `-tt` prints each php_value as Zend's INI scanner reads it, so
+        // `E_ALL` shows up as its value
+        let mut vm = crate::worker::build_vm(&crate::worker::Job {
+            path: String::new(),
+            argv: Vec::new(),
+            ini: Vec::new(),
+        });
+        let mut eval = |_k: &str, v: &str| {
+            String::from_utf8_lossy(&php_engine::builtins::errfuncs::ini_eval(
+                &mut vm,
+                v.as_bytes(),
+            ))
+            .into_owned()
+        };
+        for line in conf::dump(&loaded.cfg, log.level(), &mut eval).lines() {
             log.notice(line);
         }
     }
