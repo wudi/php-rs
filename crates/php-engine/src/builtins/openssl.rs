@@ -2421,8 +2421,14 @@ fn csr_from_bytes(data: &[u8]) -> *mut sys::X509_REQ {
 /// `BIO_new_file` + read: a failed open leaves libcrypto's own error in the queue
 /// (e.g. 10000080), which `openssl_error_string()` is expected to report.
 fn read_file(vm: &mut Vm, path: &[u8]) -> Option<Vec<u8>> {
+    // php_openssl_check_path: the resolved path must sit inside open_basedir
+    let real =
+        crate::builtins::fs::expand_filepath(vm, path, None).unwrap_or_else(|| path.to_vec());
+    if crate::builtins::fs::check_open_basedir_ex(vm, &real, true) {
+        return None;
+    }
     unsafe {
-        let bio = BIO_new_file(cstr(path).as_ptr(), c"rb".as_ptr());
+        let bio = BIO_new_file(cstr(&real).as_ptr(), c"rb".as_ptr());
         if bio.is_null() {
             store_errors(vm);
             return None;

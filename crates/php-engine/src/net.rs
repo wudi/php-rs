@@ -1059,14 +1059,26 @@ fn client_ssl(o: &TlsOptions) -> Result<openssl::ssl::Ssl, String> {
 fn server_ssl(o: &TlsOptions) -> Result<openssl::ssl::Ssl, String> {
     use openssl::ssl::{SslFiletype, SslMethod, SslVerifyMode};
     let cert = o.local_cert.as_deref().unwrap_or("");
+    // the crate's file setters unwrap a CString: a NUL path is reported by
+    // the caller instead of panicking here
+    if cert.len() > 1024 || cert.contains('\0') {
+        return Err(format!(
+            "Unable to get real path of certificate file `{cert}'"
+        ));
+    }
     let mut ctx = openssl::ssl::SslContext::builder(SslMethod::tls_server())
         .map_err(|e| format!("SSL context creation failure: {e}"))?;
     if !cert.is_empty() {
-        ctx.set_certificate_chain_file(cert)
-            .map_err(|_| "Unable to set local cert chain file".to_string())?;
+        let cert_path = std::path::Path::new(cert);
+        ctx.set_certificate_chain_file(cert_path).map_err(|_| {
+            format!(
+                "Unable to set local cert chain file `{cert}'; Check that your cafile/capath \
+                 settings include details of your certificate and its issuer"
+            )
+        })?;
         let key = o.local_pk.as_deref().unwrap_or(cert);
-        ctx.set_private_key_file(key, SslFiletype::PEM)
-            .map_err(|_| "Unable to set private key file".to_string())?;
+        ctx.set_private_key_file(std::path::Path::new(key), SslFiletype::PEM)
+            .map_err(|_| format!("Unable to set private key file `{key}'"))?;
     }
     if o.verify_peer {
         ctx.set_verify(SslVerifyMode::PEER);

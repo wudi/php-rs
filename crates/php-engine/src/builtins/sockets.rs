@@ -480,6 +480,32 @@ fn tls_accept(
     };
     let o = tls_options(vm, ctx, true);
     let mut o = o;
+    // php_openssl_set_local_cert checks the context paths before any TLS work
+    for (name, value) in [
+        ("local_cert", o.local_cert.clone()),
+        ("local_pk", o.local_pk.clone()),
+    ] {
+        let Some(path) = value else { continue };
+        if path.contains('\0') {
+            // the C prints the path up to its first NUL
+            let cut = path.find('\0').unwrap_or(path.len());
+            let shown = &path[..cut];
+            vm.warn(format!(
+                "stream_socket_accept(): Path for {name} in ssl stream context option must not contain any null bytes"
+            ));
+            let what = if name == "local_pk" {
+                "private key"
+            } else {
+                "certificate"
+            };
+            vm.warn(format!(
+                "stream_socket_accept(): Unable to get real path of {what} file `{shown}'"
+            ));
+            vm.warn("stream_socket_accept(): Failed to enable crypto");
+            vm.warn("stream_socket_accept(): Accept failed: Cannot enable crypto");
+            return Err(());
+        }
+    }
     if let Some(v) = tls_version {
         o.crypto_method = Some(*v);
     }
