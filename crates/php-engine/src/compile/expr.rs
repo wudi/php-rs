@@ -2533,6 +2533,52 @@ impl<'e> Compiler<'e> {
         }
     }
 
+    /// `zend_compile_parent_property_hook_call`: `parent::$prop::get()/set()`
+    /// is only valid for the property/hook currently being compiled.
+    fn check_parent_hook_call(
+        &mut self,
+        prop: &ZStr,
+        kind: u32,
+        args: Option<&[Arg]>,
+        line: u32,
+    ) -> CResult<()> {
+        if self.class_ctx.is_empty() {
+            return err("Cannot use \"parent\" when no class scope is active", line);
+        }
+        if args.is_none() {
+            return err("Cannot create Closure for parent property hook call", line);
+        }
+        let hook = if kind == 1 { "set" } else { "get" };
+        let p = String::from_utf8_lossy(prop.as_bytes()).into_owned();
+        let (Some(active_prop), Some(active_hook)) =
+            (self.cur().active_prop.clone(), self.cur().active_hook)
+        else {
+            return err(
+                format!("Must not use parent::${p}::{hook}() outside a property hook"),
+                line,
+            );
+        };
+        if active_prop.as_bytes() != prop.as_bytes() {
+            return err(
+                format!(
+                    "Must not use parent::${p}::{hook}() in a different property (${})",
+                    active_prop.to_string_lossy()
+                ),
+                line,
+            );
+        }
+        if active_hook != kind {
+            let other = if active_hook == 1 { "set" } else { "get" };
+            return err(
+                format!(
+                    "Must not use parent::${p}::{hook}() in a different property hook ({other})"
+                ),
+                line,
+            );
+        }
+        Ok(())
+    }
+
     /// `parent::$prop::get()` / `parent::$prop::set()` inside a property hook
     /// (`zend_compile_parent_property_hook_call`): (property name, hook kind).
     fn parent_hook_call(class: &Expr, name: &MemberName) -> Option<(ZStr, u32)> {
@@ -2545,15 +2591,24 @@ impl<'e> Compiler<'e> {
         if p.kind != NameKind::Unqualified || !p.text.eq_ignore_ascii_case(b"parent") {
             return None;
         }
-        let ExprKind::Var(prop) = &prop.kind else {
-            return None;
+        // the property node is a literal zval (`$prop`, or `${0}` which
+        // `zval_get_string` turns into "0")
+        let prop: Vec<u8> = match &prop.kind {
+            ExprKind::Var(n) => n.clone(),
+            ExprKind::VarVar(inner) => match &inner.kind {
+                ExprKind::Str(s) => s.clone(),
+                ExprKind::Int(i) => i.to_string().into_bytes(),
+                ExprKind::Float(f) => crate::vm::fmt::format_double_prec(*f, 14).into_bytes(),
+                _ => return None,
+            },
+            _ => return None,
         };
         let MemberName::Ident(hook) = name else {
             return None;
         };
         match hook.to_ascii_lowercase().as_slice() {
-            b"get" => Some((ZStr::from(prop.clone()), 0)),
-            b"set" => Some((ZStr::from(prop.clone()), 1)),
+            b"get" => Some((ZStr::from(prop), 0)),
+            b"set" => Some((ZStr::from(prop), 1)),
             _ => None,
         }
     }
@@ -2566,8 +2621,11 @@ impl<'e> Compiler<'e> {
         line: u32,
     ) -> CResult<Operand> {
         let (c, ext) = match Self::parent_hook_call(class, name) {
-            // `zend_compile_parent_property_hook_call`: INIT_PARENT_PROPERTY_HOOK_CALL
-            Some((prop, kind)) => (self.lit_str(&prop), kind | PARENT_HOOK),
+            // `zend_compile_parent_property_hook_call` checks run before the call
+            Some((prop, kind)) => {
+                self.check_parent_hook_call(&prop, kind, args, line)?;
+                (self.lit_str(&prop), kind | PARENT_HOOK)
+            }
             None => self.compile_class_ref(class)?,
         };
         let n = self.compile_member_name(name)?;

@@ -254,6 +254,11 @@ pub(crate) struct FnCtx {
     /// `CG(context).has_assigned_to_http_response_header`: a write or a
     /// parameter of that name silences the read deprecation
     pub has_assigned_to_http_response_header: bool,
+    /// `CG(context).active_property_info_name`: the property whose hook list
+    /// is being compiled (`parent::$prop::get()` checks it)
+    pub active_prop: Option<ZStr>,
+    /// `CG(context).active_property_hook_kind`: 0 get, 1 set, None outside
+    pub active_hook: Option<u32>,
 }
 
 #[derive(Hash, PartialEq, Eq)]
@@ -297,6 +302,8 @@ impl FnCtx {
             cur_try: None,
             line_start: line,
             has_assigned_to_http_response_header: false,
+            active_prop: None,
+            active_hook: None,
         }
     }
 }
@@ -334,6 +341,9 @@ pub struct Compiler<'e> {
     pub(crate) memo: Option<Memo>,
     /// property name while compiling a property hook (__PROPERTY__)
     pub(crate) cur_hook_prop: Option<ZStr>,
+    /// the next `compile_function_body` is a property hook: its context gets
+    /// `active_prop`/`active_hook` (`zend_compile_property_hooks`)
+    pub(crate) pending_hook: Option<(ZStr, u32)>,
     /// class being compiled: parent name, readonly flag, declared props
     pub(crate) cur_parent_name: Option<ZStr>,
     pub(crate) cur_class_readonly: bool,
@@ -419,6 +429,7 @@ impl<'e> Compiler<'e> {
             short_circuit: Vec::new(),
             memo: None,
             cur_hook_prop: None,
+            pending_hook: None,
             cur_parent_name: None,
             cur_class_readonly: false,
             cur_class_props: Vec::new(),

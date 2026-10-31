@@ -827,6 +827,11 @@ impl<'e> Compiler<'e> {
     ) -> CResult<Func> {
         let mut ctx = FnCtx::new(kind, name.clone(), line);
         ctx.returns_ref = by_ref;
+        // a property hook compiles under its own property/hook kind context
+        if let Some((prop, kind)) = self.pending_hook.take() {
+            ctx.active_prop = Some(prop);
+            ctx.active_hook = Some(kind);
+        }
         ctx.is_generator = match arrow_body {
             Some(e) => walk::expr_contains_yield(e),
             None => walk::contains_yield(body),
@@ -1488,10 +1493,9 @@ impl<'e> Compiler<'e> {
             // each hook reports on its own line, not the property's
             let hline = if h.line == 0 { line } else { h.line };
             // a hook is private only when it or its property is
-            let hook_private =
-                h.modifiers.private || (prop_flags & acc::PPP_MASK) == acc::PRIVATE;
-            let abstract_hook =
-                is_interface || (prop_flags & acc::ABSTRACT != 0 && matches!(h.body, HookBody::None));
+            let hook_private = h.modifiers.private || (prop_flags & acc::PPP_MASK) == acc::PRIVATE;
+            let abstract_hook = is_interface
+                || (prop_flags & acc::ABSTRACT != 0 && matches!(h.body, HookBody::None));
             // `;` is legal for a hook on a class that is not yet known to be
             // concrete; the link-time abstract check reports it instead
             let bodyless = matches!(h.body, HookBody::None);
@@ -1512,9 +1516,7 @@ impl<'e> Compiler<'e> {
                     self.cur_hook_prop = saved_prop;
                     return err("Property hook cannot be both abstract and final", hline);
                 }
-            } else if bodyless
-                && prop_flags & (acc::ABSTRACT | acc::VIRTUAL) == 0
-                && !is_interface
+            } else if bodyless && prop_flags & (acc::ABSTRACT | acc::VIRTUAL) == 0 && !is_interface
             {
                 // a plain backed property's hook needs a body; a virtual one
                 // (`get; set;`) is the property hook form without a body
@@ -1677,12 +1679,15 @@ impl<'e> Compiler<'e> {
             let rt: Option<Type> = if is_set {
                 None
             } else {
-                ty.map(|t| Type::Named(php_ast::Name {
-                    kind: NameKind::Unqualified,
-                    text: t.to_string_plain().into_bytes(),
-                }))
+                ty.map(|t| {
+                    Type::Named(php_ast::Name {
+                        kind: NameKind::Unqualified,
+                        text: t.to_string_plain().into_bytes(),
+                    })
+                })
             };
             let mut promoted = Vec::new();
+            self.pending_hook = Some((prop.clone(), is_set as u32));
             let mut f = self.compile_function_body(
                 FnKind::Method,
                 name.clone(),
