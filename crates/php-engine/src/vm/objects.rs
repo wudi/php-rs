@@ -1293,7 +1293,11 @@ impl Vm {
                     if self.exception.is_some() {
                         return false;
                     }
-                    return !v.deref().is_null();
+                    return if check_empty {
+                        !super::ops::truthy(&v)
+                    } else {
+                        !v.deref().is_null()
+                    };
                 }
                 // the backing slot (`goto try_again`)
                 let i = info.slot as usize;
