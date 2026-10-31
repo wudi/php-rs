@@ -198,6 +198,9 @@ pub struct ExtState {
     /// `EG(fiber_stack_size)`: None until a value is set; Zend's default only
     /// applies then, an explicit 0 is a (too small) size
     pub fiber_stack_size: Option<usize>,
+    /// `zend_fiber_switch_blocking`: >0 while a tick or signal handler runs,
+    /// where switching fibers is refused
+    pub fiber_switch_blocking: u32,
     /// the error_reporting INI value (unaffected by `@`)
     pub ini_error_reporting: Option<i64>,
     /// `BG(umask)`: applied to files and directories this VM creates
@@ -321,6 +324,7 @@ impl Default for ExtState {
             combined_lcg_seeded: false,
             fiber_chain: Vec::new(),
             fiber_stack_size: None,
+            fiber_switch_blocking: 0,
             ini_error_reporting: None,
             // the process umask php inherits (umask(2) round-trip to read it)
             umask: {

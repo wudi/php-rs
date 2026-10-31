@@ -127,6 +127,15 @@ fn fiber_error(vm: &mut Vm, msg: &str) -> Zval {
     Zval::Null
 }
 
+/// `zend_fiber_switch_blocked()`: inside a tick or signal handler.
+fn switch_blocked(vm: &mut Vm) -> bool {
+    if vm.ext.fiber_switch_blocking > 0 {
+        fiber_error(vm, "Cannot switch fibers in current execution context");
+        return true;
+    }
+    false
+}
+
 fn construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = this_fiber(vm) else {
         return Zval::Null;
@@ -233,6 +242,9 @@ fn start(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = this_fiber(vm) else {
         return Zval::Null;
     };
+    if switch_blocked(vm) {
+        return Zval::Null;
+    }
     if status(&o) != Status::Init {
         return fiber_error(vm, "Cannot start a fiber that has already been started");
     }
@@ -342,6 +354,9 @@ fn suspend(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if with_fiber(&o, |f| f.destroyed).unwrap_or(false) {
         return fiber_error(vm, "Cannot suspend in a force-closed fiber");
     }
+    if switch_blocked(vm) {
+        return Zval::Null;
+    }
     let y = with_fiber(&o, |f| f.yielder).unwrap_or(std::ptr::null());
     if y.is_null() {
         return Zval::Null;
@@ -369,6 +384,9 @@ fn resume(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if status(&o) != Status::Suspended {
         return fiber_error(vm, "Cannot resume a fiber that is not suspended");
     }
+    if switch_blocked(vm) {
+        return Zval::Null;
+    }
     switch_into(
         vm,
         &o,
@@ -385,6 +403,9 @@ fn throw(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     if status(&o) != Status::Suspended {
         return fiber_error(vm, "Cannot resume a fiber that is not suspended");
+    }
+    if switch_blocked(vm) {
+        return Zval::Null;
     }
     switch_into(
         vm,

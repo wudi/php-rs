@@ -1705,10 +1705,13 @@ impl Vm {
             return;
         }
         self.ticks_count = 0;
+        // `zend_fiber_switch_block()`: a tick handler may not switch fibers
+        self.ext.fiber_switch_blocking += 1;
         // pcntl's RINIT registers its dispatcher with php_add_tick_function, so
         // it runs before any register_tick_function callback
         crate::builtins::pcntl::tick(self);
         if self.exception.is_some() || self.exiting || self.bailout {
+            self.ext.fiber_switch_blocking -= 1;
             return;
         }
         let mut i = 0;
@@ -1724,11 +1727,13 @@ impl Vm {
                     t.2 = false;
                 }
                 if self.exception.is_some() || self.exiting || self.bailout {
+                    self.ext.fiber_switch_blocking -= 1;
                     return;
                 }
             }
             i += 1;
         }
+        self.ext.fiber_switch_blocking -= 1;
     }
 
     /// `shutdown_destructors` + `zend_objects_store_call_destructors`.
