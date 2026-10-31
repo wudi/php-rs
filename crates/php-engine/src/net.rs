@@ -735,10 +735,11 @@ const CRYPTO_ANY: i64 = 0x3f;
 /// versions become one inclusive range; SSLv2 has no bound in OpenSSL 3.
 fn proto_range(method: i64) -> (Option<SslVersion>, Option<SslVersion>) {
     let has = |b: i64| method & b != 0;
-    let min = if has(CRYPTO_SSL2) {
+    let min = if has(CRYPTO_SSL2) || has(CRYPTO_SSL3) {
+        // SSLv2/SSLv3 are not compiled into OpenSSL 3: a range that starts
+        // there simply has no lower bound, and OpenSSL refuses the handshake
+        // (which is exactly what the reference's test expectations record).
         None
-    } else if has(CRYPTO_SSL3) {
-        Some(SslVersion::SSL3)
     } else if has(CRYPTO_TLS10) {
         Some(SslVersion::TLS1)
     } else if has(CRYPTO_TLS11) {
@@ -759,6 +760,8 @@ fn proto_range(method: i64) -> (Option<SslVersion>, Option<SslVersion>) {
     } else if has(CRYPTO_TLS10) {
         Some(SslVersion::TLS1)
     } else if has(CRYPTO_SSL3) {
+        Some(SslVersion::SSL3)
+    } else if has(CRYPTO_SSL2) {
         Some(SslVersion::SSL3)
     } else {
         None
@@ -962,6 +965,29 @@ fn wait_tls(s: &TlsStream, read: bool, timeout: Option<std::time::Duration>) -> 
     poll_ready(fd, !read, timeout)
 }
 
+/// `php_openssl_alpn_protos_parse`: comma-separated names become the
+/// length-prefixed wire list.  None is the C's NULL (a name longer than 255).
+pub fn alpn_wire(list: &str) -> Option<Vec<u8>> {
+    let b = list.as_bytes();
+    if b.len() >= 65535 {
+        return None;
+    }
+    let mut out = vec![0u8; b.len() + 1];
+    let mut start = 0usize;
+    for i in 0..=b.len() {
+        if i == b.len() || b[i] == b',' {
+            if i - start > 255 {
+                return None;
+            }
+            out[start] = (i - start) as u8;
+            start = i + 1;
+        } else {
+            out[i + 1] = b[i];
+        }
+    }
+    Some(out)
+}
+
 /// Build the client `Ssl` with the context options applied.  Verification
 /// follows xp_ssl.c: the chain is checked by OpenSSL's verifier
 /// (`SSL_VERIFY_PEER`); the host name, fingerprint and the policy warnings
@@ -1007,6 +1033,16 @@ fn client_ssl(o: &TlsOptions) -> Result<openssl::ssl::Ssl, String> {
     }
     if let Some(v) = max {
         ctx.set_max_proto_version(Some(v)).ok();
+    }
+    if let Some(list) = &o.alpn_protocols {
+        let Some(wire) = alpn_wire(list) else {
+            return Err("Failed parsing comma-separated TLS ALPN protocol string".to_string());
+        };
+        if ctx.set_alpn_protos(&wire).is_err() {
+            return Err(
+                "Failed setting TLS ALPN protocols, protocol names must not be empty".to_string(),
+            );
+        }
     }
     let mut ssl = openssl::ssl::Ssl::new(&ctx.build())
         .map_err(|e| format!("SSL handle creation failure: {e}"))?;
@@ -1086,11 +1122,11 @@ pub fn tls_handshake(
         timeout,
     ) {
         Ok(()) => Ok(TlsStream { inner: s }),
-        Err(_) => {
-            let (code, text) = take_error_queue();
-            if code == libc::ETIMEDOUT {
+        Err(err) => {
+            if err.raw_os_error() == Some(libc::ETIMEDOUT) {
                 return Err((0, String::new(), "SSL: Handshake timed out".to_string()));
             }
+            let (_, text) = take_error_queue();
             Err((0, text, "SSL operation failed".to_string()))
         }
     }
@@ -1128,11 +1164,11 @@ pub fn tls_accept(
         timeout,
     ) {
         Ok(()) => Ok(TlsStream { inner: s }),
-        Err(_) => {
-            let (code, text) = take_error_queue();
-            if code == libc::ETIMEDOUT {
+        Err(err) => {
+            if err.raw_os_error() == Some(libc::ETIMEDOUT) {
                 return Err((0, String::new(), "SSL: Handshake timed out".to_string()));
             }
+            let (_, text) = take_error_queue();
             Err((0, text, "SSL operation failed".to_string()))
         }
     }
@@ -1344,6 +1380,9 @@ pub struct NetSocket {
     pub peer_cert: Option<Vec<u8>>,
     /// `capture_peer_cert_chain`
     pub peer_chain: Option<Vec<Vec<u8>>>,
+    /// `tls_stream: Some(true)` marks an ssl transport, so the stream metadata
+    /// adds its `crypto` array (xp_ssl.c's META_DATA_API)
+    pub tls_stream: bool,
 }
 
 impl NetSocket {
@@ -1362,6 +1401,7 @@ impl NetSocket {
             tls_version: None,
             peer_cert: None,
             peer_chain: None,
+            tls_stream: false,
         }
     }
 

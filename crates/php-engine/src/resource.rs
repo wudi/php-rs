@@ -8,6 +8,8 @@ use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
 pub enum StreamData {
+    /// placeholder while a builtin moves the socket out of a stream
+    None,
     File(std::fs::File),
     Stdin,
     Stdout,
