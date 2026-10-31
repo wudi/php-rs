@@ -800,27 +800,43 @@ impl TlsStream {
             .map(|b| b.to_vec())
     }
 
-    /// xp_ssl.c's `META_DATA_API`: the session facts `stream_get_meta_data`
-    /// exposes.
-    pub fn meta(&self) -> Vec<(&'static str, Zval)> {
-        use openssl::ssl::NameType;
+    /// Every certificate in the peer's chain, as PEM (`SSL_get_peer_cert_chain`).
+    pub fn peer_chain_pem(&self) -> Option<Vec<Vec<u8>>> {
+        let ssl = self.inner.ssl();
+        ssl.peer_cert_chain().map(|chain| {
+            chain
+                .iter()
+                .filter_map(|c| c.to_pem().ok().map(|b| b.to_vec()))
+                .collect()
+        })
+    }
+
+    /// xp_ssl.c's `META_DATA_API`: the `crypto` child array describing the
+    /// negotiated session.
+    pub fn crypto_meta(&self) -> Vec<(&'static str, Zval)> {
         let ssl = self.inner.ssl();
         let mut out: Vec<(&'static str, Zval)> = Vec::new();
-        out.push((
-            "verify_result",
-            Zval::Long(ssl.verify_result().as_raw() as i64),
-        ));
-        if let Some(name) = ssl.servername(NameType::HOST_NAME) {
-            out.push(("SNI_server_name", Zval::Str(ZStr::from(name))));
-        }
-        out.push(("crypto_protocol", Zval::Str(ZStr::from(ssl.version_str()))));
-        out.push(("protocol", Zval::Str(ZStr::from(ssl.version_str()))));
+        let proto = match ssl.version2() {
+            Some(openssl::ssl::SslVersion::TLS1_3) => "TLSv1.3",
+            Some(openssl::ssl::SslVersion::TLS1_2) => "TLSv1.2",
+            Some(openssl::ssl::SslVersion::TLS1_1) => "TLSv1.1",
+            Some(openssl::ssl::SslVersion::TLS1) => "TLSv1",
+            Some(openssl::ssl::SslVersion::SSL3) => "SSLv3",
+            _ => "UNKNOWN",
+        };
+        out.push(("protocol", Zval::Str(ZStr::from(proto))));
         if let Some(c) = ssl.current_cipher() {
             out.push(("cipher_name", Zval::Str(ZStr::from(c.name()))));
             out.push(("cipher_bits", Zval::Long(c.bits().secret as i64)));
             out.push((
                 "cipher_version",
                 Zval::Str(ZStr::from(c.standard_name().unwrap_or(""))),
+            ));
+        }
+        if let Some(alpn) = ssl.selected_alpn_protocol() {
+            out.push((
+                "alpn_protocol",
+                Zval::Str(ZStr::from(String::from_utf8_lossy(alpn).into_owned())),
             ));
         }
         out
@@ -1070,10 +1086,7 @@ pub fn tls_handshake(
         timeout,
     ) {
         Ok(()) => Ok(TlsStream { inner: s }),
-        Err(err) => {
-            if std::env::var_os("PHP_RS_TLS_DEBUG").is_some() {
-                eprintln!("php-rs tls connect: {err:?}");
-            }
+        Err(_) => {
             let (code, text) = take_error_queue();
             if code == libc::ETIMEDOUT {
                 return Err((0, String::new(), "SSL: Handshake timed out".to_string()));
@@ -1323,6 +1336,14 @@ pub struct NetSocket {
     /// an `ssl://`/`tls://` transport: a listener runs the handshake in
     /// ACCEPT, and `tls_connect` has already wrapped a client connection
     pub tls: bool,
+    /// the protocol pin a named transport carries (`tlsv1.2://`), applied to
+    /// the listener's ACCEPT handshake
+    pub tls_version: Option<i64>,
+    /// `capture_peer_cert`: the peer certificate captured at handshake time,
+    /// as PEM (the metadata API hands out an OpenSSLCertificate object)
+    pub peer_cert: Option<Vec<u8>>,
+    /// `capture_peer_cert_chain`
+    pub peer_chain: Option<Vec<Vec<u8>>>,
 }
 
 impl NetSocket {
@@ -1338,6 +1359,9 @@ impl NetSocket {
             fatal: false,
             buffered: false,
             tls: false,
+            tls_version: None,
+            peer_cert: None,
+            peer_chain: None,
         }
     }
 

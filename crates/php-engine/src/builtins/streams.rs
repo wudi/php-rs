@@ -2242,7 +2242,31 @@ fn stream_get_meta_data(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     // META_DATA_API: MEMORY, Input and Output. TEMP and RFC2397 answer OK
     // (memory.c:526), so they start straight from their meta array.
     if let StreamData::Net(n) = &s.data {
-        // xp_socket.c's META_DATA_API
+        // xp_socket.c's META_DATA_API; the ssl ops insert `peer_certificate`
+        // (captured at handshake time) and the `crypto` child array first.
+        if let Some(pem) = &n.peer_cert {
+            // the certificate object is a native class, so it needs the Vm
+            let cert = { crate::builtins::openssl::cert_object_in(vm, pem) };
+            if let Some(c) = cert {
+                a.set(Key::from("peer_certificate"), c);
+            }
+        }
+        if let Some(chain) = &n.peer_chain {
+            let mut arr = ZArray::new();
+            for pem in chain {
+                if let Some(c) = crate::builtins::openssl::cert_object_in(vm, pem) {
+                    arr.push(c);
+                }
+            }
+            a.set(Key::from("peer_certificate_chain"), Zval::arr(arr));
+        }
+        if let crate::net::Sock::Tls(t) = &n.sock {
+            let mut crypto = ZArray::new();
+            for (k, v) in t.crypto_meta() {
+                crypto.set(Key::from(k), v);
+            }
+            a.set(Key::from("crypto"), Zval::arr(crypto));
+        }
         a.set(Key::from("timed_out"), Zval::Bool(n.timed_out));
         a.set(Key::from("blocked"), Zval::Bool(n.blocked));
         a.set(Key::from("eof"), Zval::Bool(s.eof));

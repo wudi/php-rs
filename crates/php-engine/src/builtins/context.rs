@@ -120,7 +120,7 @@ fn key_bytes(k: &Key) -> Option<Vec<u8>> {
 
 /// `php_stream_context_set_option` (streams.c): create the wrapper's array if
 /// missing, then set the option.
-fn set_option_in(vm: &mut Vm, ctx: &Zval, wrapper: &[u8], name: &[u8], value: &Zval) {
+pub(crate) fn set_option_in(vm: &mut Vm, ctx: &Zval, wrapper: &[u8], name: &[u8], value: &Zval) {
     let Zval::Resource(r) = ctx else {
         return;
     };

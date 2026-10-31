@@ -27,12 +27,20 @@ const XPORT_CONNECT_ASYNC: i64 = 2;
 /// `PHP_FILE_NO_DEFAULT_CONTEXT` (ext/standard/file.h)
 const NO_DEFAULT_CONTEXT: i64 = 16;
 
+/// The `STREAM_CRYPTO_METHOD_*` protocol bits (php_network.h).
+const CRYPTO_TLS10: i64 = 0x4;
+const CRYPTO_TLS11: i64 = 0x8;
+const CRYPTO_TLS12: i64 = 0x10;
+const CRYPTO_TLS13: i64 = 0x20;
+
 /// Whether the transport is one of xp_ssl.c's: those set
 /// `enable_on_connect`, so the handshake runs as part of CONNECT/ACCEPT.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tls {
     Plain,
-    On,
+    /// The transport is TLS; the bit is the protocol pin the transport name
+    /// carries (`tlsv1.2://`), applied on top of the context's crypto_method.
+    On(Option<i64>),
 }
 
 fn split_tls(addr: &[u8]) -> Result<(Family, Tls, &[u8]), String> {
@@ -54,13 +62,15 @@ fn split_tls(addr: &[u8]) -> Result<(Family, Tls, &[u8]), String> {
                 ));
             }
         };
-        let tls = if matches!(
-            &addr[..n],
-            b"ssl" | b"tls" | b"tlsv1.0" | b"tlsv1.1" | b"tlsv1.2" | b"tlsv1.3"
-        ) {
-            Tls::On
-        } else {
-            Tls::Plain
+        // xp_ssl's transports: a named version pins min == max, ssl/tls leave
+        // the method to the context (STREAM_CRYPTO_METHOD_ANY by default).
+        let tls = match &addr[..n] {
+            b"ssl" | b"tls" => Tls::On(None),
+            b"tlsv1.0" => Tls::On(Some(CRYPTO_TLS10)),
+            b"tlsv1.1" => Tls::On(Some(CRYPTO_TLS11)),
+            b"tlsv1.2" => Tls::On(Some(CRYPTO_TLS12)),
+            b"tlsv1.3" => Tls::On(Some(CRYPTO_TLS13)),
+            _ => Tls::Plain,
         };
         return Ok((fam, tls, &addr[n + 3..]));
     }
@@ -78,10 +88,28 @@ fn make_stream(
     context: Option<Zval>,
     persistent: bool,
 ) -> Zval {
+    make_stream_captured(vm, sock, orig, label, context, persistent, None, None)
+}
+
+/// `make_stream` plus the peer certificates captured at handshake time.
+#[allow(clippy::too_many_arguments)]
+fn make_stream_captured(
+    vm: &mut Vm,
+    sock: Sock,
+    orig: &[u8],
+    label: &'static str,
+    context: Option<Zval>,
+    persistent: bool,
+    peer_cert: Option<Vec<u8>>,
+    peer_chain: Option<Vec<Vec<u8>>>,
+) -> Zval {
+    let mut net = NetSocket::new(sock);
+    net.peer_cert = peer_cert;
+    net.peer_chain = peer_chain;
     make_resource(
         vm,
         ResourceKind::Stream(Stream {
-            data: StreamData::Net(NetSocket::new(sock)),
+            data: StreamData::Net(net),
             path: ZStr::new(orig.to_vec()),
             // xp_socket.c:php_stream_generic_socket_factory allocates "r+"
             mode: ZStr::from("r+"),
@@ -203,14 +231,22 @@ fn tls_connect(
     timeout: Option<std::time::Duration>,
     shown: &str,
     fname: &str,
-) -> Result<Sock, ()> {
-    if tls != Tls::On {
-        return Ok(sock);
-    }
+) -> Result<(Sock, Option<Vec<u8>>, Option<Vec<Vec<u8>>>), ()> {
+    let Tls::On(version) = tls else {
+        return Ok((sock, None, None));
+    };
     let Sock::Tcp(stream) = sock else {
-        return Ok(sock);
+        return Ok((sock, None, None));
     };
     let o = tls_options(vm, ctx, false);
+    let mut o = o;
+    if let Some(v) = version {
+        o.crypto_method = Some(v);
+        if v == CRYPTO_TLS10 || v == CRYPTO_TLS11 || v == CRYPTO_TLS12 || v == CRYPTO_TLS13 {
+            // pin min == max: a named transport accepts that version only
+            o.crypto_method = Some(v);
+        }
+    }
     let name = o.peer_name.clone().unwrap_or_else(|| {
         String::from_utf8_lossy(host)
             .trim_end_matches('.')
@@ -225,19 +261,29 @@ fn tls_connect(
     let mut s = match net::tls_handshake(stream, name.as_bytes(), &o, timeout) {
         Ok(s) => s,
         Err((_, _, msg)) => {
-            if std::env::var_os("PHP_RS_TLS_DEBUG").is_some() {
-                eprintln!("php-rs tls_connect err: {msg}");
-            }
             vm.warn(format!("{fname}(): {msg}"));
             fail(vm);
             return Err(());
         }
     };
+    // xp_ssl.c's capture_peer_certs runs inside enable_crypto, before the
+    // verification policy, so a failed verification still exposes the cert.
+    let cert = o.capture_peer_cert.then(|| s.peer_cert_pem()).flatten();
+    let chain = o
+        .capture_peer_cert_chain
+        .then(|| s.peer_chain_pem())
+        .flatten();
+    if let Some(pem) = &cert
+        && let Some(c) = crate::builtins::openssl::cert_object_in(vm, pem)
+        && let Some(ctx) = ctx
+    {
+        crate::builtins::context::set_option_in(vm, ctx, b"ssl", b"peer_certificate", &c);
+    }
     if !connect_verification_policy(vm, &o, &mut s, &name) {
         fail(vm);
         return Err(());
     }
-    Ok(Sock::Tls(Box::new(s)))
+    Ok((Sock::Tls(Box::new(s)), cert, chain))
 }
 
 /// The client-side half of `php_openssl_apply_peer_verification_policy`
@@ -346,7 +392,9 @@ fn san_check(ssl: &openssl::ssl::SslRef, name: &str) -> SanResult {
     };
     let names = match cert.subject_alt_names() {
         Some(n) => n,
-        None => return SanResult::NoSan,
+        None => {
+            return SanResult::NoSan;
+        }
     };
     let mut has_service_id = false;
     let mut dns: Vec<String> = Vec::new();
@@ -418,19 +466,30 @@ fn wildcard_match(subject: &str, pattern: &str) -> bool {
 fn tls_accept(
     vm: &mut Vm,
     sock: Sock,
-    tls: bool,
+    tls: &Tls,
     ctx: &Option<Zval>,
     timeout: Option<std::time::Duration>,
-) -> Result<Sock, ()> {
-    if !tls {
-        return Ok(sock);
-    }
+) -> Result<(Sock, Option<Vec<u8>>, Option<Vec<Vec<u8>>>), ()> {
+    let Tls::On(tls_version) = tls else {
+        return Ok((sock, None, None));
+    };
     let Sock::Tcp(stream) = sock else {
-        return Ok(sock);
+        return Ok((sock, None, None));
     };
     let o = tls_options(vm, ctx, true);
+    let mut o = o;
+    if let Some(v) = tls_version {
+        o.crypto_method = Some(*v);
+    }
     match net::tls_accept(stream, &o, timeout) {
-        Ok(s) => Ok(Sock::Tls(Box::new(s))),
+        Ok(s) => {
+            let cert = o.capture_peer_cert.then(|| s.peer_cert_pem()).flatten();
+            let chain = o
+                .capture_peer_cert_chain
+                .then(|| s.peer_chain_pem())
+                .flatten();
+            Ok((Sock::Tls(Box::new(s)), cert, chain))
+        }
         Err((_, _, msg)) => {
             vm.warn(format!("stream_socket_accept(): {msg}"));
             vm.warn("stream_socket_accept(): Failed to enable crypto");
@@ -538,8 +597,17 @@ fn stream_socket_client(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             &shown,
             "stream_socket_client",
         ) {
-            Ok(sock) => {
-                let r = make_stream(vm, sock, &addr, fam.label(), ctx, pid.is_some());
+            Ok((sock, cert, chain)) => {
+                let r = make_stream_captured(
+                    vm,
+                    sock,
+                    &addr,
+                    fam.label(),
+                    ctx,
+                    pid.is_some(),
+                    cert,
+                    chain,
+                );
                 if let Some(id) = &pid {
                     store_persistent(vm, id, &r);
                 }
@@ -635,8 +703,14 @@ fn stream_socket_server(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     match net::bind_socket(fam, &host, port, backlog) {
         Ok(s) => {
             let r = make_stream(vm, s, &addr, fam.label(), ctx, false);
-            if tls == Tls::On {
+            if let Tls::On(version) = tls {
                 mark_tls(&r);
+                if let Zval::Resource(res) = &r
+                    && let ResourceKind::Stream(st) = &mut *res.kind.borrow_mut()
+                    && let StreamData::Net(n) = &mut st.data
+                {
+                    n.tls_version = version;
+                }
             }
             r
         }
@@ -666,21 +740,26 @@ fn stream_socket_accept(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     // xp_socket.c ACCEPT copies the listener's ctx to the client
     let ctx = s.context.clone();
-    let tls = n.tls;
+    let tls = if n.tls {
+        Tls::On(n.tls_version)
+    } else {
+        Tls::Plain
+    };
     match net::accept(&n.sock, timeout_arg(timeout)) {
         Ok((client, peer)) => {
             drop(s);
             let label = client.label();
             let peer = peer.map(|a| net::sockaddr_text(&a));
-            let client = match tls_accept(vm, client, tls, &ctx, timeout_arg(timeout)) {
-                Ok(c) => c,
-                Err(()) => return Zval::Bool(false),
-            };
+            let (client, cert, chain) =
+                match tls_accept(vm, client, &tls, &ctx, timeout_arg(timeout)) {
+                    Ok(c) => c,
+                    Err(()) => return Zval::Bool(false),
+                };
             // xp_socket.c:867 applies tcp_nodelay to the accepted socket too
             if nodelay(&ctx) {
                 net::set_nodelay(&client);
             }
-            let r = make_stream(vm, client, b"", label, ctx, false);
+            let r = make_stream_captured(vm, client, b"", label, ctx, false, cert, chain);
             if let Some(p) = peer {
                 set_ref(args, 2, Zval::Str(ZStr::new(p)));
             }
@@ -943,10 +1022,19 @@ fn fsockopen_impl(vm: &mut Vm, args: &mut [Zval], persistent: bool) -> Zval {
         Ok(s) => {
             let dest = format!("{shown}:{port}");
             match tls_connect(vm, s, tls, &h, &ctx, timeout_arg(timeout), &dest, fname) {
-                Ok(sock) => {
+                Ok((sock, cert, chain)) => {
                     set_ref(args, 2, Zval::Long(0));
                     set_ref(args, 3, Zval::Str(ZStr::from("")));
-                    let r = make_stream(vm, sock, &name, fam.label(), ctx, pid.is_some());
+                    let r = make_stream_captured(
+                        vm,
+                        sock,
+                        &name,
+                        fam.label(),
+                        ctx,
+                        pid.is_some(),
+                        cert,
+                        chain,
+                    );
                     if let Some(id) = &pid {
                         store_persistent(vm, id, &r);
                     }

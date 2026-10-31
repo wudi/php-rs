@@ -1321,7 +1321,7 @@ fn new_cert_obj(vm: &mut Vm, x509: *mut sys::X509) -> Zval {
     Zval::Obj(o)
 }
 
-/// `new_cert_obj` for the TLS stream metadata path, which has no `Vm` at hand.
+/// `new_cert_obj` from PEM, for the TLS stream metadata path.
 pub fn cert_object_in(vm: &mut Vm, pem: &[u8]) -> Option<Zval> {
     let x = x509_from_bytes(pem);
     if x.is_null() {
