@@ -411,6 +411,22 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
         ]
     );
     section!("json", [["json support", "enabled"]]);
+    // `PHP_MINFO_FUNCTION(ldap)` (ldap.c:940): the link count, then the API and
+    // vendor values the linked libldap reports
+    section!(
+        "ldap",
+        [
+            ["LDAP Support", "enabled"],
+            [
+                "Total Links",
+                format!("{}/unlimited", vm.ext.ldap.num_links)
+            ],
+            ["API Version", "3001"],
+            ["Vendor Name", "OpenLDAP"],
+            ["Vendor Version", "20701"],
+            ["SASL Support", "Enabled"]
+        ]
+    );
     section!(
         "libxml",
         [

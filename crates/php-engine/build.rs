@@ -822,4 +822,28 @@ fn main() {
         println!("cargo:rustc-link-search=native={dir}");
     }
     println!("cargo:rustc-link-lib=pq");
+
+    // ext/ldap is OpenLDAP itself: the reference links Homebrew's libldap and
+    // liblber (`otool -L /opt/homebrew/bin/php | grep ldap`), so every error
+    // string and option value comes from the same build. shortcut: only
+    // /opt/homebrew is checked; set LDAP_LIB_DIR for any other install.
+    let ldap_lib = std::env::var("LDAP_LIB_DIR")
+        .ok()
+        .filter(|p| Path::new(p).join("libldap.dylib").exists())
+        .or_else(|| {
+            let brew = "/opt/homebrew/opt/openldap/lib";
+            Path::new(brew)
+                .join("libldap.dylib")
+                .exists()
+                .then(|| brew.to_string())
+        });
+    if let Some(dir) = ldap_lib {
+        println!("cargo:rustc-link-search=native={dir}");
+    }
+    println!("cargo:rustc-link-lib=ldap");
+    println!("cargo:rustc-link-lib=lber");
+    // The reference is built --with-ldap-sasl, so it links the system libsasl2
+    // (`otool -L ... | grep sasl`); libldap's SASL front end is only active in
+    // a process that has the Cyrus library loaded.
+    println!("cargo:rustc-link-lib=sasl2");
 }

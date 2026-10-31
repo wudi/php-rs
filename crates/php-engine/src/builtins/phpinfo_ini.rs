@@ -148,6 +148,7 @@
     ("mysqlnd.collect_memory_statistics", "mysqlnd", IniKind::Bool),
     ("cli.pager", "readline", IniKind::Raw),
     ("cli.prompt", "readline", IniKind::Raw),
+    ("ldap.max_links", "ldap", IniKind::Unlimited),
     ("session.auto_start", "session", IniKind::Bool),
     ("session.cache_expire", "session", IniKind::Raw),
     ("session.cache_limiter", "session", IniKind::Raw),
