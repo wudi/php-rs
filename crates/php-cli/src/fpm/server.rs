@@ -65,33 +65,7 @@ impl Listener {
 
     /// Accept one connection, waiting at most `timeout_ms` milliseconds.
     pub fn accept(&self, timeout_ms: i32) -> Option<Conn> {
-        if timeout_ms > 0 {
-            let mut p = libc::pollfd {
-                fd: self.raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            if unsafe { libc::poll(&mut p, 1, timeout_ms) } <= 0 {
-                return None;
-            }
-        }
-        match self {
-            Listener::Tcp(l) => match l.accept() {
-                Ok((s, peer)) => {
-                    s.set_nonblocking(false).ok();
-                    s.set_nodelay(true).ok();
-                    Some(Conn::Tcp(s, peer.ip().to_string()))
-                }
-                Err(_) => None,
-            },
-            Listener::Uds(l) => match l.accept() {
-                Ok((s, _)) => {
-                    s.set_nonblocking(false).ok();
-                    Some(Conn::Uds(s))
-                }
-                Err(_) => None,
-            },
-        }
+        accept_shared(self, timeout_ms)
     }
 
     fn raw_fd(&self) -> libc::c_int {
@@ -114,6 +88,44 @@ impl Listener {
             let _ = std::fs::remove_file(p);
         }
     }
+}
+
+/// One `accept(2)` on a listener already known to be readable. The listener
+/// stays non-blocking, so a wakeup another worker already claimed returns
+/// `None` instead of blocking.
+pub fn accept_ready(l: &Listener) -> Option<Conn> {
+    match l {
+        Listener::Tcp(x) => match x.accept() {
+            Ok((s, peer)) => {
+                s.set_nonblocking(false).ok();
+                s.set_nodelay(true).ok();
+                Some(Conn::Tcp(s, peer.ip().to_string()))
+            }
+            Err(_) => None,
+        },
+        Listener::Uds(x) => match x.accept() {
+            Ok((s, _)) => {
+                s.set_nonblocking(false).ok();
+                Some(Conn::Uds(s))
+            }
+            Err(_) => None,
+        },
+    }
+}
+
+/// Accept one connection, waiting at most `timeout_ms` milliseconds.
+pub fn accept_shared(l: &Listener, timeout_ms: i32) -> Option<Conn> {
+    if timeout_ms > 0 {
+        let mut p = libc::pollfd {
+            fd: l.raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut p, 1, timeout_ms) } <= 0 {
+            return None;
+        }
+    }
+    accept_ready(l)
 }
 
 fn fd_of<T: std::os::fd::AsRawFd>(t: &T) -> libc::c_int {
@@ -601,24 +613,44 @@ fn handle(pool: &Pool, st: &mut WorkerState, conn: &mut Conn, req: FpmRequest) {
     super::apply_request_ini(vm, &st.ini, &cfg);
     vm.capture_output();
     php_engine::Vm::capture_stderr();
-    // `php_request_startup`: the request's own counters
-    pool.counters.idle.fetch_sub(1, Ordering::Relaxed);
-    pool.counters.active.fetch_add(1, Ordering::Relaxed);
-
-    let mut resp = Response::new(conn, req.id);
-    let path = resolve_script(pool, &cfg, &req);
-    let status = match path {
-        Script::Found(p) => {
-            if let Some(special) = super::specials::handle(pool, &req) {
-                resp.header_block = special.headers;
-                resp.headers_sent = true;
-                resp.write(&special.body);
-                resp.end();
-                end_request(conn, &req, 0);
-                return;
-            }
-            vm.run_main_in_request(&p)
+    // `php_request_startup`: this worker leaves the idle set (the reference's
+    // scoreboard moves an accepted child to "running" on the accept)
+    let was_idle = pool.counters.idle.fetch_sub(1, Ordering::Relaxed) > 0;
+    pool.shared.log.debug(&format!(
+        "handling {} on pool {} (idle was {})",
+        req.param_str(b"SCRIPT_NAME").unwrap_or_default(),
+        cfg.name,
+        was_idle
+    ));
+    if was_idle {
+        let active = pool.counters.active.fetch_add(1, Ordering::Relaxed) + 1;
+        let mx = pool.counters.max_active.load(Ordering::Relaxed);
+        if active > mx {
+            pool.counters.max_active.store(active, Ordering::Relaxed);
         }
+    }
+
+    if let Some(special) = super::specials::handle(pool, &cfg, &req) {
+        // `fpm_status_handle_request` sends its headers directly and skips
+        // the script, but the request still ends: same bookkeeping, no VM
+        let mut resp = Response::new(conn, req.id);
+        resp.header_block = special.headers;
+        resp.send_headers();
+        resp.write(&special.body);
+        resp.end();
+        finish_request(pool, &cfg, &req, 200, started);
+        end_request(conn, &req, 0);
+        return;
+    }
+    let mut resp = Response::new(conn, req.id);
+    let path = if is_special(&cfg, &req) {
+        // answered by `specials::handle`; SCRIPT_FILENAME is not consulted
+        Script::Found(String::new())
+    } else {
+        resolve_script(pool, &cfg, &req)
+    };
+    let status = match path {
+        Script::Found(p) => vm.run_main_in_request(&p),
         Script::NoInput(p) => {
             pool.shared.log.error(&format!(
                 "Unable to open primary script: {} (No such file or directory)",
@@ -660,17 +692,34 @@ fn handle(pool: &Pool, st: &mut WorkerState, conn: &mut Conn, req: FpmRequest) {
 
     // worker stderr: the FCGI_STDERR stream, or the log when the pool catches
     // its workers' output (`catch_workers_output`)
+    // worker stderr: the child's own log lines. `catch_workers_output` sends
+    // them through the master's decorator, otherwise they go to the process
+    // stderr (the reference's worker keeps its stderr).
     let err = php_engine::Vm::take_stderr();
     if !err.is_empty() {
         if cfg.catch_workers_output {
             super::worker_log::emit(pool, &cfg, &err);
         } else {
-            resp.write_record(fcgi::STDERR, &err);
-            resp.flush_record();
+            std::io::stderr().write_all(&err).ok();
         }
+    }
+    // FastCGI STDERR: what zlog's external logger forwarded during the request
+    let fcgi_err = std::mem::take(&mut vm.fpm_fcgi_stderr);
+    if !fcgi_err.is_empty() && vm.ini_on(b"fastcgi.logging") {
+        resp.write_record(fcgi::STDERR, &fcgi_err);
+        resp.flush_record();
     }
     let took = super::now() - started;
     write_access_log(pool, &cfg, &req, vm.response_code, took);
+    finish_request(pool, &cfg, &req, vm.response_code, started);
+    end_request(conn, &req, status);
+}
+
+/// `fpm_request_end` + `fpm_log_write(NULL)`: the request is over, so the
+/// worker goes back to the idle set and the access log gets its line.
+fn finish_request(pool: &Pool, cfg: &PoolConfig, req: &FpmRequest, code: i64, started: i64) {
+    let took = super::now() - started;
+    write_access_log(pool, cfg, req, code, took);
     if cfg.request_slowlog_timeout > 0 && took >= cfg.request_slowlog_timeout {
         pool.counters.slow_requests.fetch_add(1, Ordering::Relaxed);
     }
@@ -680,7 +729,9 @@ fn handle(pool: &Pool, st: &mut WorkerState, conn: &mut Conn, req: FpmRequest) {
         pool.counters.max_active.store(active, Ordering::Relaxed);
     }
     pool.counters.idle.fetch_add(1, Ordering::Relaxed);
-    end_request(conn, &req, status);
+    pool.counters
+        .rss_peak
+        .fetch_max(pool.counters.rss_kb(), Ordering::Relaxed);
 }
 
 /// `sapi_cgi_send_headers` into the response's header block.
@@ -745,6 +796,11 @@ fn request_info(pool: &Pool, req: &FpmRequest) -> ServerRequest {
     push_server(&mut server, b"GATEWAY_INTERFACE", b"FastCGI/1.0");
     if req.param(b"SERVER_SOFTWARE").is_none() {
         push_server(&mut server, b"SERVER_SOFTWARE", b"php-fpm");
+    }
+    // `init_request_info` takes `request_uri` from SCRIPT_NAME, not from
+    // REQUEST_URI, and the status/ping pages are matched against it
+    if let Some(sn) = req.param(b"SCRIPT_NAME") {
+        push_server(&mut server, b"REQUEST_URI", sn);
     }
     if let Some(sf) = req.param(b"SCRIPT_FILENAME") {
         push_server(&mut server, b"SCRIPT_FILENAME", sf);
@@ -843,6 +899,26 @@ enum Script {
     NoInput(String),
     Denied,
     NotFound,
+}
+
+/// `memcpy` of the cookie header for `$_COOKIE` and `$_REQUEST` ordering.
+#[allow(dead_code)]
+fn cookie_value<'a>(req: &'a FpmRequest) -> Option<&'a [u8]> {
+    req.param(b"HTTP_COOKIE")
+}
+/// The status and ping pages are answered before the script lookup, exactly
+/// like `fpm_main.c` calls `fpm_status_handle_request` first — the reference
+/// never stats SCRIPT_FILENAME for them.
+pub fn is_special(cfg: &PoolConfig, req: &FpmRequest) -> bool {
+    let uri = req
+        .param(b"SCRIPT_NAME")
+        .or_else(|| req.param(b"REQUEST_URI"))
+        .unwrap_or_default();
+    let path = uri.split(|&c| c == b'?').next().unwrap_or_default();
+    cfg.pm_status_path
+        .as_ref()
+        .is_some_and(|s| path == s.as_bytes())
+        || cfg.ping_path.as_ref().is_some_and(|s| path == s.as_bytes())
 }
 
 /// `init_request_info`'s SCRIPT_FILENAME resolution plus
@@ -971,6 +1047,24 @@ pub struct Counters {
     pub idle: AtomicI64,
     pub active: AtomicI64,
     pub shutdown: AtomicBool,
+    /// `memory peak`, in KB (the reference reports the child's RSS peak)
+    pub rss_peak: AtomicI64,
+}
+
+impl Counters {
+    /// This process's resident set size, in KB, from `ps`-free sources: the
+    /// reference tracks the children's peak; one process serves every worker
+    /// here, so its own peak is the closest observable value.
+    pub fn rss_kb(&self) -> i64 {
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+        // Linux reports KiB, macOS and the BSDs bytes
+        if cfg!(target_os = "linux") {
+            usage.ru_maxrss as i64
+        } else {
+            usage.ru_maxrss as i64 / 1024
+        }
+    }
 }
 
 /// A worker thread's bookkeeping, for the process manager and status page.
@@ -986,7 +1080,10 @@ pub fn desired_workers(cfg: &PoolConfig, idle: i64, active: i64) -> i64 {
     use super::conf::Pm;
     match cfg.pm {
         Some(Pm::Static) => cfg.pm_max_children,
-        Some(Pm::Ondemand) => (idle + active).min(cfg.pm_max_children),
+        // the reference's master watches the ondemand listener and forks on
+        // connection; here one thread must already be waiting to accept it,
+        // and it retires again after `pm.process_idle_timeout`
+        Some(Pm::Ondemand) => (idle + active).max(1).min(cfg.pm_max_children),
         Some(Pm::Dynamic) => {
             let mut n = idle + active;
             if idle > cfg.pm_max_spare_servers {

@@ -153,7 +153,26 @@ fn error_log(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             return Zval::Bool(false);
         }
         // case 1 (mail) has no implementation; the default goes to the log
-        _ => vm.log_err(&m),
+        _ => {
+            if vm.sapi_name == "fpm-fcgi" {
+                // `sapi_cgi_log_message` (cgi_main.c:756) hands the message to
+                // `zlog_msg(ZLOG_NOTICE, "PHP message: ", ...)`, which does two
+                // things in the reference: it writes the child's own log line
+                // to its stderr (catch_workers_output reads that, with the
+                // level prefix), and the external logger forwards the bare
+                // `PHP message: ...` text to FCGI_STDERR.
+                let mut line = b"PHP message: ".to_vec();
+                line.extend_from_slice(&m);
+                vm.fpm_fcgi_stderr.extend_from_slice(&line);
+                vm.fpm_fcgi_stderr.push(b'\n');
+                let mut child = b"NOTICE: ".to_vec();
+                child.extend_from_slice(&line);
+                child.push(b'\n');
+                crate::vm::output::stderr_write(&child);
+            } else {
+                vm.log_err(&m)
+            }
+        }
     }
     Zval::Bool(true)
 }

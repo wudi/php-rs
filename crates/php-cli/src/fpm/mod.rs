@@ -18,7 +18,7 @@ pub mod worker_log;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use logger::Log;
 use server::{Conn, Counters, Listener, Pool, Shared, WorkerState};
@@ -48,10 +48,15 @@ pub fn now() -> i64 {
         .unwrap_or(0)
 }
 
-/// `php_format_date(fmt, ts, 1)` in the process timezone (before any request
-/// runs, that is UTC: `date.timezone` comes from the ini).
+/// `php_format_date(fmt, ts, 0)` / `zlog_print_time` in system local time.
+/// The master runs before any `Vm`, so it cannot consult `date.timezone`; the
+/// reference's FPM log and status page use the process's local zone too.
 pub fn local_time(fmt: &[u8], ts: i64) -> Vec<u8> {
-    php_engine::builtins::datetime::format_local_public(fmt, ts)
+    php_engine::builtins::datetime::format_zoned(
+        fmt,
+        ts,
+        php_engine::builtins::datetime::Zone::Local,
+    )
 }
 
 /// `strerror`-style name for a status code, for `Status: N Reason`.
@@ -478,7 +483,7 @@ impl Master {
             line.push_str(&format!(", \"{}\"", a));
         }
         line.push_str("})");
-        self.log.debug(&line);
+        self.log.notice(&line);
         for (p, pc) in self.pools.iter().zip(self.cfg.pools.iter()) {
             let _ = p;
             self.log.notice(&format!(
@@ -559,28 +564,43 @@ fn spawn(pool_index: usize, pool: &Arc<Pool>) -> Kid {
 fn worker_loop(pool: Arc<Pool>, stop: Arc<AtomicBool>) {
     let mut st = WorkerState::default();
     let mut conn: Option<Conn> = None;
-    pool.counters.idle.fetch_add(1, Ordering::Relaxed);
+    // when this worker last found the listener empty, for ondemand retirement
+    let mut idle_since: Option<Instant> = None;
+    // Every worker polls the shared listener, so one connection wakes them
+    // all; the non-blocking accept makes the losers poll again instead of
+    // blocking behind the winner.
+    let listener = pool.listener.clone();
+    let counters = pool.counters.clone();
+    counters.idle.fetch_add(1, Ordering::Relaxed);
+    counters
+        .rss_peak
+        .fetch_max(counters.rss_kb(), Ordering::Relaxed);
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
         }
         if conn.is_none() {
-            // ondemand pools spawn on connection; a stray worker with nothing
-            // to do retires after `pm.process_idle_timeout`
-            let timeout = if pool.cfg().pm == Some(conf::Pm::Ondemand) {
-                (pool.cfg().pm_process_idle_timeout.max(1) * 1000).min(i32::MAX as i64) as i32
-            } else {
-                200
-            };
-            match pool.listener.accept(timeout) {
+            // ondemand pools serve on demand: a worker with nothing to do
+            // retires after `pm.process_idle_timeout`. The reference's master
+            // forks on a connection; here a thread waits on the listener, and
+            // polls in 200 ms slices so a shutdown never waits a whole
+            // timeout for it.
+            match server::accept_shared(&listener, 200) {
                 Some(c) => {
                     pool.shared.log.debug("accepted a connection");
                     conn = Some(c);
                     st.reader = fcgi::Reader::default();
+                    idle_since = None;
                 }
                 None => {
-                    if pool.cfg().pm == Some(conf::Pm::Ondemand) {
-                        break;
+                    let cfg = pool.cfg();
+                    if cfg.pm == Some(conf::Pm::Ondemand) {
+                        let now = Instant::now();
+                        let since = *idle_since.get_or_insert(now);
+                        let limit = Duration::from_secs(cfg.pm_process_idle_timeout.max(1) as u64);
+                        if now.duration_since(since) >= limit {
+                            break;
+                        }
                     }
                     continue;
                 }

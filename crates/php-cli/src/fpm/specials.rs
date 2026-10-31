@@ -2,6 +2,7 @@
 //! which needs a live view of the pool.
 
 use super::server::{FpmRequest, Pool};
+use std::sync::atomic::Ordering;
 
 pub struct Special {
     pub headers: Vec<u8>,
@@ -10,34 +11,79 @@ pub struct Special {
 
 const NO_CACHE: &str = "Expires: Thu, 01 Jan 1970 00:00:00 GMT\r\nCache-Control: no-cache, no-store, must-revalidate, max-age=0\r\n";
 
+/// The header lines every response starts with: `expose_php`'s version
+/// header, then the page's own.
+fn header_block(expose_php: bool, content_type: &str) -> Vec<u8> {
+    let mut h = Vec::new();
+    if expose_php {
+        h.extend_from_slice(
+            format!(
+                "X-Powered-By: PHP/{}\r\n",
+                php_engine::builtins::constants::PHP_VERSION
+            )
+            .as_bytes(),
+        );
+    }
+    h.extend_from_slice(NO_CACHE.as_bytes());
+    // `sapi_add_header` applies the default charset, and FPM's status page is
+    // sent through it, hence the `;charset=` with no space
+    let ct = if content_type.starts_with("text/") && !content_type.contains("charset=") {
+        format!("{content_type};charset=UTF-8")
+    } else {
+        content_type.to_string()
+    };
+    h.extend_from_slice(format!("Content-type: {ct}\r\n").as_bytes());
+    h
+}
+
 /// `fpm_status_handle_request`: the status path, then the ping path. The
 /// request is handled only when `REQUEST_METHOD` is present, which
-/// `fpm_main.c` checks before calling this.
-pub fn handle(pool: &Pool, req: &FpmRequest) -> Option<Special> {
-    let uri = req.param(b"REQUEST_URI").unwrap_or_default();
+/// `fpm_main.c` checks before calling this. Both pages are matched against
+/// `SG(request_info).request_uri`, which the CGI layer leaves as
+/// `SCRIPT_NAME`'s value from the params (see `server::request_info`).
+///
+/// `page_pool` is where the counters come from: `pm.status_listen`'s derived
+/// pool shows its parent's (`wp->shared`) numbers.
+pub fn handle(
+    page_pool: &Pool,
+    cfg: &super::conf::PoolConfig,
+    req: &FpmRequest,
+) -> Option<Special> {
+    let uri = req
+        .param(b"SCRIPT_NAME")
+        .or_else(|| req.param(b"REQUEST_URI"))
+        .unwrap_or_default();
     let path = uri.split(|&c| c == b'?').next().unwrap_or_default();
-    if let Some(sp) = &pool.cfg().pm_status_path
+    let expose = cfg
+        .php_admin_values
+        .iter()
+        .chain(cfg.php_values.iter())
+        .any(|kv| {
+            kv.key.eq_ignore_ascii_case("expose_php")
+                && matches!(kv.value.as_str(), "1" | "on" | "On" | "yes")
+        })
+        || !cfg
+            .php_admin_values
+            .iter()
+            .chain(cfg.php_values.iter())
+            .any(|kv| kv.key.eq_ignore_ascii_case("expose_php"));
+    if let Some(sp) = &cfg.pm_status_path
         && path == sp.as_bytes()
     {
         let query = req.param(b"QUERY_STRING").unwrap_or_default();
-        let body = page(pool, query);
-        let ct = content_type(query);
-        let mut headers = NO_CACHE.as_bytes().to_vec();
-        headers.extend_from_slice(format!("Content-type: {ct}\r\n").as_bytes());
+        let body = page(page_pool, cfg, query);
+        let headers = header_block(expose, content_type(query));
         return Some(Special { headers, body });
     }
-    if let Some(pp) = &pool.cfg().ping_path
+    if let Some(pp) = &cfg.ping_path
         && path == pp.as_bytes()
     {
-        let body = pool
-            .config
+        let body = cfg
             .ping_response
             .clone()
             .unwrap_or_else(|| "pong".to_string());
-        let mut headers = NO_CACHE.as_bytes().to_vec();
-        headers.extend_from_slice(b"Content-type: text/plain\r\n");
         return Some(Special {
-            headers,
+            headers: header_block(expose, "text/plain"),
             body: body.into_bytes(),
         });
     }
@@ -58,9 +104,9 @@ pub fn content_type(query: &[u8]) -> &'static str {
 /// `fpm_status_build` without the process table. `full` lists the worker
 /// threads the pool currently runs, one per `pm.max_children` slot the way
 /// the reference lists its children.
-pub fn page(pool: &Pool, query: &[u8]) -> Vec<u8> {
+pub fn page(pool: &Pool, cfg: &super::conf::PoolConfig, query: &[u8]) -> Vec<u8> {
     let s = pool.status();
-    let pm = pool.config.pm.map(|p| p.name()).unwrap_or("static");
+    let pm = cfg.pm.map(|p| p.name()).unwrap_or("static");
     let start = pool.started;
     let since = super::now() - start;
     let total = s.idle + s.active;
@@ -68,7 +114,7 @@ pub fn page(pool: &Pool, query: &[u8]) -> Vec<u8> {
     match query {
         b"json" => {
             let mut o = String::from("{\"pool\":\"");
-            o.push_str(&json_escape(&pool.cfg().name));
+            o.push_str(&json_escape(&cfg.name));
             o.push_str(&format!("\",\"process manager\":\"{}\"", pm));
             o.push_str(&format!(",\"start time\":{}", start));
             o.push_str(&format!(",\"start since\":{}", since));
@@ -85,6 +131,10 @@ pub fn page(pool: &Pool, query: &[u8]) -> Vec<u8> {
                 s.max_children_reached
             ));
             o.push_str(&format!(",\"slow requests\":{}", s.slow_requests));
+            o.push_str(&format!(
+                ",\"memory peak\":{}",
+                pool.counters.rss_peak.load(Ordering::Relaxed)
+            ));
             if !full {
                 o.push('}');
                 return o.into_bytes();
@@ -102,7 +152,7 @@ pub fn page(pool: &Pool, query: &[u8]) -> Vec<u8> {
         }
         b"xml" => {
             let mut o = String::from("<?xml version=\"1.0\" ?>\n<status>\n");
-            field_xml(&mut o, "pool", &pool.cfg().name);
+            field_xml(&mut o, "pool", &cfg.name);
             field_xml(&mut o, "process-manager", pm);
             field_xml(&mut o, "start-time", &start.to_string());
             field_xml(&mut o, "start-since", &since.to_string());
@@ -124,6 +174,11 @@ pub fn page(pool: &Pool, query: &[u8]) -> Vec<u8> {
                 &s.max_children_reached.to_string(),
             );
             field_xml(&mut o, "slow-requests", &s.slow_requests.to_string());
+            field_xml(
+                &mut o,
+                "memory-peak",
+                &pool.counters.rss_peak.load(Ordering::Relaxed).to_string(),
+            );
             o.push_str("</status>");
             o.into_bytes()
         }
@@ -131,7 +186,7 @@ pub fn page(pool: &Pool, query: &[u8]) -> Vec<u8> {
             let mut o = String::from(
                 "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Strict//EN\" \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd\">\n<html xmlns=\"http://www.w3.org/1999/xhtml\" xml:lang=\"en\" lang=\"en\">\n<head><title>PHP-FPM Status Page</title></head>\n<body>\n<table>\n",
             );
-            field_html(&mut o, "pool", &pool.cfg().name);
+            field_html(&mut o, "pool", &cfg.name);
             field_html(&mut o, "process manager", pm);
             field_html(&mut o, "start time", &format_start_time(start));
             field_html(&mut o, "start since", &since.to_string());
@@ -153,13 +208,18 @@ pub fn page(pool: &Pool, query: &[u8]) -> Vec<u8> {
                 &s.max_children_reached.to_string(),
             );
             field_html(&mut o, "slow requests", &s.slow_requests.to_string());
-            o.push_str("\n</table>\n</body></html>");
+            field_html(
+                &mut o,
+                "memory peak",
+                &pool.counters.rss_peak.load(Ordering::Relaxed).to_string(),
+            );
+            o.push_str("</table>\n</body></html>");
             o.into_bytes()
         }
-        b"openmetrics" => openmetrics(pool),
+        b"openmetrics" => openmetrics(pool, cfg),
         _ => {
             let mut o = String::new();
-            field_plain(&mut o, "pool", &pool.cfg().name);
+            field_plain(&mut o, "pool", &cfg.name);
             field_plain(&mut o, "process manager", pm);
             field_plain(&mut o, "start time", &format_start_time(start));
             field_plain(&mut o, "start since", &since.to_string());
@@ -181,19 +241,40 @@ pub fn page(pool: &Pool, query: &[u8]) -> Vec<u8> {
                 &s.max_children_reached.to_string(),
             );
             field_plain(&mut o, "slow requests", &s.slow_requests.to_string());
+            field_plain(
+                &mut o,
+                "memory peak",
+                &pool.counters.rss_peak.load(Ordering::Relaxed).to_string(),
+            );
             o.into_bytes()
         }
     }
 }
 
+/// `fpm_socket_get_listening_queue` (fpm_sockets.c): the socket's backlog. The
+/// reference reports 0 when `getsockopt` fails, which is what this build does
+/// when the kernel cannot report it.
 fn listen_queue_len(pool: &Pool) -> i64 {
-    // the kernel's backlog is not readable portably; the reference reports
-    // `listen.backlog`
-    if pool.cfg().listen_backlog < 0 {
-        511
+    let fd = pool.listener.raw_fd_public();
+    let mut len: libc::c_int = 0;
+    let mut l: libc::socklen_t = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SO_ACCEPTCONN's value is 1 on macOS and 30 on Linux; the level is
+    // SOL_SOCKET on both and the reference asks for this option by name
+    let opt = if cfg!(target_os = "linux") {
+        30
     } else {
-        pool.cfg().listen_backlog
-    }
+        0x1022
+    };
+    let r = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            opt,
+            &mut len as *mut libc::c_int as *mut libc::c_void,
+            &mut l,
+        )
+    };
+    if r < 0 { 0 } else { len as i64 }
 }
 
 fn field_plain(o: &mut String, name: &str, v: &str) {
@@ -326,15 +407,15 @@ fn process_rows(pool: &Pool) -> Vec<Row> {
         .collect()
 }
 
-fn openmetrics(pool: &Pool) -> Vec<u8> {
+fn openmetrics(pool: &Pool, cfg: &super::conf::PoolConfig) -> Vec<u8> {
     let s = pool.status();
-    let pm = pool.cfg().pm.map(|p| p.name()).unwrap_or("static");
+    let pm = cfg.pm.map(|p| p.name()).unwrap_or("static");
     let since = super::now() - pool.started;
     let total = s.idle + s.active;
     let mut o = String::new();
     o.push_str(&format!(
         "# HELP phpfpm_up Could pool {} using a {} PM on PHP-FPM be reached?\n# TYPE phpfpm_up gauge\nphpfpm_up 1\n",
-        pool.cfg().name, pm
+        cfg.name, pm
     ));
     let mut metric = |name: &str, help: &str, ty: &str, v: String| {
         o.push_str(&format!(
@@ -407,6 +488,13 @@ fn openmetrics(pool: &Pool) -> Vec<u8> {
         "counter",
         s.slow_requests.to_string(),
     );
-    o.push_str("# EOF\n");
+    metric(
+        "memory_peak",
+        "The memory usage peak since FPM has started.",
+        "gauge",
+        pool.counters.rss_peak.load(Ordering::Relaxed).to_string(),
+    );
+    // the reference's openmetrics body ends at `# EOF` with no trailing newline
+    o.push_str("# EOF");
     o.into_bytes()
 }

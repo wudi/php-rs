@@ -3921,6 +3921,56 @@ pub fn format_gmt(fmt: &[u8], ts: i64) -> Vec<u8> {
 
 /// `php_format_date(fmt, ts, 1)` in the process timezone: the FPM log needs
 /// local time and cannot pass its own `tz` before a `Vm` exists.
+/// `format_local_public` with the zone chosen by the caller: the FPM master
+/// logs before a `Vm` exists, and its timestamps are system local time.
+pub enum Zone {
+    Utc,
+    Local,
+    Named(&'static [u8]),
+}
+
+/// `tzset()`'s answer: the zone the process runs in (`/etc/localtime` on a
+/// host without `TZ`), which is what `zlog_print_time`'s `localtime_r` uses.
+fn system_timezone() -> Vec<u8> {
+    if let Ok(tz) = std::env::var("TZ") {
+        if let Some(name) = tz.strip_prefix(':') {
+            return name.as_bytes().to_vec();
+        }
+        if !tz.is_empty() {
+            return tz.into_bytes();
+        }
+    }
+    if let Ok(link) = std::fs::read_link("/etc/localtime")
+        && let Some(s) = link.to_str()
+        && let Some((_, name)) = s.split_once("zoneinfo/")
+    {
+        return name.as_bytes().to_vec();
+    }
+    b"UTC".to_vec()
+}
+
+pub fn format_zoned(fmt: &[u8], ts: i64, zone: Zone) -> Vec<u8> {
+    match zone {
+        Zone::Utc => {
+            let t = TimeBox::new();
+            unsafe { tl::timelib_unixtime2gmt(t.0, ts) };
+            date_format(fmt, t.t(), false)
+        }
+        Zone::Local => {
+            // a name the database does not know leaves no offset; PHP treats
+            // an unknown default zone as UTC, and so does localtime_r with an
+            // unresolvable TZ
+            let name = system_timezone();
+            if !tz_valid(&name) {
+                return format_zoned(fmt, ts, Zone::Utc);
+            }
+            format_local(fmt, ts, &name)
+        }
+        Zone::Named(tz) => format_local(fmt, ts, tz),
+    }
+}
+
+/// `format_local_public` with the zone chosen by the caller.
 pub fn format_local_public(fmt: &[u8], ts: i64) -> Vec<u8> {
     format_local(fmt, ts, b"UTC")
 }

@@ -106,6 +106,8 @@ pub struct PoolConfig {
     pub pm_process_idle_timeout: i64,
     pub pm_max_requests: i64,
     pub pm_status_path: Option<String>,
+    /// `pm.status_listen`: a second, status-only pool in the reference
+    pub pm_status_listen: Option<String>,
     pub ping_path: Option<String>,
     pub ping_response: Option<String>,
     pub access_log: Option<String>,
@@ -155,6 +157,7 @@ impl PoolConfig {
             pm_process_idle_timeout: 10,
             pm_max_requests: 0,
             pm_status_path: None,
+            pm_status_listen: None,
             ping_path: None,
             ping_response: None,
             access_log: None,
@@ -510,11 +513,7 @@ impl Parser {
             }
             "pm.max_requests" => self.cfg.pools[i].pm_max_requests = self.set_integer(name, v)?,
             "pm.status_path" => s!(pm_status_path),
-            "pm.status_listen" => {
-                // implemented as a second pool in the reference; the dump skips
-                // it. Keep the string so `-tt` matches.
-                self.set_string(name, v)?;
-            }
+            "pm.status_listen" => self.cfg.pools[i].pm_status_listen = self.set_string(name, v)?,
             "ping.path" => s!(ping_path),
             "ping.response" => s!(ping_response),
             "access.log" => s!(access_log),
@@ -1431,6 +1430,34 @@ fn post_process(
             }
         }
     }
+    // `fpm_worker_pool_shared_status_alloc`: `pm.status_listen` becomes a
+    // second pool named `<pool>_status`, ondemand with 2 children, serving
+    // only the parent's status and ping paths. It is not dumped by `-tt`.
+    let mut shared: Vec<PoolConfig> = Vec::new();
+    for c in &p.cfg.pools {
+        let Some(listen) = c.pm_status_listen.clone() else {
+            continue;
+        };
+        let mut s = PoolConfig::new(&format!("{}_status", c.name));
+        s.listen = Some(listen);
+        s.pm = Some(Pm::Ondemand);
+        s.pm_max_children = 2;
+        s.pm_status_path = Some(c.pm_status_path.clone().unwrap_or_else(|| "/".to_string()));
+        s.ping_path = c.ping_path.clone();
+        s.ping_response = c.ping_response.clone();
+        s.user = c.user.clone();
+        s.group = c.group.clone();
+        s.php_values = c.php_values.clone();
+        s.php_admin_values = c.php_admin_values.clone();
+        s.security_limit_extensions = c.security_limit_extensions.clone();
+        shared.push(s);
+    }
+    for c in &p.cfg.pools {
+        if c.pm_status_path.is_none() && c.pm_status_listen.is_some() {
+            // the copy above took "/" already; nothing more to do here
+        }
+    }
+    p.cfg.pools.extend(shared);
     errors
 }
 
@@ -1516,7 +1543,7 @@ pub fn dump(cfg: &Config, log_level: i32) -> String {
         );
         let _ = writeln!(o, "\tpm.max_requests = {}", c.pm_max_requests);
         let _ = writeln!(o, "\tpm.status_path = {}", und(&c.pm_status_path));
-        let _ = writeln!(o, "\tpm.status_listen = undefined");
+        let _ = writeln!(o, "\tpm.status_listen = {}", und(&c.pm_status_listen));
         let _ = writeln!(o, "\tping.path = {}", und(&c.ping_path));
         let _ = writeln!(o, "\tping.response = {}", und(&c.ping_response));
         let _ = writeln!(o, "\taccess.log = {}", und(&c.access_log));

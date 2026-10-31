@@ -316,6 +316,9 @@ pub struct Vm {
     pub sapi_finished_output: Option<Vec<u8>>,
     /// `fpm_get_status()`'s pool counters, filled by the FPM worker
     pub fpm_status: Option<Vec<(String, Zval)>>,
+    /// FastCGI's `FCGI_STDERR` bytes the request produced directly (zlog's
+    /// external logger in the reference), separate from the child's stderr
+    pub fpm_fcgi_stderr: Vec<u8>,
     /// `OG(flags) & PHP_OUTPUT_ACTIVATED`: module-startup writes go straight to
     /// stdout without sending headers, so they do not set `headers_sent`
     pub output_activated: bool,
@@ -513,6 +516,7 @@ impl Vm {
             sapi_finished: false,
             sapi_finished_output: None,
             fpm_status: None,
+            fpm_fcgi_stderr: Vec::new(),
             output_activated: false,
             headers: Vec::new(),
             response_code: 0,

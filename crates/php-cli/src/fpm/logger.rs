@@ -174,6 +174,25 @@ impl Log {
         let _ = std::io::stderr().write_all(line.as_bytes());
     }
 
+    /// A line the worker wrote to its own stderr, passed through verbatim:
+    /// `zlog_stream_set_decorating(0)` clears `prefix_buffer`, so the master
+    /// writes the child's bytes with no time, level or pool prefix.
+    pub fn raw(&self, line: &str) {
+        let to_file = self.write_to_file() && self.file_is_open();
+        let mut out = String::with_capacity(line.len() + 1);
+        out.push_str(line);
+        out.push('\n');
+        if to_file {
+            if let Ok(mut s) = self.sink.lock()
+                && let Some(f) = &mut s.file
+            {
+                let _ = f.write_all(out.as_bytes());
+            }
+            return;
+        }
+        let _ = std::io::stderr().write_all(out.as_bytes());
+    }
+
     fn file_is_open(&self) -> bool {
         self.sink.lock().map(|s| s.file.is_some()).unwrap_or(false)
     }

@@ -16,7 +16,18 @@ use super::server::Pool;
 
 pub fn emit(pool: &Pool, cfg: &super::conf::PoolConfig, err: &[u8]) {
     let pid = std::process::id();
-    let decorate = cfg.decorate_workers_output;
+    if !cfg.decorate_workers_output {
+        // `zlog_stream_set_decorating(0)`: the worker's stderr passes through
+        // as it is, one finished stream per line
+        for line in err.split_inclusive(|&b| b == b'\n') {
+            let text = String::from_utf8_lossy(line);
+            let text = text.strip_suffix('\n').unwrap_or(&text);
+            if !text.is_empty() {
+                pool.shared.log.raw(text);
+            }
+        }
+        return;
+    }
     let mut lines: Vec<&[u8]> = err.split_inclusive(|&b| b == b'\n').collect();
     let ends_nl = err.ends_with(b"\n");
     if ends_nl {
@@ -26,22 +37,17 @@ pub fn emit(pool: &Pool, cfg: &super::conf::PoolConfig, err: &[u8]) {
     for (i, line) in lines.iter().enumerate() {
         let text = String::from_utf8_lossy(line);
         let text = text.strip_suffix('\n').unwrap_or(&text);
-        let mut msg = String::new();
-        if decorate {
-            msg.push_str(&format!(
-                "[pool {}] child {} said into stderr: \"{}\"",
-                cfg.name, pid, text
-            ));
-            if i == last && !ends_nl {
-                msg.push_str(", pipe is closed");
-            }
-        } else {
-            msg.push_str(text);
+        let mut msg = format!(
+            "[pool {}] child {} said into stderr: \"{}\"",
+            cfg.name, pid, text
+        );
+        if i == last && !ends_nl {
+            msg.push_str(", pipe is closed");
         }
         pool.shared.log.log(level::WARNING, &msg);
     }
     // nothing to log, but the pipe closed: the reference's empty-stream case
-    if lines.is_empty() && decorate && !ends_nl {
+    if lines.is_empty() && !ends_nl {
         pool.shared.log.log(
             level::WARNING,
             &format!(

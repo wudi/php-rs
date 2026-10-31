@@ -1337,6 +1337,8 @@ impl Stream {
             StreamData::File(f) => f.flush().is_ok(),
             StreamData::PipeWrite(p) => p.flush().is_ok(),
             StreamData::Duplex(f) => f.flush().is_ok(),
+            // php_sockop_flush: a socket is unbuffered, so it always succeeds
+            StreamData::Net(_) => true,
             StreamData::Popen { file, .. } => file.flush().is_ok(),
             StreamData::Stdout | StreamData::Stderr => true,
             StreamData::Memory { spill, .. } => match spill {

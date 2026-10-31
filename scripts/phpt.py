@@ -338,8 +338,10 @@ def _check_locked(secs, path, d, timeout, verbose):
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
         _write(test_file, secs[b"FILE"])
-        # the reference sees its own binary; php-rs only when `-p` named one
-        env = env_for(secs, d)
+        # With `-p`, each side sees its own interpreter in TEST_PHP_EXECUTABLE
+        # so support files can find the matching php-fpm (`<dir>/../sbin`).
+        # Without it, neither side gets the variable (the historical setup).
+        env = env_for(secs, d, REF if BIN_INTERPRETER else None)
         bin_env = env_for(secs, d, BIN_INTERPRETER)
         if b"SKIPIF" in secs:
             _write(skip_file, secs[b"SKIPIF"])
