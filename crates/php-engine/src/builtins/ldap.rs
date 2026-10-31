@@ -32,7 +32,8 @@ pub const VERSION: &str = crate::builtins::constants::PHP_VERSION;
 
 type BerElement = c_void;
 type LDAPControl = c_void;
-type BerVarray = *mut *mut Berval;
+/// `typedef BerValue *BerVarray` (lber.h:217): an array of structs, not of pointers.
+type BerVarray = *mut Berval;
 
 /// `LDAP_PORT` (ldap.h:99).
 const LDAP_PORT: i64 = 389;
@@ -3036,53 +3037,47 @@ unsafe fn ctl_value_mut(ctrl: *mut LDAPControl) -> *mut Berval {
 /// The pre-read/post-read control's `{m{ {m [W]} }}` walk (ldap.c:349): the
 /// DN, then one `attribute => [values]` entry per attribute.
 unsafe fn read_attr_sequence(ber: *mut BerElement) -> Zval {
-    let mut dn: *mut Berval = ptr::null_mut();
-    let r0 = unsafe { ber_scanf(ber, c"{m{".as_ptr(), &mut dn) };
-    if r0 == -1 {
+    // "m" fills a `struct berval` the caller owns and allocates bv_val itself
+    let mut dn = Berval {
+        bv_len: 0,
+        bv_val: ptr::null_mut(),
+    };
+    if unsafe { ber_scanf(ber, c"{m{".as_ptr(), &mut dn) } == -1 {
         return Zval::Null;
     }
     let mut value = ZArray::new();
     value.set(
         Key::Str(ZStr::from("dn")),
-        Zval::Str(unsafe { berval_str(dn) }),
+        Zval::Str(unsafe { berval_str(&dn) }),
     );
-    if !dn.is_null() {
-        unsafe { ber_memfree(dn as *mut c_void) };
-    }
     loop {
-        // "m" writes a `struct berval *`, not a berval: it allocates
-        let mut name: *mut Berval = ptr::null_mut();
-        let r1 = unsafe { ber_scanf(ber, c"{m".as_ptr(), &mut name) };
-        if r1 == -1 {
+        let mut name = Berval {
+            bv_len: 0,
+            bv_val: ptr::null_mut(),
+        };
+        if unsafe { ber_scanf(ber, c"{m".as_ptr(), &mut name) } == -1 {
             break;
         }
         let mut vals: BerVarray = ptr::null_mut();
-        let r2 = unsafe { ber_scanf(ber, c"[W]".as_ptr(), &mut vals) };
-        if r2 == -1 || vals.is_null() {
-            if !name.is_null() {
-                unsafe { ber_memfree(name as *mut c_void) };
-            }
+        if unsafe { ber_scanf(ber, c"[W]".as_ptr(), &mut vals) } == -1 || vals.is_null() {
             break;
         }
         let mut tmp = ZArray::new();
         let mut i = 0;
         loop {
-            let bv = unsafe { *vals.add(i) };
-            if bv.is_null() || unsafe { (*bv).bv_val.is_null() } {
+            // `vals[i].bv_val != NULL` terminates the array (ldap.c:358)
+            let bv = unsafe { vals.add(i) };
+            if unsafe { (*bv).bv_val.is_null() } {
                 break;
             }
             tmp.push(Zval::Str(unsafe { berval_str(bv) }));
             i += 1;
         }
-        let key = unsafe { (*name).bv_val };
-        if !key.is_null() {
-            let key = unsafe { CStr::from_ptr(key).to_bytes().to_vec() };
+        if !name.bv_val.is_null() {
+            let key = unsafe { CStr::from_ptr(name.bv_val).to_bytes().to_vec() };
             value.set(Key::Str(ZStr::from(key)), Zval::arr(tmp));
         }
-        unsafe {
-            ber_bvarray_free(vals);
-            ber_memfree(name as *mut c_void);
-        }
+        unsafe { ber_bvarray_free(vals) };
     }
     Zval::arr(value)
 }
