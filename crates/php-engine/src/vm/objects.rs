@@ -2198,6 +2198,13 @@ impl Vm {
             ));
             return None;
         }
+        // the native state is not cloneable (a `CurlHandle` duphandles)
+        if let Some(e) = crate::builtins::curl::clone_data(self, o) {
+            let n = ZObj::new(ce.clone(), o.props.borrow().clone(), e);
+            *n.slot_flags.borrow_mut() = o.slot_flags.borrow().clone();
+            *n.dyn_props.borrow_mut() = o.dyn_props.borrow().clone();
+            return Some(n);
+        }
         if let Some(c) = ce.magic.clone.clone() {
             if c.flags & (acc::PRIVATE | acc::PROTECTED) != 0 {
                 let scope = scope.cloned();
