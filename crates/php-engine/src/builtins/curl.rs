@@ -390,9 +390,13 @@ impl CurlData {
         // the callback may re-enter curl_setopt on this same handle, which
         // borrows the detached `Easy2` again: hold only a `CurlData` pointer
         let d = self as *mut CurlData;
-        let (handle, vm) = unsafe { ((*d).handle_zval(), (*d).vm) };
+        let (handle, vm, was) = unsafe { ((*d).handle_zval(), (*d).vm, (*d).in_callback) };
         let vm = unsafe { &mut *vm };
+        // `php_curl_call_callback`: in_callback is set around the call, so
+        // curl_reset/curl_close refuse even from a destructor it runs
+        unsafe { (*d).in_callback = true };
         let ret = vm.call_value(cb, vec![handle, Zval::from(data.to_vec())]);
+        unsafe { (*d).in_callback = was };
         if vm.exception.is_some() {
             unsafe { (*d).failed = true };
             return 0;
