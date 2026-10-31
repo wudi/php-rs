@@ -614,25 +614,32 @@ impl Vm {
             {
                 flags &= !acc::VIRTUAL;
             }
-            // a child with a default value becomes backed by the parent slot
-            // (`do_inherit_property` clears VIRTUAL) unless the parent had no
-            // slot either: then VIRTUAL stays and
-            // `zend_verify_hooked_property` rejects the default
+            // `zend_verify_hooked_property`: a default value gives the
+            // property a slot, so a get-only hooked property still accepts
+            // writes to it. The parent's slot only counts when the parent
+            // itself was backed (otherwise VIRTUAL survives and the default
+            // is rejected below).
             if flags & acc::VIRTUAL != 0
                 && pd.default.is_some()
-                && parent_info.as_ref().is_none_or(|p| {
-                    p.flags & (acc::PRIVATE | acc::CHANGED) != 0 || p.default.is_none()
-                })
+                && parent_info
+                    .as_ref()
+                    .is_none_or(|p| p.flags & (acc::PRIVATE | acc::CHANGED) != 0)
             {
-                self.link_error(
-                    format!(
-                        "Cannot specify default value for virtual hooked property {}::${}",
-                        name.to_string_lossy(),
-                        pd.name.to_string_lossy()
-                    ),
-                    decl,
-                );
-                return None;
+                if parent_info.as_ref().is_some_and(|p| p.default.is_some()) {
+                    flags &= !acc::VIRTUAL;
+                } else {
+                    self.link_error(
+                        format!(
+                            "Cannot specify default value for virtual hooked property {}::${}",
+                            name.to_string_lossy(),
+                            pd.name.to_string_lossy()
+                        ),
+                        decl,
+                    );
+                    return None;
+                }
+            } else if flags & acc::VIRTUAL != 0 && pd.default.is_some() {
+                flags &= !acc::VIRTUAL;
             }
             if is_static {
                 // a fresh static cell (redeclaration separates from the parent)
