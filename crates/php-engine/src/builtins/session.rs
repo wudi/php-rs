@@ -1136,6 +1136,16 @@ fn normalize_vars(vm: &mut Vm, u: &crate::builtins::serialize::SeqUnser) {
     r.set(v);
 }
 
+/// `php_session_cancel_decode`: drop the half-decoded session.
+fn cancel_decode(vm: &mut Vm) {
+    session_destroy(vm);
+    track_init(vm);
+    warn_str(
+        vm,
+        "Failed to decode session object. Session has been destroyed",
+    );
+}
+
 /// `php_session_decode`; a failure destroys the session (`cancel_decode`).
 fn session_decode(vm: &mut Vm, data: &[u8]) -> bool {
     let ok = match vm.ext.session.serializer {
@@ -1145,14 +1155,42 @@ fn session_decode(vm: &mut Vm, data: &[u8]) -> bool {
         None => true,
     };
     if !ok {
+        cancel_decode(vm);
+        return false;
+    }
+    // `zend_catch` around the serializer (session.c:298): a bailout while the
+    // data is decoded still cancels the session and reports the warning while
+    // unwinding. With fatal_error_backtraces on, the fatal's own "Stack trace"
+    // has already printed, so php_error_cb reports this one without a location
+    // and the message carries the "Unknown" docref itself.
+    if vm.bailout && vm.ext.session.status == Status::Active {
         session_destroy(vm);
         track_init(vm);
-        warn_str(
-            vm,
-            "Failed to decode session object. Session has been destroyed",
-        );
+        let text = "Failed to decode session object. Session has been destroyed";
+        // error_at_bytes refuses to run once a bailout is in flight; Zend's
+        // handler runs during the unwind, so lift the flag for this message
+        let saved = std::mem::replace(&mut vm.bailout, false);
+        match &vm.ext.session.error_prefix {
+            Some(_) => perr(vm, crate::vm::errors::E::WARNING, text),
+            None if vm.fatal_traces() => vm.error_at_bytes(
+                crate::vm::errors::E::WARNING,
+                format!("Unknown: {text}").as_bytes(),
+                ZStr::from("Unknown"),
+                0,
+            ),
+            None => {
+                let msg = format!("{}(): {text}", vm.current_function_name());
+                vm.error_at(
+                    crate::vm::errors::E::WARNING,
+                    &msg,
+                    ZStr::from("Unknown"),
+                    0,
+                );
+            }
+        }
+        vm.bailout |= saved;
     }
-    ok
+    true
 }
 
 // =====================================================================================
