@@ -167,6 +167,31 @@ impl Vm {
         best
     }
 
+    /// The hooked-object iterator's value for one property: read_property's
+    /// result, or its reference when iterating by reference.
+    pub(crate) fn read_hooked_property_for_iter(
+        &mut self,
+        o: &ZObj,
+        info: &Rc<PropInfo>,
+        name: &ZStr,
+        by_ref: bool,
+    ) -> Option<Zval> {
+        let v = self.read_hooked_property(o, info, name, true);
+        if self.exception.is_some() {
+            return None;
+        }
+        if v.is_undef() {
+            return None;
+        }
+        if by_ref {
+            return Some(match v {
+                Zval::Ref(r) => Zval::Ref(r),
+                v => Zval::Ref(ZRef::new(v)),
+            });
+        }
+        Some(v.deref())
+    }
+
     fn guard_active(o: &ZObj, name: &[u8], kind: u8) -> bool {
         o.guards
             .borrow()
@@ -656,6 +681,19 @@ impl Vm {
                 o.props.borrow_mut()[i] = Zval::Ref(r.clone());
                 Some(r.get())
             }
+            // a hooked property has no bindable slot: read_property's value
+            // cannot be the target of the reference (`zend_execute.c:3678`)
+            PropLookup::Hooked(info) => {
+                if !self.in_property_hook(o, name, true) {
+                    let n = info.name.clone();
+                    self.read_hooked_property(o, &info, &n, false);
+                    if self.exception.is_some() {
+                        return None;
+                    }
+                }
+                self.plain_error("Cannot assign by reference to overloaded object");
+                None
+            }
             _ => {
                 if !self.check_dynamic_creation(o, name)? {
                     return None;
@@ -884,6 +922,13 @@ impl Vm {
                 if mode == FetchMode::Unset {
                     return Loc::Stop;
                 }
+                // `$o->p = &$r`: get_property_ptr_ptr gave up, and
+                // read_property's value is not an INDIRECT the reference
+                // could be bound to (`zend_execute.c:3636`)
+                if mode == FetchMode::RefAssign {
+                    self.plain_error("Cannot assign by reference to overloaded object");
+                    return Loc::Err;
+                }
                 // a `&get` hook hands back a reference; ZVAL_DEREF exposes
                 // its target so `$o->p[0] = x` writes through it
                 if let Zval::Ref(r) = v {
@@ -971,6 +1016,11 @@ impl Vm {
                     };
                     return (Loc::Ptr(p), None);
                 }
+                // a hooked property has no addressable slot: get_property_ptr_ptr
+                // gives up and read_property's value cannot be bound
+                // (`zend_execute.c:3678`). property_location already raised
+                // the error, so there is nothing left to report here.
+                PropLookup::Hooked(_) => return (Loc::Stop, None),
                 _ => {}
             }
         }

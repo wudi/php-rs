@@ -374,7 +374,9 @@ impl Vm {
         let mut out: Vec<(Key, ZStr)> = Vec::new();
         let props = o.props.borrow();
         for info in &ce.slots {
-            if props[info.slot as usize].is_undef() {
+            // a hooked property is in the iteration table even with no value:
+            // `zho_build_properties_ex` asks for `force_ptr`
+            if props[info.slot as usize].is_undef() && !info.has_hooks() {
                 continue;
             }
             let mangled = crate::vm::objects::mangle_prop_name(info);
@@ -385,6 +387,7 @@ impl Vm {
             } else if self.prop_visible(info, &ce, scope) {
                 out.push((Key::Str(mangled), info.name.clone()));
             }
+            // a shadowed private property contributes one entry per name
         }
         drop(props);
         if let Some(d) = o.dyn_props.borrow().as_ref() {
@@ -533,6 +536,45 @@ impl Vm {
                     }
                     let name = keys.get(*pos)?.clone();
                     *pos += 1;
+                    // `zho_declared_it_fetch_current`: a hooked property with
+                    // no get hook is skipped; by-reference iteration needs a
+                    // `&get` hook, and the value comes from read_property
+                    {
+                        let ce = obj.ce().clone();
+                        let slot = ce.slots.iter().find(|i| i.name == name);
+                        if let Some(info) = slot.filter(|i| i.has_hooks()) {
+                            let info = info.clone();
+                            if info.hooks[0].is_none() {
+                                continue;
+                            }
+                            if *by_ref
+                                && !info.hooks[0]
+                                    .as_ref()
+                                    .is_some_and(|g| g.flags & crate::func::acc::RETURN_REFERENCE != 0)
+                            {
+                                self.throw_error(
+                                    "Error",
+                                    format!(
+                                        "Cannot create reference to property {}::${}",
+                                        obj.class_name().c_str(),
+                                        crate::vm::objects::unmangle(name.as_bytes()).1
+                                            .iter()
+                                            .map(|&b| b as char)
+                                            .collect::<String>()
+                                    ),
+                                );
+                                return None;
+                            }
+                            let n = info.name.clone();
+                            let o = obj.clone();
+                            let v = self.read_hooked_property_for_iter(&o, &info, &n, *by_ref);
+                            if self.exception.is_some() {
+                                return None;
+                            }
+                            let Some(v) = v else { continue };
+                            return Some((Zval::Str(name), v));
+                        }
+                    }
                     // skip properties removed since the iteration started
                     let o = obj.clone();
                     let ce = o.ce().clone();

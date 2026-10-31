@@ -1492,12 +1492,15 @@ impl<'e> Compiler<'e> {
                 h.modifiers.private || (prop_flags & acc::PPP_MASK) == acc::PRIVATE;
             let abstract_hook =
                 is_interface || (prop_flags & acc::ABSTRACT != 0 && matches!(h.body, HookBody::None));
+            // `;` is legal for a hook on a class that is not yet known to be
+            // concrete; the link-time abstract check reports it instead
+            let bodyless = matches!(h.body, HookBody::None);
             if h.modifiers.is_final && hook_private {
                 self.cur_hook_prop = saved_prop;
                 return err("Property hook cannot be both final and private", hline);
             }
             if abstract_hook {
-                if !matches!(h.body, HookBody::None) {
+                if !bodyless {
                     self.cur_hook_prop = saved_prop;
                     return err("Abstract property hook cannot have body", hline);
                 }
@@ -1509,7 +1512,12 @@ impl<'e> Compiler<'e> {
                     self.cur_hook_prop = saved_prop;
                     return err("Property hook cannot be both abstract and final", hline);
                 }
-            } else if matches!(h.body, HookBody::None) {
+            } else if bodyless
+                && prop_flags & (acc::ABSTRACT | acc::VIRTUAL) == 0
+                && !is_interface
+            {
+                // a plain backed property's hook needs a body; a virtual one
+                // (`get; set;`) is the property hook form without a body
                 self.cur_hook_prop = saved_prop;
                 return err("Non-abstract property hook must have a body", hline);
             }
@@ -1663,7 +1671,17 @@ impl<'e> Compiler<'e> {
                 }
             };
             let _ = short;
-            let rt: Option<Type> = None;
+            // the get hook's declared return type is the property type, and
+            // the set hook returns void; both are needed *while* the body is
+            // compiled so its returns carry VERIFY_RETURN_TYPE
+            let rt: Option<Type> = if is_set {
+                None
+            } else {
+                ty.map(|t| Type::Named(php_ast::Name {
+                    kind: NameKind::Unqualified,
+                    text: t.to_string_plain().into_bytes(),
+                }))
+            };
             let mut promoted = Vec::new();
             let mut f = self.compile_function_body(
                 FnKind::Method,
@@ -1686,7 +1704,10 @@ impl<'e> Compiler<'e> {
                     f.params[0].ty = ty.cloned();
                 }
             } else if let Some(t) = ty {
+                // the get hook's return type is the property type, so its
+                // return value is checked against it (`zend_compile_property_hooks`)
                 f.ret_type = Some(t.clone());
+                f.flags |= acc::HAS_RETURN_TYPE;
             }
             f.flags |= modifiers_to_flags(&h.modifiers) | acc::PUBLIC;
             if matches!(h.body, HookBody::None) {
@@ -2152,9 +2173,11 @@ impl<'e> Compiler<'e> {
                             pflags |= acc::HAS_HOOKS;
                             // `zend_verify_hooked_property` runs at compile
                             // time only for a class without a parent; a child's
-                            // virtual flag may still be dropped by the parent
+                            // virtual flag may still be dropped by the parent.
+                            // abstract properties are only checked at link time.
                             if pflags & acc::VIRTUAL != 0
                                 && default.is_some()
+                                && pflags & acc::ABSTRACT == 0
                                 && !self.class_ctx.last().is_some_and(|x| x.has_parent)
                             {
                                 return err(
