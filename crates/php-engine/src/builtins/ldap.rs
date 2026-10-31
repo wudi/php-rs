@@ -2614,7 +2614,7 @@ fn controls_from_array(vm: &mut Vm, a: &ZArray, ld: *mut c_void, argno: usize) -
             );
             return None;
         };
-        let ctrl = control_from_array(vm, c, ld, argno)?;
+        let ctrl = control_from_array(vm, c, ld)?;
         out.ptrs.insert(out.ptrs.len() - 1, ctrl);
     }
     Some(out)
@@ -2654,12 +2654,7 @@ impl Drop for Encoded {
 }
 
 /// One control: "oid" (required), "iscritical", "value".
-fn control_from_array(
-    vm: &mut Vm,
-    c: &ZArray,
-    ld: *mut c_void,
-    argno: usize,
-) -> Option<*mut LDAPControl> {
+fn control_from_array(vm: &mut Vm, c: &ZArray, ld: *mut c_void) -> Option<*mut LDAPControl> {
     let oid = match c.get(&Key::Str(ZStr::from("oid"))) {
         Some(v) => vm.zval_to_bytes_silent(v),
         None => {
@@ -2671,26 +2666,37 @@ fn control_from_array(
     let iscritical = c
         .get(&Key::Str(ZStr::from("iscritical")))
         .is_some_and(truthy);
-    // The raw value bytes must outlive ldap_control_create: it copies them only
-    // with dupval, and `keep` owning them is what the C code's zend_string is.
-    #[allow(unused_assignments)]
-    let mut keep: Vec<u8> = Vec::new();
-    let mut encoded: Option<Encoded> = None;
-    let mut value: *mut Berval = ptr::null_mut();
-    if let Some(v) = c.get(&Key::Str(ZStr::from("value"))) {
-        let dv = v.deref();
-        if let Zval::Arr(arr) = &dv {
-            encoded = Some(encode_control_value(vm, &oid, arr, ld)?);
-        } else {
-            keep = vm.zval_to_bytes_silent(&dv);
-            if !keep.is_empty() {
-                value = Box::into_raw(Box::new(Berval {
-                    bv_len: keep.len() as c_ulong,
-                    bv_val: keep.as_mut_ptr() as *mut c_char,
-                }));
+    // The raw value bytes must outlive ldap_control_create, which only copies
+    // them with dupval; `keep` owning them is what the C code's zend_string is.
+    // `keep` owns the bytes the berval points at until ldap_control_create
+    // has copied them
+    let (_keep, encoded, value): (Vec<u8>, Option<Encoded>, *mut Berval) =
+        match c.get(&Key::Str(ZStr::from("value"))) {
+            Some(v) => {
+                let dv = v.deref();
+                match &dv {
+                    Zval::Arr(arr) => (
+                        Vec::new(),
+                        Some(encode_control_value(vm, &oid, arr, ld)?),
+                        ptr::null_mut(),
+                    ),
+                    _ => {
+                        let mut keep = vm.zval_to_bytes_silent(&dv);
+                        let value = if keep.is_empty() {
+                            ptr::null_mut()
+                        } else {
+                            let bv = Box::new(Berval {
+                                bv_len: keep.len() as c_ulong,
+                                bv_val: keep.as_mut_ptr() as *mut c_char,
+                            });
+                            Box::into_raw(bv)
+                        };
+                        (keep, None, value)
+                    }
+                }
             }
-        }
-    }
+            None => (Vec::new(), None, ptr::null_mut()),
+        };
     let value_ptr = match &encoded {
         Some(e) => e.berval(),
         None => value,
@@ -2719,7 +2725,6 @@ fn control_from_array(
         vm.value_error(format!("{f}(): Failed to create control"));
         return None;
     }
-    let _ = argno;
     Some(ctrl)
 }
 
