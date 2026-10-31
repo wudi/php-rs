@@ -2701,6 +2701,7 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             | b"simplexml"
             | b"xmlreader"
             | b"xmlwriter"
+            | b"tokenizer"
             | b"xsl"
             | b"phar"
             | b"ftp"
@@ -2752,6 +2753,7 @@ fn get_loaded_extensions(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             "SimpleXML",
             "xmlreader",
             "xmlwriter",
+            "tokenizer",
             "xsl",
             "ldap",
         ]

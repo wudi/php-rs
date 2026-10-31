@@ -94,6 +94,8 @@ pub mod string;
 pub mod stub_consts;
 pub mod stubs;
 pub mod timelib_ffi;
+pub mod tokenizer;
+pub mod tokenizer_ids;
 pub mod uri;
 pub mod uri_ffi;
 pub mod url_scanner;
@@ -472,6 +474,7 @@ pub fn register(vm: &mut Vm) {
         sodium::FUNCS,
         fileinfo::FUNCS,
         gd::FUNCS,
+        tokenizer::FUNCS,
         intl::FUNCS,
         intl::locale::FUNCS,
         intl::collator::FUNCS,

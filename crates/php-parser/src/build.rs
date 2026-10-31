@@ -91,7 +91,7 @@ pub fn modifier(m: &mut Modifiers, k: K) -> Result<(), &'static str> {
 pub type LalrError = lalrpop_util::ParseError<usize, Tok, crate::ParseError>;
 
 pub fn user_err(line: u32, message: &str) -> LalrError {
-    lalrpop_util::ParseError::User { error: crate::ParseError { line, message: message.to_string() } }
+    lalrpop_util::ParseError::User { error: crate::ParseError { line, message: message.to_string(), offset: 0, scanner: false } }
 }
 
 /// Attach arguments to a callee, turning member accesses into method calls.

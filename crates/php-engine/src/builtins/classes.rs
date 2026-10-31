@@ -155,6 +155,7 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::fileinfo::FINFO,
     &super::gd::GD_IMAGE,
     &super::gd::GD_FONT,
+    &super::tokenizer::PHP_TOKEN,
     &super::pgsql::PG_SQL_CONNECTION,
     &super::pgsql::PG_SQL_RESULT,
     &super::pgsql::PG_SQL_LOB,
