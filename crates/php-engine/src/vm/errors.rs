@@ -27,6 +27,12 @@ pub mod E {
     pub const DEPRECATED: i64 = 8192;
     pub const USER_DEPRECATED: i64 = 16384;
     pub const ALL: i64 = 30719 | 2048;
+    /// `E_DONT_BAIL`: report the error but let the request carry on. php-src
+    /// passes it for an ini handler's failure during module startup
+    /// (`zend_register_ini_entries_ex`), which runs before
+    /// `module_initialized` is true (main.c:1544), so `php_error_cb` does not
+    /// bail out and the script still runs. The exit status is still 255.
+    pub const DONT_BAIL: i64 = 32768;
     pub const FATAL: i64 =
         ERROR | CORE_ERROR | COMPILE_ERROR | USER_ERROR | RECOVERABLE_ERROR | PARSE;
 }
@@ -244,6 +250,23 @@ impl Vm {
     }
 
     pub fn error_at_bytes(&mut self, level: i64, msg: &[u8], file: ZStr, line: u32) {
+        self.error_at_bytes_ex(level, msg, file, line, false)
+    }
+
+    /// `error_at_bytes` with the `E_DONT_BAIL` form: the message is reported
+    /// (and the exit status set) but the request keeps running.
+    pub fn error_at_bytes_dont_bail(&mut self, level: i64, msg: &[u8], file: ZStr, line: u32) {
+        self.error_at_bytes_ex(level, msg, file, line, true)
+    }
+
+    fn error_at_bytes_ex(
+        &mut self,
+        level: i64,
+        msg: &[u8],
+        file: ZStr,
+        line: u32,
+        dont_bail: bool,
+    ) {
         if self.bailout {
             return;
         }
@@ -383,7 +406,15 @@ impl Vm {
             if !self.ini_on(b"display_errors") && !self.headers_sent && self.response_code <= 200 {
                 self.status_line = Some(b"HTTP/1.0 500 Internal Server Error".to_vec());
             }
-            self.fatal_bailout();
+            // E_DONT_BAIL (main.c:1572): main.c only bails out once
+            // module_initialized is set, and a startup ini handler runs before
+            // that, so the error is reported and the script still executes
+            self.exit_status = 255;
+            if !dont_bail {
+                self.bailout = true;
+                self.exiting = true;
+                self.exception = None;
+            }
         }
     }
 

@@ -833,7 +833,18 @@ fn perr(vm: &mut Vm, level: i64, msg: &str) {
             let full = format!("{p}: {msg}");
             if vm.error_reporting & level != 0 {
                 if display {
-                    vm.error_at_bytes(level, full.as_bytes(), ZStr::from("Unknown"), 0);
+                    // a fatal from an ini handler during module startup is
+                    // E_DONT_BAIL: the script still runs (main.c:1544)
+                    if p == "PHP Startup" && level & crate::vm::errors::E::FATAL != 0 {
+                        vm.error_at_bytes_dont_bail(
+                            level,
+                            full.as_bytes(),
+                            ZStr::from("Unknown"),
+                            0,
+                        );
+                    } else {
+                        vm.error_at_bytes(level, full.as_bytes(), ZStr::from("Unknown"), 0);
+                    }
                 }
                 if log {
                     log_unknown(vm, level, &full);
