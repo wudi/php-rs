@@ -1921,25 +1921,34 @@ impl Mods {
 /// `php_ldap_try_get_ldap_value_from_zval` (ldap.c:257): an object goes
 /// through `zval_try_get_string`, so a class without __toString is an Error.
 fn ldap_value(vm: &mut Vm, v: &Zval) -> Option<Vec<u8>> {
+    // `ZVAL_DEREF` runs once in the caller, and this switch reads the raw
+    // zval: a value still inside a reference takes the default branch
     let d = v.deref();
-    match &d {
-        Zval::Str(s) => Some(s.as_bytes().to_vec()),
-        Zval::Long(_) => Some(vm.zval_to_bytes_silent(&d)),
-        Zval::Bool(true) => Some(b"TRUE".to_vec()),
-        Zval::Bool(false) => Some(b"FALSE".to_vec()),
-        Zval::Obj(o) => match vm.object_to_string(o) {
-            Some(s) => Some(s.as_bytes().to_vec()),
-            None => None,
+    match v {
+        Zval::Ref(_) => ldap_value_default(vm, &d),
+        _ => match &d {
+            Zval::Str(s) => Some(s.as_bytes().to_vec()),
+            Zval::Long(_) => Some(vm.zval_to_bytes_silent(&d)),
+            Zval::Bool(true) => Some(b"TRUE".to_vec()),
+            Zval::Bool(false) => Some(b"FALSE".to_vec()),
+            Zval::Obj(o) => match vm.object_to_string(o) {
+                Some(s) => Some(s.as_bytes().to_vec()),
+                None => None,
+            },
+            other => ldap_value_default(vm, other),
         },
-        other => {
-            vm.type_error(format!(
-                "LDAP value must be of type string|int|bool, {} given",
-                other.value_name()
-            ));
-            None
-        }
     }
 }
+
+/// The switch's `default:` arm.
+fn ldap_value_default(vm: &mut Vm, v: &Zval) -> Option<Vec<u8>> {
+    vm.type_error(format!(
+        "LDAP value must be of type string|int|bool, {} given",
+        v.value_name()
+    ));
+    None
+}
+
 
 /// `PHP_LD_FULL_ADD` (ldap.c:2140).
 
