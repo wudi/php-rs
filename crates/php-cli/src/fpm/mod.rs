@@ -246,6 +246,31 @@ fn test_config(loaded: &conf::Loaded, verbose: usize, log: &Log) -> i32 {
         log.error("failed to post process the configuration");
         return EXIT_CONFIG;
     }
+    // `fpm_unix_test_config` for every pool
+    let mut failed = false;
+    for pc in &loaded.cfg.pools {
+        failed |= !check_user(pc, &pc.user, true, false, log);
+        failed |= !check_user(pc, &pc.group, false, false, log);
+        if let Some(listen) = &pc.listen
+            && listen.starts_with('/')
+            && listen.len() >= 104
+        {
+            log.error(&format!(
+                "[pool {}] cannot bind to UNIX socket '{}' as path is too long (found length: {}, maximal length: {})",
+                pc.name,
+                listen,
+                listen.len(),
+                104
+            ));
+            failed = true;
+        }
+        failed |= !check_user(pc, &pc.listen_owner, true, true, log);
+        failed |= !check_user(pc, &pc.listen_group, false, true, log);
+    }
+    if failed {
+        log.error("FPM initialization failed");
+        return EXIT_CONFIG;
+    }
     if verbose > 1 {
         for line in conf::dump(&loaded.cfg, log.level()).lines() {
             log.notice(line);
@@ -256,6 +281,56 @@ fn test_config(loaded: &conf::Loaded, verbose: usize, log: &Log) -> i32 {
         loaded.cfg.file
     ));
     EXIT_OK
+}
+
+/// `fpm_unix_check_passwd` / `fpm_unix_check_group`: an all-digit name is an
+/// id and must fit in the 32-bit sentinel range; anything else is looked up.
+fn check_user(
+    pc: &conf::PoolConfig,
+    name: &Option<String>,
+    user: bool,
+    syserror: bool,
+    log: &Log,
+) -> bool {
+    let Some(name) = name.as_ref().filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let what = if user { "user" } else { "group" };
+    if name.bytes().all(|c| c.is_ascii_digit()) {
+        let v: u128 = name.parse().unwrap_or(u128::MAX);
+        if v > u32::MAX as u128 - 1 {
+            log.error(&format!(
+                "[pool {}] {} ID '{}' is out of range",
+                pc.name, what, name
+            ));
+            return false;
+        }
+        return true;
+    }
+    let found = unsafe {
+        let c = std::ffi::CString::new(name.as_str()).unwrap_or_default();
+        let p = if user {
+            libc::getpwnam(c.as_ptr()) as *mut libc::c_void
+        } else {
+            libc::getgrnam(c.as_ptr()) as *mut libc::c_void
+        };
+        !p.is_null()
+    };
+    if !found {
+        log.error(&format!(
+            "[pool {}] cannot get {} for {} '{}'{}",
+            pc.name,
+            if user { "uid" } else { "gid" },
+            what,
+            name,
+            if syserror {
+                ": Undefined error: 0 (0)"
+            } else {
+                ""
+            }
+        ));
+    }
+    found
 }
 
 /// The non-daemonized master: sockets, PID file, worker threads, signals.
