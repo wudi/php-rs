@@ -690,6 +690,19 @@ fn array_reduce(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn array_walk_impl(vm: &mut Vm, args: &mut [Zval], recursive: bool) -> Zval {
+    // HASH_OF(): an object argument goes through its `get_properties`
+    // handler, so a lazy object initializes first (and a proxy walks its
+    // real instance's table)
+    if let Zval::Obj(o) = arg(args, 0)
+        && crate::builtins::lazy::must_init(&o)
+    {
+        let Some(inst) = crate::builtins::lazy::init_lazy(vm, &o) else {
+            return Zval::Bool(true);
+        };
+        if let Some(slot) = args.get_mut(0) {
+            *slot = Zval::Ref(ZRef::new(Zval::Obj(inst)));
+        }
+    }
     let Some(r) = ref_arr(args, 0) else {
         return Zval::Bool(true);
     };
