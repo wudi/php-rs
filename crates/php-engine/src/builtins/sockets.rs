@@ -1290,9 +1290,12 @@ fn stream_socket_enable_crypto(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     // A warning can run a user error handler that closes the stream; putting
     // the socket back must then stay quiet (and leave the closed stream alone).
-    let closed_before = matches!(&v, Zval::Resource(r) if r.is_closed());
+    // A warning can run a user error handler that closes the stream; putting
+    // the socket back must then leave it alone.  This is checked when restore
+    // runs, i.e. after any warning the handshake path emitted.
+    let is_closed = || matches!(&v, Zval::Resource(r) if r.is_closed());
     let restore = |vm: &mut Vm, backup: Option<std::net::TcpStream>| {
-        if closed_before {
+        if is_closed() {
             return;
         }
         if let Some(std_stream) = backup

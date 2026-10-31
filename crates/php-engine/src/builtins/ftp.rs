@@ -285,7 +285,8 @@ impl FtpBuf {
             if fd == self.fd
                 && let Some(tls) = &mut self.tls
             {
-                match tls.ssl_write_plain(buf) {
+                let timeout = Some(std::time::Duration::from_secs(self.timeout_sec as u64));
+                match tls.ssl_write_blocking(buf, timeout) {
                     Some(0) | None => return -1,
                     Some(n) => {
                         buf = &buf[n..];
@@ -310,15 +311,6 @@ impl FtpBuf {
 
     /// `my_recv`.
     fn my_recv(&mut self, vm: &mut Vm, fd: i32, buf: &mut [u8]) -> isize {
-        // decrypted bytes already inside the TLS session are readable without
-        // the descriptor becoming readable again
-        if fd == self.fd && self.tls.as_ref().is_some_and(|t| t.pending() > 0) {
-            let tls = self.tls.as_mut().unwrap();
-            return match tls.ssl_read_plain(buf) {
-                Some(n) => n as isize,
-                None => -1,
-            };
-        }
         let n = poll_fd(fd, false, (self.timeout_sec * 1000) as i32);
         if n < 1 {
             let e = if n == 0 {
@@ -334,8 +326,8 @@ impl FtpBuf {
         if fd == self.fd
             && let Some(tls) = &mut self.tls
         {
-            let r = tls.ssl_read_plain(buf);
-            return match r {
+            let timeout = Some(std::time::Duration::from_secs(self.timeout_sec as u64));
+            return match tls.ssl_read_blocking(buf, timeout) {
                 Some(n) => n as isize,
                 None => -1,
             };

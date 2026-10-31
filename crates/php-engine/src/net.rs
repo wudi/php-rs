@@ -788,21 +788,51 @@ impl TlsStream {
         self.inner.ssl()
     }
 
-    /// One `SSL_read` with no retry, for callers that poll the descriptor
-    /// themselves (ftp's my_recv).  None is a hard error.
-    pub fn ssl_read_plain(&mut self, buf: &mut [u8]) -> Option<usize> {
-        match self.inner.ssl_read(buf) {
-            Ok(n) => Some(n),
-            Err(e) => match e.code() {
-                ErrorCode::ZERO_RETURN => Some(0),
-                _ => None,
-            },
+    /// `php_openssl_sockop_io` for ftp's own read loop: `SSL_read`, and on
+    /// WANT_READ/WANT_WRITE wait for the event the session asked for and
+    /// retry (xp_ssl.c:2085).  A close_notify is EOF; anything else is None.
+    pub fn ssl_read_blocking(
+        &mut self,
+        buf: &mut [u8],
+        timeout: Option<std::time::Duration>,
+    ) -> Option<usize> {
+        loop {
+            match self.inner.ssl_read(buf) {
+                Ok(n) => return Some(n),
+                Err(e) => match e.code() {
+                    ErrorCode::ZERO_RETURN => return Some(0),
+                    ErrorCode::WANT_READ | ErrorCode::WANT_WRITE => {
+                        let write = e.code() == ErrorCode::WANT_WRITE;
+                        if !wait_tls(self, !write, timeout).unwrap_or(false) {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                },
+            }
         }
     }
 
-    /// One `SSL_write` with no retry (ftp's my_send).
-    pub fn ssl_write_plain(&mut self, buf: &[u8]) -> Option<usize> {
-        self.inner.ssl_write(buf).ok()
+    /// The write half of the same loop.
+    pub fn ssl_write_blocking(
+        &mut self,
+        data: &[u8],
+        timeout: Option<std::time::Duration>,
+    ) -> Option<usize> {
+        loop {
+            match self.inner.ssl_write(data) {
+                Ok(n) => return Some(n),
+                Err(e) => match e.code() {
+                    ErrorCode::WANT_READ | ErrorCode::WANT_WRITE => {
+                        let write = e.code() == ErrorCode::WANT_WRITE;
+                        if !wait_tls(self, !write, timeout).unwrap_or(false) {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                },
+            }
+        }
     }
 
     /// `SSL_pending`: decrypted bytes already buffered inside the session.
