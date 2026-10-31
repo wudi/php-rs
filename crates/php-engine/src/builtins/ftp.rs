@@ -2443,9 +2443,14 @@ fn ftp_delete(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn ftp_close(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(o) = ftp_obj(vm, args, 1) else {
+    // ftp_close does not use GET_FTPBUF: an already-closed connection is a
+    // no-op that returns true (`if (obj->ftp)` is false)
+    let Some(o) = ftp_arg_only(vm, args) else {
         return Zval::Bool(false);
     };
+    if is_closed(&o) {
+        return Zval::Bool(true);
+    }
     if ftp_in_use(&o) {
         vm.throw_error(
             "Error",
@@ -2467,6 +2472,24 @@ fn ftp_close(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         closed.set(true);
     }
     Zval::Bool(success)
+}
+
+/// The argument is an FTP\Connection object; its closed state is not checked
+/// (the two functions that do their own check: ftp_close).
+fn ftp_arg_only(vm: &mut Vm, args: &[Zval]) -> Option<ZObj> {
+    match arg(args, 0) {
+        Zval::Obj(o) if is_ftp(&o) => Some(o),
+        other => {
+            vm.arg_type_error(
+                1,
+                &format!(
+                    "must be of type FTP\\Connection, {} given",
+                    other.value_name()
+                ),
+            );
+            None
+        }
+    }
 }
 
 fn ftp_set_option(vm: &mut Vm, args: &mut [Zval]) -> Zval {
