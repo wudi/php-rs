@@ -150,7 +150,12 @@ fn create(_vm: &mut Vm, _ce: &Rc<crate::class::ClassEntry>) -> Extra {
 
 /// The object's state handles, cloned out so no `extra` borrow is held while
 /// the caller runs (that is what lets a stream callback call back into ftp).
-fn ftp_state(o: &ZObj) -> Option<(Rc<std::cell::RefCell<Option<FtpBuf>>>, Rc<std::cell::Cell<bool>>)> {
+fn ftp_state(
+    o: &ZObj,
+) -> Option<(
+    Rc<std::cell::RefCell<Option<FtpBuf>>>,
+    Rc<std::cell::Cell<bool>>,
+)> {
     let e = o.extra.try_borrow().ok()?;
     let Extra::Native(b) = &*e else { return None };
     let s = b.downcast_ref::<FtpObj>()?;
@@ -266,7 +271,11 @@ impl FtpBuf {
         while !buf.is_empty() {
             let n = poll_fd(fd, true, (self.timeout_sec * 1000) as i32);
             if n < 1 {
-                let e = if n == 0 { libc::ETIMEDOUT } else { last_errno() };
+                let e = if n == 0 {
+                    libc::ETIMEDOUT
+                } else {
+                    last_errno()
+                };
                 warn_docref(vm, &sock_strerror(e));
                 return -1;
             }
@@ -289,7 +298,11 @@ impl FtpBuf {
     fn my_recv(&mut self, vm: &mut Vm, fd: i32, buf: &mut [u8]) -> isize {
         let n = poll_fd(fd, false, (self.timeout_sec * 1000) as i32);
         if n < 1 {
-            let e = if n == 0 { libc::ETIMEDOUT } else { last_errno() };
+            let e = if n == 0 {
+                libc::ETIMEDOUT
+            } else {
+                last_errno()
+            };
             warn_docref(vm, &sock_strerror(e));
             return -1;
         }
@@ -306,7 +319,11 @@ impl FtpBuf {
     fn my_accept(&mut self, vm: &mut Vm, listener: i32) -> i32 {
         let n = poll_fd(listener, false, (self.timeout_sec * 1000) as i32);
         if n < 1 {
-            let e = if n == 0 { libc::ETIMEDOUT } else { last_errno() };
+            let e = if n == 0 {
+                libc::ETIMEDOUT
+            } else {
+                last_errno()
+            };
             warn_docref(vm, &sock_strerror(e));
             return -1;
         }
@@ -397,7 +414,8 @@ impl FtpBuf {
             }
         }
         let b = &self.inbuf;
-        if b.len() < 3 || !b[0].is_ascii_digit() || !b[1].is_ascii_digit() || !b[2].is_ascii_digit() {
+        if b.len() < 3 || !b[0].is_ascii_digit() || !b[1].is_ascii_digit() || !b[2].is_ascii_digit()
+        {
             return false;
         }
         self.resp = 100 * (b[0] - b'0') as i32 + 10 * (b[1] - b'0') as i32 + (b[2] - b'0') as i32;
@@ -485,7 +503,10 @@ impl FtpBuf {
         let fd = unsafe { libc::socket(family, libc::SOCK_STREAM, 0) };
         if fd < 0 {
             let e = last_errno();
-            warn_docref(vm, &format!("socket() failed: {} ({})", sock_strerror(e), e));
+            warn_docref(
+                vm,
+                &format!("socket() failed: {} ({})", sock_strerror(e), e),
+            );
             return None;
         }
         let mut data = DataBuf::new();
@@ -518,14 +539,20 @@ impl FtpBuf {
             Some(sa) => sa,
             None => {
                 let e = last_errno();
-                warn_docref(vm, &format!("getsockname() failed: {} ({})", sock_strerror(e), e));
+                warn_docref(
+                    vm,
+                    &format!("getsockname() failed: {} ({})", sock_strerror(e), e),
+                );
                 unsafe { libc::close(fd) };
                 return None;
             }
         };
         if unsafe { libc::listen(fd, 5) } != 0 {
             let e = last_errno();
-            warn_docref(vm, &format!("listen() failed: {} ({})", sock_strerror(e), e));
+            warn_docref(
+                vm,
+                &format!("listen() failed: {} ({})", sock_strerror(e), e),
+            );
             unsafe { libc::close(fd) };
             return None;
         }
@@ -554,9 +581,7 @@ impl FtpBuf {
             (port >> 8) as u8,
             port as u8
         );
-        if !self.putcmd(vm, b"PORT", Some(arg.as_bytes()))
-            || !self.getresp(vm)
-            || self.resp != 200
+        if !self.putcmd(vm, b"PORT", Some(arg.as_bytes())) || !self.getresp(vm) || self.resp != 200
         {
             return None;
         }
@@ -588,14 +613,26 @@ impl FtpBuf {
 fn getpeername(fd: i32) -> Option<libc::sockaddr_storage> {
     let mut sa: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-    let rc = unsafe { libc::getpeername(fd, (&mut sa as *mut libc::sockaddr_storage).cast(), &mut len) };
+    let rc = unsafe {
+        libc::getpeername(
+            fd,
+            (&mut sa as *mut libc::sockaddr_storage).cast(),
+            &mut len,
+        )
+    };
     (rc == 0).then_some(sa)
 }
 
 fn getsockname(fd: i32) -> Option<libc::sockaddr_storage> {
     let mut sa: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-    let rc = unsafe { libc::getsockname(fd, (&mut sa as *mut libc::sockaddr_storage).cast(), &mut len) };
+    let rc = unsafe {
+        libc::getsockname(
+            fd,
+            (&mut sa as *mut libc::sockaddr_storage).cast(),
+            &mut len,
+        )
+    };
     (rc == 0).then_some(sa)
 }
 
@@ -744,7 +781,13 @@ fn epsv_port(line: &[u8]) -> Option<u16> {
 }
 
 /// `ftp_open`.
-fn ftp_open(vm: &mut Vm, host: &[u8], port: i64, timeout_sec: i64, use_ssl: bool) -> Option<FtpBuf> {
+fn ftp_open(
+    vm: &mut Vm,
+    host: &[u8],
+    port: i64,
+    timeout_sec: i64,
+    use_ssl: bool,
+) -> Option<FtpBuf> {
     let port = if port != 0 { port as u16 } else { 21 };
     let Some(addr) = crate::net::resolve_typed(host, port, libc::SOCK_STREAM)
         .into_iter()
@@ -916,10 +959,7 @@ fn ftp_get_inner(
     ftp.data = Some(data);
     if resumepos > 0 {
         let arg = resumepos.to_string();
-        if !ftp.putcmd(vm, b"REST", Some(arg.as_bytes()))
-            || !ftp.getresp(vm)
-            || ftp.resp != 350
-        {
+        if !ftp.putcmd(vm, b"REST", Some(arg.as_bytes())) || !ftp.getresp(vm) || ftp.resp != 350 {
             return false;
         }
     }
@@ -1119,10 +1159,7 @@ fn ftp_put_inner(
     ftp.data = Some(data);
     if startpos > 0 {
         let arg = startpos.to_string();
-        if !ftp.putcmd(vm, b"REST", Some(arg.as_bytes()))
-            || !ftp.getresp(vm)
-            || ftp.resp != 350
-        {
+        if !ftp.putcmd(vm, b"REST", Some(arg.as_bytes())) || !ftp.getresp(vm) || ftp.resp != 350 {
             return false;
         }
     }
@@ -1179,10 +1216,7 @@ fn fetch_nb(
     ftp.data = Some(data);
     if resumepos > 0 {
         let arg = resumepos.to_string();
-        if !ftp.putcmd(vm, b"REST", Some(arg.as_bytes()))
-            || !ftp.getresp(vm)
-            || ftp.resp != 350
-        {
+        if !ftp.putcmd(vm, b"REST", Some(arg.as_bytes())) || !ftp.getresp(vm) || ftp.resp != 350 {
             return FTP_FAILED;
         }
     }
@@ -1291,10 +1325,7 @@ fn store_nb(
     ftp.data = Some(data);
     if startpos > 0 {
         let arg = startpos.to_string();
-        if !ftp.putcmd(vm, b"REST", Some(arg.as_bytes()))
-            || !ftp.getresp(vm)
-            || ftp.resp != 350
-        {
+        if !ftp.putcmd(vm, b"REST", Some(arg.as_bytes())) || !ftp.getresp(vm) || ftp.resp != 350 {
             return FTP_FAILED;
         }
     }
@@ -1432,7 +1463,10 @@ fn mlsd_parse_line(vm: &mut Vm, line: &[u8]) -> Option<crate::array::ZArray> {
             return None;
         };
         let eq = i + eq;
-        ht.set(Key::from_bytes(&line[i..eq]), Zval::from(&line[eq + 1..semi]));
+        ht.set(
+            Key::from_bytes(&line[i..eq]),
+            Zval::from(&line[eq + 1..semi]),
+        );
         i = semi + 1;
     }
     Some(ht)
@@ -1627,9 +1661,7 @@ fn ftp_site(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let cmd = vm.zval_to_bytes_silent(&arg(args, 1));
     let ok = with_ftp(&o, |ftp| {
-        ftp.putcmd(vm, b"SITE", Some(&cmd))
-            && ftp.getresp(vm)
-            && (200..300).contains(&ftp.resp)
+        ftp.putcmd(vm, b"SITE", Some(&cmd)) && ftp.getresp(vm) && (200..300).contains(&ftp.resp)
     })
     .unwrap_or(false);
     if !ok {
@@ -1962,8 +1994,7 @@ fn fget_common(vm: &mut Vm, args: &mut [Zval], nonblocking: bool) -> Zval {
             f.direction = false;
             f.closestream = false;
         });
-        let ret = with_ftp(&o, |f| fetch_nb(vm, f, &sr, &remote, t, offset))
-            .unwrap_or(FTP_FAILED);
+        let ret = with_ftp(&o, |f| fetch_nb(vm, f, &sr, &remote, t, offset)).unwrap_or(FTP_FAILED);
         if ret == FTP_FAILED {
             warn_inbuf(vm, &o);
             return Zval::Long(ret);
@@ -2062,8 +2093,7 @@ fn get_common(vm: &mut Vm, args: &mut [Zval], nonblocking: bool) -> Zval {
         f.direction = false;
         f.closestream = true;
     });
-    let ret = with_ftp(&o, |f| fetch_nb(vm, f, &out, &remote, t, offset))
-        .unwrap_or(FTP_FAILED);
+    let ret = with_ftp(&o, |f| fetch_nb(vm, f, &out, &remote, t, offset)).unwrap_or(FTP_FAILED);
     if ret == FTP_FAILED {
         close_resource(vm, &out);
         let _ = std::fs::remove_file(String::from_utf8_lossy(&local).into_owned());
@@ -2154,8 +2184,8 @@ fn fput_common(vm: &mut Vm, args: &mut [Zval], nonblocking: bool) -> Zval {
             f.direction = true;
             f.closestream = false;
         });
-        let ret = with_ftp(&o, |f| store_nb(vm, f, &remote, &sr, t, startpos))
-            .unwrap_or(FTP_FAILED);
+        let ret =
+            with_ftp(&o, |f| store_nb(vm, f, &remote, &sr, t, startpos)).unwrap_or(FTP_FAILED);
         if ret == FTP_FAILED {
             warn_inbuf(vm, &o);
             return Zval::Long(ret);
@@ -2224,8 +2254,8 @@ fn put_common(vm: &mut Vm, args: &mut [Zval], nonblocking: bool, append: bool) -
             f.direction = true;
             f.closestream = true;
         });
-        let ret = with_ftp(&o, |f| store_nb(vm, f, &remote, &src, t, startpos))
-            .unwrap_or(FTP_FAILED);
+        let ret =
+            with_ftp(&o, |f| store_nb(vm, f, &remote, &src, t, startpos)).unwrap_or(FTP_FAILED);
         if ret != FTP_MOREDATA {
             close_resource(vm, &src);
         } else {
