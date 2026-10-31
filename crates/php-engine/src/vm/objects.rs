@@ -433,10 +433,10 @@ impl Vm {
                         Some(v) if super::ops::truthy(&v) => {}
                         _ => return Zval::Null,
                     }
-                } else if ce.magic.get.is_none() || Self::guard_active(o, name, GUARD_GET) {
-                    // zend_std_read_property: an active isset guard still
-                    // falls through to __get when it is not also guarded
-                    return Zval::Null;
+                } else {
+                    // zend_std_read_property: an active isset guard skips the
+                    // issetter; with no (or a guarded) __get it falls through
+                    // to uninit_error, which initializes a lazy object
                 }
             }
         }
@@ -1281,6 +1281,8 @@ impl Vm {
         }
         let ce = o.ce().clone();
         // an initialized proxy forwards into the instance's own __isset guard
+        // (`zend_std_has_property` lazy_init; the instance guard is re-set so
+        // its recursive `isset($this->$name)` does not re-enter __isset)
         if ce.magic.isset.is_some()
             && let Some(inst) = self.lazy_proxy_instance(o)
             && Self::guard_active(&inst, name, GUARD_ISSET)
@@ -1331,7 +1333,27 @@ impl Vm {
                         let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
                             return false;
                         };
-                        return self.isset_property_scoped(&inst, name, scope, check_empty);
+                        // retry with the same guards, so the instance's own
+                        // __isset is not re-entered (zend_std_has_property)
+                        let set_guard = Self::guard_active(o, name, GUARD_ISSET);
+                        let get_guard = Self::guard_active(o, name, GUARD_GET);
+                        if !set_guard && !get_guard {
+                            return self.isset_property_scoped(&inst, name, scope, check_empty);
+                        }
+                        if set_guard && !Self::guard_active(&inst, name, GUARD_ISSET) {
+                            Self::guard_set(&inst, name, GUARD_ISSET, true);
+                        }
+                        if get_guard && !Self::guard_active(&inst, name, GUARD_GET) {
+                            Self::guard_set(&inst, name, GUARD_GET, true);
+                        }
+                        let r = self.isset_property_scoped(&inst, name, scope, check_empty);
+                        if get_guard {
+                            Self::guard_set(&inst, name, GUARD_GET, false);
+                        }
+                        if set_guard {
+                            Self::guard_set(&inst, name, GUARD_ISSET, false);
+                        }
+                        return r;
                     }
                     if o.slot_flags.borrow()[i] & SLOT_UNSET == 0 {
                         return check_empty;
@@ -1392,10 +1414,29 @@ impl Vm {
             }
         }
         if crate::builtins::lazy::must_init(o) {
+            let set_guard = Self::guard_active(o, name, GUARD_ISSET);
+            let get_guard = Self::guard_active(o, name, GUARD_GET);
             let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
                 return false;
             };
-            return self.isset_property_scoped(&inst, name, scope, check_empty);
+            let retry = |vm: &mut Self| vm.isset_property_scoped(&inst, name, scope, check_empty);
+            if !set_guard && !get_guard {
+                return retry(self);
+            }
+            if set_guard && !Self::guard_active(&inst, name, GUARD_ISSET) {
+                Self::guard_set(&inst, name, GUARD_ISSET, true);
+            }
+            if get_guard && !Self::guard_active(&inst, name, GUARD_GET) {
+                Self::guard_set(&inst, name, GUARD_GET, true);
+            }
+            let r = retry(self);
+            if get_guard {
+                Self::guard_set(&inst, name, GUARD_GET, false);
+            }
+            if set_guard {
+                Self::guard_set(&inst, name, GUARD_ISSET, false);
+            }
+            return r;
         }
         check_empty
     }
@@ -1507,10 +1548,19 @@ impl Vm {
                     }
                 }
                 if crate::builtins::lazy::must_init(o) {
+                    let guard = Self::guard_active(o, name, GUARD_UNSET);
                     let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
                         return;
                     };
-                    self.unset_property_at(&inst, name, scope, fi);
+                    if !guard {
+                        self.unset_property_at(&inst, name, scope, fi);
+                        return;
+                    }
+                    if !Self::guard_active(&inst, name, GUARD_UNSET) {
+                        Self::guard_set(&inst, name, GUARD_UNSET, true);
+                        self.unset_property_at(&inst, name, scope, fi);
+                        Self::guard_set(&inst, name, GUARD_UNSET, false);
+                    }
                 }
             }
             PropLookup::Hooked(_) => {
