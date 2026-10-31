@@ -537,34 +537,34 @@ pub fn fiber_status(o: &ZObj) -> Status {
 
 /// The zvals a suspended fiber holds reachable only through its own stack
 /// (`zend_fiber_object_gc`): its frames, the pending callable and the result.
-pub fn gc_values(d: &FiberData, f: &mut dyn FnMut(&Zval)) {
-    f(&d.callable);
-    f(&d.result);
+pub fn gc_values(d: &FiberData, f: &mut dyn FnMut(&Zval, Option<&ZObj>)) {
+    f(&d.callable, None);
+    f(&d.result, None);
     let frames = d.saved_frames.iter().chain(d.caller_frames.iter());
     for fr in frames {
         for v in fr.slots.iter().chain(fr.args.iter()) {
-            f(v);
+            f(v, None);
         }
         if let Some(t) = &fr.this {
-            f(&Zval::Obj(t.clone()));
+            f(&Zval::Null, Some(t));
         }
         if let Some(c) = &fr.closure {
-            f(&Zval::Obj(c.clone()));
+            f(&Zval::Null, Some(c));
         }
         for c in &fr.calls {
             if let Some(t) = &c.this {
-                f(&Zval::Obj(t.clone()));
+                f(&Zval::Null, Some(t));
             }
             if let Some(cl) = &c.closure {
-                f(&Zval::Obj(cl.clone()));
+                f(&Zval::Null, Some(cl));
             }
             for v in &c.args {
-                f(v);
+                f(v, None);
             }
         }
         if let Some(s) = &fr.sym {
             for (_, v) in s.iter() {
-                f(v);
+                f(v, None);
             }
         }
     }
