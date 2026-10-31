@@ -2892,11 +2892,6 @@ fn control_to_array(ld: *mut c_void, ctrl: *mut LDAPControl, request: bool) -> Z
     let value = match oid.as_slice() {
         // pre-read / post-read response: { "dn", attr => [values] }
         b"1.3.6.1.1.13.1" | b"1.3.6.1.1.13.2" => {
-            let mut ber = Berval {
-                bv_len: 0,
-                bv_val: ptr::null_mut(),
-            };
-            let _ = &mut ber;
             let b = unsafe { ber_init(ctl_value_mut(ctrl)) };
             if b.is_null() {
                 Zval::Null
@@ -3041,28 +3036,32 @@ unsafe fn ctl_value_mut(ctrl: *mut LDAPControl) -> *mut Berval {
 /// The pre-read/post-read control's `{m{ {m [W]} }}` walk (ldap.c:349): the
 /// DN, then one `attribute => [values]` entry per attribute.
 unsafe fn read_attr_sequence(ber: *mut BerElement) -> Zval {
-    let mut dn = Berval {
-        bv_len: 0,
-        bv_val: ptr::null_mut(),
-    };
-    if unsafe { ber_scanf(ber, c"{m{".as_ptr(), &mut dn) } == -1 {
+    let mut dn: *mut Berval = ptr::null_mut();
+    let r0 = unsafe { ber_scanf(ber, c"{m{".as_ptr(), &mut dn) };
+    if r0 == -1 {
         return Zval::Null;
     }
     let mut value = ZArray::new();
     value.set(
         Key::Str(ZStr::from("dn")),
-        Zval::Str(unsafe { berval_str(&dn) }),
+        Zval::Str(unsafe { berval_str(dn) }),
     );
+    if !dn.is_null() {
+        unsafe { ber_memfree(dn as *mut c_void) };
+    }
     loop {
-        let mut name = Berval {
-            bv_len: 0,
-            bv_val: ptr::null_mut(),
-        };
-        if unsafe { ber_scanf(ber, c"{m".as_ptr(), &mut name) } == -1 {
+        // "m" writes a `struct berval *`, not a berval: it allocates
+        let mut name: *mut Berval = ptr::null_mut();
+        let r1 = unsafe { ber_scanf(ber, c"{m".as_ptr(), &mut name) };
+        if r1 == -1 {
             break;
         }
         let mut vals: BerVarray = ptr::null_mut();
-        if unsafe { ber_scanf(ber, c"[W]".as_ptr(), &mut vals) } == -1 || vals.is_null() {
+        let r2 = unsafe { ber_scanf(ber, c"[W]".as_ptr(), &mut vals) };
+        if r2 == -1 || vals.is_null() {
+            if !name.is_null() {
+                unsafe { ber_memfree(name as *mut c_void) };
+            }
             break;
         }
         let mut tmp = ZArray::new();
@@ -3075,9 +3074,15 @@ unsafe fn read_attr_sequence(ber: *mut BerElement) -> Zval {
             tmp.push(Zval::Str(unsafe { berval_str(bv) }));
             i += 1;
         }
-        let key = unsafe { CStr::from_ptr(name.bv_val).to_bytes().to_vec() };
-        value.set(Key::Str(ZStr::from(key)), Zval::arr(tmp));
-        unsafe { ber_bvarray_free(vals) };
+        let key = unsafe { (*name).bv_val };
+        if !key.is_null() {
+            let key = unsafe { CStr::from_ptr(key).to_bytes().to_vec() };
+            value.set(Key::Str(ZStr::from(key)), Zval::arr(tmp));
+        }
+        unsafe {
+            ber_bvarray_free(vals);
+            ber_memfree(name as *mut c_void);
+        }
     }
     Zval::arr(value)
 }
