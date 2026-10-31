@@ -101,6 +101,8 @@ struct Data {
     /// `attribute_reference.scope`: the declaring class an attribute
     /// argument's `self::`/`parent::` resolves against
     attr_scope: Option<Rc<ClassEntry>>,
+    /// `zend_attribute.flags & ZEND_ATTRIBUTE_STRICT_TYPES`
+    attr_strict: bool,
     /// `zend_attribute.validation_error`: an internal validator's error held
     /// back by `#[\DelayedTargetValidation]`, thrown by `newInstance()`
     attr_validation_error: Option<ZStr>,
@@ -174,8 +176,10 @@ pub(crate) fn closure_invoke_func(o: &ZObj) -> Option<Rc<Func>> {
     let mut inv = (*f).clone();
     inv.name = ZStr::from_slice(b"__invoke");
     inv.scope = Some(ce.id);
-    inv.flags =
-        acc::PUBLIC | (f.flags & (acc::RETURN_REFERENCE | acc::VARIADIC | acc::HAS_RETURN_TYPE));
+    // `keep_flags` in zend_get_closure_invoke_method
+    inv.flags = acc::PUBLIC
+        | (f.flags
+            & (acc::RETURN_REFERENCE | acc::VARIADIC | acc::HAS_RETURN_TYPE | acc::DEPRECATED));
     // `zend_get_closure_invoke_method` sets it for every user closure body
     if f.is_user() {
         inv.flags |= acc::USER_ARG_INFO;
@@ -370,7 +374,9 @@ fn attrs(
     scope: Option<&Rc<ClassEntry>>,
 ) -> Zval {
     let mut name = match arg(args, 0) {
-        Zval::Str(s) => Some(s.to_ascii_lowercase()),
+        // the filter compares lowercased, but the lookup and the error message
+        // keep the spelling the caller passed
+        Zval::Str(s) => Some(s),
         Zval::Null => None,
         v => {
             vm.arg_error(
@@ -414,7 +420,7 @@ fn attrs(
     let mut out = ZArray::new();
     for a in xs {
         if let Some(n) = &name
-            && a.name.to_ascii_lowercase().as_bytes() != n.as_bytes()
+            && a.name.to_ascii_lowercase().as_bytes() != n.to_ascii_lowercase().as_bytes()
         {
             continue;
         }
@@ -442,6 +448,7 @@ fn attrs(
             d.attr_target = tgt;
             d.attr_list = Some(list.clone());
             d.attr_scope = scope.cloned();
+            d.attr_strict = a.strict_types;
             d.attr_validation_error = a.validation_error.clone();
         });
         out.push(Zval::Obj(o));
@@ -1680,7 +1687,11 @@ fn fa_attrs(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             }
             _ => target::FUNCTION,
         };
-        let scope = f.scope.map(crate::class::class_by_id);
+        // a closure's scope is its bound one (`bindTo`), not the compiling scope
+        let scope = match data(&this(vm), |d| d.obj.clone()) {
+            Some(o) => Vm::closure_data(&o, |c| c.scope.clone()).flatten(),
+            None => f.scope.map(crate::class::class_by_id),
+        };
         attrs(vm, args, &f.attrs, file.as_ref(), tgt, scope.as_ref())
     })
 }
@@ -6049,10 +6060,7 @@ fn rconst_is_deprecated(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     };
     let name = c.name.as_bytes().to_vec();
-    Zval::Bool(
-        crate::vm::classes::deprecation_suffix(&c.attrs).is_some()
-            || super::stubs::deprecated_const(&name).is_some(),
-    )
+    Zval::Bool(!c.attrs.is_empty() || super::stubs::deprecated_const(&name).is_some())
 }
 
 // ---- ReflectionEnum / ReflectionEnumUnitCase / ReflectionFiber ---------------------------------
@@ -6352,6 +6360,7 @@ fn rconst_get_attributes(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             name: ZStr::from("Deprecated"),
             args: Vec::new(),
             line: 0,
+            strict_types: false,
             validation_error: None,
         });
     }
@@ -6359,22 +6368,152 @@ fn rconst_get_attributes(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn ra_new_instance(vm: &mut Vm, _: &mut [Zval]) -> Zval {
-    let Some((name, _)) = attr_value(vm) else {
-        return Zval::Null;
-    };
-    // `zend_get_attribute_object` evaluates the arguments fresh each time
-    let Zval::Arr(args) = ra_args(vm, &mut []) else {
+    let Some((name, exprs)) = attr_value(vm) else {
         return Zval::Null;
     };
     let (line, file) = data(&this(vm), |d| (d.attr_line, d.attr_file.clone()));
-    let Some(ce) = vm.find_class(&name) else {
+    let scope = data(&this(vm), |d| d.attr_scope.clone());
+    let decl = AttrDecl {
+        name: name.clone(),
+        args: (*exprs).clone(),
+        line,
+        strict_types: data(&this(vm), |d| d.attr_strict),
+        validation_error: data(&this(vm), |d| d.attr_validation_error.clone()),
+    };
+    match build_attribute_object(
+        vm,
+        &name,
+        &decl,
+        scope.as_ref(),
+        file,
+        line,
+        data(&this(vm), |d| d.attr_target),
+    ) {
+        Some(o) => Zval::Obj(o),
+        None => Zval::Null,
+    }
+}
+
+/// `zend_get_attribute_object`: construct the attribute's class, evaluating
+/// its arguments with `scope` as the declaring class.
+pub(crate) fn build_attribute_object(
+    vm: &mut Vm,
+    name: &ZStr,
+    decl: &AttrDecl,
+    scope: Option<&Rc<ClassEntry>>,
+    file: Option<ZStr>,
+    line: u32,
+    tgt: u32,
+) -> Option<ZObj> {
+    let mut a = ZArray::new();
+    for (i, (n, e)) in decl.args.iter().enumerate() {
+        let v = vm.eval_const_expr(e, scope, None)?;
+        a.set(
+            n.as_ref()
+                .map(|n| Key::Str(n.clone()))
+                .unwrap_or(Key::Int(i as i64)),
+            v,
+        );
+    }
+    attribute_object(vm, name, Zval::arr(a), file, line, tgt, decl, scope)
+}
+
+/// `zend_get_attribute_object` for a `#[\Deprecated]` already validated at
+/// compile time: no repetition/target checks, and no declaration file.
+pub(crate) fn nodiscard_object(
+    vm: &mut Vm,
+    decl: &AttrDecl,
+    scope: Option<&Rc<ClassEntry>>,
+) -> Option<ZObj> {
+    let mut a = ZArray::new();
+    for (i, (n, e)) in decl.args.iter().enumerate() {
+        let v = vm.eval_const_expr(e, scope, None)?;
+        a.set(
+            n.as_ref()
+                .map(|n| Key::Str(n.clone()))
+                .unwrap_or(Key::Int(i as i64)),
+            v,
+        );
+    }
+    attribute_object_ex(
+        vm,
+        &ZStr::from("NoDiscard"),
+        Zval::arr(a),
+        None,
+        0,
+        target::METHOD | target::FUNCTION,
+        decl,
+        scope,
+        false,
+    )
+}
+
+pub(crate) fn deprecated_object(
+    vm: &mut Vm,
+    decl: &AttrDecl,
+    scope: Option<&Rc<ClassEntry>>,
+) -> Option<ZObj> {
+    let mut a = ZArray::new();
+    for (i, (n, e)) in decl.args.iter().enumerate() {
+        let v = vm.eval_const_expr(e, scope, None)?;
+        a.set(
+            n.as_ref()
+                .map(|n| Key::Str(n.clone()))
+                .unwrap_or(Key::Int(i as i64)),
+            v,
+        );
+    }
+    attribute_object_ex(
+        vm,
+        &ZStr::from("Deprecated"),
+        Zval::arr(a),
+        None,
+        0,
+        127,
+        decl,
+        scope,
+        false,
+    )
+}
+
+fn attribute_object(
+    vm: &mut Vm,
+    name: &ZStr,
+    args: Zval,
+    file: Option<ZStr>,
+    line: u32,
+    tgt: u32,
+    decl: &AttrDecl,
+    scope: Option<&Rc<ClassEntry>>,
+) -> Option<ZObj> {
+    attribute_object_ex(vm, name, args, file, line, tgt, decl, scope, true)
+}
+
+/// `check_decl`: validation_error and repetition apply only to a real
+/// declaration; a `#[\Deprecated]` suffix reads an already-validated one.
+#[allow(clippy::too_many_arguments)]
+fn attribute_object_ex(
+    vm: &mut Vm,
+    name: &ZStr,
+    args: Zval,
+    file: Option<ZStr>,
+    line: u32,
+    tgt: u32,
+    decl: &AttrDecl,
+    scope: Option<&Rc<ClassEntry>>,
+    check_decl: bool,
+) -> Option<ZObj> {
+    let Zval::Arr(args) = args else {
+        return None;
+    };
+    let Some(ce) = vm.find_class(name) else {
         if vm.exception.is_none() {
             vm.plain_error(format!(
                 "Attribute class \"{}\" not found",
                 name.to_string_lossy()
             ));
         }
-        return Zval::Null;
+        return None;
     };
     // `zend_attribute_attribute_get_flags`: `#[Attribute]`'s own `$flags`
     let Some(marker) = ce
@@ -6386,7 +6525,7 @@ fn ra_new_instance(vm: &mut Vm, _: &mut [Zval]) -> Zval {
             "Attempting to use non-attribute class \"{}\" as attribute",
             name.to_string_lossy()
         ));
-        return Zval::Null;
+        return None;
     };
     let flags = match marker.args.first().map(|(_, e)| e) {
         None => 127,
@@ -6395,7 +6534,7 @@ fn ra_new_instance(vm: &mut Vm, _: &mut [Zval]) -> Zval {
                 // ZEND_ATTRIBUTE_FLAGS is (1<<8)-1: the repeatable bit counts
                 if l & !255 != 0 {
                     vm.plain_error("Invalid attribute flags specified");
-                    return Zval::Null;
+                    return None;
                 }
                 l as u32
             }
@@ -6404,12 +6543,11 @@ fn ra_new_instance(vm: &mut Vm, _: &mut [Zval]) -> Zval {
                     "Attribute::__construct(): Argument #1 ($flags) must be of type int, {} given",
                     v.value_name()
                 ));
-                return Zval::Null;
+                return None;
             }
-            None => return Zval::Null,
+            None => return None,
         },
     };
-    let tgt = data(&this(vm), |d| d.attr_target);
     if tgt & flags == 0 {
         vm.plain_error(format!(
             "Attribute \"{}\" cannot target {} (allowed targets: {})",
@@ -6417,19 +6555,19 @@ fn ra_new_instance(vm: &mut Vm, _: &mut [Zval]) -> Zval {
             target_names(tgt),
             target_names(flags)
         ));
-        return Zval::Null;
+        return None;
     }
     // `zend_attribute.validation_error` is set only by
     // #[\DelayedTargetValidation] on an internal attribute
-    let stored = data(&this(vm), |d| d.attr_validation_error.clone());
-    if let Some(e) = stored {
+    if check_decl && let Some(e) = &decl.validation_error {
         vm.throw_error("Error", e.to_string_lossy());
-        return Zval::Null;
+        return None;
     }
     // repetition is checked here only for userland attributes (an internal
     // one was checked when it was compiled), and not when repeatable
     const IS_REPEATABLE: u32 = 128;
-    if flags & IS_REPEATABLE == 0
+    if check_decl
+        && flags & IS_REPEATABLE == 0
         && !crate::builtins::classes::is_builtin_class(&name.to_ascii_lowercase())
         && attr_repeated(&this(vm)) == Some(true)
     {
@@ -6437,11 +6575,26 @@ fn ra_new_instance(vm: &mut Vm, _: &mut [Zval]) -> Zval {
             "Attribute \"{}\" must not be repeated",
             name.to_string_lossy()
         ));
-        return Zval::Null;
+        return None;
     }
-    let Some(o) = vm.instantiate(&ce) else {
-        return Zval::Null;
-    };
+    let o = vm.instantiate(&ce)?;
+    // `zend_std_get_constructor`: a non-public constructor is not callable
+    // from the attribute's declaration site, so it throws here and the object
+    // is discarded
+    if let Some(f) = ce.magic.ctor.clone()
+        && f.flags & crate::func::acc::PUBLIC == 0
+    {
+        vm.plain_error(format!(
+            "Call to {} {}::__construct() from {}",
+            crate::vm::objects::visibility_str(f.flags),
+            ce.name.to_string_lossy(),
+            match scope {
+                Some(s) => format!("scope {}", s.name.to_string_lossy()),
+                None => "global scope".to_string(),
+            }
+        ));
+        return None;
+    }
     if let Some(f) = ce.magic.ctor.clone() {
         // named attribute arguments keep their names (`zend_get_attribute_object`
         // passes them through as named_params)
@@ -6479,20 +6632,34 @@ fn ra_new_instance(vm: &mut Vm, _: &mut [Zval]) -> Zval {
             call.named = Some(Box::new(named));
         }
         // `zend_get_attribute_object` pushes a dummy user frame for the
-        // declaration site, so traces show where the attribute occurs
+        // declaration site, so traces show where the attribute occurs; its
+        // fn_flags carry ZEND_ATTRIBUTE_STRICT_TYPES
+        let strict = decl.strict_types;
         let pushed = match file {
-            Some(f) => vm.push_trampoline_frame(f, line),
+            Some(f) => vm.push_trampoline_frame_strict(f, line, strict),
             None => false,
         };
         let _ = vm.invoke_call(call, vals);
         if pushed {
             vm.pop_frame_silent();
         }
+    } else {
+        // `object_init_with_constructor`: no constructor, but a named argument
+        // is still an unknown-parameter Error
+        if let Some(Key::Str(s)) = args
+            .iter()
+            .map(|(k, _)| k)
+            .find(|k| matches!(k, Key::Str(_)))
+        {
+            vm.throw_error(
+                "Error",
+                format!("Unknown named parameter ${}", s.to_string_lossy()),
+            );
+            return None;
+        }
     }
-    Zval::Obj(o)
+    Some(o)
 }
-/// `format_default_value` over the unevaluated argument expression: an
-/// object literal prints `object(Class)`, everything else `zend_ast_export`.
 fn attr_arg_text(vm: &mut Vm, e: &crate::constexpr::CExpr) -> String {
     use crate::constexpr::CExpr;
     match e {

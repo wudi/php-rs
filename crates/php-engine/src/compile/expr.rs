@@ -2231,7 +2231,8 @@ impl<'e> Compiler<'e> {
                     return Ok(None);
                 };
                 let target = name.to_ascii_lowercase();
-                if !self.env.function_exists(&target) {
+                // CG(function_table) already holds the hoisted declarations
+                if !self.env.function_exists(&target) && !self.declared_fns.contains(&target) {
                     return Ok(None);
                 }
                 if spread && (args.len() != 2 || args[1].unpack || args[1].name.is_some()) {

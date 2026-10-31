@@ -564,6 +564,7 @@ impl<'e> Compiler<'e> {
     }
 
     fn compile_attr_list(&mut self, attrs: &[Attribute]) -> CResult<Vec<AttrDecl>> {
+        let strict = self.strict_types;
         let mut out = Vec::new();
         for a in attrs {
             let name = self.resolve_class_name(&a.name, self.line)?;
@@ -608,6 +609,7 @@ impl<'e> Compiler<'e> {
                 name,
                 args,
                 line: a.line,
+                strict_types: strict,
                 validation_error: None,
             });
         }
@@ -1254,7 +1256,10 @@ impl<'e> Compiler<'e> {
             }
             uses.push((ZStr::from_slice(&u.name), u.by_ref));
         }
-        let attrs = self.compile_attrs(&c.attrs, target::FUNCTION, c.kw_line)?;
+        self.attr_in_closure = true;
+        let attrs = self.compile_attrs(&c.attrs, target::FUNCTION, c.kw_line);
+        self.attr_in_closure = false;
+        let attrs = attrs?;
         let mut promoted = Vec::new();
         let mut f = self.compile_function_body(
             FnKind::Closure,
@@ -1311,7 +1316,10 @@ impl<'e> Compiler<'e> {
         walk::arrow_fn_uses(&a.body, &mut names);
         names.retain(|n| !a.params.iter().any(|p| &p.name == n));
         let uses: Vec<(ZStr, bool)> = names.iter().map(|n| (ZStr::from_slice(n), false)).collect();
-        let attrs = self.compile_attrs(&a.attrs, target::FUNCTION, a.kw_line)?;
+        self.attr_in_closure = true;
+        let attrs = self.compile_attrs(&a.attrs, target::FUNCTION, a.kw_line);
+        self.attr_in_closure = false;
+        let attrs = attrs?;
         let mut promoted = Vec::new();
         let mut f = self.compile_function_body(
             FnKind::Arrow,
@@ -1855,6 +1863,20 @@ impl<'e> Compiler<'e> {
         let name: ZStr = match &c.name {
             Some(n) => {
                 let lc = n.to_ascii_lowercase();
+                // `zend_assert_valid_class_name`: "_" is only deprecated
+                if n.as_slice() == b"_" {
+                    let what = match c.kind {
+                        ClassKind::Interface => "an interface name",
+                        ClassKind::Trait => "a trait name",
+                        ClassKind::Enum => "an enum name",
+                        _ => "a class name",
+                    };
+                    self.compile_warning(
+                        crate::vm::E::DEPRECATED,
+                        format!("Using \"_\" as {what} is deprecated since 8.4"),
+                        line,
+                    );
+                }
                 let reserved = [
                     "bool", "false", "float", "int", "null", "parent", "self", "static", "string",
                     "true", "void", "never", "iterable", "object", "mixed", "array", "callable",

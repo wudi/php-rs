@@ -252,6 +252,16 @@ fn call_user_func(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(call) = vm.callable_to_call(fi, &cb, false) else {
         return Zval::Null;
     };
+    // ZEND_INIT_USER_CALL checks the resolved function's #\NoDiscard when the
+    // caller's own opline discards the result; the builtin's result is always
+    // dropped, so a caller statement that uses it is the only case excluded
+    // ZEND_INIT_USER_CALL checks the resolved function's #\NoDiscard when the
+    // caller discards the builtin's result; a dynamic `$f(...)` call runs the
+    // builtin without that check
+    vm.nodiscard_at_init_call(&call, vm.frames.last().map(|f| f.flags));
+    if vm.exception.is_some() {
+        return Zval::Null;
+    }
     // `invoke_call` wraps by-ref parameters and warns
     vm.invoke_call(call, rest).unwrap_or(Zval::Null)
 }
@@ -261,7 +271,15 @@ fn call_user_func_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Zval::Arr(a) = arg(args, 1) else {
         return Zval::Null;
     };
-    vm.call_value_named(&cb, &a).unwrap_or(Zval::Null)
+    let fi = vm.caller_frame_idx();
+    let Some(call) = vm.callable_to_call(fi, &cb, false) else {
+        return Zval::Null;
+    };
+    vm.nodiscard_at_init_call(&call, vm.frames.last().map(|f| f.flags));
+    if vm.exception.is_some() {
+        return Zval::Null;
+    }
+    vm.invoke_call_named(call, &a).unwrap_or(Zval::Null)
 }
 
 fn forward_static_call(vm: &mut Vm, args: &mut [Zval]) -> Zval {

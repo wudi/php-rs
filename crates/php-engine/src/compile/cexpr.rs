@@ -197,6 +197,7 @@ impl<'e> Compiler<'e> {
                                 match self.attr_scope.as_ref().or(self.class_ctx.last()) {
                                     Some(ctx)
                                         if !ctx.is_trait
+                                            && !self.attr_in_closure
                                             && !matches!(
                                                 self.cur_kind(),
                                                 FnKind::Closure | FnKind::Arrow
