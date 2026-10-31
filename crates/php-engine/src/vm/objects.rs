@@ -317,7 +317,7 @@ impl Vm {
     /// the slot named by a hooked property still needs initialization, and we
     /// are not inside that property's own hook.
     fn lazy_slot_needs_init(&mut self, o: &ZObj, name: &ZStr) -> bool {
-        !crate::builtins::lazy::must_init(o) || self.in_property_hook(o, name, false)
+        crate::builtins::lazy::must_init(o) && !self.in_property_hook(o, name, false)
     }
 
     /// `uninit_error`: a lazy slot initializes the object (and the read is
@@ -2001,10 +2001,43 @@ impl Vm {
     /// The property table itself (`ZEND_PROP_PURPOSE_VAR_EXPORT`): a dynamic
     /// property keeps its name as a string key, even a numeric one.
     pub fn object_raw_props(&mut self, o: &ZObj, for_debug: bool) -> ZArray {
-        if let Some(a) = crate::builtins::classes::object_properties_hook(self, o, for_debug) {
+        if for_debug {
+            if let Some(a) = crate::builtins::classes::object_properties_hook(self, o, true) {
+                return a;
+            }
+            return self.object_std_props(o, true);
+        }
+        // ZEND_PROP_PURPOSE_ARRAY_CAST / VAR_EXPORT / JSON all initialize a
+        // lazy object, then use the standard table
+        if crate::builtins::lazy::must_init(o) {
+            let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
+                return ZArray::new();
+            };
+            if let Some(a) = crate::builtins::classes::object_properties_hook(self, &inst, false) {
+                return a;
+            }
+            return self.object_std_props(&inst, false);
+        }
+        if let Some(a) = crate::builtins::classes::object_properties_hook(self, o, false) {
             return a;
         }
-        self.object_std_props(o, for_debug)
+        self.object_std_props(o, false)
+    }
+
+    /// `zend_get_properties_no_lazy_init`: the property table without
+    /// triggering initialization; an initialized proxy forwards to its
+    /// real instance.
+    pub fn object_props_no_init(&mut self, o: &ZObj) -> ZArray {
+        if o.flags() & crate::object::oflags::LAZY_PROXY != 0
+            && crate::builtins::lazy::initialized(o)
+        {
+            let inst = crate::builtins::lazy::get_instance(o);
+            return self.object_props_no_init(&inst);
+        }
+        if let Some(a) = crate::builtins::classes::object_properties_hook(self, o, true) {
+            return a;
+        }
+        self.object_std_props(o, true)
     }
 
     /// The declared + dynamic properties, without any `get_properties` handler.
