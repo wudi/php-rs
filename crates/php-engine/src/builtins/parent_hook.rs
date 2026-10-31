@@ -54,10 +54,15 @@ fn prop_name(vm: &Vm) -> Option<ZStr> {
 }
 
 /// `zend_parent_hook_get_trampoline`: `read_property` with no `__get`.
-fn parent_hook_get(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn parent_hook_get(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let (Some(o), Some(prop)) = (vm.this(), prop_name(vm)) else {
         return Zval::Null;
     };
+    // `zend_wrong_parameters_none_error()`: the trampoline takes no argument
+    if !args.is_empty() {
+        vm.throw_error("ArgumentCountError", arity_error(vm, "get", 0, args.len()));
+        return Zval::Null;
+    }
     // `obj->handlers->read_property(obj, prop, BP_VAR_R, NULL, &rv)`
     vm.read_backing_property(&o, &prop)
 }
@@ -67,7 +72,28 @@ fn parent_hook_set(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let (Some(o), Some(prop)) = (vm.this(), prop_name(vm)) else {
         return Zval::Null;
     };
+    if args.len() != 1 {
+        vm.throw_error("ArgumentCountError", arity_error(vm, "set", 1, args.len()));
+        return Zval::Null;
+    }
     let v = arg(args, 0);
     vm.write_backing_property(&o, &prop, v)
         .unwrap_or(Zval::Null)
+}
+
+/// "A::$prop::get() expects exactly 0 arguments, 1 given": the class is the
+/// trampoline's declaring scope, the name is the property-hook form.
+fn arity_error(vm: &Vm, kind: &str, want: usize, got: usize) -> String {
+    let (Some(class), Some(prop)) = (
+        vm.frames.last().and_then(|f| f.func.scope),
+        vm.frames.last().and_then(|_| prop_name(vm)),
+    ) else {
+        return String::new();
+    };
+    format!(
+        "{}::${}::{kind}() expects exactly {want} argument{}, {got} given",
+        crate::class::class_by_id(class).name.to_string_lossy(),
+        prop.to_string_lossy(),
+        if want == 1 { "" } else { "s" }
+    )
 }
