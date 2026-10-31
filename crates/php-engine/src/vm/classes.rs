@@ -421,6 +421,21 @@ impl Vm {
                     continue;
                 }
                 if let Some(existing) = decl.props.iter().find(|p| p.name == *pn) {
+                    // `zend_do_traits_property_binding`: a hooked property
+                    // cannot be resolved by a class/trait redeclaration
+                    if existing.hooks.iter().any(|h| h.is_some()) || pi.hooks.iter().any(|h| h.is_some()) {
+                        self.link_error(
+                            format!(
+                                "{} and {} define the same hooked property (${}) in the composition of {}. Conflict resolution between hooked properties is currently not supported. Class was composed",
+                                name.to_string_lossy(),
+                                t.name.to_string_lossy(),
+                                pn.to_string_lossy(),
+                                name.to_string_lossy()
+                            ),
+                            decl,
+                        );
+                        return None;
+                    }
                     // compatible redeclaration check
                     let same = existing.flags & (acc::PPP_MASK | acc::STATIC | acc::READONLY)
                         == pi.flags & (acc::PPP_MASK | acc::STATIC | acc::READONLY)
@@ -499,7 +514,9 @@ impl Vm {
                         );
                         return None;
                     }
-                    if pi.is_readonly() != (flags & acc::READONLY != 0) {
+                    if pi.is_readonly() != (flags & acc::READONLY != 0)
+                        && pi.flags & acc::ABSTRACT == 0
+                    {
                         self.link_error(
                             format!(
                                 "Cannot redeclare {} property {}::${} as {} {}::${}",
@@ -538,6 +555,10 @@ impl Vm {
                             ),
                             decl,
                         );
+                        return None;
+                    }
+                    if let Some(e) = set_visibility_error(pi, flags, &name, &pd.name) {
+                        self.link_error(e, decl);
                         return None;
                     }
                     if pi.ty != pd.ty && pi.ty.is_some() {
@@ -589,25 +610,59 @@ impl Vm {
                 slot = b.slots.len() as u32;
             }
             let mut hooks = rebind_hooks(&pd.hooks, id);
-            // `inherit_property_hook`: a redeclared property without a hook of
-            // some kind inherits the parent's
+            // `inherit_property_hook` for each kind. A redeclared property
+            // without a hook inherits the parent's; an override of a final
+            // hook is rejected, and a satisfied `#[\Override]` is cleared.
             if let Some(pi) = &parent_info {
                 if pi.flags & (acc::PRIVATE | acc::CHANGED) == 0 {
-                    for (i, h) in hooks.iter_mut().enumerate() {
-                        if h.is_none() {
-                            if let Some(ph) = &pi.hooks[i] {
-                                // `property_has_operation`: a backed property
-                                // (not virtual, not readonly for `set`)
-                                // always has the operation, so an inherited
-                                // abstract hook is already implemented.
-                                if ph.is_abstract() && property_has_operation(flags, i) {
-                                    continue;
-                                }
-                                let mut nf = (**ph).clone();
-                                nf.scope = Some(id);
-                                *h = Some(Rc::new(nf));
-                            }
+                    for i in 0..2 {
+                        let parent_h = pi.hooks[i].clone();
+                        if let Some(ch) = &hooks[i]
+                            && ch.flags & acc::OVERRIDE != 0
+                            && prop_has_hook_op(pi, i)
+                        {
+                            let mut nf = (**ch).clone();
+                            nf.flags &= !acc::OVERRIDE;
+                            hooks[i] = Some(Rc::new(nf));
                         }
+                        let Some(ph) = parent_h else { continue };
+                        let Some(ch) = hooks[i].clone() else {
+                            // `property_has_operation`: a backed property
+                            // (not virtual, not readonly for `set`) always
+                            // has the operation, so an inherited abstract
+                            // hook is already implemented.
+                            if ph.is_abstract() && property_has_operation(flags, i) {
+                                continue;
+                            }
+                            let mut nf = (*ph).clone();
+                            nf.scope = Some(id);
+                            hooks[i] = Some(Rc::new(nf));
+                            continue;
+                        };
+                        if ph.flags & acc::PRIVATE != 0 {
+                            let mut nf = (*ch).clone();
+                            nf.flags |= acc::CHANGED;
+                            hooks[i] = Some(Rc::new(nf));
+                            continue;
+                        }
+                        if ph.flags & acc::FINAL != 0 {
+                            self.link_error(
+                                format!(
+                                    "Cannot override final property hook {}::{}()",
+                                    crate::class::class_by_id(ph.scope.unwrap_or(pi.ce))
+                                        .name
+                                        .to_string_lossy(),
+                                    ph.name.to_string_lossy()
+                                ),
+                                decl,
+                            );
+                            return None;
+                        }
+                        let mut nf = (*ch).clone();
+                        if ph.flags & (acc::PRIVATE | acc::CHANGED) != 0 {
+                            nf.flags |= acc::CHANGED;
+                        }
+                        hooks[i] = Some(Rc::new(nf));
                     }
                 }
             }
@@ -626,6 +681,22 @@ impl Vm {
                     decl,
                 );
                 return None;
+            }
+            // `zend_do_bind_traits`: a trait's hooks are re-bound to the
+            // using class (so `self` inside them is the class, not the trait)
+            for h in hooks.iter_mut().flatten() {
+                if let Some(tid) = h.trait_scope {
+                    let mut nf = (**h).clone();
+                    nf.scope = Some(id);
+                    nf.trait_scope = Some(tid);
+                    *h = Rc::new(nf);
+                } else if h.scope.is_some_and(|s| {
+                    crate::class::class_by_id(s).flags & cflags::TRAIT != 0
+                }) {
+                    let mut nf = (**h).clone();
+                    nf.scope = Some(id);
+                    *h = Rc::new(nf);
+                }
             }
             let info = Rc::new(PropInfo {
                 name: pd.name.clone(),
@@ -647,6 +718,29 @@ impl Vm {
                 }
             }
             b.props.insert(pd.name.clone(), info);
+        }
+        // `zend_inheritance_check_override` for hooks: an `#[\Override]` that
+        // inheritance did not satisfy has no matching parent hook (traits are
+        // exempt, as their hooks are re-bound into the using class)
+        for pi in b.props.values() {
+            if decl.kind == php_ast::ClassKind::Trait || pi.ce != id {
+                continue;
+            }
+            for h in pi.hooks.iter().flatten() {
+                if h.flags & acc::OVERRIDE != 0 {
+                    self.error_at(
+                        super::E::COMPILE_ERROR,
+                        &format!(
+                            "{}::{}() has #[\\Override] attribute, but no matching parent method exists",
+                            name.to_string_lossy(),
+                            h.name.to_string_lossy()
+                        ),
+                        decl.filename.clone(),
+                        h.line_start,
+                    );
+                    return None;
+                }
+            }
         }
         // `properties_info` is child-first (own props, then inherited ones);
         // an internal class declares its own props after inheriting
@@ -870,7 +964,12 @@ impl Vm {
             // `do_inherit_property` for the interface's own properties (a
             // class that declares the property already went through the
             // parent/redeclaration path above)
-            let own: Vec<Rc<PropInfo>> = ic.props.values().filter(|p| p.ce == ic.id).cloned().collect();
+            let own: Vec<Rc<PropInfo>> = ic
+                .props
+                .values()
+                .filter(|p| p.ce == ic.id)
+                .cloned()
+                .collect();
             for pi in own {
                 if pi.is_static() {
                     continue;
@@ -898,11 +997,20 @@ impl Vm {
                             );
                             return None;
                         }
+                        // `do_inherit_property`'s set-visibility check
+                        if let Some(e) =
+                            set_visibility_error(&pi, child.flags, &name, &child.name)
+                        {
+                            self.link_error(e, decl);
+                            return None;
+                        }
                         // `inherit_property_hook`: the child property provides
                         // the hook unless a backed property already does
                         let mut ch = (*child).clone();
                         for (i, h) in ch.hooks.iter_mut().enumerate() {
-                            if h.is_none() && let Some(ph) = &pi.hooks[i] {
+                            if h.is_none()
+                                && let Some(ph) = &pi.hooks[i]
+                            {
                                 if ph.is_abstract() && property_has_operation(ch.flags, i) {
                                     continue;
                                 }
@@ -1851,10 +1959,67 @@ fn own_first<T>(map: IndexMap<ZStr, T>, own: impl Fn(&T) -> bool) -> IndexMap<ZS
     mine
 }
 
+/// `do_inherit_property`'s set-visibility check: a get-only virtual parent
+/// property has no set side to narrow.
+fn set_visibility_error(
+    parent: &crate::class::PropInfo,
+    child_flags: u32,
+    cname: &ZStr,
+    pname: &ZStr,
+) -> Option<String> {
+    let parent_get_only =
+        parent.flags & acc::VIRTUAL != 0 && parent.hooks[1].is_none() && parent.hooks[0].is_some();
+    if child_flags & acc::PPP_SET_MASK == 0 || parent_get_only {
+        return None;
+    }
+    let mut parent_set = parent.flags & acc::PPP_SET_MASK;
+    if parent_set == 0 {
+        parent_set = match parent.flags & acc::PPP_MASK {
+            acc::PUBLIC => acc::PUBLIC_SET,
+            acc::PROTECTED => acc::PROTECTED_SET,
+            _ => acc::PRIVATE_SET,
+        };
+    }
+    if set_rank(child_flags & acc::PPP_SET_MASK) <= set_rank(parent_set) {
+        return None;
+    }
+    let pv = if parent.flags & acc::PRIVATE_SET != 0 {
+        "private(set)"
+    } else if parent.flags & acc::PROTECTED_SET != 0 {
+        "protected(set)"
+    } else {
+        "omitted"
+    };
+    Some(format!(
+        "Set access level of {}::${} must be {} (as in class {}){}",
+        cname.to_string_lossy(),
+        pname.to_string_lossy(),
+        pv,
+        class_by_id(parent.ce).name.to_string_lossy(),
+        if parent.flags & acc::PPP_SET_MASK != 0 {
+            " or weaker"
+        } else {
+            ""
+        }
+    ))
+}
+
 fn vis_rank(flags: u32) -> u8 {
     if flags & acc::PRIVATE != 0 {
         2
     } else if flags & acc::PROTECTED != 0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Rank of a `PPP_SET_MASK` visibility: private(set) 2, protected(set) 1,
+/// public(set) 0 (`zend_visibility_to_set_visibility` order).
+fn set_rank(flags: u32) -> u8 {
+    if flags & acc::PRIVATE_SET != 0 {
+        2
+    } else if flags & acc::PROTECTED_SET != 0 {
         1
     } else {
         0
@@ -1866,6 +2031,11 @@ fn vis_rank(flags: u32) -> u8 {
 /// `hooks[kind]` test in the caller.
 fn property_has_operation(flags: u32, hook: usize) -> bool {
     flags & acc::VIRTUAL == 0 && (hook == 0 || flags & acc::READONLY == 0)
+}
+
+/// `property_has_operation` including the hook list (`inherit_property_hook`).
+fn prop_has_hook_op(info: &crate::class::PropInfo, hook: usize) -> bool {
+    property_has_operation(info.flags, hook) || info.hooks[hook].is_some()
 }
 
 fn rebind_hooks(h: &[Option<Rc<Func>>; 2], id: u32) -> [Option<Rc<Func>>; 2] {

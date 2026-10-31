@@ -548,16 +548,17 @@ impl Vm {
                                 continue;
                             }
                             if *by_ref
-                                && !info.hooks[0]
-                                    .as_ref()
-                                    .is_some_and(|g| g.flags & crate::func::acc::RETURN_REFERENCE != 0)
+                                && !info.hooks[0].as_ref().is_some_and(|g| {
+                                    g.flags & crate::func::acc::RETURN_REFERENCE != 0
+                                })
                             {
                                 self.throw_error(
                                     "Error",
                                     format!(
                                         "Cannot create reference to property {}::${}",
                                         obj.class_name().c_str(),
-                                        crate::vm::objects::unmangle(name.as_bytes()).1
+                                        crate::vm::objects::unmangle(name.as_bytes())
+                                            .1
                                             .iter()
                                             .map(|&b| b as char)
                                             .collect::<String>()

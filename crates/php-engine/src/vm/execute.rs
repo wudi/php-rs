@@ -799,9 +799,10 @@ impl Vm {
                 let Some(name) = self.to_zstr(&n) else { return };
                 let r = self.fetch_obj_read(fi, &obj, &name, is);
                 if self.exception.is_none() {
-                    self.set(fi, op.result, r);
-                }
-            }
+                    // ZEND_FETCH_OBJ_R always dereferences its result: only
+                    // the `MakeRef` path needs the `&get` reference itself
+                    self.set(fi, op.result, r.deref());
+                }            }
             FetchStaticPropR | FetchStaticPropIs | FetchStaticPropFuncArg => {
                 let is = op.code == FetchStaticPropIs;
                 if let Some((cell, _)) =

@@ -256,6 +256,8 @@ impl Vm {
             Zval::Obj(o) => {
                 let o = o.clone();
                 let scope = self.scope_of(fi);
+                // a `&get` hook returns a reference, and ZEND_FETCH_OBJ_R
+                // leaves it in place (the reference is the fetched zval)
                 self.read_property(&o, name, scope.as_ref(), is)
             }
             Zval::Ref(r) => {
@@ -323,7 +325,10 @@ impl Vm {
                 }
                 self.read_property_magic(o, name, is, false)
             }
-            PropLookup::Hooked(info) => self.read_hooked_property(o, &info, name, is),
+            PropLookup::Hooked(info) => {
+                // read_property returns the reference itself for a `&get` hook
+                self.read_hooked_property(o, &info, name, is)
+            }
             PropLookup::Wrong(info) => {
                 if let Some(g) = ce.magic.get.clone() {
                     if !Self::guard_active(o, name, GUARD_GET) {
@@ -922,16 +927,24 @@ impl Vm {
                 if mode == FetchMode::Unset {
                     return Loc::Stop;
                 }
-                // `$o->p = &$r`: get_property_ptr_ptr gave up, and
-                // read_property's value is not an INDIRECT the reference
-                // could be bound to (`zend_execute.c:3636`)
+                // a hooked property is not read here: get_property_ptr_ptr
+                // gives up and the caller's read_property runs the get hook
+                // (`zend_execute.c:3614`), so no ZVAL_DEREF of a `&get`
+                // reference happens on this path
                 if mode == FetchMode::RefAssign {
                     self.plain_error("Cannot assign by reference to overloaded object");
                     return Loc::Err;
                 }
-                // a `&get` hook hands back a reference; ZVAL_DEREF exposes
-                // its target so `$o->p[0] = x` writes through it
+                // a `&get` hook's reference is the fetched value itself:
+                // `MakeRef` turns it into the slot reference; otherwise the
+                // reference is the target of the write, so expose its slot
                 if let Zval::Ref(r) = v {
+                    if mode == FetchMode::Ref {
+                        return Loc::Temp(Zval::Ref(r));
+                    }
+                    // the reference is the write target; a `&get` hook's own
+                    // reference is kept so an ASSIGN_REF binds to it
+                    self.hook_ref_last = Some(r.clone());
                     let q = r.0.val.as_ptr();
                     keep.push(Keep::Ref(r));
                     return Loc::Ptr(q);
@@ -999,8 +1012,7 @@ impl Vm {
     ) -> (Loc, Option<Rc<PropInfo>>) {
         let loc = self.property_location(fi, o, name, mode, keep);
         // property_location follows refs; we need the slot itself
-        if let Loc::Ptr(_) = loc {
-            let scope = self.scope_of(fi);
+        if let Loc::Ptr(_) = loc {            let scope = self.scope_of(fi);
             let ce = o.ce().clone();
             match self.prop_lookup(&ce, name, scope.as_ref()) {
                 PropLookup::Slot(i, info) => {
@@ -1016,10 +1028,11 @@ impl Vm {
                     };
                     return (Loc::Ptr(p), None);
                 }
-                // a hooked property has no addressable slot: get_property_ptr_ptr
-                // gives up and read_property's value cannot be bound
-                // (`zend_execute.c:3678`). property_location already raised
-                // the error, so there is nothing left to report here.
+                // a hooked property has no addressable slot of its own; a
+                // `&get` hook's Loc::Ptr points into the reference it
+                // returned, which is what the caller must bind to
+                PropLookup::Hooked(_) if mode == FetchMode::Ref => {}
+                PropLookup::Hooked(_) if self.hook_ref_last.is_some() => {}
                 PropLookup::Hooked(_) => return (Loc::Stop, None),
                 _ => {}
             }
@@ -1256,7 +1269,11 @@ impl Vm {
                 // `zend_std_has_property`: a backed hooked property has no
                 // slot state of its own — the get hook decides
                 if info.hooks[0].is_none() {
-                    if info.is_virtual() { None } else { Some(Zval::Null) }
+                    if info.is_virtual() {
+                        None
+                    } else {
+                        Some(Zval::Null)
+                    }
                 } else {
                     let v = self.read_hooked_property(o, &info, name, true);
                     return if check_empty {
@@ -1408,9 +1425,24 @@ impl Vm {
         // inside its own get hook, the backing slot is accessed directly
         let in_hook = self.in_property_hook(o, name, false);
         match (&info.hooks[0], in_hook) {
-            (Some(g), false) => self
-                .call_method_func(o.clone(), g.clone(), Vec::new())
-                .unwrap_or(Zval::Null),
+            (Some(g), false) => {
+                let ret_ref = g.returns_ref();
+                let v = self
+                    .call_method_func(o.clone(), g.clone(), Vec::new())
+                    .unwrap_or(Zval::Null);
+                // a `&get` hook's reference is read_property's result, so
+                // `$o->p = &$r` and `$o->p[] = x` reach the backing slot
+                if ret_ref && !matches!(v, Zval::Ref(_)) && !v.is_undef() {
+                    return Zval::Ref(ZRef::new(v));
+                }
+                if ret_ref {
+                    self.hook_ref_last = match &v {
+                        Zval::Ref(r) => Some(r.clone()),
+                        _ => None,
+                    };
+                }
+                v
+            }
             _ => {
                 if info.is_virtual() && info.hooks[0].is_none() {
                     self.plain_error(format!(
@@ -1436,7 +1468,9 @@ impl Vm {
                     }
                     return Zval::Null;
                 }
-                v.deref()
+                // a backing slot holding a reference is returned as-is: the
+                // get hook's by-ref return propagates it
+                v
             }
         }
     }
@@ -2065,9 +2099,7 @@ impl Vm {
             }
         }
         // dynamic properties follow, skipping the indirect backing slots
-        if include_dynamic
-            && let Some(d) = o.dyn_props.borrow().as_ref()
-        {
+        if include_dynamic && let Some(d) = o.dyn_props.borrow().as_ref() {
             for (k, v) in d.iter() {
                 if v.is_undef() {
                     continue;

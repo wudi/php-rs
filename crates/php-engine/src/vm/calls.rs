@@ -751,7 +751,12 @@ impl Vm {
                     }
                 } else {
                     match op.op1 {
-                        Operand::Path => self.path_read(fi),
+                        // a `&get` hooked property hands its reference straight
+                        // through (`FETCH_OBJ_R` leaves the reference zval)
+                        Operand::Path => match self.path_read(fi) {
+                            Zval::Ref(r) => Zval::Ref(r),
+                            v => v,
+                        },
                         o => self.rd(fi, o),
                     }
                 }
@@ -852,7 +857,11 @@ impl Vm {
                 return Zval::Null;
             }
         }
-        cur
+        // a `&get` hooked property yields its reference; keep it so a
+        // by-reference parameter binds to the backing slot
+        match cur {
+            v => v.deref(),
+        }
     }
 
     /// `ZEND_SEND_ARRAY`: spread a call_user_func_array() argument array.

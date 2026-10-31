@@ -1696,7 +1696,7 @@ impl<'e> Compiler<'e> {
                 rt.as_ref(),
                 h.by_ref,
                 &body,
-                line,
+                hline,
                 false,
                 &mut promoted,
                 &[],
@@ -1715,12 +1715,16 @@ impl<'e> Compiler<'e> {
                 f.flags |= acc::HAS_RETURN_TYPE;
             }
             f.flags |= modifiers_to_flags(&h.modifiers) | acc::PUBLIC;
+            if h.by_ref {
+                f.flags |= acc::RETURN_REFERENCE;
+            }
             if matches!(h.body, HookBody::None) {
                 f.flags |= acc::ABSTRACT;
                 f.body = FuncBody::None;
             }
             f.hook = Some((prop.clone(), is_set));
             f.attrs = self.compile_attrs(&h.attrs)?;
+            f.flags |= attrs_flags(&f.attrs);
             out[is_set as usize] = Some(Rc::new(f));
         }
         self.cur_hook_prop = saved_prop;

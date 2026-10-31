@@ -834,6 +834,13 @@ impl Vm {
                     ));
                     return None;
                 }
+                // a `&get` hook already handed back its reference: bind to it
+                // rather than to the slot the pointer came from
+                if let Zval::Ref(existing) = unsafe { &*p }
+                    && existing.0.val.as_ptr() == p
+                {
+                    return Some(existing.clone());
+                }
                 let r = super::make_ref(unsafe { &mut *p });
                 if let Some(info) = info
                     && info.ty.is_some()
@@ -843,7 +850,10 @@ impl Vm {
                 }
                 Some(r)
             }
-            Loc::Temp(v) => Some(ZRef::new(v)),
+            // a `&get` hook already produced the reference: use it as-is
+            Loc::Temp(Zval::Ref(r)) => Some(r),
+            // the hook's reference, recovered from the read_property call
+            Loc::Temp(v) => Some(self.hook_ref_last.take().unwrap_or_else(|| ZRef::new(v))),
             Loc::Stop => Some(ZRef::new(Zval::Null)),
             Loc::Err => None,
         }

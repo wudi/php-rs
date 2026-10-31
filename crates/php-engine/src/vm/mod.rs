@@ -391,6 +391,9 @@ pub struct Vm {
     /// the typed property an `ASSIGN_REF` target resolved to
     /// (`zend_assign_to_property_reference`'s prop_info)
     pub ref_prop: Option<Rc<crate::class::PropInfo>>,
+    /// the reference a `&get` hook just returned, so `$x = &$o->p` binds to
+    /// it instead of wrapping the dereferenced value again
+    pub hook_ref_last: Option<ZRef>,
     /// lowercase builtin function name -> handler
     pub builtin_fns: HashMap<&'static [u8], crate::func::BuiltinFn>,
     pub cwd: ZStr,
@@ -533,6 +536,7 @@ impl Vm {
             last_fatal_trace: None,
             error_throw: None,
             ref_prop: None,
+            hook_ref_last: None,
             builtin_fns: HashMap::new(),
             cwd: ZStr::empty(),
             argv: Vec::new(),
