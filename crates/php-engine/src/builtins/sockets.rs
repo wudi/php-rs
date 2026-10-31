@@ -1173,9 +1173,11 @@ fn stream_get_transports(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 /// TLS handshake on an already-connected `tcp://` stream (the transport was
 /// created without `enable_on_connect`).
 fn stream_socket_enable_crypto(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let v = arg(args, 0);
+    let v = args.first().map(|a| a.deref()).unwrap_or(Zval::Null);
     let enable = crate::vm::ops::truthy(&arg(args, 1));
     let kind_arg = args.get(2).map(|v| v.deref());
+    // A by-value parameter keeps its reference: use it so a stream closed by
+    // the caller's error handler is seen as closed here too.
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
@@ -1236,7 +1238,13 @@ fn stream_socket_enable_crypto(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             StreamData::Net(n) => n.raw_fd(),
             _ => return Zval::Bool(false),
         };
-        let _ = fd;
+        // A non-blocking stream only starts the handshake once the peer's
+        // hello is readable; otherwise the call reports "not yet" (0).
+        // shortcut: the handshake then runs to completion, where xp_ssl.c
+        // resumes it across calls; upgrade by keeping the session.
+        if !net::poll_ready(fd, false, Some(std::time::Duration::ZERO)).unwrap_or(false) {
+            return Zval::Long(0);
+        }
         Some(std::time::Duration::from_secs(5))
     };
     // move the socket out of the stream, run the handshake, put it back
@@ -1262,7 +1270,13 @@ fn stream_socket_enable_crypto(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             Some(unsafe { std::net::TcpStream::from_raw_fd(dup) })
         }
     };
+    // A warning can run a user error handler that closes the stream; putting
+    // the socket back must then stay quiet (and leave the closed stream alone).
+    let closed_before = matches!(&v, Zval::Resource(r) if r.is_closed());
     let restore = |vm: &mut Vm, backup: Option<std::net::TcpStream>| {
+        if closed_before {
+            return;
+        }
         if let Some(std_stream) = backup
             && let Some(mut ms) = stream_of(vm, &v)
         {
@@ -1278,7 +1292,12 @@ fn stream_socket_enable_crypto(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             let prev_blocked = blocked;
             let outcome = match net::tls_handshake(stream, name.as_bytes(), &o, timeout) {
                 Ok(tls) => Ok(tls),
-                Err((_, _, msg)) => {
+                Err((code, _, msg)) => {
+                    if code == libc::ETIMEDOUT {
+                        vm.warn("stream_socket_enable_crypto(): SSL: Handshake timed out");
+                        restore(vm, backup);
+                        return Zval::Bool(false);
+                    }
                     if !prev_blocked {
                         // a non-blocking stream reports "not yet" as 0
                         restore(vm, backup);

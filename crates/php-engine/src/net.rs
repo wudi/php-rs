@@ -873,16 +873,6 @@ impl std::io::Write for TlsStream {
     }
 }
 
-fn check_timeout<T>(timeout: Option<std::time::Duration>) -> io::Result<T> {
-    Err(io::Error::from_raw_os_error(
-        if timeout.is_some_and(|t| t.is_zero()) {
-            libc::EAGAIN
-        } else {
-            libc::ETIMEDOUT
-        },
-    ))
-}
-
 /// Retry a non-blocking SSL operation until it completes: a zero timeout
 /// means "as long as the socket stays readable/writable" (the caller already
 /// polled it), any other timeout is a per-syscall bound that
@@ -900,13 +890,19 @@ fn ssl_retry<T>(
                 // session asked for (xp_ssl.c's php_pollfd_for)
                 ErrorCode::WANT_READ | ErrorCode::WANT_WRITE => {
                     let write = e.code() == ErrorCode::WANT_WRITE;
-                    let wait = if timeout.is_some_and(|t| t.is_zero()) {
-                        Some(std::time::Duration::ZERO)
-                    } else {
-                        timeout
-                    };
-                    if !poll_ready(fd, write, wait)? {
-                        return check_timeout(timeout);
+                    // a zero timeout means "the caller already polled"; any
+                    // other bound is how long the wait may last
+                    let wait = timeout.unwrap_or(std::time::Duration::from_secs(
+                        DEFAULT_SOCKET_TIMEOUT as u64,
+                    ));
+                    if wait.is_zero() {
+                        if !poll_ready(fd, write, Some(std::time::Duration::ZERO))? {
+                            return Err(io::Error::from_raw_os_error(libc::EAGAIN));
+                        }
+                        continue;
+                    }
+                    if !poll_ready(fd, write, Some(wait))? {
+                        return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
                     }
                 }
                 ErrorCode::ZERO_RETURN => {
@@ -1148,7 +1144,11 @@ pub fn tls_handshake(
         Ok(()) => Ok(TlsStream { inner: s }),
         Err(err) => {
             if err.raw_os_error() == Some(libc::ETIMEDOUT) {
-                return Err((0, String::new(), "SSL: Handshake timed out".to_string()));
+                return Err((
+                    libc::ETIMEDOUT,
+                    String::new(),
+                    "SSL: Handshake timed out".to_string(),
+                ));
             }
             let (_, text) = take_error_queue();
             Err((0, text, "SSL operation failed".to_string()))
@@ -1190,7 +1190,11 @@ pub fn tls_accept(
         Ok(()) => Ok(TlsStream { inner: s }),
         Err(err) => {
             if err.raw_os_error() == Some(libc::ETIMEDOUT) {
-                return Err((0, String::new(), "SSL: Handshake timed out".to_string()));
+                return Err((
+                    libc::ETIMEDOUT,
+                    String::new(),
+                    "SSL: Handshake timed out".to_string(),
+                ));
             }
             let (_, text) = take_error_queue();
             Err((0, text, "SSL operation failed".to_string()))
