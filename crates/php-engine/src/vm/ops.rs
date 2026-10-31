@@ -1101,15 +1101,41 @@ impl Vm {
 
     /// `zend_compare`.
     pub fn compare(&mut self, a: &Zval, b: &Zval) -> i32 {
+        // ZEND_COMPARE_OBJECTS triggers lazy initialization
+        // (zend_std_get_properties_ex); do it before either side is compared
+        let a = self.deferred_lazy_value(a, b);
+        let b = self.deferred_lazy_value(b, &a);
+        self.compare_inner(&a, &b)
+    }
+
+    /// `ZEND_COMPARE_OBJECTS` only initializes when both sides are objects
+    /// (the property tables are what gets compared); an object/scalar compare
+    /// casts the object instead.
+    fn deferred_lazy_value(&mut self, v: &Zval, other: &Zval) -> Zval {
+        if !matches!(other.deref(), Zval::Obj(_)) {
+            return v.clone();
+        }
+        match v.deref() {
+            Zval::Obj(o) if crate::builtins::lazy::must_init(&o) => {
+                match crate::builtins::lazy::init_lazy(self, &o) {
+                    Some(inst) => Zval::Obj(inst),
+                    None => v.clone(),
+                }
+            }
+            _ => v.clone(),
+        }
+    }
+
+    fn compare_inner(&mut self, a: &Zval, b: &Zval) -> i32 {
         use Zval::*;
         match (a, b) {
             (Ref(r), _) => {
                 let v = r.get();
-                return self.compare(&v, b);
+                return self.compare_inner(&v, b);
             }
             (_, Ref(r)) => {
                 let v = r.get();
-                return self.compare(a, &v);
+                return self.compare_inner(a, &v);
             }
             (Long(x), Long(y)) => {
                 return if x > y {
@@ -1163,7 +1189,11 @@ impl Vm {
                 if let Some(r) = crate::builtins::classes::object_compare(self, a, b) {
                     return r;
                 }
-                return self.compare_objects(a.as_obj().unwrap(), b.as_obj().unwrap());
+                // zend_std_compare_objects -> zend_std_get_properties_ex: both
+                // lazy objects initialize before the tables are compared
+                let la = self.deferred_lazy_value(a, b);
+                let lb = self.deferred_lazy_value(b, a);
+                return self.compare_objects(la.as_obj().unwrap(), lb.as_obj().unwrap());
             }
             if let Bool(_) = other {
                 // zend_compare: cast_object(_IS_BOOL) first; on failure object
@@ -1174,22 +1204,23 @@ impl Vm {
                     crate::builtins::classes::NumWant::Bool,
                 ) {
                     return if obj_lhs {
-                        self.compare(&v, &other)
+                        self.compare_inner(&v, &other)
                     } else {
-                        self.compare(&other, &v)
+                        self.compare_inner(&other, &v)
                     };
                 }
                 let casted = Bool(true);
                 return if obj_lhs {
-                    self.compare(&casted, &other)
+                    self.compare_inner(&casted, &other)
                 } else {
-                    self.compare(&other, &casted)
+                    self.compare_inner(&other, &casted)
                 };
             }
             if let Some(r) = crate::builtins::classes::object_compare(self, a, b) {
                 return r;
             }
-            // object vs scalar: cast object to the other's type
+            // object vs scalar: cast object to the other's type (no lazy
+            // initialization: zend_std_compare_objects is not reached)
             let casted = match &other {
                 Str(_) => {
                     if object.ce().magic.tostring.is_some() {

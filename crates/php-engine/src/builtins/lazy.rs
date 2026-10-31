@@ -257,7 +257,10 @@ pub fn make_lazy(
         }
     };
 
+    // An object with no lazy properties becomes non-lazy immediately; the
+    // store entry is not created (zend_object_make_lazy returns early).
     if lazy_props == 0 {
+        target.clear_flag(oflags::LAZY_UNINIT | oflags::LAZY_PROXY);
         return Some(target);
     }
     target.set_flag(oflags::LAZY_UNINIT);
