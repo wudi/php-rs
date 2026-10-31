@@ -1627,7 +1627,7 @@ impl<'e> Compiler<'e> {
                             cname.to_string_lossy(),
                             prop.to_string_lossy()
                         ),
-                        line,
+                        hline,
                     );
                 }
                 vec![]
