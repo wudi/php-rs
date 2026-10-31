@@ -28,6 +28,28 @@ fn resolve_self(t: &TypeDecl, scope: Option<u32>) -> TypeDecl {
     out
 }
 
+/// `zend_class_implements_interface`-style walk. A class mid-link is
+/// registered with only its direct interfaces, so the transitive ones must be
+/// looked up on the interface entries themselves.
+fn is_subclass_of(ce: &std::rc::Rc<crate::class::ClassEntry>, lc: &[u8]) -> bool {
+    if ce.is_subclass_of_name(lc) {
+        return true;
+    }
+    let mut stack: Vec<std::rc::Rc<crate::class::ClassEntry>> = ce.interfaces.clone();
+    let mut seen: Vec<u32> = Vec::new();
+    while let Some(i) = stack.pop() {
+        if seen.contains(&i.id) {
+            continue;
+        }
+        seen.push(i.id);
+        if i.lcname.as_bytes() == lc {
+            return true;
+        }
+        stack.extend(i.interfaces.iter().cloned());
+    }
+    false
+}
+
 fn class_name_of(vm: &mut Vm, n: &[u8]) -> Option<std::rc::Rc<crate::class::ClassEntry>> {
     vm.find_class_noload(n)
 }
@@ -35,7 +57,7 @@ fn class_name_of(vm: &mut Vm, n: &[u8]) -> Option<std::rc::Rc<crate::class::Clas
 /// `zend_do_perform_implementation_check` reports INHERITANCE_UNRESOLVED when a
 /// class named in a signature cannot be loaded: the comparison needs its
 /// ancestry, so the result is deferred (`perform_delayable_implementation_check`).
-fn has_unresolved(vm: &mut Vm, t: &TypeDecl, scope: Option<u32>) -> bool {
+fn unresolved(vm: &mut Vm, t: &TypeDecl, scope: Option<u32>) -> bool {
     let t = resolve_self(t, scope);
     t.classes.iter().any(|c| match c {
         TypeClass::Name(n) => {
@@ -120,9 +142,28 @@ fn subtype(
     if am & mask::NEVER != 0 {
         return true;
     }
+
     if am & scalar & !bm != 0 {
         // int is not a subtype of float for LSP
         return false;
+    }
+    if bm & mask::STATIC != 0 && bm & !(mask::STATIC | mask::NULL) == 0 && b.classes.is_empty() {
+        // a `static` return type accepts whatever class the child names, as
+        // long as it is the child's own scope or a subclass of it
+        if am & mask::STATIC != 0 {
+            return true;
+        }
+        return match scope_a {
+            Some(p) => {
+                let pe = crate::class::class_by_id(p);
+                !a.classes.is_empty()
+                    && a.classes.iter().all(|c| match c {
+                        TypeClass::Name(n) => pe.is_subclass_of_name(&n.to_ascii_lowercase()),
+                        TypeClass::Inter(_) => false,
+                    })
+            }
+            None => false,
+        };
     }
     if am & mask::ITERABLE != 0 && bm & (mask::ITERABLE) == 0 {
         // iterable = Traversable|array
@@ -145,7 +186,7 @@ fn subtype(
         let ok = scope_a.is_some_and(|s| {
             let ce = crate::class::class_by_id(s);
             b.classes.iter().any(|c| matches!(c, TypeClass::Name(n) if ce.is_subclass_of_name(&n.to_ascii_lowercase())))
-        });
+        }) || bm & mask::STATIC != 0;
         if !ok {
             return false;
         }
@@ -164,22 +205,34 @@ fn subtype(
                                 return true;
                             }
                             match &ace {
-                                Some(ce) => ce.is_subclass_of_name(&bn.to_ascii_lowercase()),
+                                Some(ce) => is_subclass_of(&ce, &bn.to_ascii_lowercase()),
                                 None => false,
                             }
                         }
                         TypeClass::Inter(ns) => ns.iter().all(|x| {
                             x.eq_ignore_ascii_case(n)
-                                || ace.as_ref().is_some_and(|ce| {
-                                    ce.is_subclass_of_name(&x.to_ascii_lowercase())
-                                })
+                                || ace
+                                    .as_ref()
+                                    .is_some_and(|ce| is_subclass_of(ce, &x.to_ascii_lowercase()))
                         }),
                     }) || (bm & mask::ITERABLE != 0
                         && ace
                             .as_ref()
                             .is_some_and(|ce| ce.is_subclass_of_name(b"traversable")))
                         || (bm & mask::CALLABLE != 0 && lc.as_bytes() == b"closure")
-                        || (bm & mask::STATIC != 0 && false)
+                        || (bm & mask::STATIC != 0 && {
+                            // a class in a `static|X` union covers `static`
+                            scope_a.is_some_and(|s| {
+                                let se = crate::class::class_by_id(s);
+                                se.is_subclass_of_name(&lc)
+                                    || b.classes.iter().any(|bc| match bc {
+                                        TypeClass::Name(bn) => {
+                                            se.is_subclass_of_name(&bn.to_ascii_lowercase())
+                                        }
+                                        TypeClass::Inter(_) => false,
+                                    })
+                            })
+                        })
                 }
             }
             TypeClass::Inter(ns) => {
@@ -187,9 +240,8 @@ fn subtype(
                     || b.classes.iter().any(|bc| match bc {
                         TypeClass::Name(bn) => ns.iter().any(|n| {
                             n.eq_ignore_ascii_case(bn)
-                                || class_name_of(vm, n).is_some_and(|ce| {
-                                    ce.is_subclass_of_name(&bn.to_ascii_lowercase())
-                                })
+                                || class_name_of(vm, n)
+                                    .is_some_and(|ce| is_subclass_of(&ce, &bn.to_ascii_lowercase()))
                         }),
                         TypeClass::Inter(bns) => bns
                             .iter()
@@ -286,10 +338,14 @@ pub fn compatible_scoped(
                 }
             }
             (Some(ct), Some(pt)) => {
-                if has_unresolved(vm, pt, p_scope) || has_unresolved(vm, ct, c_scope) {
-                    return Compat::Unresolved;
-                }
                 if !subtype(vm, pt, ct, p_scope, c_scope) {
+                    if unresolved(vm, pt, p_scope) || unresolved(vm, ct, c_scope) {
+                        // the probe above autoloaded them; compare again
+                        if subtype(vm, pt, ct, p_scope, c_scope) {
+                            continue;
+                        }
+                        return Compat::Unresolved;
+                    }
                     return Compat::Error;
                 }
             }
@@ -307,8 +363,12 @@ pub fn compatible_scoped(
                 };
             }
             Some(ct) => {
-                if has_unresolved(vm, ct, c_scope) || has_unresolved(vm, pt, p_scope) {
-                    return Compat::Unresolved;
+                if !subtype(vm, ct, pt, c_scope, p_scope)
+                    && (unresolved(vm, ct, c_scope) || unresolved(vm, pt, p_scope))
+                {
+                    if !subtype(vm, ct, pt, c_scope, p_scope) {
+                        return Compat::Unresolved;
+                    }
                 }
                 if !subtype(vm, ct, pt, c_scope, p_scope) {
                     return if tentative {
