@@ -205,13 +205,18 @@ pub fn make_lazy(
                     vm.plain_error("Object is already lazy");
                     return None;
                 }
+                // flag it non-lazy before releasing the instance, so a
+                // destructor that reads/re-dumps the proxy sees a plain object
+                o.clear_flag(oflags::LAZY_UNINIT | oflags::LAZY_PROXY);
                 if let Some(i) = info(o) {
                     if let Some(inst) = i.borrow_mut().instance.take() {
                         drop(inst);
                     }
                 }
                 del_info(o);
-                o.clear_flag(oflags::LAZY_UNINIT | oflags::LAZY_PROXY);
+                // `zend_lazy_object_del_info` releases the instance, whose
+                // destructor runs now (before the object is made lazy again)
+                vm.run_dtors();
             } else {
                 if info(o).is_some() {
                     // stale info: this object is being initialized right now
