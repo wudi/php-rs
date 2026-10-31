@@ -386,14 +386,17 @@ pub fn emit_parse_errors(vm: &mut Vm, func: &str, errors: &ParseErrors) {
 /// `DOMDocument::__construct` / `Dom\XMLDocument::createEmpty` shared core:
 /// install a fresh empty `xmlDoc`.
 pub fn install_doc(o: &ZObj, doc: *mut ffi::xmlDoc) {
+    // The wrapper stops answering for the old document node: that node belongs
+    // to the old tree from here on, and a live wrapper over it (say the one a
+    // `$root` of the old tree reaches) must get its own document wrapper, as
+    // `php_dom_finish_loading_document`'s `docp->_private = NULL` arranges.
+    let old = node_of(o).unwrap_or(std::ptr::null_mut());
+    if !old.is_null() && old != doc as *mut ffi::xmlNode {
+        forget_object(old);
+    }
     o.native(|d: &mut NodeData| {
         // the old document, if any, is released with its own DocRef
-        if d.doc.ptr().is_null() {
-            d.doc = DocRef::new(doc, d.kind.is_modern());
-        } else {
-            // replace in place: every wrapper sharing this DocRef follows
-            d.doc = DocRef::new(doc, d.kind.is_modern());
-        }
+        d.doc = DocRef::new(doc, d.kind.is_modern());
         d.node.set(doc as *mut ffi::xmlNode);
     });
 }
