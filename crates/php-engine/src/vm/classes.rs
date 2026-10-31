@@ -1693,6 +1693,11 @@ impl Vm {
                             nf.scope = Some(id);
                             nf.trait_scope = Some(t.id);
                             nf.flags |= acc::TRAIT_CLONE;
+                            // `zend_add_magic_method`: an alias named
+                            // `__construct` takes the constructor slot
+                            if al.eq_ignore_ascii_case(b"__construct") {
+                                nf.flags |= acc::CTOR;
+                            }
                             nf.statics = Default::default();
                             if flags & acc::PPP_MASK != 0 {
                                 nf.flags = (nf.flags & !acc::PPP_MASK) | (flags & acc::PPP_MASK);
@@ -1866,7 +1871,12 @@ impl Vm {
         decl: &ClassDecl,
         check_visibility: bool,
     ) -> bool {
-        if parent.flags & acc::PRIVATE != 0 && !parent.is_abstract() {
+        // a private non-abstract method is not overridable — except a
+        // constructor, whose finality and visibility are still enforced
+        if parent.flags & acc::PRIVATE != 0
+            && !parent.is_abstract()
+            && parent.flags & acc::CTOR == 0
+        {
             return true;
         }
         if parent.flags & acc::FINAL != 0 && child.scope != parent.scope {
