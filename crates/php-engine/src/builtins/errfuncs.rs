@@ -2850,11 +2850,13 @@ fn get_extension_funcs(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(a, 0)).to_ascii_lowercase();
     // the stub's function table is the module's whole surface, so these
     // need no attribution guesswork
-    if n == b"simplexml" || n == b"xmlwriter" || n == b"libxml" {
+    if n == b"simplexml" || n == b"xmlwriter" || n == b"libxml" || n == b"tokenizer" {
         let funcs = if n == b"simplexml" {
             super::simplexml::FUNCS
         } else if n == b"libxml" {
             super::dom::libxml::FUNCS
+        } else if n == b"tokenizer" {
+            super::tokenizer::FUNCS
         } else {
             super::xmlwriter::FUNCS
         };
