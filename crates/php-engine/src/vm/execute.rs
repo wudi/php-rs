@@ -465,7 +465,7 @@ impl Vm {
         }
     }
 
-    fn run_dtors_keep_exception(&mut self) {
+    pub(crate) fn run_dtors_keep_exception(&mut self) {
         if crate::object::dtors_pending() {
             let saved = self.exception.take();
             self.run_dtors();

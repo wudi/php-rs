@@ -458,6 +458,16 @@ impl Vm {
             },
         );
         let item = self.fe_next(fi, &mut it, op.result.is_unused());
+        if std::env::var_os("PHP_RS_DBG_LT").is_some() {
+            let tmpvals: Vec<_> = self.frames[fi]
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| !v.is_undef())
+                .map(|(i, v)| (i, v.value_name()))
+                .collect();
+            eprintln!("DBGFETCH op2={:?} slots={:?}", op.op2, tmpvals);
+        }
         // the iterator may have been freed by user code (rare): reinsert by slot
         let iters = &mut self.frames[fi].iters;
         match iters.iter().position(|(s, _)| *s == slot) {
@@ -481,7 +491,12 @@ impl Vm {
                     self.assign_to_slot(p, v);
                 }
             }
-            Operand::Tmp(i) => self.frames[fi].slots[i as usize] = v,
+            Operand::Tmp(i) => {
+                if std::env::var_os("PHP_RS_DBG_LT").is_some() {
+                    eprintln!("DBGFETCH tmp {i} slot set");
+                }
+                self.frames[fi].slots[i as usize] = v
+            }
             _ => {}
         }
         if let Operand::Tmp(_) = op.result {

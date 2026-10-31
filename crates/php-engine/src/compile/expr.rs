@@ -1814,6 +1814,8 @@ impl<'e> Compiler<'e> {
                         self.compile_assign_ref_from_tmp(&it.value, elem)?;
                     } else {
                         self.compile_assign_from_operand(&it.value, elem)?;
+                        // zend_compile_list_assign frees the fetched element
+                        self.emit(Opcode::Free, elem, Operand::Unused, Operand::Unused);
                     }
                 }
             }
