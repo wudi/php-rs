@@ -96,9 +96,9 @@ const OPT_XFERINFOFUNCTION: i64 = 20219;
 /// CURLOPT_XFERINFODATA (10057) / CURLOPT_PROGRESSDATA
 const OPT_XFERINFODATA: i64 = 10057;
 
-const OPT_FNMATCH_DATA: i64 = 20202;
-const OPT_PREREQDATA: i64 = 30313;
-const OPT_SSH_HOSTKEYDATA: i64 = 30317;
+const OPT_FNMATCH_DATA: i64 = 10202;
+const OPT_PREREQDATA: i64 = 10313;
+const OPT_SSH_HOSTKEYDATA: i64 = 10317;
 const OPT_PREREQFUNCTION: i64 = 20312;
 const OPT_SSH_HOSTKEYFUNCTION: i64 = 20316;
 const OPT_FILE: i64 = 10001;
@@ -1695,10 +1695,9 @@ fn curl_exec(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 /// (progress, xferinfo, debug, ...). They all receive the `Easy2`'s `Inner`
 /// as `userdata`, the same pointer the write/header hooks use.
 fn install_transfer_callbacks(e: &mut Easy2<CurlData>) {
-    let inner = inner_ptr(e) as *const c_void;
+    // the userdata is the `Easy2` this transfer drives (`handler_of`)
+    let inner = e as *mut Easy2<CurlData> as *const c_void;
     let d = e.get_mut();
-    // PHP installs curl_debug whenever HEADER_OUT or a callback is wanted; a
-    // user DEBUGFUNCTION is only invoked from it
     let (progress, xferinfo, debug, fnmatch, prereq, hostkey) = (
         d.progress.is_some(),
         d.xferinfo.is_some(),
@@ -1734,15 +1733,17 @@ fn install_transfer_callbacks(e: &mut Easy2<CurlData>) {
             OPT_FNMATCH_FUNCTION as curl_sys::CURLoption,
             fnmatch_cb as *const c_void,
         );
-        setopt_ptr(e, OPT_FNMATCH_DATA as curl_sys::CURLoption, inner);
+        setopt_data(e, OPT_FNMATCH_DATA as curl_sys::CURLoption, inner);
     }
     if prereq {
+        let cb: unsafe extern "C" fn(*mut c_void, *mut c_char, *mut c_char, c_int, c_int) -> c_int =
+            prereq_cb;
         setopt_cb(
             e,
             OPT_PREREQFUNCTION as curl_sys::CURLoption,
-            prereq_cb as *const c_void,
+            cb as *const c_void,
         );
-        setopt_ptr(e, OPT_PREREQDATA as curl_sys::CURLoption, inner);
+        setopt_data(e, OPT_PREREQDATA as curl_sys::CURLoption, inner);
     }
     if hostkey {
         setopt_cb(
@@ -1750,7 +1751,7 @@ fn install_transfer_callbacks(e: &mut Easy2<CurlData>) {
             OPT_SSH_HOSTKEYFUNCTION as curl_sys::CURLoption,
             ssh_hostkey_cb as *const c_void,
         );
-        setopt_ptr(e, OPT_SSH_HOSTKEYDATA as curl_sys::CURLoption, inner);
+        setopt_data(e, OPT_SSH_HOSTKEYDATA as curl_sys::CURLoption, inner);
     }
 }
 
@@ -1758,15 +1759,27 @@ fn install_transfer_callbacks(e: &mut Easy2<CurlData>) {
 /// the argument as a `void *`, so the function pointer goes through a
 /// `*const c_void` the same way the crate's own setters pass it.
 fn setopt_cb(e: &mut Easy2<CurlData>, opt: curl_sys::CURLoption, p: *const c_void) {
+    let raw = unsafe { &*inner_ptr(e) }.handle;
     unsafe {
-        let _: curl_sys::CURLcode = curl_sys::curl_easy_setopt(e.raw(), opt, p);
+        let _: curl_sys::CURLcode = curl_sys::curl_easy_setopt(raw, opt, p);
     }
 }
 
-fn handler_of<'a>(user: *mut c_void) -> &'a mut CurlData {
-    unsafe { &mut (*(user as *mut EasyInner)).handler }
+/// `curl_easy_setopt` with a value that is not a pointer, used for the
+/// callback-data options so no vararg promotion can widen it.
+fn setopt_data(e: &mut Easy2<CurlData>, opt: curl_sys::CURLoption, p: *const c_void) {
+    let raw = unsafe { &*inner_ptr(e) }.handle;
+    unsafe {
+        let _: curl_sys::CURLcode = curl_sys::curl_easy_setopt(raw, opt, p);
+    }
 }
 
+/// The transfer callbacks receive the address of the detached `Easy2` local
+/// (`Inner` is its first word); `Easy2::get_mut` is the safe way back.
+fn handler_of<'a>(user: *mut c_void) -> &'a mut CurlData {
+    let easy = unsafe { &mut *(user as *mut Easy2<CurlData>) };
+    easy.get_mut()
+}
 extern "C" fn xferinfo_cb(
     user: *mut c_void,
     dltotal: i64,
