@@ -80,6 +80,12 @@ impl Vm {
         self.error_at(E::COMPILE_ERROR, &msg, file, f.line_start);
     }
 
+    /// A trait `as`/`insteadof` rule error is reported at the class header
+    /// (`zend_traits_init_trait_structures` runs while the class links).
+    fn rule_error(&mut self, msg: String, decl: &ClassDecl) {
+        self.link_error(msg, decl);
+    }
+
     pub fn declare_function(&mut self, f: Rc<Func>) {
         let lc = f.name.to_ascii_lowercase();
         if self.functions.contains_key(&lc) || self.builtin_fns.contains_key(lc.as_bytes()) {
@@ -434,6 +440,150 @@ impl Vm {
         // interface list in reverse
         if decl.flags & cflags::INTERNAL != 0 {
             b.interfaces.reverse();
+        }
+
+        // `zend_traits_init_trait_structures`: every `as`/`insteadof` rule is
+        // validated against the traits actually used, and `insteadof` builds one
+        // exclusion set per trait. This runs before the parent is merged in, so
+        // a named class may be any class Zend can see, trait or not.
+        let mut exclude_tables: Vec<Vec<ZStr>> = vec![Vec::new(); traits.len()];
+        {
+            let trait_num = |vm: &mut Vm, n: &ZStr| -> Result<usize, ()> {
+                let Some(t) = vm.find_class(n) else {
+                    let msg = format!("Could not find trait {}", n.to_string_lossy());
+                    vm.rule_error(msg, decl);
+                    return Err(());
+                };
+                if !t.is_trait() {
+                    let msg = format!(
+                        "Class {} is not a trait, Only traits may be used in 'as' and 'insteadof' statements",
+                        t.name.c_str()
+                    );
+                    vm.rule_error(msg, decl);
+                    return Err(());
+                }
+                match traits.iter().position(|x| x.id == t.id) {
+                    Some(i) => Ok(i),
+                    None => {
+                        let msg = format!(
+                            "Required Trait {} wasn't added to {}",
+                            t.name.c_str(),
+                            name.c_str()
+                        );
+                        vm.rule_error(msg, decl);
+                        Err(())
+                    }
+                }
+            };
+            for r in &decl.trait_rules {
+                match r {
+                    TraitRule::Precedence {
+                        trait_name,
+                        method,
+                        instead_of,
+                    } => {
+                        let Ok(ti) = trait_num(self, trait_name) else {
+                            return None;
+                        };
+                        let lc = method.to_ascii_lowercase();
+                        if !traits[ti].methods.contains_key(lc.as_bytes()) {
+                            let msg = format!(
+                                "A precedence rule was defined for {}::{} but this method does not exist",
+                                traits[ti].name.c_str(),
+                                method.to_string_lossy()
+                            );
+                            self.rule_error(msg, decl);
+                            return None;
+                        }
+                        for io in instead_of {
+                            let Ok(xi) = trait_num(self, io) else {
+                                return None;
+                            };
+                            if xi == ti {
+                                let msg = format!(
+                                    "Inconsistent insteadof definition. The method {} is to be used from {}, but {} is also on the exclude list",
+                                    method.to_string_lossy(),
+                                    traits[ti].name.c_str(),
+                                    traits[ti].name.c_str()
+                                );
+                                self.rule_error(msg, decl);
+                                return None;
+                            }
+                            if exclude_tables[xi].iter().any(|m| *m == lc) {
+                                let msg = format!(
+                                    "Failed to evaluate a trait precedence ({}). Method of trait {} was defined to be excluded multiple times",
+                                    method.to_string_lossy(),
+                                    traits[xi].name.c_str()
+                                );
+                                self.rule_error(msg, decl);
+                                return None;
+                            }
+                            exclude_tables[xi].push(lc.clone());
+                        }
+                    }
+                    TraitRule::Alias {
+                        trait_name,
+                        method,
+                        alias,
+                        ..
+                    } => match trait_name {
+                        Some(tn) => {
+                            let Ok(ti) = trait_num(self, tn) else {
+                                return None;
+                            };
+                            if !traits[ti]
+                                .methods
+                                .contains_key(method.to_ascii_lowercase().as_bytes())
+                            {
+                                let msg = format!(
+                                    "An alias was defined for {}::{} but this method does not exist",
+                                    traits[ti].name.c_str(),
+                                    method.to_string_lossy()
+                                );
+                                self.rule_error(msg, decl);
+                                return None;
+                            }
+                        }
+                        None => {
+                            let lc = method.to_ascii_lowercase();
+                            let found: Vec<&Rc<ClassEntry>> = traits
+                                .iter()
+                                .filter(|t| t.methods.contains_key(lc.as_bytes()))
+                                .collect();
+                            if found.len() > 1 {
+                                let (a, b) = (found[0], found[1]);
+                                let msg = format!(
+                                    "An alias was defined for method {}(), which exists in both {} and {}. Use {}::{} or {}::{} to resolve the ambiguity",
+                                    method.to_string_lossy(),
+                                    a.name.c_str(),
+                                    b.name.c_str(),
+                                    a.name.c_str(),
+                                    method.to_string_lossy(),
+                                    b.name.c_str(),
+                                    method.to_string_lossy()
+                                );
+                                self.rule_error(msg, decl);
+                                return None;
+                            }
+                            if found.is_empty() {
+                                let msg = match alias {
+                                    Some(al) => format!(
+                                        "An alias ({}) was defined for method {}(), but this method does not exist",
+                                        al.to_string_lossy(),
+                                        method.to_string_lossy()
+                                    ),
+                                    None => format!(
+                                        "The modifiers of the trait method {}() are changed, but this method does not exist. Error",
+                                        method.to_string_lossy()
+                                    ),
+                                };
+                                self.rule_error(msg, decl);
+                                return None;
+                            }
+                        }
+                    },
+                }
+            }
         }
 
         // own properties (enums get readonly `name` / `value`)
@@ -799,30 +949,20 @@ impl Vm {
         // before the parent is merged in, so an inherited method must satisfy
         // the requirement as well (gh14009_002).
         {
-            // `insteadof` exclusions, shared with the collection above.
-            let mut excluded: Vec<(u32, ZStr)> = Vec::new();
-            for r in &decl.trait_rules {
-                if let TraitRule::Precedence {
-                    method, instead_of, ..
-                } = r
-                {
-                    for io in instead_of {
-                        if let Some(x) = self.find_class(io) {
-                            excluded.push((x.id, method.to_ascii_lowercase()));
-                        }
-                    }
-                }
-            }
-            for t in &traits {
+            for (ti, t) in traits.iter().enumerate() {
                 for (lc, tm) in &t.methods {
-                    if !tm.is_abstract() || excluded.iter().any(|(tid, m)| *tid == t.id && m == lc)
-                    {
+                    if !tm.is_abstract() || exclude_tables[ti].contains(lc) {
                         continue;
                     }
-                    // the merged method (own or inherited) must satisfy the
-                    // requirement; `self` in the trait's signature resolves
-                    // to the using class (`fixup_trait_scope`)
-                    let existing = own.get(lc).or_else(|| b.methods.get(lc)).cloned();
+                    // the merged method (own, a used trait's concrete copy, or
+                    // inherited) must satisfy the requirement; `self` in the
+                    // trait's signature resolves to the using class
+                    // (`fixup_trait_scope`)
+                    let existing = [own.get(lc), trait_methods.get(lc), b.methods.get(lc)]
+                        .into_iter()
+                        .flatten()
+                        .find(|f| !f.is_abstract())
+                        .cloned();
                     let Some(existing) = existing else { continue };
                     if !self.check_method_inheritance(
                         &existing,
@@ -1295,6 +1435,7 @@ impl Vm {
                 trait_name,
                 method,
                 instead_of,
+                ..
             } = r
             {
                 let Some(t) = self.find_class(trait_name) else {
@@ -1365,6 +1506,7 @@ impl Vm {
                         method,
                         flags,
                         alias,
+                        ..
                     } = r
                     {
                         let applies = method.eq_ignore_ascii_case(&f.name)
@@ -1412,7 +1554,7 @@ impl Vm {
                                         format!(
                                             "Trait method {}::{} has not been applied as {}::{}, because of collision with {}::{}",
                                             t.name.c_str(),
-                                            al.to_string_lossy(),
+                                            f.name.to_string_lossy(),
                                             decl.name.c_str(),
                                             al.to_string_lossy(),
                                             et,
@@ -1445,6 +1587,7 @@ impl Vm {
                         method,
                         flags,
                         alias: None,
+                        ..
                     } = r
                     {
                         let applies = method.eq_ignore_ascii_case(&f.name)
