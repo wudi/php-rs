@@ -325,9 +325,8 @@ impl Vm {
         strict: bool,
         guarded: bool,
     ) -> Option<Zval> {
-        let use_guard = guarded
-            && inst.ce().magic.set.is_some()
-            && !Self::guard_active(inst, name, GUARD_SET);
+        let use_guard =
+            guarded && inst.ce().magic.set.is_some() && !Self::guard_active(inst, name, GUARD_SET);
         if !use_guard {
             return self.write_property_scoped(inst, name, v, scope, strict);
         }
@@ -1509,9 +1508,7 @@ impl Vm {
             PropLookup::Slot(i, info) => {
                 let undef = o.props.borrow()[i].is_undef();
                 // a lazy slot under __unset() becomes a plain unset slot
-                if undef
-                    && o.slot_flags.borrow()[i] & SLOT_UNSET != 0
-                {
+                if undef && o.slot_flags.borrow()[i] & SLOT_UNSET != 0 {
                     o.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_LAZY;
                 }
                 if undef && o.slot_flags.borrow()[i] & SLOT_UNSET != 0 {
@@ -1528,10 +1525,7 @@ impl Vm {
                         }
                     }
                 }
-                if undef
-                    && crate::builtins::lazy::must_init(o)
-                    && Self::slot_lazy(o, &info)
-                {
+                if undef && crate::builtins::lazy::must_init(o) && Self::slot_lazy(o, &info) {
                     let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
                         return;
                     };
@@ -1625,9 +1619,7 @@ impl Vm {
         // zend_std_read_property's uninit_error: a lazy backing slot that is
         // neither virtual nor in its own hook initializes the object first
         // (this runs before the get hook, as in zend_std_read_property)
-        if !info.is_virtual()
-            && Self::must_init_slot(o, Some(info))
-            && !self.lazy_in_hook(o, name)
+        if !info.is_virtual() && Self::must_init_slot(o, Some(info)) && !self.lazy_in_hook(o, name)
         {
             let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
                 return Zval::Null;
@@ -1681,9 +1673,7 @@ impl Vm {
         let in_hook = self.in_property_hook(o, name, true);
         // zend_std_write_property's lazy_init: a lazy backing slot unsets the
         // object before the (simple) write
-        if !info.is_virtual()
-            && Self::must_init_slot(o, Some(info))
-            && !self.lazy_in_hook(o, name)
+        if !info.is_virtual() && Self::must_init_slot(o, Some(info)) && !self.lazy_in_hook(o, name)
         {
             let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
                 return None;
@@ -1965,7 +1955,11 @@ impl Vm {
             crate::vm::iter::FeIter::Props { obj, .. } => ZObj::ptr_eq(obj, o),
             _ => false,
         };
-        if self.frames.iter().any(|f| f.iters.iter().any(|(_, i)| is_it(i))) {
+        if self
+            .frames
+            .iter()
+            .any(|f| f.iters.iter().any(|(_, i)| is_it(i)))
+        {
             return true;
         }
         // an initialized proxy also covers its real instance

@@ -124,9 +124,8 @@ pub fn unwrap_instance(mut o: ZObj) -> ZObj {
 }
 
 fn class_can_be_lazy(ce: &ClassEntry) -> Result<(), String> {
-    let is_internal = |c: &ClassEntry| {
-        c.flags & cflags::INTERNAL != 0 && c.lcname.as_bytes() != b"stdclass"
-    };
+    let is_internal =
+        |c: &ClassEntry| c.flags & cflags::INTERNAL != 0 && c.lcname.as_bytes() != b"stdclass";
     if is_internal(ce) {
         return Err(format!(
             "Cannot make instance of internal class lazy: {} is internal",
@@ -166,7 +165,14 @@ pub fn make_lazy(
 
     let target = match obj {
         None => {
-            if ce.flags & (cflags::INTERFACE | cflags::TRAIT | cflags::ENUM | cflags::ABSTRACT | cflags::IMPLICIT_ABSTRACT) != 0 {
+            if ce.flags
+                & (cflags::INTERFACE
+                    | cflags::TRAIT
+                    | cflags::ENUM
+                    | cflags::ABSTRACT
+                    | cflags::IMPLICIT_ABSTRACT)
+                != 0
+            {
                 // object_init_ex() produces the generated instantiation error
                 vm.instantiate(ce)?;
                 return None;
@@ -226,8 +232,7 @@ pub fn make_lazy(
                 if flags as i64 & op::SKIP_DESTRUCTOR == 0
                     && o.flags() & oflags::DESTRUCTOR_CALLED == 0
                 {
-                    let has_dtor = ce.magic.dtor.is_some()
-                        || o.flags() & oflags::NATIVE_DTOR != 0;
+                    let has_dtor = ce.magic.dtor.is_some() || o.flags() & oflags::NATIVE_DTOR != 0;
                     if has_dtor {
                         o.set_flag(oflags::DESTRUCTOR_CALLED);
                         let keep = o.clone();
@@ -371,7 +376,9 @@ pub fn init_lazy(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
 }
 
 fn init_proxy(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
-    let Some(info) = info(o) else { return Some(o.clone()) };
+    let Some(info) = info(o) else {
+        return Some(o.clone());
+    };
     let initializer = info.borrow().initializer.clone();
     // prevent reentrant initialization
     o.clear_flag(oflags::LAZY_UNINIT | oflags::LAZY_PROXY);
@@ -463,7 +470,9 @@ fn compatible(real: &ZObj, lazy: &ZObj) -> bool {
 }
 
 fn init_ghost(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
-    let Some(info) = info(o) else { return Some(o.clone()) };
+    let Some(info) = info(o) else {
+        return Some(o.clone());
+    };
     let initializer = info.borrow().initializer.clone();
     let ce = o.ce().clone();
     if !vm.ensure_class_constants(&ce) {

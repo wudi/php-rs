@@ -1302,10 +1302,7 @@ fn rc_new_lazy(vm: &mut Vm, args: &mut [Zval], strategy: u8, is_reset: bool) -> 
         vm.arg_error(
             "TypeError",
             fi + 1,
-            &format!(
-                "must be a valid callback, {} given",
-                zval_type_name(&init)
-            ),
+            &format!("must be a valid callback, {} given", zval_type_name(&init)),
         );
         return Zval::Null;
     } else {
@@ -1328,11 +1325,7 @@ fn rc_new_lazy(vm: &mut Vm, args: &mut [Zval], strategy: u8, is_reset: bool) -> 
         }
     };
     if options & !lazy::options::USER_MASK != 0 {
-        vm.arg_error(
-            "ReflectionException",
-            oi + 1,
-            "contains invalid flags",
-        );
+        vm.arg_error("ReflectionException", oi + 1, "contains invalid flags");
         return Zval::Null;
     }
     if !is_reset && options & lazy::options::SKIP_DESTRUCTOR != 0 {
@@ -1354,11 +1347,7 @@ fn rc_new_lazy(vm: &mut Vm, args: &mut [Zval], strategy: u8, is_reset: bool) -> 
     let Some(o) = lazy::make_lazy(vm, &ce, obj.as_ref(), initializer, flags) else {
         return Zval::Null;
     };
-    if is_reset {
-        Zval::Null
-    } else {
-        Zval::Obj(o)
-    }
+    if is_reset { Zval::Null } else { Zval::Obj(o) }
 }
 fn rc_new_lazy_ghost(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     rc_new_lazy(vm, args, crate::builtins::lazy::STRATEGY_GHOST, false)
@@ -1457,7 +1446,8 @@ fn rc_get_lazy_initializer(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         .unwrap_or(Zval::Null)
 }
 
-fn rc_is_instance(vm: &mut Vm, args: &mut [Zval]) -> Zval {    let Some(ce) = get_class(&this(vm)) else {
+fn rc_is_instance(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(ce) = get_class(&this(vm)) else {
         return Zval::Bool(false);
     };
     match arg(args, 0) {
@@ -2690,7 +2680,8 @@ fn rprop_set_raw_value_no_lazy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     o.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_UNSET;
     let slot: *mut Zval = &mut o.props.borrow_mut()[i];
     vm.assign_to_slot(slot, v);
-    if was_lazy && o.slot_flags.borrow()[i] & crate::object::SLOT_LAZY == 0
+    if was_lazy
+        && o.slot_flags.borrow()[i] & crate::object::SLOT_LAZY == 0
         && lazy::must_init(&o)
         && lazy::decr_lazy_props(&o)
     {

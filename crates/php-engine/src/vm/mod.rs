@@ -1815,7 +1815,8 @@ impl Vm {
         }
     }
 
-    pub fn call_destructor(&mut self, o: &ZObj, d: &Rc<Func>) {        if self.bailout {
+    pub fn call_destructor(&mut self, o: &ZObj, d: &Rc<Func>) {
+        if self.bailout {
             return;
         }
         // zend_objects_destroy_object: only callable from an accessible scope;
