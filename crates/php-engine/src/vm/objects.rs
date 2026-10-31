@@ -339,12 +339,13 @@ impl Vm {
         }
         if !is {
             match info {
-                Some(info) => self.plain_error(format!(
+                Some(info) if info.ty.is_some() => self.plain_error(format!(
                     "Typed property {}::${} must not be accessed before initialization",
                     crate::class::class_by_id(info.ce).name.c_str(),
                     name.to_string_lossy()
                 )),
-                None => self.undefined_property(o, name),
+                // `unset()` on an untyped slot makes it an undefined property
+                _ => self.undefined_property(o, name),
             }
         }
         Zval::Null
@@ -879,6 +880,15 @@ impl Vm {
                     let quiet = mode == FetchMode::RwQuiet;
                     return self.magic_get_for_write(o, name, quiet);
                 }
+                // zend_std_get_property_ptr_ptr's dynamic branch initializes a
+                // lazy object before creating the property
+                if crate::builtins::lazy::must_init(o) {
+                    let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
+                        return Loc::Err;
+                    };
+                    keep.push(Keep::Obj(inst.clone()));
+                    return self.property_location(fi, &inst, name, mode, keep);
+                }
                 if mode == FetchMode::Unset {
                     return Loc::Stop;
                 }
@@ -955,6 +965,15 @@ impl Vm {
         let loc = self.property_location(fi, o, name, mode, keep);
         // property_location follows refs; we need the slot itself
         if let Loc::Ptr(_) = loc {
+            // a lazy proxy's own slot is always UNDEF; the reference belongs
+            // to the real instance (zend_std_get_property_ptr_ptr -> lazy_init)
+            if o.flags() & crate::object::oflags::LAZY_PROXY != 0
+                && crate::builtins::lazy::initialized(o)
+            {
+                let inst = crate::builtins::lazy::get_instance(o);
+                keep.push(Keep::Obj(inst.clone()));
+                return self.property_slot_for_ref(fi, &inst, name, mode, keep);
+            }
             let scope = self.scope_of(fi);
             let ce = o.ce().clone();
             match self.prop_lookup(&ce, name, scope.as_ref()) {
@@ -2034,9 +2053,8 @@ impl Vm {
             let inst = crate::builtins::lazy::get_instance(o);
             return self.object_props_no_init(&inst);
         }
-        if let Some(a) = crate::builtins::classes::object_properties_hook(self, o, true) {
-            return a;
-        }
+        // zend_std_get_properties: the object's own declared + dynamic
+        // properties, without any `get_properties` handler
         self.object_std_props(o, true)
     }
 
