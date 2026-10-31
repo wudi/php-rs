@@ -32,6 +32,11 @@ reports false timeouts (`iso8859_encodings.phpt` needs ~25 s of real CPU).
 
 ## Whole-corpus baseline (2026-10-31, master `19d654af`)
 
+> **Superseded for the suites below.** Seven branches merged after this
+> measurement (dom cache aliasing, traits linking, curl, session, sapi/fpm,
+> tokenizer, ldap). The per-suite numbers in the P1 table are re-measured on
+> `973d080c` where they changed; the whole-corpus total has not been re-run.
+
 Measured once, in this session, with the commands above (`-t` defaults to 60).
 
 **22,424 tests: 14,998 passed / 2,796 failed / 3,728 skipped / 902 stale** (24 min).
@@ -49,11 +54,11 @@ work. Lead rows:
 |---|---|---|
 | `ext/soap` | 584 | not implemented; needs WSDL on top of the merged tree layer |
 | `ext/dom` + `ext/simplexml` + `ext/xmlreader` + `ext/xmlwriter` + `ext/xsl` | 533 | tree layer merged; dom is 528 of them (see "`dom` — what is left") |
-| `ext/ffi`, `ext/ldap`, `ext/tidy`, `ext/dba`, `ext/snmp`, `ext/odbc` | 233 | P2, one dylib each |
+| `ext/ffi`, `ext/tidy`, `ext/dba`, `ext/snmp`, `ext/odbc` | 176 | P2, one dylib each (`ext/ldap` is done, below) |
 | `ext/phar` | 199 | merged; see "`phar` — what is left" |
 | `ext/mysqli` | 55 | merged; libmysqlclient shim, not mysqlnd — 416 skips are connection-gated |
-| `ext/intl` | 2 | ICU 78; nearly done (446 passed) |
-| `sapi/fpm`, `sapi/phpdbg`, `sapi/cgi` | 0 | all skip — see the `sapi/fpm` item, it moved in scope |
+| `ext/intl` | 3 | ICU 78; done but for `uconverter_oop_callback*` |
+| `sapi/phpdbg`, `sapi/cgi` | 0 | all skip; `sapi/fpm` is implemented — 72 passed / 42 failed / 23 skipped |
 
 **The failures inside extensions we DO implement** are the real bug list, in
 priority order (all four columns measured in the same run):
@@ -62,9 +67,9 @@ priority order (all four columns measured in the same run):
 |---|---|---|---|---|
 | `Zend/tests` | 4172 | 599 | 126 | 514 |
 | `ext/standard` | 3147 | 172 | 519 | 54 |
-| `ext/curl` | 88 | 71 | 18 | 5 |
-| `ext/tokenizer` | 0 | 52 | 0 | 2 |
-| `ext/session` | 200 | 40 | 22 | 11 |
+| `ext/curl` | 149 | 13 | 18 | 2 |
+| `ext/tokenizer` | 52 | 1 | 0 | 1 |
+| `ext/session` | 207 | 36 | 22 | 8 |
 | `ext/openssl` | 186 | 37 | 12 | 2 |
 | `tests/security` | 1 | 32 | 3 | 15 |
 | `sapi/cli` | 71 | 28 | 15 | 4 |
@@ -102,7 +107,7 @@ These are cheaper than the extensions they unblock, and several are prerequisite
 for more than one extension.
 
 1. **`Zend/tests` is the largest oracle we have — 5411 core-language tests.**
-   Measured today on master `19d654af`: **4172 passed / 599 failed / 126 skipped /
+   Measured on `19d654af`: **4172 passed / 599 failed / 126 skipped /
    514 stale**. That is the number to beat; a drop means a regression.
    - Remaining major clusters: `property_hooks` (45), `type_declarations` (40),
      `generators` (30), `heredoc_nowdoc` (27), `fibers` (27), `magic_methods` (21),
@@ -621,6 +626,17 @@ Open clusters, largest first:
   the test's own SKIPIF), so the FPM protocol itself has no measured coverage yet;
   `PHP_SAPI` is `cli`, not `fpm`. Per-suite numbers there are meaningless until
   the SAPI exists.
+
+  **Status (2026-11-01, master `973d080c`)**: implemented — FastCGI framing,
+  `php-fpm.conf` parsing with `-t`/`-tt`, `static`/`dynamic`/`ondemand` over
+  worker threads, status/ping pages, access log, `zlog_stream`, SIGUSR1/USR2.
+  `sapi/fpm/tests` goes from 0/151 (all skip: no binary) to **72 passed / 42
+  failed / 23 skipped / 13 stale**, measured serially. **Run it with `-j 1`**:
+  with `-j 2` `bug74083-concurrent-reload` leaves a master and a pool process
+  behind and the run never prints a summary. Rig: symlink `bin/php-rs` and
+  `sbin/php-fpm` from `target/release`, pass `-p <rig>/bin/php-rs`.
+  The 42 failures are the thread-not-process consequences listed above plus
+  daemonize (`gh9754`, `gh-11086`), which is not implemented.
 - `net::TlsStream` gained `ssl_read_blocking`/`ssl_write_blocking`
   (`crates/php-engine/src/net.rs`) with **no default timeout** —
   the `Option<Duration>` is passed through to `poll_ready`, where `None` means
