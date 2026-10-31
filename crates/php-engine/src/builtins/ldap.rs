@@ -406,8 +406,11 @@ unsafe extern "C" {
         value: *mut Berval,
     ) -> c_int;
     #[link_name = "ldap_create_vlv_control_value"]
-    fn ldapc_create_vlv_control_value(ld: *mut c_void, info: *mut VlvInfo, value: *mut Berval)
-        -> c_int;
+    fn ldapc_create_vlv_control_value(
+        ld: *mut c_void,
+        info: *mut VlvInfo,
+        value: *mut Berval,
+    ) -> c_int;
     #[link_name = "ldap_put_vrFilter"]
     fn ldapc_put_vrFilter(ber: *mut BerElement, vrf: *const c_char) -> c_int;
     fn ber_alloc_t(beroptions: c_int) -> *mut BerElement;
@@ -531,6 +534,33 @@ unsafe extern "C" fn sasl_interact(
         it = unsafe { it.add(1) };
     }
     LDAP_SUCCESS
+}
+
+/// An argument that falls back to the session option when unset
+/// (`_php_sasl_setdefs`).
+fn filled_opt(
+    vm: &mut Vm,
+    args: &[Zval],
+    i: usize,
+    ld: *mut c_void,
+    option: c_int,
+) -> Option<Vec<u8>> {
+    match opt_bytes(vm, args, i) {
+        Some(v) => Some(v),
+        None => get_str_opt(ld, option),
+    }
+}
+
+/// A `char *` session option, freed after the copy (`ldap_get_option`'s owner).
+fn get_str_opt(ld: *mut c_void, option: c_int) -> Option<Vec<u8>> {
+    let mut val: *mut c_char = ptr::null_mut();
+    let rc = unsafe { ldapc_get_option(ld, option, &mut val as *mut *mut c_char as *mut c_void) };
+    if rc != LDAP_SUCCESS || val.is_null() || val == ptr::null_mut() {
+        return None;
+    }
+    let out = unsafe { CStr::from_ptr(val) }.to_bytes().to_vec();
+    unsafe { ldapc_memfree(val as *mut c_void) };
+    Some(out)
 }
 
 /// One optional string as a C pointer, owned by `keep` for the call's duration.
@@ -885,7 +915,15 @@ fn ldap_connect(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     };
     let mut ld: *mut c_void = ptr::null_mut();
-    let rc = unsafe { ldapc_initialize(&mut ld, url_c.as_ptr()) };
+    // with no URI, `ldap_initialize(NULL)` falls back to the host in
+    // $LDAPCONF/$LDAPRC or the system ldap.conf: the C code passes its NULL
+    // `host`, while a bare "" is a (bad) URL
+    let url_ptr = if host.is_none() {
+        ptr::null()
+    } else {
+        url_c.as_ptr()
+    };
+    let rc = unsafe { ldapc_initialize(&mut ld, url_ptr) };
     if rc != LDAP_SUCCESS {
         warn(
             vm,
@@ -980,7 +1018,7 @@ fn ldap_bind_ext(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             dn_c.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
             ptr::null(),
             cred,
-            ctrls.ptr(),
+            ctrls.ptr_or_null(),
             ptr::null_mut(),
             &mut msgid,
         )
@@ -1026,8 +1064,9 @@ fn ldap_sasl_bind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         },
         None => None,
     };
-    // an unset mechanism is LDAP_SASL_SIMPLE (NULL), which libldap maps to
-    // default simple binding; php passes its own unset value straight through
+    // `_php_sasl_setdefs`: an unset mechanism comes from the session option
+    // (`LDAP_OPT_X_SASL_MECH`), which is NULL on a fresh connection, so the
+    // library's default (simple bind) applies
     let mech_c = match &mech {
         Some(m) => match cstr_arg(vm, m, 4) {
             Some(c) => Some(c),
@@ -1035,19 +1074,31 @@ fn ldap_sasl_bind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         },
         None => None,
     };
-    // `_php_sasl_setdefs`: unset fields fall back to the session's options, and
-    // the strings stay alive until the bind returns
-    let realm = opt_bytes(vm, args, 4);
-    let authc = opt_bytes(vm, args, 5);
-    let authz = opt_bytes(vm, args, 6);
+    let mech_opt = if mech_c.is_none() {
+        get_str_opt(ld, 24832)
+    } else {
+        None
+    };
+    // `_php_sasl_setdefs`: an unset field is replaced by the session option
+    // (`ldap_get_option(ld, LDAP_OPT_X_SASL_*)`); the strings stay alive until
+    // the bind returns
+    let realm = filled_opt(vm, args, 4, ld, 24833);
+    let authc = filled_opt(vm, args, 5, ld, 24834);
+    let authz = filled_opt(vm, args, 6, ld, 24835);
     let pw = opt_bytes(vm, args, 2);
     let mut keep: Vec<CString> = Vec::new();
     let realm_c = to_c(&realm, &mut keep);
     let authc_c = to_c(&authc, &mut keep);
     let authz_c = to_c(&authz, &mut keep);
     let pw_c = to_c(&pw, &mut keep);
+    let mut mech_keep: Vec<CString> = Vec::new();
+    let mech_ptr = match (&mech_opt, &mech_c) {
+        (_, Some(c)) => c.as_ptr(),
+        (Some(o), None) => to_c(&Some(o.clone()), &mut mech_keep),
+        _ => ptr::null(),
+    };
     let ctx = Bictx {
-        mech: mech_c.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
+        mech: mech_ptr,
         realm: realm_c,
         authcid: authc_c,
         passwd: pw_c,
@@ -1214,7 +1265,7 @@ fn do_search(vm: &mut Vm, args: &mut [Zval], scope: c_int) -> Zval {
             filter_c.as_ptr(),
             attr_list.ptr(),
             attrsonly,
-            ctrls.ptr(),
+            ctrls.ptr_or_null(),
             ptr::null_mut(),
             ptr::null_mut(),
             sizelimit,
@@ -1385,7 +1436,7 @@ fn do_search_parallel(
                 fc.as_ptr(),
                 attr_list.ptr(),
                 attrsonly,
-                ctrls.ptr(),
+                ctrls.ptr_or_null(),
                 ptr::null_mut(),
                 ptr::null_mut(),
                 sizelimit,
@@ -1949,7 +2000,6 @@ fn ldap_value_default(vm: &mut Vm, v: &Zval) -> Option<Vec<u8>> {
     None
 }
 
-
 /// `PHP_LD_FULL_ADD` (ldap.c:2140).
 
 /// `php_ldap_do_modify` (ldap.c:2147).
@@ -2043,22 +2093,32 @@ fn do_modify(vm: &mut Vm, args: &mut [Zval], oper: c_int, ext: bool) -> Zval {
                 ld,
                 dn_c.as_ptr(),
                 list,
-                ctrls.ptr(),
+                ctrls.ptr_or_null(),
                 ptr::null_mut(),
                 &mut msgid,
             ),
-            (true, false) => ldapc_add_ext_s(ld, dn_c.as_ptr(), list, ctrls.ptr(), ptr::null_mut()),
+            (true, false) => ldapc_add_ext_s(
+                ld,
+                dn_c.as_ptr(),
+                list,
+                ctrls.ptr_or_null(),
+                ptr::null_mut(),
+            ),
             (false, true) => ldapc_modify_ext(
                 ld,
                 dn_c.as_ptr(),
                 list,
-                ctrls.ptr(),
+                ctrls.ptr_or_null(),
                 ptr::null_mut(),
                 &mut msgid,
             ),
-            (false, false) => {
-                ldapc_modify_ext_s(ld, dn_c.as_ptr(), list, ctrls.ptr(), ptr::null_mut())
-            }
+            (false, false) => ldapc_modify_ext_s(
+                ld,
+                dn_c.as_ptr(),
+                list,
+                ctrls.ptr_or_null(),
+                ptr::null_mut(),
+            ),
         }
     };
     let verb = if is_full_add { "Add" } else { "Modify" };
@@ -2119,9 +2179,15 @@ fn do_delete(vm: &mut Vm, args: &mut [Zval], ext: bool) -> Zval {
     let mut msgid: c_int = 0;
     let rc = unsafe {
         if ext {
-            ldapc_delete_ext(ld, dn_c.as_ptr(), ctrls.ptr(), ptr::null_mut(), &mut msgid)
+            ldapc_delete_ext(
+                ld,
+                dn_c.as_ptr(),
+                ctrls.ptr_or_null(),
+                ptr::null_mut(),
+                &mut msgid,
+            )
         } else {
-            ldapc_delete_ext_s(ld, dn_c.as_ptr(), ctrls.ptr(), ptr::null_mut())
+            ldapc_delete_ext_s(ld, dn_c.as_ptr(), ctrls.ptr_or_null(), ptr::null_mut())
         }
     };
     if rc != LDAP_SUCCESS {
@@ -2315,7 +2381,15 @@ fn ldap_modify_batch(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         mods.push(op, &name, values);
     }
     let list = mods.build();
-    let rc = unsafe { ldapc_modify_ext_s(ld, dn_c.as_ptr(), list, ctrls.ptr(), ptr::null_mut()) };
+    let rc = unsafe {
+        ldapc_modify_ext_s(
+            ld,
+            dn_c.as_ptr(),
+            list,
+            ctrls.ptr_or_null(),
+            ptr::null_mut(),
+        )
+    };
     if rc != LDAP_SUCCESS {
         warn(vm, &format!("Batch Modify: {}", err_string(rc)));
         return Zval::Bool(false);
@@ -2366,7 +2440,7 @@ fn ldap_rename_impl(vm: &mut Vm, args: &mut [Zval], ext: bool) -> Zval {
                 rdn_c.as_ptr(),
                 parent_ptr,
                 delete_old as c_int,
-                ctrls.ptr(),
+                ctrls.ptr_or_null(),
                 ptr::null_mut(),
                 &mut msgid,
             )
@@ -2377,7 +2451,7 @@ fn ldap_rename_impl(vm: &mut Vm, args: &mut [Zval], ext: bool) -> Zval {
                 rdn_c.as_ptr(),
                 parent_ptr,
                 delete_old as c_int,
-                ctrls.ptr(),
+                ctrls.ptr_or_null(),
                 ptr::null_mut(),
             )
         }
@@ -2458,7 +2532,7 @@ fn ldap_compare(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             dn_c.as_ptr(),
             attr_c.as_ptr(),
             &mut bv,
-            ctrls.ptr(),
+            ctrls.ptr_or_null(),
             ptr::null_mut(),
         )
     };
@@ -2488,6 +2562,16 @@ impl Controls {
     }
     fn ptr(&mut self) -> *mut *mut LDAPControl {
         self.ptrs.as_mut_ptr()
+    }
+
+    /// NULL when no control was given: an empty list would override the
+    /// connection's `LDAP_OPT_SERVER_CONTROLS` (ldap.c passes NULL there).
+    fn ptr_or_null(&mut self) -> *mut *mut LDAPControl {
+        if self.ptrs.len() == 1 {
+            ptr::null_mut()
+        } else {
+            self.ptrs.as_mut_ptr()
+        }
     }
 }
 
@@ -2640,12 +2724,7 @@ fn control_from_array(
 }
 
 /// The array-valued controls PHP knows how to encode (ldap.c:455).
-fn encode_control_value(
-    vm: &mut Vm,
-    oid: &[u8],
-    arr: &ZArray,
-    ld: *mut c_void,
-) -> Option<Encoded> {
+fn encode_control_value(vm: &mut Vm, oid: &[u8], arr: &ZArray, ld: *mut c_void) -> Option<Encoded> {
     let get = |name: &str| arr.get(&Key::Str(ZStr::from(name))).map(|v| v.deref());
     match oid {
         // LDAP_CONTROL_PAGEDRESULTS: { size, cookie }
@@ -2742,9 +2821,7 @@ fn encode_control_value(
                 let field = |n: &str| key.get(&Key::Str(ZStr::from(n))).map(|v| v.deref());
                 let Some(attr) = field("attr") else {
                     let name = vm.current_function_name();
-                    vm.value_error(format!(
-                        "{name}(): Sort key list must have an \"attr\" key"
-                    ));
+                    vm.value_error(format!("{name}(): Sort key list must have an \"attr\" key"));
                     return None;
                 };
                 names.push(CString::new(vm.zval_to_bytes_silent(&attr)).ok()?);
@@ -2770,7 +2847,11 @@ fn encode_control_value(
             };
             let rc = unsafe { ldapc_create_sort_control_value(ld, list.as_mut_ptr(), &mut out) };
             if rc != LDAP_SUCCESS {
-                let msg = format!("Failed to create sort control value: {} ({})", err_string(rc), rc);
+                let msg = format!(
+                    "Failed to create sort control value: {} ({})",
+                    err_string(rc),
+                    rc
+                );
                 warn(vm, &msg);
                 return None;
             }
@@ -2861,7 +2942,11 @@ fn encode_control_value(
                 drop(unsafe { Box::from_raw(info.context) });
             }
             if rc != LDAP_SUCCESS {
-                let msg = format!("Failed to create VLV control value: {} ({})", err_string(rc), rc);
+                let msg = format!(
+                    "Failed to create VLV control value: {} ({})",
+                    err_string(rc),
+                    rc
+                );
                 warn(vm, &msg);
                 return None;
             }
@@ -3795,7 +3880,8 @@ fn do_exop(vm: &mut Vm, args: &mut [Zval], force_sync: bool) -> Zval {
     // `lreqdata` is only filled when a value was passed at all: an empty string
     // is still a (zero-length) value, while null leaves `bv_len` at 0 and the
     // pointer is then dropped from the call (ldap.c:4097)
-    let have_data = opt_bytes(vm, args, 2).is_some();
+    // `lreqdata.bv_len > 0 ? &lreqdata : NULL` (ldap.c:4133): the berval is
+    // passed whenever it carries bytes, however the argument was spelled
     let mut data = opt_bytes(vm, args, 2).unwrap_or_default();
     let Some(mut ctrls) = controls_arg(vm, args, 3, ld) else {
         return Zval::Bool(false);
@@ -3805,10 +3891,10 @@ fn do_exop(vm: &mut Vm, args: &mut [Zval], force_sync: bool) -> Zval {
     let Some(oid_c) = cstr_arg_any(vm, &oid, 2) else {
         return Zval::Null;
     };
-    let req = if have_data {
-        berval_arg(&mut data)
-    } else {
+    let req = if data.is_empty() {
         ptr::null_mut()
+    } else {
+        berval_arg(&mut data)
     };
     // `force_sync || retdata`: the synchronous form
     if force_sync || want_data {
@@ -3819,7 +3905,7 @@ fn do_exop(vm: &mut Vm, args: &mut [Zval], force_sync: bool) -> Zval {
                 ld,
                 oid_c.as_ptr(),
                 req,
-                ctrls.ptr(),
+                ctrls.ptr_or_null(),
                 ptr::null_mut(),
                 if want_oid {
                     &mut retoid
@@ -3874,7 +3960,7 @@ fn do_exop(vm: &mut Vm, args: &mut [Zval], force_sync: bool) -> Zval {
             ld,
             oid_c.as_ptr(),
             req,
-            ctrls.ptr(),
+            ctrls.ptr_or_null(),
             ptr::null_mut(),
             &mut msgid,
         )
