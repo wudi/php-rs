@@ -332,7 +332,9 @@ impl FtpBuf {
     }
 
     /// `ftp_readline`: the next reply line in `inbuf`, the remainder in
-    /// `extra`.
+    /// `extra`. C fills a fixed FTP_BUFSIZE buffer and stops at the byte
+    /// before the last one it can hold, so an over-long reply is silently
+    /// truncated at 4095 bytes (bug80901 pins that).
     fn readline(&mut self, vm: &mut Vm) -> bool {
         let mut line = std::mem::take(&mut self.extra);
         loop {
@@ -347,7 +349,13 @@ impl FtpBuf {
                 self.inbuf = line;
                 return true;
             }
-            let mut buf = vec![0u8; FTP_BUFSIZE];
+            // the C buffer is full: no room for a terminator, so give up
+            if line.len() >= FTP_BUFSIZE - 1 {
+                self.extra.clear();
+                self.inbuf = line[..FTP_BUFSIZE - 1].to_vec();
+                return false;
+            }
+            let mut buf = vec![0u8; FTP_BUFSIZE - 1 - line.len()];
             let fd = self.fd;
             let n = self.my_recv(vm, fd, &mut buf);
             if n < 1 {
@@ -840,7 +848,14 @@ fn open_output(vm: &mut Vm, path: &[u8], mode: &str) -> Option<Rc<Resource>> {
 // ---------------------------------------------------------------------------
 
 fn warn_in_use(vm: &mut Vm) {
-    vm.warn("FTP\\Connection is already in use");
+    let f = vm.current_function_name();
+    vm.warn(format!("{f}(): FTP\\Connection is already in use"));
+}
+
+/// `php_error_docref(NULL, E_WARNING, ...)` with the running function prefix.
+fn warn_docref(vm: &mut Vm, msg: &str) {
+    let f = vm.current_function_name();
+    vm.warn(format!("{f}(): {msg}"));
 }
 
 /// The `XTYPE` macro.
@@ -985,21 +1000,12 @@ fn send_stream_to_data(
     send_once: bool,
 ) -> bool {
     if t == FTPTYPE_ASCII {
-        // `php_stream_get_line()` with LF line endings, `\n` -> `\r\n`
-        let mut pending: Vec<u8> = Vec::new();
+        // `ftp_send_stream_to_data_socket`'s ASCII arm: lines are packed into
+        // one FTP_BUFSIZE buffer and the buffer is only sent once fewer than
+        // two bytes remain (or, for `ftp_nb_continue`, after the first fill).
+        let mut out: Vec<u8> = Vec::with_capacity(FTP_BUFSIZE);
         loop {
-            if !pending.is_empty() {
-                if ftp.my_send(vm, fd, &pending) != pending.len() as i32 {
-                    return false;
-                }
-                pending.clear();
-                if send_once {
-                    break;
-                }
-            }
-            // `while (!php_stream_eof(instream))`: a plain file reports EOF once
-            // the last full read consumed it, so the buffered partial line must
-            // still go out before this check
+            // `while (!php_stream_eof(instream))`
             if stream_eof(vm, src) {
                 break;
             }
@@ -1009,7 +1015,6 @@ fn send_stream_to_data(
             if line.is_empty() {
                 break;
             }
-            let mut out = Vec::with_capacity(line.len() + 1);
             out.extend_from_slice(&line);
             if out.last() == Some(&b'\n') {
                 *out.last_mut().unwrap() = b'\r';
@@ -1019,14 +1024,13 @@ fn send_stream_to_data(
                 if ftp.my_send(vm, fd, &out) != out.len() as i32 {
                     return false;
                 }
+                out.clear();
                 if send_once {
                     break;
                 }
-            } else {
-                pending = out;
             }
         }
-        if !pending.is_empty() && ftp.my_send(vm, fd, &pending) != pending.len() as i32 {
+        if !out.is_empty() && ftp.my_send(vm, fd, &out) != out.len() as i32 {
             return false;
         }
         true
@@ -1407,12 +1411,12 @@ fn mlsd_parse_line(vm: &mut Vm, line: &[u8]) -> Option<crate::array::ZArray> {
     let mut i = 0;
     while i < end {
         let Some(semi) = line[i..end].iter().position(|&c| c == b';') else {
-            vm.warn("Malformed fact in MLSD response");
+            warn_docref(vm, "Malformed fact in MLSD response");
             return None;
         };
         let semi = i + semi;
         let Some(eq) = line[i..semi].iter().position(|&c| c == b'=') else {
-            vm.warn("Malformed fact in MLSD response");
+            warn_docref(vm, "Malformed fact in MLSD response");
             return None;
         };
         let eq = i + eq;
@@ -1789,7 +1793,7 @@ fn ftp_mlsd(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let mut out = crate::array::ZArray::new();
     for l in lines {
         if !l.contains(&b' ') {
-            vm.warn("Missing pathname in MLSD response");
+            warn_docref(vm, "Missing pathname in MLSD response");
             continue;
         }
         if let Some(entry) = mlsd_parse_line(vm, &l) {
@@ -2066,7 +2070,7 @@ fn ftp_nb_continue(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let nb = with_ftp(&o, |f| f.nb).unwrap_or(false);
     if !nb {
-        vm.warn("No non-blocking transfer to continue");
+        warn_docref(vm, "No non-blocking transfer to continue");
         return Zval::Long(FTP_FAILED);
     }
     let direction = with_ftp(&o, |f| f.direction).unwrap_or(false);
@@ -2488,6 +2492,8 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("ftp_delete", ftp_delete),
     ("ftp_site", ftp_site),
     ("ftp_close", ftp_close),
+    // `ZEND_RAW_FENTRY("ftp_quit", zif_ftp_close, ...)`: the same handler
+    ("ftp_quit", ftp_close),
     ("ftp_set_option", ftp_set_option),
     ("ftp_get_option", ftp_get_option),
 ];
