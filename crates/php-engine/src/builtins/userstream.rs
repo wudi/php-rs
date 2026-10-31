@@ -519,10 +519,10 @@ pub fn is_true(v: &Zval) -> bool {
 /// (userspace.c:222) writes the context resource into it, and a typed
 /// property that rejects a resource throws from there.
 pub fn set_context(vm: &mut Vm, obj: &ZObj, ctx: &Option<Zval>) -> bool {
+    // `add_property_resource(object, "context", ...)`: the property is added
+    // even when the class never declared it, so `$this->context` works in
+    // wrappers that only read it
     let name = ZStr::from("context");
-    if !obj.ce().props.contains_key(&name) {
-        return true;
-    }
     let v = match ctx {
         Some(c) => c.clone(),
         None => Zval::Null,
@@ -549,14 +549,16 @@ pub fn new_wrapper(vm: &mut Vm, class: &ZStr, ctx: &Option<Zval>) -> Option<User
         return None;
     }
     let o = vm.instantiate(&ce)?;
+    // `user_stream_create_object` adds the `context` property *before* calling
+    // the constructor, and skips the constructor when that threw
+    if !set_context(vm, &o, ctx) {
+        return None;
+    }
     if let Some(f) = ce.magic.ctor.clone() {
         let _ = vm.call_method_func(o.clone(), f, Vec::new());
         if vm.exception.is_some() {
             return None;
         }
-    }
-    if !set_context(vm, &o, ctx) {
-        return None;
     }
     Some(UserStream::new(o))
 }

@@ -249,6 +249,29 @@ fn zlib_decode(input: &[u8], encoding: i64, max_len: usize) -> Result<Vec<u8>, &
 
 // ------------------------------------------------------------ one-shot API
 
+/// A raw-deflate stream, as the phar container stores its GZ entries
+/// (`zlib.deflate` with the default raw window).
+pub fn deflate_raw(data: &[u8]) -> Vec<u8> {
+    zlib_encode(data, ENC_RAW, -1).unwrap_or_default()
+}
+
+/// The inverse of `deflate_raw`.
+pub fn inflate_raw(data: &[u8]) -> Option<Vec<u8>> {
+    zlib_decode(data, ENC_RAW, 0).ok()
+}
+
+/// A gzip stream, as a whole-file-compressed phar is stored
+/// (`zlib.inflate` with `window = MAX_WBITS + 32`).
+pub fn gunzip_bytes(data: &[u8]) -> Option<Vec<u8>> {
+    zlib_decode(data, ENC_GZIP, 0).ok()
+}
+
+/// The gzip counterpart of `gunzip_bytes`, for phar's whole-archive
+/// compression.
+pub fn gzip_bytes(data: &[u8]) -> Vec<u8> {
+    zlib_encode(data, ENC_GZIP, -1).unwrap_or_default()
+}
+
 /// PHP_ZLIB_ENCODE_FUNC (zlib.c:703): `$data`, then either `($level,
 /// $encoding)` (default-encoding functions) or `($encoding, $level)`.
 fn encode_func(vm: &mut Vm, args: &mut [Zval], default_encoding: i64) -> Zval {

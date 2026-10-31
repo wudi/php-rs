@@ -412,6 +412,24 @@ fn ser_object(vm: &mut Vm, buf: &mut Vec<u8>, o: &ZObj, st: &RefCell<SerState>) 
                     return;
                 }
             };
+            // zend_get_properties_for(ZEND_PROP_PURPOSE_SERIALIZE) runs after
+            // __sleep(), which may itself have initialized the object
+            let resolved;
+            let o = if crate::builtins::lazy::must_init(o)
+                && !crate::builtins::lazy::skip_on_serialize(o)
+            {
+                match crate::builtins::lazy::init_lazy(vm, o) {
+                    Some(inst) => {
+                        resolved = inst;
+                        &resolved
+                    }
+                    None => return,
+                }
+            } else {
+                // `zend_get_properties_no_lazy_init`: an initialized proxy
+                // still reports its real instance's table
+                &crate::builtins::lazy::unwrap_instance(o.clone())
+            };
             let Some(props) = sleep_props(vm, o, &names) else {
                 return;
             };
@@ -422,11 +440,26 @@ fn ser_object(vm: &mut Vm, buf: &mut Vec<u8>, o: &ZObj, st: &RefCell<SerState>) 
             return;
         }
     }
+    // zend_std_get_properties(): an initialized proxy reports its instance's
+    // table; otherwise initialize unless SKIP_INITIALIZATION_ON_SERIALIZE
+    let resolved;
+    let o = if crate::builtins::lazy::must_init(o) {
+        if crate::builtins::lazy::skip_on_serialize(o) {
+            resolved = crate::builtins::lazy::unwrap_instance(o.clone());
+            &resolved
+        } else {
+            match crate::builtins::lazy::init_lazy(vm, o) {
+                Some(inst) => {
+                    resolved = inst;
+                    &resolved
+                }
+                None => return,
+            }
+        }
+    } else {
+        o
+    };
     let incomplete = ser_class_name(buf, o);
-    if crate::builtins::lazy::is_lazy_uninit(o) && crate::builtins::lazy::init_lazy(vm, o).is_none()
-    {
-        return;
-    }
     let entries = object_props(o);
     let mut count = entries.len();
     if count > 0 && incomplete {
@@ -1122,7 +1155,9 @@ impl<'a> Parser<'a> {
                 None
             }
             Tok::Close => {
-                vm.warn("unserialize(): Unexpected end of serialized data");
+                // php_error_docref: the running function names the warning
+                let f = vm.current_function_name();
+                vm.warn(format!("{f}(): Unexpected end of serialized data"));
                 None
             }
             Tok::Fail => None,
@@ -1398,7 +1433,8 @@ impl<'a> Parser<'a> {
             Tok::Obj(custom, len) => self.object(vm, p, rval, start, cur, custom, len),
             Tok::Enum(len) => self.enumeration(vm, p, rval, start, cur, len),
             Tok::Close => {
-                vm.warn("unserialize(): Unexpected end of serialized data");
+                let f = vm.current_function_name();
+                vm.warn(format!("{f}(): Unexpected end of serialized data"));
                 false
             }
             Tok::Fail => false,

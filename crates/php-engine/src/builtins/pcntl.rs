@@ -302,6 +302,8 @@ pub fn dispatch(vm: &mut Vm) {
         libc::sigprocmask(libc::SIG_BLOCK, &mask, &mut old);
     }
     vm.ext.pcntl.processing = true;
+    // pcntl.c:1393: a signal handler may not switch fibers either
+    vm.ext.fiber_switch_blocking += 1;
 
     // Dispatching can happen with an exception pending, e.g. from the
     // interrupt check that runs right after an internal function threw:
@@ -341,6 +343,7 @@ pub fn dispatch(vm: &mut Vm) {
     }
 
     vm.ext.pcntl.processing = false;
+    vm.ext.fiber_switch_blocking -= 1;
     // SAFETY: `old` was filled by sigprocmask above.
     unsafe { libc::sigprocmask(libc::SIG_SETMASK, &old, std::ptr::null_mut()) };
 }

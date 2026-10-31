@@ -166,7 +166,7 @@ pub fn run_job(job: &Job) -> Outcome {
     }
 }
 
-fn build_vm(job: &Job) -> php_engine::Vm {
+pub fn build_vm(job: &Job) -> php_engine::Vm {
     let mut vm = php_engine::Vm::new();
     vm.argv = job.argv.iter().map(|a| ZStr::from(a.as_str())).collect();
     // Zend applies ini values in registration order, not in `-d` order:

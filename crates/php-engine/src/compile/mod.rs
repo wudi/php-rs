@@ -254,6 +254,8 @@ pub(crate) struct FnCtx {
     /// `CG(context).has_assigned_to_http_response_header`: a write or a
     /// parameter of that name silences the read deprecation
     pub has_assigned_to_http_response_header: bool,
+    /// result temps some op defines (`last_live_range` in Zend terms)
+    pub defined_tmps: std::collections::HashSet<u32>,
 }
 
 #[derive(Hash, PartialEq, Eq)]
@@ -297,6 +299,7 @@ impl FnCtx {
             cur_try: None,
             line_start: line,
             has_assigned_to_http_response_header: false,
+            defined_tmps: Default::default(),
         }
     }
 }
@@ -339,6 +342,14 @@ pub struct Compiler<'e> {
     pub(crate) cur_class_readonly: bool,
     pub(crate) cur_class_props: Vec<ZStr>,
     pub(crate) cur_method_abstract: bool,
+    /// class whose attribute list is being compiled: arguments resolve
+    /// `self::`/`parent::` against it (zend_compile_attributes runs with
+    /// CG(active_class_entry) set)
+    pub(crate) attr_scope: Option<ClassCtx>,
+    /// the attribute list of a closure/arrow function is being compiled, so
+    /// `self::class` stays a runtime fetch (zend_compile_attributes runs with
+    /// the closure's op_array active)
+    pub(crate) attr_in_closure: bool,
     /// the next statement is a direct child of the file's statement list and
     /// every earlier one is a declare (`zend_is_first_statement`)
     pub(crate) encoding_first: bool,
@@ -423,6 +434,8 @@ impl<'e> Compiler<'e> {
             cur_class_readonly: false,
             cur_class_props: Vec::new(),
             cur_method_abstract: false,
+            attr_scope: None,
+            attr_in_closure: false,
             encoding_first: false,
             ticks: 0,
         }
@@ -471,6 +484,11 @@ impl<'e> Compiler<'e> {
         let line = self.line;
         let f = self.cur();
         f.ops.push(Op::new(code, op1, op2, result, line));
+        // A result temp is born defined: a statement that later drops it
+        // frees it, and a suspended frame's cleanup releases it either way
+        if let Operand::Tmp(t) = result {
+            f.defined_tmps.insert(t);
+        }
         f.ops.len() - 1
     }
 
@@ -708,6 +726,46 @@ impl<'e> Compiler<'e> {
     /// Resolve TMP numbering into slots and goto targets; build the OpArray.
     pub(crate) fn finish_op_array(&mut self, mut f: FnCtx) -> CResult<OpArray> {
         Self::resolve_jumps(&mut f)?;
+        // `pass_two`'s ZEND_FREE_ON_RETURN tail (zend_opcode.c:1009): an
+        // exception from a loop var freed on return is logically thrown at the
+        // loop's own FE_FREE, so record that distance for HANDLE_EXCEPTION
+        let mut last_use: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+        for i in 0..f.ops.len() {
+            let op = &f.ops[i];
+            if !matches!(
+                op.code,
+                crate::opcode::Opcode::Free | crate::opcode::Opcode::FeFree
+            ) {
+                continue;
+            }
+            let crate::opcode::Operand::Tmp(t) = op.op1 else {
+                continue;
+            };
+            last_use.insert(t, i);
+        }
+        for i in 0..f.ops.len() {
+            let op = &f.ops[i];
+            let crate::opcode::Operand::Tmp(t) = op.op1 else {
+                continue;
+            };
+            if op.ext & 1 == 0
+                || !matches!(
+                    op.code,
+                    crate::opcode::Opcode::Free | crate::opcode::Opcode::FeFree
+                )
+            {
+                continue;
+            }
+            let Some(&last) = last_use.get(&t) else {
+                continue;
+            };
+            if last > i {
+                // a nested loop's own free-on-return chains on top of this one
+                let tail = f.ops[last].ext & 1;
+                let extra = f.ops[last].jmp as usize;
+                f.ops[i].jmp = (last - i + if tail != 0 { extra } else { 0 }) as u32;
+            }
+        }
         let ncv = f.vars.len() as u32;
         let fix = |o: &mut Operand| {
             if let Operand::Tmp(t) = o {
@@ -734,6 +792,15 @@ impl<'e> Compiler<'e> {
         Ok(OpArray {
             auto_globals,
             fn_cache: (0..f.ops.len()).map(|_| Default::default()).collect(),
+            tmp_def: {
+                let mut m: std::collections::HashMap<u32, usize> = Default::default();
+                for (i, op) in f.ops.iter().enumerate() {
+                    if let Operand::Tmp(t) = op.result {
+                        m.insert(t, i);
+                    }
+                }
+                m
+            },
             ops: f.ops,
             literals: f.literals,
             vars: f.vars,

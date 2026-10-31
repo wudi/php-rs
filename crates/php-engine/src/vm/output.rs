@@ -319,9 +319,15 @@ impl Vm {
             if self.sapi_header_replace {
                 self.headers.retain(|h| !same_header_name(h, &stored));
             }
-            // Zend stores the Content-Type with the default charset applied
-            if stored.len() >= 13 && stored[..13].eq_ignore_ascii_case(b"Content-type:") {
-                stored = self.content_type_with_charset(&stored[13..]);
+            // sapi_header_op: a Content-Type that gains the default charset is
+            // rebuilt as "Content-type: <mimetype>"; otherwise it is kept as is
+            if let Some(colon) = stored.iter().position(|&c| c == b':')
+                && stored[..colon].eq_ignore_ascii_case(b"Content-Type")
+            {
+                let value = stored[colon + 1..].to_vec();
+                if let Some(v) = self.content_type_with_charset(&value) {
+                    stored = [b"Content-type: ".as_slice(), &v].concat();
+                }
             }
             self.headers.push(stored);
         }
@@ -330,7 +336,9 @@ impl Vm {
 
     /// `sapi_apply_default_charset`: `text/*` without a `charset=` gets the
     /// default charset appended.
-    fn content_type_with_charset(&mut self, value: &[u8]) -> Vec<u8> {
+    /// `sapi_apply_default_charset`: the mimetype with `;charset=` appended,
+    /// or None when it is left alone (not text/, already has a charset).
+    fn content_type_with_charset(&mut self, value: &[u8]) -> Option<Vec<u8>> {
         let charset = self
             .ini
             .get(b"default_charset".as_slice())
@@ -338,12 +346,12 @@ impl Vm {
             .unwrap_or_else(|| b"UTF-8".to_vec());
         let value = &value[value.iter().take_while(|&&c| c == b' ').count()..];
         if charset.is_empty() || !value.starts_with(b"text/") || find_sub(value, b"charset=") {
-            return value.to_vec();
+            return None;
         }
         let mut out = value.to_vec();
         out.extend_from_slice(b";charset=");
         out.extend_from_slice(&charset);
-        out
+        Some(out)
     }
 
     /// `sapi_send_headers`: the default Content-type is added to the header
@@ -467,13 +475,30 @@ impl Vm {
         if let Some(b) = self.ob.get_mut(level) {
             b.disabled = false;
         }
-        // a handler that threw is disabled (main/output.c: FAILURE) and its
-        // buffer content passes through untouched
+        // a handler that threw is disabled (main/output.c: FAILURE): its
+        // buffer, plus whatever the exception handler echoed into it, becomes
+        // the output. With no execute data (shutdown) that handler runs here,
+        // inside zend_call_function's tail (GH-10695)
         if self.exception.is_some() {
             if let Some(b) = self.ob.get_mut(level) {
                 b.disabled = true;
             }
-            return data;
+            if self.in_shutdown {
+                let has_handler = !self.exception_handler.is_undef();
+                self.uncaught_exception();
+                if !has_handler {
+                    // zend_exception_error prints the report into the buffer
+                    // that is still active, then bails out: the buffer is
+                    // dropped, report included (main.c:1987)
+                    self.ob.clear();
+                    return Vec::new();
+                }
+            }
+            let mut out = data;
+            if let Some(b) = self.ob.get_mut(level) {
+                out.extend_from_slice(&std::mem::take(&mut b.data));
+            }
+            return out;
         }
         match r {
             Some(Zval::Bool(false)) => data,
@@ -522,17 +547,15 @@ impl Vm {
         });
     }
 
-    /// Flush every buffer at shutdown (`php_output_end_all`).
+    /// `php_output_end_all` (main/output.c:326).
     pub fn ob_end_all(&mut self) {
         while let Some(level) = self.ob.len().checked_sub(1) {
             let data = std::mem::take(&mut self.ob[level].data);
             let out = self.ob_apply_handler(level, data, OB_FINAL);
-            // a handler that throws here has no execute data, so Zend reports
-            // the exception as uncaught and bails out. The report is written
-            // while the throwing handler is still active, so it lands in that
-            // handler's buffer and is dropped with it (main.c:1987)
-            if self.exception.is_some() {
-                self.uncaught_exception();
+            // an exception nobody consumed bailed out of
+            // `php_output_stack_pop`, dropping every remaining buffer, the one
+            // that holds the report included (main.c:1987)
+            if self.exception.is_some() || self.bailout {
                 self.ob.clear();
                 break;
             }

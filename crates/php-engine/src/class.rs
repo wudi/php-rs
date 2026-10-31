@@ -51,6 +51,8 @@ pub struct PropInfo {
     pub hooks: [Option<Rc<Func>>; 2],
     pub attrs: Vec<AttrDecl>,
     pub doc: Option<ZStr>,
+    /// class that literally declared this property (see `ClassConst::origin`)
+    pub origin: ClassId,
 }
 
 impl PropInfo {
@@ -84,6 +86,9 @@ pub struct ClassConst {
     pub ty: Option<TypeDecl>,
     pub attrs: Vec<AttrDecl>,
     pub doc: Option<ZStr>,
+    /// class that literally declared this member; for a trait composition the
+    /// using class, which is what collision messages name first
+    pub origin: ClassId,
 }
 
 /// Magic method cache.

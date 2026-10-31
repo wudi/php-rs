@@ -299,6 +299,12 @@ fn unprotect(vm: &mut Vm, p: usize) {
 
 /// Entries of an object for encoding: (key, value); `None` value = skip.
 fn object_entries(vm: &mut Vm, o: &ZObj) -> Option<Vec<(Key, Zval)>> {
+    // ZEND_PROP_PURPOSE_JSON initializes a lazy object first
+    let o = if crate::builtins::lazy::must_init(o) {
+        &crate::builtins::lazy::init_lazy(vm, o)?
+    } else {
+        o
+    };
     let ce = o.ce().clone();
     let mut out = Vec::new();
     if let Some(a) = super::classes::object_properties_hook(vm, o, false) {

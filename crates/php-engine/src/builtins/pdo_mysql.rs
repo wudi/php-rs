@@ -53,7 +53,7 @@ pub type MysqlStmt = c_void;
 /// The subset of `mysql.h` this driver calls. Field and bind structs are only
 /// touched through the shim: their layout differs between client libraries.
 #[allow(dead_code)]
-mod ffi {
+pub(crate) mod ffi {
     pub use super::{Mysql, MysqlRes, MysqlStmt};
     use super::{c_char, c_double, c_float, c_int, c_ulong, c_void};
     use std::os::raw::c_uint;
@@ -77,6 +77,8 @@ mod ffi {
     pub const MYSQL_OPT_SSL_CIPHER: c_int = 23;
     pub const MYSQL_SERVER_PUBLIC_KEY: c_int = 28;
     pub const MYSQL_OPT_LOAD_DATA_LOCAL_DIR: c_int = 43;
+    /// `MYSQL_OPT_CONNECT_ATTR_ADD` (enum mysql_option position 27)
+    pub const MYSQL_OPT_CONNECT_ATTR_ADD: c_int = 27;
 
     pub const SERVER_STATUS_IN_TRANS: c_uint = 1;
     pub const SERVER_STATUS_NO_BACKSLASH_ESCAPES: c_uint = 512;
@@ -185,6 +187,38 @@ mod ffi {
         pub len: c_ulong,
     }
 
+    /// `struct pdo_mysql_shim_conn_info` (mysql_shim.h).
+    #[repr(C)]
+    pub struct ShimConnInfo {
+        pub server_status: c_uint,
+        pub warning_count: c_uint,
+        pub host_info: *const c_char,
+    }
+
+    /// `struct pdo_mysql_shim_charset` (mysql_shim.h).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct ShimCharset {
+        pub number: c_uint,
+        pub state: c_uint,
+        pub csname: *const c_char,
+        pub name: *const c_char,
+        pub comment: *const c_char,
+        pub dir: *const c_char,
+        pub mbminlen: c_uint,
+        pub mbmaxlen: c_uint,
+    }
+
+    /// `mysql_set_server_option`'s `enum enum_mysql_set_option`.
+    pub const MYSQL_OPTION_MULTI_STATEMENTS_ON: c_int = 0;
+    pub const MYSQL_OPTION_MULTI_STATEMENTS_OFF: c_int = 1;
+
+    /// `enum enum_stmt_attr_type`.
+    pub const STMT_ATTR_UPDATE_MAX_LENGTH: c_int = 0;
+    pub const STMT_ATTR_CURSOR_TYPE: c_int = 1;
+    pub const CURSOR_TYPE_NO_CURSOR: c_ulong = 0;
+    pub const CURSOR_TYPE_READ_ONLY: c_ulong = 1;
+
     pub const SHIM_NULL: c_int = 0;
     pub const SHIM_LONG: c_int = 1;
     pub const SHIM_DOUBLE: c_int = 2;
@@ -193,6 +227,12 @@ mod ffi {
     unsafe extern "C" {
         pub fn mysql_init(m: *mut Mysql) -> *mut Mysql;
         pub fn mysql_options(m: *mut Mysql, opt: c_int, arg: *const c_void) -> c_int;
+        pub fn mysql_options4(
+            m: *mut Mysql,
+            opt: c_int,
+            k: *const c_void,
+            v: *const c_void,
+        ) -> c_int;
         pub fn mysql_real_connect(
             m: *mut Mysql,
             host: *const c_char,
@@ -235,6 +275,8 @@ mod ffi {
         pub fn mysql_get_server_version(m: *mut Mysql) -> c_ulong;
         pub fn mysql_get_host_info(m: *mut Mysql) -> *const c_char;
         pub fn mysql_stat(m: *mut Mysql) -> *const c_char;
+        pub fn mysql_dump_debug_info(m: *mut Mysql) -> c_int;
+        pub fn mysql_get_proto_info(m: *mut Mysql) -> c_uint;
         pub fn mysql_ssl_set(
             m: *mut Mysql,
             key: *const c_char,
@@ -259,7 +301,51 @@ mod ffi {
         pub fn mysql_stmt_num_rows(s: *mut MysqlStmt) -> u64;
         pub fn mysql_stmt_field_count(s: *mut MysqlStmt) -> c_uint;
         pub fn mysql_stmt_result_metadata(s: *mut MysqlStmt) -> *mut MysqlRes;
-        pub fn mysql_stmt_next_result(s: *mut MysqlStmt) -> c_int;
+        pub fn pdo_mysql_shim_stmt_next_result(s: *mut MysqlStmt) -> c_int;
+        // ext/mysqli's half of the client library
+        pub fn mysql_info(m: *mut Mysql) -> *const c_char;
+        pub fn mysql_select_db(m: *mut Mysql, db: *const c_char) -> c_int;
+        pub fn mysql_change_user(
+            m: *mut Mysql,
+            user: *const c_char,
+            passwd: *const c_char,
+            db: *const c_char,
+        ) -> c_int;
+        pub fn mysql_kill(m: *mut Mysql, pid: c_ulong) -> c_int;
+        pub fn mysql_refresh(m: *mut Mysql, options: c_uint) -> c_int;
+        pub fn mysql_set_server_option(m: *mut Mysql, option: c_int) -> c_int;
+        pub fn mysql_thread_id(m: *mut Mysql) -> c_ulong;
+        pub fn mysql_thread_safe() -> c_uint;
+        pub fn mysql_character_set_name(m: *mut Mysql) -> *const c_char;
+        pub fn mysql_set_character_set(m: *mut Mysql, cs: *const c_char) -> c_int;
+        pub fn mysql_field_count(m: *mut Mysql) -> c_uint;
+        pub fn mysql_warning_count(m: *mut Mysql) -> c_uint;
+        pub fn mysql_data_seek(res: *mut MysqlRes, offset: u64);
+        pub fn mysql_num_rows(res: *mut MysqlRes) -> u64;
+        pub fn mysql_field_seek(res: *mut MysqlRes, offset: c_uint) -> c_uint;
+        pub fn mysql_field_tell(res: *mut MysqlRes) -> c_uint;
+        pub fn mysql_stmt_bind_result(s: *mut MysqlStmt, b: *mut c_void) -> c_int;
+        pub fn mysql_stmt_send_long_data(
+            s: *mut MysqlStmt,
+            param: c_uint,
+            data: *const c_char,
+            len: c_ulong,
+        ) -> c_int;
+        pub fn mysql_stmt_reset(s: *mut MysqlStmt) -> c_int;
+        pub fn mysql_stmt_data_seek(s: *mut MysqlStmt, offset: u64);
+        pub fn mysql_stmt_attr_set(s: *mut MysqlStmt, attr: c_int, val: *const c_void) -> c_int;
+        pub fn mysql_stmt_attr_get(s: *mut MysqlStmt, attr: c_int, val: *mut c_void) -> c_int;
+        pub fn mysql_stmt_bind_param(s: *mut MysqlStmt, b: *mut c_void) -> c_int;
+        pub fn pdo_mysql_shim_stmt_more_results(s: *mut MysqlStmt) -> c_int;
+
+        pub fn pdo_mysql_shim_conn_info(m: *mut Mysql, out: *mut ShimConnInfo);
+        pub fn pdo_mysql_shim_charset_info(m: *mut Mysql, out: *mut ShimCharset);
+        pub fn pdo_mysql_shim_stmt_id(s: *mut MysqlStmt) -> c_ulong;
+        pub fn pdo_mysql_shim_stmt_server_status(s: *mut MysqlStmt) -> c_uint;
+        pub fn pdo_mysql_shim_stmt_warning_count(s: *mut MysqlStmt) -> c_uint;
+        pub fn pdo_mysql_shim_stmt_connection(s: *mut MysqlStmt) -> *mut Mysql;
+        pub fn pdo_mysql_shim_fetch_field(res: *mut MysqlRes, out: *mut ShimField) -> c_int;
+        pub fn pdo_mysql_shim_field_at(res: *mut MysqlRes, i: c_ulong, out: *mut ShimField);
 
         pub fn pdo_mysql_shim_fields(res: *mut MysqlRes, out: *mut ShimField);
         pub fn pdo_mysql_shim_field_count(res: *mut MysqlRes) -> c_uint;
@@ -893,6 +979,40 @@ fn scan_placeholders(sql: &[u8], out: &mut Vec<(usize, usize)>) {
 }
 
 // ---- text/binary protocol value conversion -----------------------------------
+
+/// The same conversion as `text_value`, for ext/mysqli, which keeps the
+/// client library's `MYSQL_FIELD` and has no `Field` of its own.
+pub(crate) fn text_value_pub(raw: &[u8], f: &ffi::ShimField, native: bool) -> Zval {
+    text_value(raw, &field_from_shim(f), native)
+}
+
+/// The same conversion as `binary_value`, for ext/mysqli.
+pub(crate) fn binary_value_pub(raw: &[u8], f: &ffi::ShimField) -> Zval {
+    // mysqlnd's binary protocol ignores INT_AND_FLOAT_NATIVE for every type
+    // except BIT, so the flag only has to be right for the non-native path
+    binary_value(raw, &field_from_shim(f), true)
+}
+
+/// `atoll` (C), which ext/mysqli also uses for `SHOW WARNINGS`' code column.
+pub(crate) fn atoi_prefix_pub(raw: &[u8]) -> i64 {
+    atoi_prefix(raw)
+}
+
+fn field_from_shim(f: &ffi::ShimField) -> Field {
+    Field {
+        name: bytes_n(f.name, f.name_length),
+        table: bytes_n(f.table, f.table_length),
+        def: if f.def.is_null() {
+            None
+        } else {
+            Some(bytes_n(f.def, f.def_length))
+        },
+        length: f.length as u64,
+        flags: f.flags,
+        decimals: f.decimals,
+        ty: f.ty,
+    }
+}
 
 /// `php_mysqlnd_rowp_read_text_protocol` (mysqlnd_wireprotocol.c:1637) with
 /// `as_int_or_float` on, plus the `BIT` special case it applies first. The
@@ -1931,7 +2051,7 @@ impl Drop for MysqlStmtState {
                 // instead cancel them ("Row retrieval was canceled by
                 // mysql_stmt_close")
                 unsafe { ffi::mysql_stmt_free_result(s) };
-                while unsafe { ffi::mysql_stmt_next_result(s) } == 0 {
+                while unsafe { ffi::pdo_mysql_shim_stmt_next_result(s) } == 0 {
                     unsafe { ffi::mysql_stmt_free_result(s) };
                 }
             } else {
@@ -2503,7 +2623,7 @@ impl PdoStmt for MysqlStmtState {
             unsafe { ffi::mysql_stmt_free_result(h) };
             // as above: a non-zero return is either the end of the chain or an
             // error; only an error sets the error info
-            if unsafe { ffi::mysql_stmt_next_result(h) } != 0 {
+            if unsafe { ffi::pdo_mysql_shim_stmt_next_result(h) } != 0 {
                 if unsafe { ffi::mysql_stmt_errno(h) } != 0
                     || unsafe { ffi::mysql_errno(self.sh.server.get()) } != 0
                 {

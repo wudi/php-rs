@@ -106,8 +106,16 @@ first option that fully works:
 - Add a dependency only when it replaces real work; never carry an unused one. If a crate cannot
   reproduce the reference's behavior, prove that with evidence before writing your own — and note
   the divergence in the report.
+- **Prefer pure Rust over a C library.** If a feature can be implemented in Rust, or an established
+  Rust crate covers it, do that in preference to linking the C library php-src uses. A safe-Rust
+  implementation removes a `build.rs` link stanza, a `check_linkage.sh` entry, an FFI shim and a
+  whole class of ownership bugs. Say in the report why a C library was still chosen when one was.
 - Library output still has to match `/opt/homebrew/bin/php` byte for byte: choosing the same
   library build as the reference (e.g. OpenSSL, libzip, libxml2) is usually what buys parity.
+  **This byte-for-byte requirement outranks the Rust-first preference**: where a Rust crate or a
+  hand-written implementation cannot reproduce the reference's output, error strings or version
+  numbers, link the same C library the reference links and say so. The two rules are not in
+  conflict — Rust-first decides *what to try first*, byte-identical output decides *what ships*.
 
 ## Zero-warning gate (required)
 

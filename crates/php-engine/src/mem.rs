@@ -192,7 +192,8 @@ pub fn note_alloc(n: usize) {
 
 /// `safe_emalloc(nmemb, size, offset)`: a request the Rust side never makes, so
 /// only the limit is checked. `request` is the figure Zend would print.
-pub fn demand(request: usize) {
+/// Returns true when the request trips the limit.
+pub fn demand(request: usize) -> bool {
     let failed = if request > MAX_LARGE {
         align(request, REAL_PAGE) > LIMIT.load(Relaxed).saturating_sub(real_usage())
     } else if request > MAX_SMALL {
@@ -203,6 +204,7 @@ pub fn demand(request: usize) {
     if failed {
         record_overflow(request);
     }
+    failed
 }
 
 /// Account a freed allocation of `n` bytes. Pages return to the newest chunk,
@@ -287,8 +289,8 @@ impl crate::vm::Vm {
         let Some(tried) = take_overflow() else {
             return;
         };
-        // shutdown keeps running after the abort; a trip there cannot report
-        if self.in_shutdown || self.bailout {
+        // an exiting request has already aborted; its trip cannot report
+        if self.bailout {
             return;
         }
         // the allocator is out of memory, so buffered output is dropped

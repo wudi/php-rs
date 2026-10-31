@@ -74,18 +74,23 @@ fn set_exception_handler(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         ));
         return Zval::Null;
     }
-    let old = vm.exception_handlers.last().cloned().unwrap_or(Zval::Null);
-    vm.exception_handlers.push(cb);
-    old
+    // the current handler is returned and saved on the stack either way
+    let old = vm.exception_handler.clone();
+    vm.exception_handlers.push(old.clone());
+    vm.exception_handler = if cb.is_null() { Zval::Undef } else { cb };
+    if old.is_undef() { Zval::Null } else { old }
 }
 
 fn restore_exception_handler(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    vm.exception_handlers.pop();
+    vm.exception_handler = vm.exception_handlers.pop().unwrap_or(Zval::Undef);
     Zval::Bool(true)
 }
 
 fn get_exception_handler(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    vm.exception_handlers.last().cloned().unwrap_or(Zval::Null)
+    match &vm.exception_handler {
+        Zval::Undef => Zval::Null,
+        h => h.clone(),
+    }
 }
 
 fn trigger_error(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -148,7 +153,36 @@ fn error_log(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             return Zval::Bool(false);
         }
         // case 1 (mail) has no implementation; the default goes to the log
-        _ => vm.log_err(&m),
+        _ => {
+            if vm.sapi_name == "fpm-fcgi" {
+                // `sapi_cgi_log_message` (cgi_main.c:756) hands the message to
+                // `zlog_msg(ZLOG_NOTICE, "PHP message: ", ...)`: the external
+                // logger forwards the bare `PHP message: ...` text to
+                // FCGI_STDERR, and the child's own log line (with the level
+                // prefix) is what the master's pipe reader logs.
+                // `sapi_cgi_log_message` hands the raw message to
+                // `zlog_msg(ZLOG_NOTICE, "PHP message: ", message)`, whose
+                // external logger call forwards `PHP message: <message>` (the
+                // buffer is MAX_BUF_LENGTH, so a long message is cut and
+                // ends in "..."); the child's own log line, with the level
+                // prefix, is what the master's pipe reader logs.
+                if let Some(pipe) = &vm.fpm_pipe {
+                    let mut ext = b"PHP message: ".to_vec();
+                    ext.extend_from_slice(&m);
+                    if ext.len() >= 2048 {
+                        ext.truncate(2048 - 3);
+                        ext.extend_from_slice(b"...");
+                    }
+                    ext.push(b'\n');
+                    fpm_pipe_external(pipe, &ext);
+                    let mut child = b"NOTICE: ".to_vec();
+                    child.extend_from_slice(&ext);
+                    fpm_pipe_stderr(pipe, &child);
+                }
+            } else {
+                vm.log_err(&m)
+            }
+        }
     }
     Zval::Bool(true)
 }
@@ -307,6 +341,8 @@ fn ini_module(n: &[u8]) -> &'static str {
         "mbstring"
     } else if prefix(b"zlib.") {
         "zlib"
+    } else if prefix(b"intl.") {
+        "intl"
     } else if prefix(b"syslog.") {
         "syslog"
     } else if prefix(b"opcache.") {
@@ -324,6 +360,10 @@ fn ini_module(n: &[u8]) -> &'static str {
         "exif"
     } else if prefix(b"sqlite3.") {
         "sqlite3"
+    } else if prefix(b"pgsql.") {
+        "pgsql"
+    } else if prefix(b"phar.") {
+        "Phar"
     } else {
         "standard"
     }
@@ -344,6 +384,7 @@ fn ini_names(vm: &Vm) -> Vec<Vec<u8>> {
     // ext/session and ext/exif register their own tables
     let extra: Vec<Vec<u8>> = crate::builtins::session::ini_names()
         .chain(crate::builtins::exif::ini_names())
+        .chain(crate::builtins::intl::common::ini_names())
         .map(|n| n.as_bytes().to_vec())
         .filter(|n| !names.contains(n))
         .collect();
@@ -380,6 +421,9 @@ fn ini_get_all(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 "zend opcache",
                 "bcmath",
                 "sqlite3",
+                "intl",
+                "pgsql",
+                "phar",
             ];
             let name = String::from_utf8_lossy(&e).to_ascii_lowercase();
             if !known.contains(&name.as_str()) {
@@ -433,7 +477,12 @@ fn ini_get_all(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 crate::builtins::session::ini_access(&n)
             } else if n.as_slice() == b"sqlite3.defensive" {
                 1 // PHP_INI_USER
-            } else if n.as_slice() == b"sqlite3.extension_dir" || n.as_slice() == b"hard_timeout" {
+            } else if n.as_slice() == b"phar.cache_list" {
+                4 // PHP_INI_SYSTEM
+            } else if n.as_slice() == b"sqlite3.extension_dir"
+                || n.as_slice() == b"hard_timeout"
+                || crate::builtins::pgsql::is_system_ini(&n)
+            {
                 4 // PHP_INI_SYSTEM
             } else {
                 7
@@ -466,13 +515,33 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
     ("memory_limit", "128M"),
     ("sys_temp_dir", ""),
     ("max_memory_limit", "-1"),
+    ("fiber.stack_size", ""),
     ("zend.assertions", "1"),
     ("assert.active", "1"),
+    ("assert.bail", "0"),
+    ("assert.callback", ""),
     ("assert.exception", "1"),
+    ("assert.warning", "1"),
+    ("mail.add_x_header", "0"),
+    ("mail.cr_lf_mode", "crlf"),
+    ("mail.force_extra_parameters", ""),
+    ("mail.log", ""),
+    ("mail.mixed_lf_and_crlf", "0"),
+    ("sendmail_from", ""),
+    ("sendmail_path", "/usr/sbin/sendmail -t -i"),
     ("max_execution_time", "0"),
     ("hard_timeout", "2"),
     ("default_charset", "UTF-8"),
-    ("include_path", ".:/usr/share/php"),
+    // DEFAULT_INCLUDE_PATH of the reference build (--with-pear)
+    (
+        "include_path",
+        ".:/opt/homebrew/Cellar/php/8.5.11/share/php/pear",
+    ),
+    // the reference build's extension_dir (PHP_EXTENSION_DIR)
+    (
+        "extension_dir",
+        "/opt/homebrew/Cellar/php/8.5.11/lib/php/20250925",
+    ),
     ("enable_dl", "1"),
     ("date.timezone", "UTC"),
     ("date.default_latitude", "31.7667"),
@@ -559,6 +628,32 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
     ("bcmath.scale", "0"),
     ("sqlite3.defensive", "1"),
     ("sqlite3.extension_dir", ""),
+    // ext/pgsql (ext/pgsql/pgsql.c:489)
+    ("pgsql.allow_persistent", "1"),
+    ("pgsql.auto_reset_persistent", "0"),
+    ("pgsql.ignore_notice", "0"),
+    ("pgsql.log_notice", "0"),
+    ("pgsql.max_links", "-1"),
+    ("pgsql.max_persistent", "-1"),
+    // ext/mysqli (mysqli.c's PHP_INI_BEGIN)
+    ("mysqli.max_links", "-1"),
+    ("mysqli.max_persistent", "-1"),
+    ("mysqli.allow_persistent", "1"),
+    ("mysqli.rollback_on_cached_plink", "0"),
+    ("mysqli.default_host", ""),
+    ("mysqli.default_user", ""),
+    ("mysqli.default_pw", ""),
+    ("mysqli.default_port", "3306"),
+    ("mysqli.default_socket", "/tmp/mysql.sock"),
+    ("mysqli.allow_local_infile", "0"),
+    ("mysqli.local_infile_directory", ""),
+    // ext/phar's three directives (phar.c:185)
+    ("phar.readonly", "1"),
+    ("phar.require_hash", "1"),
+    ("phar.cache_list", ""),
+    // mysqlnd's statistics switches (both off unless enabled)
+    ("mysqlnd.collect_statistics", "0"),
+    ("mysqlnd.collect_memory_statistics", "0"),
 ];
 
 pub fn ini_default(n: &[u8]) -> Option<&'static str> {
@@ -569,6 +664,8 @@ pub fn ini_default(n: &[u8]) -> Option<&'static str> {
     // session's own table holds the directives this one only lists a few of
     hit.or_else(|| crate::builtins::session::ini_default(n))
         .or_else(|| crate::builtins::exif::ini_default(n))
+        .or_else(|| crate::builtins::intl::common::ini_default(n))
+        .or_else(|| crate::builtins::phpinfo::ini_extra_default(n))
 }
 
 /// C `atoi`: what `get_int_val` applies to a string operand.
@@ -612,7 +709,7 @@ fn ini_constant(vm: &mut Vm, w: &[u8]) -> Vec<u8> {
 /// Zend's startup INI value scanner (`zend_ini_scanner.l` ST_VALUE) followed
 /// by the value grammar: string pieces concatenate, `|`, `&`, `^` (left fold)
 /// and `~`, `!` combine them as C `int`s.
-fn ini_eval(vm: &mut Vm, v: &[u8]) -> Vec<u8> {
+pub fn ini_eval(vm: &mut Vm, v: &[u8]) -> Vec<u8> {
     // BOOL_TRUE/BOOL_FALSE/NULL_NULL are only valid as the whole value, and
     // only unquoted (a quoted `"true"` is a plain TC_QUOTED_STRING)
     if !matches!(v.trim_ascii_start().first(), Some(b'"' | b'\'')) {
@@ -1027,7 +1124,7 @@ pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
                 vm.ini.insert(ZStr::from(name), ZStr::from(value));
             }
             // main.c:2396: a set allow_url_include is deprecated
-            if name == "allow_url_include" && ini_on_value(value) {
+            if name == "allow_url_include" && ini_on_value_pub(value) {
                 vm.error_at(
                     crate::vm::E::DEPRECATED,
                     "Directive 'allow_url_include' is deprecated",
@@ -1087,7 +1184,7 @@ fn ini_strtol(s: &str) -> Option<i64> {
     Some(if neg { -v } else { v })
 }
 
-fn ini_on_value(v: &str) -> bool {
+pub fn ini_on_value_pub(v: &str) -> bool {
     !matches!(
         v,
         "" | "0" | "off" | "Off" | "false" | "no" | "None" | "none"
@@ -1123,6 +1220,10 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
     if !startup && crate::builtins::session::is_perdir(&n) {
         return Zval::Bool(false);
     }
+    // PHP_INI_SYSTEM: only the ini file / -d at startup may set it
+    if !startup && crate::builtins::pgsql::is_system_ini(&n) {
+        return Zval::Bool(false);
+    }
     // ext/session's handlers run before the value is stored and may refuse it
     if crate::builtins::session::is_session_ini(&n)
         && n.as_slice() != b"session.trans_sid_tags"
@@ -1136,6 +1237,12 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
     }
     // ext/exif's OnUpdateEncode/OnUpdateDecode reject an unusable encoding
     if n.starts_with(b"exif.") && !crate::builtins::exif::ini_handler(vm, &n, vs.as_bytes()) {
+        return Zval::Bool(false);
+    }
+    // ext/intl's OnUpdateStringUnempty refuses an empty default locale
+    if n.starts_with(b"intl.")
+        && !crate::builtins::intl::common::ini_handler(vm, &n, vs.as_bytes(), startup)
+    {
         return Zval::Bool(false);
     }
     match n.as_slice() {
@@ -1162,10 +1269,19 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
                 );
             }
         }
+        // OnSetExceptionStringParamMaxLen (zend.c:175): only 0..=1000000 is
+        // accepted, and the value is what trace arguments truncate at
+        b"zend.exception_string_param_max_len" => {
+            let i = ini_atoi(vs.as_bytes());
+            if !(0..=1000000).contains(&i) {
+                return Zval::Bool(false);
+            }
+            vm.exception_param_max_len = i;
+        }
         // OnUpdateAutoDetectLineEndings (file.c:144): a truthy value is
         // deprecated
         b"auto_detect_line_endings" => {
-            if ini_on_value(&String::from_utf8_lossy(vs.as_bytes())) {
+            if ini_on_value_pub(&String::from_utf8_lossy(vs.as_bytes())) {
                 if startup {
                     vm.error_at(
                         crate::vm::E::DEPRECATED,
@@ -1234,6 +1350,19 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
             crate::vm::set_reserved_stack(size.max(0) as usize);
             vm.stack_limit = crate::vm::stack_limit(crate::vm::max_allowed_stack());
         }
+        // OnUpdateFiberStackSize (zend.c:238): a negative quantity warns and is
+        // refused; 0 (or "no value") restores the 2 MiB default
+        b"fiber.stack_size" => {
+            let (size, warn) = parse_quantity(vs.as_bytes());
+            if let Some(w) = warn {
+                vm.warn(format!("Invalid \"fiber.stack_size\" setting. {w}"));
+            }
+            if size < 0 {
+                vm.warn("fiber.stack_size must be a positive number");
+                return Zval::Bool(false);
+            }
+            vm.ext.fiber_stack_size = Some(size as usize);
+        }
         b"precision" => vm.precision = to_long(&Zval::Str(vs.clone())) as i32,
         // OnUpdateTimeout (main.c:491): a runtime change re-arms from now, so
         // set_time_limit() resets the clock and 0 stops it; the startup stage
@@ -1251,6 +1380,38 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
                 vm.warn(format!("Invalid \"hard_timeout\" setting. {w}"));
             }
             vm.timer.set_hard(nv);
+        }
+        // OnUpdateBaseDir (fopen_wrappers.c:74): at runtime a change may only
+        // tighten what is already allowed. The entry keeps the value the ini
+        // scanner saw (ini_get reports it verbatim) while the checks run
+        // against the expanded form, which `open_basedir_expanded` holds.
+        b"open_basedir" => {
+            if startup {
+                vm.open_basedir_expanded = None;
+            } else {
+                if vs.is_empty() {
+                    return Zval::Bool(false);
+                }
+                let mut resolved: Vec<Vec<u8>> = Vec::new();
+                for part in vs.as_bytes().split(|&c| c == b':') {
+                    let Some(r) = crate::builtins::fs::expand_filepath(vm, part, None) else {
+                        return Zval::Bool(false);
+                    };
+                    if crate::builtins::fs::check_open_basedir_ex(vm, &r, false) {
+                        return Zval::Bool(false);
+                    }
+                    resolved.push(r);
+                }
+                vm.open_basedir_expanded = Some(ZStr::new(resolved.join(&b':')));
+            }
+        }
+        // OnUpdateGCEnabled (zend.c:122): zend_ini_parse_bool, so "off" and
+        // "false" are also off
+        b"zend.enable_gc" => {
+            let s = String::from_utf8_lossy(vs.as_bytes()).to_ascii_lowercase();
+            let on = matches!(s.as_str(), "true" | "yes" | "on")
+                || crate::builtins::ini::atoi(vs.as_bytes()) != 0;
+            crate::vm::gc::set_enabled(on);
         }
         // OnUpdateScale (bcmath.c): zend_ini_parse_quantity_warn, 0..=INT_MAX
         b"bcmath.scale" => {
@@ -1411,7 +1572,7 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
         }
         // OnUpdate_mbstring_encoding_translation
         b"mbstring.encoding_translation" => {
-            vm.ext.mb_encoding_translation = ini_on_value(&vs.to_string_lossy());
+            vm.ext.mb_encoding_translation = ini_on_value_pub(&vs.to_string_lossy());
         }
         b"mbstring.language" => {
             match crate::builtins::mbstring::language_name(vs.as_bytes()) {
@@ -1510,6 +1671,61 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
                 }
                 return Zval::Bool(false);
             }
+        }
+        // OnUpdateActiveBool / OnUpdateBailBool / OnUpdateWarningBool /
+        // OnUpdateMailCrLfMode (main.c:752): PHP_INI_SYSTEM|PERDIR, so only
+        // the ini file and -d reach it; another value is refused
+        b"mail.cr_lf_mode" => {
+            if !startup {
+                return Zval::Bool(false);
+            }
+            if !vs.is_empty() && !matches!(vs.as_bytes(), b"crlf" | b"lf" | b"mixed" | b"os") {
+                vm.warn(format!(
+                    "Invalid value \"{}\" for mail.cr_lf_mode. Must be one of: \"crlf\", \"lf\", \"mixed\", \"os\"",
+                    vs.to_string_lossy()
+                ));
+                return Zval::Bool(false);
+            }
+        }
+        // OnUpdateExceptionBool (assert.c): the deprecated value is the
+        // non-default one, and assert_options() passes its own stage so only
+        // the ini entry reports
+        b"assert.active" | b"assert.bail" | b"assert.warning" | b"assert.exception" => {
+            let idx = match n.as_slice() {
+                b"assert.active" => 0,
+                b"assert.bail" => 1,
+                b"assert.warning" => 2,
+                _ => 3,
+            };
+            let on = ini_parse_bool(vs.as_bytes());
+            vm.ext.assert_flags[idx] = on;
+            if on == (idx == 1) && vm.ext.assert_no_deprecate == 0 {
+                ini_deprecated_name(
+                    vm,
+                    startup,
+                    &format!("{} INI setting is deprecated", String::from_utf8_lossy(&n)),
+                );
+            }
+        }
+        // phar_ini_modify_handler: turning phar.readonly off at runtime is
+        // refused when it was on at startup, and every open non-data archive
+        // follows the setting
+        b"phar.readonly" => {
+            if !crate::builtins::phar::ini_handler(vm, ini_parse_bool(vs.as_bytes()), startup) {
+                return Zval::Bool(false);
+            }
+        }
+        // OnChangeCallback: the old zval is dropped first, so only a non-empty
+        // new value reports; the string is kept as the callback
+        b"assert.callback" => {
+            if !vs.is_empty() {
+                ini_deprecated_name(vm, startup, "assert.callback INI setting is deprecated");
+            }
+            vm.ext.assert_callback = if vs.is_empty() {
+                None
+            } else {
+                Some(Zval::Str(vs.clone()))
+            };
         }
         _ => {}
     }
@@ -1728,13 +1944,22 @@ fn gc_collect_cycles(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 fn gc_enabled(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Bool(crate::vm::gc::enabled())
 }
-fn gc_enable(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    crate::vm::gc::set_enabled(true);
+fn gc_enable(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    // zend_builtin_functions.c:186: both go through the INI entry, so
+    // ini_get('zend.enable_gc') follows
+    set_gc_ini(vm, "1");
     Zval::Null
 }
-fn gc_disable(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    crate::vm::gc::set_enabled(false);
+fn gc_disable(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    set_gc_ini(vm, "0");
     Zval::Null
+}
+
+/// `zend_alter_ini_entry_chars("zend.enable_gc", ...)`: OnUpdateGCEnabled.
+fn set_gc_ini(vm: &mut Vm, value: &str) {
+    crate::vm::gc::set_enabled(value != "0");
+    vm.ini
+        .insert(ZStr::from("zend.enable_gc"), ZStr::from(value));
 }
 fn gc_mem_caches(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Long(0)
@@ -1836,29 +2061,110 @@ pub(crate) fn apache_response_headers(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::arr(a)
 }
 
+/// `fastcgi_finish_request()` (sapi/fpm/fpm/fpm_main.c:1494): send what has
+/// been produced and end the response; the script keeps running afterwards.
+/// Writes `data` to the worker's stdout/stderr pipe as a FastCGI STDERR
+/// record: the external logger's job in the reference. zlog truncates each
+/// forwarded message to `log_limit` and replaces the tail with "...".
+pub fn fpm_pipe_stderr(pipe: &crate::vm::FpmPipe, data: &[u8]) {
+    pipe.stderr.borrow_mut().extend_from_slice(data);
+}
+
+/// zlog's external logger: send `data` to `FCGI_STDERR` now.
+pub fn fpm_pipe_external(pipe: &crate::vm::FpmPipe, data: &[u8]) {
+    if data.is_empty() {
+        return;
+    }
+    pipe.external.borrow_mut().extend_from_slice(data);
+    let _ = pipe.fd;
+}
+
+/// `zlog_stream_buf_flush`'s external logger call: one finished log line, with
+/// its time/level prefix stripped (the message is `data[prefix_len..]`).
+pub fn fpm_pipe_external_line(pipe: &crate::vm::FpmPipe, data: &[u8], prefix_len: usize) {
+    if data.len() <= prefix_len {
+        return;
+    }
+    let mut msg = &data[prefix_len..];
+    msg = msg.strip_suffix(b"\n").unwrap_or(msg);
+    // zlog truncates the forwarded message to log_limit
+    let mut line = Vec::with_capacity(msg.len() + 8);
+    if pipe.log_limit > 4 && msg.len() > pipe.log_limit {
+        line.extend_from_slice(&msg[..pipe.log_limit - 4]);
+        line.extend_from_slice(b"...");
+    } else {
+        line.extend_from_slice(msg);
+    }
+    line.push(b'\n');
+    pipe.external.borrow_mut().extend_from_slice(&line);
+}
+
+/// The worker sends the snapshot the builtin leaves behind, so output written
+/// after this call never reaches the client.
+pub(crate) fn fastcgi_finish_request(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    if vm.sapi_finished {
+        return Zval::Bool(false);
+    }
+    // `fpm_stdio_flush_child` marks the flush on the worker's stderr pipe
+    if let Some(pipe) = &vm.fpm_pipe {
+        pipe.flush.set(true);
+    }
+    vm.ob_end_all();
+    vm.send_headers();
+    vm.headers_sent = true;
+    vm.sapi_finished = true;
+    let body = vm.take_output();
+    vm.capture_output();
+    vm.sapi_finished_output = Some(body);
+    Zval::Bool(true)
+}
+
+/// `fpm_get_status()` (fpm_status.c): the pool's counters as an array.
+///
+/// The worker fills `vm.fpm_status` from the live pool before the request, so
+/// the values are the pool's own; the `processes` table is left out — every
+/// worker thread shares one pid, so the reference's per-child rows have no
+/// counterpart. Upgrade when a test inspects `processes`.
+pub(crate) fn fpm_get_status(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    let Some(fields) = vm.fpm_status.clone() else {
+        return Zval::Bool(false);
+    };
+    let mut a = ZArray::new();
+    for (k, v) in fields {
+        a.set(crate::array::Key::from_bytes(k.as_bytes()), v);
+    }
+    Zval::arr(a)
+}
+
 fn phpversion(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if has_arg(a, 0) && !arg(a, 0).is_null() {
-        // the zlib and exif modules register PHP_VERSION as their version
+        // every bundled module registers PHP_VERSION as its version except
+        // zip and openssl; libxml's own version is not exposed by phpversion()
         let ext = _vm.zval_to_bytes_silent(&arg(a, 0)).to_ascii_lowercase();
-        if ext == b"zlib"
-            || ext == b"bz2"
-            || ext == b"pcntl"
-            || ext == b"exif"
-            || ext == b"xml"
-            || ext == b"uri"
-            || ext == b"sqlite3"
-            || ext == b"sodium"
-            || ext == b"gettext"
-            || ext == b"gd"
-            || ext == b"tokenizer"
-        {
+        let listed = get_loaded_extensions(_vm, &mut [])
+            .as_arr()
+            .map(|a| {
+                a.values().any(|v| match v.deref() {
+                    Zval::Str(s) => s.as_bytes().eq_ignore_ascii_case(&ext),
+                    _ => false,
+                })
+            })
+            .unwrap_or(false);
+        // ext/dom reports its own API version and is not in the PHP-version set
+        if ext == b"dom" {
+            return Zval::from("20031129");
+        }
+        if ext == b"core" || ext == b"standard" || listed {
+            if ext == b"zip" {
+                return Zval::from(super::zip::VERSION);
+            }
+            if ext == b"openssl" {
+                return Zval::from(super::openssl::VERSION);
+            }
+            if ext == b"simplexml" {
+                return Zval::from(super::simplexml::VERSION);
+            }
             return Zval::from(super::constants::PHP_VERSION);
-        }
-        if ext == b"zip" {
-            return Zval::from(super::zip::VERSION);
-        }
-        if ext == b"openssl" {
-            return Zval::from(super::openssl::VERSION);
         }
         return Zval::Bool(false);
     }
@@ -1983,6 +2289,33 @@ fn hrtime(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
         Zval::Long(ts.tv_sec),
         Zval::Long(ts.tv_nsec),
     ]))
+}
+
+/// `time_sleep_until` (basic_functions.c:1214): sleep until an absolute
+/// Unix timestamp.
+fn time_sleep_until(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let target = crate::vm::ops::to_double(&arg(a, 0));
+    // UINT64_MAX / 1e9
+    const TOP: f64 = (u64::MAX / 1_000_000_000) as f64;
+    if !(target >= 0.0 && target <= TOP) {
+        vm.arg_value_error(1, &format!("must be between 0 and {}", TOP as u64));
+        return Zval::Null;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    if target < now {
+        vm.warn(
+            "time_sleep_until(): Argument #1 ($timestamp) must be greater than or equal to the current time",
+        );
+        return Zval::Bool(false);
+    }
+    let dur = std::time::Duration::from_secs_f64(target - now);
+    if !vm.sleep_interruptible(dur) {
+        return Zval::Bool(false);
+    }
+    Zval::Bool(true)
 }
 
 fn usleep(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -2356,7 +2689,20 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             | b"gd"
             | b"pdo_dblib"
             | b"pdo_pgsql"
+            | b"intl"
+            | b"pgsql"
+            | b"pdo_mysql"
+            | b"mysqli"
+            | b"mysqlnd"
+            | b"dom"
+            | b"libxml"
+            | b"simplexml"
+            | b"xmlreader"
+            | b"xmlwriter"
             | b"tokenizer"
+            | b"xsl"
+            | b"phar"
+            | b"ftp"
     ))
 }
 
@@ -2389,7 +2735,23 @@ fn get_loaded_extensions(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             "fileinfo",
             "gettext",
             "gd",
+            "ftp",
+            "intl",
+            "pgsql",
+            "Phar",
+            "pdo_dblib",
+            "pdo_mysql",
+            "pdo_pgsql",
+            "pdo_sqlite",
+            "mysqli",
+            "mysqlnd",
+            "libxml",
+            "dom",
+            "SimpleXML",
+            "xmlreader",
+            "xmlwriter",
             "tokenizer",
+            "xsl",
         ]
         .iter()
         .map(|s| Zval::from(*s))
@@ -2401,8 +2763,70 @@ fn getmypid(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Long(std::process::id() as i64)
 }
 
-/// `php_get_current_user()` (ext/standard/pageinfo.c:21): the passwd name of
-/// the effective uid, then $USER/$LOGNAME, then "".
+/// `php_statpage` (pageinfo.c:45): the main script's stat, or the process
+/// ids when there is no source file (`php -r`).
+fn statpage(vm: &mut Vm) -> crate::builtins::fs::PageStat {
+    if let Some(p) = &vm.page_stat {
+        return *p;
+    }
+    let f = vm.main_file.clone();
+    let st = crate::builtins::fs::do_stat(vm, f.as_bytes(), 0);
+    let p = match st {
+        Some(s) => crate::builtins::fs::PageStat {
+            uid: s.uid,
+            gid: s.gid,
+            inode: s.ino,
+            mtime: s.mtime,
+        },
+        None => crate::builtins::fs::PageStat {
+            uid: unsafe { libc::getuid() } as i64,
+            gid: unsafe { libc::getgid() } as i64,
+            inode: -1,
+            mtime: -1,
+        },
+    };
+    vm.page_stat = Some(p);
+    p
+}
+
+fn getmyuid(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    let uid = statpage(vm).uid;
+    if uid < 0 {
+        Zval::Bool(false)
+    } else {
+        Zval::Long(uid)
+    }
+}
+
+fn getmygid(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    let gid = statpage(vm).gid;
+    if gid < 0 {
+        Zval::Bool(false)
+    } else {
+        Zval::Long(gid)
+    }
+}
+
+fn getmyinode(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    let i = statpage(vm).inode;
+    if i < 0 {
+        Zval::Bool(false)
+    } else {
+        Zval::Long(i)
+    }
+}
+
+fn getlastmod(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    let m = statpage(vm).mtime;
+    if m < 0 {
+        Zval::Bool(false)
+    } else {
+        Zval::Long(m)
+    }
+}
+
+/// `php_get_current_user()` (pageinfo.c:21): the passwd name of the
+/// effective uid, then $USER/$LOGNAME, then "".
 fn get_current_user(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     let pw = unsafe { libc::getpwuid(libc::geteuid()) };
     if !pw.is_null() {
@@ -2426,23 +2850,72 @@ fn get_extension_funcs(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(a, 0)).to_ascii_lowercase();
     // the stub's function table is the module's whole surface, so these
     // need no attribution guesswork
+    if n == b"simplexml" || n == b"xmlwriter" || n == b"libxml" {
+        let funcs = if n == b"simplexml" {
+            super::simplexml::FUNCS
+        } else if n == b"libxml" {
+            super::dom::libxml::FUNCS
+        } else {
+            super::xmlwriter::FUNCS
+        };
+        return Zval::arr(
+            funcs
+                .iter()
+                .map(|(name, _)| Zval::Str(ZStr::from(*name)))
+                .collect::<ZArray>(),
+        );
+    }
     if n == b"readline"
         || n == b"calendar"
         || n == b"sodium"
         || n == b"gettext"
-        || n == b"tokenizer"
+        || n == b"pgsql"
+        || n == b"mysqli"
+        || n == b"intl"
+        || n == b"dom"
     {
-        let funcs = if n == b"calendar" {
-            super::calendar::FUNCS
+        let funcs: Vec<(&str, crate::func::BuiltinFn)> = if n == b"calendar" {
+            super::calendar::FUNCS.to_vec()
         } else if n == b"sodium" {
-            super::sodium::FUNCS
+            super::sodium::FUNCS.to_vec()
         } else if n == b"gettext" {
-            super::gettext::FUNCS
-        } else if n == b"tokenizer" {
-            super::tokenizer::FUNCS
+            super::gettext::FUNCS.to_vec()
+        } else if n == b"pgsql" {
+            super::pgsql::FUNCS.to_vec()
+        } else if n == b"mysqli" {
+            super::mysqli::FUNCS.to_vec()
+        } else if n == b"intl" {
+            super::intl::all_funcs()
+        } else if n == b"dom" {
+            vec![
+                (
+                    "dom_import_simplexml",
+                    super::dom::dom_import_simplexml as crate::func::BuiltinFn,
+                ),
+                (
+                    "dom\\import_simplexml",
+                    super::dom::dom_import_simplexml_modern as crate::func::BuiltinFn,
+                ),
+            ]
         } else {
-            super::readline::FUNCS
+            super::readline::FUNCS.to_vec()
         };
+        // `get_extension_funcs` reports declaration order, which for ext/pgsql
+        // is the stub's, not this table's
+        if n == b"pgsql" {
+            let mut names: Vec<&str> = super::stubs::func_order()
+                .iter()
+                .copied()
+                .filter(|f| super::stubs::module_name(f.as_bytes()) == Some("pgsql"))
+                .collect();
+            names.dedup();
+            return Zval::arr(
+                names
+                    .into_iter()
+                    .map(|name| Zval::Str(ZStr::from(name)))
+                    .collect::<ZArray>(),
+            );
+        }
         return Zval::arr(
             funcs
                 .iter()
@@ -2471,6 +2944,8 @@ fn get_extension_funcs(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             // uri and sqlite3 expose classes only; the reference returns false
             // for them, so they must stay out of this list
             "openssl",
+            // exposed through get_extension_funcs only; keep the arrays in step
+            "pgsql",
         ]
         .iter()
         .any(|e| e.as_bytes() == n);
@@ -2720,25 +3195,130 @@ fn http_response_code(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
+/// `php_assert` state indices into `ExtState::assert_flags`.
+const ASSERT_ACTIVE: usize = 0;
+const ASSERT_BAIL: usize = 1;
+const ASSERT_WARNING: usize = 2;
+const ASSERT_EXCEPTION: usize = 3;
+
+/// `assert()` (assert.c:175). A call the compiler recognizes skips this when
+/// `zend.assertions <= 0`; a dynamic one reaches it and returns true then.
 fn assert_fn(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    if !vm.ext.assert_flags[ASSERT_ACTIVE] || vm.assertions <= 0 {
+        return Zval::Bool(true);
+    }
     let v = arg(a, 0);
     if crate::vm::ops::truthy(&v) {
         return Zval::Bool(true);
     }
     let desc = if has_arg(a, 1) { arg(a, 1) } else { Zval::Null };
-    match desc {
-        Zval::Obj(o) if o.ce().is_subclass_of_name(b"throwable") => {
-            vm.throw(o);
+    if let Zval::Obj(o) = &desc
+        && o.ce().is_subclass_of_name(b"throwable")
+    {
+        vm.throw(o.clone());
+        return Zval::Null;
+    }
+    let desc_str = match &desc {
+        Zval::Null => None,
+        d => Some(vm.zval_to_bytes_silent(d)),
+    };
+    if let Some(cb) = vm.ext.assert_callback.clone() {
+        let (file, line) = vm.executed_location();
+        let mut args = vec![Zval::Str(file), Zval::Long(line as i64), Zval::Null];
+        if let Some(d) = &desc_str {
+            args.push(Zval::Str(ZStr::new(d.clone())));
         }
-        Zval::Null => {
-            vm.throw_error("AssertionError", "assert(false)");
-        }
-        d => {
-            let m = vm.zval_to_bytes_silent(&d);
-            vm.throw_error_bytes("AssertionError", &m);
+        // call_user_function's own check: a bad callback throws "Invalid
+        // callback ..." instead of the call failing later
+        let mut cname = ZStr::empty();
+        if vm.is_callable(&cb, Some(&mut cname)) {
+            vm.call_value(&cb, args);
+        } else if vm.exception.is_none() {
+            vm.plain_error(format!(
+                "Invalid callback {}, function \"{}\" not found or invalid function name",
+                cname.to_string_lossy(),
+                cname.to_string_lossy()
+            ));
         }
     }
-    Zval::Null
+    if vm.ext.assert_flags[ASSERT_EXCEPTION] {
+        // the message is the description; a null one (assert($x, null)) leaves
+        // the AssertionError empty
+        let m = desc_str.unwrap_or_default();
+        vm.throw_error_bytes("AssertionError", &m);
+        if vm.ext.assert_flags[ASSERT_BAIL] {
+            // bail reports the AssertionError uncaught and stops the request
+            vm.uncaught_exception();
+            vm.fatal_bailout();
+            return Zval::Null;
+        }
+    } else if vm.ext.assert_flags[ASSERT_WARNING] {
+        let m = match &desc_str {
+            Some(d) => d.clone(),
+            None => b"Assertion".to_vec(),
+        };
+        let mut full = m;
+        full.extend_from_slice(b" failed");
+        vm.docref_warning("assert", &full);
+    }
+    if vm.ext.assert_flags[ASSERT_BAIL] {
+        if vm.exception.is_some() {
+            vm.exception = None;
+        }
+        vm.exiting = true;
+        return Zval::Null;
+    }
+    Zval::Bool(false)
+}
+
+fn assert_options(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let what = to_long(&arg(a, 0));
+    let set = has_arg(a, 1);
+    match what {
+        1..=5 => {}
+        _ => {
+            vm.arg_value_error(1, "must be an ASSERT_* constant");
+            return Zval::Null;
+        }
+    }
+    if what == 2 {
+        let old = match vm.ext.assert_callback.clone() {
+            Some(v) => v,
+            None => Zval::Null,
+        };
+        if set {
+            let v = arg(a, 1);
+            vm.ext.assert_callback = if matches!(v, Zval::Null) {
+                None
+            } else {
+                Some(v)
+            };
+        }
+        return old;
+    }
+    let idx = match what {
+        1 => ASSERT_ACTIVE,
+        3 => ASSERT_BAIL,
+        4 => ASSERT_WARNING,
+        _ => ASSERT_EXCEPTION,
+    };
+    let old = vm.ext.assert_flags[idx];
+    if set {
+        // the string goes through the INI handler, so ini_get() agrees, but
+        // ZEND_INI_STAGE_ASSERT_OPTIONS suppresses the deprecation
+        let s = vm.zval_to_bytes_silent(&arg(a, 1));
+        vm.ext.assert_no_deprecate += 1;
+        let name = match idx {
+            ASSERT_ACTIVE => "assert.active",
+            ASSERT_BAIL => "assert.bail",
+            ASSERT_WARNING => "assert.warning",
+            _ => "assert.exception",
+        };
+        let mut args = [Zval::from(name), Zval::Str(ZStr::new(s))];
+        ini_set_impl(vm, &mut args, false);
+        vm.ext.assert_no_deprecate -= 1;
+    }
+    Zval::Long(old as i64)
 }
 
 pub static FUNCS: &[(&str, BuiltinFn)] = &[
@@ -2787,6 +3367,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("time", time),
     ("hrtime", hrtime),
     ("usleep", usleep),
+    ("time_sleep_until", time_sleep_until),
     ("time_nanosleep", time_nanosleep),
     ("sleep", sleep),
     ("getopt", getopt),
@@ -2794,6 +3375,10 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("extension_loaded", extension_loaded),
     ("get_loaded_extensions", get_loaded_extensions),
     ("getmypid", getmypid),
+    ("getmyuid", getmyuid),
+    ("getmygid", getmygid),
+    ("getmyinode", getmyinode),
+    ("getlastmod", getlastmod),
     ("get_current_user", get_current_user),
     ("getrusage", getrusage),
     ("sys_getloadavg", sys_getloadavg),
@@ -2813,6 +3398,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("connection_status", connection_status),
     ("ob_implicit_flush_dummy", noop_true),
     ("assert", assert_fn),
+    ("assert_options", assert_options),
 ];
 
 #[cfg(test)]

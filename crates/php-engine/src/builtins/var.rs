@@ -63,8 +63,9 @@ pub(crate) fn debug_props_std(_vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<
         }
         let v = &props[info.slot as usize];
         if v.is_undef() {
-            // `unset()` on a declared slot clears it; only a typed property
-            // still reports as uninitialized then (zend_std_unset_property)
+            // a lazy slot is only listed with a type: the debug table keeps
+            // the indirect entry, and var.c prints it only for a prop_info
+            // (zend_get_typed_property_info_for_slot)
             if let Some(t) = &info.ty {
                 out.push((
                     Key::Str(mangle_prop_name(info)),
@@ -196,6 +197,9 @@ fn var_dump_into(
                 return;
             }
             vm.ext.dump_objects.push(p);
+            // Zend leaves SimpleXML's views in `sxe->properties`, which dies
+            // when this object's dump ends (see simplexml::dump_mark)
+            let views = crate::builtins::simplexml::dump_mark();
             let props = debug_props(vm, o);
             let count = props
                 .iter()
@@ -256,6 +260,7 @@ fn var_dump_into(
                 pad(out, level - 1);
             }
             out.extend_from_slice(b"}\n");
+            crate::builtins::simplexml::dump_release_to(views);
             vm.ext.dump_objects.pop();
         }
         Zval::Resource(r) => out.extend_from_slice(
@@ -288,6 +293,9 @@ pub fn var_dump_bytes(vm: &mut Vm, v: &Zval) -> Vec<u8> {
 }
 
 fn var_dump(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    // SimpleXML keeps the views a dump materialises alive until it finishes
+    // (see simplexml::dump_begin)
+    crate::builtins::simplexml::dump_begin();
     for a in args.iter() {
         let v = a.clone();
         let out = var_dump_bytes(vm, &v);
@@ -296,6 +304,7 @@ fn var_dump(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             break;
         }
     }
+    crate::builtins::simplexml::dump_end();
     Zval::Null
 }
 
@@ -690,18 +699,23 @@ fn debug_zval_dump_into(
             // slot itself, so take it before `debug_props` copies them
             let own_rc = o.refcount();
             let props = debug_props(vm, o);
+            // `zend_array_count(myht)` still counts the uninitialized slots:
+            // they are INDIRECT entries in the property table
+            let count = props.iter().filter(|(_, v, _)| !v.is_undef()).count();
+            // php_var_dump_object_prefix: debug_zval_dump shows it too
+            out.extend_from_slice(super::lazy::var_dump_prefix(o).as_bytes());
             out.extend_from_slice(b"object(");
             out.extend_from_slice(display_class_name(o));
             out.extend_from_slice(
                 format!(
                     ")#{} ({}) refcount({}){{\n",
                     o.handle(),
-                    props.len(),
+                    count,
                     own_rc.saturating_sub(borrowed)
                 )
                 .as_bytes(),
             );
-            for (k, val, _) in props {
+            for (k, val, uninit) in props {
                 // var.c:286 `zval_object_property_dump`
                 if vm.stack_overflowed() {
                     pad(out, level + 1);
@@ -733,6 +747,12 @@ fn debug_zval_dump_into(
                         }
                         out.extend_from_slice(b"]=>\n");
                     }
+                }
+                // var.c:310: an uninitialized typed property prints its type
+                if let Some(t) = uninit {
+                    pad(out, level + 1);
+                    out.extend_from_slice(format!("uninitialized({t})\n").as_bytes());
+                    continue;
                 }
                 // Zend dumps the property slot itself; `props` holds one clone
                 // shortcut: refcounts inside one shared object graph can be off

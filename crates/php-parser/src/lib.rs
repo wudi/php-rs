@@ -12,6 +12,7 @@ use php_lexer::TokenKind as K;
 lrpar::lrpar_mod!("zend.y");
 include!(concat!(env!("OUT_DIR"), "/token_map.rs"));
 include!(concat!(env!("OUT_DIR"), "/rule_map.rs"));
+include!(concat!(env!("OUT_DIR"), "/err_table.rs"));
 
 pub mod lit;
 pub(crate) mod tree;
@@ -256,7 +257,7 @@ fn parse_tree(src: &[u8], short_tags: bool) -> Result<ParseTree, ParseError> {
     let mut nl = cfgrammar::NewlineCache::new();
     nl.feed(&text);
     let lexer: LRNonStreamingLexer<LT> =
-        LRNonStreamingLexer::new(&text, lexemes.into_iter().map(Ok).collect(), nl);
+        LRNonStreamingLexer::new(&text, lexemes.iter().copied().map(Ok).collect(), nl);
     let (tree, errs) = zend_y::parse(&lexer);
     // a scanner error raised before the token the parser gave up on is the
     // error Zend reports (the scanner's T_ERROR token fails the parse there).
@@ -307,11 +308,7 @@ fn parse_tree(src: &[u8], short_tags: bool) -> Result<ParseTree, ParseError> {
             } else {
                 start.min(src.len())
             };
-            let mut line = 1 + src[..line_at].iter().filter(|&&b| b == b'\n').count() as u32;
-            if at_eof && src.ends_with(b"\n") {
-                line -= 1;
-                line = line.max(1);
-            }
+            let line = 1 + src[..line_at].iter().filter(|&&b| b == b'\n').count() as u32;
             let name = tok
                 .and_then(|t| ids.iter().find(|(_, v)| **v == t).map(|(k, _)| k.clone()))
                 .unwrap_or_default();
@@ -320,8 +317,21 @@ fn parse_tree(src: &[u8], short_tags: bool) -> Result<ParseTree, ParseError> {
             } else {
                 &src[start..(start + len).min(src.len())]
             };
+            // The clause needs the whole token stream bison saw: it replays the
+            // parse to the failing state because default reductions move the
+            // error to a later state than lrpar reports.
+            let stream: Vec<u32> = lexemes
+                .iter()
+                .map(|l| l.tok_id() as u32)
+                .chain(std::iter::once(ERR_EOF))
+                .collect();
+            let mut names: Vec<&str> = vec![""; TOKENS.len()];
+            for (k, v) in &ids {
+                names[*v as usize] = k.as_str();
+            }
+            let clause = zend_err::expecting_clause(&stream, &names);
             let message = format!(
-                "syntax error, unexpected {}",
+                "syntax error, unexpected {}{clause}",
                 zend_err::unexpected(&name, text, at_eof)
             );
             Err(ParseError {

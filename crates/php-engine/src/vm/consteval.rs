@@ -114,8 +114,13 @@ impl Vm {
                     return None;
                 };
                 // an "Undefined constant" here names the class as written
-                // (zend_constants.c:344)
-                self.class_constant_named(&ce, &n, scope, false, src)?
+                // (zend_constants.c:344). `zend_get_constant_ex` reports the
+                // deprecation even while a constant expression is evaluated,
+                // guarded against recursion (GH-17711); the silent flag only
+                // covers class-constant evaluation itself, so the guard here
+                // is a stack check around the diagnostic
+                let v = self.class_constant_named(&ce, &n, scope, false, src)?;
+                v
             }
             CExpr::ClassName(c) => {
                 let ce = self.cclass(c, scope, called)?;
@@ -326,9 +331,24 @@ impl Vm {
                         }
                         r
                     }
-                    _ => {
-                        self.plain_error("Fetching properties on non-enums in constant expressions is not allowed");
+                    Zval::Obj(_) => {
+                        self.plain_error(
+                            "Fetching properties on non-enums in constant expressions is not allowed",
+                        );
                         return None;
+                    }
+                    // a non-object container warns and yields null; only a
+                    // non-enum object is a hard error (zend_ast.c:1202)
+                    other => {
+                        let t = match other {
+                            Zval::Undef | Zval::Null => "null".to_string(),
+                            v => v.value_name(),
+                        };
+                        self.warn(format!(
+                            "Attempt to read property \"{}\" on {t}",
+                            n.to_string_lossy()
+                        ));
+                        Zval::Null
                     }
                 }
             }

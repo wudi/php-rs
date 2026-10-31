@@ -353,6 +353,7 @@ impl Vm {
                     {
                         need = if t.allows_null() { "?array" } else { "array" }.into();
                     }
+                    crate::builtins::intl::zpp_failed(self, func);
                     self.type_error(format!(
                         "{fname}(): Argument #{argno}{pn} must be of type {need}, {} given",
                         v.value_name()

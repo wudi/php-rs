@@ -1416,6 +1416,7 @@ fn property_hook(ctx: &Ctx, n: &PNode) -> PropertyHook {
         name,
         params,
         body,
+        line: ctx.line_of(n),
     }
 }
 
@@ -1596,6 +1597,7 @@ fn class_like(ctx: &Ctx, n: &PNode, kind: ClassKind, line: u32) -> ClassDecl {
         i = 1;
     }
     // The class-kind keyword terminal.
+    let kw_line = c.get(i).map_or(line, |k| ctx.line_of(k));
     i += 1;
     if i < c.len() {
         if let Node::Term { .. } = c[i] {
@@ -1660,6 +1662,7 @@ fn class_like(ctx: &Ctx, n: &PNode, kind: ClassKind, line: u32) -> ClassDecl {
         backing_type,
         members,
         line,
+        kw_line,
         end_line: ctx.end_line_of(n),
         mod_err,
         mod_err_line,
@@ -1688,6 +1691,7 @@ fn class_statement(ctx: &Ctx, n: &PNode) -> Member {
         return Member::UseTrait {
             traits,
             adaptations,
+            line: ctx.line_of(n),
         };
     }
     let (acs, attrs) = if ridx(&c[0]) == zend_y::R_ATTRIBUTES {
@@ -1719,6 +1723,7 @@ fn attributed_class_statement(ctx: &Ctx, n: &PNode, attrs: Vec<Attribute>) -> Me
                         doc: ctx.doc_before(ctx.line_byte(p), true),
                         default: (pc.len() > 2).then(|| expr_node(ctx, &pc[2])),
                         hooks: None,
+                        line: ctx.line_of(p),
                     }
                 });
                 Member::Properties {
@@ -1749,6 +1754,7 @@ fn attributed_class_statement(ctx: &Ctx, n: &PNode, attrs: Vec<Attribute>) -> Me
                         doc: ctx.doc_before(ctx.line_byte(n), true),
                         default,
                         hooks: Some(hooks),
+                        line: ctx.line_of(&hc[0]),
                     }],
                 }
             }
@@ -1843,6 +1849,7 @@ fn attributed_class_statement(ctx: &Ctx, n: &PNode, attrs: Vec<Attribute>) -> Me
                 doc: ctx.doc_before(ctx.line_byte(case), true),
                 name: ctx.text(&ec[name_idx]).to_vec(),
                 value,
+                line: ctx.line_of(&ec[name_idx]),
             }
         }
     }
@@ -2707,6 +2714,7 @@ fn anonymous_class(ctx: &Ctx, n: &PNode) -> (ClassDecl, Vec<Arg>) {
         backing_type: None,
         members,
         line: ctx.line_of(n),
+        kw_line: ctx.line_of(n),
         end_line: ctx.end_line_of(n),
         mod_err,
         mod_err_line,
@@ -2819,6 +2827,7 @@ fn inline_function(
                 body: boxed(body),
                 attrs,
                 doc,
+                kw_line: ctx.line_of(&c[0]),
             })),
             line,
         )
@@ -2839,6 +2848,7 @@ fn inline_function(
                 body,
                 attrs,
                 doc,
+                kw_line: ctx.line_of(&c[0]),
             })),
             line,
         )
@@ -2892,7 +2902,10 @@ fn scalar(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
     let first = &c[0];
     if let Node::Term { .. } = first {
         let t = ctx.tok_text(first);
-        if t.starts_with(b"<<<") {
+        // `<<<`, `b<<<`, `B<<<`
+        if t.starts_with(b"<<<")
+            || (t.len() > 3 && t[0].eq_ignore_ascii_case(&b'b') && t[1..].starts_with(b"<<<"))
+        {
             // T_START_HEREDOC ... T_END_HEREDOC
             return heredoc(ctx, n);
         }

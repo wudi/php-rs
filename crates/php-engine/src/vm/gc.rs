@@ -272,6 +272,20 @@ fn children(k: Key) -> Vec<Key> {
                 if o.flags.get() & oflags::FREE_CALLED != 0 {
                     return out;
                 }
+                // zend_lazy_object_get_gc: a lazy object's collectable values
+                // are its initializer (or an initialized proxy's instance),
+                // plus a properties table when it was materialized
+                if o.flags.get() & (oflags::LAZY_UNINIT | oflags::LAZY_PROXY) != 0 {
+                    if let Some(v) = crate::builtins::lazy::gc_extra(o.handle) {
+                        zval_key(&v, &mut out);
+                    }
+                    if let Some(d) = o.dyn_props.borrow().as_ref() {
+                        for (_, v) in d.iter() {
+                            zval_key(v, &mut out);
+                        }
+                    }
+                    return out;
+                }
                 for v in o.props.borrow().iter() {
                     zval_key(v, &mut out);
                 }
@@ -309,6 +323,15 @@ fn children(k: Key) -> Vec<Key> {
                         }
                     }
                     Extra::Native(b) => {
+                        // a suspended fiber's values live on its own stack
+                        if let Some(fd) = b.downcast_ref::<crate::builtins::fiber::FiberData>() {
+                            crate::builtins::fiber::gc_values(fd, &mut |v, o| {
+                                if let Some(o) = o {
+                                    out.push(Key::Obj(o.as_ptr()));
+                                }
+                                zval_key(v, &mut out);
+                            });
+                        }
                         // native object state that holds zvals
                         if let Some(d) = b.downcast_ref::<crate::builtins::xml::XmlData>() {
                             d.for_each_zval(&mut |v| zval_key(v, &mut out));
@@ -344,6 +367,18 @@ fn children(k: Key) -> Vec<Key> {
                             d.for_each_zval(&mut |v| zval_key(v, &mut out));
                         }
                         if let Some(d) = b.downcast_ref::<crate::builtins::spl_iterators::RiiData>()
+                        {
+                            d.for_each_zval(&mut |v| zval_key(v, &mut out));
+                        }
+                        // IntlIterator holds its own object (zoi_with_current)
+                        if let Some(d) =
+                            b.downcast_ref::<crate::builtins::intl::iterator::IterData>()
+                        {
+                            d.for_each_zval(&mut |v| zval_key(v, &mut out));
+                        }
+                        // ResourceBundle's InternalIterator holds the bundle
+                        if let Some(d) =
+                            b.downcast_ref::<crate::builtins::intl::resourcebundle::RbIterData>()
                         {
                             d.for_each_zval(&mut |v| zval_key(v, &mut out));
                         }

@@ -137,6 +137,8 @@ pub struct Closure {
     pub attrs: Vec<Attribute>,
     /// `decl->doc_comment` (`backup_doc_comment` after the `function` keyword)
     pub doc: Option<Bytes>,
+    /// line of the `function` keyword (`decl->start_lineno`)
+    pub kw_line: u32,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -149,6 +151,8 @@ pub struct ArrowFn {
     pub attrs: Vec<Attribute>,
     /// `decl->doc_comment` (`backup_doc_comment` after the `fn` keyword)
     pub doc: Option<Bytes>,
+    /// line of the `fn` keyword (`decl->start_lineno`)
+    pub kw_line: u32,
 }
 
 #[derive(Clone, PartialEq, Debug)]

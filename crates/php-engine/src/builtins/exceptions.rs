@@ -10,39 +10,83 @@ fn this(vm: &Vm) -> ZObj {
     vm.this().expect("exception method without $this")
 }
 
-fn exc_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let o = this(vm);
-    if has_arg(args, 0) {
-        set_ex_prop(&o, EX_MESSAGE, arg(args, 0));
+/// `zend_update_property_num_checked` (zend_exceptions.c:271): write the slot
+/// directly, unless the property carries a hook, in which case the normal
+/// write path runs it (and a throwing hook aborts the constructor).
+fn update_prop_checked(vm: &mut Vm, o: &ZObj, slot: usize, name: &[u8], v: Zval) -> bool {
+    let hooked = o.ce().props.get(name).is_some_and(|i| i.hooks[1].is_some());
+    if !hooked {
+        set_ex_prop(o, slot, v);
+        return true;
     }
-    if has_arg(args, 1) {
-        set_ex_prop(&o, EX_CODE, arg(args, 1));
+    let base = o.ce().clone();
+    let scope = Some(&base);
+    vm.write_property_scoped(o, &ZStr::from_slice(name), v, scope, true)
+        .is_some()
+}
+
+/// `zend_update_exception_properties` (zend_exceptions.c:335): message, code
+/// and previous, in that order; a throwing hook stops the chain.
+fn exc_construct_base(vm: &mut Vm, args: &mut [Zval]) -> bool {
+    let o = this(vm);
+    if has_arg(args, 0) && !update_prop_checked(vm, &o, EX_MESSAGE, b"message", arg(args, 0)) {
+        return false;
+    }
+    if has_arg(args, 1) && !update_prop_checked(vm, &o, EX_CODE, b"code", arg(args, 1)) {
+        return false;
     }
     if has_arg(args, 2) && !arg(args, 2).is_null() {
-        set_ex_prop(&o, EX_PREVIOUS, arg(args, 2));
+        // `previous` is declared private on Exception itself, so the write is
+        // scoped to the exception base class
+        let base = o.ce().clone();
+        let prev = arg(args, 2);
+        let hooked = base
+            .props
+            .get(b"previous".as_slice())
+            .is_some_and(|i| i.hooks[1].is_some());
+        if !hooked {
+            set_ex_prop(&o, EX_PREVIOUS, prev);
+        } else if vm
+            .write_property_scoped(&o, &ZStr::from("previous"), prev, Some(&base), true)
+            .is_none()
+        {
+            return false;
+        }
     }
+    true
+}
+
+fn exc_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    exc_construct_base(vm, args);
     Zval::Null
 }
 
 fn error_exception_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    // ErrorException::__construct (zend_exceptions.c:403): the shared
+    // update first, then severity/file/line, each aborting on a throwing hook
+    if !exc_construct_base(vm, args) {
+        return Zval::Null;
+    }
     let o = this(vm);
-    if has_arg(args, 0) {
-        set_ex_prop(&o, EX_MESSAGE, arg(args, 0));
-    }
-    if has_arg(args, 1) {
-        set_ex_prop(&o, EX_CODE, arg(args, 1));
-    }
     if has_arg(args, 2) {
         set_ex_prop(&o, 7, arg(args, 2));
     }
-    if has_arg(args, 3) && !arg(args, 3).is_null() {
-        set_ex_prop(&o, EX_FILE, arg(args, 3));
+    let has_file = has_arg(args, 3) && !arg(args, 3).is_null();
+    if has_file && !update_prop_checked(vm, &o, EX_FILE, b"file", arg(args, 3)) {
+        return Zval::Null;
     }
     if has_arg(args, 4) && !arg(args, 4).is_null() {
-        set_ex_prop(&o, EX_LINE, arg(args, 4));
+        if !update_prop_checked(vm, &o, EX_LINE, b"line", arg(args, 4)) {
+            return Zval::Null;
+        }
+    } else if has_file && !update_prop_checked(vm, &o, EX_LINE, b"line", Zval::Long(0)) {
+        return Zval::Null;
     }
     if has_arg(args, 5) && !arg(args, 5).is_null() {
-        set_ex_prop(&o, EX_PREVIOUS, arg(args, 5));
+        let prev = arg(args, 5);
+        if !update_prop_checked(vm, &o, EX_PREVIOUS, b"previous", prev) {
+            return Zval::Null;
+        }
     }
     Zval::Null
 }
