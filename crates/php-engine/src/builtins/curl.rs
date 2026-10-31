@@ -721,6 +721,16 @@ fn verify_handlers_data(vm: &mut Vm, d: &mut CurlData, reporterror: bool) {
     }
 }
 
+/// `curl_exec`'s post-transfer `php_stream_flush` of CURLOPT_STDERR: libcurl
+/// writes through a dup of the stream's descriptor, so PHP's buffer would
+/// otherwise miss the verbose log.
+fn flush_stderr(e: &mut Easy2<CurlData>) {
+    let fp = e.get_ref().stderr_fp;
+    if !fp.is_null() {
+        unsafe { libc::fflush(fp) };
+    }
+}
+
 /// Apply one option. Returns false when it raised or libcurl rejected it.
 fn apply_option(
     vm: &mut Vm,
@@ -1682,6 +1692,7 @@ fn curl_exec(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     install_transfer_callbacks(&mut easy);
     let result = easy.perform();
+    flush_stderr(&mut easy);
     let failed = {
         let d = easy.get_mut();
         d.vm = std::ptr::null_mut();
