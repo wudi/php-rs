@@ -310,6 +310,12 @@ pub struct Vm {
     pub out: std::io::BufWriter<output::Out>,
     /// bytes written to the real stdout so far
     pub headers_sent: bool,
+    /// `fastcgi_finish_request()` ran: the response is over, and this is the
+    /// body it sent
+    pub sapi_finished: bool,
+    pub sapi_finished_output: Option<Vec<u8>>,
+    /// `fpm_get_status()`'s pool counters, filled by the FPM worker
+    pub fpm_status: Option<Vec<(String, Zval)>>,
     /// `OG(flags) & PHP_OUTPUT_ACTIVATED`: module-startup writes go straight to
     /// stdout without sending headers, so they do not set `headers_sent`
     pub output_activated: bool,
@@ -504,6 +510,9 @@ impl Vm {
             ob_produced_output: false,
             out: std::io::BufWriter::with_capacity(1 << 16, output::Out::Stdout(std::io::stdout())),
             headers_sent: false,
+            sapi_finished: false,
+            sapi_finished_output: None,
+            fpm_status: None,
             output_activated: false,
             headers: Vec::new(),
             response_code: 0,

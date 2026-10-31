@@ -3919,6 +3919,12 @@ pub fn format_gmt(fmt: &[u8], ts: i64) -> Vec<u8> {
     date_format(fmt, t.t(), false)
 }
 
+/// `php_format_date(fmt, ts, 1)` in the process timezone: the FPM log needs
+/// local time and cannot pass its own `tz` before a `Vm` exists.
+pub fn format_local_public(fmt: &[u8], ts: i64) -> Vec<u8> {
+    format_local(fmt, ts, b"UTC")
+}
+
 /// `php_format_date(fmt, ts, 1)`: format a Unix timestamp in `tz`.
 pub(crate) fn format_local(fmt: &[u8], ts: i64, tz: &[u8]) -> Vec<u8> {
     let mut t = TimeBox::new();

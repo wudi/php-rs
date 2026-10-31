@@ -9,6 +9,13 @@ license.workspace = true
 name = "php-rs"
 path = "src/main.rs"
 
+# The FPM SAPI. Named `php-fpm` because the php-src FPM tests find the binary
+# by name (tests/tester.inc findExecutable), and installed one directory below
+# an sbin/ or fpm/ directory next to the tested interpreter.
+[[bin]]
+name = "php-fpm"
+path = "src/bin/php-fpm.rs"
+
 [lib]
 name = "php_cli"
 path = "src/lib.rs"

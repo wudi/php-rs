@@ -1993,6 +1993,41 @@ pub(crate) fn apache_response_headers(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::arr(a)
 }
 
+/// `fastcgi_finish_request()` (sapi/fpm/fpm/fpm_main.c:1494): send what has
+/// been produced and end the response; the script keeps running afterwards.
+/// The worker sends the snapshot the builtin leaves behind, so output written
+/// after this call never reaches the client.
+pub(crate) fn fastcgi_finish_request(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    if vm.sapi_finished {
+        return Zval::Bool(false);
+    }
+    vm.ob_end_all();
+    vm.send_headers();
+    vm.headers_sent = true;
+    vm.sapi_finished = true;
+    let body = vm.take_output();
+    vm.capture_output();
+    vm.sapi_finished_output = Some(body);
+    Zval::Bool(true)
+}
+
+/// `fpm_get_status()` (fpm_status.c): the pool's counters as an array.
+///
+/// The worker fills `vm.fpm_status` from the live pool before the request, so
+/// the values are the pool's own; the `processes` table is left out — every
+/// worker thread shares one pid, so the reference's per-child rows have no
+/// counterpart. Upgrade when a test inspects `processes`.
+pub(crate) fn fpm_get_status(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    let Some(fields) = vm.fpm_status.clone() else {
+        return Zval::Bool(false);
+    };
+    let mut a = ZArray::new();
+    for (k, v) in fields {
+        a.set(crate::array::Key::from_bytes(k.as_bytes()), v);
+    }
+    Zval::arr(a)
+}
+
 fn phpversion(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if has_arg(a, 0) && !arg(a, 0).is_null() {
         // every bundled module registers PHP_VERSION as its version except

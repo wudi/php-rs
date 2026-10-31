@@ -373,8 +373,9 @@ impl Default for ExtState {
 
 /// Register every native function name.
 pub fn register(vm: &mut Vm) {
-    // the cli-server SAPI adds its own functions (server_additional_functions)
-    if vm.sapi_name == "cli-server" {
+    // the cli-server and FPM SAPIs add their own functions
+    // (server_additional_functions; the FastCGI build registers the same set)
+    if matches!(vm.sapi_name, "cli-server" | "fpm-fcgi") {
         vm.builtin_fns
             .insert(b"apache_request_headers", errfuncs::apache_request_headers);
         vm.builtin_fns
@@ -383,6 +384,14 @@ pub fn register(vm: &mut Vm) {
             b"apache_response_headers",
             errfuncs::apache_response_headers,
         );
+    }
+    // FPM's own two: `fpm_main.c`'s additional_functions registers these and
+    // `apache_request_headers` (which is the same function as getallheaders)
+    if vm.sapi_name == "fpm-fcgi" {
+        vm.builtin_fns
+            .insert(b"fastcgi_finish_request", errfuncs::fastcgi_finish_request);
+        vm.builtin_fns
+            .insert(b"fpm_get_status", errfuncs::fpm_get_status);
     }
     let tables: &[&[(&str, BuiltinFn)]] = &[
         string::FUNCS,

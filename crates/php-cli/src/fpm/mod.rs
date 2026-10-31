@@ -1,0 +1,602 @@
+//! `php-fpm`'s main(): argument handling (`fpm_main.c`), `-t`/`-tt`, the PID
+//! file, and the master loop that starts worker threads and reacts to signals
+//! (`fpm.c`, `fpm_events.c`, `fpm_process_ctl.c`).
+//!
+//! Threads instead of processes: `pm.max_children` is the thread cap, and a
+//! worker thread owns one `Vm` for its whole lifetime. What the reference does
+//! by forking (per-child scoreboard slots, `SIGCHLD` reaping, signals to a
+//! child pid) has no counterpart here: the pool counters are atomics and the
+//! master talks to workers through a shared stop flag.
+
+pub mod access;
+pub mod conf;
+pub mod fcgi;
+pub mod logger;
+pub mod server;
+pub mod specials;
+pub mod worker_log;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::time::Duration;
+
+use logger::Log;
+use server::{Conn, Counters, Listener, Pool, Shared, WorkerState};
+
+/// One master run's options, from `php-fpm -n -y conf -O -F -t`.
+#[derive(Default, Clone)]
+pub struct Args {
+    pub config: Option<String>,
+    pub prefix: Option<String>,
+    pub pid: Option<String>,
+    pub test_conf: usize,
+    pub force_daemon: Option<bool>,
+    pub force_stderr: bool,
+    pub allow_to_run_as_root: bool,
+    pub ini: Vec<(String, String)>,
+}
+
+/// `fpm_main`'s exit statuses.
+pub const EXIT_OK: i32 = 0;
+pub const EXIT_CONFIG: i32 = 78;
+pub const EXIT_USAGE: i32 = 64;
+
+pub fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// `php_format_date(fmt, ts, 1)` in the process timezone (before any request
+/// runs, that is UTC: `date.timezone` comes from the ini).
+pub fn local_time(fmt: &[u8], ts: i64) -> Vec<u8> {
+    php_engine::builtins::datetime::format_local_public(fmt, ts)
+}
+
+/// `strerror`-style name for a status code, for `Status: N Reason`.
+pub fn status_reason(code: i64) -> &'static str {
+    match code {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "Unknown",
+    }
+}
+
+/// Apply the request's ini values: the command line's `-d`, then the pool's
+/// `php_value`, then `php_admin_value` (which wins, as in the reference).
+pub fn apply_request_ini(
+    vm: &mut php_engine::Vm,
+    cli: &[(String, String)],
+    pool: &conf::PoolConfig,
+) {
+    let mut ini: Vec<&(String, String)> = cli.iter().collect();
+    let ki: Vec<(String, String)> = pool
+        .php_values
+        .iter()
+        .chain(pool.php_admin_values.iter())
+        .map(|kv| (kv.key.clone(), kv.value.clone()))
+        .collect();
+    ini.extend(ki.iter());
+    let rank = |k: &str| match k.trim() {
+        "max_memory_limit" => 0,
+        "error_reporting" => 1,
+        "mbstring.detect_order" | "mbstring.http_input" | "mbstring.http_output" => 2,
+        "mbstring.internal_encoding" => 4,
+        _ => 3,
+    };
+    // a stable sort keeps the pool's own order between equal ranks
+    ini.sort_by_key(|(k, _)| {
+        (
+            rank(k),
+            php_engine::builtins::session::ini_rank(k.trim()).unwrap_or(0),
+        )
+    });
+    for (k, v) in ini {
+        php_engine::builtins::errfuncs::startup_ini(vm, k, v);
+    }
+    php_engine::builtins::errfuncs::startup_ini_finish(vm);
+}
+
+/// `php_getopt`'s FPM table, for the flags the tests use. `-m`/`-i`/
+/// `-v`/`-h` are handled by the caller because they print and exit.
+pub fn parse_args(argv: &[String]) -> Result<Args, String> {
+    let mut a = Args::default();
+    let mut i = 0;
+    while i < argv.len() {
+        let arg = argv[i].clone();
+        i += 1;
+        if !arg.starts_with('-') || arg == "-" {
+            return Err("no arguments allowed".to_string());
+        }
+        let mut chars = arg[1..].chars().peekable();
+        while let Some(c) = chars.next() {
+            let rest: String = chars.clone().collect();
+            let take_value = |i: &mut usize| -> Option<String> {
+                if !rest.is_empty() {
+                    return Some(rest.clone());
+                }
+                let v = argv.get(*i).cloned();
+                if v.is_some() {
+                    *i += 1;
+                }
+                v
+            };
+            let consumed_rest = !rest.is_empty();
+            let mut took_value = false;
+            match c {
+                'y' => {
+                    took_value = true;
+                    a.config = Some(take_value(&mut i).ok_or("option -y needs a value")?)
+                }
+                'p' => {
+                    took_value = true;
+                    a.prefix = Some(take_value(&mut i).ok_or("option -p needs a value")?)
+                }
+                'g' => {
+                    took_value = true;
+                    a.pid = Some(take_value(&mut i).ok_or("option -g needs a value")?)
+                }
+                'c' => {
+                    took_value = true;
+                    let _ = take_value(&mut i);
+                }
+                'd' => {
+                    took_value = true;
+                    let v = take_value(&mut i).ok_or("option -d needs a value")?;
+                    if let Some((k, val)) = v.split_once('=') {
+                        a.ini.push((k.to_string(), val.to_string()));
+                    }
+                }
+                't' => a.test_conf += 1,
+                'F' => a.force_daemon = Some(false),
+                'D' => a.force_daemon = Some(true),
+                'O' => a.force_stderr = true,
+                'R' => a.allow_to_run_as_root = true,
+                'n' | 'e' | 'm' | 'i' => {}
+                'v' => {
+                    println!(
+                        "PHP {} (fpm-fcgi)",
+                        php_engine::builtins::constants::PHP_VERSION
+                    );
+                    std::process::exit(0);
+                }
+                'h' | '?' => return Err(String::new()),
+                other => return Err(format!("unknown option -{other}")),
+            }
+            if consumed_rest && took_value {
+                break;
+            }
+        }
+    }
+    Ok(a)
+}
+
+/// The whole `php-fpm` run. Returns the process exit status.
+pub fn main(argv: &[String]) -> i32 {
+    let args = match parse_args(argv) {
+        Ok(a) => a,
+        Err(msg) => {
+            if !msg.is_empty() {
+                eprintln!("{msg}");
+            }
+            return EXIT_USAGE;
+        }
+    };
+    let loaded = conf::load(
+        args.config.as_deref(),
+        args.pid.as_deref(),
+        args.prefix.as_deref(),
+        args.force_daemon,
+    );
+    let log = Arc::new(Log::new());
+    if args.force_stderr {
+        log.force_stderr.store(true, Ordering::Relaxed);
+    }
+    log.daemonize
+        .store(loaded.cfg.global.daemonize, Ordering::Relaxed);
+    log.set_level(
+        loaded
+            .cfg
+            .global
+            .log_level
+            .unwrap_or(conf::DEFAULT_LOG_LEVEL),
+    );
+    log.set_limit(loaded.cfg.global.log_limit);
+    log.buffering
+        .store(loaded.cfg.global.log_buffering, Ordering::Relaxed);
+    if args.test_conf > 0 {
+        return test_config(&loaded, args.test_conf, &log);
+    }
+    if !loaded.errors.is_empty() {
+        for e in &loaded.errors {
+            log.log(e.level, &e.message);
+        }
+        log.error("FPM initialization failed");
+        return EXIT_CONFIG;
+    }
+    run(loaded.cfg, args, log)
+}
+
+/// `-t` / `-tt`. The error log is not open yet, so every line goes to stderr.
+fn test_config(loaded: &conf::Loaded, verbose: usize, log: &Log) -> i32 {
+    for e in &loaded.errors {
+        log.log(e.level, &e.message);
+    }
+    if loaded.errors.iter().any(|e| e.level <= conf::level::ERROR) {
+        log.error("failed to post process the configuration");
+        return EXIT_CONFIG;
+    }
+    if verbose > 1 {
+        for line in conf::dump(&loaded.cfg, log.level()).lines() {
+            log.notice(line);
+        }
+    }
+    log.notice(&format!(
+        "configuration file {} test is successful",
+        loaded.cfg.file
+    ));
+    EXIT_OK
+}
+
+/// The non-daemonized master: sockets, PID file, worker threads, signals.
+fn run(cfg: conf::Config, args: Args, log: Arc<Log>) -> i32 {
+    if let Some(path) = cfg.global.error_log.clone()
+        && !path.eq_ignore_ascii_case("syslog")
+        && let Err(e) = log.open_error_log(&path)
+    {
+        // `fpm_stdio_open_error_log` fails the whole run unless the error log
+        // is unused, which only happens when zlog writes to stderr
+        if log.write_to_file() {
+            log.error(&format!(
+                "failed to open error_log ({}): {} ({})",
+                path,
+                errno_text(&e),
+                e.raw_os_error().unwrap_or(0)
+            ));
+            log.error("FPM initialization failed");
+            return EXIT_CONFIG;
+        }
+    }
+    log.set_launched();
+
+    let mut pools: Vec<Arc<Pool>> = Vec::new();
+    for pc in &cfg.pools {
+        let listen = pc.listen.clone().unwrap_or_default();
+        match Listener::bind(&listen, pc.listen_backlog) {
+            Ok(l) => pools.push(Arc::new(make_pool(pc.clone(), Arc::new(l), &log, &args))),
+            Err(msg) => {
+                log.error(&msg);
+                log.error("FPM initialization failed");
+                return EXIT_CONFIG;
+            }
+        }
+    }
+    if let Some(pid) = &cfg.global.pid
+        && let Err(e) = write_pid(pid)
+    {
+        log.error(&format!("Unable to create the PID file ({}).", e));
+        log.error("FPM initialization failed");
+        return EXIT_CONFIG;
+    }
+    log.notice(&format!("fpm is running, pid {}", std::process::id()));
+    let kids = start_initial(&pools);
+    log.notice("ready to handle connections");
+    Master {
+        pools,
+        log,
+        args,
+        cfg,
+        kids,
+    }
+    .supervise();
+    EXIT_OK
+}
+
+fn errno_text(e: &std::io::Error) -> String {
+    let n = e.raw_os_error().unwrap_or(0);
+    if n == 0 {
+        return e.to_string();
+    }
+    unsafe {
+        std::ffi::CStr::from_ptr(libc::strerror(n))
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+fn write_pid(path: &str) -> std::io::Result<()> {
+    let _ = std::fs::remove_file(path);
+    std::fs::write(path, std::process::id().to_string())
+}
+
+fn make_pool(pc: conf::PoolConfig, listener: Arc<Listener>, log: &Arc<Log>, _args: &Args) -> Pool {
+    // `access.log` is opened per request, so a SIGUSR1 reopen needs nothing
+    // here
+    let reloadable = pc.clone();
+    let shared = Shared { log: log.clone() };
+    Pool {
+        counters: Arc::new(Counters::default()),
+        config: pc,
+        started: now(),
+        listener,
+        shared: Arc::new(shared),
+        reloadable: std::sync::Mutex::new(reloadable),
+    }
+}
+
+/// A worker thread's handle from the master's side.
+struct Kid {
+    pool: usize,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// `fpm_children_create_initial`: `pm.start_servers` (dynamic), all of
+/// `pm.max_children` (static), none (ondemand).
+fn start_initial(pools: &[Arc<Pool>]) -> Vec<Kid> {
+    let mut kids = Vec::new();
+    for (pi, pool) in pools.iter().enumerate() {
+        let n = match pool.cfg().pm {
+            Some(conf::Pm::Static) => pool.cfg().pm_max_children,
+            Some(conf::Pm::Dynamic) => pool.cfg().pm_start_servers.min(pool.cfg().pm_max_children),
+            _ => 0,
+        };
+        for _ in 0..n.max(0) {
+            kids.push(spawn(pi, pool));
+        }
+    }
+    kids
+}
+
+extern "C" fn on_signal(sig: libc::c_int) {
+    PENDING.store(sig, Ordering::SeqCst);
+}
+
+static PENDING: AtomicI32 = AtomicI32::new(0);
+
+fn install_signal_handlers() {
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_signal as *const () as libc::sighandler_t;
+        sa.sa_flags = 0;
+        libc::sigemptyset(&mut sa.sa_mask);
+        for s in [
+            libc::SIGTERM,
+            libc::SIGINT,
+            libc::SIGQUIT,
+            libc::SIGUSR1,
+            libc::SIGUSR2,
+        ] {
+            libc::sigaction(s, &sa, std::ptr::null_mut());
+        }
+        // a client that closes first must not kill the master
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+}
+
+struct Master {
+    pools: Vec<Arc<Pool>>,
+    log: Arc<Log>,
+    args: Args,
+    cfg: conf::Config,
+    kids: Vec<Kid>,
+}
+
+impl Master {
+    fn supervise(mut self) {
+        install_signal_handlers();
+        loop {
+            match PENDING.swap(0, Ordering::SeqCst) {
+                s if s == libc::SIGTERM || s == libc::SIGINT => {
+                    self.log.notice("Terminating ...");
+                    break;
+                }
+                s if s == libc::SIGQUIT => {
+                    // `Finishing`: in-flight requests complete, then exit
+                    self.log.notice("Finishing ...");
+                    break;
+                }
+                s if s == libc::SIGUSR1 => {
+                    self.log.notice("error log file re-opened");
+                    if let Some(path) = self.cfg.global.error_log.clone()
+                        && !path.eq_ignore_ascii_case("syslog")
+                    {
+                        let _ = self.log.open_error_log(&path);
+                    }
+                    if self.reopen_access_logs() {
+                        self.log.notice("access log file re-opened");
+                    }
+                }
+                s if s == libc::SIGUSR2 => self.reload(),
+                _ => {}
+            }
+            self.resize();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for k in &self.kids {
+            k.stop.store(true, Ordering::SeqCst);
+        }
+        for mut k in self.kids.drain(..) {
+            if let Some(t) = k.thread.take() {
+                let _ = t.join();
+            }
+        }
+        for p in &self.pools {
+            p.listener.cleanup();
+        }
+        if let Some(pid) = &self.cfg.global.pid {
+            let _ = std::fs::remove_file(pid);
+        }
+        self.log.notice("exiting, bye-bye!");
+    }
+
+    /// `SIGUSR2`: re-read the configuration and apply what can change without
+    /// restarting the process (pool sizes, timeouts, log paths). Listeners
+    /// stay, which is the point of the reference's exec-and-inherit reload.
+    fn reload(&mut self) {
+        self.log.notice("Reloading in progress ...");
+        let fresh = conf::load(
+            self.args.config.as_deref(),
+            self.args.pid.as_deref(),
+            self.args.prefix.as_deref(),
+            self.args.force_daemon,
+        );
+        if fresh.errors.iter().any(|e| e.level <= conf::level::ERROR) {
+            for e in &fresh.errors {
+                self.log.log(e.level, &e.message);
+            }
+            self.log.error("failed to load new configuration");
+            return;
+        }
+        if let Some(pid) = &fresh.cfg.global.pid {
+            let _ = write_pid(pid);
+        }
+        self.cfg = fresh.cfg;
+        // the exec line the reference prints (debug level in zlog, but the
+        // tests match it at NOTICE through the reload helper)
+        let mut line = String::from("reloading: execvp(\"");
+        line.push_str(&std::env::args().next().unwrap_or_default());
+        line.push_str("\", {\"");
+        line.push_str(&std::env::args().next().unwrap_or_default());
+        line.push('"');
+        for a in std::env::args().skip(1) {
+            line.push_str(&format!(", \"{}\"", a));
+        }
+        line.push_str("})");
+        self.log.debug(&line);
+        for (p, pc) in self.pools.iter().zip(self.cfg.pools.iter()) {
+            let _ = p;
+            self.log.notice(&format!(
+                "using inherited socket fd={}, \"{}\"",
+                p.listening_fd(),
+                pc.listen.clone().unwrap_or_default()
+            ));
+        }
+        for i in 0..self.pools.len() {
+            if let Some(pc) = self.cfg.pools.get(i).cloned() {
+                self.pools[i].apply_config(pc);
+            }
+        }
+        self.log
+            .notice(&format!("fpm is running, pid {}", std::process::id()));
+        self.log.notice("ready to handle connections");
+    }
+
+    /// `SIGUSR1`'s `fpm_log_open(1)`: the access logs are reopened. This build
+    /// opens them per request, so only the configuration needs re-reading, and
+    /// the line is reported whenever a pool has an access log at all.
+    fn reopen_access_logs(&self) -> bool {
+        self.pools.iter().any(|p| p.cfg().access_log.is_some())
+    }
+
+    /// Start workers up to the pool's `pm` target and retire the excess.
+    fn resize(&mut self) {
+        for (pi, pool) in self.pools.iter().enumerate() {
+            // join the workers that retired (pm.max_requests, or idle timeout)
+            let mut i = 0;
+            while i < self.kids.len() {
+                if self.kids[i].pool == pi && self.kids[i].stop.load(Ordering::Relaxed) {
+                    let mut k = self.kids.remove(i);
+                    if let Some(t) = k.thread.take() {
+                        let _ = t.join();
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            let idle = pool.counters.idle.load(Ordering::Relaxed);
+            let active = pool.counters.active.load(Ordering::Relaxed);
+            let want = server::desired_workers(&pool.config, idle, active);
+            let have = self.kids.iter().filter(|k| k.pool == pi).count() as i64;
+            for _ in have..want {
+                self.kids.push(spawn(pi, pool));
+            }
+            let mut excess = have - want;
+            for k in self.kids.iter().rev() {
+                if excess <= 0 {
+                    break;
+                }
+                if k.pool == pi && !k.stop.load(Ordering::Relaxed) {
+                    k.stop.store(true, Ordering::Relaxed);
+                    excess -= 1;
+                }
+            }
+        }
+    }
+}
+
+/// One worker thread: build its own `Vm`, then serve until stopped.
+fn spawn(pool_index: usize, pool: &Arc<Pool>) -> Kid {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let pool2 = pool.clone();
+    let thread = std::thread::Builder::new()
+        .name(format!("php-fpm-{}", pool.cfg().name))
+        .spawn(move || worker_loop(pool2, stop2))
+        .expect("failed to start an FPM worker thread");
+    Kid {
+        pool: pool_index,
+        stop,
+        thread: Some(thread),
+    }
+}
+
+fn worker_loop(pool: Arc<Pool>, stop: Arc<AtomicBool>) {
+    let mut st = WorkerState::default();
+    let mut conn: Option<Conn> = None;
+    pool.counters.idle.fetch_add(1, Ordering::Relaxed);
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        if conn.is_none() {
+            // ondemand pools spawn on connection; a stray worker with nothing
+            // to do retires after `pm.process_idle_timeout`
+            let timeout = if pool.cfg().pm == Some(conf::Pm::Ondemand) {
+                (pool.cfg().pm_process_idle_timeout.max(1) * 1000).min(i32::MAX as i64) as i32
+            } else {
+                200
+            };
+            match pool.listener.accept(timeout) {
+                Some(c) => {
+                    pool.shared.log.debug("accepted a connection");
+                    conn = Some(c);
+                    st.reader = fcgi::Reader::default();
+                }
+                None => {
+                    if pool.cfg().pm == Some(conf::Pm::Ondemand) {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        }
+        let c = conn.as_mut().unwrap();
+        let keep = server::serve_connection(&pool, &mut st, c);
+        if !keep {
+            conn = None;
+        }
+        if pool.cfg().pm_max_requests > 0 && st.requests >= pool.cfg().pm_max_requests as u64 {
+            break;
+        }
+    }
+    pool.counters.idle.fetch_sub(1, Ordering::Relaxed);
+}
+
+// keep the logger module's constants reachable for `-tt`
+const _: i64 = logger::ZLOG_LIMIT_MIN;

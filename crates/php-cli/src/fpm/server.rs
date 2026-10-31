@@ -1,0 +1,1001 @@
+//! The FPM worker: accept FastCGI connections on a pool's listening socket,
+//! run each request through a `Vm` on this thread, and answer over FastCGI.
+//!
+//! Same shape as `server.rs`'s cli-server — a fresh `Vm` per request,
+//! `reset_thread_state` in between — with FastCGI framing and FPM's request
+//! metadata in front of it. `Vm` is `!Send`, so a worker builds its own and
+//! never moves it.
+//!
+//! Request parameters arrive in the `PARAMS` stream; FPM does not parse
+//! `HTTP_*` back into headers (it exposes them through `getallheaders`), so
+//! `$_SERVER` here is the params map plus FPM's own entries.
+//!
+//! Output is streamed: every SAPI write becomes a FastCGI `STDOUT` record
+//! immediately, and the write that starts the body also sends the header
+//! block (`sapi_cgi_send_headers`). `catch_workers_output` sends the request's
+//! stderr to the log instead of a `STDERR` record.
+
+use std::net::TcpStream;
+use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+
+use php_engine::ServerRequest;
+
+use super::conf::PoolConfig;
+use super::fcgi;
+use super::logger::Log;
+
+/// One listening socket, shared by every worker thread of the pool.
+pub enum Listener {
+    Tcp(std::net::TcpListener),
+    Uds(std::os::unix::net::UnixListener),
+}
+
+impl Listener {
+    /// `fpm_sockets_init_main`: a UDS path, `host:port`, or `[v6]:port`.
+    pub fn bind(addr: &str, backlog: i64) -> Result<Listener, String> {
+        if addr.starts_with('/') {
+            let _ = std::fs::remove_file(addr);
+            let l = std::os::unix::net::UnixListener::bind(addr).map_err(|e| {
+                format!(
+                    "unable to bind listening socket for address '{}': {} ({})",
+                    addr,
+                    syserr(&e),
+                    errno(&e)
+                )
+            })?;
+            set_backlog(fd_of(&l), backlog);
+            l.set_nonblocking(true).ok();
+            return Ok(Listener::Uds(l));
+        }
+        let (host, port) = parse_listen(addr)?;
+        let l = std::net::TcpListener::bind((host.as_str(), port)).map_err(|e| {
+            format!(
+                "unable to bind listening socket for address '{}': {} ({})",
+                addr,
+                syserr(&e),
+                errno(&e)
+            )
+        })?;
+        set_backlog(fd_of(&l), backlog);
+        l.set_nonblocking(true).ok();
+        Ok(Listener::Tcp(l))
+    }
+
+    /// Accept one connection, waiting at most `timeout_ms` milliseconds.
+    pub fn accept(&self, timeout_ms: i32) -> Option<Conn> {
+        if timeout_ms > 0 {
+            let mut p = libc::pollfd {
+                fd: self.raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            if unsafe { libc::poll(&mut p, 1, timeout_ms) } <= 0 {
+                return None;
+            }
+        }
+        match self {
+            Listener::Tcp(l) => match l.accept() {
+                Ok((s, peer)) => {
+                    s.set_nonblocking(false).ok();
+                    s.set_nodelay(true).ok();
+                    Some(Conn::Tcp(s, peer.ip().to_string()))
+                }
+                Err(_) => None,
+            },
+            Listener::Uds(l) => match l.accept() {
+                Ok((s, _)) => {
+                    s.set_nonblocking(false).ok();
+                    Some(Conn::Uds(s))
+                }
+                Err(_) => None,
+            },
+        }
+    }
+
+    fn raw_fd(&self) -> libc::c_int {
+        match self {
+            Listener::Tcp(l) => fd_of(l),
+            Listener::Uds(l) => fd_of(l),
+        }
+    }
+
+    pub fn raw_fd_public(&self) -> libc::c_int {
+        self.raw_fd()
+    }
+
+    /// Remove the UDS path (`fpm_sockets_cleanup`).
+    pub fn cleanup(&self) {
+        if let Listener::Uds(l) = self
+            && let Ok(p) = l.local_addr()
+            && let Some(p) = p.as_pathname()
+        {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn fd_of<T: std::os::fd::AsRawFd>(t: &T) -> libc::c_int {
+    t.as_raw_fd()
+}
+
+fn set_backlog(fd: libc::c_int, backlog: i64) {
+    // `FPM_BACKLOG_DEFAULT` (511) when unset, like the reference
+    let b = if backlog < 0 { 511 } else { backlog };
+    unsafe { libc::listen(fd, b.min(i32::MAX as i64) as libc::c_int) };
+}
+
+fn parse_listen(addr: &str) -> Result<(String, u16), String> {
+    let e = || format!("invalid listen address '{}'", addr);
+    if let Some(rest) = addr.strip_prefix('[') {
+        let (host, rest) = rest.split_once(']').ok_or_else(e)?;
+        let port = rest.strip_prefix(':').ok_or_else(e)?;
+        return Ok((host.to_string(), port.parse().map_err(|_| e())?));
+    }
+    let (host, port) = addr.rsplit_once(':').ok_or_else(e)?;
+    Ok((host.to_string(), port.parse().map_err(|_| e())?))
+}
+
+fn errno(e: &std::io::Error) -> i32 {
+    e.raw_os_error().unwrap_or(0)
+}
+
+/// `strerror(errno)`, which `zlog(ZLOG_SYSERROR, ...)` appends.
+fn syserr(e: &std::io::Error) -> String {
+    let n = errno(e);
+    if n == 0 {
+        return e.to_string();
+    }
+    unsafe {
+        std::ffi::CStr::from_ptr(libc::strerror(n))
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+pub enum Conn {
+    Tcp(TcpStream, String),
+    Uds(UnixStream),
+}
+
+impl Conn {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Conn::Tcp(s, _) => s.read(buf),
+            Conn::Uds(s) => s.read(buf),
+        }
+    }
+    fn write_all(&mut self, b: &[u8]) -> std::io::Result<()> {
+        match self {
+            Conn::Tcp(s, _) => s.write_all(b),
+            Conn::Uds(s) => s.write_all(b),
+        }
+    }
+    fn fd(&self) -> libc::c_int {
+        match self {
+            Conn::Tcp(s, _) => fd_of(s),
+            Conn::Uds(s) => fd_of(s),
+        }
+    }
+}
+
+use std::io::{Read as _, Write as _};
+
+/// The request as FPM sees it (`fcgi_request` + `SG(request_info)`).
+#[derive(Default, Clone)]
+pub struct FpmRequest {
+    pub params: Vec<(Vec<u8>, Vec<u8>)>,
+    pub body: Vec<u8>,
+    pub keep: bool,
+    pub id: u16,
+}
+
+impl FpmRequest {
+    pub fn param(&self, name: &[u8]) -> Option<&[u8]> {
+        self.params
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_slice())
+    }
+
+    pub fn param_str(&self, name: &[u8]) -> Option<String> {
+        self.param(name)
+            .map(|v| String::from_utf8_lossy(v).into_owned())
+    }
+}
+
+/// What one connection read produced.
+enum Read {
+    /// a complete request
+    Request(FpmRequest),
+    /// nothing more on this connection
+    Close,
+}
+
+/// Read records until the request's STDIN stream ends.
+fn read_request(reader: &mut fcgi::Reader, buf: &mut [u8], conn: &mut Conn) -> Read {
+    loop {
+        let Some(rec) = next_record(reader, buf, conn) else {
+            return Read::Close;
+        };
+        match rec.ty {
+            fcgi::BEGIN_REQUEST => {
+                if rec.content.len() < 8 {
+                    return Read::Close;
+                }
+                // `fcgi_begin_request_rec`: roleB1 roleB0 flags reserved[5]
+                let role = u16::from_be_bytes([rec.content[0], rec.content[1]]);
+                let flags = rec.content[2];
+                if !fcgi::is_supported_role(role) {
+                    // fcgi_read_request: UNKNOWN_ROLE, END_REQUEST, close
+                    let mut out = Vec::new();
+                    fcgi::encode_into(
+                        &mut out,
+                        fcgi::END_REQUEST,
+                        rec.id,
+                        &fcgi::end_request_body(0, fcgi::UNKNOWN_ROLE),
+                    );
+                    let _ = conn.write_all(&out);
+                    return Read::Close;
+                }
+                let req = FpmRequest {
+                    params: Vec::new(),
+                    body: Vec::new(),
+                    keep: flags & fcgi::KEEP_CONN != 0,
+                    id: rec.id,
+                };
+                return read_params(reader, buf, conn, req);
+            }
+            fcgi::GET_VALUES => {
+                // `fcgi_get_values`: answer only the three known names
+                let mut body = Vec::new();
+                for (k, _) in fcgi::parse_nvpair(&rec.content).unwrap_or_default() {
+                    let v: &[u8] = match k.as_slice() {
+                        b"FCGI_MAX_CONNS" => b"1",
+                        b"FCGI_MAX_REQS" => b"1",
+                        b"FCGI_MPXS_CONNS" => b"0",
+                        _ => continue,
+                    };
+                    body.push(k.len() as u8);
+                    body.push(v.len() as u8);
+                    body.extend_from_slice(&k);
+                    body.extend_from_slice(v);
+                }
+                let mut out = Vec::new();
+                fcgi::encode_into(&mut out, fcgi::GET_VALUES_RESULT, rec.id, &body);
+                let _ = conn.write_all(&out);
+                continue;
+            }
+            fcgi::ABORT_REQUEST => return Read::Close,
+            _ => continue,
+        }
+    }
+}
+
+/// The next record, reading more bytes when the buffer holds only part of one.
+fn next_record(reader: &mut fcgi::Reader, buf: &mut [u8], conn: &mut Conn) -> Option<fcgi::Record> {
+    loop {
+        if reader.desynced() {
+            dbg_log("desynced");
+            return None;
+        }
+        if let Some(r) = reader.next_record() {
+            dbg_log(&format!("record ty={} len={}", r.ty, r.content.len()));
+            return Some(r);
+        }
+        match conn.read(buf) {
+            Ok(0) => {
+                dbg_log("eof");
+                return None;
+            }
+            Ok(n) => reader.feed(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                dbg_log(&format!(
+                    "read error {e} pending={}",
+                    reader.pending().len()
+                ));
+                return None;
+            }
+        }
+    }
+}
+
+fn dbg_log(msg: &str) {
+    if std::env::var_os("FPM_DEBUG").is_some() {
+        eprintln!("[fpm-dbg] {msg}");
+    }
+}
+
+fn read_params(
+    reader: &mut fcgi::Reader,
+    buf: &mut [u8],
+    conn: &mut Conn,
+    mut req: FpmRequest,
+) -> Read {
+    loop {
+        let Some(rec) = next_record(reader, buf, conn) else {
+            return Read::Close;
+        };
+        match rec.ty {
+            fcgi::PARAMS => {
+                if rec.content.is_empty() {
+                    return read_stdin(reader, buf, conn, req);
+                }
+                match fcgi::parse_nvpair(&rec.content) {
+                    Ok(kv) => req.params.extend(kv),
+                    Err(()) => return Read::Close,
+                }
+            }
+            _ => return Read::Close,
+        }
+    }
+}
+
+fn read_stdin(
+    reader: &mut fcgi::Reader,
+    buf: &mut [u8],
+    conn: &mut Conn,
+    mut req: FpmRequest,
+) -> Read {
+    loop {
+        let Some(rec) = next_record(reader, buf, conn) else {
+            return Read::Close;
+        };
+        match rec.ty {
+            fcgi::STDIN => {
+                if rec.content.is_empty() {
+                    return Read::Request(req);
+                }
+                req.body.extend_from_slice(&rec.content);
+            }
+            fcgi::ABORT_REQUEST => return Read::Close,
+            _ => {}
+        }
+    }
+}
+
+/// The response sink a request writes into: exactly `fcgi_write`, which sends
+/// the headers on the first byte and then one `STDOUT` record per call.
+pub struct Response {
+    fd: libc::c_int,
+    id: u16,
+    pub status: Vec<u8>,
+    pub header_block: Vec<u8>,
+    headers_sent: bool,
+    ended: bool,
+    /// `fcgi_request.out_buf`: the current record waiting for a flush
+    pending: Vec<u8>,
+    pending_ty: u8,
+}
+
+impl Response {
+    fn new(conn: &Conn, id: u16) -> Response {
+        Response {
+            fd: conn.fd(),
+            id,
+            status: Vec::new(),
+            header_block: Vec::new(),
+            headers_sent: false,
+            ended: false,
+            pending: Vec::new(),
+            pending_ty: 0,
+        }
+    }
+
+    /// `fcgi_write(FCGI_STDOUT, ...)`.
+    pub fn write(&mut self, b: &[u8]) {
+        if b.is_empty() || self.ended {
+            return;
+        }
+        self.write_record(fcgi::STDOUT, b);
+    }
+
+    /// `fcgi_write`: append into the 8 KB buffer, flushing it when the next
+    /// write would not fit — so small consecutive writes share one record.
+    fn write_record(&mut self, ty: u8, mut b: &[u8]) {
+        if self.pending_ty != 0 && self.pending_ty != ty {
+            self.flush_record();
+        }
+        while !b.is_empty() {
+            let mut limit = fcgi::BUF_SIZE - self.pending.len();
+            if self.pending.is_empty() {
+                limit -= 8;
+            }
+            if b.len() < limit {
+                self.pending.extend_from_slice(b);
+                self.pending_ty = ty;
+                return;
+            }
+            if limit > 0 {
+                self.pending.extend_from_slice(&b[..limit]);
+                self.pending_ty = ty;
+            }
+            self.flush_record();
+            b = &b[limit.min(b.len())..];
+        }
+    }
+
+    pub fn flush_record(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let mut rec = Vec::with_capacity(8 + self.pending.len());
+        fcgi::encode_into(&mut rec, self.pending_ty, self.id, &self.pending);
+        write_fd(self.fd, &rec);
+        self.pending.clear();
+        self.pending_ty = 0;
+    }
+
+    /// Send the header block now, if it is still pending.
+    pub fn send_headers(&mut self) {
+        if self.headers_sent {
+            return;
+        }
+        self.headers_sent = true;
+        let mut block = std::mem::take(&mut self.status);
+        block.extend_from_slice(&self.header_block);
+        block.extend_from_slice(b"\r\n");
+        self.write_record(fcgi::STDOUT, &block);
+    }
+
+    /// `fcgi_end`: the terminating empty STDOUT record.
+    pub fn end(&mut self) {
+        if self.ended {
+            return;
+        }
+        self.flush_record();
+        let mut rec = Vec::with_capacity(8);
+        fcgi::encode_into(&mut rec, fcgi::STDOUT, self.id, &[]);
+        write_fd(self.fd, &rec);
+        self.ended = true;
+    }
+
+    pub fn push_status(&mut self, line: &[u8]) {
+        self.status.extend_from_slice(line);
+        self.status.extend_from_slice(b"\r\n");
+    }
+
+    pub fn push_header(&mut self, line: &[u8]) {
+        self.header_block.extend_from_slice(line);
+        self.header_block.extend_from_slice(b"\r\n");
+    }
+}
+
+fn write_fd(fd: libc::c_int, mut b: &[u8]) {
+    while !b.is_empty() {
+        let n = unsafe { libc::write(fd, b.as_ptr() as *const libc::c_void, b.len()) };
+        if n <= 0 {
+            // EPIPE/EINTR: the client is gone; the reference keeps going too
+            if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return;
+        }
+        b = &b[n as usize..];
+    }
+}
+
+/// Per-worker request state; the dispatcher builds one per worker thread.
+pub struct WorkerState {
+    pub vm: php_engine::Vm,
+    pub reader: fcgi::Reader,
+    pub buf: Vec<u8>,
+    pub requests: u64,
+    /// `-d` from the command line, applied once when the `Vm` is built
+    pub ini: Vec<(String, String)>,
+}
+
+impl WorkerState {
+    pub fn new(ini: Vec<(String, String)>) -> WorkerState {
+        WorkerState {
+            vm: crate::worker::build_vm(&crate::worker::Job {
+                path: String::new(),
+                argv: Vec::new(),
+                ini: ini.clone(),
+            }),
+            reader: fcgi::Reader::default(),
+            buf: vec![0u8; 65536],
+            requests: 0,
+            ini,
+        }
+    }
+}
+
+impl Default for WorkerState {
+    fn default() -> Self {
+        WorkerState::new(Vec::new())
+    }
+}
+
+/// `fpm_get_status()`'s fields, snapshotted when the request starts.
+fn status_fields(pool: &Pool, cfg: &PoolConfig) -> Vec<(String, php_engine::zval::Zval)> {
+    use php_engine::zval::{ZStr, Zval};
+    let s = pool.status();
+    let start = pool.started;
+    let mut v: Vec<(String, Zval)> = Vec::new();
+    let mut push = |k: &str, x: Zval| v.push((k.to_string(), x));
+    push("pool", Zval::Str(ZStr::from(cfg.name.as_str())));
+    push(
+        "process manager",
+        Zval::Str(ZStr::from(cfg.pm.map(|p| p.name()).unwrap_or("static"))),
+    );
+    // `full` in the reference lists the process table; the worker cannot see
+    // the other threads, so it reports the pool-wide `processes` count only
+    push("start time", Zval::Long(start));
+    push("start since", Zval::Long(super::now() - start));
+    push("accepted conn", Zval::Long(s.accepted as i64));
+    push("listen queue", Zval::Long(s.listen_queue));
+    push("max listen queue", Zval::Long(s.max_listen_queue));
+    push(
+        "listen queue len",
+        Zval::Long(if cfg.listen_backlog < 0 {
+            511
+        } else {
+            cfg.listen_backlog
+        }),
+    );
+    push("idle processes", Zval::Long(s.idle));
+    push("active processes", Zval::Long(s.active));
+    push("total processes", Zval::Long(s.idle + s.active));
+    push("max active processes", Zval::Long(s.max_active));
+    push("max children reached", Zval::Long(s.max_children_reached));
+    push("slow requests", Zval::Long(s.slow_requests));
+    v
+}
+
+/// Serve one connection to completion. Returns false when it must be closed.
+pub fn serve_connection(pool: &Pool, st: &mut WorkerState, conn: &mut Conn) -> bool {
+    let req = match read_request(&mut st.reader, &mut st.buf, conn) {
+        Read::Request(r) => r,
+        Read::Close => {
+            pool.shared.log.debug("client closed before a request");
+            return false;
+        }
+    };
+    pool.shared
+        .log
+        .debug(&format!("request {} params {}", req.id, req.params.len()));
+    st.requests += 1;
+    let keep = req.keep;
+    handle(pool, st, conn, req);
+    keep
+}
+
+/// One request: request startup, the script, request shutdown, `END_REQUEST`.
+fn handle(pool: &Pool, st: &mut WorkerState, conn: &mut Conn, req: FpmRequest) {
+    php_engine::reset_thread_state();
+    let started = super::now();
+    pool.counters.accepted.fetch_add(1, Ordering::Relaxed);
+
+    let vm = &mut st.vm;
+    let cfg = pool.cfg();
+    vm.sapi_name = "fpm-fcgi";
+    // the SAPI name decides the additional functions, so re-register them
+    php_engine::builtins::register(vm);
+    vm.proto_num = 1000;
+    vm.request_method = req.param(b"REQUEST_METHOD").unwrap_or_default().to_vec();
+    vm.response_code = 200;
+    vm.argv = vec![];
+    vm.sapi_header_keep = true;
+    // request startup resets the response state the previous request left
+    vm.headers.clear();
+    vm.status_line = None;
+    vm.send_default_content_type = true;
+    vm.headers_sent = false;
+    vm.sapi_finished = false;
+    vm.sapi_finished_output = None;
+    vm.fpm_status = Some(status_fields(pool, &cfg));
+    vm.server_request = Some(request_info(pool, &req));
+    // `php_request_startup` (main.c:1924): `expose_php` adds the version header
+    if vm.ini_on(b"expose_php") {
+        vm.headers.push(
+            format!(
+                "X-Powered-By: PHP/{}",
+                php_engine::builtins::constants::PHP_VERSION
+            )
+            .into_bytes(),
+        );
+    }
+    super::apply_request_ini(vm, &st.ini, &cfg);
+    vm.capture_output();
+    php_engine::Vm::capture_stderr();
+    // `php_request_startup`: the request's own counters
+    pool.counters.idle.fetch_sub(1, Ordering::Relaxed);
+    pool.counters.active.fetch_add(1, Ordering::Relaxed);
+
+    let mut resp = Response::new(conn, req.id);
+    let path = resolve_script(pool, &cfg, &req);
+    let status = match path {
+        Script::Found(p) => {
+            if let Some(special) = super::specials::handle(pool, &req) {
+                resp.header_block = special.headers;
+                resp.headers_sent = true;
+                resp.write(&special.body);
+                resp.end();
+                end_request(conn, &req, 0);
+                return;
+            }
+            vm.run_main_in_request(&p)
+        }
+        Script::NoInput(p) => {
+            pool.shared.log.error(&format!(
+                "Unable to open primary script: {} (No such file or directory)",
+                p
+            ));
+            vm.response_code = 404;
+            resp.write(b"No input file specified.\n");
+            0
+        }
+        Script::Denied => {
+            vm.response_code = 403;
+            resp.write(b"Access denied.\n");
+            0
+        }
+        Script::NotFound => {
+            vm.response_code = 404;
+            resp.write(b"File not found.\n");
+            0
+        }
+    };
+
+    // request shutdown: ob handlers, shutdown functions, the final flush
+    vm.shutdown();
+    let status = if status == 0 { vm.exit_status } else { status };
+    if let Some(early) = vm.sapi_finished_output.take() {
+        // `fastcgi_finish_request()` already answered: its snapshot was the
+        // response body, and everything written afterwards is dropped
+        vm.take_output();
+        build_headers(vm, &mut resp);
+        resp.send_headers();
+        resp.write(&early);
+    } else {
+        let body = vm.take_output();
+        build_headers(vm, &mut resp);
+        resp.send_headers();
+        resp.write(&body);
+    }
+    resp.end();
+
+    // worker stderr: the FCGI_STDERR stream, or the log when the pool catches
+    // its workers' output (`catch_workers_output`)
+    let err = php_engine::Vm::take_stderr();
+    if !err.is_empty() {
+        if cfg.catch_workers_output {
+            super::worker_log::emit(pool, &cfg, &err);
+        } else {
+            resp.write_record(fcgi::STDERR, &err);
+            resp.flush_record();
+        }
+    }
+    let took = super::now() - started;
+    write_access_log(pool, &cfg, &req, vm.response_code, took);
+    if cfg.request_slowlog_timeout > 0 && took >= cfg.request_slowlog_timeout {
+        pool.counters.slow_requests.fetch_add(1, Ordering::Relaxed);
+    }
+    let active = pool.counters.active.fetch_sub(1, Ordering::Relaxed) - 1;
+    let mx = pool.counters.max_active.load(Ordering::Relaxed);
+    if active > mx {
+        pool.counters.max_active.store(active, Ordering::Relaxed);
+    }
+    pool.counters.idle.fetch_add(1, Ordering::Relaxed);
+    end_request(conn, &req, status);
+}
+
+/// `sapi_cgi_send_headers` into the response's header block.
+fn build_headers(vm: &mut php_engine::Vm, resp: &mut Response) {
+    let code = if vm.response_code == 0 {
+        200
+    } else {
+        vm.response_code
+    };
+    if code != 200 || vm.status_line.is_some() {
+        match &vm.status_line {
+            Some(line) => {
+                // `Status:%s` when the line is an HTTP/ status line
+                if line.len() > 5
+                    && line[..5].eq_ignore_ascii_case(b"HTTP/")
+                    && let Some(sp) = line.iter().position(|&c| c == b' ')
+                {
+                    let mut l = b"Status:".to_vec();
+                    l.extend_from_slice(&line[sp..]);
+                    resp.push_header(&l);
+                }
+            }
+            None => {
+                let reason = super::status_reason(code);
+                resp.push_status(format!("Status: {} {}", code, reason).as_bytes());
+            }
+        }
+    }
+    vm.send_default_content_type();
+    let headers = std::mem::take(&mut vm.headers);
+    for h in &headers {
+        if h.is_empty() {
+            continue;
+        }
+        // 304 drops Content-Type (cgi_main.c)
+        if code == 304 && h.len() > 13 && h[..13].eq_ignore_ascii_case(b"Content-Type:") {
+            continue;
+        }
+        resp.push_header(h);
+    }
+    vm.headers = headers;
+}
+
+fn end_request(conn: &mut Conn, req: &FpmRequest, status: i32) {
+    let body = fcgi::end_request_body(status, fcgi::REQUEST_COMPLETE);
+    let mut out = Vec::with_capacity(16);
+    fcgi::encode_into(&mut out, fcgi::END_REQUEST, req.id, &body);
+    let _ = conn.write_all(&out);
+}
+
+/// `init_request_info`: SCRIPT_FILENAME/PATH_INFO/PATH_TRANSLATED and every
+/// param as a `$_SERVER` entry.
+fn request_info(pool: &Pool, req: &FpmRequest) -> ServerRequest {
+    let mut server: Vec<(Vec<u8>, Vec<u8>)> = req.params.clone();
+    let now = super::now();
+    push_server(&mut server, b"REQUEST_TIME", now.to_string().as_bytes());
+    push_server(
+        &mut server,
+        b"REQUEST_TIME_FLOAT",
+        format!("{now}.000000").as_bytes(),
+    );
+    push_server(&mut server, b"GATEWAY_INTERFACE", b"FastCGI/1.0");
+    if req.param(b"SERVER_SOFTWARE").is_none() {
+        push_server(&mut server, b"SERVER_SOFTWARE", b"php-fpm");
+    }
+    if let Some(sf) = req.param(b"SCRIPT_FILENAME") {
+        push_server(&mut server, b"SCRIPT_FILENAME", sf);
+    }
+    if req.param(b"PATH_TRANSLATED").is_none()
+        && let Some(pi) = req.param(b"PATH_INFO")
+    {
+        let mut t = req
+            .param(b"DOCUMENT_ROOT")
+            .map(<[u8]>::to_vec)
+            .unwrap_or_default();
+        t.extend_from_slice(pi);
+        push_server(&mut server, b"PATH_TRANSLATED", &t);
+    }
+    let _ = pool;
+    let mut headers = Vec::new();
+    let mut original = Vec::new();
+    for (k, v) in &req.params {
+        let name = header_name(k);
+        if let Some(name) = name
+            && !headers
+                .iter()
+                .any(|(n, _): &(Vec<u8>, Vec<u8>)| *n == name.to_ascii_lowercase())
+        {
+            headers.push((name.to_ascii_lowercase(), v.clone()));
+            original.push((name, v.clone()));
+        }
+    }
+    let auth = req.param(b"HTTP_AUTHORIZATION");
+    let (auth_user, auth_password) = basic_auth(auth);
+    let auth_digest = digest_auth(auth);
+    ServerRequest {
+        server,
+        headers,
+        headers_original_case: original,
+        query_string: req.param(b"QUERY_STRING").unwrap_or_default().to_vec(),
+        body: req.body.clone(),
+        auth_user,
+        auth_password,
+        auth_digest,
+    }
+}
+
+fn push_server(server: &mut Vec<(Vec<u8>, Vec<u8>)>, k: &[u8], v: &[u8]) {
+    server.retain(|(n, _)| n != k);
+    server.push((k.to_vec(), v.to_vec()));
+}
+
+/// `HTTP_FOO_BAR` -> `Foo-Bar`, `CONTENT_TYPE` -> `Content-Type`.
+fn header_name(k: &[u8]) -> Option<Vec<u8>> {
+    let rest = k.strip_prefix(b"HTTP_").or_else(|| {
+        if k == b"CONTENT_TYPE" || k == b"CONTENT_LENGTH" {
+            Some(k)
+        } else {
+            None
+        }
+    })?;
+    let mut out = Vec::with_capacity(rest.len());
+    let mut upper = true;
+    for &c in rest {
+        if c == b'_' {
+            out.push(b'-');
+            upper = true;
+        } else if upper {
+            out.push(c.to_ascii_uppercase());
+            upper = false;
+        } else {
+            out.push(c.to_ascii_lowercase());
+        }
+    }
+    Some(out)
+}
+
+fn basic_auth(v: Option<&[u8]>) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let Some(v) = v else {
+        return (None, None);
+    };
+    if v.len() < 6 || !v[..6].eq_ignore_ascii_case(b"Basic ") {
+        return (None, None);
+    }
+    let decoded =
+        php_engine::builtins::hash::base64_decode(v[6..].trim_ascii(), false).unwrap_or_default();
+    match decoded.iter().position(|&c| c == b':') {
+        Some(i) => (Some(decoded[..i].to_vec()), Some(decoded[i + 1..].to_vec())),
+        None => (None, None),
+    }
+}
+
+fn digest_auth(v: Option<&[u8]>) -> Option<Vec<u8>> {
+    let v = v?;
+    (v.len() > 7 && v[..7].eq_ignore_ascii_case(b"Digest ")).then(|| v[7..].to_vec())
+}
+
+enum Script {
+    Found(String),
+    NoInput(String),
+    Denied,
+    NotFound,
+}
+
+/// `init_request_info`'s SCRIPT_FILENAME resolution plus
+/// `fpm_php_limit_extensions`.
+fn resolve_script(pool: &Pool, cfg: &PoolConfig, req: &FpmRequest) -> Script {
+    let Some(sf) = req.param_str(b"SCRIPT_FILENAME").filter(|s| !s.is_empty()) else {
+        return Script::NotFound;
+    };
+    let mut path = sf;
+    if let Some(pi) = req.param_str(b"PATH_INFO")
+        && !std::path::Path::new(&path).exists()
+        && let Some(rest) = path.strip_suffix(pi.as_str())
+        && !rest.is_empty()
+    {
+        path = rest.to_string();
+    }
+    let ext = match std::path::Path::new(&path).extension() {
+        Some(e) => format!(".{}", e.to_string_lossy()),
+        None => return Script::NoInput(path),
+    };
+    let allowed = &cfg.limit_extensions;
+    if !allowed.is_empty() && !allowed.iter().any(|e| *e == ext) {
+        pool.shared.log.notice(&format!(
+            "Access to the script '{}' has been denied (see security.limit_extensions)",
+            path
+        ));
+        return Script::Denied;
+    }
+    if !std::path::Path::new(&path).exists() {
+        return Script::NoInput(path);
+    }
+    Script::Found(path)
+}
+
+/// `fpm_log_write(NULL)` with the pool's `access.format`. The file is opened
+/// once per request: a `SIGUSR1` reopen may have swapped it.
+fn write_access_log(pool: &Pool, cfg: &PoolConfig, req: &FpmRequest, code: i64, took: i64) {
+    let Some(path) = &cfg.access_log else {
+        return;
+    };
+    let fmt = cfg
+        .access_format
+        .clone()
+        .unwrap_or_else(|| "%R - %u %t \"%m %r\" %s".to_string());
+    let line = super::access::format(&fmt, req, code, took);
+    let _ = pool;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+    {
+        let _ = f.write_all(line.as_bytes());
+        let _ = f.write_all(b"\n");
+    }
+}
+
+/// The shared state one pool's workers need.
+pub struct Pool {
+    pub config: PoolConfig,
+    pub shared: Arc<Shared>,
+    pub counters: Arc<Counters>,
+    pub started: i64,
+    pub listener: Arc<Listener>,
+    /// the configuration a `SIGUSR2` reload swapped in; consulted per request
+    pub reloadable: std::sync::Mutex<PoolConfig>,
+}
+
+pub struct Shared {
+    pub log: Arc<Log>,
+}
+
+impl Pool {
+    pub fn status(&self) -> PoolStatus {
+        PoolStatus {
+            accepted: self.counters.accepted.load(Ordering::Relaxed),
+            max_listen_queue: self.counters.max_listen_queue.load(Ordering::Relaxed),
+            listen_queue: self.counters.listen_queue.load(Ordering::Relaxed),
+            max_active: self.counters.max_active.load(Ordering::Relaxed),
+            max_children_reached: self.counters.max_children_reached.load(Ordering::Relaxed),
+            slow_requests: self.counters.slow_requests.load(Ordering::Relaxed),
+            idle: self.counters.idle.load(Ordering::Relaxed),
+            active: self.counters.active.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn listening_fd(&self) -> i32 {
+        self.listener.raw_fd()
+    }
+
+    /// Swap in the configuration a `SIGUSR2` reload produced. The listener and
+    /// the counters stay: they are the running pool.
+    pub fn apply_config(&self, pc: PoolConfig) {
+        if let Ok(mut c) = self.reloadable.lock() {
+            *c = pc;
+        }
+    }
+
+    /// The pool's current configuration (a reload's copy once one landed).
+    pub fn cfg(&self) -> PoolConfig {
+        self.reloadable
+            .lock()
+            .map(|c| c.clone())
+            .unwrap_or_else(|_| self.config.clone())
+    }
+}
+
+pub struct PoolStatus {
+    pub accepted: u64,
+    pub max_listen_queue: i64,
+    pub listen_queue: i64,
+    pub max_active: i64,
+    pub max_children_reached: i64,
+    pub slow_requests: i64,
+    pub idle: i64,
+    pub active: i64,
+}
+
+#[derive(Default)]
+pub struct Counters {
+    pub accepted: AtomicU64,
+    pub max_listen_queue: AtomicI64,
+    pub listen_queue: AtomicI64,
+    pub max_active: AtomicI64,
+    pub max_children_reached: AtomicI64,
+    pub slow_requests: AtomicI64,
+    pub idle: AtomicI64,
+    pub active: AtomicI64,
+    pub shutdown: AtomicBool,
+}
+
+/// A worker thread's bookkeeping, for the process manager and status page.
+pub struct WorkerInfo {
+    pub index: usize,
+    pub requests: u64,
+    pub started: i64,
+    pub idle_since: i64,
+}
+
+/// `pm` policy: how many workers the pool wants right now.
+pub fn desired_workers(cfg: &PoolConfig, idle: i64, active: i64) -> i64 {
+    use super::conf::Pm;
+    match cfg.pm {
+        Some(Pm::Static) => cfg.pm_max_children,
+        Some(Pm::Ondemand) => (idle + active).min(cfg.pm_max_children),
+        Some(Pm::Dynamic) => {
+            let mut n = idle + active;
+            if idle > cfg.pm_max_spare_servers {
+                n -= idle - cfg.pm_max_spare_servers;
+            } else if idle < cfg.pm_min_spare_servers {
+                n += cfg.pm_min_spare_servers - idle;
+            }
+            n.clamp(cfg.pm_min_spare_servers, cfg.pm_max_children)
+        }
+        None => 1,
+    }
+}
