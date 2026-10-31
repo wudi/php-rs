@@ -1706,7 +1706,13 @@ void php_dom_shim_pre_insert(xmlNodePtr parent, xmlNodePtr node, xmlNodePtr inse
 
 /* `dom_insert_node_list_cleanup` (ext/dom/parentnode/tree.c): a temporary
  * document fragment built by `dom_zvals_to_single_node` is freed once its
- * children have been spliced elsewhere. A caller-provided node is left alone. */
+ * children have been spliced elsewhere. A caller-provided node is left alone.
+ *
+ * `_private != NULL` means "a live wrapper wraps this node", the same test
+ * php_libxml_node_ptr answers with: a caller-provided node reaches this call
+ * as an object argument, so its wrapper is alive, while the fragment
+ * `dom_zvals_to_single_node` builds never gets one. Rust keeps that identity
+ * in `_private` (see OBJECT_CACHE), so the test still says the right thing. */
 void php_dom_shim_free_temp_fragment(xmlNodePtr node)
 {
 	if (node == NULL || node->type != XML_DOCUMENT_FRAG_NODE || node->_private != NULL) {
