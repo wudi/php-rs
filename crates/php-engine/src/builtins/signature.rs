@@ -42,7 +42,9 @@ fn has_unresolved(vm: &mut Vm, t: &TypeDecl, scope: Option<u32>) -> bool {
             !n.eq_ignore_ascii_case(b"self")
                 && !n.eq_ignore_ascii_case(b"parent")
                 && !n.eq_ignore_ascii_case(b"static")
-                && class_name_of(vm, n).is_none()
+                // `zend_do_perform_implementation_check` loads the class
+                // (running autoloaders) before giving up on it
+                && vm.find_class(n).is_none()
         }
         TypeClass::Inter(_) => false,
     })
