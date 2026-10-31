@@ -723,13 +723,16 @@ impl TlsOptions {
 }
 
 /// The `STREAM_CRYPTO_METHOD_*` bits (ext/standard/php_network.h).
-const CRYPTO_SSL2: i64 = 0x1;
-const CRYPTO_SSL3: i64 = 0x2;
-const CRYPTO_TLS10: i64 = 0x4;
-const CRYPTO_TLS11: i64 = 0x8;
-const CRYPTO_TLS12: i64 = 0x10;
-const CRYPTO_TLS13: i64 = 0x20;
-const CRYPTO_ANY: i64 = 0x3f;
+// php_stream_transport.h: the protocol bits start at 1<<1, and bit 0 marks a
+// client.
+const CRYPTO_SSL2: i64 = 1 << 1;
+const CRYPTO_SSL3: i64 = 1 << 2;
+const CRYPTO_TLS10: i64 = 1 << 3;
+const CRYPTO_TLS11: i64 = 1 << 4;
+const CRYPTO_TLS12: i64 = 1 << 5;
+const CRYPTO_TLS13: i64 = 1 << 6;
+const CRYPTO_IS_CLIENT: i64 = 1;
+const CRYPTO_ANY: i64 = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6);
 
 /// `php_openssl_get_min_proto_version` / `_max_` (xp_ssl.c:1150): the enabled
 /// versions become one inclusive range; SSLv2 has no bound in OpenSSL 3.
@@ -783,6 +786,31 @@ impl TlsStream {
 
     pub fn ssl(&self) -> &openssl::ssl::SslRef {
         self.inner.ssl()
+    }
+
+    /// One `SSL_read` with no retry, for callers that poll the descriptor
+    /// themselves (ftp's my_recv).  None is a hard error.
+    pub fn ssl_read_plain(&mut self, buf: &mut [u8]) -> Option<usize> {
+        match self.inner.ssl_read(buf) {
+            Ok(n) => Some(n),
+            Err(e) => match e.code() {
+                ErrorCode::ZERO_RETURN => Some(0),
+                _ => None,
+            },
+        }
+    }
+
+    /// One `SSL_write` with no retry (ftp's my_send).
+    pub fn ssl_write_plain(&mut self, buf: &[u8]) -> Option<usize> {
+        self.inner.ssl_write(buf).ok()
+    }
+
+    /// `SSL_pending`: decrypted bytes already buffered inside the session.
+    /// A plain `poll` on the descriptor cannot see them, so a caller that
+    /// waits for readability must check this first (xp_ssl.c does the same in
+    /// its PHP_STREAM_AS_FD_FOR_SELECT cast).
+    pub fn pending(&self) -> usize {
+        self.inner.ssl().pending()
     }
 
     /// Perform the handshake.
@@ -928,6 +956,8 @@ fn tls_read(
     buf: &mut [u8],
 ) -> io::Result<usize> {
     loop {
+        // the crate's io::Read already retries WANT_READ internally and maps
+        // a close_notify to EOF; only a resumed *write* comes back here
         match std::io::Read::read(s, buf) {
             Ok(n) => return Ok(n),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -949,18 +979,23 @@ fn tls_write(
     timeout: Option<std::time::Duration>,
     data: &[u8],
 ) -> io::Result<usize> {
+    // The crate's io::Write loop swallows WANT_READ and turns WANT_WRITE into
+    // a hard error, so drive SSL_write here and retry on either.
     loop {
-        match std::io::Write::write(s, data) {
+        match s.inner.ssl_write(data) {
             Ok(n) => return Ok(n),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                if !blocked {
-                    return Err(e);
+            Err(e) => match e.code() {
+                ErrorCode::WANT_READ | ErrorCode::WANT_WRITE => {
+                    if !blocked {
+                        return Err(io::Error::from_raw_os_error(libc::EAGAIN));
+                    }
+                    let write = e.code() == ErrorCode::WANT_WRITE;
+                    if !wait_tls(s, !write, timeout)? {
+                        return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
+                    }
                 }
-                if !wait_tls(s, false, timeout)? {
-                    return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
-                }
-            }
-            Err(e) => return Err(e),
+                _ => return Err(io::Error::other(format!("{e:?}"))),
+            },
         }
     }
 }
@@ -1035,7 +1070,7 @@ fn client_ssl(o: &TlsOptions) -> Result<openssl::ssl::Ssl, String> {
     if let Some(level) = o.security_level {
         ctx.set_security_level(level.clamp(0, 5) as u32);
     }
-    let (min, max) = proto_range(o.crypto_method.unwrap_or(CRYPTO_ANY));
+    let (min, max) = proto_range(o.crypto_method.unwrap_or(CRYPTO_ANY) & !CRYPTO_IS_CLIENT);
     if let Some(v) = min {
         ctx.set_min_proto_version(Some(v)).ok();
     }
@@ -1084,12 +1119,11 @@ fn server_ssl(o: &TlsOptions) -> Result<openssl::ssl::Ssl, String> {
                  settings include details of your certificate and its issuer"
             )
         })?;
-        // xp_ssl.c only loads a key when local_pk is set; otherwise the
-        // certificate file itself must carry it
-        if let Some(key) = o.local_pk.as_deref() {
-            ctx.set_private_key_file(std::path::Path::new(key), SslFiletype::PEM)
-                .map_err(|_| format!("Unable to set private key file `{key}'"))?;
-        }
+        // xp_ssl.c loads the key from local_pk when set, else from the
+        // certificate path it just resolved
+        let key = o.local_pk.as_deref().unwrap_or(cert);
+        ctx.set_private_key_file(std::path::Path::new(key), SslFiletype::PEM)
+            .map_err(|_| format!("Unable to set private key file `{key}'"))?;
     }
     if o.verify_peer {
         ctx.set_verify(SslVerifyMode::PEER);
@@ -1097,7 +1131,7 @@ fn server_ssl(o: &TlsOptions) -> Result<openssl::ssl::Ssl, String> {
     if let Some(level) = o.security_level {
         ctx.set_security_level(level.clamp(0, 5) as u32);
     }
-    let (min, max) = proto_range(o.crypto_method.unwrap_or(CRYPTO_ANY));
+    let (min, max) = proto_range(o.crypto_method.unwrap_or(CRYPTO_ANY) & !CRYPTO_IS_CLIENT);
     if let Some(v) = min {
         ctx.set_min_proto_version(Some(v)).ok();
     }
@@ -1172,7 +1206,9 @@ pub fn tls_accept(
     };
     let ssl = match server_ssl(o) {
         Ok(s) => s,
-        Err(e) => return Err((0, String::new(), e)),
+        Err(e) => {
+            return Err((0, String::new(), e));
+        }
     };
     let mut s = match openssl::ssl::SslStream::new(ssl, std_stream) {
         Ok(s) => s,

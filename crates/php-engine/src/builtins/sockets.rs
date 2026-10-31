@@ -27,12 +27,13 @@ const XPORT_CONNECT_ASYNC: i64 = 2;
 /// `PHP_FILE_NO_DEFAULT_CONTEXT` (ext/standard/file.h)
 const NO_DEFAULT_CONTEXT: i64 = 16;
 
-/// The `STREAM_CRYPTO_METHOD_*` protocol bits (php_network.h).
-const CRYPTO_TLS10: i64 = 0x4;
-const CRYPTO_TLS11: i64 = 0x8;
-const CRYPTO_TLS12: i64 = 0x10;
-const CRYPTO_TLS13: i64 = 0x20;
-const CRYPTO_IS_CLIENT: i64 = 0x40;
+/// The `STREAM_CRYPTO_METHOD_*` bits (php_stream_transport.h): the protocol
+/// bits start at 1<<1, and bit 0 marks a client.
+const CRYPTO_TLS10: i64 = 1 << 3;
+const CRYPTO_TLS11: i64 = 1 << 4;
+const CRYPTO_TLS12: i64 = 1 << 5;
+const CRYPTO_TLS13: i64 = 1 << 6;
+const CRYPTO_IS_CLIENT: i64 = 1;
 
 /// Whether the transport is one of xp_ssl.c's: those set
 /// `enable_on_connect`, so the handshake runs as part of CONNECT/ACCEPT.
@@ -1212,6 +1213,22 @@ fn stream_socket_enable_crypto(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let client = kind & CRYPTO_IS_CLIENT != 0;
     let mut o = tls_options(vm, &ctx, !client);
     o.crypto_method = Some(kind & !CRYPTO_IS_CLIENT);
+    // xp_ssl.c reads the options from the stream context, so an accepted
+    // connection inherits nothing on its own: the caller's context (created
+    // before the accept in the tests) is the default one.
+    if !client && o.local_cert.is_none() {
+        let d = crate::builtins::context::default_context(vm);
+        let d = if matches!(d, Zval::Resource(ref r) if r.is_closed()) {
+            None
+        } else {
+            Some(d)
+        };
+        if let Some(d) = d {
+            let mut from_default = tls_options(vm, &Some(d), true);
+            from_default.crypto_method = o.crypto_method;
+            o = from_default;
+        }
+    }
     if o.peer_name.is_none()
         && let StreamData::Net(n) = &s.data
         && let Some(peer) = net::peer_name(&n.sock)

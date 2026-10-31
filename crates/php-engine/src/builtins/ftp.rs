@@ -285,13 +285,12 @@ impl FtpBuf {
             if fd == self.fd
                 && let Some(tls) = &mut self.tls
             {
-                match std::io::Write::write(tls, buf) {
-                    Ok(0) => return -1,
-                    Ok(n) => {
+                match tls.ssl_write_plain(buf) {
+                    Some(0) | None => return -1,
+                    Some(n) => {
                         buf = &buf[n..];
                         continue;
                     }
-                    Err(_) => return -1,
                 }
             }
             let sent = loop {
@@ -311,6 +310,15 @@ impl FtpBuf {
 
     /// `my_recv`.
     fn my_recv(&mut self, vm: &mut Vm, fd: i32, buf: &mut [u8]) -> isize {
+        // decrypted bytes already inside the TLS session are readable without
+        // the descriptor becoming readable again
+        if fd == self.fd && self.tls.as_ref().is_some_and(|t| t.pending() > 0) {
+            let tls = self.tls.as_mut().unwrap();
+            return match tls.ssl_read_plain(buf) {
+                Some(n) => n as isize,
+                None => -1,
+            };
+        }
         let n = poll_fd(fd, false, (self.timeout_sec * 1000) as i32);
         if n < 1 {
             let e = if n == 0 {
@@ -326,9 +334,10 @@ impl FtpBuf {
         if fd == self.fd
             && let Some(tls) = &mut self.tls
         {
-            return match std::io::Read::read(tls, buf) {
-                Ok(n) => n as isize,
-                Err(_) => -1,
+            let r = tls.ssl_read_plain(buf);
+            return match r {
+                Some(n) => n as isize,
+                None => -1,
             };
         }
         loop {
@@ -425,7 +434,8 @@ impl FtpBuf {
     fn getresp(&mut self, vm: &mut Vm) -> bool {
         self.resp = 0;
         loop {
-            if !self.readline(vm) {
+            let ok = self.readline(vm);
+            if !ok {
                 return false;
             }
             let b = &self.inbuf;
@@ -1572,7 +1582,8 @@ fn login(ftp: &mut FtpBuf, vm: &mut Vm, user: &[u8], pass: &[u8]) -> bool {
                 return false;
             }
         }
-        if !tls_handshake_control(ftp, vm) {
+        let hs_ok = tls_handshake_control(ftp, vm);
+        if !hs_ok {
             return false;
         }
         // PBSZ 0 and PROT P follow the handshake in the !old_ssl mode
@@ -1625,8 +1636,9 @@ fn tls_handshake_control(ftp: &mut FtpBuf, vm: &mut Vm) -> bool {
     }
     // TcpStream::from_std needs the runtime context, exactly as net::adopt_fd
     let _enter = crate::net::runtime().enter();
-    let Ok(stream) = tokio::net::TcpStream::from_std(std) else {
-        return false;
+    let stream = match tokio::net::TcpStream::from_std(std) {
+        Ok(s) => s,
+        Err(_) => return false,
     };
     drop(_enter);
     let timeout = Some(std::time::Duration::from_secs(ftp.timeout_sec as u64));
