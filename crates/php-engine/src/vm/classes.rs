@@ -591,6 +591,13 @@ impl Vm {
                     for (i, h) in hooks.iter_mut().enumerate() {
                         if h.is_none() {
                             if let Some(ph) = &pi.hooks[i] {
+                                // `property_has_operation`: a backed property
+                                // (not virtual, not readonly for `set`)
+                                // always has the operation, so an inherited
+                                // abstract hook is already implemented.
+                                if ph.is_abstract() && property_has_operation(flags, i) {
+                                    continue;
+                                }
                                 let mut nf = (**ph).clone();
                                 nf.scope = Some(id);
                                 *h = Some(Rc::new(nf));
@@ -599,6 +606,9 @@ impl Vm {
                     }
                 }
             }
+            // a backed property never carries the virtual flag once it has a
+            // slot of its own (`do_inherit_property`)
+
             let info = Rc::new(PropInfo {
                 name: pd.name.clone(),
                 flags,
@@ -862,12 +872,28 @@ impl Vm {
 
         // abstract checks
         if decl.kind == php_ast::ClassKind::Class && flags & (cflags::ABSTRACT) == 0 {
-            let abstract_methods: Vec<String> = b
+            let mut abstract_methods: Vec<String> = b
                 .methods
                 .values()
                 .filter(|m| m.is_abstract())
                 .map(|m| super::errors::func_display_name(m))
                 .collect();
+            // `zend_verify_abstract_class`: an unimplemented abstract hook
+            // counts as an abstract method (child-first property order).
+            // `zend_do_bind_traits` rebinds a trait's hooks to the using class.
+            for pi in b.props.values() {
+                for h in pi.hooks.iter().flatten() {
+                    if h.is_abstract() {
+                        let mut nf = (**h).clone();
+                        if nf.scope.is_some_and(|s| {
+                            crate::class::class_by_id(s).flags & cflags::TRAIT != 0
+                        }) {
+                            nf.scope = Some(id);
+                        }
+                        abstract_methods.push(super::errors::func_display_name(&nf));
+                    }
+                }
+            }
             if !abstract_methods.is_empty() {
                 // a non-abstract class with its own abstract method
                 if let Some(m) = b
@@ -904,8 +930,9 @@ impl Vm {
                 };
                 self.link_error(
                     format!(
-                        "{what} {} contains {n} abstract method{} and must therefore be declared abstract or implement the remaining methods ({list})",
+                        "{what} {} contains {n} abstract method{} and must therefore be declared abstract or implement the remaining method{} ({list})",
                         if decl.flags & cflags::ANON != 0 { "class@anonymous".to_string() } else { name.to_string_lossy() },
+                        if n == 1 { "" } else { "s" },
                         if n == 1 { "" } else { "s" }
                     ),
                     decl,
@@ -1761,6 +1788,13 @@ fn vis_rank(flags: u32) -> u8 {
     } else {
         0
     }
+}
+
+/// `property_has_operation`: a backed property always provides `get`, and
+/// `set` too unless it is readonly. Hooked properties are covered by the
+/// `hooks[kind]` test in the caller.
+fn property_has_operation(flags: u32, hook: usize) -> bool {
+    flags & acc::VIRTUAL == 0 && (hook == 0 || flags & acc::READONLY == 0)
 }
 
 fn rebind_hooks(h: &[Option<Rc<Func>>; 2], id: u32) -> [Option<Rc<Func>>; 2] {
