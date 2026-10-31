@@ -848,13 +848,13 @@ fn request_info(pool: &Pool, req: &FpmRequest) -> ServerRequest {
     let request_uri = fixed
         .iter()
         .rev()
-        .find(|(k, _)| k == b"SCRIPT_NAME")
+        .find(|(k, _)| k == b"REQUEST_URI")
         .map(|(_, v)| v.clone())
         .or_else(|| {
             fixed
                 .iter()
                 .rev()
-                .find(|(k, _)| k == b"REQUEST_URI")
+                .find(|(k, _)| k == b"SCRIPT_NAME")
                 .map(|(_, v)| v.clone())
         })
         .or_else(|| req.param(b"SCRIPT_NAME").map(<[u8]>::to_vec))
@@ -866,8 +866,13 @@ fn request_info(pool: &Pool, req: &FpmRequest) -> ServerRequest {
         .map(|(_, v)| v.clone())
         .or_else(|| req.param(b"PATH_INFO").map(<[u8]>::to_vec))
         .unwrap_or_default();
+    // `sapi_cgi_register_variables`: with fix_pathinfo PHP_SELF is request_uri
+    // + PATH_INFO, otherwise request_uri alone (which is PATH_INFO's value in
+    // that mode, so PHP_SELF is the path info the server sent)
     let mut php_self = request_uri;
-    php_self.extend_from_slice(&path_info);
+    if cfg_fix_pathinfo(pool) {
+        php_self.extend_from_slice(&path_info);
+    }
     push_server(&mut server, b"PHP_SELF", &php_self);
     let mut headers = Vec::new();
     let mut original = Vec::new();
@@ -947,9 +952,29 @@ fn init_request_info(pool: &Pool, req: &FpmRequest) -> Vec<(Vec<u8>, Vec<u8>)> {
         );
     }
     if !cfg_fix_pathinfo(pool) {
-        // the pre-4.3 behaviour: PATH_INFO is the request URI
-        if let Some(pi) = req.param(b"PATH_INFO") {
-            set(b"REQUEST_URI", pi);
+        // `fpm_main.c`'s pre-4.3 branch: the params are used as the server
+        // sent them, except PATH_TRANSLATED, which comes from
+        // SCRIPT_FILENAME and the PATH_INFO the server sent when it is
+        // absent. PHP_SELF is then PATH_INFO or SCRIPT_NAME alone.
+        if req.param(b"PATH_TRANSLATED").is_none()
+            && let Some(pi) = req.param(b"PATH_INFO")
+        {
+            let mut t = req
+                .param(b"SCRIPT_FILENAME")
+                .map(<[u8]>::to_vec)
+                .unwrap_or_default();
+            t.extend_from_slice(pi);
+            set(b"PATH_TRANSLATED", &t);
+        }
+        // `SG(request_info).request_uri` is PATH_INFO, or SCRIPT_NAME when
+        // the server sent none; PHP_SELF is that value alone
+        match req.param(b"PATH_INFO") {
+            Some(pi) => set(b"REQUEST_URI", pi),
+            None => {
+                if let Some(sn) = req.param(b"SCRIPT_NAME") {
+                    set(b"REQUEST_URI", sn);
+                }
+            }
         }
         return out;
     }
@@ -1043,9 +1068,10 @@ fn init_request_info(pool: &Pool, req: &FpmRequest) -> Vec<(Vec<u8>, Vec<u8>)> {
             return out;
         }
     }
-    if script_path != orig_script_filename {
-        set(b"SCRIPT_FILENAME", script_path.as_bytes());
-    }
+    // `init_request_info` always republishes SCRIPT_FILENAME (the file it
+    // settled on, or NULL when the walk failed); the worker's lookup follows
+    // what the reference's PHP_VALUE left in the parameter
+    set(b"SCRIPT_FILENAME", script_path.as_bytes());
     // PATH_TRANSLATED = DOCUMENT_ROOT + PATH_INFO
     if let Some(pi) = &path_info {
         let root = req
@@ -1068,9 +1094,19 @@ fn init_request_info(pool: &Pool, req: &FpmRequest) -> Vec<(Vec<u8>, Vec<u8>)> {
         }
         set(b"PATH_TRANSLATED", &t);
     }
-    // request_uri is SCRIPT_NAME (the redirect_url case is not modelled)
-    if let Some(sn) = req.param(b"SCRIPT_NAME") {
-        set(b"REQUEST_URI", sn);
+    // request_uri is the env_script_name the walk settled on: the path with
+    // PATH_INFO stripped when it was split off, otherwise the one the client
+    // sent (the redirect_url case is not modelled)
+    if !out.iter().any(|(k, _)| k == b"REQUEST_URI") {
+        let sn = out
+            .iter()
+            .rev()
+            .find(|(k, _)| k == b"SCRIPT_NAME")
+            .map(|(_, v)| v.clone())
+            .or_else(|| req.param(b"SCRIPT_NAME").map(<[u8]>::to_vec));
+        if let Some(sn) = sn {
+            out.push((b"REQUEST_URI".to_vec(), sn));
+        }
     }
     out
 }
@@ -1220,6 +1256,37 @@ fn resolve_script(pool: &Pool, cfg: &PoolConfig, req: &FpmRequest) -> Script {
         .or_else(|| req.param_str(b"SCRIPT_FILENAME"));
     let Some(path) = sf.filter(|s| !s.is_empty()) else {
         return Script::NotFound;
+    };
+    // `php_fopen_primary_script`'s own fallback, independent of
+    // `cgi.fix_pathinfo`: a path that does not exist is retried with its last
+    // segment stripped, until an existing regular file turns up. The params
+    // are left as they were, so SCRIPT_FILENAME keeps the untranslated value
+    // while the script that runs is the one found this way.
+    let path = if std::path::Path::new(&path).exists() {
+        path
+    } else {
+        let mut walk = path.clone();
+        loop {
+            let Some(i) = walk.rfind('/') else { break };
+            walk.truncate(i);
+            if walk.is_empty() {
+                break;
+            }
+            if std::fs::metadata(&walk)
+                .map(|m| m.is_file())
+                .unwrap_or(false)
+            {
+                break;
+            }
+        }
+        if std::fs::metadata(&walk)
+            .map(|m| m.is_file())
+            .unwrap_or(false)
+        {
+            walk
+        } else {
+            path
+        }
     };
     let ext = match std::path::Path::new(&path).extension() {
         Some(e) => format!(".{}", e.to_string_lossy()),
