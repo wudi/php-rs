@@ -645,11 +645,15 @@ fn handle(pool: &Pool, st: &mut WorkerState, conn: &mut Conn, req: FpmRequest) {
     let mut resp = Response::new(conn, req.id);
     let path = if is_special(&cfg, &req) {
         // answered by `specials::handle`; SCRIPT_FILENAME is not consulted
-        Script::Found(String::new())
+        Script::Special
+    } else if !has_script_name(&req) {
+        // `fpm_main.c`: no path_translated is a 404 before the extension check
+        Script::NotFound
     } else {
         resolve_script(pool, &cfg, &req)
     };
     let status = match path {
+        Script::Special => unreachable!("handled above"),
         Script::Found(p) => vm.run_main_in_request(&p),
         Script::NoInput(p) => {
             pool.shared.log.error(&format!(
@@ -797,25 +801,40 @@ fn request_info(pool: &Pool, req: &FpmRequest) -> ServerRequest {
     if req.param(b"SERVER_SOFTWARE").is_none() {
         push_server(&mut server, b"SERVER_SOFTWARE", b"php-fpm");
     }
-    // `init_request_info` takes `request_uri` from SCRIPT_NAME, not from
-    // REQUEST_URI, and the status/ping pages are matched against it
-    if let Some(sn) = req.param(b"SCRIPT_NAME") {
-        push_server(&mut server, b"REQUEST_URI", sn);
+    // `init_request_info` runs before the request starts, so the params it
+    // rewrites (Oracle ORIG_*/SCRIPT_NAME/PATH_INFO) are what $_SERVER sees
+    let fixed = init_request_info(pool, req);
+    for (k, v) in &fixed {
+        push_server(&mut server, k, v);
     }
-    if let Some(sf) = req.param(b"SCRIPT_FILENAME") {
-        push_server(&mut server, b"SCRIPT_FILENAME", sf);
-    }
-    if req.param(b"PATH_TRANSLATED").is_none()
-        && let Some(pi) = req.param(b"PATH_INFO")
-    {
-        let mut t = req
-            .param(b"DOCUMENT_ROOT")
-            .map(<[u8]>::to_vec)
-            .unwrap_or_default();
-        t.extend_from_slice(pi);
-        push_server(&mut server, b"PATH_TRANSLATED", &t);
-    }
-    let _ = pool;
+    // `sapi_cgi_register_variables` (fpm_main.c:559): PHP_SELF is
+    // request_uri + PATH_INFO, and request_uri is the SCRIPT_NAME
+    // `init_request_info` settled on (the stripped one when PATH_INFO was
+    // split off), not the param the client sent
+    let request_uri = fixed
+        .iter()
+        .rev()
+        .find(|(k, _)| k == b"SCRIPT_NAME")
+        .map(|(_, v)| v.clone())
+        .or_else(|| {
+            fixed
+                .iter()
+                .rev()
+                .find(|(k, _)| k == b"REQUEST_URI")
+                .map(|(_, v)| v.clone())
+        })
+        .or_else(|| req.param(b"SCRIPT_NAME").map(<[u8]>::to_vec))
+        .unwrap_or_default();
+    let path_info = server
+        .iter()
+        .rev()
+        .find(|(k, _)| k == b"PATH_INFO")
+        .map(|(_, v)| v.clone())
+        .or_else(|| req.param(b"PATH_INFO").map(<[u8]>::to_vec))
+        .unwrap_or_default();
+    let mut php_self = request_uri;
+    php_self.extend_from_slice(&path_info);
+    push_server(&mut server, b"PHP_SELF", &php_self);
     let mut headers = Vec::new();
     let mut original = Vec::new();
     for (k, v) in &req.params {
@@ -842,6 +861,223 @@ fn request_info(pool: &Pool, req: &FpmRequest) -> ServerRequest {
         auth_password,
         auth_digest,
     }
+}
+
+/// `init_request_info`'s rewrites (sapi/fpm/fpm/fpm_main.c:967): the Apache
+/// `proxy:fcgi://` prefix and its query string are stripped from
+/// SCRIPT_FILENAME, and with `cgi.fix_pathinfo` (the default) a
+/// SCRIPT_FILENAME that does not exist is walked back to the first regular
+/// file, which becomes SCRIPT_FILENAME while the rest becomes PATH_INFO.
+///
+/// Returns the params that changed or were added, in the order the reference
+/// would have set them; `[[script]]` is the resulting script path.
+fn init_request_info(pool: &Pool, req: &FpmRequest) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut set = |k: &[u8], v: &[u8]| out.push((k.to_vec(), v.to_vec()));
+    let Some(sf) = req.param(b"SCRIPT_FILENAME") else {
+        return out;
+    };
+    let mut script = String::from_utf8_lossy(sf).into_owned();
+    let mut apache = false;
+    let mut decoded_for_stat: Option<String> = None;
+    for prefix in ["proxy:fcgi://", "proxy:balancer://"] {
+        if script.len() >= prefix.len() && script[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            let rest = &script[prefix.len()..];
+            if let Some(p) = rest.find('/') {
+                script = rest[p..].to_string();
+                apache = true;
+                if let Some(q) = script.find('?') {
+                    script.truncate(q);
+                }
+            }
+            break;
+        }
+    }
+    if apache && !cfg_fcgi_script_path_encoded(pool) {
+        script = String::from_utf8_lossy(&php_engine::builtins::string::url_decode(
+            script.as_bytes(),
+            false,
+        ))
+        .into_owned();
+    } else if apache && cfg_fcgi_script_path_encoded(pool) && script.contains('%') {
+        // `fastcgi.script_path_encoded` defaults to 1: the path stays
+        // percent-encoded, but the filesystem lookup needs the decoded bytes
+        // (PHP's own stream layer decodes the wrapper path; here the stat is
+        // done by hand), while SCRIPT_FILENAME keeps what the client sent
+        decoded_for_stat = Some(
+            String::from_utf8_lossy(&php_engine::builtins::string::url_decode(
+                script.as_bytes(),
+                false,
+            ))
+            .into_owned(),
+        );
+    }
+    if !cfg_fix_pathinfo(pool) {
+        // the pre-4.3 behaviour: PATH_INFO is the request URI
+        if let Some(pi) = req.param(b"PATH_INFO") {
+            set(b"REQUEST_URI", pi);
+        }
+        return out;
+    }
+    let orig_script_filename = script.clone();
+    let orig_path_info = req.param(b"PATH_INFO").map(<[u8]>::to_vec);
+    let orig_script_name = req.param(b"SCRIPT_NAME").map(<[u8]>::to_vec);
+    // is_valid_path / tsrm_realpath: a path with ".." or one that exists is
+    // used as is (the existence probe uses the decoded path, the value kept
+    // is the client's)
+    let (mut script_path, exists) = if valid_path(&script) {
+        let probe = decoded_for_stat.as_deref().unwrap_or(&script);
+        (script.clone(), std::fs::metadata(probe).is_ok())
+    } else {
+        (script.clone(), false)
+    };
+    let walk_path = decoded_for_stat
+        .clone()
+        .unwrap_or_else(|| script_path.clone());
+    let mut path_info: Option<String> = None;
+    let mut new_path_info: Option<Vec<u8>> = None;
+    if !exists || script_path.ends_with('/') {
+        // walk back to the first regular file
+        let mut pt = walk_path.clone();
+        let mut found = false;
+        loop {
+            let Some(i) = pt.rfind('/') else { break };
+            pt.truncate(i);
+            if std::fs::metadata(&pt).map(|m| m.is_file()).unwrap_or(false) {
+                let slen = script_path.len() - pt.len();
+                if apache {
+                    // with the proxy prefix PATH_INFO need not exist, and it
+                    // is the part of SCRIPT_FILENAME after the script
+                    let raw = script_path[pt.len()..].to_string();
+                    let decoded_raw = String::from_utf8_lossy(
+                        &php_engine::builtins::string::url_decode(raw.as_bytes(), false),
+                    )
+                    .into_owned();
+                    let pi = decoded_raw.clone();
+                    if !pi.is_empty() && orig_path_info.as_deref() != Some(pi.as_bytes()) {
+                        let decoded = if cfg_fcgi_script_path_encoded(pool) && raw.contains('%') {
+                            decoded_raw.clone().into_bytes()
+                        } else {
+                            raw.as_bytes().to_vec()
+                        };
+                        new_path_info = Some(decoded);
+                        path_info = Some(pi);
+                    }
+                } else if let Some(op) = &orig_path_info
+                    && op.len() > slen
+                {
+                    let pi = &op[op.len() - slen..];
+                    if orig_path_info.as_deref() != Some(pi) {
+                        new_path_info = Some(pi.to_vec());
+                        path_info = Some(String::from_utf8_lossy(pi).into_owned());
+                    }
+                }
+                if let Some(pi) = &new_path_info {
+                    // ORIG_PATH_INFO, then SCRIPT_NAME trimmed of PATH_INFO
+                    if let Some(op) = &orig_path_info {
+                        set(b"ORIG_PATH_INFO", op);
+                        if let Some(sn) = &orig_script_name {
+                            if sn.ends_with(pi.as_slice()) && sn.len() > pi.len() {
+                                if orig_script_name.as_deref() != Some(sn.as_slice()) {
+                                    set(b"ORIG_SCRIPT_NAME", sn);
+                                }
+                                let cut = sn.len() - pi.len();
+                                set(b"SCRIPT_NAME", &sn[..cut]);
+                            } else {
+                                set(b"SCRIPT_NAME", sn);
+                            }
+                        }
+                    } else if apache && let Some(sn) = &orig_script_name {
+                        // Apache cannot set PATH_INFO; it is inside SCRIPT_NAME
+                        if sn.len() > slen && sn.ends_with(pi.as_slice()) {
+                            set(b"ORIG_SCRIPT_NAME", sn);
+                            set(b"SCRIPT_NAME", &sn[..sn.len() - slen]);
+                        }
+                    }
+                    set(b"PATH_INFO", pi);
+                }
+                if orig_script_filename != pt {
+                    set(b"ORIG_SCRIPT_FILENAME", orig_script_filename.as_bytes());
+                }
+                script_path = pt.clone();
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            set(b"ORIG_SCRIPT_FILENAME", orig_script_filename.as_bytes());
+            return out;
+        }
+    }
+    if script_path != orig_script_filename {
+        set(b"SCRIPT_FILENAME", script_path.as_bytes());
+    }
+    // PATH_TRANSLATED = DOCUMENT_ROOT + PATH_INFO
+    if let Some(pi) = &path_info {
+        let root = req
+            .param(b"DOCUMENT_ROOT")
+            .map(|r| {
+                let mut r = r.to_vec();
+                if r.last() == Some(&b'/') {
+                    r.pop();
+                }
+                r
+            })
+            .unwrap_or_default();
+        let mut t = root;
+        t.extend_from_slice(pi.as_bytes());
+        if req.param(b"PATH_TRANSLATED").is_some() {
+            set(
+                b"ORIG_PATH_TRANSLATED",
+                req.param(b"PATH_TRANSLATED").unwrap_or_default(),
+            );
+        }
+        set(b"PATH_TRANSLATED", &t);
+    }
+    // request_uri is SCRIPT_NAME (the redirect_url case is not modelled)
+    if let Some(sn) = req.param(b"SCRIPT_NAME") {
+        set(b"REQUEST_URI", sn);
+    }
+    out
+}
+
+fn cfg_fix_pathinfo(pool: &Pool) -> bool {
+    // cgi.fix_pathinfo defaults to 1 and the pool's php_admin_value can
+    // change it
+    config_bool(pool, "cgi.fix_pathinfo", true)
+}
+
+fn cfg_fcgi_script_path_encoded(pool: &Pool) -> bool {
+    config_bool(pool, "fastcgi.script_path_encoded", true)
+}
+
+/// A boolean ini value from the pool's `php_value`/`php_admin_value`, with the
+/// reference's default when neither sets it.
+fn config_bool(pool: &Pool, key: &str, default: bool) -> bool {
+    let c = pool.cfg();
+    c.php_admin_values
+        .iter()
+        .chain(c.php_values.iter())
+        .rev()
+        .find(|kv| kv.key.eq_ignore_ascii_case(key))
+        .map(|kv| !matches!(kv.value.as_str(), "0" | "off" | "Off" | "no" | "false" | ""))
+        .unwrap_or(default)
+}
+
+/// `is_valid_path`: refuse a path whose `..` segment could escape.
+fn valid_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    let mut i = 0;
+    while let Some(p) = path[i..].find("..") {
+        let at = i + p;
+        let before_ok = at == 0 || b[at - 1] == b'/';
+        let after_ok = at + 2 == b.len() || b[at + 2] == b'/';
+        if before_ok && after_ok {
+            return false;
+        }
+        i = at + 1;
+    }
+    true
 }
 
 fn push_server(server: &mut Vec<(Vec<u8>, Vec<u8>)>, k: &[u8], v: &[u8]) {
@@ -895,6 +1131,8 @@ fn digest_auth(v: Option<&[u8]>) -> Option<Vec<u8>> {
 }
 
 enum Script {
+    /// answered by the status/ping pages
+    Special,
     Found(String),
     NoInput(String),
     Denied,
@@ -921,20 +1159,34 @@ pub fn is_special(cfg: &PoolConfig, req: &FpmRequest) -> bool {
         || cfg.ping_path.as_ref().is_some_and(|s| path == s.as_bytes())
 }
 
+/// Whether a request resolves to a script at all, before the extension and
+/// existence checks: `SCRIPT_FILENAME` (or `PATH_TRANSLATED` when the former
+/// is absent, as CGI falls back) must be present and valid.
+pub fn has_script_name(req: &FpmRequest) -> bool {
+    match req
+        .param(b"SCRIPT_FILENAME")
+        .or_else(|| req.param(b"PATH_TRANSLATED"))
+    {
+        Some(p) => valid_path(&String::from_utf8_lossy(p)),
+        None => false,
+    }
+}
+
 /// `init_request_info`'s SCRIPT_FILENAME resolution plus
 /// `fpm_php_limit_extensions`.
+/// `fpm_php_limit_extensions` plus `php_fopen_primary_script`'s outcome, over
+/// the SCRIPT_FILENAME `init_request_info` already rewrote.
 fn resolve_script(pool: &Pool, cfg: &PoolConfig, req: &FpmRequest) -> Script {
-    let Some(sf) = req.param_str(b"SCRIPT_FILENAME").filter(|s| !s.is_empty()) else {
+    let fixed = init_request_info(pool, req);
+    let sf = fixed
+        .iter()
+        .rev()
+        .find(|(k, _)| k == b"SCRIPT_FILENAME")
+        .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
+        .or_else(|| req.param_str(b"SCRIPT_FILENAME"));
+    let Some(path) = sf.filter(|s| !s.is_empty()) else {
         return Script::NotFound;
     };
-    let mut path = sf;
-    if let Some(pi) = req.param_str(b"PATH_INFO")
-        && !std::path::Path::new(&path).exists()
-        && let Some(rest) = path.strip_suffix(pi.as_str())
-        && !rest.is_empty()
-    {
-        path = rest.to_string();
-    }
     let ext = match std::path::Path::new(&path).extension() {
         Some(e) => format!(".{}", e.to_string_lossy()),
         None => return Script::NoInput(path),

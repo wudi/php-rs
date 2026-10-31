@@ -1013,7 +1013,7 @@ fn post_process(
     }
     let level = g.log_level.unwrap_or(DEFAULT_LOG_LEVEL);
     if g.log_limit < 64 {
-        errors.push(err(format!("log_limit must be greater than {}", 64)));
+        errors.push(err("log_limit must be greater than 512"));
     }
     if g.process_max < 0 {
         errors.push(err("process_max can't be negative"));

@@ -22,7 +22,7 @@ use super::conf::{level, level_name};
 // the modules that log by level name (`worker_log`) share this alias
 pub use super::conf::level as levels;
 
-pub const ZLOG_LIMIT_MIN: i64 = 64;
+pub const ZLOG_LIMIT_MIN: i64 = 512;
 
 /// `[dd-Mon-YYYY HH:MM:SS]` in local time (`zlog_print_time`), with the
 /// microseconds appended at debug level.
