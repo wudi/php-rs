@@ -1367,6 +1367,30 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
             }
             vm.timer.set_hard(nv);
         }
+        // OnUpdateBaseDir (fopen_wrappers.c:74): at runtime a change may only
+        // tighten what is already allowed. The entry keeps the value the ini
+        // scanner saw (ini_get reports it verbatim) while the checks run
+        // against the expanded form, which `open_basedir_expanded` holds.
+        b"open_basedir" => {
+            if startup {
+                vm.open_basedir_expanded = None;
+            } else {
+                if vs.is_empty() {
+                    return Zval::Bool(false);
+                }
+                let mut resolved: Vec<Vec<u8>> = Vec::new();
+                for part in vs.as_bytes().split(|&c| c == b':') {
+                    let Some(r) = crate::builtins::fs::expand_filepath(vm, part, None) else {
+                        return Zval::Bool(false);
+                    };
+                    if crate::builtins::fs::check_open_basedir_ex(vm, &r, false) {
+                        return Zval::Bool(false);
+                    }
+                    resolved.push(r);
+                }
+                vm.open_basedir_expanded = Some(ZStr::new(resolved.join(&b':')));
+            }
+        }
         // OnUpdateGCEnabled (zend.c:122): zend_ini_parse_bool, so "off" and
         // "false" are also off
         b"zend.enable_gc" => {

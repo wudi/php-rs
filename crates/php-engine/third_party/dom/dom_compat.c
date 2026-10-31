@@ -1706,7 +1706,13 @@ void php_dom_shim_pre_insert(xmlNodePtr parent, xmlNodePtr node, xmlNodePtr inse
 
 /* `dom_insert_node_list_cleanup` (ext/dom/parentnode/tree.c): a temporary
  * document fragment built by `dom_zvals_to_single_node` is freed once its
- * children have been spliced elsewhere. A caller-provided node is left alone. */
+ * children have been spliced elsewhere. A caller-provided node is left alone.
+ *
+ * `_private != NULL` means "a live wrapper wraps this node", the same test
+ * php_libxml_node_ptr answers with: a caller-provided node reaches this call
+ * as an object argument, so its wrapper is alive, while the fragment
+ * `dom_zvals_to_single_node` builds never gets one. Rust keeps that identity
+ * in `_private` (see OBJECT_CACHE), so the test still says the right thing. */
 void php_dom_shim_free_temp_fragment(xmlNodePtr node)
 {
 	if (node == NULL || node->type != XML_DOCUMENT_FRAG_NODE || node->_private != NULL) {
@@ -1855,6 +1861,35 @@ int php_dom_shim_set_attribute_ns_legacy(
 void php_dom_shim_init(void)
 {
 	xmlInitParser();
+}
+
+/* The DOM object cache is keyed by `xmlNodePtr` (php_libxml_node_ptr), just as
+ * ext/libxml keys it through `node->_private`. libxml2 recycles a freed node's
+ * address at once, so the last owner of an entry has to drop it here or the
+ * next allocation looks live. The callback gets node storage after the node's
+ * own fields are freed, but - unlike the node types that always go through
+ * xmlFreeNodeInternal - it also fires for a document freed by xmlFreeDoc
+ * (xmlFreeDocInternal), which is why the hook lives on libxml2's deregister
+ * path and not in our own free wrappers. Must be the only user of
+ * xmlDeregisterNodeDefault. */
+typedef void (*php_dom_shim_node_free_cb)(xmlNodePtr node);
+static xmlDeregisterNodeFunc php_dom_shim_dereg_prev = NULL;
+static php_dom_shim_node_free_cb php_dom_shim_dereg_cb = NULL;
+
+static void php_dom_shim_deregister_node(xmlNodePtr node)
+{
+	if (php_dom_shim_dereg_cb != NULL) {
+		php_dom_shim_dereg_cb(node);
+	}
+	if (php_dom_shim_dereg_prev != NULL) {
+		php_dom_shim_dereg_prev(node);
+	}
+}
+
+void php_dom_shim_set_deregister_hook(php_dom_shim_node_free_cb cb)
+{
+	php_dom_shim_dereg_cb = cb;
+	php_dom_shim_dereg_prev = xmlDeregisterNodeDefault(php_dom_shim_deregister_node);
 }
 
 /* Is this namespace the XHTML namespace? (`php_dom_ns_is_html_and_document_is_html`) */

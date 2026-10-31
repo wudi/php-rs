@@ -287,11 +287,7 @@ fn parse_tree(
             } else {
                 start.min(src.len())
             };
-            let mut line = 1 + src[..line_at].iter().filter(|&&b| b == b'\n').count() as u32;
-            if at_eof && src.ends_with(b"\n") {
-                line -= 1;
-                line = line.max(1);
-            }
+            let line = 1 + src[..line_at].iter().filter(|&&b| b == b'\n').count() as u32;
             let name = tok
                 .and_then(|t| ids.iter().find(|(_, v)| **v == t).map(|(k, _)| k.clone()))
                 .unwrap_or_default();

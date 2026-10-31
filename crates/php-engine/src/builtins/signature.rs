@@ -5,8 +5,110 @@ use crate::func::{Func, ParamInfo};
 use crate::types::{TypeClass, TypeDecl, mask};
 use crate::vm::Vm;
 
+/// An unbound `self` in a signature (a trait's method, an unbound closure)
+/// is resolved against the scope the check runs in (`fixup_trait_scope`).
+fn resolve_self(t: &TypeDecl, scope: Option<u32>) -> TypeDecl {
+    let Some(s) = scope else { return t.clone() };
+    if !t
+        .classes
+        .iter()
+        .any(|c| matches!(c, TypeClass::Name(n) if n.eq_ignore_ascii_case(b"self")))
+    {
+        return t.clone();
+    }
+    let ce = crate::class::class_by_id(s);
+    let mut out = t.clone();
+    for c in &mut out.classes {
+        if let TypeClass::Name(n) = c
+            && n.eq_ignore_ascii_case(b"self")
+        {
+            *n = ce.name.clone();
+        }
+    }
+    out
+}
+
+/// `zend_class_implements_interface`-style walk. A class mid-link is
+/// registered with only its direct interfaces, so the transitive ones must be
+/// looked up on the interface entries themselves.
+fn is_subclass_of(ce: &std::rc::Rc<crate::class::ClassEntry>, lc: &[u8]) -> bool {
+    if ce.is_subclass_of_name(lc) {
+        return true;
+    }
+    let mut stack: Vec<std::rc::Rc<crate::class::ClassEntry>> = ce.interfaces.clone();
+    let mut seen: Vec<u32> = Vec::new();
+    while let Some(i) = stack.pop() {
+        if seen.contains(&i.id) {
+            continue;
+        }
+        seen.push(i.id);
+        if i.lcname.as_bytes() == lc {
+            return true;
+        }
+        stack.extend(i.interfaces.iter().cloned());
+    }
+    false
+}
+
 fn class_name_of(vm: &mut Vm, n: &[u8]) -> Option<std::rc::Rc<crate::class::ClassEntry>> {
     vm.find_class_noload(n)
+}
+
+/// `zend_do_perform_implementation_check` reports INHERITANCE_UNRESOLVED when a
+/// class named in a signature cannot be loaded: the comparison needs its
+/// ancestry, so the result is deferred (`perform_delayable_implementation_check`).
+fn unresolved(vm: &mut Vm, t: &TypeDecl, scope: Option<u32>) -> bool {
+    let t = resolve_self(t, scope);
+    t.classes.iter().any(|c| match c {
+        TypeClass::Name(n) => {
+            !n.eq_ignore_ascii_case(b"self")
+                && !n.eq_ignore_ascii_case(b"parent")
+                && !n.eq_ignore_ascii_case(b"static")
+                // `zend_do_perform_implementation_check` loads the class
+                // (running autoloaders) before giving up on it
+                && vm.find_class(n).is_none()
+        }
+        TypeClass::Inter(_) => false,
+    })
+}
+
+/// The class an `Unresolved` check could not load, child signature first.
+pub fn unresolved_name(
+    vm: &mut Vm,
+    c: &Func,
+    c_scope: Option<u32>,
+    p: &Func,
+    p_scope: Option<u32>,
+) -> Option<String> {
+    let c_scope = fixup_scope(c, c_scope);
+    let p_scope = fixup_scope(p, p_scope);
+    let ty = c
+        .params
+        .iter()
+        .map(|x| &x.ty)
+        .chain(std::iter::once(&c.ret_type))
+        .chain(p.params.iter().map(|x| &x.ty))
+        .chain(std::iter::once(&p.ret_type));
+    for (i, t) in ty.enumerate() {
+        let Some(t) = t else { continue };
+        let scope = if i < c.params.len() + 1 {
+            c_scope
+        } else {
+            p_scope
+        };
+        let t = resolve_self(t, scope);
+        for cl in &t.classes {
+            if let TypeClass::Name(n) = cl
+                && !n.eq_ignore_ascii_case(b"self")
+                && !n.eq_ignore_ascii_case(b"parent")
+                && !n.eq_ignore_ascii_case(b"static")
+                && class_name_of(vm, n).is_none()
+            {
+                return Some(n.to_string_lossy());
+            }
+        }
+    }
+    None
 }
 
 /// Is every value of type `a` also of type `b`? (best effort, unknown
@@ -24,6 +126,8 @@ fn subtype(
     if a.is_mixed() {
         return false;
     }
+    let a = &resolve_self(a, scope_a);
+    let b = &resolve_self(b, scope_b);
     let bm = b.mask;
     let am = a.mask;
     // scalar bits
@@ -38,9 +142,28 @@ fn subtype(
     if am & mask::NEVER != 0 {
         return true;
     }
+
     if am & scalar & !bm != 0 {
         // int is not a subtype of float for LSP
         return false;
+    }
+    if bm & mask::STATIC != 0 && bm & !(mask::STATIC | mask::NULL) == 0 && b.classes.is_empty() {
+        // a `static` return type accepts whatever class the child names, as
+        // long as it is the child's own scope or a subclass of it
+        if am & mask::STATIC != 0 {
+            return true;
+        }
+        return match scope_a {
+            Some(p) => {
+                let pe = crate::class::class_by_id(p);
+                !a.classes.is_empty()
+                    && a.classes.iter().all(|c| match c {
+                        TypeClass::Name(n) => pe.is_subclass_of_name(&n.to_ascii_lowercase()),
+                        TypeClass::Inter(_) => false,
+                    })
+            }
+            None => false,
+        };
     }
     if am & mask::ITERABLE != 0 && bm & (mask::ITERABLE) == 0 {
         // iterable = Traversable|array
@@ -63,12 +186,11 @@ fn subtype(
         let ok = scope_a.is_some_and(|s| {
             let ce = crate::class::class_by_id(s);
             b.classes.iter().any(|c| matches!(c, TypeClass::Name(n) if ce.is_subclass_of_name(&n.to_ascii_lowercase())))
-        });
+        }) || bm & mask::STATIC != 0;
         if !ok {
             return false;
         }
     }
-    let _ = scope_b;
     for c in &a.classes {
         let ok = match c {
             TypeClass::Name(n) => {
@@ -83,22 +205,34 @@ fn subtype(
                                 return true;
                             }
                             match &ace {
-                                Some(ce) => ce.is_subclass_of_name(&bn.to_ascii_lowercase()),
+                                Some(ce) => is_subclass_of(&ce, &bn.to_ascii_lowercase()),
                                 None => false,
                             }
                         }
                         TypeClass::Inter(ns) => ns.iter().all(|x| {
                             x.eq_ignore_ascii_case(n)
-                                || ace.as_ref().is_some_and(|ce| {
-                                    ce.is_subclass_of_name(&x.to_ascii_lowercase())
-                                })
+                                || ace
+                                    .as_ref()
+                                    .is_some_and(|ce| is_subclass_of(ce, &x.to_ascii_lowercase()))
                         }),
                     }) || (bm & mask::ITERABLE != 0
                         && ace
                             .as_ref()
                             .is_some_and(|ce| ce.is_subclass_of_name(b"traversable")))
                         || (bm & mask::CALLABLE != 0 && lc.as_bytes() == b"closure")
-                        || (bm & mask::STATIC != 0 && false)
+                        || (bm & mask::STATIC != 0 && {
+                            // a class in a `static|X` union covers `static`
+                            scope_a.is_some_and(|s| {
+                                let se = crate::class::class_by_id(s);
+                                se.is_subclass_of_name(&lc)
+                                    || b.classes.iter().any(|bc| match bc {
+                                        TypeClass::Name(bn) => {
+                                            se.is_subclass_of_name(&bn.to_ascii_lowercase())
+                                        }
+                                        TypeClass::Inter(_) => false,
+                                    })
+                            })
+                        })
                 }
             }
             TypeClass::Inter(ns) => {
@@ -106,9 +240,8 @@ fn subtype(
                     || b.classes.iter().any(|bc| match bc {
                         TypeClass::Name(bn) => ns.iter().any(|n| {
                             n.eq_ignore_ascii_case(bn)
-                                || class_name_of(vm, n).is_some_and(|ce| {
-                                    ce.is_subclass_of_name(&bn.to_ascii_lowercase())
-                                })
+                                || class_name_of(vm, n)
+                                    .is_some_and(|ce| is_subclass_of(&ce, &bn.to_ascii_lowercase()))
                         }),
                         TypeClass::Inter(bns) => bns
                             .iter()
@@ -127,14 +260,39 @@ fn subtype(
 #[derive(Clone, Copy, PartialEq)]
 pub enum Compat {
     Ok,
+    /// A class named in either signature is not loaded yet
+    /// (`INHERITANCE_UNRESOLVED`): the check waits until it is.
+    Unresolved,
     /// Only a tentative (internal) return type is missing or incompatible:
     /// this deprecates instead of failing.
     Warning,
     Error,
 }
 
+/// `fixup_trait_scope`: `self` in a trait's signature is the using class.
+fn fixup_scope(f: &Func, scope: Option<u32>) -> Option<u32> {
+    match scope {
+        Some(s) if crate::class::class_by_id(s).is_trait() => f.scope,
+        _ => scope,
+    }
+}
+
 /// Child method `c` compatible with parent prototype `p`?
 pub fn compatible(vm: &mut Vm, c: &Func, p: &Func) -> Compat {
+    compatible_scoped(vm, c, c.scope, p, p.scope)
+}
+
+/// Child method `c` compatible with parent prototype `p`, with the scopes the
+/// inheritance check resolves `self`/`parent` against.
+pub fn compatible_scoped(
+    vm: &mut Vm,
+    c: &Func,
+    c_scope: Option<u32>,
+    p: &Func,
+    p_scope: Option<u32>,
+) -> Compat {
+    let c_scope = fixup_scope(c, c_scope);
+    let p_scope = fixup_scope(p, p_scope);
     if c.required > p.required {
         return Compat::Error;
     }
@@ -180,7 +338,14 @@ pub fn compatible(vm: &mut Vm, c: &Func, p: &Func) -> Compat {
                 }
             }
             (Some(ct), Some(pt)) => {
-                if !subtype(vm, pt, ct, p.scope, c.scope) {
+                if !subtype(vm, pt, ct, p_scope, c_scope) {
+                    if unresolved(vm, pt, p_scope) || unresolved(vm, ct, c_scope) {
+                        // the probe above autoloaded them; compare again
+                        if subtype(vm, pt, ct, p_scope, c_scope) {
+                            continue;
+                        }
+                        return Compat::Unresolved;
+                    }
                     return Compat::Error;
                 }
             }
@@ -198,7 +363,14 @@ pub fn compatible(vm: &mut Vm, c: &Func, p: &Func) -> Compat {
                 };
             }
             Some(ct) => {
-                if !subtype(vm, ct, pt, c.scope, p.scope) {
+                if !subtype(vm, ct, pt, c_scope, p_scope)
+                    && (unresolved(vm, ct, c_scope) || unresolved(vm, pt, p_scope))
+                {
+                    if !subtype(vm, ct, pt, c_scope, p_scope) {
+                        return Compat::Unresolved;
+                    }
+                }
+                if !subtype(vm, ct, pt, c_scope, p_scope) {
                     return if tentative {
                         Compat::Warning
                     } else {
@@ -212,19 +384,38 @@ pub fn compatible(vm: &mut Vm, c: &Func, p: &Func) -> Compat {
 }
 
 fn type_text(t: &TypeDecl, scope: Option<u32>) -> String {
-    let sc = scope.map(crate::class::class_by_id);
+    let _ = scope;
+    t.to_string_resolved(None, None, None, true)
+}
+
+/// `zend_get_function_declaration`: `self`/`parent` resolved against the
+/// declaring class, as the inheritance checks report them.
+pub fn declaration_resolved(f: &Func) -> String {
+    declaration_for_scope(f, f.scope)
+}
+
+/// The same, with an explicit scope for a trait's `self`/`parent`.
+pub fn declaration_for_scope(f: &Func, scope: Option<u32>) -> String {
+    let sc = fixup_scope(f, scope).map(crate::class::class_by_id);
     let sn = sc.as_ref().map(|s| s.name.to_vec());
     let pn = sc
         .as_ref()
         .and_then(|s| s.parent.as_ref())
         .map(|p| p.name.to_vec());
-    let _ = (&sn, &pn);
-    t.to_string_resolved(None, None, None, true)
+    let text = |t: &TypeDecl| t.to_string_resolved(sn.as_deref(), pn.as_deref(), None, true);
+    declaration_with(f, &text)
 }
 
 /// `zend_get_function_declaration`.
 pub fn declaration(_vm: &mut Vm, f: &Func) -> String {
+    declaration_with(f, &|t| type_text(t, f.scope))
+}
+
+fn declaration_with(f: &Func, text: &dyn Fn(&TypeDecl) -> String) -> String {
     let mut s = String::new();
+    if f.returns_ref() {
+        s.push_str("& ");
+    }
     if let Some(id) = f.scope {
         s.push_str(&crate::class::class_by_id(id).name.c_str());
         s.push_str("::");
@@ -236,7 +427,7 @@ pub fn declaration(_vm: &mut Vm, f: &Func) -> String {
             s.push_str(", ");
         }
         if let Some(t) = &p.ty {
-            s.push_str(&type_text(t, f.scope));
+            s.push_str(&text(t));
             s.push(' ');
         }
         if p.by_ref {
@@ -267,7 +458,7 @@ pub fn declaration(_vm: &mut Vm, f: &Func) -> String {
     s.push(')');
     if let Some(t) = &f.ret_type {
         s.push_str(": ");
-        s.push_str(&type_text(t, f.scope));
+        s.push_str(&text(t));
     }
     s
 }

@@ -981,7 +981,15 @@ impl<'e> Compiler<'e> {
                 promoted_out,
                 class_name.as_ref(),
             )?;
-            let ret = self.compile_return_type(return_type, by_ref, &display_name, line)?;
+            let mut ret = self.compile_return_type(return_type, by_ref, &display_name, line)?;
+            // zend_compile_params' fallback_return_type: an untyped __toString
+            // method is compiled as `: string`, so its returns are verified
+            if ret.is_none()
+                && kind == FnKind::Method
+                && name.as_bytes().eq_ignore_ascii_case(b"__tostring")
+            {
+                ret = Some(TypeDecl::simple(mask::STRING));
+            }
             if let Some(rt) = &ret {
                 if self.cur().is_generator {
                     let ok = rt.is_mixed()
@@ -2438,6 +2446,7 @@ impl<'e> Compiler<'e> {
                 Member::UseTrait {
                     traits: ts,
                     adaptations,
+                    line: use_line,
                 } => {
                     if c.kind == ClassKind::Interface {
                         return err(
@@ -2445,11 +2454,22 @@ impl<'e> Compiler<'e> {
                                 "Cannot use traits inside of interfaces. {} is used in {cn}",
                                 String::from_utf8_lossy(&ts[0].text)
                             ),
-                            self.line,
+                            *use_line,
                         );
                     }
                     for t in ts {
-                        traits.push(self.resolve_class_name(t, self.line)?);
+                        if let NameKind::Unqualified = t.kind
+                            && Self::is_special_class(&t.text.to_ascii_lowercase())
+                        {
+                            return err(
+                                format!(
+                                    "Cannot use \"{}\" as trait name, as it is reserved",
+                                    String::from_utf8_lossy(&t.text)
+                                ),
+                                *use_line,
+                            );
+                        }
+                        traits.push(self.resolve_class_name(t, *use_line)?);
                     }
                     for a in adaptations {
                         match a {
@@ -2458,10 +2478,25 @@ impl<'e> Compiler<'e> {
                                 method,
                                 instead_of,
                             } => {
-                                let tn = self.resolve_class_name(trait_name, self.line)?;
+                                // `zend_resolve_const_class_name_reference`:
+                                // self/parent/static are not trait names
+                                for n in std::iter::once(trait_name).chain(instead_of.iter()) {
+                                    if let NameKind::Unqualified = n.kind
+                                        && Self::is_special_class(&n.text.to_ascii_lowercase())
+                                    {
+                                        return err(
+                                            format!(
+                                                "Cannot use \"{}\" as trait name, as it is reserved",
+                                                String::from_utf8_lossy(&n.text)
+                                            ),
+                                            *use_line,
+                                        );
+                                    }
+                                }
+                                let tn = self.resolve_class_name(trait_name, *use_line)?;
                                 let mut io = Vec::new();
                                 for x in instead_of {
-                                    io.push(self.resolve_class_name(x, self.line)?);
+                                    io.push(self.resolve_class_name(x, *use_line)?);
                                 }
                                 rules.push(TraitRule::Precedence {
                                     trait_name: tn,
@@ -2475,22 +2510,34 @@ impl<'e> Compiler<'e> {
                                 modifiers,
                                 alias,
                             } => {
+                                if let Some(t) = trait_name
+                                    && let NameKind::Unqualified = t.kind
+                                    && Self::is_special_class(&t.text.to_ascii_lowercase())
+                                {
+                                    return err(
+                                        format!(
+                                            "Cannot use \"{}\" as trait name, as it is reserved",
+                                            String::from_utf8_lossy(&t.text)
+                                        ),
+                                        *use_line,
+                                    );
+                                }
                                 let tn = match trait_name {
-                                    Some(t) => Some(self.resolve_class_name(t, self.line)?),
+                                    Some(t) => Some(self.resolve_class_name(t, *use_line)?),
                                     None => None,
                                 };
                                 check_modifiers(modifiers)?;
                                 let fl = modifiers_to_flags(modifiers);
                                 if fl & acc::STATIC != 0 {
                                     return err(
-                                        "Cannot use 'static' as method modifier",
-                                        self.line,
+                                        "Cannot use \"static\" as method modifier in trait alias",
+                                        *use_line,
                                     );
                                 }
                                 if fl & acc::ABSTRACT != 0 {
                                     return err(
-                                        "Cannot use 'abstract' as method modifier",
-                                        self.line,
+                                        "Cannot use \"abstract\" as method modifier in trait alias",
+                                        *use_line,
                                     );
                                 }
                                 if fl & acc::FINAL != 0 && false {

@@ -78,11 +78,17 @@ pub(crate) fn check_open_basedir(vm: &mut Vm, path: &[u8]) -> bool {
 /// The warning `check_open_basedir` would emit, without emitting it (PDO
 /// chains it as the previous exception of the driver's own error).
 pub(crate) fn open_basedir_violation(vm: &mut Vm, path: &[u8]) -> Option<String> {
-    let bd = vm
-        .ini
-        .get(ZStr::from("open_basedir").as_bytes())
-        .map(|s| s.as_bytes().to_vec())
-        .filter(|v| !v.is_empty())?;
+    // `PG(open_basedir)`: a runtime ini_set() leaves the expanded form behind
+    // (fopen_wrappers.c:74), the ini entry only holds what was written
+    let expanded = vm.open_basedir_expanded.clone();
+    let bd = match expanded {
+        Some(v) if !v.is_empty() => v.to_vec(),
+        _ => vm
+            .ini
+            .get(ZStr::from("open_basedir").as_bytes())
+            .map(|s| s.as_bytes().to_vec())
+            .filter(|v| !v.is_empty())?,
+    };
     const MAXPATHLEN: usize = 1024;
     if path.len() > MAXPATHLEN - 1 {
         return Some(format!(

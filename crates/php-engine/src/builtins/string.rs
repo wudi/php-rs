@@ -1855,7 +1855,9 @@ pub(crate) fn handle_post_multipart(
         } else if let Some(v) = value.strip_suffix(b"\n") {
             value = v;
         }
-        rest = &rest[next..];
+        // step over the delimiter itself: the loop head then sees either the
+        // closing "--" or the CRLF before the next part's headers
+        rest = rest.get(next + delim.len()..).unwrap_or(&[]);
 
         let mut name: Option<Vec<u8>> = None;
         let mut filename: Option<Vec<u8>> = None;
@@ -1891,11 +1893,19 @@ pub(crate) fn handle_post_multipart(
             register_variable(post, &name, &Zval::Str(ZStr::new(value.to_vec())), 0);
             continue;
         };
-        // a file part: write the bytes out, then build the $_FILES entry
-        let (tmp_name, error) = match write_upload(&filename, value) {
-            Some(p) => (p, 0),
-            None => (Vec::new(), 6),
+        // a file part: write the bytes out, then build the $_FILES entry; an
+        // empty filename is PHP_UPLOAD_ERROR_D (rfc1867.c:1092), no tmp file
+        let cancelled = filename.is_empty();
+        let (tmp_name, error) = if cancelled {
+            (Vec::new(), 4)
+        } else {
+            match write_upload(&filename, value) {
+                Some(p) => (p, 0),
+                None => (Vec::new(), 6),
+            }
         };
+        let ctype = if cancelled { None } else { ctype };
+        let size = if cancelled { 0 } else { value.len() as i64 };
         let full_path = filename.clone();
         // php_ap_basename: everything after the last slash
         let base = filename
@@ -1912,7 +1922,7 @@ pub(crate) fn handle_post_multipart(
             entry.set(Key::from_bytes(k), Zval::Str(ZStr::new(v)));
         }
         entry.set(Key::from_bytes(b"error"), Zval::Long(error));
-        entry.set(Key::from_bytes(b"size"), Zval::Long(value.len() as i64));
+        entry.set(Key::from_bytes(b"size"), Zval::Long(size));
         register_variable(files, &name, &Zval::arr(entry), 0);
     }
 }

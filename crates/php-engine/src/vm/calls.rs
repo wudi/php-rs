@@ -1237,7 +1237,15 @@ impl Vm {
                 }
                 // drop the internal frame in place (the handler left it on
                 // top): popping it copies the whole frame out first
+                let ctor = self.frames[idx]
+                    .this
+                    .clone()
+                    .filter(|_| self.frames[idx].ctor_this.is_some());
+                let ctor_args = self.frames[idx].args.clone();
                 self.frames.truncate(idx);
+                if let Some(o) = ctor {
+                    self.assign_promoted_params(&o, &func, &ctor_args);
+                }
                 if crate::object::dtors_pending() {
                     self.run_dtors_safe();
                 }
@@ -1268,6 +1276,20 @@ impl Vm {
                 ));
                 None
             }
+        }
+    }
+
+    /// `zend_verify_constructor`'s promoted-parameter assignments for an
+    /// internal constructor (whose body lives in Rust, so it never ran the
+    /// compiled `$this->prop = $param` sequence).
+    fn assign_promoted_params(&mut self, o: &ZObj, f: &Rc<Func>, args: &[Zval]) {
+        for (i, p) in f.params.iter().enumerate() {
+            if p.promoted == 0 {
+                continue;
+            }
+            let Some(v) = args.get(i) else { continue };
+            let scope = f.scope.map(crate::class::class_by_id);
+            self.write_property_scoped(o, &p.name, v.clone(), scope.as_ref(), false);
         }
     }
 
