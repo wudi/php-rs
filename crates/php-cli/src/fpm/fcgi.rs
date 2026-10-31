@@ -125,10 +125,9 @@ pub fn write_stream(
     }
 }
 
-/// The `BEGIN_REQUEST` body.
+/// The `BEGIN_REQUEST` body: roleB1 roleB0 flags reserved[5].
 pub fn begin_request_body(role: u16, flags: u8) -> Vec<u8> {
-    let mut b = vec![0, 0];
-    b.extend_from_slice(&role.to_be_bytes());
+    let mut b = role.to_be_bytes().to_vec();
     b.push(flags);
     b.extend_from_slice(&[0; 5]);
     b
