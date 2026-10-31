@@ -415,7 +415,7 @@ fn ser_object(vm: &mut Vm, buf: &mut Vec<u8>, o: &ZObj, st: &RefCell<SerState>) 
             // zend_get_properties_for(ZEND_PROP_PURPOSE_SERIALIZE) runs after
             // __sleep(), which may itself have initialized the object
             let resolved;
-            let o = if crate::builtins::lazy::is_lazy(o)
+            let o = if crate::builtins::lazy::must_init(o)
                 && !crate::builtins::lazy::skip_on_serialize(o)
             {
                 match crate::builtins::lazy::init_lazy(vm, o) {
@@ -426,7 +426,9 @@ fn ser_object(vm: &mut Vm, buf: &mut Vec<u8>, o: &ZObj, st: &RefCell<SerState>) 
                     None => return,
                 }
             } else {
-                o
+                // `zend_get_properties_no_lazy_init`: an initialized proxy
+                // still reports its real instance's table
+                &crate::builtins::lazy::unwrap_instance(o.clone())
             };
             let Some(props) = sleep_props(vm, o, &names) else {
                 return;
@@ -441,13 +443,18 @@ fn ser_object(vm: &mut Vm, buf: &mut Vec<u8>, o: &ZObj, st: &RefCell<SerState>) 
     // zend_std_get_properties(): an initialized proxy reports its instance's
     // table; otherwise initialize unless SKIP_INITIALIZATION_ON_SERIALIZE
     let resolved;
-    let o = if crate::builtins::lazy::must_init(o) && !crate::builtins::lazy::skip_on_serialize(o) {
-        match crate::builtins::lazy::init_lazy(vm, o) {
-            Some(inst) => {
-                resolved = inst;
-                &resolved
+    let o = if crate::builtins::lazy::must_init(o) {
+        if crate::builtins::lazy::skip_on_serialize(o) {
+            resolved = crate::builtins::lazy::unwrap_instance(o.clone());
+            &resolved
+        } else {
+            match crate::builtins::lazy::init_lazy(vm, o) {
+                Some(inst) => {
+                    resolved = inst;
+                    &resolved
+                }
+                None => return,
             }
-            None => return,
         }
     } else {
         o
