@@ -6,90 +6,170 @@ failures is unfinished; the last few failures are usually where the real bugs ar
 
 Counts below are the number of `.phpt` files under `ext/<name>/tests` in
 `/Users/eagle/Sourcecode/php-src`, and `pass/fail` is what php-rs measures today.
-Re-measure before planning off a number — they go stale every merge.
+Re-measure before planning off a number — they go stale every merge. A row with
+`—` has **not** been measured since the last merge; a missing number is honest, a
+stale one is not.
 
 ```bash
 REF_PHP=/opt/homebrew/bin/php python3 -I scripts/phpt.py -j 12 -t 60 \
   /Users/eagle/Sourcecode/php-src/ext/<name>/tests      # absolute path, always
 ```
 
+Use `-j 4` when other agents are running suites on this machine. A starved harness
+reports false timeouts (`iso8859_encodings.phpt` needs ~25 s of real CPU).
+
+## Whole-corpus baseline (2026-10-31, master `19d654af`)
+
+Measured once, in this session, with
+
+```bash
+CARGO_TARGET_DIR=$PWD/_t cargo build --release
+PHP_RS=$PWD/_t/release/php-rs REF_PHP=/opt/homebrew/bin/php \
+  python3 -I scripts/phpt.py -j 4 -t 60 -o failures.txt /Users/eagle/Sourcecode/php-src
+```
+
+**22,424 tests: 14,998 passed / 2,796 failed / 3,728 skipped / 902 stale** (24 min).
+Every number in this file comes from that run or from a per-suite run of the same
+binary in this session, unless the row says otherwise.
+
+Of the 2,796 failures: 817 are in **extensions we do not implement at all** (soap 584,
+ffi 86, ldap 57, tidy 48, dba 34, snmp 5, odbc 3 — a missing extension is a failure, not
+a skip, because the reference has it), 533 are in the five libxml-tree extensions that
+merged this week, 256 in the other three merged extensions (phar 199, mysqli 55, intl 2),
+and the remaining **1,190 are the real bug list** inside modules that are supposed to
+work. Lead rows:
+
+| suite | failures | note |
+|---|---|---|
+| `ext/soap` | 584 | not implemented; needs WSDL on top of the merged tree layer |
+| `ext/dom` + `ext/simplexml` + `ext/xmlreader` + `ext/xmlwriter` + `ext/xsl` | 533 | tree layer merged; dom is 528 of them (see "`dom` — what is left") |
+| `ext/ffi`, `ext/ldap`, `ext/tidy`, `ext/dba`, `ext/snmp`, `ext/odbc` | 233 | P2, one dylib each |
+| `ext/phar` | 199 | merged; see "`phar` — what is left" |
+| `ext/mysqli` | 55 | merged; libmysqlclient shim, not mysqlnd — 416 skips are connection-gated |
+| `ext/intl` | 2 | ICU 78; nearly done (446 passed) |
+| `sapi/fpm`, `sapi/phpdbg`, `sapi/cgi` | 0 | all skip — see the `sapi/fpm` item, it moved in scope |
+
+**The failures inside extensions we DO implement** are the real bug list, in
+priority order (all four columns measured in the same run):
+
+| suite | pass | fail | skip | stale |
+|---|---|---|---|---|
+| `Zend/tests` | 4172 | 599 | 126 | 514 |
+| `ext/standard` | 3147 | 172 | 519 | 54 |
+| `ext/curl` | 88 | 71 | 18 | 5 |
+| `ext/tokenizer` | 0 | 52 | 0 | 2 |
+| `ext/session` | 200 | 40 | 22 | 11 |
+| `ext/openssl` | 186 | 37 | 12 | 2 |
+| `tests/security` | 1 | 32 | 3 | 15 |
+| `sapi/cli` | 71 | 28 | 15 | 4 |
+| `ext/opcache` | 283 | 21 | 678 | 9 |
+| `tests/output` | 54 | 16 | 20 | 5 |
+| `ext/spl` | 776 | 14 | 2 | 9 |
+| `ext/ctype` | 35 | 13 | 1 | 0 |
+| `ext/date` | 669 | 11 | 12 | 14 |
+| `tests/classes` | 248 | 10 | 0 | 25 |
+| `ext/sockets`, `ext/mbstring` | 66, 405 | 10 each | 43, 9 | 1, 24 |
+| also failing (failure counts): `ext/hash` 8, `tests/basic` 7, `ext/reflection` 5, `ext/pcntl` 5, `ext/iconv` 5, `tests/lang` 3, `ext/posix` 3, `ext/pcre` 3, `ext/sodium` 3, `ext/libxml` 2, `ext/random` 2, `ext/zip` 1, `ext/sqlite3` 1, `ext/gettext` 1, `ext/filter` 1, `ext/pdo_odbc` 1, `ext/sysvsem` 1, `ext/sysvshm` 1, `tests/func` 1 | | | | |
+
+`Zend/tests` at 599 failures is the highest-leverage number on this page: every
+fix there also lifts the rest of the corpus. Its biggest clusters, measured:
+`property_hooks` 45, `type_declarations` 40, `generators` 30, `heredoc_nowdoc` 27,
+`fibers` 27, `magic_methods` 21, `closures` 20, `lazy_objects` 19.
+
+`ext/standard`'s 172 split as: `tests/file` 36, `tests/http` 36, `tests/array` 19,
+`tests/general_functions` 15, `tests/streams` 15, `tests/filters` 10, `tests/image` 9,
+`tests/misc` 9, `tests/strings` 6, `tests/network` 5, `tests/serialize` 5, the rest 7.
+A second full run of this suite reported 173 failures instead of 172. Six tests
+differed between the two runs and **all six pass when run alone**, so ~3% of this
+suite's failures are load flakes — re-run a single test serially before believing
+it. Two shapes recur and are worth fixing once:
+- **errno text on a direct `include`/`fopen` of a directory**: the reference says
+  `Inappropriate ioctl for device`, ours `No such file or directory`
+  (`file/bug35740.phpt`).
+- **http tests compare `resource(N)` ids** (ours allocates fewer resources before
+  the stream), which is a resource-table accounting gap, not an HTTP bug
+  (`http/bug38802.phpt`).
+
 ## P0 — infrastructure, do before the next wave
 
 These are cheaper than the extensions they unblock, and several are prerequisites
 for more than one extension.
 
-1. **`Zend/tests` is the largest oracle we have — 5331 core-language tests**:
-   - First measurement (2026-10-28): 3429 passed / 1232 failed / 120 skipped / 549 stale.
-   - Batch 1 (weakrefs, get_class_vars, clone typecheck, gc frame scan, fibers limit): 3510 passed / 1159 failed.
-   - Batch 2 (readonly & asymmetric visibility, typed property inc/dec & compound assign, anonymous class names/methods, float NAN coercion, AST exit format, const redefinition warning text): **3608 passed / 1061 failed / 120 skipped / 542 stale** (+179 passed / -171 failed overall).
-   - Batch 3 (weakrefs, `tests/lang` root causes, PDO drivers, `phpinfo`, `max_execution_time`): **3648 passed / 1045 failed / 126 skipped / 593 stale** as of `8b3e905`. Treat this as the number to beat; a drop means a regression.
-   - Batch 4 (implicit non-void returns and their line, closure `__invoke`
-     callables, `ZEND_ATTRIBUTE_FLAGS`, `Generator::getReturn()` before the
-     first resume, assign-by-reference to overloaded/hooked properties,
-     `get_class()` deprecation, by-ref generator iteration and yield checks,
-     `callable_name` for closures, NaN vs an array, `#[\Deprecated]` traits,
-     magic-method visibility warning, `(void)` suppressing `#[\NoDiscard]`,
-     constant expressions reading a property of a non-object, trait abstract
-     requirements, `gc_enable()`/`gc_disable()` and `class_alias()` naming):
-     **3685 passed / 1015 failed / 126 skipped / 585 stale** at base `44808e8`,
-     then **3734 passed / 964 failed** at `0a72e9a` (−51 failures, +49 passed).
-   - Remaining major clusters: lazy objects (~225 tests), parser error lookahead
-     tokens (~69, owned by the parser agent), property hooks (~46),
-     `type_declarations` (~46), flexible heredoc indentation (~29),
-     fibers/generators GC cycle teardown (~28).
-   - Deferred from batch 4, with what blocks each:
-     - **flexible heredoc indentation errors** (~29): the scanner accepts bodies
+1. **`Zend/tests` is the largest oracle we have — 5411 core-language tests.**
+   Measured today on master `19d654af`: **4172 passed / 599 failed / 126 skipped /
+   514 stale**. That is the number to beat; a drop means a regression.
+   - Remaining major clusters: `property_hooks` (45), `type_declarations` (40),
+     `generators` (30), `heredoc_nowdoc` (27), `fibers` (27), `magic_methods` (21),
+     `closures` (20), `lazy_objects` (19), `type_coercion` (12), `offsets` (11),
+     `list` (11), `gc` (9).
+   - Deferred, with what blocks each:
+     - **flexible heredoc indentation errors** (~27): the scanner accepts bodies
        the reference rejects with `Invalid body indentation level (expecting an
        indentation level of at least N)` / `Invalid indentation - tabs and spaces
        cannot be mixed`. Needs the scanner to track the closing marker's
-       indentation incrementally; it lives in `crates/php-lexer/`, which another
-       agent owns.
-     - **lazy objects** (~225): `ReflectionClass::newLazyGhost`/`newLazyProxy`/
-       `resetAsLazyGhost` — a whole subsystem (`zend_lazy_objects.c`:
-       initialization ordering, proxy forwarding, property hooks on lazy
-       objects), not a patch.
-     - **fibers/generators GC cycle teardown** (~28): the reference frees a
-       suspended generator's frame during cycle collection and runs its
-       `finally` blocks there; ours leaks or reorders them. Needs the cycle
-       collector to own generator frames.
-   Two blockers found while measuring, both worth fixing before anyone re-runs it:
+       indentation incrementally; it lives in `crates/php-lexer/`.
+     - **lazy objects** (19 still failing): the core and the reflection API
+       merged, with per-slot gating, proxy forwarding, `reset`, serialization and
+       the debug tables done. What is left is per-behaviour diffs.
+     - **fibers/generators GC cycle teardown** (fibers 27 + generators 30): the
+       reference frees a suspended generator's frame during cycle collection and
+       runs its `finally` blocks there; ours leaks or reorders them. Needs the
+       cycle collector to own generator frames.
+   Two blockers found while measuring, both still worth knowing before anyone
+   re-runs it:
    - `Zend/tests/arginfo_zpp_mismatch.phpt` calls every internal function as
-     `f(null, null)`, and our `chmod(null, null)` chmods the *cwd* to mode 000 —
-     it left the suite directory unreadable. The cause is P0.7's empty-path bug
-     (`abs_path("")` fabricating the cwd for syscall callers). Run the suite on a
-     copy (`cp -a … /tmp/zend-tests-copy`) until that is fixed.
+     `f(null, null)`. That used to chmod the *cwd* to mode 000 and leave the suite
+     directory unreadable. **The destructive path is fixed** (measured today:
+     `chmod("")`, `chmod(null, null)`, `mkdir("")`, `touch("")`, `is_dir("")`,
+     `file_exists("")`, `filesize("")`, `lstat("")` all return `false` on both
+     interpreters, and `realpath("")` still returns the cwd). These probes were
+     run in a throwaway `/tmp` directory, not in the suite. Keep the history:
+     this is what P0.7 was, and it is why the suite was run on a copy.
    - `tests/cases/recursion/var_dump_depth.php` is near the timeout on a loaded
      machine; `tests/run.sh` was raised to 30 s for it.
 2. **Linkage parity check** (`scripts/check_linkage.sh`): compare `otool -L` basenames
-   and versions of `target/release/php-rs` against the reference binary. We have already
-   shipped two bugs of this class: a hardcoded `PCRE_VERSION` that beat the live 10.49
-   query, and a macOS SDK link path that silently swapped Homebrew libcurl 8.22 for the
-   system 8.7.1. Both were invisible until a byte diff did not match.
+   and versions of the built binary against the reference. It reports
+   `linkage OK` on today's binary; the libraries the reference links and we do not
+   are exactly the unported extensions (`libffi`, `libgmp`, `libicuio`, `liblber`/
+   `libldap`, `libncurses`, `libnetsnmp`, `libodbc`, `libonig`, `libsasl2`,
+   `libtidy`). We have already shipped two bugs of this class: a hardcoded
+   `PCRE_VERSION` that beat the live 10.49 query, and a macOS SDK link path that
+   silently swapped Homebrew libcurl 8.22 for the system 8.7.1. Both were invisible
+   until a byte diff did not match. Run it with the binary you actually built:
+   `scripts/check_linkage.sh _t/release/php-rs` (the default path is
+   `target/release/php-rs`).
 3. ~~**Server-backed fixtures**~~ — `scripts/test_servers.sh up` starts MySQL 8.0,
    PostgreSQL 16 and SQL Server (Azure SQL Edge, the arm64 build) on ports 53306,
    55432, 51433 and exports `PDO_{MYSQL,PGSQL,DBLIB}_TEST_*` plus `PG*`. Source it,
    don't execute it, when you need the variables in the shell. Two traps it handles:
    SQL Edge ships no `test` database (dblib reports a *login* failure without it) and
    `caching_sha2_password` over TCP needs a real account, so it creates `phpt`.
-   Baselines with the servers up, reference in parentheses: `pdo_mysql` 2 (154),
-   `pdo_pgsql` 1 (71), `pdo_dblib` 0 (30), `pdo` 7.
+   **Not measured this session**: Docker/OrbStack is not running on this machine, so
+   every server-backed PDO/mysqli test skipped with `could not connect`. Do not
+   quote a server-backed pass count from today's baseline; bring the servers up and
+   re-measure with `scripts/test_servers.sh up` first.
 4. ~~**PDO driver trait**~~ — merged, and four drivers now sit on it: `sqlite`, `dblib`,
-   `pgsql`, `mysql`. Measured (`scripts/test_servers.sh up` first):
+   `pgsql`, `mysql`. Measured today **without servers** (most connection tests skip):
 
-   | suite | passed | failed | skipped | stale | reference passes |
-   |---|---|---|---|---|---|
-   | `ext/pdo` + `ext/pdo_sqlite` | 88 | 0 | 133 | 3 | — |
-   | `ext/pdo_dblib` | 31 | 0 | 2 | 0 | 30 |
-   | `ext/pdo_pgsql` | 69 | 3 | 5 | 0 | 71 |
-   | `ext/pdo_mysql` | 148 | 10 | 11 | 1 | 154 |
+   | suite | passed | failed | skipped | stale |
+   |---|---|---|---|---|
+   | `ext/pdo` | 7 | 0 | 128 | 0 |
+   | `ext/pdo_sqlite` | 81 | 0 | 5 | 3 |
+   | `ext/pdo_dblib` | 1 | 0 | 32 | 0 |
+   | `ext/pdo_pgsql` | 3 | 0 | 74 | 0 |
+   | `ext/pdo_mysql` | 5 | 0 | 164 | 0 |
+   | `ext/pdo_odbc` | 1 | 1 | 9 | 15 |
+
+   The counts from the last server-backed run (`pdo_mysql` 148/10, `pdo_pgsql` 69/3,
+   `pdo_dblib` 31/0) are **deleted**: they cannot be reproduced without the
+   containers, and today's skips are not a regression.
 
    Open, in order of user-visible impact:
-   - **`odbc` is the only missing driver** (`getAvailableDrivers()` now returns
-     `dblib,mysql,pgsql,sqlite`), so `PDO_ODBC` is absent and `phpinfo()`'s `PDO drivers`
-     row differs. Not attempted: this machine's `unixodbc` has no data sources configured
+   - **`odbc` is the only missing driver** (`getAvailableDrivers()` returns
+     `dblib,mysql,pgsql,sqlite`, and `phpinfo()`'s `PDO drivers` row differs). Not
+     attempted: this machine's `unixodbc` has no data sources configured
      (`odbcinst -q -d` is empty), so it could not be measured. Do not fake the driver.
-   - `PDO::ATTR_PERSISTENT` is accepted and ignored — no connection pooling. This is the
-     reason for several `stale` verdicts and `pdo_mysql`'s `persistent_liveness_evict`.
+   - `PDO::ATTR_PERSISTENT` is accepted and ignored — no connection pooling.
    - `pdo_mysql` is a **libmysqlclient shim, not mysqlnd**: `ATTR_CLIENT_VERSION` is
      presented as `mysqlnd 8.5.11`, but `_client_name` cannot be overridden
      (`pdo_mysql_connect_attr` fails on it, unfixable without porting mysqlnd), and
@@ -102,84 +182,96 @@ for more than one extension.
      reaches PDO (engine gap, not a driver bug).
    - two `pdo_pgsql` tests (`bug62498`, `bug68371`) compare server-generated values — a
      table OID and a backend PID — across two connections, so they cannot match.
-5. **libxml2 tree layer**: `ext/xml` gave us the SAX path only. `dom`, `simplexml`,
-   `xmlreader`, `xmlwriter` and `xsl` all need the node tree (create/append, xpath,
-   namespaces, serialization, `libxml_disable_entity_loader`-era options). One layer,
-   five extensions, ~1200 tests.
-6. **Native stream-wrapper registry**: `zip://` and `phar://` are in
-   `stream_get_wrappers()` and `zip://` already works, but the routing is ad hoc.
-   Phar needs `phar://` inside `fopen`, `include`, `stat`, `opendir`, `file_exists`,
-   `getimagesize`. Make the wrapper boundary explicit before adding a sixth caller.
-7. **Empty paths are resolved to the cwd for syscalls, which is both wrong and
-   destructive.** `abs_path("")` returns the cwd ("same as `.`"), and that is right for
-   `realpath("")` but wrong for every filestat call: Zend passes the raw string to
-   `VCWD_CHMOD`/`VCWD_MKDIR` and gets ENOENT. Measured on master:
+5. ~~**libxml2 tree layer**~~ — **merged and done this week**. See "Done this
+   week (merged; do not re-plan)".
+6. **Native stream-wrapper registry**: the wrapper boundary is now explicit enough
+   for phar. Verified today against a real archive, byte-identical to the reference:
+   `phar://` works through `file_exists`, `file_get_contents`, `stat`, `opendir` and
+   `include`. What is still ad hoc is the *lookup*: `open_wrapper` special-cases
+   `phar://` (`streams.rs:886`) and `zip://` inline instead of consulting a
+   registry. One registry entry per scheme would be cleaner before a seventh
+   caller, but it is no longer a blocker for anything.
+7. **Empty paths are resolved to the cwd for syscalls** — **fixed this week**; kept
+   here because the table is the record of the bug. Measured today on master, the
+   two interpreters agree on every row (`false` on both, except `realpath("")`):
+
+   | call | reference | php-rs today |
+   |---|---|---|
+   | `chmod("", 0755)` | `false` + Warning "No such file or directory" | `false` |
+   | `chmod(null, null)` | `false`, nothing happens | `false`, nothing happens |
+   | `mkdir("")` | `false` | `false` |
+   | `touch("")`, `is_dir("")`, `file_exists("")`, `filesize("")`, `lstat("")` | `false` | `false` |
+   | `realpath("")` | cwd | cwd (must stay) |
+
+   It was not cosmetic: `abs_path("")` fabricated the cwd for syscall callers, and
+   that is what destroyed the `Zend/tests` permissions via `arginfo_zpp_mismatch.phpt`.
+8. **`open_basedir` is enforced on stream opens but not on the metadata calls.**
+   Measured today with `-d open_basedir=/nonexistent`:
 
    | call | reference | php-rs |
    |---|---|---|
-   | `chmod("", 0755)` | `false` + Warning "No such file or directory" | `true`, chmods the cwd |
-   | `chmod(null, null)` | `false`, nothing happens | chmods the cwd to **mode 000** |
-   | `mkdir("")` | `false` | `create_dir_all(".")` succeeds, then `set_permissions(cwd, mode)` |
-   | `touch("")`, `is_dir("")`, `file_exists("")`, `filesize("")`, `lstat("")` | `false` | operate on the cwd |
-   | `realpath("")` | cwd | cwd (correct, must stay) |
+   | `file_get_contents`, `fopen`, `file_put_contents`, `unlink`, `copy`, `readfile` | `false` + warning | `false` + warning |
+   | `include` | `false` | **succeeds** |
+   | `opendir` | `false` | **returns a resource** |
+   | `stat` | `false` | **returns the array** |
+   | `scandir` | `false` | **returns 91 entries** |
+   | `file_exists`, `is_dir`, `realpath` | `false` | **`true` / the path** |
+   | `glob("/etc/*")` | `false` | **returns 85 paths** |
 
-   This is what destroyed the `Zend/tests` permissions. The fix belongs in one place
-   (`abs_path`'s contract, with `realpath` keeping the cwd behavior explicitly) and needs
-   a differential case per call above.
-
-8. **`open_basedir` is not enforced on ordinary stream opens**: with
-   `-d open_basedir=/nonexistent`, `file_get_contents("/etc/hosts")` succeeds in php-rs
-   and raises in the reference. Only `sqlite3`, `zip` and one `fs.rs` call site check it.
-   Zend checks in `php_stream_open_wrapper`; matching that closes a real security gap.
+   Zend checks in `php_stream_open_wrapper` and in the stat family; the stream path
+   is matched now (`fs::check_open_basedir`), the stat/dir/include path is not.
+   This is a real security gap, not a test-count gap.
 9. ~~**`phpinfo()` is unimplemented**~~ — implemented in `builtins/phpinfo.rs`
    (`phpinfo()` and `phpcredits()`), data-driven: one function per module builds that
-   `PHP_MINFO_FUNCTION`'s rows, and `phpinfo_ini.rs` (generated from the reference's own
-   `phpinfo(INFO_MODULES)` output) carries each directive's module, displayer and printed
-   order. Both output modes are implemented: plain text for the CLI and the HTML page for
-   `cli-server`, which is what makes `phpinfo2.phpt`/`phpinfo-header-anchors.phpt` reachable
-   once the harness can run `--CGI--` tests.
+   `PHP_MINFO_FUNCTION`'s rows, and `phpinfo_ini.rs` carries each directive's module,
+   displayer and printed order. Both output modes are implemented: plain text for the
+   CLI and the HTML page for `cli-server`.
 
-   Measured against `/opt/homebrew/bin/php -n`, byte for byte: INFO_GENERAL,
-   INFO_CONFIGURATION, INFO_LICENSE, INFO_CREDITS, `phpcredits()` for every flag, and
-   INFO_VARIABLES apart from the process environment itself (`$_SERVER['_']` names the
-   running binary, `REQUEST_TIME_FLOAT` differs per run). 36 of the 40 module sections we
-   print are identical in both modes. The three that are not, and why:
-   - `PDO drivers`: no `odbc` driver, which is a missing extension, not a phpinfo bug.
-   - libzip: the reference prints two rows because its headers (1.11.4) differ from the
-     linked library (1.12); here they are one release, so one row. Hardcoded
-     `LIBZIP_HEADERS_VERSION` in `zip_rows` would match; it is deliberately not faked.
-   - MHASH: the hash extension has no mhash emulation, so those two rows are absent.
-   Whole-output diffs are then only the reference modules php-rs does not implement
-   (`dba`, `dom`, `intl`, `mysqli`, `Phar`, ...), which get no section by design, plus the
-   reference's build strings (`Build Date`, `Configure Command`), which now report the
-   reference's values so `%s` expectations hold.
+   Measured today against `/opt/homebrew/bin/php -n`, byte for byte:
+   INFO_GENERAL, INFO_CONFIGURATION, INFO_LICENSE, INFO_CREDITS and every
+   `phpcredits()` flag are **identical**. Across `phpinfo(INFO_MODULES)`, **101 of
+   the reference's 138 sections are byte-identical**; 4 differ and 33 are missing
+   (modules we do not implement). The 4:
+   - `PDO drivers` — no `odbc` driver (P0.4).
+   - `Zip` — the reference prints `Libzip headers version 1.11.4` + `Libzip library
+     version 1.12`; ours prints the one linked release, `Libzip version 1.12`.
+     Hardcoding `LIBZIP_HEADERS_VERSION` would match; deliberately not faked.
+   - `mbstring.substitute_character` — declared with a NULL default in php-src
+     (`PHP_INI_ENTRY(..., NULL, ...)`, mbstring.c:943) but `errfuncs::ini_default`
+     lists `"?"`, so phpinfo prints `?` where the reference prints `no value`.
+     Fixing it changes what `mb_substitute_character()` reports at startup.
+   - `mysqlnd` — we print a `Directive` table (`mysqlnd.collect_statistics`,
+     `collect_memory_statistics`) that the reference does not print. Cause not
+     verified: our `display_ini_entries` attaches every `phpinfo_ini.rs` row whose
+     module is `mysqlnd`, and the reference's `PHP_MINFO_FUNCTION(mysqlnd)` does
+     not appear to display those two.
+   Missing sections are `dba`, `dom`, `FFI`, `intl`, `ldap`, `lexbor`, `odbc`,
+     `opcache`, `PDO_ODBC`, `shmop`, `snmp`, `soap`, `sysvmsg`, `sysvsem`,
+     `sysvshm`, `tidy`, plus MHASH rows — a missing extension, not a phpinfo bug,
+     except `dom`/`intl`, which are implemented and simply have no
+     `PHP_MINFO_FUNCTION` port yet (see their sections below).
 
    What genuinely remains:
-   - `get_loaded_extensions()` still lists 26 modules where the reference lists 66 (our
-     registry, not phpinfo's). `get_loaded_extensions_basic.phpt` fails on the count.
-   - `phpinfo(INFO_VARIABLES)` prints `$_SERVER['REQUEST_TIME_FLOAT']`, so any test that
-     compares whole output across the two interpreters flakes on the timestamp —
+   - `get_loaded_extensions()` lists 42 modules where the reference lists 66.
+     `extension_loaded()` uses the same table, so it answers `false` for `ctype`,
+     `mbstring`, `session`, `sockets`, `posix`, `filter`, `pdo`, `iconv`,
+     `tokenizer`, ... even though those modules' functions are implemented. That is
+     a registry gap: add each to the list in `errfuncs.rs` as it lands.
+     `get_loaded_extensions_basic.phpt` fails on the count.
+   - `phpinfo(INFO_VARIABLES)` prints `$_SERVER['REQUEST_TIME_FLOAT']`, so any test
+     that compares whole output across the two interpreters flakes on the timestamp —
      `bug67498.phpt` is the known one; it matches the test's own `%A` expectation.
-   - `include_path` still has this build's Debian default (`.:/usr/share/php`) where the
-     reference's is `.:/opt/homebrew/Cellar/php/8.5.11/share/php/pear`. Changing
-     `errfuncs::ini_default`, `VM::new` and `DEFAULT_INCLUDE_PATH` together is a separate
-     change; until then `gettext_phpinfo.phpt` (which diffs the whole dump) compares two
-     *correct* outputs and fails.
-   - `mbstring.substitute_character` is declared with a NULL default in php-src
-     (`PHP_INI_ENTRY(..., NULL, ...)`, mbstring.c:943) but `errfuncs::ini_default` lists
-     `"?"`, so phpinfo prints `?` where the reference prints `no value`, and
-     `ini_get()` differs. Fixing it changes what `mb_substitute_character()` reports at
-     startup, so it belongs with that function, not here.
-   - The HTML head omits the PHP/Zend logo data URIs (they are 20 KB of base64 in
-     `info.h`; no test reads them).
-   - `zend_version()` still returns `4.5.0-dev`; `ZEND_CORE_VERSION_INFO` in phpinfo
-     reports `v4.5.11` so the Zend box matches. One of the two is wrong and they should
-     agree; changing `zend_version()` is outside this item.
-
+   - The HTML head omits the PHP/Zend logo data URIs (20 KB of base64 in `info.h`;
+     no test reads them).
+   - `zend_version()` still returns `4.5.0-dev` while the reference returns
+     `4.5.11`; `ZEND_CORE_VERSION_INFO` in phpinfo reports `v4.5.11` so the Zend box
+     matches. `tests/lang/bug20175.phpt` fails on exactly this. One of the two is
+     wrong and they should agree.
 10. **`prepare_builtin_args` materializes omitted arguments**: Zend leaves them absent.
     This shifts object handles (`spl_object_id`, `var_dump` `#n`) whenever a default is
     an object. It is engine-wide and touches every internal function, so it needs one
-    focused investigation, not a drive-by fix.
+    focused investigation, not a drive-by fix. Not re-probed this session; the padding
+    is still in `vm/calls.rs::prepare_builtin_args`.
 11. **Timeout policy for large suites**: the interpreter is ~20× slower than Zend, and
     `tests/run.sh` already needed 30 s. Recording a per-suite timeout in AGENTS.md beats
     rediscovering a false FAIL.
@@ -216,14 +308,41 @@ a byte budget in `system_with_timeout`: stop reading and fail the test once
 `strlen($data)` passes ~16 MB. Left alone here — output buffering and
 `memory_limit` are their own subsystem.
 
+## Done this week (merged; do not re-plan)
+
+- **libxml2 tree layer** (P0.5): `xmlSetTreeDoc`/namespace shims, create/append,
+  XPath, serialization, schema/RelaxNG validation. It landed with the four
+  extensions below and with the dom crash fix recorded under "`dom` — what is
+  left".
+- **openssl TLS half**: `tls://`/`ssl://` transports, `stream_socket_enable_crypto`,
+  peer-cert capture, SNI, ALPN, version pins. `ext/openssl` is 186/37 today, and
+  the 37 are not one cluster: 7 `san_*` + `peer_verification` (name matching),
+  2 `sni_server*`, 5 `stream_*` (crypto flags/timeout/reneg/security level),
+  2 `tls_min_v1.0_max_v1.1_wrapper`, the `openssl_spki_*` pair, and a dozen
+  `bug*` cases. CMS/PKCS7 is a separate remaining item.
+- **`mysqli`**: ported on the same libmysqlclient shim as `pdo_mysql`
+  (`third_party/pdo_mysql/mysql_shim.c`), with mysqlnd's identity strings and
+  protocol typing reproduced. 19/55 today; the 416 skips are connection-gated.
+- **`phar`**: containers, signatures, metadata, the `phar://` wrapper, conversions,
+  aliases, `setStub`, `phar.readonly`, phpinfo section. 203/199 today.
+- **`include_path`**: `errfuncs::ini_default` now carries the reference's
+  `.:/opt/homebrew/Cellar/php/8.5.11/share/php/pear`; measured today,
+  `ini_get("include_path")` is identical on both interpreters. What still reads the
+  old Debian value is a *nested* include failure: `tests/lang/bug43958.phpt` still
+  prints `include_path='.:/usr/share/php'`, because `VM::new` seeds the field with
+  that string (`vm/mod.rs:555`) and one include path reads the field instead of the
+  INI entry. The item stays half-done.
+
 ## PHP corpus as Rust tests — paused (2026-10-28)
 
 Attempted and stopped the same day: the conversion itself worked, but converting the rest
 of the corpus (21,997 `.phpt`) is more work than the payoff justifies right now. What was
-proven lives on branch `worktree-agent-phpt-harness` (17 commits, HEAD `cd94481`): a
+proven lives on branch `worktree-agent-phpt-harness` (17 commits, tip `a0396b8a`): a
 generator (`crates/phpt-gen`), a parser/EXPECTF translator (`crates/php-phpt`), an
-in-process runner (`crates/php-testkit`), 517 `tests/cases` and 3411 `Zend/tests` cases
-turned into checked-in `#[test]` fns, and a coverage manifest under `tests/gen/`. Resume:
+in-process runner (`crates/php-testkit`), 517 checked-in `tests/cases` and the
+generated `Zend/tests` cases (`crates/php-corpus-tests/tests/gen_*.rs`) turned into
+`#[test]` fns, and a coverage manifest under `tests/gen/` (`COVERAGE.md`, which lists
+3415 of 5411 `Zend/tests` converted). Resume:
 
     git worktree add .claude/worktrees/phpt-gen worktree-agent-phpt-harness
 
@@ -232,9 +351,16 @@ would have required converting them is not in force.
 
 ## Deferred from tests/lang
 
-`tests/lang` is at 281 passed / 0 failed / 13 skipped (13 skips are platform gates),
-`045.phpt` passes now that the execution timer exists, and `bug21820.phpt` passes now
-that syntax errors carry bison's `, expecting ...` clause.
+`tests/lang` is at **276 passed / 3 failed / 13 skipped / 2 stale** (13 skips are
+platform gates). The three failures, measured today:
+
+- `bug43958.phpt` — the nested-include `include_path` above.
+- `bug20175.phpt` — `zend_version()` (`4.5.0-dev` vs `4.5.11`), P0.9.
+- `bug19566.phpt` — `get_declared_classes()` returns 0 entries with no userland
+  class and 1 after `class foo {}`, where the reference returns 300 and 301, so
+  `array_search('foo', …)` is 0 vs 300. The test's `--EXPECTF--` is `int(%d)`, so
+  it only fails because the values differ; the real bug is that our class table
+  does not list the internal classes.
 
 ### `tests/lang/bug21820.phpt` — bison's `, expecting ...` clause (done)
 
@@ -260,10 +386,6 @@ What bison actually does (`yypcontext_expected_tokens` / `yy_syntax_error_argume
 only, per-state default rule, bison's terminal ranks), and the error path replays the
 token stream over it to reach the state bison would have reported from.
 
-Measured: 0 → 52 of the 68 `Zend/tests` phpt files whose `--EXPECTF--` mentions
-`expecting`; all 103 `syntax error` tests went 33 → 83 passed, and the whole
-`Zend/tests` suite 3648 → 3718 passed (1045 → 980 failed), with no regressions.
-
 Known remaining divergences, all traced to the grammar rather than the new code:
 mid-rule actions (`$@1`) that php-src's grammar has and ours does not, so the two
 automata really do differ around `namespace <name> {`. `namespace A\` reports
@@ -272,90 +394,46 @@ namespace_name_namespace_start.phpt`), and one interpolation-in-heredoc case dif
 for the same reason. Restoring the `$@` markers in `zend.y` would remove the
 divergence; that is a grammar change and was not attempted here.
 
-## Whole-corpus baseline (2026-10-30)
-
-The full php-src corpus, measured on master `b11af92` with
-
-```bash
-REF_PHP=/opt/homebrew/bin/php python3 -I scripts/phpt.py -j 6 -t 30 \
-    -o failures.txt /Users/eagle/Sourcecode/php-src     # 26 min
-```
-
-is **22,424 tests: 13,112 passed / 5,111 failed / 3,091 skipped / 1,110 stale**.
-After the pgsql/mysqli/standard/parser/exceptions round (`e396024`) a re-measure gave
-**13,645 passed / 4,687 failed / 2,993 skipped / 1,099 stale** — the numbers in the
-tables below are the *original* baseline; re-measure before planning off them.
-
-Of the 5,111 failures, **the overwhelming majority are extensions we do not
-implement at all** — a missing extension is a failure, not a skip, because the
-reference has it:
-
-| suite | failures | note |
-|---|---|---|
-| `ext/dom` + `ext/simplexml` + `ext/xmlreader` + `ext/xmlwriter` + `ext/xsl` | 1,138 | all one prerequisite: the libxml2 tree layer (P0.5) |
-| `ext/soap` | 584 | needs the same tree layer + WSDL |
-| `ext/intl` | 444 | ICU 78 |
-| `ext/phar` | 404 → 201 | merged; see "phar — what is left" below |
-| `ext/mysqli` | 342 | **in flight** |
-| `ext/ffi`, `ext/ldap`, `ext/ftp`, `ext/tidy`, `ext/dba` | 303 | P2, one dylib each |
-| `sapi/fpm`, `sapi/phpdbg`, `sapi/cgi` | ~240 | different SAPIs; out of scope by construction |
-
-**The 639 failures inside extensions we DO implement** are the real bug list,
-in priority order:
-
-| suite | failures |
-|---|---|
-| `ext/standard` | 285 |
-| `ext/openssl` | 86 |
-| `ext/curl` | 72 |
-| `ext/tokenizer` | 52 |
-| `ext/session` | 41 |
-| `ext/spl` | 14 |
-| `ext/ctype` | 13 |
-| `ext/date` | 12 |
-| `ext/sockets`, `ext/reflection`, `ext/mbstring` | 10 each |
-| `ext/hash` 8, `ext/pcntl` 5, `ext/iconv` 5, `ext/sodium` 4, `ext/posix` 3, `ext/pcre` 3, `ext/random` 2, `ext/zip`/`sqlite3`/`gettext`/`filter` 1 each |
-
-Plus **1,039 in `Zend/tests`** — the core language, where every fix also lifts
-the rest of the corpus. That is the highest-leverage number on this page.
-
 ## P1 — extensions whose library is installed and whose oracle runs locally
 
 Ordered by tests-per-unit-of-new-risk. "Pattern" means we have already done exactly this
 kind of integration before; follow the existing code rather than inventing a new one.
+`tests` is the `.phpt` count; `today` is the measured pass/fail from the whole-corpus
+run.
 
 | # | ext | tests | today | what it needs |
 |---|---|---|---|---|
-| 1 | `pdo_sqlite` + PDO core | 89 + 125 pdo | 88 passed / 0 failed | merged; four drivers now on the same boundary — see P0.4 for counts and the one missing driver (`odbc`) |
-| 2 | `calendar` | 54 | 48 passed / 0 failed | merged; 6 skipped are 32-bit only |
-| 3 | `fileinfo` | 63 | 63 passed / 0 failed | merged; vendored libmagic + embedded data_file.c (static archive, linkage OK). Full green once `phpinfo()` landed |
-| 4 | `sodium` | 31 | 27 passed / 4 failed | merged; links Homebrew libsodium 26/31.0.0; remaining 4: bug78516 needs password_hash, 3 are random_bytes in tests |
-| 5 | `phar` | 574 | 203 passed / 199 failed | merged; no new C dependency; remaining work in "`phar` — what is left" below |
-| 6 | `pgsql` + `pdo_pgsql` | 102 + n | pdo_pgsql 69/3 | pdo_pgsql merged over `libpq.5`; the `pgsql` (non-PDO) extension is still unported |
-| 7 | `dom` + `simplexml` + `xmlreader` + `xmlwriter` | 898 + 161 + n | 0/158 (simplexml) | P0.5 |
-| 8 | `gd` | 322 | 277 passed / 0 failed | merged; links `libgd.3` (4.11.0). 60 skips are libgd features the Homebrew dylib is not built with (bundled-GD-only, XPM, GD <= 2.3.2) |
-| 9 | `intl` | 439 | 220 failed / 227 passed | links ICU 78 (`icu4c@78`). Done: error model, INI, Locale, UConverter, Collator, Normalizer, grapheme_*, idn_to_*, IntlChar, NumberFormatter, IntlDateFormatter, IntlTimeZone, Spoofchecker, IntlListFormatter, Transliterator. Remaining: IntlCalendar, IntlGregorianCalendar, MessageFormatter, ResourceBundle, the IntlBreakIterator family, IntlIterator, IntlDatePatternGenerator, and UConverter's subclass callback protocol; the biggest gaps each need either a C trampoline or a CLDR-only table ICU's C API does not expose. See `PROGRESS.md`. |
-| 10 | `xsl` | n | — | link `libxslt.1` + `libexslt.0`; needs P0.5 |
-| 11 | `openssl` (crypto half) | 89 of 222 | 137/85 | merged; the remainder is TLS stream wrappers, CMS and PKCS7 — treat as its own item below |
-| 12 | `zlib`, `hash`, `zip`, `bz2`, `exif`, `gmp`, `bcmath`, `random`, `posix`, `pcntl`, `xml`, `uri`, `sqlite3` | — | merged | keep green; these are the regression canaries |
+| 1 | `pdo_sqlite` + PDO core | 89 + 135 pdo | 81/0 + 7/0 | merged; four drivers on one boundary — see P0.4, and the one missing driver (`odbc`). Server-backed counts were not measurable today |
+| 2 | `calendar` | 54 | 48/0 | merged; 6 skipped are 32-bit only |
+| 3 | `fileinfo` | 65 | 63/0 | merged; vendored libmagic + embedded data_file.c (static archive, linkage OK) |
+| 4 | `sodium` | 31 | 28/3 | merged; links Homebrew libsodium 26/31.0.0; the 3 are `random_bytes`/`password_hash` in the tests |
+| 5 | `phar` | 575 | 203/199 | merged; remaining work in "`phar` — what is left" below |
+| 6 | `pgsql` + `pdo_pgsql` | 102 + 77 | 3/0 + 3/0 | both merged over `libpq.5`. The counts are server-gated: 99 + 74 skip without the fixtures |
+| 7 | `dom` + `simplexml` + `xmlreader` + `xmlwriter` | 907 + 166 + 63 + 51 | 326/528, 159/1, 61/0, 51/0 | tree layer merged. `dom` is the work: see its section below. **`simplexml`, `xmlreader`, `xmlwriter` are effectively green** |
+| 8 | `gd` | 336 | 277/0 | merged; links `libgd.3` (4.11.0). 59 skips are libgd features the Homebrew dylib is not built with (bundled-GD-only, XPM, GD <= 2.3.2) |
+| 9 | `intl` | 515 | 446/2 | ICU 78 linked. Effectively done: the 2 failures are `uconverter_oop_callback2` and `uconverter_oop_callback_return` (the UConverter subclass callback protocol); 50 skips
+are ICU-build/platform gates (e.g. "for ICU < 64.0") |
+| 10 | `xsl` | 85 | 75/4 | merged. The 4: `xslt008`/`xslt008-mb` (libxml2 input callbacks bridged to PHP streams), `gh21357_2` (modern-DOM namespace-declaration attributes), `xsl-phpinfo` (missing `dba`/`dom` sections). See its section |
+| 11 | `openssl` | 237 | 186/37 | merged; the TLS half is done. The remainder is CMS/PKCS7 plus 37 per-behaviour cases (7 `san_*`/`peer_verification`, 2 SNI, 5 `stream_*`, `spki`, `bug*`) |
+| 12 | `zlib`, `hash`, `zip`, `bz2`, `exif`, `gmp`, `bcmath`, `random`, `posix`, `pcntl`, `xml`, `uri`, `sqlite3`, `ftp`, `gettext`, `readline`, `ctype` | — | merged | keep green; these are the regression canaries. Measured: `zlib` 132/0, `hash` 73/8, `zip` 123/1, `bz2` 21/0, `exif` 100/0, `gmp` 98/0, `bcmath` 167/0, `random` 66/2, `posix` 56/3, `pcntl` 28/5, `xml` 58/0, `uri` 311/0, `sqlite3` 92/1, `ftp` 65/0, `gettext` 18/1 (`gettext_phpinfo`), `readline` 15/0, `ctype` 35/13 |
 
 ### `dom` — what is left (2026-10-31)
 
-`ext/dom` measures **331 passed / 523 failed / 39 skipped / 14 stale** on the
-branch that ported the libxml2 tree layer (baseline 0/848; 269/584 when this
-round started). Merged so far:
-document load/save (XML and HTML), the node property tables and tree editing,
-node creation, DTD entity/notation maps, namespace-declaration attributes,
-`DOMXPath` evaluate/query/registerNamespace/quote, C14N, schema and RelaxNG
-validation, and the modern `Dom\*` factories.
+`ext/dom` measures **326 passed / 528 failed / 39 skipped / 14 stale** on master
+`19d654af` (103 of the failures are under `tests/modern/html/`). Merged:
+document load/save (XML and HTML),
+the node property tables and tree editing, node creation, DTD entity/notation maps,
+namespace-declaration attributes, `DOMXPath` evaluate/query/registerNamespace/quote,
+C14N, schema and RelaxNG validation, and the modern `Dom\*` factories.
 
-Fixed in this round (each with its root cause):
+Fixed in the last two rounds (each with its root cause):
 
 - **The exit-133/134 crash.** Every `append`/`before`/`replaceWith` went
   through `xmlAddChild`/`xmlAdd*Sibling`, which merge adjacent text nodes and
   **free** the absorbed one; a live PHP wrapper then pointed at freed storage.
   `php_dom_shim_pre_insert` now splices by hand (no merging), and the Zend-side
-  `pre_insert_valid`/`dom_hierarchy`/empty-fragment warning were ported.
+  `pre_insert_valid`/`dom_hierarchy`/empty-fragment warning were ported. Verified
+  today: `ParentNode_append_fragment_text_coalesce.phpt` passes.
 - **The modern `Dom\` node classes had no native registration**, so a
   `Dom\Attr`/`Dom\Text`/`Dom\Node` wrapper carried no node at all and every
   property read raised "must not be accessed before initialization".
@@ -376,13 +454,15 @@ Fixed in this round (each with its root cause):
 Open clusters, largest first:
 
 1. **`Dom\HTMLDocument` is libxml2's HTML parser, not the reference's
-   parse5-style builder (~105 tests).** The reference's builder puts the XHTML
+   parse5-style builder (~105 tests; 103 of the 528 failures are under
+   `tests/modern/html/`).** The reference's builder puts the XHTML
    namespace on `<html>`/`<body>`, implies `<head>`, and normalises the tree;
    libxml2's `htmlReadMemory` does none of that, so `Dom\HTMLElement`
    classification, `$body`/`$head`, the DOM-4 placement rules and the HTML
    serializer differ. `ext/dom/html5_parser.c` is the reference port.
-   **`modern/html/gh23887.phpt` hangs under the reference too** (exit 124 at
-   15 s) — upstream's bug, not ours; treat its timeout as expected.
+   **`modern/html/gh23887.phpt` hangs under the reference too** (exit 124;
+   re-confirmed today at `-t 60`) — upstream's bug, not ours; treat its timeout
+   as expected.
 2. **`querySelector`/`querySelectorAll`/`matches`/`closest` (~40 tests).**
    Needs lexbor's CSS selector engine. **lexbor cannot be linked as a system
    library**: `otool -L /opt/homebrew/bin/php` shows libxml2/libxslt/libexslt
@@ -396,79 +476,50 @@ Open clusters, largest first:
    (`php_dom_ns_is_html_and_document_is_html`, `php_dom_throw_error_with_
    message`, `php_libxml_attr_value`, `dom_compare_value`), but the CSS subtree
    does not exist in this tree yet. Not attempted.
-3. **XPath registered PHP functions (14 tests).** `registerPhpFunctions` /
+3. **XPath registered PHP functions (~14 tests).** `registerPhpFunctions` /
    `registerPhpFunctionNS` record the restriction but `php:function()` is not
    wired into libxml2's `xmlXPathRegisterFuncNS`; a callback needs to re-enter
    the VM from a libxml2 evaluation.
 4. **Modern `Dom\` serialisation** uses libxml2's dumper rather than
    `xml_serializer.c`'s spec algorithm (namespace fixup, comment placement).
-5. **The rest are per-behaviour diffs** (document order in
+   `simplexml_import_new_dom` is the visible one (a trailing newline).
+5. **No `dom` phpinfo section** — the extension is registered (it is in
+   `get_loaded_extensions()`), but `phpinfo(INFO_MODULES)` has no `dom` block,
+   which also fails `xsl-phpinfo` and `gettext_phpinfo`.
+6. **The rest are per-behaviour diffs** (document order in
    `compareDocumentPosition`, `.phpt` files that compare `time()`/`uniqid()`
    across the two interpreters, `getElementById` needing `xml:id`, serializer
    details) — each a few tests, none sharing a root cause.
 
-### `simplexml` — what is left (2026-10-30)
+### `simplexml` — what is left (2026-10-31)
 
-`ext/simplexml` measures **145 passed / 17 failed / 2 skipped / 2 stale**
-(baseline 0/159). The whole extension is a view over the dom tree:
-`simplexml_import_dom` / `dom_import_simplexml` share the `DocRef` and the
-`xmlNodePtr`, so a change on either side is seen by the other.
+`ext/simplexml` measures **159 passed / 1 failed / 2 skipped / 4 stale**. The whole
+extension is a view over the dom tree: `simplexml_import_dom` /
+`dom_import_simplexml` share the `DocRef` and the `xmlNodePtr`, so a change on
+either side is seen by the other.
 
-Open clusters:
+The object-handle cluster this file used to list (11 tests whose `var_dump` `#N`
+differed) **is gone**: all of `000`, `007`, `014a`, `014b`, `016`, `022`, `033`,
+`bug12170`, `bug52751`, `bug62639`, `bug66084_0` pass today. The one failure is
+`simplexml_import_new_dom`, and it differs only in `Dom\XMLDocument::saveXML()`
+(a trailing newline) — the dom modern-serialiser shortcut above.
 
-1. **Object handles in `var_dump` output (11 tests: `000`, `007`, `014a`,
-   `014b`, `016`, `022`, `033`, `bug12170`, `bug52751`, `bug62639`,
-   `bug66084_0`).** The dumps are otherwise identical; only the `#N` of the
-   temporary SimpleXMLElement views differs, and not by a constant offset
-   (some are one lower than the reference, others one higher). Zend's numbers
-   come from the order `sxe_property_get_adr` creates views during
-   `get_properties` plus the object store's LIFO free list; reproducing them
-   means matching that allocation sequence exactly. Not attempted.
+Also still different, but counted `stale` (the reference disagrees with the test
+too): `gh12929` needs the engine's instantiate-without-constructor path for stream
+wrappers, and `oom_array_cast`/`oom_json_encode` are too slow (750k elements under
+a 64M limit; per-element Rust cost dwarfs the reference's).
 
-2. **Parse warnings carry `in Entity, line: N` in ext/dom but not here
-   (`bug81325`).** `php_libxml_ctx_error_level` appends the suffix only when
-   the callback gets a parser context; `dom::document::parse_error_cb` already
-   receives `line` but drops it, and `emit_parse_errors` never appends it, so
-   every dom parse warning is missing the suffix. Validation errors
-   (`validation_error_cb`) must stay suffix-free, so the entries need a
-   per-entry "had a parser context" flag (plus the filename for file loads,
-   which is `in <path>, line: N`). Not done: it changes every dom parse
-   warning, so it needs the ext/dom suite re-measured.
-   Related, same layer: `simplexml_load_file` should print libxml2's three
-   bare fragments (`<file>:1: parser error :`, the source line, the caret)
-   the way `xmlReadFile` does with a NULL context; our file path uses dom's
-   buffered parser context and prints one message.
+### `xsl` — what is left (2026-10-31)
 
-3. **`gh12929`**: `stream_wrapper_register` with a `SimpleXMLElement` class
-   name. The reference instantiates the class *without* its constructor and
-   fails assigning the stream resource ("It's not possible to assign a complex
-   type to properties, resource given"); php-rs calls the constructor, so the
-   error is "expects at least 1 argument". Needs the engine's
-   instantiate-without-constructor path for stream wrappers, not a simplexml
-   change.
-
-4. ~~**`gh17153`** needs `XSLTProcessor` (`ext/xsl`)~~ — `ext/xsl` is ported,
-   see below.
-
-5. **`oom_array_cast` / `oom_json_encode`** time out at 60 s: 750k elements
-   under a 64M limit, so per-element Rust cost dwarfs the reference's. A
-   performance/memory-layout matter, not a semantic one.
-
-6. **`simplexml_import_new_dom`** differs only in `Dom\XMLDocument::saveXML()`
-   (trailing newline) — the dom modern-serialiser shortcut above, item 4 of
-   the dom list. The interop itself (mutation through SimpleXML visible in the
-   DOM tree) is byte-identical.
-### `xsl` — what is left (2026-10-30)
-
-`ext/xsl` measures **75 passed / 4 failed / 2 skipped / 4 stale** (baseline
-0/79/2/4). Merged: `XSLTProcessor` over libxslt — importStylesheet (clone,
-`__clone()` retention check, `cloneDocument`/`xsl:key` copy, modern-DOM nsDef
-lifting), the three transforms, the clark-notation parameter table, security
-prefs, profiling, `registerPHPFunctions`/`registerPHPFunctionNS` through the
-shared ext/dom XPath callback bridge, the libxslt error handler wired to PHP
-warnings, the extension registration, stubs and `XSL_*`/`LIBXSLT_*`
-constants. The binary links `/usr/lib/libxslt.1.dylib` and
-`/usr/lib/libexslt.0.dylib` from the SDK tbd stubs, not Homebrew's libxslt.
+`ext/xsl` measures **75 passed / 4 failed / 2 skipped / 4 stale**. Merged:
+`XSLTProcessor` over libxslt — importStylesheet (clone, `__clone()` retention
+check, `cloneDocument`/`xsl:key` copy, modern-DOM nsDef lifting), the three
+transforms, the clark-notation parameter table, security prefs, profiling,
+`registerPHPFunctions`/`registerPHPFunctionNS` through the shared ext/dom XPath
+callback bridge, the libxslt error handler wired to PHP warnings, the extension
+registration, stubs and `XSL_*`/`LIBXSLT_*` constants. The binary links
+`/usr/lib/libxslt.1.dylib` and `/usr/lib/libexslt.0.dylib` from the SDK tbd
+stubs, not Homebrew's libxslt.
 
 Open:
 
@@ -501,12 +552,12 @@ Shortcuts, on purpose: `transformToURI` serialises and writes through
 but not an `XMLReader`; `phpversion()`/`get_extension_funcs()` match the
 reference (the latter is `false` for xsl).
 
-### `phar` — what is left (2026-10-30)
+### `phar` — what is left (2026-10-31)
 
 `ext/phar` measures **203 passed / 199 failed / 157 skipped / 16 stale** with
 `scripts/phpt.py`. php-src's own `run-tests.php` on the same binary counts
-**223 passed / 235 failed / 117 skipped**: it does not separate stale tests and
-its SKIPIF/EXPECTF handling differs, so use `scripts/phpt.py` for the bug list.
+differently (it does not separate stale tests and its SKIPIF/EXPECTF handling
+differs); use `scripts/phpt.py` for the bug list.
 
 Merged: `Phar`/`PharData`/`PharFileInfo`/`PharException`, the phar, tar and zip
 containers (parse and flush, per-entry and whole-archive gzip/bzip2), signatures,
@@ -547,19 +598,101 @@ Open clusters, largest first:
 
 ## P2 — heavy or niche, do after P1 or on demand
 
-- `mysqli` / `mysqlnd` (490 tests): mysqlnd is PHP's own wire-protocol implementation,
-  statically linked — there is no dylib to borrow. Needs a protocol layer, TLS through
-  `ext/openssl`, and P0.3 to be measurable at all.
-- `soap` (581): needs libxml2 tree layer + WSDL; large.
-- `openssl` TLS half: `tls://`/`ssl://` stream wrappers, capture_peer_cert, SNI, ALPN,
-  session resumption, and CMS/PKCS7. Now unblocked on the crypto half, but needs the
-  server fixtures from P0.3 to test anything end to end.
-- `tidy`, `snmp`, `ldap`, `dba`, `odbc`, `ftp`, `shmop`, `sysvmsg`,
-  `sysvsem`, `sysvshm`, `readline`, `ffi`: each small-to-medium; all dylibs are present
-  in `otool -L /opt/homebrew/bin/php`. Good fill-in work between large ports.
-  `gettext` is done (18/19; the last needs `phpinfo()`, item 9).
+- `sapi/fpm` — **now in scope** (it used to be "out of scope by construction").
+  Design decision: it is a **multi-threaded server**, one process with N worker
+  threads and **one `Vm` per thread, no fork**
+  (`crates/php-cli/src/worker.rs::Pool`; `Vm` is `!Send`, so a thread builds its
+  own and keeps it, and each request calls `php_engine::reset_thread_state()`).
+  `php-rs --workers N --run a.php b.php ...` already exercises the pool. The
+  consequence of not forking: **process-isolated state is now shared across
+  threads** — the `memory_limit` counter (`mem::LIMIT`, an `AtomicUsize`), `putenv`
+  (the whole environment), `chdir`/cwd (the process's, though our `Vm` keeps its
+  own `vm.cwd`), `umask` (`libc::umask`), and `setlocale` (`libc::setlocale`,
+  already serialized under `LOCALE_LOCK` but still leaking between requests).
+  Zend's php-fpm gets isolation for free from `fork()`; anything ported to this
+  pool must be audited for per-request state that lives in a process global.
+  Measured today: all 151 `sapi/fpm` tests **skip** (`php-fpm binary not found` in
+  the test's own SKIPIF), so the FPM protocol itself has no measured coverage yet;
+  `PHP_SAPI` is `cli`, not `fpm`. Per-suite numbers there are meaningless until
+  the SAPI exists.
+- `net::TlsStream` gained `ssl_read_blocking`/`ssl_write_blocking`
+  (`crates/php-engine/src/net.rs`) with **no default timeout** —
+  the `Option<Duration>` is passed through to `poll_ready`, where `None` means
+  `poll(…, -1)`, i.e. wait forever. Every future TLS caller must pass `Some(…)` or
+  it hangs on a dead peer. Today's only callers (`ftp.rs`'s `my_send`/`my_recv`)
+  pass `Some(timeout_sec)`. Make the timeout non-optional in the signature, or
+  document the rule at the function until every caller does.
+- `soap` (615 tests, 584 failing): needs the libxml2 tree layer (now merged) +
+  WSDL; large, but no longer blocked on P0.5.
+- `tidy`, `snmp`, `ldap`, `dba`, `odbc`, `ffi`, `ftp`, `shmop`, `sysvmsg`,
+  `sysvsem`, `sysvshm`, `readline`: each small-to-medium; all dylibs are present
+  in `otool -L /opt/homebrew/bin/php`. Measured today: `ffi` 1/86, `ldap` 0/57,
+  `tidy` 1/48, `dba` 1/34, `snmp` 0/5, `odbc` 0/3, and `sysvsem` 1, `sysvshm` 1,
+  `sysvmsg` 0, `shmop` 0. `ftp` (65/0) and `readline` (15/0) are already green.
+  `gettext` is 18/19; the last is `gettext_phpinfo` (the `include_path`/registry
+  gap, P0.9).
+- `tokenizer` (54 tests, 52 failing): `token_get_all` and `token_name` do not
+  exist (`function_exists` is `false`), `defined("T_INCLUDE")` is `false`, and the
+  `PhpToken` class is registered from the stub but exposes 2 properties where the
+  reference exposes 4. The tests carry `--EXTENSIONS-- tokenizer`, which the
+  reference satisfies, so they run against us and count as failures, not skips.
+  The lexer already produces the token stream `--tokens` uses, so this is a
+  mapping layer plus the `T_*` constants, not a new lexer.
+- `opcache` (21 failing, 678 skipped): the skip count is the whole opcode-cache
+  surface, which does not exist. Low value while the interpreter is 20× off Zend's
+  speed and nothing is compiled.
+- `sysv*`, `shmop`, `odbc`: one C dylib each; see the list above.
 - Sub-extensions of `intl` and `pdo_mysql`/`pdo_pgsql`/`pdo_dblib`/`PDO_ODBC` follow
-  their parents.
+  their parents (`intl` itself is effectively done at 446/2).
+
+## Merge discipline (learned the hard way, 2026-10-31)
+
+**A merge is not trusted until it builds and its dependent suites are re-measured.**
+Git will merge overlapping `extern "C"` and helper *declarations* without a
+conflict, and only the compiler catches the duplicate. Four merges this week lost
+something this way:
+
+- `xmlSetTreeDoc` — both sides declared the same extern; only `E0428` caught it
+  (fixed in `b93b521c`'s round).
+- `php_dom_shim_ns_set_next` — same shape, declared twice in `dom/ffi.rs`
+  (`b93b521c`).
+- a **lost `ce` binding** in `reflection.rs` — the two sides' bodies were combined
+  and `class_by_id(p.ce)` was inlined into a filename lookup while `Some(&ce)`
+  still referred to it (`59277172`).
+- an **`object_props_no_init` hook that bypassed `get_properties`** — the lazy
+  branch routed the `(array)` cast through a new helper that did not consult the
+  hook, silently dropping SimpleXML's `sxe_get_properties`, so `(array)$sxe`
+  yielded an empty array (`19d654af` moved it back to the cast site).
+
+Cost of a silent merge is not the compile error; it is a behaviour change that the
+suite would have caught, found days later. After **every** merge: build, then run
+the suites of every module the branch touched, and compare against the pre-merge
+number from this file.
+
+**Build directories leaking into commits.** `git add -A` has committed `_b/`
+(3186 cargo artifacts, removed in `e75f05a9`) and both spellings of an agent
+scratch marker (`.scratch_dir`, `.scratchdir`; the latter was dropped in
+`5ca9b7da`). `/_t` and `/_b` are now in `.gitignore`, as are both marker
+spellings. Before committing, check `git status --short` for `_t/`, `_b/`,
+`target/` and scratch markers; never use `git add -A` in a tree that has a build
+directory in it.
+
+## Stale or flaky classes confirmed this week
+
+- `ext/dom/tests/ParentNode_append_fragment_text_coalesce.phpt` **crashed**
+  (exit 133/134) from the libxml2 text-node merge freeing a node a PHP wrapper
+  still pointed at. Fixed; passes today.
+- `ext/dom/tests/modern/html/gh23887.phpt` **hangs under the reference too**
+  (exit 124 at 15 s; re-confirmed today at `-t 60`). Upstream's bug; its timeout
+  is expected and is a `fail` verdict by design.
+- `time()`/`date`-comparing tests flip across a second boundary: the `sqlite3`
+  family listed in AGENTS.md, `touch_basic.phpt` (`ctime=…741` vs `…742`), and
+  `copy_variation4.phpt` (failed in the corpus run, passed on a re-run).
+- `ext/session/tests/bug36459.phpt` compares a generated session id (`sid=%s`
+  in its own EXPECTF); the two interpreters get different random ids, so it is a
+  differential-only failure, not a php-rs bug.
+- The `ext/standard` load flakes above (`bug60602`, `touch`, `bug60723`,
+  `filesize_basic`, `filestat`, and two more) — all pass when run alone.
 
 ## No local oracle — implement only on explicit request
 
@@ -567,3 +700,25 @@ Open clusters, largest first:
 php-src test directory and no reference build to diff against. We can port them, but
 "byte-identical" becomes unverifiable, which is the one thing this repo refuses to give
 up silently. Say so up front if a task needs one.
+
+## Code bugs found while measuring (not fixed — other agents own these files)
+
+- **`posix_getcwd()` ignores `chdir()`.** After `chdir("/tmp/x")`, the reference's
+  `posix_getcwd()` returns `/tmp/x`; ours calls `libc::getcwd` and returns the
+  process cwd, because `chdir()` only updates `vm.cwd` (`errfuncs.rs:1856`) and
+  never calls `set_current_dir`. `getcwd()` — the standard function — is correct.
+  `posix.rs:399` is the site.
+- **Nested `include` failure prints the old `include_path`.** Top-level
+  `ini_get("include_path")` matches the reference, but the warning from an
+  `include` that fails inside an included file still says
+  `include_path='.:/usr/share/php'` (`tests/lang/bug43958.phpt`). `VM::new` starts
+  the field at that Debian value (`vm/mod.rs:555`) and one path in the include
+  machinery still reads the field rather than the INI entry.
+- **`get_declared_classes()` does not list internal classes.** It returns 0 entries
+  before any userland class and 1 after `class foo {}` (the reference: 300, then
+  301) — `tests/lang/bug19566.phpt`.
+- **`zend_version()`** returns `4.5.0-dev` where the reference returns `4.5.11`
+  (`tests/lang/bug20175.phpt`, P0.9).
+- **`curl_multi_select()` timeout message** truncates the seconds: ours prints
+  `… between 0 and 2147483.647`, the reference `… 2147483.647000`
+  (`ext/curl/tests/gh15547.phpt`).
