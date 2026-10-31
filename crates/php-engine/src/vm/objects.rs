@@ -2332,8 +2332,18 @@ impl Vm {
 
     /// `zend_get_properties_no_lazy_init` as a mangled-name array: the
     /// `(array)` cast (`ZEND_PROP_PURPOSE_ARRAY_CAST`).
+    /// The `(array)` cast (`ZEND_PROP_PURPOSE_ARRAY_CAST`): as
+    /// `zend_get_properties_for`, it goes through the object's
+    /// `get_properties` handler — SimpleXML's `sxe_get_properties` and the
+    /// DOM/XMLReader views are non-std tables that only exist there.
     pub fn object_to_array_no_init(&mut self, o: &ZObj) -> ZArray {
-        let a = self.object_props_no_init(o);
+        let a = if let Some(hooked) =
+            crate::builtins::classes::object_properties_hook(self, o, false)
+        {
+            hooked
+        } else {
+            self.object_props_no_init(o)
+        };
         let mut out = ZArray::with_capacity(a.len());
         for (k, v) in a.iter() {
             let k = match k {
@@ -2356,12 +2366,7 @@ impl Vm {
             return self.object_props_no_init(&inst);
         }
         // zend_std_get_properties: the object's own declared + dynamic
-        // properties. `zend_get_properties_no_lazy_init` still goes through
-        // the object's `get_properties` handler — that is what makes
-        // SimpleXML's sxe_get_properties (the `(array)` cast) work.
-        if let Some(a) = crate::builtins::classes::object_properties_hook(self, o, true) {
-            return a;
-        }
+        // properties, without any `get_properties` handler
         self.object_std_props(o, true)
     }
 
