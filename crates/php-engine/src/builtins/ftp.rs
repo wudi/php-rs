@@ -132,22 +132,48 @@ impl FtpBuf {
     }
 }
 
+/// `Extra::Native` state holding the `ftpbuf_t`. The RefCell lets a stream
+/// callback re-enter the same connection: a failed borrow means a transfer is
+/// running, which is exactly C's `ftp->in_use` guard.
+struct FtpObj {
+    state: std::cell::RefCell<Option<FtpBuf>>,
+    closed: std::cell::Cell<bool>,
+}
+
 fn create(_vm: &mut Vm, _ce: &Rc<crate::class::ClassEntry>) -> Extra {
-    Extra::Native(Box::new(None::<FtpBuf>))
+    Extra::Native(Box::new(FtpObj {
+        state: std::cell::RefCell::new(None),
+        closed: std::cell::Cell::new(false),
+    }))
 }
 
 fn with_ftp<R>(o: &ZObj, f: impl FnOnce(&mut FtpBuf) -> R) -> Option<R> {
-    o.native::<Option<FtpBuf>, _>(|s| s.as_mut().map(f))
+    o.native::<FtpObj, _>(|s| s.state.try_borrow_mut().ok()?.as_mut().map(f))
         .flatten()
+}
+
+fn is_ftp(o: &ZObj) -> bool {
+    matches!(&*o.extra.borrow(), Extra::Native(b) if b.is::<FtpObj>())
+}
+
+fn is_closed(o: &ZObj) -> bool {
+    o.native::<FtpObj, _>(|s| s.closed.get()).unwrap_or(true)
+}
+
+/// `ftp->in_use`: a borrow held by a running transfer counts as in use.
+fn ftp_in_use(o: &ZObj) -> bool {
+    o.native::<FtpObj, _>(|s| match s.state.try_borrow() {
+        Ok(b) => b.as_ref().is_some_and(|f| f.in_use),
+        Err(_) => true,
+    })
+    .unwrap_or(false)
 }
 
 /// `GET_FTPBUF`: the connection object, or the ValueError a closed one raises.
 fn ftp_obj(vm: &mut Vm, args: &[Zval], n: usize) -> Option<ZObj> {
     match arg(args, n - 1) {
-        Zval::Obj(o)
-            if matches!(&*o.extra.borrow(), Extra::Native(b) if b.is::<Option<FtpBuf>>()) =>
-        {
-            if with_ftp(&o, |_| ()).is_none() {
+        Zval::Obj(o) if is_ftp(&o) => {
+            if is_closed(&o) {
                 vm.value_error("FTP\\Connection is already closed");
                 return None;
             }
@@ -194,8 +220,10 @@ fn stream_arg(vm: &mut Vm, args: &[Zval], n: usize) -> Option<Rc<Resource>> {
 // Socket helpers (`my_send`, `my_recv`, `my_accept`)
 // ---------------------------------------------------------------------------
 
+/// `php_socket_strerror`: C `strerror`. Rust's `Display` for `io::Error` adds
+/// an `(os error N)` suffix, which would leak into the warning.
 fn sock_strerror(e: i32) -> String {
-    std::io::Error::from_raw_os_error(e).to_string()
+    crate::builtins::streams::os_error_text(e)
 }
 
 fn last_errno() -> i32 {
@@ -969,6 +997,9 @@ fn send_stream_to_data(
                     break;
                 }
             }
+            // `while (!php_stream_eof(instream))`: a plain file reports EOF once
+            // the last full read consumed it, so the buffered partial line must
+            // still go out before this check
             if stream_eof(vm, src) {
                 break;
             }
@@ -1021,25 +1052,16 @@ fn send_stream_to_data(
     }
 }
 
-/// `php_stream_get_line` with a `\n` delimiter.
+/// `php_stream_get_line` with a `\n` delimiter: up to `max` bytes, stopping
+/// after an inclusive `\n`. `None` only when nothing was read.
 fn stream_get_line(vm: &mut Vm, src: &Rc<Resource>, max: usize) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    loop {
-        let Some(chunk) = stream_read(vm, src, max - out.len()) else {
-            return None;
-        };
-        if chunk.is_empty() {
-            return if out.is_empty() { None } else { Some(out) };
-        }
-        if let Some(p) = chunk.iter().position(|&c| c == b'\n') {
-            out.extend_from_slice(&chunk[..=p]);
-            return Some(out);
-        }
-        out.extend_from_slice(&chunk);
-        if out.len() >= max {
-            return Some(out);
-        }
-    }
+    let Ok(mut k) = src.kind.try_borrow_mut() else {
+        return None;
+    };
+    let ResourceKind::Stream(s) = &mut *k else {
+        return None;
+    };
+    s.get_line(max, vm).filter(|l| !l.is_empty())
 }
 
 /// `ftp_put` / `ftp_append` (they differ only in the command).
@@ -1431,7 +1453,7 @@ fn connect_common(vm: &mut Vm, args: &mut [Zval], use_ssl: bool) -> Zval {
         return Zval::Bool(false);
     };
     let o = vm.instantiate_raw(&ce);
-    o.native::<Option<FtpBuf>, _>(|s| *s = Some(ftp));
+    o.native::<FtpObj, _>(|s| *s.state.borrow_mut() = Some(ftp));
     Zval::Obj(o)
 }
 
@@ -1490,10 +1512,15 @@ fn login(ftp: &mut FtpBuf, vm: &mut Vm, user: &[u8], pass: &[u8]) -> bool {
 }
 
 /// `php_error_docref(NULL, E_WARNING, "%s", ftp->inbuf)` after a failure.
+/// `php_error_docref(NULL, E_WARNING, "%s", ftp->inbuf)` after a failure: the
+/// message carries the running function's name, as php_verror prefixes it.
 fn warn_inbuf(vm: &mut Vm, o: &ZObj) {
     let msg = with_ftp(o, |ftp| ftp.inbuf.clone()).unwrap_or_default();
     if !msg.is_empty() {
-        vm.error_bytes(crate::vm::errors::E::WARNING, &msg);
+        let mut full = vm.current_function_name().into_bytes();
+        full.extend_from_slice(b"(): ");
+        full.extend_from_slice(&msg);
+        vm.error_bytes(crate::vm::errors::E::WARNING, &full);
     }
 }
 
@@ -1909,7 +1936,7 @@ fn fget_common(vm: &mut Vm, args: &mut [Zval], nonblocking: bool) -> Zval {
     };
     let offset = resume_offset(vm, &o, Some(&sr), offset, None);
     if nonblocking {
-        if with_ftp(&o, |f| f.in_use).unwrap_or(false) {
+        if ftp_in_use(&o) {
             warn_in_use(vm);
             return Zval::Bool(false);
         }
@@ -1954,7 +1981,7 @@ fn get_common(vm: &mut Vm, args: &mut [Zval], nonblocking: bool) -> Zval {
     let Some(o) = ftp_obj(vm, args, 1) else {
         return fail();
     };
-    if nonblocking && with_ftp(&o, |f| f.in_use).unwrap_or(false) {
+    if nonblocking && ftp_in_use(&o) {
         warn_in_use(vm);
         return Zval::Bool(false);
     }
@@ -2101,7 +2128,7 @@ fn fput_common(vm: &mut Vm, args: &mut [Zval], nonblocking: bool) -> Zval {
     };
     let startpos = resume_offset(vm, &o, Some(&sr), startpos, Some(&remote));
     if nonblocking {
-        if with_ftp(&o, |f| f.in_use).unwrap_or(false) {
+        if ftp_in_use(&o) {
             warn_in_use(vm);
             return Zval::Bool(false);
         }
@@ -2170,7 +2197,7 @@ fn put_common(vm: &mut Vm, args: &mut [Zval], nonblocking: bool, append: bool) -
     };
     let startpos = resume_offset(vm, &o, None, startpos, Some(&remote));
     if nonblocking {
-        if with_ftp(&o, |f| f.in_use).unwrap_or(false) {
+        if ftp_in_use(&o) {
             close_resource(vm, &src);
             warn_in_use(vm);
             return Zval::Bool(false);
@@ -2282,7 +2309,7 @@ fn ftp_close(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = ftp_obj(vm, args, 1) else {
         return Zval::Bool(false);
     };
-    if with_ftp(&o, |f| f.in_use).unwrap_or(false) {
+    if ftp_in_use(&o) {
         vm.throw_error(
             "Error",
             "Cannot close FTP\\Connection while a transfer is in progress",
@@ -2298,7 +2325,7 @@ fn ftp_close(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     })
     .unwrap_or(false);
     // dropping the FtpBuf closes the control socket
-    o.native::<Option<FtpBuf>, _>(|s| *s = None);
+    o.native::<FtpObj, _>(|s| { *s.state.borrow_mut() = None; s.closed.set(true); });
     Zval::Bool(success)
 }
 
