@@ -164,6 +164,17 @@ impl Vm {
         }
     }
 
+    /// `ZEND_ACC_RETURN_REFERENCE` of the generator's function
+    /// (zend_generator_get_iterator's by-reference check).
+    pub fn gen_yields_by_ref(o: &ZObj) -> bool {
+        with_gen(o, |g| {
+            g.func
+                .as_ref()
+                .is_some_and(|f| f.flags & crate::func::acc::RETURN_REFERENCE != 0)
+        })
+        .unwrap_or(false)
+    }
+
     pub fn gen_state(o: &ZObj) -> GenState {
         with_gen(o, |g| g.state).unwrap_or(GenState::Finished)
     }
@@ -384,6 +395,13 @@ impl Vm {
                 if let Operand::Tmp(t) = oa.ops[tc.finally_end as usize].op1 {
                     frame.slots[t as usize] = Zval::Undef;
                 }
+                // zend_generator_cleanup_unfinished_execution: the abandoned
+                // live temps are released (running destructors) before the
+                // finally block starts (bug #71980)
+                Self::cleanup_live_temps(&mut frame);
+                // zval_ptr_dtor runs synchronously, so those destructors have
+                // finished before the finally block's first op
+                self.run_dtors_keep_exception();
                 frame.ip = tc.finally_op;
                 with_gen(o, |g| {
                     g.frame = Some(frame);
@@ -412,6 +430,52 @@ impl Vm {
         self.gen_close(o);
     }
 
+    /// Release the temps a suspended generator frame still holds
+    /// (`cleanup_live_vars`: its live ranges are exactly the slots the op
+    /// array has defined at this point). CVs stay, as Zend keeps them until
+    /// `zend_generator_close` frees the frame.
+    fn cleanup_live_temps(frame: &mut Frame) {
+        let Some(oa) = frame.oa.clone() else { return };
+        let op_num = frame.ip as usize;
+        for (&t, &def) in &oa.tmp_def {
+            if def < op_num
+                && let Some(v) = frame.slots.get_mut(t as usize)
+                && !v.is_undef()
+            {
+                *v = Zval::Undef;
+            }
+        }
+        // ZEND_LIVE_LOOP: an abandoned foreach releases its iterator (and the
+        // array it walks) here, so its elements' destructors run before the
+        // finally block, not after it (bug #71980)
+        let bound = frame.ip.saturating_sub(1);
+        let iter_tmps: Vec<u32> = frame
+            .iters
+            .iter()
+            .filter(|(t, _)| {
+                // live range `[FeResetR, FeFree)` still covering the op
+                let start = oa.ops.iter().position(|op| {
+                    matches!(op.result, Operand::Tmp(r) if r == *t)
+                        && matches!(op.code, Opcode::FeResetR | Opcode::FeResetRw)
+                });
+                let end = oa.ops.iter().position(|op| {
+                    op.code == Opcode::FeFree && matches!(op.op1, Operand::Tmp(r) if r == *t)
+                });
+                matches!((start, end), (Some(s), Some(e)) if s as u32 <= bound && bound < e as u32)
+            })
+            .map(|(t, _)| *t)
+            .collect();
+        for t in iter_tmps {
+            frame.iters.retain(|(s, _)| *s != t);
+            if let Some(v) = frame.slots.get_mut(t as usize) {
+                *v = Zval::Undef;
+            }
+        }
+        // cleanup_unfinished_calls: args already pushed for a call the
+        // generator never made (`var_dump(new Dtor, yield)`)
+        frame.calls.clear();
+    }
+
     fn report_shutdown_exception(&mut self) {
         if self.exception.is_some() && self.frames.len() <= 1 && self.in_shutdown {
             self.uncaught_exception();
@@ -427,9 +491,16 @@ impl Vm {
             g.delegate = None;
             g.child = None;
             g.parent = None;
-            g.frame.take()
+            g.frame.clone()
         })
         .flatten();
+        // zend_generator_close cleans the frame up before freeing it, so a
+        // destructor the finally block left pending runs here (bug #71980)
+        drop(f);
+        if crate::object::dtors_pending() {
+            self.run_dtors();
+        }
+        let f = with_gen(o, |g| g.frame.take()).flatten();
         drop(f);
     }
 
@@ -529,9 +600,16 @@ impl Vm {
                         Some(i) => i,
                         None => return,
                     };
-                    Delegate::Iter {
-                        obj: it,
-                        started: false,
+                    // zend_generator_iterator_* resume a Generator directly, so
+                    // driving one through Generator->next() would put frames in
+                    // the trace that Zend never has; delegate to it instead
+                    if Self::is_generator(&it) {
+                        Delegate::Gen(it)
+                    } else {
+                        Delegate::Iter {
+                            obj: it,
+                            started: false,
+                        }
                     }
                 }
                 _ => {

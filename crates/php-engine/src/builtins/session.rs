@@ -481,9 +481,23 @@ fn ini_handler_stage(vm: &mut Vm, name: &[u8], v: &[u8], startup: bool) -> bool 
         },
         b"session.save_path" => {
             // OnUpdateSaveDir refuses a NUL byte only at runtime (the startup
-            // stage skips it); open_basedir is not enforced by php-rs
+            // stage skips it)
             if vm.ext.session.error_prefix.is_none() && v.contains(&0) {
                 return false;
+            }
+            // session.c:693: the open_basedir check is runtime-only and looks
+            // at the path component after at most two ';' separators
+            if !startup && !v.is_empty() {
+                let mut p = &v[..];
+                if let Some(i) = v.iter().position(|&c| c == b';') {
+                    p = &v[i + 1..];
+                    if let Some(j) = p.iter().position(|&c| c == b';') {
+                        p = &p[j + 1..];
+                    }
+                }
+                if !p.is_empty() && crate::builtins::fs::check_open_basedir(vm, p) {
+                    return false;
+                }
             }
             vm.ext.session.save_path = ZStr::from_slice(v);
             true
@@ -819,7 +833,18 @@ fn perr(vm: &mut Vm, level: i64, msg: &str) {
             let full = format!("{p}: {msg}");
             if vm.error_reporting & level != 0 {
                 if display {
-                    vm.error_at_bytes(level, full.as_bytes(), ZStr::from("Unknown"), 0);
+                    // a fatal from an ini handler during module startup is
+                    // E_DONT_BAIL: the script still runs (main.c:1544)
+                    if p == "PHP Startup" && level & crate::vm::errors::E::FATAL != 0 {
+                        vm.error_at_bytes_dont_bail(
+                            level,
+                            full.as_bytes(),
+                            ZStr::from("Unknown"),
+                            0,
+                        );
+                    } else {
+                        vm.error_at_bytes(level, full.as_bytes(), ZStr::from("Unknown"), 0);
+                    }
                 }
                 if log {
                     log_unknown(vm, level, &full);
@@ -1111,6 +1136,16 @@ fn normalize_vars(vm: &mut Vm, u: &crate::builtins::serialize::SeqUnser) {
     r.set(v);
 }
 
+/// `php_session_cancel_decode`: drop the half-decoded session.
+fn cancel_decode(vm: &mut Vm) {
+    session_destroy(vm);
+    track_init(vm);
+    warn_str(
+        vm,
+        "Failed to decode session object. Session has been destroyed",
+    );
+}
+
 /// `php_session_decode`; a failure destroys the session (`cancel_decode`).
 fn session_decode(vm: &mut Vm, data: &[u8]) -> bool {
     let ok = match vm.ext.session.serializer {
@@ -1120,14 +1155,42 @@ fn session_decode(vm: &mut Vm, data: &[u8]) -> bool {
         None => true,
     };
     if !ok {
+        cancel_decode(vm);
+        return false;
+    }
+    // `zend_catch` around the serializer (session.c:298): a bailout while the
+    // data is decoded still cancels the session and reports the warning while
+    // unwinding. With fatal_error_backtraces on, the fatal's own "Stack trace"
+    // has already printed, so php_error_cb reports this one without a location
+    // and the message carries the "Unknown" docref itself.
+    if vm.bailout && vm.ext.session.status == Status::Active {
         session_destroy(vm);
         track_init(vm);
-        warn_str(
-            vm,
-            "Failed to decode session object. Session has been destroyed",
-        );
+        let text = "Failed to decode session object. Session has been destroyed";
+        // error_at_bytes refuses to run once a bailout is in flight; Zend's
+        // handler runs during the unwind, so lift the flag for this message
+        let saved = std::mem::replace(&mut vm.bailout, false);
+        match &vm.ext.session.error_prefix {
+            Some(_) => perr(vm, crate::vm::errors::E::WARNING, text),
+            None if vm.fatal_traces() => vm.error_at_bytes(
+                crate::vm::errors::E::WARNING,
+                format!("Unknown: {text}").as_bytes(),
+                ZStr::from("Unknown"),
+                0,
+            ),
+            None => {
+                let msg = format!("{}(): {text}", vm.current_function_name());
+                vm.error_at(
+                    crate::vm::errors::E::WARNING,
+                    &msg,
+                    ZStr::from("Unknown"),
+                    0,
+                );
+            }
+        }
+        vm.bailout |= saved;
     }
-    ok
+    true
 }
 
 // =====================================================================================
@@ -1680,6 +1743,11 @@ fn files_open(vm: &mut Vm, save_path: &[u8], _name: &[u8]) -> bool {
     let mut save_path = save_path.to_vec();
     if save_path.is_empty() {
         save_path = temp_dir(vm).into_bytes();
+        // mod_files.c:378: an empty save_path resolves to the temporary
+        // directory, which the handler itself has to clear with open_basedir
+        if crate::builtins::fs::check_open_basedir(vm, &save_path) {
+            return false;
+        }
     }
     // `N;MODE;/path` (the path itself may contain ';')
     let mut parts: Vec<Vec<u8>> = Vec::new();

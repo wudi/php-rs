@@ -111,6 +111,10 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::sockext::ADDRESS_INFO,
     &super::curl::CURL_HANDLE,
     &super::curl::CURL_MULTI_HANDLE,
+    &super::curl::CURL_SHARE_HANDLE,
+    &super::curl::CURL_SHARE_PERSISTENT_HANDLE,
+    &super::curl::CURLFILE,
+    &super::curl::CURLSTRINGFILE,
     &super::fs::DIRECTORY,
     &super::filters::PHP_USER_FILTER,
     &super::filters::STREAM_BUCKET,
@@ -151,6 +155,7 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::fileinfo::FINFO,
     &super::gd::GD_IMAGE,
     &super::gd::GD_FONT,
+    &super::tokenizer::PHP_TOKEN,
     &super::pgsql::PG_SQL_CONNECTION,
     &super::pgsql::PG_SQL_RESULT,
     &super::pgsql::PG_SQL_LOB,
@@ -203,6 +208,9 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::xmlreader::XML_READER,
     &super::xmlwriter::XML_WRITER,
     &super::xsl::XSLT_PROCESSOR,
+    &super::ldap::CONNECTION,
+    &super::ldap::RESULT,
+    &super::ldap::RESULT_ENTRY,
 ];
 
 fn registry() -> &'static [&'static BuiltinClass] {
@@ -678,6 +686,12 @@ pub enum NumWant {
 
 pub fn object_cast_number(vm: &mut Vm, o: &ZObj, want: NumWant) -> Option<Zval> {
     let lc = o.ce().lcname.as_bytes();
+    // curl_cast_object: IS_LONG is the object handle
+    if want == NumWant::Long
+        && let Some(n) = super::curl::cast_object(o)
+    {
+        return Some(Zval::Long(n));
+    }
     if lc == b"gmp" {
         let g = match want {
             NumWant::Long => super::gmp::CastWant::Long,
@@ -1213,6 +1227,9 @@ pub fn dim_unset_hook(vm: &mut Vm, o: &ZObj, d: &Zval) -> bool {
 }
 
 pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
+    if let Some(e) = super::curl::clone_data(vm, o) {
+        return Some(e);
+    }
     if let Some(e) = super::simplexml::properties::clone_data(o) {
         return Some(e);
     }

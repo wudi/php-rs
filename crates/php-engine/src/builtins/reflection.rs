@@ -5638,7 +5638,7 @@ fn module_version(m: &str) -> Option<&'static str> {
         "Core" | "standard" | "Reflection" | "SPL" | "date" | "pcre" | "json" | "mbstring"
         | "iconv" | "hash" | "random" | "curl" | "sockets" | "filter" | "ctype" | "tokenizer"
         | "uri" | "session" | "bz2" | "pcntl" | "sqlite3" | "fileinfo" | "gettext" | "pgsql"
-        | "libxml" | "SimpleXML" | "Phar" | "xmlreader" | "xmlwriter" | "xsl" | "ftp" => {
+        | "libxml" | "SimpleXML" | "Phar" | "xmlreader" | "xmlwriter" | "xsl" | "ftp" | "ldap" => {
             Some(super::constants::PHP_VERSION)
         }
         "zip" => Some(super::zip::VERSION),
@@ -5820,6 +5820,13 @@ fn rex_info(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let text = match m {
         "Reflection" => format!("\n{m}\n\nReflection => enabled\n"),
         "gettext" => format!("\n{m}\n\nGetText Support => enabled\n"),
+        "ldap" => format!(
+            "\n{m}\n\nLDAP Support => enabled\nTotal Links => {}/unlimited\n\
+             API Version => 3001\nVendor Name => OpenLDAP\nVendor Version => 20701\n\
+             SASL Support => Enabled\n\nDirective => Local Value => Master Value\n\
+             ldap.max_links => Unlimited => Unlimited\n",
+            vm.ext.ldap.num_links
+        ),
         "date" => {
             let tz = String::from_utf8_lossy(&vm.ext.date_timezone).into_owned();
             let mut t = format!(
@@ -6167,6 +6174,7 @@ static INI_MODULES: &[(&str, &str)] = &[
     ("pgsql.auto_reset_persistent", "pgsql"),
     ("pgsql.ignore_notice", "pgsql"),
     ("pgsql.log_notice", "pgsql"),
+    ("ldap.max_links", "ldap"),
 ];
 
 // ---- ReflectionGenerator / ReflectionFiber / ReflectionConstant -------------------------------

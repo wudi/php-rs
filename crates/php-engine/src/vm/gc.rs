@@ -323,6 +323,15 @@ fn children(k: Key) -> Vec<Key> {
                         }
                     }
                     Extra::Native(b) => {
+                        // a suspended fiber's values live on its own stack
+                        if let Some(fd) = b.downcast_ref::<crate::builtins::fiber::FiberData>() {
+                            crate::builtins::fiber::gc_values(fd, &mut |v, o| {
+                                if let Some(o) = o {
+                                    out.push(Key::Obj(o.as_ptr()));
+                                }
+                                zval_key(v, &mut out);
+                            });
+                        }
                         // native object state that holds zvals
                         if let Some(d) = b.downcast_ref::<crate::builtins::xml::XmlData>() {
                             d.for_each_zval(&mut |v| zval_key(v, &mut out));

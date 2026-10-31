@@ -254,6 +254,8 @@ pub(crate) struct FnCtx {
     /// `CG(context).has_assigned_to_http_response_header`: a write or a
     /// parameter of that name silences the read deprecation
     pub has_assigned_to_http_response_header: bool,
+    /// result temps some op defines (`last_live_range` in Zend terms)
+    pub defined_tmps: std::collections::HashSet<u32>,
 }
 
 #[derive(Hash, PartialEq, Eq)]
@@ -297,6 +299,7 @@ impl FnCtx {
             cur_try: None,
             line_start: line,
             has_assigned_to_http_response_header: false,
+            defined_tmps: Default::default(),
         }
     }
 }
@@ -481,6 +484,11 @@ impl<'e> Compiler<'e> {
         let line = self.line;
         let f = self.cur();
         f.ops.push(Op::new(code, op1, op2, result, line));
+        // A result temp is born defined: a statement that later drops it
+        // frees it, and a suspended frame's cleanup releases it either way
+        if let Operand::Tmp(t) = result {
+            f.defined_tmps.insert(t);
+        }
         f.ops.len() - 1
     }
 
@@ -784,6 +792,15 @@ impl<'e> Compiler<'e> {
         Ok(OpArray {
             auto_globals,
             fn_cache: (0..f.ops.len()).map(|_| Default::default()).collect(),
+            tmp_def: {
+                let mut m: std::collections::HashMap<u32, usize> = Default::default();
+                for (i, op) in f.ops.iter().enumerate() {
+                    if let Operand::Tmp(t) = op.result {
+                        m.insert(t, i);
+                    }
+                }
+                m
+            },
             ops: f.ops,
             literals: f.literals,
             vars: f.vars,

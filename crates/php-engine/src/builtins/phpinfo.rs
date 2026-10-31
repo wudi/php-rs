@@ -72,6 +72,15 @@ static INI_TABLE: &[(&str, &str, IniKind)] = include!("phpinfo_ini.rs");
 /// header for why the rest are not repeated here.
 static INI_EXTRA_DEFAULTS: &[(&str, &str)] = include!("phpinfo_ini_defaults.rs");
 
+/// A default only phpinfo's table lists (`ini_default` chains to this), so a
+/// directive has one default and `ini_get()` and phpinfo's Master Value agree.
+pub fn ini_extra_default(n: &[u8]) -> Option<&'static str> {
+    INI_EXTRA_DEFAULTS
+        .iter()
+        .find(|(k, _)| k.as_bytes() == n)
+        .map(|(_, v)| *v)
+}
+
 /// Every directive name phpinfo reports.
 pub fn ini_names() -> impl Iterator<Item = &'static str> {
     INI_TABLE.iter().map(|(n, _, _)| *n)
@@ -402,6 +411,22 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
         ]
     );
     section!("json", [["json support", "enabled"]]);
+    // `PHP_MINFO_FUNCTION(ldap)` (ldap.c:940): the link count, then the API and
+    // vendor values the linked libldap reports
+    section!(
+        "ldap",
+        [
+            ["LDAP Support", "enabled"],
+            [
+                "Total Links",
+                format!("{}/unlimited", vm.ext.ldap.num_links)
+            ],
+            ["API Version", "3001"],
+            ["Vendor Name", "OpenLDAP"],
+            ["Vendor Version", "20701"],
+            ["SASL Support", "Enabled"]
+        ]
+    );
     section!(
         "libxml",
         [

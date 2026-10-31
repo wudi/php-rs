@@ -153,7 +153,36 @@ fn error_log(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             return Zval::Bool(false);
         }
         // case 1 (mail) has no implementation; the default goes to the log
-        _ => vm.log_err(&m),
+        _ => {
+            if vm.sapi_name == "fpm-fcgi" {
+                // `sapi_cgi_log_message` (cgi_main.c:756) hands the message to
+                // `zlog_msg(ZLOG_NOTICE, "PHP message: ", ...)`: the external
+                // logger forwards the bare `PHP message: ...` text to
+                // FCGI_STDERR, and the child's own log line (with the level
+                // prefix) is what the master's pipe reader logs.
+                // `sapi_cgi_log_message` hands the raw message to
+                // `zlog_msg(ZLOG_NOTICE, "PHP message: ", message)`, whose
+                // external logger call forwards `PHP message: <message>` (the
+                // buffer is MAX_BUF_LENGTH, so a long message is cut and
+                // ends in "..."); the child's own log line, with the level
+                // prefix, is what the master's pipe reader logs.
+                if let Some(pipe) = &vm.fpm_pipe {
+                    let mut ext = b"PHP message: ".to_vec();
+                    ext.extend_from_slice(&m);
+                    if ext.len() >= 2048 {
+                        ext.truncate(2048 - 3);
+                        ext.extend_from_slice(b"...");
+                    }
+                    ext.push(b'\n');
+                    fpm_pipe_external(pipe, &ext);
+                    let mut child = b"NOTICE: ".to_vec();
+                    child.extend_from_slice(&ext);
+                    fpm_pipe_stderr(pipe, &child);
+                }
+            } else {
+                vm.log_err(&m)
+            }
+        }
     }
     Zval::Bool(true)
 }
@@ -452,6 +481,7 @@ fn ini_get_all(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 4 // PHP_INI_SYSTEM
             } else if n.as_slice() == b"sqlite3.extension_dir"
                 || n.as_slice() == b"hard_timeout"
+                || n.as_slice() == b"ldap.max_links"
                 || crate::builtins::pgsql::is_system_ini(&n)
             {
                 4 // PHP_INI_SYSTEM
@@ -486,6 +516,7 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
     ("memory_limit", "128M"),
     ("sys_temp_dir", ""),
     ("max_memory_limit", "-1"),
+    ("fiber.stack_size", ""),
     ("zend.assertions", "1"),
     ("assert.active", "1"),
     ("assert.bail", "0"),
@@ -624,6 +655,7 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
     // mysqlnd's statistics switches (both off unless enabled)
     ("mysqlnd.collect_statistics", "0"),
     ("mysqlnd.collect_memory_statistics", "0"),
+    ("ldap.max_links", "-1"),
 ];
 
 pub fn ini_default(n: &[u8]) -> Option<&'static str> {
@@ -635,6 +667,7 @@ pub fn ini_default(n: &[u8]) -> Option<&'static str> {
     hit.or_else(|| crate::builtins::session::ini_default(n))
         .or_else(|| crate::builtins::exif::ini_default(n))
         .or_else(|| crate::builtins::intl::common::ini_default(n))
+        .or_else(|| crate::builtins::phpinfo::ini_extra_default(n))
 }
 
 /// C `atoi`: what `get_int_val` applies to a string operand.
@@ -678,7 +711,7 @@ fn ini_constant(vm: &mut Vm, w: &[u8]) -> Vec<u8> {
 /// Zend's startup INI value scanner (`zend_ini_scanner.l` ST_VALUE) followed
 /// by the value grammar: string pieces concatenate, `|`, `&`, `^` (left fold)
 /// and `~`, `!` combine them as C `int`s.
-fn ini_eval(vm: &mut Vm, v: &[u8]) -> Vec<u8> {
+pub fn ini_eval(vm: &mut Vm, v: &[u8]) -> Vec<u8> {
     // BOOL_TRUE/BOOL_FALSE/NULL_NULL are only valid as the whole value, and
     // only unquoted (a quoted `"true"` is a plain TC_QUOTED_STRING)
     if !matches!(v.trim_ascii_start().first(), Some(b'"' | b'\'')) {
@@ -1319,6 +1352,19 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
             crate::vm::set_reserved_stack(size.max(0) as usize);
             vm.stack_limit = crate::vm::stack_limit(crate::vm::max_allowed_stack());
         }
+        // OnUpdateFiberStackSize (zend.c:238): a negative quantity warns and is
+        // refused; 0 (or "no value") restores the 2 MiB default
+        b"fiber.stack_size" => {
+            let (size, warn) = parse_quantity(vs.as_bytes());
+            if let Some(w) = warn {
+                vm.warn(format!("Invalid \"fiber.stack_size\" setting. {w}"));
+            }
+            if size < 0 {
+                vm.warn("fiber.stack_size must be a positive number");
+                return Zval::Bool(false);
+            }
+            vm.ext.fiber_stack_size = Some(size as usize);
+        }
         b"precision" => vm.precision = to_long(&Zval::Str(vs.clone())) as i32,
         // OnUpdateTimeout (main.c:491): a runtime change re-arms from now, so
         // set_time_limit() resets the clock and 0 stops it; the startup stage
@@ -1336,6 +1382,30 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
                 vm.warn(format!("Invalid \"hard_timeout\" setting. {w}"));
             }
             vm.timer.set_hard(nv);
+        }
+        // OnUpdateBaseDir (fopen_wrappers.c:74): at runtime a change may only
+        // tighten what is already allowed. The entry keeps the value the ini
+        // scanner saw (ini_get reports it verbatim) while the checks run
+        // against the expanded form, which `open_basedir_expanded` holds.
+        b"open_basedir" => {
+            if startup {
+                vm.open_basedir_expanded = None;
+            } else {
+                if vs.is_empty() {
+                    return Zval::Bool(false);
+                }
+                let mut resolved: Vec<Vec<u8>> = Vec::new();
+                for part in vs.as_bytes().split(|&c| c == b':') {
+                    let Some(r) = crate::builtins::fs::expand_filepath(vm, part, None) else {
+                        return Zval::Bool(false);
+                    };
+                    if crate::builtins::fs::check_open_basedir_ex(vm, &r, false) {
+                        return Zval::Bool(false);
+                    }
+                    resolved.push(r);
+                }
+                vm.open_basedir_expanded = Some(ZStr::new(resolved.join(&b':')));
+            }
         }
         // OnUpdateGCEnabled (zend.c:122): zend_ini_parse_bool, so "off" and
         // "false" are also off
@@ -1993,6 +2063,81 @@ pub(crate) fn apache_response_headers(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::arr(a)
 }
 
+/// `fastcgi_finish_request()` (sapi/fpm/fpm/fpm_main.c:1494): send what has
+/// been produced and end the response; the script keeps running afterwards.
+/// Writes `data` to the worker's stdout/stderr pipe as a FastCGI STDERR
+/// record: the external logger's job in the reference. zlog truncates each
+/// forwarded message to `log_limit` and replaces the tail with "...".
+pub fn fpm_pipe_stderr(pipe: &crate::vm::FpmPipe, data: &[u8]) {
+    pipe.stderr.borrow_mut().extend_from_slice(data);
+}
+
+/// zlog's external logger: send `data` to `FCGI_STDERR` now.
+pub fn fpm_pipe_external(pipe: &crate::vm::FpmPipe, data: &[u8]) {
+    if data.is_empty() {
+        return;
+    }
+    pipe.external.borrow_mut().extend_from_slice(data);
+    let _ = pipe.fd;
+}
+
+/// `zlog_stream_buf_flush`'s external logger call: one finished log line, with
+/// its time/level prefix stripped (the message is `data[prefix_len..]`).
+pub fn fpm_pipe_external_line(pipe: &crate::vm::FpmPipe, data: &[u8], prefix_len: usize) {
+    if data.len() <= prefix_len {
+        return;
+    }
+    let mut msg = &data[prefix_len..];
+    msg = msg.strip_suffix(b"\n").unwrap_or(msg);
+    // zlog truncates the forwarded message to log_limit
+    let mut line = Vec::with_capacity(msg.len() + 8);
+    if pipe.log_limit > 4 && msg.len() > pipe.log_limit {
+        line.extend_from_slice(&msg[..pipe.log_limit - 4]);
+        line.extend_from_slice(b"...");
+    } else {
+        line.extend_from_slice(msg);
+    }
+    line.push(b'\n');
+    pipe.external.borrow_mut().extend_from_slice(&line);
+}
+
+/// The worker sends the snapshot the builtin leaves behind, so output written
+/// after this call never reaches the client.
+pub(crate) fn fastcgi_finish_request(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    if vm.sapi_finished {
+        return Zval::Bool(false);
+    }
+    // `fpm_stdio_flush_child` marks the flush on the worker's stderr pipe
+    if let Some(pipe) = &vm.fpm_pipe {
+        pipe.flush.set(true);
+    }
+    vm.ob_end_all();
+    vm.send_headers();
+    vm.headers_sent = true;
+    vm.sapi_finished = true;
+    let body = vm.take_output();
+    vm.capture_output();
+    vm.sapi_finished_output = Some(body);
+    Zval::Bool(true)
+}
+
+/// `fpm_get_status()` (fpm_status.c): the pool's counters as an array.
+///
+/// The worker fills `vm.fpm_status` from the live pool before the request, so
+/// the values are the pool's own; the `processes` table is left out — every
+/// worker thread shares one pid, so the reference's per-child rows have no
+/// counterpart. Upgrade when a test inspects `processes`.
+pub(crate) fn fpm_get_status(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    let Some(fields) = vm.fpm_status.clone() else {
+        return Zval::Bool(false);
+    };
+    let mut a = ZArray::new();
+    for (k, v) in fields {
+        a.set(crate::array::Key::from_bytes(k.as_bytes()), v);
+    }
+    Zval::arr(a)
+}
+
 fn phpversion(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if has_arg(a, 0) && !arg(a, 0).is_null() {
         // every bundled module registers PHP_VERSION as its version except
@@ -2556,9 +2701,11 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             | b"simplexml"
             | b"xmlreader"
             | b"xmlwriter"
+            | b"tokenizer"
             | b"xsl"
             | b"phar"
             | b"ftp"
+            | b"ldap"
     ))
 }
 
@@ -2606,7 +2753,9 @@ fn get_loaded_extensions(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             "SimpleXML",
             "xmlreader",
             "xmlwriter",
+            "tokenizer",
             "xsl",
+            "ldap",
         ]
         .iter()
         .map(|s| Zval::from(*s))
@@ -2705,16 +2854,26 @@ fn get_extension_funcs(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(a, 0)).to_ascii_lowercase();
     // the stub's function table is the module's whole surface, so these
     // need no attribution guesswork
-    if n == b"simplexml" || n == b"xmlwriter" || n == b"libxml" {
+    if n == b"simplexml" || n == b"xmlwriter" || n == b"libxml" || n == b"tokenizer" {
         let funcs = if n == b"simplexml" {
             super::simplexml::FUNCS
         } else if n == b"libxml" {
             super::dom::libxml::FUNCS
+        } else if n == b"tokenizer" {
+            super::tokenizer::FUNCS
         } else {
             super::xmlwriter::FUNCS
         };
         return Zval::arr(
             funcs
+                .iter()
+                .map(|(name, _)| Zval::Str(ZStr::from(*name)))
+                .collect::<ZArray>(),
+        );
+    }
+    if n == b"ldap" {
+        return Zval::arr(
+            super::ldap::FUNCS
                 .iter()
                 .map(|(name, _)| Zval::Str(ZStr::from(*name)))
                 .collect::<ZArray>(),

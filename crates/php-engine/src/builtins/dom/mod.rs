@@ -15,16 +15,18 @@
 //!   node wrapper holds an `Rc<DocRef>`, so a document outlives its wrappers —
 //!   `$el->ownerDocument` stays valid after `unset($doc)`.
 //! * `NodeData` holds a raw, non-owning `xmlNodePtr` plus that `Rc<DocRef>`.
-//! * `OBJECT_CACHE` maps `xmlNodePtr -> Weak<ZObject>`, which is how
-//!   `$el === $doc->documentElement` holds: wrapping a node that already has a
-//!   live wrapper returns that object.
+//! * `node->_private` answers "which wrapper is this node?" (`cached_object`),
+//!   exactly as in `php_libxml_node_ptr`. That is per-node, so a recycled
+//!   address cannot alias the previous occupant. The cache is keyed by
+//!   `xmlNodePtr` only while a wrapper lives: libxml2 recycles a freed node's
+//!   address at once, so the entry has to go when the node is freed, not when
+//!   the wrapper is. `php_dom_shim_set_deregister_hook` is the one hook every
+//!   node free goes through (documents included, via `xmlFreeDoc`).
 //!
 //! Nodes removed from the tree are *not* freed individually (shortcut: only
 //! `xmlFreeDoc` releases node storage, so a detached subtree leaks until the
-//! document dies; upgrade if a long-running process edits large trees). That
-//! keeps `_private` out of the picture entirely and makes a stale pointer
-//! impossible: a `xmlNodePtr` is only freed when no `DocRef` for it is alive,
-//! and a live wrapper always holds one.
+//! document dies; upgrade if a long-running process edits large trees), so a
+//! stale `xmlNodePtr` only arises where a wrapper outlives its document.
 
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
 
@@ -167,8 +169,10 @@ pub struct NodeData {
 impl Drop for NodeData {
     fn drop(&mut self) {
         let n = self.node.get();
-        // A document owns its tree (`DocRef::drop`); only a document-less copy
-        // (XMLReader::expand() without a base node) is owned by its wrapper.
+        // A document owns its tree (`DocRef::drop`), and a document node's
+        // `doc` is itself, so both shapes must be left alone here. Only a
+        // document-less copy (XMLReader::expand() without a base node) is
+        // owned by its wrapper.
         if n.is_null()
             || unsafe { ffi::php_dom_shim_node_type(n) } == XML_NAMESPACE_DECL
             || !unsafe { ffi::php_dom_shim_node_doc(n) }.is_null()
@@ -293,7 +297,10 @@ impl NodeKind {
 
 thread_local! {
     /// `xmlNodePtr -> live wrapper`. Zend reaches the same map through
-    /// `node->_private`; a thread-local keeps the node free of Rust state.
+    /// `node->_private`; `_private` here holds the wrapper's `Rc` address, so
+    /// the map only has to translate that back to the object. A node that is
+    /// freed is purged by `forget_freed_node`, which libxml2 calls before the
+    /// freed memory is reusable.
     static OBJECT_CACHE: RefCell<HashMap<usize, Weak<crate::object::ZObject>>> =
         RefCell::new(HashMap::new());
 }
@@ -303,9 +310,18 @@ pub fn cached_object(node: *mut ffi::xmlNode) -> Option<ZObj> {
     if node.is_null() {
         return None;
     }
+    let owner = unsafe { ffi::php_dom_shim_node_private(node) } as usize;
+    if owner == 0 {
+        return None;
+    }
     OBJECT_CACHE.with(|c| {
         let mut c = c.borrow_mut();
         let w = c.get(&(node as usize))?;
+        // a node reused after its free never carries the old owner address
+        if w.as_ptr() as usize != owner {
+            c.remove(&(node as usize));
+            return None;
+        }
         match w.upgrade() {
             Some(o) => Some(ZObj::from_rc(o)),
             None => {
@@ -320,6 +336,8 @@ pub fn remember_object(node: *mut ffi::xmlNode, o: &ZObj) {
     if node.is_null() {
         return;
     }
+    let owner = o.as_ptr() as usize;
+    unsafe { ffi::php_dom_shim_node_set_private(node, owner as *mut std::os::raw::c_void) };
     OBJECT_CACHE.with(|c| {
         let mut c = c.borrow_mut();
         // bounded: dead entries are pruned rather than letting the map grow
@@ -335,7 +353,23 @@ pub fn forget_object(node: *mut ffi::xmlNode) {
     if node.is_null() {
         return;
     }
+    unsafe { ffi::php_dom_shim_node_set_private(node, std::ptr::null_mut()) };
     OBJECT_CACHE.with(|c| c.borrow_mut().remove(&(node as usize)));
+}
+
+/// `xmlDeregisterNodeDefault`: the node is about to be freed, so nothing may
+/// answer for its address afterwards. libxml2 clears `_private` itself, but
+/// the map entry must go now — before the allocator hands the block out again.
+unsafe extern "C" fn forget_freed_node(node: *mut ffi::xmlNode) {
+    if node.is_null() {
+        return;
+    }
+    OBJECT_CACHE.with(|c| {
+        // the map is thread-local; a node freed on another thread is absent
+        if let Ok(mut c) = c.try_borrow_mut() {
+            c.remove(&(node as usize));
+        }
+    });
 }
 
 // ---- helpers --------------------------------------------------------------------------------
@@ -849,7 +883,10 @@ pub fn xpath_docref(o: &ZObj) -> Option<Rc<DocRef>> {
 /// `xmlNodePtr` to a dom wrapper around the *same* `Rc<DocRef>`, so both
 /// extensions see one tree.
 pub fn register(vm: &mut crate::vm::Vm) {
-    unsafe { ffi::php_dom_shim_init() };
+    unsafe {
+        ffi::php_dom_shim_init();
+        ffi::php_dom_shim_set_deregister_hook(Some(forget_freed_node));
+    }
     vm.builtin_fns
         .insert(b"dom_import_simplexml", dom_import_simplexml);
     vm.builtin_fns

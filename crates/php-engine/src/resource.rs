@@ -956,10 +956,24 @@ impl Stream {
                 r
             }
             StreamData::Stdout | StreamData::Output => {
+                // `php://stdout` is a real fd 1 under FPM: its bytes go into
+                // the master's pipe, not into the response body
+                if let Some(pipe) = &vm.fpm_pipe {
+                    super::builtins::errfuncs::fpm_pipe_stderr(pipe, data);
+                    return Some(data.len());
+                }
                 vm.output_write(data);
                 Some(data.len())
             }
             StreamData::Stderr => {
+                // FPM's worker writes into the pipe its master reads, not into
+                // the process stderr (fpm_stdio_child_use_pipes). The bytes go
+                // in exactly as the script wrote them; only `error_log()` adds
+                // the `NOTICE: PHP message:` decoration.
+                if let Some(pipe) = &vm.fpm_pipe {
+                    super::builtins::errfuncs::fpm_pipe_stderr(pipe, data);
+                    return Some(data.len());
+                }
                 // php's stderr stream is unbuffered (plain_wrapper flush);
                 // routed through the request's capture buffer like error_log
                 super::vm::output::stderr_write(data);
@@ -1337,6 +1351,8 @@ impl Stream {
             StreamData::File(f) => f.flush().is_ok(),
             StreamData::PipeWrite(p) => p.flush().is_ok(),
             StreamData::Duplex(f) => f.flush().is_ok(),
+            // php_sockop_flush: a socket is unbuffered, so it always succeeds
+            StreamData::Net(_) => true,
             StreamData::Popen { file, .. } => file.flush().is_ok(),
             StreamData::Stdout | StreamData::Stderr => true,
             StreamData::Memory { spill, .. } => match spill {

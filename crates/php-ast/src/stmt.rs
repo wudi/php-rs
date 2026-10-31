@@ -283,6 +283,8 @@ pub enum Member {
     UseTrait {
         traits: Vec<Name>,
         adaptations: Vec<TraitAdaptation>,
+        /// line of the `use` keyword (the compiler's current line there)
+        line: u32,
     },
     EnumCase {
         attrs: Vec<Attribute>,

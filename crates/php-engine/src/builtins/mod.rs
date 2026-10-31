@@ -41,6 +41,7 @@ pub mod intl;
 pub mod iptc;
 pub mod json;
 pub mod lazy;
+pub mod ldap;
 pub mod libpq;
 pub mod locale;
 pub mod mail;
@@ -93,6 +94,8 @@ pub mod string;
 pub mod stub_consts;
 pub mod stubs;
 pub mod timelib_ffi;
+pub mod tokenizer;
+pub mod tokenizer_ids;
 pub mod uri;
 pub mod uri_ffi;
 pub mod url_scanner;
@@ -195,6 +198,12 @@ pub struct ExtState {
     pub combined_lcg_seeded: bool,
     /// running fibers, outermost first (`EG(active_fiber)` chain)
     pub fiber_chain: Vec<ZObj>,
+    /// `EG(fiber_stack_size)`: None until a value is set; Zend's default only
+    /// applies then, an explicit 0 is a (too small) size
+    pub fiber_stack_size: Option<usize>,
+    /// `zend_fiber_switch_blocking`: >0 while a tick or signal handler runs,
+    /// where switching fibers is refused
+    pub fiber_switch_blocking: u32,
     /// the error_reporting INI value (unaffected by `@`)
     pub ini_error_reporting: Option<i64>,
     /// `BG(umask)`: applied to files and directories this VM creates
@@ -286,6 +295,8 @@ pub struct ExtState {
     /// assert_options() runs the INI handler at ZEND_INI_STAGE_ASSERT_OPTIONS,
     /// which suppresses its deprecation
     pub assert_no_deprecate: u32,
+    /// ext/ldap's `ZEND_BEGIN_MODULE_GLOBALS(ldap)` (ldap.c:71)
+    pub ldap: ldap::LdapState,
 }
 
 impl Default for ExtState {
@@ -317,6 +328,8 @@ impl Default for ExtState {
             combined_lcg: [0; 2],
             combined_lcg_seeded: false,
             fiber_chain: Vec::new(),
+            fiber_stack_size: None,
+            fiber_switch_blocking: 0,
             ini_error_reporting: None,
             // the process umask php inherits (umask(2) round-trip to read it)
             umask: {
@@ -367,14 +380,16 @@ impl Default for ExtState {
             // active, bail, warning, exception (assert.c's ini defaults)
             assert_flags: [true, false, true, true],
             assert_no_deprecate: 0,
+            ldap: ldap::LdapState::default(),
         }
     }
 }
 
 /// Register every native function name.
 pub fn register(vm: &mut Vm) {
-    // the cli-server SAPI adds its own functions (server_additional_functions)
-    if vm.sapi_name == "cli-server" {
+    // the cli-server and FPM SAPIs add their own functions
+    // (server_additional_functions; the FastCGI build registers the same set)
+    if matches!(vm.sapi_name, "cli-server" | "fpm-fcgi") {
         vm.builtin_fns
             .insert(b"apache_request_headers", errfuncs::apache_request_headers);
         vm.builtin_fns
@@ -383,6 +398,14 @@ pub fn register(vm: &mut Vm) {
             b"apache_response_headers",
             errfuncs::apache_response_headers,
         );
+    }
+    // FPM's own two: `fpm_main.c`'s additional_functions registers these and
+    // `apache_request_headers` (which is the same function as getallheaders)
+    if vm.sapi_name == "fpm-fcgi" {
+        vm.builtin_fns
+            .insert(b"fastcgi_finish_request", errfuncs::fastcgi_finish_request);
+        vm.builtin_fns
+            .insert(b"fpm_get_status", errfuncs::fpm_get_status);
     }
     let tables: &[&[(&str, BuiltinFn)]] = &[
         string::FUNCS,
@@ -451,6 +474,7 @@ pub fn register(vm: &mut Vm) {
         sodium::FUNCS,
         fileinfo::FUNCS,
         gd::FUNCS,
+        tokenizer::FUNCS,
         intl::FUNCS,
         intl::locale::FUNCS,
         intl::collator::FUNCS,
@@ -466,6 +490,7 @@ pub fn register(vm: &mut Vm) {
         intl::resourcebundle::FUNCS,
         pgsql::FUNCS,
         phar::objects::FUNCS,
+        ldap::FUNCS,
     ];
     for t in tables {
         for (name, f) in t.iter() {

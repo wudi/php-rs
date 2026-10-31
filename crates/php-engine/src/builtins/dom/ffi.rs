@@ -646,6 +646,7 @@ unsafe extern "C" {
     pub fn xmlXPathCompiledEval(comp: *mut c_void, ctx: xmlXPathContextPtr) -> xmlXPathObjectPtr;
 
     // ---- the shim (third_party/dom/dom_compat.c) ----
+    pub fn php_dom_shim_set_deregister_hook(cb: Option<unsafe extern "C" fn(xmlNodePtr)>);
     pub fn php_dom_shim_node_type(n: *const xmlNode) -> c_int;
     pub fn php_dom_shim_node_name(n: *const xmlNode) -> *const xmlChar;
     pub fn php_dom_shim_node_children(n: *const xmlNode) -> xmlNodePtr;

@@ -8,41 +8,76 @@ use crate::func::{Func, FuncBody};
 use crate::opcode::{Op, OpArray};
 use crate::zval::{ZStr, Zval};
 
-/// `zend_handle_encoding_declaration` during parsing: the first
-/// `declare(encoding="...")` pragma wins; the name is only validated when it
-/// is actually used. None when there is no pragma.
+/// One `declare(encoding=...)` directive: its line, whether the value is a
+/// literal, and the value as Zend's `zval_get_string` renders it (a float
+/// uses `precision`; a constant stays its own name).
+struct EncodingDecl {
+    line: u32,
+    literal: bool,
+    text: Vec<u8>,
+}
+
 fn utf8() -> &'static mb_tables::Info {
     mbstring::lookup(b"UTF-8").unwrap()
 }
 
-fn declare_encoding(src: &[u8]) -> Option<(Vec<u8>, Option<&'static mb_tables::Info>)> {
-    let toks = php_lexer::tokenize_with(src, true);
-    for (i, t) in toks.iter().enumerate() {
-        if t.kind != php_lexer::TokenKind::Declare {
-            continue;
-        }
-        // T_DECLARE '(' T_STRING '=' T_CONSTANT_ENCAPSED_STRING ')'
-        let ids: Vec<_> = toks[i + 1..]
-            .iter()
-            .filter(|t| {
-                !matches!(
-                    t.kind,
-                    php_lexer::TokenKind::Whitespace
-                        | php_lexer::TokenKind::Comment
-                        | php_lexer::TokenKind::DocComment
-                )
-            })
-            .take(6)
-            .collect();
-        if ids.len() < 6 || ids[1].text(src) != b"encoding" || ids[2].text(src) != b"=" {
-            continue;
-        }
-        let raw = ids[3].text(src);
-        let body = raw[1..raw.len().saturating_sub(1)].to_vec();
-        let enc = mbstring::lookup(&body);
-        return Some((body, enc));
+/// Collect every `declare(encoding=...)` in the file, in source order.
+/// `zend_handle_encoding_declaration` runs per declaration in the grammar
+/// action, so each one reports its own warning before the compile stage runs.
+fn encoding_decls(src: &[u8], precision: i32) -> Vec<EncodingDecl> {
+    // the second parse is only worth it when a directive is present at all
+    if !src.windows(7).any(|w| w.eq_ignore_ascii_case(b"declare")) {
+        return Vec::new();
     }
-    None
+    let Ok(prog) = php_parser::parse_with(src, true) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    collect_encoding_decls(&prog, precision, &mut out);
+    out
+}
+
+fn collect_encoding_decls(stmts: &[php_ast::Stmt], precision: i32, out: &mut Vec<EncodingDecl>) {
+    use php_ast::StmtKind;
+    for s in stmts {
+        let StmtKind::Declare(items, body) = &s.kind else {
+            continue;
+        };
+        for it in items {
+            if !it.name.eq_ignore_ascii_case(b"encoding") {
+                continue;
+            }
+            let value = &it.value;
+            // `ZEND_AST_ZVAL` only: an array/object/class-constant is rejected
+            let (literal, text): (bool, Vec<u8>) = match &value.kind {
+                php_ast::ExprKind::Int(v) => (true, v.to_string().into_bytes()),
+                php_ast::ExprKind::Float(f) => (
+                    true,
+                    super::fmt::format_double_prec(*f, precision).into_bytes(),
+                ),
+                php_ast::ExprKind::Str(v) => (true, v.clone()),
+                // `null` / `true` / `false` are literals in Zend's AST
+                php_ast::ExprKind::Const(n) if n.text.eq_ignore_ascii_case(b"null") => {
+                    (true, Vec::new())
+                }
+                php_ast::ExprKind::Const(n) if n.text.eq_ignore_ascii_case(b"true") => {
+                    (true, b"1".to_vec())
+                }
+                php_ast::ExprKind::Const(n) if n.text.eq_ignore_ascii_case(b"false") => {
+                    (true, Vec::new())
+                }
+                _ => (false, Vec::new()),
+            };
+            out.push(EncodingDecl {
+                line: it.value.line,
+                literal,
+                text,
+            });
+        }
+        if let Some(b) = body {
+            collect_encoding_decls(b, precision, out);
+        }
+    }
 }
 
 /// Apply the scanner's output filter to every string the scanner copies out
@@ -491,32 +526,67 @@ impl Vm {
     fn script_encoding(
         &mut self,
         src: &[u8],
-    ) -> Option<(Vec<u8>, &'static mb_tables::Info, &'static mb_tables::Info)> {
+        filename: &[u8],
+    ) -> Result<Option<(Vec<u8>, &'static mb_tables::Info, &'static mb_tables::Info)>, CompileFail>
+    {
         let on = self.ini.get(b"zend.multibyte".as_slice()).is_some_and(|v| {
             !matches!(v.as_bytes(), b"" | b"0") && !v.as_bytes().eq_ignore_ascii_case(b"off")
         });
+        let decls = encoding_decls(src, self.precision);
+        // `zend_handle_encoding_declaration` runs per directive while parsing,
+        // in source order: each gets its warning, and the first non-literal one
+        // throws a CompileError (whatever CG(multibyte) says)
+        let mut script = None;
+        for d in &decls {
+            if !d.literal {
+                let fname = ZStr::from_slice(filename);
+                let o = self.new_exception(b"CompileError", b"Encoding must be a literal", 0);
+                super::errors::set_ex_prop(&o, super::errors::EX_FILE, Zval::Str(fname));
+                super::errors::set_ex_prop(
+                    &o,
+                    super::errors::EX_LINE,
+                    Zval::Long(d.line.max(1) as i64),
+                );
+                self.throw(o);
+                return Err(CompileFail::Thrown);
+            }
+            if !on {
+                self.error_at(
+                    E::COMPILE_WARNING,
+                    "declare(encoding=...) ignored because Zend multibyte feature is turned off by settings",
+                    ZStr::from_slice(filename),
+                    d.line,
+                );
+                continue;
+            }
+            // an unsupported name leaves the previous encoding in place
+            if let Some(e) = mbstring::lookup(&d.text) {
+                script = Some(e);
+            } else {
+                self.error_at(
+                    E::COMPILE_WARNING,
+                    &format!(
+                        "Unsupported encoding [{}]",
+                        String::from_utf8_lossy(&d.text)
+                    ),
+                    ZStr::from_slice(filename),
+                    d.line,
+                );
+            }
+        }
         if !on {
-            return None;
+            return Ok(None);
         }
-        let declared = declare_encoding(src);
-        if let Some((name, None)) = &declared {
-            self.error_at(
-                E::COMPILE_WARNING,
-                &format!("Unsupported encoding [{}]", String::from_utf8_lossy(name)),
-                ZStr::empty(),
-                0,
-            );
-        }
-        let script = match declared {
-            Some((_, Some(e))) => Some(e),
-            _ => self
-                .ini
+        let script = script.or_else(|| {
+            self.ini
                 .get(b"zend.script_encoding".as_slice())
                 .map(|v| v.as_bytes().to_vec())
                 .filter(|v| !v.is_empty())
-                .and_then(|n| mbstring::lookup(&n)),
+                .and_then(|n| mbstring::lookup(&n))
+        });
+        let Some(script) = script else {
+            return Ok(None);
         };
-        let script = script?;
         let internal = mbstring::current(self);
         // flex cannot scan a GL-unsafe encoding in place: lex the UTF-8 form
         let (lex_from, lex_src) = if mbstring::gl_unsafe(script) {
@@ -526,14 +596,14 @@ impl Vm {
         };
         // same encoding and flex-compatible: nothing to convert
         if script.name == internal.name && !mbstring::gl_unsafe(script) {
-            return None;
+            return Ok(None);
         }
         let to = if script.name == internal.name {
             script
         } else {
             internal
         };
-        Some((lex_src, lex_from, to))
+        Ok(Some((lex_src, lex_from, to)))
     }
 
     pub fn compile_source_ex(
@@ -548,7 +618,10 @@ impl Vm {
         // zend.multibyte: the scanner's output filter converts string
         // literals, identifiers and inline HTML from zend.script_encoding to
         // the internal encoding; the code itself is scanned in place
-        let mb = self.script_encoding(src);
+        let mb = match self.script_encoding(src, filename) {
+            Ok(m) => m,
+            Err(e) => return Err(e),
+        };
         let lex_src = mb.as_ref().map_or(src, |(s, _, _)| s.as_slice());
         let prog = match php_parser::parse_with(lex_src, short_tags) {
             Ok(p) => p,

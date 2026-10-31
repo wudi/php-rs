@@ -2,6 +2,7 @@
 
 pub mod cli;
 pub mod direct;
+pub mod fpm;
 pub mod mime_types;
 pub mod server;
 pub mod worker;

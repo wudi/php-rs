@@ -21,8 +21,9 @@ pub(crate) enum PropLookup {
     Slot(usize, Rc<PropInfo>),
     Dynamic,
     Hooked(Rc<PropInfo>),
-    /// visibility violation (info for the message)
-    Wrong(Rc<PropInfo>),
+    /// visibility violation (info for the message); None is a name starting
+    /// with "\0" (`zend_bad_property_name`)
+    Wrong(Option<Rc<PropInfo>>),
 }
 
 pub fn visibility_str(flags: u32) -> &'static str {
@@ -86,6 +87,11 @@ impl Vm {
         scope: Option<&Rc<ClassEntry>>,
     ) -> PropLookup {
         let Some(info) = ce.props.get(name).cloned() else {
+            // zend_get_property_offset: an undeclared "\0..." name is never a
+            // dynamic property (it would collide with the mangled names)
+            if name.first() == Some(&0) {
+                return PropLookup::Wrong(None);
+            }
             return PropLookup::Dynamic;
         };
         let mut info = info;
@@ -119,12 +125,12 @@ impl Vm {
                     if info.ce != ce.id {
                         return PropLookup::Dynamic;
                     }
-                    return PropLookup::Wrong(info);
+                    return PropLookup::Wrong(Some(info));
                 } else if flags & acc::PROTECTED != 0 {
                     let proto = crate::class::class_by_id(info.ce);
                     let proto = self.prop_prototype_class(&proto, name);
                     if !check_protected(&proto, scope) {
-                        return PropLookup::Wrong(info);
+                        return PropLookup::Wrong(Some(info));
                     }
                 }
             }
@@ -199,8 +205,11 @@ impl Vm {
         self.error_at_bytes(super::E::WARNING, &m, f, l);
     }
 
-    fn bad_property_access(&mut self, info: &PropInfo, ce: &ClassEntry, name: &[u8]) {
-        let _ = info;
+    fn bad_property_access(&mut self, info: &Option<Rc<PropInfo>>, ce: &ClassEntry, name: &[u8]) {
+        let Some(info) = info else {
+            self.plain_error("Cannot access property starting with \"\\0\"");
+            return;
+        };
         self.plain_error(format!(
             "Cannot access {} property {}::${}",
             visibility_str(info.flags),
@@ -288,6 +297,11 @@ impl Vm {
             }
             PropLookup::Hooked(info) => self.read_hooked_property(o, &info, name, is),
             PropLookup::Wrong(info) => {
+                // the magic isset/get sequence runs before the wrong-offset
+                // error (zend_std_read_property)
+                if is && ce.magic.isset.is_some() && !Self::guard_active(o, name, GUARD_ISSET) {
+                    return self.read_property_magic(o, name, is, false, None);
+                }
                 if let Some(g) = ce.magic.get.clone() {
                     if !Self::guard_active(o, name, GUARD_GET) {
                         return self
@@ -1150,10 +1164,11 @@ impl Vm {
             Some(Zval::Ref(r)) => Loc::Temp(Zval::Ref(r)),
             Some(v) => {
                 if !quiet && !matches!(v, Zval::Obj(_)) {
+                    // `%s` of ZSTR_VAL stops at an embedded NUL
                     self.notice(format!(
                         "Indirect modification of overloaded property {}::${} has no effect",
                         o.class_name().c_str(),
-                        name.to_string_lossy()
+                        name.c_str()
                     ));
                 }
                 Loc::Temp(v)
@@ -2197,6 +2212,13 @@ impl Vm {
                 ce.name.c_str()
             ));
             return None;
+        }
+        // the native state is not cloneable (a `CurlHandle` duphandles)
+        if let Some(e) = crate::builtins::curl::clone_data(self, o) {
+            let n = ZObj::new(ce.clone(), o.props.borrow().clone(), e);
+            *n.slot_flags.borrow_mut() = o.slot_flags.borrow().clone();
+            *n.dyn_props.borrow_mut() = o.dyn_props.borrow().clone();
+            return Some(n);
         }
         if let Some(c) = ce.magic.clone.clone() {
             if c.flags & (acc::PRIVATE | acc::PROTECTED) != 0 {

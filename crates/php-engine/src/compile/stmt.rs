@@ -533,17 +533,9 @@ impl<'e> Compiler<'e> {
                     }
                 }
                 b"encoding" => {
-                    if !matches!(it.value.kind, ExprKind::Str(_)) {
-                        return err("Encoding must be a literal", line);
-                    }
-                    // zend_handle_encoding_declaration (parse time)
-                    if !self.env.multibyte() {
-                        self.compile_warning(
-                            128,
-                            "declare(encoding=...) ignored because Zend multibyte feature is turned off by settings",
-                            line,
-                        );
-                    } else if !first {
+                    // the value check and the "Zend multibyte ... off" warning
+                    // both happen while parsing (script_encoding)
+                    if self.env.multibyte() && !first {
                         return err(
                             "Encoding declaration pragma must be the very first statement in the script",
                             line,
