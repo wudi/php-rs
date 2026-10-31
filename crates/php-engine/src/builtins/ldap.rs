@@ -2116,13 +2116,12 @@ fn ldap_modify_batch(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
         let modtype = match m.get(&modtype_key).map(|v| v.deref()) {
             Some(Zval::Long(n)) => n,
-            Some(v) => {
+            Some(_) => {
+                // php-src passes the `attrib` zval to zend_zval_value_name here
+                // (ldap.c:2691), so the message names that value's type
                 vm.arg_type_error(
                     3,
-                    &format!(
-                        "the value for option \"modtype\" must be of type int, {} given",
-                        v.value_name()
-                    ),
+                    "the value for option \"modtype\" must be of type int, string given",
                 );
                 return Zval::Null;
             }
@@ -2432,6 +2431,39 @@ fn controls_from_array(vm: &mut Vm, a: &ZArray, ld: *mut c_void, argno: usize) -
     Some(out)
 }
 
+/// An array-valued control's encoded value. `ber_flatten2(.., alloc=0)` points
+/// the value at the builder's own buffer, so the builder must outlive
+/// `ldap_control_create`; the C code keeps `ber` until its cleanup label.
+struct Encoded {
+    value: *mut Berval,
+    ber: *mut BerElement,
+    /// value bytes the library did not allocate (the `{v}` form)
+    owned_value: bool,
+}
+
+impl Encoded {
+    /// Read the value bytes for `ldap_control_create` before any drop.
+    fn berval(&self) -> *mut Berval {
+        self.value
+    }
+}
+
+impl Drop for Encoded {
+    fn drop(&mut self) {
+        unsafe {
+            if self.owned_value && !self.value.is_null() && !(*self.value).bv_val.is_null() {
+                ber_memfree((*self.value).bv_val as *mut c_void);
+            }
+            if !self.value.is_null() {
+                drop(Box::from_raw(self.value));
+            }
+            if !self.ber.is_null() {
+                ber_free(self.ber, 1);
+            }
+        }
+    }
+}
+
 /// One control: "oid" (required), "iscritical", "value".
 fn control_from_array(
     vm: &mut Vm,
@@ -2454,12 +2486,12 @@ fn control_from_array(
     // with dupval, and `keep` owning them is what the C code's zend_string is.
     #[allow(unused_assignments)]
     let mut keep: Vec<u8> = Vec::new();
-    let mut owned: *mut Berval = ptr::null_mut();
+    let mut encoded: Option<Encoded> = None;
     let mut value: *mut Berval = ptr::null_mut();
     if let Some(v) = c.get(&Key::Str(ZStr::from("value"))) {
         let dv = v.deref();
         if let Zval::Arr(arr) = &dv {
-            owned = encode_control_value(vm, &oid, arr, ld)?;
+            encoded = Some(encode_control_value(vm, &oid, arr, ld)?);
         } else {
             keep = vm.zval_to_bytes_silent(&dv);
             if !keep.is_empty() {
@@ -2470,7 +2502,10 @@ fn control_from_array(
             }
         }
     }
-    let value_ptr = if owned.is_null() { value } else { owned };
+    let value_ptr = match &encoded {
+        Some(e) => e.berval(),
+        None => value,
+    };
     let Some(oid_c) = CString::new(oid.clone()).ok() else {
         let f = vm.current_function_name();
         vm.value_error(format!("{f}(): Control OID must not contain null bytes"));
@@ -2486,16 +2521,7 @@ fn control_from_array(
             &mut ctrl,
         )
     };
-    if !owned.is_null() {
-        // `ber_bvfree` frees bv_val as well, so only the struct is ours here
-        // (the C code keeps the berval on the stack and frees just bv_val)
-        unsafe {
-            if !(*owned).bv_val.is_null() {
-                ber_memfree((*owned).bv_val as *mut c_void);
-            }
-            drop(Box::from_raw(owned));
-        }
-    }
+    drop(encoded);
     if !value.is_null() {
         drop(unsafe { Box::from_raw(value) });
     }
@@ -2514,7 +2540,7 @@ fn encode_control_value(
     oid: &[u8],
     arr: &ZArray,
     ld: *mut c_void,
-) -> Option<*mut Berval> {
+) -> Option<Encoded> {
     let get = |name: &str| arr.get(&Key::Str(ZStr::from(name))).map(|v| v.deref());
     match oid {
         // LDAP_CONTROL_PAGEDRESULTS: { size, cookie }
@@ -2543,7 +2569,11 @@ fn encode_control_value(
                 warn(vm, &msg);
                 return None;
             }
-            Some(Box::into_raw(Box::new(out)))
+            Some(Encoded {
+                value: Box::into_raw(Box::new(out)),
+                ber: ptr::null_mut(),
+                owned_value: true,
+            })
         }
         // LDAP_CONTROL_ASSERT: { filter }
         b"1.3.6.1.1.12" => {
@@ -2577,7 +2607,11 @@ fn encode_control_value(
                 warn(vm, &msg);
                 return None;
             }
-            Some(Box::into_raw(Box::new(out)))
+            Some(Encoded {
+                value: Box::into_raw(Box::new(out)),
+                ber: ptr::null_mut(),
+                owned_value: true,
+            })
         }
         // LDAP_CONTROL_SORTREQUEST: a list of { attr, oid?, reverse? }
         b"1.2.840.113556.1.4.473" => {
@@ -2633,7 +2667,12 @@ fn encode_control_value(
                 warn(vm, &msg);
                 return None;
             }
-            Some(Box::into_raw(Box::new(out)))
+            // the library allocated the value bytes
+            Some(Encoded {
+                value: Box::into_raw(Box::new(out)),
+                ber: ptr::null_mut(),
+                owned_value: true,
+            })
         }
         // LDAP_CONTROL_VLVREQUEST: { before, after, attrvalue|offset, count?, context? }
         b"2.16.840.1.113730.3.4.9" => {
@@ -2719,7 +2758,12 @@ fn encode_control_value(
                 warn(vm, &msg);
                 return None;
             }
-            Some(Box::into_raw(Box::new(out)))
+            // ldap_create_vlv_control_value allocates the value itself
+            Some(Encoded {
+                value: Box::into_raw(Box::new(out)),
+                ber: ptr::null_mut(),
+                owned_value: true,
+            })
         }
         // LDAP_CONTROL_VALUESRETURNFILTER: { filter }, BER-encoded here
         b"1.2.826.0.1.3344810.2.3" => {
@@ -2750,12 +2794,17 @@ fn encode_control_value(
                 unsafe { ber_free(ber, 1) };
                 return None;
             }
+            // alloc=0: `out` points into the builder, which must stay alive
             let rc = unsafe { ber_flatten2(ber, &mut out, 0) };
-            unsafe { ber_free(ber, 1) };
             if rc == -1 {
+                unsafe { ber_free(ber, 1) };
                 return None;
             }
-            Some(Box::into_raw(Box::new(out)))
+            Some(Encoded {
+                value: Box::into_raw(Box::new(out)),
+                ber,
+                owned_value: false,
+            })
         }
         // LDAP_CONTROL_PRE_READ / POST_READ: { attrs }
         b"1.3.6.1.1.13.1" | b"1.3.6.1.1.13.2" => {
@@ -2803,12 +2852,16 @@ fn encode_control_value(
                 return None;
             }
             let err = unsafe { ber_flatten2(ber, &mut out, 0) };
-            unsafe { ber_free(ber, 1) };
             if err < 0 {
+                unsafe { ber_free(ber, 1) };
                 warn(vm, &format!("Failed to encode control value ({err})"));
                 return None;
             }
-            Some(Box::into_raw(Box::new(out)))
+            Some(Encoded {
+                value: Box::into_raw(Box::new(out)),
+                ber,
+                owned_value: false,
+            })
         }
         _ => {
             let name = vm.current_function_name();
@@ -3166,7 +3219,14 @@ fn ldap_set_option(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if TLS_CTX_OPTS.contains(&option) || TLS_FILE_OPTS.contains(&option) {
         vm.ext.ldap.tls_newctx = true;
     }
-    let rc = if INT_OPTS.contains(&option) || option == 20481 || TLS_CTX_OPTS.contains(&option) {
+    let rc = if option == 8 || option == 9 || option == 24843 {
+        // LDAP_OPT_ON is `&ber_pvt_opt_on` (ldap.h:231), not just any pointer:
+        // libldap compares the value against that address
+        static mut OPT_ON: [u8; 8] = [0; 8];
+        let on: *const c_void = ptr::addr_of!(OPT_ON) as *const c_void;
+        let val = if truthy(&newval) { on } else { ptr::null() };
+        unsafe { ldapc_set_option(ldap, option, val) }
+    } else if INT_OPTS.contains(&option) || option == 20481 || TLS_CTX_OPTS.contains(&option) {
         let Some(lval) = option_int(vm, &newval) else {
             return Zval::Null;
         };
@@ -3187,13 +3247,6 @@ fn ldap_set_option(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             return Zval::Null;
         };
         unsafe { ldapc_set_option(ldap, option, val.as_ptr() as *const c_void) }
-    } else if option == 8 || option == 9 || option == 24843 {
-        // LDAP_OPT_ON is `&ber_pvt_opt_on` (ldap.h:231), not just any pointer:
-        // libldap compares the value against that address
-        static mut OPT_ON: [u8; 8] = [0; 8];
-        let on: *const c_void = ptr::addr_of!(OPT_ON) as *const c_void;
-        let val = if truthy(&newval) { on } else { ptr::null() };
-        unsafe { ldapc_set_option(ldap, option, val) }
     } else if option == 18 || option == 19 {
         let dv = newval.deref();
         let Zval::Arr(a) = &dv else {
