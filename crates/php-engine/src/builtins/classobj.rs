@@ -626,6 +626,30 @@ fn get_object_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         let _ = crate::builtins::lazy::init_lazy(vm, &o);
     }
     let props = o.props.borrow().clone();
+    // `zend_get_properties_for(ZEND_PROP_PURPOSE_GET_OBJECT_VARS)`: a class
+    // with hooked properties builds its table from the property info
+    if crate::builtins::classes::hooked_props(&o) {
+        let table = vm.hooked_object_props(&o, crate::vm::objects::HookedProps::ObjectVars);
+        for (k, v) in table.iter() {
+            let Key::Str(s) = k else { continue };
+            // `zend_check_property_access` runs on the table's own key, then
+            // `zend_unmangle_property_name_ex` names the result
+            let (cls, plain) = crate::vm::objects::unmangle(s.as_bytes());
+            let visible = match cls {
+                None => true,
+                Some(b"*") => crate::vm::objects::check_protected(&ce, scope.as_ref()),
+                Some(c) => scope.as_ref().is_some_and(|sc| sc.name.as_bytes() == c),
+            };
+            if visible {
+                // `zend_hash_str_add_new`: the first writer wins
+                let key = ZStr::from_slice(plain);
+                if out.get(&Key::Str(key.clone())).is_none() {
+                    out.set(Key::Str(key), v.clone());
+                }
+            }
+        }
+        return Zval::arr(out);
+    }
     for info in &ce.slots {
         let v = &props[info.slot as usize];
         if v.is_undef() {

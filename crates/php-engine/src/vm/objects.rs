@@ -25,6 +25,20 @@ pub(crate) enum PropLookup {
     Wrong(Rc<PropInfo>),
 }
 
+/// Which `ZEND_PROP_PURPOSE_*` consumer reads the hooked property table;
+/// they differ in whether the get hook runs and how a mangled key is named.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HookedProps {
+    /// `ZEND_PROP_PURPOSE_DEBUG`: the backing slot, mangled names
+    Debug,
+    /// `ZEND_PROP_PURPOSE_JSON`: read_property, mangled names skipped
+    Json,
+    /// `ZEND_PROP_PURPOSE_VAR_EXPORT`: read_property, unmangled names
+    VarExport,
+    /// `ZEND_PROP_PURPOSE_GET_OBJECT_VARS`: read_property, unmangled names
+    ObjectVars,
+}
+
 pub fn visibility_str(flags: u32) -> &'static str {
     if flags & acc::PRIVATE != 0 {
         "private"
@@ -1848,9 +1862,17 @@ impl Vm {
     }
 
     /// Properties as an array with mangled names (`(array)` cast,
-    /// `get_properties`), slots first then dynamic.
+    /// `get_properties`), slots first then dynamic. The cast reads the
+    /// handlers' table directly (`ZEND_PROP_PURPOSE_ARRAY_CAST`), so a hooked
+    /// property shows its backing slot, not the get hook's value.
     pub fn object_to_array(&mut self, o: &ZObj, for_debug: bool) -> ZArray {
-        let a = self.object_raw_props(o, for_debug);
+        // a shadowed private property has one slot per declaring class, so the
+        // cast reads the slots rather than the name-keyed hooked table
+        let a = if crate::builtins::classes::hooked_props(o) {
+            self.object_std_props(o, for_debug)
+        } else {
+            self.object_raw_props(o, for_debug)
+        };
         // zend_proptable_to_symtable: a numeric-string property name becomes
         // an integer key on the way into a symtable
         let mut out = ZArray::with_capacity(a.len());
@@ -1867,10 +1889,151 @@ impl Vm {
     /// The property table itself (`ZEND_PROP_PURPOSE_VAR_EXPORT`): a dynamic
     /// property keeps its name as a string key, even a numeric one.
     pub fn object_raw_props(&mut self, o: &ZObj, for_debug: bool) -> ZArray {
+        // a class with hooks builds its own table, and for VAR_EXPORT the
+        // consumer reads each hooked entry through read_property
+        if crate::builtins::classes::hooked_props(o) {
+            return self.hooked_object_props(o, HookedProps::VarExport);
+        }
         if let Some(a) = crate::builtins::classes::object_properties_hook(self, o, for_debug) {
             return a;
         }
         self.object_std_props(o, for_debug)
+    }
+
+    /// `rebuild_object_properties_internal`: one entry per slot, mangled name
+    /// from the slot's own property info, so a private property redeclared in
+    /// a child contributes both slots.
+    pub fn object_slot_table(&mut self, o: &ZObj) -> ZArray {
+        let ce = o.ce().clone();
+        let mut entries = Vec::new();
+        let props = o.props.borrow();
+        for info in &ce.slots {
+            let v = &props[info.slot as usize];
+            if v.is_undef() {
+                continue;
+            }
+            entries.push((Key::Str(mangle_prop_name(info)), v.clone()));
+        }
+        drop(props);
+        if let Some(d) = o.dyn_props.borrow().as_ref() {
+            for (k, v) in d.iter() {
+                entries.push((k.clone(), v.clone()));
+            }
+        }
+        o.order_props(&mut entries);
+        ZArray::from_entries(entries)
+    }
+
+    /// `zho_build_properties_ex(zobj, check_access=false, ...)`: the
+    /// parent-first walk of `properties_info`. The consumers differ in whether
+    /// each hooked entry is read through read_property (and so runs the get
+    /// hook) and in how a mangled private/protected name is presented.
+    pub(crate) fn hooked_object_props(&mut self, o: &ZObj, purpose: HookedProps) -> ZArray {
+        self.hooked_object_props_ex(o, purpose, true)
+    }
+
+    /// `include_dynamic = false` is the hooked-object iterator's table.
+    pub(crate) fn hooked_object_props_ex(
+        &mut self,
+        o: &ZObj,
+        purpose: HookedProps,
+        include_dynamic: bool,
+    ) -> ZArray {
+        let call_hooks = purpose != HookedProps::Debug;
+        // a consumer that publishes plain names (var_export, get_object_vars)
+        // unmangles on its own side
+        let _ = purpose;
+        let ce = o.ce().clone();
+        // parents top to bottom
+        let mut chain: Vec<Rc<ClassEntry>> = Vec::new();
+        let mut c = Some(ce.clone());
+        while let Some(x) = c {
+            c = x.parent.clone();
+            chain.push(x);
+        }
+        let mut entries: Vec<(ZStr, Zval)> = Vec::new();
+        for pce in chain.iter().rev() {
+            for info in pce.props.values() {
+                if info.is_static() {
+                    continue;
+                }
+                let mut name = mangle_prop_name(info);
+                // JSON skips every mangled (non-public) member outright
+                if purpose == HookedProps::Json && name.as_bytes().first() == Some(&0) {
+                    continue;
+                }
+                // a protected parent property promoted to public keeps the
+                // child's unmangled position
+                let unmangled = match name.as_bytes().first() {
+                    Some(0) => ZStr::from_slice(unmangle(name.as_bytes()).1),
+                    _ => name.clone(),
+                };
+                if let Some(child) = ce.props.get(&unmangled) {
+                    if child.flags & acc::PUBLIC != 0 && info.flags & acc::PROTECTED != 0 {
+                        name = unmangled;
+                    }
+                }
+                let val = if info.has_hooks() && call_hooks {
+                    if info.is_virtual() {
+                        // no backing slot: only the get hook has a value
+                        if info.hooks[0].is_none() {
+                            continue;
+                        }
+                        let n = info.name.clone();
+                        let v = self.read_hooked_property(o, &info, &n, true);
+                        if self.exception.is_some() {
+                            continue;
+                        }
+                        v.deref()
+                    } else {
+                        let v = o.props.borrow()[info.slot as usize].clone();
+                        if v.is_undef() {
+                            continue;
+                        }
+                        let n = info.name.clone();
+                        let r = self.read_hooked_property(o, &info, &n, true);
+                        if self.exception.is_some() {
+                            continue;
+                        }
+                        r.deref()
+                    }
+                } else if info.has_hooks() && info.is_virtual() {
+                    // DEBUG: virtual properties are not in the backing table
+                    continue;
+                } else {
+                    let v = o.props.borrow()[info.slot as usize].clone();
+                    if v.is_undef() {
+                        continue;
+                    }
+                    v.deref()
+                };
+                if let Some(e) = entries.iter_mut().find(|(n, _)| *n == name) {
+                    e.1 = val;
+                } else {
+                    entries.push((name, val));
+                }
+            }
+        }
+        // dynamic properties follow, skipping the indirect backing slots
+        if include_dynamic
+            && let Some(d) = o.dyn_props.borrow().as_ref()
+        {
+            for (k, v) in d.iter() {
+                if v.is_undef() {
+                    continue;
+                }
+                let Key::Str(s) = k else { continue };
+                if ce.props.contains_key(s) {
+                    continue;
+                }
+                entries.push((s.clone(), v.clone()));
+            }
+        }
+        let mut out = ZArray::with_capacity(entries.len());
+        for (n, v) in entries {
+            out.set(Key::Str(n), v);
+        }
+        out
     }
 
     /// The declared + dynamic properties, without any `get_properties` handler.

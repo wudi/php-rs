@@ -571,8 +571,13 @@ impl Vm {
                         return None;
                     }
                     if !is_static {
-                        slot = pi.slot;
-                        reuse = true;
+                        // a private property redeclared in a child gets its own
+                        // slot; the parent's entry stays in the parent's table
+                        // and both keep their declaring class' name
+                        if flags & acc::PRIVATE == 0 {
+                            slot = pi.slot;
+                            reuse = true;
+                        }
                     }
                 }
             }

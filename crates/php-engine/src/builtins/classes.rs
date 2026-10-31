@@ -625,6 +625,24 @@ pub fn has_string_cast(o: &ZObj) -> bool {
 }
 
 pub fn object_properties_hook(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<ZArray> {
+    // a handler class (SimpleXML, DOM, ...) has its own `get_properties`;
+    // zend_std_get_properties_for only diverts the standard handler
+    let r = object_properties_hook_inner(vm, o, for_debug);
+    if r.is_none() && super::classes::hooked_props(o) {
+        // `zend_hooked_object_build_properties` walks the property info;
+        // DEBUG reads the backing slots, JSON reads each entry through
+        // read_property and so runs the get hook
+        let purpose = if for_debug {
+            crate::vm::objects::HookedProps::Debug
+        } else {
+            crate::vm::objects::HookedProps::Json
+        };
+        return Some(vm.hooked_object_props(o, purpose));
+    }
+    r
+}
+
+fn object_properties_hook_inner(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<ZArray> {
     if super::classobj::is_weakmap(o) && for_debug {
         // zend_weakmap_get_properties_for: ["key" => obj, "value" => val] pairs
         return Some(super::classobj::debug_props(o));
@@ -666,6 +684,14 @@ pub fn object_properties_hook(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<
         return Some(super::spl_array::store_symtable(o));
     }
     None
+}
+
+/// `ce->num_hooked_props`: the class declares (or inherited) a hooked property.
+pub(crate) fn hooked_props(o: &ZObj) -> bool {
+    o.ce()
+        .props
+        .values()
+        .any(|p| p.hooks.iter().any(|h| h.is_some()))
 }
 
 /// `spl_array_read_dimension_ex(BP_VAR_W)`'s slot for a reference assignment.

@@ -1534,7 +1534,26 @@ impl Vm {
         match v {
             Zval::Arr(_) => v.clone(),
             Zval::Undef | Zval::Null => Zval::new_arr(),
-            Zval::Obj(o) => Zval::arr(self.object_to_array(o, false)),
+            Zval::Obj(o) => {
+                // ZEND_PROP_PURPOSE_ARRAY_CAST reads the handlers' own table,
+                // so a hooked property shows its backing slot
+                let a = if crate::builtins::classes::hooked_props(o) {
+                    self.object_slot_table(o)
+                } else {
+                    self.object_raw_props(o, false)
+                };
+                // zend_proptable_to_symtable: a numeric-string name becomes an
+                // integer key on the way into a symtable
+                let mut out = ZArray::with_capacity(a.len());
+                for (k, v) in a.iter() {
+                    let k = match k {
+                        Key::Str(s) => Key::from_zstr(s),
+                        k => k.clone(),
+                    };
+                    out.set(k, v.clone());
+                }
+                Zval::arr(out)
+            }
             Zval::Ref(r) => {
                 let x = r.get();
                 self.to_array_cast(&x)

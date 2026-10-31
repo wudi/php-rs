@@ -52,7 +52,17 @@ pub(crate) fn debug_props(vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<Strin
     debug_props_std(vm, o)
 }
 
-pub(crate) fn debug_props_std(_vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<String>)> {
+pub(crate) fn debug_props_std(vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<String>)> {
+    if super::classes::hooked_props(o) {
+        // `zend_std_get_properties_for(DEBUG)` reads the backing slots:
+        // zho_build_properties_ex only consults the get hook for a virtual
+        // (slotless) property
+        return vm
+            .hooked_object_props(o, crate::vm::objects::HookedProps::Debug)
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone(), None))
+            .collect();
+    }
     let ce = o.ce().clone();
     let mut out = Vec::new();
     let props = o.props.borrow();
@@ -530,8 +540,13 @@ fn var_export_into(vm: &mut Vm, d: &mut Dumper, buf: &mut Vec<u8>, v: &Zval, lev
                 buf.extend_from_slice(&ce.name);
                 buf.extend_from_slice(b"::__set_state(array(\n");
             }
-            // ZEND_PROP_PURPOSE_VAR_EXPORT: the property table itself
-            let arr = vm.object_raw_props(o, false);
+            // ZEND_PROP_PURPOSE_VAR_EXPORT: the hooked table, whose entries
+            // name private/protected members unmangled
+            let arr = if super::classes::hooked_props(o) {
+                vm.hooked_object_props(o, crate::vm::objects::HookedProps::VarExport)
+            } else {
+                vm.object_raw_props(o, false)
+            };
             for (k, val) in arr.iter() {
                 pad(buf, level + 2);
                 // php_object_element_export: only a named property is

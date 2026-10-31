@@ -2150,8 +2150,13 @@ impl<'e> Compiler<'e> {
                                 c.kind == ClassKind::Interface,
                             )?;
                             pflags |= acc::HAS_HOOKS;
-                            // `zend_verify_hooked_property`
-                            if pflags & acc::VIRTUAL != 0 && default.is_some() {
+                            // `zend_verify_hooked_property` runs at compile
+                            // time only for a class without a parent; a child's
+                            // virtual flag may still be dropped by the parent
+                            if pflags & acc::VIRTUAL != 0
+                                && default.is_some()
+                                && !self.class_ctx.last().is_some_and(|x| x.has_parent)
+                            {
                                 return err(
                                     format!(
                                         "Cannot specify default value for virtual hooked property {cn}::${pname}"
