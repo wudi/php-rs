@@ -891,15 +891,59 @@ fn ssl_retry<T>(
     }
 }
 
-fn timed_blocking<T>(
+/// A TLS read.  The descriptor is non-blocking, so a blocking stream waits for
+/// readability first (xp_socket.c's `php_sock_stream_wait_for_data`) and
+/// retries; a non-blocking one reports the transient error.
+fn tls_read(
+    s: &mut TlsStream,
+    blocked: bool,
     timeout: Option<std::time::Duration>,
-    mut f: impl FnMut() -> io::Result<T>,
-) -> io::Result<T> {
-    match f() {
-        Ok(v) => Ok(v),
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => check_timeout::<T>(timeout),
-        Err(e) => Err(e),
+    buf: &mut [u8],
+) -> io::Result<usize> {
+    loop {
+        match std::io::Read::read(s, buf) {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if !blocked {
+                    return Err(e);
+                }
+                if !wait_tls(s, true, timeout)? {
+                    return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
+                }
+            }
+            Err(e) => return Err(e),
+        }
     }
+}
+
+fn tls_write(
+    s: &mut TlsStream,
+    blocked: bool,
+    timeout: Option<std::time::Duration>,
+    data: &[u8],
+) -> io::Result<usize> {
+    loop {
+        match std::io::Write::write(s, data) {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if !blocked {
+                    return Err(e);
+                }
+                if !wait_tls(s, false, timeout)? {
+                    return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn wait_tls(s: &TlsStream, read: bool, timeout: Option<std::time::Duration>) -> io::Result<bool> {
+    let fd = {
+        use std::os::unix::io::AsRawFd;
+        s.get_ref().as_raw_fd()
+    };
+    poll_ready(fd, !read, timeout)
 }
 
 /// Build the client `Ssl` with the context options applied.  Verification
@@ -1325,7 +1369,7 @@ impl NetSocket {
             Sock::Unix(s) => timed(timeout, tokio::io::AsyncReadExt::read(s, &mut buf)),
             Sock::Udp(s) => timed(timeout, s.recv(&mut buf)),
             Sock::UnixDgram(s) => timed(timeout, s.recv(&mut buf)),
-            Sock::Tls(s) => timed_blocking(timeout, || std::io::Read::read(s, &mut buf)),
+            Sock::Tls(s) => tls_read(s, self.blocked, timeout, &mut buf),
             Sock::ListenerTcp(_) | Sock::ListenerUnix(_) => {
                 Err(io::Error::from_raw_os_error(libc::ENOTCONN))
             }
@@ -1377,9 +1421,9 @@ impl NetSocket {
             Sock::Unix(s) => timed(timeout, tokio::io::AsyncWriteExt::write(s, data)),
             Sock::Udp(s) => timed(timeout, s.send(data)),
             Sock::UnixDgram(s) => timed(timeout, s.send(data)),
-            Sock::Tls(s) => match timed_blocking(timeout, || std::io::Write::write(s, data)) {
+            Sock::Tls(s) => match tls_write(s, self.blocked, timeout, data) {
                 Ok(k) => {
-                    timed_blocking(timeout, || std::io::Write::flush(s)).ok();
+                    std::io::Write::flush(s).ok();
                     Ok(k)
                 }
                 Err(e) => Err(e),
