@@ -403,6 +403,9 @@ pub struct Vm {
     /// lowercase builtin function name -> handler
     pub builtin_fns: HashMap<&'static [u8], crate::func::BuiltinFn>,
     pub cwd: ZStr,
+    /// `PG(open_basedir)` as the checks see it: the expanded form
+    /// `OnUpdateBaseDir` stored, or None when the ini entry is authoritative
+    pub open_basedir_expanded: Option<ZStr>,
     pub argv: Vec<ZStr>,
     /// set_include_path
     pub include_path: ZStr,
@@ -551,6 +554,7 @@ impl Vm {
             ref_prop: None,
             builtin_fns: HashMap::new(),
             cwd: ZStr::empty(),
+            open_basedir_expanded: None,
             argv: Vec::new(),
             include_path: ZStr::from(".:/usr/share/php"),
             depth: 0,

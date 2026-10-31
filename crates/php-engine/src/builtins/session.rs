@@ -481,9 +481,23 @@ fn ini_handler_stage(vm: &mut Vm, name: &[u8], v: &[u8], startup: bool) -> bool 
         },
         b"session.save_path" => {
             // OnUpdateSaveDir refuses a NUL byte only at runtime (the startup
-            // stage skips it); open_basedir is not enforced by php-rs
+            // stage skips it)
             if vm.ext.session.error_prefix.is_none() && v.contains(&0) {
                 return false;
+            }
+            // session.c:693: the open_basedir check is runtime-only and looks
+            // at the path component after at most two ';' separators
+            if !startup && !v.is_empty() {
+                let mut p = &v[..];
+                if let Some(i) = v.iter().position(|&c| c == b';') {
+                    p = &v[i + 1..];
+                    if let Some(j) = p.iter().position(|&c| c == b';') {
+                        p = &p[j + 1..];
+                    }
+                }
+                if !p.is_empty() && crate::builtins::fs::check_open_basedir(vm, p) {
+                    return false;
+                }
             }
             vm.ext.session.save_path = ZStr::from_slice(v);
             true
@@ -1680,6 +1694,11 @@ fn files_open(vm: &mut Vm, save_path: &[u8], _name: &[u8]) -> bool {
     let mut save_path = save_path.to_vec();
     if save_path.is_empty() {
         save_path = temp_dir(vm).into_bytes();
+        // mod_files.c:378: an empty save_path resolves to the temporary
+        // directory, which the handler itself has to clear with open_basedir
+        if crate::builtins::fs::check_open_basedir(vm, &save_path) {
+            return false;
+        }
     }
     // `N;MODE;/path` (the path itself may contain ';')
     let mut parts: Vec<Vec<u8>> = Vec::new();
