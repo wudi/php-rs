@@ -691,18 +691,23 @@ fn debug_zval_dump_into(
             // slot itself, so take it before `debug_props` copies them
             let own_rc = o.refcount();
             let props = debug_props(vm, o);
+            // `zend_array_count(myht)` still counts the uninitialized slots:
+            // they are INDIRECT entries in the property table
+            let count = props.iter().filter(|(_, v, _)| !v.is_undef()).count();
+            // php_var_dump_object_prefix: debug_zval_dump shows it too
+            out.extend_from_slice(super::lazy::var_dump_prefix(o).as_bytes());
             out.extend_from_slice(b"object(");
             out.extend_from_slice(display_class_name(o));
             out.extend_from_slice(
                 format!(
                     ")#{} ({}) refcount({}){{\n",
                     o.handle(),
-                    props.len(),
+                    count,
                     own_rc.saturating_sub(borrowed)
                 )
                 .as_bytes(),
             );
-            for (k, val, _) in props {
+            for (k, val, uninit) in props {
                 // var.c:286 `zval_object_property_dump`
                 if vm.stack_overflowed() {
                     pad(out, level + 1);
@@ -734,6 +739,12 @@ fn debug_zval_dump_into(
                         }
                         out.extend_from_slice(b"]=>\n");
                     }
+                }
+                // var.c:310: an uninitialized typed property prints its type
+                if let Some(t) = uninit {
+                    pad(out, level + 1);
+                    out.extend_from_slice(format!("uninitialized({t})\n").as_bytes());
+                    continue;
                 }
                 // Zend dumps the property slot itself; `props` holds one clone
                 // shortcut: refcounts inside one shared object graph can be off
