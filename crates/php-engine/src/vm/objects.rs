@@ -313,6 +313,30 @@ impl Vm {
         Some(crate::builtins::lazy::get_instance(o))
     }
 
+    /// `forward_write_to_lazy_object`: initialize, then write to the real
+    /// object. When the proxy's own `__set` is running, the instance's guard
+    /// is set so its `__set` is not called a second time.
+    fn forward_lazy_write(
+        &mut self,
+        inst: &ZObj,
+        name: &ZStr,
+        v: Zval,
+        scope: Option<&Rc<ClassEntry>>,
+        strict: bool,
+        guarded: bool,
+    ) -> Option<Zval> {
+        let use_guard = guarded
+            && inst.ce().magic.set.is_some()
+            && !Self::guard_active(inst, name, GUARD_SET);
+        if !use_guard {
+            return self.write_property_scoped(inst, name, v, scope, strict);
+        }
+        Self::guard_set(inst, name, GUARD_SET, true);
+        let r = self.write_property_scoped(inst, name, v, scope, strict);
+        Self::guard_set(inst, name, GUARD_SET, false);
+        r
+    }
+
     /// `zend_lazy_object_must_init(obj) && (Z_PROP_FLAG_P(slot) & IS_PROP_LAZY)`:
     /// the slot named by a hooked property still needs initialization, and we
     /// are not inside that property's own hook.
@@ -332,10 +356,28 @@ impl Vm {
         info: Option<&Rc<PropInfo>>,
     ) -> Zval {
         if crate::builtins::lazy::must_init(o) {
+            // `guard_type` from zobj is re-set on the instance so its own
+            // __get/__isset is not re-entered by the retry
+            let guard = if Self::guard_active(o, name, GUARD_GET) {
+                Some(GUARD_GET)
+            } else if is && Self::guard_active(o, name, GUARD_ISSET) {
+                Some(GUARD_ISSET)
+            } else {
+                None
+            };
             let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
                 return Zval::Null;
             };
-            return self.read_property(&inst, name, scope, is);
+            let Some(g) = guard else {
+                return self.read_property(&inst, name, scope, is);
+            };
+            if Self::guard_active(&inst, name, g) {
+                return self.read_property(&inst, name, scope, is);
+            }
+            Self::guard_set(&inst, name, g, true);
+            let r = self.read_property(&inst, name, scope, is);
+            Self::guard_set(&inst, name, g, false);
+            return r;
         }
         if !is {
             match info {
@@ -376,7 +418,9 @@ impl Vm {
                         Some(v) if super::ops::truthy(&v) => {}
                         _ => return Zval::Null,
                     }
-                } else {
+                } else if ce.magic.get.is_none() || Self::guard_active(o, name, GUARD_GET) {
+                    // zend_std_read_property: an active isset guard still
+                    // falls through to __get when it is not also guarded
                     return Zval::Null;
                 }
             }
@@ -415,8 +459,9 @@ impl Vm {
             return r;
         }
         let ce = o.ce().clone();
-        // an initialized proxy forwards into the instance's own __set
-        // (GH-21478)
+        // For an initialized proxy whose real instance's __set guard is set,
+        // we are inside a recursive call from it: forward directly so it is
+        // not re-entered (GH-21478).
         if ce.magic.set.is_some()
             && let Some(inst) = self.lazy_proxy_instance(o)
             && Self::guard_active(&inst, name, GUARD_SET)
@@ -426,7 +471,13 @@ impl Vm {
         match self.prop_lookup(&ce, name, scope) {
             PropLookup::Slot(i, info) => {
                 let cur_undef = o.props.borrow()[i].is_undef();
-                if cur_undef && o.slot_flags.borrow()[i] & SLOT_UNSET != 0 {
+                // an uninitialized lazy slot behaves like an unset one for
+                // __set(): the guard runs first (zend_std_write_property)
+                let lazy_undef =
+                    cur_undef && crate::builtins::lazy::must_init(o);
+                if (cur_undef && o.slot_flags.borrow()[i] & SLOT_UNSET != 0)
+                    || (lazy_undef && !Self::guard_active(o, name, GUARD_SET))
+                {
                     if let Some(s) = ce.magic.set.clone() {
                         if !Self::guard_active(o, name, GUARD_SET) {
                             self.call_magic(
@@ -446,7 +497,7 @@ impl Vm {
                     let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
                         return None;
                     };
-                    return self.write_property_scoped(&inst, name, v, scope, strict);
+                    return self.forward_lazy_write(&inst, name, v, scope, strict, true);
                 }
                 if !self.check_write_visibility(&info, &ce, name, scope, o, i)? {
                     return None;
@@ -494,7 +545,8 @@ impl Vm {
                     let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
                         return None;
                     };
-                    return self.write_property_scoped(&inst, name, v, scope, strict);
+                    let guarded = ce.magic.set.is_some();
+                    return self.forward_lazy_write(&inst, name, v, scope, strict, guarded);
                 }
                 if !self.check_dynamic_creation(o, name)? {
                     return None;
@@ -879,6 +931,15 @@ impl Vm {
                 if ce.magic.get.is_some() && !Self::guard_active(o, name, GUARD_GET) {
                     let quiet = mode == FetchMode::RwQuiet;
                     return self.magic_get_for_write(o, name, quiet);
+                }
+                // zend_std_get_property_ptr_ptr tries __get() first; a
+                // recursive __get (guard already set) falls through to the
+                // lazy initialization below
+                if let Some(inst) = self.lazy_proxy_instance(o)
+                    && Self::guard_active(&inst, name, GUARD_GET)
+                {
+                    keep.push(Keep::Obj(inst.clone()));
+                    return self.property_location(fi, &inst, name, mode, keep);
                 }
                 // zend_std_get_property_ptr_ptr's dynamic branch initializes a
                 // lazy object before creating the property
