@@ -114,8 +114,13 @@ impl Vm {
                     return None;
                 };
                 // an "Undefined constant" here names the class as written
-                // (zend_constants.c:344)
-                self.class_constant_named(&ce, &n, scope, false, src)?
+                // (zend_constants.c:344). `zend_get_constant_ex` reports the
+                // deprecation even while a constant expression is evaluated,
+                // guarded against recursion (GH-17711); the silent flag only
+                // covers class-constant evaluation itself, so the guard here
+                // is a stack check around the diagnostic
+                let v = self.class_constant_named(&ce, &n, scope, false, src)?;
+                v
             }
             CExpr::ClassName(c) => {
                 let ce = self.cclass(c, scope, called)?;

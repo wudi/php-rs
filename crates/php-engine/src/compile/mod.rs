@@ -343,6 +343,10 @@ pub struct Compiler<'e> {
     /// `self::`/`parent::` against it (zend_compile_attributes runs with
     /// CG(active_class_entry) set)
     pub(crate) attr_scope: Option<ClassCtx>,
+    /// the attribute list of a closure/arrow function is being compiled, so
+    /// `self::class` stays a runtime fetch (zend_compile_attributes runs with
+    /// the closure's op_array active)
+    pub(crate) attr_in_closure: bool,
     /// the next statement is a direct child of the file's statement list and
     /// every earlier one is a declare (`zend_is_first_statement`)
     pub(crate) encoding_first: bool,
@@ -428,6 +432,7 @@ impl<'e> Compiler<'e> {
             cur_class_props: Vec::new(),
             cur_method_abstract: false,
             attr_scope: None,
+            attr_in_closure: false,
             encoding_first: false,
             ticks: 0,
         }

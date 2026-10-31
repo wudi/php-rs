@@ -1279,10 +1279,17 @@ impl Vm {
 
     /// `zend_get_attribute_object`'s dummy frame: a user frame that is not a
     /// function call, used only so traces report the attribute's file/line.
-    pub(crate) fn push_trampoline_frame(&mut self, file: ZStr, line: u32) -> bool {
+    /// The attribute-call frame also carries the attribute's strict_types flag.
+    pub(crate) fn push_trampoline_frame_strict(
+        &mut self,
+        file: ZStr,
+        line: u32,
+        strict: bool,
+    ) -> bool {
         let func = self.dummy_func();
         let mut oa = crate::opcode::OpArray {
             filename: file,
+            strict_types: strict,
             ..Default::default()
         };
         oa.ops.push(crate::opcode::Op::new(

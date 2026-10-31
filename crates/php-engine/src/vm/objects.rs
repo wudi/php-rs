@@ -6,7 +6,7 @@ use std::rc::Rc;
 use super::Vm;
 use super::paths::{FetchMode, Keep, Loc, follow};
 use crate::array::{Key, ZArray};
-use crate::class::{ClassEntry, PropInfo};
+use crate::class::{ClassEntry, PropInfo, cflags};
 use crate::func::{Func, acc};
 use crate::object::{Extra, SLOT_REINIT, SLOT_RO_INIT, SLOT_UNSET, ZObj};
 use crate::zval::{ZRef, ZStr, Zval};
@@ -810,7 +810,9 @@ impl Vm {
                             }
                             _ => {}
                         }
-                    } else if mode == FetchMode::Rw {
+                    } else if mode == FetchMode::Rw || mode == FetchMode::RwQuiet {
+                        // a compound write reads BP_VAR_RW too, so an unset
+                        // plain slot warns as well
                         self.undefined_property(o, name);
                         o.props.borrow_mut()[i] = Zval::Null;
                     }
@@ -876,12 +878,14 @@ impl Vm {
                 if mode == FetchMode::Unset {
                     return Loc::Stop;
                 }
-                if mode == FetchMode::Rw {
-                    self.undefined_property(o, name);
-                }
+                // the creation deprecation comes from the property table insert,
+                // the read warning from the increment that follows it
                 match self.check_dynamic_creation(o, name) {
                     Some(true) => {}
                     _ => return Loc::Err,
+                }
+                if mode == FetchMode::Rw || mode == FetchMode::RwQuiet {
+                    self.undefined_property(o, name);
                 }
                 let p: *mut Zval = {
                     let mut d = o.dyn_props.borrow_mut();
@@ -1061,6 +1065,17 @@ impl Vm {
             }
             Loc::Temp(cur) => {
                 if cur.is_undef() {
+                    // resolve_property falls back to read_property for an
+                    // undefined property, which warns (BP_VAR_RW) and reads
+                    // null; only an uninitialized typed slot refuses
+                    if info.is_none() {
+                        self.undefined_property(o, name);
+                        let r = self.binary_op(code, &Zval::Null, &v);
+                        if self.exception.is_some() {
+                            return None;
+                        }
+                        return self.write_property(fi, o, name, r);
+                    }
                     let decl = info
                         .as_ref()
                         .map(|i| crate::class::class_by_id(i.ce))
@@ -1591,6 +1606,15 @@ impl Vm {
                 }
                 return None;
             }
+        }
+        if ce.flags & cflags::TRAIT != 0 && !self.const_eval_silent {
+            // zend_std_read_static_property: a trait has no class storage of
+            // its own to read
+            self.deprecated(format!(
+                "Accessing static trait property {}::${} is deprecated, it should only be accessed on a class using the trait",
+                ce.name.c_str(),
+                String::from_utf8_lossy(name)
+            ));
         }
         let cell = ce.statics[info.slot as usize].clone();
         if cell.borrow().is_undef() && info.ty.is_some() && !silent {

@@ -513,16 +513,51 @@ fn attribute_ctor(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `Deprecated::__construct(?string $message = null, ?string $since = null)`.
+/// `?string` coercion for the `Deprecated`/`NoDiscard` constructors
+/// (`Z_PARAM_STR_OR_NULL`): strict types reject a non-string outright, weak
+/// mode only accepts scalars the engine can convert silently.
+fn attr_str_arg(vm: &mut Vm, class: &str, args: &[Zval], i: usize, name: &str) -> Option<Zval> {
+    let v = match args.get(i) {
+        Some(Zval::Undef) | None => return Some(Zval::Null),
+        Some(v) => v.deref(),
+    };
+    let s = match &v {
+        Zval::Null => return Some(Zval::Null),
+        Zval::Str(s) => s.clone(),
+        Zval::Bool(true) => ZStr::from("1"),
+        Zval::Bool(false) => ZStr::from(""),
+        Zval::Long(l) => ZStr::from(l.to_string().as_str()),
+        Zval::Double(f) => ZStr::from(format!("{f}").as_str()),
+        _ => {
+            let err = |vm: &mut Vm| {
+                vm.type_error(format!(
+                    "{class}::__construct(): Argument #{} (${name}) must be of type ?string, {} given",
+                    i + 1,
+                    v.value_name()
+                ));
+            };
+            err(vm);
+            return None;
+        }
+    };
+    // a deprecation-free coercion unless strict types: arrays/objects above are
+    // already errors, so only the scalar conversions reach here
+    Some(Zval::Str(s))
+}
+
+/// `Deprecated::__construct(?string $message = null, ?string $since = null)`;
+/// both properties are readonly, so a repeat call throws.
 fn deprecated_ctor(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = vm.this() else {
         return Zval::Null;
     };
-    for i in 0..2 {
-        let v = match args.get(i).map(|v| v.deref()) {
-            Some(Zval::Str(s)) => Zval::Str(s),
-            _ => Zval::Null,
+    for (i, name) in ["message", "since"].iter().enumerate() {
+        let Some(v) = attr_str_arg(vm, "Deprecated", args, i, name) else {
+            return Zval::Null;
         };
-        set_prop(&o, i, v);
+        if set_readonly_prop(vm, &o, i, name, v).is_none() {
+            return Zval::Null;
+        }
     }
     Zval::Null
 }
@@ -532,12 +567,35 @@ fn nodiscard_ctor(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = vm.this() else {
         return Zval::Null;
     };
-    let v = match args.first().map(|v| v.deref()) {
-        Some(Zval::Str(s)) => Zval::Str(s),
-        _ => Zval::Null,
+    let Some(v) = attr_str_arg(vm, "NoDiscard", args, 0, "message") else {
+        return Zval::Null;
     };
-    set_prop(&o, 0, v);
+    set_readonly_prop(vm, &o, 0, "message", v);
     Zval::Null
+}
+
+/// `zend_update_property_ex` on a readonly property: the second write throws
+/// (zend_attributes.c's `The assignment might fail due to 'readonly'`).
+fn set_readonly_prop(vm: &mut Vm, o: &ZObj, slot: usize, name: &str, v: Zval) -> Option<()> {
+    let prop = o.ce().props.get(name.as_bytes())?;
+    if prop.is_readonly() {
+        if !matches!(o.props.borrow().get(slot), Some(Zval::Undef) | None) {
+            vm.throw_error(
+                "Error",
+                format!(
+                    "Cannot modify readonly property {}::${name}",
+                    o.class_name().to_string_lossy()
+                ),
+            );
+            return None;
+        }
+        // an uninitialized readonly slot may be written once
+        if o.props.borrow().get(slot).is_none() {
+            return None;
+        }
+    }
+    set_prop(o, slot, v);
+    Some(())
 }
 
 /// `ReturnTypeWillChange`/`AllowDynamicProperties`/`SensitiveParameter`/`Override`
@@ -963,12 +1021,22 @@ fn get_declared_interfaces(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 }
 
 fn get_declared_traits(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    // walks CG(class_table) like get_declared_classes, so an alias key shows
+    // the same class entry again under its own spelling
     let names: Vec<Zval> = vm
         .class_order
         .iter()
-        .filter_map(|n| vm.classes.get(n))
-        .filter(|c| c.is_trait())
-        .map(|c| Zval::Str(c.name.clone()))
+        .filter_map(|n| vm.classes.get(n).map(|c| (n, c)))
+        .filter(|(_, c)| c.is_trait())
+        // the declaring entry keeps its declared spelling; an alias key is
+        // the lowercased name `zend_register_class_alias_ex` stored
+        .map(|(n, c)| {
+            if c.lcname.as_bytes() == n.as_bytes() {
+                Zval::Str(c.name.clone())
+            } else {
+                Zval::Str(n.clone())
+            }
+        })
         .collect();
     Zval::arr(ZArray::from_list(names))
 }

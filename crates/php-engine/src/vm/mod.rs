@@ -289,6 +289,9 @@ pub struct Vm {
     pub constant_order: Vec<ZStr>,
     /// evaluating a builtin class's constant AST: constant fetches are silent
     pub const_eval_silent: bool,
+    /// constants whose deprecation is being reported: the message's own
+    /// fetch of that constant must not report it again
+    pub deprecating: Vec<ZStr>,
     /// `EG(filename_override)`/`EG(lineno_override)` while a class constant or
     /// property default is evaluated (zend_ast.c:569): exceptions raised there
     /// report the declaring file and the AST's own line
@@ -490,6 +493,7 @@ impl Vm {
             constants: HashMap::new(),
             constant_order: Vec::new(),
             const_eval_silent: false,
+            deprecating: Vec::new(),
             const_expr_loc: None,
             exception: None,
             exiting: false,
@@ -698,27 +702,34 @@ impl Vm {
                 })
             })
             .cloned();
-        let (since, message, user) = match &entry {
+        // the message may read this very constant: Zend builds the suffix once,
+        // so a re-entrant report of the same constant is skipped
+        let id = ZStr::from_slice(name);
+        if self.deprecating.contains(&id) {
+            return;
+        }
+        let marker = ZStr::from_slice(id.as_bytes());
+        self.deprecating.push(marker);
+        let suffix: Option<(String, String, bool)> = match &entry {
             // stub constants are registered eagerly, so their attributes come
             // from the stub table rather than the entry
-            Some(c) => match crate::vm::classes::deprecation_suffix(&c.attrs) {
-                Some((since, message)) => (since, message, !c.internal),
+            Some(c) => match crate::vm::classes::deprecation_suffix(self, &c.attrs, None) {
+                Some((since, message)) => Some((since, message, !c.internal)),
                 // the extension registered the constant without its
                 // #[Deprecated] attribute; the stub table still has it
-                None => {
-                    let Some((since, message)) = crate::builtins::stubs::deprecated_const(name)
-                    else {
-                        return;
-                    };
-                    (since.to_string(), message.to_string(), false)
-                }
+                None => crate::builtins::stubs::deprecated_const(name)
+                    .map(|(since, message)| (since.to_string(), message.to_string(), false)),
             },
-            None => {
-                let Some((since, message)) = crate::builtins::stubs::deprecated_const(name) else {
-                    return;
-                };
-                (since.to_string(), message.to_string(), false)
-            }
+            None => crate::builtins::stubs::deprecated_const(name)
+                .map(|(since, message)| (since.to_string(), message.to_string(), false)),
+        };
+        self.deprecating.pop();
+        // the Deprecated constructor threw while the suffix was built
+        if self.exception.is_some() {
+            return;
+        }
+        let Some((since, message, user)) = suffix else {
+            return;
         };
         let mut msg = b"Constant ".to_vec();
         msg.extend_from_slice(name);

@@ -25,6 +25,7 @@ pub mod fileinfo;
 pub mod filter;
 pub mod filters;
 pub mod fs;
+pub mod ftp;
 pub mod funcs;
 pub mod gd;
 pub mod gettext;
@@ -427,6 +428,7 @@ pub fn register(vm: &mut Vm) {
         sockext::FUNCS,
         csv::FUNCS,
         fs::FUNCS,
+        ftp::FUNCS,
         gettext::FUNCS,
         http::FUNCS,
         curl::FUNCS,
@@ -490,6 +492,7 @@ pub fn register(vm: &mut Vm) {
     intl::register(vm);
     phar::register(vm);
     xsl::register(vm);
+    ftp::register(vm);
 }
 
 /// Arity the runtime ZPP enforces when it differs from the stub arginfo.

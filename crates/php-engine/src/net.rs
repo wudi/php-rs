@@ -1084,9 +1084,12 @@ fn server_ssl(o: &TlsOptions) -> Result<openssl::ssl::Ssl, String> {
                  settings include details of your certificate and its issuer"
             )
         })?;
-        let key = o.local_pk.as_deref().unwrap_or(cert);
-        ctx.set_private_key_file(std::path::Path::new(key), SslFiletype::PEM)
-            .map_err(|_| format!("Unable to set private key file `{key}'"))?;
+        // xp_ssl.c only loads a key when local_pk is set; otherwise the
+        // certificate file itself must carry it
+        if let Some(key) = o.local_pk.as_deref() {
+            ctx.set_private_key_file(std::path::Path::new(key), SslFiletype::PEM)
+                .map_err(|_| format!("Unable to set private key file `{key}'"))?;
+        }
     }
     if o.verify_peer {
         ctx.set_verify(SslVerifyMode::PEER);

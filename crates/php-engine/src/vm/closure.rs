@@ -142,6 +142,14 @@ impl Vm {
         if let Some(c) = &call.closure {
             return Some(c.clone());
         }
+        // `zend_closure_from_frame`: a Closure's own `__invoke` trampoline
+        // yields the same closure, not one wrapping it
+        if let Some(t) = &call.this
+            && t.ce().lcname.as_bytes() == b"closure"
+            && call.func.name.as_bytes().eq_ignore_ascii_case(b"__invoke")
+        {
+            return Some(t.clone());
+        }
         let f = call.func.clone();
         let scope = f.scope.map(crate::class::class_by_id);
         let statics = self.initial_statics(&f);

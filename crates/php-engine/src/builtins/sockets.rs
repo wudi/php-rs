@@ -1182,6 +1182,7 @@ fn stream_socket_enable_crypto(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     };
     let StreamData::Net(_) = &s.data else {
+        vm.warn("stream_socket_enable_crypto(): SSL is not supported on this stream");
         return Zval::Bool(false);
     };
     let ctx = s.context.clone();
@@ -1352,6 +1353,7 @@ fn stream_socket_enable_crypto(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 return Zval::Bool(false);
             };
             ms.data = StreamData::Net(NetSocket::new(other));
+            vm.warn("stream_socket_enable_crypto(): SSL is not supported on this stream");
             return Zval::Bool(false);
         }
     };

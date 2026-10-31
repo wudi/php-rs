@@ -500,6 +500,11 @@ fn defined(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         };
         // `zend_get_constant_ex` with ZEND_FETCH_CLASS_SILENT: inaccessible
         // constants are reported as undefined, not an error
+        // a trait constant is never fetched directly, even silently
+        // (`defined('T::C')` is false)
+        if ce.flags & crate::class::cflags::TRAIT != 0 {
+            return Zval::Bool(false);
+        }
         if c.flags & (crate::func::acc::PRIVATE | crate::func::acc::PROTECTED) != 0 {
             let fi = vm.caller_frame_idx();
             let scope = vm.scope_of(fi);
