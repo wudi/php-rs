@@ -437,19 +437,6 @@ impl Vm {
         // ZEND_LIVE_LOOP: an abandoned foreach releases its iterator (and the
         // array it walks) here, so its elements' destructors run before the
         // finally block, not after it (bug #71980)
-        if std::env::var_os("PHP_RS_DBG_LT").is_some() {
-            eprintln!(
-                "DBGLT ip={} iters={:?} fefree={:?}",
-                frame.ip,
-                frame.iters.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
-                oa.ops
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, op)| op.code == Opcode::FeFree)
-                    .map(|(i, op)| (i, op.op1))
-                    .collect::<Vec<_>>()
-            );
-        }
         let bound = frame.ip.saturating_sub(1);
         let iter_tmps: Vec<u32> = frame
             .iters
