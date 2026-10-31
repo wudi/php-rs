@@ -217,6 +217,9 @@ struct CurlData {
     slot_obj: Option<*const crate::object::ZObject>,
     /// `CURLOPT_HTTPHEADER` list; libcurl keeps the pointer, freed with the handle
     headers: *mut curl_sys::curl_slist,
+    /// the lines the current `headers` list holds, so a copy can rebuild its
+    /// own list (`curl_easy_duphandle` leaves the copy pointing at the source's)
+    header_lines: Vec<Vec<u8>>,
     /// raw handle, so a multi handle can find this one back in its message queue
     raw: *mut curl_sys::CURL,
     /// `ch->private_data` (`CURLOPT_PRIVATE` / `CURLINFO_PRIVATE`)
@@ -394,6 +397,9 @@ impl CurlData {
             unsafe { (*d).failed = true };
             return 0;
         }
+        // `_php_curl_verify_handlers` right after the callback: it may have
+        // closed the stream the body is written to
+        verify_handlers_data(vm, unsafe { &mut *d }, true);
         let n = ret.map(|v| vm.to_long_cast(&v)).unwrap_or(0);
         if n != data.len() as i64 {
             unsafe { (*d).failed = true };
@@ -479,6 +485,7 @@ fn create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
         failed: false,
         slot_obj: None,
         headers: std::ptr::null_mut(),
+        header_lines: Vec::new(),
         raw: std::ptr::null_mut(),
         private: None,
         postfields: None,
@@ -654,7 +661,12 @@ fn write_to(res: &Rc<crate::resource::Resource>, data: &[u8], vm: &mut Vm) -> bo
 /// `_php_curl_verify_handlers`: a stream that was closed while it was still
 /// installed is dropped and the handler falls back to libcurl's default.
 fn verify_handlers(vm: &mut Vm, e: &mut Easy2<CurlData>, reporterror: bool) {
-    let d = e.get_mut();
+    verify_handlers_data(vm, e.get_mut(), reporterror)
+}
+
+/// The handler half: a stream closed during the transfer (a callback may
+/// `fclose` it) falls back to libcurl's default, with PHP's warning.
+fn verify_handlers_data(vm: &mut Vm, d: &mut CurlData, reporterror: bool) {
     let gone = |res: &Rc<crate::resource::Resource>| res.is_closed();
     let warn = |vm: &mut Vm, msg: &str| {
         if reporterror {
@@ -683,7 +695,11 @@ fn verify_handlers(vm: &mut Vm, e: &mut Easy2<CurlData>, reporterror: bool) {
     let stderr_gone = d.stderr.as_ref().is_some_and(gone);
     if stderr_gone {
         warn(vm, "CURLOPT_STDERR resource has gone away, resetting to stderr");
-        set_stderr(e, None);
+        d.set_stderr_fp(std::ptr::null_mut());
+        d.stderr = None;
+        unsafe {
+            curl_sys::curl_easy_setopt(d.raw, curl_sys::CURLOPT_STDERR, stderr_file());
+        }
     }
 }
 
@@ -767,6 +783,7 @@ fn apply_option(
                 return false;
             };
             let mut raw: *mut curl_sys::curl_slist = std::ptr::null_mut();
+            let mut lines = Vec::new();
             for (_, v) in arr.iter() {
                 let s = vm.to_zstr(&v.deref()).unwrap_or_else(ZStr::empty);
                 let Some(cs) = c_string(vm, &s) else {
@@ -774,10 +791,12 @@ fn apply_option(
                     return false;
                 };
                 raw = unsafe { curl_sys::curl_slist_append(raw, cs.as_ptr()) };
+                lines.push(s.to_vec());
             }
             let d = e.get_mut();
             unsafe { curl_sys::curl_slist_free_all(d.headers) };
             d.headers = raw;
+            d.header_lines = lines;
             setopt_ptr(e, opt, raw as *const c_void)
         }
         o if o == OPT_WRITEFUNCTION => {
@@ -1505,6 +1524,22 @@ fn copy_into(vm: &mut Vm, src: &ZObj, dst: &ZObj) {
         return;
     };
     *dst.extra.borrow_mut() = Extra::Native(Box::new(adopt_dup(easy, dup)));
+    // `curl_easy_duphandle` shares the HTTPHEADER slist with the source, which
+    // frees it; give the copy its own list from the recorded lines
+    let lines = with_easy(src, |e| e.get_ref().header_lines.clone()).unwrap_or_default();
+    if !lines.is_empty() {
+        with_easy(dst, |e| {
+            let mut raw: *mut curl_sys::curl_slist = std::ptr::null_mut();
+            for l in &lines {
+                raw = unsafe { curl_sys::curl_slist_append(raw, zcstr(l).as_ptr()) };
+            }
+            let d = e.get_mut();
+            unsafe { curl_sys::curl_slist_free_all(d.headers) };
+            d.headers = raw;
+            d.header_lines = lines.clone();
+            setopt_ptr(e, curl_sys::CURLOPT_HTTPHEADER, raw as *const c_void);
+        });
+    }
     // `_php_setup_easy_copy_handlers`: the PHP-side handlers and callbacks
     let state = with_easy(src, |e| {
         let d = e.get_ref();
@@ -2234,6 +2269,9 @@ fn curl_reset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         d.write_file_stream = None;
         d.header_file = None;
         d.header_in_body = false;
+        unsafe { curl_sys::curl_slist_free_all(d.headers) };
+        d.headers = std::ptr::null_mut();
+        d.header_lines = Vec::new();
         d.errno = 0;
         d.errbuf.fill(0);
         d.private = None;
