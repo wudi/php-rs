@@ -70,6 +70,16 @@ impl Vm {
         );
     }
 
+    /// A method-level link error is reported at the declaring method's line
+    /// (`func_filename`/`func_lineno` in zend_inheritance.c).
+    fn func_error(&mut self, msg: String, f: &Func, decl: &ClassDecl) {
+        let file = f
+            .op_array()
+            .map(|o| o.filename.clone())
+            .unwrap_or(decl.filename.clone());
+        self.error_at(E::COMPILE_ERROR, &msg, file, f.line_start);
+    }
+
     pub fn declare_function(&mut self, f: Rc<Func>) {
         let lc = f.name.to_ascii_lowercase();
         if self.functions.contains_key(&lc) || self.builtin_fns.contains_key(lc.as_bytes()) {
@@ -784,6 +794,50 @@ impl Vm {
             f.scope = Some(id);
             own.insert(m.name.to_ascii_lowercase(), Rc::new(f));
         }
+        // A trait's abstract method is a requirement: the method that ends up
+        // in the class must satisfy it (`zend_add_trait_method`). This runs
+        // before the parent is merged in, so an inherited method must satisfy
+        // the requirement as well (gh14009_002).
+        {
+            // `insteadof` exclusions, shared with the collection above.
+            let mut excluded: Vec<(u32, ZStr)> = Vec::new();
+            for r in &decl.trait_rules {
+                if let TraitRule::Precedence {
+                    method, instead_of, ..
+                } = r
+                {
+                    for io in instead_of {
+                        if let Some(x) = self.find_class(io) {
+                            excluded.push((x.id, method.to_ascii_lowercase()));
+                        }
+                    }
+                }
+            }
+            for t in &traits {
+                for (lc, tm) in &t.methods {
+                    if !tm.is_abstract() || excluded.iter().any(|(tid, m)| *tid == t.id && m == lc)
+                    {
+                        continue;
+                    }
+                    // the merged method (own or inherited) must satisfy the
+                    // requirement; `self` in the trait's signature resolves
+                    // to the using class (`fixup_trait_scope`)
+                    let existing = own.get(lc).or_else(|| b.methods.get(lc)).cloned();
+                    let Some(existing) = existing else { continue };
+                    if !self.check_method_inheritance(
+                        &existing,
+                        existing.scope,
+                        tm,
+                        Some(id),
+                        &name,
+                        decl,
+                        false,
+                    ) {
+                        return None;
+                    }
+                }
+            }
+        }
         for (lc, f) in trait_methods {
             if own.contains_key(&lc) {
                 continue;
@@ -793,13 +847,14 @@ impl Vm {
         // inheritance checks + merge
         for (lc, f) in own {
             if let Some(pf) = b.methods.get(&lc).cloned() {
-                // a trait's abstract declaration is a requirement: when the
-                // inherited method satisfies it, the inherited one stays and
-                // the abstract never reaches the class (zend_inheritance.c:2384)
+                // the trait's abstract declaration is a requirement, already
+                // checked above against the inherited method; the inherited
+                // method stays and the abstract never reaches the class
+                // (zend_inheritance.c:2384)
                 if f.is_abstract() && f.trait_scope.is_some() && !pf.is_abstract() {
                     continue;
                 }
-                if !self.check_method_inheritance(&f, &pf, &name, decl) {
+                if !self.check_method_inheritance(&f, f.scope, &pf, pf.scope, &name, decl, true) {
                     return None;
                 }
                 // a method shadowing an inherited private one: remember the
@@ -879,7 +934,15 @@ impl Vm {
                         b.methods.insert(lc.clone(), f.clone());
                     }
                     Some(existing) => {
-                        if !self.check_method_inheritance(&existing, f, &name, decl) {
+                        if !self.check_method_inheritance(
+                            &existing,
+                            existing.scope,
+                            f,
+                            f.scope,
+                            &name,
+                            decl,
+                            true,
+                        ) {
                             return None;
                         }
                     }
@@ -906,56 +969,46 @@ impl Vm {
             }
         }
 
-        // abstract checks
-        if decl.kind == php_ast::ClassKind::Class && flags & (cflags::ABSTRACT) == 0 {
-            let abstract_methods: Vec<String> = b
+        // `zend_verify_abstract_class`. An explicitly abstract class only
+        // checks private abstract methods: the others were requirements on the
+        // trait, and a subclass may satisfy them even when they are private
+        // (abstract_method_6). Abstract methods the class declared itself
+        // already fail in the compiler ("declares abstract method"), so only
+        // required ones (scope still pointing at the trait) reach this point.
+        if decl.kind == php_ast::ClassKind::Class {
+            let is_explicit_abstract = flags & cflags::ABSTRACT != 0;
+            let abstract_methods: Vec<Rc<Func>> = b
                 .methods
                 .values()
-                .filter(|m| m.is_abstract())
-                .map(|m| super::errors::func_display_name(m))
+                .filter(|m| {
+                    m.is_abstract() && (!is_explicit_abstract || m.flags & acc::PRIVATE != 0)
+                })
+                .cloned()
                 .collect();
             if !abstract_methods.is_empty() {
-                // a non-abstract class with its own abstract method
-                if let Some(m) = b
-                    .methods
-                    .values()
-                    .find(|m| m.is_abstract() && m.scope == Some(id))
-                {
-                    if decl
-                        .methods
-                        .iter()
-                        .any(|dm| dm.name.eq_ignore_ascii_case(&m.name) && dm.is_abstract())
-                    {
-                        self.link_error(
-                            format!(
-                                "Class {} declares abstract method {}() and must therefore be declared abstract",
-                                name.to_string_lossy(),
-                                m.name.to_string_lossy()
-                            ),
-                            decl,
-                        );
-                        return None;
-                    }
-                }
                 let n = abstract_methods.len();
-                let shown: Vec<String> = abstract_methods.iter().take(3).cloned().collect();
-                let mut list = shown.join(", ");
+                let names: Vec<String> = abstract_methods
+                    .iter()
+                    .take(3)
+                    .map(|m| super::errors::func_display_name(m))
+                    .collect();
+                let mut list = names.join(", ");
                 if n > 3 {
                     list.push_str(", ...");
                 }
-                let what = if decl.flags & cflags::ANON != 0 {
-                    "Class"
-                } else {
-                    "Class"
-                };
-                self.link_error(
+                let plural = if n == 1 { "" } else { "s" };
+                let msg = if !is_explicit_abstract {
                     format!(
-                        "{what} {} contains {n} abstract method{} and must therefore be declared abstract or implement the remaining methods ({list})",
-                        if decl.flags & cflags::ANON != 0 { "class@anonymous".to_string() } else { name.to_string_lossy() },
-                        if n == 1 { "" } else { "s" }
-                    ),
-                    decl,
-                );
+                        "Class {} contains {n} abstract method{plural} and must therefore be declared abstract or implement the remaining method{plural} ({list})",
+                        name.to_string_lossy()
+                    )
+                } else {
+                    format!(
+                        "Class {} must implement {n} abstract method{plural} ({list})",
+                        name.to_string_lossy()
+                    )
+                };
+                self.link_error(msg, decl);
                 return None;
             }
         }
@@ -1490,25 +1543,29 @@ impl Vm {
         Some(out)
     }
 
-    /// `do_inheritance_check_on_method` (subset).
+    /// `do_inheritance_check_on_method` (subset). `child_scope`/`parent_scope`
+    /// stand in for Zend's separate scope arguments: a trait's `self` resolves
+    /// to the using class in error messages (`fixup_trait_scope`) but its
+    /// declaration keeps the literal `self`/`parent` of the trait.
     fn check_method_inheritance(
         &mut self,
         child: &Rc<Func>,
+        child_scope: Option<u32>,
         parent: &Rc<Func>,
+        parent_scope: Option<u32>,
         cname: &ZStr,
         decl: &ClassDecl,
+        check_visibility: bool,
     ) -> bool {
         if parent.flags & acc::PRIVATE != 0 && !parent.is_abstract() {
             return true;
         }
         if parent.flags & acc::FINAL != 0 && child.scope != parent.scope {
-            self.link_error(
-                format!(
-                    "Cannot override final method {}()",
-                    super::errors::func_display_name(parent)
-                ),
-                decl,
+            let msg = format!(
+                "Cannot override final method {}()",
+                super::errors::func_display_name(parent)
             );
+            self.func_error(msg, child, decl);
             return false;
         }
         if parent.is_static() != child.is_static() && child.scope != parent.scope {
@@ -1525,18 +1582,16 @@ impl Vm {
                     cname.to_string_lossy()
                 )
             };
-            self.link_error(msg, decl);
+            self.func_error(msg, child, decl);
             return false;
         }
         if child.is_abstract() && !parent.is_abstract() && child.scope != parent.scope {
-            self.link_error(
-                format!(
-                    "Cannot make non abstract method {}() abstract in class {}",
-                    super::errors::func_display_name(parent),
-                    cname.to_string_lossy()
-                ),
-                decl,
+            let msg = format!(
+                "Cannot make non abstract method {}() abstract in class {}",
+                super::errors::func_display_name(parent),
+                cname.to_string_lossy()
             );
+            self.func_error(msg, child, decl);
             return false;
         }
         if parent.flags & acc::CTOR != 0
@@ -1544,8 +1599,11 @@ impl Vm {
             && parent.scope.is_some_and(|s| !class_by_id(s).is_interface())
         {
             // constructors are exempt from signature checks
-            if vis_rank(child.flags) > vis_rank(parent.flags) && child.scope != parent.scope {
-                self.link_error(
+            if check_visibility
+                && vis_rank(child.flags) > vis_rank(parent.flags)
+                && child.scope != parent.scope
+            {
+                self.func_error(
                     format!(
                         "Access level to {}() must be {} (as in class {}){}",
                         super::errors::func_display_name(child),
@@ -1560,14 +1618,18 @@ impl Vm {
                             " or weaker"
                         }
                     ),
+                    child,
                     decl,
                 );
                 return false;
             }
             return true;
         }
-        if vis_rank(child.flags) > vis_rank(parent.flags) && child.scope != parent.scope {
-            self.link_error(
+        if check_visibility
+            && vis_rank(child.flags) > vis_rank(parent.flags)
+            && child.scope != parent.scope
+        {
+            self.func_error(
                 format!(
                     "Access level to {}() must be {} (as in class {}){}",
                     super::errors::func_display_name(child),
@@ -1582,20 +1644,51 @@ impl Vm {
                         " or weaker"
                     }
                 ),
+                child,
                 decl,
             );
             return false;
         }
         if child.scope != parent.scope {
-            let status = crate::builtins::signature::compatible(self, child, parent);
+            let status = crate::builtins::signature::compatible_scoped(
+                self,
+                child,
+                child_scope,
+                parent,
+                parent_scope,
+            );
             if status != crate::builtins::signature::Compat::Ok {
-                let child_proto = crate::builtins::signature::declaration(self, child);
-                let parent_proto = crate::builtins::signature::declaration(self, parent);
+                let child_proto =
+                    crate::builtins::signature::declaration_for_scope(child, child_scope);
+                let parent_proto =
+                    crate::builtins::signature::declaration_for_scope(parent, parent_scope);
                 let line = child.line_start;
                 let file = child
                     .op_array()
                     .map(|o| o.filename.clone())
                     .unwrap_or(decl.filename.clone());
+                if status == crate::builtins::signature::Compat::Unresolved {
+                    // `INHERITANCE_UNRESOLVED`: at link time every class the
+                    // signature names has been autoloaded already, so the check
+                    // is final and names the class it could not load
+                    let missing = crate::builtins::signature::unresolved_name(
+                        self,
+                        child,
+                        child_scope,
+                        parent,
+                        parent_scope,
+                    )
+                    .unwrap_or_default();
+                    self.error_at(
+                        E::COMPILE_ERROR,
+                        &format!(
+                            "Could not check compatibility between {child_proto} and {parent_proto}, because class {missing} is not available"
+                        ),
+                        file,
+                        line,
+                    );
+                    return false;
+                }
                 if status == crate::builtins::signature::Compat::Warning {
                     // `#[\ReturnTypeWillChange]` suppresses the notice
                     let silent = child
