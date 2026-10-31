@@ -479,18 +479,25 @@ fn to_string_method(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     }
 }
 
-/// `zend_zval_value_name()`: what `Z_PARAM_ZVAL` errors call the value.
-fn type_name(v: &Zval) -> &'static str {
+/// `zend_zval_value_name()`: what `Z_PARAM_ZVAL` errors call the value. An
+/// object is named by its class (`stdClass`), as in every ZPP message.
+fn type_name(v: &Zval) -> String {
     match v {
-        Zval::Null | Zval::Undef => "null",
-        Zval::Bool(_) => "bool",
-        Zval::Long(_) => "int",
-        Zval::Double(_) => "float",
-        Zval::Str(_) => "string",
-        Zval::Arr(_) => "array",
-        Zval::Obj(_) => "object",
-        Zval::Resource(_) => "resource",
-        Zval::Ref(_) => "reference",
+        Zval::Ref(r) => {
+            let inner = r.borrow();
+            match &*inner {
+                Zval::Obj(o) => o.class_name().c_str(),
+                other => type_name(other),
+            }
+        }
+        Zval::Obj(o) => o.class_name().c_str(),
+        Zval::Null | Zval::Undef => "null".into(),
+        Zval::Bool(_) => "bool".into(),
+        Zval::Long(_) => "int".into(),
+        Zval::Double(_) => "float".into(),
+        Zval::Str(_) => "string".into(),
+        Zval::Arr(_) => "array".into(),
+        Zval::Resource(_) => "resource".into(),
     }
 }
 
