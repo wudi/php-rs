@@ -237,17 +237,29 @@ impl Vm {
                         return;
                     };
                     // every object iterator rejects by-reference foreach
-                    // before any user code runs, except SPL's array ones
-                    // (zend_user_it_get_iterator, spl_dllist_get_iterator)
+                    // before any user code runs, except SPL's array ones and
+                    // generators, which have their own rule
+                    // (zend_user_it_get_iterator, spl_dllist_get_iterator,
+                    // zend_generator_get_iterator)
                     if by_ref
                         && !crate::builtins::classes::native_iter_spl_array(&it)
+                        && !Self::is_generator(&it)
                         && (crate::builtins::spl_dllist::is_dll(&it)
                             || it.ce().is_subclass_of_name(b"iterator"))
                     {
                         self.plain_error("An iterator cannot be used with foreach by reference");
                         return;
                     }
+                    // zend_generator_get_iterator: a generator must declare
+                    // by-reference yields to be iterated by reference
                     if Self::is_generator(&it) {
+                        if by_ref && !Self::gen_yields_by_ref(&it) {
+                            self.throw_error(
+                                "Exception",
+                                "You can only iterate a generator by-reference if it declared that it yields by-reference",
+                            );
+                            return;
+                        }
                         if Self::gen_state(&it) != GenState::Created && Self::gen_mark_advanced(&it)
                         {
                             self.throw_error(

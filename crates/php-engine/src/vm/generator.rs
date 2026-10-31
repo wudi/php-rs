@@ -164,6 +164,17 @@ impl Vm {
         }
     }
 
+    /// `ZEND_ACC_RETURN_REFERENCE` of the generator's function
+    /// (zend_generator_get_iterator's by-reference check).
+    pub fn gen_yields_by_ref(o: &ZObj) -> bool {
+        with_gen(o, |g| {
+            g.func
+                .as_ref()
+                .is_some_and(|f| f.flags & crate::func::acc::RETURN_REFERENCE != 0)
+        })
+        .unwrap_or(false)
+    }
+
     pub fn gen_state(o: &ZObj) -> GenState {
         with_gen(o, |g| g.state).unwrap_or(GenState::Finished)
     }
@@ -589,10 +600,9 @@ impl Vm {
                         Some(i) => i,
                         None => return,
                     };
-                    // zend_generator_get_iterator: an IteratorAggregate whose
-                    // getIterator() hands back a Generator is delegated to as
-                    // a generator, not driven through its Iterator methods
-                    // (no internal Generator->next() appears in a trace)
+                    // zend_generator_iterator_* resume a Generator directly, so
+                    // driving one through Generator->next() would put frames in
+                    // the trace that Zend never has; delegate to it instead
                     if Self::is_generator(&it) {
                         Delegate::Gen(it)
                     } else {
