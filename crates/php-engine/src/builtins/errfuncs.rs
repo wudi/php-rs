@@ -156,19 +156,29 @@ fn error_log(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         _ => {
             if vm.sapi_name == "fpm-fcgi" {
                 // `sapi_cgi_log_message` (cgi_main.c:756) hands the message to
-                // `zlog_msg(ZLOG_NOTICE, "PHP message: ", ...)`, which does two
-                // things in the reference: it writes the child's own log line
-                // to its stderr (catch_workers_output reads that, with the
-                // level prefix), and the external logger forwards the bare
-                // `PHP message: ...` text to FCGI_STDERR.
-                let mut line = b"PHP message: ".to_vec();
-                line.extend_from_slice(&m);
-                vm.fpm_fcgi_stderr.extend_from_slice(&line);
-                vm.fpm_fcgi_stderr.push(b'\n');
-                let mut child = b"NOTICE: ".to_vec();
-                child.extend_from_slice(&line);
-                child.push(b'\n');
-                crate::vm::output::stderr_write(&child);
+                // `zlog_msg(ZLOG_NOTICE, "PHP message: ", ...)`: the external
+                // logger forwards the bare `PHP message: ...` text to
+                // FCGI_STDERR, and the child's own log line (with the level
+                // prefix) is what the master's pipe reader logs.
+                // `sapi_cgi_log_message` hands the raw message to
+                // `zlog_msg(ZLOG_NOTICE, "PHP message: ", message)`, whose
+                // external logger call forwards `PHP message: <message>` (the
+                // buffer is MAX_BUF_LENGTH, so a long message is cut and
+                // ends in "..."); the child's own log line, with the level
+                // prefix, is what the master's pipe reader logs.
+                if let Some(pipe) = &vm.fpm_pipe {
+                    let mut ext = b"PHP message: ".to_vec();
+                    ext.extend_from_slice(&m);
+                    if ext.len() >= 2048 {
+                        ext.truncate(2048 - 3);
+                        ext.extend_from_slice(b"...");
+                    }
+                    ext.push(b'\n');
+                    fpm_pipe_external(pipe, &ext);
+                    let mut child = b"NOTICE: ".to_vec();
+                    child.extend_from_slice(&ext);
+                    fpm_pipe_stderr(pipe, &child);
+                }
             } else {
                 vm.log_err(&m)
             }
@@ -654,6 +664,7 @@ pub fn ini_default(n: &[u8]) -> Option<&'static str> {
     hit.or_else(|| crate::builtins::session::ini_default(n))
         .or_else(|| crate::builtins::exif::ini_default(n))
         .or_else(|| crate::builtins::intl::common::ini_default(n))
+        .or_else(|| crate::builtins::phpinfo::ini_extra_default(n))
 }
 
 /// C `atoi`: what `get_int_val` applies to a string operand.
@@ -2014,11 +2025,51 @@ pub(crate) fn apache_response_headers(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 
 /// `fastcgi_finish_request()` (sapi/fpm/fpm/fpm_main.c:1494): send what has
 /// been produced and end the response; the script keeps running afterwards.
+/// Writes `data` to the worker's stdout/stderr pipe as a FastCGI STDERR
+/// record: the external logger's job in the reference. zlog truncates each
+/// forwarded message to `log_limit` and replaces the tail with "...".
+pub fn fpm_pipe_stderr(pipe: &crate::vm::FpmPipe, data: &[u8]) {
+    pipe.stderr.borrow_mut().extend_from_slice(data);
+}
+
+/// zlog's external logger: send `data` to `FCGI_STDERR` now.
+pub fn fpm_pipe_external(pipe: &crate::vm::FpmPipe, data: &[u8]) {
+    if data.is_empty() {
+        return;
+    }
+    pipe.external.borrow_mut().extend_from_slice(data);
+    let _ = pipe.fd;
+}
+
+/// `zlog_stream_buf_flush`'s external logger call: one finished log line, with
+/// its time/level prefix stripped (the message is `data[prefix_len..]`).
+pub fn fpm_pipe_external_line(pipe: &crate::vm::FpmPipe, data: &[u8], prefix_len: usize) {
+    if data.len() <= prefix_len {
+        return;
+    }
+    let mut msg = &data[prefix_len..];
+    msg = msg.strip_suffix(b"\n").unwrap_or(msg);
+    // zlog truncates the forwarded message to log_limit
+    let mut line = Vec::with_capacity(msg.len() + 8);
+    if pipe.log_limit > 4 && msg.len() > pipe.log_limit {
+        line.extend_from_slice(&msg[..pipe.log_limit - 4]);
+        line.extend_from_slice(b"...");
+    } else {
+        line.extend_from_slice(msg);
+    }
+    line.push(b'\n');
+    pipe.external.borrow_mut().extend_from_slice(&line);
+}
+
 /// The worker sends the snapshot the builtin leaves behind, so output written
 /// after this call never reaches the client.
 pub(crate) fn fastcgi_finish_request(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     if vm.sapi_finished {
         return Zval::Bool(false);
+    }
+    // `fpm_stdio_flush_child` marks the flush on the worker's stderr pipe
+    if let Some(pipe) = &vm.fpm_pipe {
+        pipe.flush.set(true);
     }
     vm.ob_end_all();
     vm.send_headers();

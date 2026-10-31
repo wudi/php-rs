@@ -257,6 +257,24 @@ pub struct ObBuffer {
 /// What the `cli-server` SAPI knows about the request it is serving. Filled in
 /// by `php-cli` before `run_main`, read by `$_SERVER` registration, `$_GET`/
 /// `$_POST`/`$_COOKIE` parsing and `php://input`.
+/// The worker's stderr pipe to FPM's master, plus zlog's external-logger
+/// buffer (`FCGI_STDERR`).
+///
+/// `stderr` collects what the child wrote to stdout/stderr; the master's pipe
+/// reader turns it into log lines when `catch_workers_output` is on.
+/// `external` collects what zlog's external logger forwards straight to the
+/// client, which is how `error_log()` reaches `FCGI_STDERR` under FPM. `fd` is
+/// the client connection and `log_limit` bounds each forwarded message.
+#[derive(Clone, Debug, Default)]
+pub struct FpmPipe {
+    pub fd: i32,
+    pub log_limit: usize,
+    pub stderr: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+    pub external: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+    /// `fastcgi_finish_request` asked for `fpm_stdio_flush_child`'s marker
+    pub flush: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
 #[derive(Default, Clone)]
 pub struct ServerRequest {
     /// `sapi_cli_server_register_variables`'s `$_SERVER` entries, in order
@@ -316,9 +334,10 @@ pub struct Vm {
     pub sapi_finished_output: Option<Vec<u8>>,
     /// `fpm_get_status()`'s pool counters, filled by the FPM worker
     pub fpm_status: Option<Vec<(String, Zval)>>,
-    /// FastCGI's `FCGI_STDERR` bytes the request produced directly (zlog's
-    /// external logger in the reference), separate from the child's stderr
-    pub fpm_fcgi_stderr: Vec<u8>,
+    /// The FastCGI request whose child stderr is a pipe: FPM's worker writes
+    /// its stdout/stderr there (the master turns it into log lines), instead
+    /// of the process stderr a CLI build uses.
+    pub fpm_pipe: Option<FpmPipe>,
     /// `OG(flags) & PHP_OUTPUT_ACTIVATED`: module-startup writes go straight to
     /// stdout without sending headers, so they do not set `headers_sent`
     pub output_activated: bool,
@@ -516,7 +535,7 @@ impl Vm {
             sapi_finished: false,
             sapi_finished_output: None,
             fpm_status: None,
-            fpm_fcgi_stderr: Vec::new(),
+            fpm_pipe: None,
             output_activated: false,
             headers: Vec::new(),
             response_code: 0,

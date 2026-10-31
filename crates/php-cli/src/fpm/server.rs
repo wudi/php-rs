@@ -305,34 +305,17 @@ fn read_request(reader: &mut fcgi::Reader, buf: &mut [u8], conn: &mut Conn) -> R
 fn next_record(reader: &mut fcgi::Reader, buf: &mut [u8], conn: &mut Conn) -> Option<fcgi::Record> {
     loop {
         if reader.desynced() {
-            dbg_log("desynced");
             return None;
         }
         if let Some(r) = reader.next_record() {
-            dbg_log(&format!("record ty={} len={}", r.ty, r.content.len()));
             return Some(r);
         }
         match conn.read(buf) {
-            Ok(0) => {
-                dbg_log("eof");
-                return None;
-            }
+            Ok(0) => return None,
             Ok(n) => reader.feed(&buf[..n]),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                dbg_log(&format!(
-                    "read error {e} pending={}",
-                    reader.pending().len()
-                ));
-                return None;
-            }
+            Err(_) => return None,
         }
-    }
-}
-
-fn dbg_log(msg: &str) {
-    if std::env::var_os("FPM_DEBUG").is_some() {
-        eprintln!("[fpm-dbg] {msg}");
     }
 }
 
@@ -387,8 +370,13 @@ fn read_stdin(
 /// The response sink a request writes into: exactly `fcgi_write`, which sends
 /// the headers on the first byte and then one `STDOUT` record per call.
 pub struct Response {
-    fd: libc::c_int,
+    /// the client connection's fd (zlog writes FCGI_STDERR to it directly)
+    pub fd: libc::c_int,
     id: u16,
+    /// `zlog_set_limit`'s value while this request runs
+    pub log_limit: usize,
+    /// bytes written to the child side of the stderr pipe
+    pub out_bytes: u64,
     pub status: Vec<u8>,
     pub header_block: Vec<u8>,
     headers_sent: bool,
@@ -402,6 +390,8 @@ impl Response {
     fn new(conn: &Conn, id: u16) -> Response {
         Response {
             fd: conn.fd(),
+            log_limit: 1024,
+            out_bytes: 0,
             id,
             status: Vec::new(),
             header_block: Vec::new(),
@@ -599,6 +589,18 @@ fn handle(pool: &Pool, st: &mut WorkerState, conn: &mut Conn, req: FpmRequest) {
 
     let vm = &mut st.vm;
     let cfg = pool.cfg();
+    // request startup installs the worker's stdout/stderr pipe (the master
+    // reads it and logs what the child wrote)
+    let pipe_stderr = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let pipe_external = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let pipe_flush = std::rc::Rc::new(std::cell::Cell::new(false));
+    vm.fpm_pipe = Some(php_engine::vm::FpmPipe {
+        fd: conn.fd(),
+        log_limit: pool.shared.log.limit().max(0) as usize,
+        stderr: pipe_stderr.clone(),
+        external: pipe_external.clone(),
+        flush: pipe_flush.clone(),
+    });
     vm.sapi_name = "fpm-fcgi";
     // the SAPI name decides the additional functions, so re-register them
     php_engine::builtins::register(vm);
@@ -710,21 +712,33 @@ fn handle(pool: &Pool, st: &mut WorkerState, conn: &mut Conn, req: FpmRequest) {
     }
     resp.end();
 
-    // worker stderr: the FCGI_STDERR stream, or the log when the pool catches
-    // its workers' output (`catch_workers_output`)
-    // worker stderr: the child's own log lines. `catch_workers_output` sends
-    // them through the master's decorator, otherwise they go to the process
-    // stderr (the reference's worker keeps its stderr).
-    let err = php_engine::Vm::take_stderr();
-    if !err.is_empty() {
+    // What zlog wrote during the request (the child's log lines) also went to
+    // the worker's stderr pipe; the master's reader is what logs it.
+    let zlog_lines = php_engine::Vm::take_stderr();
+    let flush_requested = pipe_flush.get();
+    if !zlog_lines.is_empty() {
+        // The external logger already forwarded these lines to FCGI_STDERR,
+        // and the pipe reader only re-frames what it receives; a CLI build's
+        // plain log line has no pipe reader in front of it, so drop it here
+        // when the pool does not catch worker output.
+        let _ = zlog_lines;
+    }
+    // `fpm_stdio_flush_child` runs after the script; `fastcgi_finish_request`
+    // marks its own flush earlier
+    let mut pipe_data = std::mem::take(&mut *pipe_stderr.borrow_mut());
+    if vm.sapi_finished || flush_requested {
+        pipe_data.extend_from_slice(b"\0fscf\0");
+    }
+    // the master turns the pipe bytes into log lines (or drops them)
+    if !pipe_data.is_empty() {
         if cfg.catch_workers_output {
-            super::worker_log::emit(pool, &cfg, &err);
+            super::worker_log::emit(pool, &cfg, false, &pipe_data, true);
         } else {
-            std::io::stderr().write_all(&err).ok();
+            std::io::stderr().write_all(&pipe_data).ok();
         }
     }
-    // FastCGI STDERR: what zlog's external logger forwarded during the request
-    let mut fcgi_err = std::mem::take(&mut vm.fpm_fcgi_stderr);
+    // FCGI_STDERR: zlog's external logger (error_log and friends)
+    let mut fcgi_err = std::mem::take(&mut *pipe_external.borrow_mut());
     if let Ok(mut pending) = pool.counters.fpm_stderr.lock() {
         fcgi_err.extend_from_slice(&pending);
         pending.clear();
@@ -1223,6 +1237,28 @@ fn resolve_script(pool: &Pool, cfg: &PoolConfig, req: &FpmRequest) -> Script {
         return Script::NoInput(path);
     }
     Script::Found(path)
+}
+
+/// `pm.max_requests` retires the worker: the reference's child exits, which
+/// closes its stderr pipe and leaves the master's reader to finish the line
+/// with ", pipe is closed". The bytes the Vm had not handed over yet are read
+/// out here so nothing is lost.
+pub fn close_worker_pipe(pool: &Pool, vm: &php_engine::Vm) {
+    let Some(pipe) = &vm.fpm_pipe else {
+        return;
+    };
+    let mut data = std::mem::take(&mut *pipe.stderr.borrow_mut());
+    let zlog_lines = php_engine::Vm::take_stderr();
+    data.extend_from_slice(&zlog_lines);
+    let cfg = pool.cfg();
+    if data.is_empty() {
+        return;
+    }
+    if cfg.catch_workers_output {
+        super::worker_log::emit(pool, &cfg, false, &data, true);
+    } else {
+        std::io::stderr().write_all(&data).ok();
+    }
 }
 
 /// `fpm_log_write(NULL)` with the pool's `access.format`. The file is opened

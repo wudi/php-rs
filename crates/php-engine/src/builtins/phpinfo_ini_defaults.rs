@@ -13,6 +13,7 @@
     ("doc_root", ""),
     ("enable_post_data_reading", "1"),
     ("error_log_mode", "0644"),
+    ("fastcgi.logging", "1"),
     ("expose_php", "1"),
     ("extension_dir", "/opt/homebrew/Cellar/php/8.5.11/lib/php/20250925"),
     ("fiber.stack_size", ""),

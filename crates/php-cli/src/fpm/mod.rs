@@ -15,6 +15,7 @@ pub mod logger;
 pub mod server;
 pub mod specials;
 pub mod worker_log;
+pub mod zlog_stream;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -279,7 +280,11 @@ pub fn main(argv: &[String]) -> i32 {
             .log_level
             .unwrap_or(conf::DEFAULT_LOG_LEVEL),
     );
-    log.set_limit(loaded.cfg.global.log_limit);
+    // `zlog_set_limit` runs after the validation, so a rejected log_limit
+    // itself is reported untruncated
+    if loaded.cfg.global.log_limit >= 512 {
+        log.set_limit(loaded.cfg.global.log_limit);
+    }
     log.buffering
         .store(loaded.cfg.global.log_buffering, Ordering::Relaxed);
     if args.test_conf > 0 {
@@ -782,10 +787,16 @@ fn worker_loop(pool: Arc<Pool>, stop: Arc<AtomicBool>) {
         if !keep {
             conn = None;
         }
+        // `pm.max_requests`: the reference's child exits and the master starts
+        // a fresh one. A thread cannot exit its Vm, so the Vm is rebuilt here
+        // and the pipe is closed (the log line still gets ", pipe is closed")
         if pool.cfg().pm_max_requests > 0 && st.requests >= pool.cfg().pm_max_requests as u64 {
-            break;
+            server::close_worker_pipe(&pool, &st.vm);
+            let ini = st.ini.clone();
+            st = WorkerState::new(ini);
         }
     }
+    server::close_worker_pipe(&pool, &st.vm);
     pool.counters.idle.fetch_sub(1, Ordering::Relaxed);
 }
 
