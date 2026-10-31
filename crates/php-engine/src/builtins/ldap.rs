@@ -205,7 +205,7 @@ unsafe extern "C" {
     #[link_name = "ldap_memvfree"]
     fn ldapc_memvfree(v: *mut *mut c_void);
     fn ber_free(ber: *mut BerElement, freebuf: c_int);
-    fn ber_bvfree(bv: *mut Berval);
+    fn ber_memfree(p: *mut c_void);
     #[link_name = "ldap_err2string"]
     fn ldapc_err2string(err: c_int) -> *mut c_char;
     #[link_name = "ldap_get_option"]
@@ -667,10 +667,19 @@ fn opt_bytes(vm: &mut Vm, args: &[Zval], i: usize) -> Option<Vec<u8>> {
 /// A NUL-terminated copy of `b`; errors (so the caller returns) when `b` has
 /// an embedded NUL.
 fn cstr_arg(vm: &mut Vm, b: &[u8], argno: usize) -> Option<CString> {
+    cstr_arg_worded(vm, b, argno, "must not contain null bytes")
+}
+
+/// The same check where php-src words it "any null bytes" (ldap_exop's OID).
+fn cstr_arg_any(vm: &mut Vm, b: &[u8], argno: usize) -> Option<CString> {
+    cstr_arg_worded(vm, b, argno, "must not contain any null bytes")
+}
+
+fn cstr_arg_worded(vm: &mut Vm, b: &[u8], argno: usize, msg: &str) -> Option<CString> {
     match CString::new(b) {
         Ok(c) => Some(c),
         Err(_) => {
-            vm.arg_value_error(argno, "must not contain null bytes");
+            vm.arg_value_error(argno, msg);
             None
         }
     }
@@ -1002,9 +1011,30 @@ fn do_search(vm: &mut Vm, args: &mut [Zval], scope: c_int) -> Zval {
         );
     }
 
-    let Some(o) = link_arg(vm, args, 0) else {
+    // php_ldap_do_search parses $ldap as a bare zval and reports
+    // "LDAP\Connection|array" itself (ldap.c:1589)
+    let v = arg(args, 0);
+    let Zval::Obj(o) = &v else {
+        vm.arg_type_error(
+            1,
+            &format!(
+                "must be of type LDAP\\Connection|array, {} given",
+                v.value_name()
+            ),
+        );
         return Zval::Null;
     };
+    if o.ce().lcname.as_bytes() != b"ldap\\connection" {
+        vm.arg_type_error(
+            1,
+            &format!(
+                "must be of type LDAP\\Connection|array, {} given",
+                v.value_name()
+            ),
+        );
+        return Zval::Null;
+    }
+    let o = o.clone();
     let Some(ld) = link_ptr(vm, &o) else {
         return Zval::Null;
     };
@@ -1111,6 +1141,9 @@ fn do_search_parallel(
         Zval::Str(s) => Some(s.clone()),
         _ => None,
     };
+    // `php_ldap_do_search` validates the lists first; a scalar base/filter's
+    // NUL check happens inside the per-link loop, so the connection list's
+    // errors are reported before it
     if let Some(l) = &base_list {
         if !is_numerically_indexed(l) {
             vm.arg_value_error(2, "must be a list");
@@ -1120,9 +1153,6 @@ fn do_search_parallel(
             vm.arg_value_error(2, "must be the same size as argument #1");
             return Zval::Null;
         }
-    } else if base_str.as_ref().is_some_and(|s| s.contains(&0)) {
-        vm.arg_value_error(2, "must not contain null bytes");
-        return Zval::Null;
     }
     if let Some(l) = &filter_list {
         if !is_numerically_indexed(l) {
@@ -1133,9 +1163,6 @@ fn do_search_parallel(
             vm.arg_value_error(3, "must be the same size as argument #1");
             return Zval::Null;
         }
-    } else if filter_str.as_ref().is_some_and(|s| s.contains(&0)) {
-        vm.arg_value_error(3, "must not contain null bytes");
-        return Zval::Null;
     }
 
     // every element must be an open LDAP\Connection
@@ -1195,13 +1222,18 @@ fn do_search_parallel(
             },
             None => filter_str.clone().unwrap_or_else(ZStr::empty),
         };
-        let (Some(bc), Some(fc)) = (
-            CString::new(b.as_bytes().to_vec()).ok(),
-            CString::new(f.as_bytes().to_vec()).ok(),
-        ) else {
+        if b.contains(&0) {
             vm.arg_value_error(2, "must not contain null bytes");
             return Zval::Null;
-        };
+        }
+        if f.contains(&0) {
+            vm.arg_value_error(3, "must not contain null bytes");
+            return Zval::Null;
+        }
+        let (bc, fc) = (
+            CString::new(b.as_bytes().to_vec()).unwrap_or_default(),
+            CString::new(f.as_bytes().to_vec()).unwrap_or_default(),
+        );
         set_opts(lds[i], sizelimit, timelimit, deref);
         let mut msgid: c_int = 0;
         rcs[i] = unsafe {
@@ -1560,7 +1592,7 @@ fn ldap_next_attribute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if ber.is_null() {
         warn(
             vm,
-            "Called before calling ldapc_first_attribute() or no attributes found in result entry",
+            "Called before calling ldap_first_attribute() or no attributes found in result entry",
         );
         return Zval::Bool(false);
     }
@@ -1977,6 +2009,10 @@ fn ldap_modify_batch(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let dn = vm.zval_to_bytes_silent(&arg(args, 1));
+    // the DN is validated before the modification list (ldap.c:2654)
+    let Some(dn_c) = cstr_arg(vm, &dn, 2) else {
+        return Zval::Null;
+    };
     let Zval::Arr(mods_in) = arg(args, 2) else {
         return Zval::Null;
     };
@@ -2126,9 +2162,6 @@ fn ldap_modify_batch(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         mods.push(op, &name, values);
     }
     let list = mods.build();
-    let Some(dn_c) = cstr_arg(vm, &dn, 2) else {
-        return Zval::Null;
-    };
     let rc = unsafe { ldapc_modify_ext_s(ld, dn_c.as_ptr(), list, ctrls.ptr(), ptr::null_mut()) };
     if rc != LDAP_SUCCESS {
         warn(vm, &format!("Batch Modify: {}", err_string(rc)));
@@ -2402,11 +2435,13 @@ fn control_from_array(
         )
     };
     if !owned.is_null() {
+        // `ber_bvfree` frees bv_val as well, so only the struct is ours here
+        // (the C code keeps the berval on the stack and frees just bv_val)
         unsafe {
             if !(*owned).bv_val.is_null() {
-                ldapc_memfree((*owned).bv_val as *mut c_void);
+                ber_memfree((*owned).bv_val as *mut c_void);
             }
-            ber_bvfree(owned);
+            drop(Box::from_raw(owned));
         }
     }
     if !value.is_null() {
@@ -2710,9 +2745,10 @@ fn ldap_get_option(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_value_error(2, "must be a valid LDAP option");
         return Zval::Null;
     };
-    // `ZEND_TRY_ASSIGN_REF_LONG(retval, val)`: the third argument is by reference
+    // `ZEND_TRY_ASSIGN_REF_LONG(retval, val)`: the third argument is by
+    // reference, so read the slot un-dereferenced
     if has_arg(args, 2)
-        && let Zval::Ref(r) = arg(args, 2)
+        && let Zval::Ref(r) = args[2].clone()
     {
         r.set(out);
     }
@@ -3237,7 +3273,7 @@ fn do_exop(vm: &mut Vm, args: &mut [Zval], force_sync: bool) -> Zval {
     };
     let want_data = has_arg(args, 4);
     let want_oid = has_arg(args, 5);
-    let Some(oid_c) = cstr_arg(vm, &oid, 2) else {
+    let Some(oid_c) = cstr_arg_any(vm, &oid, 2) else {
         return Zval::Null;
     };
     let req = if have_data {
