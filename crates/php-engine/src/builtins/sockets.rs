@@ -1184,8 +1184,16 @@ fn stream_socket_enable_crypto(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let ctx = s.context.clone();
     if !enable {
-        // SSL_shutdown on a stream that never handshook is a no-op
-        return Zval::Bool(true);
+        // php_openssl_enable_crypto: SSL_shutdown sends close_notify, so the
+        // peer's next read sees end-of-file; on a stream that never handshook
+        // xp_ssl.c answers 0
+        let StreamData::Net(n) = &mut s.data else {
+            return Zval::Bool(false);
+        };
+        return match &mut n.sock {
+            Sock::Tls(t) => Zval::Bool(t.shutdown_to_peer()),
+            _ => Zval::Long(0),
+        };
     }
     let kind = match &kind_arg {
         Some(Zval::Long(l)) => Some(*l),

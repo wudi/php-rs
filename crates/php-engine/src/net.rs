@@ -794,6 +794,18 @@ impl TlsStream {
         self.inner.accept()
     }
 
+    /// `SSL_shutdown` (xp_ssl.c's crypto_enable(0)): send close_notify.  A
+    /// first call returns "sent, waiting for the peer", which is success.
+    pub fn shutdown_to_peer(&mut self) -> bool {
+        match self.inner.shutdown() {
+            Ok(_) => true,
+            Err(e) => matches!(
+                e.code(),
+                ErrorCode::WANT_READ | ErrorCode::WANT_WRITE | ErrorCode::ZERO_RETURN
+            ),
+        }
+    }
+
     /// The captured peer certificate as PEM, for `capture_peer_cert`.
     pub fn peer_cert_pem(&self) -> Option<Vec<u8>> {
         self.inner
