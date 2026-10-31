@@ -2902,7 +2902,9 @@ fn scalar(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
     if let Node::Term { .. } = first {
         let t = ctx.tok_text(first);
         // `<<<`, `b<<<`, `B<<<`
-        if t.starts_with(b"<<<") || (t.len() > 3 && t[0].eq_ignore_ascii_case(&b'b') && t[1..].starts_with(b"<<<")) {
+        if t.starts_with(b"<<<")
+            || (t.len() > 3 && t[0].eq_ignore_ascii_case(&b'b') && t[1..].starts_with(b"<<<"))
+        {
             // T_START_HEREDOC ... T_END_HEREDOC
             return heredoc(ctx, n);
         }
