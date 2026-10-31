@@ -2191,7 +2191,10 @@ impl<'e> Compiler<'e> {
                                         "Abstract property {cn}::${pname} must specify at least one abstract hook"
                                     ),
                                     // `CG(zend_lineno)` is the last hook's line
-                                    p.hooks.as_ref().and_then(|h| h.last()).map_or(self.line, |h| h.line),
+                                    p.hooks
+                                        .as_ref()
+                                        .and_then(|h| h.last())
+                                        .map_or(self.line, |h| h.line),
                                 );
                             }
                             // `zend_verify_hooked_property` runs at compile
