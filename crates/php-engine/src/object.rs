@@ -50,7 +50,7 @@ pub enum Extra {
 }
 
 pub struct ZObject {
-    handle: u32,
+    pub(crate) handle: u32,
     pub ce: Rc<ClassEntry>,
     /// declared property slots (`properties_table`); Undef = uninitialized/unset
     pub props: RefCell<Vec<Zval>>,
@@ -99,6 +99,9 @@ impl Drop for ZObj {
             && self.0.flags.get() & oflags::DESTRUCTOR_CALLED == 0
             && (self.0.ce.magic.dtor.is_some() || self.0.flags.get() & oflags::NATIVE_DTOR != 0)
             && !NO_DTORS.with(|n| n.get())
+            // zend_objects_destroy_object: a lazy object has no destructor of
+            // its own; a proxy's real instance runs its own when released
+            && self.0.flags.get() & (oflags::LAZY_UNINIT | oflags::LAZY_PROXY) == 0
         {
             self.0
                 .flags

@@ -63,8 +63,9 @@ pub(crate) fn debug_props_std(_vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<
         }
         let v = &props[info.slot as usize];
         if v.is_undef() {
-            // `unset()` on a declared slot clears it; only a typed property
-            // still reports as uninitialized then (zend_std_unset_property)
+            // a lazy slot is only listed with a type: the debug table keeps
+            // the indirect entry, and var.c prints it only for a prop_info
+            // (zend_get_typed_property_info_for_slot)
             if let Some(t) = &info.ty {
                 out.push((
                     Key::Str(mangle_prop_name(info)),

@@ -625,6 +625,10 @@ pub fn has_string_cast(o: &ZObj) -> bool {
 }
 
 pub fn object_properties_hook(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<ZArray> {
+    // zend_lazy_object_debug_info: an initialized proxy reports ["instance"]
+    if for_debug && o.flags() & crate::object::oflags::LAZY_PROXY != 0 {
+        return super::lazy::proxy_debug_info(o);
+    }
     if super::classobj::is_weakmap(o) && for_debug {
         // zend_weakmap_get_properties_for: ["key" => obj, "value" => val] pairs
         return Some(super::classobj::debug_props(o));

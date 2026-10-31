@@ -272,6 +272,20 @@ fn children(k: Key) -> Vec<Key> {
                 if o.flags.get() & oflags::FREE_CALLED != 0 {
                     return out;
                 }
+                // zend_lazy_object_get_gc: a lazy object's collectable values
+                // are its initializer (or an initialized proxy's instance),
+                // plus a properties table when it was materialized
+                if o.flags.get() & (oflags::LAZY_UNINIT | oflags::LAZY_PROXY) != 0 {
+                    if let Some(v) = crate::builtins::lazy::gc_extra(o.handle) {
+                        zval_key(&v, &mut out);
+                    }
+                    if let Some(d) = o.dyn_props.borrow().as_ref() {
+                        for (_, v) in d.iter() {
+                            zval_key(v, &mut out);
+                        }
+                    }
+                    return out;
+                }
                 for v in o.props.borrow().iter() {
                     zval_key(v, &mut out);
                 }

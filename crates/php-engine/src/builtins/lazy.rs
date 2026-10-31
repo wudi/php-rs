@@ -516,10 +516,15 @@ pub fn proxy_debug_info(o: &ZObj) -> Option<crate::array::ZArray> {
     Some(a)
 }
 
-/// Store the lazy state in `Extra` so the object keeps it alive through the
-/// cycle collector (`zend_lazy_object_get_gc`).
-pub fn gc_extra(o: &ZObj) -> Option<Zval> {
-    let i = info(o)?;
+/// The values a lazy object keeps alive for the cycle collector
+/// (`zend_lazy_object_get_gc`).
+pub fn gc_extra(handle: u32) -> Option<Zval> {
+    let i = INFOS.with(|s| {
+        s.borrow()
+            .iter()
+            .find(|(h, _)| *h == handle)
+            .map(|e| e.1.clone())
+    })?;
     let i = i.borrow();
     if let Some(inst) = &i.instance {
         return Some(Zval::Obj(inst.clone()));
