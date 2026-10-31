@@ -38,6 +38,8 @@ pub const SLOT_RO_INIT: u8 = 1;
 pub const SLOT_UNSET: u8 = 2;
 /// Slot flag: property can be reinitialized inside __clone (IS_PROP_REINITABLE).
 pub const SLOT_REINIT: u8 = 4;
+/// Slot flag: lazy property not yet initialized (IS_PROP_LAZY).
+pub const SLOT_LAZY: u8 = 8;
 
 /// Builtin per-object state.
 pub enum Extra {

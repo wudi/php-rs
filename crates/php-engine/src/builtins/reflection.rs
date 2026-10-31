@@ -1261,8 +1261,203 @@ fn rc_is_subclass_of(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
     }
 }
-fn rc_is_instance(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+/// `reflection_class_new_lazy` (php_reflection.c 5269).
+fn rc_new_lazy(vm: &mut Vm, args: &mut [Zval], strategy: u8, is_reset: bool) -> Zval {
+    use crate::builtins::lazy;
     let Some(ce) = get_class(&this(vm)) else {
+        return Zval::Null;
+    };
+    let (obj, fi, oi) = if is_reset {
+        // Z_PARAM_OBJ_OF_CLASS(obj, ce)
+        let Zval::Obj(o) = arg(args, 0) else {
+            vm.arg_error(
+                "TypeError",
+                1,
+                &format!(
+                    "must be of type {}, {} given",
+                    ce.name.to_string_lossy(),
+                    zval_type_name(&arg(args, 0))
+                ),
+            );
+            return Zval::Null;
+        };
+        if !o.ce().instance_of(&ce) {
+            vm.arg_error(
+                "TypeError",
+                1,
+                &format!(
+                    "must be of type {}, {} given",
+                    ce.name.to_string_lossy(),
+                    o.ce().name.to_string_lossy()
+                ),
+            );
+            return Zval::Null;
+        }
+        (Some(o), 1, 2)
+    } else {
+        (None, 0, 1)
+    };
+    let init = arg(args, fi);
+    let initializer = if init.is_null() {
+        vm.arg_error(
+            "TypeError",
+            fi + 1,
+            &format!(
+                "must be a valid callback, {} given",
+                zval_type_name(&init)
+            ),
+        );
+        return Zval::Null;
+    } else {
+        init
+    };
+    // Z_PARAM_LONG: weak coercion, null deprecated to 0
+    let options = match arg(args, oi) {
+        Zval::Long(l) => l,
+        ref other => {
+            if other.is_null() {
+                vm.deprecated(format!(
+                    "{}(): Passing null to parameter #{} ($options) of type int is deprecated",
+                    vm.current_function_name(),
+                    oi + 1
+                ));
+                0
+            } else {
+                crate::vm::ops::to_long(other)
+            }
+        }
+    };
+    if options & !lazy::options::USER_MASK != 0 {
+        vm.arg_error(
+            "ReflectionException",
+            oi + 1,
+            "contains invalid flags",
+        );
+        return Zval::Null;
+    }
+    if !is_reset && options & lazy::options::SKIP_DESTRUCTOR != 0 {
+        vm.arg_error(
+            "ReflectionException",
+            2,
+            "does not accept ReflectionClass::SKIP_DESTRUCTOR",
+        );
+        return Zval::Null;
+    }
+    if is_reset {
+        let o = obj.as_ref().unwrap();
+        if lazy::is_lazy(o) && !lazy::initialized(o) {
+            vm.throw_error("ReflectionException", "Object is already lazy");
+            return Zval::Null;
+        }
+    }
+    let flags = strategy | options as u8;
+    let Some(o) = lazy::make_lazy(vm, &ce, obj.as_ref(), initializer, flags) else {
+        return Zval::Null;
+    };
+    if is_reset {
+        Zval::Null
+    } else {
+        Zval::Obj(o)
+    }
+}
+fn rc_new_lazy_ghost(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    rc_new_lazy(vm, args, crate::builtins::lazy::STRATEGY_GHOST, false)
+}
+fn rc_new_lazy_proxy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    rc_new_lazy(vm, args, crate::builtins::lazy::STRATEGY_PROXY, false)
+}
+fn rc_reset_lazy_ghost(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    rc_new_lazy(vm, args, crate::builtins::lazy::STRATEGY_GHOST, true)
+}
+fn rc_reset_lazy_proxy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    rc_new_lazy(vm, args, crate::builtins::lazy::STRATEGY_PROXY, true)
+}
+/// The `Z_PARAM_OBJ_OF_CLASS(object, ce)` argument of the lazy methods.
+fn rc_lazy_arg(vm: &mut Vm, args: &[Zval], ce: &Rc<ClassEntry>) -> Option<ZObj> {
+    let Zval::Obj(o) = arg(args, 0) else {
+        vm.arg_error(
+            "TypeError",
+            1,
+            &format!(
+                "must be of type {}, {} given",
+                ce.name.to_string_lossy(),
+                zval_type_name(&arg(args, 0))
+            ),
+        );
+        return None;
+    };
+    if !o.ce().instance_of(ce) {
+        vm.arg_error(
+            "TypeError",
+            1,
+            &format!(
+                "must be of type {}, {} given",
+                ce.name.to_string_lossy(),
+                o.ce().name.to_string_lossy()
+            ),
+        );
+        return None;
+    }
+    Some(o)
+}
+fn rc_is_uninitialized_lazy_object(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(ce) = get_class(&this(vm)) else {
+        return Zval::Bool(false);
+    };
+    let Some(o) = rc_lazy_arg(vm, args, &ce) else {
+        return Zval::Bool(false);
+    };
+    Zval::Bool(crate::builtins::lazy::is_lazy_uninit(&o))
+}
+fn rc_initialize_lazy_object(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(ce) = get_class(&this(vm)) else {
+        return Zval::Null;
+    };
+    let Some(o) = rc_lazy_arg(vm, args, &ce) else {
+        return Zval::Null;
+    };
+    if crate::builtins::lazy::is_lazy_uninit(&o) {
+        crate::builtins::lazy::init_lazy(vm, &o);
+    }
+    if crate::builtins::lazy::initialized(&o) {
+        Zval::Obj(crate::builtins::lazy::get_instance(&o))
+    } else {
+        // RETURN_THROWS
+        Zval::Null
+    }
+}
+fn rc_mark_lazy_object_as_initialized(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(ce) = get_class(&this(vm)) else {
+        return Zval::Null;
+    };
+    let Some(o) = rc_lazy_arg(vm, args, &ce) else {
+        return Zval::Null;
+    };
+    if crate::builtins::lazy::is_lazy_uninit(&o) {
+        crate::builtins::lazy::mark_as_initialized(vm, &o);
+    }
+    if crate::builtins::lazy::initialized(&o) {
+        Zval::Obj(crate::builtins::lazy::get_instance(&o))
+    } else {
+        Zval::Null
+    }
+}
+fn rc_get_lazy_initializer(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(ce) = get_class(&this(vm)) else {
+        return Zval::Null;
+    };
+    let Some(o) = rc_lazy_arg(vm, args, &ce) else {
+        return Zval::Null;
+    };
+    if !crate::builtins::lazy::is_lazy(&o) || crate::builtins::lazy::initialized(&o) {
+        return Zval::Null;
+    }
+    crate::builtins::lazy::info(&o)
+        .map(|i| i.borrow().initializer.clone())
+        .unwrap_or(Zval::Null)
+}
+
+fn rc_is_instance(vm: &mut Vm, args: &mut [Zval]) -> Zval {    let Some(ce) = get_class(&this(vm)) else {
         return Zval::Bool(false);
     };
     match arg(args, 0) {
@@ -2357,6 +2552,9 @@ fn rprop_set_raw_value(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = prop_object(vm, args, 0) else {
         return Zval::Null;
     };
+    // an initialized proxy writes through to its real instance (only
+    // setRawValueWithoutLazyInitialization does this; setRawValue does not)
+    let o = o;
     let Some(p) = effective_prop(vm, &name, &o) else {
         // a dynamic property: `write_property` from the reflected scope
         let scope = get_class(&this(vm));
@@ -2401,6 +2599,7 @@ fn rprop_set_raw_value(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     Zval::Null
 }
+
 /// `reflection_property_check_lazy_compatible`.
 fn lazy_compatible(vm: &mut Vm, p: Option<Rc<PropInfo>>, name: &ZStr, method: &str) -> bool {
     let ce = get_class(&this(vm));
@@ -2444,36 +2643,92 @@ fn lazy_compatible(vm: &mut Vm, p: Option<Rc<PropInfo>>, name: &ZStr, method: &s
     true
 }
 fn rprop_set_raw_value_no_lazy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    use crate::builtins::lazy;
     const M: &str = "setRawValueWithoutLazyInitialization";
     let name = prop_ref_name(&this(vm)).unwrap_or_default();
-    let _p = get_prop(&this(vm));
     let Some(o) = prop_object(vm, args, 0) else {
         return Zval::Null;
     };
+    let o = lazy::unwrap_instance(o);
     let eff = effective_prop(vm, &name, &o);
     if !lazy_compatible(vm, eff.clone(), &name, M) {
         return Zval::Null;
     }
-    // lazy objects are not supported: the property is never lazy, so this
-    // writes the backing slot without invoking hooks
-    rprop_set_raw_value(vm, args)
+    let Some(p) = eff else { return Zval::Null };
+    let i = p.slot as usize;
+    let was_lazy = o
+        .slot_flags
+        .borrow()
+        .get(i)
+        .is_some_and(|f| f & crate::object::SLOT_LAZY != 0);
+    // do not trigger initialization, but do skip hooks: write the slot itself
+    o.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_LAZY;
+    let v = arg(args, 1).unref();
+    let v = match &p.ty {
+        Some(t) => match vm.coerce_prop_value_strict(&p, t, v, false) {
+            Some(v) => v,
+            None => {
+                // the failed coercion leaves the property uninitialized again
+                if was_lazy && o.props.borrow()[i].is_undef() && lazy::is_lazy_uninit(&o) {
+                    o.slot_flags.borrow_mut()[i] |= crate::object::SLOT_LAZY;
+                }
+                return Zval::Null;
+            }
+        },
+        None => v,
+    };
+    o.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_UNSET;
+    let slot: *mut Zval = &mut o.props.borrow_mut()[i];
+    vm.assign_to_slot(slot, v);
+    if was_lazy && o.slot_flags.borrow()[i] & crate::object::SLOT_LAZY == 0
+        && lazy::is_lazy_uninit(&o)
+        && lazy::decr_lazy_props(&o)
+    {
+        lazy::realize(&o);
+    }
+    Zval::Null
 }
 fn rprop_skip_lazy_init(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    use crate::builtins::lazy;
     const M: &str = "skipLazyInitialization";
     let name = prop_ref_name(&this(vm)).unwrap_or_default();
-    let _p = get_prop(&this(vm));
     let Some(o) = prop_object(vm, args, 0) else {
         return Zval::Null;
     };
+    let o = lazy::unwrap_instance(o);
     let eff = effective_prop(vm, &name, &o);
-    lazy_compatible(vm, eff, &name, M);
+    if !lazy_compatible(vm, eff.clone(), &name, M) {
+        return Zval::Null;
+    }
+    let Some(p) = eff else { return Zval::Null };
+    let i = p.slot as usize;
+    if !o
+        .slot_flags
+        .borrow()
+        .get(i)
+        .is_some_and(|f| f & crate::object::SLOT_LAZY != 0)
+    {
+        // no effect on non-lazy properties
+        return Zval::Null;
+    }
+    // initialize to the declared default without calling the initializer
+    let ce = o.ce().clone();
+    if !vm.ensure_class_constants(&ce) {
+        return Zval::Null;
+    }
+    let default = ce.defaults.borrow().get(i).cloned().unwrap_or(Zval::Undef);
+    o.props.borrow_mut()[i] = default;
+    o.slot_flags.borrow_mut()[i] &= !(crate::object::SLOT_LAZY | crate::object::SLOT_UNSET);
+    if lazy::is_lazy_uninit(&o) && lazy::decr_lazy_props(&o) {
+        lazy::realize(&o);
+    }
     Zval::Null
 }
 fn rprop_is_lazy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let _p = get_prop(&this(vm));
     let Some(o) = prop_object(vm, args, 0) else {
         return Zval::Null;
     };
+    let o = crate::builtins::lazy::unwrap_instance(o);
     let name = prop_ref_name(&this(vm)).unwrap_or_default();
     let Some(p) = effective_prop(vm, &name, &o) else {
         return Zval::Bool(false);
@@ -2481,7 +2736,12 @@ fn rprop_is_lazy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if p.is_static() || p.is_virtual() {
         return Zval::Bool(false);
     }
-    Zval::Bool(false)
+    Zval::Bool(
+        o.slot_flags
+            .borrow()
+            .get(p.slot as usize)
+            .is_some_and(|f| f & crate::object::SLOT_LAZY != 0),
+    )
 }
 fn rprop_is_initialized(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let p = get_prop(&this(vm));
@@ -2767,6 +3027,17 @@ pub static REFLECTION_CLASS: BuiltinClass = BuiltinClass {
             "newinstancewithoutconstructor",
             rc_new_instance_without_constructor,
         ),
+        ("newlazyghost", rc_new_lazy_ghost),
+        ("newlazyproxy", rc_new_lazy_proxy),
+        ("resetaslazyghost", rc_reset_lazy_ghost),
+        ("resetaslazyproxy", rc_reset_lazy_proxy),
+        ("initializelazyobject", rc_initialize_lazy_object),
+        ("isuninitializedlazyobject", rc_is_uninitialized_lazy_object),
+        (
+            "marklazyobjectasinitialized",
+            rc_mark_lazy_object_as_initialized,
+        ),
+        ("getlazyinitializer", rc_get_lazy_initializer),
         ("getconstants", rc_get_constants),
         ("getconstant", rc_get_constant),
         ("getproperty", rc_get_property),

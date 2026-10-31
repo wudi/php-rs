@@ -1775,6 +1775,18 @@ impl Vm {
         crate::object::set_no_dtors(true);
     }
 
+    /// `zend_object_make_lazy`'s "reset an object" destructor call
+    /// (`obj->handlers->dtor_obj(obj)`), which also covers native handlers.
+    pub fn call_destructor_now(&mut self, o: &ZObj) {
+        if o.flags() & crate::object::oflags::NATIVE_DTOR != 0 {
+            self.native_dtor(o);
+        } else if crate::builtins::spl_directory::is_fs(o) {
+            crate::builtins::spl_directory::destroy_object(self, o);
+        } else if let Some(d) = o.ce().magic.dtor.clone() {
+            self.call_destructor(o, &d);
+        }
+    }
+
     /// Run queued destructors (objects whose last reference went away).
     pub fn run_dtors(&mut self) {
         self.gc_safepoint();
@@ -1803,8 +1815,7 @@ impl Vm {
         }
     }
 
-    pub fn call_destructor(&mut self, o: &ZObj, d: &Rc<Func>) {
-        if self.bailout {
+    pub fn call_destructor(&mut self, o: &ZObj, d: &Rc<Func>) {        if self.bailout {
             return;
         }
         // zend_objects_destroy_object: only callable from an accessible scope;

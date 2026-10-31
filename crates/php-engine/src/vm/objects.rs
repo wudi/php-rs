@@ -251,6 +251,20 @@ impl Vm {
             return r;
         }
         let ce = o.ce().clone();
+        // An initialized lazy proxy forwards a read to its real instance when
+        // the instance's own magic guard is already set (GH-21478).
+        if (ce.magic.get.is_some() || (is && ce.magic.isset.is_some()))
+            && let Some(inst) = self.lazy_proxy_instance(o)
+        {
+            let kind = if is && ce.magic.isset.is_some() {
+                GUARD_ISSET
+            } else {
+                GUARD_GET
+            };
+            if Self::guard_active(&inst, name, kind) {
+                return self.read_property(&inst, name, scope, is);
+            }
+        }
         match self.prop_lookup(&ce, name, scope) {
             PropLookup::Slot(i, info) => {
                 let v = o.props.borrow()[i].clone();
@@ -258,23 +272,11 @@ impl Vm {
                     return v.deref();
                 }
                 let was_unset = o.slot_flags.borrow()[i] & SLOT_UNSET != 0;
+                // "Skip __get() for uninitialized typed properties"
                 if info.ty.is_some() && !was_unset {
-                    if crate::builtins::lazy::is_lazy_uninit(o) {
-                        if crate::builtins::lazy::init_lazy(self, o).is_none() {
-                            return Zval::Null;
-                        }
-                        return self.read_property(o, name, scope, is);
-                    }
-                    if !is {
-                        self.plain_error(format!(
-                            "Typed property {}::${} must not be accessed before initialization",
-                            crate::class::class_by_id(info.ce).name.c_str(),
-                            name.to_string_lossy()
-                        ));
-                    }
-                    return Zval::Null;
+                    return self.read_uninit_prop(o, name, scope, is, Some(&info));
                 }
-                self.read_property_magic(o, name, is, info.ty.is_some())
+                self.read_property_magic(o, name, is, info.ty.is_some(), Some(&info))
             }
             PropLookup::Dynamic => {
                 if let Some(d) = o.dyn_props.borrow().as_ref() {
@@ -282,7 +284,7 @@ impl Vm {
                         return v.deref();
                     }
                 }
-                self.read_property_magic(o, name, is, false)
+                self.read_property_magic(o, name, is, false, None)
             }
             PropLookup::Hooked(info) => self.read_hooked_property(o, &info, name, is),
             PropLookup::Wrong(info) => {
@@ -301,10 +303,77 @@ impl Vm {
         }
     }
 
-    /// `declared`: the property is a declared (typed) slot that `unset()`
-    /// cleared; without magic accessors it is an uninitialized access, not an
-    /// undefined property (`zend_std_read_property` keeps `prop_info`).
-    fn read_property_magic(&mut self, o: &ZObj, name: &ZStr, is: bool, declared: bool) -> Zval {
+    /// The real instance of an initialized lazy proxy, when `o` has one.
+    fn lazy_proxy_instance(&self, o: &ZObj) -> Option<ZObj> {
+        if o.flags() & crate::object::oflags::LAZY_PROXY == 0
+            || !crate::builtins::lazy::initialized(o)
+        {
+            return None;
+        }
+        Some(crate::builtins::lazy::get_instance(o))
+    }
+
+    /// `zend_lazy_object_must_init(obj) && (Z_PROP_FLAG_P(slot) & IS_PROP_LAZY)`:
+    /// the slot named by a hooked property still needs initialization, and we
+    /// are not inside that property's own hook.
+    fn lazy_slot_needs_init(&mut self, o: &ZObj, name: &ZStr) -> bool {
+        let ce = o.ce().clone();
+        let Some(info) = ce.props.get(name).cloned() else {
+            return false;
+        };
+        !crate::builtins::lazy::is_lazy_uninit(o)
+            || !self.slot_lazy(o, &info)
+            || self.in_property_hook(o, name, false)
+    }
+
+    /// The slot still carries `IS_PROP_LAZY`.
+    fn slot_lazy(&self, o: &ZObj, info: &Rc<PropInfo>) -> bool {
+        o.slot_flags
+            .borrow()
+            .get(info.slot as usize)
+            .is_some_and(|f| f & crate::object::SLOT_LAZY != 0)
+    }
+
+    /// `uninit_error`: a lazy slot initializes the object (and the read is
+    /// retried); otherwise an uninitialized typed property errors and an
+    /// untyped one falls through to the undefined-property path.
+    fn read_uninit_prop(
+        &mut self,
+        o: &ZObj,
+        name: &ZStr,
+        scope: Option<&Rc<ClassEntry>>,
+        is: bool,
+        info: Option<&Rc<PropInfo>>,
+    ) -> Zval {
+        if crate::builtins::lazy::is_lazy_uninit(o) {
+            let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
+                return Zval::Null;
+            };
+            return self.read_property(&inst, name, scope, is);
+        }
+        if !is {
+            match info {
+                Some(info) => self.plain_error(format!(
+                    "Typed property {}::${} must not be accessed before initialization",
+                    crate::class::class_by_id(info.ce).name.c_str(),
+                    name.to_string_lossy()
+                )),
+                None => self.undefined_property(o, name),
+            }
+        }
+        Zval::Null
+    }
+
+    /// `info` is the declared slot the lookup found, if any: an uninitialized
+    /// typed property is an error, an untyped one an undefined property.
+    fn read_property_magic(
+        &mut self,
+        o: &ZObj,
+        name: &ZStr,
+        is: bool,
+        _declared: bool,
+        info: Option<&Rc<PropInfo>>,
+    ) -> Zval {
         let ce = o.ce().clone();
         if is {
             if let Some(isset) = ce.magic.isset.clone() {
@@ -332,24 +401,9 @@ impl Vm {
                     .unwrap_or(Zval::Null);
             }
         }
-        if crate::builtins::lazy::is_lazy_uninit(o) {
-            if crate::builtins::lazy::init_lazy(self, o).is_none() {
-                return Zval::Null;
-            }
-            return self.read_property(o, name, None, is);
-        }
-        if !is {
-            if declared {
-                self.plain_error(format!(
-                    "Typed property {}::${} must not be accessed before initialization",
-                    ce.name.c_str(),
-                    name.to_string_lossy()
-                ));
-            } else {
-                self.undefined_property(o, name);
-            }
-        }
-        Zval::Null
+        // magic accessors examined the object without initializing it; the
+        // lazy property still does (zend_std_read_property uninit_error)
+        self.read_uninit_prop(o, name, None, is, info)
     }
 
     // ---- write -------------------------------------------------------------------------------
@@ -374,6 +428,14 @@ impl Vm {
             return r;
         }
         let ce = o.ce().clone();
+        // an initialized proxy forwards into the instance's own __set
+        // (GH-21478)
+        if ce.magic.set.is_some()
+            && let Some(inst) = self.lazy_proxy_instance(o)
+            && Self::guard_active(&inst, name, GUARD_SET)
+        {
+            return self.write_property_scoped(&inst, name, v, scope, strict);
+        }
         match self.prop_lookup(&ce, name, scope) {
             PropLookup::Slot(i, info) => {
                 let cur_undef = o.props.borrow()[i].is_undef();
@@ -390,10 +452,17 @@ impl Vm {
                             return Some(v);
                         }
                     }
+                    // a lazy property reached through __set() is a plain write
+                    o.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_LAZY;
                 }
-                if cur_undef && crate::builtins::lazy::is_lazy_uninit(o) {
-                    crate::builtins::lazy::init_lazy(self, o)?;
-                    return self.write_property_scoped(o, name, v, scope, strict);
+                if cur_undef
+                    && crate::builtins::lazy::is_lazy_uninit(o)
+                    && self.slot_lazy(o, &info)
+                {
+                    let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
+                        return None;
+                    };
+                    return self.write_property_scoped(&inst, name, v, scope, strict);
                 }
                 if !self.check_write_visibility(&info, &ce, name, scope, o, i)? {
                     return None;
@@ -405,7 +474,7 @@ impl Vm {
                 if info.is_readonly() {
                     o.slot_flags.borrow_mut()[i] |= SLOT_RO_INIT;
                 }
-                o.slot_flags.borrow_mut()[i] &= !(SLOT_UNSET | SLOT_REINIT);
+                o.slot_flags.borrow_mut()[i] &= !(SLOT_UNSET | SLOT_REINIT | crate::object::SLOT_LAZY);
                 let slot: *mut Zval = &mut o.props.borrow_mut()[i];
                 Some(self.assign_to_slot(slot, v))
             }
@@ -438,8 +507,10 @@ impl Vm {
                     }
                 }
                 if crate::builtins::lazy::is_lazy_uninit(o) {
-                    crate::builtins::lazy::init_lazy(self, o)?;
-                    return self.write_property_scoped(o, name, v, scope, strict);
+                    let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
+                        return None;
+                    };
+                    return self.write_property_scoped(&inst, name, v, scope, strict);
                 }
                 if !self.check_dynamic_creation(o, name)? {
                     return None;
@@ -1112,17 +1183,59 @@ impl Vm {
             return r;
         }
         let ce = o.ce().clone();
+        // an initialized proxy forwards into the instance's own __isset guard
+        if ce.magic.isset.is_some()
+            && let Some(inst) = self.lazy_proxy_instance(o)
+            && Self::guard_active(&inst, name, GUARD_ISSET)
+        {
+            return self.isset_property_scoped(&inst, name, scope, check_empty);
+        }
         let found = match self.prop_lookup(&ce, name, scope) {
-            PropLookup::Slot(i, _) => {
+            PropLookup::Slot(i, info) => {
                 let v = o.props.borrow()[i].clone();
                 if !v.is_undef() {
                     Some(v.deref())
                 } else {
-                    if crate::builtins::lazy::is_lazy_uninit(o) {
-                        if crate::builtins::lazy::init_lazy(self, o).is_none() {
-                            return false;
+                    let lazy = crate::builtins::lazy::is_lazy_uninit(o)
+                        && self.slot_lazy(o, &info);
+                    if (lazy || o.slot_flags.borrow()[i] & SLOT_UNSET != 0)
+                        && ce.magic.isset.is_some()
+                        && !Self::guard_active(o, name, GUARD_ISSET)
+                    {
+                        // magic isset runs before the lazy initialization
+                        let v = self.call_magic(
+                            o,
+                            &ce.magic.isset.clone().unwrap(),
+                            name,
+                            GUARD_ISSET,
+                            vec![Zval::Str(name.clone())],
+                        );
+                        let set = v.is_some_and(|v| super::ops::truthy(&v));
+                        if !set {
+                            return check_empty;
                         }
-                        return self.isset_property_scoped(o, name, scope, check_empty);
+                        if check_empty {
+                            return match ce.magic.get.clone() {
+                                Some(g) => {
+                                    let v = self.call_magic(
+                                        o,
+                                        &g,
+                                        name,
+                                        GUARD_GET,
+                                        vec![Zval::Str(name.clone())],
+                                    );
+                                    !v.is_some_and(|v| super::ops::truthy(&v))
+                                }
+                                None => false,
+                            };
+                        }
+                        return true;
+                    }
+                    if lazy {
+                        let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
+                            return false;
+                        };
+                        return self.isset_property_scoped(&inst, name, scope, check_empty);
                     }
                     if o.slot_flags.borrow()[i] & SLOT_UNSET == 0 {
                         return check_empty;
@@ -1182,11 +1295,11 @@ impl Vm {
                 return true;
             }
         }
-        if crate::builtins::lazy::is_lazy_uninit(o) && !check_empty {
-            if crate::builtins::lazy::init_lazy(self, o).is_none() {
+        if crate::builtins::lazy::is_lazy_uninit(o) {
+            let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
                 return false;
-            }
-            return self.isset_property_scoped(o, name, scope, check_empty);
+            };
+            return self.isset_property_scoped(&inst, name, scope, check_empty);
         }
         check_empty
     }
@@ -1202,9 +1315,37 @@ impl Vm {
         }
         let scope = self.scope_of(fi);
         let ce = o.ce().clone();
-        match self.prop_lookup(&ce, name, scope.as_ref()) {
+        // an initialized proxy forwards into the instance's own __unset
+        if ce.magic.unset.is_some()
+            && let Some(inst) = self.lazy_proxy_instance(o)
+            && Self::guard_active(&inst, name, GUARD_UNSET)
+        {
+            let fi = self.frames.len() - 1;
+            self.unset_property_at(&inst, name, scope.as_ref(), fi);
+            return;
+        }
+        self.unset_property_at(o, name, scope.as_ref(), fi);
+    }
+
+    /// The body of `zend_std_unset_property` (also used for proxy forwarding).
+    fn unset_property_at(
+        &mut self,
+        o: &ZObj,
+        name: &ZStr,
+        scope: Option<&Rc<ClassEntry>>,
+        fi: usize,
+    ) {
+        let _ = fi;
+        let ce = o.ce().clone();
+        match self.prop_lookup(&ce, name, scope) {
             PropLookup::Slot(i, info) => {
                 let undef = o.props.borrow()[i].is_undef();
+                // a lazy slot under __unset() becomes a plain unset slot
+                if undef
+                    && o.slot_flags.borrow()[i] & SLOT_UNSET != 0
+                {
+                    o.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_LAZY;
+                }
                 if undef && o.slot_flags.borrow()[i] & SLOT_UNSET != 0 {
                     if let Some(u) = ce.magic.unset.clone() {
                         if !Self::guard_active(o, name, GUARD_UNSET) {
@@ -1218,6 +1359,14 @@ impl Vm {
                             return;
                         }
                     }
+                }
+                if undef && self.slot_lazy(o, &info) && crate::builtins::lazy::is_lazy_uninit(o)
+                {
+                    let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
+                        return;
+                    };
+                    self.unset_property_at(&inst, name, scope, fi);
+                    return;
                 }
                 let decl = crate::class::class_by_id(info.ce);
                 if info.is_readonly() {
@@ -1233,8 +1382,8 @@ impl Vm {
                         return;
                     }
                 }
-                if !Self::has_set_access(&info, scope.as_ref()) {
-                    self.asymmetric_visibility_error(&info, "unset", scope.as_ref());
+                if !Self::has_set_access(&info, scope) {
+                    self.asymmetric_visibility_error(&info, "unset", scope);
                     return;
                 }
                 let old = std::mem::take(&mut o.props.borrow_mut()[i]);
@@ -1256,7 +1405,14 @@ impl Vm {
                 if let Some(u) = ce.magic.unset.clone() {
                     if !Self::guard_active(o, name, GUARD_UNSET) {
                         self.call_magic(o, &u, name, GUARD_UNSET, vec![Zval::Str(name.clone())]);
+                        return;
                     }
+                }
+                if crate::builtins::lazy::is_lazy_uninit(o) {
+                    let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
+                        return;
+                    };
+                    self.unset_property_at(&inst, name, scope, fi);
                 }
             }
             PropLookup::Hooked(_) => {
@@ -1287,6 +1443,14 @@ impl Vm {
         name: &ZStr,
         is: bool,
     ) -> Zval {
+        // zend_std_read_property's uninit_error: a lazy backing slot that is
+        // neither virtual nor in its own hook initializes the object first
+        if !info.is_virtual() && self.lazy_slot_needs_init(o, name) {
+            let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
+                return Zval::Null;
+            };
+            return self.read_property(&inst, name, None, is);
+        }
         // inside its own get hook, the backing slot is accessed directly
         let in_hook = self.in_property_hook(o, name, false);
         match (&info.hooks[0], in_hook) {
@@ -1332,6 +1496,14 @@ impl Vm {
         scope: Option<&Rc<ClassEntry>>,
     ) -> Option<Zval> {
         let in_hook = self.in_property_hook(o, name, true);
+        // zend_std_write_property's lazy_init: a lazy backing slot unsets the
+        // object before the (simple) write
+        if !info.is_virtual() && self.lazy_slot_needs_init(o, name) {
+            let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
+                return None;
+            };
+            return self.write_property_scoped(&inst, name, v, scope, false);
+        }
         match (&info.hooks[1], in_hook) {
             (Some(s), false) => {
                 self.call_method_func(o.clone(), s.clone(), vec![v.clone()])?;
@@ -1600,6 +1772,25 @@ impl Vm {
     }
 
     // ---- instantiation / cloning --------------------------------------------------------------------
+
+    /// `zlo_is_iterating`: an in-progress foreach holds the object.
+    pub(crate) fn obj_is_iterating(&self, o: &ZObj) -> bool {
+        let is_it = |it: &crate::vm::iter::FeIter| match it {
+            crate::vm::iter::FeIter::Props { obj, .. } => ZObj::ptr_eq(obj, o),
+            _ => false,
+        };
+        if self.frames.iter().any(|f| f.iters.iter().any(|(_, i)| is_it(i))) {
+            return true;
+        }
+        // an initialized proxy also covers its real instance
+        if o.flags() & crate::object::oflags::LAZY_PROXY != 0
+            && crate::builtins::lazy::initialized(o)
+        {
+            let inst = crate::builtins::lazy::get_instance(o);
+            return self.obj_is_iterating(&inst);
+        }
+        false
+    }
 
     /// Allocate an object with default property values (no constructor).
     pub fn instantiate_raw(&mut self, ce: &Rc<ClassEntry>) -> ZObj {
