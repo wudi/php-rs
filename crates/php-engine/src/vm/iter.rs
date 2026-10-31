@@ -332,11 +332,14 @@ impl Vm {
                 }
                 // plain object: visible properties
                 // (zend_vm_def.h FE_RESET_R: a lazy object initializes first)
-                if crate::builtins::lazy::must_init(&o)
-                    && crate::builtins::lazy::init_lazy(self, &o).is_none()
-                {
-                    return;
-                }
+                let o = if crate::builtins::lazy::must_init(&o) {
+                    match crate::builtins::lazy::init_lazy(self, &o) {
+                        Some(inst) => inst,
+                        None => return,
+                    }
+                } else {
+                    o
+                };
                 let scope = self.scope_of(fi);
                 let keys = self.visible_prop_names(&o, scope.as_ref());
                 if keys.is_empty() {

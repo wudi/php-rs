@@ -439,6 +439,9 @@ fn array_splice(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let repl: Vec<Zval> = match args.get(3).map(|v| v.deref()) {
         Some(Zval::Arr(a)) => a.values().cloned().collect(),
+        // `convert_to_array(repl_array)`: ZEND_PROP_PURPOSE_ARRAY_CAST, so a
+        // lazy object contributes its current property table, uninitialized
+        Some(Zval::Obj(o)) => vm.object_props_no_init(&o).values().cloned().collect(),
         Some(Zval::Null) | None => Vec::new(),
         Some(v) => vec![v],
     };
