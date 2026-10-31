@@ -2661,6 +2661,16 @@ fn rprop_set_raw_value_no_lazy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         .borrow()
         .get(i)
         .is_some_and(|f| f & crate::object::SLOT_LAZY != 0);
+    // reflection_property_set_raw_value -> zend_std_write_property: a readonly
+    // slot that already holds a value refuses the second write
+    if p.is_readonly() && !o.props.borrow()[i].is_undef() {
+        vm.plain_error(format!(
+            "Cannot modify readonly property {}::${}",
+            crate::class::class_by_id(p.ce).name.c_str(),
+            p.name.to_string_lossy()
+        ));
+        return Zval::Null;
+    }
     // do not trigger initialization, but do skip hooks: write the slot itself
     o.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_LAZY;
     let v = arg(args, 1).unref();
@@ -4334,7 +4344,9 @@ fn property_string(vm: &mut Vm, p: &Rc<PropInfo>, name: Option<&ZStr>, indent: &
     }
     s.push('$');
     s.push_str(&name.unwrap_or(&p.name).to_string_lossy());
-    if p.has_default && !p.is_virtual() {
+    // a backed hooked property has no default expression but still reports
+    // one (`zend_verify_hooked_property` gives it UNDEF/NULL)
+    if (p.has_default || (p.has_hooks() && !p.is_virtual())) && !p.is_virtual() {
         let ce = crate::class::class_by_id(p.ce);
         let v = match (&p.default, p.is_static()) {
             (Some(e), _) => vm.eval_const_expr(e, Some(&ce), None),

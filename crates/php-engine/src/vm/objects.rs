@@ -352,6 +352,19 @@ impl Vm {
             .is_some_and(|f| f & crate::object::SLOT_LAZY != 0)
     }
 
+    /// `zend_check_property_access`: a private slot is reachable only from the
+    /// class that declares it (the reflection `fake_scope` case).
+    fn private_slot_in_scope(
+        _o: &ZObj,
+        info: &Rc<PropInfo>,
+        scope: Option<&Rc<ClassEntry>>,
+    ) -> bool {
+        if info.flags & crate::func::acc::PRIVATE == 0 {
+            return true;
+        }
+        scope.map(|s| s.id) == Some(info.ce)
+    }
+
     /// `must_init && (!prop_info || slot lazy)`: the read/write/unset paths
     /// initialize only a lazily-tracked slot; a slot handled by
     /// `skipLazyInitialization` acts like a normal uninitialized property.
@@ -501,18 +514,24 @@ impl Vm {
                                 GUARD_SET,
                                 vec![Zval::Str(name.clone()), v.clone()],
                             )?;
+                            // a lazy property reached through __set() becomes a
+                            // plain slot write; an initialized proxy keeps its
+                            // slots lazy so they keep forwarding
+                            if crate::builtins::lazy::is_lazy_uninit(o) {
+                                o.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_LAZY;
+                            }
                             return Some(v);
                         }
                     }
-                    // on an uninitialized object, a lazy property reached
-                    // through __set() becomes a plain slot write; an
-                    // initialized proxy keeps its slots lazy so they keep
-                    // forwarding to the real instance
-                    if crate::builtins::lazy::is_lazy_uninit(o) {
-                        o.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_LAZY;
-                    }
                 }
-                if cur_undef && crate::builtins::lazy::must_init(o) {
+                // zend_std_write_property's lazy_init: a declared slot that
+                // still carries IS_PROP_LAZY initializes the object, then the
+                // write is retried on the real instance
+                if cur_undef
+                    && crate::builtins::lazy::must_init(o)
+                    && Self::private_slot_in_scope(o, &info, scope)
+                    && Self::slot_lazy(o, &info)
+                {
                     let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
                         return None;
                     };
@@ -828,6 +847,18 @@ impl Vm {
                     {
                         let quiet = mode == FetchMode::RwQuiet;
                         return self.magic_get_for_write(o, name, quiet);
+                    }
+                    // a private slot from another scope is not this object's
+                    // storage; the magic/visibility path handles it
+                    if undef && !Self::private_slot_in_scope(o, &info, scope.as_ref()) {
+                        if ce.magic.get.is_some() && !Self::guard_active(o, name, GUARD_GET) {
+                            let quiet = mode == FetchMode::RwQuiet;
+                            return self.magic_get_for_write(o, name, quiet);
+                        }
+                        if mode == FetchMode::Unset {
+                            return Loc::Stop;
+                        }
+                        return Loc::Temp(o.props.borrow()[i].deref());
                     }
                     // a lazy slot initializes the object instead of failing
                     // (zend_std_get_property_ptr_ptr calls lazy_init first)
@@ -1650,7 +1681,9 @@ impl Vm {
         let in_hook = self.in_property_hook(o, name, true);
         // zend_std_write_property's lazy_init: a lazy backing slot unsets the
         // object before the (simple) write
-        if !info.is_virtual() && crate::builtins::lazy::must_init(o) && !self.lazy_in_hook(o, name)
+        if !info.is_virtual()
+            && Self::must_init_slot(o, Some(info))
+            && !self.lazy_in_hook(o, name)
         {
             let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
                 return None;
