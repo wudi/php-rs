@@ -54,6 +54,15 @@ actually ~400 passing). `scripts/phpt.py` is safe here — it uses no fixed temp
 paths, writes atomically, and locks each test while it runs. Verified: two
 concurrent runs of mbstring+iconv report identical counts.
 
+**`sapi/fpm/tests` must run with `-j 1`.** Those tests start real `php-fpm`
+processes, and two of them at once fight over the same pool: with `-j 2`
+`bug74083-concurrent-reload` left a master and a pool process behind plus a
+`.pid` in the source tree, and the run never printed a summary. Serially the
+same suite reports 72 passed / 42 failed / 23 skipped / 13 stale and leaves
+nothing behind. Point the harness at a rig where `tester.inc` can find the
+binary — `bin/php-rs` and `sbin/php-fpm` symlinked from `target/release`, with
+`-p <rig>/bin/php-rs` — and afterwards check `pgrep -f php-fpm` for strays.
+
 Counts from different runners are **not comparable**. `phpt.py`, the older
 `diff_phpt.py`/`run_phpt.sh`, and php-src's own `run-tests.php` disagree because
 they treat `--EXTENSIONS--`, `--SKIPIF--` and section support differently (e.g.
