@@ -12,7 +12,7 @@ use crate::class::{
     ClassConst, ClassEntry, Magic, PropInfo, cflags, class_by_id, register_class, reserve_class_id,
 };
 use crate::compile::{ClassDecl, TraitRule};
-use crate::constexpr::CExpr;
+use crate::constexpr::{CClass, CExpr};
 use crate::func::{Func, FuncBody, acc};
 use crate::zval::{ZStr, Zval};
 
@@ -22,6 +22,18 @@ pub fn valid_class_name(name: &[u8]) -> bool {
             .iter()
             .all(|&c| c == b'\\' || c == b'_' || c >= 0x80 || c.is_ascii_alphanumeric())
         && !name[0].is_ascii_digit()
+}
+
+/// The same class reference, as written (`self`/`static` are distinct names
+/// even though both resolve to the using class).
+fn same_class_ref(a: &CClass, b: &CClass) -> bool {
+    match (a, b) {
+        (CClass::SelfRef, CClass::SelfRef)
+        | (CClass::Parent, CClass::Parent)
+        | (CClass::Static, CClass::Static) => true,
+        (CClass::Named { name: x, .. }, CClass::Named { name: y, .. }) => x.eq_ignore_ascii_case(y),
+        _ => false,
+    }
 }
 
 fn kind_name(ce: &ClassEntry) -> &'static str {
@@ -614,48 +626,148 @@ impl Vm {
             }
         }
         own_props.extend(decl.props.iter().map(|p| (p.clone(), None)));
-        // trait properties
+        // `zend_do_traits_property_binding`: a trait property that collides
+        // with one the class already has must match it exactly, including the
+        // default value. `origins` maps each inserted name to the class that
+        // literally declared it, which is what the message names first.
+        let mut prop_origins: IndexMap<ZStr, u32> = IndexMap::new();
+        for p in &decl.props {
+            prop_origins.insert(p.name.clone(), id);
+        }
+        for (pn, pi) in b.props.iter() {
+            prop_origins.entry(pn.clone()).or_insert(pi.origin);
+        }
         for t in &traits {
             for (pn, pi) in &t.props {
                 if pi.ce != t.id {
                     continue;
                 }
-                if let Some(existing) = decl.props.iter().find(|p| p.name == *pn) {
-                    // compatible redeclaration check
-                    let same = existing.flags & (acc::PPP_MASK | acc::STATIC | acc::READONLY)
-                        == pi.flags & (acc::PPP_MASK | acc::STATIC | acc::READONLY)
-                        && existing.ty == pi.ty;
-                    if !same {
-                        self.link_error(
-                            format!(
-                                "{} and {} define the same property (${}) in the composition of {}. However, the definition differs and is considered incompatible. Class was composed",
-                                name.to_string_lossy(),
-                                t.name.to_string_lossy(),
-                                pn.to_string_lossy(),
-                                name.to_string_lossy()
-                            ),
-                            decl,
+                if pi.hooks.iter().any(|h| h.is_some()) {
+                    let colliding = own_props
+                        .iter()
+                        .find(|(p, _)| p.name == *pn)
+                        .is_some_and(|(p, _)| p.hooks.iter().any(|h| h.is_some()))
+                        || prop_origins.contains_key(pn)
+                            && b.props
+                                .get(pn)
+                                .is_some_and(|p| p.hooks.iter().any(|h| h.is_some()));
+                    if colliding {
+                        let first = prop_origins.get(pn).copied().unwrap_or(id);
+                        let msg = format!(
+                            "{} and {} define the same hooked property (${}) in the composition of {}. Conflict resolution between hooked properties is currently not supported. Class was composed",
+                            class_by_id(first).name.to_string_lossy(),
+                            t.name.to_string_lossy(),
+                            pn.to_string_lossy(),
+                            name.to_string_lossy()
                         );
+                        self.link_error(msg, decl);
                         return None;
                     }
+                }
+                // only the class's own declarations and earlier trait
+                // properties collide; an inherited property is merely
+                // shadowed (`zend_do_traits_property_binding` sees only the
+                // table built so far, before `zend_do_inheritance`)
+                // a default that is a trait's constant expression resolves
+                // its `self` against the trait, so two traits' identical
+                // expressions are only equal once both are bound to the class
+                let mut default_matches = |a: &Option<CExpr>, b: &Option<CExpr>| match (a, b) {
+                    (Some(CExpr::Lit(x)), Some(CExpr::Lit(y))) => {
+                        super::ops::is_identical(self, x, y)
+                    }
+                    // the same expression: Zend's traits share the trait
+                    // property's compiled form, so this is the same value
+                    (
+                        Some(CExpr::ClassConst {
+                            class: ca,
+                            name: na,
+                            ..
+                        }),
+                        Some(CExpr::ClassConst {
+                            class: cb,
+                            name: nb,
+                            ..
+                        }),
+                    ) => {
+                        let leaf = |c: &CExpr| match c {
+                            CExpr::Lit(Zval::Str(s)) => Some(s.clone()),
+                            _ => None,
+                        };
+                        leaf(na).is_some() && leaf(na) == leaf(nb) && same_class_ref(ca, cb)
+                    }
+                    (None, None) => true,
+                    _ => false,
+                };
+                let existing_own = own_props
+                    .iter()
+                    .position(|(p, _)| p.name == *pn)
+                    .map(|i| &own_props[i].0);
+                if let Some(cp) = existing_own
+                    && cp.hooks.iter().any(|h| h.is_some()) == pi.hooks.iter().any(|h| h.is_some())
+                    && !cp.hooks.iter().any(|h| h.is_some())
+                    && cp.flags & (acc::PPP_MASK | acc::STATIC | acc::READONLY)
+                        == pi.flags & (acc::PPP_MASK | acc::STATIC | acc::READONLY)
+                    && cp.ty == pi.ty
+                    && default_matches(&cp.default, &pi.default)
+                {
+                    // the same declaration arriving from two traits
                     continue;
                 }
-                if own_props.iter().any(|(p, _)| p.name == *pn) {
+                let Some(cp) = existing_own else {
+                    own_props.push((
+                        crate::compile::PropDecl {
+                            name: pn.clone(),
+                            flags: pi.flags,
+                            ty: pi.ty.clone(),
+                            default: pi.default.clone(),
+                            hooks: pi.hooks.clone(),
+                            attrs: pi.attrs.clone(),
+                            doc: pi.doc.clone(),
+                            line: decl.line_start,
+                        },
+                        Some(t.name.clone()),
+                    ));
+                    prop_origins.insert(pn.clone(), t.id);
                     continue;
+                };
+                let (cflags_, cty, cdefault) = (cp.flags, cp.ty.clone(), cp.default.clone());
+                let mask = acc::PPP_MASK | acc::STATIC | acc::READONLY;
+                let mut compatible = cflags_ & mask == pi.flags & mask && cty == pi.ty;
+                if compatible {
+                    // the values are compared as `===`, in the composing
+                    // class's scope (`zval_update_constant_ex`)
+                    let scope = crate::class::class_by_id(id);
+                    let mut eval = |e: &Option<CExpr>, has: bool, typed: bool| -> Option<Zval> {
+                        match e {
+                            // no default: an untyped property defaults to null
+                            None => Some(if has || typed {
+                                Zval::Undef
+                            } else {
+                                Zval::Null
+                            }),
+                            Some(CExpr::Lit(v)) => Some(v.clone()),
+                            Some(e) => self.eval_const_expr(e, Some(&scope), Some(&scope)),
+                        }
+                    };
+                    let a = eval(&pi.default, pi.default.is_some(), pi.ty.is_some());
+                    let bv = eval(&cdefault, cdefault.is_some(), cty.is_some());
+                    compatible = match (a, bv) {
+                        (Some(a), Some(bv)) => super::ops::is_identical(self, &a, &bv),
+                        _ => false,
+                    };
                 }
-                own_props.push((
-                    crate::compile::PropDecl {
-                        name: pn.clone(),
-                        flags: pi.flags,
-                        ty: pi.ty.clone(),
-                        default: pi.default.clone(),
-                        hooks: pi.hooks.clone(),
-                        attrs: pi.attrs.clone(),
-                        doc: pi.doc.clone(),
-                        line: decl.line_start,
-                    },
-                    Some(t.name.clone()),
-                ));
+                if !compatible {
+                    let first = prop_origins.get(pn).copied().unwrap_or(id);
+                    let msg = format!(
+                        "{} and {} define the same property (${}) in the composition of {}. However, the definition differs and is considered incompatible. Class was composed",
+                        class_by_id(first).name.to_string_lossy(),
+                        t.name.to_string_lossy(),
+                        pn.to_string_lossy(),
+                        name.to_string_lossy()
+                    );
+                    self.link_error(msg, decl);
+                    return None;
+                }
             }
         }
         for (pd, _from_trait) in own_props {
@@ -810,6 +922,7 @@ impl Vm {
                 hooks,
                 attrs: pd.attrs.clone(),
                 doc: pd.doc.clone(),
+                origin: id,
             });
             if !is_static {
                 if reuse {
@@ -883,6 +996,7 @@ impl Vm {
                     ty: c.ty.clone(),
                     attrs: c.attrs.clone(),
                     doc: c.doc.clone(),
+                    origin: id,
                 }),
             );
         }
@@ -900,15 +1014,66 @@ impl Vm {
                     ty: None,
                     attrs: case.attrs.clone(),
                     doc: case.doc.clone(),
+                    origin: id,
                 }),
             );
         }
-        // trait constants
+        // trait constants (`do_trait_constant_check`): an existing constant of
+        // the same name must have the same visibility/finality, type and value
         for t in &traits {
             for (cn, c) in &t.consts {
-                if let Some(existing) = b.consts.get(cn) {
-                    if existing.ce == id && decl.consts.iter().any(|d| d.name == *cn) {
+                if let Some(existing) = b.consts.get(cn).cloned() {
+                    if b.interfaces.iter().any(|i| i.id == existing.origin) {
+                        // an interface constant is only a prototype; the
+                        // trait's declaration is the implementation
                         continue;
+                    }
+                    // the trait's constant lands in the class before the
+                    // parent is inherited, so an inherited final one then
+                    // cannot be overridden (do_inherit_constant_check)
+                    if existing.flags & acc::FINAL != 0
+                        && existing.origin != id
+                        && !traits.iter().any(|x| x.id == existing.origin)
+                    {
+                        let msg = format!(
+                            "{}::{} cannot override final constant {}::{}",
+                            name.to_string_lossy(),
+                            cn.to_string_lossy(),
+                            class_by_id(existing.origin).name.to_string_lossy(),
+                            cn.to_string_lossy()
+                        );
+                        self.link_error(msg, decl);
+                        return None;
+                    }
+                    let mask = acc::PPP_MASK | acc::FINAL;
+                    let mut compatible = existing.flags & mask == c.flags & mask
+                        && existing.ty.is_some() == c.ty.is_some()
+                        && existing.ty == c.ty;
+                    if compatible {
+                        let scope = crate::class::class_by_id(id);
+                        let a = match &c.expr {
+                            Some(e) => self.eval_const_expr(e, Some(&scope), Some(&scope)),
+                            None => Some(c.value.borrow().clone()),
+                        };
+                        let bv = match &existing.expr {
+                            Some(e) => self.eval_const_expr(e, Some(&scope), Some(&scope)),
+                            None => Some(existing.value.borrow().clone()),
+                        };
+                        compatible = match (a, bv) {
+                            (Some(a), Some(bv)) => super::ops::is_identical(self, &a, &bv),
+                            _ => false,
+                        };
+                    }
+                    if !compatible {
+                        let msg = format!(
+                            "{} and {} define the same constant ({}) in the composition of {}. However, the definition differs and is considered incompatible. Class was composed",
+                            class_by_id(existing.origin).name.to_string_lossy(),
+                            t.name.to_string_lossy(),
+                            cn.to_string_lossy(),
+                            name.to_string_lossy()
+                        );
+                        self.link_error(msg, decl);
+                        return None;
                     }
                     continue;
                 }
@@ -922,6 +1087,7 @@ impl Vm {
                     ty: c.ty.clone(),
                     attrs: c.attrs.clone(),
                     doc: c.doc.clone(),
+                    origin: c.origin,
                 };
                 nc.ce = id;
                 b.consts.insert(cn.clone(), Rc::new(nc));
