@@ -150,24 +150,20 @@ const TYPE_BLOB: i64 = 40_000;
 enum WriteMode {
     /// `CURLOPT_RETURNTRANSFER`: kept for curl_exec's return value
     Return(Rc<RefCell<Vec<u8>>>),
-    /// `CURLOPT_FILE`: a PHP stream
-    File(Rc<crate::resource::Resource>),
     /// `CURLOPT_WRITEFUNCTION`: `(handle, chunk)` callback
     Callback(Zval),
-    /// libcurl's default: stdout
-    Stdout,
+    /// `CURLOPT_FILE` or libcurl's default (stdout), which PHP tracks apart
+    /// from the mode, so CURLOPT_RETURNTRANSFER does not forget the stream
+    Stream,
 }
 
 /// Where response header bytes go.
 #[derive(Clone)]
 enum HeaderMode {
-    /// `CURLOPT_HEADER`: prepended to the body
-    Body,
-    /// `CURLOPT_WRITEHEADER`: a PHP stream
-    File(Rc<crate::resource::Resource>),
     /// `CURLOPT_HEADERFUNCTION`
     Callback(Zval),
-    Ignore,
+    /// `CURLOPT_WRITEHEADER` or libcurl's default (ignore)
+    Stream,
 }
 
 /// Where upload bytes come from (`php_curl_read`).
@@ -197,6 +193,12 @@ struct CurlData {
     write: WriteMode,
     header: HeaderMode,
     read: ReadMode,
+    /// `ch->handlers.write->stream` (CURLOPT_FILE)
+    write_file_stream: Option<Rc<crate::resource::Resource>>,
+    /// `ch->handlers.write_header->stream` (CURLOPT_WRITEHEADER)
+    header_file: Option<Rc<crate::resource::Resource>>,
+    /// `CURLOPT_HEADER`: the header bytes are prepended to the body
+    header_in_body: bool,
     /// last transfer's error (`ch->err.no`)
     errno: i32,
     /// libcurl's error buffer (`CURLOPT_ERRORBUFFER`, `CURL_ERROR_SIZE + 1`)
@@ -234,12 +236,66 @@ struct CurlData {
     prereq: Option<Zval>,
     /// `CURLOPT_SSH_HOSTKEYFUNCTION`
     ssh_hostkey: Option<Zval>,
+    /// `CURLOPT_STDERR`: verbose output goes to this PHP stream
+    stderr: Option<Rc<crate::resource::Resource>>,
+    /// the stream's descriptor as a stdio FILE (`php_stream_cast` AS_STDIO);
+    /// null when the stream has none and verbose output is replayed instead
+    stderr_fp: *mut libc::FILE,
 }
 
 impl Drop for CurlData {
     fn drop(&mut self) {
         unsafe { curl_sys::curl_slist_free_all(self.headers) };
+        self.set_stderr_fp(std::ptr::null_mut());
     }
+}
+
+impl CurlData {
+    /// Replace the CURLOPT_STDERR FILE, closing the previous dup.
+    fn set_stderr_fp(&mut self, fp: *mut libc::FILE) {
+        if !self.stderr_fp.is_null() {
+            unsafe { libc::fclose(self.stderr_fp) };
+        }
+        self.stderr_fp = fp;
+    }
+}
+
+/// Point libcurl's verbose output at `res` (or back at stderr when None).
+fn set_stderr(e: &mut Easy2<CurlData>, res: Option<Rc<crate::resource::Resource>>) {
+    let fd = res.as_ref().and_then(|r| match &*r.kind.borrow() {
+        ResourceKind::Stream(s) => s.as_raw_fd(),
+        _ => None,
+    });
+    let fp = match fd {
+        Some(fd) => unsafe {
+            let d = libc::dup(fd);
+            if d < 0 {
+                std::ptr::null_mut()
+            } else {
+                libc::fdopen(d, c"a".as_ptr())
+            }
+        },
+        None => std::ptr::null_mut(),
+    };
+    let target = if fp.is_null() {
+        unsafe { stderr_file() }
+    } else {
+        fp
+    };
+    unsafe { curl_sys::curl_easy_setopt(e.raw(), curl_sys::CURLOPT_STDERR, target) };
+    let d = e.get_mut();
+    d.set_stderr_fp(fp);
+    d.stderr = res;
+}
+
+/// The C library's `stderr` FILE.
+unsafe fn stderr_file() -> *mut libc::FILE {
+    unsafe extern "C" {
+        #[cfg_attr(target_os = "macos", link_name = "__stderrp")]
+        #[cfg_attr(not(target_os = "macos"), link_name = "stderr")]
+        static STDERR: *mut libc::FILE;
+    }
+    unsafe { STDERR }
 }
 
 impl Handler for CurlData {
@@ -265,10 +321,12 @@ impl CurlData {
             return 0;
         }
         if !body {
+            if self.header_in_body {
+                return self.deliver(data, true);
+            }
             return match &self.header {
-                HeaderMode::Ignore => data.len(),
-                HeaderMode::Body => self.deliver(data, true),
-                HeaderMode::File(_) | HeaderMode::Callback(_) => self.deliver_header(data),
+                HeaderMode::Stream => self.write_file(&self.header_file.clone(), data),
+                HeaderMode::Callback(_) => self.deliver_header(data),
             };
         }
         let vm = unsafe { &mut *self.vm };
@@ -277,24 +335,30 @@ impl CurlData {
                 buf.borrow_mut().extend_from_slice(data);
                 data.len()
             }
-            WriteMode::File(res) => self.write_file(&res.clone(), data),
             WriteMode::Callback(cb) => self.write_callback(&cb.clone(), data),
-            WriteMode::Stdout => {
-                vm.output_write(data);
-                data.len()
+            WriteMode::Stream => {
+                let res = self.write_file_stream.clone();
+                if res.is_some() {
+                    self.write_file(&res, data)
+                } else {
+                    vm.output_write(data);
+                    data.len()
+                }
             }
         }
     }
 
     fn deliver_header(&mut self, data: &[u8]) -> usize {
         match &self.header {
-            HeaderMode::File(res) => self.write_file(&res.clone(), data),
             HeaderMode::Callback(cb) => self.write_callback(&cb.clone(), data),
             _ => data.len(),
         }
     }
 
-    fn write_file(&mut self, res: &Rc<crate::resource::Resource>, data: &[u8]) -> usize {
+    fn write_file(&mut self, res: &Option<Rc<crate::resource::Resource>>, data: &[u8]) -> usize {
+        let Some(res) = res else {
+            return data.len();
+        };
         let vm = unsafe { &mut *self.vm };
         if write_to(res, data, vm) {
             data.len()
@@ -382,9 +446,12 @@ impl CurlData {
 }
 fn create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
     Extra::Native(Box::new(Easy2::new(CurlData {
-        write: WriteMode::Stdout,
-        header: HeaderMode::Ignore,
+        write: WriteMode::Stream,
+        header: HeaderMode::Stream,
         read: ReadMode::Direct,
+        write_file_stream: None,
+        header_file: None,
+        header_in_body: false,
         errno: 0,
         errbuf: Box::new([0; 257]),
         vm: std::ptr::null_mut(),
@@ -404,6 +471,8 @@ fn create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
         fnmatch: None,
         prereq: None,
         ssh_hostkey: None,
+        stderr: None,
+        stderr_fp: std::ptr::null_mut(),
     })))
 }
 
@@ -520,26 +589,29 @@ fn verify_handlers(vm: &mut Vm, e: &mut Easy2<CurlData>, reporterror: bool) {
             vm.warn(format!("{}(): {msg}", vm.current_function_name()));
         }
     };
-    if let WriteMode::File(res) = &d.write
-        && gone(res)
-    {
+    if d.write_file_stream.as_ref().is_some_and(gone) {
         warn(vm, "CURLOPT_FILE resource has gone away, resetting to default");
-        d.write = WriteMode::Stdout;
+        d.write_file_stream = None;
+        // PHP resets the write *method* to STDOUT as well
+        d.write = WriteMode::Stream;
     }
-    if let HeaderMode::File(res) = &d.header
-        && gone(res)
-    {
+    if d.header_file.as_ref().is_some_and(gone) {
         warn(
             vm,
             "CURLOPT_WRITEHEADER resource has gone away, resetting to default",
         );
-        d.header = HeaderMode::Ignore;
+        d.header_file = None;
     }
     if let ReadMode::File(res) = &d.read
         && gone(res)
     {
         warn(vm, "CURLOPT_INFILE resource has gone away, resetting to default");
         d.read = ReadMode::Direct;
+    }
+    let stderr_gone = d.stderr.as_ref().is_some_and(gone);
+    if stderr_gone {
+        warn(vm, "CURLOPT_STDERR resource has gone away, resetting to stderr");
+        set_stderr(e, None);
     }
 }
 
@@ -568,7 +640,7 @@ fn apply_option(
             e.get_mut().write = if vm.is_true(&value) {
                 WriteMode::Return(Rc::new(RefCell::new(Vec::new())))
             } else {
-                WriteMode::Stdout
+                WriteMode::Stream
             };
             return true;
         }
@@ -592,8 +664,8 @@ fn apply_option(
     let code = match option {
         o if o == OPT_URL => {
             // `php_curl_option_url`: with open_basedir set, file:// is off
-            if vm.ini_on(b"open_basedir") {
-                let _ = setopt_long(e, curl_sys::CURLOPT_PROTOCOLS, 0x7fffffff & !1);
+            if open_basedir_set(vm) {
+                let _ = setopt_long(e, curl_sys::CURLOPT_PROTOCOLS, !CURLPROTO_FILE);
             }
             let Some(s) = vm.to_zstr(&value) else {
                 return false;
@@ -605,7 +677,7 @@ fn apply_option(
         }
         o if o == OPT_PROTOCOLS || o == OPT_REDIR_PROTOCOLS => {
             let l = vm.to_long_cast(&value);
-            if vm.ini_on(b"open_basedir") && (l & 1) != 0 {
+            if open_basedir_set(vm) && (l & CURLPROTO_FILE) != 0 {
                 vm.warn(format!(
                     "{}(): CURLPROTO_FILE cannot be activated when an open_basedir is set",
                     vm.current_function_name()
@@ -641,7 +713,7 @@ fn apply_option(
                 return false;
             }
             e.get_mut().write = if value.is_null() {
-                WriteMode::Stdout
+                WriteMode::Stream
             } else {
                 WriteMode::Callback(value.clone())
             };
@@ -652,7 +724,7 @@ fn apply_option(
                 return false;
             }
             e.get_mut().header = if value.is_null() {
-                HeaderMode::Ignore
+                HeaderMode::Stream
             } else {
                 HeaderMode::Callback(value.clone())
             };
@@ -698,21 +770,47 @@ fn apply_option(
         }
         o if o == OPT_FILE || o == OPT_WRITEHEADER || o == OPT_INFILE || o == OPT_STDERR => {
             if value.is_null() {
+                if o == OPT_STDERR {
+                    set_stderr(e, None);
+                    return true;
+                }
+                let d = e.get_mut();
                 match o {
-                    OPT_FILE => e.get_mut().write = WriteMode::Stdout,
-                    OPT_WRITEHEADER => e.get_mut().header = HeaderMode::Ignore,
-                    _ => e.get_mut().read = ReadMode::Direct,
+                    OPT_FILE => d.write_file_stream = None,
+                    OPT_WRITEHEADER => d.header_file = None,
+                    _ => d.read = ReadMode::Direct,
                 }
                 return true;
             }
-            let Some(res) = writable_stream(vm, &value) else {
-                return false;
+            // INFILE only has to be a stream; the others must be writable
+            let res = if o == OPT_INFILE {
+                match &value {
+                    Zval::Resource(r) if matches!(&*r.kind.borrow(), ResourceKind::Stream(_)) => {
+                        r.clone()
+                    }
+                    _ => {
+                        vm.type_error(format!(
+                            "{}(): supplied argument is not a valid File-Handle resource",
+                            vm.current_function_name()
+                        ));
+                        return false;
+                    }
+                }
+            } else {
+                let Some(res) = writable_stream(vm, &value) else {
+                    return false;
+                };
+                res
             };
+            if o == OPT_STDERR {
+                set_stderr(e, Some(res));
+                return true;
+            }
+            let d = e.get_mut();
             match o {
-                OPT_FILE => e.get_mut().write = WriteMode::File(res),
-                OPT_WRITEHEADER => e.get_mut().header = HeaderMode::File(res),
-                OPT_INFILE => e.get_mut().read = ReadMode::File(res),
-                _ => {}
+                OPT_FILE => d.write_file_stream = Some(res),
+                OPT_WRITEHEADER => d.header_file = Some(res),
+                _ => d.read = ReadMode::File(res),
             }
             0
         }
@@ -754,11 +852,9 @@ fn apply_option(
             setopt_long(e, opt, l)
         }
         o if o == OPT_HEADER => {
-            e.get_mut().header = if vm.is_true(&value) {
-                HeaderMode::Body
-            } else {
-                HeaderMode::Ignore
-            };
+            // CURLOPT_HEADER prepends the headers to the body (SAPI
+            // `curl_write_header` in PHP_CURL_BODY mode)
+            e.get_mut().header_in_body = vm.is_true(&value);
             0
         }
         o if o == OPT_INFO_HEADER_OUT => {
@@ -778,8 +874,9 @@ fn apply_option(
         o if o == OPT_SHARE => set_option_share(e, &value),
         o if o == OPT_PROTOCOLS_STR || o == OPT_REDIR_PROTOCOLS_STR => {
             let s = vm.to_zstr(&value).unwrap_or_else(ZStr::empty);
-            if vm.ini_on(b"open_basedir")
-                && (contains_bytes(&s, b"file") || contains_bytes(&s, b"all"))
+            // php_memnistr: a case-insensitive "file" or "all" anywhere
+            let lc = s.to_ascii_lowercase();
+            if open_basedir_set(vm) && (contains_bytes(&lc, b"file") || contains_bytes(&lc, b"all"))
             {
                 vm.warn(format!(
                     "{}(): The FILE protocol cannot be activated when an open_basedir is set",
@@ -830,6 +927,16 @@ fn apply_option(
 fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
+
+/// `PG(open_basedir) && *PG(open_basedir)`.
+fn open_basedir_set(vm: &Vm) -> bool {
+    vm.ini
+        .get(b"open_basedir".as_slice())
+        .is_some_and(|v| !v.is_empty())
+}
+
+/// curl.h `CURLPROTO_FILE`.
+const CURLPROTO_FILE: i64 = 1 << 10;
 
 /// `php_curl_set_callable_handler`: validate and remember a callback option.
 fn set_callable(
@@ -1307,9 +1414,12 @@ fn copy_into(vm: &mut Vm, src: &ZObj, dst: &ZObj) {
                 d.ssh_hostkey.clone(),
             ],
             d.header_out,
+            d.write_file_stream.clone(),
+            d.header_file.clone(),
+            d.header_in_body,
         )
     });
-    if let Some((write, header, read_, private, postfields, cbs, header_out)) = state {
+    if let Some((write, header, read_, private, postfields, cbs, header_out, wf, hf, hib)) = state {
         with_easy(dst, |e| {
             let d = e.get_mut();
             // RETURNTRANSFER keeps its mode but not the source's buffer
@@ -1329,6 +1439,9 @@ fn copy_into(vm: &mut Vm, src: &ZObj, dst: &ZObj) {
             d.prereq = prereq;
             d.ssh_hostkey = ssh_hostkey;
             d.header_out = header_out;
+            d.write_file_stream = wf;
+            d.header_file = hf;
+            d.header_in_body = hib;
         });
         // a POSTFIELDS array becomes a fresh mime structure on the copy
         if let Some(Zval::Arr(arr)) = postfields {
@@ -2006,9 +2119,12 @@ fn curl_reset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         // reset() reinstalls the curl crate's own error buffer
         install_callbacks(e);
         let d = e.get_mut();
-        d.write = WriteMode::Stdout;
-        d.header = HeaderMode::Ignore;
+        d.write = WriteMode::Stream;
+        d.header = HeaderMode::Stream;
         d.read = ReadMode::Direct;
+        d.write_file_stream = None;
+        d.header_file = None;
+        d.header_in_body = false;
         d.errno = 0;
         d.errbuf.fill(0);
         d.private = None;
