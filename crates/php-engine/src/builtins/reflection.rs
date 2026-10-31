@@ -4344,9 +4344,10 @@ fn property_string(vm: &mut Vm, p: &Rc<PropInfo>, name: Option<&ZStr>, indent: &
     }
     s.push('$');
     s.push_str(&name.unwrap_or(&p.name).to_string_lossy());
-    // a backed hooked property has no default expression but still reports
-    // one (`zend_verify_hooked_property` gives it UNDEF/NULL)
-    if (p.has_default || (p.has_hooks() && !p.is_virtual())) && !p.is_virtual() {
+    // an untyped backed hooked property has no default expression but still
+    // reports NULL (`zend_verify_hooked_property`); a typed one reports none
+    let hooked_untyped = p.has_hooks() && !p.is_virtual() && p.ty.is_none();
+    if (p.has_default || hooked_untyped) && !p.is_virtual() {
         let ce = crate::class::class_by_id(p.ce);
         let v = match (&p.default, p.is_static()) {
             (Some(e), _) => vm.eval_const_expr(e, Some(&ce), None),
