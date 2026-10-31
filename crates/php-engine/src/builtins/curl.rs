@@ -401,6 +401,10 @@ impl CurlData {
         // closed the stream the body is written to
         verify_handlers_data(vm, unsafe { &mut *d }, true);
         let n = ret.map(|v| vm.to_long_cast(&v)).unwrap_or(0);
+        // CURL_WRITEFUNC_PAUSE / _ERROR are libcurl control values, not lengths
+        if n == 0x1000_0001 || n == 0xffff_ffff {
+            return n as u32 as usize;
+        }
         if n != data.len() as i64 {
             unsafe { (*d).failed = true };
         }
@@ -433,7 +437,12 @@ impl CurlData {
                 }
                 Some(v) => {
                     let l = vm.to_long_cast(&v);
-                    if l < 0 { 0 } else { (l as usize).min(n) }
+                    // CURL_READFUNC_ABORT / _PAUSE pass straight through
+                    if l < 0 || l == 0x1000_0000 || l == 0x1000_0001 {
+                        l as usize
+                    } else {
+                        (l as usize).min(n)
+                    }
                 }
                 None => 0,
             };
@@ -674,7 +683,10 @@ fn verify_handlers_data(vm: &mut Vm, d: &mut CurlData, reporterror: bool) {
         }
     };
     if d.write_file_stream.as_ref().is_some_and(gone) {
-        warn(vm, "CURLOPT_FILE resource has gone away, resetting to default");
+        warn(
+            vm,
+            "CURLOPT_FILE resource has gone away, resetting to default",
+        );
         d.write_file_stream = None;
         // PHP resets the write *method* to STDOUT as well
         d.write = WriteMode::Stream;
@@ -688,13 +700,19 @@ fn verify_handlers_data(vm: &mut Vm, d: &mut CurlData, reporterror: bool) {
     }
     let infile_gone = d.infile.as_ref().is_some_and(gone);
     if infile_gone {
-        warn(vm, "CURLOPT_INFILE resource has gone away, resetting to default");
+        warn(
+            vm,
+            "CURLOPT_INFILE resource has gone away, resetting to default",
+        );
         d.infile = None;
         d.read = ReadMode::Direct;
     }
     let stderr_gone = d.stderr.as_ref().is_some_and(gone);
     if stderr_gone {
-        warn(vm, "CURLOPT_STDERR resource has gone away, resetting to stderr");
+        warn(
+            vm,
+            "CURLOPT_STDERR resource has gone away, resetting to stderr",
+        );
         d.set_stderr_fp(std::ptr::null_mut());
         d.stderr = None;
         unsafe {
@@ -920,7 +938,11 @@ fn apply_option(
                 if arr.is_empty() {
                     // no mime for an empty array (curl/curl#6455): an empty body
                     e.get_mut().mime = None;
-                    let _ = setopt_ptr(e, curl_sys::CURLOPT_POSTFIELDS, c"".as_ptr() as *const c_void);
+                    let _ = setopt_ptr(
+                        e,
+                        curl_sys::CURLOPT_POSTFIELDS,
+                        c"".as_ptr() as *const c_void,
+                    );
                     setopt_long(e, curl_sys::CURLOPT_POSTFIELDSIZE, 0)
                 } else {
                     return build_mime(e, vm, &value, arr);
@@ -1048,7 +1070,13 @@ fn apply_debugfunction(
     value: &Zval,
     from_array: bool,
 ) -> bool {
-    if !set_callable(vm, from_array, OPT_DEBUGFUNCTION, value, "CURLOPT_DEBUGFUNCTION") {
+    if !set_callable(
+        vm,
+        from_array,
+        OPT_DEBUGFUNCTION,
+        value,
+        "CURLOPT_DEBUGFUNCTION",
+    ) {
         return false;
     }
     let inner = inner_ptr(e) as *const c_void;
@@ -1061,19 +1089,17 @@ fn apply_debugfunction(
         return true;
     }
     e.get_mut().debug = Some(value.clone());
-    setopt_cb(e, curl_sys::CURLOPT_DEBUGFUNCTION, debug_cb as *const c_void);
+    setopt_cb(
+        e,
+        curl_sys::CURLOPT_DEBUGFUNCTION,
+        debug_cb as *const c_void,
+    );
     setopt_ptr(e, curl_sys::CURLOPT_DEBUGDATA, inner);
     true
 }
 
 /// `php_curl_set_callable_handler`: validate and remember a callback option.
-fn set_callable(
-    vm: &mut Vm,
-    from_array: bool,
-    _option: i64,
-    value: &Zval,
-    name: &str,
-) -> bool {
+fn set_callable(vm: &mut Vm, from_array: bool, _option: i64, value: &Zval, name: &str) -> bool {
     if value.is_null() {
         return true;
     }
@@ -1157,7 +1183,8 @@ fn fill_mime(vm: &mut Vm, mime: *mut curl_mime, arr: &Rc<ZArray>) -> bool {
         let name = match k {
             Key::Int(i) => i.to_string(),
             Key::Str(s) => s.to_string_lossy(),
-        };        let v = v.deref();
+        };
+        let v = v.deref();
         if let Zval::Obj(o) = &v {
             let lc = o.ce().lcname.as_bytes().to_vec();
             if lc == b"curlfile" {
@@ -1222,12 +1249,7 @@ fn curlfile_prop(vm: &mut Vm, o: &ZObj, name: &str) -> Option<ZStr> {
     }
 }
 
-fn add_curlfile_part(
-    vm: &mut Vm,
-    mime: *mut curl_mime,
-    name: &str,
-    o: &ZObj,
-) -> bool {
+fn add_curlfile_part(vm: &mut Vm, mime: *mut curl_mime, name: &str, o: &ZObj) -> bool {
     let Some(filename) = curlfile_prop(vm, o, "name") else {
         vm.warn(format!(
             "{}(): Invalid filename for key {name}",
@@ -1258,7 +1280,10 @@ fn add_curlfile_part(
     if part.is_null() {
         return false;
     }
-    let shown = postname.as_ref().map(|s| s.to_vec()).unwrap_or(filename.to_vec());
+    let shown = postname
+        .as_ref()
+        .map(|s| s.to_vec())
+        .unwrap_or(filename.to_vec());
     let cfile = zcstr(&shown);
     let ctype = zcstr(&mime_type);
     match opened {
@@ -1289,11 +1314,7 @@ fn add_curlfile_part(
             // no stream: the part is the file name string itself
             unsafe {
                 if curl_mime_name(part, cname.as_ptr()) != 0
-                    || curl_mime_data(
-                        part,
-                        filename.as_ptr() as *const c_char,
-                        filename.len(),
-                    ) != 0
+                    || curl_mime_data(part, filename.as_ptr() as *const c_char, filename.len()) != 0
                     || curl_mime_filename(part, cfile.as_ptr()) != 0
                     || curl_mime_type(part, ctype.as_ptr()) != 0
                 {
@@ -1307,10 +1328,7 @@ fn add_curlfile_part(
 
 fn stream_size(s: &crate::resource::Stream) -> Option<i64> {
     match &s.data {
-        crate::resource::StreamData::File(f) => f
-            .metadata()
-            .ok()
-            .map(|m| m.len() as i64),
+        crate::resource::StreamData::File(f) => f.metadata().ok().map(|m| m.len() as i64),
         crate::resource::StreamData::Memory { buf, .. } => Some(buf.len() as i64),
         _ => None,
     }
@@ -1722,7 +1740,11 @@ fn install_transfer_callbacks(e: &mut Easy2<CurlData>) {
         setopt_ptr(e, OPT_XFERINFODATA as curl_sys::CURLoption, inner);
     }
     if debug {
-        setopt_cb(e, curl_sys::CURLOPT_DEBUGFUNCTION, debug_cb as *const c_void);
+        setopt_cb(
+            e,
+            curl_sys::CURLOPT_DEBUGFUNCTION,
+            debug_cb as *const c_void,
+        );
         setopt_ptr(e, curl_sys::CURLOPT_DEBUGDATA, inner);
     } else {
         setopt_cb(e, curl_sys::CURLOPT_DEBUGFUNCTION, std::ptr::null());
@@ -1884,7 +1906,11 @@ extern "C" fn debug_cb(
     0
 }
 
-extern "C" fn fnmatch_cb(user: *mut c_void, pattern: *const c_char, string: *const c_char) -> c_int {
+extern "C" fn fnmatch_cb(
+    user: *mut c_void,
+    pattern: *const c_char,
+    string: *const c_char,
+) -> c_int {
     let d = handler_of(user);
     let Some(cb) = d.fnmatch.clone() else {
         return -1;
@@ -1892,10 +1918,7 @@ extern "C" fn fnmatch_cb(user: *mut c_void, pattern: *const c_char, string: *con
     let vm = unsafe { &mut *d.vm };
     let p = unsafe { CStr::from_ptr(pattern) }.to_bytes().to_vec();
     let s = unsafe { CStr::from_ptr(string) }.to_bytes().to_vec();
-    let ret = vm.call_value(
-        &cb,
-        vec![d.handle_zval(), Zval::from(p), Zval::from(s)],
-    );
+    let ret = vm.call_value(&cb, vec![d.handle_zval(), Zval::from(p), Zval::from(s)]);
     if vm.exception.is_some() {
         handler_of(user).failed = true;
         return -1;
@@ -2203,7 +2226,9 @@ fn slist_info(easy: &Easy2<CurlData>, info: curl_sys::CURLINFO) -> Zval {
     while !cur.is_null() {
         let data = unsafe { (*cur).data };
         if !data.is_null() {
-            a.push(Zval::from(unsafe { CStr::from_ptr(data) }.to_bytes().to_vec()));
+            a.push(Zval::from(
+                unsafe { CStr::from_ptr(data) }.to_bytes().to_vec(),
+            ));
         }
         cur = unsafe { (*cur).next };
     }
@@ -2740,11 +2765,7 @@ fn curl_multi_setopt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     let l = vm.to_long_cast(&value);
     let code = with_multi(&m, |d| unsafe {
-        curl_sys::curl_multi_setopt(
-            d.multi,
-            option as curl_sys::CURLMoption,
-            l as c_long,
-        )
+        curl_sys::curl_multi_setopt(d.multi, option as curl_sys::CURLMoption, l as c_long)
     })
     .unwrap_or(curl_sys::CURLM_OK);
     with_multi(&m, |d| d.errno = code as i32);
@@ -2859,11 +2880,7 @@ fn curl_share_setopt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     }
     let code = with_share(&sh, |d| unsafe {
-        curl_sys::curl_share_setopt(
-            d.share,
-            option as curl_sys::CURLSHoption,
-            value as c_long,
-        )
+        curl_sys::curl_share_setopt(d.share, option as curl_sys::CURLSHoption, value as c_long)
     })
     .unwrap_or(curl_sys::CURLSHE_BAD_OPTION);
     with_share(&sh, |d| d.errno = code as i32);
@@ -3058,15 +3075,12 @@ fn curl_pause(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Long(-1);
     };
     let flags = vm.to_long_cast(&arg(args, 1)) as c_int;
-    let mut kind = with_easy(&h, |e| {
-        unsafe { curl_sys::curl_easy_pause(e.get_ref().raw, flags) }
+    // `RETURN_LONG(curl_easy_pause(...))`: the CURLcode is returned as is
+    let code = with_easy(&h, |e| unsafe {
+        curl_sys::curl_easy_pause(e.get_ref().raw, flags)
     })
     .unwrap_or(curl_sys::CURLE_FAILED_INIT);
-    if kind > 0 {
-        // curl_easy_pause returns a CURLcode, not a pause bitmask
-        kind = 0;
-    }
-    Zval::Long(kind as i64)
+    Zval::Long(code as i64)
 }
 
 pub fn register(vm: &mut Vm) {
