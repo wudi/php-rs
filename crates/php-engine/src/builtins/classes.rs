@@ -168,6 +168,19 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::dom::registry::DOM_ENTITY_REF,
     &super::dom::registry::DOM_PI,
     &super::dom::registry::DOM_NAMESPACE_NODE,
+    &super::dom::registry::DOM_NODE_MODERN,
+    &super::dom::registry::DOM_DOCUMENT_MODERN,
+    &super::dom::registry::DOM_FRAGMENT_MODERN,
+    &super::dom::registry::DOM_CHARACTERDATA_MODERN,
+    &super::dom::registry::DOM_TEXT_MODERN,
+    &super::dom::registry::DOM_CDATA_MODERN,
+    &super::dom::registry::DOM_COMMENT_MODERN,
+    &super::dom::registry::DOM_PI_MODERN,
+    &super::dom::registry::DOM_ATTR_MODERN,
+    &super::dom::registry::DOM_DOCUMENT_TYPE_MODERN,
+    &super::dom::registry::DOM_ENTITY_MODERN,
+    &super::dom::registry::DOM_ENTITY_REF_MODERN,
+    &super::dom::registry::DOM_NOTATION_MODERN,
     &super::dom::registry::DOM_NODELIST,
     &super::dom::registry::DOM_NAMEDNODEMAP,
     &super::dom::registry::DOM_XPATH,
@@ -927,15 +940,32 @@ pub fn dim_read_hook(vm: &mut Vm, o: &ZObj, d: &Zval, is: bool) -> Option<Zval> 
     }
     // dom_nodelist / dom_namednodemap read_dimension: `$list[0]`
     if super::dom::nodelist::is_list(o) {
-        let Some(index) = crate::vm::ops::zval_to_key_silent(d) else {
-            if !is {
-                vm.type_error("Cannot access offset of type array on DOMNodeList");
-            }
+        // `dom_nodelist_read_dimension` turns a non-numeric string into a
+        // null result, while `dom_html_collection_read_dimension` asks
+        // namedItem; neither raises for an unexpected offset type
+        let index = match d.deref() {
+            Zval::Long(l) => Some(l),
+            Zval::Double(f) => Some(crate::vm::ops::dval_to_lval_silent(f)),
+            Zval::Bool(b) => Some(b as i64),
+            Zval::Null | Zval::Undef => Some(0),
+            Zval::Str(st) => match crate::vm::ops::is_numeric_str(&st, false) {
+                Some(crate::vm::ops::NumInfo {
+                    num: crate::vm::ops::Num::Long(l),
+                    ..
+                }) => Some(l),
+                _ => {
+                    if super::dom::nodelist::is_html_collection(o) {
+                        return Some(super::dom::methods::collection_named_item_value(vm, o, d));
+                    }
+                    None
+                }
+            },
+            _ => None,
+        };
+        let Some(i) = index else {
             return Some(Zval::Null);
         };
-        let crate::array::Key::Int(i) = index else {
-            return Some(Zval::Null);
-        };
+        // a W fetch hands back a reference: the item itself, not a copy
         return Some(super::dom::nodelist::list_item(vm, o, i));
     }
     if let Some(v) = super::pdo::dim_read(vm, o, d, is) {
@@ -985,6 +1015,18 @@ pub fn dim_write_fetch_hook(
     // sxe_dimension_read in a write context
     if let Some(v) = super::simplexml::properties::dim_write_fetch(vm, o, d, mode) {
         return Some(v);
+    }
+    // `$list[0]->textContent = ...`: a write fetch must not reach the
+    // "Cannot use object of type DOMNodeList as array" error
+    if super::dom::nodelist::is_list(o) {
+        let Some(d) = d else {
+            vm.plain_error("Cannot access DOMNodeList without offset");
+            return Some(Zval::Undef);
+        };
+        let Some(crate::array::Key::Int(i)) = crate::vm::ops::zval_to_key_silent(d) else {
+            return Some(Zval::Null);
+        };
+        return Some(super::dom::nodelist::list_item(vm, o, i));
     }
     if super::classobj::is_weakmap(o) {
         // W/RW keeps a reference into the table (`$map[$k][] = ...`)
@@ -1101,6 +1143,38 @@ pub fn dim_isset_hook(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> Option<bo
             return None;
         };
         return Some(super::spl_storage::has_dim(vm, o, &key, empty));
+    }
+    // `dom_nodelist_has_dimension` / `dom_html_collection_has_dimension`
+    if super::dom::nodelist::is_list(o) {
+        // a non-numeric string names nothing on a NodeList (and is ignored);
+        // on an HTMLCollection it asks namedItem
+        let index = match d.deref() {
+            Zval::Long(l) => Some(l),
+            Zval::Double(f) => Some(crate::vm::ops::dval_to_lval_silent(f)),
+            Zval::Bool(b) => Some(b as i64),
+            Zval::Null | Zval::Undef => Some(0),
+            Zval::Str(st) => match crate::vm::ops::is_numeric_str(&st, false) {
+                Some(crate::vm::ops::NumInfo {
+                    num: crate::vm::ops::Num::Long(l),
+                    ..
+                }) => Some(l),
+                _ => {
+                    if super::dom::nodelist::is_html_collection(o) {
+                        let found = super::dom::methods::collection_named_item_exists(vm, o, d);
+                        return Some(if empty { !found } else { found });
+                    }
+                    None
+                }
+            },
+            _ => None,
+        };
+        let Some(i) = index else {
+            return Some(false);
+        };
+        // `dom_nodelist_has_dimension` ignores check_empty; this hook returns
+        // the final isset()/empty() answer, so an existing node is never empty
+        let exists = i >= 0 && i < super::dom::nodelist::list_length(vm, o);
+        return Some(if empty { !exists } else { exists });
     }
     if let Some(r) = super::spl_array::has_dimension(vm, o, d, empty) {
         return Some(r);

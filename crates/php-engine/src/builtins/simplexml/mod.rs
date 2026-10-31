@@ -60,6 +60,11 @@ pub struct SxeData {
     pub iter_data: RefCell<Zval>,
     /// the per-object XPath context (`sxe->xpath`), created lazily
     pub xpath: Cell<*mut ffi::xmlXPathContext>,
+    /// `sxe->properties`: the table `get_properties` (array cast, json,
+    /// var_export) built. Zend allocates it once and reuses it, so the views in
+    /// it live as long as the object does; the store free list and therefore
+    /// every later `var_dump` handle depend on that.
+    pub properties: RefCell<Option<crate::array::ZArray>>,
 }
 
 impl SxeData {
@@ -73,6 +78,7 @@ impl SxeData {
             iter_isprefix: Cell::new(false),
             iter_data: RefCell::new(Zval::Undef),
             xpath: Cell::new(std::ptr::null_mut()),
+            properties: RefCell::new(None),
         }
     }
 }
@@ -117,15 +123,28 @@ pub fn dump_begin() {
 pub fn dump_end() {
     DUMP_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
     if DUMP_DEPTH.with(|d| d.get()) == 0 {
-        // Drop in creation order so `zend_objects_store_put`'s LIFO free list
-        // ends up handing the oldest handle back first, as the reference's
-        // second `var_dump()` of the same tree shows.
-        DUMP_VIEWS.with(|v| {
-            let mut views = std::mem::take(&mut *v.borrow_mut());
-            views.reverse();
-            drop(views);
-        });
+        DUMP_VIEWS.with(|v| drop(std::mem::take(&mut *v.borrow_mut())));
     }
+}
+
+/// Mark the dump's view list; `dump_release_to` frees what was added since.
+///
+/// Zend keeps the views in the object's `sxe->properties` table, so they die
+/// when `var_dump` releases that table at the end of the object's own dump --
+/// bottom-up, one level at a time, buckets forward. The store's LIFO free list
+/// makes that order visible in the handles the remaining output prints.
+pub fn dump_mark() -> usize {
+    DUMP_VIEWS.with(|v| v.borrow().len())
+}
+
+pub fn dump_release_to(mark: usize) {
+    DUMP_VIEWS.with(|v| {
+        let mut views = v.borrow_mut();
+        if mark < views.len() {
+            let tail: Vec<Zval> = views.drain(mark..).collect();
+            drop(tail);
+        }
+    });
 }
 
 fn keep_if_dumping(o: &ZObj) {

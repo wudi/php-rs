@@ -549,14 +549,16 @@ pub fn new_wrapper(vm: &mut Vm, class: &ZStr, ctx: &Option<Zval>) -> Option<User
         return None;
     }
     let o = vm.instantiate(&ce)?;
+    // `user_stream_create_object` adds the `context` property *before* calling
+    // the constructor, and skips the constructor when that threw
+    if !set_context(vm, &o, ctx) {
+        return None;
+    }
     if let Some(f) = ce.magic.ctor.clone() {
         let _ = vm.call_method_func(o.clone(), f, Vec::new());
         if vm.exception.is_some() {
             return None;
         }
-    }
-    if !set_context(vm, &o, ctx) {
-        return None;
     }
     Some(UserStream::new(o))
 }

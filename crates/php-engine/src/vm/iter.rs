@@ -317,6 +317,12 @@ impl Vm {
                         );
                         return;
                     }
+                    // `zend_iterator_init` runs inside get_iterator(), i.e.
+                    // before rewind(): the wrapper's store slot is taken first,
+                    // then whatever rewind() allocates. SimpleXML's rewind()
+                    // builds the first view, and var_dump prints handles, so
+                    // the order is observable.
+                    let h = IterHandle::take();
                     if crate::builtins::datetime::is_period_iter(&it) {
                         crate::builtins::datetime::period_iter_call(self, &it, b"rewind");
                     } else if crate::builtins::intl::resourcebundle::is_rb_iter(&it) {
@@ -337,7 +343,7 @@ impl Vm {
                         FeIter::Iter {
                             obj: it,
                             first: true,
-                            h: IterHandle::take(),
+                            h,
                         },
                     );
                     return;

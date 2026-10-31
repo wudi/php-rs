@@ -233,6 +233,22 @@ pub fn element_attribute(n: *mut ffi::xmlNode, name: &[u8]) -> Option<Vec<u8>> {
     if attr.is_null() {
         return None;
     }
+    attr_value(attr)
+}
+
+/// The value of the element's `name` attribute in **no** namespace:
+/// `xmlHasNsProp(..., NULL)`, which unlike `xmlHasProp` does not match
+/// `prefix:name` or a `name` in some other namespace.
+pub fn element_attribute_no_ns(n: *mut ffi::xmlNode, name: &[u8]) -> Option<Vec<u8>> {
+    let c = cstr(name);
+    let attr = unsafe { ffi::xmlHasNsProp(n, c.as_ptr(), std::ptr::null()) };
+    if attr.is_null() {
+        return None;
+    }
+    attr_value(attr)
+}
+
+fn attr_value(attr: *mut ffi::xmlAttr) -> Option<Vec<u8>> {
     let mut free = 0;
     let p = unsafe { ffi::php_dom_shim_attr_value(attr, &mut free) };
     let v = xmlbytes(p as *const ffi::xmlChar);
@@ -331,6 +347,22 @@ pub fn new_query_list(vm: &mut Vm, owner: &ZObj, base: *mut ffi::xmlNode, kind: 
     new_list_object(vm, class, owner, base, kind)
 }
 
+/// `getElementsByClassName`'s live collection: the modern classes hand back
+/// an `HTMLCollection` (so `namedItem` exists), the legacy one a `DOMNodeList`.
+pub fn new_collection_list(
+    vm: &mut Vm,
+    owner: &ZObj,
+    base: *mut ffi::xmlNode,
+    kind: ListKind,
+) -> Zval {
+    let class = if follows_spec(owner) {
+        b"Dom\\HTMLCollection".as_slice()
+    } else {
+        b"DOMNodeList".as_slice()
+    };
+    new_list_object(vm, class, owner, base, kind)
+}
+
 /// `DOMDocumentType::$entities` / `$notations`: `Dom\DtdNamedNodeMap` for the
 /// modern API, `DOMNamedNodeMap` for the legacy one.
 pub fn new_dtd_map(vm: &mut Vm, owner: &ZObj, base: *mut ffi::xmlNode, entities: bool) -> Zval {
@@ -409,6 +441,11 @@ pub fn list_data<R>(o: &ZObj, f: impl FnOnce(&mut ListData) -> R) -> Option<R> {
 
 pub fn is_list(o: &ZObj) -> bool {
     list_data(o, |_| ()).is_some()
+}
+
+/// `Dom\HTMLCollection`, whose dimension read also accepts a name.
+pub fn is_html_collection(o: &ZObj) -> bool {
+    o.ce().lcname.as_bytes() == b"dom\\htmlcollection"
 }
 
 /// `php_dom_get_nodelist_length` / `php_dom_get_namednodemap_length`.

@@ -172,8 +172,10 @@ pub fn has_property(vm: &mut Vm, o: &ZObj, name: &ZStr, check_empty: bool) -> Op
         return None;
     }
     let v = read_property(vm, o, name)?;
+    // `dom_property_exists`: the handler returns the final isset()/empty()
+    // answer, so `empty($list->length)` is "the value is falsy"
     Some(if check_empty {
-        crate::vm::ops::truthy(&v)
+        !crate::vm::ops::truthy(&v)
     } else {
         !v.is_null()
     })
@@ -582,6 +584,44 @@ pub static DOM_NAMESPACE_NODE: BuiltinClass = node_class!(
         ("__wakeup", methods::m_wakeup)
     ]
 );
+
+// The modern `Dom\` node classes share the legacy method tables and node
+// state; without their own registration a wrapper has no native node at all
+// and every property read reports an uninitialised typed property.
+pub static DOM_NODE_MODERN: BuiltinClass = node_class!("dom\\node", NODE_METHODS);
+
+pub static DOM_DOCUMENT_MODERN: BuiltinClass = node_class!(
+    "dom\\document",
+    &[("createattribute", methods::doc_create_attribute)]
+);
+
+pub static DOM_FRAGMENT_MODERN: BuiltinClass = node_class!(
+    "dom\\documentfragment",
+    &[
+        ("append", methods::parent_node_append),
+        ("prepend", methods::parent_node_prepend),
+        ("replacechildren", methods::parent_node_replace_children),
+    ]
+);
+
+pub static DOM_CHARACTERDATA_MODERN: BuiltinClass = node_class!("dom\\characterdata", CD_METHODS);
+
+pub static DOM_TEXT_MODERN: BuiltinClass = node_class!("dom\\text", TEXT_METHODS);
+
+pub static DOM_CDATA_MODERN: BuiltinClass = node_class!("dom\\cdatasection", &[]);
+
+pub static DOM_COMMENT_MODERN: BuiltinClass = node_class!("dom\\comment", &[]);
+
+pub static DOM_PI_MODERN: BuiltinClass = node_class!("dom\\processinginstruction", &[]);
+
+pub static DOM_ATTR_MODERN: BuiltinClass =
+    node_class!("dom\\attr", &[("isid", methods::attr_is_id)]);
+
+pub static DOM_DOCUMENT_TYPE_MODERN: BuiltinClass = node_class!("dom\\documenttype", &[]);
+
+pub static DOM_ENTITY_MODERN: BuiltinClass = node_class!("dom\\entity", &[]);
+pub static DOM_ENTITY_REF_MODERN: BuiltinClass = node_class!("dom\\entityreference", &[]);
+pub static DOM_NOTATION_MODERN: BuiltinClass = node_class!("dom\\notation", &[]);
 
 // ---- list classes ---------------------------------------------------------------------------
 
