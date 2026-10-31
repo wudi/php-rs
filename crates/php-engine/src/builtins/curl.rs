@@ -217,6 +217,8 @@ struct CurlData {
     postfields: Option<Zval>,
     /// `ch->header.str`: the request headers `CURLINFO_HEADER_OUT` returns
     header_str: Option<Zval>,
+    /// `CURLINFO_HEADER_OUT` was set: `curl_debug` is the debug function
+    header_out: bool,
     /// the multipart body built from a `CURLOPT_POSTFIELDS` array
     mime: Option<Box<MimeData>>,
     /// `ch->in_callback`: curl_reset/curl_close refuse while set
@@ -232,9 +234,6 @@ struct CurlData {
     prereq: Option<Zval>,
     /// `CURLOPT_SSH_HOSTKEYFUNCTION`
     ssh_hostkey: Option<Zval>,
-    /// `CURLOPT_NOPROGRESS`: libcurl's default is to call the progress
-    /// callback; PHP turns that off unless asked for
-    noprogress: bool,
 }
 
 impl Drop for CurlData {
@@ -396,6 +395,7 @@ fn create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
         private: None,
         postfields: None,
         header_str: None,
+        header_out: false,
         mime: None,
         in_callback: false,
         progress: None,
@@ -404,7 +404,6 @@ fn create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
         fnmatch: None,
         prereq: None,
         ssh_hostkey: None,
-        noprogress: false,
     })))
 }
 
@@ -719,27 +718,30 @@ fn apply_option(
         }
         o if o == OPT_POSTFIELDS => {
             if let Some(arr) = value.as_arr() {
-                return build_mime(e, vm, &value, arr);
-            }
-            let s = vm.to_zstr(&value).unwrap_or_else(ZStr::empty);
-            e.get_mut().mime = None;
-            // CURLOPT_POSTFIELDSIZE before CURLOPT_POSTFIELDS makes libcurl copy
-            let _ = setopt_off(e, curl_sys::CURLOPT_COPYPOSTFIELDS, 0);
-            let _ = setopt_off(e, curl_sys::CURLOPT_POSTFIELDSIZE, s.len() as i64);
-            let ptr = if s.is_empty() {
-                std::ptr::null()
+                if arr.is_empty() {
+                    // no mime for an empty array (curl/curl#6455): an empty body
+                    e.get_mut().mime = None;
+                    let _ = setopt_ptr(e, curl_sys::CURLOPT_POSTFIELDS, c"".as_ptr() as *const c_void);
+                    setopt_long(e, curl_sys::CURLOPT_POSTFIELDSIZE, 0)
+                } else {
+                    return build_mime(e, vm, &value, arr);
+                }
             } else {
-                s.as_ptr() as *const c_void
-            };
-            setopt_ptr(e, curl_sys::CURLOPT_COPYPOSTFIELDS, ptr)
+                let s = vm.to_zstr(&value).unwrap_or_else(ZStr::empty);
+                e.get_mut().mime = None;
+                // CURLOPT_POSTFIELDSIZE before CURLOPT_POSTFIELDS makes libcurl copy
+                let _ = setopt_off(e, curl_sys::CURLOPT_COPYPOSTFIELDS, 0);
+                let _ = setopt_off(e, curl_sys::CURLOPT_POSTFIELDSIZE, s.len() as i64);
+                let ptr = if s.is_empty() {
+                    std::ptr::null()
+                } else {
+                    s.as_ptr() as *const c_void
+                };
+                setopt_ptr(e, curl_sys::CURLOPT_COPYPOSTFIELDS, ptr)
+            }
         }
         o if o == OPT_TIMEOUT || o == OPT_CONNECTTIMEOUT => {
             setopt_long(e, opt, vm.to_long_cast(&value).max(0))
-        }
-        o if o == 43 => {
-            // CURLOPT_NOPROGRESS
-            e.get_mut().noprogress = vm.is_true(&value);
-            setopt_long(e, opt, e.get_ref().noprogress as i64)
         }
         o if o == OPT_SSL_VERIFYHOST => {
             let mut l = vm.to_long_cast(&value);
@@ -760,13 +762,17 @@ fn apply_option(
             0
         }
         o if o == OPT_INFO_HEADER_OUT => {
-            // CURLINFO_HEADER_OUT as a setopt: turn on verbose debug capture
-            e.get_mut().header_str = if vm.is_true(&value) {
-                Some(Zval::Bool(true))
-            } else {
-                None
-            };
-            let _ = setopt_long(e, curl_sys::CURLOPT_VERBOSE, vm.is_true(&value) as i64);
+            // CURLINFO_HEADER_OUT as a setopt: curl_debug captures the request
+            // headers; refused while a user debug callback is installed
+            if e.get_ref().debug.is_some() {
+                vm.value_error(
+                    "CURLINFO_HEADER_OUT option must not be set when the CURLOPT_DEBUGFUNCTION option is set",
+                );
+                return false;
+            }
+            let on = vm.is_true(&value);
+            e.get_mut().header_out = on;
+            let _ = setopt_long(e, curl_sys::CURLOPT_VERBOSE, on as i64);
             0
         }
         o if o == OPT_SHARE => set_option_share(e, &value),
@@ -947,10 +953,14 @@ fn fill_mime(vm: &mut Vm, mime: *mut curl_mime, arr: &Rc<ZArray>) -> bool {
     true
 }
 
+/// `ZSTR_VAL` handed to a C API: everything up to the first NUL.
+fn zcstr(b: &[u8]) -> CString {
+    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    CString::new(&b[..end]).unwrap_or_default()
+}
+
 fn add_simple_field(vm: &mut Vm, mime: *mut curl_mime, name: &str, value: &Zval) -> bool {
-    let Ok(cname) = CString::new(name) else {
-        return false;
-    };
+    let cname = zcstr(name.as_bytes());
     let s = vm.to_zstr(value).unwrap_or_else(ZStr::empty);
     let part = unsafe { curl_mime_addpart(mime) };
     if part.is_null() {
@@ -1008,20 +1018,14 @@ fn add_curlfile_part(
         "curl_mime_data_cb",
         &None,
     );
-    let Ok(cname) = CString::new(name) else {
-        return false;
-    };
+    let cname = zcstr(name.as_bytes());
     let part = unsafe { curl_mime_addpart(mime) };
     if part.is_null() {
         return false;
     }
     let shown = postname.as_ref().map(|s| s.to_vec()).unwrap_or(filename.to_vec());
-    let Ok(cfile) = CString::new(shown) else {
-        return false;
-    };
-    let Ok(ctype) = CString::new(mime_type.to_vec()) else {
-        return false;
-    };
+    let cfile = zcstr(&shown);
+    let ctype = zcstr(&mime_type);
     match opened {
         Some(o) => {
             let mut stream = o.into_stream(vm, &filename, true, false, "curl_mime_data_cb");
@@ -1093,13 +1097,7 @@ fn add_curlstringfile_part(vm: &mut Vm, mime: *mut curl_mime, name: &str, o: &ZO
         return false;
     };
     let mime_type = read(vm, "mime").unwrap_or_else(|| ZStr::from("application/octet-stream"));
-    let (Ok(cname), Ok(cfile), Ok(ctype)) = (
-        CString::new(name),
-        CString::new(postname.to_vec()),
-        CString::new(mime_type.to_vec()),
-    ) else {
-        return false;
-    };
+    let (cname, cfile, ctype) = (zcstr(name.as_bytes()), zcstr(&postname), zcstr(&mime_type));
     let part = unsafe { curl_mime_addpart(mime) };
     if part.is_null() {
         return false;
@@ -1113,9 +1111,11 @@ fn add_curlstringfile_part(vm: &mut Vm, mime: *mut curl_mime, name: &str, o: &ZO
 }
 
 fn option_known(option: i64) -> bool {
-    consts::CURL_CONSTANTS
-        .iter()
-        .any(|(n, v)| n.starts_with("CURLOPT_") && *v == option)
+    // CURLINFO_HEADER_OUT is also a setopt option (interface.c:2260)
+    option == OPT_INFO_HEADER_OUT
+        || consts::CURL_CONSTANTS
+            .iter()
+            .any(|(n, v)| n.starts_with("CURLOPT_") && *v == option)
 }
 
 /// Generic fallback: libcurl's type tag says whether the value is a long, a
@@ -1289,6 +1289,7 @@ fn copy_into(vm: &mut Vm, src: &ZObj, dst: &ZObj) {
         return;
     };
     *dst.extra.borrow_mut() = Extra::Native(Box::new(adopt_dup(easy, dup)));
+    // `_php_setup_easy_copy_handlers`: the PHP-side handlers and callbacks
     let state = with_easy(src, |e| {
         let d = e.get_ref();
         (
@@ -1297,16 +1298,37 @@ fn copy_into(vm: &mut Vm, src: &ZObj, dst: &ZObj) {
             d.read.clone(),
             d.private.clone(),
             d.postfields.clone(),
+            [
+                d.progress.clone(),
+                d.xferinfo.clone(),
+                d.debug.clone(),
+                d.fnmatch.clone(),
+                d.prereq.clone(),
+                d.ssh_hostkey.clone(),
+            ],
+            d.header_out,
         )
     });
-    if let Some((write, header, read_, private, postfields)) = state {
+    if let Some((write, header, read_, private, postfields, cbs, header_out)) = state {
         with_easy(dst, |e| {
             let d = e.get_mut();
-            d.write = write;
+            // RETURNTRANSFER keeps its mode but not the source's buffer
+            d.write = match write {
+                WriteMode::Return(_) => WriteMode::Return(Rc::new(RefCell::new(Vec::new()))),
+                w => w,
+            };
             d.header = header;
             d.read = read_;
             d.private = private;
             d.postfields = postfields.clone();
+            let [progress, xferinfo, debug, fnmatch, prereq, ssh_hostkey] = cbs;
+            d.progress = progress;
+            d.xferinfo = xferinfo;
+            d.debug = debug;
+            d.fnmatch = fnmatch;
+            d.prereq = prereq;
+            d.ssh_hostkey = ssh_hostkey;
+            d.header_out = header_out;
         });
         // a POSTFIELDS array becomes a fresh mime structure on the copy
         if let Some(Zval::Arr(arr)) = postfields {
@@ -1421,16 +1443,14 @@ fn curl_exec(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn install_transfer_callbacks(e: &mut Easy2<CurlData>) {
     let inner = inner_ptr(e) as *const c_void;
     let d = e.get_mut();
-    let (progress, xferinfo, debug, fnmatch, prereq, hostkey, noprogress) = (
+    let (progress, xferinfo, debug, fnmatch, prereq, hostkey) = (
         d.progress.is_some(),
         d.xferinfo.is_some(),
-        d.debug.is_some(),
+        d.debug.is_some() || d.header_out,
         d.fnmatch.is_some(),
         d.prereq.is_some(),
         d.ssh_hostkey.is_some(),
-        d.noprogress,
     );
-    let _ = noprogress;
     if xferinfo {
         setopt_cb(
             e,
@@ -1449,6 +1469,8 @@ fn install_transfer_callbacks(e: &mut Easy2<CurlData>) {
     if debug {
         setopt_cb(e, curl_sys::CURLOPT_DEBUGFUNCTION, debug_cb as *const c_void);
         setopt_ptr(e, curl_sys::CURLOPT_DEBUGDATA, inner);
+    } else {
+        setopt_cb(e, curl_sys::CURLOPT_DEBUGFUNCTION, std::ptr::null());
     }
     if fnmatch {
         setopt_cb(
@@ -1877,7 +1899,8 @@ fn getinfo_one(easy: &Easy2<CurlData>, option: i64) -> Zval {
                 None => Zval::Bool(false),
             };
         }
-        OPT_PRIVATE => return d.private.clone().unwrap_or(Zval::Bool(false)),
+        // CURLINFO_PRIVATE (CURLINFO_STRING + 21), not the setopt option
+        1_048_597 => return d.private.clone().unwrap_or(Zval::Bool(false)),
         _ => {}
     }
     let info = option as curl_sys::CURLINFO;
@@ -1991,7 +2014,14 @@ fn curl_reset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         d.private = None;
         d.postfields = None;
         d.header_str = None;
+        d.header_out = false;
         d.mime = None;
+        d.progress = None;
+        d.xferinfo = None;
+        d.debug = None;
+        d.fnmatch = None;
+        d.prereq = None;
+        d.ssh_hostkey = None;
         let _ = setopt_long(e, curl_sys::CURLOPT_MAXREDIRS, 20);
     });
     Zval::Null
@@ -2279,7 +2309,8 @@ fn curl_multi_select(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let max = i32::MAX as f64 / 1000.0;
     if !(0.0..=max).contains(&timeout) {
-        vm.arg_value_error(2, &format!("must be between 0 and {max}"));
+        // zend_argument_value_error(..., "%f", INT_MAX / 1000.0)
+        vm.arg_value_error(2, &format!("must be between 0 and {max:.6}"));
         return Zval::Null;
     }
     let mut numfds: i32 = 0;
