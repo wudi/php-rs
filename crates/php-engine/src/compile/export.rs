@@ -2,9 +2,9 @@
 //! reflection default values.
 
 use php_ast::{
-    Arg, ArrayItem, ArraySyntax, Attribute, BinOp, CastKind, ClassDecl, EncapsPart, Expr,
-    ExprKind, HookBody, IncludeKind, MagicConst, Member, MemberName, Method, Modifiers, Name,
-    NameKind, Param, PropDecl, PropertyHook, Stmt, StmtKind, Type, UnaryOp,
+    Arg, ArrayItem, ArraySyntax, Attribute, BinOp, CastKind, ClassDecl, EncapsPart, Expr, ExprKind,
+    HookBody, IncludeKind, MagicConst, Member, MemberName, Method, Modifiers, Name, NameKind,
+    Param, PropDecl, PropertyHook, Stmt, StmtKind, Type, UnaryOp,
 };
 
 pub fn export_assert(arg: &Arg) -> Vec<u8> {
@@ -515,10 +515,7 @@ fn member_decl(s: &mut Vec<u8>, m: &Member, ind: usize) {
             s.push(b';');
         }
         Member::EnumCase {
-            attrs,
-            name,
-            value,
-            ..
+            attrs, name, value, ..
         } => {
             attrs_inline(s, attrs, ind);
             push(s, "case ");
