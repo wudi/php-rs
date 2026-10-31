@@ -380,6 +380,27 @@ fn run(cfg: conf::Config, args: Args, log: Arc<Log>) -> i32 {
         log.error("FPM initialization failed");
         return EXIT_CONFIG;
     }
+    // `fpm_unix_init_main` runs per pool before the first child exists:
+    // without root the user/group/chroot/priority directives only warn
+    if unsafe { libc::geteuid() } != 0 {
+        for pc in &cfg.pools {
+            for (set, directive) in [
+                (pc.user.is_some(), "user"),
+                (pc.group.is_some(), "group"),
+                (pc.chroot.is_some(), "chroot"),
+                (pc.process_priority != 64, "process.priority"),
+            ] {
+                if set {
+                    log.notice(&format!(
+                        "[pool {}] '{}' directive is ignored when FPM is not running as root",
+                        pc.name, directive
+                    ));
+                }
+            }
+        }
+    }
+    // `fpm_conf_write_pid` comes before the running line; the child warnings
+    // above are logged by `fpm_unix_init_main`, which runs before it
     log.notice(&format!("fpm is running, pid {}", std::process::id()));
     let kids = start_initial(&pools);
     log.notice("ready to handle connections");
