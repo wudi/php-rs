@@ -173,6 +173,13 @@ pub(crate) fn heredoc_parts(
 pub struct ParseError {
     pub line: u32,
     pub message: String,
+    /// Byte offset where scanning stopped, and whether it came from a scanner
+    /// error (a `T_ERROR` token) rather than the parser giving up. TOKEN_PARSE
+    /// needs both to replay Zend's warning order: the scanner reports through
+    /// `zend_error` as it reaches each token, and the parser stops at the
+    /// first token it cannot shift.
+    pub offset: usize,
+    pub scanner: bool,
 }
 
 type LT = DefaultLexerTypes;
@@ -188,15 +195,15 @@ fn terminal(k: K) -> Option<String> {
     })
 }
 
-/// Turn the token stream into lrpar lexemes. Returns Err on a grammar terminal
-/// with no token id (a lexer/parser naming mismatch).
+/// Turn the scanned token stream into lrpar lexemes. Returns Err on a grammar
+/// terminal with no token id (a lexer/parser naming mismatch).
 fn lexemes(
     ids: &HashMap<String, u32>,
     src: &[u8],
-    short_tags: bool,
+    tokens: Vec<php_lexer::Token>,
+    mut errors: Vec<php_lexer::LexError>,
 ) -> Result<(Vec<DefaultLexeme<u32>>, Vec<php_lexer::LexError>), String> {
     let mut out = Vec::new();
-    let (tokens, mut errors) = php_lexer::tokenize_and_errors(src, short_tags);
     for t in tokens {
         if t.kind == K::BadCharacter {
             // Zend returns T_BAD_CHARACTER, which appears in no rule, so the
@@ -228,15 +235,23 @@ fn lexeme_span(l: &DefaultLexeme<u32>) -> lrpar::Span {
     l.span()
 }
 
-fn parse_tree(
-    src: &[u8],
-    short_tags: bool,
-) -> Result<lrpar::parser::_deprecated_moved_::Node<DefaultLexeme<u32>, u32>, ParseError> {
+/// A successful parse: the generic tree plus the scanner tokens the parser
+/// consumed (used to replay `zend_lex_tstring` feedback).
+pub struct ParseTree {
+    pub tree: lrpar::parser::_deprecated_moved_::Node<DefaultLexeme<u32>, u32>,
+    pub tokens: Vec<php_lexer::Token>,
+}
+
+fn parse_tree(src: &[u8], short_tags: bool) -> Result<ParseTree, ParseError> {
     let ids: HashMap<String, u32> = TOKENS.iter().map(|(k, v)| (k.to_string(), *v)).collect();
-    let (lexemes, lex_errors) = lexemes(&ids, src, short_tags).map_err(|name| ParseError {
-        line: 0,
-        message: format!("no grammar terminal for {name}"),
-    })?;
+    let (tokens, lex_errors) = php_lexer::tokenize_and_errors(src, short_tags);
+    let (lexemes, lex_errors) =
+        lexemes(&ids, src, tokens.clone(), lex_errors).map_err(|name| ParseError {
+            line: 0,
+            message: format!("no grammar terminal for {name}"),
+            offset: 0,
+            scanner: false,
+        })?;
     let text = String::from_utf8_lossy(src).into_owned();
     let mut nl = cfgrammar::NewlineCache::new();
     nl.feed(&text);
@@ -264,13 +279,19 @@ fn parse_tree(
         return Err(ParseError {
             line: e.line,
             message: e.message.clone(),
+            offset: e.offset,
+            scanner: true,
         });
     }
     match errs.first() {
-        None => tree.ok_or_else(|| ParseError {
-            line: 0,
-            message: "empty parse".into(),
-        }),
+        None => tree
+            .map(|tree| ParseTree { tree, tokens })
+            .ok_or_else(|| ParseError {
+                line: 0,
+                message: "empty parse".into(),
+                offset: 0,
+                scanner: false,
+            }),
         Some(e) => {
             let (start, len, tok) = match e {
                 lrpar::LexParseError::ParseError(p) => {
@@ -303,7 +324,12 @@ fn parse_tree(
                 "syntax error, unexpected {}",
                 zend_err::unexpected(&name, text, at_eof)
             );
-            Err(ParseError { line, message })
+            Err(ParseError {
+                line,
+                message,
+                offset: start,
+                scanner: false,
+            })
         }
     }
 }
@@ -318,6 +344,191 @@ pub fn check_with(src: &[u8], short_tags: bool) -> Result<(), ParseError> {
     parse_tree(src, short_tags).map(|_| ())
 }
 
+/// One `zend_lex_tstring` retag: the token at byte `start` becomes `T_STRING`.
+/// `ON_FEEDBACK` replaces the token whose text is the identifier, searching
+/// backwards, so the byte offset identifies it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Feedback {
+    pub start: usize,
+}
+
+/// Parse `src` and report the `ON_FEEDBACK` retags (`zend_lex_tstring`) the
+/// grammar's semantic actions perform. `TOKEN_PARSE` needs them: the parser
+/// turns keywords used as identifiers (`X::class`, `const CONTINUE = 1`) into
+/// `T_STRING` tokens, and their text is unchanged.
+pub fn feedback(src: &[u8], short_tags: bool) -> Result<Vec<Feedback>, ParseError> {
+    let p = parse_tree(src, short_tags)?;
+    Ok(feedback_walk(&p.tree, src))
+}
+
+/// Grammar rules whose semantic action calls `zend_lex_tstring`, and the
+/// child that holds the retagged token: `identifier`, `function_name`,
+/// `function_call` and the member/property names all retag their own head,
+/// while `trait_alias`'s action (`trait_method_reference T_AS
+/// reserved_non_modifiers`) retags its third child. The action fires for the
+/// semi-reserved keyword that stands in for an identifier, not for a
+/// `T_STRING`/`T_NAME_*` head (`function_call`'s `name` alternative is the
+/// common case), so the token must also be a keyword `semi_reserved` accepts
+/// (`semi_reserved()`).
+fn feedback_token(rule: &str) -> Option<usize> {
+    Some(match rule {
+        "identifier" | "function_name" | "function_call" | "member_name" | "property_name"
+        | "class_const_decl" => 0,
+        "trait_alias" => 2,
+        _ => return None,
+    })
+}
+
+fn semi_reserved(kind: K) -> bool {
+    matches!(
+        kind,
+        K::Include
+            | K::IncludeOnce
+            | K::Eval
+            | K::Require
+            | K::RequireOnce
+            | K::LogicalOr
+            | K::LogicalXor
+            | K::LogicalAnd
+            | K::Instanceof
+            | K::New
+            | K::Clone
+            | K::Exit
+            | K::If
+            | K::Elseif
+            | K::Else
+            | K::Endif
+            | K::Echo
+            | K::Do
+            | K::While
+            | K::Endwhile
+            | K::For
+            | K::Endfor
+            | K::Foreach
+            | K::Endforeach
+            | K::Declare
+            | K::Enddeclare
+            | K::As
+            | K::Try
+            | K::Catch
+            | K::Finally
+            | K::Throw
+            | K::Use
+            | K::Insteadof
+            | K::Global
+            | K::Var
+            | K::Unset
+            | K::Isset
+            | K::Empty
+            | K::Continue
+            | K::Goto
+            | K::Function
+            | K::Const
+            | K::Return
+            | K::Print
+            | K::Yield
+            | K::List
+            | K::Switch
+            | K::Endswitch
+            | K::Case
+            | K::Default
+            | K::Break
+            | K::Array
+            | K::Callable
+            | K::Extends
+            | K::Implements
+            | K::Namespace
+            | K::Trait
+            | K::Interface
+            | K::Class
+            | K::ClassC
+            | K::TraitC
+            | K::FuncC
+            | K::MethodC
+            | K::Line
+            | K::File
+            | K::Dir
+            | K::NsC
+            | K::Fn
+            | K::Match
+            | K::Enum
+            | K::PropertyC
+            // semi_reserved's own modifiers (`identifier`) and T_READONLY
+            // (`function_name`, `function_call`)
+            | K::Static
+            | K::Abstract
+            | K::Final
+            | K::Private
+            | K::Protected
+            | K::Public
+            | K::Readonly
+    )
+}
+
+fn feedback_walk(
+    n: &lrpar::parser::_deprecated_moved_::Node<DefaultLexeme<u32>, u32>,
+    src: &[u8],
+) -> Vec<Feedback> {
+    let mut out = Vec::new();
+    walk(n, src, &mut out);
+    out
+}
+
+fn walk(
+    n: &lrpar::parser::_deprecated_moved_::Node<DefaultLexeme<u32>, u32>,
+    src: &[u8],
+    out: &mut Vec<Feedback>,
+) {
+    use lrpar::parser::_deprecated_moved_::Node;
+    match n {
+        Node::Term { .. } => {}
+        Node::Nonterm { ridx, nodes } => {
+            let name = RULE_NAMES.get(usize::from(*ridx)).copied().unwrap_or("");
+            if let Some(i) = feedback_token(name) {
+                // the retagged token is the child's first terminal
+                let t = nodes.get(i).and_then(first_lexeme);
+                if let Some(t) = t
+                    && is_semi_reserved_lexeme(src, t)
+                {
+                    out.push(Feedback {
+                        start: t.span().start(),
+                    });
+                }
+            }
+            for c in nodes {
+                walk(c, src, out);
+            }
+        }
+    }
+}
+
+/// The lexer token behind an lrpar lexeme, to tell a keyword apart from an
+/// identifier: the grammar maps both to the same terminal (`identifier`).
+fn is_semi_reserved_lexeme(src: &[u8], t: &DefaultLexeme<u32>) -> bool {
+    let sp = t.span();
+    let text = &src[sp.start()..sp.end()];
+    // a bare word scanned on its own is not a keyword (the lexer only knows
+    // `<?php` context), so scan it behind an open tag and drop that token
+    let mut probe = b"<?php ".to_vec();
+    probe.extend_from_slice(text);
+    let kind = php_lexer::tokenize_with(&probe, true)
+        .into_iter()
+        .map(|t| t.kind)
+        .find(|k| !matches!(k, K::OpenTag | K::Whitespace | K::Comment | K::DocComment))
+        .unwrap_or(K::String);
+    semi_reserved(kind)
+}
+
+fn first_lexeme(
+    n: &lrpar::parser::_deprecated_moved_::Node<DefaultLexeme<u32>, u32>,
+) -> Option<&DefaultLexeme<u32>> {
+    use lrpar::parser::_deprecated_moved_::Node;
+    match n {
+        Node::Term { lexeme } => Some(lexeme),
+        Node::Nonterm { nodes, .. } => nodes.iter().find_map(first_lexeme),
+    }
+}
+
 /// Parse a PHP source file into an AST.
 pub fn parse(src: &[u8]) -> Result<php_ast::Program, ParseError> {
     parse_with(src, true)
@@ -325,8 +536,8 @@ pub fn parse(src: &[u8]) -> Result<php_ast::Program, ParseError> {
 
 /// Like [`parse`], with the `short_open_tag` setting chosen by the caller.
 pub fn parse_with(src: &[u8], short_tags: bool) -> Result<php_ast::Program, ParseError> {
-    let tree = parse_tree(src, short_tags)?;
-    Ok(tree::program(&tree::Ctx::new(src), &tree))
+    let p = parse_tree(src, short_tags)?;
+    Ok(tree::program(&tree::Ctx::new(src), &p.tree))
 }
 
 #[cfg(test)]
@@ -509,7 +720,7 @@ mod probe {
                 }
             }
         }
-        walk(&t, 0, &names, src, &mut out);
+        walk(&t.tree, 0, &names, src, &mut out);
         out
     }
 

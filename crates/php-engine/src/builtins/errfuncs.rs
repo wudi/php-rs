@@ -1850,6 +1850,7 @@ fn phpversion(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
             || ext == b"sodium"
             || ext == b"gettext"
             || ext == b"gd"
+            || ext == b"tokenizer"
         {
             return Zval::from(super::constants::PHP_VERSION);
         }
@@ -2355,6 +2356,7 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             | b"gd"
             | b"pdo_dblib"
             | b"pdo_pgsql"
+            | b"tokenizer"
     ))
 }
 
@@ -2387,6 +2389,7 @@ fn get_loaded_extensions(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             "fileinfo",
             "gettext",
             "gd",
+            "tokenizer",
         ]
         .iter()
         .map(|s| Zval::from(*s))
@@ -2423,13 +2426,20 @@ fn get_extension_funcs(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(a, 0)).to_ascii_lowercase();
     // the stub's function table is the module's whole surface, so these
     // need no attribution guesswork
-    if n == b"readline" || n == b"calendar" || n == b"sodium" || n == b"gettext" {
+    if n == b"readline"
+        || n == b"calendar"
+        || n == b"sodium"
+        || n == b"gettext"
+        || n == b"tokenizer"
+    {
         let funcs = if n == b"calendar" {
             super::calendar::FUNCS
         } else if n == b"sodium" {
             super::sodium::FUNCS
         } else if n == b"gettext" {
             super::gettext::FUNCS
+        } else if n == b"tokenizer" {
+            super::tokenizer::FUNCS
         } else {
             super::readline::FUNCS
         };

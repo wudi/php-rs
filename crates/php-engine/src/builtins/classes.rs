@@ -141,6 +141,7 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::fileinfo::FINFO,
     &super::gd::GD_IMAGE,
     &super::gd::GD_FONT,
+    &super::tokenizer::PHP_TOKEN,
 ];
 
 fn registry() -> &'static [&'static BuiltinClass] {
