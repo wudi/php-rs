@@ -132,41 +132,54 @@ impl FtpBuf {
     }
 }
 
-/// `Extra::Native` state holding the `ftpbuf_t`. The RefCell lets a stream
-/// callback re-enter the same connection: a failed borrow means a transfer is
-/// running, which is exactly C's `ftp->in_use` guard.
+/// `Extra::Native` state holding the `ftpbuf_t`. The `Rc`s are cloned out
+/// before anything runs, so a stream callback can re-enter the same
+/// connection: a failed `state` borrow means a transfer is running, which is
+/// exactly C's `ftp->in_use` guard.
 struct FtpObj {
-    state: std::cell::RefCell<Option<FtpBuf>>,
-    closed: std::cell::Cell<bool>,
+    state: Rc<std::cell::RefCell<Option<FtpBuf>>>,
+    closed: Rc<std::cell::Cell<bool>>,
 }
 
 fn create(_vm: &mut Vm, _ce: &Rc<crate::class::ClassEntry>) -> Extra {
     Extra::Native(Box::new(FtpObj {
-        state: std::cell::RefCell::new(None),
-        closed: std::cell::Cell::new(false),
+        state: Rc::new(std::cell::RefCell::new(None)),
+        closed: Rc::new(std::cell::Cell::new(false)),
     }))
 }
 
+/// The object's state handles, cloned out so no `extra` borrow is held while
+/// the caller runs (that is what lets a stream callback call back into ftp).
+fn ftp_state(o: &ZObj) -> Option<(Rc<std::cell::RefCell<Option<FtpBuf>>>, Rc<std::cell::Cell<bool>>)> {
+    let e = o.extra.try_borrow().ok()?;
+    let Extra::Native(b) = &*e else { return None };
+    let s = b.downcast_ref::<FtpObj>()?;
+    Some((s.state.clone(), s.closed.clone()))
+}
+
 fn with_ftp<R>(o: &ZObj, f: impl FnOnce(&mut FtpBuf) -> R) -> Option<R> {
-    o.native::<FtpObj, _>(|s| s.state.try_borrow_mut().ok()?.as_mut().map(f))
-        .flatten()
+    let (state, _) = ftp_state(o)?;
+    let mut b = state.try_borrow_mut().ok()?;
+    b.as_mut().map(f)
 }
 
 fn is_ftp(o: &ZObj) -> bool {
-    matches!(&*o.extra.borrow(), Extra::Native(b) if b.is::<FtpObj>())
+    ftp_state(o).is_some()
 }
 
 fn is_closed(o: &ZObj) -> bool {
-    o.native::<FtpObj, _>(|s| s.closed.get()).unwrap_or(true)
+    ftp_state(o).is_none_or(|(_, c)| c.get())
 }
 
-/// `ftp->in_use`: a borrow held by a running transfer counts as in use.
+/// `ftp->in_use`: a state borrow held by a running transfer counts as in use.
 fn ftp_in_use(o: &ZObj) -> bool {
-    o.native::<FtpObj, _>(|s| match s.state.try_borrow() {
+    let Some((state, _)) = ftp_state(o) else {
+        return false;
+    };
+    match state.try_borrow() {
         Ok(b) => b.as_ref().is_some_and(|f| f.in_use),
         Err(_) => true,
-    })
-    .unwrap_or(false)
+    }
 }
 
 /// `GET_FTPBUF`: the connection object, or the ValueError a closed one raises.
@@ -254,7 +267,7 @@ impl FtpBuf {
             let n = poll_fd(fd, true, (self.timeout_sec * 1000) as i32);
             if n < 1 {
                 let e = if n == 0 { libc::ETIMEDOUT } else { last_errno() };
-                vm.warn(sock_strerror(e));
+                warn_docref(vm, &sock_strerror(e));
                 return -1;
             }
             let sent = loop {
@@ -277,7 +290,7 @@ impl FtpBuf {
         let n = poll_fd(fd, false, (self.timeout_sec * 1000) as i32);
         if n < 1 {
             let e = if n == 0 { libc::ETIMEDOUT } else { last_errno() };
-            vm.warn(sock_strerror(e));
+            warn_docref(vm, &sock_strerror(e));
             return -1;
         }
         loop {
@@ -294,7 +307,7 @@ impl FtpBuf {
         let n = poll_fd(listener, false, (self.timeout_sec * 1000) as i32);
         if n < 1 {
             let e = if n == 0 { libc::ETIMEDOUT } else { last_errno() };
-            vm.warn(sock_strerror(e));
+            warn_docref(vm, &sock_strerror(e));
             return -1;
         }
         unsafe { libc::accept(listener, std::ptr::null_mut(), std::ptr::null_mut()) }
@@ -472,7 +485,7 @@ impl FtpBuf {
         let fd = unsafe { libc::socket(family, libc::SOCK_STREAM, 0) };
         if fd < 0 {
             let e = last_errno();
-            vm.warn(format!("socket() failed: {} ({})", sock_strerror(e), e));
+            warn_docref(vm, &format!("socket() failed: {} ({})", sock_strerror(e), e));
             return None;
         }
         let mut data = DataBuf::new();
@@ -481,11 +494,10 @@ impl FtpBuf {
             let addr = self.pasv_addr?;
             if connect_timeout(fd, addr, self.timeout_sec) < 0 {
                 let e = last_errno();
-                vm.warn(format!(
-                    "php_connect_nonb() failed: {} ({})",
-                    sock_strerror(e),
-                    e
-                ));
+                warn_docref(
+                    vm,
+                    &format!("php_connect_nonb() failed: {} ({})", sock_strerror(e), e),
+                );
                 unsafe { libc::close(fd) };
                 return None;
             }
@@ -498,7 +510,7 @@ impl FtpBuf {
         let (sa, sa_len) = any_addr(family);
         if unsafe { libc::bind(fd, (&sa as *const libc::sockaddr_storage).cast(), sa_len) } != 0 {
             let e = last_errno();
-            vm.warn(format!("bind() failed: {} ({})", sock_strerror(e), e));
+            warn_docref(vm, &format!("bind() failed: {} ({})", sock_strerror(e), e));
             unsafe { libc::close(fd) };
             return None;
         }
@@ -506,14 +518,14 @@ impl FtpBuf {
             Some(sa) => sa,
             None => {
                 let e = last_errno();
-                vm.warn(format!("getsockname() failed: {} ({})", sock_strerror(e), e));
+                warn_docref(vm, &format!("getsockname() failed: {} ({})", sock_strerror(e), e));
                 unsafe { libc::close(fd) };
                 return None;
             }
         };
         if unsafe { libc::listen(fd, 5) } != 0 {
             let e = last_errno();
-            vm.warn(format!("listen() failed: {} ({})", sock_strerror(e), e));
+            warn_docref(vm, &format!("listen() failed: {} ({})", sock_strerror(e), e));
             unsafe { libc::close(fd) };
             return None;
         }
@@ -1457,7 +1469,9 @@ fn connect_common(vm: &mut Vm, args: &mut [Zval], use_ssl: bool) -> Zval {
         return Zval::Bool(false);
     };
     let o = vm.instantiate_raw(&ce);
-    o.native::<FtpObj, _>(|s| *s.state.borrow_mut() = Some(ftp));
+    if let Some((state, _)) = ftp_state(&o) {
+        *state.borrow_mut() = Some(ftp);
+    }
     Zval::Obj(o)
 }
 
@@ -2329,7 +2343,10 @@ fn ftp_close(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     })
     .unwrap_or(false);
     // dropping the FtpBuf closes the control socket
-    o.native::<FtpObj, _>(|s| { *s.state.borrow_mut() = None; s.closed.set(true); });
+    if let Some((state, closed)) = ftp_state(&o) {
+        *state.borrow_mut() = None;
+        closed.set(true);
+    }
     Zval::Bool(success)
 }
 
