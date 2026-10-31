@@ -22,6 +22,7 @@ time. Read this before starting a task.
 |---|---|
 | `tests/run.sh` | every `tests/cases/**/*.php` through php-rs and `$REF_PHP -n`; merged output must match. `REF_PHP=/opt/homebrew/bin/php tests/run.sh` |
 | `scripts/phpt.py` | **the PHPT runner.** `-j N`, `-t SECONDS`, `-v`, `-o failures.txt`, `--self-test`. Parses every section, honors `--EXTENSIONS--`/`--SKIPIF--`/`--ENV--`/`--INI--`/`--CLEAN--`, translates `--EXPECTF--` exactly as `run-tests.php` does. Prints `passed N, failed M, skipped K, stale S`. `REF_PHP=/opt/homebrew/bin/php python3 -I scripts/phpt.py -j 16 DIR...` |
+| `scripts/phpt_suites.py` | same `check()` over a whole corpus, but records **every** verdict to a TSV and aggregates a per-suite table (`--table`). Use it to refresh TODO.md's baseline; `-o` on `phpt.py` only keeps failures. |
 | `tests/run_phpt.sh` | older PHPT shell runner; no `--EXTENSIONS--`, no stale verdict, fixed `/tmp` paths. Superseded by `scripts/phpt.py`. |
 | `scripts/diff_phpt.py` | older Python PHPT runner. Still correct for a single test (`-v path/to/x.phpt`), but it skips every `--EXTENSIONS--` test and has no stale verdict. Prefer `phpt.py`. |
 | `scripts/check_expect.sh` | one file at a time: does the reference agree with the test's own `--EXPECT--`? `phpt.py`'s `stale` verdict does this for every test. |

@@ -15,18 +15,24 @@ REF_PHP=/opt/homebrew/bin/php python3 -I scripts/phpt.py -j 12 -t 60 \
   /Users/eagle/Sourcecode/php-src/ext/<name>/tests      # absolute path, always
 ```
 
+For the whole corpus, use `scripts/phpt_suites.py`: it runs the same
+`phpt.check()` but records every verdict, so one run yields the per-suite table
+(`phpt.py -o` writes only the failing paths). This is what produced the numbers
+below:
+
+```bash
+CARGO_TARGET_DIR=$PWD/_t cargo build --release
+PHP_RS=$PWD/_t/release/php-rs REF_PHP=/opt/homebrew/bin/php \
+  python3 -I scripts/phpt_suites.py /Users/eagle/Sourcecode/php-src verdicts.tsv -j 4
+python3 -I scripts/phpt_suites.py --table verdicts.tsv
+```
+
 Use `-j 4` when other agents are running suites on this machine. A starved harness
 reports false timeouts (`iso8859_encodings.phpt` needs ~25 s of real CPU).
 
 ## Whole-corpus baseline (2026-10-31, master `19d654af`)
 
-Measured once, in this session, with
-
-```bash
-CARGO_TARGET_DIR=$PWD/_t cargo build --release
-PHP_RS=$PWD/_t/release/php-rs REF_PHP=/opt/homebrew/bin/php \
-  python3 -I scripts/phpt.py -j 4 -t 60 -o failures.txt /Users/eagle/Sourcecode/php-src
-```
+Measured once, in this session, with the commands above (`-t` defaults to 60).
 
 **22,424 tests: 14,998 passed / 2,796 failed / 3,728 skipped / 902 stale** (24 min).
 Every number in this file comes from that run or from a per-suite run of the same
