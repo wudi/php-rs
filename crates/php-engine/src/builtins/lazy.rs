@@ -248,7 +248,19 @@ pub fn make_lazy(
                 let mut props = o.props.borrow_mut();
                 let mut sflags = o.slot_flags.borrow_mut();
                 for i in 0..ce.slots.len().min(props.len()) {
-                    if ce.slots[i].is_static() {
+                    let info = &ce.slots[i];
+                    if info.is_static() {
+                        continue;
+                    }
+                    // `zend_object_make_lazy` keeps an initialized readonly
+                    // property as-is (a final class makes every one frozen):
+                    // it cannot be written again, and Zend skips it
+                    let frozen = !props[i].is_undef()
+                        && info.is_readonly()
+                        && (ce.flags & cflags::FINAL != 0
+                            || info.flags & crate::func::acc::FINAL != 0);
+                    if frozen {
+                        sflags[i] = 0;
                         continue;
                     }
                     if !props[i].is_undef() {
