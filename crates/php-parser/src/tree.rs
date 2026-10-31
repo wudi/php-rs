@@ -1720,6 +1720,7 @@ fn attributed_class_statement(ctx: &Ctx, n: &PNode, attrs: Vec<Attribute>) -> Me
                         doc: ctx.doc_before(ctx.line_byte(p), true),
                         default: (pc.len() > 2).then(|| expr_node(ctx, &pc[2])),
                         hooks: None,
+                        line: ctx.line_of(p),
                     }
                 });
                 Member::Properties {
@@ -1750,6 +1751,7 @@ fn attributed_class_statement(ctx: &Ctx, n: &PNode, attrs: Vec<Attribute>) -> Me
                         doc: ctx.doc_before(ctx.line_byte(n), true),
                         default,
                         hooks: Some(hooks),
+                        line: ctx.line_of(n),
                     }],
                 }
             }

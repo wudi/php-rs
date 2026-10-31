@@ -2013,6 +2013,8 @@ impl<'e> Compiler<'e> {
                     if flags & acc::PPP_MASK == 0 {
                         flags |= acc::PUBLIC;
                     }
+                    // the declaration is reported on the property's own line
+                    self.line = ps.first().map_or(self.line, |p| p.line);
                     // `zend_compile_prop_decl` checks these before the property loop
                     if flags & acc::FINAL != 0 && flags & acc::PRIVATE != 0 {
                         return err("Property cannot be both final and private", self.line);

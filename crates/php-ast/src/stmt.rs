@@ -220,6 +220,8 @@ pub struct PropDecl {
     pub doc: Option<Bytes>,
     pub default: Option<Expr>,
     pub hooks: Option<Vec<PropertyHook>>,
+    /// line of the `$name` (`zend_compile_prop_decl` diagnostics)
+    pub line: u32,
 }
 
 #[derive(Clone, PartialEq, Debug)]
