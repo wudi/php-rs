@@ -297,6 +297,11 @@ fn start(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     );
     with_fiber(&o, |f| f.co = Some(co));
     o.set_flag(oflags::NATIVE_DTOR);
+    // The fiber's frames live on its own stack, outside every GC-visible
+    // zval, so the fiber itself must be a possible root: it is the only
+    // holder its suspended frames can reach (zend_fiber_object_gc). From here
+    // on it can reference itself (`$f = Fiber::getCurrent()`).
+    crate::vm::gc::possible_root(&o.rc());
     switch_into(
         vm,
         &o,
@@ -484,6 +489,41 @@ pub static FIBER_ERROR: BuiltinClass =
 /// frames (`fiber->stack_bottom`, i.e. everything above the resumer).
 pub fn fiber_status(o: &ZObj) -> Status {
     status(o)
+}
+
+/// The zvals a suspended fiber holds reachable only through its own stack
+/// (`zend_fiber_object_gc`): its frames, the pending callable and the result.
+pub fn gc_values(d: &FiberData, f: &mut dyn FnMut(&Zval)) {
+    f(&d.callable);
+    f(&d.result);
+    let frames = d.saved_frames.iter().chain(d.caller_frames.iter());
+    for fr in frames {
+        for v in fr.slots.iter().chain(fr.args.iter()) {
+            f(v);
+        }
+        if let Some(t) = &fr.this {
+            f(&Zval::Obj(t.clone()));
+        }
+        if let Some(c) = &fr.closure {
+            f(&Zval::Obj(c.clone()));
+        }
+        for c in &fr.calls {
+            if let Some(t) = &c.this {
+                f(&Zval::Obj(t.clone()));
+            }
+            if let Some(cl) = &c.closure {
+                f(&Zval::Obj(cl.clone()));
+            }
+            for v in &c.args {
+                f(v);
+            }
+        }
+        if let Some(s) = &fr.sym {
+            for (_, v) in s.iter() {
+                f(v);
+            }
+        }
+    }
 }
 
 pub fn fiber_callable(o: &ZObj) -> Zval {
