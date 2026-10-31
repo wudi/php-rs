@@ -589,9 +589,17 @@ impl Vm {
                         Some(i) => i,
                         None => return,
                     };
-                    Delegate::Iter {
-                        obj: it,
-                        started: false,
+                    // zend_generator_get_iterator: an IteratorAggregate whose
+                    // getIterator() hands back a Generator is delegated to as
+                    // a generator, not driven through its Iterator methods
+                    // (no internal Generator->next() appears in a trace)
+                    if Self::is_generator(&it) {
+                        Delegate::Gen(it)
+                    } else {
+                        Delegate::Iter {
+                            obj: it,
+                            started: false,
+                        }
                     }
                 }
                 _ => {
