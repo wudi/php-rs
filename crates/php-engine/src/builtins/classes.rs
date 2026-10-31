@@ -207,6 +207,9 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::xmlreader::XML_READER,
     &super::xmlwriter::XML_WRITER,
     &super::xsl::XSLT_PROCESSOR,
+    &super::ldap::CONNECTION,
+    &super::ldap::RESULT,
+    &super::ldap::RESULT_ENTRY,
 ];
 
 fn registry() -> &'static [&'static BuiltinClass] {

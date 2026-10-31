@@ -41,6 +41,7 @@ pub mod intl;
 pub mod iptc;
 pub mod json;
 pub mod lazy;
+pub mod ldap;
 pub mod libpq;
 pub mod locale;
 pub mod mail;
@@ -292,6 +293,8 @@ pub struct ExtState {
     /// assert_options() runs the INI handler at ZEND_INI_STAGE_ASSERT_OPTIONS,
     /// which suppresses its deprecation
     pub assert_no_deprecate: u32,
+    /// ext/ldap's `ZEND_BEGIN_MODULE_GLOBALS(ldap)` (ldap.c:71)
+    pub ldap: ldap::LdapState,
 }
 
 impl Default for ExtState {
@@ -375,6 +378,7 @@ impl Default for ExtState {
             // active, bail, warning, exception (assert.c's ini defaults)
             assert_flags: [true, false, true, true],
             assert_no_deprecate: 0,
+            ldap: ldap::LdapState::default(),
         }
     }
 }
@@ -483,6 +487,7 @@ pub fn register(vm: &mut Vm) {
         intl::resourcebundle::FUNCS,
         pgsql::FUNCS,
         phar::objects::FUNCS,
+        ldap::FUNCS,
     ];
     for t in tables {
         for (name, f) in t.iter() {

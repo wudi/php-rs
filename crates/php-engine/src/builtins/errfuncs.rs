@@ -481,6 +481,7 @@ fn ini_get_all(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 4 // PHP_INI_SYSTEM
             } else if n.as_slice() == b"sqlite3.extension_dir"
                 || n.as_slice() == b"hard_timeout"
+                || n.as_slice() == b"ldap.max_links"
                 || crate::builtins::pgsql::is_system_ini(&n)
             {
                 4 // PHP_INI_SYSTEM
@@ -654,6 +655,7 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
     // mysqlnd's statistics switches (both off unless enabled)
     ("mysqlnd.collect_statistics", "0"),
     ("mysqlnd.collect_memory_statistics", "0"),
+    ("ldap.max_links", "-1"),
 ];
 
 pub fn ini_default(n: &[u8]) -> Option<&'static str> {
@@ -2702,6 +2704,7 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             | b"xsl"
             | b"phar"
             | b"ftp"
+            | b"ldap"
     ))
 }
 
@@ -2750,6 +2753,7 @@ fn get_loaded_extensions(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             "xmlreader",
             "xmlwriter",
             "xsl",
+            "ldap",
         ]
         .iter()
         .map(|s| Zval::from(*s))
@@ -2858,6 +2862,14 @@ fn get_extension_funcs(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         };
         return Zval::arr(
             funcs
+                .iter()
+                .map(|(name, _)| Zval::Str(ZStr::from(*name)))
+                .collect::<ZArray>(),
+        );
+    }
+    if n == b"ldap" {
+        return Zval::arr(
+            super::ldap::FUNCS
                 .iter()
                 .map(|(name, _)| Zval::Str(ZStr::from(*name)))
                 .collect::<ZArray>(),
