@@ -1691,6 +1691,7 @@ fn class_statement(ctx: &Ctx, n: &PNode) -> Member {
         return Member::UseTrait {
             traits,
             adaptations,
+            line: ctx.line_of(n),
         };
     }
     let (acs, attrs) = if ridx(&c[0]) == zend_y::R_ATTRIBUTES {

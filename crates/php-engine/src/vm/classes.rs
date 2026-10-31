@@ -12,7 +12,7 @@ use crate::class::{
     ClassConst, ClassEntry, Magic, PropInfo, cflags, class_by_id, register_class, reserve_class_id,
 };
 use crate::compile::{ClassDecl, TraitRule};
-use crate::constexpr::CExpr;
+use crate::constexpr::{CClass, CExpr};
 use crate::func::{Func, FuncBody, acc};
 use crate::zval::{ZStr, Zval};
 
@@ -22,6 +22,18 @@ pub fn valid_class_name(name: &[u8]) -> bool {
             .iter()
             .all(|&c| c == b'\\' || c == b'_' || c >= 0x80 || c.is_ascii_alphanumeric())
         && !name[0].is_ascii_digit()
+}
+
+/// The same class reference, as written (`self`/`static` are distinct names
+/// even though both resolve to the using class).
+fn same_class_ref(a: &CClass, b: &CClass) -> bool {
+    match (a, b) {
+        (CClass::SelfRef, CClass::SelfRef)
+        | (CClass::Parent, CClass::Parent)
+        | (CClass::Static, CClass::Static) => true,
+        (CClass::Named { name: x, .. }, CClass::Named { name: y, .. }) => x.eq_ignore_ascii_case(y),
+        _ => false,
+    }
 }
 
 fn kind_name(ce: &ClassEntry) -> &'static str {
@@ -68,6 +80,22 @@ impl Vm {
             decl.filename.clone(),
             decl.line_start,
         );
+    }
+
+    /// A method-level link error is reported at the declaring method's line
+    /// (`func_filename`/`func_lineno` in zend_inheritance.c).
+    fn func_error(&mut self, msg: String, f: &Func, decl: &ClassDecl) {
+        let file = f
+            .op_array()
+            .map(|o| o.filename.clone())
+            .unwrap_or(decl.filename.clone());
+        self.error_at(E::COMPILE_ERROR, &msg, file, f.line_start);
+    }
+
+    /// A trait `as`/`insteadof` rule error is reported at the class header
+    /// (`zend_traits_init_trait_structures` runs while the class links).
+    fn rule_error(&mut self, msg: String, decl: &ClassDecl) {
+        self.link_error(msg, decl);
     }
 
     pub fn declare_function(&mut self, f: Rc<Func>) {
@@ -426,6 +454,150 @@ impl Vm {
             b.interfaces.reverse();
         }
 
+        // `zend_traits_init_trait_structures`: every `as`/`insteadof` rule is
+        // validated against the traits actually used, and `insteadof` builds one
+        // exclusion set per trait. This runs before the parent is merged in, so
+        // a named class may be any class Zend can see, trait or not.
+        let mut exclude_tables: Vec<Vec<ZStr>> = vec![Vec::new(); traits.len()];
+        {
+            let trait_num = |vm: &mut Vm, n: &ZStr| -> Result<usize, ()> {
+                let Some(t) = vm.find_class(n) else {
+                    let msg = format!("Could not find trait {}", n.to_string_lossy());
+                    vm.rule_error(msg, decl);
+                    return Err(());
+                };
+                if !t.is_trait() {
+                    let msg = format!(
+                        "Class {} is not a trait, Only traits may be used in 'as' and 'insteadof' statements",
+                        t.name.c_str()
+                    );
+                    vm.rule_error(msg, decl);
+                    return Err(());
+                }
+                match traits.iter().position(|x| x.id == t.id) {
+                    Some(i) => Ok(i),
+                    None => {
+                        let msg = format!(
+                            "Required Trait {} wasn't added to {}",
+                            t.name.c_str(),
+                            name.c_str()
+                        );
+                        vm.rule_error(msg, decl);
+                        Err(())
+                    }
+                }
+            };
+            for r in &decl.trait_rules {
+                match r {
+                    TraitRule::Precedence {
+                        trait_name,
+                        method,
+                        instead_of,
+                    } => {
+                        let Ok(ti) = trait_num(self, trait_name) else {
+                            return None;
+                        };
+                        let lc = method.to_ascii_lowercase();
+                        if !traits[ti].methods.contains_key(lc.as_bytes()) {
+                            let msg = format!(
+                                "A precedence rule was defined for {}::{} but this method does not exist",
+                                traits[ti].name.c_str(),
+                                method.to_string_lossy()
+                            );
+                            self.rule_error(msg, decl);
+                            return None;
+                        }
+                        for io in instead_of {
+                            let Ok(xi) = trait_num(self, io) else {
+                                return None;
+                            };
+                            if xi == ti {
+                                let msg = format!(
+                                    "Inconsistent insteadof definition. The method {} is to be used from {}, but {} is also on the exclude list",
+                                    method.to_string_lossy(),
+                                    traits[ti].name.c_str(),
+                                    traits[ti].name.c_str()
+                                );
+                                self.rule_error(msg, decl);
+                                return None;
+                            }
+                            if exclude_tables[xi].iter().any(|m| *m == lc) {
+                                let msg = format!(
+                                    "Failed to evaluate a trait precedence ({}). Method of trait {} was defined to be excluded multiple times",
+                                    method.to_string_lossy(),
+                                    traits[xi].name.c_str()
+                                );
+                                self.rule_error(msg, decl);
+                                return None;
+                            }
+                            exclude_tables[xi].push(lc.clone());
+                        }
+                    }
+                    TraitRule::Alias {
+                        trait_name,
+                        method,
+                        alias,
+                        ..
+                    } => match trait_name {
+                        Some(tn) => {
+                            let Ok(ti) = trait_num(self, tn) else {
+                                return None;
+                            };
+                            if !traits[ti]
+                                .methods
+                                .contains_key(method.to_ascii_lowercase().as_bytes())
+                            {
+                                let msg = format!(
+                                    "An alias was defined for {}::{} but this method does not exist",
+                                    traits[ti].name.c_str(),
+                                    method.to_string_lossy()
+                                );
+                                self.rule_error(msg, decl);
+                                return None;
+                            }
+                        }
+                        None => {
+                            let lc = method.to_ascii_lowercase();
+                            let found: Vec<&Rc<ClassEntry>> = traits
+                                .iter()
+                                .filter(|t| t.methods.contains_key(lc.as_bytes()))
+                                .collect();
+                            if found.len() > 1 {
+                                let (a, b) = (found[0], found[1]);
+                                let msg = format!(
+                                    "An alias was defined for method {}(), which exists in both {} and {}. Use {}::{} or {}::{} to resolve the ambiguity",
+                                    method.to_string_lossy(),
+                                    a.name.c_str(),
+                                    b.name.c_str(),
+                                    a.name.c_str(),
+                                    method.to_string_lossy(),
+                                    b.name.c_str(),
+                                    method.to_string_lossy()
+                                );
+                                self.rule_error(msg, decl);
+                                return None;
+                            }
+                            if found.is_empty() {
+                                let msg = match alias {
+                                    Some(al) => format!(
+                                        "An alias ({}) was defined for method {}(), but this method does not exist",
+                                        al.to_string_lossy(),
+                                        method.to_string_lossy()
+                                    ),
+                                    None => format!(
+                                        "The modifiers of the trait method {}() are changed, but this method does not exist. Error",
+                                        method.to_string_lossy()
+                                    ),
+                                };
+                                self.rule_error(msg, decl);
+                                return None;
+                            }
+                        }
+                    },
+                }
+            }
+        }
+
         // own properties (enums get readonly `name` / `value`)
         let mut own_props: Vec<(crate::compile::PropDecl, Option<ZStr>)> = Vec::new();
         if decl.kind == php_ast::ClassKind::Enum {
@@ -454,48 +626,148 @@ impl Vm {
             }
         }
         own_props.extend(decl.props.iter().map(|p| (p.clone(), None)));
-        // trait properties
+        // `zend_do_traits_property_binding`: a trait property that collides
+        // with one the class already has must match it exactly, including the
+        // default value. `origins` maps each inserted name to the class that
+        // literally declared it, which is what the message names first.
+        let mut prop_origins: IndexMap<ZStr, u32> = IndexMap::new();
+        for p in &decl.props {
+            prop_origins.insert(p.name.clone(), id);
+        }
+        for (pn, pi) in b.props.iter() {
+            prop_origins.entry(pn.clone()).or_insert(pi.origin);
+        }
         for t in &traits {
             for (pn, pi) in &t.props {
                 if pi.ce != t.id {
                     continue;
                 }
-                if let Some(existing) = decl.props.iter().find(|p| p.name == *pn) {
-                    // compatible redeclaration check
-                    let same = existing.flags & (acc::PPP_MASK | acc::STATIC | acc::READONLY)
-                        == pi.flags & (acc::PPP_MASK | acc::STATIC | acc::READONLY)
-                        && existing.ty == pi.ty;
-                    if !same {
-                        self.link_error(
-                            format!(
-                                "{} and {} define the same property (${}) in the composition of {}. However, the definition differs and is considered incompatible. Class was composed",
-                                name.to_string_lossy(),
-                                t.name.to_string_lossy(),
-                                pn.to_string_lossy(),
-                                name.to_string_lossy()
-                            ),
-                            decl,
+                if pi.hooks.iter().any(|h| h.is_some()) {
+                    let colliding = own_props
+                        .iter()
+                        .find(|(p, _)| p.name == *pn)
+                        .is_some_and(|(p, _)| p.hooks.iter().any(|h| h.is_some()))
+                        || prop_origins.contains_key(pn)
+                            && b.props
+                                .get(pn)
+                                .is_some_and(|p| p.hooks.iter().any(|h| h.is_some()));
+                    if colliding {
+                        let first = prop_origins.get(pn).copied().unwrap_or(id);
+                        let msg = format!(
+                            "{} and {} define the same hooked property (${}) in the composition of {}. Conflict resolution between hooked properties is currently not supported. Class was composed",
+                            class_by_id(first).name.to_string_lossy(),
+                            t.name.to_string_lossy(),
+                            pn.to_string_lossy(),
+                            name.to_string_lossy()
                         );
+                        self.link_error(msg, decl);
                         return None;
                     }
+                }
+                // only the class's own declarations and earlier trait
+                // properties collide; an inherited property is merely
+                // shadowed (`zend_do_traits_property_binding` sees only the
+                // table built so far, before `zend_do_inheritance`)
+                // a default that is a trait's constant expression resolves
+                // its `self` against the trait, so two traits' identical
+                // expressions are only equal once both are bound to the class
+                let mut default_matches = |a: &Option<CExpr>, b: &Option<CExpr>| match (a, b) {
+                    (Some(CExpr::Lit(x)), Some(CExpr::Lit(y))) => {
+                        super::ops::is_identical(self, x, y)
+                    }
+                    // the same expression: Zend's traits share the trait
+                    // property's compiled form, so this is the same value
+                    (
+                        Some(CExpr::ClassConst {
+                            class: ca,
+                            name: na,
+                            ..
+                        }),
+                        Some(CExpr::ClassConst {
+                            class: cb,
+                            name: nb,
+                            ..
+                        }),
+                    ) => {
+                        let leaf = |c: &CExpr| match c {
+                            CExpr::Lit(Zval::Str(s)) => Some(s.clone()),
+                            _ => None,
+                        };
+                        leaf(na).is_some() && leaf(na) == leaf(nb) && same_class_ref(ca, cb)
+                    }
+                    (None, None) => true,
+                    _ => false,
+                };
+                let existing_own = own_props
+                    .iter()
+                    .position(|(p, _)| p.name == *pn)
+                    .map(|i| &own_props[i].0);
+                if let Some(cp) = existing_own
+                    && cp.hooks.iter().any(|h| h.is_some()) == pi.hooks.iter().any(|h| h.is_some())
+                    && !cp.hooks.iter().any(|h| h.is_some())
+                    && cp.flags & (acc::PPP_MASK | acc::STATIC | acc::READONLY)
+                        == pi.flags & (acc::PPP_MASK | acc::STATIC | acc::READONLY)
+                    && cp.ty == pi.ty
+                    && default_matches(&cp.default, &pi.default)
+                {
+                    // the same declaration arriving from two traits
                     continue;
                 }
-                if own_props.iter().any(|(p, _)| p.name == *pn) {
+                let Some(cp) = existing_own else {
+                    own_props.push((
+                        crate::compile::PropDecl {
+                            name: pn.clone(),
+                            flags: pi.flags,
+                            ty: pi.ty.clone(),
+                            default: pi.default.clone(),
+                            hooks: pi.hooks.clone(),
+                            attrs: pi.attrs.clone(),
+                            doc: pi.doc.clone(),
+                            line: decl.line_start,
+                        },
+                        Some(t.name.clone()),
+                    ));
+                    prop_origins.insert(pn.clone(), t.id);
                     continue;
+                };
+                let (cflags_, cty, cdefault) = (cp.flags, cp.ty.clone(), cp.default.clone());
+                let mask = acc::PPP_MASK | acc::STATIC | acc::READONLY;
+                let mut compatible = cflags_ & mask == pi.flags & mask && cty == pi.ty;
+                if compatible {
+                    // the values are compared as `===`, in the composing
+                    // class's scope (`zval_update_constant_ex`)
+                    let scope = crate::class::class_by_id(id);
+                    let mut eval = |e: &Option<CExpr>, has: bool, typed: bool| -> Option<Zval> {
+                        match e {
+                            // no default: an untyped property defaults to null
+                            None => Some(if has || typed {
+                                Zval::Undef
+                            } else {
+                                Zval::Null
+                            }),
+                            Some(CExpr::Lit(v)) => Some(v.clone()),
+                            Some(e) => self.eval_const_expr(e, Some(&scope), Some(&scope)),
+                        }
+                    };
+                    let a = eval(&pi.default, pi.default.is_some(), pi.ty.is_some());
+                    let bv = eval(&cdefault, cdefault.is_some(), cty.is_some());
+                    compatible = match (a, bv) {
+                        (Some(a), Some(bv)) => super::ops::is_identical(self, &a, &bv),
+                        _ => false,
+                    };
                 }
-                own_props.push((
-                    crate::compile::PropDecl {
-                        name: pn.clone(),
-                        flags: pi.flags,
-                        ty: pi.ty.clone(),
-                        default: pi.default.clone(),
-                        hooks: pi.hooks.clone(),
-                        attrs: pi.attrs.clone(),
-                        doc: pi.doc.clone(),
-                        line: decl.line_start,
-                    },
-                    Some(t.name.clone()),
-                ));
+                if !compatible {
+                    let first = prop_origins.get(pn).copied().unwrap_or(id);
+                    let msg = format!(
+                        "{} and {} define the same property (${}) in the composition of {}. However, the definition differs and is considered incompatible. Class was composed",
+                        class_by_id(first).name.to_string_lossy(),
+                        t.name.to_string_lossy(),
+                        pn.to_string_lossy(),
+                        name.to_string_lossy()
+                    );
+                    self.link_error(msg, decl);
+                    return None;
+                }
             }
         }
         for (pd, _from_trait) in own_props {
@@ -650,6 +922,7 @@ impl Vm {
                 hooks,
                 attrs: pd.attrs.clone(),
                 doc: pd.doc.clone(),
+                origin: id,
             });
             if !is_static {
                 if reuse {
@@ -723,6 +996,7 @@ impl Vm {
                     ty: c.ty.clone(),
                     attrs: c.attrs.clone(),
                     doc: c.doc.clone(),
+                    origin: id,
                 }),
             );
         }
@@ -740,15 +1014,66 @@ impl Vm {
                     ty: None,
                     attrs: case.attrs.clone(),
                     doc: case.doc.clone(),
+                    origin: id,
                 }),
             );
         }
-        // trait constants
+        // trait constants (`do_trait_constant_check`): an existing constant of
+        // the same name must have the same visibility/finality, type and value
         for t in &traits {
             for (cn, c) in &t.consts {
-                if let Some(existing) = b.consts.get(cn) {
-                    if existing.ce == id && decl.consts.iter().any(|d| d.name == *cn) {
+                if let Some(existing) = b.consts.get(cn).cloned() {
+                    if b.interfaces.iter().any(|i| i.id == existing.origin) {
+                        // an interface constant is only a prototype; the
+                        // trait's declaration is the implementation
                         continue;
+                    }
+                    // the trait's constant lands in the class before the
+                    // parent is inherited, so an inherited final one then
+                    // cannot be overridden (do_inherit_constant_check)
+                    if existing.flags & acc::FINAL != 0
+                        && existing.origin != id
+                        && !traits.iter().any(|x| x.id == existing.origin)
+                    {
+                        let msg = format!(
+                            "{}::{} cannot override final constant {}::{}",
+                            name.to_string_lossy(),
+                            cn.to_string_lossy(),
+                            class_by_id(existing.origin).name.to_string_lossy(),
+                            cn.to_string_lossy()
+                        );
+                        self.link_error(msg, decl);
+                        return None;
+                    }
+                    let mask = acc::PPP_MASK | acc::FINAL;
+                    let mut compatible = existing.flags & mask == c.flags & mask
+                        && existing.ty.is_some() == c.ty.is_some()
+                        && existing.ty == c.ty;
+                    if compatible {
+                        let scope = crate::class::class_by_id(id);
+                        let a = match &c.expr {
+                            Some(e) => self.eval_const_expr(e, Some(&scope), Some(&scope)),
+                            None => Some(c.value.borrow().clone()),
+                        };
+                        let bv = match &existing.expr {
+                            Some(e) => self.eval_const_expr(e, Some(&scope), Some(&scope)),
+                            None => Some(existing.value.borrow().clone()),
+                        };
+                        compatible = match (a, bv) {
+                            (Some(a), Some(bv)) => super::ops::is_identical(self, &a, &bv),
+                            _ => false,
+                        };
+                    }
+                    if !compatible {
+                        let msg = format!(
+                            "{} and {} define the same constant ({}) in the composition of {}. However, the definition differs and is considered incompatible. Class was composed",
+                            class_by_id(existing.origin).name.to_string_lossy(),
+                            t.name.to_string_lossy(),
+                            cn.to_string_lossy(),
+                            name.to_string_lossy()
+                        );
+                        self.link_error(msg, decl);
+                        return None;
                     }
                     continue;
                 }
@@ -762,6 +1087,7 @@ impl Vm {
                     ty: c.ty.clone(),
                     attrs: c.attrs.clone(),
                     doc: c.doc.clone(),
+                    origin: c.origin,
                 };
                 nc.ce = id;
                 b.consts.insert(cn.clone(), Rc::new(nc));
@@ -784,6 +1110,40 @@ impl Vm {
             f.scope = Some(id);
             own.insert(m.name.to_ascii_lowercase(), Rc::new(f));
         }
+        // A trait's abstract method is a requirement: the method that ends up
+        // in the class must satisfy it (`zend_add_trait_method`). This runs
+        // before the parent is merged in, so an inherited method must satisfy
+        // the requirement as well (gh14009_002).
+        {
+            for (ti, t) in traits.iter().enumerate() {
+                for (lc, tm) in &t.methods {
+                    if !tm.is_abstract() || exclude_tables[ti].contains(lc) {
+                        continue;
+                    }
+                    // the merged method (own, a used trait's concrete copy, or
+                    // inherited) must satisfy the requirement; `self` in the
+                    // trait's signature resolves to the using class
+                    // (`fixup_trait_scope`)
+                    let existing = [own.get(lc), trait_methods.get(lc), b.methods.get(lc)]
+                        .into_iter()
+                        .flatten()
+                        .find(|f| !f.is_abstract())
+                        .cloned();
+                    let Some(existing) = existing else { continue };
+                    if !self.check_method_inheritance(
+                        &existing,
+                        existing.scope,
+                        tm,
+                        Some(id),
+                        &name,
+                        decl,
+                        false,
+                    ) {
+                        return None;
+                    }
+                }
+            }
+        }
         for (lc, f) in trait_methods {
             if own.contains_key(&lc) {
                 continue;
@@ -793,13 +1153,14 @@ impl Vm {
         // inheritance checks + merge
         for (lc, f) in own {
             if let Some(pf) = b.methods.get(&lc).cloned() {
-                // a trait's abstract declaration is a requirement: when the
-                // inherited method satisfies it, the inherited one stays and
-                // the abstract never reaches the class (zend_inheritance.c:2384)
+                // the trait's abstract declaration is a requirement, already
+                // checked above against the inherited method; the inherited
+                // method stays and the abstract never reaches the class
+                // (zend_inheritance.c:2384)
                 if f.is_abstract() && f.trait_scope.is_some() && !pf.is_abstract() {
                     continue;
                 }
-                if !self.check_method_inheritance(&f, &pf, &name, decl) {
+                if !self.check_method_inheritance(&f, f.scope, &pf, pf.scope, &name, decl, true) {
                     return None;
                 }
                 // a method shadowing an inherited private one: remember the
@@ -879,7 +1240,15 @@ impl Vm {
                         b.methods.insert(lc.clone(), f.clone());
                     }
                     Some(existing) => {
-                        if !self.check_method_inheritance(&existing, f, &name, decl) {
+                        if !self.check_method_inheritance(
+                            &existing,
+                            existing.scope,
+                            f,
+                            f.scope,
+                            &name,
+                            decl,
+                            true,
+                        ) {
                             return None;
                         }
                     }
@@ -906,56 +1275,46 @@ impl Vm {
             }
         }
 
-        // abstract checks
-        if decl.kind == php_ast::ClassKind::Class && flags & (cflags::ABSTRACT) == 0 {
-            let abstract_methods: Vec<String> = b
+        // `zend_verify_abstract_class`. An explicitly abstract class only
+        // checks private abstract methods: the others were requirements on the
+        // trait, and a subclass may satisfy them even when they are private
+        // (abstract_method_6). Abstract methods the class declared itself
+        // already fail in the compiler ("declares abstract method"), so only
+        // required ones (scope still pointing at the trait) reach this point.
+        if decl.kind == php_ast::ClassKind::Class {
+            let is_explicit_abstract = flags & cflags::ABSTRACT != 0;
+            let abstract_methods: Vec<Rc<Func>> = b
                 .methods
                 .values()
-                .filter(|m| m.is_abstract())
-                .map(|m| super::errors::func_display_name(m))
+                .filter(|m| {
+                    m.is_abstract() && (!is_explicit_abstract || m.flags & acc::PRIVATE != 0)
+                })
+                .cloned()
                 .collect();
             if !abstract_methods.is_empty() {
-                // a non-abstract class with its own abstract method
-                if let Some(m) = b
-                    .methods
-                    .values()
-                    .find(|m| m.is_abstract() && m.scope == Some(id))
-                {
-                    if decl
-                        .methods
-                        .iter()
-                        .any(|dm| dm.name.eq_ignore_ascii_case(&m.name) && dm.is_abstract())
-                    {
-                        self.link_error(
-                            format!(
-                                "Class {} declares abstract method {}() and must therefore be declared abstract",
-                                name.to_string_lossy(),
-                                m.name.to_string_lossy()
-                            ),
-                            decl,
-                        );
-                        return None;
-                    }
-                }
                 let n = abstract_methods.len();
-                let shown: Vec<String> = abstract_methods.iter().take(3).cloned().collect();
-                let mut list = shown.join(", ");
+                let names: Vec<String> = abstract_methods
+                    .iter()
+                    .take(3)
+                    .map(|m| super::errors::func_display_name(m))
+                    .collect();
+                let mut list = names.join(", ");
                 if n > 3 {
                     list.push_str(", ...");
                 }
-                let what = if decl.flags & cflags::ANON != 0 {
-                    "Class"
-                } else {
-                    "Class"
-                };
-                self.link_error(
+                let plural = if n == 1 { "" } else { "s" };
+                let msg = if !is_explicit_abstract {
                     format!(
-                        "{what} {} contains {n} abstract method{} and must therefore be declared abstract or implement the remaining methods ({list})",
-                        if decl.flags & cflags::ANON != 0 { "class@anonymous".to_string() } else { name.to_string_lossy() },
-                        if n == 1 { "" } else { "s" }
-                    ),
-                    decl,
-                );
+                        "Class {} contains {n} abstract method{plural} and must therefore be declared abstract or implement the remaining method{plural} ({list})",
+                        name.to_string_lossy()
+                    )
+                } else {
+                    format!(
+                        "Class {} must implement {n} abstract method{plural} ({list})",
+                        name.to_string_lossy()
+                    )
+                };
+                self.link_error(msg, decl);
                 return None;
             }
         }
@@ -1242,6 +1601,7 @@ impl Vm {
                 trait_name,
                 method,
                 instead_of,
+                ..
             } = r
             {
                 let Some(t) = self.find_class(trait_name) else {
@@ -1312,6 +1672,7 @@ impl Vm {
                         method,
                         flags,
                         alias,
+                        ..
                     } = r
                     {
                         let applies = method.eq_ignore_ascii_case(&f.name)
@@ -1332,6 +1693,11 @@ impl Vm {
                             nf.scope = Some(id);
                             nf.trait_scope = Some(t.id);
                             nf.flags |= acc::TRAIT_CLONE;
+                            // `zend_add_magic_method`: an alias named
+                            // `__construct` takes the constructor slot
+                            if al.eq_ignore_ascii_case(b"__construct") {
+                                nf.flags |= acc::CTOR;
+                            }
                             nf.statics = Default::default();
                             if flags & acc::PPP_MASK != 0 {
                                 nf.flags = (nf.flags & !acc::PPP_MASK) | (flags & acc::PPP_MASK);
@@ -1359,7 +1725,7 @@ impl Vm {
                                         format!(
                                             "Trait method {}::{} has not been applied as {}::{}, because of collision with {}::{}",
                                             t.name.c_str(),
-                                            al.to_string_lossy(),
+                                            f.name.to_string_lossy(),
                                             decl.name.c_str(),
                                             al.to_string_lossy(),
                                             et,
@@ -1392,6 +1758,7 @@ impl Vm {
                         method,
                         flags,
                         alias: None,
+                        ..
                     } = r
                     {
                         let applies = method.eq_ignore_ascii_case(&f.name)
@@ -1490,25 +1857,34 @@ impl Vm {
         Some(out)
     }
 
-    /// `do_inheritance_check_on_method` (subset).
+    /// `do_inheritance_check_on_method` (subset). `child_scope`/`parent_scope`
+    /// stand in for Zend's separate scope arguments: a trait's `self` resolves
+    /// to the using class in error messages (`fixup_trait_scope`) but its
+    /// declaration keeps the literal `self`/`parent` of the trait.
     fn check_method_inheritance(
         &mut self,
         child: &Rc<Func>,
+        child_scope: Option<u32>,
         parent: &Rc<Func>,
+        parent_scope: Option<u32>,
         cname: &ZStr,
         decl: &ClassDecl,
+        check_visibility: bool,
     ) -> bool {
-        if parent.flags & acc::PRIVATE != 0 && !parent.is_abstract() {
+        // a private non-abstract method is not overridable — except a
+        // constructor, whose finality and visibility are still enforced
+        if parent.flags & acc::PRIVATE != 0
+            && !parent.is_abstract()
+            && parent.flags & acc::CTOR == 0
+        {
             return true;
         }
         if parent.flags & acc::FINAL != 0 && child.scope != parent.scope {
-            self.link_error(
-                format!(
-                    "Cannot override final method {}()",
-                    super::errors::func_display_name(parent)
-                ),
-                decl,
+            let msg = format!(
+                "Cannot override final method {}()",
+                super::errors::func_display_name(parent)
             );
+            self.func_error(msg, child, decl);
             return false;
         }
         if parent.is_static() != child.is_static() && child.scope != parent.scope {
@@ -1525,18 +1901,16 @@ impl Vm {
                     cname.to_string_lossy()
                 )
             };
-            self.link_error(msg, decl);
+            self.func_error(msg, child, decl);
             return false;
         }
         if child.is_abstract() && !parent.is_abstract() && child.scope != parent.scope {
-            self.link_error(
-                format!(
-                    "Cannot make non abstract method {}() abstract in class {}",
-                    super::errors::func_display_name(parent),
-                    cname.to_string_lossy()
-                ),
-                decl,
+            let msg = format!(
+                "Cannot make non abstract method {}() abstract in class {}",
+                super::errors::func_display_name(parent),
+                cname.to_string_lossy()
             );
+            self.func_error(msg, child, decl);
             return false;
         }
         if parent.flags & acc::CTOR != 0
@@ -1544,8 +1918,11 @@ impl Vm {
             && parent.scope.is_some_and(|s| !class_by_id(s).is_interface())
         {
             // constructors are exempt from signature checks
-            if vis_rank(child.flags) > vis_rank(parent.flags) && child.scope != parent.scope {
-                self.link_error(
+            if check_visibility
+                && vis_rank(child.flags) > vis_rank(parent.flags)
+                && child.scope != parent.scope
+            {
+                self.func_error(
                     format!(
                         "Access level to {}() must be {} (as in class {}){}",
                         super::errors::func_display_name(child),
@@ -1560,14 +1937,18 @@ impl Vm {
                             " or weaker"
                         }
                     ),
+                    child,
                     decl,
                 );
                 return false;
             }
             return true;
         }
-        if vis_rank(child.flags) > vis_rank(parent.flags) && child.scope != parent.scope {
-            self.link_error(
+        if check_visibility
+            && vis_rank(child.flags) > vis_rank(parent.flags)
+            && child.scope != parent.scope
+        {
+            self.func_error(
                 format!(
                     "Access level to {}() must be {} (as in class {}){}",
                     super::errors::func_display_name(child),
@@ -1582,20 +1963,51 @@ impl Vm {
                         " or weaker"
                     }
                 ),
+                child,
                 decl,
             );
             return false;
         }
         if child.scope != parent.scope {
-            let status = crate::builtins::signature::compatible(self, child, parent);
+            let status = crate::builtins::signature::compatible_scoped(
+                self,
+                child,
+                child_scope,
+                parent,
+                parent_scope,
+            );
             if status != crate::builtins::signature::Compat::Ok {
-                let child_proto = crate::builtins::signature::declaration(self, child);
-                let parent_proto = crate::builtins::signature::declaration(self, parent);
+                let child_proto =
+                    crate::builtins::signature::declaration_for_scope(child, child_scope);
+                let parent_proto =
+                    crate::builtins::signature::declaration_for_scope(parent, parent_scope);
                 let line = child.line_start;
                 let file = child
                     .op_array()
                     .map(|o| o.filename.clone())
                     .unwrap_or(decl.filename.clone());
+                if status == crate::builtins::signature::Compat::Unresolved {
+                    // `INHERITANCE_UNRESOLVED`: at link time every class the
+                    // signature names has been autoloaded already, so the check
+                    // is final and names the class it could not load
+                    let missing = crate::builtins::signature::unresolved_name(
+                        self,
+                        child,
+                        child_scope,
+                        parent,
+                        parent_scope,
+                    )
+                    .unwrap_or_default();
+                    self.error_at(
+                        E::COMPILE_ERROR,
+                        &format!(
+                            "Could not check compatibility between {child_proto} and {parent_proto}, because class {missing} is not available"
+                        ),
+                        file,
+                        line,
+                    );
+                    return false;
+                }
                 if status == crate::builtins::signature::Compat::Warning {
                     // `#[\ReturnTypeWillChange]` suppresses the notice
                     let silent = child

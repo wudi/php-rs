@@ -72,6 +72,15 @@ static INI_TABLE: &[(&str, &str, IniKind)] = include!("phpinfo_ini.rs");
 /// header for why the rest are not repeated here.
 static INI_EXTRA_DEFAULTS: &[(&str, &str)] = include!("phpinfo_ini_defaults.rs");
 
+/// A default only phpinfo's table lists (`ini_default` chains to this), so a
+/// directive has one default and `ini_get()` and phpinfo's Master Value agree.
+pub fn ini_extra_default(n: &[u8]) -> Option<&'static str> {
+    INI_EXTRA_DEFAULTS
+        .iter()
+        .find(|(k, _)| k.as_bytes() == n)
+        .map(|(_, v)| *v)
+}
+
 /// Every directive name phpinfo reports.
 pub fn ini_names() -> impl Iterator<Item = &'static str> {
     INI_TABLE.iter().map(|(n, _, _)| *n)
