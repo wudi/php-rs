@@ -2,8 +2,9 @@
 //! reflection default values.
 
 use php_ast::{
-    Arg, ArrayItem, ArraySyntax, BinOp, CastKind, EncapsPart, Expr, ExprKind, IncludeKind,
-    MagicConst, MemberName, Name, NameKind, Param, Stmt, StmtKind, Type, UnaryOp,
+    Arg, ArrayItem, ArraySyntax, Attribute, BinOp, CastKind, ClassDecl, ClassKind, EncapsPart, Expr,
+    ExprKind, HookBody, IncludeKind, MagicConst, Member, MemberName, Method, Modifiers, Name,
+    NameKind, Param, PropDecl, PropertyHook, Stmt, StmtKind, Type, UnaryOp,
 };
 
 pub fn export_assert(arg: &Arg) -> Vec<u8> {
@@ -308,6 +309,15 @@ fn params(s: &mut Vec<u8>, ps: &[Param], ind: usize) {
         if i > 0 {
             push(s, ", ");
         }
+        // attributes of a parameter, then promotion modifiers
+        for a in &p.attrs {
+            attr(s, a, ind);
+            s.push(b' ');
+        }
+        visibility(s, &p.modifiers, true);
+        if p.modifiers.is_final {
+            push(s, "final ");
+        }
         if let Some(t) = &p.ty {
             export_type(s, t);
             s.push(b' ');
@@ -324,6 +334,244 @@ fn params(s: &mut Vec<u8>, ps: &[Param], ind: usize) {
             push(s, " = ");
             ex(s, d, 0, ind);
         }
+        if let Some(hs) = &p.hooks {
+            hook_list(s, hs, ind);
+        }
+    }
+}
+
+/// `zend_ast_export_visibility`.
+fn visibility(s: &mut Vec<u8>, m: &Modifiers, with_set: bool) {
+    if m.public {
+        push(s, "public ");
+    } else if m.protected {
+        push(s, "protected ");
+    } else if m.private {
+        push(s, "private ");
+    }
+    if with_set {
+        if m.private_set {
+            push(s, "private(set) ");
+        } else if m.protected_set {
+            push(s, "protected(set) ");
+        } else if m.public_set {
+            push(s, "public(set) ");
+        }
+    }
+}
+
+/// `zend_ast_export_attributes` (`newlines` off).
+fn attrs_inline(s: &mut Vec<u8>, attrs: &[Attribute], ind: usize) {
+    for a in attrs {
+        attr(s, a, ind);
+        s.push(b' ');
+    }
+}
+
+fn attr(s: &mut Vec<u8>, a: &Attribute, ind: usize) {
+    push(s, "#[");
+    ns_name(s, &a.name);
+    if !a.args.is_empty() {
+        s.push(b'(');
+        args(s, &a.args, ind);
+        s.push(b')');
+    }
+    s.push(b']');
+}
+
+/// `zend_ast_export_hook_list`.
+fn hook_list(s: &mut Vec<u8>, hooks: &[PropertyHook], ind: usize) {
+    push(s, " {\n");
+    indent(s, ind + 1);
+    for (i, h) in hooks.iter().enumerate() {
+        visibility(s, &h.modifiers, true);
+        if h.modifiers.is_final {
+            push(s, "final ");
+        }
+        s.extend_from_slice(&h.name);
+        match &h.body {
+            HookBody::None => s.push(b';'),
+            HookBody::Short(e) => {
+                push(s, " => ");
+                ex(s, e, 0, ind + 1);
+                s.push(b';');
+            }
+            HookBody::Block(b) => {
+                push(s, " {\n");
+                stmts(s, b, ind + 2);
+                indent(s, ind + 1);
+                s.push(b'}');
+            }
+        }
+        if i + 1 < hooks.len() {
+            s.push(b'\n');
+            indent(s, ind + 1);
+        }
+    }
+    s.push(b'\n');
+    indent(s, ind);
+    s.push(b'}');
+}
+
+/// `zend_ast_export_class_no_header`: ` extends ... implements ... { members }`.
+fn class_no_header(s: &mut Vec<u8>, d: &ClassDecl, ind: usize) {
+    if let Some(p) = d.extends.first() {
+        push(s, " extends ");
+        ns_name(s, p);
+    }
+    if !d.implements.is_empty() {
+        push(s, " implements ");
+        for (i, n) in d.implements.iter().enumerate() {
+            if i > 0 {
+                push(s, ", ");
+            }
+            ns_name(s, n);
+        }
+    }
+    push(s, " {\n");
+    for m in &d.members {
+        member_decl(s, m, ind + 1);
+    }
+    indent(s, ind);
+    s.push(b'}');
+}
+
+/// `zend_ast_export_stmt` for one class member (indent + trailing `;`/newline).
+fn member_decl(s: &mut Vec<u8>, m: &Member, ind: usize) {
+    indent(s, ind);
+    match m {
+        Member::Method(m) => {
+            method(s, m, ind);
+            s.push(b'\n');
+            return;
+        }
+        Member::Properties {
+            attrs,
+            modifiers,
+            ty,
+            props,
+        } => {
+            attrs_inline(s, attrs, ind);
+            visibility(s, modifiers, true);
+            if modifiers.is_static {
+                push(s, "static ");
+            }
+            if modifiers.readonly {
+                push(s, "readonly ");
+            }
+            if let Some(t) = ty {
+                export_type(s, t);
+                s.push(b' ');
+            }
+            for (i, p) in props.iter().enumerate() {
+                if i > 0 {
+                    push(s, ", ");
+                }
+                elem(s, p, ind);
+            }
+            // a property group ends with `;` only when no hook list follows
+            if !props.first().is_some_and(|p| p.hooks.is_some()) {
+                s.push(b';');
+            }
+        }
+        Member::Consts {
+            attrs,
+            modifiers,
+            ty,
+            consts,
+        } => {
+            attrs_inline(s, attrs, ind);
+            visibility(s, modifiers, false);
+            push(s, "const ");
+            if let Some(t) = ty {
+                export_type(s, t);
+                s.push(b' ');
+            }
+            for (i, c) in consts.iter().enumerate() {
+                if i > 0 {
+                    push(s, ", ");
+                }
+                s.extend_from_slice(&c.name);
+                push(s, " = ");
+                ex(s, &c.value, 0, ind);
+            }
+            s.push(b';');
+        }
+        Member::UseTrait { traits, .. } => {
+            push(s, "use ");
+            for (i, t) in traits.iter().enumerate() {
+                if i > 0 {
+                    push(s, ", ");
+                }
+                ns_name(s, t);
+            }
+            s.push(b';');
+        }
+        Member::EnumCase {
+            attrs,
+            name,
+            value,
+            ..
+        } => {
+            attrs_inline(s, attrs, ind);
+            push(s, "case ");
+            s.extend_from_slice(name);
+            if let Some(v) = value {
+                push(s, " = ");
+                ex(s, v, 0, ind);
+            }
+            s.push(b';');
+        }
+    }
+    s.push(b'\n');
+}
+
+/// One `zend_ast_export_ex` statement of a class body (`ZEND_AST_METHOD`).
+fn method(s: &mut Vec<u8>, m: &Method, ind: usize) {
+    attrs_inline(s, &m.attrs, ind);
+    visibility(s, &m.modifiers, false);
+    if m.modifiers.is_static {
+        push(s, "static ");
+    }
+    if m.modifiers.is_abstract {
+        push(s, "abstract ");
+    }
+    if m.modifiers.is_final {
+        push(s, "final ");
+    }
+    push(s, "function ");
+    if m.by_ref {
+        s.push(b'&');
+    }
+    s.extend_from_slice(&m.name);
+    s.push(b'(');
+    params(s, &m.params, ind);
+    s.push(b')');
+    if let Some(t) = &m.return_type {
+        push(s, ": ");
+        export_type(s, t);
+    }
+    match &m.body {
+        Some(b) => {
+            push(s, " {\n");
+            stmts(s, b, ind + 1);
+            indent(s, ind);
+            s.push(b'}');
+        }
+        None => push(s, ";"),
+    }
+}
+
+/// `ZEND_AST_PROP_ELEM`.
+fn elem(s: &mut Vec<u8>, p: &PropDecl, ind: usize) {
+    s.push(b'$');
+    s.extend_from_slice(&p.name);
+    if let Some(d) = &p.default {
+        push(s, " = ");
+        ex(s, d, 0, ind + 1);
+    }
+    if let Some(hs) = &p.hooks {
+        hook_list(s, hs, ind);
     }
 }
 
@@ -628,16 +876,14 @@ fn ex(s: &mut Vec<u8>, e: &Expr, prio: i32, ind: usize) {
             args(s, a, ind);
             s.push(b')');
         }
-        ExprKind::NewAnon(_, a) => {
+        ExprKind::NewAnon(decl, a) => {
             push(s, "new class");
             if !a.is_empty() {
                 s.push(b'(');
                 args(s, a, ind);
                 s.push(b')');
             }
-            push(s, " {\n");
-            indent(s, ind);
-            s.push(b'}');
+            class_no_header(s, decl, ind);
         }
         ExprKind::Assign(a, b) => binary(s, a, b, " = ", 90, 91, 90, prio, ind),
         ExprKind::AssignRef(a, b) => binary(s, a, b, " =& ", 90, 91, 90, prio, ind),

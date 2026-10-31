@@ -266,6 +266,21 @@ impl<'e> Compiler<'e> {
             ExprKind::Unary(op, a) => self.compile_unary(*op, a),
             ExprKind::And(a, b) | ExprKind::Or(a, b) => {
                 let is_and = matches!(e.kind, ExprKind::And(..));
+                // `zend_compile_short_circuiting`: a constant left operand
+                // that decides the result emits no code for the right side
+                // (the ast is still built, so classes declared there exist
+                // only if the right side is compiled)
+                if let Some(v) = Self::literal_value(a) {
+                    let t = crate::vm::ops::truthy(&v);
+                    if is_and && !t {
+                        return Ok(self.lit(Zval::Bool(t)));
+                    }
+                    if !is_and && t {
+                        return Ok(self.lit(Zval::Bool(t)));
+                    }
+                    let rv = self.compile_expr(b)?;
+                    return Ok(self.emit_tmp(Opcode::Bool, rv, Operand::Unused));
+                }
                 let l = self.compile_expr(a)?;
                 let r = self.new_tmp();
                 let j = self.emit(

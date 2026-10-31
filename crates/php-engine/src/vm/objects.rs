@@ -1267,18 +1267,9 @@ impl Vm {
                 .and_then(|d| d.get_str(name).cloned())
                 .map(|v| v.deref()),
             PropLookup::Hooked(info) => {
-                // `zend_std_has_property` always takes the hooked branch:
-                // EXISTS is true for a virtual property, the get hook decides
-                // for isset/empty — except inside that property's own hook,
-                // where `zend_call_get_hook` falls back to the backing slot
-                if !check_empty {
-                    if info.is_virtual() {
-                        return true;
-                    }
-                    let i = info.slot as usize;
-                    let v = o.props.borrow()[i].clone();
-                    return !v.is_undef() && !v.deref().is_null();
-                }
+                // `zend_std_has_property`'s hooked branch: isset()/empty() run
+                // the get hook (not guarded, unlike read_property), and only
+                // a property without one falls back to its backing slot
                 if info.hooks[0].is_none() {
                     if info.is_virtual() {
                         self.plain_error(format!(
@@ -1288,8 +1279,11 @@ impl Vm {
                         ));
                         return false;
                     }
-                } else if !self.in_property_hook(o, name, false) {
-                    let v = self.read_hooked_property(o, &info, name, true);
+                } else {
+                    let g = info.hooks[0].clone();
+                    let Some(v) = self.call_method_func(o.clone(), g.unwrap(), Vec::new()) else {
+                        return false;
+                    };
                     if self.exception.is_some() {
                         return false;
                     }
