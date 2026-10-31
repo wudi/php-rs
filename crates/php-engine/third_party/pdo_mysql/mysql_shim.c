@@ -199,3 +199,81 @@ int pdo_mysql_shim_stmt_execute(MYSQL_STMT *stmt,
   free(lens);
   return rc ? -1 : 0;
 }
+
+/* ---- ext/mysqli ---------------------------------------------------------- */
+
+void pdo_mysql_shim_conn_info(MYSQL *m, pdo_mysql_shim_conn_info_t *out) {
+  out->server_status = m->server_status;
+  out->warning_count = m->warning_count;
+  out->host_info = m->host_info;
+}
+
+void pdo_mysql_shim_charset_info(MYSQL *m, pdo_mysql_shim_charset *out) {
+  MY_CHARSET_INFO cs;
+  memset(&cs, 0, sizeof cs);
+  mysql_get_character_set_info(m, &cs);
+  out->number = cs.number;
+  out->state = cs.state;
+  out->csname = cs.csname;
+  out->name = cs.name;
+  out->comment = cs.comment;
+  out->dir = cs.dir;
+  out->mbminlen = cs.mbminlen;
+  out->mbmaxlen = cs.mbmaxlen;
+}
+
+unsigned long pdo_mysql_shim_stmt_id(MYSQL_STMT *stmt) { return stmt->stmt_id; }
+unsigned int pdo_mysql_shim_stmt_server_status(MYSQL_STMT *stmt) {
+  return stmt->server_status;
+}
+unsigned int pdo_mysql_shim_stmt_warning_count(MYSQL_STMT *stmt) {
+  return stmt->mysql ? stmt->mysql->warning_count : 0;
+}
+MYSQL *pdo_mysql_shim_stmt_connection(MYSQL_STMT *stmt) { return stmt->mysql; }
+
+int pdo_mysql_shim_stmt_more_results(MYSQL_STMT *stmt) {
+  return stmt->mysql && (stmt->mysql->server_status & SERVER_MORE_RESULTS_EXISTS);
+}
+
+int pdo_mysql_shim_stmt_next_result(MYSQL_STMT *stmt) {
+  if (!stmt->mysql) return -1;
+  return mysql_next_result(stmt->mysql);
+}
+
+static void field_out(const MYSQL_FIELD *f, pdo_mysql_shim_field *out) {
+  out->name = f->name;
+  out->name_length = f->name_length;
+  out->org_name = f->org_name;
+  out->org_name_length = f->org_name_length;
+  out->table = f->table;
+  out->table_length = f->table_length;
+  out->org_table = f->org_table;
+  out->org_table_length = f->org_table_length;
+  out->db = f->db;
+  out->db_length = f->db_length;
+  out->def = f->def;
+  out->def_length = f->def_length;
+  out->length = f->length;
+  out->max_length = f->max_length;
+  out->flags = f->flags;
+  out->decimals = f->decimals;
+  out->charsetnr = f->charsetnr;
+  out->type = (unsigned int)f->type;
+}
+
+int pdo_mysql_shim_fetch_field(MYSQL_RES *res, pdo_mysql_shim_field *out) {
+  MYSQL_FIELD *f = mysql_fetch_field(res);
+  if (!f) return 0;
+  field_out(f, out);
+  return 1;
+}
+
+void pdo_mysql_shim_field_at(MYSQL_RES *res, unsigned long i,
+                             pdo_mysql_shim_field *out) {
+  MYSQL_FIELD *f = mysql_fetch_field_direct(res, i);
+  if (!f) {
+    memset(out, 0, sizeof *out);
+    return;
+  }
+  field_out(f, out);
+}

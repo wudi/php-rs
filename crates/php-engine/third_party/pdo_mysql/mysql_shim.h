@@ -1,10 +1,10 @@
-/* Thin C bridge over libmysqlclient for ext/pdo_mysql.
+/* Thin C bridge over libmysqlclient for ext/pdo_mysql and ext/mysqli.
  *
- * The reference PHP statically links mysqlnd, so pdo_mysql has to reproduce
- * mysqlnd's observable behaviour on top of libmysql. Everything that needs the
- * real MYSQL/MYSQL_STMT/MYSQL_BIND layout (which would be fragile to mirror in
- * Rust) lives here; value conversion stays in Rust, driven by the field
- * metadata copied out below.
+ * The reference PHP statically links mysqlnd, so both extensions have to
+ * reproduce mysqlnd's observable behaviour on top of libmysql. Everything that
+ * needs the real MYSQL/MYSQL_STMT/MYSQL_BIND layout (which would be fragile to
+ * mirror in Rust) lives here; value conversion stays in Rust, driven by the
+ * field metadata copied out below.
  */
 #ifndef PDO_MYSQL_SHIM_H
 #define PDO_MYSQL_SHIM_H
@@ -83,5 +83,52 @@ int pdo_mysql_shim_stmt_execute(MYSQL_STMT *stmt,
 /* `mysql_float_to_double` (ext/mysqlnd/mysql_float_to_double.h): a float read
  * from the binary protocol is rounded through a textual form, not widened. */
 double pdo_mysql_shim_float_to_double(float f, int decimals);
+
+/* ---- ext/mysqli ---------------------------------------------------------- */
+
+/* `MYSQL` fields ext/mysqli reads directly (mysqli_prop.c,
+ * mysqli_api.c:mysqli_get_host_info). */
+typedef struct {
+  unsigned int server_status;
+  unsigned int warning_count;
+  const char *host_info;
+} pdo_mysql_shim_conn_info_t;
+
+void pdo_mysql_shim_conn_info(MYSQL *m, pdo_mysql_shim_conn_info_t *out);
+
+/* `mysql_get_character_set_info` without the client's MY_CHARSET_INFO layout
+ * (mysqli_get_charset). The strings are borrowed from the library. */
+typedef struct {
+  unsigned int number;
+  unsigned int state;
+  const char *csname;
+  const char *name;
+  const char *comment;
+  const char *dir;
+  unsigned int mbminlen;
+  unsigned int mbmaxlen;
+} pdo_mysql_shim_charset;
+
+void pdo_mysql_shim_charset_info(MYSQL *m, pdo_mysql_shim_charset *out);
+
+/* The id and server status of a prepared statement, which ext/mysqli exposes
+ * as `mysqli_stmt::$id` and reads for MYSQLI_REPORT_INDEX. */
+unsigned long pdo_mysql_shim_stmt_id(MYSQL_STMT *stmt);
+unsigned int pdo_mysql_shim_stmt_server_status(MYSQL_STMT *stmt);
+unsigned int pdo_mysql_shim_stmt_warning_count(MYSQL_STMT *stmt);
+/* `mysqlnd_stmt_more_results`: SERVER_MORE_RESULTS_EXISTS in the connection's
+ * server status after the statement's execute. */
+int pdo_mysql_shim_stmt_more_results(MYSQL_STMT *stmt);
+/* `mysql_stmt_next_result` is not in libmysql's public API; the equivalent is
+ * `mysql_next_result` on the statement's connection. */
+int pdo_mysql_shim_stmt_next_result(MYSQL_STMT *stmt);
+/* The connection a statement belongs to (`mysqli_stmt_get_connection`). */
+MYSQL *pdo_mysql_shim_stmt_connection(MYSQL_STMT *stmt);
+
+/* `mysql_fetch_field` advances the field cursor; 0 when there is none left. */
+int pdo_mysql_shim_fetch_field(MYSQL_RES *res, pdo_mysql_shim_field *out);
+/* `mysql_fetch_field_direct` for column `i`. */
+void pdo_mysql_shim_field_at(MYSQL_RES *res, unsigned long i,
+                             pdo_mysql_shim_field *out);
 
 #endif

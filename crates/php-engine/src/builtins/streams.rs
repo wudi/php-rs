@@ -265,7 +265,12 @@ fn attach_filters(
             vm.warn(format!("{fname}(): Unable to create filter ({name})"));
             continue;
         };
+        // filter.c:257: a factory that exists but fails to build warns
+        // "Unable to create or locate"; the php:// wrapper then adds its own
         let Some(filter) = super::filters::create(vm, name, &factory, &Zval::Null, *chain) else {
+            vm.warn(format!(
+                "{fname}(): Unable to create or locate filter \"{name}\""
+            ));
             vm.warn(format!("{fname}(): Unable to create filter ({name})"));
             continue;
         };
@@ -434,6 +439,22 @@ pub fn open_for_scanning(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Vec<u8
         };
     }
     open_for_read(vm, path, fname)
+}
+
+/// Read a stream resource to EOF (`php_stream_copy_to_mem(PHP_STREAM_COPY_ALL)`),
+/// or at most `limit` bytes.
+pub(crate) fn read_stream(vm: &mut Vm, v: &Zval, limit: Option<usize>) -> Option<Vec<u8>> {
+    let mut s = crate::resource::stream_of(vm, v)?;
+    let max = limit.unwrap_or(usize::MAX);
+    let mut out = Vec::new();
+    while out.len() < max {
+        match s.read_exact_up_to((max - out.len()).min(8192), vm) {
+            Some(b) if b.is_empty() => break,
+            Some(b) => out.extend_from_slice(&b),
+            None => return None,
+        }
+    }
+    Some(out)
 }
 
 /// `php_stream_open_wrapper_ex(path, "rb", REPORT_ERRORS, NULL, context)`.
@@ -860,6 +881,10 @@ pub(crate) fn open_wrapper_ex(
             o.wrapper_type = Some("ZLIB");
             o
         });
+    }
+    // the phar wrapper (ext/phar/stream.c)
+    if lower.starts_with(b"phar://") {
+        return super::phar::stream::open(vm, path, mode, readable, writable, fname);
     }
     // the zip wrapper (zip_stream.c:php_stream_zip_opener): no '#' means the
     // wrapper logs nothing and the caller reports "operation failed"
@@ -1683,8 +1708,11 @@ pub(crate) fn feof(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 pub(crate) fn fclose(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
+    // PHP_Z_PARAM_STREAM: anything that is not a resource fails ZPP itself
+    // with the generic message; a wrong resource is "not an open stream"
     let Zval::Resource(r) = &v else {
-        vm.arg_type_error(1, "must be an open stream resource");
+        let m = format!("must be of type resource, {} given", v.value_name());
+        vm.arg_type_error(1, &m);
         return Zval::Bool(false);
     };
     // userspace.c:569: a wrapper method that closes its own stream only warns;
@@ -1920,12 +1948,18 @@ fn ftruncate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 /// to a tmpfile (memory.c:460); php://memory's own cast always fails.
 fn select_fd(s: &mut Stream) -> Option<i32> {
     match &s.data {
+        // the placeholder a builtin leaves while it moves the socket out
+        StreamData::None => None,
         // php://memory's cast always fails; php://temp and data:// convert
         // their memory backing to a tmpfile (memory.c:460)
         StreamData::Memory { .. } => match s.stream_type {
             "MEMORY" => None,
             _ => s.spill_for_select().map(|fd| fd as i32),
         },
+        // an ssl stream casts to its socket (xp_ssl.c's
+        // PHP_STREAM_AS_FD_FOR_SELECT); a placeholder has no descriptor and
+        // is skipped silently like Sock::None
+        StreamData::Net(n) if n.raw_fd() < 0 => Some(-1),
         StreamData::Net(n) => Some(n.raw_fd() as i32),
         _ => s.as_raw_fd().map(|fd| fd as i32),
     }
@@ -2213,11 +2247,36 @@ fn stream_get_meta_data(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     // the 3 defaults appear only when the ops' set_option does not implement
     // META_DATA_API: MEMORY, Input and Output. TEMP and RFC2397 answer OK
     // (memory.c:526), so they start straight from their meta array.
+    let mut ssl_meta: Option<ZArray> = None;
     if let StreamData::Net(n) = &s.data {
-        // xp_socket.c's META_DATA_API
+        // xp_socket.c's META_DATA_API says the 3 defaults are present, and the
+        // ssl ops' own META_DATA_API adds the capture/crypto entries first.
         a.set(Key::from("timed_out"), Zval::Bool(n.timed_out));
         a.set(Key::from("blocked"), Zval::Bool(n.blocked));
         a.set(Key::from("eof"), Zval::Bool(s.eof));
+        if let crate::net::Sock::Tls(t) = &n.sock {
+            let mut m = ZArray::new();
+            if let Some(pem) = &n.peer_cert {
+                if let Some(c) = crate::builtins::openssl::cert_object_in(vm, pem) {
+                    m.set(Key::from("peer_certificate"), c);
+                }
+            }
+            if let Some(chain) = &n.peer_chain {
+                let mut arr = ZArray::new();
+                for pem in chain {
+                    if let Some(c) = crate::builtins::openssl::cert_object_in(vm, pem) {
+                        arr.push(c);
+                    }
+                }
+                m.set(Key::from("peer_certificate_chain"), Zval::arr(arr));
+            }
+            let mut crypto = ZArray::new();
+            for (k, v) in t.crypto_meta() {
+                crypto.set(Key::from(k), v);
+            }
+            m.set(Key::from("crypto"), Zval::arr(crypto));
+            ssl_meta = Some(m);
+        }
     } else if !matches!(s.stream_type, "TEMP" | "RFC2397") {
         // plain_wrapper.c:1034 reads O_NONBLOCK off the descriptor
         let blocked = match s.as_raw_fd() {
@@ -2231,6 +2290,11 @@ fn stream_get_meta_data(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if let Some(wd) = &s.wrapper_data {
         for (k, val) in wd.iter() {
             a.set(Key::from_zstr(k), val.clone());
+        }
+    }
+    if let Some(m) = ssl_meta {
+        for (k, val) in m.iter() {
+            a.set(k.clone(), val.clone());
         }
     }
     // userspace.c:360: a user wrapper's stream carries the wrapper object

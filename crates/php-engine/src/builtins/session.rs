@@ -2498,6 +2498,8 @@ fn define_sid(vm: &mut Vm, value: Vec<u8>) {
             ),
         ],
         line: 0,
+        strict_types: false,
+        validation_error: None,
     }];
     // an existing SID (a user `define`) is retyped in place and keeps its own
     // attributes (session.c:1624)

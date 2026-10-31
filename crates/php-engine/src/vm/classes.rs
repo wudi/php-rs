@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use indexmap::IndexMap;
 
+use super::errors::set_ex_prop;
 use super::{E, Vm};
 use crate::class::{
     ClassConst, ClassEntry, Magic, PropInfo, cflags, class_by_id, register_class, reserve_class_id,
@@ -338,15 +339,54 @@ impl Vm {
                 }
             };
             if !tc.is_trait() {
-                self.link_error(
+                // `zend_do_traits_method_binding` throws this, so the class
+                // link aborts with an uncaught Error instead of a compile fatal
+                self.throw_error_bytes(
+                    "Error",
                     format!(
                         "{} cannot use {} - it is not a trait",
                         name.to_string_lossy(),
                         tc.name.to_string_lossy()
-                    ),
-                    decl,
+                    )
+                    .as_bytes(),
                 );
+                // the error carries the declaration's location
+                if let Some(ex) = self.exception.take() {
+                    set_ex_prop(
+                        &ex,
+                        crate::vm::errors::EX_FILE,
+                        Zval::Str(decl.filename.clone()),
+                    );
+                    set_ex_prop(
+                        &ex,
+                        crate::vm::errors::EX_LINE,
+                        Zval::Long(decl.line_start as i64),
+                    );
+                    self.exception = Some(ex);
+                }
                 return None;
+            }
+            if tc.flags & cflags::DEPRECATED != 0 {
+                // `zend_use_of_deprecated_trait` (zend_inheritance.c:3545);
+                // the message names the class that uses the trait
+                if let Some((since, message)) = deprecation_suffix(self, &tc.attrs, Some(&tc)) {
+                    let mut msg = format!(
+                        "Trait {} used by {} is deprecated",
+                        tc.name.to_string_lossy(),
+                        name.to_string_lossy()
+                    );
+                    if !since.is_empty() {
+                        msg.push_str(&format!(" since {since}"));
+                    }
+                    if !message.is_empty() {
+                        msg.push_str(&format!(", {message}"));
+                    }
+                    let file = decl.filename.clone();
+                    self.error_at(E::USER_DEPRECATED, &msg, file, decl.line_start);
+                    if self.exception.is_some() {
+                        return None;
+                    }
+                }
             }
             traits.push(tc);
         }
@@ -753,6 +793,12 @@ impl Vm {
         // inheritance checks + merge
         for (lc, f) in own {
             if let Some(pf) = b.methods.get(&lc).cloned() {
+                // a trait's abstract declaration is a requirement: when the
+                // inherited method satisfies it, the inherited one stays and
+                // the abstract never reaches the class (zend_inheritance.c:2384)
+                if f.is_abstract() && f.trait_scope.is_some() && !pf.is_abstract() {
+                    continue;
+                }
                 if !self.check_method_inheritance(&f, &pf, &name, decl) {
                     return None;
                 }
@@ -964,6 +1010,11 @@ impl Vm {
         if decl.flags & cflags::INTERNAL == 0 {
             b.consts = own_first(b.consts, |c: &Rc<ClassConst>| c.ce == id);
         }
+        if decl.kind != php_ast::ClassKind::Trait
+            && !self.check_override(decl, &name, id, parent.as_ref(), &traits, &b)
+        {
+            return None;
+        }
         let magic = build_magic(&b.methods);
         let n_slots = b.slots.len();
         let builtin = own_builtin.or(match &parent {
@@ -1070,6 +1121,110 @@ impl Vm {
             );
         }
         Some(ce)
+    }
+
+    /// `zend_inheritance_check_override`: an `#[\Override]` member must
+    /// override or implement something. Zend clears ZEND_ACC_OVERRIDE while
+    /// inheriting; here the same matches are looked up after the fact.
+    fn check_override(
+        &mut self,
+        decl: &ClassDecl,
+        name: &ZStr,
+        id: u32,
+        parent: Option<&Rc<ClassEntry>>,
+        traits: &[Rc<ClassEntry>],
+        b: &Builder,
+    ) -> bool {
+        let cname = name.c_str();
+        for (lc, f) in &b.methods {
+            if f.flags & acc::OVERRIDE == 0 || f.scope != Some(id) {
+                continue;
+            }
+            // `do_inheritance_check_on_method` returns before the reset for a
+            // private parent and for a constructor without an abstract prototype
+            let from_parent = parent.and_then(|p| p.methods.get(lc)).is_some_and(|pf| {
+                if pf.flags & acc::CTOR != 0 {
+                    let mut c = parent.cloned();
+                    while let Some(p) = c {
+                        if p.methods.get(lc).is_some_and(|m| m.is_abstract()) {
+                            return true;
+                        }
+                        c = p.parent.clone();
+                    }
+                    return b.interfaces.iter().any(|i| i.methods.contains_key(lc));
+                }
+                pf.flags & acc::PRIVATE == 0 || pf.is_abstract()
+            });
+            let from_iface = b.interfaces.iter().any(|i| i.methods.contains_key(lc));
+            // a trait's abstract declaration checked against this method
+            let from_trait = traits.iter().any(|t| {
+                t.methods
+                    .get(lc)
+                    .is_some_and(|m| m.is_abstract() && f.trait_scope != Some(t.id))
+            });
+            if !(from_parent || from_iface || from_trait) {
+                let file = f
+                    .op_array()
+                    .map(|o| o.filename.clone())
+                    .unwrap_or(decl.filename.clone());
+                self.error_at(
+                    E::COMPILE_ERROR,
+                    &format!(
+                        "{cname}::{}() has #[\\Override] attribute, but no matching parent method exists",
+                        f.name.to_string_lossy()
+                    ),
+                    file,
+                    f.line_start,
+                );
+                return false;
+            }
+        }
+        // `property_has_operation`
+        let has_op = |p: &PropInfo, kind: usize| {
+            p.flags & acc::VIRTUAL == 0 && (kind == 0 || p.flags & acc::READONLY == 0)
+                || p.hooks[kind].is_some()
+        };
+        for (pn, p) in &b.props {
+            if p.ce != id {
+                continue;
+            }
+            let inherited: Vec<&Rc<PropInfo>> = parent
+                .and_then(|x| x.props.get(pn))
+                .filter(|pp| pp.flags & acc::PRIVATE == 0)
+                .into_iter()
+                .chain(b.interfaces.iter().filter_map(|i| i.props.get(pn)))
+                .collect();
+            if p.flags & acc::OVERRIDE != 0 && inherited.is_empty() {
+                self.link_error(
+                    format!(
+                        "{cname}::${} has #[\\Override] attribute, but no matching parent property exists",
+                        pn.to_string_lossy()
+                    ),
+                    decl,
+                );
+                return false;
+            }
+            for (kind, h) in p.hooks.iter().enumerate() {
+                let Some(h) = h else { continue };
+                if h.flags & acc::OVERRIDE != 0 && !inherited.iter().any(|pp| has_op(pp, kind)) {
+                    let file = h
+                        .op_array()
+                        .map(|o| o.filename.clone())
+                        .unwrap_or(decl.filename.clone());
+                    self.error_at(
+                        E::COMPILE_ERROR,
+                        &format!(
+                            "{cname}::{}() has #[\\Override] attribute, but no matching parent method exists",
+                            h.name.to_string_lossy()
+                        ),
+                        file,
+                        h.line_start,
+                    );
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Trait method collection with precedence/alias rules.
@@ -1184,6 +1339,16 @@ impl Vm {
                             if flags & acc::FINAL != 0 {
                                 nf.flags |= acc::FINAL;
                             }
+                            // `zend_traits_check_private_final_inheritance`
+                            if nf.flags & acc::FINAL != 0
+                                && nf.flags & acc::PPP_MASK == acc::PRIVATE
+                                && f.flags & acc::FINAL == 0
+                                && !al.eq_ignore_ascii_case(b"__construct")
+                            {
+                                let msg = "Private methods cannot be final as they are never overridden by other classes";
+                                let file = decl.filename.clone();
+                                self.error_at(E::COMPILE_WARNING, msg, file, decl.line_start);
+                            }
                             if let Some(existing) = out.get(&alc) {
                                 if existing.trait_scope != Some(t.id) && !existing.is_abstract() {
                                     let et = existing
@@ -1235,11 +1400,26 @@ impl Vm {
                                 None => true,
                             };
                         if applies {
+                            let before = nf.flags;
                             if flags & acc::PPP_MASK != 0 {
                                 nf.flags = (nf.flags & !acc::PPP_MASK) | (flags & acc::PPP_MASK);
                             }
                             if flags & acc::FINAL != 0 {
                                 nf.flags |= acc::FINAL;
+                            }
+                            // `zend_traits_check_private_final_inheritance`
+                            // `zend_traits_check_private_final_inheritance`: the
+                            // copy is private+final but the trait's method was
+                            // not already final
+                            let _ = before;
+                            if nf.flags & acc::FINAL != 0
+                                && nf.flags & acc::PPP_MASK == acc::PRIVATE
+                                && f.flags & acc::FINAL == 0
+                                && !f.name.eq_ignore_ascii_case(b"__construct")
+                            {
+                                let msg = "Private methods cannot be final as they are never overridden by other classes";
+                                let file = decl.filename.clone();
+                                self.error_at(E::COMPILE_WARNING, msg, file, decl.line_start);
                             }
                         }
                     }
@@ -1526,6 +1706,9 @@ impl Vm {
             };
             defaults[i] = v;
         }
+        // xsltMaxDepth/xsltMaxVars are library globals, so ext/xsl fills the
+        // two XSLTProcessor limits in at object creation instead of the stub
+        crate::builtins::xsl::init_class_defaults(ce, &mut defaults);
         *ce.defaults.borrow_mut() = defaults;
         ce.defaults_ready.set(true);
     }
@@ -1573,12 +1756,29 @@ impl Vm {
 
     /// `zend_deprecated_class_constant` for a `#[\Deprecated]` constant.
     fn deprecated_class_constant(&mut self, c: &ClassConst, name: &[u8]) {
-        let Some((since, message)) = deprecation_suffix(&c.attrs) else {
+        // `zend_deprecated_class_constant` passes c->ce as its scope; the
+        // message may read this very constant, so skip a re-entrant report
+        let id: ZStr = [c.ce.to_string().as_bytes(), b"::", &c.name]
+            .concat()
+            .into();
+        if self.deprecating.contains(&id) {
+            return;
+        }
+        let ce = class_by_id(c.ce);
+        self.deprecating.push(id);
+        let since_message = deprecation_suffix(self, &c.attrs, Some(&ce));
+        self.deprecating.pop();
+        let Some((since, message)) = since_message else {
             return;
         };
+        let what = if c.flags & acc::CASE != 0 {
+            "Enum case"
+        } else {
+            "Constant"
+        };
         let mut msg = format!(
-            "Constant {}::{} is deprecated",
-            class_by_id(c.ce).name.c_str(),
+            "{what} {}::{} is deprecated",
+            ce.name.c_str(),
             String::from_utf8_lossy(name)
         );
         if !since.is_empty() {
@@ -1587,7 +1787,13 @@ impl Vm {
         if !message.is_empty() {
             msg.push_str(&format!(", {message}"));
         }
-        self.deprecated(msg);
+        // a user class constant reports E_USER_DEPRECATED (zend_execute.c)
+        let level = if ce.flags & cflags::INTERNAL != 0 {
+            E::DEPRECATED
+        } else {
+            E::USER_DEPRECATED
+        };
+        self.error(level, msg);
     }
 
     /// Class constant fetch with visibility (`zend_get_class_constant_ex`).
@@ -1643,7 +1849,24 @@ impl Vm {
                 return None;
             }
         }
-        if !silent && !self.const_eval_silent {
+        if ce.flags & cflags::TRAIT != 0 && !silent {
+            // `zend_get_constant_ex`: a trait constant has no direct access
+            self.throw_error(
+                "Error",
+                format!(
+                    "Cannot access trait constant {}::{} directly",
+                    String::from_utf8_lossy(shown),
+                    String::from_utf8_lossy(name)
+                ),
+            );
+            return None;
+        }
+        // while a constant expression is being evaluated a class-constant
+        // read is still reported: `zend_get_constant_ex` calls
+        // zend_deprecated_class_constant before resolving the AST, so the
+        // message's own reads warn too (GH-18461's silence only applies to
+        // evaluating the constant itself)
+        if !silent {
             self.deprecated_class_constant(&c, name);
         }
         self.const_value(ce, &c)
@@ -1806,23 +2029,30 @@ fn _unused(c: &ClassEntry) -> &'static str {
     kind_name_cap(c)
 }
 
-/// `get_deprecation_suffix_from_attribute`: `(since, message)` of a
-/// `#[\Deprecated]` attribute; `None` when the attribute is absent.
-pub(crate) fn deprecation_suffix(attrs: &[crate::func::AttrDecl]) -> Option<(String, String)> {
+/// `get_deprecation_suffix_from_attribute`: `(since, message)` of the
+/// `#[\Deprecated]` attribute, with its arguments evaluated (`name:` binds a
+/// parameter, the rest positionally). `None` when the attribute is missing or
+/// an argument fails to evaluate.
+pub(crate) fn deprecation_suffix(
+    vm: &mut Vm,
+    attrs: &[crate::func::AttrDecl],
+    scope: Option<&Rc<ClassEntry>>,
+) -> Option<(String, String)> {
     let a = attrs
         .iter()
         .find(|a| a.name.eq_ignore_ascii_case(b"Deprecated"))?;
-    let mut since = String::new();
-    let mut message = String::new();
-    for (i, (k, v)) in a.args.iter().enumerate() {
-        let CExpr::Lit(Zval::Str(s)) = v else {
-            continue;
-        };
-        match (k.as_ref().map(|k| k.to_string_lossy()).as_deref(), i) {
-            (Some("since"), _) | (None, 1) => since = s.to_string_lossy(),
-            (Some("message"), _) | (None, 0) => message = s.to_string_lossy(),
-            _ => {}
-        }
+    if a.args.is_empty() {
+        return Some((String::new(), String::new()));
     }
-    Some((since, message))
+    // the arguments go through the real constructor, so a bad one raises its
+    // TypeError exactly as `zend_get_attribute_object` would
+    let o = crate::builtins::reflection::deprecated_object(vm, a, scope)?;
+    let read = |name: &[u8]| match o.ce().props.get(name) {
+        Some(p) => match o.props.borrow().get(p.slot as usize) {
+            Some(Zval::Str(s)) => s.to_string_lossy(),
+            _ => String::new(),
+        },
+        None => String::new(),
+    };
+    Some((read(b"since"), read(b"message")))
 }

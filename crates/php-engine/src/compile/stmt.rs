@@ -336,6 +336,13 @@ impl<'e> Compiler<'e> {
             }
             StmtKind::Class(c) => self.compile_class_decl(c, false).map(|_| ()),
             StmtKind::Const(items) => {
+                // `zend_compile_const_decl`: one attribute list per declaration
+                if items.len() > 1 && !items[0].attrs.is_empty() {
+                    return err(
+                        "Cannot apply attributes to multiple constants at once",
+                        items[0].value.line,
+                    );
+                }
                 for it in items {
                     let name = String::from_utf8_lossy(&it.name).into_owned();
                     if name.eq_ignore_ascii_case("__COMPILER_HALT_OFFSET__") {
@@ -352,7 +359,11 @@ impl<'e> Compiler<'e> {
                     let ce = self.compile_const_expr(&it.value)?;
                     let n = self.lit(Zval::Str(full));
                     let idx = self.add_cexpr(ce);
-                    let attrs = self.compile_attrs(&it.attrs)?;
+                    let attrs = self.compile_attrs(
+                        &it.attrs,
+                        crate::builtins::reflection::target::CONST,
+                        it.value.line,
+                    )?;
                     self.cur().const_attrs.push(attrs);
                     let ai = (self.cur().const_attrs.len() - 1) as u32;
                     let at = self.emit_ext(
@@ -1136,7 +1147,8 @@ impl<'e> Compiler<'e> {
                     return err("A never-returning function must not return", line);
                 }
                 if e.is_none() && !rt.is_void() {
-                    if rt.allows_null() && !rt.is_mixed() {
+                    // mixed allows null, so it takes the "did you mean" form
+                    if rt.allows_null() {
                         return err(
                             "A function with return type must return a value (did you mean \"return null;\" instead of \"return;\"?)",
                             line,

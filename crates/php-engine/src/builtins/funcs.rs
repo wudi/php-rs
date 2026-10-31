@@ -252,6 +252,16 @@ fn call_user_func(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(call) = vm.callable_to_call(fi, &cb, false) else {
         return Zval::Null;
     };
+    // ZEND_INIT_USER_CALL checks the resolved function's #\NoDiscard when the
+    // caller's own opline discards the result; the builtin's result is always
+    // dropped, so a caller statement that uses it is the only case excluded
+    // ZEND_INIT_USER_CALL checks the resolved function's #\NoDiscard when the
+    // caller discards the builtin's result; a dynamic `$f(...)` call runs the
+    // builtin without that check
+    vm.nodiscard_at_init_call(&call, vm.frames.last().map(|f| f.flags));
+    if vm.exception.is_some() {
+        return Zval::Null;
+    }
     // `invoke_call` wraps by-ref parameters and warns
     vm.invoke_call(call, rest).unwrap_or(Zval::Null)
 }
@@ -261,21 +271,64 @@ fn call_user_func_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Zval::Arr(a) = arg(args, 1) else {
         return Zval::Null;
     };
-    vm.call_value_named(&cb, &a).unwrap_or(Zval::Null)
+    let fi = vm.caller_frame_idx();
+    let Some(call) = vm.callable_to_call(fi, &cb, false) else {
+        return Zval::Null;
+    };
+    vm.nodiscard_at_init_call(&call, vm.frames.last().map(|f| f.flags));
+    if vm.exception.is_some() {
+        return Zval::Null;
+    }
+    vm.invoke_call_named(call, &a).unwrap_or(Zval::Null)
 }
 
 fn forward_static_call(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    // basic_functions.c:1536: the caller must be inside a class scope
-    let caller_scope = vm.frames[vm.caller_frame_idx()].scope.is_some();
-    if vm.this().is_none() && !caller_scope {
+    // basic_functions.c:1554: the caller must be inside a class scope
+    let fi = vm.caller_frame_idx();
+    if vm.frames[fi].scope.is_none() {
         vm.plain_error("Cannot call forward_static_call() when no class scope is active");
         return Zval::Null;
     }
-    call_user_func(vm, args)
+    let cb = arg(args, 0);
+    let rest: Vec<Zval> = args[1..].iter().map(|v| v.deref()).collect();
+    let Some(mut call) = vm.callable_to_call(fi, &cb, false) else {
+        return Zval::Null;
+    };
+    // "called_scope" of this function is the class the caller was called on:
+    // when it derives from the target's calling scope, late static binding
+    // keeps using it (basic_functions.c:1561)
+    if let Some(cs) = vm.frames[fi].called_scope.clone()
+        && call
+            .func
+            .scope
+            .map(|s| cs.instance_of(&crate::class::class_by_id(s)))
+            .unwrap_or(false)
+    {
+        call.called_scope = Some(cs);
+    }
+    vm.invoke_call(call, rest).unwrap_or(Zval::Null)
 }
 
 fn forward_static_call_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    call_user_func_array(vm, args)
+    // the array form applies the same called-scope rule as the variadic one
+    let cb = arg(args, 0);
+    let Zval::Arr(params) = arg(args, 1) else {
+        return Zval::Null;
+    };
+    let fi = vm.caller_frame_idx();
+    let Some(mut call) = vm.callable_to_call(fi, &cb, false) else {
+        return Zval::Null;
+    };
+    if let Some(cs) = vm.frames[fi].called_scope.clone()
+        && call
+            .func
+            .scope
+            .map(|s| cs.instance_of(&crate::class::class_by_id(s)))
+            .unwrap_or(false)
+    {
+        call.called_scope = Some(cs);
+    }
+    vm.invoke_call_named(call, &params).unwrap_or(Zval::Null)
 }
 
 fn get_defined_functions(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
@@ -747,15 +800,18 @@ fn gen_throw(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn gen_get_return(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let g = gen_this(vm);
+    // getReturn() starts the generator (zend_generators.c:1090)
+    vm.gen_ensure_initialized(&g);
+    if vm.exception.is_some() {
+        return Zval::Null;
+    }
     match Vm::gen_retval(&g) {
         Some(v) => v,
         None => {
-            let msg = if Vm::gen_state(&g) == GenState::Finished {
-                "Cannot get return value of a generator that hasn't returned"
-            } else {
-                "Cannot get return value of a generator that hasn't returned"
-            };
-            vm.throw_error("Exception", msg);
+            vm.throw_error(
+                "Exception",
+                "Cannot get return value of a generator that hasn't returned",
+            );
             Zval::Null
         }
     }

@@ -415,6 +415,47 @@ pub enum CompileFail {
     Thrown,
 }
 
+/// `scheme://`: Zend's `isalnum|+|-|.` run, at least two characters, then "://".
+fn has_proto(s: &[u8]) -> bool {
+    let mut p = 0;
+    while p < s.len() && (s[p].is_ascii_alphanumeric() || matches!(s[p], b'+' | b'-' | b'.')) {
+        p += 1;
+    }
+    p > 1 && s.get(p) == Some(&b':') && s.get(p + 1) == Some(&b'/') && s.get(p + 2) == Some(&b'/')
+}
+
+/// Split an include_path on ':' while skipping a `scheme://` prefix, the way
+/// `php_resolve_path` scans one entry at a time (fopen_wrappers.c:550).
+fn split_include_path(path: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < path.len() {
+        // skip the scheme prefix so its ':' is not a separator
+        let mut p = i;
+        while p < path.len()
+            && (path[p].is_ascii_alphanumeric() || matches!(path[p], b'+' | b'-' | b'.'))
+        {
+            p += 1;
+        }
+        if p > i + 1
+            && path.get(p) == Some(&b':')
+            && path.get(p + 1) == Some(&b'/')
+            && path.get(p + 2) == Some(&b'/')
+        {
+            i = p + 3;
+            continue;
+        }
+        if path[i] == b':' {
+            out.push(&path[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    out.push(&path[start..]);
+    out
+}
+
 impl Vm {
     /// Parse + compile `src`; declares hoisted functions/classes. Errors
     /// are reported as fatal errors (or returned for eval).
@@ -579,14 +620,25 @@ impl Vm {
         }
     }
 
+    /// `php_resolve_path`: include_path entries are probed with
+    /// `php_stream_stat_path_ex`, so a user wrapper's `url_stat` runs for a
+    /// `scheme://` entry and its exception aborts the search.
     pub(crate) fn resolve_include_path(
-        &self,
+        &mut self,
         fi: usize,
         path: &[u8],
     ) -> Option<std::path::PathBuf> {
         use std::os::unix::ffi::OsStrExt;
         let p = std::ffi::OsStr::from_bytes(path);
         let pb = std::path::Path::new(p);
+        if has_proto(path) && !path.starts_with(b"file://") {
+            // a wrapper URL is used as-is when its own stat succeeds
+            return if self.url_stat_ok(path, fi) {
+                Some(std::path::PathBuf::from(p))
+            } else {
+                None
+            };
+        }
         if pb.is_absolute() {
             return if pb.is_file() {
                 Some(pb.to_path_buf())
@@ -599,9 +651,26 @@ impl Vm {
             let c = cwd.join(pb);
             return if c.is_file() { Some(c) } else { None };
         }
-        // include_path, then the calling script's directory
-        for dir in self.include_path.split(|&c| c == b':') {
+        // include_path, then the calling script's directory. The separator is
+        // the first ':' *after* a scheme prefix, so "scheme://host:scheme://x"
+        // splits into wrapper URLs, not into pieces of a scheme
+        let include_path = self.include_path.clone();
+        for dir in split_include_path(&include_path) {
             if dir.is_empty() {
+                continue;
+            }
+            if has_proto(dir) {
+                let mut full = dir.to_vec();
+                if !full.ends_with(b"/") {
+                    full.push(b'/');
+                }
+                full.extend_from_slice(path);
+                if self.url_stat_ok(&full, fi) {
+                    return Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&full)));
+                }
+                if self.exception.is_some() {
+                    return None;
+                }
                 continue;
             }
             let d = std::path::Path::new(std::ffi::OsStr::from_bytes(dir));
@@ -632,6 +701,28 @@ impl Vm {
         None
     }
 
+    /// `php_stream_stat_path_ex(url, STREAM_URL_STAT_QUIET, ...) != FAILURE`:
+    /// a user wrapper's `url_stat` decides, the plain-files wrapper stats the
+    /// path, and anything else cannot be stated.
+    fn url_stat_ok(&mut self, url: &[u8], _fi: usize) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        let Some(class) = crate::builtins::streams::user_wrapper_class(self, url) else {
+            if url.len() >= 7 && url[..7].eq_ignore_ascii_case(b"phar://") {
+                return crate::builtins::phar::stream::stat_url(self, url).is_some();
+            }
+            if crate::builtins::streams::path_scheme(url).is_some_and(|s| s != b"file") {
+                return false;
+            }
+            let c = std::path::Path::new(std::ffi::OsStr::from_bytes(url));
+            return std::fs::metadata(c).is_ok();
+        };
+        let ctx = None;
+        let Some(mut us) = crate::builtins::userstream::new_wrapper(self, &class, &ctx) else {
+            return false;
+        };
+        us.url_stat(self, url, 2).is_some()
+    }
+
     pub(crate) fn op_include_or_eval(&mut self, fi: usize, op: &Op) {
         let v = self.rd(fi, op.op1);
         let Some(arg) = self.to_zstr(&v) else { return };
@@ -656,7 +747,23 @@ impl Vm {
                 ));
                 return;
             }
-            let resolved = self.resolve_include_path(fi, &arg);
+            // a wrapper URL is opened through the wrapper directly: its own
+            // opener logs the diagnostics, and include_path only searches
+            // plain paths (php_resolve_path stats a URL first, then falls
+            // through to the wrapper)
+            let wrapper_url = crate::builtins::streams::path_scheme(&arg)
+                .is_some_and(|s| !s.eq_ignore_ascii_case(b"file"));
+            let resolved = if wrapper_url {
+                Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&arg)))
+            } else {
+                self.resolve_include_path(fi, &arg)
+            };
+            // `php_stream_display_wrapper_errors` reports nothing when the
+            // lookup already threw (a wrapper's url_stat, say): the exception
+            // is what the caller sees
+            if self.exception.is_some() {
+                return;
+            }
             let path = match resolved {
                 Some(p) => p,
                 None => {
@@ -691,21 +798,33 @@ impl Vm {
                     return;
                 }
             };
-            let canon = std::fs::canonicalize(&path).unwrap_or(path.clone());
+            // a wrapper URL names itself; only a plain path has a realpath
+            let path_bytes = path.as_os_str().as_bytes();
+            let is_url = crate::builtins::streams::path_scheme(path_bytes)
+                .is_some_and(|s| !s.eq_ignore_ascii_case(b"file"));
+            let canon = if is_url {
+                path.clone()
+            } else {
+                std::fs::canonicalize(&path).unwrap_or(path.clone())
+            };
             use std::os::unix::ffi::OsStrExt;
             let canon_z = ZStr::from_slice(canon.as_os_str().as_bytes());
             if (kind == 2 || kind == 4) && self.included.contains(&canon_z) {
                 self.set(fi, op.result, Zval::Bool(true));
                 return;
             }
-            let src = match std::fs::read(&path) {
-                Ok(s) => {
+            let src = match if is_url {
+                // through the wrapper: phar:// hands back the entry
+                crate::builtins::streams::open_for_read(self, path_bytes, fname_str)
+            } else {
+                std::fs::read(&path).ok().inspect(|_| {
                     // zend_stream_open registers a stream the include then
                     // drops: its id stays spent (zend_list.c:36)
                     crate::resource::burn_resource_id(self);
-                    s
-                }
-                Err(_) => {
+                })
+            } {
+                Some(s) => s,
+                None => {
                     self.set(fi, op.result, Zval::Bool(false));
                     return;
                 }

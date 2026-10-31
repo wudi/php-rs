@@ -298,7 +298,8 @@ foreach ($globals as $name) {
         $skipped[] = ['', $name, 'type'];
         continue;
     }
-    $emit["g\0$name"] = "    (\"$name\", $v),\n";
+    // a namespaced name (`Dom\INDEX_SIZE_ERR`) keeps its backslash
+    $emit["g\0$name"] = "    (\"" . addslashes($name) . "\", $v),\n";
 }
 foreach ($classes as $full) {
     [$cls, $name] = explode('::', $full, 2);
@@ -308,7 +309,7 @@ foreach ($classes as $full) {
         continue;
     }
     $lc = addslashes(strtolower($cls));
-    $emit["c\0$lc\0$name"] = "    (\"$lc\", \"$name\", $v),\n";
+    $emit["c\0$lc\0$name"] = "    (\"$lc\", \"" . addslashes($name) . "\", $v),\n";
 }
 ksort($emit, SORT_STRING);
 $global_out = '';

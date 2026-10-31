@@ -1280,6 +1280,15 @@ impl Vm {
             } else if matches!(b, Null | Undef | Bool(false)) {
                 return 1;
             }
+            // an array keeps its type through the conversion, and the retry
+            // orders it after every scalar (zend_operators.c:2442); recursing
+            // here would compare the same pair again
+            if matches!(a, Arr(_)) {
+                return 1;
+            }
+            if matches!(b, Arr(_)) {
+                return -1;
+            }
             let x = convert_scalar_to_number_silent(a);
             let y = convert_scalar_to_number_silent(b);
             return self.compare(&x, &y);

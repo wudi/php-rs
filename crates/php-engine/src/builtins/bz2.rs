@@ -509,6 +509,61 @@ fn bzcompress(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::from(dest))
 }
 
+/// `bzip2.decompress` / `bzip2.compress` as ext/phar's entry payloads use
+/// them: a raw bzip2 stream, no PHP-facing warnings.
+pub fn bzip_bytes(data: &[u8]) -> Vec<u8> {
+    let chunk_len = data.len() + data.len() / 100 + 600;
+    let mut dest = vec![0u8; chunk_len];
+    let mut dest_len = chunk_len as c_uint;
+    let error = unsafe {
+        BZ2_bzBuffToBuffCompress(
+            dest.as_mut_ptr() as *mut c_char,
+            &mut dest_len,
+            data.as_ptr() as *mut c_char,
+            data.len() as c_uint,
+            DEFAULT_BLOCKSIZE as c_int,
+            0,
+            DEFAULT_WORKFACTOR as c_int,
+        )
+    };
+    if error != BZ_OK {
+        return Vec::new();
+    }
+    dest.truncate(dest_len as usize);
+    dest
+}
+
+pub fn bunzip_bytes(data: &[u8]) -> Option<Vec<u8>> {
+    let src_len = data.len();
+    let mut bzs: bz_stream = unsafe { std::mem::zeroed() };
+    if unsafe { BZ2_bzDecompressInit(&mut bzs, 0, 0) } != BZ_OK {
+        return None;
+    }
+    bzs.next_in = data.as_ptr() as *mut c_char;
+    bzs.avail_in = src_len as c_uint;
+    let mut dest = vec![0u8; src_len * 2 + 1];
+    bzs.next_out = dest.as_mut_ptr() as *mut c_char;
+    bzs.avail_out = (src_len * 2) as c_uint;
+    let error = loop {
+        let e = unsafe { BZ2_bzDecompress(&mut bzs) };
+        if e != BZ_OK || bzs.avail_in == 0 {
+            break e;
+        }
+        let size = total_out(&bzs);
+        bzs.avail_out = src_len as c_uint;
+        dest.resize(size + src_len + 1, 0);
+        bzs.next_out = unsafe { dest.as_mut_ptr().add(size) } as *mut c_char;
+    };
+    let ok = error == BZ_STREAM_END || error == BZ_OK;
+    let size = total_out(&bzs);
+    unsafe { BZ2_bzDecompressEnd(&mut bzs) };
+    if !ok {
+        return None;
+    }
+    dest.truncate(size);
+    Some(dest)
+}
+
 fn bzdecompress(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let source = vm.zval_to_bytes_silent(&arg(args, 0));
     let small = has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1));

@@ -375,20 +375,37 @@ pub fn register(vm: &mut Vm) {
         ("PHP_SHLIB_SUFFIX", "so"),
         ("PHP_SAPI", vm.sapi_name),
         ("PHP_BINARY", php_binary()),
-        ("DEFAULT_INCLUDE_PATH", ".:/usr/share/php"),
-        ("PEAR_INSTALL_DIR", "/usr/share/php"),
-        ("PEAR_EXTENSION_DIR", "/usr/lib/php/20250925"),
-        ("PHP_EXTENSION_DIR", "/usr/lib/php/20250925"),
-        ("PHP_PREFIX", "/usr"),
-        ("PHP_BINDIR", "/usr/bin"),
-        ("PHP_LIBDIR", "/usr/lib/php"),
-        ("PHP_DATADIR", "/usr/share/php"),
-        ("PHP_SYSCONFDIR", "/etc"),
-        ("PHP_LOCALSTATEDIR", "/var"),
-        ("PHP_CONFIG_FILE_PATH", "/etc/php/8.5/cli"),
-        ("PHP_CONFIG_FILE_SCAN_DIR", "/etc/php/8.5/cli/conf.d"),
-        ("PHP_MANDIR", "/usr/share/man"),
-        ("PHP_BUILD_DATE", "Sep 24 2026 14:40:52"),
+        // the install paths of the reference build; phpinfo's CONFIGURE_COMMAND
+        // records the same --prefix/--localstatedir/--sysconfdir/--with-pear
+        (
+            "DEFAULT_INCLUDE_PATH",
+            ".:/opt/homebrew/Cellar/php/8.5.11/share/php/pear",
+        ),
+        (
+            "PEAR_INSTALL_DIR",
+            "/opt/homebrew/Cellar/php/8.5.11/share/php/pear",
+        ),
+        (
+            "PEAR_EXTENSION_DIR",
+            "/opt/homebrew/Cellar/php/8.5.11/lib/php/20250925",
+        ),
+        (
+            "PHP_EXTENSION_DIR",
+            "/opt/homebrew/Cellar/php/8.5.11/lib/php/20250925",
+        ),
+        ("PHP_PREFIX", "/opt/homebrew/Cellar/php/8.5.11"),
+        ("PHP_BINDIR", "/opt/homebrew/Cellar/php/8.5.11/bin"),
+        ("PHP_LIBDIR", "/opt/homebrew/Cellar/php/8.5.11/lib/php"),
+        ("PHP_DATADIR", "/opt/homebrew/Cellar/php/8.5.11/share/php"),
+        ("PHP_SYSCONFDIR", "/opt/homebrew/etc/php/8.5"),
+        ("PHP_LOCALSTATEDIR", "/opt/homebrew/var"),
+        ("PHP_CONFIG_FILE_PATH", "/opt/homebrew/etc/php/8.5"),
+        (
+            "PHP_CONFIG_FILE_SCAN_DIR",
+            "/opt/homebrew/etc/php/8.5/conf.d",
+        ),
+        ("PHP_MANDIR", "/opt/homebrew/Cellar/php/8.5.11/share/man"),
+        ("PHP_BUILD_DATE", "Sep 22 2026 13:32:06"),
         // PCRE_* is live-queried from the linked pcre2 in pcre::register, which
         // runs after this table (constants are first-wins)
         ("ICONV_IMPL", "libiconv"),
@@ -483,6 +500,11 @@ fn defined(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         };
         // `zend_get_constant_ex` with ZEND_FETCH_CLASS_SILENT: inaccessible
         // constants are reported as undefined, not an error
+        // a trait constant is never fetched directly, even silently
+        // (`defined('T::C')` is false)
+        if ce.flags & crate::class::cflags::TRAIT != 0 {
+            return Zval::Bool(false);
+        }
         if c.flags & (crate::func::acc::PRIVATE | crate::func::acc::PROTECTED) != 0 {
             let fi = vm.caller_frame_idx();
             let scope = vm.scope_of(fi);
@@ -531,33 +553,46 @@ fn constant(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 fn get_defined_constants(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let categorize = has_arg(a, 0) && crate::vm::ops::truthy(&arg(a, 0));
     let mut all = crate::array::ZArray::new();
-    let mut core = crate::array::ZArray::new();
     let mut user = crate::array::ZArray::new();
-    let mut session = crate::array::ZArray::new();
-    let mut pcntl = crate::array::ZArray::new();
+    // zend_constant.module_number: an internal constant belongs to the module
+    // that registered it, which for ours is the stub file's module. The
+    // categories come out in registration order, "Core" first.
+    let mut modules: Vec<(&'static str, crate::array::ZArray)> =
+        vec![("Core", crate::array::ZArray::new())];
     for k in &vm.constant_order {
         if let Some(c) = vm.constants.get(k) {
             all.set(crate::array::Key::Str(k.clone()), c.value.clone());
             if !c.internal {
                 user.set(crate::array::Key::Str(k.clone()), c.value.clone());
-            } else if k.as_bytes() == b"SID" {
-                // zend_constant.module_number: SID belongs to ext/session, not Core
-                session.set(crate::array::Key::Str(k.clone()), c.value.clone());
-            } else if super::stubs::const_module(k.as_bytes()) == Some("pcntl") {
-                pcntl.set(crate::array::Key::Str(k.clone()), c.value.clone());
+                continue;
+            }
+            // SID is registered by ext/session even though its stub is Core's
+            let module = if k.as_bytes() == b"SID" {
+                "session"
             } else {
-                core.set(crate::array::Key::Str(k.clone()), c.value.clone());
+                super::stubs::const_module(k.as_bytes()).unwrap_or("Core")
+            };
+            match modules.iter_mut().find(|(m, _)| *m == module) {
+                Some((_, arr)) => {
+                    arr.set(crate::array::Key::Str(k.clone()), c.value.clone());
+                }
+                None => {
+                    let mut arr = crate::array::ZArray::new();
+                    arr.set(crate::array::Key::Str(k.clone()), c.value.clone());
+                    modules.push((module, arr));
+                }
             }
         }
     }
     if categorize {
         let mut out = crate::array::ZArray::new();
-        out.set(crate::array::Key::from("Core"), Zval::arr(core));
-        if !session.is_empty() {
-            out.set(crate::array::Key::from("session"), Zval::arr(session));
-        }
-        if !pcntl.is_empty() {
-            out.set(crate::array::Key::from("pcntl"), Zval::arr(pcntl));
+        // a module with no constants is left out (zend_hash_copy over the
+        // module registry skips an empty table)
+        for (m, arr) in modules {
+            if m != "Core" && arr.is_empty() {
+                continue;
+            }
+            out.set(crate::array::Key::from(m), Zval::arr(arr));
         }
         if !user.is_empty() {
             out.set(crate::array::Key::from("user"), Zval::arr(user));

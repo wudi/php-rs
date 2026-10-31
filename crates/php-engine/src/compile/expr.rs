@@ -349,8 +349,16 @@ impl<'e> Compiler<'e> {
                 if !discard {
                     return err("(void) can only be used as a standalone statement", line);
                 }
-                let v = self.compile_expr_ex(a, true)?;
-                self.free_result(v);
+                // the inner expression keeps its result (RETURN_VALUE_USED), so
+                // a #[\NoDiscard] call is not reported; the value is freed by an
+                // explicit FREE carrying ZEND_FREE_VOID_CAST
+                // (zend_compile.c:5771)
+                let v = self.compile_expr(a)?;
+                if matches!(v, Operand::Tmp(_) | Operand::Path) {
+                    self.emit_ext(Opcode::Free, v, Operand::Unused, Operand::Unused, 4);
+                } else {
+                    self.free_result(v);
+                }
                 Ok(Operand::Unused)
             }
             ExprKind::Silence(a) => {
@@ -1146,8 +1154,13 @@ impl<'e> Compiler<'e> {
     }
 
     pub(crate) fn check_class_scope(&self, which: &str, line: u32) -> CResult<()> {
-        // inside a closure/function in a class, or a class body
-        if self.class_ctx.is_empty() {
+        // inside a closure/function in a class, or a class body; an attribute
+        // list of the class being declared has its scope too
+        let class_ctx = match &self.attr_scope {
+            Some(c) => std::slice::from_ref(c),
+            None => self.class_ctx.as_slice(),
+        };
+        if class_ctx.is_empty() {
             let in_closure = self
                 .fns
                 .iter()
@@ -1159,7 +1172,7 @@ impl<'e> Compiler<'e> {
                 );
             }
         } else if which == "parent" {
-            if let Some(c) = self.class_ctx.last() {
+            if let Some(c) = class_ctx.last() {
                 if !c.has_parent
                     && !c.is_trait
                     && !matches!(self.cur_kind(), FnKind::Closure | FnKind::Arrow)
@@ -2218,7 +2231,8 @@ impl<'e> Compiler<'e> {
                     return Ok(None);
                 };
                 let target = name.to_ascii_lowercase();
-                if !self.env.function_exists(&target) {
+                // CG(function_table) already holds the hoisted declarations
+                if !self.env.function_exists(&target) && !self.declared_fns.contains(&target) {
                     return Ok(None);
                 }
                 if spread && (args.len() != 2 || args[1].unpack || args[1].name.is_some()) {

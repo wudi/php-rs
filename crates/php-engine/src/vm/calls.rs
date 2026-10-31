@@ -76,6 +76,10 @@ impl Vm {
             }
             o => {
                 let v = self.rd(fi, o);
+                // the operand read may have run a throwing error handler
+                if self.exception.is_some() {
+                    return None;
+                }
                 match v {
                     Zval::Obj(ob) => Some(ob.ce().clone()),
                     Zval::Str(s) => self.lookup_class_or_error(&s),
@@ -146,6 +150,11 @@ impl Vm {
 
     pub(crate) fn op_init_dynamic_call(&mut self, fi: usize, op: &Op) {
         let v = self.rd(fi, op.op2);
+        // ZEND_INIT_DYNAMIC_CALL checks EG(exception) right after resolving an
+        // undefined CV: a throwing __get/error handler wins over "not callable"
+        if self.exception.is_some() {
+            return;
+        }
         if let Some(mut call) = self.callable_to_call(fi, &v, true) {
             // ZEND_INIT_DYNAMIC_CALL: every kind, not only a plain name
             call.dynamic = true;
@@ -312,7 +321,9 @@ impl Vm {
         match self.find_method(&ce, name, scope.as_ref()) {
             MethodLookup::Found(f) => {
                 let mut c = Call::new(f.clone());
-                if !f.is_static() {
+                // XMLReader::open()/XML() get a non-static override
+                // (`xmlreader_get_method`), so `$reader->open()` reloads in place
+                if !f.is_static() || crate::builtins::xmlreader::wants_this(&f) {
                     c.this = Some(o.clone());
                 }
                 c.called_scope = Some(ce);
@@ -416,6 +427,11 @@ impl Vm {
                 if let Some(c) = self.magic_static_call(ce, name, this.as_ref()) {
                     return Some(c);
                 }
+                // a throwing deprecation inside the fallback ends the lookup
+                // (`zend_std_get_static_method` returns NULL, handler raises)
+                if self.exception.is_some() {
+                    return None;
+                }
                 let mut m = b"Call to undefined method ".to_vec();
                 m.extend_from_slice(&ce.name);
                 m.extend_from_slice(b"::");
@@ -425,6 +441,21 @@ impl Vm {
                 return None;
             }
         };
+        // `zend_std_get_static_method` (zend_object_handlers.c:2070) runs this
+        // check on whichever fbc it found, so the message names the trait's
+        // own method; a throwing error handler aborts the call
+        if ce.is_trait() {
+            self.deprecated(format!(
+                "Calling static trait method {}::{} is deprecated, it should only be called on a class using the trait",
+                f.scope
+                    .map(|s| crate::class::class_by_id(s).name.to_string_lossy())
+                    .unwrap_or_else(|| ce.name.to_string_lossy()),
+                f.name.to_string_lossy()
+            ));
+            if self.exception.is_some() {
+                return None;
+            }
+        }
         let mut c = Call::new(f.clone());
         if f.is_static() {
             c.called_scope = Some(ce.clone());
@@ -465,6 +496,19 @@ impl Vm {
             }
         }
         if let Some(cs) = ce.magic.callstatic.clone() {
+            // the check that names the trait runs on whatever fbc the fallback
+            // returns, so `Foo::bar()` through a trait's `__callStatic` still
+            // reports Foo::bar (zend_object_handlers.c:2070)
+            if ce.is_trait() {
+                self.deprecated(format!(
+                    "Calling static trait method {}::{} is deprecated, it should only be called on a class using the trait",
+                    ce.name.to_string_lossy(),
+                    String::from_utf8_lossy(name)
+                ));
+                if self.exception.is_some() {
+                    return None;
+                }
+            }
             let mut c = Call::new(cs);
             c.called_scope = Some(ce.clone());
             c.magic_name = Some(ZStr::from_slice(name));
@@ -481,6 +525,12 @@ impl Vm {
             },
             o => self.rd(fi, o),
         };
+        // ZEND_INIT_METHOD_CALL re-checks EG(exception) after reading an
+        // undefined CV: a throwing error handler wins over the null-deref
+        // message ("Undefined variable $foo", not "on null")
+        if self.exception.is_some() {
+            return;
+        }
         let n = self.rd(fi, op.op2);
         let Zval::Str(name) = n else {
             self.plain_error("Method name must be a string");
@@ -514,11 +564,23 @@ impl Vm {
             return;
         };
         let n = self.rd(fi, op.op2);
+        // ZEND_INIT_STATIC_METHOD_CALL checks EG(exception) after reading the
+        // method name (an undefined CV whose error handler threw wins)
+        if self.exception.is_some() {
+            return;
+        }
         let Zval::Str(name) = n else {
             self.plain_error("Method name must be a string");
             return;
         };
-        let Some(mut c) = self.static_call_for(fi, &ce, &name, None) else {
+        let looked_up = self.static_call_for(fi, &ce, &name, None);
+        // `zend_std_get_static_method` hands back NULL after a throwing
+        // deprecation, and INIT_STATIC_METHOD_CALL then stops without a
+        // second "undefined method" error
+        if self.exception.is_some() {
+            return;
+        }
+        let Some(mut c) = looked_up else {
             return;
         };
         // parent::/self::/static:: forward the late static binding scope
@@ -995,6 +1057,9 @@ impl Vm {
         unused: bool,
         nested: bool,
     ) -> Option<Zval> {
+        // the __call/__callStatic trampoline's function_name is the requested
+        // method (zend_std_get_method), which the diagnostics report
+        let magic_name = call.magic_name.clone();
         if let Some(name) = call.magic_name.take() {
             // __call / __callStatic trampoline
             let mut arr = ZArray::from_list(
@@ -1012,7 +1077,7 @@ impl Vm {
         }
         let func = call.func.clone();
         if func.flags & (acc::DEPRECATED | acc::NODISCARD) != 0 {
-            self.function_attribute_diagnostics(&func, unused);
+            self.function_attribute_diagnostics(&func, unused, magic_name.as_ref());
             if self.exception.is_some() {
                 return None;
             }
@@ -1132,6 +1197,16 @@ impl Vm {
                 // Coerce in place: a trace only reads the args after ZPP fails,
                 // and that path has already replaced them with the coerced ones.
                 let named = self.frames[idx].named_extra.take();
+                // a deprecation php-src raises above its ZPP (IntlCalendar::set
+                // past 2 args) must come before the arity/type errors
+                crate::builtins::pre_zpp_deprecation(self, &func, self.frames[idx].args.len());
+                if self.exception.is_some() || self.bailout {
+                    if let Some(o) = self.frames.get(idx).and_then(|f| f.ctor_this.clone()) {
+                        self.release_failed_ctor(&o, fi);
+                    }
+                    self.frames.pop();
+                    return None;
+                }
                 let ok = self.prepare_builtin_args(&func, idx, named.as_deref(), strict);
                 self.frames[idx].named_extra = named;
                 if !ok {
@@ -1220,30 +1295,40 @@ impl Vm {
     }
 
     /// #[\Deprecated] and #[\NoDiscard] handling at call time.
-    fn function_attribute_diagnostics(&mut self, func: &Rc<Func>, unused: bool) {
+    pub(crate) fn function_attribute_diagnostics(
+        &mut self,
+        func: &Rc<Func>,
+        unused: bool,
+        magic_name: Option<&ZStr>,
+    ) {
+        // a callback runs without a caller (`zend_deprecated_function` reports
+        // "in Unknown on line 0" when the execute_data has no opline)
+        let bare = self.exc_handler_call
+            || self
+                .frames
+                .last()
+                .is_some_and(|f| f.flags & fflags::EXC_HANDLER != 0);
         if func.flags & acc::DEPRECATED != 0 {
             let (kind, name) = match func.scope {
-                Some(_) => ("Method", super::errors::func_display_name(func)),
+                Some(id) => (
+                    "Method",
+                    format!(
+                        "{}::{}",
+                        crate::class::class_by_id(id).name.c_str(),
+                        magic_name
+                            .map(|n| n.to_string_lossy())
+                            .unwrap_or_else(|| func.name.to_string_lossy())
+                    ),
+                ),
                 None => ("Function", func.name.to_string_lossy()),
             };
-            let attr = func
-                .attrs
-                .iter()
-                .find(|a| a.name.eq_ignore_ascii_case(b"Deprecated"));
-            let mut since = String::new();
-            let mut message = String::new();
-            if let Some(a) = attr {
-                for (i, (n, v)) in a.args.iter().enumerate() {
-                    let val = self.eval_const_expr(v, None, None).unwrap_or(Zval::Null);
-                    let s = String::from_utf8_lossy(&self.zval_to_bytes_silent(&val)).into_owned();
-                    let key = n.as_ref().map(|n| n.to_string_lossy());
-                    match (key.as_deref(), i) {
-                        (Some("message"), _) | (None, 0) => message = s,
-                        (Some("since"), _) | (None, 1) => since = s,
-                        _ => {}
-                    }
-                }
+            // the suffix goes through the Deprecated constructor
+            let scope = func.scope.map(crate::class::class_by_id);
+            let suffix = crate::vm::classes::deprecation_suffix(self, &func.attrs, scope.as_ref());
+            if self.exception.is_some() {
+                return;
             }
+            let (since, message) = suffix.unwrap_or_default();
             let mut msg = format!("{kind} {name}() is deprecated");
             if !since.is_empty() {
                 msg.push_str(&format!(" since {since}"));
@@ -1256,7 +1341,7 @@ impl Vm {
             } else {
                 super::E::DEPRECATED
             };
-            self.error(level, msg);
+            self.report_at(level, msg, bare);
         }
         if func.flags & acc::NODISCARD != 0 && unused {
             let attr = func
@@ -1265,14 +1350,29 @@ impl Vm {
                 .find(|a| a.name.eq_ignore_ascii_case(b"NoDiscard"));
             let mut message = String::new();
             if let Some(a) = attr {
-                if let Some((_, v)) = a.args.first() {
-                    let val = self.eval_const_expr(v, None, None).unwrap_or(Zval::Null);
-                    message =
-                        String::from_utf8_lossy(&self.zval_to_bytes_silent(&val)).into_owned();
+                let scope = func.scope.map(crate::class::class_by_id);
+                let o = crate::builtins::reflection::nodiscard_object(self, a, scope.as_ref());
+                if self.exception.is_some() {
+                    return;
+                }
+                if let Some(o) = o
+                    && let Some(p) = o.ce().props.get(b"message".as_slice())
+                    && let Some(Zval::Str(msg)) = o.props.borrow().get(p.slot as usize)
+                {
+                    message = msg.to_string_lossy();
                 }
             }
             let (kind, name) = match func.scope {
-                Some(_) => ("method", super::errors::func_display_name(func)),
+                Some(id) => (
+                    "method",
+                    format!(
+                        "{}::{}",
+                        crate::class::class_by_id(id).name.c_str(),
+                        magic_name
+                            .map(|n| n.to_string_lossy())
+                            .unwrap_or_else(|| func.name.to_string_lossy())
+                    ),
+                ),
                 None => ("function", func.name.to_string_lossy()),
             };
             let mut msg = format!(
@@ -1286,6 +1386,31 @@ impl Vm {
             } else {
                 super::E::WARNING
             };
+            self.report_at(level, msg, bare);
+        }
+    }
+
+    /// `ZEND_INIT_USER_CALL` reports the resolved function's #\NoDiscard when
+    /// the caller discards the result (`builtin_flags` is the running
+    /// call_user_func frame, which records exactly that). Only a literal
+    /// callee name compiles to that opcode; a dynamic call skips the check.
+    pub(crate) fn nodiscard_at_init_call(&mut self, call: &Call, builtin_flags: Option<u32>) {
+        let Some(flags) = builtin_flags else { return };
+        if flags & fflags::RESULT_UNUSED == 0 || flags & fflags::DYNAMIC != 0 {
+            return;
+        }
+        let func = call.func.clone();
+        if func.flags & acc::NODISCARD != 0 {
+            self.function_attribute_diagnostics(&func, true, None);
+        }
+    }
+
+    /// A diagnostic from an internal callback has no caller location:
+    /// `php_error_docref` then reports "Unknown on line 0".
+    fn report_at(&mut self, level: i64, msg: String, bare: bool) {
+        if bare {
+            self.error_at(level, &msg, ZStr::from("Unknown"), 0);
+        } else {
             self.error(level, msg);
         }
     }
@@ -1317,6 +1442,7 @@ impl Vm {
         if func.flags & acc::USER_ARG_INFO == 0 && !own_zpp {
             if n < min_args {
                 let exact = !variadic && min_args == max_args;
+                crate::builtins::intl::zpp_failed(self, func);
                 self.throw_error(
                     "ArgumentCountError",
                     format!(
@@ -1330,6 +1456,7 @@ impl Vm {
             }
             if !variadic && n > max_args {
                 let exact = min_args == max_args;
+                crate::builtins::intl::zpp_failed(self, func);
                 self.throw_error(
                     "ArgumentCountError",
                     format!(
@@ -1729,9 +1856,10 @@ impl Vm {
                         "function"
                     }
                 ));
-            } else if !t.is_void() && !t.allows_null()
-                || (t.mask & crate::types::mask::NULL == 0 && !t.is_void())
-            {
+            // VERIFY_RETURN_TYPE is not emitted for void functions, so any
+            // other implicit return is an error -- nullable and mixed included,
+            // since "none returned" is not null (zend_execute.c:1501)
+            } else if !t.is_void() {
                 self.type_error(format!(
                     "{}(): Return value must be of type {}, none returned",
                     super::errors::func_display_name(&func),
@@ -2069,17 +2197,20 @@ impl Vm {
             _ => return self.find_class(name),
         };
         let scope = scope?;
-        if !suppress {
+        // the deprecation is only reported once the name resolves
+        // (zend_is_callable_check_class checks "parent" first)
+        let resolved = match what {
+            "self" => Some(scope),
+            "parent" => scope.parent.clone(),
+            _ => self.frames[fi].called_scope.clone().or(Some(scope)),
+        };
+        if !suppress && resolved.is_some() {
             self.error(
                 crate::vm::E::DEPRECATED,
                 format!("Use of \"{what}\" in callables is deprecated"),
             );
         }
-        match what {
-            "self" => Some(scope),
-            "parent" => scope.parent.clone(),
-            _ => self.frames[fi].called_scope.clone().or(Some(scope)),
-        }
+        resolved
     }
 
     /// `[$obj, "Parent::method"]`: the member names its own class, which the
@@ -2146,8 +2277,12 @@ impl Vm {
                 }
             }
             None => match obj {
+                // the object handlers answer before `__call` does
+                // (`fcc->object->handlers->get_method`, zend_API.c:4013)
                 Some(o) => {
-                    crate::builtins::spl_iterators::forward(self, o, m).is_some()
+                    crate::builtins::classes::get_method_hook(self, o, &ZStr::from_slice(m))
+                        .is_some()
+                        || crate::builtins::spl_iterators::forward(self, o, m).is_some()
                         || ce.magic.call.is_some()
                 }
                 None => ce.magic.callstatic.is_some(),
@@ -2194,6 +2329,14 @@ pub fn callable_name(v: &Zval) -> ZStr {
             }
         }
         Zval::Obj(o) => {
+            // `zend_get_callable_name_ex`: a closure names its own function
+            // (the `{closure:...}` display name), anything else its __invoke
+            // (zend_API.c:4135)
+            if o.ce().lcname.as_bytes() == b"closure"
+                && let Some(n) = Vm::closure_func_name(o)
+            {
+                return n;
+            }
             let mut s = o.class_name().to_vec();
             s.extend_from_slice(b"::__invoke");
             ZStr::new(s)

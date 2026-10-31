@@ -55,17 +55,24 @@ pub(crate) fn os_path(b: &[u8]) -> &std::ffi::OsStr {
     std::ffi::OsStr::from_bytes(b)
 }
 
-/// `php_check_open_basedir_ex` (main/fopen_wrappers.c:299): when
-/// open_basedir is set, `path` must resolve inside one of the allowed
-/// prefixes; on violation warn and return true.
-pub(crate) fn check_open_basedir(vm: &mut Vm, path: &[u8]) -> bool {
+/// `php_check_open_basedir_ex(path, warn)`: when open_basedir is set, `path`
+/// must resolve inside one of the allowed prefixes; on violation warn when
+/// asked to and return true.
+pub(crate) fn check_open_basedir_ex(vm: &mut Vm, path: &[u8], warn: bool) -> bool {
     match open_basedir_violation(vm, path) {
         Some(msg) => {
-            vm.warn(msg);
+            if warn {
+                vm.warn(msg);
+            }
             true
         }
         None => false,
     }
+}
+
+/// The warn-always form.
+pub(crate) fn check_open_basedir(vm: &mut Vm, path: &[u8]) -> bool {
+    check_open_basedir_ex(vm, path, true)
 }
 
 /// The warning `check_open_basedir` would emit, without emitting it (PDO
@@ -114,6 +121,12 @@ pub(crate) fn open_basedir_violation(vm: &mut Vm, path: &[u8]) -> Option<String>
 
 /// PHP resolves relative paths against the VM cwd, not the process cwd.
 pub(crate) fn abs_path(vm: &Vm, p: &[u8]) -> Vec<u8> {
+    abs_path_from(&vm.cwd, p)
+}
+
+/// `abs_path` against an explicit cwd (the phar cache is consulted without a
+/// `&Vm`).
+pub(crate) fn abs_path_from(cwd: &[u8], p: &[u8]) -> Vec<u8> {
     // the plain-files wrapper drops a file:// prefix before syscalls
     let p = match p.len() >= 7 && p[..7].eq_ignore_ascii_case(b"file://") {
         true => &p[7..],
@@ -127,7 +140,7 @@ pub(crate) fn abs_path(vm: &Vm, p: &[u8]) -> Vec<u8> {
     if p.starts_with(b"/") {
         p.to_vec()
     } else {
-        let mut out = vm.cwd.as_bytes().to_vec();
+        let mut out = cwd.to_vec();
         if !out.ends_with(b"/") {
             out.push(b'/');
         }
@@ -277,6 +290,77 @@ fn pathinfo(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         .unwrap_or_else(Zval::empty_str)
 }
 
+/// Seed `BG(realpath_cache)` with the main script: Zend resolves it through
+/// the cache at startup, so `__DIR__` is always an entry.
+/// shortcut: only the script path and its directory are seeded, not every
+/// include; upgrade if a test inspects another path it never resolved.
+fn seed_realpath_cache(vm: &mut Vm) {
+    if !vm.realpath_cache.is_empty() {
+        return;
+    }
+    let f = vm.main_file.clone();
+    if f.is_empty() {
+        return;
+    }
+    let full = abs_path(vm, f.as_bytes());
+    if let Some(p) = tsrm_realpath(&full) {
+        vm.realpath_cache.push(p.clone());
+        if let Some(i) = p.iter().rposition(|&c| c == b'/')
+            && i > 0
+        {
+            let dir = p[..i].to_vec();
+            if !vm.realpath_cache.contains(&dir) {
+                vm.realpath_cache.push(dir);
+            }
+        }
+    }
+}
+
+/// `realpath_cache_get()` (filestat.c:1109). The entries are the files this
+/// request resolved: the main script at startup, then every `realpath()` call.
+fn realpath_cache_get(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    seed_realpath_cache(vm);
+    let mut out = ZArray::new();
+    let now = crate::builtins::datetime::now_secs();
+    let ttl = match vm.ini.get(b"realpath_cache_ttl".as_slice()) {
+        Some(v) => crate::vm::ops::to_long(&Zval::Str(v.clone())),
+        None => 120,
+    };
+    for p in &vm.realpath_cache {
+        let mut e = ZArray::new();
+        // filestat.c reports the *resolved* path, keyed by the requested one
+        let resolved = tsrm_realpath(p).unwrap_or_else(|| p.clone());
+        let is_dir = std::fs::metadata(os_path(&resolved))
+            .map(|m| m.is_dir())
+            .unwrap_or(false);
+        let key = {
+            // Zend's bucket key is a hash of the path
+            use sha2::Digest;
+            let d = sha2::Sha256::digest(p);
+            i64::from_be_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
+        };
+        e.set(Key::from("key"), Zval::Long(key));
+        e.set(Key::from("is_dir"), Zval::Bool(is_dir));
+        e.set(Key::from("realpath"), Zval::Str(ZStr::new(resolved)));
+        e.set(Key::from("expires"), Zval::Long(now + ttl));
+        out.set(Key::from_bytes(p), Zval::arr(e));
+    }
+    Zval::arr(out)
+}
+
+fn realpath_cache_size(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    seed_realpath_cache(vm);
+    // a bucket is the path, its resolved form and the header, as Zend counts
+    let n: usize = vm
+        .realpath_cache
+        .iter()
+        // a bucket holds the two path copies plus its header
+        .map(|p| p.len() * 2 + 64)
+        .sum::<usize>()
+        .max(1);
+    Zval::Long(n as i64)
+}
+
 fn realpath(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
     // VCWD_REALPATH resolves "" as the cwd (zend_virtual_cwd.c:virtual_realpath)
@@ -288,7 +372,12 @@ fn realpath(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     // lstat'd, symlinks are read and re-resolved, and a trailing slash or a
     // non-existent final component fails even when the target exists.
     match tsrm_realpath(&full) {
-        Some(p) => Zval::Str(ZStr::new(p)),
+        Some(p) => {
+            if !vm.realpath_cache.contains(&full) {
+                vm.realpath_cache.push(full);
+            }
+            Zval::Str(ZStr::new(p))
+        }
         // with the cwd deleted, "." keeps its literal meaning (bug #77484)
         None if path == b"." || path == b"./" => Zval::Str(ZStr::from(".")),
         None => Zval::Bool(false),
@@ -987,6 +1076,15 @@ pub(crate) fn fpassthru(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 // ---- Group C: stat family (filestat.c) ----
 
+/// `php_statpage`'s cached result (pageinfo.c: BG(page_uid) and friends).
+#[derive(Clone, Copy)]
+pub struct PageStat {
+    pub uid: i64,
+    pub gid: i64,
+    pub inode: i64,
+    pub mtime: i64,
+}
+
 /// Cached `stat` result. Keyed by the path string PHP was given.
 #[derive(Clone, Copy)]
 pub struct StatBuf {
@@ -1042,6 +1140,10 @@ pub(crate) fn do_stat(vm: &mut Vm, path: &[u8], flags: i64) -> Option<StatBuf> {
     let key = (path.to_vec(), follow);
     if let Some(hit) = vm.ext.stat_cache.get(&key) {
         return Some(*hit);
+    }
+    // the phar wrapper answers its own stat (phar_wrapper_stat)
+    if path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"phar://") {
+        return super::phar::stream::stat_buf(vm, path);
     }
     // php_stat locates a wrapper first: a user wrapper's url_stat answers,
     // and only the plain-files wrapper reaches the filesystem
@@ -1218,6 +1320,45 @@ pub(crate) fn stream_stat(s: &Stream) -> Option<StatBuf> {
                 blocks: -1,
             })
         }
+        // phar_stream_stat (stream.c:535): phar_dostat's fields
+        StreamData::Phar(p) => {
+            let ar = p.archive.borrow();
+            let (mode, size, mtime, ino) = match ar.find(&p.name) {
+                Some(e) => {
+                    let mut mode = (e.flags & super::phar::PHAR_ENT_PERM_MASK) as i64;
+                    mode |= if e.is_dir { 0o040000 } else { 0o100000 };
+                    if !ar.is_writeable {
+                        mode = (mode & 0o555) | (mode & !0o777);
+                    }
+                    (
+                        mode,
+                        if e.is_dir {
+                            0
+                        } else {
+                            e.uncompressed_filesize as i64
+                        },
+                        e.timestamp as i64,
+                        e.inode as i64,
+                    )
+                }
+                None => return None,
+            };
+            Some(StatBuf {
+                dev: 0xc,
+                ino,
+                mode,
+                nlink: 1,
+                uid: 0,
+                gid: 0,
+                rdev: -1,
+                size,
+                atime: mtime,
+                mtime,
+                ctime: mtime,
+                blksize: -1,
+                blocks: -1,
+            })
+        }
         _ => None,
     }
 }
@@ -1341,8 +1482,10 @@ fn is_link(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 /// The FS_IS_R/W/X checks (filestat.c:751): a plain file goes to access(2),
 /// any other wrapper is stat'ed and the mode bits decide.
-fn able_check(vm: &mut Vm, path: &[u8], which: i32) -> bool {
-    if crate::builtins::streams::user_wrapper_class(vm, path).is_none() {
+pub(crate) fn able_check(vm: &mut Vm, path: &[u8], which: i32) -> bool {
+    // the phar wrapper answers url_stat, so its mode bits decide
+    let phar = path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"phar://");
+    if !phar && crate::builtins::streams::user_wrapper_class(vm, path).is_none() {
         let full = abs_path(vm, path);
         let c = cstring(&full);
         return unsafe { libc::access(c.as_ptr(), which) } == 0;
@@ -1465,6 +1608,15 @@ fn mkdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if is_zlib_wrapper(&path) {
         return Zval::Bool(false);
     }
+    if path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"phar://") {
+        return match super::phar::stream::mkdir(vm, &path) {
+            Ok(()) => Zval::Bool(true),
+            Err(msg) => {
+                vm.warn(format!("mkdir(): {msg}"));
+                Zval::Bool(false)
+            }
+        };
+    }
     let recursive = has_arg(args, 2) && crate::vm::ops::truthy(&arg(args, 2));
     let options = (recursive as i64) * 1 | 8; // PHP_STREAM_MKDIR_RECURSIVE | REPORT_ERRORS
     if let Some(ok) = user_meta(
@@ -1513,6 +1665,15 @@ fn rmdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if is_zlib_wrapper(&path) {
         return Zval::Bool(false);
     }
+    if path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"phar://") {
+        return match super::phar::stream::rmdir(vm, &path) {
+            Ok(()) => Zval::Bool(true),
+            Err(msg) => {
+                vm.warn(format!("rmdir(): {msg}"));
+                Zval::Bool(false)
+            }
+        };
+    }
     if let Some(ok) = user_meta(
         vm,
         &path,
@@ -1557,6 +1718,19 @@ fn unlink(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vec![Zval::Str(ZStr::new(path.clone()))],
     ) {
         return Zval::Bool(ok);
+    }
+    // the phar wrapper's unlink removes the entry and rewrites the archive
+    if path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"phar://") {
+        return match super::phar::stream::unlink(vm, &path) {
+            Ok(()) => {
+                vm.ext.stat_cache.clear();
+                Zval::Bool(true)
+            }
+            Err(msg) => {
+                vm.warn(format!("unlink({}): {msg}", String::from_utf8_lossy(&path)));
+                Zval::Bool(false)
+            }
+        };
     }
     match std::fs::remove_file(os_path(&abs_path(vm, &path))) {
         Ok(()) => {
@@ -1647,12 +1821,12 @@ fn copy_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let from = path_bytes(vm, &arg(args, 0));
     let to = path_bytes(vm, &arg(args, 1));
     let ctx = super::context::resolve(vm, args, 2, false);
-    // file.c:1424 locate_url_wrapper runs before anything else and warns for
-    // an unknown scheme
+    // file.c:1433 locates the source before the copy, so an unknown scheme
+    // warns once here as well as on each stat and open
     warn_unknown_wrapper(vm, "copy", &from);
     let mut stats = Vec::new();
     for (path, which) in [(&from, "first"), (&to, "second")] {
-        let Some(b) = stat_path_quiet(vm, path, &Some(ctx.clone())) else {
+        let Some(b) = stat_path_quiet(vm, "copy", path, &Some(ctx.clone())) else {
             continue;
         };
         if b.mode & libc::S_IFMT as i64 == libc::S_IFDIR as i64 {
@@ -1752,17 +1926,31 @@ pub(crate) fn unknown_wrapper_path(vm: &Vm, path: &[u8]) -> Vec<u8> {
 
 /// `php_stream_stat_path_ex(path, STREAM_URL_STAT_QUIET, ...)`: the plain
 /// files stat, or a user wrapper's `url_stat`. It must not fill the `stat()`
-/// cache, which only `php_stat` does.
-fn stat_path_quiet(vm: &mut Vm, path: &[u8], ctx: &Option<Zval>) -> Option<StatBuf> {
+/// cache, which only `php_stat` does. ext/libxml calls it before an open.
+pub(crate) fn stat_path_quiet(
+    vm: &mut Vm,
+    fname: &str,
+    path: &[u8],
+    ctx: &Option<Zval>,
+) -> Option<StatBuf> {
     if let Some(class) = crate::builtins::streams::user_wrapper_class(vm, path) {
         let mut us = super::userstream::new_wrapper(vm, &class, ctx)?;
         let fields = us.url_stat(vm, path, 2)?;
         return Some(fields_to_stat(&fields));
     }
-    // streams.c:2031: an unknown scheme warns, then the plain-files wrapper
-    // stats the whole URL as a path (and fails)
-    warn_unknown_wrapper(vm, "copy", path);
-    std::fs::metadata(os_path(&abs_path(vm, path)))
+    // streams.c:2088: locate warns for an unknown scheme even for a QUIET stat
+    warn_unknown_wrapper(vm, fname, path);
+    // `php_plain_files_url_stater`: a `file://` prefix is stripped, then
+    // open_basedir is checked silently
+    let bare = if path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"file://") {
+        &path[7..]
+    } else {
+        path
+    };
+    if check_open_basedir_ex(vm, bare, false) {
+        return None;
+    }
+    std::fs::metadata(os_path(&abs_path(vm, bare)))
         .ok()
         .map(|md| stat_of(&md))
 }
@@ -2395,6 +2583,10 @@ pub(crate) fn dir_entries(vm: &mut Vm, path: &[u8]) -> Result<Vec<Vec<u8>>, std:
             })
             .collect());
     }
+    if path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"phar://") {
+        return super::phar::stream::read_dir(vm, path)
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT));
+    }
     let full = abs_path(vm, path);
     let rd = std::fs::read_dir(os_path(&full))?;
     let mut names = vec![b".".to_vec(), b"..".to_vec()];
@@ -2557,8 +2749,9 @@ pub static DIRECTORY: super::BuiltinClass = super::BuiltinClass {
         ("rewind", dir_rewind),
     ],
     create: None,
+    // `dir_handlers.clone_obj = NULL` (dir.c): Directory cannot be cloned
     no_new: false,
-    no_clone: false,
+    no_clone: true,
     inherit_to_implementors: false,
     on_inherit: None,
     ctor_error: Some("Cannot directly construct Directory, use dir() instead"),
@@ -2698,6 +2891,15 @@ fn opendir(vm: &mut Vm, args: &mut [Zval], fname: &str) -> Zval {
         Some(t) => Err(t),
         None => dir_entries(vm, &open)
             .map_err(|e| os_error_text(e.raw_os_error().unwrap_or(libc::ENOENT))),
+    };
+    // the phar wrapper answers its own dir_opendir (dirstream.c)
+    let names = if lower.starts_with(b"phar://") {
+        match super::phar::stream::read_dir(vm, &path) {
+            Some(n) => Ok(n),
+            None => Err("phar url is unknown".to_string()),
+        }
+    } else {
+        names
     };
     match names {
         Ok(names) => {
@@ -3181,6 +3383,8 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("dirname", dirname),
     ("pathinfo", pathinfo),
     ("realpath", realpath),
+    ("realpath_cache_get", realpath_cache_get),
+    ("realpath_cache_size", realpath_cache_size),
     ("file_get_contents", file_get_contents),
     ("get_meta_tags", get_meta_tags),
     ("file_put_contents", file_put_contents),

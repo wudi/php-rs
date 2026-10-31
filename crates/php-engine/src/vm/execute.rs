@@ -271,8 +271,16 @@ impl Vm {
             if self.frames[fi].oa.is_none() {
                 return false;
             }
-            let throw_op = self.frames[fi].ip.saturating_sub(1);
+            let mut throw_op = self.frames[fi].ip.saturating_sub(1);
             let oa = self.frames[fi].oa.clone().unwrap();
+            // ZEND_HANDLE_EXCEPTION: a loop var freed on return carries the
+            // distance to the loop's own FE_FREE, because an exception from
+            // destroying it is logically thrown at the end of the loop
+            if let Some(op) = oa.ops.get(throw_op as usize) {
+                if (op.code == Opcode::Free || op.code == Opcode::FeFree) && op.ext & 1 != 0 {
+                    throw_op += op.jmp;
+                }
+            }
             let mut current: Option<usize> = None;
             for (i, tc) in oa.try_catch.iter().enumerate() {
                 if tc.try_op > throw_op {
@@ -877,16 +885,19 @@ impl Vm {
             UnsetDim => self.op_unset_dim(fi, op),
             UnsetObj => self.op_unset_obj(fi, op),
             UnsetStaticProp => {
-                if let Some((_, info)) =
-                    self.static_prop_cell(fi, op.op1, op.op2, op.ext & 0xff, false)
-                {
-                    let cname = crate::class::class_by_id(info.ce).name.clone();
-                    self.plain_error(format!(
-                        "Attempt to unset static property {}::${}",
-                        cname.to_string_lossy(),
-                        info.name.to_string_lossy()
-                    ));
-                }
+                // `zend_std_unset_static_property` (zend_object_handlers.c:2187)
+                // never consults the property table: every static unset fails
+                // with the same message, visibility and declaration included
+                let Some(ce) = self.resolve_class_operand(fi, op.op1, op.ext & 0xff) else {
+                    return;
+                };
+                let n = self.rd(fi, op.op2);
+                let Some(name) = self.to_zstr(&n) else { return };
+                self.plain_error(format!(
+                    "Attempt to unset static property {}::${}",
+                    ce.name.c_str(),
+                    String::from_utf8_lossy(&name)
+                ));
             }
             IssetIsEmptyCv => {
                 let v = self.peek(fi, op.op1);
@@ -996,8 +1007,19 @@ impl Vm {
 
             Throw => {
                 let v = self.rd(fi, op.op1);
+                // ZEND_THROW re-checks after the operand read (an undefined CV
+                // whose error handler threw is reported instead)
+                if self.exception.is_some() {
+                    return;
+                }
                 match v {
                     Zval::Obj(o) if o.ce().is_subclass_of_name(b"throwable") => self.throw(o),
+                    // `zend_throw_exception_object` (zend_exceptions.c:1029):
+                    // an object that is not a Throwable gets its own message
+                    Zval::Obj(_) => self.throw_error(
+                        "Error",
+                        "Cannot throw objects that do not implement Throwable",
+                    ),
                     _ => self.plain_error("Can only throw objects"),
                 }
             }
@@ -1068,6 +1090,10 @@ impl Vm {
             }
             Clone => {
                 let v = self.rd(fi, op.op1);
+                // ZEND_CLONE checks EG(exception) after reading OP1
+                if self.exception.is_some() {
+                    return;
+                }
                 match v {
                     Zval::Obj(o) => {
                         if let Some(c) = self.clone_object(&o) {
@@ -1253,10 +1279,17 @@ impl Vm {
 
     /// `zend_get_attribute_object`'s dummy frame: a user frame that is not a
     /// function call, used only so traces report the attribute's file/line.
-    pub(crate) fn push_trampoline_frame(&mut self, file: ZStr, line: u32) -> bool {
+    /// The attribute-call frame also carries the attribute's strict_types flag.
+    pub(crate) fn push_trampoline_frame_strict(
+        &mut self,
+        file: ZStr,
+        line: u32,
+        strict: bool,
+    ) -> bool {
         let func = self.dummy_func();
         let mut oa = crate::opcode::OpArray {
             filename: file,
+            strict_types: strict,
             ..Default::default()
         };
         oa.ops.push(crate::opcode::Op::new(
@@ -1623,6 +1656,13 @@ impl Vm {
             }
             (o, _) => {
                 let v = self.rd(fi, o);
+                // ZEND_NEW / ZEND_INIT_STATIC_METHOD_CALL / ZEND_FETCH_CLASS
+                // all re-check EG(exception) after reading the operand: an
+                // undefined CV whose error handler threw wins over "Class name
+                // must be a valid object or a string"
+                if self.exception.is_some() {
+                    return None;
+                }
                 match v {
                     Zval::Obj(ob) => Some(ob.ce().clone()),
                     Zval::Str(s) => self.find_class_noload(&s),

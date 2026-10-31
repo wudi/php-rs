@@ -136,7 +136,15 @@ impl Vm {
             }
             Zval::Obj(o) => {
                 if Self::is_generator(&o) {
-                    if by_ref && !o.ce().is_subclass_of_name(b"generator") {}
+                    // zend_generator_get_iterator: by-ref iteration needs the
+                    // generator function itself to yield by reference
+                    if by_ref && !Self::gen_func(&o).is_some_and(|f| f.returns_ref()) {
+                        self.throw_error(
+                            "Exception",
+                            "You can only iterate a generator by-reference if it declared that it yields by-reference",
+                        );
+                        return;
+                    }
                     if Self::gen_state(&o) != GenState::Created && Self::gen_mark_advanced(&o) {
                         if Self::gen_state(&o) == GenState::Finished {
                             self.throw_error(
@@ -309,10 +317,20 @@ impl Vm {
                         );
                         return;
                     }
+                    // `zend_iterator_init` runs inside get_iterator(), i.e.
+                    // before rewind(): the wrapper's store slot is taken first,
+                    // then whatever rewind() allocates. SimpleXML's rewind()
+                    // builds the first view, and var_dump prints handles, so
+                    // the order is observable.
+                    let h = IterHandle::take();
                     if crate::builtins::datetime::is_period_iter(&it) {
                         crate::builtins::datetime::period_iter_call(self, &it, b"rewind");
+                    } else if crate::builtins::intl::resourcebundle::is_rb_iter(&it) {
+                        crate::builtins::intl::resourcebundle::iter_call(self, &it, b"rewind");
                     } else if crate::builtins::pdo::is_pdo_iter(&it) {
                         crate::builtins::pdo::iter_call(self, &it, b"rewind");
+                    } else if crate::builtins::mysqli::is_result_iter(&it) {
+                        crate::builtins::mysqli::iter_call(self, &it, b"rewind");
                     } else {
                         crate::builtins::spl_iterators::fe_call(self, &it, b"rewind");
                     }
@@ -325,7 +343,7 @@ impl Vm {
                         FeIter::Iter {
                             obj: it,
                             first: true,
-                            h: IterHandle::take(),
+                            h,
                         },
                     );
                     return;
@@ -680,8 +698,14 @@ impl Vm {
                     if crate::builtins::datetime::is_period_iter(obj) {
                         return crate::builtins::datetime::period_iter_call(vm, obj, name);
                     }
+                    if crate::builtins::intl::resourcebundle::is_rb_iter(obj) {
+                        return crate::builtins::intl::resourcebundle::iter_call(vm, obj, name);
+                    }
                     if crate::builtins::pdo::is_pdo_iter(obj) {
                         return crate::builtins::pdo::iter_call(vm, obj, name);
+                    }
+                    if crate::builtins::mysqli::is_result_iter(obj) {
+                        return crate::builtins::mysqli::iter_call(vm, obj, name);
                     }
                     crate::builtins::spl_iterators::fe_call(vm, obj, name)
                 };

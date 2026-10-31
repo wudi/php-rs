@@ -14,6 +14,7 @@ pub mod crypt;
 pub mod csv;
 pub mod curl;
 pub mod datetime;
+pub mod dom;
 pub mod enums;
 pub mod errfuncs;
 pub mod exceptions;
@@ -24,6 +25,7 @@ pub mod fileinfo;
 pub mod filter;
 pub mod filters;
 pub mod fs;
+pub mod ftp;
 pub mod funcs;
 pub mod gd;
 pub mod gettext;
@@ -35,19 +37,25 @@ pub mod html;
 pub mod http;
 pub mod iconv;
 pub mod ini;
+pub mod intl;
+pub mod iptc;
 pub mod json;
 pub mod lazy;
+pub mod libpq;
 pub mod locale;
+pub mod mail;
 pub mod math;
 pub mod mb_tables;
 pub mod mbregex;
 pub mod mbstring;
+pub mod mysqli;
 pub mod netfuncs;
 pub mod openssl;
 pub mod output;
 pub mod pack;
 pub mod parent_hook;
 pub mod parse_error;
+pub mod password;
 pub mod pcntl;
 pub mod pcre;
 pub mod pdo;
@@ -55,6 +63,8 @@ pub mod pdo_dblib;
 pub mod pdo_mysql;
 pub mod pdo_pgsql;
 pub mod pdo_sqlite;
+pub mod pgsql;
+pub mod phar;
 pub mod phonetic;
 pub mod phpinfo;
 pub mod posix;
@@ -65,6 +75,7 @@ pub mod scanf;
 pub mod serialize;
 pub mod session;
 pub mod signature;
+pub mod simplexml;
 pub mod sockets;
 pub mod sockext;
 pub mod sodium;
@@ -89,6 +100,10 @@ pub mod userstream;
 pub mod uuencode;
 pub mod var;
 pub mod xml;
+pub mod xmlreader;
+pub mod xmlrw;
+pub mod xmlwriter;
+pub mod xsl;
 pub mod zip;
 pub mod zlib;
 pub mod zlib_ob;
@@ -255,6 +270,22 @@ pub struct ExtState {
     /// OPENSSL_G(errors): the 15-entry error ring `openssl_error_string()` pops
     /// from (php_openssl_store_errors, openssl.c:355)
     pub openssl_errors: std::collections::VecDeque<u64>,
+    /// INTL_G(...): ext/intl's global error, default locale and error knobs
+    pub intl: intl::IntlState,
+    /// `PGG(...)`: ext/pgsql's request state
+    pub pgsql: pgsql::State,
+    /// `PHAR_G(...)`: the archive cache and the two INI originals
+    pub phar: phar::PharState,
+    /// `LIBXML(error_list)` and the loader/context settings
+    pub libxml: dom::libxml::LibxmlState,
+    /// ASSERTG(callback): what assert_options(ASSERT_CALLBACK) / the
+    /// assert.callback ini entry set, None = unset
+    pub assert_callback: Option<Zval>,
+    /// ASSERTG(active/bail/warning/exception) booleans
+    pub assert_flags: [bool; 4],
+    /// assert_options() runs the INI handler at ZEND_INI_STAGE_ASSERT_OPTIONS,
+    /// which suppresses its deprecation
+    pub assert_no_deprecate: u32,
 }
 
 impl Default for ExtState {
@@ -328,6 +359,14 @@ impl Default for ExtState {
             ini_modified_runtime: Vec::new(),
             gmp_rand: Default::default(),
             openssl_errors: std::collections::VecDeque::new(),
+            intl: intl::IntlState::default(),
+            pgsql: Default::default(),
+            phar: Default::default(),
+            libxml: Default::default(),
+            assert_callback: None,
+            // active, bail, warning, exception (assert.c's ini defaults)
+            assert_flags: [true, false, true, true],
+            assert_no_deprecate: 0,
         }
     }
 }
@@ -368,6 +407,7 @@ pub fn register(vm: &mut Vm) {
         datetime::FUNCS,
         locale::FUNCS,
         mbstring::FUNCS,
+        mysqli::FUNCS,
         iconv::FUNCS,
         mbregex::FUNCS,
         output::FUNCS,
@@ -383,10 +423,12 @@ pub fn register(vm: &mut Vm) {
         context::FUNCS,
         streams::FUNCS,
         netfuncs::FUNCS,
+        mail::FUNCS,
         sockets::FUNCS,
         sockext::FUNCS,
         csv::FUNCS,
         fs::FUNCS,
+        ftp::FUNCS,
         gettext::FUNCS,
         http::FUNCS,
         curl::FUNCS,
@@ -396,15 +438,34 @@ pub fn register(vm: &mut Vm) {
         posix::FUNCS,
         pcntl::FUNCS,
         xml::FUNCS,
+        xmlreader::FUNCS,
+        xmlwriter::FUNCS,
         zip::FUNCS,
         exif::FUNCS,
+        iptc::FUNCS,
         sqlite3::FUNCS,
         pdo::FUNCS,
         openssl::FUNCS,
+        password::FUNCS,
         readline::FUNCS,
         sodium::FUNCS,
         fileinfo::FUNCS,
         gd::FUNCS,
+        intl::FUNCS,
+        intl::locale::FUNCS,
+        intl::collator::FUNCS,
+        intl::normalizer::FUNCS,
+        intl::grapheme::FUNCS,
+        intl::idn::FUNCS,
+        intl::formatter::FUNCS,
+        intl::calendar::FUNCS,
+        intl::timezone::FUNCS,
+        intl::dateformat::FUNCS,
+        intl::msgformat::FUNCS,
+        intl::transliterator::FUNCS,
+        intl::resourcebundle::FUNCS,
+        pgsql::FUNCS,
+        phar::objects::FUNCS,
     ];
     for t in tables {
         for (name, f) in t.iter() {
@@ -421,9 +482,17 @@ pub fn register(vm: &mut Vm) {
     session::register(vm);
     exif::register(vm);
     xml::register(vm);
+    xmlreader::register(vm);
+    xmlwriter::register(vm);
     openssl::register(vm);
     sodium::register(vm);
     gd::register(vm);
+    dom::register(vm);
+    simplexml::register(vm);
+    intl::register(vm);
+    phar::register(vm);
+    xsl::register(vm);
+    ftp::register(vm);
 }
 
 /// Arity the runtime ZPP enforces when it differs from the stub arginfo.
@@ -462,6 +531,22 @@ pub fn zpp_arg_override(
         2 | 3 if eq(b"strtr") => mask::STRING,
         // only its own strict check may report the type
         1 | 2 if eq(b"hash_equals") => mask::MIXED,
+        // Z_PARAM_OBJ_OR_STR_OR_NULL takes any object and casts it to string
+        // afterwards; the stub's IntlTimeZone|DateTimeZone|string|null would
+        // reject a plain object with a TypeError instead
+        1 if (eq(b"createinstance") || eq(b"settimezone"))
+            && func.scope.is_some_and(|s| {
+                crate::class::class_by_id(s).lcname.as_bytes() == b"intlcalendar"
+            }) =>
+        {
+            mask::OBJECT | mask::STRING | mask::NULL
+        }
+        1 if eq(b"intlcal_create_instance") => mask::OBJECT | mask::STRING | mask::NULL,
+        2 if eq(b"intlcal_set_time_zone") => mask::OBJECT | mask::STRING | mask::NULL,
+        // Z_PARAM_OBJ_OR_CLASS_NAME (zend_API.h:2615) rejects int/float/bool
+        // with its own message ("an object or a valid class name"); the stub's
+        // object|string would coerce an int and report "string given"
+        1 if eq(b"get_class_methods") || eq(b"get_parent_class") => mask::MIXED,
         // Z_PARAM_NUMBER (math.c:1354): an int stays an int, and the message
         // names "int|float"
         1 if eq(b"number_format") => mask::LONG | mask::DOUBLE,
@@ -636,7 +721,39 @@ pub fn zpp_arity(func: &crate::func::Func, nargs: usize) -> Option<(usize, usize
     {
         return Some((2, 2));
     }
+    // IntlGregorianCalendar's two entry points parse `lll|lll` themselves and
+    // report "Too many arguments" past 6 (gregoriancalendar_methods.cpp:100)
+    if (func.scope.is_none() && name.eq_ignore_ascii_case(b"intlgregcal_create_instance"))
+        || (name.eq_ignore_ascii_case(b"__construct")
+            && func.scope.is_some_and(|s| {
+                crate::class::class_by_id(s).lcname.as_bytes() == b"intlgregoriancalendar"
+            }))
+    {
+        return Some((0, usize::MAX));
+    }
     None
+}
+
+/// Deprecations php-src raises *before* its own ZPP (`zend_error` calls placed
+/// above `ZEND_PARSE_PARAMETERS`), so the notice precedes any arity error.
+pub fn pre_zpp_deprecation(vm: &mut crate::vm::Vm, func: &crate::func::Func, num_args: usize) {
+    if num_args <= 2 {
+        return;
+    }
+    let scope = func
+        .scope
+        .map(|s| crate::class::class_by_id(s).lcname.clone());
+    let name = func.name.as_bytes();
+    let in_class = |lc: &[u8]| scope.as_ref().is_some_and(|s| s.as_bytes() == lc);
+    if name.eq_ignore_ascii_case(b"set") && in_class(b"intlcalendar") {
+        vm.deprecated(
+            "Calling IntlCalendar::set() with more than 2 arguments is deprecated, use either IntlCalendar::setDate() or IntlCalendar::setDateTime() instead",
+        );
+    } else if name.eq_ignore_ascii_case(b"__construct") && in_class(b"intlgregoriancalendar") {
+        vm.deprecated(
+            "Calling IntlGregorianCalendar::__construct() with more than 2 arguments is deprecated, use either IntlGregorianCalendar::createFromDate() or IntlGregorianCalendar::createFromDateTime() instead",
+        );
+    }
 }
 
 /// A stub parameter declared `= UNKNOWN` has no arginfo `default_value`:
