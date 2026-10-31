@@ -724,7 +724,11 @@ fn handle(pool: &Pool, st: &mut WorkerState, conn: &mut Conn, req: FpmRequest) {
         }
     }
     // FastCGI STDERR: what zlog's external logger forwarded during the request
-    let fcgi_err = std::mem::take(&mut vm.fpm_fcgi_stderr);
+    let mut fcgi_err = std::mem::take(&mut vm.fpm_fcgi_stderr);
+    if let Ok(mut pending) = pool.counters.fpm_stderr.lock() {
+        fcgi_err.extend_from_slice(&pending);
+        pending.clear();
+    }
     if !fcgi_err.is_empty() && vm.ini_on(b"fastcgi.logging") {
         resp.write_record(fcgi::STDERR, &fcgi_err);
         resp.flush_record();
@@ -1317,6 +1321,9 @@ pub struct Counters {
     pub shutdown: AtomicBool,
     /// `memory peak`, in KB (the reference reports the child's RSS peak)
     pub rss_peak: AtomicI64,
+    /// zlog lines the master is forwarding into the open requests'
+    /// `FCGI_STDERR` (the reference's external logger mechanism)
+    pub fpm_stderr: std::sync::Mutex<Vec<u8>>,
 }
 
 impl Counters {

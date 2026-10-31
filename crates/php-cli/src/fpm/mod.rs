@@ -128,6 +128,56 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
         if !arg.starts_with('-') || arg == "-" {
             return Err("no arguments allowed".to_string());
         }
+        // `php_getopt`'s long options (`OPTIONS[]`'s opt_name): `--prefix X`
+        // and `--prefix=X` both work, and `--` ends the options
+        if let Some(long) = arg.strip_prefix("--") {
+            if long.is_empty() {
+                continue;
+            }
+            let (name, inline) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (long, None),
+            };
+            let value = |i: &mut usize| -> Option<String> {
+                if let Some(v) = &inline {
+                    return Some(v.clone());
+                }
+                let v = argv.get(*i).cloned();
+                if v.is_some() {
+                    *i += 1;
+                }
+                v
+            };
+            match name {
+                "php-ini" => {
+                    let _ = value(&mut i);
+                }
+                "define" => {
+                    let v = value(&mut i).ok_or("option --define needs a value")?;
+                    if let Some((k, val)) = v.split_once('=') {
+                        a.ini.push((k.to_string(), val.to_string()));
+                    }
+                }
+                "fpm-config" => {
+                    a.config = Some(value(&mut i).ok_or("option --fpm-config needs a value")?)
+                }
+                "prefix" => a.prefix = Some(value(&mut i).ok_or("option --prefix needs a value")?),
+                "pid" => a.pid = Some(value(&mut i).ok_or("option --pid needs a value")?),
+                "test" => a.test_conf += 1,
+                "nodaemonize" => a.force_daemon = Some(false),
+                "daemonize" => a.force_daemon = Some(true),
+                "force-stderr" => a.force_stderr = true,
+                "allow-to-run-as-root" => a.allow_to_run_as_root = true,
+                "no-php-ini" | "profile-info" | "modules" | "info" => {}
+                "version" => {
+                    print_version();
+                    std::process::exit(0);
+                }
+                "help" | "usage" => return Err(String::new()),
+                _ => return Err(format!("unknown option --{name}")),
+            }
+            continue;
+        }
         let mut chars = arg[1..].chars().peekable();
         while let Some(c) = chars.next() {
             let rest: String = chars.clone().collect();
@@ -174,10 +224,7 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
                 'R' => a.allow_to_run_as_root = true,
                 'n' | 'e' | 'm' | 'i' => {}
                 'v' => {
-                    println!(
-                        "PHP {} (fpm-fcgi)",
-                        php_engine::builtins::constants::PHP_VERSION
-                    );
+                    print_version();
                     std::process::exit(0);
                 }
                 'h' | '?' => return Err(String::new()),
@@ -192,6 +239,17 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
 }
 
 /// The whole `php-fpm` run. Returns the process exit status.
+/// `php_print_version` for this SAPI (`php_get_version`): the FPM build line,
+/// the copyright, and what `zend_version()` reports.
+fn print_version() {
+    let v = php_engine::builtins::constants::PHP_VERSION;
+    // the reference build's date is its own; this build reports its version
+    // instead, which is what `zend_version()` names
+    println!("PHP {v} (fpm-fcgi) (built: {v}) (NTS)");
+    println!("Copyright (c) The PHP Group");
+    println!("Zend Engine v4.5.11, Copyright (c) Zend Technologies");
+}
+
 pub fn main(argv: &[String]) -> i32 {
     let args = match parse_args(argv) {
         Ok(a) => a,
@@ -391,10 +449,20 @@ fn run(cfg: conf::Config, args: Args, log: Arc<Log>) -> i32 {
                 (pc.process_priority != 64, "process.priority"),
             ] {
                 if set {
-                    log.notice(&format!(
+                    let msg = format!(
                         "[pool {}] '{}' directive is ignored when FPM is not running as root",
                         pc.name, directive
-                    ));
+                    );
+                    // `zlog`'s external logger forwards it into every live
+                    // request's FCGI_STDERR too
+                    for p in &pools {
+                        p.counters
+                            .fpm_stderr
+                            .lock()
+                            .unwrap()
+                            .extend_from_slice(format!("NOTICE: {msg}\n").as_bytes());
+                    }
+                    log.notice(&msg);
                 }
             }
         }
