@@ -193,6 +193,9 @@ struct CurlData {
     write: WriteMode,
     header: HeaderMode,
     read: ReadMode,
+    /// `ch->handlers.read->stream` (CURLOPT_INFILE), independent of the
+    /// read *method*: a callback gets this stream as its `$fp` argument
+    infile: Option<Rc<crate::resource::Resource>>,
     /// `ch->handlers.write->stream` (CURLOPT_FILE)
     write_file_stream: Option<Rc<crate::resource::Resource>>,
     /// `ch->handlers.write_header->stream` (CURLOPT_WRITEHEADER)
@@ -204,10 +207,14 @@ struct CurlData {
     /// libcurl's error buffer (`CURLOPT_ERRORBUFFER`, `CURL_ERROR_SIZE + 1`)
     errbuf: Box<[u8; 257]>,
     vm: *mut Vm,
-    /// the CurlHandle zval passed to callbacks
-    handle: Zval,
+    /// the `CurlHandle` zval passed to callbacks (`ch->std`)
+    handle: Option<ZObj>,
     /// a callback threw or returned the wrong length
     failed: bool,
+    /// handle the `Easy2` was moved out of for the transfer, so `with_easy`
+    /// on that object can still reach it (curl_multi_exec drives transfers
+    /// while the caller keeps using the handle)
+    slot_obj: Option<*const crate::object::ZObject>,
     /// `CURLOPT_HTTPHEADER` list; libcurl keeps the pointer, freed with the handle
     headers: *mut curl_sys::curl_slist,
     /// raw handle, so a multi handle can find this one back in its message queue
@@ -251,6 +258,14 @@ impl Drop for CurlData {
 }
 
 impl CurlData {
+    /// The CurlHandle object as callbacks receive it (`ch->std`).
+    fn handle_zval(&self) -> Zval {
+        match &self.handle {
+            Some(o) => Zval::Obj(o.clone()),
+            None => Zval::Null,
+        }
+    }
+
     /// Replace the CURLOPT_STDERR FILE, closing the previous dup.
     fn set_stderr_fp(&mut self, fp: *mut libc::FILE) {
         if !self.stderr_fp.is_null() {
@@ -369,15 +384,19 @@ impl CurlData {
     }
 
     fn write_callback(&mut self, cb: &Zval, data: &[u8]) -> usize {
-        let vm = unsafe { &mut *self.vm };
-        let ret = vm.call_value(cb, vec![self.handle.clone(), Zval::from(data.to_vec())]);
+        // the callback may re-enter curl_setopt on this same handle, which
+        // borrows the detached `Easy2` again: hold only a `CurlData` pointer
+        let d = self as *mut CurlData;
+        let (handle, vm) = unsafe { ((*d).handle_zval(), (*d).vm) };
+        let vm = unsafe { &mut *vm };
+        let ret = vm.call_value(cb, vec![handle, Zval::from(data.to_vec())]);
         if vm.exception.is_some() {
-            self.failed = true;
+            unsafe { (*d).failed = true };
             return 0;
         }
         let n = ret.map(|v| vm.to_long_cast(&v)).unwrap_or(0);
         if n != data.len() as i64 {
-            self.failed = true;
+            unsafe { (*d).failed = true };
         }
         n.max(0) as usize
     }
@@ -386,7 +405,34 @@ impl CurlData {
     /// upload buffer.
     fn fill_read(&mut self, data: &mut [u8]) -> usize {
         let n = data.len();
-        let vm = unsafe { &mut *self.vm };
+        // same re-entrancy rule as write_callback: no `&mut self` across the
+        // callback (it may re-enter curl_setopt on this handle)
+        let d = self as *mut CurlData;
+        if let ReadMode::Callback(cb) = &self.read {
+            let cb = cb.clone();
+            let d = self as *mut CurlData;
+            let (arg1, vm) = unsafe { ((*d).read_stream_zval(), (*d).vm) };
+            let vm = unsafe { &mut *vm };
+            let handle = unsafe { (*d).handle_zval() };
+            let ret = vm.call_value(&cb, vec![handle, arg1, Zval::Long(n as i64)]);
+            if vm.exception.is_some() {
+                unsafe { (*d).failed = true };
+                return 0;
+            }
+            return match ret.map(|v| v.deref()) {
+                Some(Zval::Str(s)) => {
+                    let k = n.min(s.len());
+                    data[..k].copy_from_slice(&s[..k]);
+                    k
+                }
+                Some(v) => {
+                    let l = vm.to_long_cast(&v);
+                    if l < 0 { 0 } else { (l as usize).min(n) }
+                }
+                None => 0,
+            };
+        }
+        let vm = unsafe { &mut *(*d).vm };
         match &self.read {
             ReadMode::File(res) => {
                 let mut kind = res.kind.borrow_mut();
@@ -405,42 +451,15 @@ impl CurlData {
                     _ => 0,
                 }
             }
-            ReadMode::Callback(cb) => {
-                let arg1 = self.read_stream_zval();
-                let ret = vm.call_value(
-                    cb,
-                    vec![self.handle.clone(), arg1, Zval::Long(n as i64)],
-                );
-                if vm.exception.is_some() {
-                    self.failed = true;
-                    return 0;
-                }
-                match ret.map(|v| v.deref()) {
-                    Some(Zval::Str(s)) => {
-                        let k = n.min(s.len());
-                        data[..k].copy_from_slice(&s[..k]);
-                        k
-                    }
-                    Some(v) => {
-                        let l = vm.to_long_cast(&v);
-                        if l < 0 {
-                            0
-                        } else {
-                            (l as usize).min(n)
-                        }
-                    }
-                    None => 0,
-                }
-            }
-            ReadMode::Direct => 0,
+            ReadMode::Callback(_) | ReadMode::Direct => 0,
         }
     }
 
     /// The `$fp` argument of a read callback: the `CURLOPT_INFILE` stream.
     fn read_stream_zval(&self) -> Zval {
-        match &self.read {
-            ReadMode::File(res) => Zval::Resource(res.clone()),
-            _ => Zval::Null,
+        match &self.infile {
+            Some(res) => Zval::Resource(res.clone()),
+            None => Zval::Null,
         }
     }
 }
@@ -449,14 +468,16 @@ fn create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
         write: WriteMode::Stream,
         header: HeaderMode::Stream,
         read: ReadMode::Direct,
+        infile: None,
         write_file_stream: None,
         header_file: None,
         header_in_body: false,
         errno: 0,
         errbuf: Box::new([0; 257]),
         vm: std::ptr::null_mut(),
-        handle: Zval::Null,
+        handle: None,
         failed: false,
+        slot_obj: None,
         headers: std::ptr::null_mut(),
         raw: std::ptr::null_mut(),
         private: None,
@@ -477,14 +498,30 @@ fn create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
 }
 
 fn with_easy<R>(o: &ZObj, f: impl FnOnce(&mut Easy2<CurlData>) -> R) -> Option<R> {
-    match &mut *o.extra.borrow_mut() {
-        Extra::Native(b) => b.downcast_mut::<Easy2<CurlData>>().map(f),
-        _ => None,
+    if let Extra::Native(b) = &mut *o.extra.borrow_mut()
+        && let Some(e) = b.downcast_mut::<Easy2<CurlData>>()
+    {
+        return Some(f(e));
     }
+    // the handle is detached for a transfer (curl_exec / curl_multi_exec);
+    // callbacks may still ask about the same CurlHandle. The pointer is the
+    // transfer's own `Easy2`, which is what PHP's `ch` pointer allows too.
+    let ptr = DETACHED.with(|d| d.borrow().get(&(o.as_ptr() as usize)).copied())?;
+    let e = unsafe { &mut *(ptr as *mut Easy2<CurlData>) };
+    Some(f(e))
+}
+
+thread_local! {
+    /// CurlHandle pointer -> the `Easy2` currently moved out of it
+    static DETACHED: RefCell<std::collections::HashMap<usize, usize>> =
+        RefCell::new(std::collections::HashMap::new());
 }
 
 fn is_curl(o: &ZObj) -> bool {
-    matches!(&*o.extra.borrow(), Extra::Native(b) if b.is::<Easy2<CurlData>>())
+    if matches!(&*o.extra.borrow(), Extra::Native(b) if b.is::<Easy2<CurlData>>()) {
+        return true;
+    }
+    DETACHED.with(|d| d.borrow().contains_key(&(o.as_ptr() as usize)))
 }
 
 /// Argument `n` as a CurlHandle, or the engine's type error.
@@ -499,6 +536,41 @@ fn handle_arg(vm: &mut Vm, args: &[Zval], n: usize) -> Option<ZObj> {
             None
         }
     }
+}
+
+/// Detach `o`'s `Easy2` for a transfer. The caller must call
+/// `register_detached` once the value sits in its own local, so callbacks can
+/// find it again.
+fn detach_easy(o: &ZObj) -> Option<Easy2<CurlData>> {
+    let mut easy = match std::mem::replace(&mut *o.extra.borrow_mut(), Extra::None) {
+        Extra::Native(b) => match b.downcast::<Easy2<CurlData>>() {
+            Ok(e) => *e,
+            Err(b) => {
+                *o.extra.borrow_mut() = Extra::Native(b);
+                return None;
+            }
+        },
+        other => {
+            *o.extra.borrow_mut() = other;
+            return None;
+        }
+    };
+    easy.get_mut().slot_obj = Some(o.as_ptr());
+    Some(easy)
+}
+
+/// Record where the detached `Easy2` lives (a caller local, valid until the
+/// transfer ends).
+fn register_detached(o: &ZObj, easy: &mut Easy2<CurlData>) {
+    let addr = easy as *mut Easy2<CurlData> as usize;
+    DETACHED.with(|d| d.borrow_mut().insert(o.as_ptr() as usize, addr));
+}
+
+/// Put a detached handle back (the transfer is over).
+fn attach_easy(o: &ZObj, mut easy: Easy2<CurlData>) {
+    DETACHED.with(|d| d.borrow_mut().remove(&(o.as_ptr() as usize)));
+    easy.get_mut().slot_obj = None;
+    *o.extra.borrow_mut() = Extra::Native(Box::new(easy));
 }
 
 fn new_handle(vm: &mut Vm) -> Option<ZObj> {
@@ -602,10 +674,10 @@ fn verify_handlers(vm: &mut Vm, e: &mut Easy2<CurlData>, reporterror: bool) {
         );
         d.header_file = None;
     }
-    if let ReadMode::File(res) = &d.read
-        && gone(res)
-    {
+    let infile_gone = d.infile.as_ref().is_some_and(gone);
+    if infile_gone {
         warn(vm, "CURLOPT_INFILE resource has gone away, resetting to default");
+        d.infile = None;
         d.read = ReadMode::Direct;
     }
     let stderr_gone = d.stderr.as_ref().is_some_and(gone);
@@ -741,9 +813,11 @@ fn apply_option(
             };
             0
         }
+        o if o == OPT_DEBUGFUNCTION => {
+            return apply_debugfunction(vm, e, o, &value, from_array);
+        }
         o if o == OPT_PROGRESSFUNCTION
             || o == OPT_XFERINFOFUNCTION
-            || o == OPT_DEBUGFUNCTION
             || o == OPT_FNMATCH_FUNCTION
             || o == OPT_PREREQFUNCTION
             || o == OPT_SSH_HOSTKEYFUNCTION =>
@@ -761,7 +835,6 @@ fn apply_option(
             match o {
                 OPT_PROGRESSFUNCTION => d.progress = cb,
                 OPT_XFERINFOFUNCTION => d.xferinfo = cb,
-                OPT_DEBUGFUNCTION => d.debug = cb,
                 OPT_FNMATCH_FUNCTION => d.fnmatch = cb,
                 OPT_PREREQFUNCTION => d.prereq = cb,
                 _ => d.ssh_hostkey = cb,
@@ -778,7 +851,10 @@ fn apply_option(
                 match o {
                     OPT_FILE => d.write_file_stream = None,
                     OPT_WRITEHEADER => d.header_file = None,
-                    _ => d.read = ReadMode::Direct,
+                    _ => {
+                        d.read = ReadMode::Direct;
+                        d.infile = None;
+                    }
                 }
                 return true;
             }
@@ -810,7 +886,13 @@ fn apply_option(
             match o {
                 OPT_FILE => d.write_file_stream = Some(res),
                 OPT_WRITEHEADER => d.header_file = Some(res),
-                _ => d.read = ReadMode::File(res),
+                _ => {
+                    // PHP keeps the stream whatever the read method is
+                    d.infile = Some(res.clone());
+                    if matches!(d.read, ReadMode::Direct) {
+                        d.read = ReadMode::File(res);
+                    }
+                }
             }
             0
         }
@@ -937,6 +1019,33 @@ fn open_basedir_set(vm: &Vm) -> bool {
 
 /// curl.h `CURLPROTO_FILE`.
 const CURLPROTO_FILE: i64 = 1 << 10;
+
+/// `CURLOPT_DEBUGFUNCTION`: install `curl_debug` (verbose on) and remember the
+/// user callback, or turn debugging off entirely when the value is null.
+fn apply_debugfunction(
+    vm: &mut Vm,
+    e: &mut Easy2<CurlData>,
+    _o: i64,
+    value: &Zval,
+    from_array: bool,
+) -> bool {
+    if !set_callable(vm, from_array, OPT_DEBUGFUNCTION, value, "CURLOPT_DEBUGFUNCTION") {
+        return false;
+    }
+    let inner = inner_ptr(e) as *const c_void;
+    if value.is_null() {
+        let d = e.get_mut();
+        d.debug = None;
+        if !d.header_out {
+            setopt_cb(e, curl_sys::CURLOPT_DEBUGFUNCTION, std::ptr::null());
+        }
+        return true;
+    }
+    e.get_mut().debug = Some(value.clone());
+    setopt_cb(e, curl_sys::CURLOPT_DEBUGFUNCTION, debug_cb as *const c_void);
+    setopt_ptr(e, curl_sys::CURLOPT_DEBUGDATA, inner);
+    true
+}
 
 /// `php_curl_set_callable_handler`: validate and remember a callback option.
 fn set_callable(
@@ -1417,9 +1526,12 @@ fn copy_into(vm: &mut Vm, src: &ZObj, dst: &ZObj) {
             d.write_file_stream.clone(),
             d.header_file.clone(),
             d.header_in_body,
+            d.infile.clone(),
         )
     });
-    if let Some((write, header, read_, private, postfields, cbs, header_out, wf, hf, hib)) = state {
+    if let Some((write, header, read_, private, postfields, cbs, header_out, wf, hf, hib, infile)) =
+        state
+    {
         with_easy(dst, |e| {
             let d = e.get_mut();
             // RETURNTRANSFER keeps its mode but not the source's buffer
@@ -1429,6 +1541,7 @@ fn copy_into(vm: &mut Vm, src: &ZObj, dst: &ZObj) {
             };
             d.header = header;
             d.read = read_;
+            d.infile = infile;
             d.private = private;
             d.postfields = postfields.clone();
             let [progress, xferinfo, debug, fnmatch, prereq, ssh_hostkey] = cbs;
@@ -1450,6 +1563,8 @@ fn copy_into(vm: &mut Vm, src: &ZObj, dst: &ZObj) {
                 build_mime(e, vm, &Zval::arr((*arr).clone()), &arr);
             });
         }
+        // the C callbacks point at the new handle's own Inner
+        with_easy(dst, install_transfer_callbacks);
     }
 }
 
@@ -1496,19 +1611,10 @@ fn curl_exec(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     // Lift the handle out of the object for the transfer: callbacks fire with
     // `&mut self` and PHP lets them call back into the same handle, which would
     // double-borrow the slot's RefCell if the Easy2 stayed in it.
-    let mut easy = match std::mem::replace(&mut *o.extra.borrow_mut(), Extra::None) {
-        Extra::Native(b) => match b.downcast::<Easy2<CurlData>>() {
-            Ok(e) => *e,
-            Err(b) => {
-                *o.extra.borrow_mut() = Extra::Native(b);
-                return Zval::Bool(false);
-            }
-        },
-        other => {
-            *o.extra.borrow_mut() = other;
-            return Zval::Bool(false);
-        }
+    let Some(mut easy) = detach_easy(&o) else {
+        return Zval::Bool(false);
     };
+    register_detached(&o, &mut easy);
     {
         let d = easy.get_mut();
         if let WriteMode::Return(buf) = &d.write {
@@ -1519,17 +1625,17 @@ fn curl_exec(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         d.failed = false;
         d.header_str = None;
         d.vm = vm as *mut Vm;
-        d.handle = Zval::Obj(o.clone());
+        d.handle = Some(o.clone());
     }
     install_transfer_callbacks(&mut easy);
     let result = easy.perform();
     let failed = {
         let d = easy.get_mut();
         d.vm = std::ptr::null_mut();
-        d.handle = Zval::Null;
+        d.handle = None;
         d.failed
     };
-    *o.extra.borrow_mut() = Extra::Native(Box::new(easy));
+    attach_easy(&o, easy);
     match result {
         Ok(()) if !failed => {
             let buf = with_easy(&o, |e| match &e.get_ref().write {
@@ -1556,6 +1662,8 @@ fn curl_exec(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn install_transfer_callbacks(e: &mut Easy2<CurlData>) {
     let inner = inner_ptr(e) as *const c_void;
     let d = e.get_mut();
+    // PHP installs curl_debug whenever HEADER_OUT or a callback is wanted; a
+    // user DEBUGFUNCTION is only invoked from it
     let (progress, xferinfo, debug, fnmatch, prereq, hostkey) = (
         d.progress.is_some(),
         d.xferinfo.is_some(),
@@ -1641,7 +1749,7 @@ extern "C" fn xferinfo_cb(
     let ret = vm.call_value(
         &cb,
         vec![
-            d.handle.clone(),
+            d.handle_zval(),
             Zval::Long(dltotal),
             Zval::Long(dlnow),
             Zval::Long(ultotal),
@@ -1676,7 +1784,7 @@ extern "C" fn progress_cb(
     let ret = vm.call_value(
         &cb,
         vec![
-            d.handle.clone(),
+            d.handle_zval(),
             Zval::Long(dltotal as i64),
             Zval::Long(dlnow as i64),
             Zval::Long(ultotal as i64),
@@ -1719,7 +1827,7 @@ extern "C" fn debug_cb(
     d.in_callback = true;
     vm.call_value(
         &cb,
-        vec![d.handle.clone(), Zval::Long(kind as i64), Zval::from(bytes)],
+        vec![d.handle_zval(), Zval::Long(kind as i64), Zval::from(bytes)],
     );
     handler_of(user).in_callback = was;
     if vm.exception.is_some() {
@@ -1738,7 +1846,7 @@ extern "C" fn fnmatch_cb(user: *mut c_void, pattern: *const c_char, string: *con
     let s = unsafe { CStr::from_ptr(string) }.to_bytes().to_vec();
     let ret = vm.call_value(
         &cb,
-        vec![d.handle.clone(), Zval::from(p), Zval::from(s)],
+        vec![d.handle_zval(), Zval::from(p), Zval::from(s)],
     );
     if vm.exception.is_some() {
         handler_of(user).failed = true;
@@ -1769,7 +1877,7 @@ extern "C" fn prereq_cb(
     let ret = vm.call_value(
         &cb,
         vec![
-            d.handle.clone(),
+            d.handle_zval(),
             Zval::from(ip(primary_ip)),
             Zval::from(ip(local_ip)),
             Zval::Long(primary_port as i64),
@@ -1816,7 +1924,7 @@ extern "C" fn ssh_hostkey_cb(
     let ret = vm.call_value(
         &cb,
         vec![
-            d.handle.clone(),
+            d.handle_zval(),
             Zval::Long(keytype as i64),
             Zval::from(bytes),
             Zval::Long(keylen as i64),
@@ -2122,6 +2230,7 @@ fn curl_reset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         d.write = WriteMode::Stream;
         d.header = HeaderMode::Stream;
         d.read = ReadMode::Direct;
+        d.infile = None;
         d.write_file_stream = None;
         d.header_file = None;
         d.header_in_body = false;
@@ -2402,12 +2511,36 @@ fn curl_multi_exec(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         0
     };
+    // libcurl calls the handles' callbacks during perform; detach them like
+    // curl_exec does so a callback can use its own CurlHandle
+    let mut detached: Vec<(ZObj, Easy2<CurlData>)> = Vec::new();
+    for h in &handles {
+        if let Some(mut easy) = detach_easy(h) {
+            let d = easy.get_mut();
+            d.vm = vm as *mut Vm;
+            d.handle = Some(h.clone());
+            d.failed = false;
+            install_transfer_callbacks(&mut easy);
+            detached.push((h.clone(), easy));
+        }
+    }
+    // the vector is stable while perform runs, so record its element
+    // addresses now (a push into a grown vector would not be)
+    for (h, easy) in detached.iter_mut() {
+        register_detached(h, easy);
+    }
     let code = with_multi(&m, |d| {
         let code = unsafe { curl_sys::curl_multi_perform(d.multi, &mut running) };
         d.errno = code as i32;
         code as i64
     })
     .unwrap_or(0);
+    for (h, mut easy) in detached {
+        let d = easy.get_mut();
+        d.vm = std::ptr::null_mut();
+        d.handle = None;
+        attach_easy(&h, easy);
+    }
     if let Some(Zval::Ref(r)) = args.get(1) {
         r.set(Zval::Long(running as i64));
     }
@@ -2528,6 +2661,8 @@ fn curl_multi_setopt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         .iter()
         .any(|(n, v)| n.starts_with("CURLMOPT_") && *v == option);
     if !known {
+        // SAVE_CURLM_ERROR runs even though the argument error throws
+        with_multi(&m, |d| d.errno = 6);
         vm.arg_value_error(2, "is not a valid cURL multi option");
         return Zval::Bool(false);
     }
