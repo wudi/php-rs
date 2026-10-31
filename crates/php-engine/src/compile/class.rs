@@ -2180,6 +2180,11 @@ impl<'e> Compiler<'e> {
                                 c.kind == ClassKind::Interface,
                             )?;
                             pflags |= acc::HAS_HOOKS;
+                            // `zend_verify_hooked_property` also drops VIRTUAL
+                            // once a default value gives the property a slot
+                            if pflags & acc::VIRTUAL != 0 && default.is_some() {
+                                pflags &= !acc::VIRTUAL;
+                            }
                             // `zend_verify_hooked_property` runs at compile
                             // time only for a class without a parent; a child's
                             // virtual flag may still be dropped by the parent.

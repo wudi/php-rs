@@ -2,7 +2,7 @@
 //! reflection default values.
 
 use php_ast::{
-    Arg, ArrayItem, ArraySyntax, Attribute, BinOp, CastKind, ClassDecl, ClassKind, EncapsPart, Expr,
+    Arg, ArrayItem, ArraySyntax, Attribute, BinOp, CastKind, ClassDecl, EncapsPart, Expr,
     ExprKind, HookBody, IncludeKind, MagicConst, Member, MemberName, Method, Modifiers, Name,
     NameKind, Param, PropDecl, PropertyHook, Stmt, StmtKind, Type, UnaryOp,
 };
@@ -442,7 +442,8 @@ fn member_decl(s: &mut Vec<u8>, m: &Member, ind: usize) {
     match m {
         Member::Method(m) => {
             method(s, m, ind);
-            s.push(b'\n');
+            // `ZEND_AST_METHOD` ends with "}\n", then export_stmt adds "\n"
+            push(s, "\n\n");
             return;
         }
         Member::Properties {
@@ -481,7 +482,13 @@ fn member_decl(s: &mut Vec<u8>, m: &Member, ind: usize) {
             consts,
         } => {
             attrs_inline(s, attrs, ind);
-            visibility(s, modifiers, false);
+            // `zend_ast_export_visibility` always prints a class constant's
+            // visibility (it defaults to public)
+            if modifiers.public || !(modifiers.protected || modifiers.private) {
+                push(s, "public ");
+            } else {
+                visibility(s, modifiers, false);
+            }
             push(s, "const ");
             if let Some(t) = ty {
                 export_type(s, t);
@@ -577,6 +584,10 @@ fn elem(s: &mut Vec<u8>, p: &PropDecl, ind: usize) {
 
 fn stmts(s: &mut Vec<u8>, list: &[Stmt], ind: usize) {
     for st in list {
+        // a bare `;` builds no AST node
+        if matches!(st.kind, StmtKind::Nop) {
+            continue;
+        }
         stmt(s, st, ind);
     }
 }

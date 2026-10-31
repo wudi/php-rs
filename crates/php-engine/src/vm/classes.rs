@@ -604,6 +604,16 @@ impl Vm {
                     }
                 }
             }
+            // a hooked child without a default inherits the parent's slot
+            // value, so it becomes backed too (`zend_verify_hooked_property`)
+            if flags & acc::VIRTUAL != 0
+                && pd.default.is_none()
+                && parent_info.as_ref().is_some_and(|p| {
+                    p.flags & (acc::PRIVATE | acc::CHANGED) == 0 && p.default.is_some()
+                })
+            {
+                flags &= !acc::VIRTUAL;
+            }
             if is_static {
                 // a fresh static cell (redeclaration separates from the parent)
                 slot = b.statics.len() as u32;
