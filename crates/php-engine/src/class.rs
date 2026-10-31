@@ -36,7 +36,7 @@ pub mod cflags {
     pub const NO_DYNAMIC_PROPERTIES: u32 = 1 << 14;
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PropInfo {
     pub name: ZStr,
     pub flags: u32,

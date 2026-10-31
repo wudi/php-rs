@@ -606,9 +606,22 @@ impl Vm {
                     }
                 }
             }
-            // a backed property never carries the virtual flag once it has a
-            // slot of its own (`do_inherit_property`)
-
+            // `zend_verify_hooked_property`: a get hook returning by reference
+            // on a backed property that also has a set hook is rejected
+            if flags & acc::VIRTUAL == 0
+                && hooks[0].as_ref().is_some_and(|g| g.returns_ref())
+                && hooks[1].is_some()
+            {
+                self.link_error(
+                    format!(
+                        "Get hook of backed property {}::{} with set hook may not return by reference",
+                        name.to_string_lossy(),
+                        pd.name.to_string_lossy()
+                    ),
+                    decl,
+                );
+                return None;
+            }
             let info = Rc::new(PropInfo {
                 name: pd.name.clone(),
                 flags,
@@ -845,6 +858,59 @@ impl Vm {
                     Some(existing) => {
                         if !self.check_method_inheritance(&existing, f, &name, decl) {
                             return None;
+                        }
+                    }
+                }
+            }
+            // `do_inherit_property` for the interface's own properties (a
+            // class that declares the property already went through the
+            // parent/redeclaration path above)
+            let own: Vec<Rc<PropInfo>> = ic.props.values().filter(|p| p.ce == ic.id).cloned().collect();
+            for pi in own {
+                if pi.is_static() {
+                    continue;
+                }
+                match b.props.get(&pi.name).cloned() {
+                    None => {
+                        b.props.insert(pi.name.clone(), pi.clone());
+                        b.slots.push(pi);
+                    }
+                    Some(child) => {
+                        if child.ce != id {
+                            continue;
+                        }
+                        let pt = pi.ty.as_ref().map(|t| t.to_string_plain());
+                        if pi.ty != child.ty && pi.ty.is_some() {
+                            self.link_error(
+                                format!(
+                                    "Type of {}::${} must be {} (as in class {})",
+                                    name.to_string_lossy(),
+                                    child.name.to_string_lossy(),
+                                    pt.unwrap_or_default(),
+                                    ic.name.to_string_lossy()
+                                ),
+                                decl,
+                            );
+                            return None;
+                        }
+                        // `inherit_property_hook`: the child property provides
+                        // the hook unless a backed property already does
+                        let mut ch = (*child).clone();
+                        for (i, h) in ch.hooks.iter_mut().enumerate() {
+                            if h.is_none() && let Some(ph) = &pi.hooks[i] {
+                                if ph.is_abstract() && property_has_operation(ch.flags, i) {
+                                    continue;
+                                }
+                                let mut nf = (**ph).clone();
+                                nf.scope = Some(id);
+                                *h = Some(Rc::new(nf));
+                            }
+                        }
+                        let nf = Rc::new(ch);
+                        let slot = nf.slot as usize;
+                        b.props.insert(pi.name.clone(), nf.clone());
+                        if slot < b.slots.len() {
+                            b.slots[slot] = nf;
                         }
                     }
                 }
