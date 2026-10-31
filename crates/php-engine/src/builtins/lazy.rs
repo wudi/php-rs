@@ -70,8 +70,7 @@ pub fn info(o: &ZObj) -> Option<Rc<RefCell<LazyInfo>>> {
 
 /// `zend_lazy_object_del_info`
 pub fn del_info(o: &ZObj) {
-    let h = o.handle();
-    INFOS.with(|s| s.borrow_mut().retain(|(x, _)| *x != h));
+    del_handle(o.handle());
 }
 
 /// `zend_lazy_object_initialized`: the UNINITIALIZED flag is gone. An
@@ -235,23 +234,24 @@ pub fn make_lazy(
                 }
             }
             o.clear_flag(oflags::DESTRUCTOR_CALLED);
-            // unset dynamic properties, then declared ones
+            // unset dynamic properties, then the *reflection class's* declared
+            // ones. A sub-class instance keeps its own extra properties
+            // (zend_object_make_lazy iterates reflection_ce's default props)
             *o.dyn_props.borrow_mut() = None;
             lazy_props = 0;
-            let mut props = o.props.borrow_mut();
-            let mut sflags = o.slot_flags.borrow_mut();
-            for (i, info) in ce.slots.iter().enumerate() {
-                if i >= props.len() {
-                    break;
+            {
+                let mut props = o.props.borrow_mut();
+                let mut sflags = o.slot_flags.borrow_mut();
+                for i in 0..ce.slots.len().min(props.len()) {
+                    if ce.slots[i].is_static() {
+                        continue;
+                    }
+                    if !props[i].is_undef() {
+                        let _ = std::mem::take(&mut props[i]);
+                    }
+                    sflags[i] = SLOT_LAZY;
+                    lazy_props += 1;
                 }
-                if info.is_static() {
-                    continue;
-                }
-                if !props[i].is_undef() {
-                    let _ = std::mem::take(&mut props[i]);
-                }
-                sflags[i] = SLOT_LAZY;
-                lazy_props += 1;
             }
             o.clone()
         }
@@ -504,6 +504,8 @@ pub fn lazy_properties(vm: &mut Vm, o: &ZObj, for_debug: bool) -> crate::array::
     vm.object_std_props(&tmp, for_debug)
 }
 
+/// `php_var_dump_object_prefix`: the prefix shows while the object is lazy,
+/// even after a proxy initialized.
 pub fn var_dump_prefix(o: &ZObj) -> &'static str {
     if !is_lazy(o) {
         ""
@@ -600,9 +602,16 @@ pub fn clone_object(vm: &mut Vm, old: &ZObj) -> Option<ZObj> {
     Some(new_proxy)
 }
 
-/// Drop the lazy store entry when an object is freed (`zend_object_std_dtor`).
-pub fn on_free(o: &ZObj) {
-    if is_lazy(o) || info(o).is_some() {
-        del_info(o);
-    }
+/// Drop the lazy store entry when an object is freed
+/// (`zend_object_std_dtor`), before its handle can be reused.
+pub fn del_handle(handle: u32) {
+    // Take the entry out inside the borrow and drop it after: dropping it may
+    // free the real instance, whose own ZObject::drop re-enters here. An
+    // object can also be freed during thread-local teardown.
+    let removed = INFOS.try_with(|s| {
+        let mut s = s.try_borrow_mut().ok()?;
+        let pos = s.iter().position(|(x, _)| *x == handle)?;
+        Some(s.remove(pos).1)
+    });
+    drop(removed);
 }

@@ -117,6 +117,9 @@ impl Drop for ZObj {
 
 impl Drop for ZObject {
     fn drop(&mut self) {
+        // `zend_object_std_dtor` -> zend_lazy_object_del_info: the handle is
+        // about to be reused, so its lazy state must not linger
+        crate::builtins::lazy::del_handle(self.handle);
         // `zend_objects_store_del` removes the object from the GC root buffer
         crate::vm::gc::remove_root(&self.gc_idx);
         // `zend_objects_store_del`: free_obj (releasing the properties, and
