@@ -179,11 +179,21 @@ pub(crate) fn tls_options(vm: &Vm, ctx: &Option<Zval>, server: bool) -> net::Tls
     o.local_pk = s("local_pk");
     o.passphrase = s("passphrase");
     o.peer_name = s("peer_name").or_else(|| s("SNI_server_name"));
+    o.cafile = s("cafile");
+    o.capath = s("capath");
+    o.alpn_protocols = s("alpn_protocols");
+    let opt = |n: &str| crate::builtins::context::get_option(vm, c, "ssl", n);
+    o.security_level = opt("security_level").map(|v| crate::vm::ops::to_long(&v));
+    o.crypto_method = opt("crypto_method").map(|v| crate::vm::ops::to_long(&v));
+    o.capture_peer_cert = opt("capture_peer_cert").is_some_and(|v| crate::vm::ops::truthy(&v));
+    o.capture_peer_cert_chain =
+        opt("capture_peer_cert_chain").is_some_and(|v| crate::vm::ops::truthy(&v));
+    o.peer_fingerprint = opt("peer_fingerprint");
     o
 }
 
 /// `ssl://` handshakes as part of CONNECT (xp_ssl.c `enable_on_connect`); the
-/// warnings match `php_openssl_enable_crypto`'s caller.
+/// warnings match `php_openssl_enable_crypto`'s caller (xp_ssl.c:1640).
 fn tls_connect(
     vm: &mut Vm,
     sock: Sock,
@@ -201,33 +211,206 @@ fn tls_connect(
         return Ok(sock);
     };
     let o = tls_options(vm, ctx, false);
-    let cfg = match net::client_config(&o) {
-        Ok(c) => c,
-        Err(e) => {
-            vm.warn(format!("{fname}(): {e}"));
-            vm.warn(format!("{fname}(): Failed to enable crypto"));
-            vm.warn(format!(
-                "{fname}(): Unable to connect to {shown} (Unknown error)"
-            ));
-            return Err(());
-        }
-    };
     let name = o.peer_name.clone().unwrap_or_else(|| {
         String::from_utf8_lossy(host)
             .trim_end_matches('.')
             .to_string()
     });
-    match net::tls_handshake(stream, name.as_bytes(), cfg, timeout) {
-        Ok(s) => Ok(Sock::Tls(Box::new(s))),
+    let fail = |vm: &mut Vm| {
+        vm.warn(format!("{fname}(): Failed to enable crypto"));
+        vm.warn(format!(
+            "{fname}(): Unable to connect to {shown} (Unknown error)"
+        ));
+    };
+    let mut s = match net::tls_handshake(stream, name.as_bytes(), &o, timeout) {
+        Ok(s) => s,
         Err((_, _, msg)) => {
+            if std::env::var_os("PHP_RS_TLS_DEBUG").is_some() {
+                eprintln!("php-rs tls_connect err: {msg}");
+            }
             vm.warn(format!("{fname}(): {msg}"));
-            vm.warn(format!("{fname}(): Failed to enable crypto"));
-            vm.warn(format!(
-                "{fname}(): Unable to connect to {shown} (Unknown error)"
-            ));
-            Err(())
+            fail(vm);
+            return Err(());
+        }
+    };
+    if !connect_verification_policy(vm, &o, &mut s, &name) {
+        fail(vm);
+        return Err(());
+    }
+    Ok(Sock::Tls(Box::new(s)))
+}
+
+/// The client-side half of `php_openssl_apply_peer_verification_policy`
+/// (xp_ssl.c:569): the chain was already checked by OpenSSL (unless
+/// verify_peer is off), then the fingerprint and the host name.
+fn connect_verification_policy(
+    vm: &mut Vm,
+    o: &net::TlsOptions,
+    s: &mut net::TlsStream,
+    peer_name: &str,
+) -> bool {
+    let fname = "stream_socket_client";
+    // must_verify_fingerprint (xp_ssl.c:622): a name or [name => hash] map,
+    // where a bare entry means sha1.
+    if let Some(fp) = &o.peer_fingerprint {
+        let items: Vec<(String, Zval)> = match fp.deref() {
+            Zval::Str(_) => vec![("sha1".to_string(), fp.clone())],
+            Zval::Arr(a) => a
+                .iter()
+                .map(|(k, v)| {
+                    let name = match k {
+                        crate::array::Key::Str(s) => {
+                            String::from_utf8_lossy(s.as_bytes()).into_owned()
+                        }
+                        crate::array::Key::Int(_) => "sha1".to_string(),
+                    };
+                    (name, v.clone())
+                })
+                .collect(),
+            _ => {
+                vm.warn(format!(
+                    "{fname}(): Expected peer fingerprint must be a string or an array"
+                ));
+                return false;
+            }
+        };
+        let cert = match s.ssl().peer_certificate() {
+            Some(c) => c,
+            None => {
+                vm.warn(format!("{fname}(): Could not get peer certificate"));
+                return false;
+            }
+        };
+        let matched = items.iter().any(|(name, v)| {
+            let Zval::Str(want) = v.deref() else {
+                return false;
+            };
+            let want = want.to_vec();
+            let Some(md) = openssl::hash::MessageDigest::from_name(name) else {
+                return false;
+            };
+            let Ok(digest) = cert.digest(md) else {
+                return false;
+            };
+            digest
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+                .as_bytes()
+                .eq_ignore_ascii_case(&want)
+        });
+        if !matched {
+            vm.warn(format!("{fname}(): peer_fingerprint match failure"));
+            return false;
         }
     }
+    if o.verify_peer_name {
+        match san_check(s.ssl(), peer_name) {
+            SanResult::Match => {}
+            SanResult::ServiceIdMismatch => {
+                vm.warn(format!(
+                    "{fname}(): Peer certificate subjectAltName did not match expected name `{peer_name}'"
+                ));
+                return false;
+            }
+            SanResult::NoSan => match common_name(s.ssl()) {
+                Some(cn) if wildcard_match(peer_name, &cn) => {}
+                Some(cn) => {
+                    vm.warn(format!(
+                        "{fname}(): Peer certificate CN=`{cn}' did not match expected CN=`{peer_name}'"
+                    ));
+                    return false;
+                }
+                None => {
+                    vm.warn(format!("{fname}(): Unable to locate peer certificate CN"));
+                    return false;
+                }
+            },
+        }
+    }
+    true
+}
+
+enum SanResult {
+    Match,
+    ServiceIdMismatch,
+    NoSan,
+}
+
+/// `php_openssl_matches_san_list` (xp_ssl.c:446): DNS names and IPv4
+/// addresses are compared; a URI or otherName entry marks a service identity,
+/// which makes the CN fallback invalid.
+fn san_check(ssl: &openssl::ssl::SslRef, name: &str) -> SanResult {
+    let Some(cert) = ssl.peer_certificate() else {
+        return SanResult::NoSan;
+    };
+    let names = match cert.subject_alt_names() {
+        Some(n) => n,
+        None => return SanResult::NoSan,
+    };
+    let mut has_service_id = false;
+    let mut dns: Vec<String> = Vec::new();
+    for n in names.iter() {
+        if let Some(d) = n.dnsname() {
+            has_service_id = true;
+            dns.push(d.to_string());
+        } else if let Some(ip) = n.ipaddress() {
+            if ip.len() == 4 {
+                let s = format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
+                if s.eq_ignore_ascii_case(name) {
+                    return SanResult::Match;
+                }
+            }
+        } else {
+            // GEN_URI / GEN_OTHERNAME (SRV-ID): a service identity
+            has_service_id = true;
+        }
+    }
+    for d in &dns {
+        let d = d.strip_suffix('.').unwrap_or(d);
+        if wildcard_match(name, d) {
+            return SanResult::Match;
+        }
+    }
+    if has_service_id {
+        SanResult::ServiceIdMismatch
+    } else {
+        SanResult::NoSan
+    }
+}
+
+fn common_name(ssl: &openssl::ssl::SslRef) -> Option<String> {
+    let cert = ssl.peer_certificate()?;
+    let mut out = String::new();
+    for entry in cert.subject_name().entries() {
+        if entry.object().nid() == openssl::nid::Nid::COMMONNAME {
+            out = String::from_utf8(entry.data().as_slice().to_vec()).ok()?;
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// `php_openssl_matches_wildcard_name` (xp_ssl.c:406).
+fn wildcard_match(subject: &str, pattern: &str) -> bool {
+    let (subject, pattern) = (subject.to_ascii_lowercase(), pattern.to_ascii_lowercase());
+    if !subject.contains('*') && !pattern.contains('*') {
+        return subject == pattern;
+    }
+    let subject = subject.strip_suffix('.').unwrap_or(&subject);
+    let (subject, pattern) = (subject.to_string(), pattern);
+    if pattern.starts_with('*') {
+        let prefix_len = pattern.find('.').map(|i| i + 1).unwrap_or(pattern.len());
+        if prefix_len == 0 || pattern.len() - 1 < prefix_len {
+            return false;
+        }
+        let suffix = &pattern[1..];
+        if subject.len() < suffix.len() {
+            return false;
+        }
+        return subject.ends_with(suffix)
+            && !subject[prefix_len..subject.len() - suffix.len()].contains('.');
+    }
+    false
 }
 
 /// `ssl://`'s server handshake (xp_ssl.c's ACCEPT): the warnings are
@@ -246,20 +429,7 @@ fn tls_accept(
         return Ok(sock);
     };
     let o = tls_options(vm, ctx, true);
-    let cfg = match net::server_config(&o) {
-        Ok(c) => c,
-        Err(_) => {
-            // no local_cert: OpenSSL's server has no shared cipher to offer
-            vm.warn(
-                "stream_socket_accept(): SSL_R_NO_SHARED_CIPHER: no suitable shared cipher could be used.  \
-                 This could be because the server is missing an SSL certificate (local_cert context option)",
-            );
-            vm.warn("stream_socket_accept(): Failed to enable crypto");
-            vm.warn("stream_socket_accept(): Accept failed: Cannot enable crypto");
-            return Err(());
-        }
-    };
-    match net::tls_accept(stream, cfg, timeout) {
+    match net::tls_accept(stream, &o, timeout) {
         Ok(s) => Ok(Sock::Tls(Box::new(s))),
         Err((_, _, msg)) => {
             vm.warn(format!("stream_socket_accept(): {msg}"));

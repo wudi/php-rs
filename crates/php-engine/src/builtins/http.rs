@@ -351,20 +351,12 @@ fn wrap(
             unreachable!()
         };
         let o = super::sockets::tls_options(vm, ctx, false);
-        let cfg = match net::client_config(&o) {
-            Ok(c) => c,
-            Err(e) => {
-                vm.warn(format!("{fname}(): {e}"));
-                vm.warn(format!("{fname}(): Failed to enable crypto"));
-                return None;
-            }
-        };
         let name = o.peer_name.clone().unwrap_or_else(|| {
             String::from_utf8_lossy(&host)
                 .trim_end_matches('.')
                 .to_string()
         });
-        match net::tls_handshake(s, name.as_bytes(), cfg, Some(timeout)) {
+        match net::tls_handshake(s, name.as_bytes(), &o, Some(timeout)) {
             Ok(t) => net::Sock::Tls(Box::new(t)),
             Err((_, _, msg)) => {
                 vm.warn(format!("{fname}(): {msg}"));

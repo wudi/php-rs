@@ -1321,6 +1321,15 @@ fn new_cert_obj(vm: &mut Vm, x509: *mut sys::X509) -> Zval {
     Zval::Obj(o)
 }
 
+/// `new_cert_obj` for the TLS stream metadata path, which has no `Vm` at hand.
+pub fn cert_object_in(vm: &mut Vm, pem: &[u8]) -> Option<Zval> {
+    let x = x509_from_bytes(pem);
+    if x.is_null() {
+        return None;
+    }
+    Some(new_cert_obj(vm, x))
+}
+
 fn new_csr_obj(vm: &mut Vm, req: *mut sys::X509_REQ) -> Zval {
     let Some(ce) = vm.find_class(b"OpenSSLCertificateSigningRequest") else {
         unsafe { sys::X509_REQ_free(req) };
@@ -4486,7 +4495,11 @@ fn openssl_pkcs7_verify(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
         return Zval::Long(-1);
     };
-    let mode = if flags & PKCS7_BINARY != 0 { c"rb" } else { c"r" };
+    let mode = if flags & PKCS7_BINARY != 0 {
+        c"rb"
+    } else {
+        c"r"
+    };
     let Some(input) = bio_new_file(vm, &filename, mode) else {
         unsafe { sys::X509_STORE_free(store) };
         if !others.is_null() {
@@ -4508,7 +4521,11 @@ fn openssl_pkcs7_verify(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
         let mut dataout: *mut sys::BIO = std::ptr::null_mut();
         if let Some(f) = &data_filename {
-            let m = if flags & PKCS7_BINARY != 0 { c"wb" } else { c"w" };
+            let m = if flags & PKCS7_BINARY != 0 {
+                c"wb"
+            } else {
+                c"w"
+            };
             match bio_new_file(vm, f, m) {
                 Some(b) => dataout = b,
                 None => {
@@ -4525,7 +4542,11 @@ fn openssl_pkcs7_verify(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
         let mut p7bout: *mut sys::BIO = std::ptr::null_mut();
         if let Some(f) = &p7b_filename {
-            let m = if flags & PKCS7_BINARY != 0 { c"wb" } else { c"w" };
+            let m = if flags & PKCS7_BINARY != 0 {
+                c"wb"
+            } else {
+                c"w"
+            };
             match bio_new_file(vm, f, m) {
                 Some(b) => p7bout = b,
                 None => {
@@ -4543,12 +4564,28 @@ fn openssl_pkcs7_verify(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
 
         let mut ret;
-        if sys::PKCS7_verify(p7, others as *mut sys::stack_st_X509, store, datain, dataout, flags as c_int) != 0 {
+        if sys::PKCS7_verify(
+            p7,
+            others as *mut sys::stack_st_X509,
+            store,
+            datain,
+            dataout,
+            flags as c_int,
+        ) != 0
+        {
             ret = Zval::Bool(true);
             if let Some(f) = &signers_filename {
-                let m = if flags & PKCS7_BINARY != 0 { c"wb" } else { c"w" };
+                let m = if flags & PKCS7_BINARY != 0 {
+                    c"wb"
+                } else {
+                    c"w"
+                };
                 if let Some(certout) = bio_new_file(vm, f, m) {
-                    let signers = sys::PKCS7_get0_signers(p7, others as *mut sys::stack_st_X509, flags as c_int);
+                    let signers = sys::PKCS7_get0_signers(
+                        p7,
+                        others as *mut sys::stack_st_X509,
+                        flags as c_int,
+                    );
                     if !signers.is_null() {
                         for i in 0..x509_stack_len(signers) {
                             if sys::PEM_write_bio_X509(certout, x509_stack_value(signers, i)) == 0 {
@@ -4606,11 +4643,19 @@ fn openssl_pkcs7_encrypt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let flags = long_of(args, 4, 0);
     let cipherid = long_of(args, 5, 5);
 
-    let mode_in = if flags & PKCS7_BINARY != 0 { c"rb" } else { c"r" };
+    let mode_in = if flags & PKCS7_BINARY != 0 {
+        c"rb"
+    } else {
+        c"r"
+    };
     let Some(infile) = bio_new_file(vm, &infilename, mode_in) else {
         return Zval::Bool(false);
     };
-    let mode_out = if flags & PKCS7_BINARY != 0 { c"wb" } else { c"w" };
+    let mode_out = if flags & PKCS7_BINARY != 0 {
+        c"wb"
+    } else {
+        c"w"
+    };
     let Some(outfile) = bio_new_file(vm, &outfilename, mode_out) else {
         unsafe { BIO_free(infile) };
         return Zval::Bool(false);
@@ -4738,12 +4783,19 @@ fn openssl_pkcs7_sign(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
         return Zval::Bool(false);
     };
-    let mode_in = if flags & PKCS7_BINARY != 0 { c"rb" } else { c"r" };
+    let mode_in = if flags & PKCS7_BINARY != 0 {
+        c"rb"
+    } else {
+        c"r"
+    };
     let infile = bio_new_file(vm, &infilename, mode_in);
     let Some(infile) = infile else {
         warn(
             vm,
-            format!("Error opening input file {}!", String::from_utf8_lossy(&infilename)),
+            format!(
+                "Error opening input file {}!",
+                String::from_utf8_lossy(&infilename)
+            ),
         );
         unsafe {
             sys::EVP_PKEY_free(privkey);
@@ -4760,7 +4812,10 @@ fn openssl_pkcs7_sign(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(outfile) = outfile else {
         warn(
             vm,
-            format!("Error opening output file {}!", String::from_utf8_lossy(&outfilename)),
+            format!(
+                "Error opening output file {}!",
+                String::from_utf8_lossy(&outfilename)
+            ),
         );
         unsafe {
             BIO_free(infile);
@@ -4776,7 +4831,13 @@ fn openssl_pkcs7_sign(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let mut ret = Zval::Bool(false);
     unsafe {
-        let p7 = sys::PKCS7_sign(cert, privkey, others as *mut sys::stack_st_X509, infile, flags as c_int);
+        let p7 = sys::PKCS7_sign(
+            cert,
+            privkey,
+            others as *mut sys::stack_st_X509,
+            infile,
+            flags as c_int,
+        );
         if p7.is_null() {
             store_errors(vm);
             warn(vm, "Error creating PKCS7 structure!");
@@ -4877,7 +4938,11 @@ fn openssl_cms_verify(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let sigfile = path_arg(args, 7);
     let encoding = long_of(args, 8, ENCODING_SMIME);
 
-    let mode_in = if flags & PKCS7_BINARY != 0 { c"rb" } else { c"r" };
+    let mode_in = if flags & PKCS7_BINARY != 0 {
+        c"rb"
+    } else {
+        c"r"
+    };
     let Some(input) = bio_new_file(vm, &filename, mode_in) else {
         return Zval::Bool(false);
     };
@@ -5043,11 +5108,19 @@ fn openssl_cms_encrypt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let cipher_arg = args.get(6).map(|v| v.deref());
     let cipherid = long_of(args, 6, 5);
 
-    let mode_in = if flags & PKCS7_BINARY != 0 { c"rb" } else { c"r" };
+    let mode_in = if flags & PKCS7_BINARY != 0 {
+        c"rb"
+    } else {
+        c"r"
+    };
     let Some(infile) = bio_new_file(vm, &infilename, mode_in) else {
         return Zval::Bool(false);
     };
-    let mode_out = if flags & PKCS7_BINARY != 0 { c"wb" } else { c"w" };
+    let mode_out = if flags & PKCS7_BINARY != 0 {
+        c"wb"
+    } else {
+        c"w"
+    };
     let Some(outfile) = bio_new_file(vm, &outfilename, mode_out) else {
         unsafe { BIO_free(infile) };
         return Zval::Bool(false);
@@ -5084,12 +5157,14 @@ fn openssl_cms_encrypt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 let ok = match encoding {
                     ENCODING_SMIME => SMIME_write_CMS(outfile, cms, infile, flags as c_int) != 0,
                     ENCODING_DER => {
-                        (need_final && CMS_final(cms, infile, std::ptr::null_mut(), flags as c_uint) == 1
+                        (need_final
+                            && CMS_final(cms, infile, std::ptr::null_mut(), flags as c_uint) == 1
                             || !need_final)
                             && i2d_CMS_bio(outfile, cms) == 1
                     }
                     ENCODING_PEM => {
-                        (need_final && CMS_final(cms, infile, std::ptr::null_mut(), flags as c_uint) == 1
+                        (need_final
+                            && CMS_final(cms, infile, std::ptr::null_mut(), flags as c_uint) == 1
                             || !need_final)
                             && if flags & CMS_STREAM != 0 {
                                 PEM_write_bio_CMS_stream(outfile, cms, infile, flags as c_int) != 0
@@ -5222,12 +5297,19 @@ fn openssl_cms_sign(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     }
     let need_final = flags & CMS_PARTIAL != 0 && flags & CMS_STREAM == 0;
-    let mode_in = if flags & PKCS7_BINARY != 0 { c"rb" } else { c"r" };
+    let mode_in = if flags & PKCS7_BINARY != 0 {
+        c"rb"
+    } else {
+        c"r"
+    };
     let infile = bio_new_file(vm, &infilename, mode_in);
     let Some(infile) = infile else {
         warn(
             vm,
-            format!("Error opening input file {}!", String::from_utf8_lossy(&infilename)),
+            format!(
+                "Error opening input file {}!",
+                String::from_utf8_lossy(&infilename)
+            ),
         );
         unsafe {
             sys::EVP_PKEY_free(privkey);
@@ -5244,7 +5326,10 @@ fn openssl_cms_sign(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(outfile) = outfile else {
         warn(
             vm,
-            format!("Error opening output file {}!", String::from_utf8_lossy(&outfilename)),
+            format!(
+                "Error opening output file {}!",
+                String::from_utf8_lossy(&outfilename)
+            ),
         );
         unsafe {
             BIO_free(infile);
@@ -5279,12 +5364,14 @@ fn openssl_cms_sign(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 let ok = match encoding {
                     ENCODING_SMIME => SMIME_write_CMS(outfile, cms, infile, flags as c_int) != 0,
                     ENCODING_DER => {
-                        (need_final && CMS_final(cms, infile, std::ptr::null_mut(), flags as c_uint) == 1
+                        (need_final
+                            && CMS_final(cms, infile, std::ptr::null_mut(), flags as c_uint) == 1
                             || !need_final)
                             && i2d_CMS_bio(outfile, cms) == 1
                     }
                     ENCODING_PEM => {
-                        (need_final && CMS_final(cms, infile, std::ptr::null_mut(), flags as c_uint) == 1
+                        (need_final
+                            && CMS_final(cms, infile, std::ptr::null_mut(), flags as c_uint) == 1
                             || !need_final)
                             && if flags & CMS_STREAM != 0 {
                                 PEM_write_bio_CMS_stream(outfile, cms, infile, flags as c_int) != 0
