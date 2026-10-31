@@ -981,7 +981,15 @@ impl<'e> Compiler<'e> {
                 promoted_out,
                 class_name.as_ref(),
             )?;
-            let ret = self.compile_return_type(return_type, by_ref, &display_name, line)?;
+            let mut ret = self.compile_return_type(return_type, by_ref, &display_name, line)?;
+            // zend_compile_params' fallback_return_type: an untyped __toString
+            // method is compiled as `: string`, so its returns are verified
+            if ret.is_none()
+                && kind == FnKind::Method
+                && name.as_bytes().eq_ignore_ascii_case(b"__tostring")
+            {
+                ret = Some(TypeDecl::simple(mask::STRING));
+            }
             if let Some(rt) = &ret {
                 if self.cur().is_generator {
                     let ok = rt.is_mixed()

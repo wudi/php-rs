@@ -1514,7 +1514,7 @@ impl Vm {
             }
             Zval::Str(s) => {
                 if s.is_empty() {
-                    self.deprecated("Decrement on empty string is deprecated as it is non-numeric");
+                    self.deprecated("Decrement on empty string is deprecated as non-numeric");
                     return Zval::Long(-1);
                 }
                 match is_numeric_str(s, false) {

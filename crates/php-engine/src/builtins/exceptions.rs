@@ -71,16 +71,15 @@ fn error_exception_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if has_arg(args, 2) {
         set_ex_prop(&o, 7, arg(args, 2));
     }
-    if has_arg(args, 3)
-        && !arg(args, 3).is_null()
-        && !update_prop_checked(vm, &o, EX_FILE, b"file", arg(args, 3))
-    {
+    let has_file = has_arg(args, 3) && !arg(args, 3).is_null();
+    if has_file && !update_prop_checked(vm, &o, EX_FILE, b"file", arg(args, 3)) {
         return Zval::Null;
     }
-    if has_arg(args, 4)
-        && !arg(args, 4).is_null()
-        && !update_prop_checked(vm, &o, EX_LINE, b"line", arg(args, 4))
-    {
+    if has_arg(args, 4) && !arg(args, 4).is_null() {
+        if !update_prop_checked(vm, &o, EX_LINE, b"line", arg(args, 4)) {
+            return Zval::Null;
+        }
+    } else if has_file && !update_prop_checked(vm, &o, EX_LINE, b"line", Zval::Long(0)) {
         return Zval::Null;
     }
     if has_arg(args, 5) && !arg(args, 5).is_null() {
