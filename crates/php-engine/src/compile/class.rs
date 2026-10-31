@@ -731,7 +731,7 @@ impl<'e> Compiler<'e> {
                         &ZStr::from_slice(&p.name),
                         pty.as_ref(),
                         &cname,
-                        line,
+                        p.line,
                         flags,
                         false,
                     )?;
@@ -1536,7 +1536,7 @@ impl<'e> Compiler<'e> {
                             cname.to_string_lossy(),
                             prop.to_string_lossy()
                         ),
-                        line,
+                        hline,
                     );
                 }
             };
