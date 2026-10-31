@@ -13,7 +13,7 @@
 
 use std::cell::Cell;
 use std::ffi::{CStr, CString};
-use std::os::raw::{c_char, c_int, c_long, c_ulong, c_void};
+use std::os::raw::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use std::ptr;
 use std::rc::Rc;
 
@@ -473,6 +473,78 @@ struct SortKey {
     attribute_type: *mut c_char,
     ordering_rule: *mut c_char,
     reverse_order: c_int,
+}
+
+/// `sasl_interact_t` (sasl/sasl.h): the callback fills `result`/`len`.
+#[repr(C)]
+struct SaslInteract {
+    id: c_ulong,
+    challenge: *const c_char,
+    prompt: *const c_char,
+    defaultresult: *const c_char,
+    result: *const c_void,
+    len: c_uint,
+}
+
+/// `php_ldap_bictx` (ldap.c:1225): what `_php_sasl_interact` answers from.
+#[repr(C)]
+struct Bictx {
+    mech: *const c_char,
+    realm: *const c_char,
+    authcid: *const c_char,
+    passwd: *const c_char,
+    authzid: *const c_char,
+}
+
+/// SASL callback ids (sasl.h).
+const SASL_CB_USER: c_ulong = 0x4001;
+const SASL_CB_AUTHNAME: c_ulong = 0x4002;
+const SASL_CB_PASS: c_ulong = 0x4004;
+const SASL_CB_GETREALM: c_ulong = 0x4008;
+const SASL_CB_LIST_END: c_ulong = 0;
+
+/// `_php_sasl_interact` (ldap.c:1271): answer each challenge from the context.
+unsafe extern "C" fn sasl_interact(
+    _ld: *mut c_void,
+    _flags: c_uint,
+    defaults: *mut c_void,
+    inp: *mut c_void,
+) -> c_int {
+    let ctx = unsafe { &*(defaults as *const Bictx) };
+    let mut it = inp as *mut SaslInteract;
+    loop {
+        let i = unsafe { &mut *it };
+        if i.id == SASL_CB_LIST_END {
+            break;
+        }
+        let p = match i.id {
+            SASL_CB_GETREALM => ctx.realm,
+            SASL_CB_AUTHNAME => ctx.authcid,
+            SASL_CB_USER => ctx.authzid,
+            SASL_CB_PASS => ctx.passwd,
+            _ => ptr::null(),
+        };
+        if !p.is_null() {
+            i.result = p as *const c_void;
+            i.len = unsafe { libc::strlen(p) } as c_uint;
+        }
+        it = unsafe { it.add(1) };
+    }
+    LDAP_SUCCESS
+}
+
+/// One optional string as a C pointer, owned by `keep` for the call's duration.
+fn to_c(v: &Option<Vec<u8>>, keep: &mut Vec<CString>) -> *const c_char {
+    match v {
+        Some(b) => match CString::new(b.clone()) {
+            Ok(c) => {
+                keep.push(c);
+                keep.last().unwrap().as_ptr()
+            }
+            Err(_) => ptr::null(),
+        },
+        None => ptr::null(),
+    }
 }
 
 /// `LDAPVLVInfo` (ldap.h:2227).
@@ -938,9 +1010,8 @@ fn ldap_sasl_bind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let dn = opt_bytes(vm, args, 1);
     let mech = opt_bytes(vm, args, 3);
-    // realm, authc_id, authz_id and props feed the interactive callback, which
-    // php-rs does not install; a mechanism that needs them still fails in
-    // libldap exactly as it would for the reference
+    // secprops is a connection option; the SASL identity fields feed the
+    // interact callback below
     let props = opt_bytes(vm, args, 7);
     if let Some(p) = &props
         && let Ok(c) = CString::new(p.clone())
@@ -955,6 +1026,8 @@ fn ldap_sasl_bind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         },
         None => None,
     };
+    // an unset mechanism is LDAP_SASL_SIMPLE (NULL), which libldap maps to
+    // default simple binding; php passes its own unset value straight through
     let mech_c = match &mech {
         Some(m) => match cstr_arg(vm, m, 4) {
             Some(c) => Some(c),
@@ -962,16 +1035,34 @@ fn ldap_sasl_bind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         },
         None => None,
     };
+    // `_php_sasl_setdefs`: unset fields fall back to the session's options, and
+    // the strings stay alive until the bind returns
+    let realm = opt_bytes(vm, args, 4);
+    let authc = opt_bytes(vm, args, 5);
+    let authz = opt_bytes(vm, args, 6);
+    let pw = opt_bytes(vm, args, 2);
+    let mut keep: Vec<CString> = Vec::new();
+    let realm_c = to_c(&realm, &mut keep);
+    let authc_c = to_c(&authc, &mut keep);
+    let authz_c = to_c(&authz, &mut keep);
+    let pw_c = to_c(&pw, &mut keep);
+    let ctx = Bictx {
+        mech: mech_c.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
+        realm: realm_c,
+        authcid: authc_c,
+        passwd: pw_c,
+        authzid: authz_c,
+    };
     let rc = unsafe {
         ldapc_sasl_interactive_bind_s(
             ld,
             dn_c.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
-            mech_c.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
+            ctx.mech,
             ptr::null_mut(),
             ptr::null_mut(),
             SASL_QUIET,
-            ptr::null(),
-            ptr::null_mut(),
+            sasl_interact as *const c_void,
+            &ctx as *const Bictx as *mut c_void,
         )
     };
     if rc != LDAP_SUCCESS {
@@ -1827,7 +1918,8 @@ impl Mods {
     }
 }
 
-/// `php_ldap_try_get_ldap_value_from_zval` (ldap.c:257).
+/// `php_ldap_try_get_ldap_value_from_zval` (ldap.c:257): an object goes
+/// through `zval_try_get_string`, so a class without __toString is an Error.
 fn ldap_value(vm: &mut Vm, v: &Zval) -> Option<Vec<u8>> {
     let d = v.deref();
     match &d {
@@ -1835,7 +1927,10 @@ fn ldap_value(vm: &mut Vm, v: &Zval) -> Option<Vec<u8>> {
         Zval::Long(_) => Some(vm.zval_to_bytes_silent(&d)),
         Zval::Bool(true) => Some(b"TRUE".to_vec()),
         Zval::Bool(false) => Some(b"FALSE".to_vec()),
-        Zval::Obj(_) => Some(vm.zval_to_bytes_silent(&d)),
+        Zval::Obj(o) => match vm.object_to_string(o) {
+            Some(s) => Some(s.as_bytes().to_vec()),
+            None => None,
+        },
         other => {
             vm.type_error(format!(
                 "LDAP value must be of type string|int|bool, {} given",
@@ -2547,6 +2642,8 @@ fn encode_control_value(
         // LDAP_CONTROL_PAGEDRESULTS: { size, cookie }
         b"1.2.840.113556.1.4.319" => {
             let size = get("size").map(|v| to_long(&v)).unwrap_or(1);
+            // the input cookie must stay alive for the call and is not owned by
+            // the library afterwards
             let cookie = get("cookie")
                 .map(|v| vm.zval_to_bytes_silent(&v))
                 .unwrap_or_default();
