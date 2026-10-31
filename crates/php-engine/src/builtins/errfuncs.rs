@@ -486,6 +486,7 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
     ("memory_limit", "128M"),
     ("sys_temp_dir", ""),
     ("max_memory_limit", "-1"),
+    ("fiber.stack_size", ""),
     ("zend.assertions", "1"),
     ("assert.active", "1"),
     ("assert.bail", "0"),
@@ -1318,6 +1319,19 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
             }
             crate::vm::set_reserved_stack(size.max(0) as usize);
             vm.stack_limit = crate::vm::stack_limit(crate::vm::max_allowed_stack());
+        }
+        // OnUpdateFiberStackSize (zend.c:238): a negative quantity warns and is
+        // refused; 0 (or "no value") restores the 2 MiB default
+        b"fiber.stack_size" => {
+            let (size, warn) = parse_quantity(vs.as_bytes());
+            if let Some(w) = warn {
+                vm.warn(format!("Invalid \"fiber.stack_size\" setting. {w}"));
+            }
+            if size < 0 {
+                vm.warn("fiber.stack_size must be a positive number");
+                return Zval::Bool(false);
+            }
+            vm.ext.fiber_stack_size = Some(size as usize);
         }
         b"precision" => vm.precision = to_long(&Zval::Str(vs.clone())) as i32,
         // OnUpdateTimeout (main.c:491): a runtime change re-arms from now, so

@@ -20,6 +20,16 @@ use crate::vm::{Call, Frame, Vm, fflags};
 use crate::zval::Zval;
 
 const FIBER_STACK_SIZE: usize = 8 << 20;
+/// Zend's `zend_get_page_size()` on this platform, and its
+/// `ZEND_FIBER_GUARD_PAGES`.
+const PAGE_SIZE: usize = 4096;
+/// `EG(vm_stack_page_size)`: the VM stack grows a page at a time, and Zend
+/// charges one of those to the fiber's guard region as well.
+const VM_STACK_PAGE_SIZE: usize = 7 * PAGE_SIZE;
+/// A stack that only just passes Zend's minimum cannot hold our deeper Rust
+/// frames; the VM's own overflow check reports the overflow, not the guard
+/// page.
+const FIBER_STACK_MIN: usize = 256 << 10;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Status {
@@ -230,7 +240,20 @@ fn start(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return fiber_error(vm, "Cannot start a fiber that has already been started");
     };
     let args: Vec<Zval> = args.iter().cloned().collect();
-    let stack = match DefaultStack::new(FIBER_STACK_SIZE) {
+    // zend_fiber_stack_allocate (zend_fibers.c:207): a guard page plus the VM
+    // stack page size at minimum. The stack runs Rust frames, so a stack that
+    // passes Zend's check still keeps our own floor (`FIBER_STACK_MIN`).
+    let min = PAGE_SIZE + VM_STACK_PAGE_SIZE;
+    let wanted = vm.ext.fiber_stack_size.unwrap_or(FIBER_STACK_SIZE);
+    if wanted < min {
+        vm.throw_error(
+            "Exception",
+            format!("Fiber stack size is too small, it needs to be at least {min} bytes"),
+        );
+        return Zval::Null;
+    }
+    let size = wanted.max(FIBER_STACK_MIN);
+    let stack = match DefaultStack::new(size) {
         Ok(s) => s,
         Err(e) => {
             vm.throw_error(
@@ -254,7 +277,7 @@ fn start(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             let fiber = || weak.upgrade().map(ZObj::from_rc);
             // EG(stack_limit) counts from this stack now (zend_fibers.c:604);
             // this closure runs at the top of it
-            vm.stack_limit = crate::vm::fiber_stack_limit(FIBER_STACK_SIZE);
+            vm.stack_limit = crate::vm::fiber_stack_limit(size);
             if let Some(f) = fiber() {
                 with_fiber(&f, |f| f.yielder = yielder as *const _);
             }
