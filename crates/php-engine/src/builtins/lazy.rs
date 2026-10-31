@@ -263,6 +263,11 @@ pub fn make_lazy(
                         sflags[i] = 0;
                         continue;
                     }
+                    // a reference keeps its type sources: Zend resets the
+                    // slot with zend_object_dtor_property, which drops them
+                    if let Zval::Ref(r) = &props[i] {
+                        r.0.sources.borrow_mut().clear();
+                    }
                     if !props[i].is_undef() {
                         let _ = std::mem::take(&mut props[i]);
                     }
