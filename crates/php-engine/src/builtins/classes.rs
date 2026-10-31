@@ -120,6 +120,7 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::gmp::GMP,
     &super::session::SESSION_HANDLER,
     &super::zip::ZIP_ARCHIVE,
+    &super::ftp::CONNECTION,
     &super::phar::objects::PHAR,
     &super::phar::objects::PHAR_DATA,
     &super::phar::objects::PHAR_FILE_INFO,

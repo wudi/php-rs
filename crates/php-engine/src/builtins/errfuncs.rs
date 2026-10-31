@@ -2558,6 +2558,7 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             | b"xmlwriter"
             | b"xsl"
             | b"phar"
+            | b"ftp"
     ))
 }
 
@@ -2590,6 +2591,7 @@ fn get_loaded_extensions(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             "fileinfo",
             "gettext",
             "gd",
+            "ftp",
             "intl",
             "pgsql",
             "Phar",
