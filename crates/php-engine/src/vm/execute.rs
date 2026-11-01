@@ -823,12 +823,14 @@ impl Vm {
             }
             FetchStaticPropR | FetchStaticPropIs | FetchStaticPropFuncArg => {
                 let is = op.code == FetchStaticPropIs;
-                if let Some((cell, _)) =
+                if let Some((cell, info)) =
                     self.static_prop_cell(fi, op.op1, op.op2, op.ext & 0xff, is)
                 {
                     let v = cell.borrow().deref();
-                    if v.is_undef() && !is {
+                    if v.is_undef() && !is && info.ty.is_some() {
                         // uninitialized typed static property
+                        self.uninit_static_prop(&info);
+                        return;
                     }
                     self.set(fi, op.result, v);
                 } else if is && self.exception.is_none() {
@@ -1284,6 +1286,17 @@ impl Vm {
         self.exception = None;
         if let Operand::Cv(i) = op.result {
             let slot: *mut Zval = &mut self.frames[fi].slots[i as usize];
+            // ZEND_CATCH assigns strictly: no coercion is allowed here
+            let typed = unsafe {
+                match &*slot {
+                    Zval::Ref(r) if r.has_sources() => Some(r.clone()),
+                    _ => None,
+                }
+            };
+            if let Some(r) = typed {
+                self.assign_to_typed_ref_strict(&r, Zval::Obj(ex), true);
+                return;
+            }
             self.assign_to_slot(slot, Zval::Obj(ex));
         }
     }

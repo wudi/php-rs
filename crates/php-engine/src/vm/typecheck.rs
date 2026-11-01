@@ -11,6 +11,42 @@ use crate::func::Func;
 use crate::types::{TypeClass, TypeDecl, mask};
 use crate::zval::{ZRef, ZStr, Zval};
 
+/// `i_zend_verify_type_assignable_zval`'s answer for a reference source.
+pub(crate) enum RefAssign {
+    Accept,
+    Coerce,
+    Reject,
+}
+
+/// `zend_throw_auto_init_in_prop_error`: a `[]` write would turn the
+/// uninitialized property into an array, which its type forbids.
+pub(crate) fn auto_init_array_error(vm: &mut Vm, info: &PropInfo) {
+    let decl = crate::class::class_by_id(info.ce);
+    vm.type_error(format!(
+        "Cannot auto-initialize an array inside property {}::${} of type {}",
+        decl.name.c_str(),
+        info.name.to_string_lossy(),
+        info.ty
+            .as_ref()
+            .map(|t| t.to_string_plain())
+            .unwrap_or_default()
+    ));
+}
+
+/// `zend_throw_auto_init_in_ref_error`: the same through a reference.
+pub(crate) fn auto_init_array_in_ref_error(vm: &mut Vm, info: &PropInfo) {
+    let decl = crate::class::class_by_id(info.ce);
+    vm.type_error(format!(
+        "Cannot auto-initialize an array inside a reference held by property {}::${} of type {}",
+        decl.name.c_str(),
+        info.name.to_string_lossy(),
+        info.ty
+            .as_ref()
+            .map(|t| t.to_string_plain())
+            .unwrap_or_default()
+    ));
+}
+
 pub(crate) struct TypeCtx {
     pub scope: Option<Rc<ClassEntry>>,
     pub called: Option<Rc<ClassEntry>>,
@@ -552,39 +588,217 @@ impl Vm {
         }
     }
 
-    /// Assignment through a reference bound to typed properties.
+    /// Assignment through a reference bound to typed properties
+    /// (`zend_verify_ref_assignable_zval`): the value must satisfy each bound
+    /// type and coerce to the same value for all of them.
     pub(crate) fn assign_to_typed_ref(&mut self, r: &ZRef, v: Zval) -> Zval {
-        let sources: Vec<Rc<PropInfo>> = r.0.sources.borrow().clone();
         let strict = self.frame_strict(self.user_frame_idx().unwrap_or(0));
-        let mut v = v;
+        self.assign_to_typed_ref_strict(r, v, strict)
+    }
+
+    /// `zend_assign_to_typed_ref_ex`: `strict` is the assigning code's
+    /// `strict_types` flag (ZEND_CATCH always passes true).
+    pub(crate) fn assign_to_typed_ref_strict(&mut self, r: &ZRef, v: Zval, strict: bool) -> Zval {
+        let sources: Vec<Rc<PropInfo>> = r.0.sources.borrow().clone();
+        let mut coerced: Option<Zval> = None;
+        let mut first: Option<Rc<PropInfo>> = None;
+        let mut value = v;
         for info in &sources {
             let Some(t) = &info.ty else { continue };
-            let decl = crate::class::class_by_id(info.ce);
             let ctx = TypeCtx {
-                scope: Some(decl.clone()),
+                scope: Some(crate::class::class_by_id(info.ce)),
                 called: None,
                 strict,
                 internal: None,
-
                 declared: None,
             };
-            match self.verify_type(v, t, &ctx) {
-                Ok(nv) => v = nv,
-                Err(bad) => {
-                    if self.exception.is_none() {
-                        self.type_error(format!(
-                            "Cannot assign {} to reference held by property {}::${} of type {}",
-                            bad.value_name(),
-                            decl.name.c_str(),
-                            info.name.to_string_lossy(),
-                            t.to_string_plain()
-                        ));
-                    }
+            match self.ref_assignable(&value, t, strict, &ctx) {
+                RefAssign::Reject => {
+                    self.ref_assign_type_error(info, t, &value);
                     return r.get();
+                }
+                RefAssign::Accept => {
+                    if first.is_none() {
+                        first = Some(info.clone());
+                    } else if coerced.is_some() {
+                        // a previous property needed coercion, this one does not
+                        let p1 = first.clone().unwrap();
+                        self.conflicting_coercion_error(&p1, info, &value);
+                        return r.get();
+                    }
+                }
+                RefAssign::Coerce => {
+                    let tmp = self.weak_scalar(&value, t.mask);
+                    if let Some(prev) = &coerced {
+                        match tmp {
+                            Some(nv) if super::ops::is_identical(self, &nv, prev) => {}
+                            _ => {
+                                let p1 = first.clone().unwrap();
+                                self.conflicting_coercion_error(&p1, info, &value);
+                                return r.get();
+                            }
+                        }
+                    } else if first.is_some() {
+                        // an earlier property accepted the value as-is
+                        let p1 = first.clone().unwrap();
+                        self.conflicting_coercion_error(&p1, info, &value);
+                        return r.get();
+                    } else {
+                        match tmp {
+                            Some(nv) => {
+                                first = Some(info.clone());
+                                coerced = Some(nv);
+                            }
+                            None => {
+                                self.ref_assign_type_error(info, t, &value);
+                                return r.get();
+                            }
+                        }
+                    }
                 }
             }
         }
-        r.set(v.clone());
-        v
+        if let Some(nv) = coerced {
+            value = nv;
+        }
+        r.set(value.clone());
+        value
+    }
+
+    /// `zend_throw_ref_type_error_zval`.
+    pub(crate) fn ref_assign_type_error(&mut self, info: &Rc<PropInfo>, t: &TypeDecl, v: &Zval) {
+        if self.exception.is_some() {
+            return;
+        }
+        let decl = crate::class::class_by_id(info.ce);
+        self.type_error(format!(
+            "Cannot assign {} to reference held by property {}::${} of type {}",
+            v.value_name(),
+            decl.name.c_str(),
+            info.name.to_string_lossy(),
+            t.to_string_plain()
+        ));
+    }
+
+    /// `zend_verify_property_type_error`: the plain "Cannot assign ... to
+    /// property ..." form.
+    pub(crate) fn prop_assign_type_error(&mut self, info: &Rc<PropInfo>, t: &TypeDecl, v: &Zval) {
+        if self.exception.is_some() {
+            return;
+        }
+        let decl = crate::class::class_by_id(info.ce);
+        self.type_error(format!(
+            "Cannot assign {} to property {}::${} of type {}",
+            v.value_name(),
+            decl.name.c_str(),
+            info.name.to_string_lossy(),
+            t.to_string_plain()
+        ));
+    }
+
+    pub(crate) fn weak_ref_scalar(&mut self, v: &Zval, m: u32) -> Option<Zval> {
+        self.weak_scalar(v, m)
+    }
+
+    /// `i_zend_verify_type_assignable_zval`.
+    pub(crate) fn ref_assignable(
+        &mut self,
+        v: &Zval,
+        t: &TypeDecl,
+        strict: bool,
+        c: &TypeCtx,
+    ) -> RefAssign {
+        if self.type_accepts(v, t, c) {
+            return RefAssign::Accept;
+        }
+        if strict {
+            return if t.mask & mask::DOUBLE != 0 && matches!(v, Zval::Long(_)) {
+                RefAssign::Coerce
+            } else {
+                RefAssign::Reject
+            };
+        }
+        if matches!(v, Zval::Null | Zval::Undef) {
+            return RefAssign::Reject;
+        }
+        if t.mask & (mask::LONG | mask::DOUBLE | mask::STRING) == 0
+            && t.mask & mask::BOOL != mask::BOOL
+        {
+            return RefAssign::Reject;
+        }
+        RefAssign::Coerce
+    }
+
+    /// `zend_verify_weak_scalar_type_hint`: coerce to one of the scalar bits,
+    /// ignoring strict_types (typed reference assignment is always weak here).
+    fn weak_scalar(&mut self, v: &Zval, m: u32) -> Option<Zval> {
+        let ctx = TypeCtx {
+            scope: None,
+            called: None,
+            strict: false,
+            internal: None,
+            declared: None,
+        };
+        self.coerce_scalar(v, m, &ctx)
+    }
+
+    /// `zend_throw_ref_type_error_type`: a reference already held by another
+    /// typed property cannot be bound to `info`.
+    pub(crate) fn ref_type_error_type(&mut self, held: &PropInfo, info: &Rc<PropInfo>, v: &Zval) {
+        if self.exception.is_some() {
+            return;
+        }
+        let d1 = crate::class::class_by_id(held.ce);
+        let d2 = crate::class::class_by_id(info.ce);
+        self.type_error(format!(
+            "Reference with value of type {} held by property {}::${} of type {} is not compatible with property {}::${} of type {}",
+            v.type_name(),
+            d1.name.c_str(),
+            held.name.to_string_lossy(),
+            held.ty.as_ref().map(|t| t.to_string_plain()).unwrap_or_default(),
+            d2.name.c_str(),
+            info.name.to_string_lossy(),
+            info.ty.as_ref().map(|t| t.to_string_plain()).unwrap_or_default()
+        ));
+    }
+
+    /// `zend_magic_get_property_type_inconsistency_error`.
+    pub(crate) fn __get_type_inconsistency_error(
+        &mut self,
+        info: &Rc<PropInfo>,
+        t: &TypeDecl,
+        v: &Zval,
+    ) {
+        if self.exception.is_some() {
+            return;
+        }
+        let decl = crate::class::class_by_id(info.ce);
+        self.type_error(format!(
+            "Value of type {} returned from {}::__get() must be compatible with unset property {}::${} of type {}",
+            v.type_name(),
+            decl.name.c_str(),
+            decl.name.c_str(),
+            info.name.to_string_lossy(),
+            t.to_string_plain()
+        ));
+    }
+
+    /// `zend_throw_conflicting_coercion_error`.
+    fn conflicting_coercion_error(&mut self, p1: &Rc<PropInfo>, p2: &Rc<PropInfo>, v: &Zval) {
+        if self.exception.is_some() {
+            return;
+        }
+        let d1 = crate::class::class_by_id(p1.ce);
+        let d2 = crate::class::class_by_id(p2.ce);
+        self.type_error(format!(
+            "Cannot assign {} to reference held by property {}::${} of type {} and property {}::${} of type {}, as this would result in an inconsistent type conversion",
+            v.value_name(),
+            d1.name.c_str(),
+            p1.name.to_string_lossy(),
+            p1.ty.as_ref().map(|t| t.to_string_plain()).unwrap_or_default(),
+            d2.name.c_str(),
+            p2.name.to_string_lossy(),
+            p2.ty.as_ref().map(|t| t.to_string_plain()).unwrap_or_default()
+        ));
     }
 }

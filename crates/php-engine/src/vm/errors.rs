@@ -703,14 +703,15 @@ impl Vm {
             // exists, so the error handler's caller still sits on the
             // INCLUDE_OR_EVAL op. Zend repeats the callback frame as an
             // `include()` pseudo frame for it (fake_frame in
-            // zend_fetch_debug_backtrace).
-            let fake_kind = if call.flags & fflags::NESTED != 0 {
+            // zend_fetch_debug_backtrace) -- but only for a
+            // ZEND_CALL_TOP_FUNCTION frame, never for an include/eval frame.
+            let is_pseudo = call.flags & (fflags::INCLUDE | fflags::EVAL | fflags::MAIN) != 0;
+            let fake_kind = if call.flags & fflags::NESTED != 0 && !is_pseudo {
                 prev.and_then(Self::include_kind_at)
             } else {
                 None
             };
             let mut fake_frame: Option<Zval> = None;
-            let is_pseudo = call.flags & (fflags::INCLUDE | fflags::EVAL | fflags::MAIN) != 0;
             if !is_pseudo {
                 frame.set(Key::from("function"), Zval::Str(func_trace_name(func)));
                 if let Some(this) = &call.this {

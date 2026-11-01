@@ -1149,7 +1149,13 @@ fn catch_list(ctx: &Ctx, n: &PNode, out: &mut Vec<CatchClause>) {
     });
     let mut body = Vec::new();
     top_statement_list(ctx, body_list, &mut body);
-    out.push(CatchClause { types, var, body });
+    out.push(CatchClause {
+        types,
+        var,
+        body,
+        // the `catch` keyword's line (zend_compile_try's catch_ast->lineno)
+        line: ctx.line_of(n),
+    });
 }
 
 fn catch_name_list(ctx: &Ctx, n: &PNode) -> Vec<Name> {

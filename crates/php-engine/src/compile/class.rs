@@ -2616,7 +2616,22 @@ impl<'e> Compiler<'e> {
                     let at = cs.first().map_or(self.line, |k| k.value.line);
                     let attrs = self.compile_attrs(attrs, target::CLASS_CONST, at)?;
                     let td = match ty {
-                        Some(t) => Some(self.compile_type(t, false, self.line)?.0),
+                        Some(t) => {
+                            let td = self.compile_type(t, false, self.line)?.0;
+                            if !td.is_mixed()
+                                && td.mask & (mask::CALLABLE | mask::VOID | mask::NEVER) != 0
+                            {
+                                return err(
+                                    format!(
+                                        "Class constant {cn}::{} cannot have type {}",
+                                        String::from_utf8_lossy(&cs[0].name),
+                                        td.to_string_plain()
+                                    ),
+                                    self.line,
+                                );
+                            }
+                            Some(td)
+                        }
                         None => None,
                     };
                     for k in cs {
@@ -2645,7 +2660,15 @@ impl<'e> Compiler<'e> {
                                 self.line,
                             );
                         }
-                        let e = self.compile_const_expr_ex(&k.value, false)?;
+                        let mut e = self.compile_const_expr_ex(&k.value, false)?;
+                        // `zend_is_valid_default_value`: an int initializer of
+                        // a float constant is converted in place
+                        if let (Some(t), CExpr::Lit(Zval::Long(l))) = (&td, &e)
+                            && t.mask & mask::DOUBLE != 0
+                            && t.mask & mask::LONG == 0
+                        {
+                            e = CExpr::Lit(Zval::Double(*l as f64));
+                        }
                         if let (Some(t), CExpr::Lit(v)) = (&td, &e) {
                             if !default_valid_for(t, v) {
                                 return err(
