@@ -116,6 +116,9 @@ pub struct ClassEntry {
     pub lcname: ZStr,
     pub flags: u32,
     pub parent: Option<Rc<ClassEntry>>,
+    /// The declared parent's name while this class is mid-link: its parent
+    /// entry is not resolved yet, but `unlinked_instanceof` follows it by name.
+    pub pending_parent: Option<ZStr>,
     /// all implemented interfaces (inherited first, then own)
     pub interfaces: Vec<Rc<ClassEntry>>,
     /// interfaces named in the declaration (for reflection order)
@@ -163,6 +166,7 @@ impl ClassEntry {
             name,
             flags: 0,
             parent: None,
+            pending_parent: None,
             interfaces: Vec::new(),
             direct_interfaces: Vec::new(),
             traits: Vec::new(),
@@ -232,6 +236,14 @@ impl ClassEntry {
         if self.lcname.as_bytes() == lcname {
             return true;
         }
+        // mid-link: our own parent is only known by name
+        if self
+            .pending_parent
+            .as_ref()
+            .is_some_and(|p| p.eq_ignore_ascii_case(lcname))
+        {
+            return true;
+        }
         if self
             .interfaces
             .iter()
@@ -243,6 +255,13 @@ impl ClassEntry {
         while let Some(c) = p {
             if c.lcname.as_bytes() == lcname {
                 return true;
+            }
+            if let Some(pp) = &c.pending_parent {
+                // mid-link: the grandparent is only known by name
+                // (`unlinked_instanceof` looks it up with ALLOW_UNLINKED)
+                if pp.eq_ignore_ascii_case(lcname) {
+                    return true;
+                }
             }
             p = c.parent.as_ref();
         }
@@ -297,6 +316,14 @@ pub fn register_unlinked(
     let mut ce = ClassEntry::placeholder(id, name.clone());
     ce.parent = parent;
     ce.interfaces = interfaces;
+    CLASSES.with(|c| c.borrow_mut()[id as usize] = Rc::new(ce));
+}
+
+/// The pre-link view: like `register_unlinked`, but the parent is only known
+/// by name (`ce->parent_name`). `unlinked_instanceof` resolves it on demand.
+pub fn register_unlinked_pending(id: ClassId, name: &ZStr, parent_name: Option<&ZStr>) {
+    let mut ce = ClassEntry::placeholder(id, name.clone());
+    ce.pending_parent = parent_name.cloned();
     CLASSES.with(|c| c.borrow_mut()[id as usize] = Rc::new(ce));
 }
 

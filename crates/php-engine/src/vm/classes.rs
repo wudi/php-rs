@@ -167,6 +167,14 @@ impl Vm {
         };
         self.classes.insert(lc.clone(), ce.clone());
         self.class_order.push(lc);
+        // `load_delayed_classes` + `resolve_delayed_variance_obligations`: the
+        // class is in the table now, so the names the signature checks waited
+        // for can be autoloaded (a loader may declare a subclass of it)
+        if !self.delayed_autoloads.is_empty() || self.unresolved_variance.contains(&ce.id) {
+            if !self.finish_delayed_variance(&ce) {
+                return None;
+            }
+        }
         Some(ce)
     }
 
@@ -175,6 +183,15 @@ impl Vm {
         let own_builtin = self.pending_builtin.take();
         let name = decl.name.clone();
         let mut flags = decl.flags;
+        // `do_bind_class`/`zend_do_link_class`: the class enters the class table
+        // before its parent (or anything else) is fetched, so an autoloader it
+        // triggers can already see it -- unlinked, and (as in Zend) with its
+        // parent only known by name.
+        let id = reserve_class_id(&name);
+        crate::class::register_unlinked_pending(id, &name, decl.parent.as_ref());
+        self.linking.insert(name.to_ascii_lowercase(), id);
+        self.classes
+            .insert(name.to_ascii_lowercase(), crate::class::class_by_id(id));
         // parent
         let parent = match &decl.parent {
             Some(p) => {
@@ -419,11 +436,11 @@ impl Vm {
             traits.push(tc);
         }
 
-        let id = reserve_class_id(&name);
-        // Signature checks run before the class is registered; `instanceof`
-        // against it must already work (covariant `self`/own-class returns).
+        // the parent is known now: `unlinked_instanceof` follows it from here.
+        // `self.classes` holds the *previous* placeholder, so refresh it.
         crate::class::register_unlinked(id, &name, parent.clone(), ifaces.clone());
-        self.linking.insert(name.to_ascii_lowercase(), id);
+        self.classes
+            .insert(name.to_ascii_lowercase(), crate::class::class_by_id(id));
         let mut b = Builder {
             props: IndexMap::new(),
             slots: Vec::new(),
@@ -1649,6 +1666,7 @@ impl Vm {
             lcname: name.to_ascii_lowercase(),
             flags,
             parent: parent.clone(),
+            pending_parent: None,
             interfaces: b.interfaces,
             direct_interfaces: decl.interfaces.clone(),
             traits,
@@ -2194,9 +2212,21 @@ impl Vm {
                     .map(|o| o.filename.clone())
                     .unwrap_or(decl.filename.clone());
                 if status == crate::builtins::signature::Compat::Unresolved {
-                    // `INHERITANCE_UNRESOLVED`: at link time every class the
-                    // signature names has been autoloaded already, so the check
-                    // is final and names the class it could not load
+                    // `INHERITANCE_UNRESOLVED`: hold the check until the class
+                    // it names is loaded (add_compatibility_obligation)
+                    let ce_id = self.linking.get(&cname.to_ascii_lowercase()).copied();
+                    if let Some(ce_id) = ce_id {
+                        self.unresolved_variance.insert(ce_id);
+                        self.delayed_obligations.entry(ce_id).or_default().push(
+                            VarianceObligation::Compatibility {
+                                child: child.clone(),
+                                child_scope,
+                                parent: parent.clone(),
+                                parent_scope,
+                            },
+                        );
+                        return true;
+                    }
                     let missing = crate::builtins::signature::unresolved_name(
                         self,
                         child,
@@ -2584,6 +2614,154 @@ impl Vm {
         }
         *c.value.borrow_mut() = v.clone();
         Some(v)
+    }
+}
+
+/// A signature check held back because a class it names was not loaded
+/// (`variance_obligation`, zend_inheritance.c:3110).
+pub enum VarianceObligation {
+    Compatibility {
+        child: Rc<Func>,
+        child_scope: Option<u32>,
+        parent: Rc<Func>,
+        parent_scope: Option<u32>,
+    },
+}
+
+/// `CG(delayed_variance_obligations)` bookkeeping lives on the Vm; these are
+/// the free functions that resolve it after the delayed autoloads ran.
+impl Vm {
+    /// `load_delayed_classes` + `resolve_delayed_variance_obligations`.
+    pub(crate) fn finish_delayed_variance(&mut self, ce: &Rc<ClassEntry>) -> bool {
+        while let Some(name) = self.delayed_autoloads.first().cloned() {
+            self.delayed_autoloads.remove(0);
+            if self.exception.is_some() || self.bailout {
+                return false;
+            }
+            self.find_class(&name);
+            if let Some(ex) = self.exception.take() {
+                // `zend_exception_uncaught_error("During inheritance of %s, while autoloading %s")`
+                let msg = self.zval_to_bytes_silent(&crate::vm::errors::ex_prop(
+                    &ex,
+                    crate::vm::errors::EX_MESSAGE,
+                ));
+                let _ = msg;
+                self.exception = Some(ex);
+                self.plain_error(format!(
+                    "During inheritance of {}, while autoloading {}",
+                    ce.name.c_str(),
+                    name.to_string_lossy()
+                ));
+                return false;
+            }
+        }
+        if self.unresolved_variance.contains(&ce.id) {
+            self.resolve_delayed_variance_obligations(ce)
+        } else {
+            true
+        }
+    }
+
+    fn resolve_delayed_variance_obligations(&mut self, ce: &Rc<ClassEntry>) -> bool {
+        let Some(obligations) = self.delayed_obligations.remove(&ce.id) else {
+            self.unresolved_variance.remove(&ce.id);
+            return true;
+        };
+        let mut ok = true;
+        for ob in obligations {
+            match ob {
+                VarianceObligation::Compatibility {
+                    child,
+                    child_scope,
+                    parent,
+                    parent_scope,
+                } => {
+                    if !self.check_deferred_compatibility(
+                        &child,
+                        child_scope,
+                        &parent,
+                        parent_scope,
+                        ce,
+                    ) {
+                        ok = false;
+                        if self.exception.is_some() || self.bailout {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        self.unresolved_variance.remove(&ce.id);
+        ok
+    }
+
+    fn check_deferred_compatibility(
+        &mut self,
+        child: &Rc<Func>,
+        child_scope: Option<u32>,
+        parent: &Rc<Func>,
+        parent_scope: Option<u32>,
+        ce: &Rc<ClassEntry>,
+    ) -> bool {
+        use crate::builtins::signature::Compat;
+        let status = crate::builtins::signature::compatible_scoped(
+            self,
+            child,
+            child_scope,
+            parent,
+            parent_scope,
+        );
+        if status == Compat::Ok {
+            return true;
+        }
+        let child_proto = crate::builtins::signature::declaration_for_scope(child, child_scope);
+        let parent_proto = crate::builtins::signature::declaration_for_scope(parent, parent_scope);
+        let line = child.line_start;
+        let file = child
+            .op_array()
+            .map(|o| o.filename.clone())
+            .unwrap_or_else(|| ce.filename.clone().unwrap_or_default());
+        if status == Compat::Unresolved {
+            // `emit_incompatible_method_error`: the first pending autoload
+            let missing = self
+                .delayed_autoloads
+                .first()
+                .map(|n| n.to_string_lossy())
+                .unwrap_or_default();
+            self.error_at(
+                E::COMPILE_ERROR,
+                &format!(
+                    "Could not check compatibility between {child_proto} and {parent_proto}, because class {missing} is not available"
+                ),
+                file,
+                line,
+            );
+            return false;
+        }
+        if status == Compat::Warning {
+            let silent = child
+                .attrs
+                .iter()
+                .any(|a| a.name.eq_ignore_ascii_case(b"ReturnTypeWillChange"));
+            if !silent {
+                self.error_at(
+                    E::DEPRECATED,
+                    &format!(
+                        "Return type of {child_proto} should either be compatible with {parent_proto}, or the #[\\ReturnTypeWillChange] attribute should be used to temporarily suppress the notice"
+                    ),
+                    file,
+                    line,
+                );
+            }
+            return true;
+        }
+        self.error_at(
+            E::COMPILE_ERROR,
+            &format!("Declaration of {child_proto} must be compatible with {parent_proto}"),
+            file,
+            line,
+        );
+        false
     }
 }
 

@@ -302,6 +302,17 @@ pub struct Vm {
     /// classes mid-link (name -> reserved id): only their parent and interfaces
     /// are known, but `instanceof` checks still need to find them
     pub linking: HashMap<ZStr, crate::class::ClassId>,
+    /// `CG(delayed_autoloads)`: classes a signature check could not load yet.
+    /// Insertion order matters -- the first entry names the class in the
+    /// "Could not check compatibility" error.
+    pub delayed_autoloads: Vec<ZStr>,
+    /// `CG(delayed_variance_obligations)`: per class id, the signature checks
+    /// that wait for a delayed autoload.
+    pub delayed_obligations:
+        HashMap<crate::class::ClassId, Vec<crate::vm::classes::VarianceObligation>>,
+    /// class ids with `ZEND_ACC_UNRESOLVED_VARIANCE`: linked, but their
+    /// inherited signatures are still unchecked
+    pub unresolved_variance: std::collections::HashSet<crate::class::ClassId>,
     pub class_order: Vec<ZStr>,
     pub constants: HashMap<ZStr, Constant>,
     pub constant_order: Vec<ZStr>,
@@ -520,6 +531,9 @@ impl Vm {
             user_function_order: Vec::new(),
             classes: HashMap::new(),
             linking: HashMap::new(),
+            delayed_autoloads: Vec::new(),
+            delayed_obligations: HashMap::new(),
+            unresolved_variance: std::collections::HashSet::new(),
             class_order: Vec::new(),
             constants: HashMap::new(),
             constant_order: Vec::new(),
@@ -677,6 +691,16 @@ impl Vm {
 
     /// `zend_lookup_class`: declared classes, then autoloaders.
     pub fn find_class(&mut self, name: &[u8]) -> Option<Rc<ClassEntry>> {
+        let lookup = name.strip_prefix(b"\\").unwrap_or(name);
+        // A class that is still linking is not fetcheable yet: Zend's plain
+        // `zend_lookup_class_ex` returns NULL for an unlinked entry (only the
+        // inheritance checks pass ZEND_FETCH_CLASS_ALLOW_UNLINKED).
+        if self
+            .linking
+            .contains_key(lookup.to_ascii_lowercase().as_slice())
+        {
+            return None;
+        }
         if let Some(c) = self.find_class_noload(name) {
             return Some(c);
         }
@@ -685,6 +709,9 @@ impl Vm {
             return None;
         }
         let lc = ZStr::new(name.to_ascii_lowercase());
+        // `zend_lookup_class_ex`: an explicit fetch ignores the in-progress
+        // marker -- a loader that asks for its own class gets the unlinked
+        // entry rather than nothing (delayed variance autoloads rely on this)
         if self.autoloading.contains(&lc) {
             return None;
         }
