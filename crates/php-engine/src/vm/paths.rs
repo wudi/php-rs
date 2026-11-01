@@ -10,6 +10,7 @@ use std::rc::Rc;
 use super::execute::DimCtx;
 use super::{PathBase, Seg, Vm};
 use crate::array::{Key, ZArray};
+use crate::class::PropInfo;
 use crate::object::ZObj;
 use crate::opcode::{Op, Opcode, Operand};
 use crate::zval::{ZRef, ZStr, Zval};
@@ -40,6 +41,10 @@ pub(crate) enum Keep {
     Obj(ZObj),
     Cell(Rc<RefCell<Zval>>),
     Boxed(Box<Zval>),
+    /// the slot just resolved belongs to this declared property: a following
+    /// `[]` write must check whether the type allows an array
+    /// (`zend_handle_fetch_obj_flags`' FETCH_DIM_WRITE)
+    Prop(Rc<PropInfo>),
 }
 
 pub(crate) enum Loc {
@@ -117,9 +122,12 @@ impl Vm {
                     return WLoc::err();
                 }
             },
-            PathBase::Static(cell, _) => {
+            PathBase::Static(cell, info) => {
                 let p = cell.as_ptr();
                 keep.push(Keep::Cell(cell));
+                if info.ty.is_some() {
+                    keep.push(Keep::Prop(info));
+                }
                 Loc::Ptr(unsafe { follow(p, &mut keep) })
             }
             PathBase::VarVar(name) => {
@@ -181,6 +189,34 @@ impl Vm {
         };
         // `ZVAL_DEREF(container)`: a temporary reference (a `&get` hook's
         // return, a magic `__get`) is written through to its target
+        let mut typed_ref: Option<Rc<PropInfo>> = None;
+        for k in keep.iter().rev() {
+            if let Keep::Ref(r) = k
+                && r.0.val.as_ptr() == p
+                && r.has_sources()
+            {
+                typed_ref = r.0.sources.borrow().first().cloned();
+                break;
+            }
+        }
+        // a plain (non-reference) property slot: the promoted value must be
+        // allowed by the declared type
+        let plain_prop: Option<Rc<PropInfo>> = match keep.last() {
+            Some(Keep::Prop(info)) if typed_ref.is_none() => {
+                let cur = unsafe { &*p };
+                let null_like = matches!(cur, Zval::Undef | Zval::Null | Zval::Bool(false));
+                null_like.then(|| info.clone())
+            }
+            _ => None,
+        };
+        if let Some(info) = &plain_prop
+            && info.ty.as_ref().is_some_and(|t| {
+                t.mask & (crate::types::mask::ARRAY | crate::types::mask::MIXED) == 0
+            })
+        {
+            crate::vm::typecheck::auto_init_array_error(self, info);
+            return Loc::Err;
+        }
         let p = if matches!(unsafe { &*p }, Zval::Ref(_)) {
             unsafe { follow(p, keep) }
         } else {
@@ -191,6 +227,11 @@ impl Vm {
             Zval::Undef | Zval::Null => {
                 if mode == FetchMode::Unset {
                     return Loc::Stop;
+                }
+                if let Some(info) = &typed_ref {
+                    // `zend_verify_ref_array_assignable`
+                    crate::vm::typecheck::auto_init_array_in_ref_error(self, info);
+                    return Loc::Err;
                 }
                 *z = Zval::new_arr();
             }
@@ -862,7 +903,7 @@ impl Vm {
             Zval::Obj(o) => {
                 keep.push(Keep::Obj(o.clone()));
                 let (loc, info) = self.property_slot_for_ref(fi, &o, &name, mode, keep);
-                if mode == FetchMode::RefAssign {
+                if mode == FetchMode::RefAssign || mode == FetchMode::Ref {
                     self.ref_prop.clone_from(&info);
                 }
                 // ZEND_FETCH_REF binds the property to the reference
@@ -920,9 +961,85 @@ impl Vm {
                 }
                 Some(r)
             }
-            // a `&get` hook already produced the reference: use it as-is
-            Loc::Temp(Zval::Ref(r)) => Some(r),
-            Loc::Temp(v) => Some(ZRef::new(v)),
+            // a `&get` hook or a `&__get()` already produced the reference:
+            // use it as-is, but a typed property it answers for still checks
+            // the value (`zend_verify_prop_assignable_by_ref_ex`, MAGIC_GET)
+            Loc::Temp(Zval::Ref(r)) => {
+                if let Some(info) = info
+                    && let Some(t) = &info.ty
+                    && !self.exception.is_some()
+                {
+                    let v = r.get().deref();
+                    let strict = self.frame_strict(fi);
+                    if r.has_sources() {
+                        let decl = crate::class::class_by_id(info.ce);
+                        let ctx = super::typecheck::TypeCtx {
+                            scope: Some(decl),
+                            called: None,
+                            strict,
+                            internal: None,
+                            declared: None,
+                        };
+                        let held = r.0.sources.borrow().first().cloned();
+                        let verdict = self.ref_assignable(&v, t, strict, &ctx);
+                        if let Some(held) = held {
+                            match verdict {
+                                super::typecheck::RefAssign::Accept => {}
+                                super::typecheck::RefAssign::Coerce => {
+                                    self.ref_type_error_type(&held, &info, &v);
+                                    return None;
+                                }
+                                super::typecheck::RefAssign::Reject => {
+                                    self.ref_assign_type_error(&info, t, &v);
+                                    return None;
+                                }
+                            }
+                        }
+                    } else if !self.type_accepts(
+                        &v,
+                        t,
+                        &super::typecheck::TypeCtx {
+                            scope: Some(crate::class::class_by_id(info.ce)),
+                            called: None,
+                            strict,
+                            internal: None,
+                            declared: None,
+                        },
+                    ) {
+                        // the reference's value is coerced in place
+                        match self.coerce_prop_value_strict(&info, t, v.clone(), strict) {
+                            Some(nv) => {
+                                r.set(nv);
+                            }
+                            None => {
+                                if self.exception.is_none() {
+                                    self.__get_type_inconsistency_error(&info, t, &v);
+                                }
+                                return None;
+                            }
+                        }
+                    }
+                    // no type source is added: `zend_std_read_property` only
+                    // verifies (and coerces) the MAGIC_GET value
+                }
+                Some(r)
+            }
+            Loc::Temp(v) => {
+                // `zend_verify_prop_assignable_by_ref_ex` (MAGIC_GET): a
+                // `__get()`-supplied value bound to an unset typed property is
+                // coerced to that property's type
+                if let Some(info) = info
+                    && let Some(t) = &info.ty
+                    && !self.exception.is_some()
+                    && let Some(nv) =
+                        self.coerce_prop_value_strict(&info, t, v.clone(), self.frame_strict(fi))
+                {
+                    let r = ZRef::new(nv);
+                    r.0.sources.borrow_mut().push(info);
+                    return Some(r);
+                }
+                Some(ZRef::new(v))
+            }
             Loc::Stop => Some(ZRef::new(Zval::Null)),
             Loc::Err => None,
         }
@@ -940,6 +1057,41 @@ impl Vm {
         let Some(t) = &info.ty else { return true };
         let v = r.get().deref();
         let strict = self.frame_strict(fi);
+        // `zend_verify_prop_assignable_by_ref_ex`: a reference already held by
+        // typed properties is checked, not coerced, against this one
+        let held = r.0.sources.borrow().first().cloned();
+        if let Some(held) = held {
+            let decl = crate::class::class_by_id(info.ce);
+            let ctx = super::typecheck::TypeCtx {
+                scope: Some(decl),
+                called: None,
+                strict,
+                internal: None,
+                declared: None,
+            };
+            match self.ref_assignable(&v, t, strict, &ctx) {
+                super::typecheck::RefAssign::Accept => {}
+                // coercible in principle: only an actual conflicting coercion
+                // names the holding property; a failed conversion does not
+                super::typecheck::RefAssign::Coerce => {
+                    if self.weak_ref_scalar(&v, t.mask).is_some() {
+                        self.ref_type_error_type(&held, info, &v);
+                    } else {
+                        self.prop_assign_type_error(info, t, &v);
+                    }
+                    return false;
+                }
+                super::typecheck::RefAssign::Reject => {
+                    self.prop_assign_type_error(info, t, &v);
+                    return false;
+                }
+            }
+            let known = r.0.sources.borrow().iter().any(|s| Rc::ptr_eq(s, info));
+            if !known {
+                r.0.sources.borrow_mut().push(info.clone());
+            }
+            return true;
+        }
         match self.coerce_prop_value_strict(&info, t, v, strict) {
             Some(nv) => {
                 r.set(nv);
@@ -950,6 +1102,43 @@ impl Vm {
             }
             None => false,
         }
+    }
+
+    /// A `[]` write would promote `p` to an array: refuse when a typed
+    /// property constrains it (`zend_verify_ref_array_assignable` /
+    /// `check_type_array_assignable`). Raises the TypeError and returns true.
+    fn promotion_forbidden(&mut self, keep: &[Keep], p: *mut Zval) -> bool {
+        let mut prop: Option<Rc<PropInfo>> = None;
+        for k in keep.iter().rev() {
+            match k {
+                Keep::Prop(info) => {
+                    prop = Some(info.clone());
+                    break;
+                }
+                Keep::Ref(r) if r.0.val.as_ptr() == p && r.has_sources() => {
+                    let sources = r.0.sources.borrow().clone();
+                    for info in &sources {
+                        if info.ty.as_ref().is_some_and(|t| {
+                            t.mask & (crate::types::mask::ARRAY | crate::types::mask::MIXED) == 0
+                        }) {
+                            crate::vm::typecheck::auto_init_array_in_ref_error(self, info);
+                            return true;
+                        }
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if let Some(info) = prop
+            && info.ty.as_ref().is_some_and(|t| {
+                t.mask & (crate::types::mask::ARRAY | crate::types::mask::MIXED) == 0
+            })
+        {
+            crate::vm::typecheck::auto_init_array_error(self, &info);
+            return true;
+        }
+        false
     }
 
     pub(crate) fn op_assign_dim(&mut self, fi: usize, op: &Op, ip: usize) {
@@ -985,6 +1174,15 @@ impl Vm {
             d => self.rd(fi, d),
         };
         if self.exception.is_some() {
+            return;
+        }
+        // `zend_handle_fetch_obj_flags`' FETCH_DIM_WRITE: a NULL/false/undef
+        // container is promoted to an array, which a typed property (or a
+        // reference held by one) may forbid
+        if let Loc::Ptr(p) = w.loc
+            && matches!(unsafe { &*p }, Zval::Undef | Zval::Null | Zval::Bool(false))
+            && self.promotion_forbidden(&w.keep, p)
+        {
             return;
         }
         let p = match w.loc {
@@ -1333,9 +1531,15 @@ impl Vm {
         let Some((cell, info)) = self.static_prop_cell(fi, op.op1, op.op2, cext, false) else {
             return;
         };
-        let p = cell.as_ptr();
+        let cell_ptr = cell.as_ptr();
+        // a reference stored in the static slot keeps its type sources, so the
+        // assignment must go through `zend_assign_to_variable_ex` on the slot
         let mut keep = vec![Keep::Cell(cell.clone())];
-        let p = unsafe { follow(p, &mut keep) };
+        let held = match unsafe { &*cell_ptr } {
+            Zval::Ref(r) if r.has_sources() => Some(r.clone()),
+            _ => None,
+        };
+        let p = unsafe { follow(cell_ptr, &mut keep) };
         let r = if compound {
             let code = opcode_from_ext(op.ext & 0xff);
             let cur = unsafe { (*p).clone() };
@@ -1343,13 +1547,24 @@ impl Vm {
             if self.exception.is_some() {
                 return;
             }
-            let nv = match &info.ty {
-                Some(t) => match self.coerce_prop_value(&info, t, nv) {
-                    Some(v) => v,
-                    None => return,
-                },
-                None => nv,
+            let nv = match (&held, &info.ty) {
+                (_, Some(t)) => {
+                    // `zend_assign_to_typed_prop` checks the declared type first
+                    let nv = match self.coerce_prop_value(&info, t, nv) {
+                        Some(v) => v,
+                        None => return,
+                    };
+                    match &held {
+                        Some(r) => self.assign_to_typed_ref(r, nv),
+                        None => nv,
+                    }
+                }
+                (Some(r), None) => self.assign_to_typed_ref(r, nv),
+                (None, None) => nv,
             };
+            if self.exception.is_some() {
+                return;
+            }
             self.assign_to_slot(p, nv)
         } else {
             let v = match &info.ty {
@@ -1357,6 +1572,16 @@ impl Vm {
                     Some(v) => v,
                     None => return,
                 },
+                None => v,
+            };
+            let v = match &held {
+                Some(r) => {
+                    let v = self.assign_to_typed_ref(r, v);
+                    if self.exception.is_some() {
+                        return;
+                    }
+                    v
+                }
                 None => v,
             };
             self.assign_to_slot(p, v)

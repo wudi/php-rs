@@ -926,7 +926,16 @@ impl Vm {
                 Some(t) => Zval::Obj(t),
                 None => return Zval::Null,
             },
-            super::PathBase::Static(cell, _) => cell.borrow().deref(),
+            super::PathBase::Static(cell, info) => {
+                // ZEND_FETCH_STATIC_PROP_FUNC_ARG dispatches to the R handler,
+                // which rejects an unset typed static (`zend_execute.c:3809`)
+                let v = cell.borrow().deref();
+                if v.is_undef() && info.ty.is_some() {
+                    self.uninit_static_prop(&info);
+                    return Zval::Null;
+                }
+                v
+            }
             super::PathBase::VarVar(n) => self.fetch_var_by_name(fi, &n, false, false),
             super::PathBase::Global(n) => self.fetch_var_by_name(0, &n, false, true),
             super::PathBase::None => return Zval::Null,

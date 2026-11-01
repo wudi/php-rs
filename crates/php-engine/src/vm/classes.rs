@@ -2248,9 +2248,15 @@ impl Vm {
     // ---- constants / defaults / statics ---------------------------------------------------------
 
     /// Evaluate all class constants (`zend_update_class_constants` subset).
+    /// `zend_update_class_constants`.
     pub(crate) fn ensure_class_constants(&mut self, ce: &Rc<ClassEntry>) -> bool {
         if ce.defaults_ready.get() {
             return true;
+        }
+        // constant ASTs are evaluated before the property default tables, so a
+        // failing constant stops the instantiation (zend_API.c:1844)
+        if !self.update_class_constants(ce) {
+            return false;
         }
         self.init_class_defaults(ce);
         self.exception.is_none()
@@ -2551,7 +2557,9 @@ impl Vm {
         if let Some(t) = &c.ty {
             let ctx = super::typecheck::TypeCtx {
                 scope: Some(owner.clone()),
-                called: None,
+                // `zend_check_and_resolve_property_or_class_constant_class_type`
+                // resolves `static` against the declaring class
+                called: Some(owner.clone()),
                 strict: true,
                 internal: None,
 

@@ -1094,6 +1094,12 @@ impl Vm {
                                 & (crate::types::mask::ARRAY | crate::types::mask::MIXED)
                                 == 0 =>
                             {
+                                // `zend_std_get_property_ptr_ptr` promotes only
+                                // when the type allows arrays (`check_type_array_assignable`)
+                                if t.mask & crate::types::mask::NULL != 0 {
+                                    crate::vm::typecheck::auto_init_array_error(self, &info);
+                                    return Loc::Err;
+                                }
                                 self.plain_error(format!(
                                     "Typed property {}::${} must not be accessed before initialization",
                                     crate::class::class_by_id(info.ce).name.c_str(),
@@ -1135,6 +1141,9 @@ impl Vm {
                     return Loc::Temp(v);
                 }
                 let p: *mut Zval = &mut o.props.borrow_mut()[i];
+                if mode != FetchMode::Unset && info.ty.is_some() {
+                    keep.push(crate::vm::paths::Keep::Prop(info.clone()));
+                }
                 Loc::Ptr(unsafe { follow(p, keep) })
             }
             PropLookup::Dynamic => {
@@ -1384,6 +1393,23 @@ impl Vm {
                 PropLookup::Hooked(_) => return (Loc::Stop, None),
                 _ => {}
             }
+        }
+        // an unset typed property answered by `__get()`: the value read_property
+        // returned still carries the property's declared type
+        // (`zend_std_read_property`'s prop_info argument)
+        if mode != FetchMode::Unset
+            && matches!(loc, Loc::Temp(_))
+            && let Some(me) = {
+                let ce = o.ce().clone();
+                let scope = self.scope_of(fi);
+                match self.prop_lookup(&ce, name, scope.as_ref()) {
+                    PropLookup::Slot(_, info) if !info.has_hooks() => Some(info),
+                    _ => None,
+                }
+            }
+            && me.ty.is_some()
+        {
+            return (loc, Some(me));
         }
         (loc, None)
     }
@@ -1875,6 +1901,11 @@ impl Vm {
                     return;
                 }
                 let old = std::mem::take(&mut o.props.borrow_mut()[i]);
+                // `ZEND_REF_DEL_TYPE_SOURCE`: the unset property no longer
+                // constrains a reference it used to hold
+                if let Zval::Ref(r) = &old {
+                    r.0.sources.borrow_mut().retain(|s| !Rc::ptr_eq(s, &info));
+                }
                 o.slot_flags.borrow_mut()[i] |= SLOT_UNSET;
                 drop(old);
             }
@@ -2199,10 +2230,18 @@ impl Vm {
             ));
         }
         let cell = ce.statics[info.slot as usize].clone();
-        if cell.borrow().is_undef() && info.ty.is_some() && !silent {
-            // uninitialized typed static
-        }
         Some((cell, info))
+    }
+
+    /// `zend_typed_property_uninitialized_access` for a static property: a
+    /// read (`BP_VAR_R`/`BP_VAR_RW`) of an unset typed static is an Error.
+    pub(crate) fn uninit_static_prop(&mut self, info: &PropInfo) {
+        let decl = crate::class::class_by_id(info.ce);
+        self.plain_error(format!(
+            "Typed static property {}::${} must not be accessed before initialization",
+            decl.name.c_str(),
+            info.name.to_string_lossy()
+        ));
     }
 
     // ---- methods ------------------------------------------------------------------------------------

@@ -161,6 +161,8 @@ pub struct CatchClause {
     pub types: Vec<Name>,
     pub var: Option<Bytes>,
     pub body: Vec<Stmt>,
+    /// `catch_ast->lineno`: the CATCH op's line (the `catch (...)` line)
+    pub line: u32,
 }
 
 #[derive(Clone, PartialEq, Debug)]

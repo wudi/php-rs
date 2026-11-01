@@ -658,6 +658,9 @@ impl Vm {
                         }
                         if *by_ref {
                             let r = super::make_ref(&mut props[i]);
+                            if info.ty.is_some() {
+                                r.0.sources.borrow_mut().push(info.clone());
+                            }
                             return Some((key, Zval::Ref(r)));
                         }
                         return Some((key, props[i].deref()));
@@ -680,6 +683,11 @@ impl Vm {
                             }
                             if *by_ref {
                                 let r = super::make_ref(&mut props[i]);
+                                // `ZEND_FE_FETCH_RW` attaches the property's
+                                // type as a source of the new reference
+                                if info.ty.is_some() {
+                                    r.0.sources.borrow_mut().push(info.clone());
+                                }
                                 return Some((key, Zval::Ref(r)));
                             }
                             return Some((key, props[i].deref()));
@@ -739,11 +747,12 @@ impl Vm {
                     crate::builtins::spl_array::it_next(obj);
                 }
                 *first = false;
-                let (k, v) = if *by_ref {
-                    crate::builtins::spl_array::it_current_ref(obj)
+                let (obj, by_ref) = (obj.clone(), *by_ref);
+                let (k, v) = if by_ref {
+                    crate::builtins::spl_array::it_current_ref_vm(self, &obj)?
                 } else {
-                    crate::builtins::spl_array::it_current(obj)
-                }?;
+                    crate::builtins::spl_array::it_current(&obj)?
+                };
                 Some((k.to_zval(), v))
             }
             FeIter::Fixed {
