@@ -884,9 +884,13 @@ impl Vm {
                     }
                     None => {
                         let call = self.frames[fi].calls.last_mut().unwrap();
+                        // `zend_get_arg_offset_by_name`: the variadic
+                        // fallback only applies when the function does not
+                        // carry userland arginfo, and this check happens at
+                        // the SEND, before any ZPP arity error
                         let ok = call.magic_name.is_some()
-                            || call.func.is_variadic()
-                            || call.func.flags & acc::USER_ARG_INFO != 0;
+                            || (call.func.is_variadic()
+                                && call.func.flags & acc::USER_ARG_INFO == 0);
                         if !ok {
                             let m = format!("Unknown named parameter ${}", n.to_string_lossy());
                             self.plain_error(m);

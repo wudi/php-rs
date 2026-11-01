@@ -132,7 +132,9 @@ fn finalize_prop_flags(mut flags: u32) -> u32 {
 }
 
 /// `zend_property_is_virtual`: interface properties are always virtual; a
-/// hooked property is virtual when no hook touches `$this->name`.
+/// hooked property is virtual when no hook touches `$this->name` (a
+/// `parent::$name::get()`/`set()` call reaches the parent's backing store,
+/// but Zend only counts the `$this->name` form, so we match that).
 fn prop_is_virtual(kind: ClassKind, name: &[u8], hooks: Option<&[PropertyHook]>) -> bool {
     if kind == ClassKind::Interface {
         return true;
@@ -165,6 +167,9 @@ fn prop_is_virtual(kind: ClassKind, name: &[u8], hooks: Option<&[PropertyHook]>)
     })
 }
 
+/// A hook body calls `parent::$prop::get()/set()` on the same property: that
+/// reaches the parent's backing store, which is `zend_should_call_hook`'s
+/// signal that the property has one (`zend_declare_...` keeps it backed).
 impl<'e> Compiler<'e> {
     // ---- types ---------------------------------------------------------------------------
 
