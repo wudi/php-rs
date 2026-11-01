@@ -387,6 +387,14 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
                     p.prefer_ref = true;
                 }
             }
+            for p in &mut f.params {
+                if let Some(t) = &mut p.ty {
+                    super::stubs::expand_stub_type(t);
+                }
+            }
+            if let Some(t) = &mut f.ret_type {
+                super::stubs::expand_stub_type(t);
+            }
             f.line_start = 0;
             f.line_end = 0;
             Rc::new(f)
@@ -763,6 +771,62 @@ pub fn object_bw_not(vm: &mut Vm, a: &Zval) -> Option<Zval> {
     super::gmp::bw_not(vm, a)
 }
 
+/// `zend_closure_compare`: two fake closures are equal when they wrap the same
+/// callable; anything else compares by identity.
+fn closure_compare(x: &ZObj, y: &ZObj) -> i32 {
+    let (dx, dy) = match (
+        crate::vm::Vm::closure_data(x, |d| {
+            (
+                d.fake,
+                d.func.clone(),
+                d.this.clone(),
+                d.called_scope.clone(),
+                d.magic_name.clone(),
+            )
+        }),
+        crate::vm::Vm::closure_data(y, |d| {
+            (
+                d.fake,
+                d.func.clone(),
+                d.this.clone(),
+                d.called_scope.clone(),
+                d.magic_name.clone(),
+            )
+        }),
+    ) {
+        (Some(a), Some(b)) => (a, b),
+        _ => return if ZObj::ptr_eq(x, y) { 0 } else { 1 },
+    };
+    // both must be fake for the field comparison to apply
+    if !dx.0 || !dy.0 {
+        return if ZObj::ptr_eq(x, y) { 0 } else { 1 };
+    }
+    let same_this = match (&dx.2, &dy.2) {
+        (None, None) => true,
+        (Some(a), Some(b)) => ZObj::ptr_eq(a, b),
+        _ => false,
+    };
+    let same_called = match (&dx.3, &dy.3) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.id == b.id,
+        _ => false,
+    };
+    // a `__call` trampoline names the requested method in magic_name, so two
+    // different missing methods are different closures
+    let same_func = dx.1.name.as_bytes() == dy.1.name.as_bytes()
+        && dx.1.scope == dy.1.scope
+        && match (&dx.4, &dy.4) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        };
+    if same_this && same_called && same_func {
+        0
+    } else {
+        1
+    }
+}
+
 pub fn object_compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
     if let Some(r) = super::gmp::compare(vm, a, b) {
         return Some(r);
@@ -795,7 +859,7 @@ pub fn object_compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
                 return Some(if ZObj::ptr_eq(x, y) { 0 } else { 1 });
             }
             if x.ce().lcname.as_bytes() == b"closure" {
-                return Some(if ZObj::ptr_eq(x, y) { 0 } else { 1 });
+                return Some(closure_compare(x, y));
             }
             // zend_objects_not_comparable: Socket / AddressInfo / PDO objects
             let lc = x.ce().lcname.as_bytes();

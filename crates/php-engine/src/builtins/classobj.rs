@@ -912,10 +912,13 @@ fn method_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         let own = f.scope == Some(ce.id);
         return Zval::Bool(matches!(arg(args, 0), Zval::Obj(_)) || !private || own);
     }
+    // `zend_get_closure_invoke_method` is a handler, not a function-table
+    // entry, so method_exists() special-cases it for both the class name and
+    // an object (zend_builtin_functions.c)
+    if ce.lcname.as_bytes() == b"closure" && m == b"__invoke" {
+        return Zval::Bool(true);
+    }
     if let Zval::Obj(o) = arg(args, 0) {
-        if o.ce().lcname.as_bytes() == b"closure" && m == b"__invoke" {
-            return Zval::Bool(true);
-        }
         // SPL delegating iterators forward to the inner iterator
         if super::spl_iterators::forward(vm, &o, &m).is_some() {
             return Zval::Bool(true);

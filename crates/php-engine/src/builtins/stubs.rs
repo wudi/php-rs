@@ -92,6 +92,21 @@ pub fn is_virtual_prop(lcname: &[u8], prop: &[u8]) -> bool {
 }
 
 /// Build the Func for a builtin function from its stub signature.
+/// `gen_stub.php` rewrites `iterable` in a stub signature to `Traversable|array`,
+/// so a stub declares the union even though the .stub.php spells `iterable`.
+pub(crate) fn expand_stub_type(t: &mut crate::types::TypeDecl) {
+    use crate::types::{TypeClass, mask};
+    if t.mask & mask::ITERABLE == 0 || !t.classes.is_empty() {
+        return;
+    }
+    t.mask &= !mask::ITERABLE;
+    t.mask |= mask::ARRAY;
+    t.classes
+        .push(TypeClass::Name(crate::zval::ZStr::from_slice(
+            b"Traversable",
+        )));
+}
+
 pub fn make_builtin_func(vm: &mut Vm, lcname: &[u8], handler: BuiltinFn) -> Rc<Func> {
     if let Some(src) = func_stub(lcname) {
         let mut code = b"<?php ".to_vec();
@@ -111,6 +126,14 @@ pub fn make_builtin_func(vm: &mut Vm, lcname: &[u8], handler: BuiltinFn) -> Rc<F
                         if let Some(f) = f {
                             let mut f = (*f).clone();
                             f.body = FuncBody::Builtin(handler);
+                            for p in &mut f.params {
+                                if let Some(t) = &mut p.ty {
+                                    expand_stub_type(t);
+                                }
+                            }
+                            if let Some(t) = &mut f.ret_type {
+                                expand_stub_type(t);
+                            }
                             // ZEND_SEND_PREFER_REF: Zend does not warn about a
                             // literal here (`array_multisort`/`extract` parse
                             // their by-ref args that way, and mysqli's

@@ -1578,6 +1578,11 @@ impl Vm {
             // contributes its current (uninitialized) property table. A class
             // with hooked properties reads its handler table — the backing
             // slots — without running the get hooks.
+            // `zend_cast_zval_to_array`: a Closure is not unwrapped into its
+            // property table, it becomes element 0 like any other value
+            Zval::Obj(o) if o.ce().lcname.as_bytes() == b"closure" => {
+                Zval::arr(ZArray::from_list(vec![v.clone()]))
+            }
             Zval::Obj(o) => Zval::arr(self.object_to_array_no_init(o)),
             Zval::Ref(r) => {
                 let x = r.get();

@@ -798,6 +798,12 @@ pub fn zpp_skipped(func: &crate::func::Func) -> bool {
         }))
         || func.name.as_bytes().eq_ignore_ascii_case(b"invoke")
         || func.name.as_bytes().eq_ignore_ascii_case(b"invokeArgs")
+        // `zend_get_closure_invoke_method`: the synthesized `__invoke` only
+        // forwards, and the closure's own RECV checks the args
+        || (func.name.as_bytes().eq_ignore_ascii_case(b"__invoke")
+            && func.scope.is_some_and(|s| {
+                crate::class::class_by_id(s).lcname.as_bytes() == b"closure"
+            }))
         // ReflectionAttribute::__construct throws before its own ZPP
         || (func.name.as_bytes().eq_ignore_ascii_case(b"__construct")
             && func.scope.is_some_and(|s| {

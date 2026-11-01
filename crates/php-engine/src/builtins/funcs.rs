@@ -475,6 +475,12 @@ fn closure_bind_impl(vm: &mut Vm, c: &ZObj, new_this: Zval, scope_arg: Option<Zv
         Zval::Obj(o) => Some(o.clone()),
         _ => None,
     };
+    // `zend_create_closure_ex`: binding an object without a scope gives the
+    // closure a dummy scope of Closure
+    let new_scope = match (&new_scope, &new_this_obj) {
+        (None, Some(_)) => vm.find_class(b"Closure"),
+        _ => new_scope,
+    };
     let is_static = func.flags & acc::STATIC != 0;
     if new_this_obj.is_some() && is_static {
         vm.warn("Cannot bind an instance to a static closure, this will be an error in PHP 9");
@@ -615,6 +621,16 @@ fn closure_call(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             }
         }
     }
+    // `zend_create_closure_ex` refuses a scope of an internal class (Closure
+    // itself excepted)
+    let ce = new_this.ce().clone();
+    if ce.is_internal() && ce.lcname.as_bytes() != b"closure" {
+        vm.warn(format!(
+            "Cannot bind closure to scope of internal class {}, this will be an error in PHP 9",
+            ce.name.to_string_lossy()
+        ));
+        return Zval::Null;
+    }
     let mut nf = (*func).clone();
     nf.scope = Some(new_this.ce().id);
     let tmp = vm.new_closure(ClosureData {
@@ -666,8 +682,14 @@ pub(crate) fn closure_invoke(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn closure_get_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let fi = vm.caller_frame_idx();
-    match &vm.frames[fi].closure {
-        Some(c) => Zval::Obj(c.clone()),
+    // `getCurrent`: the calling function must be a closure, and a fake
+    // closure (first-class callable / fromCallable) does not count
+    let found = vm.frames[fi]
+        .closure
+        .clone()
+        .filter(|_| crate::func::acc::FAKE_CLOSURE & vm.frames[fi].func.flags == 0);
+    match found {
+        Some(c) => Zval::Obj(c),
         None => {
             vm.plain_error("Current function is not a closure");
             Zval::Null
