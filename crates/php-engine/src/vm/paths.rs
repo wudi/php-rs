@@ -358,6 +358,13 @@ impl Vm {
         let mut keep = Vec::new();
         match o {
             Operand::Cv(i) => {
+                // a read-write fetch (a compound assign) warns about an
+                // undefined container; a plain write creates it silently
+                if matches!(mode, FetchMode::Rw | FetchMode::RwQuiet)
+                    && self.frames[fi].slots[i as usize].is_undef()
+                {
+                    self.undefined_cv(fi, i);
+                }
                 let p: *mut Zval = &mut self.frames[fi].slots[i as usize];
                 WLoc {
                     loc: Loc::Ptr(unsafe { follow(p, &mut keep) }),
@@ -903,6 +910,17 @@ impl Vm {
     pub(crate) fn op_assign_dim(&mut self, fi: usize, op: &Op, ip: usize) {
         let data = self.frames[fi].oa.as_ref().unwrap().ops[ip + 1].op1;
         let compound = op.code == Opcode::AssignDimOp;
+        // ZEND_ASSIGN_DIM reads the container (op1) first and the offset
+        // (op2) second, which is the order the undefined-variable warnings use
+        let w = self.container(
+            fi,
+            op.op1,
+            if compound {
+                FetchMode::Rw
+            } else {
+                FetchMode::W
+            },
+        );
         let key = match op.op2 {
             Operand::Unused => None,
             o => Some(self.rd(fi, o)),
@@ -924,15 +942,6 @@ impl Vm {
         if self.exception.is_some() {
             return;
         }
-        let w = self.container(
-            fi,
-            op.op1,
-            if compound {
-                FetchMode::Rw
-            } else {
-                FetchMode::W
-            },
-        );
         let p = match w.loc {
             Loc::Ptr(p) => p,
             Loc::Temp(Zval::Ref(r)) => {

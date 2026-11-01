@@ -1428,6 +1428,43 @@ impl Vm {
         self.frames[fi].slots[t as usize] = arr;
     }
 
+    /// `zend_fetch_dimension_address` for a by-ref list element: the array at
+    /// `slot` gains the key (or keeps it), and that element becomes a
+    /// reference. Returns the element's reference.
+    fn list_ref_element(
+        &mut self,
+        slot: *mut Zval,
+        k: crate::array::Key,
+    ) -> Option<crate::zval::ZRef> {
+        unsafe {
+            if matches!(&*slot, Zval::Ref(_)) {
+                // a reference to an array is written through
+                let r = match &*slot {
+                    Zval::Ref(r) => r.clone(),
+                    _ => unreachable!(),
+                };
+                let mut inner = r.borrow_mut();
+                if inner.is_null() {
+                    *inner = Zval::new_arr();
+                }
+                let Zval::Arr(a) = &mut *inner else {
+                    return None;
+                };
+                let a = Rc::make_mut(a);
+                let (p, _) = a.lookup_or_insert(k, Zval::Null);
+                return Some(super::make_ref(a.entry_at_pos_mut(p)));
+            }
+            let z = &mut *slot;
+            if z.is_undef() || z.is_null() {
+                *z = Zval::new_arr();
+            }
+            let Zval::Arr(a) = z else { return None };
+            let a = Rc::make_mut(a);
+            let (p, _) = a.lookup_or_insert(k, Zval::Null);
+            Some(super::make_ref(a.entry_at_pos_mut(p)))
+        }
+    }
+
     fn op_fetch_list(&mut self, fi: usize, op: &Op) {
         let by_ref = op.ext & 1 != 0;
         let key = self.rd(fi, op.op2);
@@ -1437,12 +1474,21 @@ impl Vm {
                 Operand::Tmp(i) | Operand::Cv(i) => self.frames[fi].slots[i as usize].clone(),
                 o => self.peek(fi, o),
             };
+            // `zend_fetch_list_dtor(BP_VAR_W)`: the element slot becomes a
+            // reference inside the container the operand points at
+            let Some(k) = self.dim_to_key(&key, DimCtx::Write) else {
+                return;
+            };
+            if let Operand::Cv(i) | Operand::Tmp(i) = op.op1 {
+                let p: *mut Zval = &mut self.frames[fi].slots[i as usize];
+                if let Some(er) = self.list_ref_element(p, k) {
+                    self.set(fi, op.result, Zval::Ref(er));
+                }
+                return;
+            }
             let r = match &container {
                 Zval::Ref(r) => r.clone(),
                 _ => crate::zval::ZRef::new(container.clone()),
-            };
-            let Some(k) = self.dim_to_key(&key, DimCtx::Write) else {
-                return;
             };
             let mut inner = r.borrow_mut();
             if inner.is_null() {
@@ -1451,8 +1497,7 @@ impl Vm {
             if let Zval::Arr(a) = &mut *inner {
                 let a = Rc::make_mut(a);
                 let (p, _) = a.lookup_or_insert(k, Zval::Null);
-                let slot = a.entry_at_pos_mut(p);
-                let er = super::make_ref(slot);
+                let er = super::make_ref(a.entry_at_pos_mut(p));
                 drop(inner);
                 self.set(fi, op.result, Zval::Ref(er));
             }

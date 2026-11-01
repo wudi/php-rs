@@ -1726,9 +1726,21 @@ impl<'e> Compiler<'e> {
                 t
             } else {
                 let v = self.compile_expr(value)?;
-                // keep the source alive while elements are fetched
+                // keep the source alive while elements are fetched. A
+                // by-reference element has to reach the source variable
+                // itself, so the CV is passed through untouched.
+                let takes_ref = items
+                    .iter()
+                    .flatten()
+                    .any(|i| i.by_ref || matches!(&i.value.kind, ExprKind::Array(_, inner) if inner.iter().flatten().any(|x| x.by_ref)));
                 match v {
-                    Operand::Cv(_) | Operand::Const(_) => {
+                    Operand::Const(_) => {
+                        let t = self.new_tmp();
+                        self.emit(Opcode::QmAssign, v, Operand::Unused, t);
+                        t
+                    }
+                    Operand::Cv(_) if takes_ref => v,
+                    Operand::Cv(_) => {
                         let t = self.new_tmp();
                         self.emit(Opcode::QmAssign, v, Operand::Unused, t);
                         t
