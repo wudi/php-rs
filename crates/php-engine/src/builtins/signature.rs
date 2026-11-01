@@ -31,24 +31,9 @@ fn resolve_self(t: &TypeDecl, scope: Option<u32>) -> TypeDecl {
 /// `zend_class_implements_interface`-style walk. A class mid-link is
 /// registered with only its direct interfaces, so the transitive ones must be
 /// looked up on the interface entries themselves.
-fn is_subclass_of(vm: &mut Vm, ce: &std::rc::Rc<crate::class::ClassEntry>, lc: &[u8]) -> bool {
+fn is_subclass_of(ce: &std::rc::Rc<crate::class::ClassEntry>, lc: &[u8]) -> bool {
     if ce.is_subclass_of_name(lc) {
         return true;
-    }
-    // `unlinked_instanceof`: a parent that is still being linked only knows its
-    // own parent by name, so look it up (`zend_lookup_class_ex` ALLOW_UNLINKED)
-    let mut parent = ce.parent.clone();
-    while let Some(p) = parent {
-        if p.lcname.as_bytes() == lc {
-            return true;
-        }
-        parent = match &p.parent {
-            Some(pp) => Some(pp.clone()),
-            None => {
-                let _ = vm;
-                None
-            }
-        };
     }
     let mut stack: Vec<std::rc::Rc<crate::class::ClassEntry>> = ce.interfaces.clone();
     let mut seen: Vec<u32> = Vec::new();
@@ -263,15 +248,15 @@ fn subtype(
                                 return true;
                             }
                             match &ace {
-                                Some(ce) => is_subclass_of(vm, &ce, &bn.to_ascii_lowercase()),
+                                Some(ce) => is_subclass_of(&ce, &bn.to_ascii_lowercase()),
                                 None => false,
                             }
                         }
                         TypeClass::Inter(ns) => ns.iter().all(|x| {
                             x.eq_ignore_ascii_case(n)
-                                || ace.as_ref().is_some_and(|ce| {
-                                    is_subclass_of(vm, ce, &x.to_ascii_lowercase())
-                                })
+                                || ace
+                                    .as_ref()
+                                    .is_some_and(|ce| is_subclass_of(ce, &x.to_ascii_lowercase()))
                         }),
                     }) || (bm & mask::ITERABLE != 0
                         && ace
@@ -298,9 +283,8 @@ fn subtype(
                     || b.classes.iter().any(|bc| match bc {
                         TypeClass::Name(bn) => ns.iter().any(|n| {
                             n.eq_ignore_ascii_case(bn)
-                                || class_name_of(vm, n).is_some_and(|ce| {
-                                    is_subclass_of(vm, &ce, &bn.to_ascii_lowercase())
-                                })
+                                || class_name_of(vm, n)
+                                    .is_some_and(|ce| is_subclass_of(&ce, &bn.to_ascii_lowercase()))
                         }),
                         TypeClass::Inter(bns) => bns
                             .iter()
