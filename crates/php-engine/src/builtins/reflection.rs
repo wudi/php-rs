@@ -2183,13 +2183,17 @@ fn rprop_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         .get(name.as_bytes())
         .filter(|p| p.flags & acc::PRIVATE == 0 || p.ce == ce.id)
         .cloned();
-    // dynamic properties exist only on the instance the reflection was built from
+    // `zend_hash_exists(classname_obj->handlers->get_properties(...), name)`:
+    // an object whose class keeps its own property table (an internal class
+    // such as DateInterval) always has a table, so the constructor accepts the
+    // name and isLazy()/isInitialized() answer for the instance
     let dynamic = found.is_none()
         && obj.as_ref().is_some_and(|o| {
-            o.dyn_props
-                .borrow()
-                .as_ref()
-                .is_some_and(|d| d.get_str(&name).is_some())
+            o.ce().flags & crate::class::cflags::INTERNAL != 0
+                || o.dyn_props
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|d| d.get_str(&name).is_some())
         });
     match found {
         Some(p) => {
