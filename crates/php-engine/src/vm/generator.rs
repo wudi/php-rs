@@ -102,6 +102,18 @@ impl Vm {
 
     /// Resume a generator once (`zend_generator_resume`).
     pub fn gen_resume(&mut self, o: &ZObj, send: Option<Zval>, throw: Option<ZObj>) {
+        // Resuming a delegate recurses on the Rust stack (`yield from`), which
+        // Zend's frame count does not see. Stop before the native stack runs
+        // out: a deeper chain is reported the way Zend reports its own limit
+        // instead of aborting the process.
+        // shortcut: a depth-based cap; a heap-allocated delegate chain would
+        // remove the native recursion entirely.
+        if self.stack_limit != 0
+            && crate::vm::stack_position() <= self.stack_limit.saturating_add(192 * 1024)
+        {
+            crate::vm::stack_size_error(self);
+            return;
+        }
         let state = with_gen(o, |g| g.state).unwrap_or(GenState::Finished);
         match state {
             GenState::Finished => {
