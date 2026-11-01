@@ -360,6 +360,10 @@ pub struct Compiler<'e> {
     /// `self::class` stays a runtime fetch (zend_compile_attributes runs with
     /// the closure's op_array active)
     pub(crate) attr_in_closure: bool,
+    /// the declaration whose attribute list is being compiled. Zend compiles
+    /// attributes with that op_array active, so a closure written as an
+    /// attribute argument is named after it (`{closure:foo():3}`).
+    pub(crate) attr_owner: Option<(FnKind, ZStr)>,
     /// the next statement is a direct child of the file's statement list and
     /// every earlier one is a declare (`zend_is_first_statement`)
     pub(crate) encoding_first: bool,
@@ -447,6 +451,7 @@ impl<'e> Compiler<'e> {
             cur_method_abstract: false,
             attr_scope: None,
             attr_in_closure: false,
+            attr_owner: None,
             encoding_first: false,
             ticks: 0,
         }

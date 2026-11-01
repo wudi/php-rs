@@ -1238,7 +1238,9 @@ impl<'e> Compiler<'e> {
         // free functions don't see the enclosing class scope
         let saved_classes = std::mem::take(&mut self.class_ctx);
         let saved_parent = self.cur_parent_name.take();
+        let saved_owner = self.attr_owner.replace((FnKind::Function, name.clone()));
         let attrs = self.compile_attrs(&d.attrs, target::FUNCTION, line);
+        self.attr_owner = saved_owner;
         let r = attrs.and_then(|attrs| {
             let mut promoted = Vec::new();
             let mut f = self.compile_function_body(
@@ -1270,11 +1272,19 @@ impl<'e> Compiler<'e> {
 
     /// The `{closure:...}` name for a closure declared here.
     fn closure_name(&self, line: u32) -> ZStr {
-        let parent = self.fns.last().unwrap();
-        let s = match parent.kind {
+        // inside an attribute list the declaration's own op_array is active
+        let owner = self.attr_owner.as_ref().map(|(k, n)| (*k, n.clone()));
+        let (kind, fn_name) = match &owner {
+            Some((k, n)) => (*k, n.clone()),
+            None => {
+                let parent = self.fns.last().unwrap();
+                (parent.kind, parent.fn_name.clone())
+            }
+        };
+        let s = match kind {
             FnKind::Main => format!("{{closure:{}:{}}}", self.filename.to_string_lossy(), line),
             FnKind::Closure | FnKind::Arrow => {
-                format!("{{closure:{}:{}}}", parent.fn_name.to_string_lossy(), line)
+                format!("{{closure:{}:{}}}", fn_name.to_string_lossy(), line)
             }
             FnKind::Method => {
                 let c = self
@@ -1283,25 +1293,17 @@ impl<'e> Compiler<'e> {
                     .map(|c| c.name.to_string_lossy())
                     .unwrap_or_default();
                 if c.is_empty() {
-                    format!(
-                        "{{closure:{}():{}}}",
-                        parent.fn_name.to_string_lossy(),
-                        line
-                    )
+                    format!("{{closure:{}():{}}}", fn_name.to_string_lossy(), line)
                 } else {
                     format!(
                         "{{closure:{}::{}():{}}}",
                         c,
-                        parent.fn_name.to_string_lossy(),
+                        fn_name.to_string_lossy(),
                         line
                     )
                 }
             }
-            FnKind::Function => format!(
-                "{{closure:{}():{}}}",
-                parent.fn_name.to_string_lossy(),
-                line
-            ),
+            FnKind::Function => format!("{{closure:{}():{}}}", fn_name.to_string_lossy(), line),
         };
         ZStr::from(s)
     }
@@ -1338,7 +1340,9 @@ impl<'e> Compiler<'e> {
             uses.push((ZStr::from_slice(&u.name), u.by_ref));
         }
         self.attr_in_closure = true;
+        let saved_owner = self.attr_owner.replace((FnKind::Closure, name.clone()));
         let attrs = self.compile_attrs(&c.attrs, target::FUNCTION, c.kw_line);
+        self.attr_owner = saved_owner;
         self.attr_in_closure = false;
         let attrs = attrs?;
         let mut promoted = Vec::new();
@@ -1398,7 +1402,9 @@ impl<'e> Compiler<'e> {
         names.retain(|n| !a.params.iter().any(|p| &p.name == n));
         let uses: Vec<(ZStr, bool)> = names.iter().map(|n| (ZStr::from_slice(n), false)).collect();
         self.attr_in_closure = true;
+        let saved_owner = self.attr_owner.replace((FnKind::Arrow, name.clone()));
         let attrs = self.compile_attrs(&a.attrs, target::FUNCTION, a.kw_line);
+        self.attr_owner = saved_owner;
         self.attr_in_closure = false;
         let attrs = attrs?;
         let mut promoted = Vec::new();
@@ -1565,7 +1571,10 @@ impl<'e> Compiler<'e> {
             return err(format!("Method {disp}() cannot be static"), line);
         }
         self.check_magic_method(&lc, m, &disp, flags, line)?;
-        let attrs = self.compile_attrs(&m.attrs, target::METHOD, line)?;
+        let saved_owner = self.attr_owner.replace((FnKind::Method, name.clone()));
+        let attrs = self.compile_attrs(&m.attrs, target::METHOD, line);
+        self.attr_owner = saved_owner;
+        let attrs = attrs?;
         // `zend_check_magic_method_implementation` runs once the body is
         // compiled; nodiscard is only needed for its `cannot be #[\NoDiscard]`
         self.check_magic_nodiscard(&lc, m, &disp, &attrs, line)?;

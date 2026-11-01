@@ -2764,6 +2764,24 @@ impl Vm {
         self.object_std_props(o, false)
     }
 
+    /// `convert_to_array` (zend_operators.c:843): a Closure is not unwrapped
+    /// into its property table, it becomes element 0; everything else is the
+    /// `(array)` cast.
+    pub fn convert_to_array(&mut self, v: &Zval) -> ZArray {
+        match v.deref() {
+            Zval::Arr(a) => (*a).clone(),
+            Zval::Undef | Zval::Null => ZArray::new(),
+            Zval::Obj(o) if o.ce().lcname.as_bytes() == b"closure" => {
+                ZArray::from_list(vec![Zval::Obj(o.clone())])
+            }
+            Zval::Obj(o) => {
+                let o = o.clone();
+                self.object_to_array_no_init(&o)
+            }
+            other => ZArray::from_list(vec![other.clone()]),
+        }
+    }
+
     /// `zend_get_properties_no_lazy_init` as a mangled-name array: the
     /// `(array)` cast (`ZEND_PROP_PURPOSE_ARRAY_CAST`).
     /// The `(array)` cast (`ZEND_PROP_PURPOSE_ARRAY_CAST`): as

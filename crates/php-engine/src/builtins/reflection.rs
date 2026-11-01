@@ -3745,7 +3745,7 @@ fn fold_cexpr(vm: &mut Vm, e: &crate::constexpr::CExpr, consts: bool) -> Option<
     fold_cexpr_scoped(vm, e, consts, None)
 }
 /// `scope`: resolves `self::X` while folding a static initializer.
-fn fold_cexpr_scoped(
+pub(crate) fn fold_cexpr_scoped(
     vm: &mut Vm,
     e: &crate::constexpr::CExpr,
     consts: bool,
@@ -5205,22 +5205,25 @@ fn fa_get_static_variables(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         return empty();
     };
     let storage = match data(&this(vm), |d| d.obj.clone()) {
-        Some(c) => match Vm::closure_data(&c, |d| d.statics.borrow().clone()) {
+        Some(c) => match Vm::closure_data(&c, |d| d.statics.clone()) {
             Some(v) => v,
-            None => f.statics.borrow().clone(),
+            None => f.statics.clone(),
         },
-        None => f.statics.borrow().clone(),
+        None => f.statics.clone(),
     };
     let mut out = ZArray::new();
     if let Some(oa) = f.op_array() {
         for (i, s) in oa.statics.iter().enumerate() {
-            // not run yet: the declared initializer is the current value;
-            // `zend_hash_copy` addrefs, so a reference stays shared
-            // Not run yet: Zend's static table holds the folded value, or an
-            // unevaluated constant AST (which dumps as NULL) when the
-            // initializer needs run time (`new`, an undefined constant).
-            let v = match storage.get(i) {
-                Some(v) if !v.is_undef() => v.clone(),
+            // An unrun static holds the folded initializer, or an unevaluated
+            // constant AST (which dumps as NULL) when it needs run time.
+            // `zend_hash_copy(…, zval_add_ref)`: the copy is one more holder,
+            // so a reference only the table held is no longer shared and
+            // `var_dump` shows it by value, as Zend does.
+            let v = match storage.borrow().get(i) {
+                Some(v) if !v.is_undef() => match v {
+                    Zval::Ref(r) if r.refcount() == 1 => r.get(),
+                    v => v.clone(),
+                },
                 _ => match &s.init {
                     Some(e) => {
                         let scope = f.scope.map(crate::class::class_by_id);
