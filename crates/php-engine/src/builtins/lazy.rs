@@ -528,15 +528,11 @@ fn init_ghost(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
 
     let this = Zval::Obj(o.clone());
     let retval = vm.call_value(&initializer, vec![this]);
-    match retval {
-        None => {
-            revert(o);
-            return None;
-        }
+    let outcome = match retval {
+        None => Err(()),
         Some(v) if vm.exception.is_some() => {
             let _ = v;
-            revert(o);
-            return None;
+            Err(())
         }
         Some(v) => {
             if !matches!(v.deref(), Zval::Null) {
@@ -544,7 +540,12 @@ fn init_ghost(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
                 vm.type_error("Lazy object initializer must return NULL or no value");
                 return None;
             }
+            Ok(())
         }
+    };
+    if outcome.is_err() {
+        revert(o);
+        return None;
     }
 
     del_info(o);

@@ -334,6 +334,11 @@ impl Vm {
                     return v.deref();
                 }
                 let was_unset = o.slot_flags.borrow()[i] & SLOT_UNSET != 0;
+                // a lazily-initialized slot initializes the object before
+                // __get() can see it (zend_std_read_property's uninit_error)
+                if Self::must_init_slot(o, Some(&info)) {
+                    return self.read_uninit_prop(o, name, scope, is, Some(&info));
+                }
                 // "Skip __get() for uninitialized typed properties"
                 if info.ty.is_some() && !was_unset {
                     return self.read_uninit_prop(o, name, scope, is, Some(&info));
@@ -998,6 +1003,18 @@ impl Vm {
                 let undef = o.props.borrow()[i].is_undef();
                 if undef {
                     let was_unset = o.slot_flags.borrow()[i] & SLOT_UNSET != 0;
+                    // a lazy slot initializes the object before __get() sees
+                    // it (zend_std_get_property_ptr_ptr calls lazy_init first)
+                    if Self::must_init_slot(o, Some(&info)) {
+                        let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
+                            return Loc::Err;
+                        };
+                        if ZObj::ptr_eq(&inst, o) {
+                            return self.property_location(fi, o, name, mode, keep);
+                        }
+                        keep.push(Keep::Obj(inst.clone()));
+                        return self.property_location(fi, &inst, name, mode, keep);
+                    }
                     if (info.ty.is_none() || was_unset)
                         && ce.magic.get.is_some()
                         && !Self::guard_active(o, name, GUARD_GET)
@@ -1016,18 +1033,6 @@ impl Vm {
                             return Loc::Stop;
                         }
                         return Loc::Temp(o.props.borrow()[i].deref());
-                    }
-                    // a lazy slot initializes the object instead of failing
-                    // (zend_std_get_property_ptr_ptr calls lazy_init first)
-                    if Self::must_init_slot(o, Some(&info)) {
-                        let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
-                            return Loc::Err;
-                        };
-                        if ZObj::ptr_eq(&inst, o) {
-                            return self.property_location(fi, o, name, mode, keep);
-                        }
-                        keep.push(Keep::Obj(inst.clone()));
-                        return self.property_location(fi, &inst, name, mode, keep);
                     }
                     if mode == FetchMode::Unset {
                         return Loc::Stop;
@@ -1368,6 +1373,19 @@ impl Vm {
                 // gives up and read_property supplies the value, which the
                 // caller cannot bind (`zend_execute.c:3678`)
                 PropLookup::Slot(_, info) if mode != FetchMode::Ref && info.has_hooks() => {}
+                // get_property_ptr_ptr initializes a lazy slot before it hands
+                // out a pointer to it
+                PropLookup::Slot(i, info) if Self::must_init_slot(o, Some(&info)) => {
+                    let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
+                        return (Loc::Err, None);
+                    };
+                    if !ZObj::ptr_eq(&inst, o) {
+                        keep.push(Keep::Obj(inst.clone()));
+                        return self.property_slot_for_ref(fi, &inst, name, mode, keep);
+                    }
+                    let p: *mut Zval = &mut o.props.borrow_mut()[i];
+                    return (Loc::Ptr(p), info.ty.clone().map(|_| info));
+                }
                 PropLookup::Slot(i, info) => {
                     let p: *mut Zval = &mut o.props.borrow_mut()[i];
                     return (Loc::Ptr(p), info.ty.clone().map(|_| info));
