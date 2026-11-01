@@ -77,11 +77,20 @@ pub enum CExpr {
     /// `strlen(...)` / `A::m(...)` first-class callable
     FuncRef {
         name: ZStr,
-        fallback: Option<ZStr>,
+        /// `zend_ast` name attribute: an `FQ` name prints with a leading `\`
+        attr: NameAttr,
+        /// the AST's line, which is what a const-expr exception reports
+        line: u32,
+        /// `zend_ast_fcc.fptr`: Zend resolves the function once per AST node
+        /// and keeps it, so a name that falls back to global today stays
+        /// global after the namespace gains its own function
+        cache: Rc<std::cell::RefCell<Option<Rc<crate::func::Func>>>>,
     },
     StaticMethodRef {
         class: CClass,
         method: ZStr,
+        /// the AST's line, which is what a const-expr exception reports
+        line: u32,
     },
     /// `__CLASS__` inside a trait: the using class, resolved at runtime
     TraitClass,
@@ -97,7 +106,10 @@ impl CExpr {
     /// The AST line the node reports through `EG(lineno_override)`.
     pub fn line(&self) -> u32 {
         match self {
-            CExpr::ClassConst { line, .. } | CExpr::Binary(_, _, _, line) => *line,
+            CExpr::ClassConst { line, .. }
+            | CExpr::Binary(_, _, _, line)
+            | CExpr::FuncRef { line, .. }
+            | CExpr::StaticMethodRef { line, .. } => *line,
             _ => 0,
         }
     }

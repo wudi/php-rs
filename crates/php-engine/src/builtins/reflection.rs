@@ -3726,10 +3726,18 @@ fn cexpr_text_consts(
             pre(op, 240, 241, a, vm)
         }
         CExpr::Closure(f) => format!("Closure({})", f.name.to_string_lossy()),
-        CExpr::FuncRef { name, .. } => name.to_string_lossy(),
-        CExpr::StaticMethodRef { class, method } => {
+        // `ZEND_AST_CALL`/`ZEND_AST_STATIC_CALL` whose argument list is the
+        // `...` of `ZEND_AST_CALLABLE_CONVERT`
+        CExpr::FuncRef { name, attr, .. } => {
+            let bs = match attr {
+                crate::constexpr::NameAttr::Fq => "\\",
+                _ => "",
+            };
+            format!("{bs}{}(...)", name.to_string_lossy())
+        }
+        CExpr::StaticMethodRef { class, method, .. } => {
             format!(
-                "{}::{}",
+                "{}::{}(...)",
                 cexpr_class(class, false),
                 method.to_string_lossy()
             )
@@ -6725,14 +6733,26 @@ pub(crate) fn build_attribute_object(
     tgt: u32,
 ) -> Option<ZObj> {
     let mut a = ZArray::new();
+    // Zend's attribute construction runs before `zend_get_attribute_object`
+    // pushes its declaration-site frame, so a const-expression error here has
+    // no `[constant expression]` frame of its own
+    let saved_flag = std::mem::replace(&mut vm.const_expr_no_frame, true);
+    let mut failed = false;
     for (i, (n, e)) in decl.args.iter().enumerate() {
-        let v = vm.eval_const_expr(e, scope, None)?;
+        let Some(v) = vm.eval_const_expr(e, scope, None) else {
+            failed = true;
+            break;
+        };
         a.set(
             n.as_ref()
                 .map(|n| Key::Str(n.clone()))
                 .unwrap_or(Key::Int(i as i64)),
             v,
         );
+    }
+    vm.const_expr_no_frame = saved_flag;
+    if failed {
+        return None;
     }
     attribute_object(vm, name, Zval::arr(a), file, line, tgt, decl, scope)
 }

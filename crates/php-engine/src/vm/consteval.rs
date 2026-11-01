@@ -17,6 +17,86 @@ fn class_file(ce: &Rc<ClassEntry>) -> ZStr {
 }
 
 impl Vm {
+    /// `zend_check_method_accessible` for a const-expression FCC: a
+    /// non-public method needs the exact declaring scope.
+    fn method_accessible_for(f: &crate::func::Func, scope: Option<&Rc<ClassEntry>>) -> bool {
+        if f.flags & crate::func::acc::PUBLIC != 0 {
+            return true;
+        }
+        if f.scope == scope.map(|s| s.id) {
+            return true;
+        }
+        f.flags & crate::func::acc::PRIVATE == 0
+            && f.scope
+                .map(crate::class::class_by_id)
+                .is_some_and(|root| super::objects::check_protected(&root, scope))
+    }
+
+    /// `zend_ast_evaluate` for `ZEND_AST_STATIC_CALL` with a
+    /// `ZEND_AST_CALLABLE_CONVERT` argument list: every check here happens
+    /// before the closure exists, so `__callStatic` never hides them.
+    fn fcc_static_call(
+        &mut self,
+        ce: &Rc<ClassEntry>,
+        method: &[u8],
+        scope: Option<&Rc<ClassEntry>>,
+    ) -> Option<super::Call> {
+        use crate::func::acc;
+        let lc = method.to_ascii_lowercase();
+        let found = ce.methods.get(lc.as_slice()).cloned();
+        let Some(f) = found else {
+            if ce.magic.callstatic.is_some() {
+                self.plain_error("Creating a callable for the magic __callStatic() method is not supported in constant expressions");
+            } else {
+                let mut m = b"Call to undefined method ".to_vec();
+                m.extend_from_slice(&ce.name);
+                m.extend_from_slice(b"::");
+                m.extend_from_slice(method);
+                m.extend_from_slice(b"()");
+                self.throw_error_bytes("Error", &m);
+            }
+            return None;
+        };
+        if !Self::method_accessible_for(&f, scope) {
+            if ce.magic.callstatic.is_some() {
+                self.plain_error("Creating a callable for the magic __callStatic() method is not supported in constant expressions");
+            } else {
+                self.method_access_error(&f, scope);
+            }
+            return None;
+        }
+        if f.flags & acc::STATIC == 0 {
+            self.plain_error(format!(
+                "Non-static method {}() cannot be called statically",
+                super::errors::func_display_name(&f)
+            ));
+            return None;
+        }
+        if f.flags & acc::ABSTRACT != 0 {
+            self.plain_error(format!(
+                "Cannot call abstract method {}()",
+                super::errors::func_display_name(&f)
+            ));
+            return None;
+        }
+        if ce.is_trait() {
+            self.deprecated(format!(
+                "Calling static trait method {}::{} is deprecated, it should only be called on a class using the trait",
+                f.scope
+                    .map(|s| crate::class::class_by_id(s).name.to_string_lossy())
+                    .unwrap_or_else(|| ce.name.to_string_lossy()),
+                f.name.to_string_lossy()
+            ));
+            if self.exception.is_some() {
+                return None;
+            }
+        }
+        let mut c = super::Call::new(f);
+        // `zend_create_fake_closure(fptr, fptr->scope, called_scope, NULL)`
+        c.called_scope = Some(ce.clone());
+        Some(c)
+    }
+
     fn cclass(
         &mut self,
         c: &CClass,
@@ -379,28 +459,36 @@ impl Vm {
                 let c = self.create_closure_static(f.clone(), scope.cloned());
                 Zval::Obj(c)
             }
-            CExpr::FuncRef { name, fallback } => {
-                let f = self
-                    .find_function(name)
-                    .or_else(|| fallback.as_ref().and_then(|fb| self.find_function(fb)));
-                match f {
-                    Some(f) => {
-                        let call = super::Call::new(f);
-                        Zval::Obj(self.closure_from_call(call)?)
+            CExpr::FuncRef {
+                name, attr, cache, ..
+            } => {
+                // `zend_ast_evaluate`: the resolved `fptr` is memoized on the
+                // AST node; an unqualified name inside a namespace falls back
+                // to the global function only while it is the one found
+                let mut f = cache.borrow().clone();
+                if f.is_none() {
+                    let mut found = self.find_function(name);
+                    if found.is_none() && *attr != crate::constexpr::NameAttr::Fq {
+                        if let Some(p) = name.iter().rposition(|&c| c == b'\\') {
+                            found = self.find_function(&name[p + 1..]);
+                        }
                     }
-                    None => {
+                    let Some(found) = found else {
                         self.plain_error(format!(
                             "Call to undefined function {}()",
                             name.to_string_lossy()
                         ));
                         return None;
-                    }
+                    };
+                    *cache.borrow_mut() = Some(found.clone());
+                    f = Some(found);
                 }
+                let call = super::Call::new(f?);
+                Zval::Obj(self.closure_from_call(call)?)
             }
-            CExpr::StaticMethodRef { class, method } => {
+            CExpr::StaticMethodRef { class, method, .. } => {
                 let ce = self.cclass(class, scope, called)?;
-                let fi = self.frames.len() - 1;
-                let call = self.static_call_for(fi, &ce, method, None)?;
+                let call = self.fcc_static_call(&ce, method, scope)?;
                 Zval::Obj(self.closure_from_call(call)?)
             }
             CExpr::TraitClass => match scope.or(called) {
