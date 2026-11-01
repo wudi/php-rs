@@ -65,7 +65,7 @@ priority order (all four columns measured in the same run):
 
 | suite | pass | fail | skip | stale |
 |---|---|---|---|---|
-| `Zend/tests` | 4172 | 599 | 126 | 514 |
+| `Zend/tests` | 4422 | 478 | 126 | 385 |
 | `ext/standard` | 3147 | 172 | 519 | 54 |
 | `ext/curl` | 149 | 13 | 18 | 2 |
 | `ext/tokenizer` | 52 | 1 | 0 | 1 |
@@ -107,18 +107,18 @@ These are cheaper than the extensions they unblock, and several are prerequisite
 for more than one extension.
 
 1. **`Zend/tests` is the largest oracle we have — 5411 core-language tests.**
-   Measured on `19d654af`: **4172 passed / 599 failed / 126 skipped /
-   514 stale**. That is the number to beat; a drop means a regression.
-   - Remaining major clusters: `property_hooks` (45), `type_declarations` (40),
-     `generators` (30), `heredoc_nowdoc` (27), `fibers` (27), `magic_methods` (21),
-     `closures` (20), `lazy_objects` (19), `type_coercion` (12), `offsets` (11),
-     `list` (11), `gc` (9).
+   Re-measured on `9559728b`: **4422 passed / 478 failed / 126 skipped /
+   385 stale**. That is the number to beat; a drop means a regression.
+   - Remaining major clusters: `type_declarations` (32), `generators` (18),
+     `closures` (20), `lazy_objects` (18), `magic_methods` (17), `property_hooks`
+     (12), `type_coercion` (12), `list` (11), `gc` (9), `heredoc_nowdoc` (7),
+     `fibers` (10), `offsets` (5).
    - Deferred, with what blocks each:
-     - **flexible heredoc indentation errors** (~27): the scanner accepts bodies
-       the reference rejects with `Invalid body indentation level (expecting an
-       indentation level of at least N)` / `Invalid indentation - tabs and spaces
-       cannot be mixed`. Needs the scanner to track the closing marker's
-       indentation incrementally; it lives in `crates/php-lexer/`.
+     - **flexible heredoc indentation errors** (7 left of 27): the scanner now
+       validates every body line (`check_body_indentation` in
+       `crates/php-lexer/`). What remains is `${expr}` deprecation line numbers
+       inside nested heredocs, `heredoc_013`'s line, and the
+       `warning_during_heredoc_scan_ahead` scan-ahead replay.
      - **lazy objects** (19 still failing): the core and the reflection API
        merged, with per-slot gating, proxy forwarding, `reset`, serialization and
        the debug tables done. What is left is per-behaviour diffs.
