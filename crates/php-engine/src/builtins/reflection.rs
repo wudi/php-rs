@@ -5163,12 +5163,21 @@ fn fa_get_extension(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     }
 }
 fn fa_in_namespace(vm: &mut Vm, _: &mut [Zval]) -> Zval {
-    Zval::Bool(get_func(&this(vm)).is_some_and(|f| f.name.contains(&b'\\')))
+    // a closure is not inside a namespace
+    Zval::Bool(
+        get_func(&this(vm)).is_some_and(|f| {
+            !f.name.as_bytes().starts_with(b"{closure:") && f.name.contains(&b'\\')
+        }),
+    )
 }
 fn fa_get_namespace_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let Some(f) = get_func(&this(vm)) else {
         return Zval::Null;
     };
+    // a closure is not inside a namespace
+    if f.name.as_bytes().starts_with(b"{closure:") {
+        return Zval::Str(ZStr::new(Vec::new()));
+    }
     match f.name.iter().rposition(|&b| b == b'\\') {
         Some(p) => Zval::Str(ZStr::from_slice(&f.name[..p])),
         None => Zval::Str(ZStr::new(Vec::new())),
@@ -5178,6 +5187,11 @@ fn fa_get_short_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let Some(f) = get_func(&this(vm)) else {
         return Zval::Null;
     };
+    // a closure is not inside a namespace, so its short name is the whole
+    // `{closure:Ns\Class::method():line}` string
+    if f.name.as_bytes().starts_with(b"{closure:") {
+        return Zval::Str(f.name.clone());
+    }
     let after = f
         .name
         .iter()
