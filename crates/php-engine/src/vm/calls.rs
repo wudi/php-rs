@@ -1283,6 +1283,18 @@ impl Vm {
                         self.release_failed_ctor(&o, fi);
                     }
                 }
+                // `ZEND_VM_FCALL_INTERRUPT_CHECK` after the internal call
+                // returns (and after every user-function call completes).
+                // It runs before the call frame is freed, so a handler the
+                // signal dispatcher runs still sees this builtin in its trace
+                // (zend_vm_def.h:4142).
+                if crate::builtins::pcntl::interrupt_pending() {
+                    crate::builtins::pcntl::dispatch_interrupt(self);
+                    if self.exception.is_some() || self.exiting || self.bailout {
+                        self.frames.truncate(idx);
+                        return None;
+                    }
+                }
                 // drop the internal frame in place (the handler left it on
                 // top): popping it copies the whole frame out first
                 let ctor = self.frames[idx]
@@ -1299,14 +1311,6 @@ impl Vm {
                 }
                 if self.exception.is_some() || self.exiting || self.bailout {
                     return None;
-                }
-                // `ZEND_VM_FCALL_INTERRUPT_CHECK` after the internal call
-                // returns (and after every user-function call completes)
-                if crate::builtins::pcntl::interrupt_pending() {
-                    crate::builtins::pcntl::dispatch_interrupt(self);
-                    if self.exception.is_some() || self.exiting || self.bailout {
-                        return None;
-                    }
                 }
                 if nested {
                     return Some(r);
