@@ -1795,6 +1795,35 @@ pub enum DimCtx {
 }
 
 impl Vm {
+    /// `zend_find_array_dim_slow` / `slow_index_convert`'s refcount guard
+    /// (zend_execute.c:3243): converting these offset types raises a warning,
+    /// and that warning's error handler can replace or unset the array.
+    /// Zend takes an extra reference across the conversion and gives up when
+    /// the container's own reference went away meanwhile. An immutable
+    /// (literal) table cannot be freed, so there the lookup just proceeds and
+    /// misses (`falsetoarray_003`).
+    ///
+    /// `None` means the container is gone; the caller reports the miss
+    /// without consulting its now-stale snapshot.
+    pub(crate) fn dim_key_guarded(
+        &mut self,
+        a: &Rc<crate::array::ZArray>,
+        d: &Zval,
+        ctx: DimCtx,
+    ) -> Option<crate::array::Key> {
+        let guards = !crate::vm::gc::is_immutable(a)
+            && matches!(
+                d.deref(),
+                Zval::Double(_) | Zval::Null | Zval::Undef | Zval::Resource(_)
+            );
+        let before = Rc::strong_count(a);
+        let k = self.dim_to_key(d, ctx)?;
+        if guards && Rc::strong_count(a) < before {
+            return None;
+        }
+        Some(k)
+    }
+
     /// Array offset → key, with PHP 8.5 diagnostics. None = exception thrown.
     pub(crate) fn dim_to_key(&mut self, d: &Zval, ctx: DimCtx) -> Option<crate::array::Key> {
         use crate::array::Key;
@@ -1860,15 +1889,24 @@ impl Vm {
     pub fn fetch_dim_read(&mut self, c: &Zval, d: &Zval, is: bool) -> Zval {
         match c {
             Zval::Arr(a) => {
-                let k = match self.dim_to_key(d, if is { DimCtx::ReadIs } else { DimCtx::Read }) {
-                    Some(k) => k,
-                    None => return Zval::Undef,
+                let k = match self.dim_key_guarded(
+                    a,
+                    d,
+                    if is { DimCtx::ReadIs } else { DimCtx::Read },
+                ) {
+                    Some(k) => Some(k),
+                    // a thrown exception leaves the result unset
+                    None if self.exception.is_some() => return Zval::Undef,
+                    // the modifier destroyed the table: Zend's slow path
+                    // returns the uninitialized slot, i.e. a silent miss
+                    None => None,
                 };
-                match a.get(&k) {
+                let hit = k.as_ref().and_then(|k| a.get(k));
+                match hit {
                     Some(v) => v.deref(),
                     None => {
-                        if !is {
-                            self.undefined_key(&k);
+                        if !is && let Some(k) = &k {
+                            self.undefined_key(k);
                         }
                         Zval::Null
                     }
@@ -2008,9 +2046,10 @@ impl Vm {
                         ));
                         return false;
                     }
-                    _ => match self.dim_to_key(d, DimCtx::Isset) {
+                    _ => match self.dim_key_guarded(a, d, DimCtx::Isset) {
                         Some(k) => k,
-                        None => return false,
+                        // nothing can be there: `isset` is false, `empty` true
+                        None => return empty,
                     },
                 };
                 match a.get(&k) {

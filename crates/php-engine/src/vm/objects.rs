@@ -2719,7 +2719,8 @@ impl Vm {
         match o.ce().magic.tostring.clone() {
             Some(f) => {
                 let r = self.call_method_func(o.clone(), f, Vec::new())?;
-                match r {
+                // zend_std_cast_object_tostring unwraps a reference return
+                match r.deref() {
                     Zval::Str(s) => Some(s),
                     other => {
                         if self.exception.is_none() {
