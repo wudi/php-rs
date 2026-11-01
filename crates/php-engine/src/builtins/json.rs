@@ -307,6 +307,19 @@ fn object_entries(vm: &mut Vm, o: &ZObj) -> Option<Vec<(Key, Zval)>> {
     };
     let ce = o.ce().clone();
     let mut out = Vec::new();
+    // `zend_get_properties_for(ZEND_PROP_PURPOSE_JSON)`: a class with hooked
+    // properties builds its table from the property info (the encoder then
+    // drops the mangled keys). Any other `get_properties` handler still owns
+    // the table.
+    if crate::builtins::classes::hooked_props(o) {
+        for (k, v) in vm
+            .hooked_object_props(o, crate::vm::objects::HookedProps::Json)
+            .iter()
+        {
+            out.push((k.clone(), v.clone()));
+        }
+        return Some(out);
+    }
     if let Some(a) = super::classes::object_properties_hook(vm, o, false) {
         for (k, v) in a.iter() {
             out.push((k.clone(), v.clone()));

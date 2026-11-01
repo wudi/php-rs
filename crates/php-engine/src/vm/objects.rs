@@ -196,6 +196,121 @@ impl Vm {
         Some(v.deref())
     }
 
+    /// `zho_build_properties_ex(zobj, check_access=true, force_ptr=true, false)`:
+    /// the hooked-object iterator's declared-property table, as its keys. The
+    /// parent-first walk inserts by the *mangled* name, so a private property
+    /// redeclared as public in a child contributes only the parent's key.
+    pub(crate) fn hooked_iter_prop_names(
+        &mut self,
+        o: &ZObj,
+        scope: Option<&Rc<ClassEntry>>,
+    ) -> Vec<super::iter::PropKey> {
+        let ce = o.ce().clone();
+        let mut chain: Vec<Rc<ClassEntry>> = Vec::new();
+        let mut c = Some(ce.clone());
+        while let Some(x) = c {
+            c = x.parent.clone();
+            chain.push(x);
+        }
+        let mut keys: Vec<super::iter::PropKey> = Vec::new();
+        for pce in chain.iter().rev() {
+            for info in pce.props.values() {
+                if info.is_static() {
+                    continue;
+                }
+                let mut name = mangle_prop_name(info);
+                if info.flags & acc::PROTECTED != 0 {
+                    let plain = unmangle(name.as_bytes()).1;
+                    let unmangled = ZStr::from_slice(plain);
+                    let promoted = ce
+                        .props
+                        .get(&unmangled)
+                        .is_some_and(|child| child.flags & acc::PUBLIC != 0);
+                    if promoted {
+                        name = unmangled;
+                    }
+                }
+                // `zend_check_property_access(zobj, name, false)`; the table
+                // uses the *prototype's* visibility, so a private property
+                // shadowed by a public one in a child is no longer reachable
+                if !self.prop_name_accessible(&ce, &name, scope) {
+                    continue;
+                }
+                // zend_hash_update_ptr: the later (child) declaration replaces
+                // the value but keeps the position the key already had
+                let display = ZStr::from_slice(unmangle(name.as_bytes()).1);
+                if let Some(k) = keys.iter_mut().find(|k| k.key == name) {
+                    k.info = Some(info.clone());
+                    continue;
+                }
+                keys.push(super::iter::PropKey {
+                    key: name,
+                    display,
+                    info: Some(info.clone()),
+                });
+            }
+        }
+        keys
+    }
+
+    /// Dynamic-property names the hooked iterator visits after the declared
+    /// ones (`zho_dynamic_it_fetch_current`).
+    pub(crate) fn hooked_iter_dynamic_names(&self, o: &ZObj) -> Vec<super::iter::PropKey> {
+        let mut out = Vec::new();
+        if let Some(d) = o.dyn_props.borrow().as_ref() {
+            for (k, v) in d.iter() {
+                if v.is_undef() {
+                    continue;
+                }
+                let s = match k {
+                    Key::Str(s) => s.clone(),
+                    Key::Int(i) => ZStr::from(i.to_string()),
+                };
+                out.push(super::iter::PropKey {
+                    key: s.clone(),
+                    display: s,
+                    info: None,
+                });
+            }
+        }
+        out
+    }
+
+    /// `zend_check_property_access`: may `scope` see the table entry `name`?
+    /// Used by `zho_build_properties_ex(check_access)` and FE_FETCH.
+    pub(crate) fn prop_name_accessible(
+        &mut self,
+        ce: &Rc<ClassEntry>,
+        name: &ZStr,
+        scope: Option<&Rc<ClassEntry>>,
+    ) -> bool {
+        if name.as_bytes().first() != Some(&0) {
+            // unmangled: `zend_get_property_info` then the public check
+            return match self.prop_lookup(ce, name.as_bytes(), scope) {
+                PropLookup::Dynamic => true,
+                PropLookup::Wrong(_) => false,
+                PropLookup::Slot(_, info) | PropLookup::Hooked(info) => {
+                    info.flags & acc::PUBLIC != 0
+                }
+            };
+        }
+        // a mangled name: the plain name resolves through the current scope,
+        // and its mangled form must match the one asked for
+        let (class, plain) = unmangle(name.as_bytes());
+        let Some(class) = class else { return false };
+        let info = match self.prop_lookup(ce, plain, scope) {
+            PropLookup::Dynamic | PropLookup::Wrong(_) => return false,
+            PropLookup::Slot(_, info) | PropLookup::Hooked(info) => info,
+        };
+        if class == b"*" {
+            // a protected entry: the plain name must still resolve here
+            return info.flags & acc::PRIVATE == 0
+                && mangle_prop_name(&info).as_bytes() == name.as_bytes();
+        }
+        // a private entry: the mangled class must be the one that resolves
+        info.flags & acc::PRIVATE != 0 && mangle_prop_name(&info).as_bytes() == name.as_bytes()
+    }
+
     fn guard_active(o: &ZObj, name: &[u8], kind: u8) -> bool {
         o.guards
             .borrow()
