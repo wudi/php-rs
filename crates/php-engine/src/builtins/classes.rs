@@ -1398,7 +1398,7 @@ pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
             this: c.this.clone(),
             scope: c.scope.clone(),
             called_scope: c.called_scope.clone(),
-            statics: std::cell::RefCell::new(c.statics.borrow().clone()),
+            statics: std::rc::Rc::new(std::cell::RefCell::new(c.statics.borrow().clone())),
             fake: c.fake,
             magic_name: c.magic_name.clone(),
         })),
