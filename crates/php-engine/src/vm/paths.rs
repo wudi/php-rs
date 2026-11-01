@@ -576,6 +576,7 @@ impl Vm {
     }
 
     pub(crate) fn op_assign_ref(&mut self, fi: usize, op: &Op) {
+        let mut by_value = false;
         // source reference (`GET_OP2_ZVAL_PTR_PTR(BP_VAR_W)`). A call result is
         // a VAR: only a by-ref return reaches here as a reference
         let plain: Option<Zval> = match op.op2 {
@@ -584,13 +585,11 @@ impl Vm {
             ))),
             o => match self.rd_raw(fi, o) {
                 Zval::Ref(r) => Some(Zval::Ref(r)),
+                // ZEND_ASSIGN_REF's ZEND_RETURNS_FUNCTION case: the notice
+                // comes from zend_wrong_assign_to_variable_reference, which
+                // runs only once the LHS resolved, so an LHS error wins
                 v if op.ext & 1 != 0 => {
-                    // ZEND_ASSIGN_REF's ZEND_RETURNS_FUNCTION case:
-                    // zend_wrong_assign_to_variable_reference assigns by value
-                    self.notice("Only variables should be assigned by reference");
-                    if self.exception.is_some() {
-                        return;
-                    }
+                    by_value = true;
                     Some(v)
                 }
                 v => Some(Zval::Ref(ZRef::new(v))),
@@ -605,6 +604,12 @@ impl Vm {
         let Some(r) = r else {
             match op.op1 {
                 Operand::Cv(i) => {
+                    if by_value {
+                        self.notice("Only variables should be assigned by reference");
+                        if self.exception.is_some() {
+                            return;
+                        }
+                    }
                     let slot: *mut Zval = &mut self.frames[fi].slots[i as usize];
                     self.assign_to_slot(slot, src.clone());
                 }
@@ -612,6 +617,12 @@ impl Vm {
                     let w = self.resolve_path(fi, FetchMode::W);
                     match w.loc {
                         Loc::Ptr(p) => {
+                            if by_value {
+                                self.notice("Only variables should be assigned by reference");
+                                if self.exception.is_some() {
+                                    return;
+                                }
+                            }
                             self.assign_to_slot(p, src.clone());
                         }
                         _ => return,
@@ -624,6 +635,12 @@ impl Vm {
         };
         match op.op1 {
             Operand::Cv(i) => {
+                if by_value {
+                    self.notice("Only variables should be assigned by reference");
+                    if self.exception.is_some() {
+                        return;
+                    }
+                }
                 let old =
                     std::mem::replace(&mut self.frames[fi].slots[i as usize], Zval::Ref(r.clone()));
                 drop(old);
@@ -638,6 +655,12 @@ impl Vm {
                 }
                 match w.loc {
                     Loc::Ptr(p) => {
+                        if by_value {
+                            self.notice("Only variables should be assigned by reference");
+                            if self.exception.is_some() {
+                                return;
+                            }
+                        }
                         if let Zval::Ref(old) = unsafe { &*p } {
                             if let Some(info) = &self.ref_prop {
                                 old.0.sources.borrow_mut().retain(|s| !Rc::ptr_eq(s, info));
