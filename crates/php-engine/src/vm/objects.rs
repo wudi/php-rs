@@ -1630,7 +1630,10 @@ impl Vm {
                                     );
                                     !v.is_some_and(|v| super::ops::truthy(&v))
                                 }
-                                None => false,
+                                // no __get: `retval` stays uninitialized, which
+                                // empty() sees as an empty value
+                                // (zend_object_handlers.c:928)
+                                None => true,
                             };
                         }
                         return true;
@@ -1743,7 +1746,9 @@ impl Vm {
                             return !v.is_some_and(|v| super::ops::truthy(&v));
                         }
                     }
-                    return false;
+                    // no __get: the result stays uninitialized, so empty()
+                    // sees an empty value (zend_object_handlers.c:928)
+                    return true;
                 }
                 return true;
             }

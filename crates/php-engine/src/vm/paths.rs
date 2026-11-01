@@ -935,6 +935,22 @@ impl Vm {
         );
         let p = match w.loc {
             Loc::Ptr(p) => p,
+            Loc::Temp(Zval::Ref(r)) => {
+                // a magic `__get` returns a reference to the real container;
+                // the write goes through it (ZVAL_DEREF), not into a copy
+                let p = r.0.val.as_ptr();
+                let r = if compound {
+                    self.assign_dim_op_at(p, key, v, opcode_from_ext(op.ext))
+                } else {
+                    self.assign_dim_at(p, key, v)
+                };
+                if let Some(r) = r {
+                    if self.exception.is_none() {
+                        self.set(fi, op.result, r);
+                    }
+                }
+                return;
+            }
             Loc::Temp(t) => {
                 // writes to a temporary still go through objects
                 let mut b = Box::new(t);
