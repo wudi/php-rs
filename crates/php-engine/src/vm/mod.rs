@@ -682,23 +682,35 @@ impl Vm {
     pub fn find_class_noload(&mut self, name: &[u8]) -> Option<Rc<ClassEntry>> {
         let name = name.strip_prefix(b"\\").unwrap_or(name);
         let lc = name.to_ascii_lowercase();
+        if self.linking.contains_key(lc.as_slice()) {
+            // `zend_lookup_class_ex` returns NULL for an entry that is not
+            // LINKED; only `zend_lookup_class_allow_unlinked` sees it
+            return None;
+        }
         if let Some(c) = self.classes.get(lc.as_slice()) {
             return Some(c.clone());
-        }
-        // A class mid-link: only its parent/interfaces are known so far, but a
-        // signature check against a covariant own-class return still needs it.
-        if let Some(&id) = self.linking.get(lc.as_slice()) {
-            return Some(crate::class::class_by_id(id));
         }
         crate::builtins::classes::load_builtin_class(self, &lc)
     }
 
+    /// `zend_lookup_class_ex(..., ZEND_FETCH_CLASS_ALLOW_UNLINKED |
+    /// ZEND_FETCH_CLASS_NO_AUTOLOAD)`: the signature checker and
+    /// `unlinked_instanceof` are the only users.
+    pub fn find_class_allow_unlinked(&mut self, name: &[u8]) -> Option<Rc<ClassEntry>> {
+        let name = name.strip_prefix(b"\\").unwrap_or(name);
+        let lc = name.to_ascii_lowercase();
+        if self.linking.contains_key(lc.as_slice()) {
+            return Some(crate::class::class_by_id(self.linking[lc.as_slice()]));
+        }
+        self.find_class_noload(name)
+    }
+
     /// `zend_lookup_class`: declared classes, then autoloaders.
     pub fn find_class(&mut self, name: &[u8]) -> Option<Rc<ClassEntry>> {
+        // `zend_lookup_class_ex` finds the entry in the class table but, since
+        // this fetch did not ask for an unlinked class, returns NULL right
+        // there -- before the autoload section.
         let lookup = name.strip_prefix(b"\\").unwrap_or(name);
-        // A class that is still linking is not fetcheable yet: Zend's plain
-        // `zend_lookup_class_ex` returns NULL for an unlinked entry (only the
-        // inheritance checks pass ZEND_FETCH_CLASS_ALLOW_UNLINKED).
         if self
             .linking
             .contains_key(lookup.to_ascii_lowercase().as_slice())
@@ -713,9 +725,10 @@ impl Vm {
             return None;
         }
         let lc = ZStr::new(name.to_ascii_lowercase());
-        // `zend_lookup_class_ex`: an explicit fetch ignores the in-progress
-        // marker -- a loader that asks for its own class gets the unlinked
-        // entry rather than nothing (delayed variance autoloads rely on this)
+        // `zend_lookup_class_ex`'s `EG(in_autoload)` guard: a name whose
+        // autoloader already runs still reaches the other loaders. When that
+        // outer autoload was the one linking a class that failed, the nested
+        // fetch reports the failure against the name that was asked for.
         if self.autoloading.contains(&lc) {
             return None;
         }

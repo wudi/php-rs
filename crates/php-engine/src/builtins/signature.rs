@@ -51,9 +51,11 @@ fn is_subclass_of(ce: &std::rc::Rc<crate::class::ClassEntry>, lc: &[u8]) -> bool
 }
 
 fn class_name_of(vm: &mut Vm, n: &[u8]) -> Option<std::rc::Rc<crate::class::ClassEntry>> {
-    // `lookup_class`: the inheritance check never autoloads; an unknown class
-    // makes the verdict UNRESOLVED and is autoloaded afterwards
-    vm.find_class_noload(n)
+    // `lookup_class`: the inheritance check never autoloads, but it does see an
+    // unlinked entry (ALLOW_UNLINKED) -- that is how a self-referential class
+    // hierarchy compares against itself. An unknown class makes the verdict
+    // UNRESOLVED and is autoloaded afterwards.
+    vm.find_class_allow_unlinked(n)
 }
 
 /// `zend_do_perform_implementation_check` reports INHERITANCE_UNRESOLVED when a
@@ -68,7 +70,7 @@ fn unresolved(vm: &mut Vm, t: &TypeDecl, scope: Option<u32>) -> bool {
                 && !n.eq_ignore_ascii_case(b"static")
                 // `lookup_class` never autoloads: the name is registered as a
                 // delayed autoload and the verdict becomes UNRESOLVED
-                && vm.find_class_noload(n).is_none()
+                && vm.find_class_allow_unlinked(n).is_none()
         }
         TypeClass::Inter(_) => false,
     })
@@ -92,7 +94,7 @@ pub fn register_unresolved_classes(vm: &mut Vm, t: &TypeDecl, scope: Option<u32>
         {
             continue;
         }
-        if vm.find_class_noload(&n).is_none() && !vm.delayed_autoloads.contains(&n) {
+        if vm.find_class_allow_unlinked(&n).is_none() && !vm.delayed_autoloads.contains(&n) {
             vm.delayed_autoloads.push(n);
         }
     }

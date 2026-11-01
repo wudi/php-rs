@@ -159,9 +159,11 @@ impl Vm {
         let ce = match self.link_class(decl) {
             Some(ce) => ce,
             None => {
-                // a failed link leaves no entry behind (the reserved slot keeps
-                // the name for diagnostics)
+                // a failed link removes the class from the table
+                // (`zend_hash_del` in zend_compile.c); the reserved slot keeps
+                // the name for diagnostics
                 self.linking.remove(&lc);
+                self.classes.remove(&lc);
                 return None;
             }
         };
@@ -2214,8 +2216,10 @@ impl Vm {
                     .unwrap_or(decl.filename.clone());
                 if status == crate::builtins::signature::Compat::Unresolved {
                     // `INHERITANCE_UNRESOLVED`: hold the check until the class
-                    // it names is loaded (add_compatibility_obligation)
-                    let ce_id = self.linking.get(&cname.to_ascii_lowercase()).copied();
+                    // it names is loaded (add_compatibility_obligation). The
+                    // obligation belongs to the class being linked, which is
+                    // the class that declared these methods.
+                    let ce_id = self.linking.get(&decl.name.to_ascii_lowercase()).copied();
                     if let Some(ce_id) = ce_id {
                         self.unresolved_variance.insert(ce_id);
                         self.delayed_obligations.entry(ce_id).or_default().push(
@@ -2279,7 +2283,6 @@ impl Vm {
     // ---- constants / defaults / statics ---------------------------------------------------------
 
     /// Evaluate all class constants (`zend_update_class_constants` subset).
-    /// `zend_update_class_constants`.
     pub(crate) fn ensure_class_constants(&mut self, ce: &Rc<ClassEntry>) -> bool {
         if ce.defaults_ready.get() {
             return true;
@@ -2634,6 +2637,9 @@ pub enum VarianceObligation {
 impl Vm {
     /// `load_delayed_classes` + `resolve_delayed_variance_obligations`.
     pub(crate) fn finish_delayed_variance(&mut self, ce: &Rc<ClassEntry>) -> bool {
+        // `load_delayed_classes`: every name a signature check could not
+        // resolve is autoloaded now (each one once -- an absent class stays
+        // absent, and the held check reports it).
         while let Some(name) = self.delayed_autoloads.first().cloned() {
             self.delayed_autoloads.remove(0);
             if self.exception.is_some() || self.bailout {
@@ -2642,11 +2648,6 @@ impl Vm {
             self.find_class(&name);
             if let Some(ex) = self.exception.take() {
                 // `zend_exception_uncaught_error("During inheritance of %s, while autoloading %s")`
-                let msg = self.zval_to_bytes_silent(&crate::vm::errors::ex_prop(
-                    &ex,
-                    crate::vm::errors::EX_MESSAGE,
-                ));
-                let _ = msg;
                 self.exception = Some(ex);
                 self.plain_error(format!(
                     "During inheritance of {}, while autoloading {}",
@@ -2663,6 +2664,8 @@ impl Vm {
         }
     }
 
+    /// `resolve_delayed_variance_obligations`: re-run the held checks, which
+    /// emit their own error when a class is still missing.
     fn resolve_delayed_variance_obligations(&mut self, ce: &Rc<ClassEntry>) -> bool {
         let Some(obligations) = self.delayed_obligations.remove(&ce.id) else {
             self.unresolved_variance.remove(&ce.id);
