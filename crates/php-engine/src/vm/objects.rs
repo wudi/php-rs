@@ -30,8 +30,6 @@ pub(crate) enum PropLookup {
 /// they differ in whether the get hook runs and how a mangled key is named.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum HookedProps {
-    /// `ZEND_PROP_PURPOSE_DEBUG`: the backing slot, mangled names
-    Debug,
     /// `ZEND_PROP_PURPOSE_JSON`: read_property, mangled names skipped
     Json,
     /// `ZEND_PROP_PURPOSE_VAR_EXPORT`: read_property, unmangled names
@@ -1160,23 +1158,9 @@ impl Vm {
                     if mode == FetchMode::Ref {
                         return self.hooked_ref_location(o, &info);
                     }
-                    if info.hooks[0].is_none() {
-                        if mode != FetchMode::Unset {
-                            self.plain_error(format!(
-                                "Property {}::${} is write-only",
-                                ce.name.c_str(),
-                                name.to_string_lossy()
-                            ));
-                            return Loc::Err;
-                        }
-                        return Loc::Stop;
-                    }
                     let v = self.read_hooked_property(o, &info, name, false);
                     if self.exception.is_some() {
                         return Loc::Err;
-                    }
-                    if mode == FetchMode::Unset {
-                        return Loc::Stop;
                     }
                     return self.hooked_read_result(o, name, mode, v);
                 }
@@ -1211,9 +1195,6 @@ impl Vm {
                 if self.exception.is_some() {
                     return Loc::Err;
                 }
-                if mode == FetchMode::Unset {
-                    return Loc::Stop;
-                }
                 // a hooked property is not read here: get_property_ptr_ptr
                 // gives up and the caller's read_property runs the get hook
                 // (`zend_execute.c:3614`), so no ZVAL_DEREF of a `&get`
@@ -1226,9 +1207,8 @@ impl Vm {
                 // `MakeRef` turns it into the slot reference; otherwise the
                 // reference is the target of the write, so expose its slot
                 if let Zval::Ref(r) = v {
-                    // the reference is the write target; a `&get` hook's own
-                    // reference is kept so an ASSIGN_REF binds to it
-                    self.hook_ref_last = Some(r.clone());
+                    // the reference is the write target; ASSIGN_REF binds to
+                    // it through the kept slot, so nothing else may hold it
                     let q = r.0.val.as_ptr();
                     keep.push(Keep::Ref(r));
                     return Loc::Ptr(q);
@@ -1348,7 +1328,6 @@ impl Vm {
                 // `&get` hook's Loc::Ptr points into the reference it
                 // returned, which is what the caller must bind to
                 PropLookup::Hooked(_) if mode == FetchMode::Ref => {}
-                PropLookup::Hooked(_) if self.hook_ref_last.is_some() => {}
                 PropLookup::Hooked(_) => return (Loc::Stop, None),
                 _ => {}
             }
@@ -1925,12 +1904,6 @@ impl Vm {
                 // `$o->p = &$r` and `$o->p[] = x` reach the backing slot
                 if ret_ref && !matches!(v, Zval::Ref(_)) && !v.is_undef() {
                     return Zval::Ref(ZRef::new(v));
-                }
-                if ret_ref {
-                    self.hook_ref_last = match &v {
-                        Zval::Ref(r) => Some(r.clone()),
-                        _ => None,
-                    };
                 }
                 v
             }
@@ -2627,23 +2600,19 @@ impl Vm {
     /// hook) and in how a mangled private/protected name is presented.
     pub(crate) fn hooked_object_props(&mut self, o: &ZObj, purpose: HookedProps) -> ZArray {
         ZArray::from_entries(
-            self.hooked_object_prop_entries(o, purpose, true, false)
+            self.hooked_object_prop_entries(o, purpose, true)
                 .into_iter()
                 .collect(),
         )
     }
 
-    /// The `(name, value)` pairs of `zho_build_properties_ex`; `keep_undef`
-    /// leaves an uninitialized typed slot in place (the DEBUG dump prints it
-    /// as "uninitialized(<type>)").
+    /// The `(name, value)` pairs of `zho_build_properties_ex`.
     pub(crate) fn hooked_object_prop_entries(
         &mut self,
         o: &ZObj,
         purpose: HookedProps,
         include_dynamic: bool,
-        keep_undef: bool,
     ) -> Vec<(Key, Zval)> {
-        let call_hooks = purpose != HookedProps::Debug;
         let ce = o.ce().clone();
         // parents top to bottom
         let mut chain: Vec<Rc<ClassEntry>> = Vec::new();
@@ -2674,7 +2643,7 @@ impl Vm {
                         name = unmangled;
                     }
                 }
-                let val = if info.has_hooks() && call_hooks {
+                let val = if info.has_hooks() {
                     if info.is_virtual() {
                         // no backing slot: only the get hook has a value
                         if info.hooks[0].is_none() {
@@ -2698,16 +2667,13 @@ impl Vm {
                         }
                         r.deref()
                     }
-                } else if info.has_hooks() && info.is_virtual() {
+                } else if info.is_virtual() {
                     // a virtual property has no backing value to report
                     continue;
                 } else {
                     let v = o.props.borrow()[info.slot as usize].clone();
                     if v.is_undef() {
-                        // DEBUG keeps an uninitialized typed slot
-                        if purpose != HookedProps::Debug || info.ty.is_none() {
-                            continue;
-                        }
+                        continue;
                     }
                     v.deref()
                 };
@@ -2731,14 +2697,7 @@ impl Vm {
                 entries.push((s.clone(), v.clone()));
             }
         }
-        let mut out: Vec<(Key, Zval)> = Vec::with_capacity(entries.len());
-        for (n, v) in entries {
-            if !keep_undef && v.is_undef() {
-                continue;
-            }
-            out.push((Key::Str(n), v));
-        }
-        out
+        entries.into_iter().map(|(n, v)| (Key::Str(n), v)).collect()
     }
 
     /// The declared + dynamic properties, without any `get_properties` handler.

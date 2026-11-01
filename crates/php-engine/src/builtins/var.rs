@@ -43,33 +43,9 @@ pub(crate) fn debug_props(vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<Strin
             None => Vec::new(),
         };
     }
-    // `zend_std_get_properties_for(DEBUG)` prefers `get_debug_info` — a lazy
-    // proxy reports its ["instance"] table — so only an object with the std
-    // handler reaches the hooked walk here
-    if super::classes::hooked_props(o) && o.flags() & crate::object::oflags::LAZY_PROXY == 0 {
-        // an uninitialized typed slot stays in the table and prints as
-        // "uninitialized(<type>)" (php_object_property_dump)
-        let ce = o.ce().clone();
-        return vm
-            .hooked_object_prop_entries(o, crate::vm::objects::HookedProps::Debug, true, true)
-            .into_iter()
-            .map(|(k, v)| {
-                let ty = if v.is_undef() {
-                    let plain = match &k {
-                        Key::Str(s) => crate::vm::objects::unmangle(s.as_bytes()).1,
-                        _ => &[][..],
-                    };
-                    ce.props
-                        .get(&ZStr::from_slice(plain))
-                        .and_then(|i| i.ty.as_ref())
-                        .map(|t| t.to_string_plain())
-                } else {
-                    None
-                };
-                (k, v, ty)
-            })
-            .collect();
-    }
+    // `zend_std_get_properties_for(DEBUG)` never builds the hooked table: it
+    // falls through to `get_debug_info`, which returns `get_properties` —
+    // the backing slots with references intact (zend_std_get_properties_for)
     if let Some(a) = super::classes::object_properties_hook(vm, o, true) {
         return a
             .iter()

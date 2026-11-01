@@ -942,15 +942,11 @@ pub fn object_properties_hook(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<
         return Some(super::spl_array::store_symtable(o));
     }
     // `zend_hooked_object_build_properties`: a class with hooked properties
-    // builds its table from the property info (DEBUG reads the backing slots,
-    // JSON reads each entry through read_property and so runs the get hook)
-    if hooked_props(o) {
-        let purpose = if for_debug {
-            crate::vm::objects::HookedProps::Debug
-        } else {
-            crate::vm::objects::HookedProps::Json
-        };
-        return Some(vm.hooked_object_props(o, purpose));
+    // builds its table from the property info, and each entry is read through
+    // read_property so the get hook runs. DEBUG never gets here: its purpose
+    // takes `get_debug_info`, which returns the plain `get_properties` table.
+    if !for_debug && hooked_props(o) {
+        return Some(vm.hooked_object_props(o, crate::vm::objects::HookedProps::Json));
     }
     None
 }
