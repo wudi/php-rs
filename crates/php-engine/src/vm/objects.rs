@@ -234,6 +234,20 @@ impl Vm {
     }
 
     fn undefined_property(&mut self, o: &ZObj, name: &[u8]) {
+        // `zend_std_read_property`: a declared static property of the same
+        // name is announced before the "Undefined property" warning
+        let ce = o.ce().clone();
+        if let Some(p) = ce.props.get(name)
+            && p.is_static()
+        {
+            let mut m = b"Accessing static property ".to_vec();
+            m.extend_from_slice(crate::zval::prefix_nul(ce.name.as_bytes()));
+            m.extend_from_slice(b"::$");
+            m.extend_from_slice(name);
+            m.extend_from_slice(b" as non static");
+            let (f, l) = self.current_location();
+            self.error_at_bytes(super::E::NOTICE, &m, f, l);
+        }
         let mut m = b"Undefined property: ".to_vec();
         m.extend_from_slice(crate::zval::prefix_nul(o.class_name().as_bytes()));
         m.extend_from_slice(b"::$");
