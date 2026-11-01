@@ -510,9 +510,37 @@ impl Vm {
         }
         if let Some(g) = ce.magic.get.clone() {
             if !Self::guard_active(o, name, GUARD_GET) {
-                return self
+                let v = self
                     .call_magic(o, &g, name, GUARD_GET, vec![Zval::Str(name.clone())])
                     .unwrap_or(Zval::Null);
+                // `zend_verify_prop_assignable_by_ref_ex` with the MAGIC_GET
+                // context: __get() must return something the unset property's
+                // type accepts
+                if self.exception.is_none()
+                    && let Some(info) = info
+                    && let Some(t) = &info.ty
+                {
+                    let strict = g.op_array().is_some_and(|oa| oa.strict_types);
+                    let ctx = super::typecheck::TypeCtx {
+                        scope: Some(o.ce().clone()),
+                        called: None,
+                        strict,
+                        internal: None,
+                        declared: None,
+                    };
+                    if t.mask & crate::types::mask::MIXED == 0 && !self.type_accepts(&v, t, &ctx) {
+                        self.type_error(format!(
+                            "Value of type {} returned from {}::__get() must be compatible with unset property {}::${} of type {}",
+                            v.type_name(),
+                            crate::class::class_by_id(info.ce).name.c_str(),
+                            crate::class::class_by_id(info.ce).name.c_str(),
+                            name.to_string_lossy(),
+                            t.to_string_plain()
+                        ));
+                        return Zval::Null;
+                    }
+                }
+                return v;
             }
         }
         // magic accessors examined the object without initializing it; the

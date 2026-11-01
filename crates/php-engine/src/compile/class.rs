@@ -344,6 +344,52 @@ impl<'e> Compiler<'e> {
                 }
                 return Ok(TypeDecl::simple(mask::STATIC));
             }
+            // `zend_is_confusable_type`: a near-miss builtin spelling names a
+            // class instead, with a warning (the comparison is case-sensitive)
+            const CONFUSABLE: &[(&[u8], Option<&str>)] = &[
+                (b"boolean", Some("bool")),
+                (b"integer", Some("int")),
+                (b"double", Some("float")),
+                (b"resource", None),
+            ];
+            if let Some((_, correct)) = CONFUSABLE
+                .iter()
+                .find(|(name, _)| *name == n.text.as_slice())
+                // `zend_is_not_imported`: a `use` under the same name makes the
+                // spelling an ordinary class reference, so no warning
+                .filter(|(name, _)| {
+                    !self
+                        .use_class
+                        .contains_key(name.to_ascii_lowercase().as_slice())
+                })
+            {
+                let shown = String::from_utf8_lossy(&n.text).into_owned();
+                // `zend_is_not_imported` / the namespaced spelling advice
+                let ns = self.ns.clone().unwrap_or_default();
+                let (written, extra) = if ns.is_empty() {
+                    (shown.clone(), "")
+                } else {
+                    (
+                        format!("{}\\{shown}", ns.to_string_lossy()),
+                        " or import the class with \"use\"",
+                    )
+                };
+                let msg = match correct {
+                    Some(c) => format!(
+                        "\"{shown}\" will be interpreted as a class name. Did you mean \"{c}\"? \
+                         Write \"\\{written}\"{extra} to suppress this warning"
+                    ),
+                    None => format!(
+                        "\"{shown}\" is not a supported builtin type and will be interpreted \
+                         as a class name. Write \"\\{written}\"{extra} to suppress this warning"
+                    ),
+                };
+                self.compile_warning(crate::vm::E::WARNING, msg, line);
+                return Ok(TypeDecl {
+                    mask: 0,
+                    classes: vec![TypeClass::Name(ZStr::from_slice(&n.text))],
+                });
+            }
             for (name, m) in BUILTIN_TYPES {
                 if name.as_bytes() == lc.as_slice() {
                     return Ok(TypeDecl::simple(*m));
