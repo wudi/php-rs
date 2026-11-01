@@ -641,7 +641,7 @@ impl Vm {
         self.frames[fi].calls.push(c);
     }
 
-    pub(crate) fn op_new(&mut self, fi: usize, op: &Op) {
+    pub(crate) fn op_new(&mut self, fi: usize, op: &Op, ip: usize) {
         let kind = op.ext & 0xff;
         let Some(ce) = self.resolve_class_operand(fi, op.op1, kind) else {
             return;
@@ -652,6 +652,26 @@ impl Vm {
         self.set(fi, op.result, Zval::Obj(o.clone()));
         match ce.magic.ctor.clone() {
             None => {
+                // a class without a constructor still rejects a named argument:
+                // Zend runs the SENDs against an empty arginfo
+                if let Some(oa) = self.frames[fi].oa.clone() {
+                    for o in &oa.ops[ip + 1..(op.jmp as usize).min(oa.ops.len())] {
+                        if !matches!(o.code, Opcode::SendVal | Opcode::SendVar | Opcode::SendRef)
+                            || !matches!(o.op2, Operand::Const(_))
+                        {
+                            continue;
+                        }
+                        if let Operand::Const(li) = o.op2
+                            && let Zval::Str(n) = self.lit(fi, li)
+                        {
+                            self.plain_error(format!(
+                                "Unknown named parameter ${}",
+                                n.to_string_lossy()
+                            ));
+                            return;
+                        }
+                    }
+                }
                 self.frames[fi].ip = op.jmp;
             }
             Some(ctor) => {
@@ -1587,7 +1607,26 @@ impl Vm {
                 }
             }
         }
-        let _ = named;
+        // ZPP's variadic parser rejects a name nobody declares:
+        // "%s() does not accept unknown named parameters" (zend_API.c)
+        if let Some(named) = named
+            && !named.is_empty()
+        {
+            for (k, _) in named.iter() {
+                let Key::Str(name) = k else { continue };
+                let known = func
+                    .params
+                    .iter()
+                    .any(|p| p.name.as_bytes().eq_ignore_ascii_case(name.as_bytes()));
+                if !known {
+                    self.throw_error(
+                        "ArgumentCountError",
+                        format!("{}() does not accept unknown named parameters", fname()),
+                    );
+                    return false;
+                }
+            }
+        }
         // coercion
         for i in 0..n {
             let p = if i < nparams {

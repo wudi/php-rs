@@ -988,7 +988,7 @@ impl Vm {
             InitDynamicCall => self.op_init_dynamic_call(fi, op),
             InitMethodCall => self.op_init_method_call(fi, op),
             InitStaticMethodCall => self.op_init_static_method_call(fi, op),
-            New => self.op_new(fi, op),
+            New => self.op_new(fi, op, ip),
             SendVal | SendVar | SendRef | SendVarEx => self.op_send(fi, op),
             CheckFuncArg => {}
             SendUnpack => self.op_send_unpack(fi, op),
