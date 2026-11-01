@@ -1515,8 +1515,19 @@ impl Vm {
                 }
                 // a hooked property has no addressable slot of its own; a
                 // `&get` hook's Loc::Ptr points into the reference it
-                // returned, which is what the caller must bind to
-                PropLookup::Hooked(_) if mode == FetchMode::Ref => {}
+                // returned, which is what the caller must bind to. Inside the
+                // property's own hook the backing slot is the target
+                // (`zend_should_call_hook` is false there).
+                PropLookup::Hooked(info)
+                    if mode == FetchMode::Ref
+                        || (!info.is_virtual() && self.in_property_hook(o, name, true)) =>
+                {
+                    if !info.is_virtual()
+                        && let Loc::Ptr(p) = loc
+                    {
+                        return (Loc::Ptr(p), info.ty.clone().map(|_| info));
+                    }
+                }
                 PropLookup::Hooked(_) => return (Loc::Stop, None),
                 _ => {}
             }

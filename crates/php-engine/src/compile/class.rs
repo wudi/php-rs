@@ -1021,10 +1021,20 @@ impl<'e> Compiler<'e> {
     ) -> CResult<Func> {
         let mut ctx = FnCtx::new(kind, name.clone(), line);
         ctx.returns_ref = by_ref;
+        // `zend_oparray_context_begin` starts a fresh hook context: a nested
+        // closure inside a hook is no longer "in" the hook, so `__PROPERTY__`
+        // and `parent::$prop::get()` have no property there. Only the hook
+        // body itself (pending_hook) keeps the enclosing setting.
+        let is_hook_body = self.pending_hook.is_some();
+        let outer_hook_prop = if is_hook_body {
+            self.cur_hook_prop.clone()
+        } else {
+            self.cur_hook_prop.take()
+        };
         // a property hook compiles under its own property/hook kind context
-        if let Some((prop, kind)) = self.pending_hook.take() {
+        if let Some((prop, kind2)) = self.pending_hook.take() {
             ctx.active_prop = Some(prop);
-            ctx.active_hook = Some(kind);
+            ctx.active_hook = Some(kind2);
         }
         ctx.is_generator = match arrow_body {
             Some(e) => walk::expr_contains_yield(e),
@@ -1205,6 +1215,8 @@ impl<'e> Compiler<'e> {
             })
         })();
         let ctx = self.fns.pop().unwrap();
+        // the enclosing hook context resumes after the nested op_array
+        self.cur_hook_prop = outer_hook_prop;
         let mut f = r?;
         let oa = self.finish_op_array(ctx)?;
         f.line_end = oa.line_end;
@@ -1986,6 +1998,7 @@ impl<'e> Compiler<'e> {
             };
             let mut promoted = Vec::new();
             self.pending_hook = Some((prop.clone(), is_set as u32));
+            self.cur_hook_prop = Some(prop.clone());
             let mut f = self.compile_function_body(
                 FnKind::Method,
                 name.clone(),
