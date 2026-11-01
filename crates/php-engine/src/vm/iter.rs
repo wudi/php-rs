@@ -815,11 +815,12 @@ impl Vm {
                     crate::builtins::spl_array::it_next(obj);
                 }
                 *first = false;
-                let (k, v) = if *by_ref {
-                    crate::builtins::spl_array::it_current_ref(obj)
+                let (obj, by_ref) = (obj.clone(), *by_ref);
+                let (k, v) = if by_ref {
+                    crate::builtins::spl_array::it_current_ref_vm(self, &obj)?
                 } else {
-                    crate::builtins::spl_array::it_current(obj)
-                }?;
+                    crate::builtins::spl_array::it_current(&obj)?
+                };
                 Some((k.to_zval(), v))
             }
             FeIter::Fixed {

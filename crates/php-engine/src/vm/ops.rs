@@ -682,18 +682,15 @@ impl Vm {
         }
     }
 
-    /// Integer operand for bitwise/shift/mod ops (`zendi_try_get_long`).
+    /// `zendi_try_get_long`: string operands of `%`, `<<`, `>>`, `&`, `|`
+    /// and `^` saturate silently and then report the precision loss as a
+    /// float-*string* deprecation (zend_operators.c).
     fn to_int_operand(&mut self, v: &Zval, op: &str, a: &Zval, b: &Zval) -> Option<i64> {
         match v {
             Zval::Long(l) => Some(*l),
             Zval::Double(d) => {
-                if !d.is_finite() || !fits_long(*d) {
-                    // 8.5: out-of-range float operands to integer ops
-                    let l = self.dval_to_lval(*d);
-                    return Some(l);
-                }
-                let l = *d as i64;
-                if l as f64 != *d {
+                let l = self.dval_to_lval(*d);
+                if l as f64 != *d && fits_long(*d) {
                     self.deprecated(format!(
                         "Implicit conversion from float {} to int loses precision",
                         super::fmt::format_double_repr(*d, -1)
@@ -719,15 +716,15 @@ impl Vm {
                     match info.num {
                         Num::Long(l) => Some(l),
                         Num::Double(d) => {
-                            if !d.is_finite() || !fits_long(d) {
-                                return Some(self.dval_to_lval(d));
-                            }
-                            let l = d as i64;
+                            let l = dval_to_lval_cap(d);
                             if l as f64 != d {
                                 self.deprecated(format!(
                                     "Implicit conversion from float-string \"{}\" to int loses precision",
                                     String::from_utf8_lossy(s)
                                 ));
+                                if self.exception.is_some() {
+                                    return None;
+                                }
                             }
                             Some(l)
                         }

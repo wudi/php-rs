@@ -302,6 +302,17 @@ pub struct Vm {
     /// classes mid-link (name -> reserved id): only their parent and interfaces
     /// are known, but `instanceof` checks still need to find them
     pub linking: HashMap<ZStr, crate::class::ClassId>,
+    /// `CG(delayed_autoloads)`: classes a signature check could not load yet.
+    /// Insertion order matters -- the first entry names the class in the
+    /// "Could not check compatibility" error.
+    pub delayed_autoloads: Vec<ZStr>,
+    /// `CG(delayed_variance_obligations)`: per class id, the signature checks
+    /// that wait for a delayed autoload.
+    pub delayed_obligations:
+        HashMap<crate::class::ClassId, Vec<crate::vm::classes::VarianceObligation>>,
+    /// class ids with `ZEND_ACC_UNRESOLVED_VARIANCE`: linked, but their
+    /// inherited signatures are still unchecked
+    pub unresolved_variance: std::collections::HashSet<crate::class::ClassId>,
     pub class_order: Vec<ZStr>,
     pub constants: HashMap<ZStr, Constant>,
     pub constant_order: Vec<ZStr>,
@@ -525,6 +536,9 @@ impl Vm {
             user_function_order: Vec::new(),
             classes: HashMap::new(),
             linking: HashMap::new(),
+            delayed_autoloads: Vec::new(),
+            delayed_obligations: HashMap::new(),
+            unresolved_variance: std::collections::HashSet::new(),
             class_order: Vec::new(),
             constants: HashMap::new(),
             constant_order: Vec::new(),
@@ -670,19 +684,41 @@ impl Vm {
     pub fn find_class_noload(&mut self, name: &[u8]) -> Option<Rc<ClassEntry>> {
         let name = name.strip_prefix(b"\\").unwrap_or(name);
         let lc = name.to_ascii_lowercase();
+        if self.linking.contains_key(lc.as_slice()) {
+            // `zend_lookup_class_ex` returns NULL for an entry that is not
+            // LINKED; only `zend_lookup_class_allow_unlinked` sees it
+            return None;
+        }
         if let Some(c) = self.classes.get(lc.as_slice()) {
             return Some(c.clone());
-        }
-        // A class mid-link: only its parent/interfaces are known so far, but a
-        // signature check against a covariant own-class return still needs it.
-        if let Some(&id) = self.linking.get(lc.as_slice()) {
-            return Some(crate::class::class_by_id(id));
         }
         crate::builtins::classes::load_builtin_class(self, &lc)
     }
 
+    /// `zend_lookup_class_ex(..., ZEND_FETCH_CLASS_ALLOW_UNLINKED |
+    /// ZEND_FETCH_CLASS_NO_AUTOLOAD)`: the signature checker and
+    /// `unlinked_instanceof` are the only users.
+    pub fn find_class_allow_unlinked(&mut self, name: &[u8]) -> Option<Rc<ClassEntry>> {
+        let name = name.strip_prefix(b"\\").unwrap_or(name);
+        let lc = name.to_ascii_lowercase();
+        if self.linking.contains_key(lc.as_slice()) {
+            return Some(crate::class::class_by_id(self.linking[lc.as_slice()]));
+        }
+        self.find_class_noload(name)
+    }
+
     /// `zend_lookup_class`: declared classes, then autoloaders.
     pub fn find_class(&mut self, name: &[u8]) -> Option<Rc<ClassEntry>> {
+        // `zend_lookup_class_ex` finds the entry in the class table but, since
+        // this fetch did not ask for an unlinked class, returns NULL right
+        // there -- before the autoload section.
+        let lookup = name.strip_prefix(b"\\").unwrap_or(name);
+        if self
+            .linking
+            .contains_key(lookup.to_ascii_lowercase().as_slice())
+        {
+            return None;
+        }
         if let Some(c) = self.find_class_noload(name) {
             return Some(c);
         }
@@ -691,6 +727,10 @@ impl Vm {
             return None;
         }
         let lc = ZStr::new(name.to_ascii_lowercase());
+        // `zend_lookup_class_ex`'s `EG(in_autoload)` guard: a name whose
+        // autoloader already runs still reaches the other loaders. When that
+        // outer autoload was the one linking a class that failed, the nested
+        // fetch reports the failure against the name that was asked for.
         if self.autoloading.contains(&lc) {
             return None;
         }

@@ -674,7 +674,7 @@ impl<'a> Lexer<'a> {
         (keyword(&lower).unwrap_or(T::String), end)
     }
 
-    fn cast(&self, start: usize) -> Option<(TokenKind, usize)> {
+    fn cast(&mut self, start: usize) -> Option<(TokenKind, usize)> {
         let mut p = start + 1;
         while matches!(self.at(p), b' ' | b'\t') {
             p += 1;
@@ -701,6 +701,16 @@ impl<'a> Lexer<'a> {
             b"void" => T::VoidCast,
             _ => return None,
         };
+        if word == b"real" {
+            // zend_language_scanner.l: PARSER_MODE raises a ParseError and
+            // returns T_ERROR; the error list is only read by the parser and
+            // by token_get_all(TOKEN_PARSE), which is the same condition
+            self.errors.push(LexError {
+                line: self.line,
+                message: "The (real) cast has been removed, use (float) instead".to_string(),
+                offset: start,
+            });
+        }
         Some((kind, p + 1))
     }
 

@@ -1377,6 +1377,9 @@ impl<'e> Compiler<'e> {
                     None => Operand::Unused,
                 };
                 let op = self.emit(Opcode::Catch, cn, Operand::Unused, res);
+                // `CG(zend_lineno) = catch_ast->lineno`: the catch clause's own
+                // line, reported when the assignment to the CV fails
+                self.cur().ops[op].line = c.line;
                 if is_last_catch && is_last_class {
                     self.cur().ops[op].ext = 1; // ZEND_LAST_CATCH
                 }

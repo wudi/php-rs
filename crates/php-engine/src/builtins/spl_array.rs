@@ -384,7 +384,11 @@ pub(crate) fn it_current(o: &ZObj) -> Option<(Key, Zval)> {
 
 /// `spl_array_it_get_current_data` for `foreach ... as &$v`: the entry
 /// becomes a reference into the store.
-pub(crate) fn it_current_ref(o: &ZObj) -> Option<(Key, Zval)> {
+pub(crate) fn it_current_ref_vm(vm: &mut Vm, o: &ZObj) -> Option<(Key, Zval)> {
+    it_current_ref_inner(Some(vm), o)
+}
+
+fn it_current_ref_inner(vm: Option<&mut Vm>, o: &ZObj) -> Option<(Key, Zval)> {
     let pos = with_data(o, |d| d.pos)?;
     let (k, _) = entry_at(o, pos)?;
     let r = match store(o) {
@@ -395,7 +399,25 @@ pub(crate) fn it_current_ref(o: &ZObj) -> Option<(Key, Zval)> {
         })?,
         Store::Obj(obj) => {
             if let Some(i) = obj_slot(&obj, &k) {
-                crate::vm::make_ref(&mut obj.props.borrow_mut()[i])
+                let info = obj.ce().slots[i].clone();
+                // `spl_array_it_get_current_data`: a readonly typed property
+                // cannot become a reference at all
+                if info.is_readonly() && info.ty.is_some() {
+                    let vm = vm?;
+                    vm.plain_error(format!(
+                        "Cannot acquire reference to readonly property {}::${}",
+                        crate::class::class_by_id(info.ce).name.c_str(),
+                        info.name.to_string_lossy()
+                    ));
+                    return None;
+                }
+                let r = crate::vm::make_ref(&mut obj.props.borrow_mut()[i]);
+                // the new reference records the typed property as a source so
+                // writes stay checked
+                if info.ty.is_some() {
+                    r.0.sources.borrow_mut().push(info);
+                }
+                r
             } else {
                 let mut d = obj.dyn_props.borrow_mut();
                 let slot = d.as_mut()?.get_mut(&k)?;

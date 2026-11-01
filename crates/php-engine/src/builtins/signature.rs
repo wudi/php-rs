@@ -51,7 +51,11 @@ fn is_subclass_of(ce: &std::rc::Rc<crate::class::ClassEntry>, lc: &[u8]) -> bool
 }
 
 fn class_name_of(vm: &mut Vm, n: &[u8]) -> Option<std::rc::Rc<crate::class::ClassEntry>> {
-    vm.find_class_noload(n)
+    // `lookup_class`: the inheritance check never autoloads, but it does see an
+    // unlinked entry (ALLOW_UNLINKED) -- that is how a self-referential class
+    // hierarchy compares against itself. An unknown class makes the verdict
+    // UNRESOLVED and is autoloaded afterwards.
+    vm.find_class_allow_unlinked(n)
 }
 
 /// `zend_do_perform_implementation_check` reports INHERITANCE_UNRESOLVED when a
@@ -64,12 +68,50 @@ fn unresolved(vm: &mut Vm, t: &TypeDecl, scope: Option<u32>) -> bool {
             !n.eq_ignore_ascii_case(b"self")
                 && !n.eq_ignore_ascii_case(b"parent")
                 && !n.eq_ignore_ascii_case(b"static")
-                // `zend_do_perform_implementation_check` loads the class
-                // (running autoloaders) before giving up on it
-                && vm.find_class(n).is_none()
+                // `lookup_class` never autoloads: the name is registered as a
+                // delayed autoload and the verdict becomes UNRESOLVED
+                && vm.find_class_allow_unlinked(n).is_none()
         }
         TypeClass::Inter(_) => false,
     })
+}
+
+/// `register_unresolved_classes`: remember every class name a signature could
+/// not resolve, so linking the class autoloads it and re-checks.
+pub fn register_unresolved_classes(vm: &mut Vm, t: &TypeDecl, scope: Option<u32>) {
+    let t = resolve_self(t, scope);
+    let mut names = Vec::new();
+    for c in &t.classes {
+        match c {
+            TypeClass::Name(n) => names.push(n.clone()),
+            TypeClass::Inter(ns) => names.extend(ns.iter().cloned()),
+        }
+    }
+    for n in names {
+        if n.eq_ignore_ascii_case(b"self")
+            || n.eq_ignore_ascii_case(b"parent")
+            || n.eq_ignore_ascii_case(b"static")
+        {
+            continue;
+        }
+        if vm.find_class_allow_unlinked(&n).is_none() && !vm.delayed_autoloads.contains(&n) {
+            vm.delayed_autoloads.push(n);
+        }
+    }
+}
+
+/// The signature types of `f`, with `self`/`parent` resolved.
+pub fn fn_types(f: &Func, scope: Option<u32>) -> Vec<TypeDecl> {
+    let mut out = Vec::new();
+    for p in &f.params {
+        if let Some(t) = &p.ty {
+            out.push(resolve_self(t, scope));
+        }
+    }
+    if let Some(t) = &f.ret_type {
+        out.push(resolve_self(t, scope));
+    }
+    out
 }
 
 /// The class an `Unresolved` check could not load, child signature first.
@@ -195,7 +237,10 @@ fn subtype(
         let ok = match c {
             TypeClass::Name(n) => {
                 if bm & mask::OBJECT != 0 {
-                    true
+                    // `zend_is_class_subtype_of_type`: `object` accepts any
+                    // class, but the lookup still runs -- an unknown name
+                    // makes the verdict UNRESOLVED (and autoloads it)
+                    class_name_of(vm, n).is_some()
                 } else {
                     let lc = n.to_ascii_lowercase();
                     let ace = class_name_of(vm, n);
@@ -308,6 +353,7 @@ pub fn compatible_scoped(
         return Compat::Error;
     }
     let max = pn.max(if p.is_variadic() { cn } else { pn });
+    let mut status = Compat::Ok;
     for i in 0..max {
         let pp: Option<&ParamInfo> = p.params.get(i).filter(|x| !x.variadic).or_else(|| {
             if p.is_variadic() {
@@ -340,11 +386,13 @@ pub fn compatible_scoped(
             (Some(ct), Some(pt)) => {
                 if !subtype(vm, pt, ct, p_scope, c_scope) {
                     if unresolved(vm, pt, p_scope) || unresolved(vm, ct, c_scope) {
-                        // the probe above autoloaded them; compare again
-                        if subtype(vm, pt, ct, p_scope, c_scope) {
-                            continue;
-                        }
-                        return Compat::Unresolved;
+                        // `INHERITANCE_UNRESOLVED` does not stop the check: the
+                        // remaining parameters and the return type still load
+                        // their classes (zend_do_perform_implementation_check)
+                        register_unresolved_classes(vm, pt, p_scope);
+                        register_unresolved_classes(vm, ct, c_scope);
+                        status = Compat::Unresolved;
+                        continue;
                     }
                     return Compat::Error;
                 }
@@ -363,14 +411,12 @@ pub fn compatible_scoped(
                 };
             }
             Some(ct) => {
-                if !subtype(vm, ct, pt, c_scope, p_scope)
-                    && (unresolved(vm, ct, c_scope) || unresolved(vm, pt, p_scope))
-                {
-                    if !subtype(vm, ct, pt, c_scope, p_scope) {
+                if !subtype(vm, ct, pt, c_scope, p_scope) {
+                    if unresolved(vm, ct, c_scope) || unresolved(vm, pt, p_scope) {
+                        register_unresolved_classes(vm, ct, c_scope);
+                        register_unresolved_classes(vm, pt, p_scope);
                         return Compat::Unresolved;
                     }
-                }
-                if !subtype(vm, ct, pt, c_scope, p_scope) {
                     return if tentative {
                         Compat::Warning
                     } else {
@@ -380,7 +426,7 @@ pub fn compatible_scoped(
             }
         }
     }
-    Compat::Ok
+    status
 }
 
 fn type_text(t: &TypeDecl, scope: Option<u32>) -> String {

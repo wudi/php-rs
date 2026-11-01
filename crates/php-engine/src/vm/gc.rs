@@ -149,6 +149,12 @@ pub fn register_immutable(a: &Rc<ZArray>) {
     }
 }
 
+/// `GC_FLAGS(ht) & IS_ARRAY_IMMUTABLE`: the table is a literal, so nothing can
+/// destroy it mid-lookup.
+pub fn is_immutable(a: &Rc<ZArray>) -> bool {
+    IMMUTABLE.with(|s| s.borrow().contains(&(Rc::as_ptr(a) as usize)))
+}
+
 pub fn take_pending() -> bool {
     PENDING.with(|p| p.replace(false))
 }

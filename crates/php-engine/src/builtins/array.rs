@@ -925,9 +925,10 @@ fn array_key_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                     ));
                     Key::Int(r.id)
                 }
-                _other => match vm.dim_to_key(&k, crate::vm::execute::DimCtx::Read) {
+                _other => match vm.dim_key_guarded(&a, &k, crate::vm::execute::DimCtx::Read) {
                     Some(k) => k,
-                    None => return Zval::Null,
+                    // the key conversion destroyed the array: nothing is in it
+                    None => return Zval::Bool(false),
                 },
             };
             Zval::Bool(a.contains_key(&key))
