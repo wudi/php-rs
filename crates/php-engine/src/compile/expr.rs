@@ -402,13 +402,19 @@ impl<'e> Compiler<'e> {
                 let t = self.emit_tmp(Opcode::BeginSilence, Operand::Unused, Operand::Unused);
                 // For @$var Zend forces a FETCH so the CV read happens inside
                 // the silenced section (zend_compile_silence).
-                let v = match &a.kind {
+                // `zend_compile_silence` looks through parentheses: `@($x)`
+                // takes the same FETCH path as `@$x`
+                let inner = match &a.kind {
+                    ExprKind::Parenthesized(i) => i.as_ref(),
+                    _ => a,
+                };
+                let v = match &inner.kind {
                     ExprKind::Var(n) if n != b"this" && n != b"GLOBALS" && n != b"_SESSION" => {
                         self.var_read(n, a.line);
                         let lit = self.lit_str(n);
                         self.emit_tmp(Opcode::FetchR, lit, Operand::Unused)
                     }
-                    _ => self.compile_expr_ex(a, discard)?,
+                    _ => self.compile_expr_ex(inner, discard)?,
                 };
                 self.emit(Opcode::EndSilence, t, Operand::Unused, Operand::Unused);
                 Ok(v)

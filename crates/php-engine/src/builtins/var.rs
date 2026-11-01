@@ -25,6 +25,9 @@ pub(crate) fn display_class_name(o: &ZObj) -> &[u8] {
 pub(crate) fn debug_props(vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<String>)> {
     if let Some(f) = o.ce().magic.debug_info.clone() {
         let r = vm.call_method_func(o.clone(), f, vec![]);
+        // `zend_std_get_debug_info` unwraps a returned reference before the
+        // array check (`&__debugInfo()` is legal)
+        let r = r.map(|v| v.deref());
         return match r {
             Some(Zval::Arr(a)) => a
                 .iter()
