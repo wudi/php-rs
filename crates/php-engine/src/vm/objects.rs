@@ -334,6 +334,11 @@ impl Vm {
                     return v.deref();
                 }
                 let was_unset = o.slot_flags.borrow()[i] & SLOT_UNSET != 0;
+                // a lazily-initialized slot initializes the object before
+                // __get() can see it (zend_std_read_property's uninit_error)
+                if Self::must_init_slot(o, Some(&info)) {
+                    return self.read_uninit_prop(o, name, scope, is, Some(&info));
+                }
                 // "Skip __get() for uninitialized typed properties"
                 if info.ty.is_some() && !was_unset {
                     return self.read_uninit_prop(o, name, scope, is, Some(&info));
@@ -998,6 +1003,18 @@ impl Vm {
                 let undef = o.props.borrow()[i].is_undef();
                 if undef {
                     let was_unset = o.slot_flags.borrow()[i] & SLOT_UNSET != 0;
+                    // a lazy slot initializes the object before __get() sees
+                    // it (zend_std_get_property_ptr_ptr calls lazy_init first)
+                    if Self::must_init_slot(o, Some(&info)) {
+                        let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
+                            return Loc::Err;
+                        };
+                        if ZObj::ptr_eq(&inst, o) {
+                            return self.property_location(fi, o, name, mode, keep);
+                        }
+                        keep.push(Keep::Obj(inst.clone()));
+                        return self.property_location(fi, &inst, name, mode, keep);
+                    }
                     if (info.ty.is_none() || was_unset)
                         && ce.magic.get.is_some()
                         && !Self::guard_active(o, name, GUARD_GET)
@@ -1016,18 +1033,6 @@ impl Vm {
                             return Loc::Stop;
                         }
                         return Loc::Temp(o.props.borrow()[i].deref());
-                    }
-                    // a lazy slot initializes the object instead of failing
-                    // (zend_std_get_property_ptr_ptr calls lazy_init first)
-                    if Self::must_init_slot(o, Some(&info)) {
-                        let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
-                            return Loc::Err;
-                        };
-                        if ZObj::ptr_eq(&inst, o) {
-                            return self.property_location(fi, o, name, mode, keep);
-                        }
-                        keep.push(Keep::Obj(inst.clone()));
-                        return self.property_location(fi, &inst, name, mode, keep);
                     }
                     if mode == FetchMode::Unset {
                         return Loc::Stop;
@@ -1164,18 +1169,22 @@ impl Vm {
                     }
                     return Loc::Temp(cur);
                 }
+                // An initialized proxy hands the pointer request to its real
+                // instance, which then runs its own __get/__set; the proxy's
+                // own magic methods are never reached from here (GH-21478).
+                if let Some(inst) = self.lazy_proxy_instance(o)
+                    && ce.magic.get.is_some()
+                    && (Self::guard_active(&inst, name, GUARD_GET) || ce.magic.set.is_some())
+                {
+                    let v = self.read_property(&inst, name, Some(&ce), false);
+                    if self.exception.is_some() {
+                        return Loc::Err;
+                    }
+                    return Loc::Temp(v);
+                }
                 if ce.magic.get.is_some() && !Self::guard_active(o, name, GUARD_GET) {
                     let quiet = mode == FetchMode::RwQuiet;
                     return self.magic_get_for_write(o, name, quiet);
-                }
-                // zend_std_get_property_ptr_ptr tries __get() first; a
-                // recursive __get (guard already set) falls through to the
-                // lazy initialization below
-                if let Some(inst) = self.lazy_proxy_instance(o)
-                    && Self::guard_active(&inst, name, GUARD_GET)
-                {
-                    keep.push(Keep::Obj(inst.clone()));
-                    return self.property_location(fi, &inst, name, mode, keep);
                 }
                 // zend_std_get_property_ptr_ptr's dynamic branch initializes a
                 // lazy object before creating the property
@@ -1364,6 +1373,19 @@ impl Vm {
                 // gives up and read_property supplies the value, which the
                 // caller cannot bind (`zend_execute.c:3678`)
                 PropLookup::Slot(_, info) if mode != FetchMode::Ref && info.has_hooks() => {}
+                // get_property_ptr_ptr initializes a lazy slot before it hands
+                // out a pointer to it
+                PropLookup::Slot(i, info) if Self::must_init_slot(o, Some(&info)) => {
+                    let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
+                        return (Loc::Err, None);
+                    };
+                    if !ZObj::ptr_eq(&inst, o) {
+                        keep.push(Keep::Obj(inst.clone()));
+                        return self.property_slot_for_ref(fi, &inst, name, mode, keep);
+                    }
+                    let p: *mut Zval = &mut o.props.borrow_mut()[i];
+                    return (Loc::Ptr(p), info.ty.clone().map(|_| info));
+                }
                 PropLookup::Slot(i, info) => {
                     let p: *mut Zval = &mut o.props.borrow_mut()[i];
                     return (Loc::Ptr(p), info.ty.clone().map(|_| info));
@@ -1875,6 +1897,11 @@ impl Vm {
                     return;
                 }
                 let old = std::mem::take(&mut o.props.borrow_mut()[i]);
+                // `zend_std_unset_property` drops this property's type source,
+                // so an outside reference is no longer type-checked
+                if let Zval::Ref(r) = &old {
+                    r.0.sources.borrow_mut().retain(|s| !Rc::ptr_eq(s, &info));
+                }
                 o.slot_flags.borrow_mut()[i] |= SLOT_UNSET;
                 drop(old);
             }

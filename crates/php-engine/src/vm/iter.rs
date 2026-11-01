@@ -459,6 +459,15 @@ impl Vm {
         super::objects::check_protected(&decl, scope)
     }
 
+    /// `ZEND_REF_ADD_TYPE_SOURCE` for a typed declared property: FE_FETCH_RW
+    /// binds the slot to a reference, so later writes go through the
+    /// property's type check.
+    fn add_type_source(r: &ZRef, info: &Rc<crate::class::PropInfo>) {
+        if info.ty.is_some() && !r.0.sources.borrow().iter().any(|s| Rc::ptr_eq(s, info)) {
+            r.0.sources.borrow_mut().push(info.clone());
+        }
+    }
+
     pub(crate) fn op_fe_fetch(&mut self, fi: usize, op: &Op) {
         let Operand::Tmp(slot) = op.op1 else { return };
         let Some(pos) = self.frames[fi].iters.iter().position(|(s, _)| *s == slot) else {
@@ -658,6 +667,7 @@ impl Vm {
                         }
                         if *by_ref {
                             let r = super::make_ref(&mut props[i]);
+                            Self::add_type_source(&r, info);
                             return Some((key, Zval::Ref(r)));
                         }
                         return Some((key, props[i].deref()));
@@ -680,6 +690,7 @@ impl Vm {
                             }
                             if *by_ref {
                                 let r = super::make_ref(&mut props[i]);
+                                Self::add_type_source(&r, &info);
                                 return Some((key, Zval::Ref(r)));
                             }
                             return Some((key, props[i].deref()));
