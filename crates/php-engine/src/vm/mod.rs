@@ -528,6 +528,10 @@ impl Vm {
     /// A `Vm` for the named SAPI: `sapi_module.name` decides which constants
     /// and functions exist (`PHP_SAPI`, `getallheaders`).
     pub fn new_for(sapi: &'static str) -> Vm {
+        // a fresh engine: `gc_reset()` starts the collector's clock. The CLI
+        // applies `-d` values after building the Vm, so `zend.enable_gc=0`
+        // still overrides the reset's default.
+        crate::vm::gc::reset();
         let mut vm = Vm {
             frames: Vec::new(),
             functions: HashMap::new(),

@@ -20,22 +20,42 @@ pub const THRESHOLD_DEFAULT: usize = 10001;
 const THRESHOLD_STEP: usize = 10000;
 const THRESHOLD_MAX: usize = 1_000_000_000;
 const THRESHOLD_TRIGGER: usize = 100;
+/// `GC_DEFAULT_BUF_SIZE` / `GC_BUF_GROW_STEP` / `GC_MAX_BUF_SIZE`
+const BUF_DEFAULT: usize = 16 * 1024;
+const BUF_GROW_STEP: usize = 128 * 1024;
+const BUF_MAX: usize = 0x4000_0000;
 
 #[derive(Default)]
 pub struct GcStats {
     pub runs: i64,
     pub collected: i64,
+    /// `GC_G(collector_time)` / `dtor_time` / `free_time`: nanoseconds
+    pub collector_ns: u64,
+    pub dtor_ns: u64,
+    pub free_ns: u64,
+}
+
+/// `zend_hrtime()`: a monotonic nanosecond clock.
+fn hrtime() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    start.elapsed().as_nanos() as u64
 }
 
 thread_local! {
     static ROOTS: RefCell<Vec<Root>> = const { RefCell::new(Vec::new()) };
     static THRESHOLD: Cell<usize> = const { Cell::new(THRESHOLD_DEFAULT) };
+    /// `GC_G(buf_size)`: the root buffer's capacity (it only reports, except
+    /// that gc_adjust_threshold cannot raise the threshold past it)
+    static BUF_SIZE: Cell<usize> = const { Cell::new(BUF_DEFAULT) };
     static ENABLED: Cell<bool> = const { Cell::new(true) };
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
     /// traversing / freeing: refcount changes are not new roots
     static COLLECTING: Cell<bool> = const { Cell::new(false) };
     static PENDING: Cell<bool> = const { Cell::new(false) };
     static STATS: RefCell<GcStats> = RefCell::new(GcStats::default());
+    /// `GC_G(activated_at)`: `gc_reset()`'s timestamp
+    static ACTIVATED_AT: Cell<u64> = const { Cell::new(0) };
     /// arrays that are compile-time literals (Zend's immutable arrays)
     static IMMUTABLE: RefCell<std::collections::HashSet<usize>> = RefCell::new(Default::default());
 }
@@ -147,11 +167,13 @@ pub fn reset() {
     ROOTS.with(|r| r.borrow_mut().clear());
     IMMUTABLE.with(|s| s.borrow_mut().clear());
     THRESHOLD.with(|t| t.set(THRESHOLD_DEFAULT));
+    BUF_SIZE.with(|b| b.set(BUF_DEFAULT));
     ENABLED.with(|e| e.set(true));
     ACTIVE.with(|a| a.set(false));
     COLLECTING.with(|a| a.set(false));
     PENDING.with(|p| p.set(false));
     STATS.with(|s| *s.borrow_mut() = GcStats::default());
+    ACTIVATED_AT.with(|a| a.set(hrtime()));
 }
 
 pub fn set_enabled(on: bool) {
@@ -170,6 +192,21 @@ pub fn status() -> (i64, i64, usize, usize) {
     });
     let roots = ROOTS.with(|r| r.borrow().len());
     (runs, collected, THRESHOLD.with(|t| t.get()), roots)
+}
+
+/// `zend_gc_get_status`'s four `zend_hrtime_t` fields, in seconds.
+pub fn times() -> (f64, f64, f64, f64) {
+    let (collector, dtor, free) = STATS.with(|s| {
+        let s = s.borrow();
+        (s.collector_ns, s.dtor_ns, s.free_ns)
+    });
+    let app = hrtime().saturating_sub(ACTIVATED_AT.with(|a| a.get()));
+    let sec = |ns: u64| ns as f64 / 1_000_000_000.0;
+    (sec(app), sec(collector), sec(dtor), sec(free))
+}
+
+pub fn buf_size() -> usize {
+    BUF_SIZE.with(|b| b.get())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -504,11 +541,41 @@ fn needs_dtor(o: &ZObject) -> bool {
         && (o.ce.magic.dtor.is_some() || o.flags.get() & oflags::NATIVE_DTOR != 0)
 }
 
+/// `gc_adjust_threshold`: the buffer grows with it, so a larger threshold
+/// needs a larger buffer.
+fn adjust_threshold(count: i64) {
+    let roots_now = ROOTS.with(|r| r.borrow().len());
+    THRESHOLD.with(|t| {
+        let cur = t.get();
+        if count < THRESHOLD_TRIGGER as i64 || roots_now >= cur {
+            let next = (cur + THRESHOLD_STEP).min(THRESHOLD_MAX);
+            if next > BUF_SIZE.with(|b| b.get()) {
+                let bs = BUF_SIZE.with(|b| b.get());
+                let grown = if bs < BUF_GROW_STEP {
+                    bs * 2
+                } else {
+                    bs + BUF_GROW_STEP
+                }
+                .min(BUF_MAX);
+                BUF_SIZE.with(|b| b.set(grown));
+            }
+            if next <= BUF_SIZE.with(|b| b.get()) {
+                t.set(next);
+            }
+        } else if cur > THRESHOLD_DEFAULT {
+            t.set((cur - THRESHOLD_STEP).max(THRESHOLD_DEFAULT));
+        }
+    });
+}
+
 impl Vm {
     /// Collect at a safepoint when the root buffer reached the threshold.
     pub fn gc_safepoint(&mut self) {
         if take_pending() && !active() && enabled() {
-            self.gc_collect_cycles();
+            let count = self.gc_collect_cycles();
+            // `gc_possible_root_when_full` -> `gc_adjust_threshold`: only an
+            // automatic collection resizes the buffer and threshold
+            adjust_threshold(count);
         }
     }
 
@@ -518,6 +585,7 @@ impl Vm {
             return 0;
         }
         ACTIVE.with(|a| a.set(true));
+        let start = hrtime();
         let mut total = 0;
         // objects whose destructors ran stay (as zombies) in the buffer
         let mut carry: Vec<ZObj> = Vec::new();
@@ -537,6 +605,8 @@ impl Vm {
             break;
         }
         ACTIVE.with(|a| a.set(false));
+        let elapsed = hrtime().saturating_sub(start);
+        STATS.with(|s| s.borrow_mut().collector_ns += elapsed);
         total as i64
     }
 
@@ -669,6 +739,7 @@ impl Vm {
             // main context they run inline (`gc_call_destructors`)
             let on_fiber = !self.ext.fiber_chain.is_empty();
             let mut dtor_list: Vec<ZObj> = Vec::new();
+            let dtor_start = hrtime();
             for w in dtor_objs {
                 let Some(o) = w.upgrade().map(ZObj::from_rc) else {
                     continue;
@@ -695,6 +766,8 @@ impl Vm {
             if !dtor_list.is_empty() {
                 crate::builtins::fiber::gc_call_destructors_in_fiber(self, dtor_list);
             }
+            let dtor_ns = hrtime().saturating_sub(dtor_start);
+            STATS.with(|s| s.borrow_mut().dtor_ns += dtor_ns);
             if self.bailout {
                 ACTIVE.with(|a| a.set(false));
                 return (0, None);
@@ -713,6 +786,7 @@ impl Vm {
         crate::builtins::classobj::purge_collected_keys(&dead);
         // destroy: release everything the garbage holds, then the garbage
         // itself in buffer order (handles go back to the free list in order)
+        let free_start = hrtime();
         let mut trash: Vec<Zval> = Vec::new();
         let mut trash_extra: Vec<Extra> = Vec::new();
         for k in &garbage {
@@ -747,16 +821,11 @@ impl Vm {
         drop(held_objs);
         crate::object::set_no_dtors(false);
         COLLECTING.with(|a| a.set(false));
-        STATS.with(|s| s.borrow_mut().collected += count as i64);
-        // gc_adjust_threshold
-        let roots_now = ROOTS.with(|r| r.borrow().len());
-        THRESHOLD.with(|t| {
-            let cur = t.get();
-            if count < THRESHOLD_TRIGGER || roots_now >= cur {
-                t.set((cur + THRESHOLD_STEP).min(THRESHOLD_MAX));
-            } else if cur > THRESHOLD_DEFAULT {
-                t.set(cur - THRESHOLD_STEP);
-            }
+        let free_ns = hrtime().saturating_sub(free_start);
+        STATS.with(|s| {
+            let mut s = s.borrow_mut();
+            s.free_ns += free_ns;
+            s.collected += count as i64;
         });
         (count, zombies)
     }

@@ -1985,15 +1985,19 @@ fn gc_status(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     a.set(Key::from("runs"), Zval::Long(runs));
     a.set(Key::from("collected"), Zval::Long(collected));
     a.set(Key::from("threshold"), Zval::Long(threshold as i64));
-    a.set(Key::from("buffer_size"), Zval::Long(16384));
+    a.set(
+        Key::from("buffer_size"),
+        Zval::Long(crate::vm::gc::buf_size() as i64),
+    );
     a.set(Key::from("roots"), Zval::Long(roots as i64));
-    for k in [
-        "application_time",
-        "collector_time",
-        "destructor_time",
-        "free_time",
+    let (application, collector, destructor, free) = crate::vm::gc::times();
+    for (k, v) in [
+        ("application_time", application),
+        ("collector_time", collector),
+        ("destructor_time", destructor),
+        ("free_time", free),
     ] {
-        a.set(Key::from(k), Zval::Double(0.0));
+        a.set(Key::from(k), Zval::Double(v));
     }
     Zval::arr(a)
 }
