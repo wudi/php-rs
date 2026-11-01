@@ -1711,10 +1711,15 @@ impl Vm {
 #[derive(Clone, Copy, PartialEq)]
 pub enum DimCtx {
     Read,
+    /// FETCH_DIM_IS (`$a[$k] ?? d`): `slow_index_convert` diagnostics, so an
+    /// invalid type still reports the plain "on array" wording
+    ReadIs,
     Write,
     ArrayLiteral,
     Isset,
     Unset,
+    /// the offset ZEND_UNSET_DIM deletes: null becomes "" without the warning
+    UnsetFinal,
 }
 
 impl Vm {
@@ -1725,7 +1730,10 @@ impl Vm {
             Zval::Long(l) => Key::Int(*l),
             Zval::Str(s) => Key::from_zstr(s),
             Zval::Undef | Zval::Null => {
-                if ctx != DimCtx::Isset {
+                // `slow_index_convert` warns for every type but BP_VAR_W/RW,
+                // including BP_VAR_IS and the BP_VAR_UNSET fetches that build
+                // an unset path; only ZEND_UNSET_DIM's own offset skips it
+                if ctx != DimCtx::UnsetFinal {
                     self.deprecated(
                         "Using null as an array offset is deprecated, use an empty string instead",
                     );
@@ -1734,11 +1742,9 @@ impl Vm {
             }
             Zval::Bool(b) => Key::Int(*b as i64),
             Zval::Double(f) => {
-                if ctx == DimCtx::Isset {
-                    Key::Int(super::ops::dval_to_lval_silent(*f))
-                } else {
-                    Key::Int(self.dval_to_lval_safe(*f))
-                }
+                // both slow_index_convert and slow_index_convert_w, and
+                // ZEND_UNSET_DIM, use zend_dval_to_lval_safe
+                Key::Int(self.dval_to_lval_safe(*f))
             }
             Zval::Ref(r) => {
                 let v = r.get();
@@ -1759,7 +1765,10 @@ impl Vm {
                         "Cannot access offset of type {} in isset or empty",
                         other.value_name()
                     ));
-                } else if ctx == DimCtx::Unset {
+                } else if ctx == DimCtx::UnsetFinal {
+                    // ZEND_UNSET_DIM's own offset (`zend_illegal_array_offset_unset`);
+                    // an intermediate path segment goes through
+                    // slow_index_convert and reports the access wording
                     self.type_error(format!(
                         "Cannot unset offset of type {} on array",
                         other.value_name()
@@ -1779,7 +1788,7 @@ impl Vm {
     pub fn fetch_dim_read(&mut self, c: &Zval, d: &Zval, is: bool) -> Zval {
         match c {
             Zval::Arr(a) => {
-                let k = match self.dim_to_key(d, if is { DimCtx::Isset } else { DimCtx::Read }) {
+                let k = match self.dim_to_key(d, if is { DimCtx::ReadIs } else { DimCtx::Read }) {
                     Some(k) => k,
                     None => return Zval::Undef,
                 };
@@ -1917,6 +1926,8 @@ impl Vm {
     pub fn isset_dim(&mut self, c: &Zval, d: &Zval, empty: bool) -> bool {
         match c {
             Zval::Arr(a) => {
+                // `zend_fetch_dimension_address_inner` under BP_VAR_IS still
+                // runs `slow_index_convert`, so its diagnostics fire
                 let k = match d {
                     Zval::Arr(_) | Zval::Obj(_) => {
                         self.type_error(format!(
@@ -1925,7 +1936,10 @@ impl Vm {
                         ));
                         return false;
                     }
-                    _ => super::ops::zval_to_key_silent(d).unwrap(),
+                    _ => match self.dim_to_key(d, DimCtx::Isset) {
+                        Some(k) => k,
+                        None => return false,
+                    },
                 };
                 match a.get(&k) {
                     Some(v) => {
@@ -1967,7 +1981,13 @@ impl Vm {
             }
             Zval::Obj(o) => {
                 let o = o.clone();
-                self.array_access_isset(&o, d, empty)
+                // `zend_std_has_dimension` errors for a non-ArrayAccess class
+                // instead of treating the element as missing
+                let r = self.array_access_isset(&o, d, empty);
+                if self.exception.is_some() {
+                    return false;
+                }
+                r
             }
             Zval::Ref(r) => {
                 let v = r.get();

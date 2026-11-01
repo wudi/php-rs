@@ -1499,9 +1499,15 @@ impl Vm {
         };
         let p = match w.loc {
             Loc::Ptr(p) => p,
+            // ZEND_UNSET_DIM on a temporary container: an object goes through
+            // unset_dimension, and any other value that could not give up a
+            // slot is the "non-array variable" error (zend_execute.c:3027)
             Loc::Temp(t) => {
-                if let Zval::Obj(o) = t {
-                    self.array_access_unset(&o, &key);
+                match t {
+                    Zval::Obj(o) => self.array_access_unset(&o, &key),
+                    Zval::Undef | Zval::Null | Zval::Bool(false) | Zval::Arr(_) => {}
+                    Zval::Str(_) => self.plain_error("Cannot unset string offsets"),
+                    _ => self.plain_error("Cannot unset offset in a non-array variable"),
                 }
                 return;
             }
@@ -1510,7 +1516,7 @@ impl Vm {
         let z = unsafe { &mut *p };
         match z {
             Zval::Arr(_) => {
-                let Some(k) = self.dim_to_key(&key, DimCtx::Unset) else {
+                let Some(k) = self.dim_to_key(&key, DimCtx::UnsetFinal) else {
                     return;
                 };
                 let z = unsafe { &mut *p };

@@ -558,9 +558,28 @@ pub(crate) fn has_property(
     Some(has_dimension_in(vm, o, &member, empty, exists))
 }
 
+/// `spl_array_read_dimension_ex` under BP_VAR_IS for a class that overrides
+/// neither accessor: the store answers, so `offsetExists`/`offsetGet` are not
+/// called (Zend passes `check_inherited` and finds no override to run).
+pub(crate) fn read_dim_is(vm: &mut Vm, o: &ZObj, d: &Zval) -> Option<Zval> {
+    if !is_spl_array(o) || overrides(o, b"offsetget") || overrides(o, b"offsetexists") {
+        return None;
+    }
+    let key = hash_key(vm, o, d, OffsetCtx::Isset)?;
+    Some(match store_get(o, &key) {
+        // BP_VAR_IS on a missing key is uninitialized, without a warning
+        None => Zval::Undef,
+        Some(v) => v.deref(),
+    })
+}
+
 /// `spl_array_has_dimension_ex` for a class without its own offsetExists()
 /// or offsetGet(): the store answers directly.
 pub(crate) fn has_dimension(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> Option<bool> {
+    // only an SPL array has a store to answer from
+    if !is_spl_array(o) {
+        return None;
+    }
     if overrides(o, b"offsetexists") {
         return None;
     }

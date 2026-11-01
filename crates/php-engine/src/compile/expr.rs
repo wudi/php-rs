@@ -558,7 +558,9 @@ impl<'e> Compiler<'e> {
                         Zval::Long(l) => Key::Int(l),
                         Zval::Str(s) => Key::from_zstr(&s),
                         Zval::Bool(b) => Key::Int(b as i64),
-                        Zval::Null => Key::Str(ZStr::empty()),
+                        // ZEND_ADD_ARRAY_ELEMENT reports the null offset at
+                        // run time, so such a literal must not be folded
+                        Zval::Null => return None,
                         Zval::Double(d) => {
                             if d.is_finite() && d.fract() == 0.0 && d.abs() < 9.2e18 {
                                 Key::Int(d as i64)

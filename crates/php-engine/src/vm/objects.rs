@@ -2738,6 +2738,9 @@ impl Vm {
         if let Some(r) = crate::builtins::classes::dim_read_hook(self, o, d, is) {
             return r;
         }
+        if is && let Some(r) = crate::builtins::spl_array::read_dim_is(self, o, d) {
+            return r;
+        }
         if !o.ce().is_subclass_of_name(b"arrayaccess") {
             self.plain_error(format!(
                 "Cannot use object of type {} as array",
@@ -2783,7 +2786,8 @@ impl Vm {
             None => Zval::Undef,
             Some(Zval::Ref(r)) => Zval::Ref(r),
             Some(v) => {
-                if !matches!(v, Zval::Obj(_)) && mode != FetchMode::Unset {
+                // the notice fires for every write mode including BP_VAR_UNSET
+                if !matches!(v, Zval::Obj(_)) {
                     self.notice(format!(
                         "Indirect modification of overloaded element of {} has no effect",
                         o.class_name().c_str()
