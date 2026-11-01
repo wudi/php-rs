@@ -2238,7 +2238,7 @@ impl<'e> Compiler<'e> {
         let saved_ro = std::mem::replace(&mut self.cur_class_readonly, c.readonly);
         let saved_props = std::mem::take(&mut self.cur_class_props);
         // nested function contexts don't see an enclosing class' loops etc.
-        let r = self.compile_class_members(c, &name, flags);
+        let r = self.compile_class_members(c, &name, flags, c.kw_line);
         self.class_ctx.pop();
         self.cur_parent_name = saved_parent;
         self.cur_class_readonly = saved_ro;
@@ -2319,6 +2319,7 @@ impl<'e> Compiler<'e> {
         c: &AstClass,
         cname: &ZStr,
         _cflags: u32,
+        decl_line: u32,
     ) -> CResult<(
         Vec<ConstDecl>,
         Vec<PropDecl>,
@@ -2886,12 +2887,13 @@ impl<'e> Compiler<'e> {
                     b"__set_state",
                 ];
                 if forbidden.contains(&lc.as_bytes()) {
+                    // `zend_enum_new` reports this at the class's own line
                     return err(
                         format!(
                             "Enum {cn} cannot include magic method {}",
                             m.name.to_string_lossy()
                         ),
-                        self.line,
+                        decl_line,
                     );
                 }
             }

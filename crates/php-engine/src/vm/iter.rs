@@ -626,7 +626,22 @@ impl Vm {
                         let slot = ce.slots.iter().position(|p| {
                             crate::vm::objects::mangle_prop_name(p).as_bytes() == name.as_bytes()
                         });
-                        let Some(i) = slot else { continue };
+                        let Some(i) = slot else {
+                            // an undeclared (dynamic) property whose name looks
+                            // mangled stays under its raw key and iterates
+                            // under the unmangled name
+                            let mut d = o.dyn_props.borrow_mut();
+                            let Some(d) = d.as_mut() else { continue };
+                            let raw = Key::Str(ZStr::from_slice(name.as_bytes()));
+                            let Some(slot) = d.get_mut(&raw) else {
+                                continue;
+                            };
+                            if *by_ref {
+                                let r = super::make_ref(slot);
+                                return Some((key, Zval::Ref(r)));
+                            }
+                            return Some((key, slot.deref()));
+                        };
                         let mut props = o.props.borrow_mut();
                         if props[i].is_undef() {
                             continue;
