@@ -48,6 +48,26 @@ pub fn visibility_str(flags: u32) -> &'static str {
     }
 }
 
+/// `prop_info->prototype`: the topmost ancestor that declares the same
+/// (non-private) property, which is the class the visibility is checked
+/// against. A private declaration is its own prototype.
+pub(crate) fn prop_prototype_of(info: &PropInfo) -> Rc<ClassEntry> {
+    if info.flags & acc::PRIVATE != 0 {
+        return crate::class::class_by_id(info.ce);
+    }
+    let mut best = crate::class::class_by_id(info.ce);
+    let mut c = best.parent.clone();
+    while let Some(p) = c {
+        if let Some(i) = p.props.get(&info.name) {
+            if i.flags & acc::PRIVATE == 0 {
+                best = crate::class::class_by_id(i.ce);
+            }
+        }
+        c = p.parent.clone();
+    }
+    best
+}
+
 /// `zend_check_protected`.
 pub fn check_protected(ce: &ClassEntry, scope: Option<&Rc<ClassEntry>>) -> bool {
     let Some(scope) = scope else { return false };
@@ -851,22 +871,23 @@ impl Vm {
         }
     }
 
+    /// `zend_asymmetric_property_has_set_access`: the declaring class or, for
+    /// protected(set), any scope related to the *prototype's* class (the
+    /// topmost ancestor declaring the property).
     pub(crate) fn has_set_access(info: &PropInfo, scope: Option<&Rc<ClassEntry>>) -> bool {
         let set_vis = info.flags & acc::PPP_SET_MASK;
         if set_vis == 0 || set_vis == acc::PUBLIC_SET {
             return true;
         }
-        let decl = crate::class::class_by_id(info.ce);
-        match scope {
-            Some(s) => {
-                if set_vis == acc::PRIVATE_SET {
-                    s.id == decl.id
-                } else {
-                    check_protected(&decl, Some(s))
-                }
-            }
-            None => false,
+        let Some(s) = scope else { return false };
+        if s.id == info.ce {
+            return true;
         }
+        if set_vis == acc::PRIVATE_SET {
+            return false;
+        }
+        let proto = crate::vm::objects::prop_prototype_of(info);
+        check_protected(&proto, Some(s))
     }
 
     pub(crate) fn asymmetric_visibility_error(
@@ -1351,14 +1372,14 @@ impl Vm {
                     if let Zval::Ref(r) = &v {
                         let i = info.slot as usize;
                         o.props.borrow_mut()[i] = Zval::Ref(r.clone());
+                        return Loc::Temp(v);
                     }
-                    return match v {
-                        Zval::Ref(_) => Loc::Temp(v),
-                        v => self.hooked_read_result(o, name, mode, v),
-                    };
+                    return self.hooked_read_result(o, name, FetchMode::W, v);
                 }
-                // read_property runs the get hook, then refuses to expose a
-                // bindable slot (`zend_execute.c:3678`)
+                // read_property runs the get hook; nothing bindable comes
+                // back. A `&get` hook's reference is the exception
+                // (`zend_fetch_reference`: get_property_ptr_ptr gives up and
+                // read_property's result is the reference itself).
                 let v = self.read_hooked_property(o, &info, name, false);
                 if self.exception.is_some() {
                     return Loc::Err;
@@ -1413,9 +1434,10 @@ impl Vm {
         Loc::Err
     }
 
-    /// `$x = &$o->p` on a hooked property (ZEND_FETCH_REF): a `&get` hook
-    /// hands back its reference, any other value cannot be bound
-    /// (`zend_execute.c:3486`).
+    /// `$x = &$o->p` on a hooked property (ZEND_FETCH_REF): get_property_ptr_ptr
+    /// gives up, so read_property runs the get hook with BP_VAR_W. A `&get`
+    /// hook hands its reference back; any other value is the ordinary
+    /// write-mode fetch result (`zend_execute.c:3486`).
     fn hooked_ref_location(&mut self, o: &ZObj, info: &Rc<PropInfo>) -> Loc {
         let v = self.read_hooked_property(o, info, &info.name, false);
         if self.exception.is_some() {
@@ -1426,8 +1448,7 @@ impl Vm {
         {
             return Loc::Temp(Zval::Ref(r));
         }
-        self.plain_error("Cannot assign by reference to overloaded object");
-        Loc::Err
+        self.hooked_read_result(o, &info.name, FetchMode::W, v)
     }
 
     fn magic_get_for_write(&mut self, o: &ZObj, name: &ZStr, quiet: bool) -> Loc {
@@ -2137,6 +2158,12 @@ impl Vm {
                 return None;
             };
             return self.write_property_scoped(&inst, name, v, scope, false);
+        }
+        // zend_std_write_property checks the set visibility before it calls
+        // the set hook and before a plain backing-slot write
+        if info.flags & acc::PPP_SET_MASK != 0 && !Self::has_set_access(info, scope) {
+            self.asymmetric_visibility_error(info, "modify", scope);
+            return None;
         }
         match (&info.hooks[1], in_hook) {
             (Some(s), false) => {
