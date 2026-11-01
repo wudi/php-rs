@@ -529,15 +529,26 @@ impl Vm {
                         declared: None,
                     };
                     if t.mask & crate::types::mask::MIXED == 0 && !self.type_accepts(&v, t, &ctx) {
-                        self.type_error(format!(
-                            "Value of type {} returned from {}::__get() must be compatible with unset property {}::${} of type {}",
-                            v.type_name(),
-                            crate::class::class_by_id(info.ce).name.c_str(),
-                            crate::class::class_by_id(info.ce).name.c_str(),
-                            name.to_string_lossy(),
-                            t.to_string_plain()
-                        ));
-                        return Zval::Null;
+                        // a weakly coercible scalar is converted to the
+                        // declared type (`zend_verify_prop_assignable_by_ref_ex`
+                        // coerces through i_zend_verify_type_assignable_zval)
+                        let saved = self.exception.take();
+                        let coerced = self.coerce_prop_value_strict(info, t, v.clone(), strict);
+                        self.exception = saved;
+                        match coerced {
+                            Some(nv) => return nv,
+                            None => {
+                                self.type_error(format!(
+                                    "Value of type {} returned from {}::__get() must be compatible with unset property {}::${} of type {}",
+                                    v.type_name(),
+                                    crate::class::class_by_id(info.ce).name.c_str(),
+                                    crate::class::class_by_id(info.ce).name.c_str(),
+                                    name.to_string_lossy(),
+                                    t.to_string_plain()
+                                ));
+                                return Zval::Null;
+                            }
+                        }
                     }
                 }
                 return v;

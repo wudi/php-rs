@@ -24,3 +24,12 @@ function confusable(integer $x) { return $x; }
 function confusable2(double $x) { return $x; }
 function confusable3(boolean $x) { return $x; }
 function confusable4(resource $x) { return $x; }
+
+// a weakly coercible __get result is converted, not rejected
+class Coerce {
+    public int $v;
+    public function __get($n) { return "42"; }
+}
+$c2 = new Coerce;
+unset($c2->v);
+var_dump($c2->v);
