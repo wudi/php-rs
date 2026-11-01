@@ -27,6 +27,10 @@ enum State {
 struct HeredocLabel {
     label: Vec<u8>,
     indentation: usize,
+    /// the closing label indented with spaces (not tabs)
+    uses_spaces: bool,
+    /// first byte of the body (just past the opening line's newline)
+    body_start: usize,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -878,6 +882,8 @@ impl<'a> Lexer<'a> {
         let mut label = HeredocLabel {
             label,
             indentation: 0,
+            uses_spaces: true,
+            body_start: p,
         };
 
         // closing label directly on the first body line?
@@ -897,9 +903,12 @@ impl<'a> Lexer<'a> {
             && !is_label_char(self.at(q + label.label.len()))
         {
             if spaces && tabs {
+                // the closing label sits on the line after the opening one
+                self.line += 1;
                 self.error("Invalid indentation - tabs and spaces cannot be mixed");
             }
             label.indentation = q - p;
+            label.uses_spaces = !tabs;
             self.state = State::EndHeredoc;
         }
         self.heredocs.push(label);
@@ -908,7 +917,7 @@ impl<'a> Lexer<'a> {
 
     /// If the closing label follows the newline that ended at `p`, return the
     /// indentation width.
-    fn heredoc_end_at(&mut self, p: usize) -> Option<usize> {
+    fn heredoc_end_at(&mut self, p: usize) -> Option<(usize, bool)> {
         let label = &self.heredocs.last()?.label;
         let mut q = p;
         let (mut spaces, mut tabs) = (false, false);
@@ -930,9 +939,77 @@ impl<'a> Lexer<'a> {
             return None;
         }
         if spaces && tabs {
+            // scanning has already reached the body's first line, which is the
+            // line Zend's lineno holds when it reports this
             self.error("Invalid indentation - tabs and spaces cannot be mixed");
         }
-        Some(q - p)
+        Some((q - p, tabs))
+    }
+
+    /// `strip_multiline_string_indentation`: every body line must reach the
+    /// closing label's indentation without passing the end of its line, and
+    /// may not mix tabs with the label's own indent character. One pass over
+    /// the whole body, so an interpolated variable cannot skip a line.
+    fn check_body_indentation(
+        &mut self,
+        body: usize,
+        end: usize,
+        indent: usize,
+        uses_spaces: bool,
+    ) {
+        // `self.line` is the line the body chunk starts on, which is not
+        // necessarily the body's first line when the scan resumed mid-body
+        let body_line = self.body_start_line(body, end);
+        let mut q = body;
+        let mut line = 0u32;
+        while q < end {
+            let mut r = q;
+            for _ in 0..indent {
+                if r >= end || matches!(self.at(r), b'\r' | b'\n') {
+                    break;
+                }
+                match self.at(r) {
+                    b' ' | b'\t' => {
+                        if uses_spaces && self.at(r) == b'\t' || !uses_spaces && self.at(r) == b' '
+                        {
+                            self.line = body_line + line;
+                            self.error("Invalid indentation - tabs and spaces cannot be mixed");
+                            return;
+                        }
+                        r += 1;
+                    }
+                    _ => {
+                        self.line = body_line + line;
+                        self.error(&format!(
+                            "Invalid body indentation level (expecting an indentation level of at least {indent})"
+                        ));
+                        return;
+                    }
+                }
+            }
+            while r < end && !matches!(self.at(r), b'\r' | b'\n') {
+                r += 1;
+            }
+            if r < end && self.at(r) == b'\r' && self.at(r + 1) == b'\n' {
+                r += 2;
+            } else if r < end {
+                r += 1;
+            }
+            q = r;
+            line += 1;
+        }
+    }
+
+    /// Line number of the body's first byte.
+    fn body_start_line(&self, body: usize, end: usize) -> u32 {
+        let _ = end;
+        (1..=body)
+            .filter(|&i| {
+                let b = self.src[i - 1];
+                b == b'\n' || (b == b'\r' && self.src.get(i) != Some(&b'\n'))
+            })
+            .count() as u32
+            + 1
     }
 
     /// Scan a heredoc/nowdoc body chunk. The returned span includes the newline
@@ -952,8 +1029,10 @@ impl<'a> Lexer<'a> {
                     if b == b'\r' && self.at(p) == b'\n' {
                         p += 1;
                     }
-                    if let Some(indent) = self.heredoc_end_at(p) {
-                        self.heredocs.last_mut().unwrap().indentation = indent;
+                    if let Some((indent, tabs)) = self.heredoc_end_at(p) {
+                        let label = self.heredocs.last_mut().unwrap();
+                        label.indentation = indent;
+                        label.uses_spaces = !tabs;
                         self.state = State::EndHeredoc;
                         if interpolate {
                             self.check_unicode_escapes(start, p);
@@ -994,6 +1073,9 @@ impl<'a> Lexer<'a> {
 
     fn lex_end_heredoc(&mut self, start: usize) -> Option<(TokenKind, usize)> {
         let h = self.heredocs.pop()?;
+        if h.indentation > 0 {
+            self.check_body_indentation(h.body_start, start, h.indentation, h.uses_spaces);
+        }
         self.state = State::InScripting;
         Some((
             T::EndHeredoc,
