@@ -1,5 +1,11 @@
 /target
+/_t
+/_b
 *.swp
 .DS_Store
 __pycache__/
 *.pyc
+
+# agents leave a scratch-dir marker in the worktree root
+.scratch_dir
+.scratchdir

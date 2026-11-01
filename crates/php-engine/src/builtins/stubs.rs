@@ -81,10 +81,12 @@ pub fn is_strict_properties(lcname: &[u8]) -> bool {
 }
 
 /// Is `prop` of class `lcname` marked `@virtual` in the stub (no backing slot)?
+/// The generated table is lowercased; stub property names are not.
 pub fn is_virtual_prop(lcname: &[u8], prop: &[u8]) -> bool {
+    let prop = prop.to_ascii_lowercase();
     std::str::from_utf8(lcname).is_ok_and(|k| {
         VIRTUAL_PROPS
-            .binary_search_by(|(c, p)| (c.as_bytes(), p.as_bytes()).cmp(&(k.as_bytes(), prop)))
+            .binary_search_by(|(c, p)| (c.as_bytes(), p.as_bytes()).cmp(&(k.as_bytes(), &prop)))
             .is_ok()
     })
 }
@@ -109,8 +111,19 @@ pub fn make_builtin_func(vm: &mut Vm, lcname: &[u8], handler: BuiltinFn) -> Rc<F
                         if let Some(f) = f {
                             let mut f = (*f).clone();
                             f.body = FuncBody::Builtin(handler);
+                            // ZEND_SEND_PREFER_REF: Zend does not warn about a
+                            // literal here (`array_multisort`/`extract` parse
+                            // their by-ref args that way, and mysqli's
+                            // bind_param/bind_result use `*`/`+` packing).
                             if matches!(lcname, b"array_multisort" | b"extract") {
                                 for p in &mut f.params {
+                                    p.prefer_ref = true;
+                                }
+                            }
+                            // a variadic by-reference parameter is always ZPP's
+                            // `*`/`+` packing, which does not warn on a literal
+                            for p in &mut f.params {
+                                if p.variadic && p.by_ref {
                                     p.prefer_ref = true;
                                 }
                             }

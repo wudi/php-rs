@@ -38,6 +38,8 @@ pub const SLOT_RO_INIT: u8 = 1;
 pub const SLOT_UNSET: u8 = 2;
 /// Slot flag: property can be reinitialized inside __clone (IS_PROP_REINITABLE).
 pub const SLOT_REINIT: u8 = 4;
+/// Slot flag: lazy property not yet initialized (IS_PROP_LAZY).
+pub const SLOT_LAZY: u8 = 8;
 
 /// Builtin per-object state.
 pub enum Extra {
@@ -48,7 +50,7 @@ pub enum Extra {
 }
 
 pub struct ZObject {
-    handle: u32,
+    pub(crate) handle: u32,
     pub ce: Rc<ClassEntry>,
     /// declared property slots (`properties_table`); Undef = uninitialized/unset
     pub props: RefCell<Vec<Zval>>,
@@ -97,6 +99,9 @@ impl Drop for ZObj {
             && self.0.flags.get() & oflags::DESTRUCTOR_CALLED == 0
             && (self.0.ce.magic.dtor.is_some() || self.0.flags.get() & oflags::NATIVE_DTOR != 0)
             && !NO_DTORS.with(|n| n.get())
+            // zend_objects_destroy_object: a lazy object has no destructor of
+            // its own; a proxy's real instance runs its own when released
+            && self.0.flags.get() & (oflags::LAZY_UNINIT | oflags::LAZY_PROXY) == 0
         {
             self.0
                 .flags
@@ -112,6 +117,9 @@ impl Drop for ZObj {
 
 impl Drop for ZObject {
     fn drop(&mut self) {
+        // `zend_object_std_dtor` -> zend_lazy_object_del_info: the handle is
+        // about to be reused, so its lazy state must not linger
+        crate::builtins::lazy::del_handle(self.handle);
         // `zend_objects_store_del` removes the object from the GC root buffer
         crate::vm::gc::remove_root(&self.gc_idx);
         // `zend_objects_store_del`: free_obj (releasing the properties, and

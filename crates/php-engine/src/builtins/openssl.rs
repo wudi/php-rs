@@ -60,6 +60,10 @@ const RSA_PKCS1_PSS_PADDING: c_int = 6;
 #[allow(non_upper_case_globals)]
 const NID_undef: c_int = 0;
 #[allow(non_upper_case_globals)]
+const NID_pkcs7_signed: c_int = 22;
+#[allow(non_upper_case_globals)]
+const NID_pkcs7_signedAndEnveloped: c_int = 24;
+#[allow(non_upper_case_globals)]
 const NID_subject_alt_name: c_int = 85;
 #[allow(non_upper_case_globals)]
 const NID_chacha20_poly1305: c_int = sys::NID_chacha20_poly1305;
@@ -287,6 +291,45 @@ unsafe extern "C" {
     fn NETSCAPE_SPKI_b64_decode(s: *const c_char, len: c_int) -> *mut NetscapeSpki;
     fn NETSCAPE_SPKI_verify(x: *mut NetscapeSpki, pkey: *mut sys::EVP_PKEY) -> c_int;
     fn X509_PUBKEY_get(k: *mut c_void) -> *mut sys::EVP_PKEY;
+
+    // PKCS7/CMS. openssl-sys carries the read/write entry points but not the
+    // stack accessors, the DER writers or the CMS variants php-src uses.
+    fn BIO_printf(b: *mut sys::BIO, fmt: *const c_char, ...) -> c_int;
+    fn PEM_write_bio_X509_CRL(b: *mut sys::BIO, x: *const sys::X509_CRL) -> c_int;
+    fn OBJ_obj2nid(o: *const c_void) -> c_int;
+    fn CMS_get0_type(cms: *const sys::CMS_ContentInfo) -> *const c_void;
+    fn CMS_get0_signers(cms: *mut sys::CMS_ContentInfo) -> *mut sys::stack_st_X509;
+    fn CMS_get1_certs(cms: *mut sys::CMS_ContentInfo) -> *mut sys::stack_st_X509;
+    fn CMS_get1_crls(cms: *mut sys::CMS_ContentInfo) -> *mut sys::stack_st_X509_CRL;
+    fn CMS_final(
+        cms: *mut sys::CMS_ContentInfo,
+        data: *mut sys::BIO,
+        dcont: *mut sys::BIO,
+        flags: c_uint,
+    ) -> c_int;
+    fn SMIME_write_CMS(
+        bio: *mut sys::BIO,
+        cms: *mut sys::CMS_ContentInfo,
+        data: *mut sys::BIO,
+        flags: c_int,
+    ) -> c_int;
+    fn i2d_CMS_bio(b: *mut sys::BIO, cms: *mut sys::CMS_ContentInfo) -> c_int;
+    fn PEM_write_bio_CMS_stream(
+        b: *mut sys::BIO,
+        cms: *mut sys::CMS_ContentInfo,
+        data: *mut sys::BIO,
+        flags: c_int,
+    ) -> c_int;
+    fn d2i_CMS_bio(
+        b: *mut sys::BIO,
+        cms: *mut *mut sys::CMS_ContentInfo,
+    ) -> *mut sys::CMS_ContentInfo;
+    fn SMIME_read_CMS_ex(
+        bio: *mut sys::BIO,
+        flags: c_int,
+        bcont: *mut *mut sys::BIO,
+        cms: *mut *mut sys::CMS_ContentInfo,
+    ) -> *mut sys::CMS_ContentInfo;
 }
 
 extern "C" fn x509_free_cb(p: *mut c_void) {
@@ -295,6 +338,10 @@ extern "C" fn x509_free_cb(p: *mut c_void) {
 
 extern "C" fn general_name_free_cb(p: *mut c_void) {
     unsafe { sys::GENERAL_NAME_free(p as *mut sys::GENERAL_NAME) };
+}
+
+extern "C" fn x509_crl_free_cb(p: *mut c_void) {
+    unsafe { sys::X509_CRL_free(p as *mut sys::X509_CRL) };
 }
 
 // ---- small helpers --------------------------------------------------------------------------------
@@ -1272,6 +1319,15 @@ fn new_cert_obj(vm: &mut Vm, x509: *mut sys::X509) -> Zval {
     let o = vm.instantiate_raw(&ce);
     o.native::<CertData, _>(|d| d.x509 = x509);
     Zval::Obj(o)
+}
+
+/// `new_cert_obj` from PEM, for the TLS stream metadata path.
+pub fn cert_object_in(vm: &mut Vm, pem: &[u8]) -> Option<Zval> {
+    let x = x509_from_bytes(pem);
+    if x.is_null() {
+        return None;
+    }
+    Some(new_cert_obj(vm, x))
 }
 
 fn new_csr_obj(vm: &mut Vm, req: *mut sys::X509_REQ) -> Zval {
@@ -2365,8 +2421,14 @@ fn csr_from_bytes(data: &[u8]) -> *mut sys::X509_REQ {
 /// `BIO_new_file` + read: a failed open leaves libcrypto's own error in the queue
 /// (e.g. 10000080), which `openssl_error_string()` is expected to report.
 fn read_file(vm: &mut Vm, path: &[u8]) -> Option<Vec<u8>> {
+    // php_openssl_check_path: the resolved path must sit inside open_basedir
+    let real =
+        crate::builtins::fs::expand_filepath(vm, path, None).unwrap_or_else(|| path.to_vec());
+    if crate::builtins::fs::check_open_basedir_ex(vm, &real, true) {
+        return None;
+    }
     unsafe {
-        let bio = BIO_new_file(cstr(path).as_ptr(), c"rb".as_ptr());
+        let bio = BIO_new_file(cstr(&real).as_ptr(), c"rb".as_ptr());
         if bio.is_null() {
             store_errors(vm);
             return None;
@@ -2391,16 +2453,25 @@ fn is_file_url(s: &[u8]) -> bool {
 
 /// `php_openssl_x509_from_param`: object, `file://` path, or PEM/DER data.
 fn x509_from_param(v: &Zval, vm: &mut Vm) -> Option<*mut sys::X509> {
+    x509_from_param_arg(v, vm, 1)
+}
+
+fn x509_from_param_arg(v: &Zval, vm: &mut Vm, arg_num: usize) -> Option<*mut sys::X509> {
     let v = &v.deref();
     if let Some(x) = cert_of(v) {
         return Some(x);
     }
-    let data = match v {
-        Zval::Str(s) => s.to_vec(),
-        Zval::Obj(_) => vm.zval_to_bytes_silent(v),
+    match v {
+        Zval::Str(_) | Zval::Obj(_) => {}
         _ => return None,
-    };
+    }
+    // zend_parse_parameters' OBJ_OR_STR slot, then zval_try_get_string: the
+    // conversion raises the "could not be converted to string" Error itself.
+    let data = vm.to_zstr(v).map(|s| s.to_vec())?;
     let bytes = if is_file_url(&data) {
+        if !check_path_null(vm, &data[7..], arg_num, false) {
+            return None;
+        }
         read_file(vm, &data[7..])?
     } else {
         data
@@ -2410,6 +2481,10 @@ fn x509_from_param(v: &Zval, vm: &mut Vm) -> Option<*mut sys::X509> {
 }
 
 fn csr_from_param(v: &Zval, vm: &mut Vm) -> Option<*mut sys::X509_REQ> {
+    csr_from_param_arg(v, vm, 1)
+}
+
+fn csr_from_param_arg(v: &Zval, vm: &mut Vm, arg_num: usize) -> Option<*mut sys::X509_REQ> {
     let v = &v.deref();
     if let Some(x) = csr_of(v) {
         return Some(x);
@@ -2420,6 +2495,9 @@ fn csr_from_param(v: &Zval, vm: &mut Vm) -> Option<*mut sys::X509_REQ> {
         _ => return None,
     };
     let bytes = if is_file_url(&data) {
+        if !check_path_null(vm, &data[7..], arg_num, false) {
+            return None;
+        }
         read_file(vm, &data[7..])?
     } else {
         data
@@ -2487,6 +2565,9 @@ fn pkey_from_zval(
         }
         let data = vm.zval_to_bytes_silent(&val);
         let (bytes, is_file) = if is_file_url(&data) {
+            if !check_path_null(vm, &data[7..], arg_num, false) {
+                return None;
+            }
             match read_file(vm, &data[7..]) {
                 Some(b) => (b, true),
                 None => return None,
@@ -2712,6 +2793,11 @@ fn openssl_pkey_export_to_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
         return Zval::Bool(false);
     };
+    // the C checks the output path before parsing the config
+    if !check_path_null(vm, &filename, 2, false) {
+        unsafe { sys::EVP_PKEY_free(key) };
+        return Zval::Bool(false);
+    }
     let Some(req) = parse_config(vm, opts.as_ref()) else {
         unsafe { sys::EVP_PKEY_free(key) };
         return Zval::Bool(false);
@@ -2721,7 +2807,7 @@ fn openssl_pkey_export_to_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(bytes) = out else {
         return Zval::Bool(false);
     };
-    Zval::Bool(write_openssl_file(vm, &filename, &bytes, false))
+    Zval::Bool(write_openssl_file_arg(vm, &filename, &bytes, false, 2))
 }
 
 fn openssl_pkey_get_public(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -3461,10 +3547,40 @@ fn openssl_x509_export(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
+/// `php_openssl_check_path`'s `CHECK_NULL_PATH`: a NUL byte in a path argument
+/// raises the argument ValueError the reference does (`arg_num` is 1-based).
+fn check_path_null(vm: &mut Vm, path: &[u8], arg_num: usize, from_array: bool) -> bool {
+    if !path.contains(&0) {
+        return true;
+    }
+    let msg = if from_array {
+        "array item must not contain any null bytes"
+    } else {
+        "must not contain any null bytes"
+    };
+    vm.arg_value_error(arg_num, msg);
+    false
+}
+
 /// `php_openssl_check_path` + `BIO_new_file`: resolve the path against the virtual cwd
 /// (so the result follows chdir) and write. A failed open warns with the resolved path,
 /// except in `openssl_pkey_export_to_file`, which only stores errors.
 fn write_openssl_file(vm: &mut Vm, filename: &[u8], bytes: &[u8], warn_open: bool) -> bool {
+    write_openssl_file_arg(vm, filename, bytes, warn_open, 2)
+}
+
+/// `write_openssl_file` with the argument number the C's `php_openssl_check_path`
+/// reports for a path problem.
+fn write_openssl_file_arg(
+    vm: &mut Vm,
+    filename: &[u8],
+    bytes: &[u8],
+    warn_open: bool,
+    arg_num: usize,
+) -> bool {
+    if !check_path_null(vm, filename, arg_num, false) {
+        return false;
+    }
     // php_openssl_check_path: expand_filepath returns NULL when the resolved path does
     // not fit MAXPATHLEN — that refusal is not a failed open.
     let real = match crate::builtins::fs::expand_filepath(vm, filename, None) {
@@ -4020,7 +4136,15 @@ fn setup_verify(vm: &mut Vm, calist: Option<&Rc<ZArray>>) -> Option<*mut sys::X5
     let mut ndirs = 0;
     if let Some(list) = calist {
         for (_, item) in list.iter() {
-            let path = vm.zval_to_bytes_silent(item);
+            // zval_try_get_string: a throwing __toString aborts the whole call,
+            // and the store is freed (this is what memory_leak_x509_store tests).
+            let Some(path) = string_data(vm, item) else {
+                unsafe { sys::X509_STORE_free(store) };
+                return None;
+            };
+            if crate::builtins::fs::check_open_basedir_ex(vm, &path, true) {
+                continue;
+            }
             let Ok(s) = std::str::from_utf8(&path) else {
                 continue;
             };
@@ -4184,6 +4308,1239 @@ fn load_all_certs(vm: &mut Vm, path: &[u8]) -> Option<*mut c_void> {
 
 fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
+}
+
+// ---- PKCS7 / CMS -----------------------------------------------------------------------------------
+
+const PKCS7_BINARY: i64 = 0x80;
+const PKCS7_DETACHED: i64 = 0x40;
+const CMS_DETACHED: i64 = 0x40;
+const CMS_STREAM: i64 = 0x1000;
+const CMS_PARTIAL: i64 = 0x4000;
+// enum php_openssl_encoding: DER, SMIME, PEM.
+const ENCODING_DER: i64 = 0;
+const ENCODING_SMIME: i64 = 1;
+const ENCODING_PEM: i64 = 2;
+
+/// `BIO_reset` is a macro over `BIO_ctrl(BIO_CTRL_RESET)`.
+fn bio_reset(b: *mut sys::BIO) -> c_int {
+    unsafe { sys::BIO_ctrl(b, 1, 0, std::ptr::null_mut()) as c_int }
+}
+
+fn bio_new_file(vm: &mut Vm, path: &[u8], mode: &std::ffi::CStr) -> Option<*mut sys::BIO> {
+    bio_new_file_arg(vm, path, mode, 1)
+}
+
+fn bio_new_file_arg(
+    vm: &mut Vm,
+    path: &[u8],
+    mode: &std::ffi::CStr,
+    arg_num: usize,
+) -> Option<*mut sys::BIO> {
+    // php_openssl_check_path: a NUL is a ValueError, then open_basedir, then
+    // the open itself (on the expanded path, so the warning names it).
+    if !path.is_empty() && !check_path_null(vm, path, arg_num, false) {
+        return None;
+    }
+    let real = if path.is_empty() {
+        path.to_vec()
+    } else {
+        crate::builtins::fs::expand_filepath(vm, path, None).unwrap_or_else(|| path.to_vec())
+    };
+    if !real.is_empty() && crate::builtins::fs::check_open_basedir_ex(vm, &real, true) {
+        return None;
+    }
+    unsafe {
+        let bio = BIO_new_file(cstr(&real).as_ptr(), mode.as_ptr());
+        if bio.is_null() {
+            store_errors(vm);
+            return None;
+        }
+        Some(bio)
+    }
+}
+
+/// `php_openssl_get_evp_cipher_from_algo` (the PKCS7/CMS enum, which differs
+/// from the `openssl_encrypt` algorithm numbers handled by `cipher_from_algo`).
+fn pkcs7_cipher_from_algo(algo: i64) -> Option<*mut sys::EVP_CIPHER> {
+    match algo {
+        0 => cipher_by_name(b"RC2-40-CBC"),
+        1 => cipher_by_name(b"RC2-CBC"),
+        2 => cipher_by_name(b"RC2-64-CBC"),
+        3 => cipher_by_name(b"DES-CBC"),
+        4 => cipher_by_name(b"DES-EDE3-CBC"),
+        5 => cipher_by_name(b"AES-128-CBC"),
+        6 => cipher_by_name(b"AES-192-CBC"),
+        7 => cipher_by_name(b"AES-256-CBC"),
+        _ => None,
+    }
+}
+
+/// The recipient stack of `openssl_{pkcs7,cms}_encrypt`: array items are read
+/// with `is_from_array`, a lone cert without it (`php_openssl_array_to_X509_sk`
+/// keeps the argument numbers the C passes to `php_openssl_x509_from_zval`).
+fn recipient_certs(vm: &mut Vm, val: &Zval) -> Option<*mut sys::stack_st_X509> {
+    let items: Vec<Zval> = match val {
+        Zval::Arr(a) => a.iter().map(|(_, v)| v.clone()).collect(),
+        _ => vec![val.clone()],
+    };
+    unsafe {
+        let sk = OPENSSL_sk_new_null();
+        if sk.is_null() {
+            return None;
+        }
+        for item in &items {
+            // php_openssl_x509_from_zval: object -> shared pointer, else string
+            // data (no file:// support — the path is passed as raw PEM).
+            let Some(c) = x509_from_param(item, vm) else {
+                OPENSSL_sk_pop_free(sk, x509_free_cb);
+                return None;
+            };
+            let by_obj = cert_of(&item.deref()).is_some();
+            let cert = if by_obj { sys::X509_dup(c) } else { c };
+            if cert.is_null() {
+                store_errors(vm);
+                OPENSSL_sk_pop_free(sk, x509_free_cb);
+                return None;
+            }
+            if OPENSSL_sk_push(sk, cert as *mut c_void) <= 0 {
+                sys::X509_free(cert);
+                OPENSSL_sk_pop_free(sk, x509_free_cb);
+                return None;
+            }
+        }
+        Some(sk as *mut sys::stack_st_X509)
+    }
+}
+
+/// `zval_try_get_string`: objects convert through `__toString`, and a failed
+/// conversion (or a throwing `__toString`) propagates the raised error.
+fn string_data(vm: &mut Vm, v: &Zval) -> Option<Vec<u8>> {
+    let v = v.deref();
+    match &v {
+        Zval::Str(s) => Some(s.to_vec()),
+        _ => vm.to_zstr(&v).map(|s| s.to_vec()),
+    }
+}
+
+fn x509_stack_value(sk: *mut sys::stack_st_X509, i: c_int) -> *mut sys::X509 {
+    unsafe { OPENSSL_sk_value(sk as *const c_void, i) as *mut sys::X509 }
+}
+
+fn x509_crl_stack_value(sk: *mut sys::stack_st_X509_CRL, i: c_int) -> *mut sys::X509_CRL {
+    unsafe { OPENSSL_sk_value(sk as *const c_void, i) as *mut sys::X509_CRL }
+}
+
+fn x509_stack_len(sk: *mut sys::stack_st_X509) -> c_int {
+    unsafe { OPENSSL_sk_num(sk as *const c_void) }
+}
+
+fn x509_crl_stack_len(sk: *mut sys::stack_st_X509_CRL) -> c_int {
+    unsafe { OPENSSL_sk_num(sk as *const c_void) }
+}
+
+fn pem_x509_bytes(cert: *mut sys::X509) -> Option<Vec<u8>> {
+    unsafe {
+        let bio = sys::BIO_new(sys::BIO_s_mem());
+        if bio.is_null() {
+            return None;
+        }
+        let ok = sys::PEM_write_bio_X509(bio, cert) != 0;
+        let out = ok.then(|| bio_mem(bio));
+        BIO_free(bio);
+        out
+    }
+}
+
+fn pem_crl_bytes(crl: *mut sys::X509_CRL) -> Option<Vec<u8>> {
+    unsafe {
+        let bio = sys::BIO_new(sys::BIO_s_mem());
+        if bio.is_null() {
+            return None;
+        }
+        let ok = PEM_write_bio_X509_CRL(bio, crl) != 0;
+        let out = ok.then(|| bio_mem(bio));
+        BIO_free(bio);
+        out
+    }
+}
+
+/// `php_openssl_pem_read_bio_cms`.
+fn pem_read_cms(bio: *mut sys::BIO) -> *mut sys::CMS_ContentInfo {
+    unsafe { sys::PEM_read_bio_CMS(bio, std::ptr::null_mut(), None, std::ptr::null_mut()) }
+}
+
+/// `php_openssl_d2i_bio_cms`.
+fn d2i_bio_cms(bio: *mut sys::BIO) -> *mut sys::CMS_ContentInfo {
+    unsafe { d2i_CMS_bio(bio, std::ptr::null_mut()) }
+}
+
+/// `php_openssl_smime_read_cms`: the CMS_ContentInfo is preallocated, so
+/// `SMIME_read_CMS_ex` fills it in rather than returning a new one.
+fn smime_read_cms(bio: *mut sys::BIO, cont: *mut *mut sys::BIO) -> *mut sys::CMS_ContentInfo {
+    unsafe { SMIME_read_CMS_ex(bio, 0, cont, std::ptr::null_mut()) }
+}
+
+fn pem_read_pkcs7(bio: *mut sys::BIO) -> *mut sys::PKCS7 {
+    unsafe { sys::PEM_read_bio_PKCS7(bio, std::ptr::null_mut(), None, std::ptr::null_mut()) }
+}
+
+/// `php_openssl_x509_from_zval`: the bool is the caller's `free_cert`.
+fn x509_from_zval_arg(vm: &mut Vm, v: &Zval) -> Option<(*mut sys::X509, bool)> {
+    let cert = x509_from_param(v, vm)?;
+    Some((cert, cert_of(&v.deref()).is_none()))
+}
+
+/// Headers are written verbatim before the S/MIME body: `Key: value` for a
+/// string key, the bare value otherwise.
+fn write_headers(vm: &mut Vm, out: *mut sys::BIO, headers: Option<&Rc<ZArray>>) -> bool {
+    let Some(h) = headers else { return true };
+    for (k, v) in h.iter() {
+        let Some(s) = string_data(vm, v) else {
+            return false;
+        };
+        let c = cstr(&s);
+        let ret = unsafe {
+            match k {
+                Key::Str(name) => {
+                    let kc = cstr(name.as_bytes());
+                    BIO_printf(out, c"%s: %s\n".as_ptr(), kc.as_ptr(), c.as_ptr())
+                }
+                Key::Int(_) => BIO_printf(out, c"%s\n".as_ptr(), c.as_ptr()),
+            }
+        };
+        if ret < 0 {
+            store_errors(vm);
+            return false;
+        }
+    }
+    true
+}
+
+fn headers_arg(args: &[Zval], i: usize) -> Option<Rc<ZArray>> {
+    match args.get(i) {
+        Some(Zval::Arr(a)) => Some(a.clone()),
+        _ => None,
+    }
+}
+
+/// A `?string` path argument; empty means "not given" in the C (`p!` yields an
+/// empty buffer, which `if (p7bfilename)` treats as absent only for NULL —
+/// an empty string is still a path, and BIO_new_file reports the failed open).
+fn path_arg(args: &[Zval], i: usize) -> Option<Vec<u8>> {
+    match args.get(i) {
+        Some(Zval::Str(s)) => Some(s.to_vec()),
+        Some(Zval::Null) | None => None,
+        Some(v) => Some(vm_bytes(v)),
+    }
+}
+
+fn vm_bytes(v: &Zval) -> Vec<u8> {
+    match v.deref() {
+        Zval::Str(s) => s.to_vec(),
+        _ => Vec::new(),
+    }
+}
+
+fn openssl_pkcs7_verify(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let filename = bytes_of(vm, args, 0);
+    let mut flags = long_of(args, 1, 0);
+    let signers_filename = path_arg(args, 2);
+    let ca_info = headers_arg(args, 3);
+    let extracerts = path_arg(args, 4);
+    let data_filename = path_arg(args, 5);
+    let p7b_filename = path_arg(args, 6);
+
+    let mut others: *mut c_void = std::ptr::null_mut();
+    if let Some(f) = &extracerts {
+        match load_all_certs(vm, f) {
+            Some(sk) => others = sk,
+            None => return Zval::Long(-1),
+        }
+    }
+    flags &= !PKCS7_DETACHED;
+    let Some(store) = setup_verify(vm, ca_info.as_ref()) else {
+        if !others.is_null() {
+            unsafe { OPENSSL_sk_pop_free(others, x509_free_cb) };
+        }
+        return Zval::Long(-1);
+    };
+    let mode = if flags & PKCS7_BINARY != 0 {
+        c"rb"
+    } else {
+        c"r"
+    };
+    let Some(input) = bio_new_file_arg(vm, &filename, mode, 1) else {
+        unsafe { sys::X509_STORE_free(store) };
+        if !others.is_null() {
+            unsafe { OPENSSL_sk_pop_free(others, x509_free_cb) };
+        }
+        return Zval::Long(-1);
+    };
+    unsafe {
+        let mut datain: *mut sys::BIO = std::ptr::null_mut();
+        let p7 = sys::SMIME_read_PKCS7(input, &mut datain);
+        if p7.is_null() {
+            store_errors(vm);
+            BIO_free(input);
+            sys::X509_STORE_free(store);
+            if !others.is_null() {
+                OPENSSL_sk_pop_free(others, x509_free_cb);
+            }
+            return Zval::Long(-1);
+        }
+        let mut dataout: *mut sys::BIO = std::ptr::null_mut();
+        if let Some(f) = &data_filename {
+            let m = if flags & PKCS7_BINARY != 0 {
+                c"wb"
+            } else {
+                c"w"
+            };
+            match bio_new_file_arg(vm, f, m, 6) {
+                Some(b) => dataout = b,
+                None => {
+                    BIO_free(input);
+                    sys::PKCS7_free(p7);
+                    BIO_free(datain);
+                    sys::X509_STORE_free(store);
+                    if !others.is_null() {
+                        OPENSSL_sk_pop_free(others, x509_free_cb);
+                    }
+                    return Zval::Long(-1);
+                }
+            }
+        }
+        let mut p7bout: *mut sys::BIO = std::ptr::null_mut();
+        if let Some(f) = &p7b_filename {
+            let m = if flags & PKCS7_BINARY != 0 {
+                c"wb"
+            } else {
+                c"w"
+            };
+            match bio_new_file_arg(vm, f, m, 7) {
+                Some(b) => p7bout = b,
+                None => {
+                    BIO_free(input);
+                    sys::PKCS7_free(p7);
+                    BIO_free(datain);
+                    BIO_free(dataout);
+                    sys::X509_STORE_free(store);
+                    if !others.is_null() {
+                        OPENSSL_sk_pop_free(others, x509_free_cb);
+                    }
+                    return Zval::Long(-1);
+                }
+            }
+        }
+
+        let mut ret;
+        if sys::PKCS7_verify(
+            p7,
+            others as *mut sys::stack_st_X509,
+            store,
+            datain,
+            dataout,
+            flags as c_int,
+        ) != 0
+        {
+            ret = Zval::Bool(true);
+            if let Some(f) = &signers_filename {
+                let m = if flags & PKCS7_BINARY != 0 {
+                    c"wb"
+                } else {
+                    c"w"
+                };
+                if let Some(certout) = bio_new_file_arg(vm, f, m, 3) {
+                    let signers = sys::PKCS7_get0_signers(
+                        p7,
+                        others as *mut sys::stack_st_X509,
+                        flags as c_int,
+                    );
+                    if !signers.is_null() {
+                        for i in 0..x509_stack_len(signers) {
+                            if sys::PEM_write_bio_X509(certout, x509_stack_value(signers, i)) == 0 {
+                                store_errors(vm);
+                                ret = Zval::Long(-1);
+                                warn(vm, format!("Failed to write signer {i}"));
+                            }
+                        }
+                        OPENSSL_sk_pop_free(signers as *mut c_void, x509_free_cb);
+                    } else {
+                        ret = Zval::Long(-1);
+                        store_errors(vm);
+                    }
+                    BIO_free(certout);
+                } else {
+                    warn(
+                        vm,
+                        format!(
+                            "Signature OK, but cannot open {} for writing",
+                            String::from_utf8_lossy(f)
+                        ),
+                    );
+                    ret = Zval::Long(-1);
+                }
+                if !p7bout.is_null() && sys::PEM_write_bio_PKCS7(p7bout, p7) == 0 {
+                    warn(vm, "Failed to write PKCS7 to file");
+                    store_errors(vm);
+                    ret = Zval::Bool(false);
+                }
+            }
+        } else {
+            store_errors(vm);
+            ret = Zval::Bool(false);
+        }
+        if !p7bout.is_null() {
+            BIO_free(p7bout);
+        }
+        sys::X509_STORE_free(store);
+        BIO_free(datain);
+        BIO_free(input);
+        BIO_free(dataout);
+        sys::PKCS7_free(p7);
+        if !others.is_null() {
+            OPENSSL_sk_pop_free(others, x509_free_cb);
+        }
+        ret
+    }
+}
+
+fn openssl_pkcs7_encrypt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let infilename = bytes_of(vm, args, 0);
+    let outfilename = bytes_of(vm, args, 1);
+    let certs_arg = args.get(2).cloned().unwrap_or(Zval::Null);
+    let headers = headers_arg(args, 3);
+    let flags = long_of(args, 4, 0);
+    let cipherid = long_of(args, 5, 5);
+
+    let mode_in = if flags & PKCS7_BINARY != 0 {
+        c"rb"
+    } else {
+        c"r"
+    };
+    let Some(infile) = bio_new_file_arg(vm, &infilename, mode_in, 1) else {
+        return Zval::Bool(false);
+    };
+    let mode_out = if flags & PKCS7_BINARY != 0 {
+        c"wb"
+    } else {
+        c"w"
+    };
+    let Some(outfile) = bio_new_file_arg(vm, &outfilename, mode_out, 2) else {
+        unsafe { BIO_free(infile) };
+        return Zval::Bool(false);
+    };
+    unsafe {
+        let mut ret = Zval::Bool(false);
+        let sk = recipient_certs(vm, &certs_arg);
+        if let Some(sk) = sk {
+            let Some(cipher) = pkcs7_cipher_from_algo(cipherid) else {
+                warn(vm, "Failed to get cipher");
+                OPENSSL_sk_pop_free(sk as *mut c_void, x509_free_cb);
+                BIO_free(infile);
+                BIO_free(outfile);
+                return Zval::Bool(false);
+            };
+            let p7 = sys::PKCS7_encrypt(sk, infile, cipher, flags as c_int);
+            if p7.is_null() {
+                store_errors(vm);
+            } else {
+                if write_headers(vm, outfile, headers.as_ref()) {
+                    bio_reset(infile);
+                    if sys::SMIME_write_PKCS7(outfile, p7, infile, flags as c_int) != 0 {
+                        ret = Zval::Bool(true);
+                    } else {
+                        store_errors(vm);
+                    }
+                }
+                sys::PKCS7_free(p7);
+            }
+            OPENSSL_sk_pop_free(sk as *mut c_void, x509_free_cb);
+            release_cipher(cipher);
+        }
+        BIO_free(infile);
+        BIO_free(outfile);
+        ret
+    }
+}
+
+fn openssl_pkcs7_read(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let data = bytes_of(vm, args, 0);
+    unsafe {
+        // BIO_s_mem(): the C writes the input into a fresh memory BIO.
+        let bio = sys::BIO_new(sys::BIO_s_mem());
+        if bio.is_null() {
+            return Zval::Bool(false);
+        }
+        if sys::BIO_write(bio, data.as_ptr() as *const c_void, data.len() as c_int) <= 0 {
+            store_errors(vm);
+            BIO_free(bio);
+            return Zval::Bool(false);
+        }
+        let p7 = pem_read_pkcs7(bio);
+        if p7.is_null() {
+            store_errors(vm);
+            BIO_free(bio);
+            return Zval::Bool(false);
+        }
+        let nid = OBJ_obj2nid((*p7).type_ as *const c_void);
+        let (mut certs, mut crls): (*mut sys::stack_st_X509, *mut sys::stack_st_X509_CRL) =
+            (std::ptr::null_mut(), std::ptr::null_mut());
+        if nid == NID_pkcs7_signed {
+            if !(*p7).d.sign.is_null() {
+                certs = (*(*p7).d.sign).cert;
+                crls = (*(*p7).d.sign).crl;
+            }
+        } else if nid == NID_pkcs7_signedAndEnveloped && !(*p7).d.signed_and_enveloped.is_null() {
+            certs = (*(*p7).d.signed_and_enveloped).cert;
+            crls = (*(*p7).d.signed_and_enveloped).crl;
+        }
+
+        let mut out = ZArray::new();
+        if !certs.is_null() {
+            for i in 0..x509_stack_len(certs) {
+                if let Some(bytes) = pem_x509_bytes(x509_stack_value(certs, i)) {
+                    out.push(zs(bytes));
+                }
+            }
+        }
+        if !crls.is_null() {
+            for i in 0..x509_crl_stack_len(crls) {
+                if let Some(bytes) = pem_crl_bytes(x509_crl_stack_value(crls, i)) {
+                    out.push(zs(bytes));
+                }
+            }
+        }
+        BIO_free(bio);
+        sys::PKCS7_free(p7);
+        set_ref(args, 1, Zval::arr(out));
+        Zval::Bool(true)
+    }
+}
+
+fn openssl_pkcs7_sign(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let infilename = bytes_of(vm, args, 0);
+    let outfilename = bytes_of(vm, args, 1);
+    let cert_arg = args.get(2).cloned().unwrap_or(Zval::Null);
+    let key_arg = args.get(3).cloned().unwrap_or(Zval::Null);
+    let headers = headers_arg(args, 4);
+    let flags = long_of(args, 5, PKCS7_DETACHED);
+    let extracertsfilename = path_arg(args, 6);
+
+    let mut others: *mut c_void = std::ptr::null_mut();
+    if let Some(f) = &extracertsfilename {
+        match load_all_certs(vm, f) {
+            Some(sk) => others = sk,
+            None => return Zval::Bool(false),
+        }
+    }
+    let Some(privkey) = pkey_from_zval(vm, &key_arg, false, None, 4) else {
+        if vm.exception.is_none() {
+            warn(vm, "Error getting private key");
+        }
+        if !others.is_null() {
+            unsafe { OPENSSL_sk_pop_free(others, x509_free_cb) };
+        }
+        return Zval::Bool(false);
+    };
+    let Some((cert, free_cert)) = x509_from_zval_arg(vm, &cert_arg) else {
+        warn(vm, "X.509 Certificate cannot be retrieved");
+        unsafe {
+            sys::EVP_PKEY_free(privkey);
+            if !others.is_null() {
+                OPENSSL_sk_pop_free(others, x509_free_cb);
+            }
+        }
+        return Zval::Bool(false);
+    };
+    let mode_in = if flags & PKCS7_BINARY != 0 {
+        c"rb"
+    } else {
+        c"r"
+    };
+    let infile = bio_new_file_arg(vm, &infilename, mode_in, 1);
+    let Some(infile) = infile else {
+        warn(
+            vm,
+            format!(
+                "Error opening input file {}!",
+                String::from_utf8_lossy(&infilename)
+            ),
+        );
+        unsafe {
+            sys::EVP_PKEY_free(privkey);
+            if free_cert {
+                sys::X509_free(cert);
+            }
+            if !others.is_null() {
+                OPENSSL_sk_pop_free(others, x509_free_cb);
+            }
+        }
+        return Zval::Bool(false);
+    };
+    let outfile = bio_new_file_arg(vm, &outfilename, c"wb", 2);
+    let Some(outfile) = outfile else {
+        warn(
+            vm,
+            format!(
+                "Error opening output file {}!",
+                String::from_utf8_lossy(&outfilename)
+            ),
+        );
+        unsafe {
+            BIO_free(infile);
+            sys::EVP_PKEY_free(privkey);
+            if free_cert {
+                sys::X509_free(cert);
+            }
+            if !others.is_null() {
+                OPENSSL_sk_pop_free(others, x509_free_cb);
+            }
+        }
+        return Zval::Bool(false);
+    };
+    let mut ret = Zval::Bool(false);
+    unsafe {
+        let p7 = sys::PKCS7_sign(
+            cert,
+            privkey,
+            others as *mut sys::stack_st_X509,
+            infile,
+            flags as c_int,
+        );
+        if p7.is_null() {
+            store_errors(vm);
+            warn(vm, "Error creating PKCS7 structure!");
+        } else {
+            bio_reset(infile);
+            if write_headers(vm, outfile, headers.as_ref())
+                && sys::SMIME_write_PKCS7(outfile, p7, infile, flags as c_int) != 0
+            {
+                ret = Zval::Bool(true);
+            } else {
+                store_errors(vm);
+            }
+            sys::PKCS7_free(p7);
+        }
+        BIO_free(infile);
+        BIO_free(outfile);
+        sys::EVP_PKEY_free(privkey);
+        if free_cert {
+            sys::X509_free(cert);
+        }
+        if !others.is_null() {
+            OPENSSL_sk_pop_free(others, x509_free_cb);
+        }
+    }
+    ret
+}
+
+fn openssl_pkcs7_decrypt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let infilename = bytes_of(vm, args, 0);
+    let outfilename = bytes_of(vm, args, 1);
+    let cert_arg = args.get(2).cloned().unwrap_or(Zval::Null);
+    let key_arg = match args.get(3) {
+        Some(Zval::Null) | None => cert_arg.clone(),
+        Some(v) => v.clone(),
+    };
+    let Some((cert, free_cert)) = x509_from_zval_arg(vm, &cert_arg) else {
+        warn(vm, "X.509 Certificate cannot be retrieved");
+        return Zval::Bool(false);
+    };
+    let Some(key) = pkey_from_zval(vm, &key_arg, false, None, 4) else {
+        if vm.exception.is_none() {
+            warn(vm, "Unable to get private key");
+        }
+        unsafe {
+            if free_cert {
+                sys::X509_free(cert);
+            }
+        }
+        return Zval::Bool(false);
+    };
+    unsafe {
+        let mut ret = Zval::Bool(false);
+        let input = bio_new_file_arg(vm, &infilename, c"rb", 1);
+        let output = bio_new_file_arg(vm, &outfilename, c"wb", 2);
+        match (input, output) {
+            (Some(input), Some(output)) => {
+                let mut datain: *mut sys::BIO = std::ptr::null_mut();
+                let p7 = sys::SMIME_read_PKCS7(input, &mut datain);
+                if p7.is_null() {
+                    store_errors(vm);
+                } else {
+                    if sys::PKCS7_decrypt(p7, key, cert, output, PKCS7_DETACHED as c_int) != 0 {
+                        ret = Zval::Bool(true);
+                    } else {
+                        store_errors(vm);
+                    }
+                    sys::PKCS7_free(p7);
+                }
+                BIO_free(datain);
+                BIO_free(input);
+                BIO_free(output);
+            }
+            (input, output) => {
+                if let Some(b) = input {
+                    BIO_free(b);
+                }
+                if let Some(b) = output {
+                    BIO_free(b);
+                }
+            }
+        }
+        sys::EVP_PKEY_free(key);
+        if free_cert {
+            sys::X509_free(cert);
+        }
+        ret
+    }
+}
+
+fn openssl_cms_verify(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let filename = bytes_of(vm, args, 0);
+    let flags = long_of(args, 1, 0);
+    let signers_filename = path_arg(args, 2);
+    let ca_info = headers_arg(args, 3);
+    let extracerts = path_arg(args, 4);
+    let data_filename = path_arg(args, 5);
+    let p7b_filename = path_arg(args, 6);
+    let sigfile = path_arg(args, 7);
+    let encoding = long_of(args, 8, ENCODING_SMIME);
+
+    let mode_in = if flags & PKCS7_BINARY != 0 {
+        c"rb"
+    } else {
+        c"r"
+    };
+    let Some(input) = bio_new_file(vm, &filename, mode_in) else {
+        return Zval::Bool(false);
+    };
+    unsafe {
+        let mut ret = Zval::Bool(false);
+        let mut sigbio = input;
+        let mut sigbio_owned = false;
+        if sigfile.is_some() && flags & CMS_DETACHED != 0 {
+            if encoding == ENCODING_SMIME {
+                warn(vm, "Detached signatures not possible with S/MIME encoding");
+                BIO_free(input);
+                return Zval::Bool(false);
+            }
+            match bio_new_file_arg(vm, sigfile.as_ref().unwrap(), mode_in, 8) {
+                Some(b) => {
+                    sigbio = b;
+                    sigbio_owned = true;
+                }
+                None => {
+                    BIO_free(input);
+                    return Zval::Bool(false);
+                }
+            }
+        }
+        let mut datain: *mut sys::BIO = std::ptr::null_mut();
+        let cms = match encoding {
+            ENCODING_PEM => {
+                datain = input;
+                pem_read_cms(sigbio)
+            }
+            ENCODING_DER => {
+                datain = input;
+                d2i_bio_cms(sigbio)
+            }
+            ENCODING_SMIME => smime_read_cms(sigbio, &mut datain),
+            _ => {
+                warn(vm, "Unknown encoding");
+                std::ptr::null_mut()
+            }
+        };
+        if cms.is_null() {
+            store_errors(vm);
+            if datain != input && !datain.is_null() {
+                BIO_free(datain);
+            }
+            if sigbio_owned {
+                BIO_free(sigbio);
+            }
+            BIO_free(input);
+            return ret;
+        }
+        if encoding != ENCODING_SMIME && flags & CMS_DETACHED == 0 {
+            datain = std::ptr::null_mut();
+        }
+        let mut others: *mut c_void = std::ptr::null_mut();
+        let mut ok = true;
+        if let Some(f) = &extracerts {
+            match load_all_certs(vm, f) {
+                Some(sk) => others = sk,
+                None => ok = false,
+            }
+        }
+        if ok {
+            if let Some(store) = setup_verify(vm, ca_info.as_ref()) {
+                let dataout_bio = match &data_filename {
+                    Some(f) => bio_new_file(vm, f, c"wb"),
+                    None => Some(std::ptr::null_mut()),
+                };
+                if let Some(dataout) = dataout_bio {
+                    let p7bout_bio = match &p7b_filename {
+                        Some(f) => bio_new_file(vm, f, c"wb"),
+                        None => Some(std::ptr::null_mut()),
+                    };
+                    if let Some(p7bout) = p7bout_bio {
+                        if sys::CMS_verify(
+                            cms,
+                            others as *mut sys::stack_st_X509,
+                            store,
+                            datain,
+                            dataout,
+                            flags as c_uint,
+                        ) != 0
+                        {
+                            ret = Zval::Bool(true);
+                            if let Some(f) = &signers_filename {
+                                match bio_new_file_arg(vm, f, c"wb", 3) {
+                                    Some(certout) => {
+                                        let signers = CMS_get0_signers(cms);
+                                        if !signers.is_null() {
+                                            for i in 0..x509_stack_len(signers) {
+                                                if sys::PEM_write_bio_X509(
+                                                    certout,
+                                                    x509_stack_value(signers, i),
+                                                ) == 0
+                                                {
+                                                    store_errors(vm);
+                                                    ret = Zval::Bool(false);
+                                                    warn(vm, format!("Failed to write signer {i}"));
+                                                }
+                                            }
+                                            OPENSSL_sk_pop_free(
+                                                signers as *mut c_void,
+                                                x509_free_cb,
+                                            );
+                                        } else {
+                                            ret = Zval::Bool(false);
+                                            store_errors(vm);
+                                        }
+                                        BIO_free(certout);
+                                    }
+                                    None => {
+                                        warn(
+                                            vm,
+                                            format!(
+                                                "Signature OK, but cannot open {} for writing",
+                                                String::from_utf8_lossy(f)
+                                            ),
+                                        );
+                                        ret = Zval::Bool(false);
+                                    }
+                                }
+                                if !p7bout.is_null() && sys::PEM_write_bio_CMS(p7bout, cms) == 0 {
+                                    warn(vm, "Failed to write CMS to file");
+                                    store_errors(vm);
+                                    ret = Zval::Bool(false);
+                                }
+                            }
+                        } else {
+                            store_errors(vm);
+                            ret = Zval::Bool(false);
+                        }
+                        if !p7bout.is_null() {
+                            BIO_free(p7bout);
+                        }
+                    }
+                    BIO_free(dataout);
+                }
+                sys::X509_STORE_free(store);
+            }
+        }
+        if !others.is_null() {
+            OPENSSL_sk_pop_free(others, x509_free_cb);
+        }
+        if !datain.is_null() && datain != input {
+            BIO_free(datain);
+        }
+        if sigbio_owned {
+            BIO_free(sigbio);
+        }
+        BIO_free(input);
+        sys::CMS_ContentInfo_free(cms);
+        ret
+    }
+}
+
+fn openssl_cms_encrypt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let infilename = bytes_of(vm, args, 0);
+    let outfilename = bytes_of(vm, args, 1);
+    let certs_arg = args.get(2).cloned().unwrap_or(Zval::Null);
+    let headers = headers_arg(args, 3);
+    let flags = long_of(args, 4, 0);
+    let encoding = long_of(args, 5, ENCODING_SMIME);
+    let cipher_arg = args.get(6).map(|v| v.deref());
+    let cipherid = long_of(args, 6, 5);
+
+    let mode_in = if flags & PKCS7_BINARY != 0 {
+        c"rb"
+    } else {
+        c"r"
+    };
+    let Some(infile) = bio_new_file_arg(vm, &infilename, mode_in, 1) else {
+        return Zval::Bool(false);
+    };
+    let mode_out = if flags & PKCS7_BINARY != 0 {
+        c"wb"
+    } else {
+        c"w"
+    };
+    let Some(outfile) = bio_new_file_arg(vm, &outfilename, mode_out, 2) else {
+        unsafe { BIO_free(infile) };
+        return Zval::Bool(false);
+    };
+    unsafe {
+        let mut ret = Zval::Bool(false);
+        let Some(sk) = recipient_certs(vm, &certs_arg) else {
+            BIO_free(infile);
+            BIO_free(outfile);
+            return ret;
+        };
+        let cipher = match cipher_arg {
+            Some(Zval::Str(s)) => cipher_by_name(&s.to_vec()),
+            _ => pkcs7_cipher_from_algo(cipherid),
+        };
+        let Some(cipher) = cipher else {
+            warn(vm, "Failed to get cipher");
+            OPENSSL_sk_pop_free(sk as *mut c_void, x509_free_cb);
+            BIO_free(infile);
+            BIO_free(outfile);
+            return ret;
+        };
+        let cms = sys::CMS_encrypt(sk, infile, cipher, flags as c_uint);
+        if cms.is_null() {
+            store_errors(vm);
+        } else {
+            let need_final = flags & CMS_PARTIAL != 0 && flags & CMS_STREAM == 0;
+            let headers_ok =
+                encoding != ENCODING_SMIME || write_headers(vm, outfile, headers.as_ref());
+            bio_reset(infile);
+            if !headers_ok {
+                // ret stays false
+            } else {
+                let ok = match encoding {
+                    ENCODING_SMIME => SMIME_write_CMS(outfile, cms, infile, flags as c_int) != 0,
+                    ENCODING_DER => {
+                        (need_final
+                            && CMS_final(cms, infile, std::ptr::null_mut(), flags as c_uint) == 1
+                            || !need_final)
+                            && i2d_CMS_bio(outfile, cms) == 1
+                    }
+                    ENCODING_PEM => {
+                        (need_final
+                            && CMS_final(cms, infile, std::ptr::null_mut(), flags as c_uint) == 1
+                            || !need_final)
+                            && if flags & CMS_STREAM != 0 {
+                                PEM_write_bio_CMS_stream(outfile, cms, infile, flags as c_int) != 0
+                            } else {
+                                sys::PEM_write_bio_CMS(outfile, cms) != 0
+                            }
+                    }
+                    _ => {
+                        warn(vm, "Unknown OPENSSL encoding");
+                        false
+                    }
+                };
+                if ok {
+                    ret = Zval::Bool(true);
+                } else {
+                    store_errors(vm);
+                }
+            }
+            sys::CMS_ContentInfo_free(cms);
+        }
+        OPENSSL_sk_pop_free(sk as *mut c_void, x509_free_cb);
+        release_cipher(cipher);
+        BIO_free(infile);
+        BIO_free(outfile);
+        ret
+    }
+}
+
+fn openssl_cms_read(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let data = bytes_of(vm, args, 0);
+    unsafe {
+        // BIO_s_mem(): the C writes the input into a fresh memory BIO.
+        let bio = sys::BIO_new(sys::BIO_s_mem());
+        if bio.is_null() {
+            return Zval::Bool(false);
+        }
+        if sys::BIO_write(bio, data.as_ptr() as *const c_void, data.len() as c_int) <= 0 {
+            store_errors(vm);
+            BIO_free(bio);
+            return Zval::Bool(false);
+        }
+        let cms = pem_read_cms(bio);
+        if cms.is_null() {
+            store_errors(vm);
+            BIO_free(bio);
+            return Zval::Bool(false);
+        }
+        let nid = OBJ_obj2nid(CMS_get0_type(cms));
+        let (mut certs, mut crls): (*mut sys::stack_st_X509, *mut sys::stack_st_X509_CRL) =
+            (std::ptr::null_mut(), std::ptr::null_mut());
+        if nid == NID_pkcs7_signed || nid == NID_pkcs7_signedAndEnveloped {
+            certs = CMS_get1_certs(cms);
+            crls = CMS_get1_crls(cms);
+        }
+        let mut out = ZArray::new();
+        if !certs.is_null() {
+            for i in 0..x509_stack_len(certs) {
+                if let Some(bytes) = pem_x509_bytes(x509_stack_value(certs, i)) {
+                    out.push(zs(bytes));
+                }
+            }
+        }
+        if !crls.is_null() {
+            for i in 0..x509_crl_stack_len(crls) {
+                if let Some(bytes) = pem_crl_bytes(x509_crl_stack_value(crls, i)) {
+                    out.push(zs(bytes));
+                }
+            }
+        }
+        BIO_free(bio);
+        sys::CMS_ContentInfo_free(cms);
+        if !certs.is_null() {
+            OPENSSL_sk_pop_free(certs as *mut c_void, x509_free_cb);
+        }
+        if !crls.is_null() {
+            OPENSSL_sk_pop_free(crls as *mut c_void, x509_crl_free_cb);
+        }
+        set_ref(args, 1, Zval::arr(out));
+        Zval::Bool(true)
+    }
+}
+
+fn openssl_cms_sign(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let infilename = bytes_of(vm, args, 0);
+    let outfilename = bytes_of(vm, args, 1);
+    let cert_arg = args.get(2).cloned().unwrap_or(Zval::Null);
+    let key_arg = args.get(3).cloned().unwrap_or(Zval::Null);
+    let headers = headers_arg(args, 4);
+    let flags = long_of(args, 5, 0);
+    let encoding = long_of(args, 6, ENCODING_SMIME);
+    let extracertsfilename = path_arg(args, 7);
+
+    let mut others: *mut c_void = std::ptr::null_mut();
+    if let Some(f) = &extracertsfilename {
+        match load_all_certs(vm, f) {
+            Some(sk) => others = sk,
+            None => return Zval::Bool(false),
+        }
+    }
+    let Some(privkey) = pkey_from_zval(vm, &key_arg, false, None, 4) else {
+        if vm.exception.is_none() {
+            warn(vm, "Error getting private key");
+        }
+        if !others.is_null() {
+            unsafe { OPENSSL_sk_pop_free(others, x509_free_cb) };
+        }
+        return Zval::Bool(false);
+    };
+    let Some((cert, free_cert)) = x509_from_zval_arg(vm, &cert_arg) else {
+        warn(vm, "X.509 Certificate cannot be retrieved");
+        unsafe {
+            sys::EVP_PKEY_free(privkey);
+            if !others.is_null() {
+                OPENSSL_sk_pop_free(others, x509_free_cb);
+            }
+        }
+        return Zval::Bool(false);
+    };
+    if encoding & ENCODING_SMIME != 0 && flags & CMS_DETACHED != 0 {
+        warn(vm, "Detached signatures not possible with S/MIME encoding");
+        unsafe {
+            sys::EVP_PKEY_free(privkey);
+            if free_cert {
+                sys::X509_free(cert);
+            }
+            if !others.is_null() {
+                OPENSSL_sk_pop_free(others, x509_free_cb);
+            }
+        }
+        return Zval::Bool(false);
+    }
+    let need_final = flags & CMS_PARTIAL != 0 && flags & CMS_STREAM == 0;
+    let mode_in = if flags & PKCS7_BINARY != 0 {
+        c"rb"
+    } else {
+        c"r"
+    };
+    let infile = bio_new_file_arg(vm, &infilename, mode_in, 1);
+    let Some(infile) = infile else {
+        warn(
+            vm,
+            format!(
+                "Error opening input file {}!",
+                String::from_utf8_lossy(&infilename)
+            ),
+        );
+        unsafe {
+            sys::EVP_PKEY_free(privkey);
+            if free_cert {
+                sys::X509_free(cert);
+            }
+            if !others.is_null() {
+                OPENSSL_sk_pop_free(others, x509_free_cb);
+            }
+        }
+        return Zval::Bool(false);
+    };
+    let outfile = bio_new_file_arg(vm, &outfilename, c"wb", 2);
+    let Some(outfile) = outfile else {
+        warn(
+            vm,
+            format!(
+                "Error opening output file {}!",
+                String::from_utf8_lossy(&outfilename)
+            ),
+        );
+        unsafe {
+            BIO_free(infile);
+            sys::EVP_PKEY_free(privkey);
+            if free_cert {
+                sys::X509_free(cert);
+            }
+            if !others.is_null() {
+                OPENSSL_sk_pop_free(others, x509_free_cb);
+            }
+        }
+        return Zval::Bool(false);
+    };
+    let mut ret = Zval::Bool(false);
+    unsafe {
+        let cms = sys::CMS_sign(
+            cert,
+            privkey,
+            others as *mut sys::stack_st_X509,
+            infile,
+            flags as c_uint,
+        );
+        if cms.is_null() {
+            store_errors(vm);
+            warn(vm, "Error creating CMS structure!");
+        } else if bio_reset(infile) != 0 {
+            store_errors(vm);
+        } else {
+            let headers_ok =
+                encoding != ENCODING_SMIME || write_headers(vm, outfile, headers.as_ref());
+            if headers_ok {
+                let ok = match encoding {
+                    ENCODING_SMIME => SMIME_write_CMS(outfile, cms, infile, flags as c_int) != 0,
+                    ENCODING_DER => {
+                        (need_final
+                            && CMS_final(cms, infile, std::ptr::null_mut(), flags as c_uint) == 1
+                            || !need_final)
+                            && i2d_CMS_bio(outfile, cms) == 1
+                    }
+                    ENCODING_PEM => {
+                        (need_final
+                            && CMS_final(cms, infile, std::ptr::null_mut(), flags as c_uint) == 1
+                            || !need_final)
+                            && if flags & CMS_STREAM != 0 {
+                                PEM_write_bio_CMS_stream(outfile, cms, infile, flags as c_int) != 0
+                            } else {
+                                sys::PEM_write_bio_CMS(outfile, cms) != 0
+                            }
+                    }
+                    _ => {
+                        warn(vm, "Unknown OPENSSL encoding");
+                        false
+                    }
+                };
+                if ok {
+                    ret = Zval::Bool(true);
+                } else {
+                    store_errors(vm);
+                }
+            }
+            sys::CMS_ContentInfo_free(cms);
+        }
+        BIO_free(infile);
+        BIO_free(outfile);
+        sys::EVP_PKEY_free(privkey);
+        if free_cert {
+            sys::X509_free(cert);
+        }
+        if !others.is_null() {
+            OPENSSL_sk_pop_free(others, x509_free_cb);
+        }
+    }
+    ret
+}
+
+fn openssl_cms_decrypt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let infilename = bytes_of(vm, args, 0);
+    let outfilename = bytes_of(vm, args, 1);
+    let cert_arg = args.get(2).cloned().unwrap_or(Zval::Null);
+    let key_arg = match args.get(3) {
+        Some(Zval::Null) | None => cert_arg.clone(),
+        Some(v) => v.clone(),
+    };
+    let encoding = long_of(args, 4, ENCODING_SMIME);
+    let Some((cert, free_cert)) = x509_from_zval_arg(vm, &cert_arg) else {
+        warn(vm, "X.509 Certificate cannot be retrieved");
+        return Zval::Bool(false);
+    };
+    let Some(key) = pkey_from_zval(vm, &key_arg, false, None, 4) else {
+        if vm.exception.is_none() {
+            warn(vm, "Unable to get private key");
+        }
+        unsafe {
+            if free_cert {
+                sys::X509_free(cert);
+            }
+        }
+        return Zval::Bool(false);
+    };
+    unsafe {
+        let mut ret = Zval::Bool(false);
+        let input = bio_new_file_arg(vm, &infilename, c"rb", 1);
+        let output = bio_new_file_arg(vm, &outfilename, c"wb", 2);
+        if let (Some(input), Some(output)) = (input, output) {
+            let mut datain: *mut sys::BIO = std::ptr::null_mut();
+            let cms = match encoding {
+                ENCODING_DER => d2i_bio_cms(input),
+                ENCODING_PEM => pem_read_cms(input),
+                ENCODING_SMIME => smime_read_cms(input, &mut datain),
+                _ => {
+                    vm.value_error("must be an OPENSSL_ENCODING_* constant");
+                    std::ptr::null_mut()
+                }
+            };
+            if !cms.is_null() {
+                if sys::CMS_decrypt(cms, key, cert, std::ptr::null_mut(), output, 0) != 0 {
+                    ret = Zval::Bool(true);
+                } else {
+                    store_errors(vm);
+                }
+                sys::CMS_ContentInfo_free(cms);
+            } else {
+                store_errors(vm);
+            }
+            BIO_free(datain);
+            BIO_free(input);
+            BIO_free(output);
+        } else {
+            if let Some(b) = input {
+                BIO_free(b);
+            }
+            if let Some(b) = output {
+                BIO_free(b);
+            }
+        }
+        sys::EVP_PKEY_free(key);
+        if free_cert {
+            sys::X509_free(cert);
+        }
+        ret
+    }
 }
 
 // ---- CSR ------------------------------------------------------------------------------------------
@@ -5495,6 +6852,16 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ),
     ("openssl_seal", openssl_seal),
     ("openssl_open", openssl_open),
+    ("openssl_pkcs7_verify", openssl_pkcs7_verify),
+    ("openssl_pkcs7_encrypt", openssl_pkcs7_encrypt),
+    ("openssl_pkcs7_read", openssl_pkcs7_read),
+    ("openssl_pkcs7_sign", openssl_pkcs7_sign),
+    ("openssl_pkcs7_decrypt", openssl_pkcs7_decrypt),
+    ("openssl_cms_verify", openssl_cms_verify),
+    ("openssl_cms_encrypt", openssl_cms_encrypt),
+    ("openssl_cms_read", openssl_cms_read),
+    ("openssl_cms_sign", openssl_cms_sign),
+    ("openssl_cms_decrypt", openssl_cms_decrypt),
 ];
 
 pub fn register(_vm: &mut Vm) {}

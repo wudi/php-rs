@@ -45,11 +45,14 @@ fn module_of(path: &Path) -> String {
     match base.strip_prefix("ext_").and_then(|r| r.split('_').next()) {
         Some("reflection") => "Reflection".into(),
         Some("spl") => "SPL".into(),
+        Some("simplexml") => "SimpleXML".into(),
         // ext/pdo_sqlite is its own module, not part of pdo
         _ if base.starts_with("ext_pdo_sqlite") => "pdo_sqlite".into(),
         _ if base.starts_with("ext_pdo_dblib") => "pdo_dblib".into(),
         _ if base.starts_with("ext_pdo_pgsql") => "pdo_pgsql".into(),
         Some("pdo") => "PDO".into(),
+        // ext/intl's stubs are split per sub-directory, all one module
+        Some("intl") => "intl".into(),
         Some(m) => m.to_string(),
         None => "Core".into(),
     }
@@ -235,6 +238,51 @@ fn build_xml() {
     println!("cargo:rustc-link-lib=xml2");
 }
 
+/// ext/dom's libxml2 struct accessors and error bridge (`third_party/dom`).
+/// Same include path and dylib as `build_xml`; only the field accessors and
+/// php's error accumulator live in C, everything else calls libxml2 directly.
+fn build_dom() {
+    let dir = Path::new("third_party/dom");
+    let inc = xml_include_dir();
+    let mut b = cc::Build::new();
+    b.include(dir);
+    b.include(&inc);
+    b.flag_if_supported("-Wno-deprecated-declarations");
+    b.file(dir.join("dom_compat.c"));
+    println!(
+        "cargo:rerun-if-changed={}",
+        dir.join("dom_compat.c").display()
+    );
+    b.warnings(false).opt_level(2).compile("php_dom");
+}
+
+/// ext/xsl's libxslt/libexslt struct accessors and error bridge
+/// (`third_party/xsl`). The reference PHP links the SYSTEM libxslt
+/// (`otool -L /opt/homebrew/bin/php` → /usr/lib/libxslt.1.dylib, 3.26.0), not
+/// the Homebrew one, so link that same dylib via the SDK's .tbd stubs and use
+/// the SDK headers that describe it.
+fn build_xsl() {
+    let dir = Path::new("third_party/xsl");
+    let inc = xml_include_dir();
+    let Some(sys_inc) = inc.strip_suffix("/libxml2") else {
+        panic!("cannot derive the libxslt include directory from {inc}");
+    };
+    if !Path::new(sys_inc).join("libxslt/xslt.h").exists() {
+        panic!("libxslt headers not found under {sys_inc}");
+    }
+    let mut b = cc::Build::new();
+    b.include(dir).include(sys_inc).include(&inc);
+    b.flag_if_supported("-Wno-deprecated-declarations");
+    b.file(dir.join("xsl_compat.c"));
+    println!(
+        "cargo:rerun-if-changed={}",
+        dir.join("xsl_compat.c").display()
+    );
+    b.warnings(false).opt_level(2).compile("php_xsl");
+    println!("cargo:rustc-link-lib=xslt");
+    println!("cargo:rustc-link-lib=exslt");
+}
+
 /// Where `<libxml/parser.h>` lives. macOS keeps libxml2 inside the SDK, so ask
 /// the compiler for its default search list; LINUX_LIBXML_INCLUDE overrides.
 fn xml_include_dir() -> String {
@@ -375,6 +423,8 @@ fn main() {
     build_lexbor();
     build_uriparser();
     build_xml();
+    build_dom();
+    build_xsl();
     build_fileinfo();
     build_pdo_mysql();
     // dns_get_record/dns_get_mx use libresolv's res_search, like dns.c
@@ -386,6 +436,38 @@ fn main() {
     // libintl, so Homebrew's copy is the only one that can match.
     println!("cargo:rustc-link-search=native=/opt/homebrew/opt/gettext/lib");
     println!("cargo:rustc-link-lib=intl");
+    // ext/intl is ICU itself; `otool -L /opt/homebrew/bin/php | grep icu` points
+    // at Homebrew's icu4c@78, so link that same build (78 == uvernum.h major).
+    // ICU renames every symbol with a `_<major>` suffix; builtins/intl/icu.rs
+    // builds its `link_name`s from this.
+    let icu_dir = "/opt/homebrew/opt/icu4c@78";
+    println!("cargo:rustc-link-search=native={icu_dir}/lib");
+    println!("cargo:rustc-link-lib=icui18n");
+    println!("cargo:rustc-link-lib=icuuc");
+    let icu_major = fs::read_to_string(format!("{icu_dir}/include/unicode/uvernum.h"))
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("#define U_ICU_VERSION_MAJOR_NUM "))
+                .map(|v| v.trim().to_string())
+        })
+        .unwrap_or_else(|| "78".into());
+    println!("cargo:rustc-env=PHPRS_ICU_SYMSUFFIX=_{icu_major}");
+    println!("cargo:rerun-if-changed={icu_dir}/include/unicode/uvernum.h");
+    // TimeZone/MessageFormat have no C entry points; shim/intl_shim.cpp calls
+    // the same C++ classes php-src does.
+    let mut b = cc::Build::new();
+    b.cpp(true)
+        .include(format!("{icu_dir}/include"))
+        .flag_if_supported("-std=c++17")
+        .file("shim/intl_shim.cpp")
+        .warnings(false)
+        .opt_level(2);
+    println!("cargo:rerun-if-changed=shim/intl_shim.cpp");
+    b.compile("intl_shim");
+    if cfg!(target_os = "macos") {
+        println!("cargo:rustc-link-lib=c++");
+    }
     let dir = Path::new("stubs");
     println!("cargo:rerun-if-changed=stubs");
     let mut funcs: BTreeMap<String, String> = BTreeMap::new();
@@ -524,14 +606,24 @@ fn main() {
                     if pname.is_empty() {
                         continue;
                     }
-                    // docblock on this line or directly above (skip attribute lines)
+                    // docblock on this line or above (skip attribute lines;
+                    // the docblock may span several lines)
                     let docbed = lines[i + off].contains("@virtual")
                         || (off > 0 && {
                             let mut k = off;
                             while k > 0 && lines[i + k - 1].trim().starts_with("#[") {
                                 k -= 1;
                             }
-                            k > 0 && lines[i + k - 1].contains("@virtual")
+                            let mut found = k > 0 && lines[i + k - 1].contains("@virtual");
+                            if k > 0 && lines[i + k - 1].trim_end().ends_with("*/") {
+                                let mut a = k;
+                                while a > 0 && !lines[i + a - 1].trim_start().starts_with("/**") {
+                                    found |= lines[i + a - 1].contains("@virtual");
+                                    a -= 1;
+                                }
+                                found |= a > 0 && lines[i + a - 1].contains("@virtual");
+                            }
+                            found
                         });
                     if docbed {
                         virtual_props.push((full.to_ascii_lowercase(), pname.to_ascii_lowercase()));
@@ -699,6 +791,11 @@ fn main() {
     }
     println!("cargo:rustc-link-lib=sodium");
 
+    // libargon2 backs password_hash()'s Argon2i/Argon2id, the same dylib the
+    // reference PHP links (`otool -L /opt/homebrew/bin/php | grep argon2`).
+    println!("cargo:rustc-link-search=native=/opt/homebrew/opt/argon2/lib");
+    println!("cargo:rustc-link-lib=argon2");
+
     println!("cargo:rustc-link-search=native=/opt/homebrew/opt/gd/lib");
     println!("cargo:rustc-link-lib=gd");
 
@@ -725,4 +822,28 @@ fn main() {
         println!("cargo:rustc-link-search=native={dir}");
     }
     println!("cargo:rustc-link-lib=pq");
+
+    // ext/ldap is OpenLDAP itself: the reference links Homebrew's libldap and
+    // liblber (`otool -L /opt/homebrew/bin/php | grep ldap`), so every error
+    // string and option value comes from the same build. shortcut: only
+    // /opt/homebrew is checked; set LDAP_LIB_DIR for any other install.
+    let ldap_lib = std::env::var("LDAP_LIB_DIR")
+        .ok()
+        .filter(|p| Path::new(p).join("libldap.dylib").exists())
+        .or_else(|| {
+            let brew = "/opt/homebrew/opt/openldap/lib";
+            Path::new(brew)
+                .join("libldap.dylib")
+                .exists()
+                .then(|| brew.to_string())
+        });
+    if let Some(dir) = ldap_lib {
+        println!("cargo:rustc-link-search=native={dir}");
+    }
+    println!("cargo:rustc-link-lib=ldap");
+    println!("cargo:rustc-link-lib=lber");
+    // The reference is built --with-ldap-sasl, so it links the system libsasl2
+    // (`otool -L ... | grep sasl`); libldap's SASL front end is only active in
+    // a process that has the Cyrus library loaded.
+    println!("cargo:rustc-link-lib=sasl2");
 }

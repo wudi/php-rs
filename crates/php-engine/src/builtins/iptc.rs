@@ -1,0 +1,242 @@
+//! ext/standard/iptc.c: `iptcembed()` / `iptcparse()`.
+
+use super::arg;
+use crate::array::{Key, ZArray};
+use crate::func::BuiltinFn;
+use crate::vm::Vm;
+use crate::zval::{ZStr, Zval};
+
+// JPEG markers used by iptcembed
+const M_SOS: u8 = 0xDA;
+const M_APP0: u8 = 0xE0;
+const M_APP1: u8 = 0xE1;
+const M_APP13: u8 = 0xED;
+
+/// `psheader`: the APP13 Photoshop IRB block, with its length patched later.
+const PSHEADER: &[u8] = b"\xFF\xED\0\0Photoshop 3.0\08BIM\x04\x04\0\0\0\0";
+
+/// The `php_iptc_*` helpers. `spool` mirrors the C code's `spoolbuf`: when
+/// set, every byte `php_iptc_get1`/`php_iptc_put1` moves is also collected.
+struct Cursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+    spool: Vec<u8>,
+    /// `spoolbuf != NULL`: only then is the output collected
+    collect: bool,
+    /// `spool > 0`: PUTC writes each byte to the output buffer as it goes
+    emit: bool,
+}
+
+impl Cursor<'_> {
+    fn new(data: &[u8], collect: bool, emit: bool) -> Cursor<'_> {
+        Cursor {
+            data,
+            pos: 0,
+            spool: Vec::new(),
+            collect,
+            emit,
+        }
+    }
+    /// `php_iptc_get1` with the spoolbuf: a byte read this way is collected,
+    /// and written out when `spool > 0`.
+    fn get(&mut self, vm: &mut Vm) -> Option<u8> {
+        let c = *self.data.get(self.pos)?;
+        self.pos += 1;
+        if self.collect {
+            self.spool.push(c);
+        }
+        if self.emit {
+            vm.echo_bytes(&[c]);
+        }
+        Some(c)
+    }
+    /// `php_iptc_get1(fp, 0, 0, NULL)`: consumed, never collected.
+    fn get_raw(&mut self) -> Option<u8> {
+        let c = *self.data.get(self.pos)?;
+        self.pos += 1;
+        Some(c)
+    }
+    /// `php_iptc_put1`: collected only.
+    fn put(&mut self, vm: &mut Vm, c: u8) {
+        if self.collect {
+            self.spool.push(c);
+        }
+        if self.emit {
+            vm.echo_bytes(&[c]);
+        }
+    }
+    /// `php_iptc_skip_variable`.
+    fn skip_variable(&mut self, vm: &mut Vm) {
+        let (Some(c1), Some(c2)) = (self.get(vm), self.get(vm)) else {
+            return;
+        };
+        let len = (((c1 as i32) << 8) + c2 as i32) - 2;
+        for _ in 0..len.max(0) {
+            if self.get(vm).is_none() {
+                return;
+            }
+        }
+    }
+    /// `php_iptc_next_marker`: None at EOF, else the marker byte. Bytes the
+    /// search swallows are collected; the marker byte is not.
+    fn next_marker(&mut self, vm: &mut Vm) -> Option<u8> {
+        let mut c = self.get(vm)?;
+        while c != 0xFF {
+            c = self.get(vm)?;
+        }
+        loop {
+            c = self.get_raw()?;
+            if c != 0xFF {
+                return Some(c);
+            }
+            self.put(vm, 0xFF);
+        }
+    }
+    /// `php_iptc_read_remaining`: collect everything left.
+    fn read_remaining(&mut self, vm: &mut Vm) {
+        while self.get(vm).is_some() {}
+    }
+}
+
+fn iptcembed(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let mut iptcdata = vm.zval_to_bytes_silent(&arg(a, 0));
+    let jpeg_file = vm.zval_to_bytes_silent(&arg(a, 1));
+    let spool = crate::vm::ops::to_long(&arg(a, 2));
+    if jpeg_file.contains(&0) {
+        vm.arg_value_error(2, "must not contain any null bytes");
+        return Zval::Bool(false);
+    }
+    let read = {
+        use std::os::unix::ffi::OsStrExt;
+        std::fs::read(std::ffi::OsStr::from_bytes(&jpeg_file))
+    };
+    let Ok(data) = read else {
+        vm.warn(format!(
+            "iptcembed(): Unable to open {}",
+            String::from_utf8_lossy(&jpeg_file)
+        ));
+        return Zval::Bool(false);
+    };
+    // php_iptc_get1 with spool>0 copies to stdout too; a spool of 0 or 1
+    // collects into spoolbuf when the buffer exists (spool < 2)
+    let mut cur = Cursor::new(&data, spool < 2, spool > 0);
+    if cur.get_raw() != Some(0xFF) {
+        return Zval::Bool(false);
+    }
+    if cur.get_raw() != Some(0xD8) {
+        return Zval::Bool(false);
+    }
+    cur.put(vm, 0xFF);
+    cur.put(vm, 0xD8);
+    let mut done = false;
+    let mut written = false;
+    while !done {
+        let Some(marker) = cur.next_marker(vm) else {
+            break;
+        };
+        if marker != M_APP13 {
+            cur.put(vm, marker);
+        }
+        match marker {
+            M_APP13 => {
+                // the old APP13 is dropped; the new one is not written here
+                cur.skip_variable(vm);
+                cur.get_raw(); // the already-copied 0xFF
+                cur.read_remaining(vm);
+                done = true;
+            }
+            M_APP0 | M_APP1 if !written => {
+                written = true;
+                cur.skip_variable(vm);
+                if iptcdata.len() & 1 == 1 {
+                    iptcdata.push(0); // make the length even
+                }
+                let total = iptcdata.len() + 28;
+                let mut hdr = PSHEADER.to_vec();
+                hdr[2] = (total >> 8) as u8;
+                hdr[3] = (total & 0xff) as u8;
+                for &b in &hdr {
+                    cur.put(vm, b);
+                }
+                cur.put(vm, (iptcdata.len() >> 8) as u8);
+                cur.put(vm, (iptcdata.len() & 0xff) as u8);
+                for i in 0..iptcdata.len() {
+                    cur.put(vm, iptcdata[i]);
+                }
+            }
+            M_SOS => {
+                cur.read_remaining(vm);
+                done = true;
+            }
+            _ => cur.skip_variable(vm),
+        }
+    }
+    if spool < 2 {
+        return Zval::Str(ZStr::new(cur.spool));
+    }
+    Zval::Bool(true)
+}
+
+/// `iptcparse`.
+fn iptcparse(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let b = vm.zval_to_bytes_silent(&arg(a, 0));
+    let n = b.len();
+    let mut inx = 0usize;
+    while inx < n {
+        if b[inx] == 0x1c && inx + 1 < n && (b[inx + 1] == 0x01 || b[inx + 1] == 0x02) {
+            break;
+        }
+        inx += 1;
+    }
+    let mut out = ZArray::new();
+    let mut found = 0;
+    while inx < n {
+        if b[inx] != 0x1c {
+            break;
+        }
+        inx += 1;
+        if inx + 4 >= n {
+            break;
+        }
+        let dataset = b[inx];
+        inx += 1;
+        let recnum = b[inx];
+        inx += 1;
+        let len: usize = if b[inx] & 0x80 != 0 {
+            if inx + 6 >= n {
+                break;
+            }
+            let v = ((b[inx + 2] as usize) << 24)
+                + ((b[inx + 3] as usize) << 16)
+                + ((b[inx + 4] as usize) << 8)
+                + b[inx + 5] as usize;
+            inx += 6;
+            v
+        } else {
+            let v = ((b[inx] as usize) << 8) | b[inx + 1] as usize;
+            inx += 2;
+            v
+        };
+        if len > n || inx + len > n {
+            break;
+        }
+        let key = format!("{dataset}#{recnum:03}");
+        let k = Key::from_bytes(key.as_bytes());
+        if out.get(&k).is_none() {
+            out.set(k.clone(), Zval::arr(ZArray::new()));
+        }
+        if let Some(Zval::Arr(list)) = out.get(&k) {
+            let mut list = (**list).clone();
+            list.push(Zval::Str(ZStr::new(b[inx..inx + len].to_vec())));
+            out.set(k, Zval::arr(list));
+        }
+        inx += len;
+        found += 1;
+    }
+    if found == 0 {
+        return Zval::Bool(false);
+    }
+    Zval::arr(out)
+}
+
+pub static FUNCS: &[(&str, BuiltinFn)] = &[("iptcembed", iptcembed), ("iptcparse", iptcparse)];

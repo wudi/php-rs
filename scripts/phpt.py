@@ -65,6 +65,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.environ.get("PHP_RS", os.path.join(ROOT, "target/release/php-rs"))
 REF = os.environ.get("REF_PHP", "/opt/homebrew/bin/php")
 DEFAULT_TIMEOUT = float(os.environ.get("PHPT_TIMEOUT", 60))
+# `-p PHP_RS_PATH`: TEST_PHP_EXECUTABLE that support files see under php-rs
+# (see env_for); None means "do not set it", the historical behaviour.
+BIN_INTERPRETER = None
 
 # Sections that need a SAPI or harness feature this repo does not emulate.
 # EXTENSIONS is deliberately absent: it only means "skip when the reference
@@ -264,14 +267,22 @@ def ini_args(secs, cwd):
     return args, None
 
 
-def env_for(secs, cwd):
+def env_for(secs, cwd, interpreter_from=None):
     """Child environment: ours, plus the --ENV-- section with {PWD} substituted.
 
     run-tests.php also pins the CGI variables and TZ; we deliberately do not,
     because the differential compares the two interpreters against each other
     and both would then see the same values either way.
+
+    `TEST_PHP_EXECUTABLE` is the exception, and only for an explicitly named
+    `-p` interpreter: support files locate helper binaries from it (FPM's
+    tester.inc looks for `<dir>/../sbin/php-fpm`, two levels up), and with it
+    unset every FPM test skips with "php-fpm binary not found" because this
+    repo's checkout has no `sapi/fpm/php-fpm`.
     """
     env = dict(os.environ)
+    if interpreter_from:
+        env["TEST_PHP_EXECUTABLE"] = interpreter_from
     txt = secs.get(b"ENV", b"").decode("utf-8", "surrogateescape")
     for line in txt.replace("{PWD}", cwd).replace("\r\n", "\n").split("\n"):
         name, sep, value = line.partition("=")
@@ -327,10 +338,15 @@ def _check_locked(secs, path, d, timeout, verbose):
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
         _write(test_file, secs[b"FILE"])
-        env = env_for(secs, d)
+        # With `-p`, each side sees its own interpreter in TEST_PHP_EXECUTABLE
+        # so support files can find the matching php-fpm (`<dir>/../sbin`).
+        # Without it, neither side gets the variable (the historical setup).
+        env = env_for(secs, d, REF if BIN_INTERPRETER else None)
+        bin_env = env_for(secs, d, BIN_INTERPRETER)
         if b"SKIPIF" in secs:
             _write(skip_file, secs[b"SKIPIF"])
-            out = run([REF, "-n", skip_file], d, timeout, env)
+            # SKIPIF decides for php-rs, so it sees the same environment
+            out = run([REF, "-n", skip_file], d, timeout, bin_env)
             os.unlink(skip_file)
             if out is None:
                 return ("fail", path, "reference SKIPIF timed out")
@@ -358,7 +374,7 @@ def _check_locked(secs, path, d, timeout, verbose):
                   d, timeout, env)
         if clean is not None:
             run([REF, "-n", clean_file], d, timeout, env)
-        got = run([BIN] + ini + ["--run", test_file] + args, d, timeout, env)
+        got = run([BIN] + ini + ["--run", test_file] + args, d, timeout, bin_env)
         if clean is not None:
             run([REF, "-n", clean_file], d, timeout, env)
     finally:
@@ -573,9 +589,14 @@ def main(argv):
                     help="per-test timeout in seconds (default %(default)s)")
     ap.add_argument("-v", action="store_true", help="show each failure's first diff")
     ap.add_argument("-o", help="write failing test paths here")
+    ap.add_argument("-p", metavar="PHP_RS_PATH",
+                    help="TEST_PHP_EXECUTABLE for support files that locate "
+                         "siblings of the interpreter (FPM's tester.inc)")
     ap.add_argument("--self-test", action="store_true",
                     help="check the EXPECTF translation; needs no php-src")
     a = ap.parse_args(argv)
+    global BIN_INTERPRETER
+    BIN_INTERPRETER = a.p
     if a.self_test:
         self_test()
         return 0

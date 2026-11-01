@@ -257,6 +257,24 @@ pub struct ObBuffer {
 /// What the `cli-server` SAPI knows about the request it is serving. Filled in
 /// by `php-cli` before `run_main`, read by `$_SERVER` registration, `$_GET`/
 /// `$_POST`/`$_COOKIE` parsing and `php://input`.
+/// The worker's stderr pipe to FPM's master, plus zlog's external-logger
+/// buffer (`FCGI_STDERR`).
+///
+/// `stderr` collects what the child wrote to stdout/stderr; the master's pipe
+/// reader turns it into log lines when `catch_workers_output` is on.
+/// `external` collects what zlog's external logger forwards straight to the
+/// client, which is how `error_log()` reaches `FCGI_STDERR` under FPM. `fd` is
+/// the client connection and `log_limit` bounds each forwarded message.
+#[derive(Clone, Debug, Default)]
+pub struct FpmPipe {
+    pub fd: i32,
+    pub log_limit: usize,
+    pub stderr: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+    pub external: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+    /// `fastcgi_finish_request` asked for `fpm_stdio_flush_child`'s marker
+    pub flush: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
 #[derive(Default, Clone)]
 pub struct ServerRequest {
     /// `sapi_cli_server_register_variables`'s `$_SERVER` entries, in order
@@ -289,6 +307,9 @@ pub struct Vm {
     pub constant_order: Vec<ZStr>,
     /// evaluating a builtin class's constant AST: constant fetches are silent
     pub const_eval_silent: bool,
+    /// constants whose deprecation is being reported: the message's own
+    /// fetch of that constant must not report it again
+    pub deprecating: Vec<ZStr>,
     /// `EG(filename_override)`/`EG(lineno_override)` while a class constant or
     /// property default is evaluated (zend_ast.c:569): exceptions raised there
     /// report the declaring file and the AST's own line
@@ -307,6 +328,16 @@ pub struct Vm {
     pub out: std::io::BufWriter<output::Out>,
     /// bytes written to the real stdout so far
     pub headers_sent: bool,
+    /// `fastcgi_finish_request()` ran: the response is over, and this is the
+    /// body it sent
+    pub sapi_finished: bool,
+    pub sapi_finished_output: Option<Vec<u8>>,
+    /// `fpm_get_status()`'s pool counters, filled by the FPM worker
+    pub fpm_status: Option<Vec<(String, Zval)>>,
+    /// The FastCGI request whose child stderr is a pipe: FPM's worker writes
+    /// its stdout/stderr there (the master turns it into log lines), instead
+    /// of the process stderr a CLI build uses.
+    pub fpm_pipe: Option<FpmPipe>,
     /// `OG(flags) & PHP_OUTPUT_ACTIVATED`: module-startup writes go straight to
     /// stdout without sending headers, so they do not set `headers_sent`
     pub output_activated: bool,
@@ -340,10 +371,16 @@ pub struct Vm {
     pub error_reporting: i64,
     /// stack of (handler, mask)
     pub error_handlers: Vec<(Zval, i64)>,
+    /// `EG(user_exception_handler)`: the handler in force, Undef when none
+    pub exception_handler: Zval,
+    /// `EG(user_exception_handlers)`: the handlers `set_exception_handler`
+    /// saved, newest last (an Undef entry is a saved "no handler")
     pub exception_handlers: Vec<Zval>,
     pub in_error_handler: u32,
     /// the next user call is `set_exception_handler`'s (a top-level frame)
     pub exc_handler_call: bool,
+    /// `EG(exception_string_param_max_len)`: trace arguments truncate here
+    pub exception_param_max_len: i64,
     pub included: HashSet<ZStr>,
     pub included_order: Vec<ZStr>,
     pub ini: HashMap<ZStr, ZStr>,
@@ -397,6 +434,9 @@ pub struct Vm {
     /// lowercase builtin function name -> handler
     pub builtin_fns: HashMap<&'static [u8], crate::func::BuiltinFn>,
     pub cwd: ZStr,
+    /// `PG(open_basedir)` as the checks see it: the expanded form
+    /// `OnUpdateBaseDir` stored, or None when the ini entry is authoritative
+    pub open_basedir_expanded: Option<ZStr>,
     pub argv: Vec<ZStr>,
     /// set_include_path
     pub include_path: ZStr,
@@ -405,6 +445,10 @@ pub struct Vm {
     /// `EG(stack_limit)`: address below which the stack counts as exhausted
     pub stack_limit: usize,
     pub assertions: i64,
+    /// `BG(page_*)`: the main script's stat, computed once by php_statpage
+    pub page_stat: Option<crate::builtins::fs::PageStat>,
+    /// `BG(realpath_cache)`: the requested paths realpath() resolved, in order
+    pub realpath_cache: Vec<Vec<u8>>,
     /// cached closures for first-class callables of builtin functions
     pub rand: crate::builtins::random::RandState,
     pub ext: crate::builtins::ExtState,
@@ -483,6 +527,7 @@ impl Vm {
             constants: HashMap::new(),
             constant_order: Vec::new(),
             const_eval_silent: false,
+            deprecating: Vec::new(),
             const_expr_loc: None,
             exception: None,
             exiting: false,
@@ -493,6 +538,10 @@ impl Vm {
             ob_produced_output: false,
             out: std::io::BufWriter::with_capacity(1 << 16, output::Out::Stdout(std::io::stdout())),
             headers_sent: false,
+            sapi_finished: false,
+            sapi_finished_output: None,
+            fpm_status: None,
+            fpm_pipe: None,
             output_activated: false,
             headers: Vec::new(),
             response_code: 0,
@@ -509,9 +558,11 @@ impl Vm {
             server_request: None,
             error_reporting: E::ALL,
             error_handlers: Vec::new(),
+            exception_handler: Zval::Undef,
             exception_handlers: Vec::new(),
             in_error_handler: 0,
             exc_handler_call: false,
+            exception_param_max_len: 15,
             included: HashSet::new(),
             included_order: Vec::new(),
             ini: HashMap::new(),
@@ -539,11 +590,14 @@ impl Vm {
             hook_ref_last: None,
             builtin_fns: HashMap::new(),
             cwd: ZStr::empty(),
+            open_basedir_expanded: None,
             argv: Vec::new(),
             include_path: ZStr::from(".:/usr/share/php"),
             depth: 0,
             stack_limit: 0,
             assertions: 1,
+            page_stat: None,
+            realpath_cache: Vec::new(),
             rand: Default::default(),
             ext: Default::default(),
             halt_offsets: HashMap::new(),
@@ -646,7 +700,11 @@ impl Vm {
             i += 1;
             self.call_autoloader(&l, name);
             if self.exception.is_some() {
-                break;
+                // spl_perform_autoload returns NULL as soon as a loader throws,
+                // even if that loader went on to declare the class: the fetch
+                // fails with the loader's exception still pending
+                self.autoloading.remove(&lc);
+                return None;
             }
             if let Some(c) = self.classes.get(&lc) {
                 let c = c.clone();
@@ -684,27 +742,34 @@ impl Vm {
                 })
             })
             .cloned();
-        let (since, message, user) = match &entry {
+        // the message may read this very constant: Zend builds the suffix once,
+        // so a re-entrant report of the same constant is skipped
+        let id = ZStr::from_slice(name);
+        if self.deprecating.contains(&id) {
+            return;
+        }
+        let marker = ZStr::from_slice(id.as_bytes());
+        self.deprecating.push(marker);
+        let suffix: Option<(String, String, bool)> = match &entry {
             // stub constants are registered eagerly, so their attributes come
             // from the stub table rather than the entry
-            Some(c) => match crate::vm::classes::deprecation_suffix(&c.attrs) {
-                Some((since, message)) => (since, message, !c.internal),
+            Some(c) => match crate::vm::classes::deprecation_suffix(self, &c.attrs, None) {
+                Some((since, message)) => Some((since, message, !c.internal)),
                 // the extension registered the constant without its
                 // #[Deprecated] attribute; the stub table still has it
-                None => {
-                    let Some((since, message)) = crate::builtins::stubs::deprecated_const(name)
-                    else {
-                        return;
-                    };
-                    (since.to_string(), message.to_string(), false)
-                }
+                None => crate::builtins::stubs::deprecated_const(name)
+                    .map(|(since, message)| (since.to_string(), message.to_string(), false)),
             },
-            None => {
-                let Some((since, message)) = crate::builtins::stubs::deprecated_const(name) else {
-                    return;
-                };
-                (since.to_string(), message.to_string(), false)
-            }
+            None => crate::builtins::stubs::deprecated_const(name)
+                .map(|(since, message)| (since.to_string(), message.to_string(), false)),
+        };
+        self.deprecating.pop();
+        // the Deprecated constructor threw while the suffix was built
+        if self.exception.is_some() {
+            return;
+        }
+        let Some((since, message, user)) = suffix else {
+            return;
         };
         let mut msg = b"Constant ".to_vec();
         msg.extend_from_slice(name);
@@ -1119,6 +1184,9 @@ impl Vm {
         want_retval: bool,
         direct: bool,
     ) -> Option<Zval> {
+        // libxml I/O callbacks (XMLWriter's stream output) need the VM while a
+        // native object is freed mid-script, when no builtin guard is active.
+        let _vm_guard = crate::builtins::xmlrw::VmGuard::enter(self);
         // a second script in the same request (the cli-server router followed
         // by its target): the finished router frame leaves its symbol table
         // behind, and the target attaches to it by name
@@ -1585,6 +1653,8 @@ impl Vm {
 
     /// Request shutdown: shutdown functions, destructors, output flush.
     pub fn shutdown(&mut self) {
+        // destructors here free native objects (XMLWriter flushes its stream)
+        let _vm_guard = crate::builtins::xmlrw::VmGuard::enter(self);
         let fatal = self.bailout;
         self.bailout = false;
         self.exiting = false;
@@ -1675,10 +1745,13 @@ impl Vm {
             return;
         }
         self.ticks_count = 0;
+        // `zend_fiber_switch_block()`: a tick handler may not switch fibers
+        self.ext.fiber_switch_blocking += 1;
         // pcntl's RINIT registers its dispatcher with php_add_tick_function, so
         // it runs before any register_tick_function callback
         crate::builtins::pcntl::tick(self);
         if self.exception.is_some() || self.exiting || self.bailout {
+            self.ext.fiber_switch_blocking -= 1;
             return;
         }
         let mut i = 0;
@@ -1694,11 +1767,13 @@ impl Vm {
                     t.2 = false;
                 }
                 if self.exception.is_some() || self.exiting || self.bailout {
+                    self.ext.fiber_switch_blocking -= 1;
                     return;
                 }
             }
             i += 1;
         }
+        self.ext.fiber_switch_blocking -= 1;
     }
 
     /// `shutdown_destructors` + `zend_objects_store_call_destructors`.
@@ -1777,6 +1852,18 @@ impl Vm {
             }
         }
         crate::object::set_no_dtors(true);
+    }
+
+    /// `zend_object_make_lazy`'s "reset an object" destructor call
+    /// (`obj->handlers->dtor_obj(obj)`), which also covers native handlers.
+    pub fn call_destructor_now(&mut self, o: &ZObj) {
+        if o.flags() & crate::object::oflags::NATIVE_DTOR != 0 {
+            self.native_dtor(o);
+        } else if crate::builtins::spl_directory::is_fs(o) {
+            crate::builtins::spl_directory::destroy_object(self, o);
+        } else if let Some(d) = o.ce().magic.dtor.clone() {
+            self.call_destructor(o, &d);
+        }
     }
 
     /// Run queued destructors (objects whose last reference went away).

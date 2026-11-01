@@ -20,6 +20,16 @@ use crate::vm::{Call, Frame, Vm, fflags};
 use crate::zval::Zval;
 
 const FIBER_STACK_SIZE: usize = 8 << 20;
+/// Zend's `zend_get_page_size()` on this platform, and its
+/// `ZEND_FIBER_GUARD_PAGES`.
+const PAGE_SIZE: usize = 4096;
+/// `EG(vm_stack_page_size)`: the VM stack grows a page at a time, and Zend
+/// charges one of those to the fiber's guard region as well.
+const VM_STACK_PAGE_SIZE: usize = 7 * PAGE_SIZE;
+/// A stack that only just passes Zend's minimum cannot hold our deeper Rust
+/// frames; the VM's own overflow check reports the overflow, not the guard
+/// page.
+const FIBER_STACK_MIN: usize = 256 << 10;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Status {
@@ -115,6 +125,15 @@ fn status(o: &ZObj) -> Status {
 fn fiber_error(vm: &mut Vm, msg: &str) -> Zval {
     vm.throw_error("FiberError", msg);
     Zval::Null
+}
+
+/// `zend_fiber_switch_blocked()`: inside a tick or signal handler.
+fn switch_blocked(vm: &mut Vm) -> bool {
+    if vm.ext.fiber_switch_blocking > 0 {
+        fiber_error(vm, "Cannot switch fibers in current execution context");
+        return true;
+    }
+    false
 }
 
 fn construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -223,6 +242,9 @@ fn start(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = this_fiber(vm) else {
         return Zval::Null;
     };
+    if switch_blocked(vm) {
+        return Zval::Null;
+    }
     if status(&o) != Status::Init {
         return fiber_error(vm, "Cannot start a fiber that has already been started");
     }
@@ -230,7 +252,20 @@ fn start(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return fiber_error(vm, "Cannot start a fiber that has already been started");
     };
     let args: Vec<Zval> = args.iter().cloned().collect();
-    let stack = match DefaultStack::new(FIBER_STACK_SIZE) {
+    // zend_fiber_stack_allocate (zend_fibers.c:207): a guard page plus the VM
+    // stack page size at minimum. The stack runs Rust frames, so a stack that
+    // passes Zend's check still keeps our own floor (`FIBER_STACK_MIN`).
+    let min = PAGE_SIZE + VM_STACK_PAGE_SIZE;
+    let wanted = vm.ext.fiber_stack_size.unwrap_or(FIBER_STACK_SIZE);
+    if wanted < min {
+        vm.throw_error(
+            "Exception",
+            format!("Fiber stack size is too small, it needs to be at least {min} bytes"),
+        );
+        return Zval::Null;
+    }
+    let size = wanted.max(FIBER_STACK_MIN);
+    let stack = match DefaultStack::new(size) {
         Ok(s) => s,
         Err(e) => {
             vm.throw_error(
@@ -254,7 +289,7 @@ fn start(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             let fiber = || weak.upgrade().map(ZObj::from_rc);
             // EG(stack_limit) counts from this stack now (zend_fibers.c:604);
             // this closure runs at the top of it
-            vm.stack_limit = crate::vm::fiber_stack_limit(FIBER_STACK_SIZE);
+            vm.stack_limit = crate::vm::fiber_stack_limit(size);
             if let Some(f) = fiber() {
                 with_fiber(&f, |f| f.yielder = yielder as *const _);
             }
@@ -297,6 +332,11 @@ fn start(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     );
     with_fiber(&o, |f| f.co = Some(co));
     o.set_flag(oflags::NATIVE_DTOR);
+    // The fiber's frames live on its own stack, outside every GC-visible
+    // zval, so the fiber itself must be a possible root: it is the only
+    // holder its suspended frames can reach (zend_fiber_object_gc). From here
+    // on it can reference itself (`$f = Fiber::getCurrent()`).
+    crate::vm::gc::possible_root(&o.rc());
     switch_into(
         vm,
         &o,
@@ -313,6 +353,9 @@ fn suspend(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     if with_fiber(&o, |f| f.destroyed).unwrap_or(false) {
         return fiber_error(vm, "Cannot suspend in a force-closed fiber");
+    }
+    if switch_blocked(vm) {
+        return Zval::Null;
     }
     let y = with_fiber(&o, |f| f.yielder).unwrap_or(std::ptr::null());
     if y.is_null() {
@@ -341,6 +384,9 @@ fn resume(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if status(&o) != Status::Suspended {
         return fiber_error(vm, "Cannot resume a fiber that is not suspended");
     }
+    if switch_blocked(vm) {
+        return Zval::Null;
+    }
     switch_into(
         vm,
         &o,
@@ -357,6 +403,9 @@ fn throw(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     if status(&o) != Status::Suspended {
         return fiber_error(vm, "Cannot resume a fiber that is not suspended");
+    }
+    if switch_blocked(vm) {
+        return Zval::Null;
     }
     switch_into(
         vm,
@@ -484,6 +533,41 @@ pub static FIBER_ERROR: BuiltinClass =
 /// frames (`fiber->stack_bottom`, i.e. everything above the resumer).
 pub fn fiber_status(o: &ZObj) -> Status {
     status(o)
+}
+
+/// The zvals a suspended fiber holds reachable only through its own stack
+/// (`zend_fiber_object_gc`): its frames, the pending callable and the result.
+pub fn gc_values(d: &FiberData, f: &mut dyn FnMut(&Zval, Option<&ZObj>)) {
+    f(&d.callable, None);
+    f(&d.result, None);
+    let frames = d.saved_frames.iter().chain(d.caller_frames.iter());
+    for fr in frames {
+        for v in fr.slots.iter().chain(fr.args.iter()) {
+            f(v, None);
+        }
+        if let Some(t) = &fr.this {
+            f(&Zval::Null, Some(t));
+        }
+        if let Some(c) = &fr.closure {
+            f(&Zval::Null, Some(c));
+        }
+        for c in &fr.calls {
+            if let Some(t) = &c.this {
+                f(&Zval::Null, Some(t));
+            }
+            if let Some(cl) = &c.closure {
+                f(&Zval::Null, Some(cl));
+            }
+            for v in &c.args {
+                f(v, None);
+            }
+        }
+        if let Some(s) = &fr.sym {
+            for (_, v) in s.iter() {
+                f(v, None);
+            }
+        }
+    }
 }
 
 pub fn fiber_callable(o: &ZObj) -> Zval {

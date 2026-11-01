@@ -318,7 +318,7 @@ fn php_escapeshellarg(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     escape_shell_arg(vm, &b)
 }
 
-fn php_escapeshellcmd(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn php_escapeshellcmd(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let b = vm.zval_to_bytes_silent(&arg(args, 0));
     if b.contains(&0) {
         vm.arg_value_error(1, "must not contain any null bytes");

@@ -22,6 +22,7 @@ time. Read this before starting a task.
 |---|---|
 | `tests/run.sh` | every `tests/cases/**/*.php` through php-rs and `$REF_PHP -n`; merged output must match. `REF_PHP=/opt/homebrew/bin/php tests/run.sh` |
 | `scripts/phpt.py` | **the PHPT runner.** `-j N`, `-t SECONDS`, `-v`, `-o failures.txt`, `--self-test`. Parses every section, honors `--EXTENSIONS--`/`--SKIPIF--`/`--ENV--`/`--INI--`/`--CLEAN--`, translates `--EXPECTF--` exactly as `run-tests.php` does. Prints `passed N, failed M, skipped K, stale S`. `REF_PHP=/opt/homebrew/bin/php python3 -I scripts/phpt.py -j 16 DIR...` |
+| `scripts/phpt_suites.py` | same `check()` over a whole corpus, but records **every** verdict to a TSV and aggregates a per-suite table (`--table`). Use it to refresh TODO.md's baseline; `-o` on `phpt.py` only keeps failures. |
 | `tests/run_phpt.sh` | older PHPT shell runner; no `--EXTENSIONS--`, no stale verdict, fixed `/tmp` paths. Superseded by `scripts/phpt.py`. |
 | `scripts/diff_phpt.py` | older Python PHPT runner. Still correct for a single test (`-v path/to/x.phpt`), but it skips every `--EXTENSIONS--` test and has no stale verdict. Prefer `phpt.py`. |
 | `scripts/check_expect.sh` | one file at a time: does the reference agree with the test's own `--EXPECT--`? `phpt.py`'s `stale` verdict does this for every test. |
@@ -54,6 +55,15 @@ actually ~400 passing). `scripts/phpt.py` is safe here — it uses no fixed temp
 paths, writes atomically, and locks each test while it runs. Verified: two
 concurrent runs of mbstring+iconv report identical counts.
 
+**`sapi/fpm/tests` must run with `-j 1`.** Those tests start real `php-fpm`
+processes, and two of them at once fight over the same pool: with `-j 2`
+`bug74083-concurrent-reload` left a master and a pool process behind plus a
+`.pid` in the source tree, and the run never printed a summary. Serially the
+same suite reports 72 passed / 42 failed / 23 skipped / 13 stale and leaves
+nothing behind. Point the harness at a rig where `tester.inc` can find the
+binary — `bin/php-rs` and `sbin/php-fpm` symlinked from `target/release`, with
+`-p <rig>/bin/php-rs` — and afterwards check `pgrep -f php-fpm` for strays.
+
 Counts from different runners are **not comparable**. `phpt.py`, the older
 `diff_phpt.py`/`run_phpt.sh`, and php-src's own `run-tests.php` disagree because
 they treat `--EXTENSIONS--`, `--SKIPIF--` and section support differently (e.g.
@@ -78,6 +88,13 @@ that wrote it.
 
 **Trusting a reported test count.** Re-measure on master after merging. Agents
 have reported "67 passed" for a suite that measures 63 on the same tree.
+
+**Running several agents' suites at once.** A release build plus a test suite per
+agent saturates the machine: load reached 156 and the host became unusable
+twice. Keep one heavy command per agent, never a suite in parallel with a
+release build, and lower `-j` when more than one agent is active. A command that
+is slow under that load is not a hang — killing and relaunching it only adds
+another competing process.
 
 **Assuming the bottleneck is where the profile points.** A "frameless builtins"
 effort cut 23% off builtin calls — real, but the actual gap is that the

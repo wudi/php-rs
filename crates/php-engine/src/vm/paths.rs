@@ -138,10 +138,21 @@ impl Vm {
         let n = path.segs.len();
         for (i, seg) in path.segs.into_iter().enumerate() {
             let last = i + 1 == n;
+            // Zend frees an IS_VAR temporary as soon as the next fetch consumed
+            // it (FREE_OP1), not at the end of the whole chain. The difference
+            // is visible in SimpleXML's object handles: a view kept alive until
+            // the end of the path gives back its store slot in the opposite
+            // order. `Loc::Temp` is the only value here that the next step can
+            // stop needing, and a `Ptr` result may point inside it.
+            let was_temp = matches!(loc, Loc::Temp(_));
+            let mark = keep.len();
             loc = match seg {
                 Seg::Dim(k) => self.step_dim(loc, k, mode, &mut keep, last),
                 Seg::Obj(name) => self.step_obj(fi, loc, name, mode, &mut keep),
             };
+            if was_temp && !matches!(loc, Loc::Ptr(_)) {
+                drop(keep.drain(mark..).collect::<Vec<_>>());
+            }
             match loc {
                 Loc::Err | Loc::Stop => break,
                 _ => {}
@@ -688,7 +699,21 @@ impl Vm {
                 let loc = std::mem::replace(&mut w.loc, Loc::Stop);
                 let loc = match seg {
                     Seg::Dim(k) => self.step_dim_noref(loc, k, &mut w.keep),
-                    Seg::Obj(name) => self.step_obj_ref_target(fi, loc, &name, mode, &mut w.keep),
+                    Seg::Obj(name) => {
+                        // an `$a->p =& $r` target holds the property in the
+                        // path alone, so property_slot_for_ref's refusal never
+                        // runs; the assign stores into a value, not a slot
+                        let loc2 = self.step_obj_ref_target(fi, loc, &name, mode, &mut w.keep);
+                        if mode == FetchMode::RefAssign
+                            && self.exception.is_none()
+                            && !matches!(loc2, Loc::Ptr(_) | Loc::Err)
+                        {
+                            self.plain_error("Cannot assign by reference to overloaded object");
+                            Loc::Err
+                        } else {
+                            loc2
+                        }
+                    }
                 };
                 w.loc = loc;
                 w
@@ -834,13 +859,6 @@ impl Vm {
                     ));
                     return None;
                 }
-                // a `&get` hook already handed back its reference: bind to it
-                // rather than to the slot the pointer came from
-                if let Zval::Ref(existing) = unsafe { &*p }
-                    && existing.0.val.as_ptr() == p
-                {
-                    return Some(existing.clone());
-                }
                 let r = super::make_ref(unsafe { &mut *p });
                 if let Some(info) = info
                     && info.ty.is_some()
@@ -852,8 +870,7 @@ impl Vm {
             }
             // a `&get` hook already produced the reference: use it as-is
             Loc::Temp(Zval::Ref(r)) => Some(r),
-            // the hook's reference, recovered from the read_property call
-            Loc::Temp(v) => Some(self.hook_ref_last.take().unwrap_or_else(|| ZRef::new(v))),
+            Loc::Temp(v) => Some(ZRef::new(v)),
             Loc::Stop => Some(ZRef::new(Zval::Null)),
             Loc::Err => None,
         }

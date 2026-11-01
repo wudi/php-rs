@@ -111,6 +111,10 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::sockext::ADDRESS_INFO,
     &super::curl::CURL_HANDLE,
     &super::curl::CURL_MULTI_HANDLE,
+    &super::curl::CURL_SHARE_HANDLE,
+    &super::curl::CURL_SHARE_PERSISTENT_HANDLE,
+    &super::curl::CURLFILE,
+    &super::curl::CURLSTRINGFILE,
     &super::fs::DIRECTORY,
     &super::filters::PHP_USER_FILTER,
     &super::filters::STREAM_BUCKET,
@@ -120,6 +124,10 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::gmp::GMP,
     &super::session::SESSION_HANDLER,
     &super::zip::ZIP_ARCHIVE,
+    &super::ftp::CONNECTION,
+    &super::phar::objects::PHAR,
+    &super::phar::objects::PHAR_DATA,
+    &super::phar::objects::PHAR_FILE_INFO,
     &super::xml::XML_PARSER,
     &super::uri::RFC3986_URI,
     &super::uri::WHATWG_URL_CLASS,
@@ -135,12 +143,74 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::pdo_mysql::PDO_MYSQL,
     &super::pdo_dblib::PDO_DBLIB,
     &super::pdo_pgsql::PDO_PGSQL,
+    &super::mysqli::MYSQLI,
+    &super::mysqli::MYSQLI_RESULT,
+    &super::mysqli::MYSQLI_STMT,
+    &super::mysqli::MYSQLI_DRIVER,
+    &super::mysqli::MYSQLI_WARNING,
+    &super::mysqli::MYSQLI_SQL_EXCEPTION,
     &super::openssl::PKEY_CLASS,
     &super::openssl::CERT_CLASS,
     &super::openssl::CSR_CLASS,
     &super::fileinfo::FINFO,
     &super::gd::GD_IMAGE,
     &super::gd::GD_FONT,
+    &super::tokenizer::PHP_TOKEN,
+    &super::pgsql::PG_SQL_CONNECTION,
+    &super::pgsql::PG_SQL_RESULT,
+    &super::pgsql::PG_SQL_LOB,
+    &super::dom::registry::DOM_NODE,
+    &super::dom::registry::DOM_DOCUMENT,
+    &super::dom::registry::DOM_ELEMENT,
+    &super::dom::registry::DOM_ATTR,
+    &super::dom::registry::DOM_TEXT,
+    &super::dom::registry::DOM_COMMENT,
+    &super::dom::registry::DOM_CDATA,
+    &super::dom::registry::DOM_CHARACTERDATA,
+    &super::dom::registry::DOM_FRAGMENT,
+    &super::dom::registry::DOM_DOCUMENT_TYPE,
+    &super::dom::registry::DOM_ENTITY,
+    &super::dom::registry::DOM_NOTATION,
+    &super::dom::registry::DOM_ENTITY_REF,
+    &super::dom::registry::DOM_PI,
+    &super::dom::registry::DOM_NAMESPACE_NODE,
+    &super::dom::registry::DOM_NODE_MODERN,
+    &super::dom::registry::DOM_DOCUMENT_MODERN,
+    &super::dom::registry::DOM_FRAGMENT_MODERN,
+    &super::dom::registry::DOM_CHARACTERDATA_MODERN,
+    &super::dom::registry::DOM_TEXT_MODERN,
+    &super::dom::registry::DOM_CDATA_MODERN,
+    &super::dom::registry::DOM_COMMENT_MODERN,
+    &super::dom::registry::DOM_PI_MODERN,
+    &super::dom::registry::DOM_ATTR_MODERN,
+    &super::dom::registry::DOM_DOCUMENT_TYPE_MODERN,
+    &super::dom::registry::DOM_ENTITY_MODERN,
+    &super::dom::registry::DOM_ENTITY_REF_MODERN,
+    &super::dom::registry::DOM_NOTATION_MODERN,
+    &super::dom::registry::DOM_NODELIST,
+    &super::dom::registry::DOM_NAMEDNODEMAP,
+    &super::dom::registry::DOM_XPATH,
+    &super::dom::registry::DOM_IMPLEMENTATION,
+    &super::dom::registry::DOM_XML_DOCUMENT,
+    &super::dom::registry::DOM_HTML_DOCUMENT,
+    &super::dom::registry::DOM_ELEMENT_MODERN,
+    &super::dom::registry::DOM_HTMLELEMENT,
+    &super::dom::registry::DOM_NODELIST_MODERN,
+    &super::dom::registry::DOM_NAMEDNODEMAP_MODERN,
+    &super::dom::registry::DOM_DTD_NAMEDNODEMAP,
+    &super::dom::registry::DOM_HTML_COLLECTION,
+    &super::dom::registry::DOM_TOKEN_LIST,
+    &super::dom::registry::DOM_NAMESPACE_INFO,
+    &super::dom::registry::DOM_IMPLEMENTATION_MODERN,
+    &super::dom::registry::DOM_XPATH_MODERN,
+    &super::simplexml::methods::SIMPLE_XML_ELEMENT,
+    &super::simplexml::methods::SIMPLE_XML_ITERATOR,
+    &super::xmlreader::XML_READER,
+    &super::xmlwriter::XML_WRITER,
+    &super::xsl::XSLT_PROCESSOR,
+    &super::ldap::CONNECTION,
+    &super::ldap::RESULT,
+    &super::ldap::RESULT_ENTRY,
 ];
 
 fn registry() -> &'static [&'static BuiltinClass] {
@@ -148,7 +218,12 @@ fn registry() -> &'static [&'static BuiltinClass] {
 }
 
 pub fn find_builtin(lc: &[u8]) -> Option<&'static BuiltinClass> {
-    registry().iter().copied().find(|b| b.name.as_bytes() == lc)
+    registry()
+        .iter()
+        .copied()
+        .find(|b| b.name.as_bytes() == lc)
+        // ext/intl keeps its own table (builtins/intl/classes.rs)
+        .or_else(|| super::intl::classes::find(lc))
 }
 
 pub fn is_builtin_class(lc: &[u8]) -> bool {
@@ -199,6 +274,38 @@ fn exposed_doc(d: &ZStr) -> bool {
     d.as_bytes()
         .windows(31)
         .any(|w| w == b"@genstubs-expose-comment-block")
+}
+
+/// The `Target::method` of a stub docblock's `@implementation-alias`.
+fn alias_target(doc: &ZStr) -> Option<ZStr> {
+    const TAG: &[u8] = b"@implementation-alias ";
+    let d = doc.as_bytes();
+    let i = d.windows(TAG.len()).position(|w| w == TAG)? + TAG.len();
+    let end = d[i..]
+        .iter()
+        .position(|&c| c == b'\n' || c == b' ')
+        .map(|e| i + e)
+        .unwrap_or(d.len());
+    let target = &d[i..end];
+    let method = target.rsplit(|&c| c == b':').next()?;
+    Some(ZStr::from_slice(method).to_ascii_lowercase())
+}
+
+/// The handler a method name maps to: this class's table, then the class its
+/// stub aliases point at.
+fn resolve_handler(lc: &[u8], builtin: Option<&'static BuiltinClass>) -> Option<BuiltinFn> {
+    if let Some(b) = builtin
+        && let Some((_, h)) = b.methods.iter().find(|(n, _)| n.as_bytes() == lc)
+    {
+        return Some(*h);
+    }
+    // an alias onto another dom / reflection class: look that class's table up
+    for b in registry() {
+        if let Some((_, h)) = b.methods.iter().find(|(n, _)| n.as_bytes() == lc) {
+            return Some(*h);
+        }
+    }
+    None
 }
 
 /// Compile and declare a builtin class from its stub.
@@ -262,15 +369,23 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
             }
             if !matches!(f.body, crate::func::FuncBody::None) {
                 let lcm = f.name.to_ascii_lowercase();
-                let h: BuiltinFn = builtin
-                    .and_then(|b| {
-                        b.methods
-                            .iter()
-                            .find(|(n, _)| n.as_bytes() == lcm.as_bytes())
-                            .map(|(_, h)| *h)
-                    })
-                    .unwrap_or(not_implemented);
+                // `@implementation-alias Target::method`: the stub declares the
+                // method under its own name but the body is the target's
+                let alias = f
+                    .doc
+                    .as_ref()
+                    .and_then(|d| alias_target(d))
+                    .unwrap_or_else(|| lcm.clone());
+                let h: BuiltinFn =
+                    resolve_handler(alias.as_bytes(), builtin).unwrap_or(not_implemented);
                 f.body = crate::func::FuncBody::Builtin(h);
+            }
+            // a variadic by-reference parameter is always ZPP's `*`/`+`
+            // packing, which does not warn about a literal
+            for p in &mut f.params {
+                if p.variadic && p.by_ref {
+                    p.prefer_ref = true;
+                }
             }
             f.line_start = 0;
             f.line_end = 0;
@@ -288,7 +403,7 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
         p.doc = p.doc.take().filter(|d| exposed_doc(d));
         // gen_stub marks @virtual properties with ZEND_ACC_VIRTUAL
         // (BcMath\Number's value/scale have no backing slot)
-        if crate::builtins::stubs::is_virtual_prop(lc, p.name.as_bytes()) {
+        if crate::builtins::stubs::is_virtual_prop(lc, &p.name.as_bytes().to_ascii_lowercase()) {
             p.flags |= crate::func::acc::VIRTUAL;
         }
     }
@@ -324,11 +439,27 @@ pub fn get_method_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<Rc<crate::f
 }
 
 pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Option<Zval> {
+    // sxe_property_read
+    if let Some(v) = super::simplexml::properties::read_property(vm, o, _name, _is) {
+        return Some(v);
+    }
+    // dom_read_property: the dom_prop_handler tables
+    if let Some(v) = super::dom::registry::read_property(vm, o, _name) {
+        return Some(v);
+    }
     // pdo_row_read_property: PDORow columns live in the statement
     if let Some(v) = super::pdo::read_property(vm, o, _name, _is) {
         return Some(v);
     }
+    // mysqli's property handlers (mysqli_read_property); `$is` is BP_VAR_IS
+    if let Some(v) = super::mysqli::read_property(vm, o, _name, _is) {
+        return Some(v);
+    }
     if let Some(v) = super::bcmath::number_read_property(vm, o, _name, _is) {
+        return Some(v);
+    }
+    // xmlreader_read_property: the 14 virtual read handlers
+    if let Some(v) = super::xmlreader::read_property(vm, o, _name) {
         return Some(v);
     }
     if let Some(v) = super::zip::read_property(vm, o, _name) {
@@ -347,8 +478,32 @@ pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Opt
     None
 }
 
+/// `get_property_ptr_ptr` for handlers that hand back the location themselves
+/// (`None` = fall through to the default slot/dynamic lookup).
+pub(crate) fn property_location_hook(
+    vm: &mut Vm,
+    o: &ZObj,
+    name: &ZStr,
+    mode: crate::vm::paths::FetchMode,
+) -> Option<crate::vm::paths::Loc> {
+    if let Some(l) = super::simplexml::properties::property_location(vm, o, name, mode) {
+        return Some(l);
+    }
+    super::xsl::property_location(vm, o, name, mode)
+}
+
 /// `get_property_ptr_ptr`: `None` = the default slot/dynamic location.
 pub fn property_ptr_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
+    // sxe_property_get_adr is handled by `property_location_hook`
+    if super::simplexml::is_sxe(o) {
+        let _ = (vm, name);
+        return None;
+    }
+    // dom_get_property_ptr_ptr: a handler property has no ptr
+    if super::dom::registry::prop_ptr_has_no_slot(o, name) {
+        let _ = vm;
+        return None;
+    }
     super::datetime::period_write_error(vm, o, name);
     // php_zip_get_property_ptr_ptr: a handler property has no ptr, so a
     // compound/by-ref write reaches the read-only error before the typed slot
@@ -357,12 +512,28 @@ pub fn property_ptr_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
 }
 
 pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Option<Option<Zval>> {
+    // sxe_property_write
+    if let Some(r) = super::simplexml::properties::write_property(vm, o, _name, _v) {
+        return Some(r);
+    }
+    if let Some(r) = super::dom::registry::write_property(vm, o, _name, _v) {
+        return Some(r);
+    }
     // PDORow writes and PDOStatement::$queryString are both refused
     if let Some(r) = super::pdo::write_property(vm, o, _name, _v) {
         return Some(r);
     }
+    // mysqli: every handler property but mysqli_driver::$report_mode is
+    // read-only
+    if let Some(r) = super::mysqli::write_property(vm, o, _name, _v) {
+        return Some(r);
+    }
     if let Some(r) = super::bcmath::number_write_property(vm, o, _name, _v) {
         return Some(r);
+    }
+    // xmlreader_write_property: a virtual property is read-only
+    if super::xmlreader::write_property(vm, o, _name) {
+        return Some(None);
     }
     // php_zip_write_property: a handler property is read-only
     if super::zip::write_property(vm, o, _name) {
@@ -396,10 +567,24 @@ pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Op
 
 /// `spl_array_unset_property`: true when the store handled the unset.
 pub fn unset_property_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> bool {
+    // sxe_property_delete
+    if super::simplexml::properties::unset_property(vm, o, name) {
+        return true;
+    }
+    if super::dom::registry::unset_property(vm, o, name) {
+        return true;
+    }
+    if super::xsl::unset_property(vm, o, name) {
+        return true;
+    }
     if super::pdo::unset_property(vm, o, name) {
         return true;
     }
     if super::bcmath::number_unset_property(vm, o, name) {
+        return true;
+    }
+    // xmlreader_unset_property
+    if super::xmlreader::unset_property(vm, o, name) {
         return true;
     }
     if super::datetime::period_unset(vm, o, name) {
@@ -411,10 +596,17 @@ pub fn unset_property_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> bool {
 /// `has_property` with `ZEND_PROPERTY_EXISTS` (property_exists): true even for
 /// a null value.
 pub fn property_exists_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<bool> {
+    if let Some(r) = super::dom::registry::property_exists(o, name) {
+        return Some(r);
+    }
     if let Some(r) = super::pdo::property_exists(vm, o, name) {
         return Some(r);
     }
     if let Some(r) = super::bcmath::number_property_exists(vm, o, name) {
+        return Some(r);
+    }
+    // xmlreader_has_property with ZEND_PROPERTY_EXISTS
+    if let Some(r) = super::xmlreader::property_exists(vm, o, name) {
         return Some(r);
     }
     // php_zip_has_property: a handler property exists even when unreadable
@@ -432,10 +624,26 @@ pub fn property_exists_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<bool> 
 }
 
 pub fn isset_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _empty: bool) -> Option<bool> {
+    // sxe_property_exists
+    if let Some(r) = super::simplexml::properties::has_property(vm, o, _name, _empty) {
+        return Some(r);
+    }
+    if let Some(r) = super::dom::registry::has_property(vm, o, _name, _empty) {
+        return Some(r);
+    }
     if let Some(r) = super::pdo::isset_property(vm, o, _name, _empty) {
         return Some(r);
     }
+    // mysqli_object_has_property: a handler property exists even when its
+    // read fails (a closed link, an unfetched result)
+    if let Some(r) = super::mysqli::has_property(vm, o, _name, _empty) {
+        return Some(r);
+    }
     if let Some(r) = super::bcmath::number_isset_property(vm, o, _name, _empty) {
+        return Some(r);
+    }
+    // xmlreader_has_property with ISSET/NOT_EMPTY
+    if let Some(r) = super::xmlreader::has_property(vm, o, _name, _empty) {
         return Some(r);
     }
     if let Some(set) = super::zip::has_property(vm, o, _name, _empty) {
@@ -478,6 +686,12 @@ pub enum NumWant {
 
 pub fn object_cast_number(vm: &mut Vm, o: &ZObj, want: NumWant) -> Option<Zval> {
     let lc = o.ce().lcname.as_bytes();
+    // curl_cast_object: IS_LONG is the object handle
+    if want == NumWant::Long
+        && let Some(n) = super::curl::cast_object(o)
+    {
+        return Some(Zval::Long(n));
+    }
     if lc == b"gmp" {
         let g = match want {
             NumWant::Long => super::gmp::CastWant::Long,
@@ -490,6 +704,10 @@ pub fn object_cast_number(vm: &mut Vm, o: &ZObj, want: NumWant) -> Option<Zval> 
     // bcmath_number_cast_object: _IS_BOOL succeeds, otherwise std tostring
     if lc == b"bcmath\\number" && want == NumWant::Bool {
         return Some(Zval::Bool(super::bcmath::number_cast_bool(o)));
+    }
+    // sxe_object_cast_ex: the whole node set's text
+    if super::simplexml::is_sxe(o) {
+        return super::simplexml::properties::cast_number(vm, o, want);
     }
     let _ = vm;
     None
@@ -504,10 +722,21 @@ pub fn object_bool_cast(o: &ZObj) -> bool {
     if lc == b"bcmath\\number" {
         return super::bcmath::number_cast_bool(o);
     }
+    if super::simplexml::is_sxe(o) {
+        return super::simplexml::properties::cast_bool(o);
+    }
     true
 }
 
-pub fn object_do_operation_number(_vm: &mut Vm, _o: &ZObj) -> Option<Num> {
+pub fn object_do_operation_number(vm: &mut Vm, o: &ZObj) -> Option<Num> {
+    // `zendi_try_convert_scalar_to_number`: cast_object(_IS_NUMBER) decides.
+    if super::simplexml::is_sxe(o) {
+        return match super::simplexml::properties::cast_number(vm, o, NumWant::Number) {
+            Some(Zval::Long(l)) => Some(Num::Long(l)),
+            Some(Zval::Double(d)) => Some(Num::Double(d)),
+            _ => None,
+        };
+    }
     // gmp has no do_operation_number path: only the full operator hook
     None
 }
@@ -546,6 +775,18 @@ pub fn object_compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
     }
     if let Some(r) = super::datetime::compare(vm, a, b) {
         return Some(r);
+    }
+    if let Some(r) = super::intl::timezone::compare(vm, a, b) {
+        return Some(r);
+    }
+    if let (Zval::Obj(x), Zval::Obj(y)) = (a, b) {
+        if let Some(r) = super::simplexml::properties::compare(x, y) {
+            return Some(r);
+        }
+        // BreakIterator objects compare by text, not by (absent) properties
+        if let Some(r) = super::intl::breakiter::compare(x, y) {
+            return Some(r);
+        }
     }
     // closures compare by identity only; enums are uncomparable unless identical
     match (a, b) {
@@ -610,6 +851,15 @@ pub fn c_unserialize(vm: &mut Vm, o: &ZObj, buf: &[u8]) -> Option<bool> {
 }
 
 pub fn object_cast_string(_vm: &mut Vm, _o: &ZObj) -> Option<Option<ZStr>> {
+    // sxe_object_cast: `zend_std_cast_object_tostring` first, so a subclass's
+    // own `__toString` wins over the element text
+    if super::simplexml::is_sxe(_o) {
+        if _o.ce().magic.tostring.as_ref().is_some_and(|f| f.is_user()) {
+            return None;
+        }
+        return super::simplexml::properties::cast_string(_vm, _o)
+            .map(|b| Some(ZStr::from_slice(&b)));
+    }
     // gmp_cast_object(IS_STRING): the decimal value
     if _o.ce().lcname.as_bytes() == b"gmp" {
         return super::gmp::cast_object(_o, super::gmp::CastWant::String).map(|v| match v {
@@ -621,28 +871,33 @@ pub fn object_cast_string(_vm: &mut Vm, _o: &ZObj) -> Option<Option<ZStr>> {
 }
 
 pub fn has_string_cast(o: &ZObj) -> bool {
-    o.ce().lcname.as_bytes() == b"gmp"
+    let lc = o.ce().lcname.as_bytes();
+    lc == b"gmp" || lc == b"simplexmlelement" || lc == b"simplexmliterator"
 }
 
 pub fn object_properties_hook(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<ZArray> {
-    // a handler class (SimpleXML, DOM, ...) has its own `get_properties`;
-    // zend_std_get_properties_for only diverts the standard handler
-    let r = object_properties_hook_inner(vm, o, for_debug);
-    if r.is_none() && super::classes::hooked_props(o) {
-        // `zend_hooked_object_build_properties` walks the property info;
-        // DEBUG reads the backing slots, JSON reads each entry through
-        // read_property and so runs the get hook
-        let purpose = if for_debug {
-            crate::vm::objects::HookedProps::Debug
-        } else {
-            crate::vm::objects::HookedProps::Json
-        };
-        return Some(vm.hooked_object_props(o, purpose));
+    // zend_lazy_object_debug_info: an initialized proxy reports ["instance"]
+    if for_debug && o.flags() & crate::object::oflags::LAZY_PROXY != 0 {
+        return super::lazy::proxy_debug_info(o);
     }
-    r
-}
-
-fn object_properties_hook_inner(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<ZArray> {
+    if for_debug && let Some(a) = super::intl::debug_props(o) {
+        return Some(a);
+    }
+    // sxe_get_properties / sxe_get_debug_info
+    if super::simplexml::is_sxe(o) {
+        return super::simplexml::properties::properties_for(vm, o);
+    }
+    // xmlreader_get_debug_info: std properties plus the readable virtual ones
+    if for_debug && let Some(a) = super::xmlreader::debug_props(vm, o) {
+        return Some(a);
+    }
+    if for_debug && let Some(v) = super::dom::registry::debug_props(vm, o) {
+        let mut a = ZArray::new();
+        for (k, val, _) in v {
+            a.set(k, val);
+        }
+        return Some(a);
+    }
     if super::classobj::is_weakmap(o) && for_debug {
         // zend_weakmap_get_properties_for: ["key" => obj, "value" => val] pairs
         return Some(super::classobj::debug_props(o));
@@ -656,6 +911,9 @@ fn object_properties_hook_inner(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Optio
         return super::gmp::debug_info(o, props);
     }
     if let Some(a) = super::pdo::object_properties(vm, o, for_debug) {
+        return Some(a);
+    }
+    if let Some(a) = super::mysqli::object_properties(vm, o) {
         return Some(a);
     }
     if let Some(a) = super::bcmath::number_properties(vm, o, for_debug) {
@@ -683,6 +941,17 @@ fn object_properties_hook_inner(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Optio
         // the backing store. var_dump uses get_debug_info instead (var.rs).
         return Some(super::spl_array::store_symtable(o));
     }
+    // `zend_hooked_object_build_properties`: a class with hooked properties
+    // builds its table from the property info (DEBUG reads the backing slots,
+    // JSON reads each entry through read_property and so runs the get hook)
+    if hooked_props(o) {
+        let purpose = if for_debug {
+            crate::vm::objects::HookedProps::Debug
+        } else {
+            crate::vm::objects::HookedProps::Json
+        };
+        return Some(vm.hooked_object_props(o, purpose));
+    }
     None
 }
 
@@ -708,7 +977,45 @@ pub fn dim_ref_slot(vm: &mut Vm, o: &ZObj, d: Option<&Zval>) -> Option<*mut Zval
 }
 
 pub fn dim_read_hook(vm: &mut Vm, o: &ZObj, d: &Zval, is: bool) -> Option<Zval> {
+    // sxe_dimension_read
+    if let Some(v) = super::simplexml::properties::dim_read(vm, o, d, is) {
+        return Some(v);
+    }
+    // dom_nodelist / dom_namednodemap read_dimension: `$list[0]`
+    if super::dom::nodelist::is_list(o) {
+        // `dom_nodelist_read_dimension` turns a non-numeric string into a
+        // null result, while `dom_html_collection_read_dimension` asks
+        // namedItem; neither raises for an unexpected offset type
+        let index = match d.deref() {
+            Zval::Long(l) => Some(l),
+            Zval::Double(f) => Some(crate::vm::ops::dval_to_lval_silent(f)),
+            Zval::Bool(b) => Some(b as i64),
+            Zval::Null | Zval::Undef => Some(0),
+            Zval::Str(st) => match crate::vm::ops::is_numeric_str(&st, false) {
+                Some(crate::vm::ops::NumInfo {
+                    num: crate::vm::ops::Num::Long(l),
+                    ..
+                }) => Some(l),
+                _ => {
+                    if super::dom::nodelist::is_html_collection(o) {
+                        return Some(super::dom::methods::collection_named_item_value(vm, o, d));
+                    }
+                    None
+                }
+            },
+            _ => None,
+        };
+        let Some(i) = index else {
+            return Some(Zval::Null);
+        };
+        // a W fetch hands back a reference: the item itself, not a copy
+        return Some(super::dom::nodelist::list_item(vm, o, i));
+    }
     if let Some(v) = super::pdo::dim_read(vm, o, d, is) {
+        return Some(v);
+    }
+    // resourcebundle_array_get: read_dimension on a plain (non-ArrayAccess) object
+    if let Some(v) = super::intl::resourcebundle::dim_read(vm, o, d, is) {
         return Some(v);
     }
     if super::classobj::is_weakmap(o) {
@@ -743,6 +1050,27 @@ pub fn dim_write_fetch_hook(
     d: Option<&Zval>,
     mode: crate::vm::paths::FetchMode,
 ) -> Option<Zval> {
+    if d.is_none() {
+        if let Some(v) = super::intl::resourcebundle::dim_write_none(vm, o) {
+            return Some(v);
+        }
+    }
+    // sxe_dimension_read in a write context
+    if let Some(v) = super::simplexml::properties::dim_write_fetch(vm, o, d, mode) {
+        return Some(v);
+    }
+    // `$list[0]->textContent = ...`: a write fetch must not reach the
+    // "Cannot use object of type DOMNodeList as array" error
+    if super::dom::nodelist::is_list(o) {
+        let Some(d) = d else {
+            vm.plain_error("Cannot access DOMNodeList without offset");
+            return Some(Zval::Undef);
+        };
+        let Some(crate::array::Key::Int(i)) = crate::vm::ops::zval_to_key_silent(d) else {
+            return Some(Zval::Null);
+        };
+        return Some(super::dom::nodelist::list_item(vm, o, i));
+    }
     if super::classobj::is_weakmap(o) {
         // W/RW keeps a reference into the table (`$map[$k][] = ...`)
         return Some(super::classobj::read_dim(vm, o, d, true, false));
@@ -786,6 +1114,10 @@ pub fn dim_write_fetch_hook(
 }
 
 pub fn dim_write_hook(vm: &mut Vm, o: &ZObj, d: Option<&Zval>, v: &Zval) -> bool {
+    // sxe_dimension_write
+    if super::simplexml::properties::dim_write(vm, o, d, v) {
+        return true;
+    }
     if super::pdo::dim_write(vm, o, d) {
         return true;
     }
@@ -815,6 +1147,22 @@ pub fn dim_write_hook(vm: &mut Vm, o: &ZObj, d: Option<&Zval>, v: &Zval) -> bool
 }
 
 pub fn dim_isset_hook(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> Option<bool> {
+    // ResourceBundle overrides read_dimension only: zend_std_has_dimension
+    // finds no offsetExists function and reports the object as non-array
+    if super::intl::resourcebundle::is_resourcebundle(o) {
+        vm.throw_error(
+            "Error",
+            format!(
+                "Cannot use object of type {} as array",
+                o.class_name().c_str()
+            ),
+        );
+        return Some(false);
+    }
+    // sxe_dimension_exists
+    if let Some(r) = super::simplexml::properties::dim_isset(vm, o, d, empty) {
+        return Some(r);
+    }
     if let Some(r) = super::pdo::dim_isset(vm, o, d, empty) {
         return Some(r);
     }
@@ -839,6 +1187,38 @@ pub fn dim_isset_hook(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> Option<bo
         };
         return Some(super::spl_storage::has_dim(vm, o, &key, empty));
     }
+    // `dom_nodelist_has_dimension` / `dom_html_collection_has_dimension`
+    if super::dom::nodelist::is_list(o) {
+        // a non-numeric string names nothing on a NodeList (and is ignored);
+        // on an HTMLCollection it asks namedItem
+        let index = match d.deref() {
+            Zval::Long(l) => Some(l),
+            Zval::Double(f) => Some(crate::vm::ops::dval_to_lval_silent(f)),
+            Zval::Bool(b) => Some(b as i64),
+            Zval::Null | Zval::Undef => Some(0),
+            Zval::Str(st) => match crate::vm::ops::is_numeric_str(&st, false) {
+                Some(crate::vm::ops::NumInfo {
+                    num: crate::vm::ops::Num::Long(l),
+                    ..
+                }) => Some(l),
+                _ => {
+                    if super::dom::nodelist::is_html_collection(o) {
+                        let found = super::dom::methods::collection_named_item_exists(vm, o, d);
+                        return Some(if empty { !found } else { found });
+                    }
+                    None
+                }
+            },
+            _ => None,
+        };
+        let Some(i) = index else {
+            return Some(false);
+        };
+        // `dom_nodelist_has_dimension` ignores check_empty; this hook returns
+        // the final isset()/empty() answer, so an existing node is never empty
+        let exists = i >= 0 && i < super::dom::nodelist::list_length(vm, o);
+        return Some(if empty { !exists } else { exists });
+    }
     if let Some(r) = super::spl_array::has_dimension(vm, o, d, empty) {
         return Some(r);
     }
@@ -846,6 +1226,10 @@ pub fn dim_isset_hook(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> Option<bo
 }
 
 pub fn dim_unset_hook(vm: &mut Vm, o: &ZObj, d: &Zval) -> bool {
+    // sxe_dimension_delete
+    if super::simplexml::properties::dim_unset(vm, o, d) {
+        return true;
+    }
     if super::pdo::dim_unset(vm, o) {
         return true;
     }
@@ -867,6 +1251,15 @@ pub fn dim_unset_hook(vm: &mut Vm, o: &ZObj, d: &Zval) -> bool {
 }
 
 pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
+    if let Some(e) = super::curl::clone_data(vm, o) {
+        return Some(e);
+    }
+    if let Some(e) = super::simplexml::properties::clone_data(o) {
+        return Some(e);
+    }
+    if let Some(e) = super::dom::registry::clone_data(o) {
+        return Some(e);
+    }
     if let Some(e) = super::classobj::clone_data(o) {
         return Some(e);
     }
@@ -907,6 +1300,36 @@ pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
         return Some(e);
     }
     if let Some(e) = super::spl_directory::clone_data(o) {
+        return Some(e);
+    }
+    if let Some(e) = super::intl::clone_data(o) {
+        return Some(e);
+    }
+    if let Some(e) = super::intl::calendar::clone_data(vm, o) {
+        return Some(e);
+    }
+    if let Some(e) = super::intl::timezone::clone_data(vm, o) {
+        return Some(e);
+    }
+    if let Some(e) = super::intl::formatter::clone_data(vm, o) {
+        return Some(e);
+    }
+    if let Some(e) = super::intl::dateformat::clone_data(vm, o) {
+        return Some(e);
+    }
+    if let Some(e) = super::intl::datepatterngenerator::clone_data(vm, o) {
+        return Some(e);
+    }
+    if let Some(e) = super::intl::msgformat::clone_data(vm, o) {
+        return Some(e);
+    }
+    if let Some(e) = super::intl::spoofchecker::clone_data(vm, o) {
+        return Some(e);
+    }
+    if let Some(e) = super::intl::transliterator::clone_data(vm, o) {
+        return Some(e);
+    }
+    if let Some(e) = super::intl::breakiter::clone_data(vm, o) {
         return Some(e);
     }
     Some(match &*o.extra.borrow() {
@@ -953,6 +1376,22 @@ pub fn native_iterate(
     it: &ZObj,
     f: &mut dyn FnMut(&mut Vm, Zval, Zval) -> bool,
 ) -> Option<()> {
+    // ResourceBundle's getIterator() is an InternalIterator with its own cursor
+    if super::intl::resourcebundle::is_rb_iter(it) {
+        super::intl::resourcebundle::iter_call(vm, it, b"rewind");
+        loop {
+            if vm.exception.is_some() || !super::intl::resourcebundle::iter_valid(vm, it) {
+                break;
+            }
+            let k = super::intl::resourcebundle::iter_key(vm, it);
+            let v = super::intl::resourcebundle::iter_current(vm, it);
+            if !f(vm, k, v) {
+                break;
+            }
+            super::intl::resourcebundle::iter_call(vm, it, b"next");
+        }
+        return Some(());
+    }
     if super::spl_dllist::is_dll(it) {
         let (mut cur, mut pos, flags) = super::spl_dllist::iter_start(it)?;
         while let Some(id) = cur {

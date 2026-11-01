@@ -502,6 +502,29 @@ fn tz_object_zone(o: &ZObj) -> Option<TzRef> {
     o.native(|d: &mut TzData| d.zone.clone()).flatten()
 }
 
+/// ext/intl's view of a `DateTimeZone`: (zone_type, name, utc offset seconds).
+pub(crate) fn zone_parts(o: &ZObj) -> Option<(c_int, Vec<u8>, i64)> {
+    tz_object_zone(o).map(|z| (z.kind, z.name(), z.offset))
+}
+
+/// ext/intl's view of a DateTime's own zone: `None` when the object is
+/// unconstructed, else (is_localtime, zone_type, name/abbreviation, offset).
+pub(crate) fn datetime_zone_parts(o: &ZObj) -> Option<(bool, c_int, Vec<u8>, i64)> {
+    o.native(|d: &mut DateData| {
+        let t = unsafe { &*d.time.as_ref()?.0 };
+        let z = TzRef::from_time(t);
+        Some((t.is_localtime != 0, z.kind, z.name(), z.offset))
+    })
+    .flatten()
+}
+
+/// A DateTime/DateTimeImmutable's microseconds part, for ext/intl's
+/// `intl_datetime_decompose`.
+pub(crate) fn datetime_micros(o: &ZObj) -> Option<i64> {
+    o.native(|d: &mut DateData| d.time.as_ref().map(|t| unsafe { (*t.0).us }))
+        .flatten()
+}
+
 impl Clone for TzRef {
     fn clone(&self) -> TzRef {
         TzRef {
@@ -3703,6 +3726,7 @@ fn internal_iter_fetch(vm: &mut Vm) -> Option<ZObj> {
     let o = this_obj(vm)?;
     if o.native(|d: &mut PeriodIterData| d.period.is_some())
         .unwrap_or(false)
+        || crate::builtins::dom::nodelist::is_list_iter(&o)
     {
         return Some(o);
     }
@@ -3769,6 +3793,10 @@ fn internal_iter_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some(o) = internal_iter_fetch(vm) else {
         return Zval::Null;
     };
+    // a DOMNodeList's iterator carries its own state (ext/dom/dom_iterators.c)
+    if crate::builtins::dom::nodelist::is_list_iter(&o) {
+        return crate::builtins::dom::nodelist::iter_current(vm, &o);
+    }
     period_iter_current(vm, &o)
 }
 
@@ -3776,6 +3804,9 @@ fn internal_iter_key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some(o) = internal_iter_fetch(vm) else {
         return Zval::Null;
     };
+    if crate::builtins::dom::nodelist::is_list_iter(&o) {
+        return crate::builtins::dom::nodelist::iter_key(&o);
+    }
     period_iter_key(vm, &o)
 }
 
@@ -3783,6 +3814,9 @@ fn internal_iter_valid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some(o) = internal_iter_fetch(vm) else {
         return Zval::Null;
     };
+    if crate::builtins::dom::nodelist::is_list_iter(&o) {
+        return Zval::Bool(crate::builtins::dom::nodelist::iter_valid(vm, &o));
+    }
     Zval::Bool(period_iter_valid(vm, &o))
 }
 
@@ -3790,6 +3824,10 @@ fn internal_iter_next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some(o) = internal_iter_fetch(vm) else {
         return Zval::Null;
     };
+    if crate::builtins::dom::nodelist::is_list_iter(&o) {
+        crate::builtins::dom::nodelist::iter_next(vm, &o);
+        return Zval::Null;
+    }
     period_iter_next(vm, &o);
     Zval::Null
 }
@@ -3798,6 +3836,10 @@ fn internal_iter_rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some(o) = internal_iter_fetch(vm) else {
         return Zval::Null;
     };
+    if crate::builtins::dom::nodelist::is_list_iter(&o) {
+        crate::builtins::dom::nodelist::iter_rewind(vm, &o);
+        return Zval::Null;
+    }
     period_iter_rewind(vm, &o);
     Zval::Null
 }
@@ -3875,6 +3917,62 @@ pub fn format_gmt(fmt: &[u8], ts: i64) -> Vec<u8> {
     let t = TimeBox::new();
     unsafe { tl::timelib_unixtime2gmt(t.0, ts) };
     date_format(fmt, t.t(), false)
+}
+
+/// `php_format_date(fmt, ts, 1)` in the process timezone: the FPM log needs
+/// local time and cannot pass its own `tz` before a `Vm` exists.
+/// `format_local_public` with the zone chosen by the caller: the FPM master
+/// logs before a `Vm` exists, and its timestamps are system local time.
+pub enum Zone {
+    Utc,
+    Local,
+    Named(&'static [u8]),
+}
+
+/// `tzset()`'s answer: the zone the process runs in (`/etc/localtime` on a
+/// host without `TZ`), which is what `zlog_print_time`'s `localtime_r` uses.
+fn system_timezone() -> Vec<u8> {
+    if let Ok(tz) = std::env::var("TZ") {
+        if let Some(name) = tz.strip_prefix(':') {
+            return name.as_bytes().to_vec();
+        }
+        if !tz.is_empty() {
+            return tz.into_bytes();
+        }
+    }
+    if let Ok(link) = std::fs::read_link("/etc/localtime")
+        && let Some(s) = link.to_str()
+        && let Some((_, name)) = s.split_once("zoneinfo/")
+    {
+        return name.as_bytes().to_vec();
+    }
+    b"UTC".to_vec()
+}
+
+pub fn format_zoned(fmt: &[u8], ts: i64, zone: Zone) -> Vec<u8> {
+    match zone {
+        Zone::Utc => {
+            let t = TimeBox::new();
+            unsafe { tl::timelib_unixtime2gmt(t.0, ts) };
+            date_format(fmt, t.t(), false)
+        }
+        Zone::Local => {
+            // a name the database does not know leaves no offset; PHP treats
+            // an unknown default zone as UTC, and so does localtime_r with an
+            // unresolvable TZ
+            let name = system_timezone();
+            if !tz_valid(&name) {
+                return format_zoned(fmt, ts, Zone::Utc);
+            }
+            format_local(fmt, ts, &name)
+        }
+        Zone::Named(tz) => format_local(fmt, ts, tz),
+    }
+}
+
+/// `format_local_public` with the zone chosen by the caller.
+pub fn format_local_public(fmt: &[u8], ts: i64) -> Vec<u8> {
+    format_local(fmt, ts, b"UTC")
 }
 
 /// `php_format_date(fmt, ts, 1)`: format a Unix timestamp in `tz`.
@@ -4291,6 +4389,59 @@ fn mktime_impl(vm: &mut Vm, args: &mut [Zval], gmt: bool) -> Zval {
         return Zval::Bool(false);
     }
     Zval::Long(ts)
+}
+
+/// `strptime` (ext/standard/datetime.c:33): libc's strptime, with the tm
+/// fields and the unparsed tail.
+fn strptime_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let ts = vm
+        .to_zstr(&arg(args, 0))
+        .map(|s| s.as_bytes().to_vec())
+        .unwrap_or_default();
+    let fmt = vm
+        .to_zstr(&arg(args, 1))
+        .map(|s| s.as_bytes().to_vec())
+        .unwrap_or_default();
+    // the C strings stop at the first NUL; offsets index the original bytes
+    let ts_c = match CString::new(ts.clone()) {
+        Ok(c) => c,
+        Err(e) => {
+            let n = e.nul_position();
+            CString::new(&ts[..n]).unwrap_or_default()
+        }
+    };
+    let fmt_c = match CString::new(fmt.clone()) {
+        Ok(c) => c,
+        Err(e) => {
+            let n = e.nul_position();
+            CString::new(&fmt[..n]).unwrap_or_default()
+        }
+    };
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ret = unsafe { libc::strptime(ts_c.as_ptr(), fmt_c.as_ptr(), &mut tm) };
+    if ret.is_null() {
+        return Zval::Bool(false);
+    }
+    let start = ts_c.as_bytes().as_ptr() as usize;
+    let consumed = ret as usize - start;
+    let mut out = ZArray::new();
+    for (k, v) in [
+        ("tm_sec", tm.tm_sec),
+        ("tm_min", tm.tm_min),
+        ("tm_hour", tm.tm_hour),
+        ("tm_mday", tm.tm_mday),
+        ("tm_mon", tm.tm_mon),
+        ("tm_year", tm.tm_year),
+        ("tm_wday", tm.tm_wday),
+        ("tm_yday", tm.tm_yday),
+    ] {
+        out.set(Key::from(k), Zval::Long(v as i64));
+    }
+    out.set(
+        Key::from("unparsed"),
+        Zval::Str(ZStr::new(ts.get(consumed..).unwrap_or(&[]).to_vec())),
+    );
+    Zval::arr(out)
 }
 
 fn checkdate_fn(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -5335,6 +5486,7 @@ pub const FUNCS: &[(&str, BuiltinFn)] = &[
     ("mktime", mktime_fn),
     ("gmmktime", gmmktime_fn),
     ("checkdate", checkdate_fn),
+    ("strptime", strptime_fn),
     ("date_default_timezone_set", date_default_timezone_set_fn),
     ("date_default_timezone_get", date_default_timezone_get_fn),
     ("idate", idate_fn),

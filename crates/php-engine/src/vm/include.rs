@@ -8,41 +8,76 @@ use crate::func::{Func, FuncBody};
 use crate::opcode::{Op, OpArray};
 use crate::zval::{ZStr, Zval};
 
-/// `zend_handle_encoding_declaration` during parsing: the first
-/// `declare(encoding="...")` pragma wins; the name is only validated when it
-/// is actually used. None when there is no pragma.
+/// One `declare(encoding=...)` directive: its line, whether the value is a
+/// literal, and the value as Zend's `zval_get_string` renders it (a float
+/// uses `precision`; a constant stays its own name).
+struct EncodingDecl {
+    line: u32,
+    literal: bool,
+    text: Vec<u8>,
+}
+
 fn utf8() -> &'static mb_tables::Info {
     mbstring::lookup(b"UTF-8").unwrap()
 }
 
-fn declare_encoding(src: &[u8]) -> Option<(Vec<u8>, Option<&'static mb_tables::Info>)> {
-    let toks = php_lexer::tokenize_with(src, true);
-    for (i, t) in toks.iter().enumerate() {
-        if t.kind != php_lexer::TokenKind::Declare {
-            continue;
-        }
-        // T_DECLARE '(' T_STRING '=' T_CONSTANT_ENCAPSED_STRING ')'
-        let ids: Vec<_> = toks[i + 1..]
-            .iter()
-            .filter(|t| {
-                !matches!(
-                    t.kind,
-                    php_lexer::TokenKind::Whitespace
-                        | php_lexer::TokenKind::Comment
-                        | php_lexer::TokenKind::DocComment
-                )
-            })
-            .take(6)
-            .collect();
-        if ids.len() < 6 || ids[1].text(src) != b"encoding" || ids[2].text(src) != b"=" {
-            continue;
-        }
-        let raw = ids[3].text(src);
-        let body = raw[1..raw.len().saturating_sub(1)].to_vec();
-        let enc = mbstring::lookup(&body);
-        return Some((body, enc));
+/// Collect every `declare(encoding=...)` in the file, in source order.
+/// `zend_handle_encoding_declaration` runs per declaration in the grammar
+/// action, so each one reports its own warning before the compile stage runs.
+fn encoding_decls(src: &[u8], precision: i32) -> Vec<EncodingDecl> {
+    // the second parse is only worth it when a directive is present at all
+    if !src.windows(7).any(|w| w.eq_ignore_ascii_case(b"declare")) {
+        return Vec::new();
     }
-    None
+    let Ok(prog) = php_parser::parse_with(src, true) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    collect_encoding_decls(&prog, precision, &mut out);
+    out
+}
+
+fn collect_encoding_decls(stmts: &[php_ast::Stmt], precision: i32, out: &mut Vec<EncodingDecl>) {
+    use php_ast::StmtKind;
+    for s in stmts {
+        let StmtKind::Declare(items, body) = &s.kind else {
+            continue;
+        };
+        for it in items {
+            if !it.name.eq_ignore_ascii_case(b"encoding") {
+                continue;
+            }
+            let value = &it.value;
+            // `ZEND_AST_ZVAL` only: an array/object/class-constant is rejected
+            let (literal, text): (bool, Vec<u8>) = match &value.kind {
+                php_ast::ExprKind::Int(v) => (true, v.to_string().into_bytes()),
+                php_ast::ExprKind::Float(f) => (
+                    true,
+                    super::fmt::format_double_prec(*f, precision).into_bytes(),
+                ),
+                php_ast::ExprKind::Str(v) => (true, v.clone()),
+                // `null` / `true` / `false` are literals in Zend's AST
+                php_ast::ExprKind::Const(n) if n.text.eq_ignore_ascii_case(b"null") => {
+                    (true, Vec::new())
+                }
+                php_ast::ExprKind::Const(n) if n.text.eq_ignore_ascii_case(b"true") => {
+                    (true, b"1".to_vec())
+                }
+                php_ast::ExprKind::Const(n) if n.text.eq_ignore_ascii_case(b"false") => {
+                    (true, Vec::new())
+                }
+                _ => (false, Vec::new()),
+            };
+            out.push(EncodingDecl {
+                line: it.value.line,
+                literal,
+                text,
+            });
+        }
+        if let Some(b) = body {
+            collect_encoding_decls(b, precision, out);
+        }
+    }
 }
 
 /// Apply the scanner's output filter to every string the scanner copies out
@@ -415,6 +450,47 @@ pub enum CompileFail {
     Thrown,
 }
 
+/// `scheme://`: Zend's `isalnum|+|-|.` run, at least two characters, then "://".
+fn has_proto(s: &[u8]) -> bool {
+    let mut p = 0;
+    while p < s.len() && (s[p].is_ascii_alphanumeric() || matches!(s[p], b'+' | b'-' | b'.')) {
+        p += 1;
+    }
+    p > 1 && s.get(p) == Some(&b':') && s.get(p + 1) == Some(&b'/') && s.get(p + 2) == Some(&b'/')
+}
+
+/// Split an include_path on ':' while skipping a `scheme://` prefix, the way
+/// `php_resolve_path` scans one entry at a time (fopen_wrappers.c:550).
+fn split_include_path(path: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < path.len() {
+        // skip the scheme prefix so its ':' is not a separator
+        let mut p = i;
+        while p < path.len()
+            && (path[p].is_ascii_alphanumeric() || matches!(path[p], b'+' | b'-' | b'.'))
+        {
+            p += 1;
+        }
+        if p > i + 1
+            && path.get(p) == Some(&b':')
+            && path.get(p + 1) == Some(&b'/')
+            && path.get(p + 2) == Some(&b'/')
+        {
+            i = p + 3;
+            continue;
+        }
+        if path[i] == b':' {
+            out.push(&path[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    out.push(&path[start..]);
+    out
+}
+
 impl Vm {
     /// Parse + compile `src`; declares hoisted functions/classes. Errors
     /// are reported as fatal errors (or returned for eval).
@@ -450,32 +526,67 @@ impl Vm {
     fn script_encoding(
         &mut self,
         src: &[u8],
-    ) -> Option<(Vec<u8>, &'static mb_tables::Info, &'static mb_tables::Info)> {
+        filename: &[u8],
+    ) -> Result<Option<(Vec<u8>, &'static mb_tables::Info, &'static mb_tables::Info)>, CompileFail>
+    {
         let on = self.ini.get(b"zend.multibyte".as_slice()).is_some_and(|v| {
             !matches!(v.as_bytes(), b"" | b"0") && !v.as_bytes().eq_ignore_ascii_case(b"off")
         });
+        let decls = encoding_decls(src, self.precision);
+        // `zend_handle_encoding_declaration` runs per directive while parsing,
+        // in source order: each gets its warning, and the first non-literal one
+        // throws a CompileError (whatever CG(multibyte) says)
+        let mut script = None;
+        for d in &decls {
+            if !d.literal {
+                let fname = ZStr::from_slice(filename);
+                let o = self.new_exception(b"CompileError", b"Encoding must be a literal", 0);
+                super::errors::set_ex_prop(&o, super::errors::EX_FILE, Zval::Str(fname));
+                super::errors::set_ex_prop(
+                    &o,
+                    super::errors::EX_LINE,
+                    Zval::Long(d.line.max(1) as i64),
+                );
+                self.throw(o);
+                return Err(CompileFail::Thrown);
+            }
+            if !on {
+                self.error_at(
+                    E::COMPILE_WARNING,
+                    "declare(encoding=...) ignored because Zend multibyte feature is turned off by settings",
+                    ZStr::from_slice(filename),
+                    d.line,
+                );
+                continue;
+            }
+            // an unsupported name leaves the previous encoding in place
+            if let Some(e) = mbstring::lookup(&d.text) {
+                script = Some(e);
+            } else {
+                self.error_at(
+                    E::COMPILE_WARNING,
+                    &format!(
+                        "Unsupported encoding [{}]",
+                        String::from_utf8_lossy(&d.text)
+                    ),
+                    ZStr::from_slice(filename),
+                    d.line,
+                );
+            }
+        }
         if !on {
-            return None;
+            return Ok(None);
         }
-        let declared = declare_encoding(src);
-        if let Some((name, None)) = &declared {
-            self.error_at(
-                E::COMPILE_WARNING,
-                &format!("Unsupported encoding [{}]", String::from_utf8_lossy(name)),
-                ZStr::empty(),
-                0,
-            );
-        }
-        let script = match declared {
-            Some((_, Some(e))) => Some(e),
-            _ => self
-                .ini
+        let script = script.or_else(|| {
+            self.ini
                 .get(b"zend.script_encoding".as_slice())
                 .map(|v| v.as_bytes().to_vec())
                 .filter(|v| !v.is_empty())
-                .and_then(|n| mbstring::lookup(&n)),
+                .and_then(|n| mbstring::lookup(&n))
+        });
+        let Some(script) = script else {
+            return Ok(None);
         };
-        let script = script?;
         let internal = mbstring::current(self);
         // flex cannot scan a GL-unsafe encoding in place: lex the UTF-8 form
         let (lex_from, lex_src) = if mbstring::gl_unsafe(script) {
@@ -485,14 +596,14 @@ impl Vm {
         };
         // same encoding and flex-compatible: nothing to convert
         if script.name == internal.name && !mbstring::gl_unsafe(script) {
-            return None;
+            return Ok(None);
         }
         let to = if script.name == internal.name {
             script
         } else {
             internal
         };
-        Some((lex_src, lex_from, to))
+        Ok(Some((lex_src, lex_from, to)))
     }
 
     pub fn compile_source_ex(
@@ -507,7 +618,10 @@ impl Vm {
         // zend.multibyte: the scanner's output filter converts string
         // literals, identifiers and inline HTML from zend.script_encoding to
         // the internal encoding; the code itself is scanned in place
-        let mb = self.script_encoding(src);
+        let mb = match self.script_encoding(src, filename) {
+            Ok(m) => m,
+            Err(e) => return Err(e),
+        };
         let lex_src = mb.as_ref().map_or(src, |(s, _, _)| s.as_slice());
         let prog = match php_parser::parse_with(lex_src, short_tags) {
             Ok(p) => p,
@@ -579,14 +693,25 @@ impl Vm {
         }
     }
 
+    /// `php_resolve_path`: include_path entries are probed with
+    /// `php_stream_stat_path_ex`, so a user wrapper's `url_stat` runs for a
+    /// `scheme://` entry and its exception aborts the search.
     pub(crate) fn resolve_include_path(
-        &self,
+        &mut self,
         fi: usize,
         path: &[u8],
     ) -> Option<std::path::PathBuf> {
         use std::os::unix::ffi::OsStrExt;
         let p = std::ffi::OsStr::from_bytes(path);
         let pb = std::path::Path::new(p);
+        if has_proto(path) && !path.starts_with(b"file://") {
+            // a wrapper URL is used as-is when its own stat succeeds
+            return if self.url_stat_ok(path, fi) {
+                Some(std::path::PathBuf::from(p))
+            } else {
+                None
+            };
+        }
         if pb.is_absolute() {
             return if pb.is_file() {
                 Some(pb.to_path_buf())
@@ -599,9 +724,26 @@ impl Vm {
             let c = cwd.join(pb);
             return if c.is_file() { Some(c) } else { None };
         }
-        // include_path, then the calling script's directory
-        for dir in self.include_path.split(|&c| c == b':') {
+        // include_path, then the calling script's directory. The separator is
+        // the first ':' *after* a scheme prefix, so "scheme://host:scheme://x"
+        // splits into wrapper URLs, not into pieces of a scheme
+        let include_path = self.include_path.clone();
+        for dir in split_include_path(&include_path) {
             if dir.is_empty() {
+                continue;
+            }
+            if has_proto(dir) {
+                let mut full = dir.to_vec();
+                if !full.ends_with(b"/") {
+                    full.push(b'/');
+                }
+                full.extend_from_slice(path);
+                if self.url_stat_ok(&full, fi) {
+                    return Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&full)));
+                }
+                if self.exception.is_some() {
+                    return None;
+                }
                 continue;
             }
             let d = std::path::Path::new(std::ffi::OsStr::from_bytes(dir));
@@ -632,6 +774,28 @@ impl Vm {
         None
     }
 
+    /// `php_stream_stat_path_ex(url, STREAM_URL_STAT_QUIET, ...) != FAILURE`:
+    /// a user wrapper's `url_stat` decides, the plain-files wrapper stats the
+    /// path, and anything else cannot be stated.
+    fn url_stat_ok(&mut self, url: &[u8], _fi: usize) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        let Some(class) = crate::builtins::streams::user_wrapper_class(self, url) else {
+            if url.len() >= 7 && url[..7].eq_ignore_ascii_case(b"phar://") {
+                return crate::builtins::phar::stream::stat_url(self, url).is_some();
+            }
+            if crate::builtins::streams::path_scheme(url).is_some_and(|s| s != b"file") {
+                return false;
+            }
+            let c = std::path::Path::new(std::ffi::OsStr::from_bytes(url));
+            return std::fs::metadata(c).is_ok();
+        };
+        let ctx = None;
+        let Some(mut us) = crate::builtins::userstream::new_wrapper(self, &class, &ctx) else {
+            return false;
+        };
+        us.url_stat(self, url, 2).is_some()
+    }
+
     pub(crate) fn op_include_or_eval(&mut self, fi: usize, op: &Op) {
         let v = self.rd(fi, op.op1);
         let Some(arg) = self.to_zstr(&v) else { return };
@@ -656,7 +820,23 @@ impl Vm {
                 ));
                 return;
             }
-            let resolved = self.resolve_include_path(fi, &arg);
+            // a wrapper URL is opened through the wrapper directly: its own
+            // opener logs the diagnostics, and include_path only searches
+            // plain paths (php_resolve_path stats a URL first, then falls
+            // through to the wrapper)
+            let wrapper_url = crate::builtins::streams::path_scheme(&arg)
+                .is_some_and(|s| !s.eq_ignore_ascii_case(b"file"));
+            let resolved = if wrapper_url {
+                Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&arg)))
+            } else {
+                self.resolve_include_path(fi, &arg)
+            };
+            // `php_stream_display_wrapper_errors` reports nothing when the
+            // lookup already threw (a wrapper's url_stat, say): the exception
+            // is what the caller sees
+            if self.exception.is_some() {
+                return;
+            }
             let path = match resolved {
                 Some(p) => p,
                 None => {
@@ -691,21 +871,33 @@ impl Vm {
                     return;
                 }
             };
-            let canon = std::fs::canonicalize(&path).unwrap_or(path.clone());
+            // a wrapper URL names itself; only a plain path has a realpath
+            let path_bytes = path.as_os_str().as_bytes();
+            let is_url = crate::builtins::streams::path_scheme(path_bytes)
+                .is_some_and(|s| !s.eq_ignore_ascii_case(b"file"));
+            let canon = if is_url {
+                path.clone()
+            } else {
+                std::fs::canonicalize(&path).unwrap_or(path.clone())
+            };
             use std::os::unix::ffi::OsStrExt;
             let canon_z = ZStr::from_slice(canon.as_os_str().as_bytes());
             if (kind == 2 || kind == 4) && self.included.contains(&canon_z) {
                 self.set(fi, op.result, Zval::Bool(true));
                 return;
             }
-            let src = match std::fs::read(&path) {
-                Ok(s) => {
+            let src = match if is_url {
+                // through the wrapper: phar:// hands back the entry
+                crate::builtins::streams::open_for_read(self, path_bytes, fname_str)
+            } else {
+                std::fs::read(&path).ok().inspect(|_| {
                     // zend_stream_open registers a stream the include then
                     // drops: its id stays spent (zend_list.c:36)
                     crate::resource::burn_resource_id(self);
-                    s
-                }
-                Err(_) => {
+                })
+            } {
+                Some(s) => s,
+                None => {
                     self.set(fi, op.result, Zval::Bool(false));
                     return;
                 }
