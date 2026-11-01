@@ -325,6 +325,10 @@ pub struct Vm {
     /// property default is evaluated (zend_ast.c:569): exceptions raised there
     /// report the declaring file and the AST's own line
     pub const_expr_loc: Option<(ZStr, u32)>,
+    /// `zend_get_attribute_object` evaluates the attribute arguments before it
+    /// pushes its declaration-site frame, so a backtrace taken then carries
+    /// the override's file/line but no `[constant expression]` frame
+    pub const_expr_no_frame: bool,
     pub exception: Option<ZObj>,
     /// exit() was called: unwinding
     pub exiting: bool,
@@ -543,6 +547,7 @@ impl Vm {
             const_eval_silent: false,
             deprecating: Vec::new(),
             const_expr_loc: None,
+            const_expr_no_frame: false,
             exception: None,
             exiting: false,
             exit_status: 0,

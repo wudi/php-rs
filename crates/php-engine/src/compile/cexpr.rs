@@ -92,6 +92,18 @@ impl<'e> Compiler<'e> {
         }
     }
 
+    /// `zend_compile_const_expr_fcc` marks a name it resolved to a fully
+    /// qualified one as `ZEND_NAME_FQ`, so the export prints a leading `\`.
+    fn func_name_attr(&self, n: &php_ast::Name) -> NameAttr {
+        let fq = match n.kind {
+            NameKind::FullyQualified | NameKind::Relative => true,
+            NameKind::Unqualified => {
+                n.text.contains(&b'\\') || self.use_fn.contains_key(&n.text.to_ascii_lowercase())
+            }
+        };
+        if fq { NameAttr::Fq } else { NameAttr::NotFq }
+    }
+
     fn cclass(&mut self, c: &Expr, line: u32, what: &str) -> CResult<CClass> {
         match &c.kind {
             ExprKind::Name(n) => {
@@ -106,8 +118,14 @@ impl<'e> Compiler<'e> {
                             return Ok(CClass::Parent);
                         }
                         b"static" => {
+                            // `zend_compile_const_expr_class_const` says
+                            // "static::"; the class-reference path says "static"
                             return err(
-                                "\"static::\" is not allowed in compile-time constants",
+                                if what == "constant" {
+                                    "\"static::\" is not allowed in compile-time constants"
+                                } else {
+                                    "\"static\" is not allowed in compile-time constants"
+                                },
                                 line,
                             );
                         }
@@ -366,18 +384,48 @@ impl<'e> Compiler<'e> {
                 self.cur().ops.pop();
                 CExpr::Closure(f)
             }
-            ExprKind::Call(callee, None) => match &callee.kind {
-                ExprKind::Name(n) => {
-                    let (name, fallback) = self.resolve_function_name(n);
-                    CExpr::FuncRef { name, fallback }
+            ExprKind::Call(callee, None) => {
+                let (name, attr) = match &callee.kind {
+                    ExprKind::Name(n) => (self.resolve_function_name(n).0, self.func_name_attr(n)),
+                    // `zend_eval_const_expr` has already folded a literal
+                    // callee into a zval; anything else is still an AST node
+                    _ => match Self::literal_value(callee) {
+                        Some(Zval::Str(s)) => (s, NameAttr::Fq),
+                        Some(_) => return err("Illegal function name", line),
+                        None => {
+                            return err(
+                                "Cannot use dynamic function name in constant expression",
+                                line,
+                            );
+                        }
+                    },
+                };
+                CExpr::FuncRef {
+                    name,
+                    attr,
+                    line,
+                    cache: Default::default(),
                 }
-                _ => return err(INVALID, line),
-            },
-            ExprKind::StaticCall(c, MemberName::Ident(m), None) => {
+            }
+            ExprKind::StaticCall(c, member, None) => {
                 let class = self.cclass(c, line, "class")?;
+                let method = match member {
+                    MemberName::Ident(m) => ZStr::from_slice(m),
+                    MemberName::Expr(x) => match Self::literal_value(x) {
+                        Some(Zval::Str(s)) => s,
+                        Some(_) => return err("Illegal method name", line),
+                        None => {
+                            return err(
+                                "Cannot use dynamic method name in constant expression",
+                                line,
+                            );
+                        }
+                    },
+                };
                 CExpr::StaticMethodRef {
                     class,
-                    method: ZStr::from_slice(m),
+                    method,
+                    line,
                 }
             }
             _ => return err(INVALID, line),

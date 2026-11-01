@@ -618,7 +618,9 @@ impl Vm {
         let mut out = ZArray::new();
         // zend_builtin_functions.c:1930: the const-expression override adds a
         // fake frame for the point the evaluation was triggered from
-        if let Some((ofile, oline)) = self.const_expr_loc.clone() {
+        if let Some((ofile, oline)) = self.const_expr_loc.clone()
+            && !self.const_expr_no_frame
+        {
             let (file, line) = self.executed_location();
             if file != ofile || line != oline {
                 let mut frame = ZArray::new();
