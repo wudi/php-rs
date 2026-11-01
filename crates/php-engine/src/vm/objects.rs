@@ -48,6 +48,26 @@ pub fn visibility_str(flags: u32) -> &'static str {
     }
 }
 
+/// `prop_info->prototype`: the topmost ancestor that declares the same
+/// (non-private) property, which is the class the visibility is checked
+/// against. A private declaration is its own prototype.
+pub(crate) fn prop_prototype_of(info: &PropInfo) -> Rc<ClassEntry> {
+    if info.flags & acc::PRIVATE != 0 {
+        return crate::class::class_by_id(info.ce);
+    }
+    let mut best = crate::class::class_by_id(info.ce);
+    let mut c = best.parent.clone();
+    while let Some(p) = c {
+        if let Some(i) = p.props.get(&info.name) {
+            if i.flags & acc::PRIVATE == 0 {
+                best = crate::class::class_by_id(i.ce);
+            }
+        }
+        c = p.parent.clone();
+    }
+    best
+}
+
 /// `zend_check_protected`.
 pub fn check_protected(ce: &ClassEntry, scope: Option<&Rc<ClassEntry>>) -> bool {
     let Some(scope) = scope else { return false };
@@ -194,6 +214,121 @@ impl Vm {
             });
         }
         Some(v.deref())
+    }
+
+    /// `zho_build_properties_ex(zobj, check_access=true, force_ptr=true, false)`:
+    /// the hooked-object iterator's declared-property table, as its keys. The
+    /// parent-first walk inserts by the *mangled* name, so a private property
+    /// redeclared as public in a child contributes only the parent's key.
+    pub(crate) fn hooked_iter_prop_names(
+        &mut self,
+        o: &ZObj,
+        scope: Option<&Rc<ClassEntry>>,
+    ) -> Vec<super::iter::PropKey> {
+        let ce = o.ce().clone();
+        let mut chain: Vec<Rc<ClassEntry>> = Vec::new();
+        let mut c = Some(ce.clone());
+        while let Some(x) = c {
+            c = x.parent.clone();
+            chain.push(x);
+        }
+        let mut keys: Vec<super::iter::PropKey> = Vec::new();
+        for pce in chain.iter().rev() {
+            for info in pce.props.values() {
+                if info.is_static() {
+                    continue;
+                }
+                let mut name = mangle_prop_name(info);
+                if info.flags & acc::PROTECTED != 0 {
+                    let plain = unmangle(name.as_bytes()).1;
+                    let unmangled = ZStr::from_slice(plain);
+                    let promoted = ce
+                        .props
+                        .get(&unmangled)
+                        .is_some_and(|child| child.flags & acc::PUBLIC != 0);
+                    if promoted {
+                        name = unmangled;
+                    }
+                }
+                // `zend_check_property_access(zobj, name, false)`; the table
+                // uses the *prototype's* visibility, so a private property
+                // shadowed by a public one in a child is no longer reachable
+                if !self.prop_name_accessible(&ce, &name, scope) {
+                    continue;
+                }
+                // zend_hash_update_ptr: the later (child) declaration replaces
+                // the value but keeps the position the key already had
+                let display = ZStr::from_slice(unmangle(name.as_bytes()).1);
+                if let Some(k) = keys.iter_mut().find(|k| k.key == name) {
+                    k.info = Some(info.clone());
+                    continue;
+                }
+                keys.push(super::iter::PropKey {
+                    key: name,
+                    display,
+                    info: Some(info.clone()),
+                });
+            }
+        }
+        keys
+    }
+
+    /// Dynamic-property names the hooked iterator visits after the declared
+    /// ones (`zho_dynamic_it_fetch_current`).
+    pub(crate) fn hooked_iter_dynamic_names(&self, o: &ZObj) -> Vec<super::iter::PropKey> {
+        let mut out = Vec::new();
+        if let Some(d) = o.dyn_props.borrow().as_ref() {
+            for (k, v) in d.iter() {
+                if v.is_undef() {
+                    continue;
+                }
+                let s = match k {
+                    Key::Str(s) => s.clone(),
+                    Key::Int(i) => ZStr::from(i.to_string()),
+                };
+                out.push(super::iter::PropKey {
+                    key: s.clone(),
+                    display: s,
+                    info: None,
+                });
+            }
+        }
+        out
+    }
+
+    /// `zend_check_property_access`: may `scope` see the table entry `name`?
+    /// Used by `zho_build_properties_ex(check_access)` and FE_FETCH.
+    pub(crate) fn prop_name_accessible(
+        &mut self,
+        ce: &Rc<ClassEntry>,
+        name: &ZStr,
+        scope: Option<&Rc<ClassEntry>>,
+    ) -> bool {
+        if name.as_bytes().first() != Some(&0) {
+            // unmangled: `zend_get_property_info` then the public check
+            return match self.prop_lookup(ce, name.as_bytes(), scope) {
+                PropLookup::Dynamic => true,
+                PropLookup::Wrong(_) => false,
+                PropLookup::Slot(_, info) | PropLookup::Hooked(info) => {
+                    info.flags & acc::PUBLIC != 0
+                }
+            };
+        }
+        // a mangled name: the plain name resolves through the current scope,
+        // and its mangled form must match the one asked for
+        let (class, plain) = unmangle(name.as_bytes());
+        let Some(class) = class else { return false };
+        let info = match self.prop_lookup(ce, plain, scope) {
+            PropLookup::Dynamic | PropLookup::Wrong(_) => return false,
+            PropLookup::Slot(_, info) | PropLookup::Hooked(info) => info,
+        };
+        if class == b"*" {
+            // a protected entry: the plain name must still resolve here
+            return info.flags & acc::PRIVATE == 0
+                && mangle_prop_name(&info).as_bytes() == name.as_bytes();
+        }
+        // a private entry: the mangled class must be the one that resolves
+        info.flags & acc::PRIVATE != 0 && mangle_prop_name(&info).as_bytes() == name.as_bytes()
     }
 
     fn guard_active(o: &ZObj, name: &[u8], kind: u8) -> bool {
@@ -741,22 +876,23 @@ impl Vm {
         }
     }
 
+    /// `zend_asymmetric_property_has_set_access`: the declaring class or, for
+    /// protected(set), any scope related to the *prototype's* class (the
+    /// topmost ancestor declaring the property).
     pub(crate) fn has_set_access(info: &PropInfo, scope: Option<&Rc<ClassEntry>>) -> bool {
         let set_vis = info.flags & acc::PPP_SET_MASK;
         if set_vis == 0 || set_vis == acc::PUBLIC_SET {
             return true;
         }
-        let decl = crate::class::class_by_id(info.ce);
-        match scope {
-            Some(s) => {
-                if set_vis == acc::PRIVATE_SET {
-                    s.id == decl.id
-                } else {
-                    check_protected(&decl, Some(s))
-                }
-            }
-            None => false,
+        let Some(s) = scope else { return false };
+        if s.id == info.ce {
+            return true;
         }
+        if set_vis == acc::PRIVATE_SET {
+            return false;
+        }
+        let proto = crate::vm::objects::prop_prototype_of(info);
+        check_protected(&proto, Some(s))
     }
 
     pub(crate) fn asymmetric_visibility_error(
@@ -1245,14 +1381,14 @@ impl Vm {
                     if let Zval::Ref(r) = &v {
                         let i = info.slot as usize;
                         o.props.borrow_mut()[i] = Zval::Ref(r.clone());
+                        return Loc::Temp(v);
                     }
-                    return match v {
-                        Zval::Ref(_) => Loc::Temp(v),
-                        v => self.hooked_read_result(o, name, mode, v),
-                    };
+                    return self.hooked_read_result(o, name, FetchMode::W, v);
                 }
-                // read_property runs the get hook, then refuses to expose a
-                // bindable slot (`zend_execute.c:3678`)
+                // read_property runs the get hook; nothing bindable comes
+                // back. A `&get` hook's reference is the exception
+                // (`zend_fetch_reference`: get_property_ptr_ptr gives up and
+                // read_property's result is the reference itself).
                 let v = self.read_hooked_property(o, &info, name, false);
                 if self.exception.is_some() {
                     return Loc::Err;
@@ -1307,9 +1443,10 @@ impl Vm {
         Loc::Err
     }
 
-    /// `$x = &$o->p` on a hooked property (ZEND_FETCH_REF): a `&get` hook
-    /// hands back its reference, any other value cannot be bound
-    /// (`zend_execute.c:3486`).
+    /// `$x = &$o->p` on a hooked property (ZEND_FETCH_REF): get_property_ptr_ptr
+    /// gives up, so read_property runs the get hook with BP_VAR_W. A `&get`
+    /// hook hands its reference back; any other value is the ordinary
+    /// write-mode fetch result (`zend_execute.c:3486`).
     fn hooked_ref_location(&mut self, o: &ZObj, info: &Rc<PropInfo>) -> Loc {
         let v = self.read_hooked_property(o, info, &info.name, false);
         if self.exception.is_some() {
@@ -1320,8 +1457,7 @@ impl Vm {
         {
             return Loc::Temp(Zval::Ref(r));
         }
-        self.plain_error("Cannot assign by reference to overloaded object");
-        Loc::Err
+        self.hooked_read_result(o, &info.name, FetchMode::W, v)
     }
 
     fn magic_get_for_write(&mut self, o: &ZObj, name: &ZStr, quiet: bool) -> Loc {
@@ -1401,8 +1537,19 @@ impl Vm {
                 }
                 // a hooked property has no addressable slot of its own; a
                 // `&get` hook's Loc::Ptr points into the reference it
-                // returned, which is what the caller must bind to
-                PropLookup::Hooked(_) if mode == FetchMode::Ref => {}
+                // returned, which is what the caller must bind to. Inside the
+                // property's own hook the backing slot is the target
+                // (`zend_should_call_hook` is false there).
+                PropLookup::Hooked(info)
+                    if mode == FetchMode::Ref
+                        || (!info.is_virtual() && self.in_property_hook(o, name, true)) =>
+                {
+                    if !info.is_virtual()
+                        && let Loc::Ptr(p) = loc
+                    {
+                        return (Loc::Ptr(p), info.ty.clone().map(|_| info));
+                    }
+                }
                 PropLookup::Hooked(_) => return (Loc::Stop, None),
                 _ => {}
             }
@@ -2049,6 +2196,12 @@ impl Vm {
                 return None;
             };
             return self.write_property_scoped(&inst, name, v, scope, false);
+        }
+        // zend_std_write_property checks the set visibility before it calls
+        // the set hook and before a plain backing-slot write
+        if info.flags & acc::PPP_SET_MASK != 0 && !Self::has_set_access(info, scope) {
+            self.asymmetric_visibility_error(info, "modify", scope);
+            return None;
         }
         match (&info.hooks[1], in_hook) {
             (Some(s), false) => {

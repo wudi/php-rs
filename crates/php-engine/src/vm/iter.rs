@@ -9,6 +9,16 @@ use crate::object::{IterHandle, ZObj};
 use crate::opcode::{Op, Opcode, Operand};
 use crate::zval::{ZRef, ZStr, Zval};
 
+/// One entry of an object's foreach key list: the property-table key, the
+/// key the loop body sees, and the property info when it came from the
+/// declared table (a dynamic property has none).
+#[derive(Clone)]
+pub struct PropKey {
+    pub key: ZStr,
+    pub display: ZStr,
+    pub info: Option<Rc<crate::class::PropInfo>>,
+}
+
 #[derive(Clone)]
 pub enum FeIter {
     /// by-value over an array snapshot
@@ -25,7 +35,9 @@ pub enum FeIter {
     /// plain object properties (by value or by reference)
     Props {
         obj: ZObj,
-        keys: Vec<ZStr>,
+        /// (table key, iteration key, declaring property if the entry came
+        /// from the declared table)
+        keys: Vec<PropKey>,
         pos: usize,
         by_ref: bool,
     },
@@ -371,7 +383,14 @@ impl Vm {
                     o
                 };
                 let scope = self.scope_of(fi);
-                let keys = self.visible_prop_names(&o, scope.as_ref());
+                // `zend_hooked_object_get_iterator`: a class with hooked
+                // properties iterates `zho_build_properties_ex(true, ...)`,
+                // whose keys are the *declared table's* mangled names
+                let keys = if crate::builtins::classes::hooked_props(&o) {
+                    self.hooked_iter_prop_names(&o, scope.as_ref())
+                } else {
+                    self.visible_prop_names(&o, scope.as_ref())
+                };
                 if keys.is_empty() {
                     self.frames[fi].ip = op.jmp;
                     return;
@@ -401,16 +420,18 @@ impl Vm {
     }
 
     /// Names of the properties visible from `scope`, in property-table order.
+    /// Each entry is (table key, iteration key).
     pub(crate) fn visible_prop_names(
         &mut self,
         o: &ZObj,
         scope: Option<&Rc<crate::class::ClassEntry>>,
-    ) -> Vec<ZStr> {
+    ) -> Vec<PropKey> {
         let ce = o.ce().clone();
-        // a materialized property table holds plain values, so FE_FETCH takes
-        // its is_dynamic=1 branch and every entry passes the access check
-        let all_visible = o.props_materialized();
-        let mut out: Vec<(Key, ZStr)> = Vec::new();
+        // A hooked object's declared table always holds property-info
+        // pointers, so FE_FETCH's access check runs on each key. A plain
+        // object may have a materialized table, where every entry is plain.
+        let all_visible = !crate::builtins::classes::hooked_props(o) && o.props_materialized();
+        let mut out: Vec<(Key, PropKey)> = Vec::new();
         let props = o.props.borrow();
         for info in &ce.slots {
             // a hooked property is in the iteration table even with no value:
@@ -419,22 +440,35 @@ impl Vm {
                 continue;
             }
             let mangled = crate::vm::objects::mangle_prop_name(info);
+            let entry = |key: ZStr, display: ZStr| PropKey {
+                key,
+                display,
+                info: Some(info.clone()),
+            };
             if all_visible {
                 // the mangled key is the lookup key: a private name from
                 // another class still resolves (see the Props fetch)
-                out.push((Key::Str(mangled.clone()), mangled));
-            } else if self.prop_visible(info, &ce, scope) {
-                out.push((Key::Str(mangled), info.name.clone()));
+                out.push((Key::Str(mangled.clone()), entry(mangled.clone(), mangled)));
+            } else if self.prop_name_accessible(&ce, &mangled, scope) {
+                out.push((Key::Str(mangled.clone()), entry(mangled, info.name.clone())));
             }
             // a shadowed private property contributes one entry per name
         }
         drop(props);
         if let Some(d) = o.dyn_props.borrow().as_ref() {
             for (k, _) in d.iter() {
-                match k {
-                    Key::Str(s) => out.push((k.clone(), s.clone())),
-                    Key::Int(i) => out.push((k.clone(), ZStr::from(i.to_string()))),
-                }
+                let s = match k {
+                    Key::Str(s) => s.clone(),
+                    Key::Int(i) => ZStr::from(i.to_string()),
+                };
+                out.push((
+                    k.clone(),
+                    PropKey {
+                        key: s.clone(),
+                        display: s,
+                        info: None,
+                    },
+                ));
             }
         }
         o.order_props(&mut out);
@@ -566,34 +600,62 @@ impl Vm {
                 by_ref,
             } => {
                 let scope = self.scope_of(fi);
+                let hooked = crate::builtins::classes::hooked_props(obj);
                 loop {
                     if *pos >= keys.len() {
                         // Zend iterates the live property table: properties
                         // added by the body are visited after the ones present
                         // at FE_RESET
-                        let live = self.visible_prop_names(obj, scope.as_ref());
+                        let lives = if hooked {
+                            self.hooked_iter_dynamic_names(obj)
+                        } else {
+                            self.visible_prop_names(obj, scope.as_ref())
+                        };
                         let before = keys.len();
-                        for n in live {
-                            if !keys.contains(&n) {
-                                keys.push(n);
+                        for pair in lives {
+                            if !keys.iter().any(|k| k.key == pair.key) {
+                                keys.push(pair);
                             }
                         }
                         if keys.len() == before {
                             return None;
                         }
                     }
-                    let name = keys.get(*pos)?.clone();
+                    let PropKey {
+                        key: name,
+                        display,
+                        info: entry,
+                    } = keys.get(*pos)?.clone();
                     *pos += 1;
                     // `zho_declared_it_fetch_current`: a hooked property with
                     // no get hook is skipped; by-reference iteration needs a
                     // `&get` hook, and the value comes from read_property
                     {
                         let ce = obj.ce().clone();
-                        let slot = ce.slots.iter().find(|i| i.name == name);
+                        // the declared table names the property info directly
+                        let slot = entry.or_else(|| {
+                            ce.slots
+                                .iter()
+                                .find(|i| {
+                                    crate::vm::objects::mangle_prop_name(i).as_bytes()
+                                        == name.as_bytes()
+                                })
+                                .cloned()
+                        });
                         if let Some(info) = slot.filter(|i| i.has_hooks()) {
                             let info = info.clone();
+                            // `zho_declared_it_fetch_current`: only a virtual
+                            // property without a get hook is unreachable; a
+                            // backed one reads its slot through read_property
                             if info.hooks[0].is_none() {
-                                continue;
+                                if info.is_virtual() {
+                                    continue;
+                                }
+                                // read_property returns `uninitialized_zval`
+                                // for an uninitialized backing slot
+                                if obj.props.borrow()[info.slot as usize].is_undef() {
+                                    continue;
+                                }
                             }
                             if *by_ref
                                 && !info.hooks[0].as_ref().is_some_and(|g| {
@@ -605,11 +667,7 @@ impl Vm {
                                     format!(
                                         "Cannot create reference to property {}::${}",
                                         obj.class_name().c_str(),
-                                        crate::vm::objects::unmangle(name.as_bytes())
-                                            .1
-                                            .iter()
-                                            .map(|&b| b as char)
-                                            .collect::<String>()
+                                        display.to_string_lossy()
                                     ),
                                 );
                                 return None;
@@ -621,7 +679,7 @@ impl Vm {
                                 return None;
                             }
                             let Some(v) = v else { continue };
-                            return Some((Zval::Str(name), v));
+                            return Some((Zval::Str(display), v));
                         }
                     }
                     // skip properties removed since the iteration started
@@ -675,6 +733,13 @@ impl Vm {
                     let key = Zval::Str(name.clone());
                     match self.prop_lookup(&ce, &name, scope.as_ref()) {
                         super::objects::PropLookup::Slot(i, info) => {
+                            // an unmangled key is a dynamic-table entry or a
+                            // public slot: `zend_check_property_access(...,
+                            // is_dynamic=1)` only accepts a public property,
+                            // so a private ancestor property is skipped
+                            if info.flags & crate::func::acc::PUBLIC == 0 {
+                                continue;
+                            }
                             let mut props = o.props.borrow_mut();
                             if props[i].is_undef() {
                                 continue;

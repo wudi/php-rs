@@ -132,7 +132,9 @@ fn finalize_prop_flags(mut flags: u32) -> u32 {
 }
 
 /// `zend_property_is_virtual`: interface properties are always virtual; a
-/// hooked property is virtual when no hook touches `$this->name`.
+/// hooked property is virtual when no hook touches `$this->name` (a
+/// `parent::$name::get()`/`set()` call reaches the parent's backing store,
+/// but Zend only counts the `$this->name` form, so we match that).
 fn prop_is_virtual(kind: ClassKind, name: &[u8], hooks: Option<&[PropertyHook]>) -> bool {
     if kind == ClassKind::Interface {
         return true;
@@ -165,6 +167,9 @@ fn prop_is_virtual(kind: ClassKind, name: &[u8], hooks: Option<&[PropertyHook]>)
     })
 }
 
+/// A hook body calls `parent::$prop::get()/set()` on the same property: that
+/// reaches the parent's backing store, which is `zend_should_call_hook`'s
+/// signal that the property has one (`zend_declare_...` keeps it backed).
 impl<'e> Compiler<'e> {
     // ---- types ---------------------------------------------------------------------------
 
@@ -1016,10 +1021,20 @@ impl<'e> Compiler<'e> {
     ) -> CResult<Func> {
         let mut ctx = FnCtx::new(kind, name.clone(), line);
         ctx.returns_ref = by_ref;
+        // `zend_oparray_context_begin` starts a fresh hook context: a nested
+        // closure inside a hook is no longer "in" the hook, so `__PROPERTY__`
+        // and `parent::$prop::get()` have no property there. Only the hook
+        // body itself (pending_hook) keeps the enclosing setting.
+        let is_hook_body = self.pending_hook.is_some();
+        let outer_hook_prop = if is_hook_body {
+            self.cur_hook_prop.clone()
+        } else {
+            self.cur_hook_prop.take()
+        };
         // a property hook compiles under its own property/hook kind context
-        if let Some((prop, kind)) = self.pending_hook.take() {
+        if let Some((prop, kind2)) = self.pending_hook.take() {
             ctx.active_prop = Some(prop);
-            ctx.active_hook = Some(kind);
+            ctx.active_hook = Some(kind2);
         }
         ctx.is_generator = match arrow_body {
             Some(e) => walk::expr_contains_yield(e),
@@ -1200,6 +1215,8 @@ impl<'e> Compiler<'e> {
             })
         })();
         let ctx = self.fns.pop().unwrap();
+        // the enclosing hook context resumes after the nested op_array
+        self.cur_hook_prop = outer_hook_prop;
         let mut f = r?;
         let oa = self.finish_op_array(ctx)?;
         f.line_end = oa.line_end;
@@ -1981,6 +1998,7 @@ impl<'e> Compiler<'e> {
             };
             let mut promoted = Vec::new();
             self.pending_hook = Some((prop.clone(), is_set as u32));
+            self.cur_hook_prop = Some(prop.clone());
             let mut f = self.compile_function_body(
                 FnKind::Method,
                 name.clone(),

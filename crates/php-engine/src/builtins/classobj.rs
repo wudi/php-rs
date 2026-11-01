@@ -721,7 +721,9 @@ fn get_object_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let props = o.props.borrow().clone();
     // `zend_get_properties_for(ZEND_PROP_PURPOSE_GET_OBJECT_VARS)`: a class
-    // with hooked properties builds its table from the property info
+    // with hooked properties builds its table from the property info. An
+    // object with its own `get_properties` handler (SimpleXMLElement) keeps
+    // handing its table back as is, without the scope filtering.
     if crate::builtins::classes::hooked_props(&o) {
         let table = vm.hooked_object_props(&o, crate::vm::objects::HookedProps::ObjectVars);
         for (k, v) in table.iter() {
