@@ -27,6 +27,12 @@ pub struct ClosureData {
     pub magic_name: Option<ZStr>,
 }
 
+/// The line a closure was defined on, which a `use ($undefined)` warning
+/// reports (`zend_compile_closure_binding` keeps the closure's line).
+pub fn closure_lexical_line(c: &ZObj) -> u32 {
+    Vm::closure_data(c, |d| d.func.line_start).unwrap_or(0)
+}
+
 impl Vm {
     pub fn closure_ce(&mut self) -> Rc<ClassEntry> {
         self.find_class_noload(b"closure").expect("Closure class")
@@ -234,7 +240,21 @@ impl Vm {
         } else {
             match &self.frames[fi].slots[cv as usize] {
                 Zval::Undef => {
-                    self.undefined_cv(fi, cv);
+                    // the warning names the closure's own line, not the call
+                    let name = self.frames[fi].oa.as_ref().unwrap().vars[cv as usize].clone();
+                    let file = self.frames[fi]
+                        .oa
+                        .as_ref()
+                        .map(|o| o.filename.clone())
+                        .unwrap_or_default();
+                    self.error_at(
+                        super::E::WARNING,
+                        &format!("Undefined variable ${}", name.to_string_lossy()),
+                        file,
+                        // the closure's own definition line (BIND_LEXICAL
+                        // sits on the following line)
+                        closure_lexical_line(&c),
+                    );
                     Zval::Null
                 }
                 v => v.deref(),
