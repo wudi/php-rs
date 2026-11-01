@@ -517,6 +517,8 @@ impl Vm {
     /// A `Vm` for the named SAPI: `sapi_module.name` decides which constants
     /// and functions exist (`PHP_SAPI`, `getallheaders`).
     pub fn new_for(sapi: &'static str) -> Vm {
+        // a fresh engine: `gc_reset()` starts the collector's clock
+        crate::vm::gc::reset();
         let mut vm = Vm {
             frames: Vec::new(),
             functions: HashMap::new(),

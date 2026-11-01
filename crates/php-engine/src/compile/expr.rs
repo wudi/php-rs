@@ -1781,8 +1781,34 @@ impl<'e> Compiler<'e> {
         }
         let mut d = Vec::new();
         let t = self.compile_write_target(target, &mut d)?;
-        let v = self.compile_expr(value)?;
+        // `zend_compile_expr_with_potential_assign_to_self`: `$a[0] = $a`
+        // evaluates the right `$a` (a copy) before the write separates the
+        // array, so the element is a copy rather than the array itself.
+        let v = if matches!(target.kind, ExprKind::Dim(..)) && Self::assigns_to_self(target, value)
+        {
+            let v = self.compile_expr(value)?;
+            let t = self.new_tmp();
+            self.emit(Opcode::QmAssign, v, Operand::Unused, t);
+            t
+        } else {
+            self.compile_expr(value)?
+        };
         Ok(self.emit_assign(t, v, d))
+    }
+
+    /// `zend_is_assign_to_self`: the write target's base variable and the
+    /// assigned expression are the same plain variable.
+    fn assigns_to_self(mut target: &Expr, value: &Expr) -> bool {
+        let ExprKind::Var(src) = &value.kind else {
+            return false;
+        };
+        if src == b"this" {
+            return false;
+        }
+        while let ExprKind::Dim(b, _) | ExprKind::Prop(b, _) = &target.kind {
+            target = b;
+        }
+        matches!(&target.kind, ExprKind::Var(n) if n == src)
     }
 
     fn unparen_target(e: &Expr) -> &Expr {
