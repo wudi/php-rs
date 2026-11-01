@@ -303,17 +303,20 @@ impl<'e> Compiler<'e> {
                         );
                     }
                     if let TypeClass::Name(n) = &st.classes[0] {
-                        if let Type::Named(nm) = p {
-                            let lc = nm.text.to_ascii_lowercase();
-                            if lc == b"self" || lc == b"parent" || lc == b"static" {
-                                return err(
-                                    format!(
-                                        "Type {} cannot be part of an intersection type",
-                                        String::from_utf8_lossy(&nm.text)
-                                    ),
-                                    line,
-                                );
-                            }
+                        // `zend_compile_type`: self/parent are allowed once
+                        // the class is known at compile time, which is why
+                        // compile_single_type may already have replaced the
+                        // name with the real class; only an unresolved one is
+                        // rejected, and `static` never is a class type
+                        if let Type::Named(nm) = p
+                            && nm.text.eq_ignore_ascii_case(b"static")
+                        {
+                            // `static` never names a class type; self/parent
+                            // were already replaced by the real class name
+                            return err(
+                                "Type static cannot be part of an intersection type".to_string(),
+                                line,
+                            );
                         }
                         if names.iter().any(|x: &ZStr| x.eq_ignore_ascii_case(n)) {
                             return err(
