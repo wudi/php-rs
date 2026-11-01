@@ -194,6 +194,9 @@ pub struct Stream {
     /// to the caller. `readpos`/`writepos` index it; the difference is what
     /// stream_get_meta_data reports as `unread_bytes`.
     pub rbuf: Vec<u8>,
+    /// streams.c's `stream->readbuflen`: the allocated buffer size, which the
+    /// fill grows one chunk at a time and a read error quotes
+    pub readbuflen: usize,
     pub readpos: usize,
     pub writepos: usize,
     /// the bytes the last `ops_read` produced; moved into `rbuf` on success
@@ -427,7 +430,30 @@ impl Stream {
             // the data goes through the buffered branch instead.
             let mut out = Vec::new();
             loop {
-                let got = self.ops_read(n - out.len(), vm)?;
+                let want = n - out.len();
+                let got = match self.ops_read(want, vm) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        // plain_wrapper.c:466: the notice quotes the count the
+                        // read op was given, which here is the caller's size
+                        let code = e.raw_os_error().unwrap_or(0);
+                        if code != libc::EINTR
+                            && code != libc::EAGAIN
+                            && code != libc::EWOULDBLOCK
+                            && !suppress_read_notice(&self.data)
+                        {
+                            let fname = vm.current_function_name();
+                            vm.notice(format!(
+                                "{fname}(): Read of {want} bytes failed with errno={code} {}",
+                                super::builtins::streams::os_error_text(code)
+                            ));
+                        }
+                        if code != libc::EBADF {
+                            self.eof = true;
+                        }
+                        return Err(e);
+                    }
+                };
                 self.position = self.position.saturating_add(got as i64);
                 out.extend_from_slice(&self.take_pending());
                 if got == 0 || out.len() >= n || !matches!(self.stream_type, "MEMORY" | "TEMP") {
@@ -610,7 +636,14 @@ impl Stream {
             }
             return Ok(self.writepos - self.readpos);
         }
-        let want = self.chunk_size;
+        // `_php_stream_fill_read_buffer` (streams.c:703): when the buffer's
+        // free space is short of a chunk (or of `size`), it grows by exactly
+        // one chunk_size, and the ops read that free space
+        // the growth test is against chunk_size only, never the caller's size
+        if self.readbuflen.saturating_sub(self.writepos) < self.chunk_size {
+            self.readbuflen += self.chunk_size;
+        }
+        let want = self.readbuflen.saturating_sub(self.writepos).max(1);
         let got = match self.ops_read(want, vm) {
             Ok(k) => k,
             Err(e) => {

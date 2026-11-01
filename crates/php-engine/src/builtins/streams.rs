@@ -379,6 +379,7 @@ impl Opened {
             wrapper_type: self.wrapper_type,
             wrapper_data: self.wrapper_data,
             rbuf: self.rbuf,
+            readbuflen: 0,
             readpos: 0,
             writepos,
             pending_read: None,
@@ -956,10 +957,13 @@ pub(crate) fn open_wrapper_ex(
         // wrapper, which expands the whole URL against the cwd (bug76857)
         super::fs::warn_unknown_wrapper(vm, fname, path);
     }
-    let plain = super::fs::unknown_wrapper_path(vm, path);
+    // `php_stream_locate_url_wrapper` hands the opener the path as written
+    // (only a file:// prefix is stripped), and that is what the basedir
+    // warning quotes (fopen_wrappers.c:331)
+    let given = super::fs::strip_file_scheme(path);
     // php_plain_files_stream_opener checks open_basedir before opening and
     // leaves errno at EPERM (plain_wrapper.c:1265, fopen_wrappers.c:338)
-    if super::fs::check_open_basedir(vm, &plain) {
+    if super::fs::check_open_basedir(vm, &given) {
         log(
             vm,
             format!("{fname}({shown}): Failed to open stream: Operation not permitted"),
@@ -968,6 +972,7 @@ pub(crate) fn open_wrapper_ex(
     }
     // _php_stream_fopen opens the expanded realpath, which collapses `a/../`
     // lexically even when `a` is missing (plain_wrapper.c:1166)
+    let plain = super::fs::unknown_wrapper_path(vm, path);
     let plain = super::fs::expand_filepath(vm, &plain, None).unwrap_or(plain);
     let flags = parse_mode(mode).map_or(0, |m| m.2);
     match open_flags(&plain, flags) {
@@ -2849,6 +2854,7 @@ pub fn register_stdio(vm: &mut Vm) {
                 wrapper_type: Some("PHP"),
                 wrapper_data: None,
                 rbuf: Vec::new(),
+                readbuflen: 0,
                 dechunk: None,
                 readpos: 0,
                 writepos: 0,

@@ -124,6 +124,7 @@ fn make_stream_captured(
             wrapper_type: None,
             wrapper_data: None,
             rbuf: Vec::new(),
+            readbuflen: 0,
             dechunk: None,
             readpos: 0,
             writepos: 0,

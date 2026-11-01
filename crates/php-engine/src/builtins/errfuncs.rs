@@ -1916,8 +1916,12 @@ fn getcwd(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 fn chdir(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     use std::os::unix::ffi::OsStrExt;
 
-    let path = vm.zval_to_bytes_silent(&arg(a, 0));
-    let path = std::path::Path::new(std::ffi::OsStr::from_bytes(&path));
+    let raw = vm.zval_to_bytes_silent(&arg(a, 0));
+    // dir.c:357: open_basedir runs on the path as written
+    if crate::builtins::fs::check_open_basedir(vm, &raw) {
+        return Zval::Bool(false);
+    }
+    let path = std::path::Path::new(std::ffi::OsStr::from_bytes(&raw));
     let path = if path.is_absolute() {
         path.to_path_buf()
     } else {
