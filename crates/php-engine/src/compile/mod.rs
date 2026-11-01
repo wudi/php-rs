@@ -10,7 +10,7 @@ mod class;
 pub mod export;
 pub mod expr;
 pub mod stmt;
-mod walk;
+pub(crate) mod walk;
 
 use std::collections::HashMap;
 use std::rc::Rc;

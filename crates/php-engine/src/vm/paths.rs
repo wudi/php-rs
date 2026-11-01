@@ -262,8 +262,30 @@ impl Vm {
                 }
             }
             Zval::Str(_) => {
+                // `zend_check_string_offset`: a numeric prefix warns about the
+                // trailing data and then fails as a write target; an unset
+                // says "Cannot unset string offsets"; anything else is the
+                // "[] operator not supported" error for a read-write fetch and
+                // "Cannot use string offset as an array" otherwise
                 if mode == FetchMode::Unset {
                     self.plain_error("Cannot unset string offsets");
+                    return Loc::Err;
+                }
+                if let Some(k) = &k
+                    && let Zval::Str(st) = k
+                    && let Some(info) = super::ops::is_numeric_str(st, true)
+                    && matches!(info.num, super::ops::Num::Long(_))
+                    && info.trailing
+                {
+                    self.warn(format!(
+                        "Illegal string offset \"{}\"",
+                        st.to_string_lossy()
+                    ));
+                }
+                // `zend_fetch_dimension_address` on a string: appending has no
+                // slot to extend, and any other offset is not an array
+                if k.is_none() {
+                    self.plain_error("[] operator not supported for strings");
                 } else {
                     self.plain_error("Cannot use string offset as an array");
                 }

@@ -17,7 +17,16 @@ impl Vm {
 
     pub(crate) fn undefined_cv(&mut self, fi: usize, i: u32) {
         let name = self.frames[fi].oa.as_ref().unwrap().vars[i as usize].clone();
-        self.warn(format!("Undefined variable ${}", name.to_string_lossy()));
+        // an auto-global that was unset is reported as a global variable
+        // (zend_execute.c:zend_undefined_offset_names / `$GLOBALS` fetch)
+        if crate::compile::walk::is_auto_global(name.as_bytes()) {
+            self.warn(format!(
+                "Undefined global variable ${}",
+                name.to_string_lossy()
+            ));
+        } else {
+            self.warn(format!("Undefined variable ${}", name.to_string_lossy()));
+        }
     }
 
     /// BP_VAR_R read (dereferenced).

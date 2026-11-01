@@ -372,10 +372,14 @@ impl Vm {
                 None
             }
             MethodLookup::Abstract(f) => {
-                self.plain_error(format!(
-                    "Cannot call abstract method {}()",
+                // an abstract `__callStatic` trampoline reports the requested
+                // method, not the trampoline
+                let disp = if f.name.as_bytes().eq_ignore_ascii_case(b"__callstatic") {
+                    format!("{}::{}", ce.name.c_str(), String::from_utf8_lossy(name))
+                } else {
                     super::errors::func_display_name(&f)
-                ));
+                };
+                self.plain_error(format!("Cannot call abstract method {disp}()"));
                 None
             }
         }
@@ -414,10 +418,16 @@ impl Vm {
                         return None;
                     }
                     MethodLookup::Abstract(f) => {
-                        self.plain_error(format!(
-                            "Cannot call abstract method {}()",
+                        // an abstract `__callStatic` trampoline reports the
+                        // method that was asked for, not the trampoline
+                        let disp = if f.name.as_bytes().eq_ignore_ascii_case(b"__callstatic")
+                            || f.name.as_bytes().eq_ignore_ascii_case(b"__call")
+                        {
+                            format!("{}::{}", ce.name.c_str(), String::from_utf8_lossy(name))
+                        } else {
                             super::errors::func_display_name(&f)
-                        ));
+                        };
+                        self.plain_error(format!("Cannot call abstract method {disp}()"));
                         return None;
                     }
                     MethodLookup::NotFound => unreachable!(),
@@ -1126,10 +1136,19 @@ impl Vm {
                 // abstract/interface methods keep their (empty) op_array so
                 // reflection can still report them as user-defined
                 if func.flags & acc::ABSTRACT != 0 {
-                    self.plain_error(format!(
-                        "Cannot call abstract method {}",
-                        super::errors::func_display_name(&func)
-                    ));
+                    // an abstract magic trampoline is named by the requested
+                    // method (GH-17718)
+                    let disp = match &magic_name {
+                        Some(n) => format!(
+                            "{}::{}",
+                            func.scope
+                                .map(|s| crate::class::class_by_id(s).name.c_str())
+                                .unwrap_or_default(),
+                            n.to_string_lossy()
+                        ),
+                        None => super::errors::func_display_name(&func),
+                    };
+                    self.plain_error(format!("Cannot call abstract method {disp}()"));
                     return None;
                 }
                 let oa = oa.clone();
