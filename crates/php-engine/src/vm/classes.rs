@@ -2146,31 +2146,9 @@ impl Vm {
             && !parent.is_abstract()
             && parent.scope.is_some_and(|s| !class_by_id(s).is_interface())
         {
-            // constructors are exempt from signature checks
-            if check_visibility
-                && vis_rank(child.flags) > vis_rank(parent.flags)
-                && child.scope != parent.scope
-            {
-                self.func_error(
-                    format!(
-                        "Access level to {}() must be {} (as in class {}){}",
-                        super::errors::func_display_name(child),
-                        super::objects::visibility_str(parent.flags),
-                        parent
-                            .scope
-                            .map(|s| class_by_id(s).name.c_str())
-                            .unwrap_or_default(),
-                        if parent.flags & acc::PUBLIC != 0 {
-                            ""
-                        } else {
-                            " or weaker"
-                        }
-                    ),
-                    child,
-                    decl,
-                );
-                return false;
-            }
+            // `zend_inherit_method`: a non-abstract parent constructor returns
+            // INHERITANCE_SUCCESS immediately, so it skips the visibility and
+            // signature checks entirely (a child may narrow it to private)
             return true;
         }
         if check_visibility
