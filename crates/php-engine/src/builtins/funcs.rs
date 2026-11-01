@@ -1,7 +1,6 @@
 //! Function handling (`ext/standard/basic_functions.c`, Zend builtins)
 //! plus the Closure and Generator classes.
 
-use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::{BuiltinClass, arg, has_arg};
@@ -112,53 +111,26 @@ pub(crate) fn callback_type_error(vm: &mut Vm, cb: &Zval, argno: usize, nullable
     vm.arg_type_error(argno, &format!("{what}, {reason}"));
 }
 
-/// The `zend_fcall_info_init` diagnostic for a non-callable value.
+/// The `zend_fcall_info_init` diagnostic for a non-callable value
+/// (`zend_is_callable_at_frame` + `zend_is_callable_check_func`).
 fn validate_reason(vm: &mut Vm, cb: &Zval, _argno: usize) -> Option<String> {
     match cb.deref() {
         Zval::Str(s) => {
             if let Some(p) = crate::vm::calls::find_double_colon(&s) {
-                let cname = &s[..p];
-                // ZPP's is_callable() already ran the autoloaders
-                let ce = match vm.callable_class_ex(&ZStr::from_slice(cname), true) {
+                let cname = ZStr::from_slice(&s[..p]);
+                // ZPP's is_callable() already ran the autoloaders; resolving
+                // the name here again also raises the once-per-call
+                // "Use of self in callables" deprecation
+                let ce = match vm.callable_class_ex(&cname, false) {
                     Some(ce) => ce,
                     None => {
-                        return Some(format!(
-                            "class \"{}\" not found",
-                            String::from_utf8_lossy(cname)
+                        return Some(callable_class_reason(
+                            vm.scope_of(vm.caller_frame_idx()).as_ref(),
+                            &cname,
                         ));
                     }
                 };
-                let mname = &s[p + 2..];
-                let lc = mname.to_ascii_lowercase();
-                let scope = vm.scope_of(vm.caller_frame_idx());
-                return match ce.methods.get(&lc[..]) {
-                    None => Some(format!(
-                        "class {} does not have a method \"{}\"",
-                        ce.name.to_string_lossy(),
-                        String::from_utf8_lossy(mname)
-                    )),
-                    Some(f)
-                        if f.flags & acc::PRIVATE != 0
-                            && f.scope != scope.as_ref().map(|s| s.id) =>
-                    {
-                        Some(format!(
-                            "cannot access private method {}::{}()",
-                            ce.name.to_string_lossy(),
-                            f.name.to_string_lossy()
-                        ))
-                    }
-                    Some(f) if f.flags & acc::PROTECTED != 0 => Some(format!(
-                        "cannot access protected method {}::{}()",
-                        ce.name.to_string_lossy(),
-                        f.name.to_string_lossy()
-                    )),
-                    Some(f) if f.flags & acc::STATIC == 0 => Some(format!(
-                        "non-static method {}::{}() cannot be called statically",
-                        ce.name.to_string_lossy(),
-                        f.name.to_string_lossy()
-                    )),
-                    Some(_) => None,
-                };
+                return Some(method_reason(vm, &ce, &s[p + 2..], None));
             }
             Some(format!(
                 "function \"{}\" not found or invalid function name",
@@ -170,21 +142,29 @@ fn validate_reason(vm: &mut Vm, cb: &Zval, _argno: usize) -> Option<String> {
                 return Some("array callback must have exactly two members".into());
             }
             let (Some(t), Some(m)) = (a.get_int(0), a.get_int(1)) else {
-                return Some("array callback must have exactly two members".into());
+                return Some("array callback has to contain indices 0 and 1".into());
+            };
+            // `zend_is_callable_at_frame` checks both members' types before it
+            // resolves the class
+            if !matches!(t.deref(), Zval::Obj(_) | Zval::Str(_)) {
+                return Some("first array member is not a valid class name or object".into());
+            }
+            let Zval::Str(mname) = m.deref() else {
+                return Some("second array member is not a valid method".into());
             };
             // `zend_fcall_info_init` validates the class member first
             let (obj_ce, ce) = match t.deref() {
                 Zval::Obj(o) => (Some(o.ce().clone()), o.ce().clone()),
-                Zval::Str(cn) => match vm.callable_class_ex(&cn, true) {
+                Zval::Str(cn) => match vm.callable_class_ex(&cn, false) {
                     Some(c) => (None, c),
                     None => {
-                        return Some(format!("class \"{}\" not found", cn.to_string_lossy()));
+                        return Some(callable_class_reason(
+                            vm.scope_of(vm.caller_frame_idx()).as_ref(),
+                            &cn,
+                        ));
                     }
                 },
-                _ => return Some("first array member is not a valid class name or object".into()),
-            };
-            let Zval::Str(mname) = m.deref() else {
-                return Some("second array member is not a valid method".into());
+                _ => unreachable!(),
             };
             // `["Class", "Parent::method"]`: the member names its own class,
             // relative to the first member, which must be a subclass of it
@@ -195,7 +175,7 @@ fn validate_reason(vm: &mut Vm, cb: &Zval, _argno: usize) -> Option<String> {
                     let Some(c) =
                         vm.callable_class_in(&cname, true, Some(ce.clone()), vm.caller_frame_idx())
                     else {
-                        return Some(format!("class \"{}\" not found", cname.to_string_lossy()));
+                        return Some(callable_class_reason(Some(&ce), &cname));
                     };
                     if !ce.instance_of(&c) {
                         return Some(format!(
@@ -204,43 +184,94 @@ fn validate_reason(vm: &mut Vm, cb: &Zval, _argno: usize) -> Option<String> {
                             c.name.to_string_lossy()
                         ));
                     }
+                    // `zend_is_callable_check_func` reports the array form
+                    // (zend_API.c:3950); ZPP's own fcall_info_init does not
+                    // suppress deprecations
+                    vm.deprecated(format!(
+                        "Callables of the form [\"{}\", \"{}\"] are deprecated",
+                        ce.name.c_str(),
+                        mname.to_string_lossy()
+                    ));
                     (c, ZStr::from_slice(&mname[p + 2..]))
                 }
                 None => (ce, mname),
             };
-            let lc = mname.to_ascii_lowercase();
-            let scope = vm.scope_of(vm.caller_frame_idx());
-            match ce.methods.get(&lc[..]) {
-                None => Some(format!(
-                    "class {} does not have a method \"{}\"",
-                    ce.name.to_string_lossy(),
-                    mname.to_string_lossy()
-                )),
-                Some(f)
-                    if f.flags & acc::PRIVATE != 0 && f.scope != scope.as_ref().map(|s| s.id) =>
-                {
-                    Some(format!(
-                        "cannot access private method {}::{}()",
-                        ce.name.to_string_lossy(),
-                        f.name.to_string_lossy()
-                    ))
-                }
-                Some(f) if f.flags & acc::PROTECTED != 0 => Some(format!(
-                    "cannot access protected method {}::{}()",
-                    ce.name.to_string_lossy(),
-                    f.name.to_string_lossy()
-                )),
-                // an object first member makes the call an instance call
-                Some(f) if f.flags & acc::STATIC == 0 && obj_ce.is_none() => Some(format!(
-                    "non-static method {}::{}() cannot be called statically",
-                    ce.name.to_string_lossy(),
-                    f.name.to_string_lossy()
-                )),
-                Some(_) => None,
-            }
+            Some(method_reason(vm, &ce, &mname, obj_ce.as_ref()))
         }
         _ => None,
     }
+}
+
+/// `zend_is_callable_check_class`'s failure text for a name that did not
+/// resolve. `scope` is the scope the name was resolved against: the calling
+/// frame's, or the array member's own class.
+fn callable_class_reason(scope: Option<&Rc<crate::class::ClassEntry>>, name: &ZStr) -> String {
+    match name.as_bytes().to_ascii_lowercase().as_slice() {
+        b"self" => "cannot access \"self\" when no class scope is active".into(),
+        b"parent" if scope.is_none() => {
+            "cannot access \"parent\" when no class scope is active".into()
+        }
+        b"parent" => "cannot access \"parent\" when current class scope has no parent".into(),
+        b"static" => "cannot access \"static\" when no class scope is active".into(),
+        _ => format!("class \"{}\" not found", name.to_string_lossy()),
+    }
+}
+
+/// `zend_is_callable_check_func`'s method diagnostics: abstract, static
+/// mismatch, then visibility.
+fn method_reason(
+    vm: &mut Vm,
+    ce: &Rc<crate::class::ClassEntry>,
+    mname: &[u8],
+    obj_ce: Option<&Rc<crate::class::ClassEntry>>,
+) -> String {
+    let lc = mname.to_ascii_lowercase();
+    let Some(f) = ce.methods.get(lc.as_slice()).cloned() else {
+        return format!(
+            "class {} does not have a method \"{}\"",
+            ce.name.to_string_lossy(),
+            String::from_utf8_lossy(mname)
+        );
+    };
+    let fi = vm.caller_frame_idx();
+    let scope = vm.scope_of(fi);
+    if f.is_abstract() {
+        return format!(
+            "cannot call abstract method {}::{}()",
+            ce.name.to_string_lossy(),
+            f.name.to_string_lossy()
+        );
+    }
+    // an object first member makes the call an instance call
+    if obj_ce.is_none() && !f.is_static() {
+        return format!(
+            "non-static method {}::{}() cannot be called statically",
+            ce.name.to_string_lossy(),
+            f.name.to_string_lossy()
+        );
+    }
+    let accessible = if f.flags & acc::PRIVATE != 0 {
+        f.scope == scope.as_ref().map(|s| s.id)
+    } else if f.flags & acc::PROTECTED != 0 {
+        f.scope.is_some_and(|sid| {
+            crate::vm::objects::check_protected(&crate::class::class_by_id(sid), scope.as_ref())
+        })
+    } else {
+        true
+    };
+    if !accessible {
+        let vis = if f.flags & acc::PRIVATE != 0 {
+            "private"
+        } else {
+            "protected"
+        };
+        return format!(
+            "cannot access {vis} method {}::{}()",
+            ce.name.to_string_lossy(),
+            f.name.to_string_lossy()
+        );
+    }
+    String::new()
 }
 
 fn call_user_func(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -365,13 +396,10 @@ fn get_defined_vars(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 /// Closure debug info: name/file/line (+ static, this, parameter).
 pub fn closure_debug_info(_vm: &mut Vm, o: &ZObj) -> ZArray {
     let mut a = ZArray::new();
+    // the statics table itself, not a copy: the unreference check below reads
+    // the reference's refcount as the table holds it (zend_closures.c:649)
     let info = Vm::closure_data(o, |c| {
-        (
-            c.func.clone(),
-            c.this.clone(),
-            c.statics.borrow().clone(),
-            c.fake,
-        )
+        (c.func.clone(), c.this.clone(), c.statics.clone(), c.fake)
     });
     let Some((f, this, statics, fake)) = info else {
         return a;
@@ -401,15 +429,24 @@ pub fn closure_debug_info(_vm: &mut Vm, o: &ZObj) -> ZArray {
         };
         a.set(Key::from("name"), Zval::Str(name));
     }
-    if !fake && let Some(oa) = f.op_array() {
-        if !oa.filename.is_empty() {
+    // zend_closure_get_debug_info adds the static table for any user function
+    // body, fake closures included (zend_closures.c:639)
+    if let Some(oa) = f.op_array() {
+        if !oa.filename.is_empty() && !fake {
             a.set(Key::from("file"), Zval::Str(oa.filename.clone()));
             a.set(Key::from("line"), Zval::Long(f.line_start as i64));
         }
         if !oa.statics.is_empty() {
             let mut st = ZArray::new();
+            let statics = statics.borrow();
             for (i, d) in oa.statics.iter().enumerate() {
-                let v = statics.get(i).cloned().unwrap_or(Zval::Undef);
+                // `zend_closure_get_debug_info`: a reference with no other
+                // holder is dumped by value (checked before we take a copy)
+                let v = match statics.get(i) {
+                    Some(Zval::Ref(r)) if r.refcount() == 1 => r.get(),
+                    Some(v) => v.clone(),
+                    None => Zval::Undef,
+                };
                 let v = if v.is_undef() { Zval::Null } else { v };
                 st.set(Key::Str(d.name.clone()), v);
             }
@@ -437,14 +474,22 @@ pub fn closure_debug_info(_vm: &mut Vm, o: &ZObj) -> ZArray {
     a
 }
 
+/// A real closure duplicates the static table it was made from; a fake one
+/// keeps sharing the source function's (zend_create_closure_ex).
+fn clone_statics(src: &crate::vm::closure::Statics, fake: bool) -> crate::vm::closure::Statics {
+    if fake {
+        return src.clone();
+    }
+    Rc::new(std::cell::RefCell::new(src.borrow().clone()))
+}
+
 fn closure_bind_impl(vm: &mut Vm, c: &ZObj, new_this: Zval, scope_arg: Option<Zval>) -> Zval {
-    let Some((func, this, scope, called, statics, fake, magic)) = Vm::closure_data(c, |d| {
+    let Some((func, this, scope, statics, fake, magic)) = Vm::closure_data(c, |d| {
         (
             d.func.clone(),
             d.this.clone(),
             d.scope.clone(),
-            d.called_scope.clone(),
-            d.statics.borrow().clone(),
+            d.statics.clone(),
             d.fake,
             d.magic_name.clone(),
         )
@@ -471,9 +516,58 @@ fn closure_bind_impl(vm: &mut Vm, c: &ZObj, new_this: Zval, scope_arg: Option<Zv
             }
         }
     };
+    let is_static = func.flags & acc::STATIC != 0;
     let new_this_obj = match &new_this {
         Zval::Obj(o) => Some(o.clone()),
         _ => None,
+    };
+    // `zend_valid_closure_binding`
+    if let Some(t) = &new_this_obj {
+        if is_static {
+            vm.warn("Cannot bind an instance to a static closure, this will be an error in PHP 9");
+            return Zval::Null;
+        }
+        if fake
+            && let Some(sid) = func.scope
+            && !t.ce().instance_of(&crate::class::class_by_id(sid))
+        {
+            vm.warn(format!(
+                "Cannot bind method {}() to object of class {}, this will be an error in PHP 9",
+                crate::vm::errors::func_display_name(&func),
+                t.class_name().c_str()
+            ));
+            return Zval::Null;
+        }
+    } else if fake && func.scope.is_some() && !is_static {
+        vm.warn("Cannot unbind $this of method, this will be an error in PHP 9");
+        return Zval::Null;
+    } else if !fake && this.is_some() && !is_static && func.is_user() && func_uses_this(&func) {
+        vm.warn("Cannot unbind $this of closure using $this, this will be an error in PHP 9");
+        return Zval::Null;
+    }
+    if let Some(s) = &new_scope {
+        if s.is_internal() && Some(s.id) != func.scope {
+            vm.warn(format!(
+                "Cannot bind closure to scope of internal class {}, this will be an error in PHP 9",
+                s.name.to_string_lossy()
+            ));
+            return Zval::Null;
+        }
+    }
+    if fake && new_scope.as_ref().map(|s| s.id) != func.scope {
+        let what = if func.scope.is_some() {
+            "method"
+        } else {
+            "function"
+        };
+        vm.warn(format!(
+            "Cannot rebind scope of closure created from {what}, this will be an error in PHP 9"
+        ));
+        return Zval::Null;
+    }
+    let called_scope = match &new_this_obj {
+        Some(t) => Some(t.ce().clone()),
+        None => new_scope.clone(),
     };
     // `zend_create_closure_ex`: binding an object without a scope gives the
     // closure a dummy scope of Closure
@@ -481,65 +575,16 @@ fn closure_bind_impl(vm: &mut Vm, c: &ZObj, new_this: Zval, scope_arg: Option<Zv
         (None, Some(_)) => vm.find_class(b"Closure"),
         _ => new_scope,
     };
-    let is_static = func.flags & acc::STATIC != 0;
-    if new_this_obj.is_some() && is_static {
-        vm.warn("Cannot bind an instance to a static closure, this will be an error in PHP 9");
-        return Zval::Null;
-    }
-    if new_this_obj.is_none() && this.is_some() && !is_static {
-        // unbinding $this from a closure that uses it
-        if func.is_user() && func_uses_this(&func) {
-            vm.warn("Cannot unbind $this of closure using $this, this will be an error in PHP 9");
-            return Zval::Null;
-        }
-    }
-    if fake {
-        if let Some(s) = &new_scope {
-            if Some(s.id) != func.scope && func.scope.is_some() {
-                vm.warn("Cannot rebind scope of closure created from method, this will be an error in PHP 9");
-                return Zval::Null;
-            }
-        }
-        if let (Some(t), Some(sid)) = (&new_this_obj, func.scope) {
-            if !t.ce().instance_of(&crate::class::class_by_id(sid)) {
-                vm.warn(format!(
-                    "Cannot bind method {}() to object of class {}, this will be an error in PHP 9",
-                    crate::vm::errors::func_display_name(&func),
-                    t.class_name().c_str()
-                ));
-                return Zval::Null;
-            }
-        }
-    }
-    if let Some(s) = &new_scope {
-        if s.is_internal() && s.lcname.as_bytes() != b"closure" && Some(s.id) != func.scope {
-            vm.warn(format!(
-                "Cannot bind closure to scope of internal class {}",
-                s.name.to_string_lossy()
-            ));
-            return Zval::Null;
-        }
-    }
     let mut nf = (*func).clone();
     if !fake {
         nf.scope = new_scope.as_ref().map(|s| s.id);
     }
-    let called_scope = match &new_this_obj {
-        Some(t) => Some(t.ce().clone()),
-        None => {
-            if scope_arg.is_some() {
-                new_scope.clone()
-            } else {
-                called.clone().or(new_scope.clone())
-            }
-        }
-    };
     let o = vm.new_closure(ClosureData {
         func: Rc::new(nf),
         this: new_this_obj,
-        scope: if fake { scope } else { new_scope },
+        scope: new_scope,
         called_scope,
-        statics: RefCell::new(statics),
+        statics: clone_statics(&statics, fake),
         fake,
         magic_name: magic,
     });
@@ -601,44 +646,54 @@ fn closure_call(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let Some((func, statics, fake)) =
-        Vm::closure_data(&c, |d| (d.func.clone(), d.statics.borrow().clone(), d.fake))
+        Vm::closure_data(&c, |d| (d.func.clone(), d.statics.clone(), d.fake))
     else {
         return Zval::Null;
     };
-    if func.flags & acc::STATIC != 0 {
+    // `Closure::call` validates against the new object's class as the scope
+    let new_scope = new_this.ce().clone();
+    let is_static = func.flags & acc::STATIC != 0;
+    if is_static {
         vm.warn("Cannot bind an instance to a static closure, this will be an error in PHP 9");
         return Zval::Null;
     }
-    if fake {
-        if let Some(sid) = func.scope {
-            if !new_this.ce().instance_of(&crate::class::class_by_id(sid)) {
-                vm.warn(format!(
-                    "Cannot bind method {}() to object of class {}, this will be an error in PHP 9",
-                    crate::vm::errors::func_display_name(&func),
-                    new_this.class_name().c_str()
-                ));
-                return Zval::Null;
-            }
-        }
+    if fake
+        && let Some(sid) = func.scope
+        && !new_this.ce().instance_of(&crate::class::class_by_id(sid))
+    {
+        vm.warn(format!(
+            "Cannot bind method {}() to object of class {}, this will be an error in PHP 9",
+            crate::vm::errors::func_display_name(&func),
+            new_this.class_name().c_str()
+        ));
+        return Zval::Null;
     }
-    // `zend_create_closure_ex` refuses a scope of an internal class (Closure
-    // itself excepted)
-    let ce = new_this.ce().clone();
-    if ce.is_internal() && ce.lcname.as_bytes() != b"closure" {
+    if new_scope.is_internal() && Some(new_scope.id) != func.scope {
         vm.warn(format!(
             "Cannot bind closure to scope of internal class {}, this will be an error in PHP 9",
-            ce.name.to_string_lossy()
+            new_scope.name.to_string_lossy()
+        ));
+        return Zval::Null;
+    }
+    if fake && Some(new_scope.id) != func.scope {
+        let what = if func.scope.is_some() {
+            "method"
+        } else {
+            "function"
+        };
+        vm.warn(format!(
+            "Cannot rebind scope of closure created from {what}, this will be an error in PHP 9"
         ));
         return Zval::Null;
     }
     let mut nf = (*func).clone();
-    nf.scope = Some(new_this.ce().id);
+    nf.scope = Some(new_scope.id);
     let tmp = vm.new_closure(ClosureData {
         func: Rc::new(nf),
         this: Some(new_this.clone()),
-        scope: Some(new_this.ce().clone()),
-        called_scope: Some(new_this.ce().clone()),
-        statics: RefCell::new(statics),
+        scope: Some(new_scope.clone()),
+        called_scope: Some(new_scope),
+        statics: clone_statics(&statics, fake),
         fake,
         magic_name: None,
     });
@@ -657,7 +712,21 @@ fn closure_from_callable(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             return cb;
         }
     }
+    // `zend_create_closure_from_callable`: the resolution is done with
+    // IS_CALLABLE_SUPPRESS_DEPRECATIONS and its own diagnostics
+    // (zend_closures.c:340), so a failure reports "Failed to create closure
+    // from callable: <reason>" rather than ZPP's callback message.
     let fi = vm.caller_frame_idx();
+    if !vm.is_callable_at(&cb, None, fi, true) {
+        let reason =
+            validate_reason(vm, &cb, 1).unwrap_or_else(|| "no array or string given".to_string());
+        // the ZPP check ran first and already raised the deprecation; a
+        // resolution failure reports it once more through the shared path
+        if vm.exception.is_none() {
+            vm.type_error(format!("Failed to create closure from callable: {reason}"));
+        }
+        return Zval::Null;
+    }
     let Some(call) = vm.callable_to_call(fi, &cb, false) else {
         return Zval::Null;
     };

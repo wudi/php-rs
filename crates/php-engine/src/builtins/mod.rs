@@ -673,6 +673,16 @@ pub fn zpp_arg_override(
             mask::MIXED
         }
         n if gmp_mpz_arg(name, n) => return Some(TypeDecl::simple(mask::MIXED)),
+        // `Closure::fromCallable`'s stub says `callable`, but its body runs
+        // `zend_create_closure_from_callable` itself and reports "Failed to
+        // create closure from callable: ..." (zend_closures.c:410)
+        1 if eq(b"fromcallable")
+            && func
+                .scope
+                .is_some_and(|s| crate::class::class_by_id(s).lcname.as_bytes() == b"closure") =>
+        {
+            mask::MIXED
+        }
         _ => return None,
     };
     Some(TypeDecl::simple(m))

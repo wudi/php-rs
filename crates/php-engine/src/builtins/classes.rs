@@ -1005,13 +1005,9 @@ pub fn object_properties_hook(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<
         // the backing store. var_dump uses get_debug_info instead (var.rs).
         return Some(super::spl_array::store_symtable(o));
     }
-    // `zend_hooked_object_build_properties`: a class with hooked properties
-    // builds its table from the property info, and each entry is read through
-    // read_property so the get hook runs. DEBUG never gets here: its purpose
-    // takes `get_debug_info`, which returns the plain `get_properties` table.
-    if !for_debug && hooked_props(o) {
-        return Some(vm.hooked_object_props(o, crate::vm::objects::HookedProps::Json));
-    }
+    // `zend_hooked_object_build_properties` (a class with hooked properties)
+    // is not a handler: `zend_std_get_properties_for` builds that table per
+    // purpose, and each consumer asks for its own (see hooked_props_for).
     None
 }
 
@@ -1398,7 +1394,7 @@ pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
             this: c.this.clone(),
             scope: c.scope.clone(),
             called_scope: c.called_scope.clone(),
-            statics: std::cell::RefCell::new(c.statics.borrow().clone()),
+            statics: std::rc::Rc::new(std::cell::RefCell::new(c.statics.borrow().clone())),
             fake: c.fake,
             magic_name: c.magic_name.clone(),
         })),

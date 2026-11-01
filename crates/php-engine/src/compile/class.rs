@@ -132,7 +132,9 @@ fn finalize_prop_flags(mut flags: u32) -> u32 {
 }
 
 /// `zend_property_is_virtual`: interface properties are always virtual; a
-/// hooked property is virtual when no hook touches `$this->name`.
+/// hooked property is virtual when no hook touches `$this->name` (a
+/// `parent::$name::get()`/`set()` call reaches the parent's backing store,
+/// but Zend only counts the `$this->name` form, so we match that).
 fn prop_is_virtual(kind: ClassKind, name: &[u8], hooks: Option<&[PropertyHook]>) -> bool {
     if kind == ClassKind::Interface {
         return true;
@@ -165,6 +167,9 @@ fn prop_is_virtual(kind: ClassKind, name: &[u8], hooks: Option<&[PropertyHook]>)
     })
 }
 
+/// A hook body calls `parent::$prop::get()/set()` on the same property: that
+/// reaches the parent's backing store, which is `zend_should_call_hook`'s
+/// signal that the property has one (`zend_declare_...` keeps it backed).
 impl<'e> Compiler<'e> {
     // ---- types ---------------------------------------------------------------------------
 
@@ -1016,10 +1021,20 @@ impl<'e> Compiler<'e> {
     ) -> CResult<Func> {
         let mut ctx = FnCtx::new(kind, name.clone(), line);
         ctx.returns_ref = by_ref;
+        // `zend_oparray_context_begin` starts a fresh hook context: a nested
+        // closure inside a hook is no longer "in" the hook, so `__PROPERTY__`
+        // and `parent::$prop::get()` have no property there. Only the hook
+        // body itself (pending_hook) keeps the enclosing setting.
+        let is_hook_body = self.pending_hook.is_some();
+        let outer_hook_prop = if is_hook_body {
+            self.cur_hook_prop.clone()
+        } else {
+            self.cur_hook_prop.take()
+        };
         // a property hook compiles under its own property/hook kind context
-        if let Some((prop, kind)) = self.pending_hook.take() {
+        if let Some((prop, kind2)) = self.pending_hook.take() {
             ctx.active_prop = Some(prop);
-            ctx.active_hook = Some(kind);
+            ctx.active_hook = Some(kind2);
         }
         ctx.is_generator = match arrow_body {
             Some(e) => walk::expr_contains_yield(e),
@@ -1200,6 +1215,8 @@ impl<'e> Compiler<'e> {
             })
         })();
         let ctx = self.fns.pop().unwrap();
+        // the enclosing hook context resumes after the nested op_array
+        self.cur_hook_prop = outer_hook_prop;
         let mut f = r?;
         let oa = self.finish_op_array(ctx)?;
         f.line_end = oa.line_end;
@@ -1221,7 +1238,9 @@ impl<'e> Compiler<'e> {
         // free functions don't see the enclosing class scope
         let saved_classes = std::mem::take(&mut self.class_ctx);
         let saved_parent = self.cur_parent_name.take();
+        let saved_owner = self.attr_owner.replace((FnKind::Function, name.clone()));
         let attrs = self.compile_attrs(&d.attrs, target::FUNCTION, line);
+        self.attr_owner = saved_owner;
         let r = attrs.and_then(|attrs| {
             let mut promoted = Vec::new();
             let mut f = self.compile_function_body(
@@ -1253,11 +1272,19 @@ impl<'e> Compiler<'e> {
 
     /// The `{closure:...}` name for a closure declared here.
     fn closure_name(&self, line: u32) -> ZStr {
-        let parent = self.fns.last().unwrap();
-        let s = match parent.kind {
+        // inside an attribute list the declaration's own op_array is active
+        let owner = self.attr_owner.as_ref().map(|(k, n)| (*k, n.clone()));
+        let (kind, fn_name) = match &owner {
+            Some((k, n)) => (*k, n.clone()),
+            None => {
+                let parent = self.fns.last().unwrap();
+                (parent.kind, parent.fn_name.clone())
+            }
+        };
+        let s = match kind {
             FnKind::Main => format!("{{closure:{}:{}}}", self.filename.to_string_lossy(), line),
             FnKind::Closure | FnKind::Arrow => {
-                format!("{{closure:{}:{}}}", parent.fn_name.to_string_lossy(), line)
+                format!("{{closure:{}:{}}}", fn_name.to_string_lossy(), line)
             }
             FnKind::Method => {
                 let c = self
@@ -1266,25 +1293,17 @@ impl<'e> Compiler<'e> {
                     .map(|c| c.name.to_string_lossy())
                     .unwrap_or_default();
                 if c.is_empty() {
-                    format!(
-                        "{{closure:{}():{}}}",
-                        parent.fn_name.to_string_lossy(),
-                        line
-                    )
+                    format!("{{closure:{}():{}}}", fn_name.to_string_lossy(), line)
                 } else {
                     format!(
                         "{{closure:{}::{}():{}}}",
                         c,
-                        parent.fn_name.to_string_lossy(),
+                        fn_name.to_string_lossy(),
                         line
                     )
                 }
             }
-            FnKind::Function => format!(
-                "{{closure:{}():{}}}",
-                parent.fn_name.to_string_lossy(),
-                line
-            ),
+            FnKind::Function => format!("{{closure:{}():{}}}", fn_name.to_string_lossy(), line),
         };
         ZStr::from(s)
     }
@@ -1321,7 +1340,9 @@ impl<'e> Compiler<'e> {
             uses.push((ZStr::from_slice(&u.name), u.by_ref));
         }
         self.attr_in_closure = true;
+        let saved_owner = self.attr_owner.replace((FnKind::Closure, name.clone()));
         let attrs = self.compile_attrs(&c.attrs, target::FUNCTION, c.kw_line);
+        self.attr_owner = saved_owner;
         self.attr_in_closure = false;
         let attrs = attrs?;
         let mut promoted = Vec::new();
@@ -1381,7 +1402,9 @@ impl<'e> Compiler<'e> {
         names.retain(|n| !a.params.iter().any(|p| &p.name == n));
         let uses: Vec<(ZStr, bool)> = names.iter().map(|n| (ZStr::from_slice(n), false)).collect();
         self.attr_in_closure = true;
+        let saved_owner = self.attr_owner.replace((FnKind::Arrow, name.clone()));
         let attrs = self.compile_attrs(&a.attrs, target::FUNCTION, a.kw_line);
+        self.attr_owner = saved_owner;
         self.attr_in_closure = false;
         let attrs = attrs?;
         let mut promoted = Vec::new();
@@ -1548,7 +1571,10 @@ impl<'e> Compiler<'e> {
             return err(format!("Method {disp}() cannot be static"), line);
         }
         self.check_magic_method(&lc, m, &disp, flags, line)?;
-        let attrs = self.compile_attrs(&m.attrs, target::METHOD, line)?;
+        let saved_owner = self.attr_owner.replace((FnKind::Method, name.clone()));
+        let attrs = self.compile_attrs(&m.attrs, target::METHOD, line);
+        self.attr_owner = saved_owner;
+        let attrs = attrs?;
         // `zend_check_magic_method_implementation` runs once the body is
         // compiled; nodiscard is only needed for its `cannot be #[\NoDiscard]`
         self.check_magic_nodiscard(&lc, m, &disp, &attrs, line)?;
@@ -1981,6 +2007,7 @@ impl<'e> Compiler<'e> {
             };
             let mut promoted = Vec::new();
             self.pending_hook = Some((prop.clone(), is_set as u32));
+            self.cur_hook_prop = Some(prop.clone());
             let mut f = self.compile_function_body(
                 FnKind::Method,
                 name.clone(),

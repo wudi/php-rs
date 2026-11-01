@@ -14,13 +14,18 @@ use crate::object::{Extra, ZObj};
 use crate::opcode::{Op, Operand};
 use crate::zval::{ZStr, Zval};
 
+/// Static variable storage: `op_array.static_variables_ptr`. A real closure
+/// duplicates the function's table; a fake closure shares it with the
+/// function it was made from (zend_create_closure_ex).
+pub type Statics = Rc<RefCell<Vec<Zval>>>;
+
 pub struct ClosureData {
     pub func: Rc<Func>,
     pub this: Option<ZObj>,
     pub scope: Option<Rc<ClassEntry>>,
     pub called_scope: Option<Rc<ClassEntry>>,
     /// use() variables and static variables of this closure object
-    pub statics: RefCell<Vec<Zval>>,
+    pub statics: Statics,
     /// created from a callable (first-class callable syntax / fromCallable)
     pub fake: bool,
     /// for `__call` trampolines: the method name
@@ -61,11 +66,33 @@ impl Vm {
         ZObj::new(ce, Vec::new(), Extra::Closure(Box::new(data)))
     }
 
-    fn initial_statics(&mut self, f: &Func) -> Vec<Zval> {
-        match f.op_array() {
-            Some(oa) => vec![Zval::Undef; oa.statics.len()],
-            None => Vec::new(),
+    /// `zend_create_closure_ex`'s static-variable table: a real closure
+    /// duplicates the function's, a fake closure reuses the function's own.
+    /// `zend_eval_const_expr` folds a literal initializer into the table at
+    /// compile time, so it is there before the body ever runs.
+    fn initial_statics(&mut self, f: &Func, fake: bool) -> Statics {
+        let Some(oa) = f.op_array() else {
+            return if fake {
+                f.statics.clone()
+            } else {
+                Rc::new(RefCell::new(Vec::new()))
+            };
+        };
+        if fake {
+            if f.statics.borrow().len() < oa.statics.len() {
+                f.statics.borrow_mut().resize(oa.statics.len(), Zval::Undef);
+            }
+            return f.statics.clone();
         }
+        let mut v = Vec::with_capacity(oa.statics.len());
+        for d in &oa.statics {
+            let init =
+                d.init.as_ref().filter(|_| !d.bound).and_then(|e| {
+                    crate::builtins::reflection::fold_cexpr_scoped(self, e, false, None)
+                });
+            v.push(init.unwrap_or(Zval::Undef));
+        }
+        Rc::new(RefCell::new(v))
     }
 
     /// DECLARE_LAMBDA_FUNCTION.
@@ -87,13 +114,13 @@ impl Vm {
             // zend_create_closure_ex: a scoped closure is public
             nf.flags |= acc::PUBLIC;
         }
-        let statics = self.initial_statics(&nf);
+        let statics = self.initial_statics(&nf, false);
         self.new_closure(ClosureData {
             func: Rc::new(nf),
             this,
             scope,
             called_scope: called,
-            statics: RefCell::new(statics),
+            statics,
             fake: false,
             magic_name: None,
         })
@@ -110,13 +137,13 @@ impl Vm {
         if scope.is_some() {
             nf.flags |= acc::PUBLIC;
         }
-        let statics = self.initial_statics(&nf);
+        let statics = self.initial_statics(&nf, false);
         self.new_closure(ClosureData {
             func: Rc::new(nf),
             this: None,
             scope: scope.clone(),
             called_scope: scope,
-            statics: RefCell::new(statics),
+            statics,
             fake: false,
             magic_name: None,
         })
@@ -130,13 +157,13 @@ impl Vm {
         called: Option<Rc<ClassEntry>>,
         this: Option<ZObj>,
     ) -> Zval {
-        let statics = self.initial_statics(&f);
+        let statics = self.initial_statics(&f, true);
         let o = self.new_closure(ClosureData {
             func: f,
             this,
             scope,
             called_scope: called,
-            statics: RefCell::new(statics),
+            statics,
             fake: true,
             magic_name: None,
         });
@@ -158,13 +185,13 @@ impl Vm {
         }
         let f = call.func.clone();
         let scope = f.scope.map(crate::class::class_by_id);
-        let statics = self.initial_statics(&f);
+        let statics = self.initial_statics(&f, true);
         Some(self.new_closure(ClosureData {
             func: f,
             this: call.this,
             scope: scope.clone(),
             called_scope: call.called_scope.or(scope),
-            statics: RefCell::new(statics),
+            statics,
             fake: true,
             magic_name: call.magic_name,
         }))
@@ -273,11 +300,11 @@ impl Vm {
     pub(crate) fn op_bind_static(&mut self, fi: usize, op: &Op) {
         let idx = (op.ext & STATIC_IDX_MASK) as usize;
         let Operand::Cv(cv) = op.op1 else { return };
-        let storage: Rc<RefCell<Vec<Zval>>>;
+        let storage: Statics;
         let closure = self.frames[fi].closure.clone();
         let st_ptr: *const RefCell<Vec<Zval>> = match &closure {
             Some(c) => match &*c.extra.borrow() {
-                Extra::Closure(d) => &d.statics as *const _,
+                Extra::Closure(d) => Rc::as_ptr(&d.statics),
                 _ => return,
             },
             None => {

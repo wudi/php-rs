@@ -17,7 +17,7 @@ use super::{BuiltinClass, arg};
 use crate::class::ClassEntry;
 use crate::object::{Extra, ZObj, oflags};
 use crate::vm::{Call, Frame, Vm, fflags};
-use crate::zval::Zval;
+use crate::zval::{ZStr, Zval};
 
 const FIBER_STACK_SIZE: usize = 8 << 20;
 /// Zend's `zend_get_page_size()` on this platform, and its
@@ -239,6 +239,9 @@ fn switch_into_ex(vm: &mut Vm, o: &ZObj, input: Transfer, linked: bool) -> Zval 
 }
 
 fn start(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    if switch_blocked(vm) {
+        return Zval::Null;
+    }
     let Some(o) = this_fiber(vm) else {
         return Zval::Null;
     };
@@ -251,7 +254,12 @@ fn start(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(call) = with_fiber(&o, |f| f.call.take()).flatten() else {
         return fiber_error(vm, "Cannot start a fiber that has already been started");
     };
-    let args: Vec<Zval> = args.iter().cloned().collect();
+    start_with(vm, &o, call, args.iter().cloned().collect(), false)
+}
+
+/// `zend_fiber_init_context` + `zend_fiber_resume_internal`, shared by
+/// `Fiber::start()` and the collector's destructor fiber (`gc_dtor_fiber`).
+fn start_with(vm: &mut Vm, o: &ZObj, call: Call, args: Vec<Zval>, gc_dtor: bool) -> Zval {
     // zend_fiber_stack_allocate (zend_fibers.c:207): a guard page plus the VM
     // stack page size at minimum. The stack runs Rust frames, so a stack that
     // passes Zend's check still keeps our own floor (`FIBER_STACK_MIN`).
@@ -297,7 +305,18 @@ fn start(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             entry.flags |= fflags::INTERNAL | fflags::FIBER_ENTRY;
             entry.call_line = start_line;
             vm.frames.push(entry);
-            let r = vm.invoke_call(call, args);
+            let r = if gc_dtor {
+                // `gc_destructor_fiber`'s own frame sits above the fiber
+                // entry, so destructor backtraces show it
+                let mut dtor = Frame::new(Rc::new(gc_dtor_func()), None);
+                dtor.flags |= fflags::INTERNAL;
+                vm.frames.push(dtor);
+                gc_dtor_run(vm, yielder);
+                vm.frames.pop();
+                None
+            } else {
+                vm.invoke_call(call, args)
+            };
             if vm
                 .frames
                 .last()
@@ -347,6 +366,65 @@ fn start(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     )
 }
 
+thread_local! {
+    /// `GC_G(dtor_fiber)`: the collector's suspended destructor fiber. The
+    /// collector holds one strong reference to it, like a root.
+    static GC_DTOR_FIBER: std::cell::RefCell<Option<ZObj>> =
+        const { std::cell::RefCell::new(None) };
+    /// `GC_G(dtor_fiber_running)`: it is inside the destructor loop
+    static GC_DTOR_RUNNING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `GC_G(dtor_idx)`/`dtor_end`: the garbage whose destructors still have to
+    /// run, shared by every destructor fiber of one collection
+    static GC_DTOR_QUEUE: std::cell::RefCell<
+        Option<Rc<std::cell::RefCell<std::collections::VecDeque<ZObj>>>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+fn gc_dtor_pop() -> Option<ZObj> {
+    GC_DTOR_QUEUE.with(|q| q.borrow().as_ref().and_then(|q| q.borrow_mut().pop_front()))
+}
+
+/// `gc_destructor_fiber`: call the collector's destructors, then suspend until
+/// the next collection resumes the fiber (zend_gc.c:2333).
+fn gc_dtor_run(vm: &mut Vm, yielder: &Yielder<Transfer, Transfer>) {
+    loop {
+        GC_DTOR_RUNNING.with(|r| r.set(true));
+        while let Some(o) = gc_dtor_pop() {
+            if o.flags() & oflags::DESTRUCTOR_CALLED != 0 {
+                continue;
+            }
+            o.set_flag(oflags::DESTRUCTOR_CALLED);
+            if o.flags() & oflags::NATIVE_DTOR != 0 {
+                vm.native_dtor(&o);
+            } else if let Some(d) = o.ce().magic.dtor.clone() {
+                vm.call_destructor(&o, &d);
+            }
+            // the exception unwinds out of the fiber
+            if vm.exception.is_some() || vm.exiting || vm.bailout {
+                GC_DTOR_RUNNING.with(|r| r.set(false));
+                return;
+            }
+        }
+        GC_DTOR_QUEUE.with(|q| *q.borrow_mut() = None);
+        GC_DTOR_RUNNING.with(|r| r.set(false));
+        // `zend_fiber_suspend(fiber, NULL, NULL)`: the collector resumes us at
+        // the next collection. If a destructor suspended us instead, the flag
+        // is still set and the caller starts a fresh fiber for the rest.
+        yielder.suspend(Transfer {
+            value: Zval::Null,
+            error: false,
+        });
+        // `fiber->flags & ZEND_FIBER_FLAG_DESTROYED`: shutdown is unwinding
+        // the collector's fiber; forget it and return
+        if let Some(me) = GC_DTOR_FIBER.with(|f| f.borrow().clone()) {
+            if with_fiber(&me, |f| f.destroyed).unwrap_or(false) {
+                GC_DTOR_FIBER.with(|f| *f.borrow_mut() = None);
+                return;
+            }
+        }
+    }
+}
+
 fn suspend(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = vm.ext.fiber_chain.last().cloned() else {
         return fiber_error(vm, "Cannot suspend outside of a fiber");
@@ -378,6 +456,9 @@ fn suspend(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn resume(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    if switch_blocked(vm) {
+        return Zval::Null;
+    }
     let Some(o) = this_fiber(vm) else {
         return Zval::Null;
     };
@@ -398,6 +479,9 @@ fn resume(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn throw(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    if switch_blocked(vm) {
+        return Zval::Null;
+    }
     let Some(o) = this_fiber(vm) else {
         return Zval::Null;
     };
@@ -462,6 +546,118 @@ fn get_current(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     match vm.ext.fiber_chain.last() {
         Some(o) => Zval::Obj(o.clone()),
         None => Zval::Null,
+    }
+}
+
+/// `gc_call_destructors_in_fiber` (zend_gc.c:1955): run the garbage's
+/// destructors on the collector's own fiber, so a destructor may suspend
+/// without corrupting the collector. `garbage` are the objects whose
+/// destructors still have to run, in collection order.
+///
+/// A destructor that suspends abandons its fiber; a fresh one picks up the
+/// remaining destructors, exactly like the C loop.
+pub fn gc_call_destructors_in_fiber(vm: &mut Vm, garbage: Vec<ZObj>) {
+    if garbage.is_empty() {
+        return;
+    }
+    GC_DTOR_QUEUE.with(|q| {
+        *q.borrow_mut() = Some(Rc::new(std::cell::RefCell::new(
+            garbage.into_iter().collect(),
+        )))
+    });
+    // `remember_prev_exception`: a destructor's exception is chained onto the
+    // one before it and set aside while the next destructor runs
+    let mut exception: Option<ZObj> = vm.exception.take();
+
+    let mut fiber = match GC_DTOR_FIBER.with(|f| f.borrow_mut().take()) {
+        Some(f) => {
+            resume_gc_dtor(vm, &f);
+            remember_prev_exception(vm, &mut exception);
+            f
+        }
+        None => {
+            let f = new_gc_dtor(vm);
+            remember_prev_exception(vm, &mut exception);
+            f
+        }
+    };
+    loop {
+        // the fiber has executed until its suspension
+        if GC_DTOR_RUNNING.with(|r| r.get()) {
+            // A destructor suspended the fiber. The collector releases its
+            // reference (`zend_object_release(&fiber->std)`); when that was the
+            // last one, destroying the fiber runs the suspended destructor's
+            // finally blocks right here, before the next destructor starts.
+            // A fiber the application still holds stays suspended instead.
+            if fiber.refcount() == 1 {
+                vm.exception = exception.take();
+                destroy(vm, &fiber);
+                remember_prev_exception(vm, &mut exception);
+            }
+            drop(fiber);
+            fiber = new_gc_dtor(vm);
+            remember_prev_exception(vm, &mut exception);
+            continue;
+        }
+        break;
+    }
+    if status(&fiber) == Status::Suspended {
+        GC_DTOR_FIBER.with(|f| *f.borrow_mut() = Some(fiber));
+    }
+    GC_DTOR_QUEUE.with(|q| *q.borrow_mut() = None);
+    if exception.is_some() {
+        vm.exception = exception;
+    }
+}
+
+fn remember_prev_exception(vm: &mut Vm, exception: &mut Option<ZObj>) {
+    if let Some(ex) = vm.exception.take() {
+        if let Some(prev) = exception.take() {
+            crate::vm::errors::set_previous(&ex, &prev);
+        }
+        *exception = Some(ex);
+    }
+}
+
+fn new_gc_dtor(vm: &mut Vm) -> ZObj {
+    let Some(ce) = vm.find_class_noload(b"Fiber") else {
+        // Fiber is a core class, so this cannot happen once the engine is up
+        panic!("missing builtin class Fiber");
+    };
+    let o = vm.instantiate_raw(&ce);
+    let call = Call::new(Rc::new(gc_dtor_func()));
+    let _ = start_with(vm, &o, call, Vec::new(), true);
+    o
+}
+
+fn resume_gc_dtor(vm: &mut Vm, f: &ZObj) {
+    let _ = switch_into(
+        vm,
+        f,
+        Transfer {
+            value: Zval::Null,
+            error: false,
+        },
+    );
+}
+
+/// The internal `gc_destructor_fiber` function (zend_gc.c:2368).
+fn gc_dtor_func() -> crate::func::Func {
+    crate::func::Func {
+        name: ZStr::from("gc_destructor_fiber"),
+        scope: None,
+        flags: crate::func::acc::PUBLIC,
+        params: Vec::new(),
+        required: 0,
+        ret_type: None,
+        body: crate::func::FuncBody::None,
+        attrs: Vec::new(),
+        doc: None,
+        line_start: 0,
+        line_end: 0,
+        trait_scope: None,
+        hook: None,
+        statics: Default::default(),
     }
 }
 

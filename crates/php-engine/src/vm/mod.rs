@@ -412,6 +412,9 @@ pub struct Vm {
     pub tick_functions: Vec<(Zval, Vec<Zval>, bool)>,
     /// `EG(ticks_count)`
     pub ticks_count: u32,
+    /// `zend_fiber_switch_blocking` (zend_fibers.c:187): non-zero inside a
+    /// tick function / signal dispatcher, where a switch must fail
+    pub fiber_switch_blocking: u32,
     /// `spl_autoload_functions`: the resolved handler, its object and the
     /// calling scope, all fixed when the loader was registered
     pub autoloaders: Vec<crate::builtins::classobj::Autoloader>,
@@ -586,6 +589,7 @@ impl Vm {
             shutdown_functions: Vec::new(),
             tick_functions: Vec::new(),
             ticks_count: 0,
+            fiber_switch_blocking: 0,
             autoloaders: Vec::new(),
             autoload_extensions: None,
             autoloading: HashSet::new(),
@@ -1785,7 +1789,11 @@ impl Vm {
                     self.tick_functions[i].0.clone(),
                     self.tick_functions[i].1.clone(),
                 );
+                // ZEND_TICKS: a tick function may not switch fibers
+                // (zend_vm_def.h:8037)
+                self.fiber_switch_blocking += 1;
                 self.call_value(&cb, args);
+                self.fiber_switch_blocking -= 1;
                 if let Some(t) = self.tick_functions.get_mut(i) {
                     t.2 = false;
                 }

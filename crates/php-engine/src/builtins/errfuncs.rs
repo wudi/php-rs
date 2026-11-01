@@ -614,6 +614,7 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
     ),
     ("zend.max_allowed_stack_size", "0"),
     ("zend.reserved_stack_size", "0"),
+    ("fiber.stack_size", ""),
     ("mbstring.regex_stack_limit", "100000"),
     ("mbstring.regex_retry_limit", "1000000"),
     ("zend.enable_gc", "1"),
@@ -1353,7 +1354,8 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
             vm.stack_limit = crate::vm::stack_limit(crate::vm::max_allowed_stack());
         }
         // OnUpdateFiberStackSize (zend.c:238): a negative quantity warns and is
-        // refused; 0 (or "no value") restores the 2 MiB default
+        // refused, so the entry keeps its old value; 0 (or "no value") is
+        // applied as-is and is below the stack minimum, failing start()
         b"fiber.stack_size" => {
             let (size, warn) = parse_quantity(vs.as_bytes());
             if let Some(w) = warn {
@@ -1361,6 +1363,10 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
             }
             if size < 0 {
                 vm.warn("fiber.stack_size must be a positive number");
+                // keep the previous value (startup's fallback stores the raw text)
+                if let Zval::Str(o) = &old {
+                    vm.ini.insert(ZStr::new(n.clone()), o.clone());
+                }
                 return Zval::Bool(false);
             }
             vm.ext.fiber_stack_size = Some(size as usize);

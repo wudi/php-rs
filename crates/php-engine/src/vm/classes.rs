@@ -921,7 +921,8 @@ impl Vm {
             if flags & acc::VIRTUAL != 0
                 && pd.default.is_none()
                 && parent_info.as_ref().is_some_and(|p| {
-                    p.flags & (acc::PRIVATE | acc::CHANGED) == 0 && p.default.is_some()
+                    p.flags & (acc::PRIVATE | acc::CHANGED) == 0
+                        && (p.default.is_some() || !p.is_virtual())
                 })
             {
                 flags &= !acc::VIRTUAL;

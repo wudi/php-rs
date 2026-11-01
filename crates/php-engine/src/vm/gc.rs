@@ -658,24 +658,40 @@ impl Vm {
             held_objs.retain(|o| !removed.contains(&Key::Obj(o.as_ptr())));
             COLLECTING.with(|a| a.set(false));
             let mut next = Vec::new();
+            // `EG(active_fiber)`: only then do destructors run on the
+            // collector's own fiber (`gc_call_destructors_in_fiber`); from the
+            // main context they run inline (`gc_call_destructors`)
+            let on_fiber = !self.ext.fiber_chain.is_empty();
+            let mut dtor_list: Vec<ZObj> = Vec::new();
             for w in dtor_objs {
                 let Some(o) = w.upgrade().map(ZObj::from_rc) else {
                     continue;
                 };
                 if o.flags() & oflags::DESTRUCTOR_CALLED == 0 {
-                    o.set_flag(oflags::DESTRUCTOR_CALLED);
-                    if o.flags() & oflags::NATIVE_DTOR != 0 {
-                        self.native_dtor(&o);
-                    } else if let Some(d) = o.ce().magic.dtor.clone() {
-                        self.call_destructor(&o, &d);
-                    }
-                    if self.bailout {
-                        ACTIVE.with(|a| a.set(false));
-                        return (0, None);
+                    if on_fiber {
+                        dtor_list.push(o.clone());
+                    } else {
+                        o.set_flag(oflags::DESTRUCTOR_CALLED);
+                        if o.flags() & oflags::NATIVE_DTOR != 0 {
+                            self.native_dtor(&o);
+                        } else if let Some(d) = o.ce().magic.dtor.clone() {
+                            self.call_destructor(&o, &d);
+                        }
+                        if self.bailout {
+                            ACTIVE.with(|a| a.set(false));
+                            return (0, None);
+                        }
                     }
                 }
                 // GC_DELREF: kept (possibly at refcount zero) for the rerun
                 next.push(o);
+            }
+            if !dtor_list.is_empty() {
+                crate::builtins::fiber::gc_call_destructors_in_fiber(self, dtor_list);
+            }
+            if self.bailout {
+                ACTIVE.with(|a| a.set(false));
+                return (0, None);
             }
             zombies = Some(next);
             COLLECTING.with(|a| a.set(true));
