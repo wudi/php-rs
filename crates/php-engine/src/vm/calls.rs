@@ -659,9 +659,11 @@ impl Vm {
         let Some(o) = self.instantiate(&ce) else {
             return;
         };
-        self.set(fi, op.result, Zval::Obj(o.clone()));
         match ce.magic.ctor.clone() {
             None => {
+                // Zend moves the new object into the result; no addref/delref,
+                // so the release is not a possible GC root
+                self.set(fi, op.result, Zval::Obj(o));
                 // a class without a constructor still rejects a named argument:
                 // Zend runs the SENDs against an empty arginfo
                 if let Some(oa) = self.frames[fi].oa.clone() {
@@ -685,6 +687,8 @@ impl Vm {
                 self.frames[fi].ip = op.jmp;
             }
             Some(ctor) => {
+                // the ctor frame holds `$this`; the result also needs a handle
+                self.set(fi, op.result, Zval::Obj(o.clone()));
                 if ctor.flags & (acc::PRIVATE | acc::PROTECTED) != 0 {
                     let scope = self.scope_of(fi);
                     let ok = if ctor.flags & acc::PRIVATE != 0 {
