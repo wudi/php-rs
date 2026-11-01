@@ -1561,6 +1561,11 @@ impl Vm {
             ));
             return;
         };
+        // `Foo::{$name}` with "class" (any case) is the class name itself
+        if name.as_bytes().eq_ignore_ascii_case(b"class") {
+            self.set(fi, op.result, Zval::Str(ce.name.clone()));
+            return;
+        }
         if let Some(v) = self.class_constant(fi, &ce, &name, false) {
             self.set(fi, op.result, v);
         }

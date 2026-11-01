@@ -3709,6 +3709,15 @@ fn cexpr_text_consts(
                 php_ast::CastKind::Object => "(object)",
                 php_ast::CastKind::Bool => "(bool)",
                 php_ast::CastKind::Null => "(unset)",
+                php_ast::CastKind::NonCanonical(_) => {
+                    // the AST printer shows the canonical spelling
+                    match k {
+                        php_ast::CastKind::NonCanonical(php_ast::CanonCast::Int) => "(int)",
+                        php_ast::CastKind::NonCanonical(php_ast::CanonCast::Float) => "(float)",
+                        php_ast::CastKind::NonCanonical(php_ast::CanonCast::String) => "(string)",
+                        _ => "(bool)",
+                    }
+                }
             };
             pre(op, 240, 241, a, vm)
         }
@@ -3910,6 +3919,12 @@ fn fold_cexpr_scoped(
                 php_ast::CastKind::Array => crate::compile::expr::CAST_ARRAY,
                 php_ast::CastKind::Object => return None,
                 php_ast::CastKind::Bool => crate::compile::expr::CAST_BOOL,
+                php_ast::CastKind::NonCanonical(c) => match c {
+                    php_ast::CanonCast::Int => crate::compile::expr::CAST_LONG,
+                    php_ast::CanonCast::Float => crate::compile::expr::CAST_DOUBLE,
+                    php_ast::CanonCast::String => crate::compile::expr::CAST_STRING,
+                    php_ast::CanonCast::Bool => crate::compile::expr::CAST_BOOL,
+                },
                 php_ast::CastKind::Null => return None,
             };
             Some(vm.cast(ext, &x))

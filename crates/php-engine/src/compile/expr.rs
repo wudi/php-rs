@@ -1,8 +1,8 @@
 //! Expressions (`zend_compile_expr` and the var fetch machinery).
 
 use php_ast::{
-    Arg, ArrayItem, ArraySyntax, BinOp, CastKind, EncapsPart, Expr, ExprKind, IncludeKind,
-    MagicConst, MemberName, NameKind, UnaryOp,
+    Arg, ArrayItem, ArraySyntax, BinOp, CanonCast, CastKind, EncapsPart, Expr, ExprKind,
+    IncludeKind, MagicConst, MemberName, NameKind, UnaryOp,
 };
 
 use super::{CResult, Compiler, FnKind, err};
@@ -336,6 +336,27 @@ impl<'e> Compiler<'e> {
             ExprKind::PostInc(t) => self.compile_incdec(t, INC_POST, line),
             ExprKind::PostDec(t) => self.compile_incdec(t, DEC_POST, line),
             ExprKind::Cast(kind, a) => {
+                // `zend_compile_cast`: the old spelling still casts, with a
+                // deprecation naming both forms
+                let kind = match *kind {
+                    CastKind::NonCanonical(c) => {
+                        let (written, canonical, resolved) = match c {
+                            CanonCast::Int => ("(integer)", "int", CastKind::Int),
+                            CanonCast::Float => ("(double)", "float", CastKind::Float),
+                            CanonCast::String => ("(binary)", "string", CastKind::String),
+                            CanonCast::Bool => ("(boolean)", "bool", CastKind::Bool),
+                        };
+                        self.compile_warning(
+                            crate::vm::E::DEPRECATED,
+                            format!(
+                                "Non-canonical cast {written} is deprecated, use the ({canonical}) cast instead"
+                            ),
+                            line,
+                        );
+                        resolved
+                    }
+                    k => k,
+                };
                 let ext = match kind {
                     CastKind::Int => CAST_LONG,
                     CastKind::Float => CAST_DOUBLE,
@@ -343,6 +364,7 @@ impl<'e> Compiler<'e> {
                     CastKind::Array => CAST_ARRAY,
                     CastKind::Object => CAST_OBJECT,
                     CastKind::Bool => CAST_BOOL,
+                    CastKind::NonCanonical(_) => unreachable!(),
                     CastKind::Null => return err("The (unset) cast is no longer supported", line),
                 };
                 let v = self.compile_expr(a)?;

@@ -40,6 +40,15 @@ pub enum UnaryOp {
     BitNot,
 }
 
+/// the cast a non-canonical spelling resolves to
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CanonCast {
+    Int,
+    Float,
+    String,
+    Bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CastKind {
     Int,
@@ -49,6 +58,9 @@ pub enum CastKind {
     Object,
     Bool,
     Null,
+    /// the canonical cast a deprecated spelling maps to: `(integer)`,
+    /// `(boolean)`, `(double)`, `(real)` or `(binary)` (zend_compile_cast)
+    NonCanonical(CanonCast),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

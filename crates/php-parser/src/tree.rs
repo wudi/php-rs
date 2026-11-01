@@ -2182,16 +2182,37 @@ fn expr_node(ctx: &Ctx, n: &PNode) -> Expr {
                 ExprKind::Include(IncludeKind::RequireOnce, boxed(expr_node(ctx, &c[1]))),
                 line,
             ),
-            (b"(int)", 2) | (b"(integer)", 2) => expr(
+            (b"(int)", 2) => expr(
                 ExprKind::Cast(CastKind::Int, boxed(expr_node(ctx, &c[1]))),
                 line,
             ),
-            (b"(float)", 2) | (b"(double)", 2) | (b"(real)", 2) => expr(
+            (b"(integer)", 2) => expr(
+                ExprKind::Cast(
+                    CastKind::NonCanonical(CanonCast::Int),
+                    boxed(expr_node(ctx, &c[1])),
+                ),
+                line,
+            ),
+            (b"(float)", 2) => expr(
                 ExprKind::Cast(CastKind::Float, boxed(expr_node(ctx, &c[1]))),
                 line,
             ),
-            (b"(string)", 2) | (b"(binary)", 2) => expr(
+            (b"(double)", 2) | (b"(real)", 2) => expr(
+                ExprKind::Cast(
+                    CastKind::NonCanonical(CanonCast::Float),
+                    boxed(expr_node(ctx, &c[1])),
+                ),
+                line,
+            ),
+            (b"(string)", 2) => expr(
                 ExprKind::Cast(CastKind::String, boxed(expr_node(ctx, &c[1]))),
+                line,
+            ),
+            (b"(binary)", 2) => expr(
+                ExprKind::Cast(
+                    CastKind::NonCanonical(CanonCast::String),
+                    boxed(expr_node(ctx, &c[1])),
+                ),
                 line,
             ),
             (b"(array)", 2) => expr(
@@ -2202,8 +2223,15 @@ fn expr_node(ctx: &Ctx, n: &PNode) -> Expr {
                 ExprKind::Cast(CastKind::Object, boxed(expr_node(ctx, &c[1]))),
                 line,
             ),
-            (b"(bool)", 2) | (b"(boolean)", 2) => expr(
+            (b"(bool)", 2) => expr(
                 ExprKind::Cast(CastKind::Bool, boxed(expr_node(ctx, &c[1]))),
+                line,
+            ),
+            (b"(boolean)", 2) => expr(
+                ExprKind::Cast(
+                    CastKind::NonCanonical(CanonCast::Bool),
+                    boxed(expr_node(ctx, &c[1])),
+                ),
                 line,
             ),
             (b"(unset)", 2) => expr(

@@ -361,6 +361,12 @@ impl Vm {
                     php_ast::CastKind::Array => crate::compile::expr::CAST_ARRAY,
                     php_ast::CastKind::Object => crate::compile::expr::CAST_OBJECT,
                     php_ast::CastKind::Bool => crate::compile::expr::CAST_BOOL,
+                    php_ast::CastKind::NonCanonical(c) => match c {
+                        php_ast::CanonCast::Int => crate::compile::expr::CAST_LONG,
+                        php_ast::CanonCast::Float => crate::compile::expr::CAST_DOUBLE,
+                        php_ast::CanonCast::String => crate::compile::expr::CAST_STRING,
+                        php_ast::CanonCast::Bool => crate::compile::expr::CAST_BOOL,
+                    },
                     php_ast::CastKind::Null => crate::compile::expr::CAST_NULL,
                 };
                 let r = self.cast(ext, &v);

@@ -1060,6 +1060,12 @@ fn ex(s: &mut Vec<u8>, e: &Expr, prio: i32, ind: usize) {
                 CastKind::String => "(string)",
                 CastKind::Array => "(array)",
                 CastKind::Object => "(object)",
+                CastKind::NonCanonical(c) => match c {
+                    php_ast::CanonCast::Int => "(integer)",
+                    php_ast::CanonCast::Float => "(double)",
+                    php_ast::CanonCast::String => "(binary)",
+                    php_ast::CanonCast::Bool => "(boolean)",
+                },
             };
             prefix(s, a, op, 240, 241, prio, ind)
         }
