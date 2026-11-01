@@ -439,6 +439,13 @@ fn init_proxy(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
         let mut sflags = o.slot_flags.borrow_mut();
         let ce = o.ce().clone();
         for i in 0..ce.slots.len().min(props.len()) {
+            // `zend_object_dtor_property`: an outside reference to the proxy's
+            // slot loses this property's type source with it
+            if let Zval::Ref(r) = &props[i] {
+                r.0.sources
+                    .borrow_mut()
+                    .retain(|s| !Rc::ptr_eq(s, &ce.slots[i]));
+            }
             props[i] = Zval::Undef;
             sflags[i] = SLOT_LAZY;
         }
@@ -503,6 +510,20 @@ fn init_ghost(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
         *o.slot_flags.borrow_mut() = sflags_snapshot.clone();
         *o.dyn_props.borrow_mut() = dyn_snapshot.clone();
         o.set_flag(oflags::LAZY_UNINIT);
+        // `zend_lazy_object_revert_init`: a restored reference gets the
+        // property's type source back, even if the initializer unset it
+        let props = o.props.borrow();
+        for (i, p) in props.iter().enumerate() {
+            let Some(info) = ce.slots.get(i) else { break };
+            if info.ty.is_none() {
+                continue;
+            }
+            if let Zval::Ref(r) = p
+                && !r.0.sources.borrow().iter().any(|s| Rc::ptr_eq(s, info))
+            {
+                r.0.sources.borrow_mut().push(info.clone());
+            }
+        }
     };
 
     let this = Zval::Obj(o.clone());

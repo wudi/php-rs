@@ -1164,18 +1164,22 @@ impl Vm {
                     }
                     return Loc::Temp(cur);
                 }
+                // An initialized proxy hands the pointer request to its real
+                // instance, which then runs its own __get/__set; the proxy's
+                // own magic methods are never reached from here (GH-21478).
+                if let Some(inst) = self.lazy_proxy_instance(o)
+                    && ce.magic.get.is_some()
+                    && (Self::guard_active(&inst, name, GUARD_GET) || ce.magic.set.is_some())
+                {
+                    let v = self.read_property(&inst, name, Some(&ce), false);
+                    if self.exception.is_some() {
+                        return Loc::Err;
+                    }
+                    return Loc::Temp(v);
+                }
                 if ce.magic.get.is_some() && !Self::guard_active(o, name, GUARD_GET) {
                     let quiet = mode == FetchMode::RwQuiet;
                     return self.magic_get_for_write(o, name, quiet);
-                }
-                // zend_std_get_property_ptr_ptr tries __get() first; a
-                // recursive __get (guard already set) falls through to the
-                // lazy initialization below
-                if let Some(inst) = self.lazy_proxy_instance(o)
-                    && Self::guard_active(&inst, name, GUARD_GET)
-                {
-                    keep.push(Keep::Obj(inst.clone()));
-                    return self.property_location(fi, &inst, name, mode, keep);
                 }
                 // zend_std_get_property_ptr_ptr's dynamic branch initializes a
                 // lazy object before creating the property
@@ -1875,6 +1879,11 @@ impl Vm {
                     return;
                 }
                 let old = std::mem::take(&mut o.props.borrow_mut()[i]);
+                // `zend_std_unset_property` drops this property's type source,
+                // so an outside reference is no longer type-checked
+                if let Zval::Ref(r) = &old {
+                    r.0.sources.borrow_mut().retain(|s| !Rc::ptr_eq(s, &info));
+                }
                 o.slot_flags.borrow_mut()[i] |= SLOT_UNSET;
                 drop(old);
             }
