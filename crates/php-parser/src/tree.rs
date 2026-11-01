@@ -919,68 +919,44 @@ fn optional_expr(ctx: &Ctx, n: &PNode) -> Option<Expr> {
 
 /// for_exprs: <empty> | non_empty_for_exprs — a list of expr / void-cast items.
 fn for_exprs(ctx: &Ctx, n: &PNode) -> Vec<Expr> {
-    // for_exprs: <empty> | non_empty_for_exprs
-    // non_empty_for_exprs: ... ',' expr | ... ',' T_VOID_CAST expr | T_VOID_CAST expr | expr
+    // for_cond_exprs hands over the `non_empty_for_exprs` node directly, so
+    // accept either wrapper and parse the list node itself.
     let c = children(n);
     if c.is_empty() {
         return Vec::new();
     }
+    let list = if ridx(n) == zend_y::R_NON_EMPTY_FOR_EXPRS {
+        n
+    } else {
+        &c[0]
+    };
     let mut out = Vec::new();
-    fn rec(ctx: &Ctx, n: &PNode, out: &mut Vec<Expr>) {
-        let c = children(n);
-        match c.len() {
-            3 => {
-                // non_empty_for_exprs ',' expr
-                rec(ctx, &c[0], out);
-                out.push(expr_node(ctx, &c[2]));
-            }
-            4 => {
-                // non_empty_for_exprs ',' T_VOID_CAST expr
-                rec(ctx, &c[0], out);
-                let line = ctx.line_of(&c[2]);
-                out.push(expr(ExprKind::VoidCast(boxed(expr_node(ctx, &c[3]))), line));
-            }
-            5 => {
-                // non_empty_for_exprs ',' expr T_INC / T_DEC
-                rec(ctx, &c[0], out);
-                let line = ctx.line_of(&c[2]);
-                let lhs = expr_node(ctx, &c[2]);
-                let kind = match ctx.tok_text(&c[4]) {
-                    b"++" => ExprKind::PostInc(boxed(lhs)),
-                    _ => ExprKind::PostDec(boxed(lhs)),
-                };
-                out.push(expr(kind, line));
-            }
-            _ => {
-                // base: [expr] or [T_VOID_CAST expr]
-                out.push(tail_for_children(ctx, c));
-            }
-        }
-    }
-    rec(ctx, &c[0], &mut out);
+    for_items(ctx, list, &mut out);
     out
 }
 
-/// A base `non_empty_for_exprs` item from its children:
-/// `expr` | `T_VOID_CAST expr` | `expr T_INC` | `expr T_DEC`.
-fn tail_for_children(ctx: &Ctx, c: &[PNode]) -> Expr {
-    if c.len() == 2 {
-        let line = ctx.line_of(&c[0]);
-        let t = ctx.tok_text(&c[0]);
-        if t.eq_ignore_ascii_case(b"(void)") {
-            return expr(ExprKind::VoidCast(boxed(expr_node(ctx, &c[1]))), line);
+/// `non_empty_for_exprs`: the left-recursive list of for-loop exprs.
+fn for_items(ctx: &Ctx, n: &PNode, out: &mut Vec<Expr>) {
+    let c = children(n);
+    match c.len() {
+        // non_empty_for_exprs ',' expr
+        3 => {
+            for_items(ctx, &c[0], out);
+            out.push(expr_node(ctx, &c[2]));
         }
-        // expr T_INC / T_DEC (post-increment/decrement)
-        let lhs = expr_node(ctx, &c[0]);
-        let kind = match ctx.tok_text(&c[1]) {
-            b"++" => ExprKind::PostInc(boxed(lhs)),
-            _ => ExprKind::PostDec(boxed(lhs)),
-        };
-        return expr(kind, line);
-    } else if c.len() == 1 {
-        expr_node(ctx, &c[0])
-    } else {
-        expr(ExprKind::Int(0), 0)
+        // non_empty_for_exprs ',' T_VOID_CAST expr
+        4 => {
+            for_items(ctx, &c[0], out);
+            let line = ctx.line_of(&c[2]);
+            out.push(expr(ExprKind::VoidCast(boxed(expr_node(ctx, &c[3]))), line));
+        }
+        // T_VOID_CAST expr
+        2 => {
+            let line = ctx.line_of(&c[0]);
+            out.push(expr(ExprKind::VoidCast(boxed(expr_node(ctx, &c[1]))), line));
+        }
+        // expr
+        _ => out.push(expr_node(ctx, &c[0])),
     }
 }
 

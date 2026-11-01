@@ -64,15 +64,16 @@ fn short_tags(vm: &Vm) -> bool {
 /// the casts it only warns about. Zend raises them while scanning, so they are
 /// ordered by byte offset against the parser's own failure.
 struct ScanIssues {
-    /// fatal: `(real)` was removed and the string escapes are invalid
+    /// fatal: the string literal escapes are invalid, or `(real)` was removed
     fatal: Option<(usize, u32, String)>,
     /// `E_DEPRECATED` for a non-canonical cast
     deprecated: Vec<(usize, u32, String)>,
 }
 
 /// The non-canonical casts of `zend_language_scanner.l` (the canonical
-/// spellings are `(int)`, `(float)`, `(string)`, `(bool)`).
-fn cast_issue(src: &[u8], t: &Token) -> Option<(bool, String)> {
+/// spellings are `(int)`, `(float)`, `(string)`, `(bool)`). `(real)` is not
+/// here: the lexer already reports it as a scanner error.
+fn cast_issue(src: &[u8], t: &Token) -> Option<String> {
     if !matches!(
         t.kind,
         TokenKind::IntCast | TokenKind::DoubleCast | TokenKind::StringCast | TokenKind::BoolCast
@@ -82,23 +83,17 @@ fn cast_issue(src: &[u8], t: &Token) -> Option<(bool, String)> {
     let text = t.text(src);
     let mut word = text[1..text.len() - 1].to_ascii_lowercase();
     word.retain(|b| !matches!(b, b' ' | b'\t'));
-    let (removed, canonical) = match word.as_slice() {
-        b"integer" => (false, "int"),
-        b"double" => (false, "float"),
-        b"binary" => (false, "string"),
-        b"boolean" => (false, "bool"),
-        b"real" => (true, "float"),
+    let canonical = match word.as_slice() {
+        b"integer" => "int",
+        b"double" => "float",
+        b"binary" => "string",
+        b"boolean" => "bool",
         _ => return None,
     };
-    let msg = if removed {
-        "The (real) cast has been removed, use (float) instead".to_string()
-    } else {
-        format!(
-            "Non-canonical cast ({}) is deprecated, use the ({canonical}) cast instead",
-            String::from_utf8_lossy(&word)
-        )
-    };
-    Some((removed, msg))
+    Some(format!(
+        "Non-canonical cast ({}) is deprecated, use the ({canonical}) cast instead",
+        String::from_utf8_lossy(&word)
+    ))
 }
 
 /// Zend's scanner order: a cast's warning is raised when the cast token is
@@ -122,20 +117,10 @@ fn scan_issues(src: &[u8], tokens: &[Token], lex_errors: &[php_lexer::LexError])
         }
     }
     for t in tokens {
-        let Some((removed, msg)) = cast_issue(src, t) else {
+        let Some(msg) = cast_issue(src, t) else {
             continue;
         };
-        if removed {
-            if issues
-                .fatal
-                .as_ref()
-                .is_none_or(|(off, _, _)| t.start < *off)
-            {
-                issues.fatal = Some((t.start, t.line, msg));
-            }
-        } else {
-            issues.deprecated.push((t.start, t.line, msg));
-        }
+        issues.deprecated.push((t.start, t.line, msg));
     }
     issues.deprecated.sort_by_key(|(off, _, _)| *off);
     issues
