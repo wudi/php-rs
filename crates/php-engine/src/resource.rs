@@ -920,7 +920,9 @@ impl Stream {
         // chain, whose output the underlying ops then writes
         if !self.write_filters.is_empty() {
             let filters = self.write_filters.clone();
-            let out = crate::builtins::filters::run_chain(vm, &filters, data.to_vec(), false);
+            // streams.c:1322: PSFS_ERR_FATAL sets consumed to -1, which
+            // fwrite() reports as false
+            let out = crate::builtins::filters::run_chain_status(vm, &filters, data.to_vec(), 0)?;
             for chunk in out.chunks(self.chunk_size.max(1)) {
                 let n = self.write_raw(chunk, vm)?;
                 if n < chunk.len() {
