@@ -1878,7 +1878,9 @@ impl Vm {
         }
         // remaining objects in creation (handle) order. The sweep repeats
         // because `objects->top` grows while it runs: an object a destructor
-        // creates is destructed by the same loop (zend_objects_API.c:46).
+        // creates is destructed by the same loop (zend_objects_API.c:46), and
+        // it gets a fresh handle (`EG_FLAGS_OBJECT_STORE_NO_REUSE`).
+        crate::object::set_no_reuse(true);
         loop {
             let mut ran = false;
             for o in crate::object::live_objects() {

@@ -423,14 +423,24 @@ fn array_slice(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
         match k {
             Key::Int(_) if !preserve => {
-                out.push(v.clone());
+                out.push(slice_elem(v));
             }
             k => {
-                out.set(k.clone(), v.clone());
+                out.set(k.clone(), slice_elem(v));
             }
         }
     }
     Zval::arr(out)
+}
+
+/// `array_slice`'s element copy: `Z_ISREF_P(entry) && Z_REFCOUNT_P(entry) == 1`
+/// unwraps the reference, anything else is copied as it stands
+/// (ext/standard/array.c:4036).
+fn slice_elem(v: &Zval) -> Zval {
+    match v {
+        Zval::Ref(r) if r.refcount() == 1 => r.get(),
+        v => v.clone(),
+    }
 }
 
 fn array_splice(vm: &mut Vm, args: &mut [Zval]) -> Zval {

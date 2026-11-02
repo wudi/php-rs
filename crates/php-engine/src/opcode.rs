@@ -138,7 +138,8 @@ pub enum Opcode {
     FetchStaticPropR,
     FetchStaticPropIs,
     FetchStaticPropFuncArg,
-    /// list() element read: op1 = container, op2 = key
+    /// list() element read: op1 = container, op2 = key;
+    /// ext bit0 = by-ref (`FETCH_LIST_W`, followed by `MAKE_REF`)
     FetchListR,
     FetchConstant,
     FetchClassConstant,
