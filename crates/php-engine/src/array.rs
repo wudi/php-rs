@@ -115,6 +115,18 @@ fn hash_key(k: &Key) -> u64 {
     }
 }
 
+thread_local! {
+    static TABLE_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+}
+
+fn next_table_id() -> u64 {
+    TABLE_ID.with(|c| {
+        let v = c.get();
+        c.set(v.wrapping_add(1));
+        v
+    })
+}
+
 #[derive(Clone)]
 pub struct Bucket {
     pub key: Key,
@@ -136,6 +148,11 @@ pub struct ZArray {
     foreach_offset: i64,
     /// Bumped when `foreach_offset` gains a new adjustment.
     foreach_epoch: u32,
+    /// Identity of this table. A COW copy keeps it; a table built by a
+    /// function (php_splice's output, a fresh assignment) gets a new one. A
+    /// foreach cursor re-seeds from `ip` when it changes, standing in for
+    /// `zend_hash_iterator_pos_ex` seeing a different HashTable.
+    iter_id: u64,
 }
 
 impl Clone for ZArray {
@@ -158,6 +175,7 @@ impl Clone for ZArray {
             generation: self.generation,
             foreach_offset: self.foreach_offset,
             foreach_epoch: self.foreach_epoch,
+            iter_id: self.iter_id,
         }
     }
 }
@@ -234,6 +252,7 @@ impl ZArray {
             generation: 0,
             foreach_offset: 0,
             foreach_epoch: 0,
+            iter_id: next_table_id(),
         }
     }
 
@@ -263,6 +282,7 @@ impl ZArray {
             generation: 0,
             foreach_offset: 0,
             foreach_epoch: 0,
+            iter_id: next_table_id(),
         }
     }
 
@@ -287,10 +307,29 @@ impl ZArray {
     pub fn foreach_offset(&self) -> i64 {
         self.foreach_offset
     }
+    pub fn iter_id(&self) -> u64 {
+        self.iter_id
+    }
+    /// Keep the table's identity across an in-place rebuild (a sort): the
+    /// HashTable stays the same object, only bucket positions move, so a
+    /// foreach cursor relocates instead of restarting (Zend/zend_hash.c:3250).
+    pub fn inherit_identity(&mut self, old: &ZArray) {
+        self.iter_id = old.iter_id;
+        self.generation = old.generation.wrapping_add(1);
+        self.foreach_offset = old.foreach_offset;
+        self.foreach_epoch = old.foreach_epoch;
+    }
+    /// A function replaced the whole table in place: hand out a new identity
+    /// and reset the internal pointer, as php_splice does.
+    pub fn bump_iter_id(&mut self) {
+        self.iter_id = next_table_id();
+        self.ip = 0;
+    }
     pub fn rebuilt_with_foreach_offset(&self, mut out: ZArray, offset: i64) -> ZArray {
         out.generation = self.generation.wrapping_add(1);
         out.foreach_offset = self.foreach_offset + offset;
         out.foreach_epoch = self.foreach_epoch.wrapping_add(1);
+        out.iter_id = self.iter_id;
         out
     }
     pub fn is_packed(&self) -> bool {
@@ -659,12 +698,17 @@ impl ZArray {
     /// Take all live entries out, leaving the array empty.
     pub fn take_entries(&mut self) -> Vec<(Key, Zval)> {
         let data = std::mem::take(&mut self.data);
-        let (generation, foreach_offset, foreach_epoch) =
-            (self.generation, self.foreach_offset, self.foreach_epoch);
+        let (generation, foreach_offset, foreach_epoch, iter_id) = (
+            self.generation,
+            self.foreach_offset,
+            self.foreach_epoch,
+            self.iter_id,
+        );
         *self = ZArray::new();
         self.generation = generation;
         self.foreach_offset = foreach_offset;
         self.foreach_epoch = foreach_epoch;
+        self.iter_id = iter_id;
         data.into_iter()
             .filter(|b| !b.val.is_undef())
             .map(|b| (b.key, b.val))
