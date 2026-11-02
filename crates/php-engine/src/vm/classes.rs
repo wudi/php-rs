@@ -1346,11 +1346,10 @@ impl Vm {
 
         // a class with its own `__toString` implements Stringable: appended at
         // compile time for user classes (`add_stringable_interface`), inserted
-        // first for internal ones (`do_register_internal_class`)
-        let own_tostring = decl
-            .methods
-            .iter()
-            .any(|m| m.name.eq_ignore_ascii_case(b"__tostring"));
+        // first for internal ones (`do_register_internal_class`). `ce->__tostring`
+        // is filled by method binding, so a `__toString` imported from a trait
+        // counts here too (zend_inheritance.c:3739).
+        let own_tostring = b.methods.contains_key("__tostring".as_bytes());
         if own_tostring
             && decl.kind != php_ast::ClassKind::Trait
             && !name.eq_ignore_ascii_case(b"Stringable")
@@ -1358,10 +1357,10 @@ impl Vm {
         {
             if decl.flags & cflags::INTERNAL != 0 {
                 if !b.interfaces.iter().any(|y| y.id == si.id) {
-                    b.interfaces.insert(0, si);
+                    b.interfaces.insert(0, si.clone());
                 }
-            } else if !ifaces.iter().any(|y| y.id == si.id) {
-                ifaces.push(si);
+            } else if !b.interfaces.iter().any(|y| y.id == si.id) {
+                b.interfaces.push(si.clone());
             }
         }
 

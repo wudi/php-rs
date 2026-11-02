@@ -187,6 +187,42 @@ pub fn values_for_key(p: *const crate::object::ZObject, out: &mut Vec<Zval>) {
     }
 }
 
+/// `zend_weakrefs_notify`: a freed object's WeakMap entry (and its value) is
+/// released with it. The value is dropped outside the map's borrow.
+pub fn notify_freed(o: &crate::object::ZObject) {
+    let p = o as *const crate::object::ZObject;
+    // an object can also be freed during thread-local teardown
+    let _ = WEAKMAPS.try_with(|maps| {
+        let maps: Vec<ZObj> = maps
+            .try_borrow()
+            .map(|m| {
+                m.iter()
+                    .filter_map(|w| w.upgrade().map(ZObj::from_rc))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut dropped = Vec::new();
+        for map in maps {
+            with_map(&map, |d| {
+                let mut i = 0;
+                while i < d.entries.len() {
+                    let hit = d.entries[i]
+                        .0
+                        .upgrade()
+                        .is_some_and(|k| Rc::as_ptr(&k) == p);
+                    if hit {
+                        dropped.push(d.entries.remove(i).1);
+                    } else {
+                        i += 1;
+                    }
+                }
+                purge(d);
+            });
+        }
+        drop(dropped);
+    });
+}
+
 /// `gc_collect_white`: an entry dies with its key.
 pub fn purge_collected_keys(dead: &std::collections::HashSet<usize>) {
     if dead.is_empty() {
@@ -360,6 +396,8 @@ pub fn read_dim(vm: &mut Vm, map: &ZObj, key: Option<&Zval>, want_ref: bool, is:
         };
         let cur = d.entries[i].1.clone();
         if want_ref {
+            // `zend_weakmap_read_dimension`: ZVAL_MAKE_REF, then the caller's
+            // ZVAL_UNREF turns a single-owner result back into a value
             return Some(match cur {
                 Zval::Ref(_) => cur,
                 v => {
@@ -381,6 +419,22 @@ pub fn read_dim(vm: &mut Vm, map: &ZObj, key: Option<&Zval>, want_ref: bool, is:
             Zval::Undef
         }
     }
+}
+
+/// `zend_weakmap_read_dimension` for the VM's W/RW fetch: the entry's zval is
+/// returned directly (`ZVAL_MAKE_REF` + the caller's `ZVAL_UNREF` cancel out
+/// when nothing else holds the reference, leaving a plain value).
+pub fn read_dim_slot(vm: &mut Vm, map: &ZObj, key: Option<&Zval>) -> Option<*mut Zval> {
+    let key = key_arg(vm, key?)?;
+    with_map(map, |d| {
+        purge(d);
+        let i = find(d, &key)?;
+        Some(match &mut d.entries[i].1 {
+            Zval::Ref(r) => r.0.val.as_ptr(),
+            v => v as *mut Zval,
+        })
+    })
+    .flatten()
 }
 
 pub fn has_dim(vm: &mut Vm, map: &ZObj, key: &Zval, empty: bool) -> bool {

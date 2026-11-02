@@ -334,6 +334,9 @@ pub struct Compiler<'e> {
     pub(crate) stmt_depth: u32,
     /// declare(strict_types) must be the first statement
     pub(crate) seen_non_declare: bool,
+    /// `FC(has_bracketed_namespaces)` / `FC(in_namespace)`
+    pub(crate) has_bracketed: bool,
+    pub(crate) in_namespace: bool,
     pub(crate) is_eval: bool,
     /// compiled warnings (E_COMPILE_WARNING / E_DEPRECATED at compile time)
     pub warnings: Vec<(i64, String, u32)>,
@@ -418,6 +421,15 @@ const RESERVED_CLASS_NAMES: &[&str] = &[
     "never", "iterable", "object", "mixed",
 ];
 
+/// `zend_resolve_non_class_name` drops the `\` of a fully-qualified import the
+/// first time the alias is used (`zend_string_init(ZSTR_VAL(name) + 1, ...)`).
+fn strip_leading_sep(s: &ZStr) -> ZStr {
+    match s.as_bytes().strip_prefix(b"\\") {
+        Some(rest) => ZStr::from_slice(rest),
+        None => s.clone(),
+    }
+}
+
 impl<'e> Compiler<'e> {
     pub fn new(env: &'e dyn CompileEnv, filename: &[u8]) -> Compiler<'e> {
         Compiler {
@@ -438,6 +450,8 @@ impl<'e> Compiler<'e> {
             halt_offset: None,
             stmt_depth: 0,
             seen_non_declare: false,
+            has_bracketed: false,
+            in_namespace: false,
             is_eval: false,
             warnings: Vec::new(),
             chain_depth: 0,
@@ -870,7 +884,7 @@ impl<'e> Compiler<'e> {
                 return Ok(ZStr::from_slice(text));
             }
             if let Some(full) = self.use_class.get(&lc) {
-                return Ok(full.clone());
+                return Ok(strip_leading_sep(full));
             }
             let _ = line;
             return Ok(self.join_ns(text));
@@ -921,7 +935,7 @@ impl<'e> Compiler<'e> {
         }
         if !text.contains(&b'\\') {
             if let Some(full) = self.use_fn.get(&text.to_ascii_lowercase()) {
-                return (full.clone(), None);
+                return (strip_leading_sep(full), None);
             }
             if self.ns.is_some() {
                 return (self.join_ns(text), Some(ZStr::from_slice(text)));
@@ -931,7 +945,7 @@ impl<'e> Compiler<'e> {
         let first_end = text.iter().position(|&c| c == b'\\').unwrap();
         let first = text[..first_end].to_ascii_lowercase();
         if let Some(full) = self.use_class.get(&first) {
-            let mut v = full.to_vec();
+            let mut v = strip_leading_sep(full).to_vec();
             v.extend_from_slice(&text[first_end..]);
             return (ZStr::new(v), None);
         }
@@ -948,7 +962,7 @@ impl<'e> Compiler<'e> {
         }
         if !text.contains(&b'\\') {
             if let Some(full) = self.use_const.get(text.as_slice()) {
-                return (full.clone(), None);
+                return (strip_leading_sep(full), None);
             }
             if self.ns.is_some() {
                 return (self.join_ns(text), Some(ZStr::from_slice(text)));

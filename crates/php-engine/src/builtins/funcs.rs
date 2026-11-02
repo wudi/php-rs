@@ -226,15 +226,30 @@ fn method_reason(
     obj_ce: Option<&Rc<crate::class::ClassEntry>>,
 ) -> String {
     let lc = mname.to_ascii_lowercase();
+    let fi = vm.caller_frame_idx();
+    let scope = vm.scope_of(fi);
     let Some(f) = ce.methods.get(lc.as_slice()).cloned() else {
+        // `zend_std_get_static_method`'s `get_static_method_fallback`: a
+        // `__callstatic`, or `__call` when the calling frame's `$this` is an
+        // instance of the class, answers for a missing method
+        // (zend_object_handlers.c:2017)
+        if ce.magic.callstatic.is_some() {
+            return String::new();
+        }
+        if ce.magic.call.is_some()
+            && vm.frames[fi]
+                .this
+                .as_ref()
+                .is_some_and(|t| t.ce().instance_of(ce))
+        {
+            return String::new();
+        }
         return format!(
             "class {} does not have a method \"{}\"",
             ce.name.to_string_lossy(),
             String::from_utf8_lossy(mname)
         );
     };
-    let fi = vm.caller_frame_idx();
-    let scope = vm.scope_of(fi);
     if f.is_abstract() {
         return format!(
             "cannot call abstract method {}::{}()",

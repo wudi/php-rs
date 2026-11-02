@@ -1029,6 +1029,10 @@ pub fn dim_ref_slot(vm: &mut Vm, o: &ZObj, d: Option<&Zval>) -> Option<*mut Zval
     if super::spl_array::is_spl_array(o) {
         return super::spl_array::ref_slot(vm, o, d);
     }
+    if super::classobj::is_weakmap(o) {
+        // zend_weakmap_read_dimension(BP_VAR_W): the entry's zval itself
+        return super::classobj::read_dim_slot(vm, o, d);
+    }
     None
 }
 

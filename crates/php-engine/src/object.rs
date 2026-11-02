@@ -71,6 +71,24 @@ pub struct ZObject {
     pub gc_idx: Cell<u32>,
 }
 
+// `EG_FLAGS_OBJECT_STORE_NO_REUSE`: during `zend_objects_store_call_destructors`
+// a freed handle is NOT put back on the free list, so an object a destructor
+// creates gets a fresh handle and is destroyed later in the same sweep
+// (zend_objects_API.c:45). Reuse would let it take the dying object's slot
+// and run its destructor out of creation order.
+thread_local! {
+    static NO_REUSE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Enter or leave the shutdown destructor sweep.
+pub fn set_no_reuse(v: bool) {
+    NO_REUSE.with(|n| n.set(v));
+}
+
+pub fn no_reuse() -> bool {
+    NO_REUSE.with(|n| n.get())
+}
+
 struct Store {
     objects: Vec<Option<Weak<ZObject>>>,
     free: Vec<u32>,
@@ -117,6 +135,10 @@ impl Drop for ZObj {
 
 impl Drop for ZObject {
     fn drop(&mut self) {
+        // `zend_object_std_dtor` first calls zend_weakrefs_notify: the entry a
+        // WeakMap holds for this object dies here, releasing its value (whose
+        // destructor therefore runs now, not at the next map operation)
+        crate::builtins::classobj::notify_freed(self);
         // `zend_object_std_dtor` -> zend_lazy_object_del_info: the handle is
         // about to be reused, so its lazy state must not linger
         crate::builtins::lazy::del_handle(self.handle);
@@ -134,7 +156,9 @@ impl Drop for ZObject {
                 if let Some(slot) = s.objects.get_mut(h as usize) {
                     *slot = None;
                 }
-                s.free.push(h);
+                if !no_reuse() {
+                    s.free.push(h);
+                }
             }
         });
     }

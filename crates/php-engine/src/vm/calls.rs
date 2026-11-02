@@ -333,7 +333,7 @@ impl Vm {
                 let mut c = Call::new(f);
                 c.this = Some(o.clone());
                 c.called_scope = Some(ce);
-                c.magic_name = Some(ZStr::from_slice(name));
+                c.magic_name = Some(Self::trampoline_name(name));
                 Some(c)
             }
             MethodLookup::NotFound => {
@@ -351,7 +351,7 @@ impl Vm {
                 {
                     let mut c = Call::new(f);
                     if magic {
-                        c.magic_name = Some(ZStr::from_slice(name));
+                        c.magic_name = Some(Self::trampoline_name(name));
                     }
                     if !c.func.is_static() {
                         c.this = Some(inner.clone());
@@ -501,7 +501,7 @@ impl Vm {
                 let mut c = Call::new(callf);
                 c.this = Some(t.clone());
                 c.called_scope = Some(t.ce().clone());
-                c.magic_name = Some(ZStr::from_slice(name));
+                c.magic_name = Some(Self::trampoline_name(name));
                 return Some(c);
             }
         }
@@ -521,7 +521,7 @@ impl Vm {
             }
             let mut c = Call::new(cs);
             c.called_scope = Some(ce.clone());
-            c.magic_name = Some(ZStr::from_slice(name));
+            c.magic_name = Some(Self::trampoline_name(name));
             return Some(c);
         }
         None
@@ -565,6 +565,13 @@ impl Vm {
         }
     }
 
+    /// `zend_get_call_trampoline_func`: the trampoline's `function_name` is the
+    /// requested method truncated at its first NUL byte (bug46238), and that
+    /// is what `__call`/`__callStatic` receives as `$name`.
+    fn trampoline_name(name: &[u8]) -> ZStr {
+        ZStr::from_slice(crate::zval::prefix_nul(name))
+    }
+
     pub(crate) fn op_init_static_method_call(&mut self, fi: usize, op: &Op) {
         if op.ext & crate::opcode::PARENT_HOOK != 0 {
             return self.init_parent_hook_call(fi, op);
@@ -583,6 +590,34 @@ impl Vm {
             self.plain_error("Method name must be a string");
             return;
         };
+        // `zend_compile_static_call` turns a literal `__construct` name into
+        // an UNUSED op2, and the handler then calls `ce->constructor`
+        // (zend_vm_def.h:3825): no `__callStatic` fallback
+        if name.as_bytes().eq_ignore_ascii_case(b"__construct") {
+            match ce.magic.ctor.clone() {
+                None => {
+                    self.plain_error("Cannot call constructor");
+                }
+                Some(ctor) => {
+                    let mut c = Call::new(ctor);
+                    // `ZEND_INIT_STATIC_METHOD_CALL`'s constructor branch
+                    // keeps `EX(This)` when it is an instance of the class
+                    // (`parent::__construct()` from a child ctor)
+                    let this = self.frames[fi].this.clone();
+                    if let Some(t) = &this
+                        && t.ce().instance_of(&ce)
+                        && !c.func.is_static()
+                    {
+                        c.called_scope = Some(t.ce().clone());
+                        c.this = Some(t.clone());
+                    } else {
+                        c.called_scope = Some(ce.clone());
+                    }
+                    self.frames[fi].calls.push(c);
+                }
+            }
+            return;
+        }
         let looked_up = self.static_call_for(fi, &ce, &name, None);
         // `zend_std_get_static_method` hands back NULL after a throwing
         // deprecation, and INIT_STATIC_METHOD_CALL then stops without a
@@ -979,11 +1014,13 @@ impl Vm {
             ));
             return;
         };
+        // `zend_fcall_info_args_ex` copies each element as it stands, so a
+        // reference element is passed on as a reference (`ZVAL_COPY`)
         let items: Vec<(Option<ZStr>, Zval)> = a
             .iter()
             .map(|(k, v)| match k {
-                Key::Int(_) => (None, v.deref()),
-                Key::Str(s) => (Some(s.clone()), v.deref()),
+                Key::Int(_) => (None, v.clone()),
+                Key::Str(s) => (Some(s.clone()), v.clone()),
             })
             .collect();
         for (name, v) in items {
@@ -1016,8 +1053,12 @@ impl Vm {
                     Zval::Ref(r) => Zval::Ref(r),
                     v => v,
                 }
-            } else {
+            } else if call.magic_name.is_some() {
+                // the trampoline collects the caller's slots unchanged
+                // (`zend_copy_parameters_array`), references included
                 v
+            } else {
+                v.deref()
             };
             self.push_arg(fi, name, pidx, v);
             if self.exception.is_some() {
@@ -1113,13 +1154,9 @@ impl Vm {
         // method (zend_std_get_method), which the diagnostics report
         let magic_name = call.magic_name.clone();
         if let Some(name) = call.magic_name.take() {
-            // __call / __callStatic trampoline
-            let mut arr = ZArray::from_list(
-                std::mem::take(&mut call.args)
-                    .into_iter()
-                    .map(|v| if v.is_undef() { Zval::Null } else { v })
-                    .collect(),
-            );
+            // __call / __callStatic trampoline: the argument list keeps each
+            // argument's reference (`ZVAL_COPY_VALUE` of the caller's args)
+            let mut arr = ZArray::from_list(std::mem::take(&mut call.args));
             if let Some(named) = call.named.take() {
                 for (k, v) in named.iter() {
                     arr.set(k.clone(), v.clone());
@@ -2034,6 +2071,10 @@ impl Vm {
                                 Zval::Ref(ZRef::new(v.clone()))
                             }
                         }
+                    } else if call.magic_name.is_some() {
+                        // the trampoline copies the caller's argument slots
+                        // (`zend_copy_parameters_array`), references included
+                        v.clone()
                     } else {
                         v.deref()
                     };
@@ -2391,7 +2432,21 @@ impl Vm {
                         || crate::builtins::spl_iterators::forward(self, o, m).is_some()
                         || ce.magic.call.is_some()
                 }
-                None => ce.magic.callstatic.is_some(),
+                // `get_static_method_fallback`: a `__call` on the calling
+                // frame's `$this` answers when it is an instance of the class,
+                // then `__callstatic`
+                None => {
+                    let fi = self.caller_frame_idx();
+                    if ce.magic.call.is_some()
+                        && self.frames[fi]
+                            .this
+                            .as_ref()
+                            .is_some_and(|t| t.ce().instance_of(ce) && t.ce().magic.call.is_some())
+                    {
+                        return true;
+                    }
+                    ce.magic.callstatic.is_some()
+                }
             },
         }
     }

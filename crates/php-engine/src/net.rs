@@ -188,10 +188,11 @@ pub fn reopen_in_child(sock: &mut Sock) {
     }
 }
 
-/// Seconds + microseconds -> Duration (stream_set_timeout's two args).
+/// `struct timeval` -> Duration. `Duration::new`'s second argument is
+/// **nanoseconds**, the timeval's is microseconds.
 pub fn dur(secs: i64, usecs: i64) -> std::time::Duration {
     let usecs = usecs.max(0);
-    std::time::Duration::new(secs.max(0) as u64, (usecs % 1_000_000) as u32)
+    std::time::Duration::new(secs.max(0) as u64, (usecs % 1_000_000) as u32 * 1_000)
         .saturating_add(std::time::Duration::from_micros((usecs / 1_000_000) as u64))
 }
 

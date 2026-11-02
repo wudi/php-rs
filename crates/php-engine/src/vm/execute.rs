@@ -302,6 +302,15 @@ impl Vm {
             // abandon calls being set up in this frame
             self.frames[fi].calls.clear();
             self.free_live_new(fi, &oa, throw_op as u32);
+            // `zend_cleanup_live_vars` release of a NEW result whose TMPVAR
+            // range still covers the throwing op (the object lives past its
+            // DO_FCALL, as in `new A() + new B()`). Its `OBJ_RELEASE` runs the
+            // destructor before the catch block (bug #29368).
+            let to_catch = current.is_some_and(|i| throw_op < oa.try_catch[i].catch_op);
+            if to_catch {
+                self.free_new_tmpvars(fi, &oa, throw_op as u32);
+                self.run_dtors_keep_exception();
+            }
             if self.dispatch_try_catch_finally(fi, &oa, current, throw_op) {
                 return true;
             }
@@ -339,6 +348,44 @@ impl Vm {
         }
     }
 
+    /// `zend_cleanup_live_vars` for the `ZEND_LIVE_TMPVAR` ranges a `NEW`
+    /// result also owns: Zend records a second range from the `DO_FCALL` to
+    /// the temp's last read, so the constructed object is released when the
+    /// throwing op sits inside it (only reached on the way to a catch block).
+    fn free_new_tmpvars(&mut self, fi: usize, oa: &OpArray, op_num: u32) {
+        let mut last_use: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+        for (i, op) in oa.ops.iter().enumerate() {
+            for o in [op.op1, op.op2] {
+                if let Operand::Tmp(t) = o {
+                    last_use.insert(t, i as u32);
+                }
+            }
+        }
+        let frame = &mut self.frames[fi];
+        let mut dead: Vec<u32> = Vec::new();
+        for op in &oa.ops {
+            if op.code != Opcode::New {
+                continue;
+            }
+            let Operand::Tmp(t) = op.result else { continue };
+            let Some(&end) = last_use.get(&t) else {
+                continue;
+            };
+            // the range runs from the DO_FCALL through the last read
+            if op.jmp > op_num || op_num >= end + 1 {
+                continue;
+            }
+            dead.push(t);
+        }
+        dead.sort_unstable();
+        for t in dead {
+            if let Some(slot) = frame.slots.get_mut(t as usize) {
+                let v = std::mem::take(slot);
+                drop(v);
+            }
+        }
+    }
+
     /// `zend_cleanup_live_vars` for the ZEND_LIVE_NEW ranges that cover the
     /// throwing op: the object never finished construction, so its destructor
     /// is skipped but the handle is released right away.
@@ -347,20 +394,30 @@ impl Vm {
     /// range runs from the op after it through its DO_FCALL (`New.jmp`), so
     /// the list is read off the op array rather than recorded per execution.
     fn free_live_new(&mut self, fi: usize, oa: &OpArray, op_num: u32) {
-        let frame = &mut self.frames[fi];
-        for (i, op) in oa.ops.iter().enumerate() {
-            if i as u32 >= op_num {
-                // ranges start after their NEW op: later ones cannot cover it
-                break;
-            }
-            if op.code != Opcode::New || op_num >= op.jmp {
-                continue;
-            }
-            let Operand::Tmp(t) = op.result else { continue };
-            if let Zval::Obj(o) = std::mem::take(&mut frame.slots[t as usize]) {
-                o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
+        // `zend_cleanup_live_vars` releases every live NEW object before the
+        // handler runs, so a destructor the release queues must run *before*
+        // the catch block: `Foo::__destruct` prints ahead of "Caught".
+        let mut freed: Vec<crate::object::ZObj> = Vec::new();
+        {
+            let frame = &mut self.frames[fi];
+            for (i, op) in oa.ops.iter().enumerate() {
+                if i as u32 >= op_num {
+                    // ranges start after their NEW op: later ones cannot cover it
+                    break;
+                }
+                if op.code != Opcode::New || op_num >= op.jmp {
+                    continue;
+                }
+                let Operand::Tmp(t) = op.result else { continue };
+                if let Zval::Obj(o) = std::mem::take(&mut frame.slots[t as usize]) {
+                    o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
+                    // `OBJ_RELEASE`: the handle goes back to the store right
+                    // away, so the address can be reused by a later NEW
+                    freed.push(o);
+                }
             }
         }
+        drop(freed);
     }
 
     /// `zend_dispatch_try_catch_finally_helper`. Returns true if control
@@ -1450,80 +1507,73 @@ impl Vm {
         self.frames[fi].slots[t as usize] = arr;
     }
 
-    /// `zend_fetch_dimension_address` for a by-ref list element: the array at
-    /// `slot` gains the key (or keeps it), and that element becomes a
-    /// reference. Returns the element's reference.
-    fn list_ref_element(
-        &mut self,
-        slot: *mut Zval,
-        k: crate::array::Key,
-    ) -> Option<crate::zval::ZRef> {
-        unsafe {
-            if matches!(&*slot, Zval::Ref(_)) {
-                // a reference to an array is written through
-                let r = match &*slot {
-                    Zval::Ref(r) => r.clone(),
-                    _ => unreachable!(),
-                };
-                let mut inner = r.borrow_mut();
-                if inner.is_null() {
-                    *inner = Zval::new_arr();
-                }
-                let Zval::Arr(a) = &mut *inner else {
-                    return None;
-                };
-                let a = Rc::make_mut(a);
-                let (p, _) = a.lookup_or_insert(k, Zval::Null);
-                return Some(super::make_ref(a.entry_at_pos_mut(p)));
-            }
-            let z = &mut *slot;
-            if z.is_undef() || z.is_null() {
-                *z = Zval::new_arr();
-            }
-            let Zval::Arr(a) = z else { return None };
-            let a = Rc::make_mut(a);
-            let (p, _) = a.lookup_or_insert(k, Zval::Null);
-            Some(super::make_ref(a.entry_at_pos_mut(p)))
-        }
-    }
-
     fn op_fetch_list(&mut self, fi: usize, op: &Op) {
         let by_ref = op.ext & 1 != 0;
         let key = self.rd(fi, op.op2);
         if by_ref {
-            // container is a reference (or a CV) to an array: make the element a ref
+            // `ZEND_FETCH_LIST_W` / `ZEND_FETCH_DIM_W` in list context: the
+            // element slot becomes a reference inside the container; the
+            // following MAKE_REF hands that reference on.
+            let Some(k) = self.dim_to_key(&key, DimCtx::Write) else {
+                return;
+            };
             let container = match op.op1 {
                 Operand::Tmp(i) | Operand::Cv(i) => self.frames[fi].slots[i as usize].clone(),
                 o => self.peek(fi, o),
             };
-            // `zend_fetch_list_dtor(BP_VAR_W)`: the element slot becomes a
-            // reference inside the container the operand points at
-            let Some(k) = self.dim_to_key(&key, DimCtx::Write) else {
+            if let Zval::Obj(o) = container.deref() {
+                // `zend_fetch_dimension_address` object branch: read_dimension
+                // in write mode; a non-reference result already carried the
+                // indirect-modification notice
+                let v = self.array_access_get_w(&o, Some(&key), super::paths::FetchMode::Ref);
+                if self.exception.is_some() {
+                    return;
+                }
+                let r = match v {
+                    Zval::Ref(r) => Zval::Ref(r),
+                    Zval::Undef => return,
+                    v => Zval::Ref(crate::zval::ZRef::new(v)),
+                };
+                self.set(fi, op.result, r);
                 return;
-            };
-            if let Operand::Cv(i) | Operand::Tmp(i) = op.op1 {
-                let p: *mut Zval = &mut self.frames[fi].slots[i as usize];
-                if let Some(er) = self.list_ref_element(p, k) {
+            }
+            // `FETCH_LIST_W` on a VAR that is not a reference only warns, then
+            // falls back to a plain by-value read (`zend_vm_def.h:2452`)
+            if let Zval::Ref(r) = &container {
+                // `zend_fetch_dimension_address`: a reference to null/false is
+                // auto-vivified into an array; anything else errors
+                let inner_kind = r.borrow().deref();
+                let mut inner = r.borrow_mut();
+                if matches!(inner_kind, Zval::Null | Zval::Bool(false) | Zval::Undef) {
+                    *inner = Zval::new_arr();
+                }
+                if let Zval::Arr(a) = &mut *inner {
+                    let a = Rc::make_mut(a);
+                    let (p, _) = a.lookup_or_insert(k, Zval::Null);
+                    let er = super::make_ref(a.entry_at_pos_mut(p));
+                    drop(inner);
                     self.set(fi, op.result, Zval::Ref(er));
+                } else {
+                    drop(inner);
+                    // `zend_wrong_string_offset_error` for FETCH_LIST_W; an
+                    // object container reports the object error
+                    if matches!(inner_kind, Zval::Str(_)) {
+                        self.plain_error("Cannot create references to/from string offsets");
+                    } else if let Zval::Obj(o) = &inner_kind {
+                        self.plain_error(format!(
+                            "Cannot use object of type {} as array",
+                            o.class_name().c_str()
+                        ));
+                    } else {
+                        self.plain_error("Cannot use a scalar value as an array");
+                    }
                 }
                 return;
             }
-            let r = match &container {
-                Zval::Ref(r) => r.clone(),
-                _ => crate::zval::ZRef::new(container.clone()),
-            };
-            let mut inner = r.borrow_mut();
-            if inner.is_null() {
-                *inner = Zval::new_arr();
+            self.notice("Attempting to set reference to non referenceable value");
+            if self.exception.is_some() {
+                return;
             }
-            if let Zval::Arr(a) = &mut *inner {
-                let a = Rc::make_mut(a);
-                let (p, _) = a.lookup_or_insert(k, Zval::Null);
-                let er = super::make_ref(a.entry_at_pos_mut(p));
-                drop(inner);
-                self.set(fi, op.result, Zval::Ref(er));
-            }
-            return;
         }
         let container = self.peek(fi, op.op1);
         let v = match &container {
@@ -1761,14 +1811,11 @@ impl Vm {
                 }
             }
             o => {
-                // a tmp/path that is not a reference is made one; the
-                // by-value call result case is handled by ASSIGN_REF
+                // `ZEND_MAKE_REF` on a VAR copies it as-is unless it is an
+                // indirect (zend_vm_def.h:9288); a by-ref list fetch already
+                // left the element's reference in the slot
                 let v = self.rd_raw(fi, o);
-                let r = match v {
-                    Zval::Ref(r) => r,
-                    v => crate::zval::ZRef::new(v),
-                };
-                self.set(fi, op.result, Zval::Ref(r));
+                self.set(fi, op.result, v);
             }
         }
     }
