@@ -968,7 +968,7 @@ impl Vm {
         self.exception.is_none() && self.find_class_noload(lc).is_some()
     }
 
-    fn exec_include(&mut self, fi: usize, src: &[u8], fname: &ZStr, is_eval: bool) -> Option<Zval> {
+    pub(crate) fn exec_include(&mut self, fi: usize, src: &[u8], fname: &ZStr, is_eval: bool) -> Option<Zval> {
         let oa = self.compile_source(src, fname, is_eval)?;
         // run the included code sharing the includer's variables
         let main = Rc::new(Func {

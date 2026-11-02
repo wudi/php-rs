@@ -1269,6 +1269,10 @@ impl Vm {
             self.included.insert(ZStr::from(abs.to_string()));
             self.included_order.push(ZStr::from(abs.to_string()));
         }
+        // php_execute_script_ex (main.c:2668): the ini files run before and
+        // after the primary script, all in the same request
+        let prepend = self.ini_script(b"auto_prepend_file");
+        let append = self.ini_script(b"auto_append_file");
         let mut ret = None;
         match self.compile_source(src, abs.as_bytes(), direct) {
             Some(oa) => {
@@ -1310,12 +1314,23 @@ impl Vm {
                 // zlib RINIT runs before main.c starts `output_handler`
                 self.start_zlib_output();
                 self.start_output_handler();
-                self.execute(0);
-                if self.exception.is_some() && !self.exiting {
-                    self.uncaught_exception();
+                if let Some(p) = &prepend {
+                    self.run_ini_script(p);
                 }
-                if want_retval {
-                    ret = Some(std::mem::take(&mut self.nested_ret));
+                if self.exception.is_none() && !self.bailout && !self.exiting {
+                    self.execute(0);
+                    if self.exception.is_some() && !self.exiting {
+                        self.uncaught_exception();
+                    }
+                    if want_retval {
+                        ret = Some(std::mem::take(&mut self.nested_ret));
+                    }
+                }
+                // the append file runs only when the primary one succeeded
+                if self.exception.is_none() && !self.bailout && !self.exiting {
+                    if let Some(a) = &append {
+                        self.run_ini_script(a);
+                    }
                 }
             }
             // the main script failed to compile: `php_execute_script_ex`
@@ -1328,8 +1343,50 @@ impl Vm {
         ret
     }
 
-    /// zlib RINIT: `zlib.output_compression` starts the internal handler,
-    /// then `zlib.output_handler` (if any) goes on top of it (zlib.c:1389).
+    /// The `auto_prepend_file`/`auto_append_file` value, resolved like
+    /// `php_execute_script_ex`'s `zend_stream_init_filename`: an empty string
+    /// means "none", anything else is a path or a wrapper URL.
+    fn ini_script(&self, name: &[u8]) -> Option<Vec<u8>> {
+        match self.ini.get(name) {
+            Some(v) if !v.as_bytes().is_empty() => Some(v.as_bytes().to_vec()),
+            _ => None,
+        }
+    }
+
+    /// Run one of those ini scripts, in the request that is already open.
+    /// `zend_execute_script` resolves the path, so include_path applies and a
+    /// missing file is a fatal "Failed opening ... for inclusion".
+    fn run_ini_script(&mut self, path: &[u8]) {
+        let resolved = self.resolve_include_path(0, path);
+        let Some(p) = resolved else {
+            let shown = String::from_utf8_lossy(path);
+            self.error(
+                E::ERROR,
+                &format!("Failed opening '{shown}' for inclusion (include_path='{}')", self.include_path_str()),
+            );
+            return;
+        };
+        let Ok(src) = std::fs::read(&p) else {
+            let shown = String::from_utf8_lossy(path);
+            self.error(
+                E::ERROR,
+                &format!("Failed opening '{shown}' for inclusion (include_path='{}')", self.include_path_str()),
+            );
+            return;
+        };
+        use std::os::unix::ffi::OsStrExt;
+        let canon = std::fs::canonicalize(&p).unwrap_or(p.clone());
+        let fname = ZStr::from_slice(canon.as_os_str().as_bytes());
+        self.included.insert(fname.clone());
+        self.included_order.push(fname.clone());
+        let _ = self.exec_include(0, &src, &fname, false);
+    }
+
+    fn include_path_str(&self) -> String {
+        String::from_utf8_lossy(&self.include_path).into_owned()
+    }
+
+    /// zlib RINIT: `zlib.output_compression` starts the internal handler,    /// then `zlib.output_handler` (if any) goes on top of it (zlib.c:1389).
     fn start_zlib_output(&mut self) {
         if crate::builtins::zlib_ob::compression_wanted(self) {
             let size = self.ext.output_compression.max(0) as usize;

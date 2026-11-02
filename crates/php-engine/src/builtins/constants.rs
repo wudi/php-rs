@@ -417,6 +417,13 @@ pub fn register(vm: &mut Vm) {
     def(vm, "PCRE_JIT_SUPPORT", Zval::Bool(true));
     def(vm, "ICONV_MIME_DECODE_STRICT", Zval::Long(1));
     def(vm, "ICONV_MIME_DECODE_CONTINUE_ON_ERROR", Zval::Long(2));
+    // php_cli.c:935 / php_cli_server.c:php_cli_server_startup: whether
+    // cli_set_process_title() can work at all on this build
+    def(
+        vm,
+        "PHP_CLI_PROCESS_TITLE",
+        Zval::Bool(crate::ps_title::is_ps_title_available()),
+    );
     register_stub_constants(vm);
 }
 
