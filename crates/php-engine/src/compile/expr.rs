@@ -62,6 +62,12 @@ pub(crate) enum WTarget {
     Global(Operand),
 }
 
+/// `zend_vm_set_opcode_handler`'s commutative rule: operand kinds sort as
+/// UNUSED(0) < CONST(1) < TMP(2) < VAR(4) < CV(8), and op1 < op2 swaps.
+fn commutative_swap(lk: u8, rk: u8) -> bool {
+    lk < rk
+}
+
 pub(crate) fn binop_code(op: BinOp) -> Opcode {
     match op {
         BinOp::Add => Opcode::Add,
@@ -422,10 +428,8 @@ impl<'e> Compiler<'e> {
             ExprKind::Instanceof(a, class) => {
                 let v = self.compile_expr(a)?;
                 if let Operand::Const(_) = v {
-                    return err(
-                        "instanceof expects an object instance, constant given",
-                        line,
-                    );
+                    // zend_compile_instanceof: a constant operand is false
+                    return Ok(self.lit(Zval::Bool(false)));
                 }
                 let (c, ext) = self.compile_class_ref(class)?;
                 let t = self.new_tmp();
@@ -826,11 +830,66 @@ impl<'e> Compiler<'e> {
             BinOp::Greater | BinOp::GreaterOrEqual => {
                 self.emit(code, r, l, t);
             }
+            // zend_compile_binary_op: a constant array operand of `.` gets a
+            // CAST to string emitted before the CONCAT, so its "Array to string
+            // conversion" warning (and any Error it raises) comes first
+            BinOp::Concat => {
+                let l = self.concat_cast_const(l);
+                let r = self.concat_cast_const(r);
+                self.emit(code, l, r, t);
+            }
+            // ZEND_VM `COMMUTATIVE`: zend_vm_set_opcode_handler swaps the
+            // operands of a commutative op when op1's kind sorts before op2's
+            // (UNUSED < CONST < TMP < VAR < CV), so "array * stdClass"
+            // reports stdClass first
+            _ if matches!(
+                op,
+                BinOp::Mul
+                    | BinOp::BitAnd
+                    | BinOp::BitOr
+                    | BinOp::BitXor
+                    | BinOp::BoolXor
+                    | BinOp::Identical
+                    | BinOp::NotIdentical
+                    | BinOp::Equal
+                    | BinOp::NotEqual
+            ) && commutative_swap(Self::bin_kind(a, l), Self::bin_kind(b, r)) =>
+            {
+                self.emit(code, r, l, t);
+            }
             _ => {
                 self.emit(code, l, r, t);
             }
         }
         Ok(t)
+    }
+
+    /// A constant array operand of `.` is cast to string at compile time.
+    fn concat_cast_const(&mut self, o: Operand) -> Operand {
+        let Operand::Const(i) = o else { return o };
+        if matches!(self.cur().literals.get(i as usize), Some(Zval::Arr(_))) {
+            let t = self.new_tmp();
+            self.emit_ext(Opcode::Cast, o, Operand::Unused, t, CAST_STRING);
+            return t;
+        }
+        o
+    }
+
+    /// Operand kind for the commutative swap: 0 UNUSED, 1 CONST, 2 TMP,
+    /// 4 VAR, 8 CV.
+    fn bin_kind(e: &Expr, o: Operand) -> u8 {
+        // `new`/`include`/`shell_exec` compile to an IS_VAR operand even
+        // though the VM models them as TMPs
+        if Self::is_tmp_var(Self::unparen(e)) {
+            return 4;
+        }
+        match o {
+            Operand::Unused => 0,
+            Operand::Const(_) => 1,
+            Operand::Tmp(_) => 2,
+            Operand::Path => 4,
+            Operand::Cv(_) => 8,
+        }
     }
 
     fn compile_unary(&mut self, op: UnaryOp, a: &Expr) -> CResult<Operand> {
@@ -1207,6 +1266,13 @@ impl<'e> Compiler<'e> {
     }
 
     pub(crate) fn check_class_scope(&self, which: &str, line: u32) -> CResult<()> {
+        // zend_is_scope_known: a file/eval body inherits the including scope
+        // and a closure can be rebound, so those resolve self/parent/static at
+        // run time instead of failing the compilation
+        let in_closure = matches!(self.cur_kind(), FnKind::Closure | FnKind::Arrow);
+        if in_closure || self.cur_kind() == FnKind::Main {
+            return Ok(());
+        }
         // inside a closure/function in a class, or a class body; an attribute
         // list of the class being declared has its scope too
         let class_ctx = match &self.attr_scope {
@@ -1214,22 +1280,13 @@ impl<'e> Compiler<'e> {
             None => self.class_ctx.as_slice(),
         };
         if class_ctx.is_empty() {
-            let in_closure = self
-                .fns
-                .iter()
-                .any(|f| matches!(f.kind, FnKind::Closure | FnKind::Arrow));
-            if !in_closure {
-                return err(
-                    format!("Cannot use \"{which}\" when no class scope is active"),
-                    line,
-                );
-            }
+            return err(
+                format!("Cannot use \"{which}\" when no class scope is active"),
+                line,
+            );
         } else if which == "parent" {
             if let Some(c) = class_ctx.last() {
-                if !c.has_parent
-                    && !c.is_trait
-                    && !matches!(self.cur_kind(), FnKind::Closure | FnKind::Arrow)
-                {
+                if !c.has_parent && !c.is_trait {
                     return err(
                         "Cannot use \"parent\" when current class scope has no parent",
                         line,

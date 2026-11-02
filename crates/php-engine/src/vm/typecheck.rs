@@ -126,13 +126,17 @@ impl Vm {
                 if m & mask::STRING != 0 {
                     return true;
                 }
-                m & mask::CALLABLE != 0 && self.is_callable_ex(v, None, true)
+                // zend_check_type_slow: a callable-typed parameter resolves the
+                // value too, emitting the self/parent/static deprecation. An
+                // internal function suppresses it (IS_CALLABLE_SUPPRESS_DEPRECATIONS),
+                // its ZPP reports it once instead.
+                m & mask::CALLABLE != 0 && self.is_callable_ex(v, None, ctx.internal.is_some())
             }
             Zval::Arr(_) => {
                 if m & mask::ARRAY != 0 {
                     return true;
                 }
-                m & mask::CALLABLE != 0 && self.is_callable_ex(v, None, true)
+                m & mask::CALLABLE != 0 && self.is_callable_ex(v, None, ctx.internal.is_some())
             }
             Zval::Resource(_) => m & mask::RESOURCE != 0,
             Zval::Ref(r) => {

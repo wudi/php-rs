@@ -496,7 +496,11 @@ impl Vm {
             }
             Operand::Cv(i) => Some(match &self.frames[fi].slots[i as usize] {
                 Zval::Undef => {
-                    self.undefined_cv(fi, i);
+                    // `_get_zval_ptr_cv`: BP_VAR_W makes the CV null silently,
+                    // only R/RW/UNSET report it as undefined
+                    if !matches!(mode, FetchMode::W | FetchMode::Ref | FetchMode::RefAssign) {
+                        self.undefined_cv(fi, i);
+                    }
                     Zval::Null
                 }
                 v => v.deref(),
