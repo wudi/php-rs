@@ -40,6 +40,20 @@ const BUILTIN_TYPES: &[(&str, u32)] = &[
     ("never", mask::NEVER),
 ];
 
+/// `ZEND_TYPE_FULL_MASK(t) & want_mask`: does a declared type include every
+/// value the magic method requires? (`iterable` is Traversable|array, and a
+/// class name never sets a mask bit, so it fails a scalar requirement.)
+fn type_accepts(t: &TypeDecl, want: &TypeDecl) -> bool {
+    let mut mask = t.mask;
+    if mask & mask::ITERABLE != 0 {
+        mask |= mask::ARRAY | mask::OBJECT;
+    }
+    if mask & mask::MIXED != 0 {
+        mask |= mask::ANY;
+    }
+    mask & want.mask == want.mask
+}
+
 /// Raise the `CompileError` Zend throws from `zend_modifier_list_to_flags`
 /// while the member is parsed. It comes before every other check in the
 /// member's own compile function.
@@ -1570,7 +1584,6 @@ impl<'e> Compiler<'e> {
         if is_ctor && flags & acc::STATIC != 0 {
             return err(format!("Method {disp}() cannot be static"), line);
         }
-        self.check_magic_method(&lc, m, &disp, flags, line)?;
         let saved_owner = self.attr_owner.replace((FnKind::Method, name.clone()));
         let attrs = self.compile_attrs(&m.attrs, target::METHOD, line);
         self.attr_owner = saved_owner;
@@ -1578,7 +1591,8 @@ impl<'e> Compiler<'e> {
         // `zend_check_magic_method_implementation` runs once the body is
         // compiled; nodiscard is only needed for its `cannot be #[\NoDiscard]`
         self.check_magic_nodiscard(&lc, m, &disp, &attrs, line)?;
-        self.cur_method_abstract = flags & acc::ABSTRACT != 0;
+        let cur_abstract = flags & acc::ABSTRACT != 0;
+        self.cur_method_abstract = cur_abstract;
         let body: Vec<Stmt> = m.body.clone().unwrap_or_default();
         let mut f = self.compile_function_body(
             FnKind::Method,
@@ -1608,6 +1622,11 @@ impl<'e> Compiler<'e> {
             f.flags |= acc::CTOR;
         }
         f.attrs = attrs;
+        // `zend_compile_func_decl_ex` ends the method body with
+        // `zend_check_magic_method_implementation`, reported at the
+        // declaration's first line
+        let line = m.line;
+        self.check_magic_method(&lc, &f, &disp, line)?;
         self.check_nodiscard_return(&f, true)?;
         Ok(Rc::new(f))
     }
@@ -1665,96 +1684,110 @@ impl<'e> Compiler<'e> {
         }
     }
 
-    fn check_magic_method(
-        &mut self,
-        lc: &[u8],
-        m: &Method,
-        disp: &str,
-        flags: u32,
-        line: u32,
-    ) -> CResult<()> {
-        let n = m.params.len();
-        let argc = |c: usize| -> CResult<()> {
-            if n != c {
-                return err(
-                    format!(
-                        "Method {disp}() must take exactly {c} argument{}",
-                        if c == 1 { "" } else { "s" }
-                    ),
-                    line,
-                );
-            }
-            Ok(())
-        };
-        let non_static = || -> CResult<()> {
-            if flags & acc::STATIC != 0 {
-                return err(format!("Method {disp}() cannot be static"), line);
-            }
-            Ok(())
-        };
-        match lc {
-            b"__destruct" | b"__clone" => {
-                non_static()?;
-                if n != 0 {
-                    return err(format!("Method {disp}() cannot take arguments"), line);
+    /// `zend_check_magic_method_implementation` (zend_API.c:2821): the checks
+    /// run in Zend's own order. A fatal check aborts the member, so only the
+    /// first failure is reported; the public-visibility `E_WARNING` that sits
+    /// between the argument and the type checks is collected instead.
+    fn check_magic_method(&mut self, lc: &[u8], f: &Func, disp: &str, line: u32) -> CResult<()> {
+        let n = f.num_params();
+        macro_rules! args_err {
+            ($c:expr) => {
+                if n != $c {
+                    Some(if $c == 0 {
+                        format!("Method {disp}() cannot take arguments")
+                    } else if $c == 1 {
+                        format!("Method {disp}() must take exactly 1 argument")
+                    } else {
+                        format!("Method {disp}() must take exactly {} arguments", $c)
+                    })
+                } else if (0..$c).any(|i| f.arg_by_ref(i)) {
+                    Some(format!(
+                        "Method {disp}() cannot take arguments by reference"
+                    ))
+                } else {
+                    None
                 }
-            }
-            b"__get" | b"__isset" | b"__unset" => {
-                argc(1)?;
-                non_static()?;
-            }
-            b"__set" => {
-                argc(2)?;
-                non_static()?;
-            }
-            b"__call" => {
-                argc(2)?;
-                non_static()?;
-            }
-            b"__callstatic" => {
-                argc(2)?;
-                if flags & acc::STATIC == 0 {
-                    return err(format!("Method {disp}() must be static"), line);
-                }
-            }
-            b"__tostring" => {
-                non_static()?;
-                if n != 0 {
-                    return err(format!("Method {disp}() cannot take arguments"), line);
-                }
-            }
-            b"__debuginfo" | b"__serialize" | b"__sleep" | b"__wakeup" => {
-                non_static()?;
-                if n != 0 {
-                    return err(format!("Method {disp}() cannot take arguments"), line);
-                }
-            }
-            b"__unserialize" => {
-                argc(1)?;
-                non_static()?;
-            }
-            b"__set_state" => {
-                argc(1)?;
-                if flags & acc::STATIC == 0 {
-                    return err(format!("Method {disp}() must be static"), line);
-                }
-            }
-            _ => {}
+            };
         }
-        if matches!(
-            lc,
-            b"__get" | b"__set" | b"__isset" | b"__unset" | b"__call" | b"__callstatic"
-        ) {
-            if m.params.iter().any(|p| p.by_ref) {
-                return err(
-                    format!("Method {disp}() cannot take arguments by reference"),
-                    line,
-                );
-            }
+        macro_rules! non_static_err {
+            () => {
+                f.is_static()
+                    .then(|| format!("Method {disp}() cannot be static"))
+            };
         }
-        // `zend_check_magic_method_public` is only a warning, and only for the
-        // magic methods whose Zend check list includes it (zend_API.c:2801)
-        if flags & acc::PUBLIC == 0
+        macro_rules! static_err {
+            () => {
+                (!f.is_static()).then(|| format!("Method {disp}() must be static"))
+            };
+        }
+        macro_rules! arg_type_err {
+            ($i:expr, $want:expr) => {
+                match f.params.get($i).and_then(|p| p.ty.as_ref()) {
+                    Some(t) if !type_accepts(t, $want) => Some(format!(
+                        "{disp}(): Parameter #{} (${}) must be of type {} when declared",
+                        $i + 1,
+                        f.params[$i].name.to_string_lossy(),
+                        $want.to_string_plain()
+                    )),
+                    _ => None,
+                }
+            };
+        }
+        // `zend_check_magic_method_return_type`: no declared type at all is
+        // legal, `never` always is, and `static` counts as a class type
+        macro_rules! ret_type_err {
+            ($want:expr) => {
+                match f.ret_type.as_ref() {
+                    Some(t) if f.flags & acc::HAS_RETURN_TYPE != 0 && !t.is_never() => {
+                        let mut extra = t.mask & !$want.mask;
+                        let mut complex = !t.classes.is_empty() || t.mask & mask::ITERABLE != 0;
+                        if extra & mask::STATIC != 0 {
+                            extra &= !mask::STATIC;
+                            complex = true;
+                        }
+                        (extra != 0 || (complex && $want.mask != mask::OBJECT)).then(|| {
+                            format!(
+                                "{disp}(): Return type must be {} when declared",
+                                $want.to_string_plain()
+                            )
+                        })
+                    }
+                    _ => None,
+                }
+            };
+        }
+        macro_rules! no_return_type_err {
+            () => {
+                (f.flags & acc::HAS_RETURN_TYPE != 0)
+                    .then(|| format!("Method {disp}() cannot declare a return type"))
+            };
+        }
+        let string = TypeDecl::simple(mask::STRING);
+        let array = TypeDecl::simple(mask::ARRAY);
+        let void = TypeDecl::simple(mask::VOID);
+        let bool_ty = TypeDecl::simple(mask::BOOL);
+        let debug = TypeDecl::simple(mask::ARRAY | mask::NULL);
+        let object = TypeDecl::simple(mask::OBJECT);
+        // the fatal checks that precede `zend_check_magic_method_public`
+        let before = match lc {
+            b"__construct" => non_static_err!(),
+            b"__destruct" | b"__clone" => args_err!(0).or_else(|| non_static_err!()),
+            b"__get" | b"__isset" | b"__unset" => args_err!(1).or_else(|| non_static_err!()),
+            b"__set" | b"__call" => args_err!(2).or_else(|| non_static_err!()),
+            b"__callstatic" => args_err!(2).or_else(|| static_err!()),
+            b"__set_state" => args_err!(1).or_else(|| static_err!()),
+            b"__tostring" | b"__debuginfo" | b"__serialize" | b"__sleep" | b"__wakeup" => {
+                args_err!(0).or_else(|| non_static_err!())
+            }
+            b"__unserialize" => args_err!(1).or_else(|| non_static_err!()),
+            b"__invoke" => non_static_err!(),
+            _ => None,
+        };
+        if let Some(msg) = before {
+            return err(msg, line);
+        }
+        // `zend_check_magic_method_public` is an E_WARNING, not an error
+        if f.visibility() != acc::PUBLIC
             && matches!(
                 lc,
                 b"__get"
@@ -1773,10 +1806,36 @@ impl<'e> Compiler<'e> {
                     | b"__wakeup"
             )
         {
-            let msg = format!("The magic method {disp}() must have public visibility");
-            self.compile_warning(2, msg, line); // E_WARNING
+            self.compile_warning(
+                2,
+                format!("The magic method {disp}() must have public visibility"),
+                line,
+            );
         }
-        Ok(())
+        // the type checks that follow it
+        let after = match lc {
+            b"__construct" => no_return_type_err!(),
+            b"__destruct" => no_return_type_err!(),
+            b"__clone" => ret_type_err!(&void),
+            b"__get" => arg_type_err!(0, &string),
+            b"__set" => arg_type_err!(0, &string).or_else(|| ret_type_err!(&void)),
+            b"__unset" => arg_type_err!(0, &string).or_else(|| ret_type_err!(&void)),
+            b"__isset" => arg_type_err!(0, &string).or_else(|| ret_type_err!(&bool_ty)),
+            b"__call" => arg_type_err!(0, &string).or_else(|| arg_type_err!(1, &array)),
+            b"__callstatic" => arg_type_err!(0, &string).or_else(|| arg_type_err!(1, &array)),
+            b"__tostring" => ret_type_err!(&string),
+            b"__debuginfo" => ret_type_err!(&debug),
+            b"__serialize" => ret_type_err!(&array),
+            b"__unserialize" => arg_type_err!(0, &array).or_else(|| ret_type_err!(&void)),
+            b"__set_state" => arg_type_err!(0, &array).or_else(|| ret_type_err!(&object)),
+            b"__sleep" => ret_type_err!(&array),
+            b"__wakeup" => ret_type_err!(&void),
+            _ => None,
+        };
+        match after {
+            Some(msg) => err(msg, line),
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn compile_hooks(

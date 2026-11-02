@@ -1153,6 +1153,18 @@ impl Vm {
         // the __call/__callStatic trampoline's function_name is the requested
         // method (zend_std_get_method), which the diagnostics report
         let magic_name = call.magic_name.clone();
+        // `Closure::fromCallable` of a magic method wraps
+        // `zend_closure_call_magic`, which passes no `fci.named_params`: a
+        // named argument is rejected even though the real `__call` is
+        // variadic (zend_closures.c:303)
+        if call.extra_named
+            && let Some(named) = &call.named
+            && let Some((Key::Str(k), _)) = named.iter().next()
+        {
+            let m = format!("Unknown named parameter ${}", k.to_string_lossy());
+            self.plain_error(m);
+            return None;
+        }
         if let Some(name) = call.magic_name.take() {
             // __call / __callStatic trampoline: the argument list keeps each
             // argument's reference (`ZVAL_COPY_VALUE` of the caller's args)

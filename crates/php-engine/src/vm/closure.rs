@@ -9,9 +9,10 @@ use crate::compile::expr::{BIND_IMPLICIT, BIND_REF};
 use crate::compile::stmt::{
     STATIC_ASSIGN_INIT, STATIC_BIND_IMPLICIT, STATIC_BIND_REF, STATIC_IDX_MASK, STATIC_INIT_OR_JMP,
 };
-use crate::func::{Func, acc};
+use crate::func::{Func, FuncBody, ParamInfo, acc};
 use crate::object::{Extra, ZObj};
 use crate::opcode::{Op, Operand};
+use crate::types::{TypeDecl, mask};
 use crate::zval::{ZStr, Zval};
 
 /// Static variable storage: `op_array.static_variables_ptr`. A real closure
@@ -30,6 +31,9 @@ pub struct ClosureData {
     pub fake: bool,
     /// for `__call` trampolines: the method name
     pub magic_name: Option<ZStr>,
+    /// `Closure::fromCallable` of a magic method: the wrapper cannot forward
+    /// a named argument (`zend_closure_call_magic` passes no named_params)
+    pub extra_named: bool,
 }
 
 /// The line a closure was defined on, which a `use ($undefined)` warning
@@ -123,6 +127,7 @@ impl Vm {
             statics,
             fake: false,
             magic_name: None,
+            extra_named: false,
         })
     }
 
@@ -146,6 +151,7 @@ impl Vm {
             statics,
             fake: false,
             magic_name: None,
+            extra_named: false,
         })
     }
 
@@ -166,12 +172,20 @@ impl Vm {
             statics,
             fake: true,
             magic_name: None,
+            extra_named: false,
         });
         Zval::Obj(o)
     }
 
     /// Closure object for a prepared call (first-class callable syntax).
     pub(crate) fn closure_from_call(&mut self, call: Call) -> Option<ZObj> {
+        self.closure_from_call_ex(call, true)
+    }
+
+    /// `keep_variadic` is `zend_closure_from_frame` (first-class callables)
+    /// versus `zend_create_closure_from_callable` (`Closure::fromCallable`),
+    /// which copies only the static/deprecated flags and no arginfo.
+    pub(crate) fn closure_from_call_ex(&mut self, call: Call, keep_variadic: bool) -> Option<ZObj> {
         if let Some(c) = &call.closure {
             return Some(c.clone());
         }
@@ -186,6 +200,19 @@ impl Vm {
         let f = call.func.clone();
         let scope = f.scope.map(crate::class::class_by_id);
         let statics = self.initial_statics(&f, true);
+        // `zend_closure_from_frame` on a `__call`/`__callStatic` trampoline:
+        // the closure wraps an internal `zend_closure_call_magic` function
+        // whose only argument is the variadic `$arguments` array. The
+        // `Closure::fromCallable` form copies no variadic flag and cannot
+        // accept a named argument (see `extra_named`).
+        let mut extra_named = false;
+        let f = match &call.magic_name {
+            Some(name) => {
+                extra_named = !keep_variadic;
+                Self::magic_trampoline_func(&call.func, name, call.this.is_some(), keep_variadic)
+            }
+            None => f,
+        };
         Some(self.new_closure(ClosureData {
             func: f,
             this: call.this,
@@ -194,7 +221,51 @@ impl Vm {
             statics,
             fake: true,
             magic_name: call.magic_name,
+            extra_named,
         }))
+    }
+
+    /// `zend_closure_call_magic`'s function: an internal, variadic
+    /// `$arguments` wrapper named after the requested method
+    /// (zend_closures.c:876).
+    fn magic_trampoline_func(
+        f: &Rc<Func>,
+        name: &ZStr,
+        has_this: bool,
+        keep_variadic: bool,
+    ) -> Rc<Func> {
+        // `trampoline_arg_info`: one variadic `$arguments` of type mixed
+        let mut p = ParamInfo::new("arguments");
+        p.variadic = true;
+        p.ty = Some(TypeDecl::simple(mask::MIXED | mask::ANY));
+        let mut flags = acc::PUBLIC | acc::USER_ARG_INFO;
+        let mut params = Vec::new();
+        // `zend_closure_from_frame` wraps an internal variadic function, so a
+        // named argument reaches the variadic; `zend_create_closure_from_callable`
+        // copies no variadic flag and rejects one
+        if keep_variadic {
+            flags |= acc::VARIADIC;
+            params.push(p);
+        }
+        if !has_this && f.is_static() {
+            flags |= acc::STATIC;
+        }
+        Rc::new(Func {
+            name: name.clone(),
+            scope: f.scope,
+            flags,
+            params,
+            required: 0,
+            ret_type: None,
+            body: FuncBody::Builtin(crate::builtins::funcs::closure_call_magic),
+            attrs: Vec::new(),
+            doc: None,
+            line_start: 0,
+            line_end: 0,
+            trait_scope: None,
+            hook: None,
+            statics: Default::default(),
+        })
     }
 
     /// `zend_get_callable_name_ex` for a Closure object: the function's own
@@ -225,6 +296,7 @@ impl Vm {
         call.this = c.this.clone();
         call.called_scope = c.called_scope.clone();
         call.magic_name = c.magic_name.clone();
+        call.extra_named = c.extra_named;
         if !c.fake || c.func.is_user() {
             call.closure = Some(o.clone());
         }

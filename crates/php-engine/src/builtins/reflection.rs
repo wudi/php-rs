@@ -185,6 +185,9 @@ pub(crate) fn closure_invoke_func(o: &ZObj) -> Option<Rc<Func>> {
         inv.flags |= acc::USER_ARG_INFO;
     }
     inv.body = FuncBody::Builtin(super::funcs::closure_invoke);
+    // the real signature lives on the closure object; the wrapper only stays
+    // `__call`-trampoline variadic when its body is an internal handler that
+    // Zend's `zend_get_closure_invoke_method` would take over
     Some(Rc::new(inv))
 }
 /// `zend_get_closure_invoke_method` on an uninitialized closure: an internal
@@ -1584,7 +1587,7 @@ fn rm_construct_with(
     target: &ZObj,
     cname: &ZStr,
     method_name: &ZStr,
-    orig_obj: Option<ZObj>,
+    mut orig_obj: Option<ZObj>,
 ) -> Zval {
     let Some(ce) = vm.find_class(cname) else {
         // an autoloader that threw keeps its exception (`RETURN_THROWS`)
@@ -1602,6 +1605,14 @@ fn rm_construct_with(
         Some(_) => lookup_method(&ce, method_name, orig_obj.as_ref()),
         None => method(&ce, &method_name.to_ascii_lowercase()),
     };
+    // `Z_PARAM_OBJ_OR_STR` copies only the object handle; the variable keeping
+    // it alive is released before the lookup, so the temporary whose only
+    // holder is the argument is destroyed now (its destructor may throw)
+    let arg_obj = std::mem::replace(&mut orig_obj, None);
+    drop(arg_obj);
+    if vm.exception.is_some() {
+        return Zval::Null;
+    }
     let Some(f) = found else {
         vm.throw_error(
             "ReflectionException",
@@ -1623,7 +1634,9 @@ fn rm_construct_with(
         d.class = Some(ce.clone());
         d.lookup = Some(ce);
         d.func = Some(f);
-        d.obj = orig_obj;
+        // `intern->obj` stays UNDEF here: the argument object is a borrowing
+        // temporary, not the closure a ReflectionFunction is built from
+        d.obj = None;
     });
     Zval::Obj(o)
 }
@@ -4291,13 +4304,17 @@ fn function_string(vm: &mut Vm, f: &Func, scope: Option<&Rc<ClassEntry>>, indent
 /// entry's own prototype, else the parent itself; each interface that declares
 /// the method overrides it (`zend_duplicate_function`).
 fn prototype_of(f: &Func) -> Option<Rc<ClassEntry>> {
-    let ce = crate::class::class_by_id(f.scope?);
-    let p = prototype_in(&ce, &f.name.to_ascii_lowercase(), 0);
+    let p = prototype_class(f);
     // constructors only have a prototype when it is abstract
     if f.flags & acc::CTOR != 0 && p.as_ref().is_some_and(|c| !c.is_abstract()) {
         return None;
     }
     p
+}
+/// The class entry governing `f`'s prototype (`fptr->common.prototype`).
+pub(crate) fn prototype_class(f: &Func) -> Option<Rc<ClassEntry>> {
+    let ce = crate::class::class_by_id(f.scope?);
+    prototype_in(&ce, &f.name.to_ascii_lowercase(), 0)
 }
 fn prototype_in(ce: &Rc<ClassEntry>, lc: &ZStr, depth: u32) -> Option<Rc<ClassEntry>> {
     if depth > 32 {

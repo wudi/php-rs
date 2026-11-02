@@ -90,6 +90,9 @@ pub struct Call {
     pub is_ctor: bool,
     /// the function was found via a dynamic callable (`$f()`, callbacks)
     pub dynamic: bool,
+    /// `ZEND_CALL_HAS_EXTRA_NAMED_PARAMS`: a magic trampoline saw a named
+    /// argument it cannot pass on (`zend_closure_call_magic`)
+    pub extra_named: bool,
 }
 
 impl Call {
@@ -105,6 +108,7 @@ impl Call {
             magic_name: None,
             is_ctor: false,
             dynamic: false,
+            extra_named: false,
         }
     }
 }

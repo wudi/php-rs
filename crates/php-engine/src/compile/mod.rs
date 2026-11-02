@@ -34,6 +34,9 @@ pub struct CompileError {
     /// `E_COMPILE_ERROR`, so `try { eval(...) } catch (CompileError)` catches
     /// them (zend_compile.c's zend_throw_exception calls).
     pub throw: bool,
+    /// Warnings raised before this error, in compile order
+    /// (`self.warnings` drained at the point the error was raised).
+    pub warnings: Vec<(i64, String, u32)>,
 }
 
 pub type CResult<T> = Result<T, CompileError>;
@@ -403,6 +406,7 @@ pub(crate) fn err<T>(msg: impl Into<String>, line: u32) -> CResult<T> {
         line,
         parse: false,
         throw: false,
+        warnings: Vec::new(),
     })
 }
 
@@ -413,6 +417,7 @@ pub(crate) fn throw_err<T>(msg: impl Into<String>, line: u32) -> CResult<T> {
         line,
         parse: false,
         throw: true,
+        warnings: Vec::new(),
     })
 }
 
@@ -477,7 +482,10 @@ impl<'e> Compiler<'e> {
         prog: &Program,
     ) -> CResult<(CompiledFile, Vec<(i64, String, u32)>)> {
         self.fns.push(FnCtx::new(FnKind::Main, ZStr::empty(), 1));
-        self.compile_top_stmts(prog)?;
+        if let Err(e) = self.compile_top_stmts(prog) {
+            let e = self.with_warnings(e);
+            return Err(e);
+        }
         let line = self.line;
         if self.is_eval {
             self.emit_return_null(line);
@@ -486,7 +494,13 @@ impl<'e> Compiler<'e> {
             self.emit(Opcode::Return, one, Operand::Unused, Operand::Unused);
         }
         let ctx = self.fns.pop().unwrap();
-        let mut oa = self.finish_op_array(ctx)?;
+        let mut oa = match self.finish_op_array(ctx) {
+            Ok(oa) => oa,
+            Err(e) => {
+                let e = self.with_warnings(e);
+                return Err(e);
+            }
+        };
         oa.halt_offset = self.halt_offset;
         Ok((
             CompiledFile {
@@ -496,6 +510,14 @@ impl<'e> Compiler<'e> {
             },
             self.warnings,
         ))
+    }
+
+    /// Zend emits a compile warning the moment it is raised, so a later
+    /// compile error still has it printed first; the compiler only collects
+    /// them, so hand the pending ones to the error that aborts the compile.
+    fn with_warnings(&mut self, mut e: CompileError) -> CompileError {
+        e.warnings = std::mem::take(&mut self.warnings);
+        e
     }
 
     pub(crate) fn cur(&mut self) -> &mut FnCtx {

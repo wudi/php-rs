@@ -602,6 +602,7 @@ fn closure_bind_impl(vm: &mut Vm, c: &ZObj, new_this: Zval, scope_arg: Option<Zv
         statics: clone_statics(&statics, fake),
         fake,
         magic_name: magic,
+        extra_named: false,
     });
     Zval::Obj(o)
 }
@@ -711,6 +712,7 @@ fn closure_call(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         statics: clone_statics(&statics, fake),
         fake,
         magic_name: None,
+        extra_named: false,
     });
     let rest: Vec<Zval> = args[1..].to_vec();
     let fi = vm.caller_frame_idx();
@@ -745,7 +747,7 @@ fn closure_from_callable(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(call) = vm.callable_to_call(fi, &cb, false) else {
         return Zval::Null;
     };
-    match vm.closure_from_call(call) {
+    match vm.closure_from_call_ex(call, false) {
         Some(c) => Zval::Obj(c),
         None => Zval::Null,
     }
@@ -779,6 +781,33 @@ fn closure_get_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
             Zval::Null
         }
     }
+}
+
+/// `zend_closure_call_magic`: the internal function a closure made from a
+/// `__call`/`__callStatic` trampoline wraps. Its name is the requested
+/// method, so it calls the scope's `__call`/`__callStatic` with that name and
+/// the collected arguments (zend_closures.c:290). The engine's `__call`
+/// dispatch has already folded the caller's arguments into the second
+/// parameter, so the frame's arguments are exactly the two Zend passes on.
+pub(crate) fn closure_call_magic(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some((scope, is_static)) = vm
+        .frames
+        .last()
+        .and_then(|f| Some((crate::class::class_by_id(f.func.scope?), f.func.is_static())))
+    else {
+        return Zval::Null;
+    };
+    let Some(f) = (if is_static {
+        scope.magic.callstatic.clone()
+    } else {
+        scope.magic.call.clone()
+    }) else {
+        return Zval::Null;
+    };
+    let mut call = crate::vm::Call::new(f);
+    call.this = vm.frames.last().and_then(|f| f.this.clone());
+    call.called_scope = vm.frames.last().and_then(|f| f.called_scope.clone());
+    vm.invoke_call(call, args.to_vec()).unwrap_or(Zval::Null)
 }
 
 pub static CLOSURE: BuiltinClass = BuiltinClass {

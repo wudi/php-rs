@@ -648,6 +648,14 @@ impl Vm {
                     return Err(CompileFail::Parse(e.msg, e.line));
                 }
                 let fname = ZStr::from_slice(filename);
+                // Zend raises a compile warning as it goes, so warnings
+                // collected before the error are printed first
+                for (level, msg, line) in e.warnings {
+                    self.error_at(level, &msg, fname.clone(), line);
+                    if self.bailout {
+                        return Err(CompileFail::Fatal);
+                    }
+                }
                 if e.throw {
                     // `zend_throw_exception(zend_ce_compile_error)`: with a
                     // frame it is catchable (eval/include), without one

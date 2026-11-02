@@ -1401,6 +1401,7 @@ pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
             statics: std::rc::Rc::new(std::cell::RefCell::new(c.statics.borrow().clone())),
             fake: c.fake,
             magic_name: c.magic_name.clone(),
+            extra_named: false,
         })),
         _ => Extra::None,
     })

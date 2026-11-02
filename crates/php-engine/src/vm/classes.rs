@@ -2166,34 +2166,50 @@ impl Vm {
             && !parent.is_abstract()
             && parent.scope.is_some_and(|s| !class_by_id(s).is_interface())
         {
-            // `zend_inherit_method`: a non-abstract parent constructor returns
-            // INHERITANCE_SUCCESS immediately, so it skips the visibility and
-            // signature checks entirely (a child may narrow it to private)
-            return true;
+            // `do_inheritance_check_on_method`: a constructor only has a
+            // prototype when that is abstract (or from an interface); with a
+            // non-abstract prototype of its own the visibility and signature
+            // checks are skipped, so a child may narrow a plain constructor
+            let proto = crate::builtins::reflection::prototype_class(parent);
+            if proto.is_none_or(|p| !p.is_abstract()) {
+                return true;
+            }
         }
         if check_visibility
             && vis_rank(child.flags) > vis_rank(parent.flags)
             && child.scope != parent.scope
         {
-            self.func_error(
-                format!(
-                    "Access level to {}() must be {} (as in class {}){}",
-                    super::errors::func_display_name(child),
-                    super::objects::visibility_str(parent.flags),
-                    parent
-                        .scope
-                        .map(|s| class_by_id(s).name.to_string_lossy())
-                        .unwrap_or_default(),
-                    if parent.flags & acc::PUBLIC != 0 {
-                        ""
-                    } else {
-                        " or weaker"
-                    }
-                ),
-                child,
-                decl,
-            );
-            return false;
+            // `do_inheritance_check_on_method`: a constructor's visibility is
+            // checked against its prototype (an inherited abstract/interface
+            // declaration), not against the concrete parent it overrides
+            let mut vis = (parent.flags, parent.scope);
+            if parent.flags & acc::CTOR != 0
+                && let Some(p) = crate::builtins::reflection::prototype_class(parent)
+                && p.is_abstract()
+                && let Some(pm) = p.methods.get(&parent.name.to_ascii_lowercase())
+            {
+                vis = (pm.flags, pm.scope);
+            }
+            if vis_rank(child.flags) > vis_rank(vis.0) && child.scope != vis.1 {
+                self.func_error(
+                    format!(
+                        "Access level to {}() must be {} (as in class {}){}",
+                        super::errors::func_display_name(child),
+                        super::objects::visibility_str(vis.0),
+                        vis.1
+                            .map(|s| class_by_id(s).name.to_string_lossy())
+                            .unwrap_or_default(),
+                        if vis.0 & acc::PUBLIC != 0 {
+                            ""
+                        } else {
+                            " or weaker"
+                        }
+                    ),
+                    child,
+                    decl,
+                );
+                return false;
+            }
         }
         if child.scope != parent.scope {
             let status = crate::builtins::signature::compatible_scoped(

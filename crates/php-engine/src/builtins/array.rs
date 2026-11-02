@@ -658,6 +658,7 @@ pub(crate) fn clone_call(c: &crate::vm::Call) -> crate::vm::Call {
         magic_name: c.magic_name.clone(),
         is_ctor: false,
         dynamic: c.dynamic,
+        extra_named: c.extra_named,
     }
 }
 
