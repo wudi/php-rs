@@ -311,21 +311,27 @@ pub fn is_identical(vm: &mut Vm, a: &Zval, b: &Zval) -> bool {
             if Rc::ptr_eq(x, y) {
                 return true;
             }
-            if x.len() != y.len() {
-                return false;
-            }
-            // same order, same keys, identical values; like zend_hash_compare,
-            // a cycle back into an array under comparison is an error
+            // zend_hash_compare checks GC_IS_RECURSIVE before the element
+            // count, so a cycle is an error even when the lengths differ
             let id = Rc::as_ptr(x) as usize;
             if COMPARING.with(|c| c.borrow().contains(&id)) {
                 vm.plain_error("Nesting level too deep - recursive dependency?");
                 return false;
             }
+            if x.len() != y.len() {
+                return false;
+            }
+            // same order, same keys, identical values; like zend_hash_compare,
+            // a cycle back into an array under comparison is an error
             COMPARING.with(|c| c.borrow_mut().push(id));
-            let r = x
-                .iter()
-                .zip(y.iter())
-                .all(|((ka, va), (kb, vb))| ka == kb && is_identical(vm, va, vb));
+            let r = x.iter().zip(y.iter()).all(|((ka, va), (kb, vb))| {
+                // hash_zval_identical_function dereferences first: a Ref to an
+                // array is compared as that array, so the recursion guard of
+                // the inner array is what reports the cycle
+                let va = va.deref();
+                let vb = vb.deref();
+                ka == kb && is_identical(vm, &va, &vb)
+            });
             COMPARING.with(|c| c.borrow_mut().pop());
             r
         }
