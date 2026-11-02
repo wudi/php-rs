@@ -364,7 +364,15 @@ fn keyword_top_statement(ctx: &Ctx, n: &PNode) -> Stmt {
             let (kind, decls) = match ridx(&c[1]) {
                 zend_y::R_MIXED_GROUP_USE_DECLARATION => (None, group_use(ctx, &c[1])),
                 zend_y::R_GROUP_USE_DECLARATION => (None, group_use(ctx, &c[1])),
-                zend_y::R_USE_TYPE => (Some(use_type_kind(ctx, &c[1])), plain_use(ctx, &c[2])),
+                zend_y::R_USE_TYPE => {
+                    let kind = Some(use_type_kind(ctx, &c[1]));
+                    // `T_USE use_type group_use_declaration ';'` or
+                    // `T_USE use_type use_declarations ';'`
+                    match ridx(&c[2]) {
+                        zend_y::R_GROUP_USE_DECLARATION => (kind, group_use(ctx, &c[2])),
+                        _ => (kind, plain_use(ctx, &c[2])),
+                    }
+                }
                 _ => (None, plain_use(ctx, &c[1])),
             };
             stmt(StmtKind::Use(apply_use_kind(decls, kind)), line)
@@ -432,22 +440,30 @@ fn group_use(ctx: &Ctx, n: &PNode) -> Vec<RawUse> {
     let c = children(n);
     let prefix = name_from_use(ctx, &c[0]);
     // find the inline/unprefixed declarations list
-    let list = c.iter().find(|x| {
-        matches!(
-            ridx_if(x),
-            Some(zend_y::R_INLINE_USE_DECLARATIONS | zend_y::R_UNPREFIXED_USE_DECLARATIONS)
-        )
+    let list = c.iter().find_map(|x| match ridx_if(x) {
+        Some(r @ (zend_y::R_INLINE_USE_DECLARATIONS | zend_y::R_UNPREFIXED_USE_DECLARATIONS)) => {
+            Some((r, x))
+        }
+        _ => None,
     });
+    // `unprefixed_use_declarations` holds `unprefixed_use_declaration`s (no
+    // per-item `use_type`); `inline_use_declarations` may carry one. Both go
+    // through `inline_use`, which handles either shape.
     let mut items = match list {
-        Some(l) => comma_list(ctx, l, |ctx, u| inline_use(ctx, u)),
+        Some((_, l)) => comma_list(ctx, l, |ctx, u| inline_use(ctx, u)),
         None => Vec::new(),
     };
     for u in &mut items {
         let mut text = prefix.text.clone();
         text.push(b'\\');
         text.extend(u.1.text.iter().copied());
+        // `zend_compile_group_use` builds `\\\\<prefix>\\\\<name>` on top of the
+        // lexeme values: a fully-qualified prefix keeps its leading separator
         u.1 = Name {
-            kind: NameKind::Unqualified,
+            kind: match prefix.kind {
+                NameKind::FullyQualified => NameKind::FullyQualified,
+                _ => NameKind::Unqualified,
+            },
             text,
         };
     }
@@ -455,14 +471,22 @@ fn group_use(ctx: &Ctx, n: &PNode) -> Vec<RawUse> {
 }
 
 /// inline_use_declaration: unprefixed_use_declaration | use_type unprefixed_use_declaration
+///
+/// GenericParseTree collapses a single-child production, so `n` is either the
+/// `inline_use_declaration` node itself or the bare `unprefixed_use_declaration`
+/// it wraps.
 fn inline_use(ctx: &Ctx, n: &PNode) -> RawUse {
     let c = children(n);
-    if ridx_if(&c[0]) == Some(zend_y::R_USE_TYPE) {
+    if ridx_if(n) == Some(zend_y::R_INLINE_USE_DECLARATION)
+        && ridx_if(&c[0]) == Some(zend_y::R_USE_TYPE)
+    {
         let kind = use_type_kind(ctx, &c[0]);
         let u = unprefixed_use(ctx, &c[1]);
         (Some(kind), u.1, u.2)
-    } else {
+    } else if ridx_if(n) == Some(zend_y::R_INLINE_USE_DECLARATION) {
         unprefixed_use(ctx, &c[0])
+    } else {
+        unprefixed_use(ctx, n)
     }
 }
 
@@ -486,6 +510,8 @@ fn name_from_use(ctx: &Ctx, n: &PNode) -> Name {
     // legacy_namespace_name: namespace_name | T_NAME_FULLY_QUALIFIED ; namespace_name: T_STRING | T_NAME_QUALIFIED
     let t = ctx.text(n);
     if t.starts_with(b"\\") {
+        // `RETURN_TOKEN_WITH_STR(T_NAME_FULLY_QUALIFIED, 1)`: the lexeme value
+        // drops the leading separator
         Name {
             kind: NameKind::FullyQualified,
             text: t[1..].to_vec(),

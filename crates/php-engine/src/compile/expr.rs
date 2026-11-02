@@ -135,6 +135,12 @@ impl<'e> Compiler<'e> {
         )
     }
 
+    /// A `list()`/`[]` assignment with a by-ref element: it compiles through
+    /// `MAKE_REF`, which leaves an IS_VAR-like operand.
+    fn list_assign_makes_var(e: &Expr) -> bool {
+        matches!(&e.kind, ExprKind::Assign(t, _) if matches!(&t.kind, ExprKind::Array(_, items) if Self::list_has_refs(items)))
+    }
+
     fn is_this(e: &Expr) -> bool {
         matches!(&e.kind, ExprKind::Var(n) if n == b"this")
     }
@@ -1747,36 +1753,45 @@ impl<'e> Compiler<'e> {
             if items.iter().all(|i| i.is_none()) {
                 return err("Cannot use empty list", line);
             }
-            let v = if self.list_assigns_to_self(items, value) {
+            // `zend_propagate_list_refs`: a by-ref element anywhere makes the
+            // whole right-hand side a write-mode fetch (`BP_VAR_W`) followed by
+            // `MAKE_REF`, so the source variable or property itself becomes a
+            // reference (zend_compile.c:3523)
+            let takes_ref = Self::list_has_refs(items);
+            let v = if takes_ref {
+                // `zend_is_variable_or_call` only gates the error; a literal
+                // target is still compiled as a write fetch
+                if !Self::is_variable(value) && !Self::is_call(value) {
+                    return err("Cannot assign reference to non referenceable value", line);
+                }
+                // `zend_compile_var(..., BP_VAR_W, 1)` + `MAKE_REF`; a call
+                // result stays a VAR, and `MAKE_REF` copies it as-is
+                match self.compile_fetch_ref(value)? {
+                    o @ Operand::Tmp(_) => o,
+                    o => self.emit_tmp(Opcode::MakeRef, o, Operand::Unused),
+                }
+            } else if self.list_assigns_to_self(items, value) {
                 let v = self.compile_expr(value)?;
                 let t = self.new_tmp();
                 self.emit(Opcode::QmAssign, v, Operand::Unused, t);
                 t
             } else {
+                // `expr_ast->kind == ZEND_AST_VAR`: a plain CV is copied first
+                // so `list($a, $b) = $a` reads the old value; any other
+                // expression keeps whatever operand it produced
                 let v = self.compile_expr(value)?;
-                // keep the source alive while elements are fetched. A
-                // by-reference element has to reach the source variable
-                // itself, so the CV is passed through untouched.
-                let takes_ref = items
-                    .iter()
-                    .flatten()
-                    .any(|i| i.by_ref || matches!(&i.value.kind, ExprKind::Array(_, inner) if inner.iter().flatten().any(|x| x.by_ref)));
-                match v {
-                    Operand::Const(_) => {
-                        let t = self.new_tmp();
-                        self.emit(Opcode::QmAssign, v, Operand::Unused, t);
-                        t
-                    }
-                    Operand::Cv(_) if takes_ref => v,
-                    Operand::Cv(_) => {
-                        let t = self.new_tmp();
-                        self.emit(Opcode::QmAssign, v, Operand::Unused, t);
-                        t
-                    }
-                    o => o,
+                if matches!(value.kind, ExprKind::Var(_))
+                    && matches!(v, Operand::Const(_) | Operand::Cv(_))
+                {
+                    let t = self.new_tmp();
+                    self.emit(Opcode::QmAssign, v, Operand::Unused, t);
+                    t
+                } else {
+                    v
                 }
             };
-            self.compile_list_assign(items, v, line, false)?;
+            self.compile_list_assign(items, v, line)?;
+            // `zend_compile_list_assign(result = NULL)` discards the source
             return Ok(v);
         }
         let mut d = Vec::new();
@@ -1835,7 +1850,7 @@ impl<'e> Compiler<'e> {
     /// Assign the value in operand `src` to target expression `e`.
     pub(crate) fn compile_assign_from_operand(&mut self, e: &Expr, src: Operand) -> CResult<()> {
         if let ExprKind::Array(_, items) = &e.kind {
-            return self.compile_list_assign(items, src, e.line, false);
+            return self.compile_list_assign(items, src, e.line);
         }
         let mut d = Vec::new();
         let t = self.compile_write_target(e, &mut d)?;
@@ -1853,13 +1868,22 @@ impl<'e> Compiler<'e> {
         Ok(())
     }
 
+    /// `zend_propagate_list_refs`: a nested list containing a by-ref element
+    /// makes the element that holds it a by-ref fetch too, so the reference
+    /// reaches inside the nested array.
+    pub(crate) fn list_has_refs(items: &[Option<ArrayItem>]) -> bool {
+        items.iter().flatten().any(|it| {
+            it.by_ref
+                || matches!(&it.value.kind, ExprKind::Array(_, inner) if Self::list_has_refs(inner))
+        })
+    }
+
     /// `[$a, 'k' => $b, [$c]] = $src` (`zend_compile_list_assign`).
     pub(crate) fn compile_list_assign(
         &mut self,
         items: &[Option<ArrayItem>],
         src: Operand,
         line: u32,
-        all_by_ref: bool,
     ) -> CResult<()> {
         let keyed = items.iter().flatten().any(|i| i.key.is_some());
         let unkeyed = items.iter().flatten().any(|i| i.key.is_none());
@@ -1886,13 +1910,31 @@ impl<'e> Compiler<'e> {
                     k
                 }
             };
-            let by_ref = it.by_ref || all_by_ref;
             let elem = self.new_tmp();
-            // nested lists take the element by value (or ref)
-            self.emit_ext(Opcode::FetchListR, src, key, elem, by_ref as u32);
+            // `zend_compile_list_assign`: `elem_ast->attr` selects the by-ref
+            // fetch — `ZEND_FETCH_DIM_W` when the container is a CV and
+            // `ZEND_FETCH_LIST_W` otherwise — and is followed by `MAKE_REF`.
+            // `zend_propagate_list_refs` has already set that flag on an
+            // element whose nested list holds a by-ref leaf.
+            let nested_ref =
+                matches!(&it.value.kind, ExprKind::Array(_, inner) if Self::list_has_refs(inner));
+            let by_ref = it.by_ref || nested_ref;
+            if !by_ref {
+                self.emit_ext(Opcode::FetchListR, src, key, elem, 0);
+            } else if matches!(src, Operand::Cv(_)) {
+                // `FETCH_LIST_W` on a CV keeps the slot reference: the VM's
+                // by-ref list fetch handles it directly.
+                self.emit_ext(Opcode::FetchListR, src, key, elem, 1);
+                self.emit(Opcode::MakeRef, elem, Operand::Unused, elem);
+            } else {
+                self.emit_ext(Opcode::FetchListR, src, key, elem, 1);
+                self.emit(Opcode::MakeRef, elem, Operand::Unused, elem);
+            }
             match &it.value.kind {
                 ExprKind::Array(_, inner) => {
-                    self.compile_list_assign(inner, elem, it.value.line, by_ref)?;
+                    // the recursive call uses each inner element's own attr,
+                    // which `zend_propagate_list_refs` already filled in
+                    self.compile_list_assign(inner, elem, it.value.line)?;
                     self.emit(Opcode::Free, elem, Operand::Unused, Operand::Unused);
                 }
                 _ => {
@@ -2602,9 +2644,10 @@ impl<'e> Compiler<'e> {
                 );
             } else {
                 let val = self.compile_expr(v)?;
-                if Self::is_tmp_var(v) {
+                if Self::is_tmp_var(v) || Self::list_assign_makes_var(v) {
                     // ZEND_SEND_VAR_NO_REF: the Notice is a runtime decision
-                    // (zend_compile.c:3866)
+                    // (zend_compile.c:3866). A by-ref list assignment compiles
+                    // to a MAKE_REF, an IS_VAR operand; a plain one stays IS_TMP.
                     self.emit_ext(Opcode::SendVarEx, val, name_op, Operand::Unused, argno);
                 } else {
                     self.emit_ext(

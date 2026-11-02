@@ -278,6 +278,16 @@ impl Vm {
             CExpr::Array(items) => {
                 let mut arr = ZArray::new();
                 for it in items {
+                    // `zend_ast_evaluate_ex` (zend_ast.c:844) evaluates the
+                    // element's key before its value, so an undefined constant
+                    // in the key wins
+                    let key = match &it.key {
+                        Some(k) => {
+                            let kv = self.eval_const_expr(k, scope, called)?;
+                            Some(self.dim_to_key(&kv, super::execute::DimCtx::ArrayLiteral)?)
+                        }
+                        None => None,
+                    };
                     let v = self.eval_const_expr(&it.val, scope, called)?;
                     if it.unpack {
                         match v {
@@ -305,10 +315,8 @@ impl Vm {
                         }
                         continue;
                     }
-                    match &it.key {
-                        Some(k) => {
-                            let kv = self.eval_const_expr(k, scope, called)?;
-                            let key = self.dim_to_key(&kv, super::execute::DimCtx::ArrayLiteral)?;
+                    match key {
+                        Some(key) => {
                             arr.set(key, v);
                         }
                         None => {

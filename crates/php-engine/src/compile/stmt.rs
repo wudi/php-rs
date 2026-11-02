@@ -32,71 +32,26 @@ pub const STATIC_IDX_MASK: u32 = (1 << 27) - 1;
 
 impl<'e> Compiler<'e> {
     pub(crate) fn compile_top_stmts(&mut self, stmts: &[Stmt]) -> CResult<()> {
-        // `namespace X;` statements and declares are validated in order
-        let has_braced_ns = stmts
-            .iter()
-            .any(|s| matches!(&s.kind, StmtKind::Namespace { body: Some(_), .. }));
-        let has_unbraced_ns = stmts
-            .iter()
-            .any(|s| matches!(&s.kind, StmtKind::Namespace { body: None, .. }));
-        if has_braced_ns && has_unbraced_ns {
-            let line = stmts
-                .iter()
-                .filter(|s| matches!(s.kind, StmtKind::Namespace { .. }))
-                .nth(1)
-                .map(|s| s.line)
-                .unwrap_or(1);
-            return err(
-                "Cannot mix bracketed namespace declarations with unbracketed namespace declarations",
-                line,
-            );
-        }
-        // `zend_is_first_statement`: every earlier child is a declare
         let mut first = true;
-        for (i, s) in stmts.iter().enumerate() {
-            if let StmtKind::Namespace { .. } = &s.kind {
-                // namespace must be first (declares/HaltCompiler allowed before)
-                let ok = stmts[..i].iter().all(|p| {
-                    matches!(
-                        p.kind,
-                        StmtKind::Declare(..) | StmtKind::Namespace { .. } | StmtKind::Nop
-                    ) || matches!(&p.kind, StmtKind::InlineHtml(h) if i == 1 && h.is_empty())
-                });
-                if !ok && !has_braced_ns {
-                    return err(
-                        "Namespace declaration statement has to be the very first statement or after any declare call in the script",
-                        s.line,
-                    );
-                }
-                if has_braced_ns {
-                    let bad = stmts[..i].iter().any(|p| {
-                        !matches!(
-                            p.kind,
-                            StmtKind::Declare(..)
-                                | StmtKind::Namespace { .. }
-                                | StmtKind::Nop
-                                | StmtKind::HaltCompiler(_)
-                        )
-                    });
-                    if bad {
-                        return err("No code may exist outside of namespace {}", s.line);
-                    }
-                }
-            } else if has_braced_ns
-                && !matches!(
-                    s.kind,
-                    StmtKind::Declare(..) | StmtKind::Nop | StmtKind::HaltCompiler(_)
-                )
-                && !matches!(&s.kind, StmtKind::InlineHtml(h) if h.iter().all(|c| c.is_ascii_whitespace()) && i == stmts.len()-1)
-            {
-                return err("No code may exist outside of namespace {}", s.line);
-            }
-            // an encoding pragma must be a child of the file's statement list
+        for s in stmts.iter() {
+            let was_first = first;
             self.encoding_first = first;
             first &= matches!(s.kind, StmtKind::Declare(..) | StmtKind::Nop);
-            self.compile_top_stmt(s)?;
-            if matches!(s.kind, StmtKind::HaltCompiler(_)) {
-                break;
+            if let StmtKind::Namespace { name, body } = &s.kind {
+                self.compile_namespace(name.as_ref(), body.as_deref(), s.line, was_first)?;
+            } else {
+                self.compile_top_stmt(s)?;
+                // `zend_verify_namespace`, after every top statement except a
+                // namespace, __halt_compiler, or a NULL statement (`;`, `?>`)
+                if !matches!(s.kind, StmtKind::HaltCompiler(_) | StmtKind::Nop)
+                    && self.has_bracketed
+                    && !self.in_namespace
+                {
+                    return err("No code may exist outside of namespace {}", s.line);
+                }
+                if matches!(s.kind, StmtKind::HaltCompiler(_)) {
+                    break;
+                }
             }
         }
         Ok(())
@@ -127,7 +82,7 @@ impl<'e> Compiler<'e> {
                 self.compile_class_decl(c, true).map(|_| ())
             }
             StmtKind::Namespace { name, body } => {
-                self.compile_namespace(name.as_ref(), body.as_deref(), s.line)
+                self.compile_namespace(name.as_ref(), body.as_deref(), s.line, false)
             }
             StmtKind::Block(b) if false => self.compile_top_stmts(b),
             // `zend_compile_stmt` also handles top-level statements
@@ -160,9 +115,33 @@ impl<'e> Compiler<'e> {
         name: Option<&Name>,
         body: Option<&[Stmt]>,
         line: u32,
+        first: bool,
     ) -> CResult<()> {
-        if self.stmt_depth > 0 {
+        let with_bracket = body.is_some();
+        // `zend_compile_namespace`: mixed syntax and nesting are decided from
+        // the file context, before anything else
+        if !self.has_bracketed {
+            if self.in_namespace && with_bracket {
+                return err(
+                    "Cannot mix bracketed namespace declarations with unbracketed namespace declarations",
+                    line,
+                );
+            }
+        } else if !with_bracket {
+            return err(
+                "Cannot mix bracketed namespace declarations with unbracketed namespace declarations",
+                line,
+            );
+        } else if self.in_namespace {
             return err("Namespace declarations cannot be nested", line);
+        }
+        let is_first_namespace =
+            (!with_bracket && !self.in_namespace) || (with_bracket && !self.has_bracketed);
+        if is_first_namespace && !first {
+            return err(
+                "Namespace declaration statement has to be the very first statement or after any declare call in the script",
+                line,
+            );
         }
         if let Some(n) = name {
             let lc = n.text.to_ascii_lowercase();
@@ -180,6 +159,8 @@ impl<'e> Compiler<'e> {
         self.use_class.clear();
         self.use_fn.clear();
         self.use_const.clear();
+        self.in_namespace = true;
+        self.has_bracketed |= with_bracket;
         if let Some(b) = body {
             self.stmt_depth += 1;
             let r = (|| {
@@ -193,10 +174,12 @@ impl<'e> Compiler<'e> {
             })();
             self.stmt_depth -= 1;
             r?;
+            // `zend_end_namespace`
             self.ns = None;
             self.use_class.clear();
             self.use_fn.clear();
             self.use_const.clear();
+            self.in_namespace = false;
         }
         Ok(())
     }
@@ -379,7 +362,7 @@ impl<'e> Compiler<'e> {
                 Ok(())
             }
             StmtKind::Namespace { name, body } => {
-                self.compile_namespace(name.as_ref(), body.as_deref(), s.line)
+                self.compile_namespace(name.as_ref(), body.as_deref(), s.line, false)
             }
             StmtKind::Use(items) => self.compile_use(items, s.line),
             StmtKind::HaltCompiler(off) => {
@@ -410,6 +393,9 @@ impl<'e> Compiler<'e> {
 
     fn compile_use(&mut self, items: &[php_ast::UseItem], line: u32) -> CResult<()> {
         for it in items {
+            // `zend_compile_use` stores the name exactly as the lexeme carries
+            // it (no leading `\` for T_NAME_FULLY_QUALIFIED) and never prefixes
+            // the current namespace; resolution happens at each use site.
             let full = ZStr::from_slice(&it.name.text);
             let alias: Vec<u8> = match &it.alias {
                 Some(a) => a.clone(),
@@ -444,8 +430,7 @@ impl<'e> Compiler<'e> {
                         );
                     }
                     if let Some(prev) = self.use_class.get(&lc) {
-                        if prev.as_bytes().to_ascii_lowercase()
-                            != full.as_bytes().to_ascii_lowercase()
+                        if prev.as_bytes().to_ascii_lowercase() != it.name.text.to_ascii_lowercase()
                         {
                             return err(
                                 format!(
@@ -457,7 +442,7 @@ impl<'e> Compiler<'e> {
                             );
                         }
                     }
-                    self.use_class.insert(lc, full);
+                    self.use_class.insert(lc, full.clone());
                 }
                 UseKind::Function => {
                     let lc = alias.to_ascii_lowercase();
@@ -471,7 +456,7 @@ impl<'e> Compiler<'e> {
                             line,
                         );
                     }
-                    self.use_fn.insert(lc, full);
+                    self.use_fn.insert(lc, full.clone());
                 }
                 UseKind::Const => {
                     if self.use_const.contains_key(&alias) {
@@ -484,7 +469,7 @@ impl<'e> Compiler<'e> {
                             line,
                         );
                     }
-                    self.use_const.insert(alias, full);
+                    self.use_const.insert(alias, full.clone());
                 }
             }
         }
@@ -777,6 +762,10 @@ impl<'e> Compiler<'e> {
         if matches!(&value.kind, ExprKind::Var(n) if n == b"this") {
             return err("Cannot re-assign $this", value.line);
         }
+        // `zend_compile_foreach`: `[&$a]` as the value makes the iteration
+        // by-reference even without `foreach ($x as &$v)`
+        let by_ref = by_ref
+            || matches!(&value.kind, ExprKind::Array(_, items) if Self::list_has_refs(items));
         if by_ref && matches!(value.kind, ExprKind::Array(..)) {
             // [&$a] = ... is allowed via list items; plain list with & on foreach is
             // compiled as by-ref fetch + list assign
@@ -829,7 +818,11 @@ impl<'e> Compiler<'e> {
                 let vt = self.new_tmp();
                 self.emit(fetch_code, reset, vt, key_tmp);
                 if let ExprKind::Array(_, items) = &value.kind {
-                    self.compile_list_assign(items, vt, value.line, by_ref)?;
+                    // `zend_compile_list_assign(NULL, ...)` frees the fetched
+                    // value; by-ref elements are fetched as references on
+                    // their own (`zend_propagate_list_refs`)
+                    self.compile_list_assign(items, vt, value.line)?;
+                    self.emit(Opcode::Free, vt, Operand::Unused, Operand::Unused);
                 } else if by_ref {
                     self.compile_assign_ref_from_tmp(value, vt)?;
                 } else {

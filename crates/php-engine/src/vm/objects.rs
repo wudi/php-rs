@@ -93,6 +93,26 @@ fn root_class(f: &Func) -> Option<Rc<ClassEntry>> {
     f.scope.map(crate::class::class_by_id)
 }
 
+/// `zend_get_function_root_class(fn)` for an inherited method: Zend follows
+/// `fn->prototype`, which is the topmost ancestor that declares the method
+/// (`child->prototype = parent->prototype ?: parent`). This VM has no
+/// prototype field, so walk the parent chain instead.
+fn method_root_class(f: &Func) -> Option<Rc<ClassEntry>> {
+    let mut root = f.scope.map(crate::class::class_by_id)?;
+    loop {
+        let Some(parent) = root.parent.clone() else {
+            return Some(root);
+        };
+        if !parent
+            .methods
+            .contains_key(f.name.as_bytes().to_ascii_lowercase().as_slice())
+        {
+            return Some(root);
+        }
+        root = parent;
+    }
+}
+
 impl Vm {
     pub(crate) fn frame_strict(&self, fi: usize) -> bool {
         match self.frames.get(fi).and_then(|f| f.oa.as_ref()) {
@@ -2659,7 +2679,7 @@ impl Vm {
                 let ok = if c.flags & acc::PRIVATE != 0 {
                     scope.as_ref().map(|s| s.id) == c.scope
                 } else {
-                    root_class(&c).is_some_and(|r| check_protected(&r, scope.as_ref()))
+                    method_root_class(&c).is_some_and(|r| check_protected(&r, scope.as_ref()))
                 };
                 if !ok {
                     let from = match &scope {
