@@ -267,6 +267,19 @@ pub fn set_limit(v: usize) -> bool {
     }
 }
 
+/// A new request in the same process (the cli-server pool): Zend swaps in a
+/// fresh heap at request activation, so the live counters and any pending
+/// overflow start from zero and `memory_limit` applies again.
+pub fn reset_request() {
+    SMALL_BYTES.store(0, Relaxed);
+    LARGE_PAGES.store(0, Relaxed);
+    HUGE_BYTES.store(0, Relaxed);
+    CHUNKS.store(1, Relaxed);
+    FREE_PAGES.store(CHUNK_PAGES, Relaxed);
+    OVERFLOW.store(0, Relaxed);
+    LIMIT.store(usize::MAX, Relaxed);
+}
+
 /// The size of the request that tripped the limit, once.
 pub fn take_overflow() -> Option<usize> {
     match OVERFLOW.swap(0, Relaxed) {

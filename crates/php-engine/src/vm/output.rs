@@ -154,7 +154,8 @@ impl Vm {
     }
 
     /// The real SAPI write: records where output started, then writes.
-    fn sapi_write(&mut self, b: &[u8]) {        if b.is_empty() {
+    fn sapi_write(&mut self, b: &[u8]) {
+        if b.is_empty() {
             return;
         }
         // sapi_cli_ub_write's two shell callbacks: `readline_shell_ub_write`

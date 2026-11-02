@@ -1362,7 +1362,10 @@ impl Vm {
             let shown = String::from_utf8_lossy(path);
             self.error(
                 E::ERROR,
-                &format!("Failed opening '{shown}' for inclusion (include_path='{}')", self.include_path_str()),
+                &format!(
+                    "Failed opening '{shown}' for inclusion (include_path='{}')",
+                    self.include_path_str()
+                ),
             );
             return;
         };
@@ -1370,7 +1373,10 @@ impl Vm {
             let shown = String::from_utf8_lossy(path);
             self.error(
                 E::ERROR,
-                &format!("Failed opening '{shown}' for inclusion (include_path='{}')", self.include_path_str()),
+                &format!(
+                    "Failed opening '{shown}' for inclusion (include_path='{}')",
+                    self.include_path_str()
+                ),
             );
             return;
         };

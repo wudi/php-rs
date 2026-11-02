@@ -1989,19 +1989,40 @@ pub(crate) fn fseek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let no_seek = no_seek(&s);
     let ok = s.seek_sync(offset, whence, vm);
     drop(s);
-    if !ok && no_seek {
-        // a socket's only seek is the in-buffer move and the forward SEEK_CUR
-        // emulation (streams.c:1395, 1460); the rest warns
+    // a non-seekable STDIO stream already warned inside seek (streams.c:1503);
+    // the socket's only seek is the in-buffer move and the forward SEEK_CUR
+    // emulation (streams.c:1395, 1460), and the rest warns here
+    if !ok && no_seek && !is_php_stdio(&v) {
         vm.warn("fseek(): Stream does not support seeking");
     }
     Zval::Long(if ok { 0 } else { -1 })
 }
 
+/// A `php://stdin|stdout|stderr|fd/N` handle: its seek path warns itself.
+fn is_php_stdio(v: &Zval) -> bool {
+    let Zval::Resource(r) = v.deref() else {
+        return false;
+    };
+    let k = r.kind.borrow();
+    let crate::resource::ResourceKind::Stream(s) = &*k else {
+        return false;
+    };
+    s.stream_type == "STDIO" && s.wrapper_type == Some("PHP")
+}
+
 /// Streams whose ops either lack seek or carry PHP_STREAM_FLAG_NO_SEEK: the
 /// socket/BZip2/zip ops (xp_socket.c, bz2.c) and php://stdout/stderr on a pipe
 /// (plain_wrapper.c:310).
-fn no_seek(s: &crate::resource::Stream) -> bool {
+pub(crate) fn no_seek(s: &crate::resource::Stream) -> bool {
     let pipe = |fd: i32| unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) } < 0;
+    if s.stream_type == "STDIO" && s.wrapper_type == Some("PHP") {
+        // php://stdin|stdout|stderr and php://fd/N (dup'd from the stdio
+        // fds): detect_is_seekable marks a FIFO/chardev non-seekable
+        return match s.as_raw_fd() {
+            Some(fd) => !fd_is_seekable(fd),
+            None => true,
+        };
+    }
     match s.data {
         StreamData::Net(_) | StreamData::Bz(_) | StreamData::Zip(_) => true,
         StreamData::Stdout => pipe(libc::STDOUT_FILENO),
@@ -2021,7 +2042,7 @@ pub(crate) fn rewind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let no_seek = no_seek(&s);
     let ok = s.seek_sync(0, 0, vm);
     drop(s);
-    if !ok && no_seek {
+    if !ok && no_seek && !is_php_stdio(&v) {
         vm.warn("rewind(): Stream does not support seeking");
     }
     Zval::Bool(ok)
@@ -2473,21 +2494,31 @@ fn is_seekable(s: &Stream) -> bool {
         | StreamData::Popen { .. } => false,
         // php_fopen_wrapper.c's Output ops have no seek
         StreamData::Output => false,
-        StreamData::Stdin | StreamData::Stdout | StreamData::Stderr => {
-            let fd = match s.data {
-                StreamData::Stdin => 0,
-                StreamData::Stdout => 1,
-                _ => 2,
-            };
-            let mut st: libc::stat = unsafe { std::mem::zeroed() };
-            if unsafe { libc::fstat(fd, &mut st) } != 0 {
-                return true;
+        // php://stdin|stdout|stderr and php://fd/N: whatever descriptor the
+        // wrapper opened, detect_is_seekable stat()s it (plain_wrapper.c:262)
+        StreamData::Stdin | StreamData::Stdout | StreamData::Stderr => match s.as_raw_fd() {
+            Some(fd) => fd_is_seekable(fd),
+            None => true,
+        },
+        // the dup'd php://std* handles are plain STDIO streams over a raw fd
+        StreamData::File(_) if s.stream_type == "STDIO" && s.wrapper_type == Some("PHP") => {
+            match s.as_raw_fd() {
+                Some(fd) => fd_is_seekable(fd),
+                None => true,
             }
-            let kind = st.st_mode & libc::S_IFMT;
-            kind != libc::S_IFIFO && kind != libc::S_IFCHR
         }
         _ => true,
     }
+}
+
+/// `detect_is_seekable`: a FIFO or character device cannot seek.
+fn fd_is_seekable(fd: i32) -> bool {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return true;
+    }
+    let kind = st.st_mode & libc::S_IFMT;
+    kind != libc::S_IFIFO && kind != libc::S_IFCHR
 }
 
 /// `stream_resolve_include_path` (streamsfuncs.c:1290): `php_resolve_path`

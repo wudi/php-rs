@@ -93,8 +93,9 @@ unsafe fn save_ps_args_darwin() {
     let size = unsafe { end_of_area.offset_from(buffer) } as usize;
 
     // move the environment out of the area about to be clobbered
-    let new_environ = unsafe { libc::calloc(env_count + 1, std::mem::size_of::<*mut libc::c_char>()) }
-        as *mut *mut libc::c_char;
+    let new_environ =
+        unsafe { libc::calloc(env_count + 1, std::mem::size_of::<*mut libc::c_char>()) }
+            as *mut *mut libc::c_char;
     if new_environ.is_null() {
         return;
     }
@@ -119,7 +120,8 @@ unsafe fn save_ps_args_darwin() {
     unsafe {
         environ = new_environ;
         *_NSGetArgv() = new_argv;
-    }    PS_BUFFER.store(buffer, Ordering::SeqCst);
+    }
+    PS_BUFFER.store(buffer, Ordering::SeqCst);
     PS_BUFFER_SIZE.store(size, Ordering::SeqCst);
     // a title longer than the area is "Too long" even before this point, so
     // the length starts at 0 and only becomes available once initialized
@@ -165,7 +167,8 @@ pub fn set_ps_title(title: &[u8]) -> PsTitleStatus {
     }
     // PS_USE_CLOBBER_ARGV pads after the NUL too, so keep the terminator and
     // report the title without it
-    PS_BUFFER_CUR_LEN.store(title.len(), Ordering::SeqCst);    PsTitleStatus::Success
+    PS_BUFFER_CUR_LEN.store(title.len(), Ordering::SeqCst);
+    PsTitleStatus::Success
 }
 
 /// `get_ps_title`.
