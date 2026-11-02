@@ -43,6 +43,8 @@ pub struct Conv {
     z: Option<ZState>,
     /// the `zError()` text of a failed zlib filter, reported as a notice
     pub error: Option<&'static str>,
+    /// `PHP_CONV_ERR_INVALID_SEQ`: filters.c:1352's warning names the filter
+    pub invalid_seq: bool,
 }
 
 enum State {
@@ -69,6 +71,8 @@ enum State {
         lbchars: Option<Vec<u8>>,
         scan_stat: u32,
         next_char: u32,
+        lb_ptr: u32,
+        lb_cnt: u32,
     },
 }
 
@@ -138,10 +142,6 @@ impl Conv {
     pub fn from_params(name: &str, params: &Zval) -> Option<Conv> {
         let dot = name.find('.')?;
         let which = &name[dot + 1..];
-        // a non-array parameter is rejected before the codec is chosen
-        if !matches!(params, Zval::Arr(_) | Zval::Null | Zval::Undef) {
-            return None;
-        }
         let mode = match which.to_ascii_lowercase().as_str() {
             "base64-encode" => {
                 let mut line_len = opt_uint(params, "line-length") as usize;
@@ -294,6 +294,8 @@ impl Conv {
                 lbchars: lbchars.clone(),
                 scan_stat: 0,
                 next_char: 0,
+                lb_ptr: 0,
+                lb_cnt: 0,
             },
             Mode::ZlibDeflate { .. } | Mode::ZlibInflate { .. } => State::Base64Dec {
                 urem: 0,
@@ -335,6 +337,7 @@ impl Conv {
             st,
             z,
             error: None,
+            invalid_seq: false,
         }
     }
 
@@ -359,9 +362,21 @@ impl Conv {
     pub fn convert(&mut self, input: &[u8], out: &mut Vec<u8>) -> bool {
         match &self.mode {
             Mode::Base64Encode { .. } => self.base64_encode(input, out),
-            Mode::Base64Decode => self.base64_decode(input, out),
+            Mode::Base64Decode => {
+                let ok = self.base64_decode(input, out);
+                if !ok {
+                    self.invalid_seq = true;
+                }
+                ok
+            }
             Mode::QpEncode { .. } => self.qp_encode(input, out),
-            Mode::QpDecode { .. } => self.qp_decode(input, out),
+            Mode::QpDecode { .. } => {
+                let ok = self.qp_decode(input, out);
+                if !ok {
+                    self.invalid_seq = true;
+                }
+                ok
+            }
             Mode::ZlibDeflate { .. } => self.zlib_deflate(input, out, 0),
             Mode::ZlibInflate { .. } => self.zlib_inflate(input, out, 0),
         }
@@ -489,8 +504,9 @@ impl Conv {
 
     // ---- base64 decode (filters.c:494) ------------------------------------
     /// `php_conv_base64_decode_convert` with an unbounded output buffer. The
-    /// carried state is the partially filled output byte (`urem`) and how
-    /// many of its bits are valid (`urem_nbits`).
+    /// carried state is the partially filled output byte (`urem`), how many of
+    /// its bits are valid (`urem_nbits`) and the `pack_bcnt` bit position the
+    /// C loop restarts from.
     fn base64_decode(&mut self, input: &[u8], out: &mut Vec<u8>) -> bool {
         let State::Base64Dec {
             urem,
@@ -502,27 +518,59 @@ impl Conv {
             unreachable!()
         };
         let bmask = |a: u32| 0xffffu32 >> (16 - a);
+        // pack holds the output byte being assembled; pack_bcnt is how many
+        // bits of it are still free. It is rebuilt on every call.
+        let mut pack: u32 = 0;
+        let mut pack_bcnt: u32 = 8;
         for &c in input {
-            let i = u32::from(b64_dec(c));
-            *ustat |= i & 0x80;
-            if i & 0xc0 == 0 {
-                if *ustat != 0 {
-                    return false;
+            // fold the carried remainder into pack
+            if pack_bcnt >= *urem_nbits {
+                pack_bcnt -= *urem_nbits;
+                pack |= *urem << pack_bcnt;
+                *urem_nbits = 0;
+            } else {
+                *urem_nbits -= pack_bcnt;
+                pack |= *urem >> *urem_nbits;
+                *urem &= bmask(*urem_nbits);
+                pack_bcnt = 0;
+            }
+            if pack_bcnt > 0 {
+                let i = u32::from(b64_dec(c));
+                *ustat |= i & 0x80;
+                if i & 0xc0 == 0 {
+                    if *ustat != 0 {
+                        return false;
+                    }
+                    if 6 <= pack_bcnt {
+                        pack_bcnt -= 6;
+                        pack |= i << pack_bcnt;
+                        *urem = 0;
+                    } else {
+                        *urem_nbits = 6 - pack_bcnt;
+                        pack |= i >> *urem_nbits;
+                        *urem = i & bmask(*urem_nbits);
+                        pack_bcnt = 0;
+                    }
+                } else if *ustat != 0 {
+                    // '=' padding: only legal at the two whole-byte positions
+                    if pack_bcnt == 8 || pack_bcnt == 2 {
+                        return false;
+                    }
+                    *eos = true;
                 }
-                // append the 6 bits to the pending byte
-                *urem = (*urem << 6) | i;
-                *urem_nbits += 6;
-                if *urem_nbits >= 8 {
-                    *urem_nbits -= 8;
-                    out.push((*urem >> *urem_nbits) as u8);
-                    *urem &= bmask(*urem_nbits);
-                }
-            } else if *ustat != 0 {
-                // '=' padding ends the stream; the leftover bits (< 8) are
-                // dropped, as the standard decoder does
-                *eos = true;
+            }
+            if (pack_bcnt | *ustat) == 0 {
+                out.push(pack as u8);
+                pack = 0;
+                pack_bcnt = 8;
             }
         }
+        if *urem_nbits >= pack_bcnt {
+            *urem |= pack << (*urem_nbits - pack_bcnt);
+        } else {
+            *urem |= pack >> (pack_bcnt - *urem_nbits);
+        }
+        *urem_nbits += 8 - pack_bcnt;
         true
     }
 
@@ -632,21 +680,25 @@ impl Conv {
         true
     }
 
-    // ---- quoted-printable decode (filters.c:862) --------------------------
-    /// `php_conv_qprint_decode_convert` without the injected-break lookahead:
-    /// `=XX` decodes, `=` followed by whitespace and a newline is a soft
-    /// break, `==` is a literal `=`, and everything else passes through.
+    // ---- quoted-printable decode (filters.c:873) --------------------------
+    /// `php_conv_qprint_decode_convert`: `=XX` decodes, `=` followed by
+    /// whitespace and a line break is a soft break, `==` is a literal `=`, and
+    /// everything else passes through. With no `line-break-chars` option the
+    /// line endings are auto-detected. The carried lb_ptr/lb_cnt hold a partial
+    /// line break across calls.
     fn qp_decode(&mut self, input: &[u8], out: &mut Vec<u8>) -> bool {
         let State::QpDec {
             lbchars,
             scan_stat,
             next_char,
-            ..
+            lb_ptr,
+            lb_cnt,
         } = &mut self.st
         else {
             unreachable!()
         };
         let isx = |c: u8| c.is_ascii_hexdigit();
+        let lb_len = lbchars.as_ref().map_or(0, |l| l.len());
         let mut ps = 0usize;
         let icnt = input.len();
         loop {
@@ -658,11 +710,10 @@ impl Conv {
                     let c = input[ps];
                     if c == b'=' {
                         *scan_stat = 1;
-                        ps += 1;
                     } else {
                         out.push(c);
-                        ps += 1;
                     }
+                    ps += 1;
                 }
                 1 => {
                     if ps >= icnt {
@@ -672,22 +723,31 @@ impl Conv {
                     if c == b' ' || c == b'\t' {
                         *scan_stat = 4;
                         ps += 1;
-                    } else if c == b'\r' || c == b'\n' {
-                        // soft break: skip the newline sequence
+                    } else if lbchars.is_none() && *lb_cnt == 0 && c == b'\r' {
+                        // auto-detect: looks like a network \r\n (or mac \r)
+                        *lb_cnt += 1;
+                        *scan_stat = 5;
+                        ps += 1;
+                    } else if lbchars.is_none() && *lb_cnt == 0 && c == b'\n' {
+                        // auto-detect: unix line endings
+                        *lb_cnt = 0;
+                        *lb_ptr = 0;
                         *scan_stat = 0;
                         ps += 1;
-                        if c == b'\r' && ps < icnt && input[ps] == b'\n' {
-                            ps += 1;
-                        }
-                    } else if let Some(lb) = lbchars {
-                        if lb.first() == Some(&c) {
-                            *scan_stat = 5;
-                            ps += 1;
-                        } else {
-                            *scan_stat = 2;
-                        }
+                    } else if *lb_cnt < lb_len as u32
+                        && lbchars.as_ref().unwrap()[*lb_cnt as usize] == c
+                    {
+                        *lb_cnt += 1;
+                        *scan_stat = 5;
+                        ps += 1;
                     } else {
+                        // not a line break: `=` starts an escape (cases 2, 3)
+                        if !isx(c) {
+                            return false;
+                        }
+                        *next_char = hex_val(c) as u32;
                         *scan_stat = 2;
+                        ps += 1;
                     }
                 }
                 2 => {
@@ -698,14 +758,12 @@ impl Conv {
                     if !isx(c) {
                         return false;
                     }
-                    let d = match c {
-                        b'a'..=b'f' => c - 0x57,
-                        b'A'..=b'F' => c - 0x37,
-                        _ => c - 0x30,
-                    };
-                    *next_char = (*next_char << 4) | d as u32;
+                    *next_char = (*next_char << 4) | hex_val(c) as u32;
                     *scan_stat = 3;
                     ps += 1;
+                    out.push(*next_char as u8);
+                    *next_char = 0;
+                    *scan_stat = 0;
                 }
                 3 => {
                     out.push(*next_char as u8);
@@ -717,36 +775,51 @@ impl Conv {
                         break;
                     }
                     let c = input[ps];
-                    if c == b'\r' || c == b'\n' {
-                        *scan_stat = 0;
-                        ps += 1;
-                        if c == b'\r' && ps < icnt && input[ps] == b'\n' {
-                            ps += 1;
-                        }
+                    if *lb_cnt < lb_len as u32 && lbchars.as_ref().unwrap()[*lb_cnt as usize] == c {
+                        *lb_cnt += 1;
+                        *scan_stat = 5;
                     } else if c != b'\t' && c != b' ' {
                         return false;
-                    } else {
-                        ps += 1;
                     }
+                    ps += 1;
                 }
-                _ => {
-                    // 5: inside the configured line-break characters
-                    let lb = lbchars.as_ref().unwrap();
+                5 => {
                     if ps >= icnt {
                         break;
                     }
-                    let mut k = 1;
-                    while k < lb.len() && ps < icnt && input[ps] == lb[k] {
+                    if lbchars.is_none() && *lb_cnt == 1 && input[ps] == b'\n' {
+                        // auto-detect: network line break
+                        *lb_cnt = 0;
+                        *lb_ptr = 0;
+                        *scan_stat = 0;
                         ps += 1;
-                        k += 1;
-                    }
-                    if k < lb.len() {
-                        // not a full break: emit what we saw
-                        out.extend_from_slice(&lb[..k]);
-                    }
-                    *scan_stat = 0;
-                    if ps < icnt {
+                    } else if lbchars.is_none() && *lb_cnt > 0 {
+                        // auto-detect: mac line break
+                        *lb_cnt = 0;
+                        *lb_ptr = 0;
+                        *scan_stat = 0;
+                    } else if *lb_cnt >= lb_len as u32 {
+                        // soft line break
+                        *lb_cnt = 0;
+                        *lb_ptr = 0;
+                        *scan_stat = 0;
+                    } else if lbchars.as_ref().unwrap()[*lb_cnt as usize] == input[ps] {
+                        *lb_cnt += 1;
                         ps += 1;
+                    } else {
+                        *scan_stat = 6;
+                    }
+                }
+                _ => {
+                    // 6: a partial line break that turned out not to be one
+                    let lb = lbchars.as_ref().unwrap();
+                    if *lb_ptr < *lb_cnt {
+                        out.push(lb[*lb_ptr as usize]);
+                        *lb_ptr += 1;
+                    } else {
+                        *scan_stat = 0;
+                        *lb_cnt = 0;
+                        *lb_ptr = 0;
                     }
                 }
             }
@@ -862,6 +935,15 @@ impl Conv {
             }
         }
         true
+    }
+}
+
+/// The hex digit value of `c` (the caller has checked `is_ascii_hexdigit`).
+fn hex_val(c: u8) -> u8 {
+    match c {
+        b'a'..=b'f' => c - 0x57,
+        b'A'..=b'F' => c - 0x37,
+        _ => c - 0x30,
     }
 }
 

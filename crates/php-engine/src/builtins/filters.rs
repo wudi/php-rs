@@ -176,6 +176,15 @@ pub fn create(
     } else if factory == "string.tolower" {
         Kind::Str(StrFilter::ToLower)
     } else if factory == "convert.*" {
+        // filters.c:1564: a non-array parameter (an explicit null included) is
+        // a warning and a failed creation, before the codec is chosen
+        if !matches!(params, Zval::Arr(_) | Zval::Undef) {
+            let fname = vm.current_function_name();
+            vm.warn(format!(
+                "{fname}(): Stream filter ({name}): invalid filter parameter"
+            ));
+            return None;
+        }
         Kind::Conv(Box::new(super::conv::Conv::from_params(name, params)?))
     } else if factory == "zlib.*" {
         Kind::Conv(Box::new(super::conv::Conv::zlib(vm, name, params)?))
@@ -381,6 +390,8 @@ fn run_one(
     if matches!(f.borrow().kind, Kind::User { .. }) {
         return run_user(vm, f, input, flags);
     }
+    // filters.c:1352's warning names the filter
+    let filter_name = f.borrow().name.clone();
     match &mut f.borrow_mut().kind {
         Kind::Str(s) => {
             let mut out = Brigade::default();
@@ -414,6 +425,16 @@ fn run_one(
                     // php_error_docref names the running user function (fread)
                     let fname = vm.current_function_name();
                     vm.notice(format!("{fname}(): zlib: {msg}"));
+                    return (PSFS_ERR_FATAL, out);
+                }
+                if c.invalid_seq {
+                    // filters.c:1352: the warning names the filter, then the
+                    // round fails (strfilter_convert_filter returns FATAL)
+                    c.invalid_seq = false;
+                    let fname = vm.current_function_name();
+                    vm.warn(format!(
+                        "{fname}(): Stream filter ({filter_name}): invalid byte sequence"
+                    ));
                     return (PSFS_ERR_FATAL, out);
                 }
                 if !ok {
