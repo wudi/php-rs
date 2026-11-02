@@ -1613,7 +1613,7 @@ impl StreamFilter {
         // C stub (EINVAL), unless the stream ended on it
         let from = lookup_iconv(base_name(&self.from));
         let keep = match (from, tail) {
-            (Some(enc), Some(_)) => split_incomplete(enc, &input),
+            (Some(enc), Some(_)) => incomplete_tail(enc, &input),
             _ => 0,
         };
         let (head, stub) = input.split_at(input.len() - keep);
@@ -1651,15 +1651,20 @@ impl StreamFilter {
 }
 
 /// How many trailing bytes of `input` form an incomplete multibyte character.
-fn split_incomplete(enc: Enc, input: &[u8]) -> usize {
-    // a unit is at most 4 bytes; walk back over the possible starts
-    for start in input.len().saturating_sub(4)..input.len() {
-        let tail = &input[start..];
-        if short_tail(enc, tail) {
-            return tail.len();
-        }
+/// The units are decoded from the start, so a character boundary is known; a
+/// bad unit that reaches the end of the buffer is the EINVAL stub libiconv
+/// would leave for the next bucket.
+fn incomplete_tail(enc: Enc, input: &[u8]) -> usize {
+    let units = mbstring::units(enc, input);
+    let Some(last) = units.last() else {
+        return 0;
+    };
+    if last.cp != BAD || last.start + last.len < input.len() {
+        return 0;
     }
-    0
+    short_tail(enc, &input[last.start..])
+        .then(|| input.len() - last.start)
+        .unwrap_or(0)
 }
 
 /// `php_iconv_output_handler`: internal -> output encoding.
