@@ -31,6 +31,11 @@ pub enum FeIter {
         foreach_epoch: u32,
         foreach_offset: i64,
         last_key: Option<Key>,
+        /// `ZArray::iter_id` seen last. A function that replaced the whole
+        /// table (array_splice) hands out a new id, and the cursor re-seeds
+        /// from the table's internal pointer, as `zend_hash_iterator_pos_ex`
+        /// does when the array variable was reassigned.
+        reset_seen: u64,
     },
     /// plain object properties (by value or by reference)
     Props {
@@ -127,7 +132,19 @@ impl Vm {
                     return;
                 }
                 if by_ref {
-                    let r = r.unwrap_or_else(|| ZRef::new(Zval::Arr(a.clone())));
+                    // FE_RESET_RW makes the CV itself a reference
+                    // (zend_vm_def.h:6985 `ZVAL_NEW_REF(array_ref, array_ref)`),
+                    // so a later assignment to the variable is seen by the loop
+                    let r = match r {
+                        Some(r) => r,
+                        None => {
+                            let r = ZRef::new(Zval::Arr(a.clone()));
+                            if let Operand::Cv(i) = op.op1 {
+                                self.frames[fi].slots[i as usize] = Zval::Ref(r.clone());
+                            }
+                            r
+                        }
+                    };
                     let generation = a.generation();
                     self.set_iter(
                         fi,
@@ -139,6 +156,7 @@ impl Vm {
                             foreach_epoch: a.foreach_epoch(),
                             foreach_offset: a.foreach_offset(),
                             last_key: None,
+                            reset_seen: a.iter_id(),
                         },
                     );
                 } else {
@@ -564,21 +582,40 @@ impl Vm {
                 foreach_epoch,
                 foreach_offset,
                 last_key,
+                reset_seen,
             } => {
                 let mut inner = r.borrow_mut();
                 let Zval::Arr(a) = &mut *inner else {
                     return None;
                 };
                 let a = Rc::make_mut(a);
-                if a.generation() != *generation {
+                // a wholesale replacement of the table (array_splice) is what
+                // zend_hash_iterator_pos_ex sees as "different ht": rebind to
+                // the table's internal pointer, which php_splice reset to 0
+                if a.iter_id() != *reset_seen {
+                    // the table was replaced: re-seed and skip the relocation
+                    // below, which would move the cursor past the re-seeded
+                    // element using the pre-splice `last_key`
+                    *reset_seen = a.iter_id();
+                    // php_splice set nInternalPointer = 0 and FE_FETCH advances
+                    // from there; ip() skips empties, which the entry_at below
+                    // would do anyway
+                    *pos = a.ip();
+                    *generation = a.generation();
+                    *foreach_epoch = a.foreach_epoch();
+                    *foreach_offset = a.foreach_offset();
+                    *last_key = None;
+                } else if a.generation() != *generation {
                     if a.foreach_epoch() != *foreach_epoch {
                         *pos =
                             ((*pos as i64 + a.foreach_offset() - *foreach_offset).max(0)) as usize;
                         *foreach_epoch = a.foreach_epoch();
                         *foreach_offset = a.foreach_offset();
-                    } else if let Some(k) = last_key {
-                        // positions moved: relocate after the last visited key
-                        if let Some(p) = a.find_pos(k) {
+                    } else if let Some(k) = last_key.clone() {
+                        // positions moved: relocate after the last visited key,
+                        // as `zend_hash_iterators_update` does for the buckets
+                        // a sort rewrote (array.c:3250, zend_hash.c:1612)
+                        if let Some(p) = a.find_pos(&k) {
                             *pos = p + 1;
                         }
                     }

@@ -2790,10 +2790,15 @@ impl Vm {
                 }
             }
             None => {
-                self.plain_error(format!(
-                    "Object of class {} could not be converted to string",
-                    o.class_name().c_str()
-                ));
+                // zend_std_cast_object_tostring raises this only while no
+                // exception is pending: a comparator that keeps converting
+                // after the first failure must not chain a second Error
+                if self.exception.is_none() {
+                    self.plain_error(format!(
+                        "Object of class {} could not be converted to string",
+                        o.class_name().c_str()
+                    ));
+                }
                 None
             }
         }
