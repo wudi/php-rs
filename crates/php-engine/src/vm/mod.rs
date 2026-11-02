@@ -1269,13 +1269,8 @@ impl Vm {
             self.included.insert(ZStr::from(abs.to_string()));
             self.included_order.push(ZStr::from(abs.to_string()));
         }
-        let src = if direct {
-            src.to_vec()
-        } else {
-            strip_shebang(src.to_vec())
-        };
         let mut ret = None;
-        match self.compile_source(&src, abs.as_bytes(), direct) {
+        match self.compile_source(src, abs.as_bytes(), direct) {
             Some(oa) => {
                 let main = Rc::new(Func {
                     name: ZStr::empty(),
@@ -1510,11 +1505,45 @@ impl Vm {
                     }
                     Zval::arr(env)
                 }
-                b"_REQUEST" => Zval::new_arr(),
+                b"_REQUEST" => Zval::arr(self.request_array()),
                 _ => continue,
             };
             *self.var_slot(0, &name) = value;
         }
+    }
+
+    /// `php_auto_globals_create_request`: merge the *current* `$_GET`, `$_POST`
+    /// and `$_COOKIE` in `request_order` order. Read from the superglobals, not
+    /// from the request: the script may already have written to them.
+    fn request_array(&mut self) -> ZArray {
+        let order = self
+            .ini
+            .get(b"request_order".as_slice())
+            .map(|v| v.to_vec())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| {
+                self.ini
+                    .get(b"variables_order".as_slice())
+                    .map(|v| v.to_vec())
+                    .unwrap_or_else(|| b"EGPCS".to_vec())
+            });
+        let mut request = ZArray::new();
+        let mut done = [false; 3];
+        for ch in order {
+            let (name, slot) = match ch.to_ascii_uppercase() {
+                b'G' => (&b"_GET"[..], 0),
+                b'P' => (&b"_POST"[..], 1),
+                b'C' => (&b"_COOKIE"[..], 2),
+                _ => continue,
+            };
+            if std::mem::replace(&mut done[slot], true) {
+                continue;
+            }
+            if let Zval::Arr(a) = self.var_slot(0, name) {
+                merge_autoglobal(&mut request, a);
+            }
+        }
+        request
     }
 
     /// The `cli-server` half of `php_hash_environment`: `$_SERVER` comes from
@@ -2199,20 +2228,22 @@ pub fn make_ref(slot: &mut Zval) -> ZRef {
     }
 }
 
-fn strip_shebang(src: Vec<u8>) -> Vec<u8> {
-    if src.starts_with(b"#!") {
-        // the CLI skips the shebang line; "<?php ?>\n" keeps line numbers
-        // without producing output (the close tag eats the newline)
-        match src.iter().position(|&c| c == b'\n') {
-            Some(p) => {
-                let mut v = b"<?php ?>".to_vec();
-                v.extend_from_slice(&src[p..]);
-                v
-            }
-            None => Vec::new(),
+/// `<SHEBANG>"#!".*{NEWLINE}` (zend_language_scanner.l:2287): skip the line,
+/// then rescan in INITIAL. Without a newline the whole buffer is consumed, so
+/// nothing is left to parse.
+pub(crate) fn strip_shebang(src: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if !src.starts_with(b"#!") {
+        return std::borrow::Cow::Borrowed(src);
+    }
+    // "<?php ?>\n" keeps line numbers without producing output (the close
+    // tag eats the newline); the scanner's lineno starts at 1 either way
+    match src.iter().position(|&c| c == b'\n') {
+        Some(p) => {
+            let mut v = b"<?php ?>".to_vec();
+            v.extend_from_slice(&src[p..]);
+            std::borrow::Cow::Owned(v)
         }
-    } else {
-        src
+        None => std::borrow::Cow::Owned(Vec::new()),
     }
 }
 

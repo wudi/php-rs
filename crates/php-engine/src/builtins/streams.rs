@@ -1411,8 +1411,39 @@ fn open_php(
                 b"wb",
             ));
         }
-        b"stdout" => return Some(Opened::new(StreamData::Stdout, Some("PHP"), "STDIO", mode)),
-        b"stderr" => return Some(Opened::new(StreamData::Stderr, Some("PHP"), "STDIO", mode)),
+        // php://stdin/stdout/stderr and php://fd/N are the plain STDIO ops:
+        // their write is write(2) on the fd, and php_stream_write only gates
+        // on `ops->write == NULL` -- not on the fopen mode string
+        // (php_fopen_wrapper.c:408 php_stream_fopen_from_fd)
+        b"stdin" | b"fd/0" | b"stdout" | b"fd/1" | b"stderr" | b"fd/2" => {
+            // php_cli.c:534-536 opened the STDIN/STDOUT/STDERR constants on
+            // the real descriptors at startup, so every later php://std* (and
+            // php://fd/0..2) is "fd = dup(fd)" (php_fopen_wrapper.c:245-288).
+            // Closing the constant then leaves this handle working (gh8827).
+            let fd = match lower {
+                b"stderr" | b"fd/2" => 2,
+                b"stdout" | b"fd/1" => 1,
+                _ => 0,
+            };
+            let dup = unsafe { libc::dup(fd) };
+            if dup < 0 {
+                vm.warn(format!(
+                    "{fname}({shown}): Failed to open stream: operation failed"
+                ));
+                return None;
+            }
+            use std::os::unix::io::FromRawFd;
+            // SAFETY: dup is a fresh descriptor we now own
+            return Some(
+                Opened::new(
+                    StreamData::File(unsafe { std::fs::File::from_raw_fd(dup) }),
+                    Some("PHP"),
+                    "STDIO",
+                    mode,
+                )
+                .mode_ignored(),
+            );
+        }
         // php://input is its own "Input" op set over a temp stream; the
         // cli-server SAPI seeds it with the request body
         b"input" => {
@@ -1435,22 +1466,6 @@ fn open_php(
         }
         // php://memory/temp in "r" mode still expose a write op; memory.c:50
         // rejects the write itself, which streams.c:1339 never sees
-        b"stdin" => {
-            return Some(Opened::new(StreamData::Stdin, Some("PHP"), "STDIO", mode).mode_ignored());
-        }
-        b"fd/0" => {
-            return Some(Opened::new(StreamData::Stdin, Some("PHP"), "STDIO", mode).mode_ignored());
-        }
-        b"fd/1" => {
-            return Some(
-                Opened::new(StreamData::Stdout, Some("PHP"), "STDIO", mode).mode_ignored(),
-            );
-        }
-        b"fd/2" => {
-            return Some(
-                Opened::new(StreamData::Stderr, Some("PHP"), "STDIO", mode).mode_ignored(),
-            );
-        }
         _ => {}
     }
     if lower.starts_with(b"fd/") {
@@ -1706,8 +1721,9 @@ pub(crate) fn write_stream(vm: &mut Vm, s: &mut Stream, data: &[u8], fname: &str
         return None;
     }
     if matches!(s.data, StreamData::Stdout) && s.write_filters.is_empty() {
-        // STDOUT shares the VM's output buffer so echo and fwrite interleave
-        vm.output_write(data);
+        // php://stdout and the STDOUT constant write to fd 1: they bypass
+        // every ob_start() level (vm.output_write only for php://output)
+        vm.sapi_write_unbuffered(data);
         return Some(data.len());
     }
     s.write(data, vm)
@@ -1882,6 +1898,24 @@ pub(crate) fn close_stream(
     // (userspace.c:694); dropping the File closes the fd
     let mut kind = r.kind.borrow_mut();
     if let ResourceKind::Stream(s) = &mut *kind {
+        // php://stdin|stdout|stderr and php://fd/0|1|2 are the process's own
+        // descriptors: fclose() really closes them (gh8827). The resource-list
+        // destructor does not: the CLI marks them PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE
+        // so extensions can still write during module shutdown (php_cli.c:542).
+        if !from_list {
+            match s.data {
+                StreamData::Stdin => {
+                    unsafe { libc::close(0) };
+                }
+                StreamData::Stdout => {
+                    unsafe { libc::close(1) };
+                }
+                StreamData::Stderr => {
+                    unsafe { libc::close(2) };
+                }
+                _ => {}
+            }
+        }
         // the chains' user filters die with the stream (filter.c:369)
         let read = std::mem::take(&mut s.read_filters);
         let write = std::mem::take(&mut s.write_filters);

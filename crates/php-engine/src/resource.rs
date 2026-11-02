@@ -1038,7 +1038,14 @@ impl Stream {
                     super::builtins::errfuncs::fpm_pipe_stderr(pipe, data);
                     return Some(data.len());
                 }
-                vm.output_write(data);
+                // plain_wrapper's write(2) on fd 1: it bypasses the output
+                // layers, so ob_start() never captures it. php://output (the
+                // "Output" op set) goes through php_output_write instead.
+                if matches!(self.data, StreamData::Stdout) {
+                    vm.sapi_write_unbuffered(data);
+                } else {
+                    vm.output_write(data);
+                }
                 Some(data.len())
             }
             StreamData::Stderr => {

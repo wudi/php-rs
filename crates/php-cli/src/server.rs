@@ -594,10 +594,12 @@ impl Server {
         }
         let path = String::from_utf8_lossy(path).into_owned();
         vm.run_main_in_request(&path);
-        vm.shutdown();
+        // php_cli_server_dispatch sets the 304 flag before request shutdown,
+        // which is where php_output_deactivate sends the headers
         if vm.response_code == 304 {
             vm.send_default_content_type = false;
         }
+        vm.shutdown();
         finish(vm, req.method == "HEAD", req.protocol, headers_done)
     }
 

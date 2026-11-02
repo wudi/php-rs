@@ -195,7 +195,9 @@ impl<'e> Compiler<'e> {
         // only the file's statement list sets this back
         let first = std::mem::replace(&mut self.encoding_first, false);
         self.line = s.line;
-        if !matches!(s.kind, StmtKind::Declare(..)) {
+        // a declare or a nop may precede declare(strict_types); anything else
+        // may not (zend_is_first_statement, allow_nop = true)
+        if !matches!(s.kind, StmtKind::Declare(..) | StmtKind::Nop) {
             self.seen_non_declare = true;
         }
         self.compile_stmt_inner(s, first)?;

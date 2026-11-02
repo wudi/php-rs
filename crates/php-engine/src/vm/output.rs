@@ -141,9 +141,20 @@ impl Vm {
         self.headers_sent = true;
     }
 
+    /// `php_output_write_unbuffered` (main/output.c:230): a stream's own fd
+    /// write bypasses every output buffer and calls the SAPI directly.
+    pub fn sapi_write_unbuffered(&mut self, b: &[u8]) {
+        self.sapi_write(b);
+    }
+
+    /// `fclose(STDOUT)` closed fd 1: the reference's later write(2) calls fail
+    /// and the bytes never reach the terminal.
+    pub fn stdout_is_closed(&self) -> bool {
+        (unsafe { libc::fcntl(1, libc::F_GETFD) }) == -1
+    }
+
     /// The real SAPI write: records where output started, then writes.
-    fn sapi_write(&mut self, b: &[u8]) {
-        if b.is_empty() {
+    fn sapi_write(&mut self, b: &[u8]) {        if b.is_empty() {
             return;
         }
         // sapi_cli_ub_write's two shell callbacks: `readline_shell_ub_write`
@@ -166,11 +177,17 @@ impl Vm {
         if !self.output_activated {
             // main/output.c:230: before a request activates output, a write
             // goes straight to stdout and sends no headers
+            if self.stdout_is_closed() {
+                return;
+            }
             let _ = self.out.write_all(b);
             let _ = self.out.flush();
             return;
         }
         self.send_headers();
+        if self.stdout_is_closed() {
+            return;
+        }
         let _ = self.out.write_all(b);
         // plain_wrapper writes are unbuffered: each output call is
         // visible immediately (stderr/other processes interleave)
