@@ -1743,9 +1743,9 @@ fn mkdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     match res {
         Ok(()) => {
             let _ = std::fs::set_permissions(os_path(&full), std::fs::Permissions::from_mode(eff));
-            // plain_wrapper.c:1500 clears both caches after mkdir
+            // plain_wrapper.c:1653 clears the stat cache only: mkdir does not
+            // drop realpath buckets (unlike unlink/rename/rmdir)
             vm.ext.stat_cache.clear();
-            vm.realpath_cache.clear();
             Zval::Bool(true)
         }
         Err(e) => {
