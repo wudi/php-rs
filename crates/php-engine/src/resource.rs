@@ -512,6 +512,8 @@ impl Stream {
     /// never through a notice.  Ticking `buffered` also keeps the
     /// "has buffered data" branch of `php_sockop_read` fed.
     fn fill_read_buffer(&mut self, size: usize, vm: &mut Vm) -> std::io::Result<usize> {
+        // streams.c:747: a read that turns `eof` on reports STREAM_NOTIFY_COMPLETED
+        let old_eof = self.eof;
         if let StreamData::Net(s) = &mut self.data {
             if self.writepos > self.readpos {
                 self.rbuf.drain(..self.readpos);
@@ -552,6 +554,9 @@ impl Stream {
                 }
             }
             self.writepos += got;
+            if self.eof && !old_eof {
+                self.notify_completed(vm);
+            }
             return Ok(got);
         }
         if self.writepos > self.readpos {
@@ -673,7 +678,27 @@ impl Stream {
             self.rbuf.extend_from_slice(&b);
         }
         self.writepos += got;
+        // php_sockop_read reports every byte it recv'd (xp_socket.c:205);
+        // a filter chain's output is not a socket read and reports nothing
+        if got > 0
+            && matches!(self.data, StreamData::Net(_))
+            && let Some(c) = &self.context
+        {
+            let c = Some(c.clone());
+            crate::builtins::context::notify_progress_increment(vm, &c, got as i64, 0);
+        }
+        if self.eof && !old_eof {
+            self.notify_completed(vm);
+        }
         Ok(got)
+    }
+
+    /// `php_stream_notify_completed(PHP_STREAM_CONTEXT(stream))`.
+    fn notify_completed(&self, vm: &mut Vm) {
+        if let Some(c) = &self.context {
+            let c = Some(c.clone());
+            crate::builtins::context::notify_completed(vm, &c);
+        }
     }
 
     /// `_php_stream_eof` (streams.c:838): buffered data means not EOF, and an
@@ -1508,6 +1533,11 @@ pub(crate) fn tempfile_in() -> Option<std::fs::File> {
 pub struct ContextData {
     pub options: crate::array::ZArray,
     pub params: crate::array::ZArray,
+    /// `context->notifier->progress` / `progress_max` and
+    /// `PHP_STREAM_NOTIFIER_PROGRESS` (php_stream_context.h)
+    pub progress: i64,
+    pub progress_max: i64,
+    pub progress_on: bool,
 }
 
 pub struct ProcessData {
