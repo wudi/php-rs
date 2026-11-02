@@ -117,6 +117,10 @@ impl Drop for ZObj {
 
 impl Drop for ZObject {
     fn drop(&mut self) {
+        // `zend_object_std_dtor` first calls zend_weakrefs_notify: the entry a
+        // WeakMap holds for this object dies here, releasing its value (whose
+        // destructor therefore runs now, not at the next map operation)
+        crate::builtins::classobj::notify_freed(self);
         // `zend_object_std_dtor` -> zend_lazy_object_del_info: the handle is
         // about to be reused, so its lazy state must not linger
         crate::builtins::lazy::del_handle(self.handle);

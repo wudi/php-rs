@@ -246,8 +246,13 @@ pub fn make_lazy(
             o.clear_flag(oflags::DESTRUCTOR_CALLED);
             // unset dynamic properties, then the *reflection class's* declared
             // ones. A sub-class instance keeps its own extra properties
-            // (zend_object_make_lazy iterates reflection_ce's default props)
-            *o.dyn_props.borrow_mut() = None;
+            // (zend_object_make_lazy iterates reflection_ce's default props).
+            // Zend keeps the properties table itself (`zend_hash_reverse_apply`
+            // only removes entries), so a materialized table still counts.
+            let mut dyn_props = o.dyn_props.borrow_mut();
+            if let Some(d) = dyn_props.as_mut() {
+                d.clear();
+            }
             lazy_props = 0;
             {
                 let mut props = o.props.borrow_mut();
