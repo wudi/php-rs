@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use super::context::{get_option, notify, notify_progress_increment, notify_progress_init};
 use super::streams::Opened;
+use super::uri::HttpParser;
 use super::{arg, has_arg};
 use crate::array::{Key, ZArray};
 use crate::builtins::string::url_encode;
@@ -289,6 +290,33 @@ fn wrap(
     let redirected = flags & REDIRECTED != 0;
     let keep_method = flags & KEEP_METHOD != 0;
 
+    // http_fopen_wrapper.c:439: php_stream_context_get_uri_parser resolves the
+    // option to a registered parser; an unknown class (or a non-string value)
+    // throws a ValueError before the URL is parsed
+    let parser = match ctx
+        .as_ref()
+        .and_then(|c| get_option(vm, c, "http", "uri_parser_class"))
+    {
+        None | Some(Zval::Null) => HttpParser::ParseUrl,
+        Some(Zval::Str(s)) => match s.as_bytes() {
+            b"parse_url" => HttpParser::ParseUrl,
+            b"Uri\\Rfc3986\\Uri" => HttpParser::Rfc3986,
+            b"Uri\\WhatWg\\Url" => HttpParser::WhatWg,
+            _ => HttpParser::Invalid,
+        },
+        Some(_) => HttpParser::Invalid,
+    };
+    if matches!(parser, HttpParser::Invalid) {
+        vm.value_error(format!(
+            "{fname}(): Provided stream context has invalid value for the \"uri_parser_class\" option"
+        ));
+        return None;
+    }
+    // the chosen parser must accept the URL; one that rejects it logs nothing
+    if !super::uri::http_parser_accepts(vm, path, parser) {
+        errors.push("operation failed".into());
+        return None;
+    }
     let u = super::string::url_parse(path)?;
     let scheme = u.scheme.clone().unwrap_or_default();
     let use_ssl = scheme.len() > 4 && scheme[4] == b's';

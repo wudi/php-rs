@@ -23,7 +23,7 @@ fn ascii() -> Enc {
 
 /// `php_iconv_err_t`
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum IErr {
+pub(crate) enum IErr {
     Success,
     WrongCharset,
     TooBig,
@@ -92,7 +92,7 @@ fn out_name(raw: &[u8]) -> OutName {
 }
 
 /// The encoding part of a name, before any `//` suffix.
-fn base_name(raw: &[u8]) -> &[u8] {
+pub(crate) fn base_name(raw: &[u8]) -> &[u8] {
     match raw.windows(2).position(|w| w == b"//") {
         Some(i) => &raw[..i],
         None => raw,
@@ -185,7 +185,7 @@ fn iconv_rejects(name: &[u8]) -> bool {
 
 /// `iconv_open`'s lookup: mbstring's tables, minus the names libiconv lacks,
 /// plus the libiconv-only aliases.
-fn lookup_iconv(name: &[u8]) -> Option<Enc> {
+pub(crate) fn lookup_iconv(name: &[u8]) -> Option<Enc> {
     if iconv_rejects(name) {
         return None;
     }
@@ -268,7 +268,7 @@ fn short_tail(enc: Enc, tail: &[u8]) -> bool {
 }
 
 /// `php_iconv_string`: convert `input` from `from` to `to`.
-fn convert_string(input: &[u8], to: &[u8], from: &[u8]) -> (Option<Vec<u8>>, IErr) {
+pub(crate) fn convert_string(input: &[u8], to: &[u8], from: &[u8]) -> (Option<Vec<u8>>, IErr) {
     let out = out_name(to);
     let Some(fenc) = lookup_iconv(base_name(from)) else {
         return (None, IErr::WrongCharset);
@@ -1571,6 +1571,100 @@ fn iconv_set_encoding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     ));
     vm.ini.insert(ZStr::from_slice(name), ZStr::new(charset));
     Zval::Bool(true)
+}
+
+/// `php_iconv_stream_filter` (ext/iconv/iconv.c:2350): the `convert.iconv.*`
+/// stream filter. libiconv's incremental state is the up-to-127-byte `stub`
+/// that holds a character split across two buckets; every other difference
+/// (the output buffer growth) is invisible here, so each run converts the
+/// stub plus the new bytes as one string.
+pub struct StreamFilter {
+    from: Vec<u8>,
+    to: Vec<u8>,
+    stub: Vec<u8>,
+}
+
+impl StreamFilter {
+    /// `php_iconv_stream_filter_factory_create` (iconv.c:2637): find the
+    /// from/to names, then require both charsets to exist.
+    pub fn create(name: &str) -> Option<StreamFilter> {
+        let name = name.strip_prefix("convert.iconv.")?;
+        let sep = name.find(['/', '.'])?;
+        let (from, to) = (&name.as_bytes()[..sep], &name.as_bytes()[sep + 1..]);
+        if from.len() >= CSNMAXLEN || to.len() >= CSNMAXLEN {
+            return None;
+        }
+        lookup_iconv(base_name(from))?;
+        lookup_iconv(base_name(&out_name(to).name))?;
+        Some(StreamFilter {
+            from: from.to_vec(),
+            to: to.to_vec(),
+            stub: Vec::new(),
+        })
+    }
+
+    /// The conversion plus iconv.c's warnings; `false` borks the stream.
+    fn run(&mut self, vm: &mut Vm, tail: Option<&[u8]>, out: &mut Vec<u8>) -> bool {
+        let mut input = std::mem::take(&mut self.stub);
+        if let Some(t) = tail {
+            input.extend_from_slice(t);
+        }
+        // the codecs take whole units only; keep the incomplete tail as the
+        // C stub (EINVAL), unless the stream ended on it
+        let from = lookup_iconv(base_name(&self.from));
+        let keep = match (from, tail) {
+            (Some(enc), Some(_)) => incomplete_tail(enc, &input),
+            _ => 0,
+        };
+        let (head, stub) = input.split_at(input.len() - keep);
+        self.stub = stub.to_vec();
+        match convert_string(head, &self.to, &self.from) {
+            (Some(bytes), IErr::Success) => {
+                out.extend_from_slice(&bytes);
+                true
+            }
+            (_, err) => {
+                let f = vm.current_function_name();
+                let msg = match err {
+                    IErr::IllegalSeq | IErr::IllegalChar => "invalid multibyte sequence",
+                    _ => "unknown error",
+                };
+                vm.warn(format!(
+                    "{f}(): iconv stream filter (\"{}\"=>\"{}\"): {msg}",
+                    String::from_utf8_lossy(&self.from),
+                    String::from_utf8_lossy(&self.to)
+                ));
+                false
+            }
+        }
+    }
+
+    pub fn convert(&mut self, input: &[u8], out: &mut Vec<u8>, vm: &mut Vm) -> bool {
+        self.run(vm, Some(input), out)
+    }
+
+    /// A flushing round (iconv.c:2617): the stub is converted alone, and if it
+    /// is still incomplete the conversion fails.
+    pub fn flush(&mut self, out: &mut Vec<u8>, vm: &mut Vm) -> bool {
+        self.run(vm, None, out)
+    }
+}
+
+/// How many trailing bytes of `input` form an incomplete multibyte character.
+/// The units are decoded from the start, so a character boundary is known; a
+/// bad unit that reaches the end of the buffer is the EINVAL stub libiconv
+/// would leave for the next bucket.
+fn incomplete_tail(enc: Enc, input: &[u8]) -> usize {
+    let units = mbstring::units(enc, input);
+    let Some(last) = units.last() else {
+        return 0;
+    };
+    if last.cp != BAD || last.start + last.len < input.len() {
+        return 0;
+    }
+    short_tail(enc, &input[last.start..])
+        .then(|| input.len() - last.start)
+        .unwrap_or(0)
 }
 
 /// `php_iconv_output_handler`: internal -> output encoding.

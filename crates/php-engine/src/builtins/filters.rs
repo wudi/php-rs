@@ -82,6 +82,9 @@ pub enum Kind {
     Consumed { consumed: i64, offset: Option<i64> },
     /// bzip2.compress / bzip2.decompress (bz2_filter.c)
     Bz(Box<super::bz2::Bz2Filter>),
+    /// convert.iconv.* (ext/iconv/iconv.c): a whole-buffer conversion with a
+    /// 128-byte stub for a character split across two buckets
+    Iconv(Box<super::iconv::StreamFilter>),
     /// a class registered with stream_filter_register() (user_filters.c:196)
     User {
         class: ZStr,
@@ -199,9 +202,9 @@ pub fn create(
         let f = super::bz2::create_filter(vm, name, params)?;
         Kind::Bz(Box::new(f))
     } else if factory == "convert.iconv.*" {
-        // registered but not implemented here; the C build fails creation too
-        // when the codec is missing
-        return None;
+        // php_iconv_stream_filter_factory_create: the name must carry
+        // "convert.iconv." then "from[/|.]to"; iconv_open decides the rest
+        Kind::Iconv(Box::new(super::iconv::StreamFilter::create(name)?))
     } else {
         let class = filter_class(vm, name)?;
         // user_filter_factory_create (user_filters.c:283): instantiate, fill
@@ -442,6 +445,31 @@ fn run_one(
                 }
                 out.push(Rc::new(RefCell::new(Bucket { buf })));
             }
+            (PSFS_PASS_ON, out)
+        }
+        Kind::Iconv(c) => {
+            let mut out = Brigade::default();
+            // one bucket per input; a flushing round still runs the codec so a
+            // stub character left over is reported (iconv.c:2617 passes NULL)
+            let flush = flags != PSFS_FLAG_NORMAL;
+            let mut buf = Vec::new();
+            let mut ok = true;
+            if input.buckets.is_empty() {
+                if flush {
+                    ok = c.flush(&mut buf, vm);
+                }
+            } else {
+                for b in input.buckets {
+                    ok = c.convert(&b.borrow().buf, &mut buf, vm);
+                    if !ok {
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                return (PSFS_ERR_FATAL, out);
+            }
+            out.push(Rc::new(RefCell::new(Bucket { buf })));
             (PSFS_PASS_ON, out)
         }
         Kind::Dechunk(d) => {

@@ -1195,6 +1195,37 @@ fn rfc_finish(vm: &mut Vm, parsed: RfcUri) -> Zval {
     Zval::Obj(o)
 }
 
+/// Which parser the http wrapper uses for `uri_parser_class`.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum HttpParser {
+    ParseUrl,
+    Rfc3986,
+    WhatWg,
+    Invalid,
+}
+
+/// Does the configured parser accept `path`? `php_uri_parse_to_struct` with
+/// `silent` returns NULL when the parser rejects the URL.
+pub(crate) fn http_parser_accepts(vm: &mut Vm, path: &[u8], parser: HttpParser) -> bool {
+    match parser {
+        HttpParser::ParseUrl => super::string::url_parse(path).is_some(),
+        // an RFC 3986 parse must produce a scheme to count as an http URL
+        HttpParser::Rfc3986 => {
+            rfc_parse(vm, path, None, true).is_some_and(|u| text(&u.raw.scheme).is_some())
+        }
+        HttpParser::WhatWg => {
+            let p = wg_parse(vm, path, None, true, false);
+            let ok = p.url.is_some();
+            if let Some(u) = p.url {
+                // the parse handed the URL over; free it
+                unsafe { ffi::lxb_url_destroy(u) };
+            }
+            ok
+        }
+        HttpParser::Invalid => false,
+    }
+}
+
 fn rfc_parse_static(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let data = bytes_of(&arg(args, 0));
     let base = rfc_base_ptr(&arg(args, 1));
