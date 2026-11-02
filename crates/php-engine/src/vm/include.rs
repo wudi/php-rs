@@ -612,17 +612,25 @@ impl Vm {
         filename: &[u8],
         is_eval: bool,
     ) -> Result<Rc<OpArray>, CompileFail> {
+        // CG(skip_shebang) is set once by the CLI for the whole request, so
+        // every file compiled in it skips a leading shebang -- an included
+        // script too (Bug #77561). `-r` scans from AFTER_OPEN_TAG instead.
+        let src = if is_eval {
+            std::borrow::Cow::Borrowed(src)
+        } else {
+            super::strip_shebang(src)
+        };
         let short_tags = self.ini.get(b"short_open_tag".as_slice()).is_none_or(|v| {
             !matches!(v.as_bytes(), b"" | b"0") && !v.as_bytes().eq_ignore_ascii_case(b"off")
         });
         // zend.multibyte: the scanner's output filter converts string
         // literals, identifiers and inline HTML from zend.script_encoding to
         // the internal encoding; the code itself is scanned in place
-        let mb = match self.script_encoding(src, filename) {
+        let mb = match self.script_encoding(&src, filename) {
             Ok(m) => m,
             Err(e) => return Err(e),
         };
-        let lex_src = mb.as_ref().map_or(src, |(s, _, _)| s.as_slice());
+        let lex_src = mb.as_ref().map_or(src.as_ref(), |(s, _, _)| s.as_slice());
         let prog = match php_parser::parse_with(lex_src, short_tags) {
             Ok(p) => p,
             Err(e) => {
@@ -637,7 +645,7 @@ impl Vm {
             None => prog,
         };
         let env = super::Env { vm: self };
-        let r = crate::compile::compile(&env, &prog, filename, src, is_eval);
+        let r = crate::compile::compile(&env, &prog, filename, &src, is_eval);
         // an auto_globals_jit superglobal first named here is created now
         if !self.frames.is_empty() {
             self.create_jit_globals();
@@ -968,7 +976,13 @@ impl Vm {
         self.exception.is_none() && self.find_class_noload(lc).is_some()
     }
 
-    fn exec_include(&mut self, fi: usize, src: &[u8], fname: &ZStr, is_eval: bool) -> Option<Zval> {
+    pub(crate) fn exec_include(
+        &mut self,
+        fi: usize,
+        src: &[u8],
+        fname: &ZStr,
+        is_eval: bool,
+    ) -> Option<Zval> {
         let oa = self.compile_source(src, fname, is_eval)?;
         // run the included code sharing the includer's variables
         let main = Rc::new(Func {

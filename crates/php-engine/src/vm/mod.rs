@@ -1273,13 +1273,12 @@ impl Vm {
             self.included.insert(ZStr::from(abs.to_string()));
             self.included_order.push(ZStr::from(abs.to_string()));
         }
-        let src = if direct {
-            src.to_vec()
-        } else {
-            strip_shebang(src.to_vec())
-        };
+        // php_execute_script_ex (main.c:2668): the ini files run before and
+        // after the primary script, all in the same request
+        let prepend = self.ini_script(b"auto_prepend_file");
+        let append = self.ini_script(b"auto_append_file");
         let mut ret = None;
-        match self.compile_source(&src, abs.as_bytes(), direct) {
+        match self.compile_source(src, abs.as_bytes(), direct) {
             Some(oa) => {
                 let main = Rc::new(Func {
                     name: ZStr::empty(),
@@ -1319,12 +1318,23 @@ impl Vm {
                 // zlib RINIT runs before main.c starts `output_handler`
                 self.start_zlib_output();
                 self.start_output_handler();
-                self.execute(0);
-                if self.exception.is_some() && !self.exiting {
-                    self.uncaught_exception();
+                if let Some(p) = &prepend {
+                    self.run_ini_script(p);
                 }
-                if want_retval {
-                    ret = Some(std::mem::take(&mut self.nested_ret));
+                if self.exception.is_none() && !self.bailout && !self.exiting {
+                    self.execute(0);
+                    if self.exception.is_some() && !self.exiting {
+                        self.uncaught_exception();
+                    }
+                    if want_retval {
+                        ret = Some(std::mem::take(&mut self.nested_ret));
+                    }
+                }
+                // the append file runs only when the primary one succeeded
+                if self.exception.is_none() && !self.bailout && !self.exiting {
+                    if let Some(a) = &append {
+                        self.run_ini_script(a);
+                    }
                 }
             }
             // the main script failed to compile: `php_execute_script_ex`
@@ -1337,8 +1347,56 @@ impl Vm {
         ret
     }
 
-    /// zlib RINIT: `zlib.output_compression` starts the internal handler,
-    /// then `zlib.output_handler` (if any) goes on top of it (zlib.c:1389).
+    /// The `auto_prepend_file`/`auto_append_file` value, resolved like
+    /// `php_execute_script_ex`'s `zend_stream_init_filename`: an empty string
+    /// means "none", anything else is a path or a wrapper URL.
+    fn ini_script(&self, name: &[u8]) -> Option<Vec<u8>> {
+        match self.ini.get(name) {
+            Some(v) if !v.as_bytes().is_empty() => Some(v.as_bytes().to_vec()),
+            _ => None,
+        }
+    }
+
+    /// Run one of those ini scripts, in the request that is already open.
+    /// `zend_execute_script` resolves the path, so include_path applies and a
+    /// missing file is a fatal "Failed opening ... for inclusion".
+    fn run_ini_script(&mut self, path: &[u8]) {
+        let resolved = self.resolve_include_path(0, path);
+        let Some(p) = resolved else {
+            let shown = String::from_utf8_lossy(path);
+            self.error(
+                E::ERROR,
+                &format!(
+                    "Failed opening '{shown}' for inclusion (include_path='{}')",
+                    self.include_path_str()
+                ),
+            );
+            return;
+        };
+        let Ok(src) = std::fs::read(&p) else {
+            let shown = String::from_utf8_lossy(path);
+            self.error(
+                E::ERROR,
+                &format!(
+                    "Failed opening '{shown}' for inclusion (include_path='{}')",
+                    self.include_path_str()
+                ),
+            );
+            return;
+        };
+        use std::os::unix::ffi::OsStrExt;
+        let canon = std::fs::canonicalize(&p).unwrap_or(p.clone());
+        let fname = ZStr::from_slice(canon.as_os_str().as_bytes());
+        self.included.insert(fname.clone());
+        self.included_order.push(fname.clone());
+        let _ = self.exec_include(0, &src, &fname, false);
+    }
+
+    fn include_path_str(&self) -> String {
+        String::from_utf8_lossy(&self.include_path).into_owned()
+    }
+
+    /// zlib RINIT: `zlib.output_compression` starts the internal handler,    /// then `zlib.output_handler` (if any) goes on top of it (zlib.c:1389).
     fn start_zlib_output(&mut self) {
         if crate::builtins::zlib_ob::compression_wanted(self) {
             let size = self.ext.output_compression.max(0) as usize;
@@ -1514,11 +1572,45 @@ impl Vm {
                     }
                     Zval::arr(env)
                 }
-                b"_REQUEST" => Zval::new_arr(),
+                b"_REQUEST" => Zval::arr(self.request_array()),
                 _ => continue,
             };
             *self.var_slot(0, &name) = value;
         }
+    }
+
+    /// `php_auto_globals_create_request`: merge the *current* `$_GET`, `$_POST`
+    /// and `$_COOKIE` in `request_order` order. Read from the superglobals, not
+    /// from the request: the script may already have written to them.
+    fn request_array(&mut self) -> ZArray {
+        let order = self
+            .ini
+            .get(b"request_order".as_slice())
+            .map(|v| v.to_vec())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| {
+                self.ini
+                    .get(b"variables_order".as_slice())
+                    .map(|v| v.to_vec())
+                    .unwrap_or_else(|| b"EGPCS".to_vec())
+            });
+        let mut request = ZArray::new();
+        let mut done = [false; 3];
+        for ch in order {
+            let (name, slot) = match ch.to_ascii_uppercase() {
+                b'G' => (&b"_GET"[..], 0),
+                b'P' => (&b"_POST"[..], 1),
+                b'C' => (&b"_COOKIE"[..], 2),
+                _ => continue,
+            };
+            if std::mem::replace(&mut done[slot], true) {
+                continue;
+            }
+            if let Zval::Arr(a) = self.var_slot(0, name) {
+                merge_autoglobal(&mut request, a);
+            }
+        }
+        request
     }
 
     /// The `cli-server` half of `php_hash_environment`: `$_SERVER` comes from
@@ -2203,20 +2295,22 @@ pub fn make_ref(slot: &mut Zval) -> ZRef {
     }
 }
 
-fn strip_shebang(src: Vec<u8>) -> Vec<u8> {
-    if src.starts_with(b"#!") {
-        // the CLI skips the shebang line; "<?php ?>\n" keeps line numbers
-        // without producing output (the close tag eats the newline)
-        match src.iter().position(|&c| c == b'\n') {
-            Some(p) => {
-                let mut v = b"<?php ?>".to_vec();
-                v.extend_from_slice(&src[p..]);
-                v
-            }
-            None => Vec::new(),
+/// `<SHEBANG>"#!".*{NEWLINE}` (zend_language_scanner.l:2287): skip the line,
+/// then rescan in INITIAL. Without a newline the whole buffer is consumed, so
+/// nothing is left to parse.
+pub(crate) fn strip_shebang(src: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if !src.starts_with(b"#!") {
+        return std::borrow::Cow::Borrowed(src);
+    }
+    // "<?php ?>\n" keeps line numbers without producing output (the close
+    // tag eats the newline); the scanner's lineno starts at 1 either way
+    match src.iter().position(|&c| c == b'\n') {
+        Some(p) => {
+            let mut v = b"<?php ?>".to_vec();
+            v.extend_from_slice(&src[p..]);
+            std::borrow::Cow::Owned(v)
         }
-    } else {
-        src
+        None => std::borrow::Cow::Owned(Vec::new()),
     }
 }
 

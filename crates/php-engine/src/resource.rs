@@ -1038,7 +1038,14 @@ impl Stream {
                     super::builtins::errfuncs::fpm_pipe_stderr(pipe, data);
                     return Some(data.len());
                 }
-                vm.output_write(data);
+                // plain_wrapper's write(2) on fd 1: it bypasses the output
+                // layers, so ob_start() never captures it. php://output (the
+                // "Output" op set) goes through php_output_write instead.
+                if matches!(self.data, StreamData::Stdout) {
+                    vm.sapi_write_unbuffered(data);
+                } else {
+                    vm.output_write(data);
+                }
                 Some(data.len())
             }
             StreamData::Stderr => {
@@ -1176,6 +1183,11 @@ impl Stream {
                 self.absorb_flush(crate::builtins::filters::Chain::Write, &out, vm);
             }
         }
+        // a non-seekable STDIO stream (a pipe) falls through to the emulation
+        // in C, which warns and fails (streams.c:1452)
+        let stdio_noseek = self.stream_type == "STDIO"
+            && self.wrapper_type == Some("PHP")
+            && crate::builtins::streams::no_seek(self);
         // a socket has no seek op, so the emulation sees the original whence
         let orig_whence = whence;
         let (abs, whence) = match whence {
@@ -1215,6 +1227,23 @@ impl Stream {
             2 => (offset, 2),
             _ => return false,
         };
+        if stdio_noseek {
+            // streams.c:1452: emulate a forward SEEK_CUR with reads, else warn
+            if orig_whence == 1 && offset >= 0 {
+                let mut left = offset;
+                while left > 0 {
+                    match self.read_impl(left.min(1024) as usize, vm) {
+                        Ok(b) if !b.is_empty() => left -= b.len() as i64,
+                        _ => return false,
+                    }
+                }
+                self.eof = false;
+                return true;
+            }
+            let fname = vm.current_function_name();
+            vm.warn(format!("{fname}(): Stream does not support seeking"));
+            return false;
+        }
         if let StreamData::Gz(g) = &mut self.data {
             // php_gziop_seek: SEEK_END warns and fails; the gzFile's own
             // offset is the new stream position

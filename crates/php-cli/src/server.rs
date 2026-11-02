@@ -552,7 +552,14 @@ impl Server {
                 headers_done = true;
             }
             if !decline {
-                if !headers_done {
+                // php_cli_server_dispatch always ends the request through
+                // php_cli_server_request_shutdown: shutdown functions and
+                // destructors run for a router-only response too, and their
+                // output still reaches the client
+                vm.shutdown();
+                if headers_done {
+                    out.extend_from_slice(&vm.take_output());
+                } else {
                     out.extend_from_slice(&finish(
                         &mut vm,
                         req.method == "HEAD",
@@ -563,9 +570,11 @@ impl Server {
                 return out;
             }
             if is_static {
-                // headers are discarded (the router's, if any, are already out)
-                out.extend_from_slice(&self.static_file(req, translated.as_deref()));
-                return out;
+                // php_cli_server_dispatch: a declining router on a static
+                // request shuts the request down (its headers discarded) and
+                // only then serves the file
+                vm.shutdown();
+                return self.static_file(req, translated.as_deref());
             }
             // the script runs in the same request, after the router's output
         }
@@ -594,10 +603,12 @@ impl Server {
         }
         let path = String::from_utf8_lossy(path).into_owned();
         vm.run_main_in_request(&path);
-        vm.shutdown();
+        // php_cli_server_dispatch sets the 304 flag before request shutdown,
+        // which is where php_output_deactivate sends the headers
         if vm.response_code == 304 {
             vm.send_default_content_type = false;
         }
+        vm.shutdown();
         finish(vm, req.method == "HEAD", req.protocol, headers_done)
     }
 
@@ -611,6 +622,12 @@ impl Server {
         translated: Option<&[u8]>,
         path_info: Option<&[u8]>,
     ) -> Vm {
+        // php_request_startup's request boundary: Zend's heap counters are
+        // per request (AG(mm_heap) is swapped in at activate), so a request
+        // that died on memory_limit must not poison the next one. Reset
+        // before the ini is applied, since lowering `memory_limit` compares
+        // it against the live figure.
+        php_engine::mem::reset_request();
         let mut vm = build_vm(self.ini.clone(), "cli-server");
         // php_request_startup (main.c:1924): expose_php adds the version header
         if vm.ini_on(b"expose_php") {

@@ -2031,6 +2031,35 @@ fn php_sapi_name(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::from(vm.sapi_name)
 }
 
+/// `cli_set_process_title` (sapi/cli/php_cli_process_title.c:26).
+fn cli_set_process_title(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let title = vm.zval_to_bytes_silent(&arg(a, 0));
+    match crate::ps_title::set_ps_title(&title) {
+        crate::ps_title::PsTitleStatus::Success => Zval::Bool(true),
+        rc => {
+            vm.warn(format!(
+                "cli_set_process_title(): cli_set_process_title had an error: {}",
+                rc.message()
+            ));
+            Zval::Bool(false)
+        }
+    }
+}
+
+/// `cli_get_process_title` (sapi/cli/php_cli_process_title.c:47).
+fn cli_get_process_title(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    match crate::ps_title::get_ps_title() {
+        Ok(t) => Zval::Str(ZStr::from_slice(&t)),
+        Err(rc) => {
+            vm.warn(format!(
+                "cli_get_process_title(): cli_get_process_title had an error: {}",
+                rc.message()
+            ));
+            Zval::Null
+        }
+    }
+}
+
 /// `apache_request_headers()`: cli-server duplicates the request's headers
 /// in their original case; the plain CLI SAPI has no such function.
 pub(crate) fn apache_request_headers(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
@@ -3376,6 +3405,8 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("set_include_path", set_include_path),
     ("get_include_path", get_include_path),
     ("dl", dl),
+    ("cli_set_process_title", cli_set_process_title),
+    ("cli_get_process_title", cli_get_process_title),
     ("gc_collect_cycles", gc_collect_cycles),
     ("gc_enabled", gc_enabled),
     ("gc_enable", gc_enable),
