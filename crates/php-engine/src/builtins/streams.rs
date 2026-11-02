@@ -266,8 +266,10 @@ fn attach_filters(
             continue;
         };
         // filter.c:257: a factory that exists but fails to build warns
-        // "Unable to create or locate"; the php:// wrapper then adds its own
-        let Some(filter) = super::filters::create(vm, name, &factory, &Zval::Null, *chain) else {
+        // "Unable to create or locate"; the php:// wrapper then adds its own.
+        // The URL syntax has no way to pass filterparams, so `filterparams` is
+        // a NULL pointer: Undef, not an explicit Null (filters.c:1564)
+        let Some(filter) = super::filters::create(vm, name, &factory, &Zval::Undef, *chain) else {
             vm.warn(format!(
                 "{fname}(): Unable to create or locate filter \"{name}\""
             ));
@@ -1803,6 +1805,13 @@ pub(crate) fn close_stream(
         for f in read.iter().chain(write.iter()) {
             f.borrow_mut().stream_gone.set(true);
         }
+        for f in read.iter().chain(write.iter()) {
+            // streams.c:511: the filter resources the stream owns close with
+            // it, so stream_filter_remove() reports an invalid resource then
+            if let Some(res) = f.borrow().res.as_ref().and_then(|w| w.upgrade()) {
+                *res.kind.borrow_mut() = ResourceKind::Closed;
+            }
+        }
         super::filters::close_chain(vm, &write);
         super::filters::close_chain(vm, &read);
         match &mut s.data {
@@ -2570,7 +2579,9 @@ fn apply_filter(vm: &mut Vm, args: &mut [Zval], append: bool, fname: &str) -> Zv
     let params = if has_arg(args, 3) {
         arg(args, 3)
     } else {
-        Zval::Null
+        // no 4th argument: `filterparams` is a NULL pointer in C, so the
+        // "must be an array" check in strfilter_convert_create is skipped
+        Zval::Undef
     };
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
@@ -2627,16 +2638,42 @@ fn apply_filter(vm: &mut Vm, args: &mut [Zval], append: bool, fname: &str) -> Zv
         }
         drop(s);
         if !buf.is_empty() {
-            let out = super::filters::run_chain(vm, std::slice::from_ref(&filter), buf, false);
-            let mut s2 = stream_of(vm, &v).unwrap();
-            s2.rbuf.extend_from_slice(&out);
-            s2.writepos = s2.rbuf.len();
+            // filter.c:334: a FATAL from the pre-buffered round undoes the
+            // append (the filter is unlinked) and fails the call
+            match super::filters::run_chain_status(
+                vm,
+                std::slice::from_ref(&filter),
+                buf,
+                super::filters::PSFS_FLAG_NORMAL,
+            ) {
+                None => {
+                    super::filters::unlink(&filter);
+                    vm.warn(format!(
+                        "{fname}(): Filter failed to process pre-buffered data"
+                    ));
+                    return Zval::Bool(false);
+                }
+                Some(out) => {
+                    if let Some(mut s2) = stream_of(vm, &v) {
+                        s2.rbuf.extend_from_slice(&out);
+                        s2.writepos = s2.rbuf.len();
+                    }
+                }
+            }
         }
         last = Some(filter);
         s = stream_of(vm, &v).unwrap();
     }
     match last {
-        Some(f) => make_resource(vm, ResourceKind::Filter(f)),
+        Some(f) => {
+            let z = make_resource(vm, ResourceKind::Filter(f.clone()));
+            // filter->res: streams.c:511 closes it when the stream dies, so a
+            // later stream_filter_remove() sees an already closed resource
+            if let Zval::Resource(r) = &z {
+                f.borrow_mut().res = Some(Rc::downgrade(r));
+            }
+            z
+        }
         None => Zval::Bool(false),
     }
 }
