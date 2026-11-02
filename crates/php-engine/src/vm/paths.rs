@@ -335,6 +335,11 @@ impl Vm {
             Zval::Obj(o) => {
                 let o = o.clone();
                 keep.push(Keep::Obj(o.clone()));
+                // a handler that hands back the slot itself (WeakMap's
+                // ZVAL_MAKE_REF + immediate ZVAL_UNREF) is addressed directly
+                if let Some(p) = crate::builtins::classes::dim_ref_slot(self, &o, k.as_ref()) {
+                    return Loc::Ptr(p);
+                }
                 let d = k;
                 let r = self.array_access_get_w(&o, d.as_ref(), mode);
                 match r {

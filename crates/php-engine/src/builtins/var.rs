@@ -207,11 +207,19 @@ fn var_dump_into(
             // when this object's dump ends (see simplexml::dump_mark)
             let views = crate::builtins::simplexml::dump_mark();
             let props = debug_props(vm, o);
-            let count = props
-                .iter()
-                .filter(|(_, v, t)| !v.is_undef() || t.is_none())
-                .filter(|(_, v, _)| !v.is_undef())
-                .count();
+            let count = if super::lazy::is_lazy_uninit(o) && o.dyn_props.borrow().is_some() {
+                // A materialized properties table keeps its declared slots even
+                // once unset; `zend_array_count` does not re-subtract them
+                // unless HASH_FLAG_HAS_EMPTY_IND was set when they were built.
+                o.ce().slots.iter().filter(|i| !i.is_virtual()).count()
+                    + o.dyn_props.borrow().as_ref().map_or(0, |d| d.len())
+            } else {
+                props
+                    .iter()
+                    .filter(|(_, v, t)| !v.is_undef() || t.is_none())
+                    .filter(|(_, v, _)| !v.is_undef())
+                    .count()
+            };
             let prefix = super::lazy::var_dump_prefix(o);
             out.extend_from_slice(prefix.as_bytes());
             out.extend_from_slice(b"object(");
