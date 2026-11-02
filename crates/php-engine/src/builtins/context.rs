@@ -11,7 +11,111 @@ use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
 use crate::resource::{ContextData, ResourceKind, make_resource};
 use crate::vm::Vm;
-use crate::zval::Zval;
+use crate::zval::{ZStr, Zval};
+
+/// `php_stream_notification_notify` (streams.c:2444) with
+/// `user_space_stream_notifier` (streamsfuncs.c:843) as the callback. No
+/// notifier means no call at all, so a context without `notification` costs
+/// nothing.
+pub fn notify(
+    vm: &mut Vm,
+    ctx: &Option<Zval>,
+    code: i64,
+    severity: i64,
+    msg: Option<&[u8]>,
+    xcode: i64,
+    sofar: i64,
+    max: i64,
+) {
+    let Some(cb) = ctx.as_ref().and_then(notifier) else {
+        return;
+    };
+    let args = vec![
+        Zval::Long(code),
+        Zval::Long(severity),
+        match msg {
+            Some(m) => Zval::Str(ZStr::from_slice(m)),
+            None => Zval::Null,
+        },
+        Zval::Long(xcode),
+        Zval::Long(sofar),
+        Zval::Long(max),
+    ];
+    let _ = vm.call_value(&cb, args);
+}
+
+/// `php_stream_notify_progress_init` / `php_stream_notify_progress_increment`
+/// (php_stream_context.h): the running counters live on the context's
+/// notifier, so they are shared by every stream opened with that context.
+pub fn notify_progress_init(vm: &mut Vm, ctx: &Option<Zval>, sofar: i64, max: i64) {
+    let Some(cb) = ctx.as_ref().and_then(notifier) else {
+        return;
+    };
+    if let Some(mut c) = ctx.as_ref().and_then(context_data) {
+        c.progress = sofar;
+        c.progress_max = max;
+        c.progress_on = true;
+    }
+    call_notifier(vm, cb, 7, sofar, max);
+}
+
+pub fn notify_progress_increment(vm: &mut Vm, ctx: &Option<Zval>, dsofar: i64, dmax: i64) {
+    let Some(cb) = ctx.as_ref().and_then(notifier) else {
+        return;
+    };
+    let Some(mut c) = ctx.as_ref().and_then(context_data) else {
+        return;
+    };
+    if !c.progress_on {
+        return;
+    }
+    c.progress += dsofar;
+    c.progress_max += dmax;
+    let (sofar, max) = (c.progress, c.progress_max);
+    drop(c);
+    call_notifier(vm, cb, 7, sofar, max);
+}
+
+/// `php_stream_notify_completed`: reports the current progress counters.
+pub fn notify_completed(vm: &mut Vm, ctx: &Option<Zval>) {
+    let Some(cb) = ctx.as_ref().and_then(notifier) else {
+        return;
+    };
+    let Some(c) = ctx.as_ref().and_then(context_data) else {
+        return;
+    };
+    let (sofar, max) = (c.progress, c.progress_max);
+    drop(c);
+    call_notifier(vm, cb, 8, sofar, max);
+}
+
+/// `user_space_stream_notifier` for a progress/completed event.
+fn call_notifier(vm: &mut Vm, cb: Zval, code: i64, sofar: i64, max: i64) {
+    let args = vec![
+        Zval::Long(code),
+        Zval::Long(0),
+        Zval::Null,
+        Zval::Long(0),
+        Zval::Long(sofar),
+        Zval::Long(max),
+    ];
+    let _ = vm.call_value(&cb, args);
+}
+
+fn notifier(ctx: &Zval) -> Option<Zval> {
+    context_data(ctx).and_then(|c| c.params.get_str(b"notification").map(|v| v.deref()))
+}
+
+fn context_data(ctx: &Zval) -> Option<std::cell::RefMut<'_, ContextData>> {
+    let Zval::Resource(r) = ctx else {
+        return None;
+    };
+    std::cell::RefMut::filter_map(r.kind.try_borrow_mut().ok()?, |k| match k {
+        ResourceKind::Context(c) => Some(c),
+        _ => None,
+    })
+    .ok()
+}
 
 /// `FG(default_context)`, created on first use like the C macro.
 pub fn default_context(vm: &mut Vm) -> Zval {
@@ -23,6 +127,9 @@ pub fn default_context(vm: &mut Vm) -> Zval {
         ResourceKind::Context(ContextData {
             options: ZArray::new(),
             params: ZArray::new(),
+            progress: 0,
+            progress_max: 0,
+            progress_on: false,
         }),
     );
     vm.default_context = Some(c.clone());
@@ -250,7 +357,8 @@ fn callable_error(vm: &mut Vm, v: &Zval) -> String {
     }
 }
 
-/// `parse_context_params`: only `notification` and `options` are meaningful.
+/// `parse_context_params`: `notification` and `options` are the meaningful
+/// keys; the table itself is what `stream_context_get_params` hands back.
 fn parse_params(vm: &mut Vm, ctx: &Zval, params: &Zval) -> bool {
     let Some(a) = params.as_arr() else {
         return true;
@@ -306,6 +414,9 @@ fn decode(vm: &mut Vm, v: &Zval) -> Option<Zval> {
                         ResourceKind::Context(ContextData {
                             options: ZArray::new(),
                             params: ZArray::new(),
+                            progress: 0,
+                            progress_max: 0,
+                            progress_on: false,
                         }),
                     );
                     s.context = Some(c.clone());
@@ -329,6 +440,9 @@ fn stream_context_create(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         ResourceKind::Context(ContextData {
             options: ZArray::new(),
             params: ZArray::new(),
+            progress: 0,
+            progress_max: 0,
+            progress_on: false,
         }),
     );
     if has_arg(args, 0) {
@@ -361,6 +475,8 @@ fn stream_context_get_options(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(d.options.clone())
 }
 
+/// `stream_context_get_params` (streamsfuncs.c:1107): the params the context
+/// was built with, in insertion order, plus `options`.
 fn stream_context_get_params(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
     let Some(c) = decode(vm, &v) else {

@@ -649,6 +649,11 @@ fn stream_socket_client(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             }
         },
         Err((code, msg)) => {
+            // transports.c allocates the stream before connecting, so a failed
+            // connect still spends its resource id: php_stream_xport_create's
+            // failure path closes the stream, and zend_list never reuses an
+            // index (zend_list.c:36).
+            crate::resource::burn_resource_id(vm);
             // network.c prints a resolution failure as its own warning first
             if msg.starts_with("php_network_getaddresses:") {
                 vm.warn(format!("stream_socket_client(): {msg}"));
@@ -1078,6 +1083,9 @@ fn fsockopen_impl(vm: &mut Vm, args: &mut [Zval], persistent: bool) -> Zval {
             }
         }
         Err((code, msg)) => {
+            // fsock.c's php_stream_xport_create allocates the stream first, so
+            // a failed connect spends its resource id (zend_list.c:36)
+            crate::resource::burn_resource_id(vm);
             if msg.starts_with("php_network_getaddresses:") {
                 vm.warn(format!("{fname}(): {msg}"));
             }

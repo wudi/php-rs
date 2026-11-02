@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use super::context::get_option;
+use super::context::{get_option, notify, notify_progress_increment, notify_progress_init};
 use super::streams::Opened;
 use super::{arg, has_arg};
 use crate::array::{Key, ZArray};
@@ -320,13 +320,22 @@ fn wrap(
                 errors.push(format!("timeout must be lower than {}", TIMEOUT_MAX as u64));
                 return None;
             }
-            net::dur(d as i64, ((d - (d as i64) as f64) * 1_000_000.0) as i64)
+            // A negative tv_sec makes php_pollfd_for's timeout -1, i.e. wait
+            // forever (php_network.h:171), so no timeout at all.
+            if d < 0.0 {
+                None
+            } else {
+                Some(net::dur(
+                    d as i64,
+                    ((d - (d as i64) as f64) * 1_000_000.0) as i64,
+                ))
+            }
         }
         None => {
             let secs = ini_str(vm, "default_socket_timeout")
                 .parse::<f64>()
                 .unwrap_or(60.0);
-            net::dur(secs as i64, 0)
+            Some(net::dur(secs as i64, 0))
         }
     };
 
@@ -335,9 +344,12 @@ fn wrap(
         crate::builtins::context::get_option_deref(c, "socket", "tcp_nodelay")
             .is_some_and(|v| truthy(&v))
     });
-    let sock = match net::connect_opt(net::Family::Tcp, &host, port, Some(timeout), nodelay) {
+    let sock = match net::connect_opt(net::Family::Tcp, &host, port, timeout, nodelay) {
         Ok(s) => s,
         Err((_, msg)) => {
+            // php_stream_xport_create allocates the socket stream before the
+            // connect, so the failed attempt still spends a resource id
+            crate::resource::burn_resource_id(vm);
             // streams.c prints a resolution failure as its own warning first
             if msg.starts_with("php_network_getaddresses:") {
                 vm.warn(format!("{fname}(): {msg}"));
@@ -356,7 +368,7 @@ fn wrap(
                 .trim_end_matches('.')
                 .to_string()
         });
-        match net::tls_handshake(s, name.as_bytes(), &o, Some(timeout)) {
+        match net::tls_handshake(s, name.as_bytes(), &o, timeout) {
             Ok(t) => net::Sock::Tls(Box::new(t)),
             Err((_, _, msg)) => {
                 vm.warn(format!("{fname}(): {msg}"));
@@ -368,7 +380,10 @@ fn wrap(
         sock
     };
     let mut sock = net::NetSocket::new(sock);
-    sock.timeout = Some(timeout);
+    sock.timeout = timeout;
+
+    // http_fopen_wrapper.c:649: the request is about to be sent
+    notify(vm, ctx, 2, 0, None, 0, 0, 0);
 
     let redirect_max = if header_init {
         match opt(vm, ctx, "max_redirects") {
@@ -558,6 +573,11 @@ fn wrap(
     let mut raw_status = match rd.line(Some(STATUS_MAX)) {
         Some(l) => l,
         None => {
+            // A read that timed out or failed makes C's php_stream_get_line
+            // return NULL with no bytes and no fatal error, so this is the
+            // plain "HTTP request failed!" -- never the socket's errno text.
+            // The close still spends the stream's resource id.
+            crate::resource::burn_resource_id(vm);
             errors.push("HTTP request failed!".into());
             return None;
         }
@@ -597,6 +617,7 @@ fn wrap(
         follow_location: true,
         location: None,
         dechunk: None,
+        file_size: 0,
     };
     let mut pending: Option<Vec<u8>> = None;
     while !rd.eof {
@@ -612,14 +633,23 @@ fn wrap(
         };
         // the trim is in place before the line is parsed *and* stored
         let mut had_space = false;
+        let mut trimmed_empty = false;
         if !last_line {
             if pending.is_none() && (line.first() == Some(&b' ') || line.first() == Some(&b'\t')) {
                 errors.push("HTTP invalid response format (folding header at the start)!".into());
                 return None;
             }
             had_space = trim_trailing(&mut line);
+            // a line of only whitespace counts as an empty folding header and
+            // does not start a new pending line (http_fopen_wrapper.c:256)
+            trimmed_empty = had_space && line.is_empty();
         }
         if let Some(p) = pending.take() {
+            if trimmed_empty {
+                // keep the current line pending and fold nothing
+                pending = Some(p);
+                continue;
+            }
             match parse_header(
                 &p,
                 Some((&line, had_space)),
@@ -645,11 +675,12 @@ fn wrap(
         }
         pending = Some(line);
     }
-    if let Some(p) = pending
-        && let Parsed::Error(e) = parse_header(&p, None, &mut st, ctx, vm, code, headers)
-    {
-        errors.push(e);
-        return None;
+    if let Some(p) = pending {
+        // The stream was closed early, so C still parses the last line "to keep
+        // BC" but ignores the result (http_fopen_wrapper.c:1089): an invalid
+        // trailing header does not fail the open. Valid headers it carries are
+        // still stored.
+        let _ = parse_header(&p, None, &mut st, ctx, vm, code, headers);
     }
 
     if !reqok || (st.location.is_some() && st.follow_location) {
@@ -658,6 +689,11 @@ fn wrap(
         if !st.follow_location || (ignore_errors && redirect_max <= 1) {
             // fall through to the live stream
         } else if let Some(loc) = st.location.take() {
+            // C closes the stream here and the recursive call allocates a new
+            // one, so every hop spends a resource id (zend_list.c registers the
+            // stream, never reuses the freed index)
+            crate::resource::burn_resource_id(vm);
+            notify(vm, ctx, 6, 0, Some(&loc), 0, 0, 0);
             let new_path = redirect_path(&u, use_ssl, port, &loc);
             let Some(new_u) = super::string::url_parse(&new_path) else {
                 errors.push(format!(
@@ -682,7 +718,7 @@ fn wrap(
             if code == 307 || code == 308 {
                 new_flags |= KEEP_METHOD;
             }
-            return wrap(
+            let s = wrap(
                 vm,
                 &new_path,
                 mode,
@@ -694,7 +730,20 @@ fn wrap(
                 errors,
                 sent,
             );
+            // C falls through to `out:` with the nested stream, so this
+            // response's file size re-initialises the progress counters
+            if let Some(s) = s {
+                notify_progress_init(vm, ctx, 0, st.file_size);
+                if !s.rbuf.is_empty() {
+                    notify_progress_increment(vm, ctx, s.rbuf.len() as i64, 0);
+                }
+                return Some(s);
+            }
+            return None;
         } else {
+            // php_stream_close(stream) before the "request failed" message:
+            // the aborted connection still spends its resource id
+            crate::resource::burn_resource_id(vm);
             errors.push(format!(
                 "HTTP request failed! {}",
                 String::from_utf8_lossy(&raw_status)
@@ -709,6 +758,10 @@ fn wrap(
     if let Some(f) = &mut st.dechunk {
         rbuf = f.feed(&rbuf);
     }
+    notify_progress_init(vm, ctx, 0, st.file_size);
+    if !rbuf.is_empty() {
+        notify_progress_increment(vm, ctx, rbuf.len() as i64, 0);
+    }
     Some(HttpStream {
         sock: rd.sock,
         rbuf,
@@ -721,6 +774,8 @@ struct HState {
     follow_location: bool,
     location: Option<Vec<u8>>,
     dechunk: Option<Dechunk>,
+    /// `header_info.file_size`: the last valid Content-Length
+    file_size: i64,
 }
 
 enum Parsed {
@@ -744,7 +799,8 @@ fn parse_header(
         && n.first().is_some_and(|&c| c != b'\n' && c != b'\r')
     {
         if n.is_empty() {
-            // only spaces: an empty folding header
+            // only trailing whitespace: an empty folding header keeps the
+            // current line pending (the trim leaves length 0)
             if had_space {
                 return Parsed::Fold(pending.to_vec());
             }
@@ -780,6 +836,24 @@ fn parse_header(
             ));
         }
         st.location = Some(value.to_vec());
+    } else if starts_ci(pending, b"Content-Type:") {
+        notify(vm, ctx, 4, 0, Some(value), 0, 0, 0);
+    } else if starts_ci(pending, b"Content-Length:") {
+        // only digits, no sign, and nothing left over after them
+        if value.first().is_some_and(|c| c.is_ascii_digit()) {
+            let end = value
+                .iter()
+                .position(|c| !c.is_ascii_digit())
+                .unwrap_or(value.len());
+            if end == value.len() {
+                let n = std::str::from_utf8(&value[..end])
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .map_or(i64::MAX, |v| v.min(i64::MAX as u64) as i64);
+                st.file_size = n;
+                notify(vm, ctx, 5, 0, Some(pending), 0, 0, n);
+            }
+        }
     } else if starts_ci(pending, b"Transfer-Encoding:") && starts_ci(value, b"Chunked") {
         let decode = opt(vm, ctx, "auto_decode").is_none_or(|v| truthy(&v));
         if decode {
@@ -1337,6 +1411,88 @@ fn get_headers(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
+// ---- request_parse_body (ext/standard/http.c:327) ----
+
+/// The option names `cache_request_parse_body_options` accepts, matched
+/// case-insensitively (http.c:288); the value is its INI default.
+const REQUEST_PARSE_BODY_OPTIONS: &[&str] = &[
+    "max_file_uploads",
+    "max_input_vars",
+    "max_multipart_body_parts",
+    "post_max_size",
+    "upload_max_filesize",
+];
+
+fn request_parse_body(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let opt = if has_arg(args, 0) {
+        arg(args, 0)
+    } else {
+        Zval::Null
+    };
+    if let Some(a) = opt.as_arr()
+        && !cache_request_parse_body_options(vm, &a)
+    {
+        return Zval::Null;
+    }
+    // `SG(request_info).content_type`: only a SAPI that took a request body
+    // has one, and this CLI never does.
+    vm.throw_error(
+        "RequestParseBodyException",
+        "Request does not provide a content type",
+    );
+    Zval::Null
+}
+
+/// `cache_request_parse_body_options` (http.c:279): reject the whole table
+/// before anything is parsed. Returns false after throwing.
+fn cache_request_parse_body_options(vm: &mut Vm, options: &ZArray) -> bool {
+    for (k, v) in options.iter() {
+        let key = match &k {
+            Key::Str(s) => s.as_bytes().to_vec(),
+            Key::Int(_) => {
+                vm.value_error("Invalid integer key in $options argument");
+                return false;
+            }
+        };
+        if key.is_empty() {
+            vm.value_error("Invalid empty string key in $options argument");
+            return false;
+        }
+        let name = key.to_ascii_lowercase();
+        let known = REQUEST_PARSE_BODY_OPTIONS
+            .iter()
+            .any(|n| n.as_bytes() == name.as_slice());
+        if !known {
+            vm.value_error(format!(
+                "Invalid key \"{}\" in $options argument",
+                String::from_utf8_lossy(&key)
+            ));
+            return false;
+        }
+        // `cache_request_parse_body_option`: a string goes through
+        // zend_ini_parse_quantity, an int is taken as is, anything else is a
+        // ValueError naming the value's type.
+        let v = v.deref();
+        match &v {
+            Zval::Str(s) => {
+                let (_, err) = super::errfuncs::parse_quantity(s.as_bytes());
+                if let Some(e) = err {
+                    vm.warn(e);
+                }
+            }
+            Zval::Long(_) => {}
+            other => {
+                vm.value_error(format!(
+                    "Invalid {} value in $options argument",
+                    other.value_name()
+                ));
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("http_build_query", http_build_query),
     ("http_get_last_response_headers", get_last_response_headers),
@@ -1345,4 +1501,5 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
         clear_last_response_headers,
     ),
     ("get_headers", get_headers),
+    ("request_parse_body", request_parse_body),
 ];
