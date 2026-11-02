@@ -401,7 +401,27 @@ impl Opened {
 
 /// `php_stream_open_wrapper_ex` as `file_get_contents` and friends use it.
 pub fn open_for_read(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Vec<u8>> {
-    let o = open_wrapper_as(vm, path, b"rb", true, false, fname, &None)?;
+    read_all(vm, path, fname, false)
+}
+
+/// The same open with `STREAM_OPEN_FOR_INCLUDE` set, which is what makes a
+/// URL wrapper need allow_url_include (streams.c:2161).
+pub(crate) fn open_for_read_include(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Vec<u8>> {
+    read_all(vm, path, fname, true)
+}
+
+fn read_all(vm: &mut Vm, path: &[u8], fname: &str, for_include: bool) -> Option<Vec<u8>> {
+    let o = open_wrapper_ex(
+        vm,
+        path,
+        b"rb",
+        true,
+        false,
+        fname,
+        &None,
+        true,
+        for_include,
+    )?;
     let mut s = o.into_stream(vm, path, true, false, fname);
     burn_stream_id(vm, &s);
     let mut out = Vec::new();
@@ -746,7 +766,7 @@ pub(crate) fn open_wrapper_as(
     fname: &str,
     ctx: &Option<Zval>,
 ) -> Option<Opened> {
-    open_wrapper_ex(vm, path, mode, readable, writable, fname, ctx, true)
+    open_wrapper_ex(vm, path, mode, readable, writable, fname, ctx, true, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -759,6 +779,7 @@ pub(crate) fn open_wrapper_ex(
     fname: &str,
     ctx: &Option<Zval>,
     report_errors: bool,
+    for_include: bool,
 ) -> Option<Opened> {
     // streams.c:2247: an empty path is a ValueError, before any wrapper runs
     if path.is_empty() {
@@ -828,8 +849,13 @@ pub(crate) fn open_wrapper_ex(
         return match super::http::open_http(vm, path, mode, ctx, fname) {
             Ok(o) => Some(o),
             Err(errors) => {
-                // php_stream_display_wrapper_errors: join the logged errors, or
-                // "operation failed" when the wrapper logged none
+                // php_stream_display_wrapper_errors reports nothing once the
+                // wrapper threw (streams.c:179): the exception is the result
+                if vm.exception.is_some() {
+                    return None;
+                }
+                // join the logged errors, or "operation failed" when the
+                // wrapper logged none
                 let msg = if errors.is_empty() {
                     "operation failed".to_string()
                 } else {
@@ -949,9 +975,48 @@ pub(crate) fn open_wrapper_ex(
         ));
     }
     if let Some(scheme) = path_scheme(path) {
-        // stream_wrapper_register()'s class: userspace.c:user_wrapper_opener
-        if let Some(class) = user_wrapper_for(vm, scheme) {
-            return open_user(vm, path, mode, &class, readable, writable, fname, ctx);
+        // stream_wrapper_register()'s class: userspace.c:user_wrapper_opener.
+        // A URL wrapper is gated like http/ftp: allow_url_fopen, and
+        // allow_url_include when an include opens it (streams.c:2161)
+        if let Some((_, class, is_url)) = user_wrapper_entry(vm, scheme) {
+            if is_url && readable {
+                let bad = if !vm.ini_on(b"allow_url_fopen") {
+                    Some("allow_url_fopen")
+                } else if (for_include || vm.ext.in_user_include)
+                    && !ini_on(vm, "allow_url_include")
+                {
+                    Some("allow_url_include")
+                } else {
+                    None
+                };
+                if let Some(opt) = bad {
+                    log(
+                        vm,
+                        format!(
+                            "{fname}(): {}:// wrapper is disabled in the server configuration by {opt}=0",
+                            String::from_utf8_lossy(scheme)
+                        ),
+                    );
+                    log(
+                        vm,
+                        format!(
+                            "{fname}({shown}): Failed to open stream: no suitable wrapper could be found"
+                        ),
+                    );
+                    return None;
+                }
+            }
+            return open_user(
+                vm,
+                path,
+                mode,
+                &class,
+                readable,
+                writable,
+                fname,
+                ctx,
+                for_include,
+            );
         }
     }
     if lower.windows(3).any(|w| w == b"://") {
@@ -1006,6 +1071,7 @@ pub(crate) fn open_wrapper_ex(
 
 /// `user_wrapper_opener` (userspace.c:258): instantiate the wrapper class, run
 /// its `stream_open`, and hand back a stream whose every op calls back into it.
+#[allow(clippy::too_many_arguments)]
 fn open_user(
     vm: &mut Vm,
     path: &[u8],
@@ -1015,6 +1081,7 @@ fn open_user(
     writable: bool,
     fname: &str,
     ctx: &Option<Zval>,
+    for_include: bool,
 ) -> Option<Opened> {
     let shown = String::from_utf8_lossy(path);
     let Some(mut us) = super::userstream::new_wrapper(vm, class, ctx) else {
@@ -1026,7 +1093,18 @@ fn open_user(
         }
         return None;
     };
-    match super::userstream::stream_open(&mut us, vm, path, mode, 0) {
+    // userspace.c:307: a local wrapper opened by an include sets
+    // PG(in_user_include) while stream_open runs, so a URL it opens inside is
+    // held to the allow_url_include rule too
+    let is_url =
+        user_wrapper_entry(vm, path_scheme(path).unwrap_or(b"")).is_some_and(|(_, _, u)| u);
+    let saved = vm.ext.in_user_include;
+    if !is_url && for_include && !ini_on(vm, "allow_url_include") {
+        vm.ext.in_user_include = true;
+    }
+    let opened = super::userstream::stream_open(&mut us, vm, path, mode, 0);
+    vm.ext.in_user_include = saved;
+    match opened {
         Ok(()) => {}
         Err(why) => {
             if vm.exception.is_none() {
@@ -1128,18 +1206,23 @@ pub fn user_wrapper_class(vm: &Vm, path: &[u8]) -> Option<ZStr> {
 
 /// The class registered for `scheme`, exact match first, then lowercased.
 pub(crate) fn user_wrapper_for(vm: &Vm, scheme: &[u8]) -> Option<ZStr> {
+    user_wrapper_entry(vm, scheme).map(|(_, c, _)| c)
+}
+
+/// The whole registration for `scheme`: protocol, class and `is_url`.
+pub(crate) fn user_wrapper_entry(vm: &Vm, scheme: &[u8]) -> Option<(ZStr, ZStr, bool)> {
     let lower = scheme.to_ascii_lowercase();
     vm.ext
         .user_wrappers
         .iter()
-        .find(|(p, _)| p.as_bytes() == scheme)
+        .find(|(p, _, _)| p.as_bytes() == scheme)
         .or_else(|| {
             vm.ext
                 .user_wrappers
                 .iter()
-                .find(|(p, _)| p.as_bytes() == lower.as_slice())
+                .find(|(p, _, _)| p.as_bytes() == lower.as_slice())
         })
-        .map(|(_, c)| c.clone())
+        .cloned()
 }
 
 /// `php_stream_url_wrap_rfc2397` (memory.c:612): decode the payload and keep

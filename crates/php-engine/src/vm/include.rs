@@ -844,13 +844,19 @@ impl Vm {
                     // `include(<file>)` and the buffer is the caption alone
                     let origin = format!("{fname_str}({})", String::from_utf8_lossy(&arg));
                     let (f, l) = self.current_location();
-                    self.docref_error_at(
-                        E::WARNING,
-                        &origin,
-                        b"Failed to open stream: No such file or directory",
-                        f.clone(),
-                        l,
-                    );
+                    // plain_wrapper.c:1220: an include opens the target and
+                    // only then rejects a non-regular file, so a directory
+                    // reaches the "Failed to open stream" caption with the
+                    // errno the open left behind. shortcut: macOS leaves
+                    // ENOTTY there (from php's own isatty probes); other
+                    // non-regular files (/dev/null) report errno 0
+                    let is_dir = std::path::Path::new(std::ffi::OsStr::from_bytes(&arg)).is_dir();
+                    let why: &[u8] = if is_dir {
+                        b"Failed to open stream: Inappropriate ioctl for device"
+                    } else {
+                        b"Failed to open stream: No such file or directory"
+                    };
+                    self.docref_error_at(E::WARNING, &origin, why, f.clone(), l);
                     if kind >= 3 {
                         let mut m = b"Failed opening required '".to_vec();
                         m.extend_from_slice(&arg);
@@ -887,8 +893,10 @@ impl Vm {
                 return;
             }
             let src = match if is_url {
-                // through the wrapper: phar:// hands back the entry
-                crate::builtins::streams::open_for_read(self, path_bytes, fname_str)
+                // through the wrapper: phar:// hands back the entry. The
+                // include flags reach the wrapper, so a URL user wrapper
+                // needs allow_url_include (streams.c:2161)
+                crate::builtins::streams::open_for_read_include(self, path_bytes, fname_str)
             } else {
                 std::fs::read(&path).ok().inspect(|_| {
                     // zend_stream_open registers a stream the include then
@@ -898,6 +906,18 @@ impl Vm {
             } {
                 Some(s) => s,
                 None => {
+                    if self.exception.is_none() {
+                        // zend_message_dispatcher ZMSG_FAILED_INCLUDE_FOPEN
+                        // after zend_stream_open fails (zend_execute.c:5346)
+                        let (f, l) = self.current_location();
+                        let origin = format!("{fname_str}()");
+                        let mut m = b"Failed opening '".to_vec();
+                        m.extend_from_slice(&arg);
+                        m.extend_from_slice(b"' for inclusion (include_path='");
+                        m.extend_from_slice(&self.include_path.clone());
+                        m.extend_from_slice(b"')");
+                        self.docref_error_at(E::WARNING, &origin, &m, f, l);
+                    }
                     self.set(fi, op.result, Zval::Bool(false));
                     return;
                 }

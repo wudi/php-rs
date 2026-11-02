@@ -494,7 +494,9 @@ impl Vm {
     /// `zend_default_exception_new`: file, line and trace at creation.
     pub fn init_exception_object(&mut self, o: &ZObj) {
         let (file, line) = self.current_location();
-        let trace = self.debug_backtrace(0, false, false);
+        // zend_default_exception_new: `EG(exception_ignore_args) ? IGNORE_ARGS : 0`
+        let ignore_args = self.ini_on(b"zend.exception_ignore_args");
+        let trace = self.debug_backtrace(0, false, ignore_args);
         set_ex_prop(o, EX_FILE, Zval::Str(file));
         set_ex_prop(o, EX_LINE, Zval::Long(line as i64));
         set_ex_prop(o, EX_TRACE, Zval::arr(trace));

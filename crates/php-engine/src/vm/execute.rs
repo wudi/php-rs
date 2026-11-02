@@ -1142,14 +1142,20 @@ impl Vm {
 
             InstanceOf => {
                 let v = self.rd(fi, op.op1);
+                if self.exception.is_some() {
+                    return;
+                }
+                // zend_fetch_class with a self/parent/static operand (or a
+                // literal class name) is resolved even when the left side is
+                // not an object; a dynamic class operand is only read for one
                 let r = match &v {
                     Zval::Obj(o) => match self.instanceof_target(fi, op.op2, op.ext) {
                         Some(ce) => o.ce().instance_of(&ce),
                         None => false,
                     },
                     _ => {
-                        if let Operand::Tmp(_) | Operand::Cv(_) = op.op2 {
-                            let _ = self.rd(fi, op.op2);
+                        if let Operand::Const(_) | Operand::Unused = op.op2 {
+                            let _ = self.instanceof_target(fi, op.op2, op.ext);
                         }
                         false
                     }
@@ -1766,11 +1772,35 @@ impl Vm {
         ext: u32,
     ) -> Option<Rc<crate::class::ClassEntry>> {
         match (o, ext) {
-            (Operand::Unused, fetch_class::SELF) => self.frames[fi].scope.clone(),
-            (Operand::Unused, fetch_class::PARENT) => {
-                self.frames[fi].scope.clone().and_then(|s| s.parent.clone())
-            }
-            (Operand::Unused, _) => self.frames[fi].called_scope.clone(),
+            (Operand::Unused, fetch_class::SELF) => match self.frames[fi].scope.clone() {
+                Some(s) => Some(s),
+                None => {
+                    self.plain_error("Cannot access \"self\" when no class scope is active");
+                    None
+                }
+            },
+            (Operand::Unused, fetch_class::PARENT) => match self.frames[fi].scope.clone() {
+                Some(s) => match s.parent.clone() {
+                    Some(p) => Some(p),
+                    None => {
+                        self.plain_error(
+                            "Cannot access \"parent\" when current class scope has no parent",
+                        );
+                        None
+                    }
+                },
+                None => {
+                    self.plain_error("Cannot access \"parent\" when no class scope is active");
+                    None
+                }
+            },
+            (Operand::Unused, _) => match self.frames[fi].called_scope.clone() {
+                Some(s) => Some(s),
+                None => {
+                    self.plain_error("Cannot access \"static\" when no class scope is active");
+                    None
+                }
+            },
             (Operand::Const(i), _) => {
                 let n = self.lit(fi, i);
                 match n {

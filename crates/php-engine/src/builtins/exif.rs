@@ -3969,7 +3969,8 @@ fn open_exif_path(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Stream> {
     }
     // without REPORT_ERRORS the wrapper's own error stays unsaid; the
     // "Unable to find the wrapper" line is logged during the lookup
-    let o = super::streams::open_wrapper_ex(vm, path, b"rb", true, false, fname, &None, false)?;
+    let o =
+        super::streams::open_wrapper_ex(vm, path, b"rb", true, false, fname, &None, false, false)?;
     let s = o.into_stream(vm, path, true, false, fname);
     // the id an internal open spends and then drops
     crate::resource::burn_resource_id(vm);
