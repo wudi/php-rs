@@ -591,6 +591,22 @@ impl Stream {
                             }
                         }
                         Err(e) => {
+                            // plain_wrapper.c:466: the ops-read notice is the
+                            // same one the buffered path prints below
+                            let code = e.raw_os_error().unwrap_or(0);
+                            if code == libc::EAGAIN || code == libc::EWOULDBLOCK {
+                                break;
+                            }
+                            if code != libc::EINTR && !suppress_read_notice(&self.data) {
+                                let fname = vm.current_function_name();
+                                vm.notice(format!(
+                                    "{fname}(): Read of {want} bytes failed with errno={code} {}",
+                                    super::builtins::streams::os_error_text(code)
+                                ));
+                            }
+                            if code != libc::EBADF {
+                                self.eof = true;
+                            }
                             // a failed read with nothing buffered is fatal;
                             // with data pending the chain still runs once
                             // (streams.c:575)

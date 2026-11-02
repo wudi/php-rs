@@ -242,8 +242,11 @@ pub struct ExtState {
     /// the volatile wrapper hash (`FG(stream_wrappers)`), in registration order
     pub wrappers: Vec<ZStr>,
     /// the protocols stream_wrapper_register() added, with the class each one
-    /// instantiates
-    pub user_wrappers: Vec<(ZStr, ZStr)>,
+    /// instantiates and its `is_url` flag (`PHP_STREAM_IS_URL`)
+    pub user_wrappers: Vec<(ZStr, ZStr, bool)>,
+    /// `PG(in_user_include)`: set while a local user wrapper's stream_open
+    /// runs inside an include, so a nested URL open is blocked
+    pub in_user_include: bool,
     /// `PG(have_called_openlog)`
     pub have_called_openlog: bool,
     /// `BG(last_http_headers)`: the array the last http wrapper call filled
@@ -355,6 +358,7 @@ impl Default for ExtState {
                 .map(|w| ZStr::from(*w))
                 .collect(),
             user_wrappers: Vec::new(),
+            in_user_include: false,
             have_called_openlog: false,
             last_http_headers: None,
             registered_filters: Vec::new(),

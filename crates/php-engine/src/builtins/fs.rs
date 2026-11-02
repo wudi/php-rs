@@ -296,74 +296,89 @@ fn pathinfo(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         .unwrap_or_else(Zval::empty_str)
 }
 
-/// Seed `BG(realpath_cache)` with the main script: Zend resolves it through
-/// the cache at startup, so `__DIR__` is always an entry.
-/// shortcut: only the script path and its directory are seeded, not every
-/// include; upgrade if a test inspects another path it never resolved.
-fn seed_realpath_cache(vm: &mut Vm) {
-    if !vm.realpath_cache.is_empty() {
-        return;
-    }
-    let f = vm.main_file.clone();
-    if f.is_empty() {
-        return;
-    }
-    let full = abs_path(vm, f.as_bytes());
-    if let Some(p) = tsrm_realpath(&full) {
-        vm.realpath_cache.push(p.clone());
-        if let Some(i) = p.iter().rposition(|&c| c == b'/')
-            && i > 0
-        {
-            let dir = p[..i].to_vec();
-            if !vm.realpath_cache.contains(&dir) {
-                vm.realpath_cache.push(dir);
-            }
-        }
-    }
-}
-
-/// `realpath_cache_get()` (filestat.c:1109). The entries are the files this
-/// request resolved: the main script at startup, then every `realpath()` call.
-fn realpath_cache_get(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    seed_realpath_cache(vm);
-    let mut out = ZArray::new();
+/// `realpath_cache_add` (zend_virtual_cwd.c:389): a resolved absolute path,
+/// with `expires = t + ttl`. The realpath walk adds every existing path
+/// component, which is what `realpath_cache_get()` lists.
+pub(crate) fn realpath_cache_add(vm: &mut Vm, path: &[u8], resolved: &[u8], is_dir: bool) {
     let now = crate::builtins::datetime::now_secs();
     let ttl = match vm.ini.get(b"realpath_cache_ttl".as_slice()) {
         Some(v) => crate::vm::ops::to_long(&Zval::Str(v.clone())),
         None => 120,
     };
-    for p in &vm.realpath_cache {
+    if let Some(e) = vm.realpath_cache.iter_mut().find(|e| e.0 == path) {
+        e.1 = resolved.to_vec();
+        e.2 = is_dir;
+        e.3 = now + ttl;
+        return;
+    }
+    vm.realpath_cache
+        .push((path.to_vec(), resolved.to_vec(), is_dir, now + ttl));
+}
+
+/// Every existing prefix of the resolved path, deepest first: the walk in
+/// `tsrm_realpath_r` caches each component as it recurses (`save && start`).
+pub(crate) fn realpath_prefixes(resolved: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut end = resolved.len();
+    while let Some(i) = resolved[..end].iter().rposition(|&c| c == b'/') {
+        if i == 0 {
+            break;
+        }
+        out.push(resolved[..i].to_vec());
+        end = i;
+    }
+    out
+}
+
+/// `realpath_cache_get()` (filestat.c:1109).
+fn realpath_cache_get(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    let mut out = ZArray::new();
+    for (path, resolved, is_dir, expires) in &vm.realpath_cache {
         let mut e = ZArray::new();
-        // filestat.c reports the *resolved* path, keyed by the requested one
-        let resolved = tsrm_realpath(p).unwrap_or_else(|| p.clone());
-        let is_dir = std::fs::metadata(os_path(&resolved))
-            .map(|m| m.is_dir())
-            .unwrap_or(false);
-        let key = {
-            // Zend's bucket key is a hash of the path
-            use sha2::Digest;
-            let d = sha2::Sha256::digest(p);
-            i64::from_be_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
-        };
-        e.set(Key::from("key"), Zval::Long(key));
-        e.set(Key::from("is_dir"), Zval::Bool(is_dir));
-        e.set(Key::from("realpath"), Zval::Str(ZStr::new(resolved)));
-        e.set(Key::from("expires"), Zval::Long(now + ttl));
-        out.set(Key::from_bytes(p), Zval::arr(e));
+        // the bucket key is FNV-1a over the requested path
+        let key = realpath_cache_key(path);
+        // filestat.c:1119 reports an unsigned key as a long, or a double when
+        // it does not fit (zend_long is 64-bit here, so always a long)
+        if key <= i64::MAX as u64 {
+            e.set(Key::from("key"), Zval::Long(key as i64));
+        } else {
+            e.set(Key::from("key"), Zval::Double(key as f64));
+        }
+        e.set(Key::from("is_dir"), Zval::Bool(*is_dir));
+        e.set(
+            Key::from("realpath"),
+            Zval::Str(ZStr::new(resolved.clone())),
+        );
+        e.set(Key::from("expires"), Zval::Long(*expires));
+        out.set(Key::from_bytes(path), Zval::arr(e));
     }
     Zval::arr(out)
 }
 
+/// `realpath_cache_key` (zend_virtual_cwd.c:331): 64-bit FNV-1a.
+fn realpath_cache_key(path: &[u8]) -> u64 {
+    let mut h: u64 = 2166136261;
+    for &b in path {
+        h = h.wrapping_mul(16777619);
+        h ^= b as u64;
+    }
+    h
+}
+
 fn realpath_cache_size(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    seed_realpath_cache(vm);
-    // a bucket is the path, its resolved form and the header, as Zend counts
+    // sizeof(realpath_cache_bucket) + path_len + 1, plus realpath_len + 1
+    // when the resolved name differs (zend_virtual_cwd.c:391)
     let n: usize = vm
         .realpath_cache
         .iter()
-        // a bucket holds the two path copies plus its header
-        .map(|p| p.len() * 2 + 64)
-        .sum::<usize>()
-        .max(1);
+        .map(|(p, r, _, _)| {
+            let mut size = 48 + p.len() + 1;
+            if r.as_slice() != p.as_slice() {
+                size += r.len() + 1;
+            }
+            size
+        })
+        .sum();
     Zval::Long(n as i64)
 }
 
@@ -374,14 +389,35 @@ fn realpath(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         true => vm.cwd.as_bytes().to_vec(),
         false => abs_path(vm, &path),
     };
+    // zend_virtual_cwd.c:592: the walk consults BG(realpath_cache) first, so a
+    // path resolved earlier keeps its answer until the bucket expires or
+    // clearstatcache(true, ...) drops it
+    let now = crate::builtins::datetime::now_secs();
+    if let Some(pos) = vm.realpath_cache.iter().position(|e| e.0 == full) {
+        let expired = vm.realpath_cache[pos].3 < now;
+        if expired {
+            vm.realpath_cache.remove(pos);
+        } else {
+            return Zval::Str(ZStr::new(vm.realpath_cache[pos].1.clone()));
+        }
+    }
     // zend_virtual_cwd.c:tsrm_realpath_r with CWD_REALPATH: every component is
     // lstat'd, symlinks are read and re-resolved, and a trailing slash or a
     // non-existent final component fails even when the target exists.
     match tsrm_realpath(&full) {
         Some(p) => {
-            if !vm.realpath_cache.contains(&full) {
-                vm.realpath_cache.push(full);
+            // tsrm_realpath_r caches every existing component as it walks
+            for prefix in realpath_prefixes(&p) {
+                realpath_cache_add(vm, &prefix, &prefix, true);
             }
+            realpath_cache_add(
+                vm,
+                &full,
+                &p,
+                std::fs::metadata(os_path(&p))
+                    .map(|m| m.is_dir())
+                    .unwrap_or(false),
+            );
             Zval::Str(ZStr::new(p))
         }
         // with the cwd deleted, "." keeps its literal meaning (bug #77484)
@@ -1089,7 +1125,9 @@ pub(crate) fn fpassthru(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                     None => return Zval::Long(total),
                 };
             }
-            None => return Zval::Bool(false),
+            // streams.c:1592: a hard read error with nothing copied yet
+            // returns -1, which fpassthru reports as int(-1)
+            None => return Zval::Long(-1),
         }
     }
     Zval::Long(total)
@@ -1619,13 +1657,23 @@ fn filetype(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn clearstatcache(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     // the stub's default "" is not the C default (NULL): with no path the
     // whole cache goes (filestat.c:697 clears CurrentStatFile unconditionally)
+    // filestat.c:727: $clear_realpath_cache decides whether the realpath
+    // buckets go too; the first argument defaults to false
+    let clear_realpath = has_arg(args, 0) && crate::vm::ops::truthy(&arg(args, 0));
     let path = arg(args, 1);
     if has_arg(args, 1) && !path.is_null() && !matches!(&path, Zval::Str(st) if st.is_empty()) {
         let path = path_bytes(vm, &path);
         vm.ext.stat_cache.remove(&(path.clone(), true));
-        vm.ext.stat_cache.remove(&(path, false));
+        vm.ext.stat_cache.remove(&(path.clone(), false));
+        if clear_realpath {
+            // realpath_cache_del: only that one bucket
+            vm.realpath_cache.retain(|e| e.0 != path);
+        }
     } else {
         vm.ext.stat_cache.clear();
+        if clear_realpath {
+            vm.realpath_cache.clear();
+        }
     }
     Zval::Null
 }
@@ -1695,7 +1743,9 @@ fn mkdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     match res {
         Ok(()) => {
             let _ = std::fs::set_permissions(os_path(&full), std::fs::Permissions::from_mode(eff));
+            // plain_wrapper.c:1500 clears both caches after mkdir
             vm.ext.stat_cache.clear();
+            vm.realpath_cache.clear();
             Zval::Bool(true)
         }
         Err(e) => {
@@ -1739,7 +1789,9 @@ fn rmdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     match std::fs::remove_dir(os_path(&abs_path(vm, &path))) {
         Ok(()) => {
+            // plain_wrapper.c:1560 clears both caches after rmdir
             vm.ext.stat_cache.clear();
+            vm.realpath_cache.clear();
             Zval::Bool(true)
         }
         Err(e) => {
@@ -1792,8 +1844,9 @@ fn unlink(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     match std::fs::remove_file(os_path(&abs_path(vm, &path))) {
         Ok(()) => {
-            // plain_wrapper.c:1320 clears the stat cache after unlink
+            // plain_wrapper.c:1320 clears the stat and realpath caches
             vm.ext.stat_cache.clear();
+            vm.realpath_cache.clear();
             Zval::Bool(true)
         }
         Err(e) => {
@@ -1860,8 +1913,9 @@ fn rename_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     match std::fs::rename(os_path(&abs_path(vm, &from)), os_path(&abs_path(vm, &to))) {
         Ok(()) => {
-            // plain_wrapper.c:1370 clears the stat cache after rename
+            // plain_wrapper.c:1428 clears the stat and realpath caches
             vm.ext.stat_cache.clear();
+            vm.realpath_cache.clear();
             Zval::Bool(true)
         }
         Err(e) => {
@@ -1970,7 +2024,11 @@ pub(crate) fn wrapper_known(vm: &Vm, path: &[u8]) -> bool {
     let lower = scheme.to_ascii_lowercase();
     let has = |s: &[u8]| {
         vm.ext.wrappers.iter().any(|w| w.as_bytes() == s)
-            || vm.ext.user_wrappers.iter().any(|(p, _)| p.as_bytes() == s)
+            || vm
+                .ext
+                .user_wrappers
+                .iter()
+                .any(|(p, _, _)| p.as_bytes() == s)
     };
     has(scheme) || has(&lower)
 }

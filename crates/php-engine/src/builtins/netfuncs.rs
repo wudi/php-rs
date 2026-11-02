@@ -1468,6 +1468,12 @@ fn stream_wrapper_register(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         Zval::Str(s) => s,
         _ => ZStr::empty(),
     };
+    // userspace.c:474: the third argument's PHP_STREAM_IS_URL bit
+    let is_url = if has_arg(args, 2) {
+        crate::vm::ops::to_long(&arg(args, 2)) & 1 != 0
+    } else {
+        false
+    };
     if vm.find_class(class.as_bytes()).is_none() {
         vm.arg_error(
             "TypeError",
@@ -1507,7 +1513,7 @@ fn stream_wrapper_register(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     // the protocol is unregistered, so its id stays spent
     crate::resource::burn_resource_id(vm);
     vm.ext.wrappers.push(protocol.clone());
-    vm.ext.user_wrappers.push((protocol, class));
+    vm.ext.user_wrappers.push((protocol, class, is_url));
     Zval::Bool(true)
 }
 
@@ -1525,7 +1531,7 @@ fn stream_wrapper_unregister(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     };
     vm.ext.wrappers.remove(i);
-    vm.ext.user_wrappers.retain(|(w, _)| w.as_bytes() != p);
+    vm.ext.user_wrappers.retain(|(w, _, _)| w.as_bytes() != p);
     Zval::Bool(true)
 }
 
@@ -1547,7 +1553,11 @@ fn stream_wrapper_restore(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     // still the original wrapper (not a user override): nothing to do
     if vm.ext.wrappers.iter().any(|w| w.as_bytes() == p)
-        && !vm.ext.user_wrappers.iter().any(|(w, _)| w.as_bytes() == p)
+        && !vm
+            .ext
+            .user_wrappers
+            .iter()
+            .any(|(w, _, _)| w.as_bytes() == p)
     {
         vm.notice(format!(
             "stream_wrapper_restore(): {}:// was never changed, nothing to restore",

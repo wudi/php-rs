@@ -462,8 +462,9 @@ pub struct Vm {
     pub assertions: i64,
     /// `BG(page_*)`: the main script's stat, computed once by php_statpage
     pub page_stat: Option<crate::builtins::fs::PageStat>,
-    /// `BG(realpath_cache)`: the requested paths realpath() resolved, in order
-    pub realpath_cache: Vec<Vec<u8>>,
+    /// `BG(realpath_cache)`: the requested paths realpath() resolved, with the
+    /// resolved name, whether it is a directory, and its expiry
+    pub realpath_cache: Vec<(Vec<u8>, Vec<u8>, bool, i64)>,
     /// cached closures for first-class callables of builtin functions
     pub rand: crate::builtins::random::RandState,
     pub ext: crate::builtins::ExtState,
@@ -615,7 +616,9 @@ impl Vm {
             cwd: ZStr::empty(),
             open_basedir_expanded: None,
             argv: Vec::new(),
-            include_path: ZStr::from(".:/usr/share/php"),
+            // PG(include_path)'s default is PHP_INCLUDE_PATH, the same value
+            // ini_get("include_path") reports until a php.ini overrides it
+            include_path: ZStr::from(".:/opt/homebrew/Cellar/php/8.5.11/share/php/pear"),
             depth: 0,
             stack_limit: 0,
             assertions: 1,
@@ -1250,6 +1253,15 @@ impl Vm {
         };
         self.main_finished = false;
         self.main_file = ZStr::from(abs.to_string());
+        // the main script is opened through VCWD_REALPATH, so its absolute
+        // name and every directory above it enter BG(realpath_cache)
+        if !direct {
+            let absb = abs.as_bytes().to_vec();
+            for prefix in crate::builtins::fs::realpath_prefixes(&absb) {
+                crate::builtins::fs::realpath_cache_add(self, &prefix, &prefix, true);
+            }
+            crate::builtins::fs::realpath_cache_add(self, &absb, &absb, false);
+        }
         // main.c:1946: request startup arms `max_execution_time` before the
         // script runs, so a slow compile counts against it too
         self.start_timeout();
