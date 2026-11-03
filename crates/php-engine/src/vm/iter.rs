@@ -40,6 +40,10 @@ pub enum FeIter {
         shrink_seen: u32,
         /// `ZArray::splice_gen` already applied to `pos`.
         splice_seen: u32,
+        /// Identity of the table the cursor is bound to (`Rc::as_ptr`).
+        /// `zend_hash_iterator_pos_ex` re-binds when the reference's array
+        /// changes identity, seeding from that table's internal pointer.
+        bound: usize,
     },
     /// plain object properties (by value or by reference)
     Props {
@@ -163,6 +167,7 @@ impl Vm {
                             reset_seen: a.iter_id(),
                             shrink_seen: a.shrink_gen(),
                             splice_seen: a.splice_gen(),
+                            bound: Rc::as_ptr(&a) as usize,
                         },
                     );
                 } else {
@@ -602,19 +607,36 @@ impl Vm {
                 reset_seen,
                 shrink_seen,
                 splice_seen,
+                bound,
             } => {
                 let mut inner = r.borrow_mut();
                 let Zval::Arr(a) = &mut *inner else {
                     return None;
                 };
+                let rebound = Rc::as_ptr(a) as usize != *bound;
                 let a = Rc::make_mut(a);
-                // a wholesale replacement of the table (array_splice) is what
-                // zend_hash_iterator_pos_ex sees as "different ht": rebind to
-                // the table's internal pointer, which php_splice reset to 0
-                if a.iter_id() != *reset_seen {
-                    // the table was replaced: re-seed and skip the relocation
-                    // below, which would move the cursor past the re-seeded
-                    // element using the pre-splice `last_key`
+                // `zend_array_dup_ht_iterators` carries the cursor over to a
+                // copy of the table it is iterating; only a different table
+                // re-seeds. A copy made by the `make_mut` here is the same
+                // iteration, so `bound` just follows it.
+                let copied = rebound && a.copy_src() == Some(*bound);
+                *bound = a as *const _ as usize;
+                // `zend_hash_iterator_pos_ex` re-binds to a different table,
+                // seeding from its internal pointer (GH-19613: assigning the
+                // iterated array into itself separates it every fetch)
+                if rebound && !copied {
+                    *pos = a.ip();
+                    *generation = a.generation();
+                    *foreach_epoch = a.foreach_epoch();
+                    *foreach_offset = a.foreach_offset();
+                    *last_key = None;
+                    *reset_seen = a.iter_id();
+                    *shrink_seen = a.shrink_gen();
+                    *splice_seen = a.splice_gen();
+                } else if !rebound && a.iter_id() != *reset_seen {
+                    // the same table was replaced (array_splice): re-seed and
+                    // skip the relocation below, which would move the cursor
+                    // past the re-seeded element using the pre-splice `last_key`
                     *reset_seen = a.iter_id();
                     // php_splice set nInternalPointer = 0 and FE_FETCH advances
                     // from there; ip() skips empties, which the entry_at below

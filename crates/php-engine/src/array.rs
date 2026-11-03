@@ -164,6 +164,10 @@ pub struct ZArray {
     /// index in the rebuilt table (`php_splice`'s `zend_hash_iterators_update`).
     splice_gen: u32,
     splice_map: Vec<u32>,
+    /// Allocation this table was duplicated from, if any. A foreach cursor
+    /// follows a copy of its table to the same position
+    /// (`zend_array_dup_ht_iterators`); a different table re-seeds from `ip`.
+    copy_src: Option<usize>,
 }
 
 impl Clone for ZArray {
@@ -194,6 +198,7 @@ impl Clone for ZArray {
             shrink_to: self.shrink_to,
             splice_gen: self.splice_gen,
             splice_map: self.splice_map.clone(),
+            copy_src: Some(source as usize),
         }
     }
 }
@@ -386,6 +391,7 @@ impl ZArray {
             shrink_to: 0,
             splice_gen: 0,
             splice_map: Vec::new(),
+            copy_src: None,
         }
     }
 
@@ -420,6 +426,7 @@ impl ZArray {
             shrink_to: 0,
             splice_gen: 0,
             splice_map: Vec::new(),
+            copy_src: None,
         }
     }
 
@@ -446,6 +453,9 @@ impl ZArray {
     }
     pub fn iter_id(&self) -> u64 {
         self.iter_id
+    }
+    pub fn copy_src(&self) -> Option<usize> {
+        self.copy_src
     }
     pub fn shrink_gen(&self) -> u32 {
         self.shrink_gen
