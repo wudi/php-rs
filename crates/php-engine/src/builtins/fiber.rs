@@ -725,7 +725,12 @@ pub fn destroy(vm: &mut Vm, o: &ZObj) {
     let prev = vm.exception.take();
     let ge = vm.new_exception(b"Exception", b"", 0);
     ge.set_flag(oflags::GRACEFUL_EXIT);
-    with_fiber(o, |f| f.destroyed = true);
+    with_fiber(o, |f| {
+        // The generator is still on this fiber's stack (`ZEND_GENERATOR_IN_FIBER`).
+        // Destroying the fiber runs its finally, and that finally may not yield.
+        crate::vm::generator::mark_frames_forced_close(&f.saved_frames);
+        f.destroyed = true;
+    });
     switch_into_ex(
         vm,
         o,

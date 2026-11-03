@@ -56,6 +56,23 @@ pub struct GeneratorData {
     pub closure: Option<ZObj>,
 }
 
+/// `ZEND_GENERATOR_FORCED_CLOSE` on generators parked on a fiber that is
+/// being destroyed. Their `finally` still runs, but `yield` / `yield from`
+/// in it is an error (GH-9916).
+pub fn mark_frames_forced_close(frames: &[Frame]) {
+    for f in frames {
+        let Some(g) = f
+            .generator
+            .as_ref()
+            .and_then(|w| w.upgrade())
+            .map(ZObj::from_rc)
+        else {
+            continue;
+        };
+        with_gen(&g, |gd| gd.forced_close = true);
+    }
+}
+
 fn with_gen<R>(o: &ZObj, f: impl FnOnce(&mut GeneratorData) -> R) -> Option<R> {
     match &mut *o.extra.borrow_mut() {
         Extra::Generator(g) => Some(f(g)),
