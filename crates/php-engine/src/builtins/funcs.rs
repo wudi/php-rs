@@ -22,7 +22,7 @@ fn func_get_args(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         return Zval::Null;
     }
     match ex {
-        Some(fi) => Zval::arr(vm.frame_args(fi)),
+        Some(fi) => Zval::arr(vm.frame_args_positional(fi)),
         None => Zval::new_arr(),
     }
 }
@@ -54,7 +54,7 @@ fn func_get_arg(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     }
     let Some(fi) = ex else { return Zval::Null };
-    let all = vm.frame_args(fi);
+    let all = vm.frame_args_positional(fi);
     match all.get_int(n) {
         Some(v) => v.deref(),
         None => {

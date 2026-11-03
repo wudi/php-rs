@@ -33,6 +33,18 @@ fn indent_of(l: &str) -> usize {
     l.len() - l.trim_start().len()
 }
 
+/// A stub declaration closes with `{}`; a trailing line comment after it
+/// (`function phpinfo(...): true {} // make return type void`) must not make
+/// the scanner look for the close on a later declaration.
+fn body_closed(l: &str) -> bool {
+    let l = l.trim_end();
+    if l.ends_with("{}") {
+        return true;
+    }
+    l.rfind("{}")
+        .is_some_and(|p| l[p + 2..].trim_start().starts_with("//"))
+}
+
 /// Extension a stub file belongs to (`ext_reflection_php_reflection.stub.php`
 /// → `Reflection`), the module name Zend records on every declaration.
 fn module_of(path: &Path) -> String {
@@ -49,6 +61,7 @@ fn module_of(path: &Path) -> String {
         // ext/pdo_sqlite is its own module, not part of pdo
         _ if base.starts_with("ext_pdo_sqlite") => "pdo_sqlite".into(),
         _ if base.starts_with("ext_pdo_dblib") => "pdo_dblib".into(),
+        _ if base.starts_with("ext_pdo_odbc") => "PDO_ODBC".into(),
         _ if base.starts_with("ext_pdo_pgsql") => "pdo_pgsql".into(),
         Some("pdo") => "PDO".into(),
         // ext/intl's stubs are split per sub-directory, all one module
@@ -548,7 +561,7 @@ fn main() {
             }
             if let Some(name) = func_name(t) {
                 let mut j = i;
-                while j < lines.len() && !lines[j].trim_end().ends_with("{}") {
+                while j < lines.len() && !body_closed(lines[j]) {
                     j += 1;
                 }
                 let body = lines[attr_start..=j.min(lines.len() - 1)].join("\n");

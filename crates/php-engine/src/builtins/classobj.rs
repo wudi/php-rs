@@ -1256,63 +1256,14 @@ fn declared_name(key: &ZStr, ce: &ClassEntry) -> Zval {
     }
 }
 
-/// `interface` / `trait` stubs are not classes. The declaration keyword is
-/// read from the stub text so `get_declared_classes` can list every internal
-/// class PHP registered at startup, not only ones this request has touched.
-fn stub_is_class(src: &str) -> bool {
-    for line in src.lines() {
-        let t = line.trim_start();
-        if t.is_empty()
-            || t.starts_with('#')
-            || t.starts_with("//")
-            || t.starts_with("/*")
-            || t.starts_with('*')
-            || t.starts_with("namespace ")
-            || t.starts_with("#[")
-        {
-            continue;
-        }
-        let mut t = t;
-        loop {
-            t = match t
-                .strip_prefix("abstract ")
-                .or_else(|| t.strip_prefix("final "))
-                .or_else(|| t.strip_prefix("readonly "))
-            {
-                Some(n) => n,
-                None => break,
-            };
-        }
-        if t.starts_with("interface ") || t.starts_with("trait ") {
-            return false;
-        }
-        return t.starts_with("class ") || t.starts_with("enum ");
-    }
-    false
-}
-
 fn get_declared_classes(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    let mut names = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    // internal classes, in stub registration order, whether or not this
-    // request has loaded them (`EG(class_table)` after MINIT)
-    for name in crate::builtins::stubs::class_order() {
-        let lc = name.to_ascii_lowercase();
-        let Some(src) = crate::builtins::stubs::class_stub(lc.as_bytes()) else {
-            continue;
-        };
-        if !stub_is_class(src) {
-            continue;
-        }
-        if seen.insert(lc.into_bytes()) {
-            names.push(Zval::Str(ZStr::from_slice(name.as_bytes())));
-        }
-    }
-    let user = vm.class_order.clone();
-    for n in &user {
-        if !seen.insert(n.as_bytes().to_vec()) {
-            continue;
-        }
+    // internal classes in MINIT order, whether or not this request has loaded
+    // them (`EG(class_table)` after MINIT)
+    let mut names: Vec<Zval> = crate::builtins::class_registry::CLASSES
+        .iter()
+        .map(|n| Zval::Str(ZStr::from(*n)))
+        .collect();
+    for n in &vm.class_order {
         let Some(c) = vm.classes.get(n) else {
             continue;
         };
@@ -1325,13 +1276,17 @@ fn get_declared_classes(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 }
 
 fn get_declared_interfaces(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    let names: Vec<Zval> = vm
-        .class_order
+    let mut names: Vec<Zval> = crate::builtins::class_registry::INTERFACES
         .iter()
-        .filter_map(|n| vm.classes.get(n).map(|c| (n, c)))
-        .filter(|(_, c)| c.is_interface())
-        .map(|(n, c)| declared_name(n, c))
+        .map(|n| Zval::Str(ZStr::from(*n)))
         .collect();
+    names.extend(
+        vm.class_order
+            .iter()
+            .filter_map(|n| vm.classes.get(n).map(|c| (n, c)))
+            .filter(|(_, c)| c.is_interface())
+            .map(|(n, c)| declared_name(n, c)),
+    );
     Zval::arr(ZArray::from_list(names))
 }
 

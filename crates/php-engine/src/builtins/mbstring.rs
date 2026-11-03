@@ -189,6 +189,20 @@ pub fn gl_unsafe(e: Enc) -> bool {
             | Kind::Base64
             | Kind::QPrint
             | Kind::Iso2022Jp
+            // mbfl does not flag these GL-unsafe, but their NUL bytes make the
+            // lexer scan them only after conversion
+            | Kind::Utf16
+            | Kind::Utf16Be
+            | Kind::Utf16Le
+            | Kind::Utf32
+            | Kind::Utf32Be
+            | Kind::Utf32Le
+            | Kind::Ucs2
+            | Kind::Ucs2Be
+            | Kind::Ucs2Le
+            | Kind::Ucs4
+            | Kind::Ucs4Be
+            | Kind::Ucs4Le
     ) || matches!(
         e.name,
         "SJIS"

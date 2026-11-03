@@ -5,6 +5,7 @@ pub mod array;
 pub mod bcmath;
 pub mod bz2;
 pub mod calendar;
+pub mod class_registry;
 pub mod classes;
 pub mod classobj;
 pub mod constants;

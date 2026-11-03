@@ -331,6 +331,8 @@ pub struct Compiler<'e> {
     pub(crate) hoisted_classes: Vec<Rc<ClassDecl>>,
     /// lowercase names of classes early-bound in this compilation
     pub(crate) bound_classes: Vec<Vec<u8>>,
+    /// early-bound declarations by lowercase name, for `zend_can_early_bind`
+    pub(crate) known_classes: HashMap<Vec<u8>, Rc<ClassDecl>>,
     pub(crate) declared_fns: Vec<Vec<u8>>,
     pub(crate) halt_offset: Option<usize>,
     /// nesting of function bodies (top-level statements are at depth 0)
@@ -454,6 +456,7 @@ impl<'e> Compiler<'e> {
             hoisted_fns: Vec::new(),
             hoisted_classes: Vec::new(),
             bound_classes: Vec::new(),
+            known_classes: HashMap::new(),
             declared_fns: Vec::new(),
             halt_offset: None,
             stmt_depth: 0,

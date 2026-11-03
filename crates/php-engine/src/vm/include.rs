@@ -21,19 +21,168 @@ fn utf8() -> &'static mb_tables::Info {
     mbstring::lookup(b"UTF-8").unwrap()
 }
 
+/// `zend_multibyte_detect_unicode`: a BOM decides the script encoding (and is
+/// skipped); failing that, a NUL before `__HALT_COMPILER();` makes the byte
+/// layout pick UTF-16 or UTF-32.
+fn detect_unicode_source(src: &[u8]) -> Option<(usize, &'static mb_tables::Info)> {
+    if src.len() < 4 {
+        return None;
+    }
+    const BOMS: &[(&[u8], &str)] = &[
+        (b"\x00\x00\xfe\xff", "UTF-32BE"),
+        (b"\xff\xfe\x00\x00", "UTF-32LE"),
+        (b"\xfe\xff", "UTF-16BE"),
+        (b"\xff\xfe", "UTF-16LE"),
+        (b"\xef\xbb\xbf", "UTF-8"),
+    ];
+    for (bom, name) in BOMS {
+        if src.starts_with(bom) {
+            return Some((bom.len(), mbstring::lookup(name.as_bytes()).unwrap()));
+        }
+    }
+    let pos1 = src.iter().position(|&b| b == 0)?;
+    if halt_compiler_before(src, pos1) {
+        return None;
+    }
+    Some((0, detect_utf_encoding(src)))
+}
+
+/// The `__HALT_COMPILER();` loop of `zend_multibyte_detect_unicode`: a NUL
+/// after it belongs to the data section, not to the script's byte layout.
+fn halt_compiler_before(src: &[u8], pos1: usize) -> bool {
+    const NAME: &[u8] = b"_HALT_COMPILER";
+    let mut pos2 = 0usize;
+    while pos1.saturating_sub(pos2) >= NAME.len() + 4 {
+        let Some(off) = src[pos2..pos1].iter().position(|&b| b == b'_') else {
+            return false;
+        };
+        pos2 += off + 1;
+        if pos1 - pos2 >= NAME.len() && src[pos2..pos2 + NAME.len()].eq_ignore_ascii_case(NAME) {
+            pos2 += NAME.len();
+            let skip = |mut p: usize| {
+                while p < src.len() && matches!(src[p], b' ' | b'\t' | b'\r' | b'\n') {
+                    p += 1;
+                }
+                p
+            };
+            pos2 = skip(pos2);
+            if src.get(pos2) == Some(&b'(') {
+                pos2 = skip(pos2 + 1);
+                if src.get(pos2) == Some(&b')') {
+                    pos2 = skip(pos2 + 1);
+                    if src.get(pos2) == Some(&b';') {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// `zend_multibyte_detect_utf_encoding`: no BOM, so guess UTF-16 or UTF-32
+/// and its byte order from where the NUL bytes fall in each code unit.
+fn detect_utf_encoding(src: &[u8]) -> &'static mb_tables::Info {
+    let mut offset = 0usize;
+    let mut wchar_size = 2usize;
+    while offset < src.len() && src.len() - offset > 2 {
+        let Some(p) = src[offset..src.len() - 2].iter().position(|&b| b == 0) else {
+            break;
+        };
+        let p = offset + p;
+        if src[p + 1] == 0 && src[p + 2] == 0 {
+            wchar_size = 4;
+            break;
+        }
+        offset = p + 4;
+    }
+    let mut le = false;
+    let mut offset = 0usize;
+    while src.len() >= offset + wchar_size {
+        let first = src[offset];
+        let last = src[offset + wchar_size - 1];
+        if first == 0 && last != 0 {
+            break;
+        } else if first != 0 && last == 0 {
+            le = true;
+            break;
+        }
+        offset += wchar_size;
+    }
+    let name = match (wchar_size, le) {
+        (2, false) => "UTF-16BE",
+        (2, true) => "UTF-16LE",
+        (_, false) => "UTF-32BE",
+        (_, true) => "UTF-32LE",
+    };
+    mbstring::lookup(name.as_bytes()).unwrap()
+}
+
 /// Collect every `declare(encoding=...)` in the file, in source order.
 /// `zend_handle_encoding_declaration` runs per declaration in the grammar
 /// action, so each one reports its own warning before the compile stage runs.
-fn encoding_decls(src: &[u8], precision: i32) -> Vec<EncodingDecl> {
+fn encoding_decls(src: &[u8], precision: i32, short_tags: bool) -> Vec<EncodingDecl> {
     // the second parse is only worth it when a directive is present at all
     if !src.windows(7).any(|w| w.eq_ignore_ascii_case(b"declare")) {
         return Vec::new();
     }
     let Ok(prog) = php_parser::parse_with(src, true) else {
-        return Vec::new();
+        // the source may be flex-incompatible (Shift_JIS with a `0x5c`
+        // trail byte); the directive itself is still tokenizable
+        return encoding_decls_from_tokens(src, short_tags);
     };
     let mut out = Vec::new();
     collect_encoding_decls(&prog, precision, &mut out);
+    out
+}
+
+/// Fallback for `encoding_decls` when the raw source cannot be parsed.
+fn encoding_decls_from_tokens(src: &[u8], short_tags: bool) -> Vec<EncodingDecl> {
+    use php_lexer::TokenKind;
+    let toks: Vec<_> = php_lexer::tokenize_with(src, short_tags)
+        .into_iter()
+        .filter(|t| !t.is_trivia())
+        .collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < toks.len() {
+        if toks[i].kind != TokenKind::Declare {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if toks.get(i).map(|t| t.kind) != Some(TokenKind::Char(b'(')) {
+            continue;
+        }
+        i += 1;
+        while i + 2 < toks.len() {
+            let name = toks[i].text(src);
+            if name.eq_ignore_ascii_case(b"encoding")
+                && toks[i + 1].kind == TokenKind::Char(b'=')
+                && toks[i + 2].kind == TokenKind::ConstantEncapsedString
+            {
+                let lit = toks[i + 2].text(src);
+                let inner = lit.get(1..lit.len().saturating_sub(1)).unwrap_or(b"");
+                let text = if lit.first() == Some(&b'\'') {
+                    php_parser::lit::unescape_single(inner)
+                } else {
+                    php_parser::lit::unescape_double(inner, b'"')
+                };
+                out.push(EncodingDecl {
+                    line: toks[i + 2].line,
+                    literal: true,
+                    text,
+                });
+                i += 3;
+                continue;
+            }
+            if toks[i].kind == TokenKind::Char(b')') {
+                i += 1;
+                break;
+            }
+            i += 1;
+        }
+    }
     out
 }
 
@@ -527,12 +676,42 @@ impl Vm {
         &mut self,
         src: &[u8],
         filename: &[u8],
+        short_tags: bool,
     ) -> Result<Option<(Vec<u8>, &'static mb_tables::Info, &'static mb_tables::Info)>, CompileFail>
     {
-        let on = self.ini.get(b"zend.multibyte".as_slice()).is_some_and(|v| {
-            !matches!(v.as_bytes(), b"" | b"0") && !v.as_bytes().eq_ignore_ascii_case(b"off")
-        });
-        let decls = encoding_decls(src, self.precision);
+        let ini_on = |vm: &Vm, k: &[u8]| {
+            vm.ini.get(k).is_some_and(|v| {
+                !matches!(v.as_bytes(), b"" | b"0") && !v.as_bytes().eq_ignore_ascii_case(b"off")
+            })
+        };
+        let on = ini_on(self, b"zend.multibyte");
+        // zend.detect_unicode defaults to on (1) and is usually absent from
+        // the applied ini map
+        let detect = self
+            .ini
+            .get(b"zend.detect_unicode".as_slice())
+            .is_none_or(|v| {
+                !matches!(v.as_bytes(), b"" | b"0") && !v.as_bytes().eq_ignore_ascii_case(b"off")
+            });
+        // `zend_multibyte_find_script_encoding`: BOM/wchar detection is prior
+        // to the zend.script_encoding option, and its BOM is not source text
+        let mut src = src;
+        let mut detected = None;
+        if on && detect {
+            if let Some((skip, e)) = detect_unicode_source(src) {
+                src = &src[skip..];
+                detected = Some(e);
+            }
+        }
+        // a raw parse needs a source the lexer can scan; a UTF-16/32 file has
+        // to be converted first
+        let scan_src = match detected {
+            Some(e) if mbstring::gl_unsafe(e) => {
+                std::borrow::Cow::Owned(mbstring::convert_script(e, utf8(), src))
+            }
+            _ => std::borrow::Cow::Borrowed(src),
+        };
+        let decls = encoding_decls(&scan_src, self.precision, short_tags);
         // `zend_handle_encoding_declaration` runs per directive while parsing,
         // in source order: each gets its warning, and the first non-literal one
         // throws a CompileError (whatever CG(multibyte) says)
@@ -577,7 +756,7 @@ impl Vm {
         if !on {
             return Ok(None);
         }
-        let script = script.or_else(|| {
+        let script = script.or(detected).or_else(|| {
             self.ini
                 .get(b"zend.script_encoding".as_slice())
                 .map(|v| v.as_bytes().to_vec())
@@ -630,7 +809,7 @@ impl Vm {
         // zend.multibyte: the scanner's output filter converts string
         // literals, identifiers and inline HTML from zend.script_encoding to
         // the internal encoding; the code itself is scanned in place
-        let mb = match self.script_encoding(&src, filename) {
+        let mb = match self.script_encoding(&src, filename, short_tags) {
             Ok(m) => m,
             Err(e) => return Err(e),
         };
