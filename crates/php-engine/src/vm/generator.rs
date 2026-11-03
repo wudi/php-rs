@@ -48,6 +48,12 @@ pub struct GeneratorData {
     pub child: Option<std::rc::Weak<crate::object::ZObject>>,
     /// ZEND_GENERATOR_FORCED_CLOSE: running finally blocks from the dtor
     pub forced_close: bool,
+    /// exception injected by `Generator::throw` into this generator
+    /// (`zend_generator_throw_exception` targets the innermost one)
+    pub pending_throw: Option<ZObj>,
+    /// the Closure object this generator was invoked as. Released with the
+    /// generator object, not when its frame finishes (`zend_generator_free_storage`)
+    pub closure: Option<ZObj>,
 }
 
 fn with_gen<R>(o: &ZObj, f: impl FnOnce(&mut GeneratorData) -> R) -> Option<R> {
@@ -86,6 +92,8 @@ impl Vm {
             parent: None,
             child: None,
             forced_close: false,
+            pending_throw: None,
+            closure: f.closure.clone(),
         };
         let o = ZObj::new(ce, Vec::new(), Extra::Generator(Box::new(data)));
         o.set_flag(crate::object::oflags::NATIVE_DTOR);
@@ -132,6 +140,7 @@ impl Vm {
         let Some(mut frame) = with_gen(o, |g| g.frame.take()).flatten() else {
             return;
         };
+        let aborted = Self::gen_delegate_aborted(o);
         let target = with_gen(o, |g| {
             g.state = GenState::Running;
             g.send_target
@@ -157,14 +166,61 @@ impl Vm {
         frame.flags |= fflags::NESTED | fflags::GENERATOR;
         let base = self.frames.len();
         self.frames.push(*frame);
-        if let Some(ex) = throw {
+        // the delegated generator finished by throwing: every other
+        // `yield from` of it raises ClosedGeneratorException at the
+        // YIELD_FROM opcode (zend_generator_update_current)
+        if aborted {
+            // `line()` is `ops[ip - 1]`. The resume ip points at YIELD_FROM,
+            // so step once to attribute the exception to that opcode.
+            if let Some(f) = self.frames.last_mut() {
+                f.ip = f.ip.saturating_add(1);
+            }
+            with_gen(o, |g| {
+                g.delegate = None;
+                g.child = None;
+            });
+            self.throw_error(
+                "ClosedGeneratorException",
+                "Generator yielded from aborted, no return value available",
+            );
+        }
+        let pending = with_gen(o, |g| g.pending_throw.take()).flatten();
+        if let Some(ex) = throw.or(pending) {
             self.throw(ex);
+            // `zend_generator_throw_exception` frees an array / iterator
+            // delegate while the generator frame is current, so a destructor
+            // it runs is attributed to the `yield from` (GH-14387)
+            self.discard_yield_values(o);
         }
         self.execute(base);
         // still running = exception escaped / exit: mark finished
         let st = with_gen(o, |g| g.state).unwrap();
         if st == GenState::Running {
             with_gen(o, |g| g.state = GenState::Finished);
+        }
+    }
+
+    /// Drop an array or Traversable being `yield from`ed. A generator
+    /// delegate is left alone: only `generator->values` is freed.
+    fn discard_yield_values(&mut self, o: &ZObj) {
+        let values = with_gen(o, |g| match g.delegate {
+            Some(Delegate::Array { .. } | Delegate::Iter { .. }) => g.delegate.take(),
+            _ => None,
+        })
+        .flatten();
+        if values.is_none() {
+            return;
+        }
+        // `line()` is `ops[ip - 1]`. The resume ip points at YIELD_FROM, so
+        // step once while the destructors run and then restore it.
+        let ip = self.frames.last().map(|f| f.ip);
+        if let Some(f) = self.frames.last_mut() {
+            f.ip = f.ip.saturating_add(1);
+        }
+        drop(values);
+        self.run_dtors();
+        if let (Some(ip), Some(f)) = (ip, self.frames.last_mut()) {
+            f.ip = ip;
         }
     }
 
@@ -192,7 +248,11 @@ impl Vm {
     }
 
     pub fn gen_current(o: &ZObj) -> (Zval, Zval) {
-        with_gen(o, |g| (g.value.clone(), g.key.clone())).unwrap_or((Zval::Null, Zval::Null))
+        // `Generator::current`/`key` read `zend_generator_get_current`: the
+        // leaf of the yield-from tree, so an outer generator sees advances
+        // another consumer made on the shared inner generator
+        let leaf = Self::gen_innermost(o);
+        with_gen(&leaf, |g| (g.value.clone(), g.key.clone())).unwrap_or((Zval::Null, Zval::Null))
     }
 
     /// The generator function and its bound `$this` (ReflectionGenerator).
@@ -286,6 +346,32 @@ impl Vm {
 
     pub fn gen_mark_advanced(o: &ZObj) -> bool {
         with_gen(o, |g| std::mem::replace(&mut g.advanced, true)).unwrap_or(true)
+    }
+
+    /// The generator this one is `yield from`ing is finished and never
+    /// returned (`retval` is undef). Resuming surfaces ClosedGeneratorException.
+    fn gen_delegate_aborted(o: &ZObj) -> bool {
+        let Some(inner) = with_gen(o, |g| match &g.delegate {
+            Some(Delegate::Gen(inner)) => Some(inner.clone()),
+            _ => None,
+        })
+        .flatten() else {
+            return false;
+        };
+        Self::gen_state(&inner) == GenState::Finished
+            && !with_gen(&inner, |g| g.returned).unwrap_or(true)
+    }
+
+    /// `zend_generator_get_current` may resume when the delegated generator
+    /// was aborted. `current`/`key`/`valid` are otherwise pure reads.
+    pub fn gen_refresh_current(&mut self, o: &ZObj) {
+        let st = Self::gen_state(o);
+        if st == GenState::Finished || st == GenState::Running {
+            return;
+        }
+        if Self::gen_delegate_aborted(o) {
+            self.gen_resume(o, None, None);
+        }
     }
 
     /// Generator::next().
@@ -390,6 +476,10 @@ impl Vm {
             self.gen_close(o);
             return;
         };
+        // `new D($gen, yield)` allocated D before the yield. The constructor
+        // never ran, so closing the generator must not call D::__destruct
+        // (GH-9750).
+        Self::mark_unfinished_ctors(&frame);
         let oa = frame.oa.clone().unwrap();
         let op_num = frame.ip;
         let mut cur: Option<usize> = None;
@@ -440,6 +530,29 @@ impl Vm {
         }
         drop(frame);
         self.gen_close(o);
+    }
+
+    /// A `NEW` whose `DO_FCALL` has not run yet. `zend_object_store_ctor_failed`
+    /// skips the destructor.
+    fn mark_unfinished_ctors(frame: &Frame) {
+        let Some(oa) = &frame.oa else { return };
+        let op_num = frame.ip;
+        for op in &oa.ops {
+            if op.code != Opcode::New || op_num >= op.jmp {
+                continue;
+            }
+            let Operand::Tmp(t) = op.result else { continue };
+            if let Some(Zval::Obj(o)) = frame.slots.get(t as usize) {
+                o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
+            }
+        }
+        for c in &frame.calls {
+            if c.is_ctor
+                && let Some(o) = &c.this
+            {
+                o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
+            }
+        }
     }
 
     /// Release the temps a suspended generator frame still holds
@@ -547,6 +660,28 @@ impl Vm {
 
     pub(crate) fn generator_returned(&mut self, f: Frame, v: Zval) {
         if let Some(g) = Self::frame_gen(&f) {
+            // a `yield from` still suspended on this generator keeps the last
+            // yielded value (`zend_generator_update_current` copies it before
+            // the finished generator drops its own)
+            let (value, key, parent) = with_gen(&g, |gd| {
+                (
+                    gd.value.clone(),
+                    gd.key.clone(),
+                    gd.parent.as_ref().and_then(|w| w.upgrade()),
+                )
+            })
+            .unwrap_or((Zval::Null, Zval::Null, None));
+            if let Some(p) = parent {
+                let p = ZObj::from_rc(p);
+                with_gen(&p, |pd| {
+                    if let Some(Delegate::Gen(inner)) = &pd.delegate
+                        && ZObj::ptr_eq(inner, &g)
+                    {
+                        pd.value = value;
+                        pd.key = key;
+                    }
+                });
+            }
             with_gen(&g, |gd| {
                 gd.retval = v;
                 gd.returned = true;

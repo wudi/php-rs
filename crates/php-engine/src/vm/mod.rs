@@ -116,8 +116,12 @@ impl Call {
 /// A write-path segment (FETCH_DIM_W / FETCH_OBJ_W chain).
 #[derive(Clone)]
 pub enum Seg {
-    /// `[key]`, `None` = append
+    /// `[key]`, `None` = append. The key is already evaluated.
     Dim(Option<Zval>),
+    /// `[cv]`. Read at use time, after the container has been observed:
+    /// an undefined-variable handler must not see a container that was
+    /// fetched only after it ran (`zend_fetch_dimension_address_read`).
+    DimCv(u32),
     Obj(Zval),
 }
 

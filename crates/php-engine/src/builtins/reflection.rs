@@ -673,7 +673,17 @@ fn rc_new_instance_impl(vm: &mut Vm, params: Vec<Zval>) -> Zval {
                 );
                 return Zval::Null;
             }
-            let _ = vm.call_method_func(o.clone(), f, params);
+            if vm
+                .frames
+                .last()
+                .and_then(|fr| fr.named_extra.as_ref())
+                .is_some_and(|n| !n.is_empty())
+            {
+                let packed = vm.with_extra_named(&params);
+                let _ = vm.call_method_func_named(o.clone(), f, &packed);
+            } else {
+                let _ = vm.call_method_func(o.clone(), f, params);
+            }
             if vm.exception.is_some() {
                 // `zend_object_store_ctor_failed`: the destructor is skipped
                 o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
@@ -694,15 +704,53 @@ fn rc_new_instance_impl(vm: &mut Vm, params: Vec<Zval>) -> Zval {
     Zval::Obj(o)
 }
 fn rc_new_instance_args(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let rest: Vec<Zval> = match arg(args, 0) {
-        Zval::Arr(a) => a.values().map(|v| v.deref()).collect(),
-        Zval::Null => Vec::new(),
+    let Some(ce) = get_class(&this(vm)) else {
+        return Zval::Null;
+    };
+    let params = match arg(args, 0) {
+        Zval::Arr(a) => a,
+        Zval::Null => return rc_new_instance_impl(vm, Vec::new()),
         _ => {
             vm.arg_error("TypeError", 1, "must be of type array");
             return Zval::Null;
         }
     };
-    rc_new_instance_impl(vm, rest)
+    // string keys are named constructor arguments
+    if params
+        .iter()
+        .any(|(k, _)| matches!(k, crate::array::Key::Str(_)))
+    {
+        let Some(o) = vm.instantiate(&ce) else {
+            return Zval::Null;
+        };
+        if let Some(f) = ce.magic.ctor.clone() {
+            if f.flags & acc::PUBLIC == 0 {
+                vm.throw_error(
+                    "ReflectionException",
+                    format!(
+                        "Access to non-public constructor of class {}",
+                        ce.name.to_string_lossy()
+                    ),
+                );
+                return Zval::Null;
+            }
+            let _ = vm.call_method_func_named(o.clone(), f, &params);
+            if vm.exception.is_some() {
+                o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
+            }
+        } else if !params.is_empty() {
+            vm.throw_error(
+                "ReflectionException",
+                format!(
+                    "Class {} does not have a constructor, so you cannot pass any constructor arguments",
+                    ce.name.to_string_lossy()
+                ),
+            );
+            return Zval::Null;
+        }
+        return Zval::Obj(o);
+    }
+    rc_new_instance_impl(vm, params.values().map(|v| v.deref()).collect())
 }
 fn rc_new_instance_without_constructor(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
@@ -1775,13 +1823,21 @@ fn reflection_method_invoke(vm: &mut Vm, args: &mut [Zval], variadic: bool) -> Z
             return Zval::Null;
         }
     };
+    let mut named_params = None;
     let call_args: Vec<Zval> = if variadic {
         args[1..].to_vec()
     } else {
         match arg(args, 1) {
             // `zend_call_function` receives the array as named_params and
             // copies each element as-is, so references survive
-            Zval::Arr(a) => a.values().cloned().collect(),
+            Zval::Arr(a) => {
+                if a.iter()
+                    .any(|(k, _)| matches!(k, crate::array::Key::Str(_)))
+                {
+                    named_params = Some(a.clone());
+                }
+                a.values().cloned().collect()
+            }
             v => {
                 vm.arg_error(
                     "TypeError",
@@ -1792,9 +1848,45 @@ fn reflection_method_invoke(vm: &mut Vm, args: &mut [Zval], variadic: bool) -> Z
             }
         }
     };
+    if let Some(a) = named_params.as_ref() {
+        if f.is_static() {
+            let mut call = Call::new(f);
+            call.called_scope = data(&this(vm), |d| d.lookup.clone());
+            return vm.invoke_call_named(call, a).unwrap_or(Zval::Null);
+        }
+        let Some(o) = obj else {
+            vm.throw_error(
+                "ReflectionException",
+                format!(
+                    "Trying to invoke non static method {}::{}() without an object",
+                    scope_ce.name.to_string_lossy(),
+                    f.name.to_string_lossy()
+                ),
+            );
+            return Zval::Null;
+        };
+        if !o.ce().instance_of(&scope_ce) {
+            vm.throw_error(
+                "ReflectionException",
+                "Given object is not an instance of the class this method was declared in",
+            );
+            return Zval::Null;
+        }
+        return vm.call_method_func_named(o, f, a).unwrap_or(Zval::Null);
+    }
     if f.is_static() {
         let mut call = Call::new(f);
         call.called_scope = data(&this(vm), |d| d.lookup.clone());
+        if variadic
+            && vm
+                .frames
+                .last()
+                .and_then(|fr| fr.named_extra.as_ref())
+                .is_some_and(|n| !n.is_empty())
+        {
+            let packed = vm.with_extra_named(&call_args);
+            return vm.invoke_call_named(call, &packed).unwrap_or(Zval::Null);
+        }
         return vm.invoke_call(call, call_args).unwrap_or(Zval::Null);
     }
     let Some(o) = obj else {
@@ -1816,6 +1908,18 @@ fn reflection_method_invoke(vm: &mut Vm, args: &mut [Zval], variadic: bool) -> Z
         return Zval::Null;
     }
     // a closure's `__invoke` trampoline runs the closure bound as `$this`
+    if variadic
+        && vm
+            .frames
+            .last()
+            .and_then(|fr| fr.named_extra.as_ref())
+            .is_some_and(|n| !n.is_empty())
+    {
+        let packed = vm.with_extra_named(&call_args);
+        return vm
+            .call_method_func_named(o, f, &packed)
+            .unwrap_or(Zval::Null);
+    }
     vm.call_method_func(o, f, call_args).unwrap_or(Zval::Null)
 }
 fn rm_get_closure(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -1968,23 +2072,63 @@ fn rf_invoke(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     match obj {
         // `get_closure` supplies the bound `$this`/scope, not the Closure object
         Some(c) => match vm.closure_call(&c) {
-            Some(call) => vm.invoke_call(call, args.to_vec()).unwrap_or(Zval::Null),
+            Some(call) => {
+                if vm
+                    .frames
+                    .last()
+                    .and_then(|fr| fr.named_extra.as_ref())
+                    .is_some_and(|n| !n.is_empty())
+                {
+                    let packed = vm.with_extra_named(args);
+                    vm.invoke_call_named(call, &packed).unwrap_or(Zval::Null)
+                } else {
+                    vm.invoke_call(call, args.to_vec()).unwrap_or(Zval::Null)
+                }
+            }
             None => Zval::Null,
         },
-        None => vm
-            .invoke_call(Call::new(f), args.to_vec())
-            .unwrap_or(Zval::Null),
+        None => {
+            if vm
+                .frames
+                .last()
+                .and_then(|fr| fr.named_extra.as_ref())
+                .is_some_and(|n| !n.is_empty())
+            {
+                let packed = vm.with_extra_named(args);
+                vm.invoke_call_named(Call::new(f), &packed)
+                    .unwrap_or(Zval::Null)
+            } else {
+                vm.invoke_call(Call::new(f), args.to_vec())
+                    .unwrap_or(Zval::Null)
+            }
+        }
     }
 }
 fn rf_invoke_args(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let rest: Vec<Zval> = match arg(args, 0) {
+    let a = match arg(args, 0) {
         // `zend_call_function` copies each element as-is, so references survive
-        Zval::Arr(a) => a.values().cloned().collect(),
+        Zval::Arr(a) => a,
         _ => {
             vm.arg_error("TypeError", 1, "must be of type array");
             return Zval::Null;
         }
     };
+    if a.iter()
+        .any(|(k, _)| matches!(k, crate::array::Key::Str(_)))
+    {
+        let Some(f) = get_func(&this(vm)) else {
+            return Zval::Null;
+        };
+        let obj = data(&this(vm), |d| d.obj.clone());
+        return match obj {
+            Some(c) => match vm.closure_call(&c) {
+                Some(call) => vm.invoke_call_named(call, &a).unwrap_or(Zval::Null),
+                None => Zval::Null,
+            },
+            None => vm.invoke_call_named(Call::new(f), &a).unwrap_or(Zval::Null),
+        };
+    }
+    let rest: Vec<Zval> = a.values().cloned().collect();
     rf_invoke(vm, &mut rest.into_iter().collect::<Vec<_>>())
 }
 fn rf_get_closure(vm: &mut Vm, _: &mut [Zval]) -> Zval {
@@ -3658,7 +3802,7 @@ fn cexpr_text_consts(
             if prio > 100 { format!("({s})") } else { s }
         }
         CExpr::Coalesce(a, b) => bin(" ?? ", 110, 111, 110, a, b, vm),
-        CExpr::Array(items) => {
+        CExpr::Array(items, _) => {
             let mut parts = Vec::new();
             for it in items {
                 if it.unpack {
@@ -3865,7 +4009,7 @@ pub(crate) fn fold_cexpr_scoped(
                 Some(x)
             }
         }
-        CExpr::Array(items) => {
+        CExpr::Array(items, _) => {
             let mut arr = ZArray::new();
             for it in items {
                 if it.unpack {
@@ -6965,6 +7109,13 @@ fn attribute_object_ex(
                         while vals.len() <= i {
                             vals.push(Zval::Undef);
                         }
+                        if !vals[i].is_undef() {
+                            vm.plain_error(format!(
+                                "Named parameter ${} overwrites previous argument",
+                                s.to_string_lossy()
+                            ));
+                            return None;
+                        }
                         vals[i] = v.deref();
                     }
                     None => {
@@ -6972,10 +7123,25 @@ fn attribute_object_ex(
                     }
                 },
                 Key::Int(i) => {
-                    while vals.len() < *i as usize {
+                    let i = *i as usize;
+                    while vals.len() < i {
                         vals.push(Zval::Undef);
                     }
-                    vals.push(v.deref());
+                    if vals.len() == i {
+                        vals.push(v.deref());
+                    } else if !vals[i].is_undef() {
+                        let pname = f
+                            .params
+                            .get(i)
+                            .map(|p| p.name.to_string_lossy())
+                            .unwrap_or_default();
+                        vm.plain_error(format!(
+                            "Named parameter ${pname} overwrites previous argument"
+                        ));
+                        return None;
+                    } else {
+                        vals[i] = v.deref();
+                    }
                 }
             }
         }

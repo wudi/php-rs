@@ -2162,9 +2162,8 @@ fn expr_node(ctx: &Ctx, n: &PNode) -> Expr {
                 expr(ExprKind::Yield(Some(boxed(v)), Some(boxed(k))), line)
             }
             (t, 2) if is_yield_from(t) => {
-                // the YIELD_FROM opcode takes `CG(zend_lineno)` after the
-                // operand is compiled, i.e. the operand's last line
-                let line = ctx.end_line_of(&c[1]);
+                // the opcode line is whatever compiling the operand leaves in
+                // the compiler (`CG(zend_lineno)`), not this span
                 expr(ExprKind::YieldFrom(boxed(expr_node(ctx, &c[1]))), line)
             }
             (b"throw", 2) => expr(ExprKind::Throw(boxed(expr_node(ctx, &c[1]))), line),
@@ -2504,8 +2503,9 @@ fn new_expr(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
     let c = children(n);
     match ridx(n) {
         zend_y::R_NEW_NON_DEREFERENCEABLE => {
-            // T_NEW class_name_reference
+            // T_NEW class_name_reference. ZEND_AST_NEW takes the class's line.
             let class = class_name_reference(ctx, &c[1]);
+            let line = class.line;
             expr(ExprKind::New(boxed(class), Vec::new()), line)
         }
         _ => {
@@ -2519,9 +2519,11 @@ fn new_expr(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
                 decl.attrs = attributes(ctx, &c[i]);
                 return expr(ExprKind::NewAnon(Box::new(decl), args), line);
             }
-            // T_NEW class_name_reference argument_list
+            // T_NEW class_name_reference argument_list.
+            // ZEND_AST_NEW's line is the class name, not `new`.
             let class = class_name_reference(ctx, &c[i]);
             let args = argument_list(ctx, &c[i + 1]);
+            let line = class.line;
             expr(ExprKind::New(boxed(class), args), line)
         }
     }
@@ -3140,8 +3142,9 @@ fn callable_variable(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
                 let nullsafe = ctx.is_kw(&c[1], "?->");
                 let name = property_name(ctx, &c[2]);
                 let args = argument_list_node(ctx, &c[3]);
-                // `->` binds to its own line, not the object's
-                let line = ctx.line_of(&c[1]);
+                // DO_FCALL's line is the method name, not `->`
+                // (zend_compile_method_call: zend_ast_get_lineno(method_ast))
+                let line = ctx.line_of(&c[2]);
                 match (nullsafe, args) {
                     (false, None) => expr(ExprKind::MethodCall(boxed(base), name, None), line),
                     (true, None) => {
@@ -3193,10 +3196,15 @@ fn function_call(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
             fully_dereferenceable(ctx, &children(&c[0])[0], line)
         };
         let member = member_name(ctx, &c[2]);
+        // same as a method call: the member name's line, not the class
+        let line = ctx.line_of(&c[2]);
         return expr(ExprKind::StaticCall(boxed(class), member, args), line);
     }
-    // callable_expr argument_list
+    // callable_expr argument_list. The call line is CG(zend_lineno) once
+    // `(` is the lookahead, i.e. the line of the argument list
+    // (zend_language_parser.y callable_expr argument_list).
     let callee = callable_expr(ctx, &c[0], line);
+    let line = ctx.line_of(al);
     make_call(callee, args, line)
 }
 

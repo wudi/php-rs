@@ -178,6 +178,19 @@ impl Drop for ZRef {
 }
 
 impl ZRef {
+    /// Release a handle that exists only because a read cloned the reference.
+    /// PHP does not incref it, so this must not mark a possible GC root.
+    pub fn drop_borrow(self) {
+        let md = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `md` is not dropped, so this is the only copy of its Rc.
+        let rc = unsafe { std::ptr::read(&md.0) };
+        if Rc::strong_count(&rc) == 1 {
+            drop(ZRef(rc));
+        } else {
+            drop(rc);
+        }
+    }
+
     pub fn new(v: Zval) -> ZRef {
         ZRef(Rc::new(Reference {
             val: RefCell::new(v),

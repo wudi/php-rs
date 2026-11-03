@@ -111,6 +111,22 @@ impl Clone for ZObj {
     }
 }
 
+impl ZObj {
+    /// Release a handle that exists only because a read cloned the CV.
+    /// PHP does not incref an object to read it, so this must not mark a
+    /// possible GC root the way a real `unset` does.
+    pub fn drop_borrow(self) {
+        let md = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `md` is not dropped, so this is the only copy of its Rc.
+        let rc = unsafe { std::ptr::read(&md.0) };
+        if Rc::strong_count(&rc) == 1 {
+            drop(ZObj(rc));
+        } else {
+            drop(rc);
+        }
+    }
+}
+
 impl Drop for ZObj {
     fn drop(&mut self) {
         if Rc::strong_count(&self.0) == 1

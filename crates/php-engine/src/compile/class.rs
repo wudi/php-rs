@@ -2498,12 +2498,13 @@ impl<'e> Compiler<'e> {
         }
 
         let lc = name.to_ascii_lowercase().to_vec();
-        // early binding (zend_compile_class_decl, toplevel): only when no
-        // preceding runtime opcodes exist in the main op_array. A class after
-        // `spl_autoload_register()` / `class_alias()` must run as
-        // `DECLARE_CLASS` so delayed variance can see the loaders/aliases.
+        // `zend_compile_class_decl`: a toplevel class with no interfaces or
+        // traits is linked at compile time when it has no parent, or its
+        // parent is already linked. Preceding opcodes do not matter — a
+        // parentless class is in the class table before the file runs.
+        // A missing parent stays `DECLARE_CLASS` so a preceding
+        // `spl_autoload_register()` / `class_alias()` still runs first.
         let can_early_bind = toplevel
-            && self.cur().ops.is_empty()
             && interfaces.is_empty()
             && traits.is_empty()
             && c.kind != ClassKind::Enum

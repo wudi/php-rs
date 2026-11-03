@@ -14,7 +14,7 @@ use std::rc::{Rc, Weak};
 use crate::array::ZArray;
 use crate::object::{Extra, ZObj, ZObject, oflags};
 use crate::vm::Vm;
-use crate::zval::{Reference, Zval};
+use crate::zval::{Reference, ZRef, Zval};
 
 pub const THRESHOLD_DEFAULT: usize = 10001;
 const THRESHOLD_STEP: usize = 10000;
@@ -53,6 +53,9 @@ thread_local! {
     /// traversing / freeing: refcount changes are not new roots
     static COLLECTING: Cell<bool> = const { Cell::new(false) };
     static PENDING: Cell<bool> = const { Cell::new(false) };
+    /// Roots that hit `gc_possible_root_when_full`: held (ADDREF) until the
+    /// collection they triggered has finished, then inserted if still live.
+    static OVERFLOW: RefCell<Vec<Overflow>> = const { RefCell::new(Vec::new()) };
     static STATS: RefCell<GcStats> = RefCell::new(GcStats::default());
     /// `GC_G(activated_at)`: `gc_reset()`'s timestamp
     static ACTIVATED_AT: Cell<u64> = const { Cell::new(0) };
@@ -81,23 +84,44 @@ impl Root {
     }
 }
 
+/// A root deferred by `gc_possible_root_when_full`. The handle is the ADDREF
+/// that keeps it alive across the collection.
+enum Overflow {
+    Obj(ZObj),
+    Ref(ZRef),
+}
+
+/// The next root would be the one past the threshold (`first_unused >= gc_threshold`).
+fn buffer_full() -> bool {
+    let n = ROOTS.with(|r| r.borrow().len());
+    let t = THRESHOLD.with(|t| t.get());
+    t > 0 && n >= t - 1
+}
+
 /// Append `r` and return its 1-based index (`0` means "not buffered").
 fn push_root(r: Root) -> u32 {
-    let n = ROOTS.with(|v| {
+    ROOTS.with(|v| {
         let mut v = v.borrow_mut();
         v.push(r);
-        v.len()
-    });
-    if n >= THRESHOLD.with(|t| t.get()) && ENABLED.with(|e| e.get()) {
-        PENDING.with(|p| p.set(true));
-        crate::object::request_safepoint();
-    }
-    n as u32
+        v.len() as u32
+    })
+}
+
+fn defer_overflow(item: Overflow) {
+    OVERFLOW.with(|q| q.borrow_mut().push(item));
+    PENDING.with(|p| p.set(true));
+    crate::object::request_safepoint();
 }
 
 /// `gc_check_possible_root` for an object whose refcount was decremented.
 pub fn possible_root(o: &Rc<ZObject>) {
     if o.gc_idx.get() != 0 || COLLECTING.with(|a| a.get()) {
+        return;
+    }
+    // `gc_possible_root_when_full`: collect before this root is inserted, and
+    // keep an extra reference so the collection cannot free it.
+    if !ACTIVE.with(|a| a.get()) && ENABLED.with(|e| e.get()) && buffer_full() {
+        defer_overflow(Overflow::Obj(ZObj::from_rc(o.clone())));
         return;
     }
     let idx = push_root(Root::Obj(Rc::as_ptr(o)));
@@ -113,8 +137,38 @@ pub fn possible_ref_root(r: &Rc<Reference>) {
     if !matches!(&*r.val.borrow(), Zval::Arr(_) | Zval::Obj(_) | Zval::Ref(_)) {
         return;
     }
+    if !ACTIVE.with(|a| a.get()) && ENABLED.with(|e| e.get()) && buffer_full() {
+        defer_overflow(Overflow::Ref(ZRef(r.clone())));
+        return;
+    }
     let idx = push_root(Root::Ref(Rc::as_ptr(r)));
     r.gc_idx.set(idx);
+}
+
+/// After the collection a full buffer triggered, insert roots that survived
+/// and were not already buffered by a destructor (`GC_INFO` still clear).
+fn drain_overflow() {
+    let items = OVERFLOW.with(|q| std::mem::take(&mut *q.borrow_mut()));
+    for item in items {
+        match item {
+            Overflow::Obj(o) => {
+                if o.rc().gc_idx.get() == 0 && Rc::strong_count(o.rc()) > 1 {
+                    let idx = push_root(Root::Obj(o.as_ptr()));
+                    o.rc().gc_idx.set(idx);
+                }
+                // release the ADDREF. Already buffered, so this does not
+                // re-enter the full-buffer path.
+                drop(o);
+            }
+            Overflow::Ref(r) => {
+                if r.0.gc_idx.get() == 0 && Rc::strong_count(&r.0) > 1 {
+                    let idx = push_root(Root::Ref(Rc::as_ptr(&r.0)));
+                    r.0.gc_idx.set(idx);
+                }
+                drop(r);
+            }
+        }
+    }
 }
 
 /// `GC_REMOVE_FROM_BUFFER`: the owner is being freed, so its slot goes too.
@@ -172,6 +226,7 @@ pub fn reset() {
     ACTIVE.with(|a| a.set(false));
     COLLECTING.with(|a| a.set(false));
     PENDING.with(|p| p.set(false));
+    OVERFLOW.with(|q| q.borrow_mut().clear());
     STATS.with(|s| *s.borrow_mut() = GcStats::default());
     ACTIVATED_AT.with(|a| a.set(hrtime()));
 }
@@ -349,6 +404,9 @@ fn children(k: Key) -> Vec<Key> {
                     Extra::Generator(g) => {
                         if let Some(f) = &g.frame {
                             frame_children(f, &mut out);
+                        }
+                        if let Some(c) = &g.closure {
+                            out.push(Key::Obj(c.as_ptr()));
                         }
                         for v in [&g.value, &g.key, &g.retval] {
                             zval_key(v, &mut out);
@@ -576,6 +634,7 @@ impl Vm {
             // `gc_possible_root_when_full` -> `gc_adjust_threshold`: only an
             // automatic collection resizes the buffer and threshold
             adjust_threshold(count);
+            drain_overflow();
         }
     }
 
@@ -599,7 +658,6 @@ impl Vm {
                     carry = next;
                     continue;
                 }
-                // not rerun again: the zombies are released normally
                 drop(next);
             }
             break;
@@ -772,7 +830,21 @@ impl Vm {
                 ACTIVE.with(|a| a.set(false));
                 return (0, None);
             }
-            zombies = Some(next);
+            // PHP's GC_DELREF does not free: a count of 0 stays buffered for
+            // the rerun. Rc cannot represent that, so a last handle is kept.
+            // Anything still held elsewhere is released now — `possible_root`
+            // records a surviving cycle, and freeing the other garbage can
+            // drop a generator whose only real ref was that garbage
+            // (bug #76427).
+            let mut keep = Vec::new();
+            for o in next {
+                if Rc::strong_count(o.rc()) == 1 {
+                    keep.push(o);
+                } else {
+                    drop(o);
+                }
+            }
+            zombies = Some(keep);
             COLLECTING.with(|a| a.set(true));
         }
         // a WeakMap entry dies with its key

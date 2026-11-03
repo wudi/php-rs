@@ -303,7 +303,7 @@ impl<'e> Compiler<'e> {
                         unpack: it.unpack,
                     });
                 }
-                CExpr::Array(out)
+                CExpr::Array(out, line)
             }
             ExprKind::Dim(a, Some(i)) => {
                 CExpr::Dim(b(self.cexpr(a, allow_new)?), b(self.cexpr(i, allow_new)?))

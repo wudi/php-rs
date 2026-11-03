@@ -155,15 +155,37 @@ fn validate_reason(vm: &mut Vm, cb: &Zval, _argno: usize) -> Option<String> {
             // `zend_fcall_info_init` validates the class member first
             let (obj_ce, ce) = match t.deref() {
                 Zval::Obj(o) => (Some(o.ce().clone()), o.ce().clone()),
-                Zval::Str(cn) => match vm.callable_class_ex(&cn, false) {
-                    Some(c) => (None, c),
-                    None => {
-                        return Some(callable_class_reason(
-                            vm.scope_of(vm.caller_frame_idx()).as_ref(),
-                            &cn,
-                        ));
+                Zval::Str(cn) => {
+                    // ZPP's is_callable already autoloaded. A second lookup
+                    // must not (zend_fcall_info_init reuses that error),
+                    // except self/parent/static, whose deprecation is reported
+                    // on this pass because the check suppressed it.
+                    let relative = matches!(
+                        cn.as_bytes().to_ascii_lowercase().as_slice(),
+                        b"self" | b"parent" | b"static"
+                    );
+                    if relative {
+                        match vm.callable_class_ex(&cn, false) {
+                            Some(c) => (None, c),
+                            None => {
+                                return Some(callable_class_reason(
+                                    vm.scope_of(vm.caller_frame_idx()).as_ref(),
+                                    &cn,
+                                ));
+                            }
+                        }
+                    } else {
+                        match vm.find_class_noload(cn.as_bytes()) {
+                            Some(c) => (None, c),
+                            None => {
+                                return Some(callable_class_reason(
+                                    vm.scope_of(vm.caller_frame_idx()).as_ref(),
+                                    &cn,
+                                ));
+                            }
+                        }
                     }
-                },
+                }
                 _ => unreachable!(),
             };
             // `["Class", "Parent::method"]`: the member names its own class,
@@ -307,6 +329,16 @@ fn call_user_func(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     vm.nodiscard_at_init_call(&call, vm.frames.last().map(|f| f.flags));
     if vm.exception.is_some() {
         return Zval::Null;
+    }
+    // `Z_PARAM_VARIADIC_WITH_NAMED`: unknown names are forwarded
+    if vm
+        .frames
+        .last()
+        .and_then(|f| f.named_extra.as_ref())
+        .is_some_and(|n| !n.is_empty())
+    {
+        let packed = vm.with_extra_named(&args[1..]);
+        return vm.invoke_call_named(call, &packed).unwrap_or(Zval::Null);
     }
     // `invoke_call` wraps by-ref parameters and warns
     vm.invoke_call(call, rest).unwrap_or(Zval::Null)
@@ -719,6 +751,15 @@ fn closure_call(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(call) = vm.callable_to_call(fi, &Zval::Obj(tmp), false) else {
         return Zval::Null;
     };
+    if vm
+        .frames
+        .last()
+        .and_then(|f| f.named_extra.as_ref())
+        .is_some_and(|n| !n.is_empty())
+    {
+        let packed = vm.with_extra_named(&rest);
+        return vm.invoke_call_named(call, &packed).unwrap_or(Zval::Null);
+    }
     vm.invoke_call(call, rest).unwrap_or(Zval::Null)
 }
 
@@ -763,6 +804,17 @@ pub(crate) fn closure_invoke(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(call) = vm.callable_to_call(fi, &Zval::Obj(c), false) else {
         return Zval::Null;
     };
+    // `Z_PARAM_VARIADIC_WITH_NAMED` on the trampoline: forward names into the
+    // closure, whose own variadic collects them
+    if vm
+        .frames
+        .last()
+        .and_then(|f| f.named_extra.as_ref())
+        .is_some_and(|n| !n.is_empty())
+    {
+        let packed = vm.with_extra_named(args);
+        return vm.invoke_call_named(call, &packed).unwrap_or(Zval::Null);
+    }
     vm.invoke_call(call, args.to_vec()).unwrap_or(Zval::Null)
 }
 
@@ -859,7 +911,8 @@ fn gen_debug_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 fn gen_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let g = gen_this(vm);
     vm.gen_ensure_initialized(&g);
-    if Vm::gen_state(&g) == GenState::Finished {
+    vm.gen_refresh_current(&g);
+    if Vm::gen_state(&g) == GenState::Finished || vm.exception.is_some() {
         return Zval::Null;
     }
     Vm::gen_current(&g).0.deref()
@@ -868,7 +921,8 @@ fn gen_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 fn gen_key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let g = gen_this(vm);
     vm.gen_ensure_initialized(&g);
-    if Vm::gen_state(&g) == GenState::Finished {
+    vm.gen_refresh_current(&g);
+    if Vm::gen_state(&g) == GenState::Finished || vm.exception.is_some() {
         return Zval::Null;
     }
     Vm::gen_current(&g).1
@@ -883,7 +937,10 @@ fn gen_next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 fn gen_valid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let g = gen_this(vm);
     vm.gen_ensure_initialized(&g);
-    Zval::Bool(Vm::gen_state(&g) != GenState::Finished)
+    // valid() calls zend_generator_get_current, which resumes an aborted
+    // yield-from before checking the generator is still suspended
+    vm.gen_refresh_current(&g);
+    Zval::Bool(vm.exception.is_none() && Vm::gen_state(&g) != GenState::Finished)
 }
 
 fn gen_rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
@@ -925,8 +982,18 @@ fn gen_throw(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.throw(ex);
         return Zval::Null;
     }
+    // `Generator::throw` injects into the leaf, then resumes the generator
+    // the call was made on (zend_generators.c:1058)
+    let root = Vm::gen_innermost(&g);
+    if Vm::gen_state(&root) == GenState::Running {
+        vm.plain_error("Cannot resume an already running generator");
+        return Zval::Null;
+    }
+    if let Extra::Generator(gd) = &mut *root.extra.borrow_mut() {
+        gd.pending_throw = Some(ex);
+    }
     Vm::gen_set_advanced(&g);
-    vm.gen_resume(&g, None, Some(ex));
+    vm.gen_resume(&g, None, None);
     if Vm::gen_state(&g) == GenState::Finished {
         return Zval::Null;
     }

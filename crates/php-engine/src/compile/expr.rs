@@ -521,7 +521,9 @@ impl<'e> Compiler<'e> {
                     );
                 }
                 let v = self.compile_expr(a)?;
-                self.line = line;
+                // `zend_emit_op` stores `CG(zend_lineno)` as it stands after
+                // the operand, not the `yield from` keyword. A multi-line
+                // `new class` leaves the line of `new`.
                 Ok(self.emit_tmp(Opcode::YieldFrom, v, Operand::Unused))
             }
             ExprKind::Match(subject, arms) => self.compile_match(subject, arms, line),

@@ -200,7 +200,11 @@ impl Vm {
                         self.lookup_class_or_error(&cname);
                         return None;
                     };
-                    return self.static_call_for(fi, &ce, mname, None);
+                    let mut c = self.static_call_for(fi, &ce, mname, None)?;
+                    // self/parent/static callables keep the caller's late
+                    // static scope (`zend_is_callable_check_class`)
+                    self.forward_relative_scope(fi, &cname, &ce, &mut c);
+                    return Some(c);
                 }
                 match self.find_function(s) {
                     Some(f) => {
@@ -284,7 +288,9 @@ impl Vm {
                             );
                             return self.static_call_for(fi, &parent, &mname[p + 2..], None);
                         }
-                        self.static_call_for(fi, &ce, &mname, None)
+                        let mut c = self.static_call_for(fi, &ce, &mname, None)?;
+                        self.forward_relative_scope(fi, &cname, &ce, &mut c);
+                        Some(c)
                     }
                     _ => {
                         self.plain_error("First array member is not a valid class name or object");
@@ -423,7 +429,7 @@ impl Vm {
             Some(f) => {
                 // visibility
                 let lookup = if f.flags & (acc::PRIVATE | acc::PROTECTED) != 0 {
-                    self.find_method(ce, name, scope.as_ref())
+                    self.find_method_ex(ce, name, scope.as_ref(), true)
                 } else if f.is_abstract() {
                     MethodLookup::Abstract(f.clone())
                 } else {
@@ -716,9 +722,13 @@ impl Vm {
         let Some(o) = self.instantiate(&ce) else {
             return;
         };
-        self.set(fi, op.result, Zval::Obj(o.clone()));
+        // A constructor's `$this` is a second handle, and dropping it roots
+        // the object (PHP does the same). With no constructor the result is
+        // the only handle: cloning and then dropping this one would root an
+        // object PHP leaves unrooted (`bug70805` fills the buffer two early).
         match ce.magic.ctor.clone() {
             None => {
+                self.set(fi, op.result, Zval::Obj(o));
                 // `zend_pass_function`: no constructor still evaluates the
                 // arguments. Zero arguments skip straight past DO_FCALL.
                 let next_is_call = self.frames[fi].oa.as_ref().is_some_and(|oa| {
@@ -733,6 +743,7 @@ impl Vm {
                 }
             }
             Some(ctor) => {
+                self.set(fi, op.result, Zval::Obj(o.clone()));
                 if ctor.flags & (acc::PRIVATE | acc::PROTECTED) != 0 {
                     let scope = self.scope_of(fi);
                     let ok = if ctor.flags & acc::PRIVATE != 0 {
@@ -821,14 +832,19 @@ impl Vm {
                 let v = self.rd(fi, op.op1);
                 let prefer = pidx.is_some_and(|i| func.arg_prefer_ref(i));
                 if by_ref && op.ext & SEND_USER != 0 {
-                    // ZEND_SEND_USER: warn and wrap the value
-                    self.warn(format!(
-                        "{}(): Argument #{}{} must be passed by reference, value given",
-                        super::errors::func_display_name(&func),
-                        argno,
-                        param_suffix(&func, argno)
-                    ));
-                    self.push_arg(fi, named, pidx, Zval::Ref(ZRef::new(v)));
+                    // ZEND_SEND_USER: a real by-ref parameter warns and is
+                    // wrapped. @prefer-ref (`array_multisort`) takes the value.
+                    if !pidx.is_some_and(|i| func.arg_prefer_ref(i)) {
+                        self.warn(format!(
+                            "{}(): Argument #{}{} must be passed by reference, value given",
+                            super::errors::func_display_name(&func),
+                            argno,
+                            param_suffix(&func, argno)
+                        ));
+                        self.push_arg(fi, named, pidx, Zval::Ref(ZRef::new(v)));
+                        return;
+                    }
+                    self.push_arg(fi, named, pidx, v);
                     return;
                 }
                 if by_ref && !prefer && op.ext & SEND_VAL_EX != 0 {
@@ -932,13 +948,12 @@ impl Vm {
                     }
                     None => {
                         let call = self.frames[fi].calls.last_mut().unwrap();
-                        // `zend_get_arg_offset_by_name`: the variadic
-                        // fallback only applies when the function does not
-                        // carry userland arginfo, and this check happens at
-                        // the SEND, before any ZPP arity error
-                        let ok = call.magic_name.is_some()
-                            || (call.func.is_variadic()
-                                && call.func.flags & acc::USER_ARG_INFO == 0);
+                        // `zend_get_arg_offset_by_name`: every variadic
+                        // function collects an unknown name (the
+                        // USER_ARG_INFO test there only skips the cache).
+                        // ZPP later rejects names an internal variadic does
+                        // not forward.
+                        let ok = call.magic_name.is_some() || call.func.is_variadic();
                         if !ok {
                             let m = format!("Unknown named parameter ${}", n.to_string_lossy());
                             self.plain_error(m);
@@ -998,6 +1013,15 @@ impl Vm {
                 super::Seg::Dim(None) => {
                     self.plain_error("Cannot use [] for reading");
                     return Zval::Null;
+                }
+                super::Seg::DimCv(i) => {
+                    // container `cur` is already a copy; the undefined-offset
+                    // warning runs against that copy, not the live variable
+                    let k = self.rd(fi, Operand::Cv(i));
+                    if self.exception.is_some() {
+                        return Zval::Null;
+                    }
+                    self.fetch_dim_read(&cur, &k, false)
                 }
                 super::Seg::Obj(n) => {
                     let Some(name) = self.to_zstr(&n) else {
@@ -1080,9 +1104,102 @@ impl Vm {
         }
     }
 
+    /// Unpack a CV array, turning by-ref arguments into references to the
+    /// elements (`SEPARATE_ARRAY` + `ZVAL_MAKE_REF`). Returns false when the
+    /// slot is not an array so the caller uses the ordinary read.
+    fn unpack_cv_array(&mut self, fi: usize, slot: u32) -> bool {
+        let keys: Vec<Key> = {
+            let z = &self.frames[fi].slots[slot as usize];
+            let arr = match z {
+                Zval::Arr(a) => a.clone(),
+                Zval::Ref(r) => match r.get() {
+                    Zval::Arr(a) => a,
+                    _ => return false,
+                },
+                _ => return false,
+            };
+            arr.iter().map(|(k, _)| k.clone()).collect()
+        };
+        let Some(call) = self.frames[fi].calls.last() else {
+            return true;
+        };
+        let func = call.func.clone();
+        let magic = call.magic_name.is_some();
+        let mut next_pos = call.args.len();
+        let mut seen_named = call.has_named;
+        let mut prepared = Vec::new();
+        for idx in 0..keys.len() {
+            let name = match &keys[idx] {
+                Key::Int(_) => None,
+                Key::Str(s) => Some(s.clone()),
+            };
+            if name.is_none() && seen_named {
+                self.plain_error(
+                    "Cannot use positional argument after named argument during unpacking",
+                );
+                return true;
+            }
+            let pidx = match &name {
+                Some(n) => Self::param_index(&func, n),
+                None => Some(next_pos),
+            };
+            let by_ref = !magic && pidx.is_some_and(|i| func.arg_by_ref(i));
+            let v = self.cv_unpack_value(fi, slot, idx, by_ref);
+            if name.is_some() {
+                seen_named = true;
+            } else {
+                next_pos += 1;
+            }
+            prepared.push((name, pidx, v));
+        }
+        for (name, pidx, v) in prepared {
+            self.push_arg(fi, name, pidx, v);
+            if self.exception.is_some() {
+                return true;
+            }
+        }
+        true
+    }
+
+    fn cv_unpack_value(&mut self, fi: usize, slot: u32, idx: usize, by_ref: bool) -> Zval {
+        let z = &mut self.frames[fi].slots[slot as usize];
+        if let Zval::Ref(r) = z {
+            let mut inner = r.borrow_mut();
+            if let Zval::Arr(a) = &mut *inner {
+                if by_ref {
+                    let a = Rc::make_mut(a);
+                    return Zval::Ref(super::make_ref(a.entry_at_pos_mut(idx)));
+                }
+                return a
+                    .entry_at(idx)
+                    .map(|(_, v)| v.deref())
+                    .unwrap_or(Zval::Null);
+            }
+        }
+        if let Zval::Arr(a) = z {
+            if by_ref {
+                let a = Rc::make_mut(a);
+                return Zval::Ref(super::make_ref(a.entry_at_pos_mut(idx)));
+            }
+            return a
+                .entry_at(idx)
+                .map(|(_, v)| v.deref())
+                .unwrap_or(Zval::Null);
+        }
+        Zval::Null
+    }
+
     pub(crate) fn op_send_unpack(&mut self, fi: usize, op: &Op) {
+        // a CV array passed to a by-ref parameter is separated and the
+        // element itself becomes the reference (`ZVAL_MAKE_REF`)
+        if let Operand::Cv(slot) = op.op1
+            && self.unpack_cv_array(fi, slot)
+        {
+            return;
+        }
         let v = self.rd(fi, op.op1);
         let mut items: Vec<(Option<ZStr>, Zval)> = Vec::new();
+        let mut from_traversable = false;
         match &v {
             Zval::Arr(a) => {
                 for (k, v) in a.iter() {
@@ -1093,6 +1210,7 @@ impl Vm {
                 }
             }
             Zval::Obj(o) if o.ce().is_subclass_of_name(b"traversable") => {
+                from_traversable = true;
                 let o = o.clone();
                 let mut bad = false;
                 self.iterate_object(&o, &mut |vm, k, v| {
@@ -1137,6 +1255,15 @@ impl Vm {
                 None => Some(call.args.len()),
             };
             let by_ref = call.magic_name.is_none() && pidx.is_some_and(|i| func.arg_by_ref(i));
+            // a Traversable cannot alias its current value; a real by-ref
+            // parameter warns and receives a fresh reference
+            if from_traversable && by_ref && pidx.is_some_and(|i| !func.arg_prefer_ref(i)) {
+                let n = pidx.map(|i| i + 1).unwrap_or(1);
+                self.warn(format!(
+                    "Cannot pass by-reference argument {n} of {}() by unpacking a Traversable, passing by-value instead",
+                    super::errors::func_display_name(&func)
+                ));
+            }
             let v = if by_ref { Zval::Ref(ZRef::new(v)) } else { v };
             self.push_arg(fi, name, pidx, v);
             if self.exception.is_some() {
@@ -1285,7 +1412,14 @@ impl Vm {
             }
             FuncBody::Builtin(h) => {
                 let h = *h;
-                let strict = self.frame_strict(fi);
+                // strictness is the immediate caller's `declare(strict_types)`.
+                // An internal caller (`call_user_func`) has none, so the inner
+                // call is weak even when user code above it is strict.
+                let strict = self
+                    .frames
+                    .get(fi)
+                    .and_then(|f| f.oa.as_ref())
+                    .is_some_and(|o| o.strict_types);
                 let args = std::mem::take(&mut call.args);
                 let mut f = Frame::new(func.clone(), None);
                 f.flags |= fflags::INTERNAL;
@@ -1322,7 +1456,9 @@ impl Vm {
                 // ZPP runs inside the internal frame, so argument errors show it in traces.
                 // Coerce in place: a trace only reads the args after ZPP fails,
                 // and that path has already replaced them with the coerced ones.
-                let named = self.frames[idx].named_extra.take();
+                // leave `named_extra` on the frame: an argument error's trace
+                // is built inside ZPP and must still see those names
+                let named = self.frames[idx].named_extra.clone();
                 // a deprecation php-src raises above its ZPP (IntlCalendar::set
                 // past 2 args) must come before the arity/type errors
                 crate::builtins::pre_zpp_deprecation(self, &func, self.frames[idx].args.len());
@@ -1334,7 +1470,6 @@ impl Vm {
                     return None;
                 }
                 let ok = self.prepare_builtin_args(&func, idx, named.as_deref(), strict);
-                self.frames[idx].named_extra = named;
                 if !ok {
                     self.frames.pop();
                     return None;
@@ -1567,6 +1702,24 @@ impl Vm {
         }
     }
 
+    /// `Z_PARAM_VARIADIC_WITH_NAMED`: these builtins forward unknown names.
+    fn consumes_extra_named(func: &Func) -> bool {
+        let n = func.name.as_bytes();
+        if func.scope.is_none() && n.eq_ignore_ascii_case(b"call_user_func") {
+            return true;
+        }
+        let Some(scope) = func.scope else {
+            return false;
+        };
+        let ce = crate::class::class_by_id(scope);
+        let lc = ce.lcname.as_bytes();
+        (lc == b"closure"
+            && (n.eq_ignore_ascii_case(b"call") || n.eq_ignore_ascii_case(b"__invoke")))
+            || (lc == b"reflectionfunction" && n.eq_ignore_ascii_case(b"invoke"))
+            || (lc == b"reflectionmethod" && n.eq_ignore_ascii_case(b"invoke"))
+            || (lc == b"reflectionclass" && n.eq_ignore_ascii_case(b"newinstance"))
+    }
+
     /// ZPP for builtins: argument count, named-arg defaults, type coercion.
     /// Coerces the args of frame `idx` in place (no per-call clone).
     fn prepare_builtin_args(
@@ -1708,10 +1861,13 @@ impl Vm {
                 }
             }
         }
-        // ZPP's variadic parser rejects a name nobody declares:
-        // "%s() does not accept unknown named parameters" (zend_API.c)
+        // `Z_PARAM_VARIADIC` rejects a name nobody declares
+        // (`zend_unexpected_extra_named_error`). `Z_PARAM_VARIADIC_WITH_NAMED`
+        // (call_user_func, Closure::call, Reflection invoke/newInstance)
+        // collects those names and forwards them.
         if let Some(named) = named
             && !named.is_empty()
+            && !Self::consumes_extra_named(func)
         {
             for (k, _) in named.iter() {
                 let Key::Str(name) = k else { continue };
@@ -1848,7 +2004,8 @@ impl Vm {
                 // variadic: collect the remaining args. The frame keeps them
                 // too, like Zend's extra-arg slots (`func_get_args` reads them).
                 let extra = self.frames[fi].args.clone();
-                let named = self.frames[fi].named_extra.take();
+                // keep the names on the frame so backtraces still list them
+                let named = self.frames[fi].named_extra.clone();
                 let mut arr = ZArray::new();
                 let p = func.params[i].clone();
                 for (k, v) in extra.into_iter().enumerate() {
@@ -2087,8 +2244,11 @@ impl Vm {
                     }
                     let i = call.args.len();
                     let v = if call.magic_name.is_none() && call.func.arg_by_ref(i) {
+                        let prefer = call.func.arg_prefer_ref(i);
                         match v {
                             Zval::Ref(r) => Zval::Ref(r.clone()),
+                            // @prefer-ref takes a plain value with no warning
+                            v if prefer => v.clone(),
                             v => {
                                 let fname = super::errors::func_display_name(&call.func);
                                 self.warn(format!(
@@ -2127,13 +2287,30 @@ impl Vm {
                             while call.args.len() <= i {
                                 call.args.push(Zval::Undef);
                             }
-                            call.args[i] = v.deref();
+                            let by_ref = call.magic_name.is_none() && call.func.arg_by_ref(i);
+                            let prefer = by_ref && call.func.arg_prefer_ref(i);
+                            call.args[i] = if by_ref {
+                                match v {
+                                    Zval::Ref(r) => Zval::Ref(r.clone()),
+                                    v if prefer => v.clone(),
+                                    v => {
+                                        let fname = super::errors::func_display_name(&call.func);
+                                        self.warn(format!(
+                                            "{fname}(): Argument #{}{} must be passed by reference, value given",
+                                            i + 1,
+                                            param_suffix(&call.func, i + 1)
+                                        ));
+                                        Zval::Ref(ZRef::new(v.clone()))
+                                    }
+                                }
+                            } else {
+                                v.deref()
+                            };
                         }
                         None => {
-                            if call.magic_name.is_none()
-                                && !call.func.is_variadic()
-                                && call.func.flags & acc::USER_ARG_INFO == 0
-                            {
+                            // same rule as SEND: only a variadic (or a
+                            // `__call` trampoline) keeps an unknown name
+                            if call.magic_name.is_none() && !call.func.is_variadic() {
                                 self.plain_error(format!(
                                     "Unknown named parameter ${}",
                                     s.to_string_lossy()
@@ -2183,6 +2360,21 @@ impl Vm {
         self.do_call(fi, call, Operand::Unused, false, true)
     }
 
+    /// Positional values plus the running builtin's extra named parameters
+    /// (`Z_PARAM_VARIADIC_WITH_NAMED`).
+    pub fn with_extra_named(&self, positional: &[Zval]) -> ZArray {
+        let mut a = ZArray::new();
+        for (i, v) in positional.iter().enumerate() {
+            a.set(Key::Int(i as i64), v.clone());
+        }
+        if let Some(n) = self.frames.last().and_then(|f| f.named_extra.as_deref()) {
+            for (k, v) in n.iter() {
+                a.set(k.clone(), v.deref());
+            }
+        }
+        a
+    }
+
     /// Call a method function on an object (destructors, magic methods).
     pub fn call_method_func(&mut self, o: ZObj, f: Rc<Func>, args: Vec<Zval>) -> Option<Zval> {
         let mut call = Call::new(f.clone());
@@ -2191,6 +2383,16 @@ impl Vm {
             call.this = Some(o);
         }
         self.invoke_call(call, args)
+    }
+
+    /// `call_method_func` when the argument list has string keys.
+    pub fn call_method_func_named(&mut self, o: ZObj, f: Rc<Func>, args: &ZArray) -> Option<Zval> {
+        let mut call = Call::new(f.clone());
+        call.called_scope = Some(o.ce().clone());
+        if !f.is_static() {
+            call.this = Some(o);
+        }
+        self.invoke_call_named(call, args)
     }
 
     /// Call a method by name with normal visibility rules from the current scope.
@@ -2324,6 +2526,30 @@ impl Vm {
                 self.is_callable_at(&v, None, fi, suppress)
             }
             _ => false,
+        }
+    }
+
+    /// self/parent/static callables look the method up on the resolved class
+    /// but keep the caller's late static scope when it is an instance of that
+    /// class (`zend_is_callable_check_class`).
+    fn forward_relative_scope(
+        &self,
+        fi: usize,
+        name: &ZStr,
+        lookup: &Rc<ClassEntry>,
+        call: &mut Call,
+    ) {
+        let rel = matches!(
+            name.as_bytes().to_ascii_lowercase().as_slice(),
+            b"self" | b"parent" | b"static"
+        );
+        if !rel {
+            return;
+        }
+        if let Some(cs) = self.frames[fi].called_scope.clone()
+            && cs.instance_of(lookup)
+        {
+            call.called_scope = Some(cs);
         }
     }
 

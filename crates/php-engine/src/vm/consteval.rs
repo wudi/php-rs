@@ -291,7 +291,7 @@ impl Vm {
                     self.eval_const_expr(b, scope, called)?
                 }
             }
-            CExpr::Array(items) => {
+            CExpr::Array(items, _) => {
                 let mut arr = ZArray::new();
                 for it in items {
                     // `zend_ast_evaluate_ex` (zend_ast.c:844) evaluates the

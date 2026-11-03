@@ -314,6 +314,10 @@ impl Vm {
             if self.dispatch_try_catch_finally(fi, &oa, current, throw_op) {
                 return true;
             }
+            // uncaught: `cleanup_live_vars(..., 0)` frees the loops still
+            // running, so a generator's finally runs before the error is
+            // reported (bug #69740)
+            self.cleanup_uncaught_loops(fi, &oa, throw_op);
             if self.frames[fi].flags & fflags::MAIN != 0 {
                 // the global scope survives until shutdown
                 return false;
@@ -476,6 +480,37 @@ impl Vm {
             cur = i.checked_sub(1);
         }
         false
+    }
+
+    /// `cleanup_live_vars(op_num, 0)`: an uncaught exception abandons every
+    /// loop whose body contains the throwing op.
+    fn cleanup_uncaught_loops(&mut self, fi: usize, oa: &Rc<OpArray>, throw_op: u32) {
+        let live: Vec<u32> = self.frames[fi]
+            .iters
+            .iter()
+            .filter(|(t, _)| {
+                let reset = oa.ops.iter().position(|op| {
+                    matches!(op.result, Operand::Tmp(r) if r == *t)
+                        && matches!(op.code, Opcode::FeResetR | Opcode::FeResetRw)
+                });
+                let end = oa.ops.iter().position(|op| {
+                    op.code == Opcode::FeFree && matches!(op.op1, Operand::Tmp(r) if r == *t)
+                });
+                matches!(
+                    (reset, end),
+                    (Some(r), Some(e)) if (r as u32) <= throw_op && throw_op < e as u32
+                )
+            })
+            .map(|(t, _)| *t)
+            .collect();
+        if live.is_empty() {
+            return;
+        }
+        for t in live {
+            self.frames[fi].iters.retain(|(s, _)| *s != t);
+            self.frames[fi].slots[t as usize] = Zval::Undef;
+        }
+        self.run_dtors_keep_exception();
     }
 
     /// `cleanup_live_vars(op_num, catch_op_num)` for ZEND_LIVE_LOOP: jumping
@@ -907,11 +942,16 @@ impl Vm {
 
             PathBegin => self.op_path_begin(fi, op),
             PathDim => {
-                let k = match op.op2 {
-                    Operand::Unused => None,
-                    o => Some(self.rd(fi, o)),
-                };
-                self.frames[fi].path.segs.push(Seg::Dim(k));
+                // A CV offset is read when the path is resolved, after the
+                // container value is known. Anything else has already run.
+                match op.op2 {
+                    Operand::Unused => self.frames[fi].path.segs.push(Seg::Dim(None)),
+                    Operand::Cv(i) => self.frames[fi].path.segs.push(Seg::DimCv(i)),
+                    o => {
+                        let k = self.rd(fi, o);
+                        self.frames[fi].path.segs.push(Seg::Dim(Some(k)));
+                    }
+                }
             }
             PathObj => {
                 let n = self.rd(fi, op.op2);

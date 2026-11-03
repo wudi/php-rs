@@ -60,7 +60,8 @@ pub enum CExpr {
     Plus(Box<CExpr>),
     Ternary(Box<CExpr>, Option<Box<CExpr>>, Box<CExpr>),
     Coalesce(Box<CExpr>, Box<CExpr>),
-    Array(Vec<CArrayItem>),
+    /// items, and the AST line a failure inside the literal reports
+    Array(Vec<CArrayItem>, u32),
     Dim(Box<CExpr>, Box<CExpr>),
     New {
         class: CClass,
@@ -109,7 +110,8 @@ impl CExpr {
             CExpr::ClassConst { line, .. }
             | CExpr::Binary(_, _, _, line)
             | CExpr::FuncRef { line, .. }
-            | CExpr::StaticMethodRef { line, .. } => *line,
+            | CExpr::StaticMethodRef { line, .. }
+            | CExpr::Array(_, line) => *line,
             _ => 0,
         }
     }

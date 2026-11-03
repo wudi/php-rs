@@ -846,7 +846,7 @@ impl Vm {
                         let d = d.as_mut().unwrap();
                         d.get_str_mut(name).unwrap() as *mut Zval
                     };
-                    keep.push(Keep::Obj(o.clone()));
+                    keep.push(Keep::obj(o.clone()));
                     return Some(self.assign_to_slot(p, v));
                 }
                 if let Some(s) = ce.magic.set.clone() {
@@ -1168,7 +1168,7 @@ impl Vm {
                         if ZObj::ptr_eq(&inst, o) {
                             return self.property_location(fi, o, name, mode, keep);
                         }
-                        keep.push(Keep::Obj(inst.clone()));
+                        keep.push(Keep::obj(inst.clone()));
                         // same IN_GET hand-off as the dynamic branch below
                         let guard = ce.magic.get.is_some()
                             && Self::guard_active(o, name, GUARD_GET)
@@ -1380,7 +1380,7 @@ impl Vm {
                     let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
                         return Loc::Err;
                     };
-                    keep.push(Keep::Obj(inst.clone()));
+                    keep.push(Keep::obj(inst.clone()));
                     // The IN_GET guard that let us through is set on the
                     // instance too: its own __get() is a recursive call and
                     // must not run again (zend_std_get_property_ptr_ptr).
@@ -1472,7 +1472,7 @@ impl Vm {
                     // the reference is the write target; ASSIGN_REF binds to
                     // it through the kept slot, so nothing else may hold it
                     let q = r.0.val.as_ptr();
-                    keep.push(Keep::Ref(r));
+                    keep.push(Keep::Ref(std::mem::ManuallyDrop::new(r)));
                     return Loc::Ptr(q);
                 }
                 self.hooked_read_result(o, name, mode, v)
@@ -1563,7 +1563,7 @@ impl Vm {
                 && crate::builtins::lazy::initialized(o)
             {
                 let inst = crate::builtins::lazy::get_instance(o);
-                keep.push(Keep::Obj(inst.clone()));
+                keep.push(Keep::obj(inst.clone()));
                 return self.property_slot_for_ref(fi, &inst, name, mode, keep);
             }
             let scope = self.scope_of(fi);
@@ -1580,7 +1580,7 @@ impl Vm {
                         return (Loc::Err, None);
                     };
                     if !ZObj::ptr_eq(&inst, o) {
-                        keep.push(Keep::Obj(inst.clone()));
+                        keep.push(Keep::obj(inst.clone()));
                         return self.property_slot_for_ref(fi, &inst, name, mode, keep);
                     }
                     let p: *mut Zval = &mut o.props.borrow_mut()[i];
@@ -1646,7 +1646,7 @@ impl Vm {
         code: crate::opcode::Opcode,
         v: Zval,
     ) -> Option<Zval> {
-        let mut keep = vec![Keep::Obj(o.clone())];
+        let mut keep = vec![Keep::obj(o.clone())];
         let scope = self.scope_of(fi);
         let info = match self.prop_lookup(o.ce(), name, scope.as_ref()) {
             PropLookup::Slot(_, i) => Some(i),
@@ -1732,7 +1732,7 @@ impl Vm {
         inc: bool,
         pre: bool,
     ) -> Option<Zval> {
-        let mut keep = vec![Keep::Obj(o.clone())];
+        let mut keep = vec![Keep::obj(o.clone())];
         let scope = self.scope_of(fi);
         let info = match self.prop_lookup(o.ce(), name, scope.as_ref()) {
             PropLookup::Slot(_, i) => Some(i),
@@ -2484,6 +2484,20 @@ impl Vm {
         name: &[u8],
         scope: Option<&Rc<ClassEntry>>,
     ) -> MethodLookup {
+        self.find_method_ex(obj_ce, name, scope, false)
+    }
+
+    /// `late_static` is `zend_std_get_static_method`: `static::` does not
+    /// substitute the calling scope's private method the way an instance
+    /// call does (`zend_get_parent_private_method` lives only in
+    /// `zend_std_get_method`).
+    pub(crate) fn find_method_ex(
+        &mut self,
+        obj_ce: &Rc<ClassEntry>,
+        name: &[u8],
+        scope: Option<&Rc<ClassEntry>>,
+        late_static: bool,
+    ) -> MethodLookup {
         let lc = name.to_ascii_lowercase();
         let Some(f) = obj_ce.methods.get(lc.as_slice()).cloned() else {
             if let Some(c) = obj_ce.magic.call.clone() {
@@ -2494,7 +2508,7 @@ impl Vm {
         let f = f;
         if f.flags & (acc::PRIVATE | acc::PROTECTED | acc::CHANGED) != 0 {
             if f.scope != scope.map(|s| s.id) {
-                if f.flags & acc::CHANGED != 0 {
+                if f.flags & acc::CHANGED != 0 && !late_static {
                     // the calling scope's own private method wins over the
                     // inherited prototype (`zend_get_parent_private_method`)
                     if let Some(s) = scope {

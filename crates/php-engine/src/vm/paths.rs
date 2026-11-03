@@ -37,14 +37,45 @@ pub enum FetchMode {
 // so the kept value survives until the operation finishes
 #[allow(dead_code)]
 pub(crate) enum Keep {
-    Ref(ZRef),
-    Obj(ZObj),
+    Ref(std::mem::ManuallyDrop<ZRef>),
+    Obj(HeldObj),
     Cell(Rc<RefCell<Zval>>),
     Boxed(Box<Zval>),
     /// the slot just resolved belongs to this declared property: a following
     /// `[]` write must check whether the type allows an array
     /// (`zend_handle_fetch_obj_flags`' FETCH_DIM_WRITE)
     Prop(Rc<PropInfo>),
+}
+
+/// A path clone that keeps a container alive while a slot pointer is used.
+/// PHP addresses that container in place, so releasing the clone must not
+/// mark a possible root (`$a->b->a = $a` in bug70805).
+pub(crate) struct HeldObj(std::mem::ManuallyDrop<ZObj>);
+
+impl Keep {
+    pub(crate) fn obj(o: ZObj) -> Keep {
+        Keep::Obj(HeldObj(std::mem::ManuallyDrop::new(o)))
+    }
+}
+
+impl Drop for HeldObj {
+    fn drop(&mut self) {
+        // SAFETY: this is the only read, and ManuallyDrop will not drop it again.
+        let o = unsafe { std::mem::ManuallyDrop::take(&mut self.0) };
+        o.drop_borrow();
+    }
+}
+
+impl Drop for Keep {
+    fn drop(&mut self) {
+        // Same as `HeldObj`: the reference is only pinned so a slot pointer
+        // stays valid. Releasing that pin must not root the cycle.
+        if let Keep::Ref(r) = self {
+            // SAFETY: the field is left empty for ManuallyDrop's own drop.
+            let z = unsafe { std::mem::ManuallyDrop::take(r) };
+            z.drop_borrow();
+        }
+    }
 }
 
 pub(crate) enum Loc {
@@ -78,7 +109,7 @@ pub(crate) unsafe fn follow(p: *mut Zval, keep: &mut Vec<Keep>) -> *mut Zval {
         if let Zval::Ref(r) = &*p {
             let r = r.clone();
             let q = r.0.val.as_ptr();
-            keep.push(Keep::Ref(r));
+            keep.push(Keep::Ref(std::mem::ManuallyDrop::new(r)));
             q
         } else {
             p
@@ -100,7 +131,7 @@ impl Vm {
             PathBase::Value(v) => match v {
                 Zval::Ref(r) => {
                     let p = r.0.val.as_ptr();
-                    keep.push(Keep::Ref(r));
+                    keep.push(Keep::Ref(std::mem::ManuallyDrop::new(r)));
                     Loc::Ptr(p)
                 }
                 v => {
@@ -156,6 +187,14 @@ impl Vm {
             let mark = keep.len();
             loc = match seg {
                 Seg::Dim(k) => self.step_dim(loc, k, mode, &mut keep, last),
+                Seg::DimCv(i) => {
+                    let k = self.rd(fi, Operand::Cv(i));
+                    if self.exception.is_some() {
+                        Loc::Err
+                    } else {
+                        self.step_dim(loc, Some(k), mode, &mut keep, last)
+                    }
+                }
                 Seg::Obj(name) => self.step_obj(fi, loc, name, mode, &mut keep),
             };
             if was_temp && !matches!(loc, Loc::Ptr(_)) {
@@ -334,7 +373,7 @@ impl Vm {
             }
             Zval::Obj(o) => {
                 let o = o.clone();
-                keep.push(Keep::Obj(o.clone()));
+                keep.push(Keep::obj(o.clone()));
                 // a handler that hands back the slot itself (WeakMap's
                 // ZVAL_MAKE_REF + immediate ZVAL_UNREF) is addressed directly
                 if let Some(p) = crate::builtins::classes::dim_ref_slot(self, &o, k.as_ref()) {
@@ -346,7 +385,7 @@ impl Vm {
                     Zval::Undef => Loc::Err,
                     Zval::Ref(r) => {
                         let q = r.0.val.as_ptr();
-                        keep.push(Keep::Ref(r));
+                        keep.push(Keep::Ref(std::mem::ManuallyDrop::new(r)));
                         Loc::Ptr(q)
                     }
                     v => Loc::Temp(v),
@@ -381,20 +420,24 @@ impl Vm {
         };
         match v {
             Zval::Obj(o) => {
-                keep.push(Keep::Obj(o.clone()));
+                keep.push(Keep::obj(o.clone()));
                 // `zend_fetch_dimension_address` on a hooked property: a
                 // read-only fetch only produces a temporary that has no
                 // lasting effect, everything else goes to read_property
                 let read_only = matches!(mode, FetchMode::RwQuiet);
                 let r = self.property_location(fi, &o, &name, mode, keep);
-                if read_only {
-                    return match r {
+                let out = if read_only {
+                    match r {
                         Loc::Stop | Loc::Err => r,
                         Loc::Ptr(p) => Loc::Temp(unsafe { (*p).clone() }),
                         t => t,
-                    };
-                }
-                r
+                    }
+                } else {
+                    r
+                };
+                // `v` was a clone of the container CV. PHP does not incref it.
+                o.drop_borrow();
+                out
             }
             Zval::Ref(r) => {
                 let v = r.get();
@@ -444,7 +487,7 @@ impl Vm {
                 match v {
                     Zval::Ref(r) => {
                         let p = r.0.val.as_ptr();
-                        keep.push(Keep::Ref(r));
+                        keep.push(Keep::Ref(std::mem::ManuallyDrop::new(r)));
                         WLoc {
                             loc: Loc::Ptr(p),
                             keep,
@@ -741,7 +784,19 @@ impl Vm {
             }
             _ => {}
         }
-        self.set(fi, op.result, Zval::Ref(r));
+        // The source and an unused result are extra handles around the
+        // reference the slot already owns. Dropping them the ordinary way
+        // would root the cycle at creation (`gc_023`); PHP roots it on unset.
+        if matches!(op.result, Operand::Unused) {
+            r.drop_borrow();
+        } else {
+            self.set(fi, op.result, Zval::Ref(r));
+        }
+        if op.ext & 1 == 0
+            && let Zval::Ref(sr) = src
+        {
+            sr.drop_borrow();
+        }
     }
 
     /// Like resolve_path(W) but the final location's own Ref is not followed
@@ -801,6 +856,14 @@ impl Vm {
                 let loc = std::mem::replace(&mut w.loc, Loc::Stop);
                 let loc = match seg {
                     Seg::Dim(k) => self.step_dim_noref(loc, k, &mut w.keep),
+                    Seg::DimCv(i) => {
+                        let k = self.rd(fi, Operand::Cv(i));
+                        if self.exception.is_some() {
+                            Loc::Err
+                        } else {
+                            self.step_dim_noref(loc, Some(k), &mut w.keep)
+                        }
+                    }
                     Seg::Obj(name) => {
                         // an `$a->p =& $r` target holds the property in the
                         // path alone, so property_slot_for_ref's refusal never
@@ -865,7 +928,7 @@ impl Vm {
             }
             Zval::Obj(o) => {
                 let o = o.clone();
-                keep.push(Keep::Obj(o.clone()));
+                keep.push(Keep::obj(o.clone()));
                 if let Some(p) = crate::builtins::classes::dim_ref_slot(self, &o, k.as_ref()) {
                     return Loc::Ptr(p);
                 }
@@ -875,7 +938,7 @@ impl Vm {
                     Zval::Undef => Loc::Err,
                     Zval::Ref(r) => {
                         let q = r.0.val.as_ptr();
-                        keep.push(Keep::Ref(r));
+                        keep.push(Keep::Ref(std::mem::ManuallyDrop::new(r)));
                         Loc::Ptr(q)
                     }
                     v => Loc::Temp(v),
@@ -910,7 +973,7 @@ impl Vm {
         };
         match v {
             Zval::Obj(o) => {
-                keep.push(Keep::Obj(o.clone()));
+                keep.push(Keep::obj(o.clone()));
                 let (loc, info) = self.property_slot_for_ref(fi, &o, &name, mode, keep);
                 if mode == FetchMode::RefAssign || mode == FetchMode::Ref {
                     self.ref_prop.clone_from(&info);
@@ -924,6 +987,7 @@ impl Vm {
                         }
                     }
                 }
+                o.drop_borrow();
                 loc
             }
             other => {
@@ -1164,6 +1228,20 @@ impl Vm {
                 FetchMode::W
             },
         );
+        // A string container is captured before the offset is read.
+        // `zend_assign_to_string_offset` addrefs the string, then the
+        // undefined-offset warning may replace the variable; a refcount of
+        // one afterwards means that owner dropped it and the write is
+        // abandoned. An interned string stays shared, so also notice when
+        // the slot no longer holds this string.
+        let held_str: Option<ZStr> = match &w.loc {
+            Loc::Ptr(p) => match unsafe { &**p } {
+                Zval::Str(s) => Some(s.clone()),
+                _ => None,
+            },
+            Loc::Temp(Zval::Str(s)) => Some(s.clone()),
+            _ => None,
+        };
         let key = match op.op2 {
             Operand::Unused => None,
             o => Some(self.rd(fi, o)),
@@ -1184,6 +1262,29 @@ impl Vm {
         };
         if self.exception.is_some() {
             return;
+        }
+        if let Some(snap) = &held_str {
+            let released = snap.rc_count() == 1;
+            let replaced = !released
+                && match &w.loc {
+                    Loc::Ptr(p) => {
+                        !matches!(unsafe { &**p }, Zval::Str(s) if ZStr::ptr_eq(s, snap))
+                    }
+                    Loc::Temp(Zval::Str(s)) => !ZStr::ptr_eq(s, snap),
+                    _ => true,
+                };
+            if released || replaced {
+                match &key {
+                    None => self.plain_error("[] operator not supported for strings"),
+                    Some(k) => {
+                        let _ = self.string_offset(k, false, true);
+                    }
+                }
+                if self.exception.is_none() {
+                    self.set(fi, op.result, Zval::Null);
+                }
+                return;
+            }
         }
         // `zend_handle_fetch_obj_flags`' FETCH_DIM_WRITE: a NULL/false/undef
         // container is promoted to an array, which a typed property (or a
@@ -1521,9 +1622,14 @@ impl Vm {
         } else {
             self.write_property(fi, &o, &name, v)
         };
+        // the container was cloned to read it; PHP uses the CV in place
+        o.drop_borrow();
         if let Some(r) = r {
-            if self.exception.is_none() {
+            if self.exception.is_none() && !matches!(op.result, Operand::Unused) {
                 self.set(fi, op.result, r);
+            } else if let Zval::Obj(obj) = r {
+                // unused result: the property already holds the value
+                obj.drop_borrow();
             }
         }
     }

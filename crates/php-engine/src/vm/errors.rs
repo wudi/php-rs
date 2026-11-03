@@ -920,6 +920,11 @@ impl Vm {
             for v in f.args.iter().take((f.num_args as usize).min(f.args.len())) {
                 a.push(v.deref());
             }
+            if let Some(named) = &f.named_extra {
+                for (k, v) in named.iter() {
+                    a.set(k.clone(), v.deref());
+                }
+            }
             return a;
         }
         let nparams = f.func.num_params();
