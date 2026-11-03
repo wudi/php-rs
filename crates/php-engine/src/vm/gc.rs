@@ -148,10 +148,15 @@ pub fn possible_ref_root(r: &Rc<Reference>) {
     if r.gc_idx.get() != 0 || COLLECTING.with(|a| a.get()) || SUPPRESS.with(|s| s.get()) {
         return;
     }
-    // only references holding collectable values can be in a cycle
-    if !matches!(&*r.val.borrow(), Zval::Arr(_) | Zval::Obj(_) | Zval::Ref(_)) {
+    // only references holding collectable values can be in a cycle. A failed
+    // borrow means the value is being replaced right now (`*a = out` in a
+    // sort); the reference outlives that write, so skip the root check here
+    // instead of panicking on the active borrow.
+    let Ok(v) = r.val.try_borrow() else { return };
+    if !matches!(&*v, Zval::Arr(_) | Zval::Obj(_) | Zval::Ref(_)) {
         return;
     }
+    drop(v);
     if !ACTIVE.with(|a| a.get()) && ENABLED.with(|e| e.get()) && buffer_full() {
         defer_overflow(Overflow::Ref(ZRef(r.clone())));
         return;

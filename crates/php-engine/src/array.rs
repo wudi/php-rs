@@ -5,11 +5,42 @@
 //! tombstones (`Zval::Undef`) until the table is compacted. In packed mode
 //! `data[i]` holds key `i` (holes are tombstones) and there is no index.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use hashbrown::HashTable;
 
 use crate::zval::{ZStr, Zval};
+
+thread_local! {
+    /// Tables whose hash index `zend_hash_sort_internal` reset (`HT_HASH_RESET`)
+    /// before sorting. Key lookups in them fail until the sort ends, so a
+    /// comparison that reaches the table being sorted sees no keys instead of
+    /// recursing into its elements (Zend/tests/bug63882_2.phpt).
+    static SORTING: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Marks a table as being sorted; the reset index comes back when dropped.
+pub struct Sorting(usize);
+
+impl Sorting {
+    pub fn begin(a: &ZArray) -> Sorting {
+        let p = a as *const ZArray as usize;
+        SORTING.with(|s| s.borrow_mut().push(p));
+        Sorting(p)
+    }
+}
+
+impl Drop for Sorting {
+    fn drop(&mut self) {
+        SORTING.with(|s| {
+            let mut s = s.borrow_mut();
+            if let Some(i) = s.iter().rposition(|&p| p == self.0) {
+                s.remove(i);
+            }
+        });
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Key {
@@ -551,6 +582,11 @@ impl ZArray {
 
     #[inline]
     pub fn find_pos(&self, k: &Key) -> Option<usize> {
+        // HT_HASH_RESET during a sort: the index is gone until it is rebuilt
+        let me = self as *const ZArray as usize;
+        if SORTING.with(|s| s.borrow().contains(&me)) {
+            return None;
+        }
         match &self.index {
             None => match k {
                 Key::Int(i) if *i >= 0 && (*i as usize) < self.data.len() => {
@@ -573,6 +609,10 @@ impl ZArray {
     }
 
     pub fn find_str_pos(&self, k: &[u8]) -> Option<usize> {
+        let me = self as *const ZArray as usize;
+        if SORTING.with(|s| s.borrow().contains(&me)) {
+            return None;
+        }
         let ix = self.index.as_ref()?;
         let h = hash_bytes(k);
         let data = &self.data;

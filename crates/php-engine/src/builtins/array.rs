@@ -1916,13 +1916,19 @@ fn do_sort(
     } else {
         None
     };
-    // Sorting keeps the original table alive while comparisons run. Even a
-    // built-in comparison can call userland through __toString().
-    let mut entries: Vec<(Key, Zval)> = match with_ref_array(&r, |a| {
-        a.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-    }) {
-        Some(e) => e,
-        None => return Zval::Bool(true),
+    // zend_array_sort_ex() adds a refcount for the duration of the sort. Even
+    // a built-in comparison can call userland through __toString(), and that
+    // write must separate the array instead of mutating the table mid-sort.
+    let (mut entries, keep_alive, sorting): (Vec<(Key, Zval)>, Rc<ZArray>, _) = {
+        let v = r.borrow();
+        match &*v {
+            Zval::Arr(a) => (
+                a.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                a.clone(),
+                crate::array::Sorting::begin(a),
+            ),
+            _ => return Zval::Bool(true),
+        }
     };
     let source = entries.clone();
     // ARRAYG(compare_deprecation_thrown): one deprecation per sort call
@@ -1975,11 +1981,14 @@ fn do_sort(
         if reverse { -c } else { c }
     };
     sort_entries(vm, &mut entries, &mut cmp);
+    drop(sorting);
+    drop(keep_alive);
     with_ref_array(&r, |a| {
         // A comparison callback may resize or overwrite the array being
         // sorted. Zend leaves that mutation in place instead of installing
-        // the now-stale sorted bucket snapshot (GH-16648).
-        if !sort_source_unchanged(a, &source) {
+        // the now-stale sorted bucket snapshot (GH-16648). The user sorts
+        // differ: php_usort() sorts a duplicate and installs it regardless.
+        if !user && !sort_source_unchanged(a, &source) {
             return;
         }
         let mut out = ZArray::new();
