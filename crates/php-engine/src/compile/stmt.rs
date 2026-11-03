@@ -1029,8 +1029,10 @@ impl<'e> Compiler<'e> {
         let target_idx = (nloops - depth) as usize;
         let mut is_break = is_break;
         if !is_break && self.cur().loops[target_idx].is_switch {
+            // `parent == -1` is the outermost loop (zend_compile.c:5866)
+            let outermost = target_idx == 0;
             if depth == 1 {
-                if nloops == 1 {
+                if outermost {
                     self.compile_warning(
                         2,
                         "\"continue\" targeting switch is equivalent to \"break\"".to_string(),
@@ -1046,6 +1048,14 @@ impl<'e> Compiler<'e> {
                         line,
                     );
                 }
+            } else if outermost {
+                self.compile_warning(
+                    2,
+                    format!(
+                        "\"continue {depth}\" targeting switch is equivalent to \"break {depth}\""
+                    ),
+                    line,
+                );
             } else {
                 self.compile_warning(
                     2,

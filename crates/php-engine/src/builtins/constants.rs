@@ -1,6 +1,9 @@
 //! Predefined constants and define()/defined()/constant().
 
+use std::rc::Rc;
+
 use super::{arg, has_arg};
+use crate::class::ClassEntry;
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
@@ -496,10 +499,70 @@ fn define(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
+/// `self` / `parent` / `static` in `defined()` and `constant()`
+/// (`zend_get_class_constant_ex`). `None` is "not a class" (error already
+/// thrown when `silent` is false).
+fn fetch_const_class(vm: &mut Vm, name: &[u8], silent: bool) -> Option<Rc<ClassEntry>> {
+    let lc = name.to_ascii_lowercase();
+    let fi = vm.caller_frame_idx();
+    let missing = |vm: &mut Vm, msg: &[u8]| {
+        if !silent {
+            vm.throw_error_bytes("Error", msg);
+        }
+        None
+    };
+    match lc.as_slice() {
+        b"self" => vm
+            .scope_of(fi)
+            .or_else(|| missing(vm, b"Cannot access \"self\" when no class scope is active")),
+        b"parent" => match vm.scope_of(fi) {
+            None => missing(
+                vm,
+                b"Cannot access \"parent\" when no class scope is active",
+            ),
+            Some(s) => s.parent.clone().or_else(|| {
+                missing(
+                    vm,
+                    b"Cannot access \"parent\" when current class scope has no parent",
+                )
+            }),
+        },
+        b"static" => called_scope(vm).or_else(|| {
+            missing(
+                vm,
+                b"Cannot access \"static\" when no class scope is active",
+            )
+        }),
+        _ => {
+            if silent {
+                vm.find_class(name)
+            } else {
+                vm.lookup_class_or_error(name)
+            }
+        }
+    }
+}
+
+/// `zend_get_called_scope`: the late-bound class, skipping unscoped builtins.
+fn called_scope(vm: &Vm) -> Option<Rc<ClassEntry>> {
+    for f in vm.frames.iter().rev() {
+        if let Some(o) = &f.this {
+            return Some(o.ce().clone());
+        }
+        if let Some(c) = &f.called_scope {
+            return Some(c.clone());
+        }
+        if f.is_user() || f.scope.is_some() {
+            return None;
+        }
+    }
+    None
+}
+
 fn defined(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let name = vm.zval_to_bytes_silent(&arg(a, 0));
     if let Some(p) = crate::vm::calls::find_double_colon(&name) {
-        let Some(ce) = vm.find_class(&name[..p]) else {
+        let Some(ce) = fetch_const_class(vm, &name[..p], true) else {
             return Zval::Bool(false);
         };
         let Some(c) = ce.consts.get(&name[p + 2..]).cloned() else {
@@ -537,7 +600,7 @@ fn defined(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 fn constant(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let name = vm.zval_to_bytes_silent(&arg(a, 0));
     if let Some(p) = crate::vm::calls::find_double_colon(&name) {
-        let Some(ce) = vm.lookup_class_or_error(&name[..p]) else {
+        let Some(ce) = fetch_const_class(vm, &name[..p], false) else {
             return Zval::Null;
         };
         let fi = vm.caller_frame_idx();

@@ -27,7 +27,7 @@ fn update_prop_checked(vm: &mut Vm, o: &ZObj, slot: usize, name: &[u8], v: Zval)
 
 /// `zend_update_exception_properties` (zend_exceptions.c:335): message, code
 /// and previous, in that order; a throwing hook stops the chain.
-fn exc_construct_base(vm: &mut Vm, args: &mut [Zval]) -> bool {
+fn exc_construct_base(vm: &mut Vm, args: &mut [Zval], previous: Option<Zval>) -> bool {
     let o = this(vm);
     if has_arg(args, 0) && !update_prop_checked(vm, &o, EX_MESSAGE, b"message", arg(args, 0)) {
         return false;
@@ -35,11 +35,14 @@ fn exc_construct_base(vm: &mut Vm, args: &mut [Zval]) -> bool {
     if has_arg(args, 1) && !update_prop_checked(vm, &o, EX_CODE, b"code", arg(args, 1)) {
         return false;
     }
-    if has_arg(args, 2) && !arg(args, 2).is_null() {
+    // Exception's 3rd arg is previous; ErrorException's is severity, and its
+    // previous is the 6th. The caller passes the right one.
+    if let Some(prev) = previous
+        && !prev.is_null()
+    {
         // `previous` is declared private on Exception itself, so the write is
         // scoped to the exception base class
         let base = o.ce().clone();
-        let prev = arg(args, 2);
         let hooked = base
             .props
             .get(b"previous".as_slice())
@@ -57,20 +60,26 @@ fn exc_construct_base(vm: &mut Vm, args: &mut [Zval]) -> bool {
 }
 
 fn exc_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    exc_construct_base(vm, args);
+    let prev = has_arg(args, 2).then(|| arg(args, 2));
+    exc_construct_base(vm, args, prev);
     Zval::Null
 }
 
 fn error_exception_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     // ErrorException::__construct (zend_exceptions.c:403): the shared
-    // update first, then severity/file/line, each aborting on a throwing hook
-    if !exc_construct_base(vm, args) {
+    // update first (previous is argument 6), then severity/file/line
+    let prev = has_arg(args, 5).then(|| arg(args, 5));
+    if !exc_construct_base(vm, args, prev) {
         return Zval::Null;
     }
     let o = this(vm);
-    if has_arg(args, 2) {
-        set_ex_prop(&o, 7, arg(args, 2));
-    }
+    // zend_parse_parameters default: omitted severity is E_ERROR
+    let severity = if has_arg(args, 2) {
+        arg(args, 2)
+    } else {
+        Zval::Long(crate::vm::E::ERROR)
+    };
+    set_ex_prop(&o, 7, severity);
     let has_file = has_arg(args, 3) && !arg(args, 3).is_null();
     if has_file && !update_prop_checked(vm, &o, EX_FILE, b"file", arg(args, 3)) {
         return Zval::Null;
@@ -81,12 +90,6 @@ fn error_exception_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
     } else if has_file && !update_prop_checked(vm, &o, EX_LINE, b"line", Zval::Long(0)) {
         return Zval::Null;
-    }
-    if has_arg(args, 5) && !arg(args, 5).is_null() {
-        let prev = arg(args, 5);
-        if !update_prop_checked(vm, &o, EX_PREVIOUS, b"previous", prev) {
-            return Zval::Null;
-        }
     }
     Zval::Null
 }

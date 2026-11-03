@@ -999,7 +999,8 @@ fn property_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             return Zval::Null;
         }
     };
-    // an ancestor's private property is not visible (`properties_info` lookup)
+    // public / protected / a private property of this class: true without
+    // consulting the caller (`_property_exists` before `has_property`)
     if ce
         .props
         .get(p.as_slice())
@@ -1008,13 +1009,11 @@ fn property_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(true);
     }
     if let Some(o) = obj {
+        // an ancestor's private property is visible to the calling scope
+        // (`zend_std_has_property` ZEND_PROPERTY_EXISTS)
         let name = ZStr::from_slice(&p);
-        if let Some(r) = super::classes::property_exists_hook(vm, &o, &name) {
-            return Zval::Bool(r);
-        }
-        if let Some(d) = o.dyn_props.borrow().as_ref() {
-            return Zval::Bool(d.get_str(&p).is_some());
-        }
+        let scope = caller_scope(vm);
+        return Zval::Bool(vm.property_exists_scoped(&o, &name, scope.as_ref()));
     }
     Zval::Bool(false)
 }

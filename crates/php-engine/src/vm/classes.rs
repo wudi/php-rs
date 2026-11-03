@@ -481,10 +481,13 @@ impl Vm {
 
         // `add_stringable_interface` happens before inheritance checks in
         // Zend, so the unlinked view used by variance must expose it too.
-        if decl
-            .methods
-            .iter()
-            .any(|m| m.name.eq_ignore_ascii_case(b"__toString"))
+        // traits cannot implement interfaces; Stringable is added to the
+        // using class once the trait method is copied in (below)
+        if decl.kind != php_ast::ClassKind::Trait
+            && decl
+                .methods
+                .iter()
+                .any(|m| m.name.eq_ignore_ascii_case(b"__toString"))
             && !ifaces
                 .iter()
                 .any(|i| i.name.eq_ignore_ascii_case(b"Stringable"))

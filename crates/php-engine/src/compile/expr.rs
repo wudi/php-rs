@@ -802,6 +802,9 @@ impl<'e> Compiler<'e> {
                 let f = self.fns.last().unwrap();
                 match f.kind {
                     FnKind::Main => Zval::empty_str(),
+                    // a class constant compiled from inside a function is not
+                    // "in" that function (zend_compile.c T_METHOD_C)
+                    FnKind::Function if self.class_ctx.last().is_some() => Zval::empty_str(),
                     FnKind::Method => {
                         let cname = self
                             .class_ctx

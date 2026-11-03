@@ -26,6 +26,28 @@ fn param_suffix(func: &Func, arg_num: usize) -> String {
     }
 }
 
+/// `zend_pass_function`: the dummy callee of `new` on a class with no
+/// constructor. Positional arguments are accepted and discarded; a named
+/// argument is "Unknown named parameter".
+fn pass_func() -> Rc<Func> {
+    Rc::new(Func {
+        name: ZStr::empty(),
+        scope: None,
+        flags: acc::USER_ARG_INFO,
+        params: Vec::new(),
+        required: 0,
+        ret_type: None,
+        body: FuncBody::Builtin(|_, _| Zval::Null),
+        attrs: Vec::new(),
+        doc: None,
+        line_start: 0,
+        line_end: 0,
+        trait_scope: None,
+        hook: None,
+        statics: Rc::new(std::cell::RefCell::new(Vec::new())),
+    })
+}
+
 impl Vm {
     // ---- class operands ------------------------------------------------------------------------
 
@@ -697,27 +719,18 @@ impl Vm {
         self.set(fi, op.result, Zval::Obj(o.clone()));
         match ce.magic.ctor.clone() {
             None => {
-                // a class without a constructor still rejects a named argument:
-                // Zend runs the SENDs against an empty arginfo
-                if let Some(oa) = self.frames[fi].oa.clone() {
-                    for o in &oa.ops[ip + 1..(op.jmp as usize).min(oa.ops.len())] {
-                        if !matches!(o.code, Opcode::SendVal | Opcode::SendVar | Opcode::SendRef)
-                            || !matches!(o.op2, Operand::Const(_))
-                        {
-                            continue;
-                        }
-                        if let Operand::Const(li) = o.op2
-                            && let Zval::Str(n) = self.lit(fi, li)
-                        {
-                            self.plain_error(format!(
-                                "Unknown named parameter ${}",
-                                n.to_string_lossy()
-                            ));
-                            return;
-                        }
-                    }
+                // `zend_pass_function`: no constructor still evaluates the
+                // arguments. Zero arguments skip straight past DO_FCALL.
+                let next_is_call = self.frames[fi].oa.as_ref().is_some_and(|oa| {
+                    oa.ops
+                        .get(ip + 1)
+                        .is_some_and(|o| o.code == Opcode::DoFcall)
+                });
+                if next_is_call {
+                    self.frames[fi].ip = op.jmp;
+                } else {
+                    self.frames[fi].calls.push(Call::new(pass_func()));
                 }
-                self.frames[fi].ip = op.jmp;
             }
             Some(ctor) => {
                 if ctor.flags & (acc::PRIVATE | acc::PROTECTED) != 0 {

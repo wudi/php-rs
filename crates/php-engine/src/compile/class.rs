@@ -2613,13 +2613,17 @@ impl<'e> Compiler<'e> {
                     flags = finalize_prop_flags(flags);
                     // reported on the first property's line
                     let at = ps.first().map_or(self.line, |p| p.line);
-                    let attrs = self.compile_attrs(attrs, target::PROPERTY, at)?;
-                    flags |= attrs_flags(&attrs) & acc::OVERRIDE;
                     let td = match ty {
                         Some(t) => Some(self.compile_type(t, false, at)?.0),
                         None => None,
                     };
+                    let saved_hook_prop = self.cur_hook_prop.clone();
                     for p in ps {
+                        // `__PROPERTY__` in the default and in property attributes
+                        // (zend_compile_prop_decl sets active_property_info_name
+                        // before either is compiled)
+                        self.cur_hook_prop = Some(ZStr::from_slice(&p.name));
+                        let prop_attrs = self.compile_attrs(attrs, target::PROPERTY, p.line)?;
                         let pname = String::from_utf8_lossy(&p.name).into_owned();
                         let prop_doc = p.doc.as_ref().map(|d| ZStr::from_slice(d));
                         if let Some(t) = &td {
@@ -2713,7 +2717,7 @@ impl<'e> Compiler<'e> {
                             }
                         };
                         let mut hooks = [None, None];
-                        let mut pflags = flags;
+                        let mut pflags = flags | (attrs_flags(&prop_attrs) & acc::OVERRIDE);
                         if prop_is_virtual(c.kind, &p.name, p.hooks.as_deref()) {
                             pflags |= acc::VIRTUAL;
                         }
@@ -2773,11 +2777,12 @@ impl<'e> Compiler<'e> {
                             ty: td.clone(),
                             default,
                             hooks,
-                            attrs: attrs.clone(),
+                            attrs: prop_attrs,
                             doc: prop_doc.clone(),
                             line: self.line,
                         });
                     }
+                    self.cur_hook_prop = saved_hook_prop;
                 }
                 Member::Consts {
                     attrs,
