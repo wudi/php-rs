@@ -243,6 +243,71 @@ impl<'e> Compiler<'e> {
                     if let Type::Intersection(_) = p {
                         only_iterable = false;
                         let it = self.compile_type_inner(p, line)?;
+                        let TypeClass::Inter(new_names) = &it.classes[0] else {
+                            unreachable!()
+                        };
+                        let text = |names: &[ZStr]| {
+                            names
+                                .iter()
+                                .map(|n| n.to_string_lossy())
+                                .collect::<Vec<_>>()
+                                .join("&")
+                        };
+                        for existing in &td.classes {
+                            match existing {
+                                TypeClass::Name(name)
+                                    if new_names.iter().any(|n| n.eq_ignore_ascii_case(name)) =>
+                                {
+                                    return err(
+                                        format!(
+                                            "Type {} is redundant as it is more restrictive than type {}",
+                                            text(new_names),
+                                            name.to_string_lossy()
+                                        ),
+                                        line,
+                                    );
+                                }
+                                TypeClass::Inter(old_names) => {
+                                    let new_contains_old = old_names.iter().all(|old| {
+                                        new_names.iter().any(|new| new.eq_ignore_ascii_case(old))
+                                    });
+                                    let old_contains_new = new_names.iter().all(|new| {
+                                        old_names.iter().any(|old| old.eq_ignore_ascii_case(new))
+                                    });
+                                    if new_contains_old && old_contains_new {
+                                        return err(
+                                            format!(
+                                                "Type {} is redundant with type {}",
+                                                text(new_names),
+                                                text(old_names)
+                                            ),
+                                            line,
+                                        );
+                                    }
+                                    if new_contains_old {
+                                        return err(
+                                            format!(
+                                                "Type {} is redundant as it is more restrictive than type {}",
+                                                text(new_names),
+                                                text(old_names)
+                                            ),
+                                            line,
+                                        );
+                                    }
+                                    if old_contains_new {
+                                        return err(
+                                            format!(
+                                                "Type {} is redundant as it is more restrictive than type {}",
+                                                text(old_names),
+                                                text(new_names)
+                                            ),
+                                            line,
+                                        );
+                                    }
+                                }
+                                TypeClass::Name(_) => {}
+                            }
+                        }
                         td.classes.extend(it.classes);
                         continue;
                     }
@@ -282,6 +347,28 @@ impl<'e> Compiler<'e> {
                     }
                     for c in &st.classes {
                         if let TypeClass::Name(n) = c {
+                            if let Some(TypeClass::Inter(names)) =
+                                td.classes.iter().find(|existing| {
+                                    matches!(
+                                        existing,
+                                        TypeClass::Inter(names)
+                                            if names.iter().any(|x| x.eq_ignore_ascii_case(n))
+                                    )
+                                })
+                            {
+                                return err(
+                                    format!(
+                                        "Type {} is redundant as it is more restrictive than type {}",
+                                        names
+                                            .iter()
+                                            .map(|x| x.to_string_lossy())
+                                            .collect::<Vec<_>>()
+                                            .join("&"),
+                                        n.to_string_lossy()
+                                    ),
+                                    line,
+                                );
+                            }
                             if td.classes.iter().any(
                                 |x| matches!(x, TypeClass::Name(y) if y.eq_ignore_ascii_case(n)),
                             ) {
@@ -328,12 +415,15 @@ impl<'e> Compiler<'e> {
                         // name with the real class; only an unresolved one is
                         // rejected, and `static` never is a class type
                         if let Type::Named(nm) = p
-                            && nm.text.eq_ignore_ascii_case(b"static")
+                            && (n.eq_ignore_ascii_case(b"self")
+                                || n.eq_ignore_ascii_case(b"parent")
+                                || nm.text.eq_ignore_ascii_case(b"static"))
                         {
-                            // `static` never names a class type; self/parent
-                            // were already replaced by the real class name
                             return err(
-                                "Type static cannot be part of an intersection type".to_string(),
+                                format!(
+                                    "Type {} cannot be part of an intersection type",
+                                    String::from_utf8_lossy(&nm.text)
+                                ),
                                 line,
                             );
                         }
@@ -359,13 +449,50 @@ impl<'e> Compiler<'e> {
             return self.compile_type_inner(t, line);
         };
         let lc = n.text.to_ascii_lowercase();
-        if n.kind == NameKind::Unqualified && !n.text.contains(&b'\\') {
-            if lc == b"static" {
-                if self.class_ctx.is_empty() && !self.in_closure() {
-                    return err("Cannot use \"static\" when no class scope is active", line);
-                }
-                return Ok(TypeDecl::simple(mask::STATIC));
+        // `zend_compile_single_typename`: builtin names (including `static`,
+        // GH-23768) are looked up first, whatever the name's kind, and only
+        // reject the non-unqualified form. `resource` is in BUILTIN_TYPES for
+        // other checks but is not a real typename — Zend emits the
+        // confusable-type warning instead.
+        if lc.as_slice() == b"static" {
+            if n.kind != NameKind::Unqualified {
+                return err("Type declaration 'static' must be unqualified", line);
             }
+            if self.class_ctx.is_empty() && !self.in_closure() {
+                return err("Cannot use \"static\" when no class scope is active", line);
+            }
+            return Ok(TypeDecl::simple(mask::STATIC));
+        }
+        if let Some((_, m)) = BUILTIN_TYPES
+            .iter()
+            .find(|(b, _)| *b != "resource" && b.as_bytes() == lc.as_slice())
+        {
+            if n.kind != NameKind::Unqualified {
+                return err(
+                    format!(
+                        "Type declaration '{}' must be unqualified",
+                        String::from_utf8_lossy(&lc)
+                    ),
+                    line,
+                );
+            }
+            return Ok(TypeDecl::simple(*m));
+        }
+        if n.kind == NameKind::Relative && (lc.as_slice() == b"self" || lc.as_slice() == b"parent")
+        {
+            // `zend_ensure_valid_class_fetch_type` answers first: the compiler
+            // stops at an earlier line than a later, unrelated error would.
+            if self.class_ctx.is_empty() && !self.in_closure() {
+                return err(
+                    format!(
+                        "Cannot use \"{}\" when no class scope is active",
+                        String::from_utf8_lossy(&lc)
+                    ),
+                    line,
+                );
+            }
+        }
+        if n.kind == NameKind::Unqualified && !n.text.contains(&b'\\') {
             // `zend_is_confusable_type`: a near-miss builtin spelling names a
             // class instead, with a warning (the comparison is case-sensitive)
             const CONFUSABLE: &[(&[u8], Option<&str>)] = &[
@@ -412,11 +539,6 @@ impl<'e> Compiler<'e> {
                     classes: vec![TypeClass::Name(ZStr::from_slice(&n.text))],
                 });
             }
-            for (name, m) in BUILTIN_TYPES {
-                if name.as_bytes() == lc.as_slice() {
-                    return Ok(TypeDecl::simple(*m));
-                }
-            }
             if lc == b"self" || lc == b"parent" {
                 if self.class_ctx.is_empty() {
                     if !self.in_closure() {
@@ -460,37 +582,36 @@ impl<'e> Compiler<'e> {
                     classes: vec![TypeClass::Name(ZStr::new(lc))],
                 });
             }
-        } else if BUILTIN_TYPES
-            .iter()
-            .any(|(b, _)| b.as_bytes() == lc.as_slice())
-            && n.kind != NameKind::FullyQualified
+        }
+        // `zend_resolve_class_name`: a fully qualified special name is always
+        // invalid, before any namespace is prepended.
+        if n.kind == NameKind::FullyQualified
+            && (lc.as_slice() == b"self"
+                || lc.as_slice() == b"parent"
+                || lc.as_slice() == b"static")
         {
             return err(
                 format!(
-                    "Type declaration '{}' must be unqualified",
-                    String::from_utf8_lossy(&lc)
-                ),
-                line,
-            );
-        } else if n.kind == NameKind::FullyQualified
-            && BUILTIN_TYPES
-                .iter()
-                .any(|(b, _)| b.as_bytes() == lc.as_slice())
-        {
-            return err(
-                format!(
-                    "Type declaration '{}' must be unqualified",
+                    "'\\{}' is an invalid class name",
                     String::from_utf8_lossy(&lc)
                 ),
                 line,
             );
         }
         let name = self.resolve_class_name(n, line)?;
+        // `zend_assert_valid_class_name`: tests the unqualified tail.
         let lcn = name.to_ascii_lowercase();
-        if lcn.as_bytes() == b"static" || lcn.as_bytes() == b"self" || lcn.as_bytes() == b"parent" {
+        let tail = lcn.rsplit(|&c| c == b'\\').next().unwrap_or(&lcn);
+        if [
+            "bool", "false", "float", "int", "null", "parent", "self", "static", "string", "true",
+            "void", "never", "iterable", "object", "mixed",
+        ]
+        .iter()
+        .any(|r| r.as_bytes() == tail)
+        {
             return err(
                 format!(
-                    "Cannot use '{}' as a type name as it is reserved",
+                    "Cannot use \"{}\" as a type name as it is reserved",
                     String::from_utf8_lossy(&n.text)
                 ),
                 line,
@@ -2145,20 +2266,27 @@ impl<'e> Compiler<'e> {
                     "true", "void", "never", "iterable", "object", "mixed", "array", "callable",
                 ];
                 if reserved.iter().any(|r| r.as_bytes() == lc.as_slice()) {
+                    // `zend_assert_valid_class_name`: full kind phrase + double quotes
                     let what = match c.kind {
-                        ClassKind::Interface => "interface",
-                        ClassKind::Trait => "trait",
-                        ClassKind::Enum => "enum",
-                        ClassKind::Class => "class",
+                        ClassKind::Interface => "an interface name",
+                        ClassKind::Trait => "a trait name",
+                        ClassKind::Enum => "an enum name",
+                        _ => "a class name",
                     };
-                    return err(
-                        format!(
-                            "Cannot use '{}' as {} name as it is reserved",
-                            String::from_utf8_lossy(n),
-                            what
-                        ),
-                        line,
-                    );
+                    // `array`/`callable` are reserved as class names but sit
+                    // outside RESERVED_CLASS_NAMES (they are not soft-reserved
+                    // the same way for aliases); format them here.
+                    if lc.as_slice() == b"array" || lc.as_slice() == b"callable" {
+                        return err(
+                            format!(
+                                "Cannot use \"{}\" as {} as it is reserved",
+                                String::from_utf8_lossy(n),
+                                what
+                            ),
+                            line,
+                        );
+                    }
+                    self.check_class_name_valid(n, line, what)?;
                 }
                 let full = self.join_ns_pub(n);
                 if let Some(imported) = self.use_class.get(&lc) {
@@ -2236,7 +2364,7 @@ impl<'e> Compiler<'e> {
                 if p.kind == NameKind::Unqualified && Self::is_special_class(&lc) {
                     return err(
                         format!(
-                            "Cannot use '{}' as class name, as it is reserved",
+                            "Cannot use \"{}\" as a class name as it is reserved",
                             String::from_utf8_lossy(&p.text)
                         ),
                         line,
@@ -2257,7 +2385,7 @@ impl<'e> Compiler<'e> {
             if i.kind == NameKind::Unqualified && Self::is_special_class(&lc) {
                 return err(
                     format!(
-                        "Cannot use '{}' as interface name, as it is reserved",
+                        "Cannot use \"{}\" as an interface name as it is reserved",
                         String::from_utf8_lossy(&i.text)
                     ),
                     line,
@@ -2370,8 +2498,12 @@ impl<'e> Compiler<'e> {
         }
 
         let lc = name.to_ascii_lowercase().to_vec();
-        // early binding (zend_compile_class_decl, toplevel)
+        // early binding (zend_compile_class_decl, toplevel): only when no
+        // preceding runtime opcodes exist in the main op_array. A class after
+        // `spl_autoload_register()` / `class_alias()` must run as
+        // `DECLARE_CLASS` so delayed variance can see the loaders/aliases.
         let can_early_bind = toplevel
+            && self.cur().ops.is_empty()
             && interfaces.is_empty()
             && traits.is_empty()
             && c.kind != ClassKind::Enum
@@ -2484,7 +2616,7 @@ impl<'e> Compiler<'e> {
                     let attrs = self.compile_attrs(attrs, target::PROPERTY, at)?;
                     flags |= attrs_flags(&attrs) & acc::OVERRIDE;
                     let td = match ty {
-                        Some(t) => Some(self.compile_type(t, false, self.line)?.0),
+                        Some(t) => Some(self.compile_type(t, false, at)?.0),
                         None => None,
                     };
                     for p in ps {
@@ -2497,7 +2629,7 @@ impl<'e> Compiler<'e> {
                                         "Property {cn}::${pname} cannot have type {}",
                                         t.to_string_plain()
                                     ),
-                                    self.line,
+                                    p.line,
                                 );
                             }
                         }
@@ -2545,14 +2677,19 @@ impl<'e> Compiler<'e> {
                                 }
                                 if let (Some(t), CExpr::Lit(v)) = (&td, &ce) {
                                     if !default_valid_for(t, v) {
-                                        if matches!(v, Zval::Null) && !t.allows_null() {
+                                        if matches!(v, Zval::Null)
+                                            && !t.allows_null()
+                                            && t.classes
+                                                .iter()
+                                                .all(|c| !matches!(c, TypeClass::Inter(_)))
+                                        {
                                             return err(
                                                 format!(
                                                     "Default value for property of type {} may not be null. Use the nullable type ?{} to allow null default value",
                                                     t.to_string_plain(),
                                                     t.to_string_plain()
                                                 ),
-                                                self.line,
+                                                p.line,
                                             );
                                         }
                                         return err(
@@ -2561,7 +2698,7 @@ impl<'e> Compiler<'e> {
                                                 lit_type_name(v),
                                                 t.to_string_plain()
                                             ),
-                                            self.line,
+                                            p.line,
                                         );
                                     }
                                 }
@@ -2803,7 +2940,7 @@ impl<'e> Compiler<'e> {
                         {
                             return err(
                                 format!(
-                                    "Cannot use \"{}\" as trait name, as it is reserved",
+                                    "Cannot use \"{}\" as a trait name as it is reserved",
                                     String::from_utf8_lossy(&t.text)
                                 ),
                                 *use_line,
@@ -2826,7 +2963,7 @@ impl<'e> Compiler<'e> {
                                     {
                                         return err(
                                             format!(
-                                                "Cannot use \"{}\" as trait name, as it is reserved",
+                                                "Cannot use \"{}\" as a trait name as it is reserved",
                                                 String::from_utf8_lossy(&n.text)
                                             ),
                                             *use_line,
@@ -2856,7 +2993,7 @@ impl<'e> Compiler<'e> {
                                 {
                                     return err(
                                         format!(
-                                            "Cannot use \"{}\" as trait name, as it is reserved",
+                                            "Cannot use \"{}\" as a trait name as it is reserved",
                                             String::from_utf8_lossy(&t.text)
                                         ),
                                         *use_line,

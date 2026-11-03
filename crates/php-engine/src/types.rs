@@ -140,9 +140,9 @@ impl TypeDecl {
             return parts.join("|");
         }
         if m & mask::ITERABLE != 0 {
-            if reflection {
-                parts.push("iterable".into());
-            } else {
+            // The compiled type is Traversable|array; only Reflection folds
+            // that representation back to the iterable alias.
+            if !reflection {
                 parts.push("Traversable".into());
             }
         }

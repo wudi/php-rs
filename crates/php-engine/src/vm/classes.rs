@@ -168,12 +168,20 @@ impl Vm {
             }
         };
         self.classes.insert(lc.clone(), ce.clone());
-        self.class_order.push(lc);
-        // `load_delayed_classes` + `resolve_delayed_variance_obligations`: the
-        // class is in the table now, so the names the signature checks waited
-        // for can be autoloaded (a loader may declare a subclass of it)
-        if !self.delayed_autoloads.is_empty() || self.unresolved_variance.contains(&ce.id) {
+        self.class_order.push(lc.clone());
+        // `ZEND_ACC_NEARLY_LINKED` path only: a class without unresolved
+        // variance must not drain `CG(delayed_autoloads)` — those names belong
+        // to a class still mid-`load_delayed_classes` above us on the stack.
+        if self.unresolved_variance.contains(&ce.id) {
             if !self.finish_delayed_variance(&ce) {
+                // Variance resolution is still part of linking: a failure here
+                // removes the class the same way a failed `zend_do_link_class`
+                // would (so an autoloader's trailing `var_dump(new Self)` never
+                // runs against a half-linked entry).
+                self.classes.remove(&lc);
+                self.class_order.pop();
+                self.delayed_obligations.remove(&ce.id);
+                self.unresolved_variance.remove(&ce.id);
                 return None;
             }
         }
@@ -190,10 +198,14 @@ impl Vm {
         // triggers can already see it -- unlinked, and (as in Zend) with its
         // parent only known by name.
         let id = reserve_class_id(&name);
-        crate::class::register_unlinked_pending(id, &name, decl.parent.as_ref());
+        crate::class::register_unlinked_pending(id, &name, decl.parent.as_ref(), &decl.interfaces);
         self.linking.insert(name.to_ascii_lowercase(), id);
         self.classes
             .insert(name.to_ascii_lowercase(), crate::class::class_by_id(id));
+        // A previous variance check may have recorded this CE in
+        // `CG(unlinked_uses)` while it was still in the table from a failed
+        // attempt; clear that marker for a fresh link (zend_do_link_class).
+        self.unlinked_uses.remove(&id);
         // parent
         let parent = match &decl.parent {
             Some(p) => {
@@ -206,6 +218,7 @@ impl Vm {
                                 &[b"Class \"".as_slice(), p, b"\" not found"].concat(),
                             );
                         }
+                        self.check_unrecoverable_load_failure(id, &name);
                         return None;
                     }
                 };
@@ -316,6 +329,7 @@ impl Vm {
                             &[what.as_bytes(), b" \"", iname, b"\" not found"].concat(),
                         );
                     }
+                    self.check_unrecoverable_load_failure(id, &name);
                     return None;
                 }
             };
@@ -438,11 +452,47 @@ impl Vm {
             traits.push(tc);
         }
 
+        // `add_stringable_interface` happens before inheritance checks in
+        // Zend, so the unlinked view used by variance must expose it too.
+        if decl
+            .methods
+            .iter()
+            .any(|m| m.name.eq_ignore_ascii_case(b"__toString"))
+            && !ifaces
+                .iter()
+                .any(|i| i.name.eq_ignore_ascii_case(b"Stringable"))
+            && let Some(stringable) = self.find_class(b"Stringable")
+        {
+            ifaces.push(stringable);
+        }
+
         // the parent is known now: `unlinked_instanceof` follows it from here.
         // `self.classes` holds the *previous* placeholder, so refresh it.
-        crate::class::register_unlinked(id, &name, parent.clone(), ifaces.clone());
+        crate::class::register_unlinked(id, &name, parent.clone(), ifaces.clone(), decl.flags);
         self.classes
             .insert(name.to_ascii_lowercase(), crate::class::class_by_id(id));
+        // `add_dependency_obligation`: a parent / interface that is still
+        // nearly-linked (unresolved variance) must finish before this class
+        // does — otherwise a child of a delayed class can complete and dump
+        // itself before the parent's variance fatal fires.
+        if let Some(p) = &parent
+            && self.unresolved_variance.contains(&p.id)
+        {
+            self.unresolved_variance.insert(id);
+            self.delayed_obligations
+                .entry(id)
+                .or_default()
+                .push(VarianceObligation::Dependency { dependency: p.id });
+        }
+        for ic in &ifaces {
+            if self.unresolved_variance.contains(&ic.id) {
+                self.unresolved_variance.insert(id);
+                self.delayed_obligations
+                    .entry(id)
+                    .or_default()
+                    .push(VarianceObligation::Dependency { dependency: ic.id });
+            }
+        }
         let mut b = Builder {
             props: IndexMap::new(),
             slots: Vec::new(),
@@ -878,27 +928,64 @@ impl Vm {
                         return None;
                     }
                     if pi.ty != pd.ty && pi.ty.is_some() {
-                        let pt = pi
-                            .ty
-                            .as_ref()
-                            .map(|t| t.to_string_plain())
-                            .unwrap_or_default();
-                        self.link_error(
-                            format!(
-                                "Type of {}::${} must be {} (as in class {})",
-                                name.to_string_lossy(),
-                                pd.name.to_string_lossy(),
-                                pt,
-                                class_by_id(pi.ce).name.to_string_lossy()
-                            ),
-                            decl,
-                        );
-                        return None;
+                        let parent_ty = pi.ty.as_ref().unwrap();
+                        let status = if let Some(child_ty) = &pd.ty {
+                            let (covariant, contravariant) =
+                                match (pi.is_virtual(), &pi.hooks[0], &pi.hooks[1]) {
+                                    (true, _, None) => (true, false),
+                                    (true, None, _) => (false, true),
+                                    _ => (true, true),
+                                };
+                            let mut status = crate::builtins::signature::Compat::Ok;
+                            if covariant {
+                                status = crate::builtins::signature::covariant_check(
+                                    self,
+                                    child_ty,
+                                    Some(id),
+                                    parent_ty,
+                                    Some(pi.ce),
+                                );
+                            }
+                            if status == crate::builtins::signature::Compat::Ok && contravariant {
+                                status = crate::builtins::signature::covariant_check(
+                                    self,
+                                    parent_ty,
+                                    Some(pi.ce),
+                                    child_ty,
+                                    Some(id),
+                                );
+                            }
+                            status
+                        } else {
+                            crate::builtins::signature::Compat::Error
+                        };
+                        if status != crate::builtins::signature::Compat::Ok {
+                            let pt = parent_ty.to_string_resolved(
+                                Some(class_by_id(pi.ce).name.as_bytes()),
+                                class_by_id(pi.ce)
+                                    .parent
+                                    .as_ref()
+                                    .map(|p| p.name.as_bytes()),
+                                None,
+                                false,
+                            );
+                            self.link_error(
+                                format!(
+                                    "Type of {}::${} must be {} (as in class {})",
+                                    name.to_string_lossy(),
+                                    pd.name.to_string_lossy(),
+                                    pt,
+                                    class_by_id(pi.ce).name.to_string_lossy()
+                                ),
+                                decl,
+                            );
+                            return None;
+                        }
                     }
                     if pi.ty.is_none() && pd.ty.is_some() {
                         self.link_error(
                             format!(
-                                "Type of {}::${} must not be defined (as in class {})",
+                                "Type of {}::${} must be omitted to match the parent definition in class {}",
                                 name.to_string_lossy(),
                                 pd.name.to_string_lossy(),
                                 class_by_id(pi.ce).name.to_string_lossy()
@@ -1140,6 +1227,31 @@ impl Vm {
                     );
                     return None;
                 }
+                if let Some(parent_ty) = &pc.ty {
+                    let compatible = c.ty.as_ref().is_some_and(|child_ty| {
+                        crate::builtins::signature::covariant_check(
+                            self,
+                            child_ty,
+                            Some(id),
+                            parent_ty,
+                            Some(pc.ce),
+                        ) == crate::builtins::signature::Compat::Ok
+                    });
+                    if !compatible {
+                        self.link_error(
+                            format!(
+                                "Type of {}::{} must be compatible with {}::{} of type {}",
+                                name.to_string_lossy(),
+                                c.name.to_string_lossy(),
+                                class_by_id(pc.ce).name.to_string_lossy(),
+                                c.name.to_string_lossy(),
+                                parent_ty.to_string_plain()
+                            ),
+                            decl,
+                        );
+                        return None;
+                    }
+                }
             }
             // an override takes the declaration's slot, not the inherited one
             b.consts.shift_remove(&c.name);
@@ -1303,6 +1415,7 @@ impl Vm {
                         Some(id),
                         &name,
                         decl,
+                        id,
                         false,
                     ) {
                         return None;
@@ -1326,7 +1439,8 @@ impl Vm {
                 if f.is_abstract() && f.trait_scope.is_some() && !pf.is_abstract() {
                     continue;
                 }
-                if !self.check_method_inheritance(&f, f.scope, &pf, pf.scope, &name, decl, true) {
+                if !self.check_method_inheritance(&f, f.scope, &pf, pf.scope, &name, decl, id, true)
+                {
                     return None;
                 }
                 // a method shadowing an inherited private one: remember the
@@ -1396,6 +1510,33 @@ impl Vm {
                             );
                             return None;
                         }
+                        if existing.ce == id
+                            && let Some(parent_ty) = &c.ty
+                        {
+                            let compatible = existing.ty.as_ref().is_some_and(|child_ty| {
+                                crate::builtins::signature::covariant_check(
+                                    self,
+                                    child_ty,
+                                    Some(id),
+                                    parent_ty,
+                                    Some(c.ce),
+                                ) == crate::builtins::signature::Compat::Ok
+                            });
+                            if !compatible {
+                                self.link_error(
+                                    format!(
+                                        "Type of {}::{} must be compatible with {}::{} of type {}",
+                                        name.to_string_lossy(),
+                                        cn.to_string_lossy(),
+                                        class_by_id(c.ce).name.to_string_lossy(),
+                                        cn.to_string_lossy(),
+                                        parent_ty.to_string_plain()
+                                    ),
+                                    decl,
+                                );
+                                return None;
+                            }
+                        }
                     }
                 }
             }
@@ -1412,6 +1553,7 @@ impl Vm {
                             f.scope,
                             &name,
                             decl,
+                            id,
                             true,
                         ) {
                             return None;
@@ -2110,6 +2252,9 @@ impl Vm {
     /// stand in for Zend's separate scope arguments: a trait's `self` resolves
     /// to the using class in error messages (`fixup_trait_scope`) but its
     /// declaration keeps the literal `self`/`parent` of the trait.
+    /// `ce_id` is the class currently being linked — used to park
+    /// `INHERITANCE_UNRESOLVED` obligations (looking the name up in
+    /// `self.linking` can miss when the check runs after a nested link).
     fn check_method_inheritance(
         &mut self,
         child: &Rc<Func>,
@@ -2118,6 +2263,7 @@ impl Vm {
         parent_scope: Option<u32>,
         cname: &ZStr,
         decl: &ClassDecl,
+        ce_id: u32,
         check_visibility: bool,
     ) -> bool {
         // a private non-abstract method is not overridable — except a
@@ -2211,19 +2357,30 @@ impl Vm {
                 return false;
             }
         }
-        if child.scope != parent.scope {
+        let (signature_parent, signature_parent_scope) = if parent.flags & acc::CTOR != 0
+            && let Some(proto) = crate::builtins::reflection::prototype_class(parent)
+            && proto.is_abstract()
+            && let Some(method) = proto.methods.get(&parent.name.to_ascii_lowercase())
+        {
+            (method.clone(), method.scope)
+        } else {
+            (parent.clone(), parent_scope)
+        };
+        if child.scope != signature_parent.scope {
             let status = crate::builtins::signature::compatible_scoped(
                 self,
                 child,
                 child_scope,
-                parent,
-                parent_scope,
+                &signature_parent,
+                signature_parent_scope,
             );
             if status != crate::builtins::signature::Compat::Ok {
                 let child_proto =
                     crate::builtins::signature::declaration_for_scope(child, child_scope);
-                let parent_proto =
-                    crate::builtins::signature::declaration_for_scope(parent, parent_scope);
+                let parent_proto = crate::builtins::signature::declaration_for_scope(
+                    &signature_parent,
+                    signature_parent_scope,
+                );
                 let line = child.line_start;
                 let file = child
                     .op_array()
@@ -2232,38 +2389,19 @@ impl Vm {
                 if status == crate::builtins::signature::Compat::Unresolved {
                     // `INHERITANCE_UNRESOLVED`: hold the check until the class
                     // it names is loaded (add_compatibility_obligation). The
-                    // obligation belongs to the class being linked, which is
-                    // the class that declared these methods.
-                    let ce_id = self.linking.get(&decl.name.to_ascii_lowercase()).copied();
-                    if let Some(ce_id) = ce_id {
-                        self.unresolved_variance.insert(ce_id);
-                        self.delayed_obligations.entry(ce_id).or_default().push(
-                            VarianceObligation::Compatibility {
-                                child: child.clone(),
-                                child_scope,
-                                parent: parent.clone(),
-                                parent_scope,
-                            },
-                        );
-                        return true;
-                    }
-                    let missing = crate::builtins::signature::unresolved_name(
-                        self,
-                        child,
-                        child_scope,
-                        parent,
-                        parent_scope,
-                    )
-                    .unwrap_or_default();
-                    self.error_at(
-                        E::COMPILE_ERROR,
-                        &format!(
-                            "Could not check compatibility between {child_proto} and {parent_proto}, because class {missing} is not available"
-                        ),
-                        file,
-                        line,
+                    // obligation belongs to the class currently being linked.
+                    // compatible_scoped already registered the missing names
+                    // into `delayed_autoloads`; park the obligation under ce_id.
+                    self.unresolved_variance.insert(ce_id);
+                    self.delayed_obligations.entry(ce_id).or_default().push(
+                        VarianceObligation::Compatibility {
+                            child: child.clone(),
+                            child_scope,
+                            parent: signature_parent.clone(),
+                            parent_scope: signature_parent_scope,
+                        },
                     );
-                    return false;
+                    return true;
                 }
                 if status == crate::builtins::signature::Compat::Warning {
                     // `#[\ReturnTypeWillChange]` suppresses the notice
@@ -2604,11 +2742,11 @@ impl Vm {
         c.evaluating.set(false);
         let v = r?;
         if let Some(t) = &c.ty {
+            // Typed class constants never coerce (no `__toString` for a
+            // `string` constant): `zend_verify_class_constant_type` is strict.
             let ctx = super::typecheck::TypeCtx {
                 scope: Some(owner.clone()),
-                // `zend_check_and_resolve_property_or_class_constant_class_type`
-                // resolves `static` against the declaring class
-                called: Some(owner.clone()),
+                called: Some(ce.clone()),
                 strict: true,
                 internal: None,
 
@@ -2645,6 +2783,9 @@ pub enum VarianceObligation {
         parent: Rc<Func>,
         parent_scope: Option<u32>,
     },
+    /// Parent/interface is still nearly-linked; finish it before us
+    /// (`OBLIGATION_DEPENDENCY`).
+    Dependency { dependency: crate::class::ClassId },
 }
 
 /// `CG(delayed_variance_obligations)` bookkeeping lives on the Vm; these are
@@ -2661,16 +2802,23 @@ impl Vm {
                 return false;
             }
             self.find_class(&name);
-            if let Some(ex) = self.exception.take() {
+            if self.exception.is_some() {
                 // `zend_exception_uncaught_error("During inheritance of %s, while autoloading %s")`
-                self.exception = Some(ex);
-                self.plain_error(format!(
+                self.exception_uncaught_error(&format!(
                     "During inheritance of {}, while autoloading {}",
                     ce.name.c_str(),
                     name.to_string_lossy()
                 ));
                 return false;
             }
+            // A nested DECLARE_CLASS may have resolved our obligations via an
+            // OBLIGATION_DEPENDENCY and already emitted a variance fatal.
+            if self.bailout {
+                return false;
+            }
+        }
+        if self.bailout {
+            return false;
         }
         if self.unresolved_variance.contains(&ce.id) {
             self.resolve_delayed_variance_obligations(ce)
@@ -2689,6 +2837,20 @@ impl Vm {
         let mut ok = true;
         for ob in obligations {
             match ob {
+                VarianceObligation::Dependency { dependency } => {
+                    // Finish the nearly-linked parent/interface first so its
+                    // variance fatal fires inside our DECLARE_CLASS, before
+                    // any trailing `var_dump(new Self)` in the autoloader.
+                    if self.unresolved_variance.contains(&dependency) {
+                        let dep = class_by_id(dependency);
+                        if !self.resolve_delayed_variance_obligations(&dep) {
+                            ok = false;
+                            if self.exception.is_some() || self.bailout {
+                                return false;
+                            }
+                        }
+                    }
+                }
                 VarianceObligation::Compatibility {
                     child,
                     child_scope,
@@ -2712,6 +2874,22 @@ impl Vm {
         }
         self.unresolved_variance.remove(&ce.id);
         ok
+    }
+
+    /// `check_unrecoverable_load_failure`: a class that variance already
+    /// depended on cannot be removed from the table and re-thrown as a
+    /// catchable exception (`zend_inheritance.c`).
+    fn check_unrecoverable_load_failure(&mut self, id: crate::class::ClassId, name: &ZStr) {
+        if !self.unlinked_uses.remove(&id) {
+            return;
+        }
+        if self.exception.is_none() {
+            return;
+        }
+        self.exception_uncaught_error(&format!(
+            "During inheritance of {} with variance dependencies",
+            name.to_string_lossy()
+        ));
     }
 
     fn check_deferred_compatibility(
@@ -2741,20 +2919,24 @@ impl Vm {
             .map(|o| o.filename.clone())
             .unwrap_or_else(|| ce.filename.clone().unwrap_or_default());
         if status == Compat::Unresolved {
-            // `emit_incompatible_method_error`: the first pending autoload
+            // `emit_incompatible_method_error`: a still-pending autoload name
+            // yields "Could not check ... because class X is not available".
+            // When every delayed name was already tried and the check is still
+            // unresolved (cycles / unlinked_instanceof giving up), Zend reports
+            // a plain incompatibility instead (`infinite_recursion.phpt`).
             let missing = self
                 .delayed_autoloads
                 .first()
                 .map(|n| n.to_string_lossy())
                 .unwrap_or_default();
-            self.error_at(
-                E::COMPILE_ERROR,
-                &format!(
+            let msg = if missing.is_empty() {
+                format!("Declaration of {child_proto} must be compatible with {parent_proto}")
+            } else {
+                format!(
                     "Could not check compatibility between {child_proto} and {parent_proto}, because class {missing} is not available"
-                ),
-                file,
-                line,
-            );
+                )
+            };
+            self.error_at(E::COMPILE_ERROR, &msg, file, line);
             return false;
         }
         if status == Compat::Warning {

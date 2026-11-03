@@ -547,6 +547,55 @@ impl Vm {
         self.throw_error("Error", msg)
     }
 
+    /// `zend_exception_uncaught_error`: turn the pending exception into an
+    /// `E_ERROR` whose message is `"{prefix}: Uncaught {exception}"`.
+    pub fn exception_uncaught_error(&mut self, prefix: &str) {
+        let Some(ex) = self.exception.take() else {
+            return;
+        };
+        // `zval_get_string` on the exception object: prefer a cached
+        // `__toString` result, else call it (same path as uncaught reporting).
+        let cached = ex_prop(&ex, EX_STRING);
+        let str_val = if let Zval::Str(s) = &cached {
+            if !s.is_empty() {
+                s.to_vec()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let str_val = if str_val.is_empty() {
+            let saved_main = self.main_finished;
+            self.main_finished = true;
+            self.exc_handler_call = true;
+            let s = self
+                .call_method_by_name(&Zval::Obj(ex.clone()), b"__tostring", Vec::new())
+                .map(|v| v.unref());
+            self.exc_handler_call = false;
+            self.main_finished = saved_main;
+            // A __toString that throws replaces the original; report that one.
+            if self.exception.is_some() {
+                self.uncaught_exception();
+                return;
+            }
+            match s {
+                Some(Zval::Str(s)) => {
+                    set_ex_prop(&ex, EX_STRING, Zval::Str(s.clone()));
+                    s.to_vec()
+                }
+                _ => self.zval_to_bytes_silent(&ex_prop(&ex, EX_STRING)),
+            }
+        } else {
+            str_val
+        };
+        let mut msg = prefix.as_bytes().to_vec();
+        msg.extend_from_slice(b": Uncaught ");
+        msg.extend_from_slice(&str_val);
+        let (file, line) = self.current_location();
+        self.error_at_bytes(E::ERROR, &msg, file, line);
+    }
+
     /// "%s(): Argument #%d (%s) %s" for the running builtin.
     pub fn arg_error(&mut self, class: &str, argno: usize, msg: &str) {
         let fname = self.current_function_name();

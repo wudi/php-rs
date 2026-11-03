@@ -38,6 +38,9 @@ impl<'e> Compiler<'e> {
             self.encoding_first = first;
             first &= matches!(s.kind, StmtKind::Declare(..) | StmtKind::Nop);
             if let StmtKind::Namespace { name, body } = &s.kind {
+                // A namespace before `declare(strict_types)` makes the declare
+                // not the first statement (`zend_is_first_statement`).
+                self.seen_non_declare = true;
                 self.compile_namespace(name.as_ref(), body.as_deref(), s.line, was_first)?;
             } else {
                 self.compile_top_stmt(s)?;
@@ -409,12 +412,18 @@ impl<'e> Compiler<'e> {
             match it.kind {
                 UseKind::Class => {
                     let lc = alias.to_ascii_lowercase();
-                    if Self::is_special_class(&lc) || lc == b"parent" {
-                        let what = String::from_utf8_lossy(&it.name.text).into_owned();
+                    // `zend_do_use`: the alias itself must not be a reserved
+                    // type name, whether or not one was written explicitly.
+                    if crate::compile::RESERVED_CLASS_NAMES
+                        .iter()
+                        .any(|r| r.as_bytes() == lc.as_slice())
+                        || Self::is_special_class(&lc)
+                        || lc == b"parent"
+                    {
                         return err(
                             format!(
                                 "Cannot use {} as {} because '{}' is a special class name",
-                                what,
+                                String::from_utf8_lossy(&it.name.text),
                                 String::from_utf8_lossy(&alias),
                                 String::from_utf8_lossy(&alias)
                             ),

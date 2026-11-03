@@ -421,7 +421,7 @@ pub(crate) fn throw_err<T>(msg: impl Into<String>, line: u32) -> CResult<T> {
     })
 }
 
-const RESERVED_CLASS_NAMES: &[&str] = &[
+pub(crate) const RESERVED_CLASS_NAMES: &[&str] = &[
     "bool", "false", "float", "int", "null", "parent", "self", "static", "string", "true", "void",
     "never", "iterable", "object", "mixed",
 ];
@@ -929,6 +929,8 @@ impl<'e> Compiler<'e> {
         Ok(r)
     }
 
+    /// `zend_assert_valid_class_name`: `what` is the full kind phrase
+    /// ("a class name", "an interface name", "a class alias", ...).
     pub(crate) fn check_class_name_valid(&self, name: &[u8], line: u32, what: &str) -> CResult<()> {
         let lc = name.to_ascii_lowercase();
         if RESERVED_CLASS_NAMES
@@ -937,7 +939,7 @@ impl<'e> Compiler<'e> {
         {
             return err(
                 format!(
-                    "Cannot use '{}' as {} name as it is reserved",
+                    "Cannot use \"{}\" as {} as it is reserved",
                     String::from_utf8_lossy(name),
                     what
                 ),

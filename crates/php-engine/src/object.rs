@@ -12,7 +12,7 @@ use std::rc::{Rc, Weak};
 
 use crate::array::{Key, ZArray};
 use crate::class::ClassEntry;
-use crate::zval::{ZStr, Zval};
+use crate::zval::{ZRef, ZStr, Zval};
 
 pub mod oflags {
     pub const DESTRUCTOR_CALLED: u32 = 1 << 0;
@@ -147,6 +147,37 @@ impl Drop for ZObject {
         // `zend_objects_store_del`: free_obj (releasing the properties, and
         // with them nested objects) runs before the handle is put on the
         // free list.
+        // Typed references that outlive the object must lose this property as
+        // a type source when no other live object still holds the same ref in
+        // a property slot. A clone shares the ref (`typed_properties_081`),
+        // so clearing unconditionally would drop typing for the survivor;
+        // with only an external `$r` left (`typed_properties_094`), clear.
+        let self_ptr = self as *const ZObject;
+        for (i, v) in self.props.get_mut().iter().enumerate() {
+            if let crate::zval::Zval::Ref(r) = v
+                && let Some(info) = self.ce.slots.get(i)
+            {
+                let held_elsewhere = STORE
+                    .try_with(|s| {
+                        s.try_borrow().ok().is_some_and(|s| {
+                            s.objects.iter().flatten().any(|weak| {
+                                weak.upgrade().is_some_and(|other| {
+                                    !std::ptr::eq(Rc::as_ptr(&other), self_ptr)
+                                        && other.props.borrow().iter().any(
+                                            |pv| matches!(pv, Zval::Ref(r2) if ZRef::ptr_eq(r, r2)),
+                                        )
+                                })
+                            })
+                        })
+                    })
+                    .unwrap_or(true);
+                if !held_elsewhere {
+                    r.0.sources
+                        .borrow_mut()
+                        .retain(|s| !std::rc::Rc::ptr_eq(s, info));
+                }
+            }
+        }
         drop(std::mem::take(self.props.get_mut()));
         drop(self.dyn_props.get_mut().take());
         drop(std::mem::replace(self.extra.get_mut(), Extra::None));

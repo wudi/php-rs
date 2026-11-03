@@ -317,6 +317,10 @@ pub struct Vm {
     /// class ids with `ZEND_ACC_UNRESOLVED_VARIANCE`: linked, but their
     /// inherited signatures are still unchecked
     pub unresolved_variance: std::collections::HashSet<crate::class::ClassId>,
+    /// `CG(unlinked_uses)`: classes a variance check observed while they
+    /// were still unlinked. A later load failure for one of these becomes a
+    /// fatal (`During inheritance of %s with variance dependencies`).
+    pub unlinked_uses: std::collections::HashSet<crate::class::ClassId>,
     pub class_order: Vec<ZStr>,
     pub constants: HashMap<ZStr, Constant>,
     pub constant_order: Vec<ZStr>,
@@ -550,6 +554,7 @@ impl Vm {
             delayed_autoloads: Vec::new(),
             delayed_obligations: HashMap::new(),
             unresolved_variance: std::collections::HashSet::new(),
+            unlinked_uses: std::collections::HashSet::new(),
             class_order: Vec::new(),
             constants: HashMap::new(),
             constant_order: Vec::new(),
@@ -711,14 +716,20 @@ impl Vm {
 
     /// `zend_lookup_class_ex(..., ZEND_FETCH_CLASS_ALLOW_UNLINKED |
     /// ZEND_FETCH_CLASS_NO_AUTOLOAD)`: the signature checker and
-    /// `unlinked_instanceof` are the only users.
+    /// `unlinked_instanceof` are the only users. Observing an unlinked or
+    /// nearly-linked entry records it in `CG(unlinked_uses)`.
     pub fn find_class_allow_unlinked(&mut self, name: &[u8]) -> Option<Rc<ClassEntry>> {
         let name = name.strip_prefix(b"\\").unwrap_or(name);
         let lc = name.to_ascii_lowercase();
-        if self.linking.contains_key(lc.as_slice()) {
-            return Some(crate::class::class_by_id(self.linking[lc.as_slice()]));
+        if let Some(&id) = self.linking.get(lc.as_slice()) {
+            self.unlinked_uses.insert(id);
+            return Some(crate::class::class_by_id(id));
         }
-        self.find_class_noload(name)
+        let ce = self.find_class_noload(name)?;
+        if self.unresolved_variance.contains(&ce.id) {
+            self.unlinked_uses.insert(ce.id);
+        }
+        Some(ce)
     }
 
     /// `zend_lookup_class`: declared classes, then autoloaders.

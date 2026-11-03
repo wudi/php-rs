@@ -2849,28 +2849,9 @@ impl<'e> Compiler<'e> {
     }
 
     fn compile_new(&mut self, class: &Expr, args: &[Arg], line: u32) -> CResult<Operand> {
-        let (c, ext) = match &class.kind {
-            ExprKind::Name(n) => {
-                if n.kind == NameKind::Unqualified && !n.text.contains(&b'\\') {
-                    let lc = n.text.to_ascii_lowercase();
-                    if !Self::is_special_class(&lc) {
-                        self.check_class_name_valid(&n.text, line, "class")
-                            .map_err(|_| super::CompileError {
-                                msg: format!(
-                                    "Cannot use '{}' as class name as it is reserved",
-                                    String::from_utf8_lossy(&n.text)
-                                ),
-                                line,
-                                parse: false,
-                                throw: false,
-                                warnings: Vec::new(),
-                            })?;
-                    }
-                }
-                self.compile_class_ref(class)?
-            }
-            _ => self.compile_class_ref(class)?,
-        };
+        // `new int` is an ordinary "Class \"int\" not found", not a reserved-name
+        // compile error (`zend_compile_new` does not assert the class name).
+        let (c, ext) = self.compile_class_ref(class)?;
         self.compile_new_with_class(c, ext, args, line)
     }
 

@@ -251,6 +251,15 @@ impl ClassEntry {
         {
             return true;
         }
+        // mid-link: `interface_names` are known before the interface CEs are
+        // fetched (parent fetch may still be in progress)
+        if self
+            .direct_interfaces
+            .iter()
+            .any(|i| i.eq_ignore_ascii_case(lcname))
+        {
+            return true;
+        }
         let mut p = self.parent.as_ref();
         while let Some(c) = p {
             if c.lcname.as_bytes() == lcname {
@@ -262,6 +271,12 @@ impl ClassEntry {
                 if pp.eq_ignore_ascii_case(lcname) {
                     return true;
                 }
+            }
+            if c.direct_interfaces
+                .iter()
+                .any(|i| i.eq_ignore_ascii_case(lcname))
+            {
+                return true;
             }
             p = c.parent.as_ref();
         }
@@ -312,18 +327,29 @@ pub fn register_unlinked(
     name: &ZStr,
     parent: Option<Rc<ClassEntry>>,
     interfaces: Vec<Rc<ClassEntry>>,
+    flags: u32,
 ) {
     let mut ce = ClassEntry::placeholder(id, name.clone());
     ce.parent = parent;
     ce.interfaces = interfaces;
+    ce.flags = flags;
     CLASSES.with(|c| c.borrow_mut()[id as usize] = Rc::new(ce));
 }
 
 /// The pre-link view: like `register_unlinked`, but the parent is only known
-/// by name (`ce->parent_name`). `unlinked_instanceof` resolves it on demand.
-pub fn register_unlinked_pending(id: ClassId, name: &ZStr, parent_name: Option<&ZStr>) {
+/// by name (`ce->parent_name`) and interfaces by their declared names
+/// (`ce->interface_names`). `unlinked_instanceof` resolves both on demand —
+/// including while the parent fetch of this class is still running, so a
+/// variance check that sees this CE mid-link can already honour `implements I`.
+pub fn register_unlinked_pending(
+    id: ClassId,
+    name: &ZStr,
+    parent_name: Option<&ZStr>,
+    interface_names: &[ZStr],
+) {
     let mut ce = ClassEntry::placeholder(id, name.clone());
     ce.pending_parent = parent_name.cloned();
+    ce.direct_interfaces = interface_names.to_vec();
     CLASSES.with(|c| c.borrow_mut()[id as usize] = Rc::new(ce));
 }
 

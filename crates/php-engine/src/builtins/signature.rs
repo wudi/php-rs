@@ -28,52 +28,12 @@ fn resolve_self(t: &TypeDecl, scope: Option<u32>) -> TypeDecl {
     out
 }
 
-/// `zend_class_implements_interface`-style walk. A class mid-link is
-/// registered with only its direct interfaces, so the transitive ones must be
-/// looked up on the interface entries themselves.
-fn is_subclass_of(ce: &std::rc::Rc<crate::class::ClassEntry>, lc: &[u8]) -> bool {
-    if ce.is_subclass_of_name(lc) {
-        return true;
-    }
-    let mut stack: Vec<std::rc::Rc<crate::class::ClassEntry>> = ce.interfaces.clone();
-    let mut seen: Vec<u32> = Vec::new();
-    while let Some(i) = stack.pop() {
-        if seen.contains(&i.id) {
-            continue;
-        }
-        seen.push(i.id);
-        if i.lcname.as_bytes() == lc {
-            return true;
-        }
-        stack.extend(i.interfaces.iter().cloned());
-    }
-    false
-}
-
 fn class_name_of(vm: &mut Vm, n: &[u8]) -> Option<std::rc::Rc<crate::class::ClassEntry>> {
     // `lookup_class`: the inheritance check never autoloads, but it does see an
     // unlinked entry (ALLOW_UNLINKED) -- that is how a self-referential class
     // hierarchy compares against itself. An unknown class makes the verdict
     // UNRESOLVED and is autoloaded afterwards.
     vm.find_class_allow_unlinked(n)
-}
-
-/// `zend_do_perform_implementation_check` reports INHERITANCE_UNRESOLVED when a
-/// class named in a signature cannot be loaded: the comparison needs its
-/// ancestry, so the result is deferred (`perform_delayable_implementation_check`).
-fn unresolved(vm: &mut Vm, t: &TypeDecl, scope: Option<u32>) -> bool {
-    let t = resolve_self(t, scope);
-    t.classes.iter().any(|c| match c {
-        TypeClass::Name(n) => {
-            !n.eq_ignore_ascii_case(b"self")
-                && !n.eq_ignore_ascii_case(b"parent")
-                && !n.eq_ignore_ascii_case(b"static")
-                // `lookup_class` never autoloads: the name is registered as a
-                // delayed autoload and the verdict becomes UNRESOLVED
-                && vm.find_class_allow_unlinked(n).is_none()
-        }
-        TypeClass::Inter(_) => false,
-    })
 }
 
 /// `register_unresolved_classes`: remember every class name a signature could
@@ -153,152 +113,409 @@ pub fn unresolved_name(
     None
 }
 
-/// Is every value of type `a` also of type `b`? (best effort, unknown
-/// classes compare by name)
-fn subtype(
-    vm: &mut Vm,
-    a: &TypeDecl,
-    b: &TypeDecl,
-    scope_a: Option<u32>,
-    scope_b: Option<u32>,
-) -> bool {
-    if b.is_mixed() {
-        return true;
-    }
-    if a.is_mixed() {
-        return false;
-    }
-    let a = &resolve_self(a, scope_a);
-    let b = &resolve_self(b, scope_b);
-    let bm = b.mask;
-    let am = a.mask;
-    // scalar bits
-    let scalar = mask::NULL
-        | mask::BOOL
-        | mask::LONG
-        | mask::DOUBLE
-        | mask::STRING
-        | mask::ARRAY
-        | mask::VOID
-        | mask::NEVER;
-    if am & mask::NEVER != 0 {
-        return true;
-    }
+#[derive(Clone, Copy, PartialEq)]
+enum Covariance {
+    Ok,
+    Error,
+    Unresolved,
+}
 
-    if am & scalar & !bm != 0 {
-        // int is not a subtype of float for LSP
-        return false;
+fn resolve_type_name(n: &[u8], scope: Option<u32>) -> Vec<u8> {
+    let lc = n.to_ascii_lowercase();
+    if let Some(id) = scope {
+        let ce = crate::class::class_by_id(id);
+        if lc == b"self" {
+            return ce.name.as_bytes().to_vec();
+        }
+        if lc == b"parent"
+            && let Some(parent) = &ce.parent
+        {
+            return parent.name.as_bytes().to_vec();
+        }
     }
-    if bm & mask::STATIC != 0 && bm & !(mask::STATIC | mask::NULL) == 0 && b.classes.is_empty() {
-        // a `static` return type accepts whatever class the child names, as
-        // long as it is the child's own scope or a subclass of it
-        if am & mask::STATIC != 0 {
+    n.to_vec()
+}
+
+fn type_members(t: &TypeDecl, scope: Option<u32>) -> Vec<(Vec<u8>, Vec<Vec<u8>>)> {
+    let mut out = Vec::new();
+    for c in &t.classes {
+        match c {
+            TypeClass::Name(n) => out.push((resolve_type_name(n, scope), Vec::new())),
+            TypeClass::Inter(ns) => {
+                let mut it = ns.iter();
+                let Some(first) = it.next() else { continue };
+                out.push((
+                    resolve_type_name(first, scope),
+                    it.map(|n| resolve_type_name(n, scope)).collect(),
+                ));
+            }
+        }
+    }
+    out
+}
+
+fn pure_intersection(t: &TypeDecl) -> bool {
+    t.mask == 0 && t.classes.len() == 1 && matches!(t.classes[0], TypeClass::Inter(_))
+}
+
+fn unlinked_instanceof(
+    ce: &std::rc::Rc<crate::class::ClassEntry>,
+    proto: &crate::class::ClassEntry,
+) -> bool {
+    fn walk(
+        ce: &std::rc::Rc<crate::class::ClassEntry>,
+        proto: &crate::class::ClassEntry,
+        depth: u32,
+    ) -> bool {
+        if ce.id == proto.id {
             return true;
         }
-        return match scope_a {
-            Some(p) => {
-                let pe = crate::class::class_by_id(p);
-                !a.classes.is_empty()
-                    && a.classes.iter().all(|c| match c {
-                        TypeClass::Name(n) => pe.is_subclass_of_name(&n.to_ascii_lowercase()),
-                        TypeClass::Inter(_) => false,
-                    })
+        if depth == 0 {
+            return false;
+        }
+        if let Some(parent) = &ce.parent
+            && walk(parent, proto, depth - 1)
+        {
+            return true;
+        }
+        ce.interfaces.iter().any(|i| walk(i, proto, depth - 1))
+    }
+    walk(ce, proto, 64)
+}
+
+fn instances(vm: &mut Vm, child: &[u8], parent: &[u8]) -> Covariance {
+    if child.eq_ignore_ascii_case(parent) {
+        return Covariance::Ok;
+    }
+    let parent = parent.strip_prefix(b"\\").unwrap_or(parent);
+    if parent.eq_ignore_ascii_case(b"Traversable")
+        && vm
+            .find_class_allow_unlinked(child)
+            .is_some_and(|ce| ce.is_subclass_of_name(b"traversable"))
+    {
+        return Covariance::Ok;
+    }
+    match (
+        vm.find_class_allow_unlinked(child),
+        vm.find_class_allow_unlinked(parent),
+    ) {
+        (Some(c), Some(p))
+            if unlinked_instanceof(&c, &p) || c.is_subclass_of_name(p.lcname.as_bytes()) =>
+        {
+            // `is_subclass_of_name` also sees `pending_parent` (a mid-link
+            // child whose parent Rc is not installed yet, e.g. C extends B
+            // while B's variance check asks whether C <: B).
+            Covariance::Ok
+        }
+        // The class is visible but its parent has not linked yet. A negative
+        // answer is not final until that dependency is loaded.
+        (Some(c), Some(_)) if c.pending_parent.is_some() => Covariance::Unresolved,
+        (Some(_), Some(_)) => Covariance::Error,
+        _ => Covariance::Unresolved,
+    }
+}
+
+fn intersection_subtype_of_class(vm: &mut Vm, child: &[Vec<u8>], parent: &[u8]) -> Covariance {
+    let mut unresolved = false;
+    for name in child {
+        if let Some(ce) = vm.find_class_allow_unlinked(name)
+            && ce.is_subclass_of_name(&parent.to_ascii_lowercase())
+        {
+            return Covariance::Ok;
+        }
+        match instances(vm, name, parent) {
+            Covariance::Ok => return Covariance::Ok,
+            Covariance::Unresolved => unresolved = true,
+            Covariance::Error => {}
+        }
+    }
+    if unresolved {
+        Covariance::Unresolved
+    } else {
+        Covariance::Error
+    }
+}
+
+fn intersection_subtype_of_type(
+    vm: &mut Vm,
+    child: &[Vec<u8>],
+    parent: &TypeDecl,
+    parent_scope: Option<u32>,
+) -> Covariance {
+    let parent_is_intersection = pure_intersection(parent);
+    let mut unresolved = false;
+    if parent.mask & mask::ITERABLE != 0 {
+        match intersection_subtype_of_class(vm, child, b"Traversable") {
+            Covariance::Ok => return Covariance::Ok,
+            Covariance::Unresolved => unresolved = true,
+            Covariance::Error => {}
+        }
+    }
+    if parent.mask & mask::OBJECT != 0 {
+        for name in child {
+            match vm.find_class_allow_unlinked(name) {
+                Some(_) => return Covariance::Ok,
+                None => unresolved = true,
             }
-            None => false,
+        }
+    }
+    for member in &parent.classes {
+        let status = match member {
+            TypeClass::Name(n) => {
+                intersection_subtype_of_class(vm, child, &resolve_type_name(n, parent_scope))
+            }
+            TypeClass::Inter(names) => {
+                let mut result = Covariance::Ok;
+                for n in names {
+                    match intersection_subtype_of_class(
+                        vm,
+                        child,
+                        &resolve_type_name(n, parent_scope),
+                    ) {
+                        Covariance::Error => {
+                            result = Covariance::Error;
+                            break;
+                        }
+                        Covariance::Unresolved => result = Covariance::Unresolved,
+                        Covariance::Ok => {}
+                    }
+                }
+                result
+            }
+        };
+        if parent_is_intersection && status == Covariance::Error {
+            return Covariance::Error;
+        }
+        if !parent_is_intersection && status == Covariance::Ok {
+            return Covariance::Ok;
+        }
+        if status == Covariance::Unresolved {
+            unresolved = true;
+        }
+    }
+    if unresolved {
+        Covariance::Unresolved
+    } else if parent_is_intersection {
+        Covariance::Ok
+    } else {
+        Covariance::Error
+    }
+}
+
+fn member_subtype_of_type(
+    vm: &mut Vm,
+    first: &[u8],
+    extra: &[Vec<u8>],
+    child_scope: Option<u32>,
+    parent: &TypeDecl,
+    parent_scope: Option<u32>,
+) -> Covariance {
+    let parent_is_intersection = pure_intersection(parent);
+    let mut unresolved = false;
+    let mut child_ce = None;
+
+    if parent.mask & mask::OBJECT != 0 && !extra.is_empty() {
+        if std::iter::once(first)
+            .chain(extra.iter().map(Vec::as_slice))
+            .any(|name| vm.find_class_allow_unlinked(name).is_some())
+        {
+            return Covariance::Ok;
+        }
+        unresolved = true;
+    } else if parent.mask & (mask::OBJECT | mask::CALLABLE) != 0 {
+        child_ce = vm.find_class_allow_unlinked(first);
+        match &child_ce {
+            Some(_) if parent.mask & mask::OBJECT != 0 => return Covariance::Ok,
+            Some(ce) if parent.mask & mask::CALLABLE != 0 && ce.lcname.as_bytes() == b"closure" => {
+                return Covariance::Ok;
+            }
+            Some(_) => {}
+            None => unresolved = true,
+        }
+    }
+    if parent.mask & mask::STATIC != 0
+        && let Some(id) = child_scope
+    {
+        let scope = crate::class::class_by_id(id);
+        if scope.flags & crate::class::cflags::FINAL != 0 {
+            let ce = child_ce
+                .clone()
+                .or_else(|| vm.find_class_allow_unlinked(first));
+            match ce {
+                Some(ce) if ce.id == scope.id => return Covariance::Ok,
+                Some(_) => {}
+                None => unresolved = true,
+            }
+        }
+    }
+    if parent.mask & mask::ITERABLE != 0 {
+        let mut names = vec![first.to_vec()];
+        names.extend(extra.iter().cloned());
+        match intersection_subtype_of_class(vm, &names, b"Traversable") {
+            Covariance::Ok => return Covariance::Ok,
+            Covariance::Unresolved => unresolved = true,
+            Covariance::Error => {}
+        }
+    }
+    if parent.classes.is_empty() {
+        return if unresolved {
+            Covariance::Unresolved
+        } else {
+            Covariance::Error
         };
     }
-    if am & mask::ITERABLE != 0 && bm & (mask::ITERABLE) == 0 {
-        // iterable = Traversable|array
-        let has_trav = b
-            .classes
-            .iter()
-            .any(|c| matches!(c, TypeClass::Name(n) if n.eq_ignore_ascii_case(b"traversable")));
-        if !(has_trav && bm & mask::ARRAY != 0) {
-            return false;
-        }
-    }
-    if am & mask::CALLABLE != 0 && bm & mask::CALLABLE == 0 {
-        return false;
-    }
-    if am & mask::OBJECT != 0 && bm & mask::OBJECT == 0 {
-        return false;
-    }
-    if am & mask::STATIC != 0 && bm & (mask::STATIC | mask::OBJECT) == 0 {
-        // static is a subtype of self/parent classes
-        let ok = scope_a.is_some_and(|s| {
-            let ce = crate::class::class_by_id(s);
-            b.classes.iter().any(|c| matches!(c, TypeClass::Name(n) if ce.is_subclass_of_name(&n.to_ascii_lowercase())))
-        }) || bm & mask::STATIC != 0;
-        if !ok {
-            return false;
-        }
-    }
-    for c in &a.classes {
-        let ok = match c {
-            TypeClass::Name(n) => {
-                if bm & mask::OBJECT != 0 {
-                    // `zend_is_class_subtype_of_type`: `object` accepts any
-                    // class, but the lookup still runs -- an unknown name
-                    // makes the verdict UNRESOLVED (and autoloads it)
-                    class_name_of(vm, n).is_some()
-                } else {
-                    let lc = n.to_ascii_lowercase();
-                    let ace = class_name_of(vm, n);
-                    b.classes.iter().any(|bc| match bc {
-                        TypeClass::Name(bn) => {
-                            if bn.eq_ignore_ascii_case(n) {
-                                return true;
-                            }
-                            match &ace {
-                                Some(ce) => is_subclass_of(&ce, &bn.to_ascii_lowercase()),
-                                None => false,
-                            }
+
+    for member in &parent.classes {
+        let status = match member {
+            TypeClass::Inter(names) => {
+                let mut child_names = vec![first.to_vec()];
+                child_names.extend(extra.iter().cloned());
+                let mut result = Covariance::Ok;
+                for n in names {
+                    match intersection_subtype_of_class(
+                        vm,
+                        &child_names,
+                        &resolve_type_name(n, parent_scope),
+                    ) {
+                        Covariance::Error => {
+                            result = Covariance::Error;
+                            break;
                         }
-                        TypeClass::Inter(ns) => ns.iter().all(|x| {
-                            x.eq_ignore_ascii_case(n)
-                                || ace
-                                    .as_ref()
-                                    .is_some_and(|ce| is_subclass_of(ce, &x.to_ascii_lowercase()))
-                        }),
-                    }) || (bm & mask::ITERABLE != 0
-                        && ace
-                            .as_ref()
-                            .is_some_and(|ce| ce.is_subclass_of_name(b"traversable")))
-                        || (bm & mask::CALLABLE != 0 && lc.as_bytes() == b"closure")
-                        || (bm & mask::STATIC != 0 && {
-                            // a class in a `static|X` union covers `static`
-                            scope_a.is_some_and(|s| {
-                                let se = crate::class::class_by_id(s);
-                                se.is_subclass_of_name(&lc)
-                                    || b.classes.iter().any(|bc| match bc {
-                                        TypeClass::Name(bn) => {
-                                            se.is_subclass_of_name(&bn.to_ascii_lowercase())
-                                        }
-                                        TypeClass::Inter(_) => false,
-                                    })
-                            })
-                        })
+                        Covariance::Unresolved => result = Covariance::Unresolved,
+                        Covariance::Ok => {}
+                    }
+                }
+                result
+            }
+            TypeClass::Name(n) => {
+                let parent_name = resolve_type_name(n, parent_scope);
+                if extra.is_empty() {
+                    instances(vm, first, &parent_name)
+                } else {
+                    let mut names = vec![first.to_vec()];
+                    names.extend(extra.iter().cloned());
+                    intersection_subtype_of_class(vm, &names, &parent_name)
                 }
             }
-            TypeClass::Inter(ns) => {
-                bm & mask::OBJECT != 0
-                    || b.classes.iter().any(|bc| match bc {
-                        TypeClass::Name(bn) => ns.iter().any(|n| {
-                            n.eq_ignore_ascii_case(bn)
-                                || class_name_of(vm, n)
-                                    .is_some_and(|ce| is_subclass_of(&ce, &bn.to_ascii_lowercase()))
-                        }),
-                        TypeClass::Inter(bns) => bns
-                            .iter()
-                            .all(|bn| ns.iter().any(|n| n.eq_ignore_ascii_case(bn))),
-                    })
-            }
         };
-        if !ok {
-            return false;
+        if parent_is_intersection && status == Covariance::Error {
+            return Covariance::Error;
+        }
+        if !parent_is_intersection && status == Covariance::Ok {
+            return Covariance::Ok;
+        }
+        if status == Covariance::Unresolved {
+            unresolved = true;
         }
     }
-    true
+    if unresolved {
+        Covariance::Unresolved
+    } else if parent_is_intersection {
+        Covariance::Ok
+    } else {
+        Covariance::Error
+    }
+}
+
+/// `iterable` is the alias `Traversable|array` (`MAY_BE_ITERABLE`). Expand it
+/// before the mask/class comparison so `iterable` and `array|Traversable` are
+/// invariant equals for property types.
+fn expand_iterable(t: &TypeDecl) -> TypeDecl {
+    if t.mask & mask::ITERABLE == 0 {
+        return t.clone();
+    }
+    let mut out = t.clone();
+    out.mask = (out.mask & !mask::ITERABLE) | mask::ARRAY;
+    let has_traversable = out.classes.iter().any(|c| match c {
+        TypeClass::Name(n) => n.eq_ignore_ascii_case(b"Traversable"),
+        TypeClass::Inter(ns) => ns.iter().any(|n| n.eq_ignore_ascii_case(b"Traversable")),
+    });
+    if !has_traversable {
+        out.classes
+            .push(TypeClass::Name(crate::zval::ZStr::from_slice(
+                b"Traversable",
+            )));
+    }
+    out
+}
+
+/// `zend_perform_covariant_type_check`: builtin bits may be removed but not
+/// added, and class unions/intersections use their respective quantifiers.
+fn covariant(
+    vm: &mut Vm,
+    child: &TypeDecl,
+    child_scope: Option<u32>,
+    parent: &TypeDecl,
+    parent_scope: Option<u32>,
+) -> Covariance {
+    let child = expand_iterable(child);
+    let parent = expand_iterable(parent);
+    let child = &child;
+    let parent = &parent;
+    if parent.is_mixed() && child.mask & mask::VOID == 0 {
+        return Covariance::Ok;
+    }
+    let mut added = child.mask & !parent.mask;
+    if added & mask::STATIC != 0 {
+        let accepts_self = parent.mask & mask::OBJECT != 0
+            || type_members(parent, parent_scope).iter().any(|(name, _)| {
+                child_scope.is_some_and(|id| {
+                    crate::class::class_by_id(id).is_subclass_of_name(&name.to_ascii_lowercase())
+                })
+            });
+        if accepts_self {
+            added &= !mask::STATIC;
+        }
+    }
+    if added == mask::NEVER {
+        return Covariance::Ok;
+    }
+    if added != 0 {
+        return Covariance::Error;
+    }
+
+    if pure_intersection(child) {
+        let names = child
+            .classes
+            .iter()
+            .flat_map(|c| match c {
+                TypeClass::Inter(names) => names
+                    .iter()
+                    .map(|n| resolve_type_name(n, child_scope))
+                    .collect(),
+                TypeClass::Name(_) => Vec::new(),
+            })
+            .collect::<Vec<_>>();
+        return intersection_subtype_of_type(vm, &names, parent, parent_scope);
+    }
+
+    let mut result = Covariance::Ok;
+    for (first, extra) in type_members(child, child_scope) {
+        match member_subtype_of_type(vm, &first, &extra, child_scope, parent, parent_scope) {
+            Covariance::Ok => {}
+            Covariance::Error => return Covariance::Error,
+            Covariance::Unresolved => result = Covariance::Unresolved,
+        }
+    }
+    result
+}
+
+pub fn covariant_check(
+    vm: &mut Vm,
+    child: &TypeDecl,
+    child_scope: Option<u32>,
+    parent: &TypeDecl,
+    parent_scope: Option<u32>,
+) -> Compat {
+    match covariant(vm, child, child_scope, parent, parent_scope) {
+        Covariance::Ok => Compat::Ok,
+        Covariance::Error => Compat::Error,
+        Covariance::Unresolved => {
+            register_unresolved_classes(vm, child, child_scope);
+            register_unresolved_classes(vm, parent, parent_scope);
+            Compat::Unresolved
+        }
+    }
 }
 
 /// Result of `zend_do_perform_implementation_check`.
@@ -384,17 +601,17 @@ pub fn compatible_scoped(
                 }
             }
             (Some(ct), Some(pt)) => {
-                if !subtype(vm, pt, ct, p_scope, c_scope) {
-                    if unresolved(vm, pt, p_scope) || unresolved(vm, ct, c_scope) {
+                match covariant(vm, pt, p_scope, ct, c_scope) {
+                    Covariance::Ok => {}
+                    Covariance::Error => return Compat::Error,
+                    Covariance::Unresolved => {
                         // `INHERITANCE_UNRESOLVED` does not stop the check: the
-                        // remaining parameters and the return type still load
-                        // their classes (zend_do_perform_implementation_check)
+                        // remaining parameters and return type still register
+                        // their variance dependencies.
                         register_unresolved_classes(vm, pt, p_scope);
                         register_unresolved_classes(vm, ct, c_scope);
                         status = Compat::Unresolved;
-                        continue;
                     }
-                    return Compat::Error;
                 }
             }
         }
@@ -410,28 +627,34 @@ pub fn compatible_scoped(
                     Compat::Error
                 };
             }
-            Some(ct) => {
-                if !subtype(vm, ct, pt, c_scope, p_scope) {
-                    if unresolved(vm, ct, c_scope) || unresolved(vm, pt, p_scope) {
-                        register_unresolved_classes(vm, ct, c_scope);
-                        register_unresolved_classes(vm, pt, p_scope);
-                        return Compat::Unresolved;
-                    }
+            Some(ct) => match covariant(vm, ct, c_scope, pt, p_scope) {
+                Covariance::Ok => {}
+                Covariance::Unresolved => {
+                    register_unresolved_classes(vm, ct, c_scope);
+                    register_unresolved_classes(vm, pt, p_scope);
+                    return Compat::Unresolved;
+                }
+                Covariance::Error => {
                     return if tentative {
                         Compat::Warning
                     } else {
                         Compat::Error
                     };
                 }
-            }
+            },
         }
     }
     status
 }
 
 fn type_text(t: &TypeDecl, scope: Option<u32>) -> String {
-    let _ = scope;
-    t.to_string_resolved(None, None, None, true)
+    let sc = scope.map(crate::class::class_by_id);
+    let sn = sc.as_ref().map(|s| s.name.to_vec());
+    let pn = sc
+        .as_ref()
+        .and_then(|s| s.parent.as_ref())
+        .map(|p| p.name.to_vec());
+    t.to_string_resolved(sn.as_deref(), pn.as_deref(), None, false)
 }
 
 /// `zend_get_function_declaration`: `self`/`parent` resolved against the
@@ -448,7 +671,7 @@ pub fn declaration_for_scope(f: &Func, scope: Option<u32>) -> String {
         .as_ref()
         .and_then(|s| s.parent.as_ref())
         .map(|p| p.name.to_vec());
-    let text = |t: &TypeDecl| t.to_string_resolved(sn.as_deref(), pn.as_deref(), None, true);
+    let text = |t: &TypeDecl| t.to_string_resolved(sn.as_deref(), pn.as_deref(), None, false);
     declaration_with(f, &text)
 }
 

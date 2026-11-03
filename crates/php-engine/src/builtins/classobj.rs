@@ -1630,6 +1630,23 @@ fn class_alias(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     // declared, so an internal class that has not been loaded yet is free
     // (zend_API.c:3654)
     let lc = ZStr::new(alias.to_ascii_lowercase());
+    // `zend_assert_valid_class_name(lcname, "a class alias")`
+    if crate::compile::RESERVED_CLASS_NAMES
+        .iter()
+        .any(|r| r.as_bytes() == lc.as_bytes())
+    {
+        let (f, l) = vm.current_location();
+        vm.error_at(
+            crate::vm::E::COMPILE_ERROR,
+            &format!(
+                "Cannot use \"{}\" as a class alias as it is reserved",
+                String::from_utf8_lossy(&alias)
+            ),
+            f,
+            l,
+        );
+        return Zval::Bool(false);
+    }
     if vm.classes.contains_key(&lc)
         || crate::builtins::classes::is_builtin_class(&lc) && vm.find_class_noload(&lc).is_some()
     {
