@@ -21,18 +21,25 @@ pub(crate) fn display_class_name(o: &ZObj) -> &[u8] {
     }
 }
 
-/// Debug view of an object's properties: (key, value, typed-uninit type string).
-pub(crate) fn debug_props(vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<String>)> {
+/// Debug view of an object's properties: (key, value, typed-uninit type string)
+/// plus the element count of a handler-provided debug array, which var.c prints
+/// as the header count even when no property table was ever built.
+pub(crate) fn debug_props(
+    vm: &mut Vm,
+    o: &ZObj,
+) -> (Vec<(Key, Zval, Option<String>)>, Option<usize>) {
     if let Some(f) = o.ce().magic.debug_info.clone() {
         let r = vm.call_method_func(o.clone(), f, vec![]);
         // `zend_std_get_debug_info` unwraps a returned reference before the
         // array check (`&__debugInfo()` is legal)
         let r = r.map(|v| v.deref());
         return match r {
-            Some(Zval::Arr(a)) => a
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone(), None))
-                .collect(),
+            Some(Zval::Arr(a)) => (
+                a.iter()
+                    .map(|(k, v)| (k.clone(), v.clone(), None))
+                    .collect(),
+                Some(a.len()),
+            ),
             Some(Zval::Null) => {
                 // zend_std_get_debug_info: null is an empty property list, and
                 // returning it is deprecated
@@ -40,7 +47,7 @@ pub(crate) fn debug_props(vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<Strin
                 vm.deprecated(format!(
                     "Returning null from {name}::__debugInfo() is deprecated, return an empty array instead"
                 ));
-                Vec::new()
+                (Vec::new(), Some(0))
             }
             Some(_) => {
                 if vm.exception.is_none() {
@@ -49,21 +56,23 @@ pub(crate) fn debug_props(vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<Strin
                         "__debuginfo() must return an array".to_string(),
                     );
                 }
-                Vec::new()
+                (Vec::new(), Some(0))
             }
-            None => Vec::new(),
+            None => (Vec::new(), Some(0)),
         };
     }
     // `zend_std_get_properties_for(DEBUG)` never builds the hooked table: it
     // falls through to `get_debug_info`, which returns `get_properties` —
     // the backing slots with references intact (zend_std_get_properties_for)
     if let Some(a) = super::classes::object_properties_hook(vm, o, true) {
-        return a
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone(), None))
-            .collect();
+        return (
+            a.iter()
+                .map(|(k, v)| (k.clone(), v.clone(), None))
+                .collect(),
+            Some(a.len()),
+        );
     }
-    debug_props_std(vm, o)
+    (debug_props_std(vm, o), None)
 }
 
 pub(crate) fn debug_props_std(_vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<String>)> {
@@ -241,8 +250,10 @@ fn var_dump_into(
             // Zend leaves SimpleXML's views in `sxe->properties`, which dies
             // when this object's dump ends (see simplexml::dump_mark)
             let views = crate::builtins::simplexml::dump_mark();
-            let props = debug_props(vm, o);
-            let count = if super::lazy::is_lazy_uninit(o) && o.dyn_props.borrow().is_some() {
+            let (props, handler_count) = debug_props(vm, o);
+            let count = if let Some(n) = handler_count {
+                n
+            } else if super::lazy::is_lazy_uninit(o) && o.dyn_props.borrow().is_some() {
                 // A materialized properties table keeps its declared slots even
                 // once unset; `zend_array_count` does not re-subtract them
                 // unless HASH_FLAG_HAS_EMPTY_IND was set when they were built.
@@ -399,6 +410,7 @@ fn print_r_into(vm: &mut Vm, d: &mut Dumper, buf: &mut Vec<u8>, v: &Zval, indent
                 v
             } else {
                 debug_props(vm, o)
+                    .0
                     .into_iter()
                     .filter(|(_, v, t)| t.is_none() && !v.is_undef())
                     .map(|(k, v, _)| (k, v))
@@ -749,8 +761,8 @@ fn debug_zval_dump_into(
             // the dump's own property clones inflate the count; Zend reads the
             // slot itself, so take it before `debug_props` copies them
             let own_rc = o.refcount();
-            let props = debug_props(vm, o);
-            let count = prop_table_count(o, &props);
+            let (props, handler_count) = debug_props(vm, o);
+            let count = handler_count.unwrap_or_else(|| prop_table_count(o, &props));
             // php_var_dump_object_prefix: debug_zval_dump shows it too
             out.extend_from_slice(super::lazy::var_dump_prefix(o).as_bytes());
             out.extend_from_slice(b"object(");
@@ -803,10 +815,17 @@ fn debug_zval_dump_into(
                     out.extend_from_slice(format!("uninitialized({t})\n").as_bytes());
                     continue;
                 }
-                // Zend dumps the property slot itself; `props` holds one clone
-                // shortcut: refcounts inside one shared object graph can be off
-                // by one, upgrade when a test needs them exact
-                debug_zval_dump_into(vm, out, &val, level + 2, false, 1);
+                // Zend dumps the property slot itself (no ref); `props` holds
+                // one clone. A handler's temporary array instead owns its
+                // entries, so Zend counts that reference.
+                debug_zval_dump_into(
+                    vm,
+                    out,
+                    &val,
+                    level + 2,
+                    false,
+                    if handler_count.is_some() { 0 } else { 1 },
+                );
             }
             if level > 1 {
                 pad(out, level - 1);

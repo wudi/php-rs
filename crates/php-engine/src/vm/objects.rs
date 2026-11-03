@@ -1865,17 +1865,20 @@ impl Vm {
                     return None;
                 }
                 let old = cur.deref();
-                let had_exc = self.exception.take();
                 let new = if inc {
                     self.increment(&old)
                 } else {
                     self.decrement(&old)
                 };
-                let inc_exc = self.exception.take();
+                // a failed increment leaves the value alone, but the write
+                // still runs and its error chains the pending one as
+                // `previous` (zend_post_incdec_overloaded_property)
+                let new = if self.exception.is_some() {
+                    old.clone()
+                } else {
+                    new
+                };
                 self.write_property(fi, o, name, new.clone());
-                if self.exception.is_none() {
-                    self.exception = inc_exc.or(had_exc);
-                }
                 if self.exception.is_some() {
                     return None;
                 }

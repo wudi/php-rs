@@ -2123,19 +2123,13 @@ impl Vm {
             Zval::Str(st) => {
                 if let Some(info) = super::ops::is_numeric_str(st, true) {
                     if let super::ops::Num::Long(l) = info.num {
+                        // trailing data warns in every mode but BP_VAR_UNSET
                         if info.trailing {
-                            if is {
-                                return None;
-                            }
                             let mut m = b"Illegal string offset \"".to_vec();
                             m.extend_from_slice(st);
                             m.push(b'"');
                             let (f, line) = self.current_location();
                             self.error_at_bytes(E::WARNING, &m, f, line);
-                        } else if st.first().is_some_and(|c| super::ops::is_ws_pub(*c)) {
-                            if is {
-                                return None;
-                            }
                         }
                         return Some(l);
                     }
@@ -2170,9 +2164,8 @@ impl Vm {
                 self.string_offset(&v, is, write)
             }
             other => {
-                if is {
-                    return None;
-                }
+                // `zend_fetch_dimension_address_read` reports an illegal
+                // offset type even in BP_VAR_IS (`??` and nested fetches)
                 self.type_error(format!(
                     "Cannot access offset of type {} on string",
                     other.value_name()
@@ -2220,7 +2213,7 @@ impl Vm {
                         Some(super::ops::NumInfo {
                             num: super::ops::Num::Long(l),
                             ..
-                        }) if !st.first().is_some_and(|c| super::ops::is_ws_pub(*c)) => Some(l),
+                        }) => Some(l),
                         _ => None,
                     },
                     // `zval_get_long_ex(..., is_strict: true)` deprecates a

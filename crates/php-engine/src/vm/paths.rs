@@ -391,6 +391,25 @@ impl Vm {
         let z = unsafe { &mut *p };
         match z {
             Zval::Arr(_) => {
+                // SEPARATE_ARRAY precedes the offset conversion; a write
+                // fetch keeps it referenced across the warning so a handler
+                // that separates the array abandons the write
+                // (slow_index_convert_w's != 1 check)
+                let write_fetch = !matches!(mode, FetchMode::Unset | FetchMode::RwQuiet);
+                if write_fetch && let Zval::Arr(a) = unsafe { &mut *p } {
+                    Rc::make_mut(a);
+                }
+                let slow = write_fetch
+                    && k.as_ref().is_some_and(|k| {
+                        matches!(
+                            k.deref(),
+                            Zval::Double(_) | Zval::Null | Zval::Undef | Zval::Resource(_)
+                        )
+                    });
+                let guard = match unsafe { &*p } {
+                    Zval::Arr(a) if slow => Some(a.clone()),
+                    _ => None,
+                };
                 let key = match &k {
                     Some(k) => match self.dim_to_key(
                         k,
@@ -405,6 +424,12 @@ impl Vm {
                     },
                     None => None,
                 };
+                if let Some(g) = guard {
+                    match unsafe { &*p } {
+                        Zval::Arr(a) if Rc::ptr_eq(a, &g) && Rc::strong_count(a) == 2 => {}
+                        _ => return Loc::Stop,
+                    }
+                }
                 let z = unsafe { &mut *p };
                 let Zval::Arr(a) = z else { return Loc::Err };
                 let a = Rc::make_mut(a);
@@ -499,25 +524,20 @@ impl Vm {
                     }
                     return Loc::Err;
                 }
-                if let Some(k) = &k
-                    && let Zval::Str(st) = k
-                    && let Some(info) = super::ops::is_numeric_str(st, true)
-                    && matches!(info.num, super::ops::Num::Long(_))
-                    && info.trailing
-                {
-                    self.warn(format!(
-                        "Illegal string offset \"{}\"",
-                        st.to_string_lossy()
-                    ));
+                // `zend_fetch_dimension_address` on a string appends nothing,
+                // and any other offset is not an array. The offset conversion
+                // runs first: its warning or TypeError precedes the error.
+                if let Some(k) = &k {
+                    let _ = self.string_offset(k, false, true);
                 }
-                // `zend_fetch_dimension_address` on a string: appending has no
-                // slot to extend, and any other offset is not an array
                 if k.is_none() {
                     self.plain_error("[] operator not supported for strings");
-                } else if mode == FetchMode::IncDec {
-                    self.plain_error("Cannot increment/decrement string offsets");
-                } else {
-                    self.string_offset_container_error(as_object);
+                } else if self.exception.is_none() {
+                    if mode == FetchMode::IncDec {
+                        self.plain_error("Cannot increment/decrement string offsets");
+                    } else {
+                        self.string_offset_container_error(as_object);
+                    }
                 }
                 Loc::Err
             }
@@ -525,8 +545,12 @@ impl Vm {
                 let o = o.clone();
                 keep.push(Keep::obj(o.clone()));
                 // a handler that hands back the slot itself (WeakMap's
-                // ZVAL_MAKE_REF + immediate ZVAL_UNREF) is addressed directly
-                if let Some(p) = crate::builtins::classes::dim_ref_slot(self, &o, k.as_ref()) {
+                // ZVAL_MAKE_REF + immediate ZVAL_UNREF) is addressed directly.
+                // A BP_VAR_UNSET fetch must not create a missing element, so
+                // it takes the read_dimension path instead.
+                if mode != FetchMode::Unset
+                    && let Some(p) = crate::builtins::classes::dim_ref_slot(self, &o, k.as_ref())
+                {
                     return Loc::Ptr(p);
                 }
                 let d = k;
@@ -780,7 +804,9 @@ impl Vm {
         let typed_ref = keep.iter().rev().find_map(|k| {
             if let Keep::Ref(r) = k {
                 if r.0.val.as_ptr() == p && r.has_sources() {
-                    Some(r.clone())
+                    // clone the reference itself: cloning the ManuallyDrop
+                    // would leave its refcount incremented (the keep pin)
+                    Some(ZRef(Rc::clone(&r.0)))
                 } else {
                     None
                 }
@@ -1604,10 +1630,35 @@ impl Vm {
         let z = unsafe { &mut *p };
         match z {
             Zval::Arr(_) => {
+                // SEPARATE_ARRAY precedes the offset conversion. A slow
+                // conversion whose warning handler captured the array
+                // abandons the write (slow_index_convert_w's != 1 check).
+                if let Zval::Arr(a) = unsafe { &mut *p } {
+                    Rc::make_mut(a);
+                }
+                let slow = key.as_ref().is_some_and(|k| {
+                    matches!(
+                        k.deref(),
+                        Zval::Double(_) | Zval::Null | Zval::Undef | Zval::Resource(_)
+                    )
+                });
+                // the conversion's temporary addref: a handler that separates
+                // the array (a write through the same reference) loses the
+                // pointer check below; a read-only or copying handler is fine
+                let guard = match unsafe { &*p } {
+                    Zval::Arr(a) if slow => Some(a.clone()),
+                    _ => None,
+                };
                 let k = match &key {
                     Some(k) => Some(self.dim_to_key(k, DimCtx::Write)?),
                     None => None,
                 };
+                if let Some(g) = guard {
+                    match unsafe { &*p } {
+                        Zval::Arr(a) if Rc::ptr_eq(a, &g) && Rc::strong_count(a) == 2 => {}
+                        _ => return None,
+                    }
+                }
                 // Zend dereferences a CV/TMP OP_DATA only after SEPARATE_ARRAY,
                 // so a reference to the container itself appends the very
                 // same array (`$a[] = &$a`), not a copy.
@@ -1803,10 +1854,16 @@ impl Vm {
                 self.compound_assign_slot(slot, code, v, &keep)
             }
             Zval::Str(_) => {
-                if key.is_none() {
-                    self.plain_error("[] operator not supported for strings");
+                // `zend_binary_assign_op_dim_slow`: convert the offset first
+                // (its warning or TypeError comes first), then fail with the
+                // assign-op error unless that conversion threw
+                if let Some(k) = &key {
+                    let _ = self.string_offset(k, false, true);
+                    if self.exception.is_none() {
+                        self.plain_error("Cannot use assign-op operators with string offsets");
+                    }
                 } else {
-                    self.plain_error("Cannot use assign-op operators with string offsets");
+                    self.plain_error("[] operator not supported for strings");
                 }
                 None
             }
@@ -2045,7 +2102,9 @@ impl Vm {
         let typed_ref = keep.iter().rev().find_map(|k| {
             if let Keep::Ref(r) = k {
                 if r.0.val.as_ptr() == p && r.has_sources() {
-                    Some(r.clone())
+                    // clone the reference itself: cloning the ManuallyDrop
+                    // would leave its refcount incremented (the keep pin)
+                    Some(ZRef(Rc::clone(&r.0)))
                 } else {
                     None
                 }
@@ -2117,7 +2176,9 @@ impl Vm {
         let typed_ref = seg_keep.iter().rev().find_map(|k| {
             if let Keep::Ref(r) = k {
                 if r.0.val.as_ptr() == slot && r.has_sources() {
-                    Some(r.clone())
+                    // clone the reference itself: cloning the ManuallyDrop
+                    // would leave its refcount incremented (the keep pin)
+                    Some(ZRef(Rc::clone(&r.0)))
                 } else {
                     None
                 }
