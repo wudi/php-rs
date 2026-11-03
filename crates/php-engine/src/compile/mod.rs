@@ -339,7 +339,8 @@ pub struct Compiler<'e> {
     pub(crate) bound_classes: Vec<Vec<u8>>,
     /// early-bound declarations by lowercase name, for `zend_can_early_bind`
     pub(crate) known_classes: HashMap<Vec<u8>, Rc<ClassDecl>>,
-    pub(crate) declared_fns: Vec<Vec<u8>>,
+    /// lowercase name and line of each top-level function early-bound here
+    pub(crate) declared_fns: Vec<(Vec<u8>, u32)>,
     pub(crate) halt_offset: Option<usize>,
     /// nesting of function bodies (top-level statements are at depth 0)
     pub(crate) stmt_depth: u32,

@@ -69,16 +69,29 @@ impl<'e> Compiler<'e> {
                 self.seen_non_declare = true;
                 let func = self.compile_func_decl(f, s.line, true)?;
                 let lc = func.name.to_ascii_lowercase().to_vec();
-                if self.env.function_exists(&lc) || self.declared_fns.contains(&lc) {
-                    return err(
-                        format!(
+                let prev = self
+                    .declared_fns
+                    .iter()
+                    .find(|(f, _)| *f == lc)
+                    .map(|(_, l)| *l);
+                if self.env.function_exists(&lc) || prev.is_some() {
+                    // do_bind_function_error: a user function reports where it
+                    // was declared; a built-in or other table entry does not
+                    let msg = match prev {
+                        Some(pl) => format!(
+                            "Cannot redeclare function {}() (previously declared in {}:{})",
+                            func.name.to_string_lossy(),
+                            self.filename.to_string_lossy(),
+                            pl
+                        ),
+                        None => format!(
                             "Cannot redeclare function {}()",
                             func.name.to_string_lossy()
                         ),
-                        s.line,
-                    );
+                    };
+                    return err(msg, s.line);
                 }
-                self.declared_fns.push(lc);
+                self.declared_fns.push((lc, s.line));
                 self.hoisted_fns.push(func);
                 Ok(())
             }
@@ -1552,7 +1565,7 @@ impl<'e> Compiler<'e> {
             }
             _ => {
                 if Self::is_call(v) {
-                    return err("Can't use function return value in write context", v.line);
+                    return err(super::expr::write_ctx_call_msg(v), v.line);
                 }
                 return err("Cannot unset expression", v.line);
             }

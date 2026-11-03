@@ -1075,7 +1075,21 @@ fn ex(s: &mut Vec<u8>, e: &Expr, prio: i32, ind: usize) {
             items(s, its, ind);
             s.push(b']');
         }
-        ExprKind::Const(n) | ExprKind::Name(n) => ns_name(s, n),
+        ExprKind::Const(n) => {
+            // Zend's declaration printer reads the folded RECV_INIT zval, so
+            // the case-insensitive constants print canonically lowercase
+            let t = &n.text;
+            let strip = t.strip_prefix(b"\\").unwrap_or(t);
+            if strip.eq_ignore_ascii_case(b"null")
+                || strip.eq_ignore_ascii_case(b"true")
+                || strip.eq_ignore_ascii_case(b"false")
+            {
+                s.extend_from_slice(&strip.to_ascii_lowercase());
+            } else {
+                ns_name(s, n);
+            }
+        }
+        ExprKind::Name(n) => ns_name(s, n),
         ExprKind::Magic(m) => push(
             s,
             match m {

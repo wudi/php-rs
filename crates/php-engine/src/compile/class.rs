@@ -145,6 +145,46 @@ fn finalize_prop_flags(mut flags: u32) -> u32 {
     flags
 }
 
+/// `zend_declare_typed_property`: an explicit set visibility needs a type and
+/// may not widen the get visibility. Runs on the flags before
+/// `finalize_prop_flags` drops redundant set bits.
+fn check_set_visibility(flags: u32, typed: bool, cn: &str, pname: &str, line: u32) -> CResult<()> {
+    if flags & acc::PPP_SET_MASK == 0 {
+        return Ok(());
+    }
+    if !typed {
+        return err(
+            format!("Property with asymmetric visibility {cn}::${pname} must have type"),
+            line,
+        );
+    }
+    let rank = |f: u32| {
+        if f & acc::PUBLIC != 0 {
+            0
+        } else if f & acc::PROTECTED != 0 {
+            1
+        } else {
+            2
+        }
+    };
+    let set_rank = |f: u32| {
+        if f & acc::PUBLIC_SET != 0 {
+            0
+        } else if f & acc::PROTECTED_SET != 0 {
+            1
+        } else {
+            2
+        }
+    };
+    if rank(flags) > set_rank(flags) {
+        return err(
+            format!("Visibility of property {cn}::${pname} must not be weaker than set visibility"),
+            line,
+        );
+    }
+    Ok(())
+}
+
 /// `zend_property_is_virtual`: interface properties are always virtual; a
 /// hooked property is virtual when no hook touches `$this->name` (a
 /// `parent::$name::get()`/`set()` call reaches the parent's backing store,
@@ -1005,11 +1045,18 @@ impl<'e> Compiler<'e> {
                 if self.cur_class_readonly {
                     flags |= acc::READONLY;
                 }
-                flags = finalize_prop_flags(flags);
                 let pty = match &p.ty {
                     Some(t) => Some(self.compile_type(t, false, line)?.0),
                     None => None,
                 };
+                check_set_visibility(
+                    flags,
+                    pty.is_some(),
+                    &cname.to_string_lossy(),
+                    &String::from_utf8_lossy(&p.name),
+                    p.line,
+                )?;
+                flags = finalize_prop_flags(flags);
                 if let Some(t) = &pty {
                     if t.mask & mask::CALLABLE != 0 {
                         return err(
@@ -2376,7 +2423,7 @@ impl<'e> Compiler<'e> {
             if i.kind == NameKind::Unqualified && Self::is_special_class(&lc) {
                 return err(
                     format!(
-                        "Cannot use \"{}\" as an interface name as it is reserved",
+                        "Cannot use \"{}\" as interface name, as it is reserved",
                         String::from_utf8_lossy(&i.text)
                     ),
                     line,
@@ -2503,6 +2550,7 @@ impl<'e> Compiler<'e> {
             && traits.is_empty()
             && c.kind != ClassKind::Enum
             && !self.is_eval
+            && !self.has_deferred_hook_variance(&decl)
             && match &parent {
                 None => true,
                 Some(p) => {
@@ -2538,6 +2586,25 @@ impl<'e> Compiler<'e> {
             idx,
         );
         Ok(None)
+    }
+
+    /// `num_hooked_prop_variance_checks`: a set hook whose value parameter
+    /// could not be compared with the property type while compiling keeps the
+    /// class out of early binding, so the names it uses are loaded by then.
+    fn has_deferred_hook_variance(&self, decl: &ClassDecl) -> bool {
+        decl.props.iter().any(|p| {
+            let Some(pty) = &p.ty else {
+                return false;
+            };
+            let Some(vty) = p.hooks[1]
+                .as_ref()
+                .and_then(|h| h.params.first())
+                .and_then(|x| x.ty.as_ref())
+            else {
+                return false;
+            };
+            !self.type_resolves(pty) || !self.type_resolves(vty)
+        })
     }
 
     /// Does every class named by `ty` exist in the class table right now?
@@ -2701,6 +2768,7 @@ impl<'e> Compiler<'e> {
                     if c.readonly && flags & acc::STATIC == 0 {
                         flags |= acc::READONLY;
                     }
+                    let raw_flags = flags;
                     flags = finalize_prop_flags(flags);
                     // reported on the first property's line
                     let at = ps.first().map_or(self.line, |p| p.line);
@@ -2716,6 +2784,7 @@ impl<'e> Compiler<'e> {
                         self.cur_hook_prop = Some(ZStr::from_slice(&p.name));
                         let prop_attrs = self.compile_attrs(attrs, target::PROPERTY, p.line)?;
                         let pname = String::from_utf8_lossy(&p.name).into_owned();
+                        check_set_visibility(raw_flags, td.is_some(), &cn, &pname, self.line)?;
                         let prop_doc = p.doc.as_ref().map(|d| ZStr::from_slice(d));
                         if let Some(t) = &td {
                             if t.is_void() || t.is_never() || t.mask & mask::CALLABLE != 0 {
@@ -2855,6 +2924,27 @@ impl<'e> Compiler<'e> {
                                         "Cannot specify default value for virtual hooked property {cn}::${pname}"
                                     ),
                                     // `CG(zend_lineno)` is the last hook's line
+                                    p.hooks
+                                        .as_ref()
+                                        .and_then(|h| h.last())
+                                        .map_or(self.line, |h| h.line),
+                                );
+                            }
+                            // `zend_verify_hooked_property`: a virtual property
+                            // without both hooks must not set set-visibility
+                            if pflags & acc::VIRTUAL != 0
+                                && pflags & acc::PPP_SET_MASK != 0
+                                && (hooks[0].is_none() || hooks[1].is_none())
+                            {
+                                let prefix = if hooks[0].is_none() {
+                                    "Write-only"
+                                } else {
+                                    "Read-only"
+                                };
+                                return err(
+                                    format!(
+                                        "{prefix} virtual property {cn}::${pname} must not specify asymmetric visibility"
+                                    ),
                                     p.hooks
                                         .as_ref()
                                         .and_then(|h| h.last())

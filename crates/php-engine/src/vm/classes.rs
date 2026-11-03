@@ -132,14 +132,21 @@ impl Vm {
         if self.classes.contains_key(&lc)
             || (!internal && crate::builtins::classes::is_builtin_class(&lc))
         {
-            let what = match decl.kind {
-                php_ast::ClassKind::Interface => "interface",
-                php_ast::ClassKind::Trait => "trait",
-                php_ast::ClassKind::Enum => "enum",
-                _ => "class",
-            };
-            // `zend_class_redeclaration_error` (zend_API.c:456)
+            // `zend_class_redeclaration_error` (zend_API.c:456) names the kind
+            // of the entry that already exists, not of the new declaration
             let prev = self.classes.get(&lc).cloned();
+            let what = match prev.as_ref() {
+                Some(p) if p.is_interface() => "interface",
+                Some(p) if p.is_trait() => "trait",
+                Some(p) if p.is_enum() => "enum",
+                Some(_) => "class",
+                None => match crate::builtins::stubs::class_stub(&lc) {
+                    Some(src) if src.starts_with("interface") => "interface",
+                    Some(src) if src.starts_with("trait") => "trait",
+                    Some(src) if src.starts_with("enum") => "enum",
+                    _ => "class",
+                },
+            };
             let msg = match prev
                 .as_ref()
                 .and_then(|p| p.filename.clone().map(|f| (f, p.line_start)))
@@ -156,7 +163,7 @@ impl Vm {
             self.link_error(msg, decl);
             return None;
         }
-        let ce = match self.link_class(decl) {
+        let ce = match self.link_class(decl, early) {
             Some(ce) => ce,
             None => {
                 // a failed link removes the class from the table
@@ -188,7 +195,7 @@ impl Vm {
         Some(ce)
     }
 
-    fn link_class(&mut self, decl: &Rc<ClassDecl>) -> Option<Rc<ClassEntry>> {
+    fn link_class(&mut self, decl: &Rc<ClassDecl>, early: bool) -> Option<Rc<ClassEntry>> {
         // taken first: linking may recursively load builtin parents
         let own_builtin = self.pending_builtin.take();
         let name = decl.name.clone();
@@ -397,17 +404,37 @@ impl Vm {
                 );
                 return None;
             }
-            // `zend_implement_throwable`: enums cannot implement Throwable
-            if decl.kind == php_ast::ClassKind::Enum && ic.lcname.as_bytes() == b"throwable" {
-                self.link_error(
-                    format!(
-                        "Enum {} cannot implement interface {}",
-                        name.to_string_lossy(),
-                        ic.name.to_string_lossy()
-                    ),
-                    decl,
-                );
-                return None;
+            // `zend_implement_throwable`: only a class whose root ancestor is
+            // Exception or Error may implement Throwable; interfaces are
+            // exempt (do_interface_implementation skips them)
+            if decl.kind != php_ast::ClassKind::Interface && ic.lcname.as_bytes() == b"throwable" {
+                // root starts at the class itself (Error/Exception are roots)
+                let mut root = parent.clone();
+                while let Some(p) = root.as_ref().and_then(|c| c.parent.clone()) {
+                    root = Some(p);
+                }
+                let root_name = root
+                    .as_ref()
+                    .map(|r| r.lcname.as_bytes().to_vec())
+                    .unwrap_or_else(|| name.as_bytes().to_ascii_lowercase());
+                let rooted = root_name == b"exception" || root_name == b"error";
+                if !rooted {
+                    let msg = if decl.kind == php_ast::ClassKind::Enum {
+                        format!(
+                            "Enum {} cannot implement interface {}",
+                            name.to_string_lossy(),
+                            ic.name.to_string_lossy()
+                        )
+                    } else {
+                        format!(
+                            "Class {} cannot implement interface {}, extend Exception or Error instead",
+                            name.to_string_lossy(),
+                            ic.name.to_string_lossy()
+                        )
+                    };
+                    self.link_error(msg, decl);
+                    return None;
+                }
             }
             ifaces.push(ic);
         }
@@ -957,73 +984,6 @@ impl Vm {
                         self.link_error(e, decl);
                         return None;
                     }
-                    if pi.ty != pd.ty && pi.ty.is_some() {
-                        let parent_ty = pi.ty.as_ref().unwrap();
-                        let status = if let Some(child_ty) = &pd.ty {
-                            let (covariant, contravariant) =
-                                match (pi.is_virtual(), &pi.hooks[0], &pi.hooks[1]) {
-                                    (true, _, None) => (true, false),
-                                    (true, None, _) => (false, true),
-                                    _ => (true, true),
-                                };
-                            let mut status = crate::builtins::signature::Compat::Ok;
-                            if covariant {
-                                status = crate::builtins::signature::covariant_check(
-                                    self,
-                                    child_ty,
-                                    Some(id),
-                                    parent_ty,
-                                    Some(pi.ce),
-                                );
-                            }
-                            if status == crate::builtins::signature::Compat::Ok && contravariant {
-                                status = crate::builtins::signature::covariant_check(
-                                    self,
-                                    parent_ty,
-                                    Some(pi.ce),
-                                    child_ty,
-                                    Some(id),
-                                );
-                            }
-                            status
-                        } else {
-                            crate::builtins::signature::Compat::Error
-                        };
-                        if status != crate::builtins::signature::Compat::Ok {
-                            let pt = parent_ty.to_string_resolved(
-                                Some(class_by_id(pi.ce).name.as_bytes()),
-                                class_by_id(pi.ce)
-                                    .parent
-                                    .as_ref()
-                                    .map(|p| p.name.as_bytes()),
-                                None,
-                                false,
-                            );
-                            self.link_error(
-                                format!(
-                                    "Type of {}::${} must be {} (as in class {})",
-                                    name.to_string_lossy(),
-                                    pd.name.to_string_lossy(),
-                                    pt,
-                                    class_by_id(pi.ce).name.to_string_lossy()
-                                ),
-                                decl,
-                            );
-                            return None;
-                        }
-                    }
-                    if pi.ty.is_none() && pd.ty.is_some() {
-                        self.link_error(
-                            format!(
-                                "Type of {}::${} must be omitted to match the parent definition in class {}",
-                                name.to_string_lossy(),
-                                pd.name.to_string_lossy(),
-                                class_by_id(pi.ce).name.to_string_lossy()
-                            ),
-                            decl,
-                        );
-                        return None;
-                    }
                     if !is_static {
                         // a private property redeclared in a child gets its own
                         // slot; the parent's entry stays in the parent's table
@@ -1051,13 +1011,14 @@ impl Vm {
             // writes to it. The parent's slot only counts when the parent
             // itself was backed (otherwise VIRTUAL survives and the default
             // is rejected below).
-            if flags & acc::VIRTUAL != 0
-                && pd.default.is_some()
-                && parent_info
-                    .as_ref()
-                    .is_none_or(|p| p.flags & (acc::PRIVATE | acc::CHANGED) != 0)
-            {
-                if parent_info.as_ref().is_some_and(|p| p.default.is_some()) {
+            if flags & acc::VIRTUAL != 0 && pd.default.is_some() {
+                // only a backed parent property hands its slot (and with it
+                // the backing store) to the child; a backed parent makes the
+                // child backed too, a virtual one leaves this default invalid
+                let backed_parent = parent_info.as_ref().is_some_and(|p| {
+                    p.flags & (acc::PRIVATE | acc::CHANGED) == 0 && !p.is_virtual()
+                });
+                if backed_parent {
                     flags &= !acc::VIRTUAL;
                 } else {
                     self.link_error(
@@ -1070,8 +1031,6 @@ impl Vm {
                     );
                     return None;
                 }
-            } else if flags & acc::VIRTUAL != 0 && pd.default.is_some() {
-                flags &= !acc::VIRTUAL;
             }
             if is_static {
                 // a fresh static cell (redeclaration separates from the parent)
@@ -1130,11 +1089,81 @@ impl Vm {
                             );
                             return None;
                         }
+                        // `inherit_property_hook` runs the full signature check
+                        // on the child hook against the parent's
+                        if !self.check_method_inheritance(
+                            &ch, ch.scope, &ph, ph.scope, &name, decl, id, true,
+                        ) {
+                            return None;
+                        }
                         let mut nf = (*ch).clone();
                         if ph.flags & (acc::PRIVATE | acc::CHANGED) != 0 {
                             nf.flags |= acc::CHANGED;
                         }
                         hooks[i] = Some(Rc::new(nf));
+                    }
+                }
+            }
+            // `do_inherit_property` verifies the types only after the hooks
+            // have been inherited, so a hook signature error wins
+            if let Some(pi) = &parent_info
+                && pi.flags & (acc::PRIVATE | acc::CHANGED) == 0
+            {
+                if !self.verify_property_type_compat(pi, &pd.ty, &name, &pd.name, decl, id) {
+                    return None;
+                }
+                if !self.verify_property_set_type(pi, &hooks, &pd.ty, &name, &pd.name, decl, id) {
+                    return None;
+                }
+            }
+            // `zend_verify_property_hook_variance`: the declared set hook's
+            // value parameter must accept the property type; a class it names
+            // delays the check until the delayed autoloads have run
+            if pd.hooks[1].is_some()
+                && let (Some(pty), Some(sh)) = (&pd.ty, &hooks[1])
+                && let Some(param_ty) = sh.params.first().and_then(|p| p.ty.clone())
+            {
+                let param_name = sh
+                    .params
+                    .first()
+                    .map(|p| p.name.clone())
+                    .unwrap_or_default();
+                match crate::builtins::signature::covariant_check(
+                    self,
+                    pty,
+                    Some(id),
+                    &param_ty,
+                    Some(id),
+                ) {
+                    crate::builtins::signature::Compat::Ok => {}
+                    crate::builtins::signature::Compat::Unresolved => {
+                        self.unresolved_variance.insert(id);
+                        self.delayed_obligations.entry(id).or_default().push(
+                            VarianceObligation::HookVariance {
+                                prop_ty: pty.clone(),
+                                param_ty,
+                                class_name: name.clone(),
+                                prop: pd.name.clone(),
+                                param_name,
+                            },
+                        );
+                    }
+                    _ => {
+                        // the compile-time check reports on the hook's line;
+                        // a class that deferred to runtime linking reports on
+                        // its DECLARE_CLASS line
+                        self.error_at(
+                            E::COMPILE_ERROR,
+                            &format!(
+                                "Type of parameter ${} of hook {}::${}::set must be compatible with property type",
+                                param_name.to_string_lossy(),
+                                name.to_string_lossy(),
+                                pd.name.to_string_lossy()
+                            ),
+                            decl.filename.clone(),
+                            if early { sh.line_start } else { decl.line_start },
+                        );
+                        return None;
                     }
                 }
             }
@@ -1650,15 +1679,38 @@ impl Vm {
                         if child.ce != id {
                             continue;
                         }
-                        let pt = pi.ty.as_ref().map(|t| t.to_string_plain());
-                        if pi.ty != child.ty && pi.ty.is_some() {
+                        // `do_inherit_property` against an interface's own
+                        // property: hooks inherit first, then the types are
+                        // checked
+                        if pi.flags & acc::FINAL != 0 {
                             self.link_error(
                                 format!(
-                                    "Type of {}::${} must be {} (as in class {})",
+                                    "Cannot override final property {}::${}",
+                                    class_by_id(pi.ce).name.to_string_lossy(),
+                                    pi.name.to_string_lossy()
+                                ),
+                                decl,
+                            );
+                            return None;
+                        }
+                        if child.is_static() != pi.is_static() {
+                            self.link_error(
+                                format!(
+                                    "Cannot redeclare {}{}::${} as {}{}::${}",
+                                    if pi.is_static() {
+                                        "static "
+                                    } else {
+                                        "non static "
+                                    },
+                                    class_by_id(pi.ce).name.to_string_lossy(),
+                                    pi.name.to_string_lossy(),
+                                    if child.is_static() {
+                                        "static "
+                                    } else {
+                                        "non static "
+                                    },
                                     name.to_string_lossy(),
-                                    child.name.to_string_lossy(),
-                                    pt.unwrap_or_default(),
-                                    ic.name.to_string_lossy()
+                                    pi.name.to_string_lossy()
                                 ),
                                 decl,
                             );
@@ -1673,17 +1725,67 @@ impl Vm {
                         // `inherit_property_hook`: the child property provides
                         // the hook unless a backed property already does
                         let mut ch = (*child).clone();
-                        for (i, h) in ch.hooks.iter_mut().enumerate() {
-                            if h.is_none()
-                                && let Some(ph) = &pi.hooks[i]
-                            {
-                                if ph.is_abstract() && property_has_operation(ch.flags, i) {
-                                    continue;
+                        for i in 0..2 {
+                            let Some(ph) = pi.hooks[i].clone() else {
+                                continue;
+                            };
+                            match ch.hooks[i].clone() {
+                                None => {
+                                    if ph.is_abstract() && prop_has_hook_op(&ch, i) {
+                                        continue;
+                                    }
+                                    let mut nf = (*ph).clone();
+                                    nf.scope = Some(id);
+                                    ch.hooks[i] = Some(Rc::new(nf));
                                 }
-                                let mut nf = (**ph).clone();
-                                nf.scope = Some(id);
-                                *h = Some(Rc::new(nf));
+                                Some(cch) => {
+                                    if ph.flags & acc::FINAL != 0 {
+                                        self.link_error(
+                                            format!(
+                                                "Cannot override final property hook {}::{}()",
+                                                class_by_id(ph.scope.unwrap_or(pi.ce))
+                                                    .name
+                                                    .to_string_lossy(),
+                                                ph.name.to_string_lossy()
+                                            ),
+                                            decl,
+                                        );
+                                        return None;
+                                    }
+                                    let mut cf = (*cch).clone();
+                                    if cf.flags & acc::OVERRIDE != 0 && prop_has_hook_op(&pi, i) {
+                                        cf.flags &= !acc::OVERRIDE;
+                                    }
+                                    let cf = Rc::new(cf);
+                                    if !self.check_method_inheritance(
+                                        &cf, cf.scope, &ph, ph.scope, &name, decl, id, true,
+                                    ) {
+                                        return None;
+                                    }
+                                    ch.hooks[i] = Some(cf);
+                                }
                             }
+                        }
+                        if !self.verify_property_type_compat(
+                            &pi,
+                            &child.ty,
+                            &name,
+                            &child.name,
+                            decl,
+                            id,
+                        ) {
+                            return None;
+                        }
+                        if !self.verify_property_set_type(
+                            &pi,
+                            &ch.hooks,
+                            &child.ty,
+                            &name,
+                            &child.name,
+                            decl,
+                            id,
+                        ) {
+                            return None;
                         }
                         let nf = Rc::new(ch);
                         let slot = nf.slot as usize;
@@ -2405,6 +2507,158 @@ impl Vm {
         Some(out)
     }
 
+    /// `verify_property_type_compatibility` (the type half): compares the
+    /// child property's type with the parent's. Reports the mismatch and
+    /// returns false.
+    fn verify_property_type_compat(
+        &mut self,
+        pi: &PropInfo,
+        child_ty: &Option<crate::types::TypeDecl>,
+        child_class: &ZStr,
+        prop: &ZStr,
+        decl: &ClassDecl,
+        ce_id: u32,
+    ) -> bool {
+        let parent_ce = class_by_id(pi.ce);
+        let Some(parent_ty) = &pi.ty else {
+            if child_ty.is_some() {
+                self.link_error(
+                    format!(
+                        "Type of {}::${} must be omitted to match the parent definition in class {}",
+                        child_class.to_string_lossy(),
+                        prop.to_string_lossy(),
+                        parent_ce.name.to_string_lossy()
+                    ),
+                    decl,
+                );
+                return false;
+            }
+            return true;
+        };
+        if child_ty.as_ref() == Some(parent_ty) {
+            return true;
+        }
+        // `prop_get_variance`: a get-only virtual property is covariant, a
+        // set-only one contravariant, everything else invariant
+        let (covariant, contravariant) = match (pi.is_virtual(), &pi.hooks[0], &pi.hooks[1]) {
+            (true, _, None) => (true, false),
+            (true, None, _) => (false, true),
+            _ => (true, true),
+        };
+        use crate::builtins::signature::Compat;
+        let mut status = Compat::Ok;
+        if let Some(child_ty) = child_ty {
+            if covariant {
+                status = crate::builtins::signature::covariant_check(
+                    self,
+                    child_ty,
+                    Some(ce_id),
+                    parent_ty,
+                    Some(pi.ce),
+                );
+            }
+            if status == Compat::Ok && contravariant {
+                status = crate::builtins::signature::covariant_check(
+                    self,
+                    parent_ty,
+                    Some(pi.ce),
+                    child_ty,
+                    Some(ce_id),
+                );
+            }
+        } else {
+            status = Compat::Error;
+        }
+        if status != Compat::Ok {
+            let pt = parent_ty.to_string_resolved(
+                Some(parent_ce.name.as_bytes()),
+                parent_ce.parent.as_ref().map(|p| p.name.as_bytes()),
+                None,
+                false,
+            );
+            let prefix = if covariant && !contravariant {
+                "subtype of "
+            } else if contravariant && !covariant {
+                "supertype of "
+            } else {
+                ""
+            };
+            self.link_error(
+                format!(
+                    "Type of {}::${} must be {}{} (as in class {})",
+                    child_class.to_string_lossy(),
+                    prop.to_string_lossy(),
+                    prefix,
+                    pt,
+                    parent_ce.name.to_string_lossy()
+                ),
+                decl,
+            );
+            return false;
+        }
+        true
+    }
+
+    /// `emit_set_hook_type_error`: an abstract parent property with a set hook
+    /// that the child does not implement requires the child property type to
+    /// be a supertype of the parent hook's value parameter.
+    fn verify_property_set_type(
+        &mut self,
+        pi: &PropInfo,
+        child_hooks: &[Option<Rc<Func>>; 2],
+        child_ty: &Option<crate::types::TypeDecl>,
+        child_class: &ZStr,
+        prop: &ZStr,
+        decl: &ClassDecl,
+        ce_id: u32,
+    ) -> bool {
+        use crate::builtins::signature::Compat;
+        if pi.flags & acc::ABSTRACT == 0 {
+            return true;
+        }
+        let Some(set_hook) = &pi.hooks[1] else {
+            return true;
+        };
+        if child_hooks[1].is_some() {
+            return true;
+        }
+        let Some(set_ty) = set_hook.params.first().and_then(|p| p.ty.as_ref()) else {
+            return true;
+        };
+        let status = match child_ty {
+            Some(child_ty) => crate::builtins::signature::covariant_check(
+                self,
+                set_ty,
+                Some(pi.ce),
+                child_ty,
+                Some(ce_id),
+            ),
+            None => Compat::Error,
+        };
+        if status != Compat::Ok {
+            let parent_ce = class_by_id(pi.ce);
+            let ts = set_ty.to_string_resolved(
+                Some(parent_ce.name.as_bytes()),
+                parent_ce.parent.as_ref().map(|p| p.name.as_bytes()),
+                None,
+                false,
+            );
+            self.link_error(
+                format!(
+                    "Set type of {}::${} must be supertype of {} (as in {} {})",
+                    child_class.to_string_lossy(),
+                    prop.to_string_lossy(),
+                    ts,
+                    kind_name(&parent_ce),
+                    parent_ce.name.to_string_lossy()
+                ),
+                decl,
+            );
+            return false;
+        }
+        true
+    }
+
     /// `do_inheritance_check_on_method` (subset). `child_scope`/`parent_scope`
     /// stand in for Zend's separate scope arguments: a trait's `self` resolves
     /// to the using class in error messages (`fixup_trait_scope`) but its
@@ -2431,11 +2685,26 @@ impl Vm {
         {
             return true;
         }
+        // Zend's messages name the parent scope with the child's method name
+        // (original case) and the child's effective scope as the class
+        let scope_name = |s: Option<u32>| {
+            s.map(|id| {
+                let ce = class_by_id(id);
+                if ce.name.contains(&0) {
+                    ce.name.c_str()
+                } else {
+                    ce.name.to_string_lossy()
+                }
+            })
+        };
+        let parent_method = match scope_name(parent_scope.or(parent.scope)) {
+            Some(s) => format!("{}::{}", s, child.name.to_string_lossy()),
+            None => child.name.to_string_lossy(),
+        };
+        let child_class =
+            scope_name(child_scope.or(child.scope)).unwrap_or_else(|| cname.to_string_lossy());
         if parent.flags & acc::FINAL != 0 && child.scope != parent.scope {
-            let msg = format!(
-                "Cannot override final method {}()",
-                super::errors::func_display_name(parent)
-            );
+            let msg = format!("Cannot override final method {}()", parent_method);
             self.func_error(msg, child, decl);
             return false;
         }
@@ -2443,14 +2712,12 @@ impl Vm {
             let msg = if child.is_static() {
                 format!(
                     "Cannot make non static method {}() static in class {}",
-                    super::errors::func_display_name(parent),
-                    cname.to_string_lossy()
+                    parent_method, child_class
                 )
             } else {
                 format!(
                     "Cannot make static method {}() non static in class {}",
-                    super::errors::func_display_name(parent),
-                    cname.to_string_lossy()
+                    parent_method, child_class
                 )
             };
             self.func_error(msg, child, decl);
@@ -2459,8 +2726,7 @@ impl Vm {
         if child.is_abstract() && !parent.is_abstract() && child.scope != parent.scope {
             let msg = format!(
                 "Cannot make non abstract method {}() abstract in class {}",
-                super::errors::func_display_name(parent),
-                cname.to_string_lossy()
+                parent_method, child_class
             );
             self.func_error(msg, child, decl);
             return false;
@@ -2955,6 +3221,15 @@ pub enum VarianceObligation {
     /// Parent/interface is still nearly-linked; finish it before us
     /// (`OBLIGATION_DEPENDENCY`).
     Dependency { dependency: crate::class::ClassId },
+    /// A set hook's value parameter could not be compared because a class it
+    /// names was not loaded (`OBLIGATION_PROPERTY_HOOK`).
+    HookVariance {
+        prop_ty: crate::types::TypeDecl,
+        param_ty: crate::types::TypeDecl,
+        class_name: ZStr,
+        prop: ZStr,
+        param_name: ZStr,
+    },
 }
 
 /// `CG(delayed_variance_obligations)` bookkeeping lives on the Vm; these are
@@ -3017,6 +3292,38 @@ impl Vm {
                             if self.exception.is_some() || self.bailout {
                                 return false;
                             }
+                        }
+                    }
+                }
+                VarianceObligation::HookVariance {
+                    prop_ty,
+                    param_ty,
+                    class_name,
+                    prop,
+                    param_name,
+                } => {
+                    if crate::builtins::signature::covariant_check(
+                        self,
+                        &prop_ty,
+                        Some(ce.id),
+                        &param_ty,
+                        Some(ce.id),
+                    ) != crate::builtins::signature::Compat::Ok
+                    {
+                        self.error_at(
+                            E::COMPILE_ERROR,
+                            &format!(
+                                "Type of parameter ${} of hook {}::${}::set must be compatible with property type",
+                                param_name.to_string_lossy(),
+                                class_name.to_string_lossy(),
+                                prop.to_string_lossy()
+                            ),
+                            ce.filename.clone().unwrap_or_default(),
+                            ce.line_start,
+                        );
+                        ok = false;
+                        if self.exception.is_some() || self.bailout {
+                            return false;
                         }
                     }
                 }

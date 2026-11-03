@@ -24,6 +24,19 @@ pub const SEND_TEMP_WRITE: u32 = 1 << 11;
 /// BindLexical flags
 pub const BIND_REF: u32 = 1;
 pub const BIND_IMPLICIT: u32 = 2;
+/// `zend_compile_expr`'s write-context wording: a method or static call is
+/// reported as a method, every other call as a function
+pub(crate) fn write_ctx_call_msg(e: &Expr) -> &'static str {
+    if matches!(
+        e.kind,
+        ExprKind::MethodCall(..) | ExprKind::NullsafeMethodCall(..) | ExprKind::StaticCall(..)
+    ) {
+        "Can't use method return value in write context"
+    } else {
+        "Can't use function return value in write context"
+    }
+}
+
 /// IssetIsEmpty flag
 pub const ISEMPTY: u32 = 1;
 /// JmpNull short-circuit kinds (ext)
@@ -1349,6 +1362,9 @@ impl<'e> Compiler<'e> {
     }
 
     pub(crate) fn compile_class_ref(&mut self, class: &Expr) -> CResult<(Operand, u32)> {
+        // Zend's parser has no parenthesis node, so `('Foo')::x` is the same
+        // class ref as `'Foo'::x`
+        let class = Self::unparen(class);
         match &class.kind {
             ExprKind::Name(n) => {
                 if n.kind == NameKind::Unqualified && !n.text.contains(&b'\\') {
@@ -1375,6 +1391,13 @@ impl<'e> Compiler<'e> {
             ExprKind::Str(s) => Ok((self.lit_str(s), fetch_class::DEFAULT)),
             _ => {
                 let v = self.compile_expr(class)?;
+                // zend_compile_class_ref: a class operand folded to a
+                // non-string constant is a compile-time error
+                if let Operand::Const(i) = v {
+                    if !matches!(self.cur().literals.get(i as usize), Some(Zval::Str(_))) {
+                        return err("Illegal class name", class.line);
+                    }
+                }
                 Ok((v, fetch_class::DEFAULT))
             }
         }
@@ -1424,8 +1447,16 @@ impl<'e> Compiler<'e> {
             }
         }
         let (c, ext) = self.compile_class_ref_in_chain(class)?;
-        if let Operand::Const(_) = c {
-            if ext == fetch_class::DEFAULT && !matches!(class.kind, ExprKind::Name(_)) {
+        if let Operand::Const(i) = c {
+            // a constant string class name is resolved at run time; only a
+            // non-string constant is the compile-time "dynamic class name"
+            if !matches!(self.cur().literals.get(i as usize), Some(Zval::Str(_)))
+                && ext == fetch_class::DEFAULT
+                && !matches!(
+                    Self::unparen(class).kind,
+                    ExprKind::Name(_) | ExprKind::Str(_)
+                )
+            {
                 return err("Cannot use dynamic class name in constant expression", line).or_else(
                     |_: super::CompileError| Ok::<Operand, super::CompileError>(Operand::Unused),
                 );
@@ -1443,6 +1474,7 @@ impl<'e> Compiler<'e> {
     }
 
     fn compile_class_name_fetch(&mut self, class: &Expr, line: u32) -> CResult<Operand> {
+        let class = Self::unparen(class);
         match &class.kind {
             ExprKind::Name(n) => {
                 if n.kind == NameKind::Unqualified && !n.text.contains(&b'\\') {
@@ -1485,17 +1517,23 @@ impl<'e> Compiler<'e> {
                 let r = self.resolve_class_ref(n, line)?;
                 Ok(self.lit(Zval::Str(r)))
             }
+            ExprKind::Str(s) => Ok(self.lit_str(s)),
             _ => {
+                // a numeric literal is a ZVAL node, so it reaches
+                // zend_try_compile_const_expr_resolve_class_name (Illegal);
+                // every other folded constant hits zend_compile_class_name
+                if matches!(class.kind, ExprKind::Int(_) | ExprKind::Float(_)) {
+                    return err("Illegal class name", line);
+                }
                 let v = self.compile_expr(class)?;
-                if let Operand::Const(_) = v {
-                    return err("Cannot use \"::class\" on value of type string", line).or_else(
-                        |e| {
-                            let _ = e;
-                            let t = self.new_tmp();
-                            self.emit(Opcode::FetchClassName, v, Operand::Unused, t);
-                            Ok(t)
-                        },
-                    );
+                if let Operand::Const(i) = v {
+                    let name = self
+                        .cur()
+                        .literals
+                        .get(i as usize)
+                        .map(|z| z.value_name())
+                        .unwrap_or_else(|| "value".into());
+                    return err(format!("Cannot use \"::class\" on {name}"), line);
                 }
                 let t = self.new_tmp();
                 self.emit(Opcode::FetchClassName, v, Operand::Unused, t);
@@ -1775,11 +1813,9 @@ impl<'e> Compiler<'e> {
                 let n = self.compile_static_prop_name(name)?;
                 Ok(WTarget::StaticProp(c, n, ext))
             }
-            ExprKind::NullsafeProp(..) | ExprKind::NullsafeMethodCall(..) => {
-                err("Can't use nullsafe operator in write context", line)
-            }
+            ExprKind::NullsafeProp(..) => err("Can't use nullsafe operator in write context", line),
             ExprKind::Parenthesized(i) => self.compile_write_target(i, d),
-            _ if Self::is_call(e) => err("Can't use function return value in write context", line),
+            _ if Self::is_call(e) => err(write_ctx_call_msg(e), line),
             ExprKind::Array(..) => err("Cannot assign to array", line),
             _ => err("Cannot use temporary expression in write context", line),
         }
@@ -2615,8 +2651,9 @@ impl<'e> Compiler<'e> {
                 let declared = match &args[0].value.kind {
                     ExprKind::Str(name) => {
                         let target = name.to_ascii_lowercase();
-                        (self.env.function_exists(&target) || self.declared_fns.contains(&target))
-                            .then_some(target)
+                        (self.env.function_exists(&target)
+                            || self.declared_fns.iter().any(|(f, _)| *f == target))
+                        .then_some(target)
                     }
                     _ => None,
                 };
@@ -2967,7 +3004,7 @@ impl<'e> Compiler<'e> {
             return false;
         }
         let lc = primary.as_bytes().to_ascii_lowercase();
-        if self.declared_fns.iter().any(|f| *f == lc) || !self.env.function_exists(&lc) {
+        if self.declared_fns.iter().any(|(f, _)| *f == lc) || !self.env.function_exists(&lc) {
             return false;
         }
         let n = args.len();

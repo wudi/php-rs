@@ -357,6 +357,11 @@ fn var_dump(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     for a in args.iter() {
         let v = a.clone();
         let out = var_dump_bytes(vm, &v);
+        // zend_error_noreturn in zend_std_get_debug_info bails out before the
+        // dump is written
+        if vm.bailout {
+            break;
+        }
         vm.echo_bytes(&out);
         if vm.exception.is_some() {
             break;
@@ -497,7 +502,7 @@ fn print_r(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
     let ret = has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1));
     let out = print_r_bytes(vm, &v);
-    if vm.exception.is_some() {
+    if vm.exception.is_some() || vm.bailout {
         return Zval::Null;
     }
     if ret {
@@ -863,6 +868,9 @@ fn debug_zval_dump(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     for a in args.iter() {
         let mut out = Vec::new();
         debug_zval_dump_into(vm, &mut out, a, 1, true, 0);
+        if vm.bailout {
+            break;
+        }
         vm.echo_bytes(&out);
     }
     Zval::Null

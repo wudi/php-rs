@@ -65,7 +65,7 @@ priority order (all four columns measured in the same run):
 
 | suite | pass | fail | skip | stale |
 |---|---|---|---|---|
-| `Zend/tests` | 5047 | 215 | 126 | 23 |
+| `Zend/tests` | 5094 | 168 | 126 | 23 |
 | `ext/standard` | 3147 | 172 | 519 | 54 |
 | `ext/curl` | 149 | 13 | 18 | 2 |
 | `ext/tokenizer` | 52 | 1 | 0 | 1 |
@@ -83,16 +83,16 @@ priority order (all four columns measured in the same run):
 | also failing (failure counts): `ext/hash` 8, `tests/basic` 7, `ext/reflection` 5, `ext/pcntl` 5, `ext/iconv` 5, `tests/lang` 3, `ext/posix` 3, `ext/pcre` 3, `ext/sodium` 3, `ext/libxml` 2, `ext/random` 2, `ext/zip` 1, `ext/sqlite3` 1, `ext/gettext` 1, `ext/filter` 1, `ext/pdo_odbc` 1, `ext/sysvsem` 1, `ext/sysvshm` 1, `tests/func` 1 | | | | |
 
 `Zend/tests` re-measured 2026-11-04 with run-tests.php's own `ini_overwrites`
-(see `scripts/phpt.py`): **5047 passed / 215 failed / 126 skipped / 23 stale**.
+(see `scripts/phpt.py`): **5094 passed / 168 failed / 126 skipped / 23 stale**.
 That change matters: without `fatal_error_backtraces=Off` the reference appends
 a `Stack trace:` to every fatal, so a test whose failure message we do not emit
 at all was classified `stale` (the reference "disagreed with EXPECT") instead of
-`fail`. The 215 are the real list. Rough shape: ~40 missing compile-time
+`fail`. The 168 are the real list. Rough shape: ~40 missing compile-time
 diagnostics (`<eof>` — our engine prints nothing where Zend fatals), ~25
 `memory_limit` figures whose `(tried to allocate N bytes)` differs from the
 reference's allocation, and the rest are message or ordering differences.
 
-A handful of the 215 are still nondeterministic (`anon/004` uses `rand()`, the
+A handful of the 168 are still nondeterministic (`anon/004` uses `rand()`, the
 `attributes/deprecated/.../value_unknown_at_compile_time_001` tests use
 `random_int()`, `constexpr/constant_expressions_cast` and
 `inheritance/deprecation_to_exception_during_inheritance_can_be_caught` print the
