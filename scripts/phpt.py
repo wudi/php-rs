@@ -325,6 +325,31 @@ def _first_diff(ref, got):
     return ""
 
 
+# run-tests.php's ini_overwrites, passed to every interpreter invocation. The
+# reference's output depends on them: with the built-in default a fatal error
+# also prints a "Stack trace:" that the tests' EXPECTF do not allow.
+_DEFAULT_INI = []
+for _s in (
+    "output_handler=",
+    "open_basedir=",
+    "disable_functions=",
+    "output_buffering=Off",
+    "error_reporting=32767",
+    "fatal_error_backtraces=Off",
+    "display_errors=1",
+    "display_startup_errors=1",
+    "log_errors=0",
+    "html_errors=0",
+    "track_errors=0",
+    "report_zend_debug=0",
+    "docref_root=",
+    "docref_ext=.html",
+    "error_prepend_string=",
+    "error_append_string=",
+):
+    _DEFAULT_INI += ["-d", _s]
+
+
 def _check_locked(secs, path, d, timeout, verbose):
     base = os.path.basename(path)[:-5]
     test_file = os.path.join(d, base + ".php")
@@ -346,7 +371,7 @@ def _check_locked(secs, path, d, timeout, verbose):
         if b"SKIPIF" in secs:
             _write(skip_file, secs[b"SKIPIF"])
             # SKIPIF decides for php-rs, so it sees the same environment
-            out = run([REF, "-n", skip_file], d, timeout, bin_env)
+            out = run([REF, "-n"] + _DEFAULT_INI + [skip_file], d, timeout, bin_env)
             os.unlink(skip_file)
             if out is None:
                 return ("fail", path, "reference SKIPIF timed out")
@@ -369,14 +394,14 @@ def _check_locked(secs, path, d, timeout, verbose):
         # `-f` is what makes the `--` separate the script from the arguments
         args = ["--"] + shlex.split(secs[b"ARGS"].decode("utf-8", "surrogateescape")) \
             if b"ARGS" in secs else []
-        ref = run([REF, "-n", "-d", "display_errors=1"] + ini
+        ref = run([REF, "-n"] + _DEFAULT_INI + ini
                   + (["-f", test_file] if args else [test_file]) + args,
                   d, timeout, env)
         if clean is not None:
-            run([REF, "-n", clean_file], d, timeout, env)
-        got = run([BIN] + ini + ["--run", test_file] + args, d, timeout, bin_env)
+            run([REF, "-n"] + _DEFAULT_INI + [clean_file], d, timeout, env)
+        got = run([BIN] + _DEFAULT_INI + ini + ["--run", test_file] + args, d, timeout, bin_env)
         if clean is not None:
-            run([REF, "-n", clean_file], d, timeout, env)
+            run([REF, "-n"] + _DEFAULT_INI + [clean_file], d, timeout, env)
     finally:
         for f in (test_file, skip_file, clean_file):
             if os.path.exists(f):

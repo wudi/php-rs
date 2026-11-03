@@ -65,7 +65,7 @@ priority order (all four columns measured in the same run):
 
 | suite | pass | fail | skip | stale |
 |---|---|---|---|---|
-| `Zend/tests` | 5046 | 12 | 126 | 227 |
+| `Zend/tests` | 5047 | 215 | 126 | 23 |
 | `ext/standard` | 3147 | 172 | 519 | 54 |
 | `ext/curl` | 149 | 13 | 18 | 2 |
 | `ext/tokenizer` | 52 | 1 | 0 | 1 |
@@ -82,28 +82,29 @@ priority order (all four columns measured in the same run):
 | `ext/sockets`, `ext/mbstring` | 66, 405 | 10 each | 43, 9 | 1, 24 |
 | also failing (failure counts): `ext/hash` 8, `tests/basic` 7, `ext/reflection` 5, `ext/pcntl` 5, `ext/iconv` 5, `tests/lang` 3, `ext/posix` 3, `ext/pcre` 3, `ext/sodium` 3, `ext/libxml` 2, `ext/random` 2, `ext/zip` 1, `ext/sqlite3` 1, `ext/gettext` 1, `ext/filter` 1, `ext/pdo_odbc` 1, `ext/sysvsem` 1, `ext/sysvshm` 1, `tests/func` 1 | | | | |
 
-`Zend/tests` re-measured 2026-11-04 (master after the reflection fixes): **5046
-passed / 12 failed / 126 skipped / 227 stale**. The failed set is not stable
-between runs because the reference's own output is random or time-based:
-`anon/004` uses `rand()`, the two
-`attributes/deprecated/.../value_unknown_at_compile_time_001` tests use
-`random_int()`, `attributes/deprecated/message_004` and
-`type_coercion/float_to_int/non-rep-float-as-int-extra1` vary by run,
-`constexpr/constant_expressions_cast` and
-`inheritance/deprecation_to_exception_during_inheritance_can_be_caught` print the
-current time, `fibers/signal-async` prints its PID,
-`type_coercion/settype/settype_{array,object}_nan_with_error_handler3` use
-`random_bytes()`, and `gc/gc_037`/`gc/gc_045` print `gc_status()` timing floats
-that differ between two sequential reference runs. Only `memory_get_peak_usage`
-is deterministic: it compares our calibrated heap model against Zend's actual
-startup usage, and a global constant cannot match it for every script. Re-run any
-of them serially before believing a failure.
+`Zend/tests` re-measured 2026-11-04 with run-tests.php's own `ini_overwrites`
+(see `scripts/phpt.py`): **5047 passed / 215 failed / 126 skipped / 23 stale**.
+That change matters: without `fatal_error_backtraces=Off` the reference appends
+a `Stack trace:` to every fatal, so a test whose failure message we do not emit
+at all was classified `stale` (the reference "disagreed with EXPECT") instead of
+`fail`. The 215 are the real list. Rough shape: ~40 missing compile-time
+diagnostics (`<eof>` — our engine prints nothing where Zend fatals), ~25
+`memory_limit` figures whose `(tried to allocate N bytes)` differs from the
+reference's allocation, and the rest are message or ordering differences.
 
-`fibers/gh19983` also flakes under parallel load (it allocates until
-`memory_limit`), but it now matches the reference byte for byte in a serial run:
-the huge-allocation branch reports a power-of-two request without the
-zend_string overhead, since such a request is a growing raw buffer rather than a
-string payload.
+A handful of the 215 are still nondeterministic (`anon/004` uses `rand()`, the
+`attributes/deprecated/.../value_unknown_at_compile_time_001` tests use
+`random_int()`, `constexpr/constant_expressions_cast` and
+`inheritance/deprecation_to_exception_during_inheritance_can_be_caught` print the
+current time, `fibers/signal-async` prints its PID, the `settype` NAN tests use
+`random_bytes()`, `gc/gc_037`/`gc/gc_045` print timing floats) and
+`memory_get_peak_usage` compares our calibrated heap model against Zend's actual
+startup usage. Re-run any of them serially before believing a failure.
+
+`fibers/gh19983` flakes under parallel load (it allocates until `memory_limit`),
+but it matches the reference byte for byte in a serial run: the huge-allocation
+branch reports a power-of-two request without the zend_string overhead, since
+such a request is a growing raw buffer rather than a string payload.
 
 The release profile sets `incremental = false` for a reason: with rustc 1.97.1 an
 incremental release build miscompiles `php-engine` (the word match at the top of
