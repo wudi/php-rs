@@ -789,7 +789,9 @@ impl<'e> Compiler<'e> {
         }
         self.line = subject.line;
         let reset = self.new_tmp();
-        let is_var = Self::is_variable(subject);
+        // a nullsafe subject is read, then the by-ref iterator runs on that
+        // temporary (`foreach ($foo?->bar as &$v)` is FETCH_OBJ_R + FE_RESET_RW)
+        let is_var = Self::is_variable(subject) && !Self::contains_nullsafe(subject);
         if by_ref && is_var {
             let r = self.compile_fetch_ref(subject)?;
             self.emit(Opcode::FeResetRw, r, Operand::Unused, reset);
@@ -1546,6 +1548,11 @@ impl<'e> Compiler<'e> {
             ExprKind::NullsafeProp(..) | ExprKind::NullsafeMethodCall(..) => true,
             ExprKind::Dim(b, _) | ExprKind::Prop(b, _) => Self::contains_nullsafe(b),
             ExprKind::MethodCall(b, _, _) => Self::contains_nullsafe(b),
+            // `null?->foo()::$bar` is a nullsafe chain; a write of it is
+            // "Can't use nullsafe operator in write context"
+            ExprKind::StaticProp(c, _)
+            | ExprKind::ClassConst(c, _)
+            | ExprKind::StaticCall(c, _, _) => Self::contains_nullsafe(c),
             _ => false,
         }
     }

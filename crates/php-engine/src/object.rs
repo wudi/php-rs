@@ -102,6 +102,10 @@ struct Store {
 thread_local! {
     static STORE: RefCell<Store> = const { RefCell::new(Store { objects: Vec::new(), free: Vec::new() }) };
     static DTOR_QUEUE: RefCell<Vec<Rc<ZObject>>> = const { RefCell::new(Vec::new()) };
+    /// Handles whose free-list push waits until destructors queued by
+    /// `zend_weakrefs_notify` have released theirs. The key's handle must
+    /// sit above the value's, so the next `new` reuses the key.
+    static DEFERRED_HANDLES: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
     /// destructors are not queued during shutdown's final free
     static NO_DTORS: Cell<bool> = const { Cell::new(false) };
 }
@@ -159,7 +163,12 @@ impl Drop for ZObject {
         // `zend_object_std_dtor` first calls zend_weakrefs_notify: the entry a
         // WeakMap holds for this object dies here, releasing its value (whose
         // destructor therefore runs now, not at the next map operation)
+        let queued = DTOR_QUEUE.with(|q| q.borrow().len());
         crate::builtins::classobj::notify_freed(self);
+        // a value with a destructor is only queued here; its handle is
+        // released when that destructor finishes. Pushing ours first would
+        // make the next allocation reuse the value's handle.
+        let defer_handle = DTOR_QUEUE.with(|q| q.borrow().len()) > queued;
         // `zend_object_std_dtor` -> zend_lazy_object_del_info: the handle is
         // about to be reused, so its lazy state must not linger
         crate::builtins::lazy::del_handle(self.handle);
@@ -208,7 +217,9 @@ impl Drop for ZObject {
                 if let Some(slot) = s.objects.get_mut(h as usize) {
                     *slot = None;
                 }
-                if !no_reuse() {
+                if defer_handle {
+                    DEFERRED_HANDLES.with(|d| d.borrow_mut().push(h));
+                } else if !no_reuse() {
                     s.free.push(h);
                 }
             }
@@ -351,6 +362,22 @@ pub fn take_dtor_queue() -> Vec<Rc<ZObject>> {
     DTOR_QUEUE.with(|q| std::mem::take(&mut *q.borrow_mut()))
 }
 
+/// Free-list pushes delayed across `zend_weakrefs_notify`. Call after the
+/// destructor queue has been drained.
+pub fn flush_deferred_handles() {
+    let hs = DEFERRED_HANDLES.with(|d| std::mem::take(&mut *d.borrow_mut()));
+    if hs.is_empty() || no_reuse() {
+        return;
+    }
+    let _ = STORE.try_with(|s| {
+        if let Ok(mut s) = s.try_borrow_mut() {
+            for h in hs {
+                s.free.push(h);
+            }
+        }
+    });
+}
+
 pub fn set_no_dtors(v: bool) {
     NO_DTORS.with(|n| n.set(v));
 }
@@ -365,6 +392,7 @@ pub fn reset_store() {
         s.free.clear();
     });
     DTOR_QUEUE.with(|q| q.borrow_mut().clear());
+    DEFERRED_HANDLES.with(|d| d.borrow_mut().clear());
     NO_DTORS.with(|n| n.set(false));
     DTOR_PENDING.with(|p| p.set(false));
 }

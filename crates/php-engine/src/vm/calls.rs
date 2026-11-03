@@ -1508,6 +1508,16 @@ impl Vm {
                         return None;
                     }
                 }
+                // A destructor queued by this builtin (`headers_sent` replacing
+                // a by-ref argument) runs before the frame is popped, so its
+                // trace caller is `[internal function]` and the builtin stays
+                // on the stack (gh17442).
+                if crate::object::dtors_pending() {
+                    self.run_dtors_safe();
+                }
+                if self.frames.len() <= idx {
+                    return None;
+                }
                 // drop the internal frame in place (the handler left it on
                 // top): popping it copies the whole frame out first
                 let ctor = self.frames[idx]
@@ -1518,9 +1528,6 @@ impl Vm {
                 self.frames.truncate(idx);
                 if let Some(o) = ctor {
                     self.assign_promoted_params(&o, &func, &ctor_args);
-                }
-                if crate::object::dtors_pending() {
-                    self.run_dtors_safe();
                 }
                 if self.exception.is_some() || self.exiting || self.bailout {
                     return None;
@@ -1928,7 +1935,26 @@ impl Vm {
             // below reads it
             let v = self.frames[idx].args[i].clone();
             match self.coerce_arg(&v, t, strict, true, func, i + 1, declared) {
-                Some(nv) if !by_ref => self.frames[idx].args[i] = nv,
+                Some(nv) if !by_ref => {
+                    // coercion that keeps the same object cloned only to
+                    // type-check. Replacing the slot drops the previous zval;
+                    // that delref must not buffer a root (Fiber::__construct).
+                    let same = matches!(
+                        (&v, &nv),
+                        (Zval::Obj(a), Zval::Obj(b)) if crate::object::ZObj::ptr_eq(a, b)
+                    );
+                    let old = std::mem::replace(&mut self.frames[idx].args[i], nv);
+                    if same {
+                        if let Zval::Obj(o) = old {
+                            o.drop_borrow();
+                        }
+                        if let Zval::Obj(o) = v {
+                            o.drop_borrow();
+                        }
+                        continue;
+                    }
+                    drop(old);
+                }
                 Some(_) => {}
                 None => return false,
             }

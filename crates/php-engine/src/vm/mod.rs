@@ -2117,6 +2117,7 @@ impl Vm {
                 }
             }
         }
+        crate::object::flush_deferred_handles();
     }
 
     /// dtor_obj of generators and fibers.

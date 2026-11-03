@@ -143,15 +143,45 @@ fn construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if status(&o) != Status::Init || with_fiber(&o, |f| f.constructed).unwrap_or(true) {
         return fiber_error(vm, "Cannot call constructor twice");
     }
-    // the callable is resolved in the constructing scope (Z_PARAM_FUNC)
+    // the callable is resolved in the constructing scope (Z_PARAM_FUNC).
+    // Take the argument out of the frame: copying it and then freeing the
+    // frame's slot would buffer the closure as a GC root.
     let fi = vm.caller_frame_idx();
-    let cb = arg(args, 0);
-    let Some(call) = vm.callable_to_call(fi, &cb, false) else {
+    let cb = if args.is_empty() {
+        Zval::Null
+    } else {
+        std::mem::take(&mut args[0])
+    };
+    let Some(mut call) = vm.callable_to_call(fi, &cb, false) else {
         return Zval::Null;
     };
+    // `fci.function_name` is the closure's only ref until the fiber runs.
+    // `call.closure` would be a second one, and `get_gc` reports only the
+    // callable, so an unstarted fiber in a cycle would stay black
+    // (`gc-cycle-callback`). The clone is taken again in `start`.
+    if let Zval::Obj(cb_obj) = &cb {
+        if call
+            .closure
+            .as_ref()
+            .is_some_and(|c| ZObj::ptr_eq(c, cb_obj))
+        {
+            // A read-clone: the callable zval still owns the closure, so
+            // releasing this one must not buffer a GC root.
+            if let Some(c) = call.closure.take() {
+                c.drop_borrow();
+            }
+        }
+    }
     with_fiber(&o, |f| {
         f.call = Some(call);
-        f.callable = cb.deref();
+        // move the callable in. Cloning it and dropping the argument would
+        // buffer the closure as a GC root, which PHP does not (the TMP is
+        // consumed by SEND).
+        f.callable = if matches!(cb, Zval::Ref(_)) {
+            cb.deref()
+        } else {
+            cb
+        };
         f.constructed = true;
     });
     Zval::Null
@@ -251,9 +281,21 @@ fn start(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if status(&o) != Status::Init {
         return fiber_error(vm, "Cannot start a fiber that has already been started");
     }
-    let Some(call) = with_fiber(&o, |f| f.call.take()).flatten() else {
+    let Some(mut call) = with_fiber(&o, |f| f.call.take()).flatten() else {
         return fiber_error(vm, "Cannot start a fiber that has already been started");
     };
+    // Put the closure back on the call for the duration of the run. The
+    // frame takes that clone; `callable` keeps the one `get_gc` reports.
+    if call.closure.is_none() {
+        let extra = with_fiber(&o, |f| match &f.callable {
+            Zval::Obj(c) if matches!(&*c.extra.borrow(), Extra::Closure(_)) => Some(c.clone()),
+            _ => None,
+        })
+        .flatten();
+        if let Some(c) = extra {
+            call.closure = Some(c);
+        }
+    }
     start_with(vm, &o, call, args.iter().cloned().collect(), false)
 }
 
@@ -315,7 +357,20 @@ fn start_with(vm: &mut Vm, o: &ZObj, call: Call, args: Vec<Zval>, gc_dtor: bool)
                 vm.frames.pop();
                 None
             } else {
-                vm.invoke_call(call, args)
+                let r = vm.invoke_call(call, args);
+                // `zend_fiber_release_callable`: the callback is released
+                // before the fiber switches back. Dropping it can fill the
+                // root buffer, and that collection (and a destructor's
+                // exception) still belongs to this `Fiber::start`.
+                if let Some(f) = fiber() {
+                    let cb =
+                        with_fiber(&f, |d| std::mem::take(&mut d.callable)).unwrap_or(Zval::Null);
+                    drop(cb);
+                }
+                if crate::object::dtors_pending() {
+                    vm.run_dtors();
+                }
+                r
             };
             if vm
                 .frames

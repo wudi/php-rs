@@ -247,7 +247,9 @@ impl<'e> Compiler<'e> {
             | ExprKind::Prop(..)
             | ExprKind::NullsafeProp(..)
             | ExprKind::StaticProp(..) => self.compile_chain_read(e, false),
-            ExprKind::ClassConst(class, name) => self.compile_class_const(class, name, line),
+            ExprKind::ClassConst(class, name) => {
+                self.compile_chain_root(e, |c| c.compile_class_const(class, name, line))
+            }
             ExprKind::Call(callee, args) => {
                 self.compile_chain_root(e, |c| c.compile_call(callee, args.as_deref(), line))
             }
@@ -266,7 +268,7 @@ impl<'e> Compiler<'e> {
                 // a bare name in expression position is a constant
                 self.compile_const(n, line)
             }
-            ExprKind::Assign(target, value) => self.compile_assign(target, value, line),
+            ExprKind::Assign(target, value) => self.compile_assign(target, value, line, discard),
             ExprKind::AssignRef(target, source) => self.compile_assign_ref(target, source, line),
             ExprKind::AssignOp(op, target, value) => {
                 self.compile_compound_assign(*op, target, value, line)
@@ -1128,7 +1130,9 @@ impl<'e> Compiler<'e> {
                 Ok(t)
             }
             ExprKind::StaticProp(class, name) => {
-                let (c, ext) = self.compile_class_ref(class)?;
+                // `null?->foo()::$bar` is one chain: the JMP_NULL covers the
+                // static fetch, not only the method call
+                let (c, ext) = self.compile_class_ref_in_chain(class)?;
                 let n = self.compile_static_prop_name(name)?;
                 let t = self.new_tmp();
                 d.push(self.mk_op(
@@ -1287,6 +1291,16 @@ impl<'e> Compiler<'e> {
     }
 
     /// Class reference operand + fetch kind ext (`zend_compile_class_ref`).
+    /// Class operand of a static fetch that continues the surrounding
+    /// nullsafe chain. A nested `compile_chain_root` must not patch the
+    /// JMP_NULL until the static fetch itself has been emitted.
+    fn compile_class_ref_in_chain(&mut self, class: &Expr) -> CResult<(Operand, u32)> {
+        self.chain_depth += 1;
+        let r = self.compile_class_ref(class);
+        self.chain_depth -= 1;
+        r
+    }
+
     pub(crate) fn compile_class_ref(&mut self, class: &Expr) -> CResult<(Operand, u32)> {
         match &class.kind {
             ExprKind::Name(n) => {
@@ -1362,7 +1376,7 @@ impl<'e> Compiler<'e> {
                 return self.compile_class_name_fetch(class, line);
             }
         }
-        let (c, ext) = self.compile_class_ref(class)?;
+        let (c, ext) = self.compile_class_ref_in_chain(class)?;
         if let Operand::Const(_) = c {
             if ext == fetch_class::DEFAULT && !matches!(class.kind, ExprKind::Name(_)) {
                 return err("Cannot use dynamic class name in constant expression", line).or_else(
@@ -1811,9 +1825,15 @@ impl<'e> Compiler<'e> {
 
     // ---- assignment -----------------------------------------------------------------------
 
-    fn emit_assign(&mut self, t: WTarget, v: Operand, d: Vec<Op>) -> Operand {
+    fn emit_assign(&mut self, t: WTarget, v: Operand, d: Vec<Op>, discard: bool) -> Operand {
         self.emit_delayed(d);
-        let r = self.new_tmp();
+        // a statement's assignment has no result (`IS_UNUSED`): the value is
+        // moved into the slot, so freeing a result cannot buffer it as a root
+        let r = if discard {
+            Operand::Unused
+        } else {
+            self.new_tmp()
+        };
         match t {
             WTarget::Cv(cv) => {
                 self.emit(Opcode::Assign, Operand::Cv(cv), v, r);
@@ -1854,7 +1874,13 @@ impl<'e> Compiler<'e> {
         r
     }
 
-    fn compile_assign(&mut self, target: &Expr, value: &Expr, line: u32) -> CResult<Operand> {
+    fn compile_assign(
+        &mut self,
+        target: &Expr,
+        value: &Expr,
+        line: u32,
+        discard: bool,
+    ) -> CResult<Operand> {
         let target = Self::unparen_target(target);
         if let ExprKind::Array(_, items) = &target.kind {
             // list() destructuring
@@ -1916,7 +1942,7 @@ impl<'e> Compiler<'e> {
         } else {
             self.compile_expr(value)?
         };
-        Ok(self.emit_assign(t, v, d))
+        Ok(self.emit_assign(t, v, d, discard))
     }
 
     /// `zend_is_assign_to_self`: the write target's base variable and the
@@ -1962,7 +1988,7 @@ impl<'e> Compiler<'e> {
         }
         let mut d = Vec::new();
         let t = self.compile_write_target(e, &mut d)?;
-        let r = self.emit_assign(t, src, d);
+        let r = self.emit_assign(t, src, d, true);
         self.free_result(r);
         Ok(())
     }
@@ -2203,7 +2229,7 @@ impl<'e> Compiler<'e> {
         let t = self.compile_write_target(target, &mut d);
         self.memo = saved;
         let t = t?;
-        let a = self.emit_assign(t, v, d);
+        let a = self.emit_assign(t, v, d, false);
         self.emit(Opcode::QmAssign, a, Operand::Unused, r);
         // the short-circuit jumps here, so it drops the memo copies too
         let frees_at = self.next_op();
@@ -2927,7 +2953,7 @@ impl<'e> Compiler<'e> {
                 self.check_parent_hook_call(&prop, kind, args, line)?;
                 (self.lit_str(&prop), kind | PARENT_HOOK)
             }
-            None => self.compile_class_ref(class)?,
+            None => self.compile_class_ref_in_chain(class)?,
         };
         let n = self.compile_member_name(name)?;
         self.line = line;

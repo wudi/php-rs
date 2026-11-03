@@ -1388,7 +1388,7 @@ impl Vm {
                 let r = if compound {
                     self.assign_dim_op_at(p, key, v, opcode_from_ext(op.ext))
                 } else {
-                    self.assign_dim_at(p, key, v)
+                    self.assign_dim_at(p, key, v, !matches!(op.result, Operand::Unused))
                 };
                 if let Some(r) = r {
                     if self.exception.is_none() {
@@ -1404,7 +1404,7 @@ impl Vm {
                 let r = if compound {
                     self.assign_dim_op_at(p, key, v, opcode_from_ext(op.ext))
                 } else {
-                    self.assign_dim_at(p, key, v)
+                    self.assign_dim_at(p, key, v, !matches!(op.result, Operand::Unused))
                 };
                 if let Some(r) = r {
                     self.set(fi, op.result, r);
@@ -1416,7 +1416,7 @@ impl Vm {
         let r = if compound {
             self.assign_dim_op_at(p, key, v, opcode_from_ext(op.ext))
         } else {
-            self.assign_dim_at(p, key, v)
+            self.assign_dim_at(p, key, v, !matches!(op.result, Operand::Unused))
         };
         drop(w.keep);
         if let Some(r) = r {
@@ -1432,6 +1432,7 @@ impl Vm {
         p: *mut Zval,
         key: Option<Zval>,
         v: Zval,
+        produce_result: bool,
     ) -> Option<Zval> {
         let z = unsafe { &mut *p };
         match z {
@@ -1486,6 +1487,15 @@ impl Vm {
                 }
                 let v = v.unref();
                 let out = match k {
+                    // an unused result moves the value in. Cloning it and
+                    // freeing the result would `gc_possible_root` the object
+                    None if !produce_result => match a.push(v) {
+                        Some(_) => None,
+                        None => {
+                            self.plain_error("Cannot add element to the array as the next element is already occupied");
+                            None
+                        }
+                    },
                     None => match a.push(v.clone()) {
                         Some(_) => Some(v),
                         None => {

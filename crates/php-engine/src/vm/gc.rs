@@ -486,15 +486,6 @@ fn children(k: Key) -> Vec<Key> {
                     }
                     _ => {}
                 }
-                // `zend_weakmap_get_object_key_entry_gc`: a WeakMap entry's
-                // strong reference belongs to its key, so the entry becomes
-                // garbage with the key
-                let mut wv = Vec::new();
-                crate::builtins::classobj::values_for_key(p, &mut wv);
-                for v in &wv {
-                    zval_key(v, &mut out);
-                }
-                drop(wv);
             }
             Key::Arr(p) => {
                 for (_, v) in (*p).iter() {
@@ -507,8 +498,73 @@ fn children(k: Key) -> Vec<Key> {
     out
 }
 
+/// One WeakMap entry's trial-deletion flags (`GC_FROM_WEAKMAP_KEY` /
+/// `GC_FROM_WEAKMAP`). The map owns the value's refcount; mark decrements
+/// it once, and scan-black restores it only when both the map and the key
+/// are live.
+#[derive(Default)]
+struct WmMark {
+    from_key: bool,
+    from_map: bool,
+    decremented: bool,
+}
+
 struct Collector {
     nodes: HashMap<Key, Node>,
+    /// `(map ptr, key ptr)` → how this entry was marked
+    wm: HashMap<(usize, usize), WmMark>,
+    /// Grey maps/keys discovered while painting the other side black.
+    /// `gc_scan_roots` scans these after the original roots.
+    extra: Vec<Key>,
+}
+
+fn is_weakmap_ptr(p: *const ZObject) -> bool {
+    // SAFETY: the collector only names objects it is keeping alive.
+    unsafe { (&(*p).ce).lcname.as_bytes() == b"weakmap" }
+}
+
+/// `(map, value)` for every WeakMap that uses `p` as a key.
+fn key_edges(p: *const ZObject) -> Vec<(*const ZObject, Key)> {
+    let mut out = Vec::new();
+    crate::builtins::classobj::for_each_key_entry(p, |map, v| {
+        let mut ks = Vec::new();
+        zval_key(v, &mut ks);
+        if let Some(val) = ks.into_iter().next() {
+            out.push((map, val));
+        }
+    });
+    out
+}
+
+/// `(key, value)` for every entry of this WeakMap.
+fn map_edges(p: *const ZObject) -> Vec<(*const ZObject, Key)> {
+    let mut out = Vec::new();
+    crate::builtins::classobj::for_each_map_entry(p, |key, v| {
+        let mut ks = Vec::new();
+        zval_key(v, &mut ks);
+        if let Some(val) = ks.into_iter().next() {
+            out.push((key, val));
+        }
+    });
+    out
+}
+
+/// Values a white WeakMap key or WeakMap must still visit (`get_object_entry_gc`
+/// and `zend_weakmap_get_gc`).
+fn weak_values(p: *const ZObject) -> Vec<Key> {
+    let mut out: Vec<Key> = key_edges(p).into_iter().map(|(_, v)| v).collect();
+    if is_weakmap_ptr(p) {
+        out.extend(map_edges(p).into_iter().map(|(_, v)| v));
+    }
+    out
+}
+
+fn reachable(k: Key) -> Vec<Key> {
+    let mut out = children(k);
+    if let Key::Obj(p) = k {
+        out.extend(weak_values(p));
+    }
+    out
 }
 
 impl Collector {
@@ -519,6 +575,40 @@ impl Collector {
         })
     }
 
+    /// Decrement the entry's refcount once (`GC_DELREF` only when the other
+    /// side has not already cancelled the map's contribution).
+    fn note_edge(
+        &mut self,
+        map: *const ZObject,
+        key: *const ZObject,
+        val: Key,
+        from_key: bool,
+        stack: &mut Vec<Key>,
+    ) {
+        let id = (map as usize, key as usize);
+        let first = {
+            let mark = self.wm.entry(id).or_default();
+            if from_key {
+                mark.from_key = true;
+            } else {
+                mark.from_map = true;
+            }
+            if mark.decremented {
+                false
+            } else {
+                mark.decremented = true;
+                true
+            }
+        };
+        let grey = self.node(val).color == Color::Grey;
+        if first {
+            self.node(val).rc -= 1;
+        }
+        if !grey {
+            stack.push(val);
+        }
+    }
+
     fn mark_grey(&mut self, root: Key) {
         let mut stack = vec![root];
         while let Some(k) = stack.pop() {
@@ -527,6 +617,16 @@ impl Collector {
                 continue;
             }
             n.color = Color::Grey;
+            if let Key::Obj(p) = k {
+                for (map, val) in key_edges(p) {
+                    self.note_edge(map, p, val, true, &mut stack);
+                }
+                if is_weakmap_ptr(p) {
+                    for (key, val) in map_edges(p) {
+                        self.note_edge(p, key, val, false, &mut stack);
+                    }
+                }
+            }
             for c in children(k) {
                 let cn = self.node(c);
                 cn.rc -= 1;
@@ -537,10 +637,88 @@ impl Collector {
         }
     }
 
+    fn note_extra(&mut self, k: Key) {
+        if self.node(k).color == Color::Grey && !self.extra.contains(&k) {
+            self.extra.push(k);
+        }
+    }
+
+    /// Undo the entry's trial deletion when both the map and the key are live.
+    fn restore_entry(
+        &mut self,
+        map: *const ZObject,
+        key: *const ZObject,
+        val: Key,
+        stack: &mut Vec<Key>,
+    ) {
+        let id = (map as usize, key as usize);
+        let Some(mark) = self.wm.get_mut(&id) else {
+            return;
+        };
+        if !mark.decremented {
+            return;
+        }
+        mark.decremented = false;
+        let cn = self.node(val);
+        cn.rc += 1;
+        if cn.color != Color::Black {
+            cn.color = Color::Black;
+            stack.push(val);
+        }
+    }
+
+    /// `gc_scan_black` for `IS_OBJ_WEAKLY_REFERENCED` and for a WeakMap.
+    fn scan_black_weak(&mut self, p: *const ZObject, stack: &mut Vec<Key>) {
+        for (map, val) in key_edges(p) {
+            let id = (map as usize, p as usize);
+            let (from_map, map_grey) = {
+                if let Some(mark) = self.wm.get_mut(&id) {
+                    mark.from_key = false;
+                }
+                let from_map = self.wm.get(&id).is_some_and(|m| m.from_map);
+                let map_grey = self
+                    .nodes
+                    .get(&Key::Obj(map))
+                    .is_some_and(|n| n.color == Color::Grey);
+                (from_map, map_grey)
+            };
+            if map_grey {
+                self.note_extra(Key::Obj(map));
+            } else if !from_map {
+                self.restore_entry(map, p, val, stack);
+            }
+        }
+        if !is_weakmap_ptr(p) {
+            return;
+        }
+        for (key, val) in map_edges(p) {
+            let id = (p as usize, key as usize);
+            let (from_key, key_grey) = {
+                if let Some(mark) = self.wm.get_mut(&id) {
+                    mark.from_map = false;
+                }
+                let from_key = self.wm.get(&id).is_some_and(|m| m.from_key);
+                let key_grey = self
+                    .nodes
+                    .get(&Key::Obj(key))
+                    .is_some_and(|n| n.color == Color::Grey);
+                (from_key, key_grey)
+            };
+            if key_grey {
+                self.note_extra(Key::Obj(key));
+            } else if !from_key {
+                self.restore_entry(p, key, val, stack);
+            }
+        }
+    }
+
     fn scan_black(&mut self, root: Key) {
         let mut stack = vec![root];
         self.node(root).color = Color::Black;
         while let Some(k) = stack.pop() {
+            if let Key::Obj(p) = k {
+                self.scan_black_weak(p, &mut stack);
+            }
             for c in children(k) {
                 let cn = self.node(c);
                 cn.rc += 1;
@@ -563,7 +741,7 @@ impl Collector {
                 self.scan_black(k);
             } else {
                 n.color = Color::White;
-                for c in children(k) {
+                for c in reachable(k) {
                     stack.push(c);
                 }
             }
@@ -585,13 +763,54 @@ impl Collector {
                 count += 1;
             }
             garbage.push(k);
-            let ch = children(k);
+            let ch = reachable(k);
             for c in ch.into_iter().rev() {
                 stack.push(c);
             }
         }
         count
     }
+}
+
+/// Two-finger compaction (`gc_compact`) of the roots that scanned white.
+/// `keys` is the buffer in slot order; black roots are holes. The result is
+/// the buffer PHP walks when it calls destructors.
+fn compact_white_roots(keys: &[Key], c: &Collector) -> Vec<Key> {
+    // index 0 is unused, matching `GC_FIRST_ROOT == 1`
+    let mut buf = Vec::with_capacity(keys.len() + 1);
+    buf.push(None);
+    for &k in keys {
+        let white = c.nodes.get(&k).is_some_and(|n| n.color == Color::White);
+        buf.push(if white { Some(k) } else { None });
+    }
+    let first_unused = buf.len();
+    let whites = buf.iter().filter(|s| s.is_some()).count();
+    if whites > 0 && whites + 1 != first_unused {
+        // `end = GC_IDX2PTR(num_roots)`: stop once `scan` enters the
+        // compacted prefix
+        let end = whites as isize;
+        let mut free = 1isize;
+        let mut scan = first_unused as isize - 1;
+        while free < scan {
+            while (free as usize) < buf.len() && buf[free as usize].is_some() {
+                free += 1;
+            }
+            while scan > 0 && buf[scan as usize].is_none() {
+                scan -= 1;
+            }
+            if scan > free {
+                buf[free as usize] = buf[scan as usize].take();
+                free += 1;
+                scan -= 1;
+                if scan <= end {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+    buf.into_iter().flatten().collect()
 }
 
 fn needs_dtor(o: &ZObject) -> bool {
@@ -721,6 +940,8 @@ impl Vm {
         STATS.with(|s| s.borrow_mut().runs += 1);
         let mut c = Collector {
             nodes: HashMap::new(),
+            wm: HashMap::new(),
+            extra: Vec::new(),
         };
         // our own handles are not references from the heap (a carried
         // object may also hold its ZObj from the previous pass: dropped above)
@@ -733,9 +954,25 @@ impl Vm {
         for &k in &keys {
             c.scan(k);
         }
+        // maps or keys that were grey on the other side of a WeakMap entry
+        let mut i = 0;
+        while i < c.extra.len() {
+            let k = c.extra[i];
+            i += 1;
+            c.scan(k);
+        }
         let mut garbage = Vec::new();
         let mut count = 0;
-        for &k in &keys {
+        // `gc_collect_roots`: black roots come out of the buffer and
+        // `gc_compact` slides the white ones into the holes from the end, so
+        // destructor order is not insertion order.
+        let mut starts = compact_white_roots(&keys, &c);
+        for k in &c.extra {
+            if c.nodes.get(k).is_some_and(|n| n.color == Color::White) && !starts.contains(k) {
+                starts.push(*k);
+            }
+        }
+        for k in starts {
             count += c.collect_white(k, &mut garbage);
         }
         drop(refs);
@@ -751,7 +988,24 @@ impl Vm {
                 held_objs.push(ZObj::from_rc(rc));
             }
         }
-        drop(roots);
+        // A live WeakMap key is removed from the buffer once it scans black,
+        // and the next refcount drop is often the value array, not the key.
+        // Arrays are not roots, so keep the key buffered or the cycle is
+        // invisible to the next collection (gh10043-005).
+        let garbage_ptr: std::collections::HashSet<*const ZObject> = garbage
+            .iter()
+            .filter_map(|k| match k {
+                Key::Obj(p) => Some(*p),
+                _ => None,
+            })
+            .collect();
+        let mut weak_alive: Vec<ZObj> = Vec::new();
+        for rc in roots {
+            let o = ZObj::from_rc(rc);
+            if !garbage_ptr.contains(&o.as_ptr()) && crate::builtins::classobj::has_weak_entry(&o) {
+                weak_alive.push(o);
+            }
+        }
         let mut zombies: Option<Vec<ZObj>> = None;
 
         if held_objs.iter().any(|o| needs_dtor(o.inner())) {
@@ -774,7 +1028,7 @@ impl Vm {
                     if !removed.insert(k) {
                         continue;
                     }
-                    for ch in children(k) {
+                    for ch in reachable(k) {
                         if c.nodes.contains_key(&ch) {
                             stack.push(ch);
                         }
@@ -855,7 +1109,8 @@ impl Vm {
                 _ => None,
             })
             .collect();
-        crate::builtins::classobj::purge_collected_keys(&dead);
+        // hold the removed values until their storage has been dismantled
+        let held_entries = crate::builtins::classobj::purge_collected_keys(&dead);
         // destroy: release everything the garbage holds, then the garbage
         // itself in buffer order (handles go back to the free list in order)
         let free_start = hrtime();
@@ -890,9 +1145,12 @@ impl Vm {
         crate::object::set_no_dtors(true);
         drop(trash_extra);
         drop(trash);
+        drop(held_entries);
         drop(held_objs);
         crate::object::set_no_dtors(false);
         COLLECTING.with(|a| a.set(false));
+        // re-buffer surviving keys now that refcount drops are roots again
+        drop(weak_alive);
         let free_ns = hrtime().saturating_sub(free_start);
         STATS.with(|s| {
             let mut s = s.borrow_mut();

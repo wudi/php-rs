@@ -323,11 +323,16 @@ impl Vm {
     /// BIND_LEXICAL: copy (or reference) a variable into the closure.
     pub(crate) fn op_bind_lexical(&mut self, fi: usize, op: &Op) {
         let Operand::Tmp(t) = op.op1 else { return };
+        // a read of the closure must not buffer it (`ZObj::drop_borrow`):
+        // BIND_LEXICAL does not incref the object
         let Zval::Obj(c) = self.frames[fi].slots[t as usize].clone() else {
             return;
         };
         let idx = (op.ext >> 2) as usize;
-        let Operand::Cv(cv) = op.op2 else { return };
+        let Operand::Cv(cv) = op.op2 else {
+            c.drop_borrow();
+            return;
+        };
         let v = if op.ext & BIND_REF != 0 {
             Zval::Ref(super::make_ref(&mut self.frames[fi].slots[cv as usize]))
         } else if op.ext & BIND_IMPLICIT != 0 {
@@ -366,6 +371,7 @@ impl Vm {
             }
             s[idx] = v;
         }
+        c.drop_borrow();
     }
 
     /// BIND_STATIC (static vars and closure uses).
@@ -373,18 +379,27 @@ impl Vm {
         let idx = (op.ext & STATIC_IDX_MASK) as usize;
         let Operand::Cv(cv) = op.op1 else { return };
         let storage: Statics;
+        // The frame already owns this closure. The clone is only a read, so
+        // releasing it must not buffer a GC root (a rooted closure is a black
+        // hole and reorders destructor collection).
         let closure = self.frames[fi].closure.clone();
-        let st_ptr: *const RefCell<Vec<Zval>> = match &closure {
-            Some(c) => match &*c.extra.borrow() {
-                Extra::Closure(d) => Rc::as_ptr(&d.statics),
-                _ => return,
-            },
+        let is_closure = closure.is_some();
+        let st_ptr: *const RefCell<Vec<Zval>> = match closure {
+            Some(c) => {
+                let ptr = match &*c.extra.borrow() {
+                    Extra::Closure(d) => Some(Rc::as_ptr(&d.statics)),
+                    _ => None,
+                };
+                c.drop_borrow();
+                let Some(ptr) = ptr else { return };
+                ptr
+            }
             None => {
                 storage = self.frames[fi].func.statics.clone();
                 Rc::as_ptr(&storage)
             }
         };
-        // keep the closure / storage alive for the duration
+        // `storage` (when the function is not a closure) keeps the statics alive
         let st = unsafe { &*st_ptr };
         {
             let mut s = st.borrow_mut();
@@ -412,7 +427,7 @@ impl Vm {
             if op.ext & (STATIC_BIND_IMPLICIT) != 0 {
                 return;
             }
-            if closure.is_some() && op.ext & STATIC_BIND_REF == 0 {
+            if is_closure && op.ext & STATIC_BIND_REF == 0 {
                 // by-value use of an undefined variable was bound as null
                 st.borrow_mut()[idx] = Zval::Null;
             } else {
@@ -433,7 +448,6 @@ impl Vm {
             }
         }
         self.bind_static_slot(fi, cv, st, idx, op.ext);
-        drop(closure);
     }
 
     fn bind_static_slot(

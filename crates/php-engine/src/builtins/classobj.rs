@@ -170,18 +170,46 @@ fn live_maps() -> Vec<ZObj> {
     })
 }
 
-/// `zend_weakmap_get_object_key_entry_gc`: the values stored under a key.
-/// A key's entry is the key's own strong reference, so the collector must
-/// see it (`gc_mark_grey`/`gc_scan` walk the key's entries).
-pub fn values_for_key(p: *const crate::object::ZObject, out: &mut Vec<Zval>) {
+/// True when some WeakMap still has an entry for this object.
+pub fn has_weak_entry(o: &ZObj) -> bool {
+    let p = o.as_ptr();
+    let mut found = false;
+    for_each_key_entry(p, |_, _| found = true);
+    found
+}
+
+/// Entries whose weak key is `key`: `(map, value)`. The callback must not
+/// re-enter the map. Clones are the caller's concern; this only borrows.
+pub fn for_each_key_entry(
+    key: *const crate::object::ZObject,
+    mut f: impl FnMut(*const crate::object::ZObject, &Zval),
+) {
     for map in live_maps() {
+        let mp = map.as_ptr();
         with_map(&map, |d| {
-            purge(d);
             for (k, v) in d.entries.iter() {
                 let Some(k) = k.upgrade() else { continue };
-                if Rc::as_ptr(&k) == p {
-                    out.push(v.clone());
+                if Rc::as_ptr(&k) == key {
+                    f(mp, v);
                 }
+            }
+        });
+    }
+}
+
+/// Entries stored in this WeakMap: `(key, value)`.
+pub fn for_each_map_entry(
+    map_ptr: *const crate::object::ZObject,
+    mut f: impl FnMut(*const crate::object::ZObject, &Zval),
+) {
+    for map in live_maps() {
+        if map.as_ptr() != map_ptr {
+            continue;
+        }
+        with_map(&map, |d| {
+            for (k, v) in d.entries.iter() {
+                let Some(k) = k.upgrade() else { continue };
+                f(Rc::as_ptr(&k), v);
             }
         });
     }
@@ -223,19 +251,31 @@ pub fn notify_freed(o: &crate::object::ZObject) {
     });
 }
 
-/// `gc_collect_white`: an entry dies with its key.
-pub fn purge_collected_keys(dead: &std::collections::HashSet<usize>) {
+/// `gc_collect_white`: an entry dies with its key. The values are returned
+/// still alive so the collector can dismantle a value that is itself garbage
+/// before the last `Rc` drops.
+pub fn purge_collected_keys(dead: &std::collections::HashSet<usize>) -> Vec<Zval> {
+    let mut held = Vec::new();
     if dead.is_empty() {
-        return;
+        return held;
     }
     for map in live_maps() {
         with_map(&map, |d| {
-            d.entries.retain(|(k, _)| match k.upgrade() {
-                Some(k) => !dead.contains(&(Rc::as_ptr(&k) as usize)),
-                None => false,
-            });
+            let mut i = 0;
+            while i < d.entries.len() {
+                let dead_key = match d.entries[i].0.upgrade() {
+                    Some(k) => dead.contains(&(Rc::as_ptr(&k) as usize)),
+                    None => true,
+                };
+                if dead_key {
+                    held.push(d.entries.remove(i).1);
+                } else {
+                    i += 1;
+                }
+            }
         });
     }
+    held
 }
 
 pub fn is_weakmap(o: &ZObj) -> bool {
@@ -1135,14 +1175,71 @@ fn declared_name(key: &ZStr, ce: &ClassEntry) -> Zval {
     }
 }
 
+/// `interface` / `trait` stubs are not classes. The declaration keyword is
+/// read from the stub text so `get_declared_classes` can list every internal
+/// class PHP registered at startup, not only ones this request has touched.
+fn stub_is_class(src: &str) -> bool {
+    for line in src.lines() {
+        let t = line.trim_start();
+        if t.is_empty()
+            || t.starts_with('#')
+            || t.starts_with("//")
+            || t.starts_with("/*")
+            || t.starts_with('*')
+            || t.starts_with("namespace ")
+            || t.starts_with("#[")
+        {
+            continue;
+        }
+        let mut t = t;
+        loop {
+            t = match t
+                .strip_prefix("abstract ")
+                .or_else(|| t.strip_prefix("final "))
+                .or_else(|| t.strip_prefix("readonly "))
+            {
+                Some(n) => n,
+                None => break,
+            };
+        }
+        if t.starts_with("interface ") || t.starts_with("trait ") {
+            return false;
+        }
+        return t.starts_with("class ") || t.starts_with("enum ");
+    }
+    false
+}
+
 fn get_declared_classes(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    let names: Vec<Zval> = vm
-        .class_order
-        .iter()
-        .filter_map(|n| vm.classes.get(n).map(|c| (n, c)))
-        .filter(|(_, c)| !c.is_interface() && !c.is_trait())
-        .map(|(n, c)| declared_name(n, c))
-        .collect();
+    let mut names = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    // internal classes, in stub registration order, whether or not this
+    // request has loaded them (`EG(class_table)` after MINIT)
+    for name in crate::builtins::stubs::class_order() {
+        let lc = name.to_ascii_lowercase();
+        let Some(src) = crate::builtins::stubs::class_stub(lc.as_bytes()) else {
+            continue;
+        };
+        if !stub_is_class(src) {
+            continue;
+        }
+        if seen.insert(lc.into_bytes()) {
+            names.push(Zval::Str(ZStr::from_slice(name.as_bytes())));
+        }
+    }
+    let user = vm.class_order.clone();
+    for n in &user {
+        if !seen.insert(n.as_bytes().to_vec()) {
+            continue;
+        }
+        let Some(c) = vm.classes.get(n) else {
+            continue;
+        };
+        if c.is_interface() || c.is_trait() {
+            continue;
+        }
+        names.push(declared_name(n, c));
+    }
     Zval::arr(ZArray::from_list(names))
 }
 

@@ -289,7 +289,14 @@ fn debug_print_backtrace(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 fn register_shutdown_function(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let cb = arg(a, 0);
+    // The callback is not a GC root in php (`gc_status()['roots']` stays 0).
+    // A cloned argument dropped with the frame would be, and that black root
+    // reorders cycle collection (`destructors_005`).
+    let cb = match a.get_mut(0) {
+        Some(v) if v.is_ref() => v.deref(),
+        Some(v) => std::mem::take(v),
+        None => Zval::Null,
+    };
     if !vm.is_callable(&cb, None) {
         vm.type_error(format!(
             "register_shutdown_function(): Argument #1 ($callback) must be a valid callback, {}",
@@ -3229,7 +3236,22 @@ fn headers_sent(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         }
     }
     if let Some(Zval::Ref(r)) = a.first() {
-        r.set(Zval::Str(file));
+        if r.has_sources() {
+            // typed reference: the new string is stored before the old
+            // value's destructor (`zend_try_assign_typed_ref_string`)
+            r.set(Zval::Str(file));
+        } else {
+            // `zval_ptr_safe_dtor` nulls the zval before the destructor, so
+            // a throwing destructor observes null, not the incoming string
+            let old = r.set(Zval::Null);
+            drop(old);
+            if crate::object::dtors_pending() {
+                vm.run_dtors();
+            }
+            if vm.exception.is_none() && !vm.bailout {
+                r.set(Zval::Str(file));
+            }
+        }
     }
     Zval::Bool(vm.headers_sent)
 }
