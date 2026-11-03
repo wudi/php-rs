@@ -5,6 +5,7 @@
 use std::rc::Rc;
 
 use super::Vm;
+use super::fflags;
 use super::ops::{Num, NumInfo, fits_long, is_numeric_str};
 use crate::class::{ClassEntry, PropInfo};
 use crate::func::Func;
@@ -340,6 +341,21 @@ impl Vm {
         t.to_string_resolved(sn.as_deref(), pn.as_deref(), called.as_deref(), false)
     }
 
+    /// Zend's `call_user_func`/`_array` special compile becomes INIT_USER_CALL,
+    /// which raises its callback TypeError even with an exception pending;
+    /// ordinary ZPP suppresses it (zend_API.c:372). A dynamic call takes the
+    /// plain INIT_DYNAMIC_CALL path, so it does not chain.
+    fn cuf_direct(&self, func: &Func) -> bool {
+        let n = func.name.as_bytes();
+        func.scope.is_none()
+            && (n.eq_ignore_ascii_case(b"call_user_func")
+                || n.eq_ignore_ascii_case(b"call_user_func_array"))
+            && self
+                .frames
+                .last()
+                .is_some_and(|f| f.flags & fflags::DYNAMIC == 0)
+    }
+
     /// ZPP coercion for builtin args.
     pub(crate) fn coerce_arg(
         &mut self,
@@ -375,6 +391,7 @@ impl Vm {
                 if internal
                     && t.mask & crate::types::mask::CALLABLE != 0
                     && self.exception.is_some()
+                    && self.cuf_direct(func)
                 {
                     let what = if t.allows_null() {
                         "must be a valid callback or null"

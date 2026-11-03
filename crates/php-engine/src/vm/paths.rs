@@ -516,6 +516,9 @@ impl Vm {
                     self.plain_error("[] operator not supported for strings");
                 } else if mode == FetchMode::IncDec {
                     self.plain_error("Cannot increment/decrement string offsets");
+                } else if matches!(mode, FetchMode::Ref | FetchMode::RefAssign) {
+                    // ZEND_FETCH_DIM_REF / ZEND_FETCH_LIST_W
+                    self.plain_error("Cannot create references to/from string offsets");
                 } else {
                     self.string_offset_container_error(as_object);
                 }

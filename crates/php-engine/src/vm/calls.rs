@@ -906,23 +906,15 @@ impl Vm {
                     let v = self.rd_raw(fi, op.op1);
                     if by_ref {
                         match v {
+                            // a by-ref return stays a reference
                             Zval::Ref(r) => Zval::Ref(r),
                             v if pidx.is_some_and(|i| func.arg_prefer_ref(i)) => v,
-                            // a value return is a TMP: ZEND_SEND_VAL_EX throws
-                            // instead of the IS_VAR notice
-                            _ => {
-                                let shown = pidx.map(|i| i + 1).unwrap_or(argno);
-                                let pname = match func.arg_name(shown) {
-                                    Some(p) => format!(" (${})", p.to_string_lossy()),
-                                    None => String::new(),
-                                };
-                                self.plain_error(format!(
-                                    "{}(): Argument #{}{} could not be passed by reference",
-                                    super::errors::func_display_name(&func),
-                                    shown,
-                                    pname
-                                ));
-                                return;
+                            // ZEND_SEND_VAR_NO_REF/_EX: a call result is an
+                            // IS_VAR, so a value return is wrapped in a
+                            // reference with a Notice (zend_vm_def.h:4989)
+                            v => {
+                                self.notice("Only variables should be passed by reference");
+                                Zval::Ref(ZRef::new(v))
                             }
                         }
                     } else {

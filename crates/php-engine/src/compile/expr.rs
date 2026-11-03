@@ -2644,24 +2644,7 @@ impl<'e> Compiler<'e> {
         let ExprKind::Str(fmt) = &args[0].value.kind else {
             return Ok(None);
         };
-        if fmt.len() >= 256 {
-            return Ok(None);
-        }
-        let mut placeholders = 0;
-        let mut p = 0;
-        while let Some(i) = fmt[p..].iter().position(|&c| c == b'%') {
-            // a trailing '%' makes sprintf fail at runtime
-            let Some(&kind) = fmt.get(p + i + 1) else {
-                return Ok(None);
-            };
-            match kind {
-                b's' | b'd' => placeholders += 1,
-                b'%' => {}
-                _ => return Ok(None),
-            }
-            p += i + 2;
-        }
-        if placeholders != args.len() - 1 {
+        if !Self::rope_format(fmt, args.len() - 1) {
             return Ok(None);
         }
         if fmt.is_empty() {
@@ -2733,6 +2716,29 @@ impl<'e> Compiler<'e> {
             }
         }
         Ok(Some(r))
+    }
+
+    /// `zend_compile_func_sprintf`'s rope pattern: a short constant format
+    /// using only %s/%d/%% with one value per placeholder.
+    fn rope_format(fmt: &[u8], nvals: usize) -> bool {
+        if fmt.len() >= 256 {
+            return false;
+        }
+        let mut placeholders = 0;
+        let mut p = 0;
+        while let Some(i) = fmt[p..].iter().position(|&c| c == b'%') {
+            // a trailing '%' makes sprintf fail at runtime
+            let Some(&kind) = fmt.get(p + i + 1) else {
+                return false;
+            };
+            match kind {
+                b's' | b'd' => placeholders += 1,
+                b'%' => {}
+                _ => return false,
+            }
+            p += i + 2;
+        }
+        placeholders == nvals
     }
 
     fn compile_assert(&mut self, n: &php_ast::Name, args: &[Arg], line: u32) -> CResult<Operand> {
@@ -2831,7 +2837,7 @@ impl<'e> Compiler<'e> {
                     }
                     _ => {
                         // FUNC_ARG fetch: by-ref decided by the callee at runtime
-                        let temp_write = Self::write_has_temporary_base(v);
+                        let temp_write = self.write_has_temporary_base(v);
                         let mut d = Vec::new();
                         let t = match self.compile_write_target(v, &mut d) {
                             Ok(t) => t,
@@ -2861,14 +2867,26 @@ impl<'e> Compiler<'e> {
                     }
                 }
             } else if Self::is_call(v) && !matches!(&v.kind, ExprKind::Call(_, None)) {
+                let special = self.call_is_special(v);
                 let val = self.compile_expr(v)?;
-                self.emit_ext(
-                    Opcode::SendVarEx,
-                    val,
-                    name_op,
-                    Operand::Unused,
-                    argno | SEND_FROM_CALL,
-                );
+                if special {
+                    // a special/frameless call leaves a TMP: SEND_VAL_EX
+                    self.emit_ext(
+                        Opcode::SendVal,
+                        val,
+                        name_op,
+                        Operand::Unused,
+                        argno | SEND_VAL_EX,
+                    );
+                } else {
+                    self.emit_ext(
+                        Opcode::SendVarEx,
+                        val,
+                        name_op,
+                        Operand::Unused,
+                        argno | SEND_FROM_CALL,
+                    );
+                }
             } else {
                 let val = self.compile_expr(v)?;
                 if Self::is_tmp_var(v) || Self::list_assign_makes_var(v) {
@@ -2890,14 +2908,75 @@ impl<'e> Compiler<'e> {
         Ok(())
     }
 
-    fn write_has_temporary_base(e: &Expr) -> bool {
+    /// Does Zend compile this call to a TMP/CONST operand rather than the
+    /// IS_VAR of a DO_FCALL? `zend_try_compile_special_func` and the frameless
+    /// icall handlers both leave a TMP, so a by-ref parameter raises the
+    /// Error instead of SEND_VAR_NO_REF's Notice (zend_compile.c:3889, 5224).
+    fn call_is_special(&self, e: &Expr) -> bool {
+        let ExprKind::Call(callee, Some(args)) = &e.kind else {
+            return false;
+        };
+        let ExprKind::Name(name) = &Self::unparen(callee).kind else {
+            return false;
+        };
+        if args.iter().any(|a| a.name.is_some() || a.unpack) {
+            return false;
+        }
+        let (primary, fallback) = self.resolve_function_name(name);
+        if fallback.is_some() {
+            // unqualified in a namespace: INIT_NS_FCALL_BY_NAME, an IS_VAR
+            return false;
+        }
+        let lc = primary.as_bytes().to_ascii_lowercase();
+        if self.declared_fns.iter().any(|f| *f == lc) || !self.env.function_exists(&lc) {
+            return false;
+        }
+        let n = args.len();
+        let a0 = args.first().map(|a| &Self::unparen(&a.value).kind);
+        match lc.as_slice() {
+            b"strlen" | b"is_null" | b"is_bool" | b"is_long" | b"is_int" | b"is_integer"
+            | b"is_float" | b"is_double" | b"is_string" | b"is_array" | b"is_object"
+            | b"is_resource" | b"is_scalar" | b"boolval" | b"intval" | b"floatval"
+            | b"doubleval" | b"strval" | b"gettype" => n == 1,
+            b"defined" => {
+                n == 1
+                    && matches!(
+                        a0,
+                        Some(ExprKind::Str(_) | ExprKind::Int(_) | ExprKind::Float(_))
+                    )
+            }
+            b"chr" => n == 1 && matches!(a0, Some(ExprKind::Int(c)) if (0..=255).contains(c)),
+            b"ord" => n == 1 && matches!(a0, Some(ExprKind::Str(s)) if s.len() == 1),
+            b"count" | b"sizeof" => n == 1,
+            b"get_class" => n <= 1,
+            b"get_called_class" => n == 0,
+            b"func_num_args" | b"func_get_args" => n == 0 && self.cur_kind() != FnKind::Main,
+            b"array_key_exists" => n == 2,
+            b"sprintf" => matches!(a0, Some(ExprKind::Str(f)) if Self::rope_format(f, n - 1)),
+            // frameless icalls (ZEND_FRAMELESS_FUNCTION registrations)
+            b"dechex" | b"is_numeric" => n == 1,
+            b"min" | b"max" | b"str_contains" | b"str_starts_with" | b"preg_match"
+            | b"property_exists" => n == 2,
+            b"trim" | b"implode" | b"dirname" => (1..=2).contains(&n),
+            b"class_exists" | b"in_array" => (2..=3).contains(&n),
+            b"strstr" | b"strpos" | b"substr" | b"strtr" => (2..=3).contains(&n),
+            b"str_replace" | b"preg_replace" => n == 3,
+            _ => false,
+        }
+    }
+
+    fn write_has_temporary_base(&self, e: &Expr) -> bool {
         let base = match &Self::unparen(e).kind {
             ExprKind::Dim(base, _) | ExprKind::Prop(base, _) => base,
             _ => return false,
         };
         match &Self::unparen(base).kind {
-            ExprKind::Dim(..) | ExprKind::Prop(..) => Self::write_has_temporary_base(base),
+            ExprKind::Dim(..) | ExprKind::Prop(..) => self.write_has_temporary_base(base),
             ExprKind::Var(..) | ExprKind::VarVar(..) | ExprKind::StaticProp(..) => false,
+            // `new`/include leave IS_VAR; a plain call does too, but a
+            // special/frameless call is a TMP (FETCH_DIM_FUNC_ARG rejects it)
+            _ if Self::is_tmp_var(base) => false,
+            _ if Self::is_call(base) => self.call_is_special(base),
             _ => true,
         }
     }
