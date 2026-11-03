@@ -733,21 +733,8 @@ impl Vm {
                 self.frame_args_redacted(idx)
             };
             let call_flags = self.frames[idx].flags;
-            let next_is_handler = self
-                .frames
-                .get(idx + 1)
-                .is_some_and(|n| n.flags & fflags::ERROR_HANDLER != 0);
             if call_flags & fflags::FIBER_ENTRY != 0 {
                 if call_flags & fflags::FIBER_UNLINKED != 0 || idx == 0 {
-                    break;
-                }
-                idx -= 1;
-                continue;
-            }
-            // the builtin that raised the warning is not an execute_data in
-            // Zend (frameless icall), so it is not a trace frame either
-            if call_flags & fflags::INTERNAL != 0 && next_is_handler {
-                if idx == 0 {
                     break;
                 }
                 idx -= 1;
@@ -756,9 +743,19 @@ impl Vm {
             let call = &self.frames[idx];
             // `-a`'s persistent shell scope is not a caller: Zend runs the
             // shell's eval code with prev_execute_data == NULL
-            let prev = match idx.checked_sub(1).map(|i| &self.frames[i]) {
-                Some(p) if p.flags & fflags::SHELL == 0 => Some(p),
-                _ => None,
+            let mut pi = idx;
+            let prev = loop {
+                let Some(i) = pi.checked_sub(1) else {
+                    break None;
+                };
+                pi = i;
+                let p = &self.frames[i];
+                // the delegation placeholder (`execute_fake`) has no func, so
+                // the caller location comes from the frame it stands in for
+                if p.flags & fflags::PLACEHOLDER != 0 {
+                    continue;
+                }
+                break (p.flags & fflags::SHELL == 0).then_some(p);
             };
             if prev.is_none() && call.flags & fflags::MAIN != 0 {
                 break;
@@ -767,58 +764,27 @@ impl Vm {
             let mut filename: Option<ZStr> = None;
             // after the main script returned (shutdown), it is no longer a caller
             let main_done = self.main_finished;
-            // walk past the builtin the handler was called from, to the user
-            // op Zend still has as current_execute_data. `call` already
-            // borrows the frame vector, so this uses indexes only.
-            let handler_user = if call_flags & fflags::ERROR_HANDLER != 0 {
-                let mut i = idx;
-                let mut found = None;
-                while i > 0 {
-                    i -= 1;
-                    let internal = self.frames[i].flags & fflags::INTERNAL != 0;
-                    let user = self.frames[i].is_user();
-                    let main = self.frames[i].flags & fflags::MAIN != 0;
-                    if internal {
-                        continue;
-                    }
-                    if user && !(main_done && main) {
-                        let file = self.frames[i].oa.as_ref().unwrap().filename.clone();
-                        let line = self.frames[i].line();
-                        found = Some((file, line));
-                    }
-                    break;
+            match prev {
+                // `zend_user_exception_handler` runs the handler from a fresh
+                // top-level call frame, so the caller has no file/line
+                _ if call.flags & fflags::EXC_HANDLER != 0 => {}
+                Some(p) if p.is_user() && !(main_done && p.flags & fflags::MAIN != 0) => {
+                    let file = p.oa.as_ref().unwrap().filename.clone();
+                    filename = Some(file.clone());
+                    frame.set(Key::from("file"), Zval::Str(file));
+                    frame.set(Key::from("line"), Zval::Long(p.line() as i64));
                 }
-                found
-            } else {
-                None
-            };
-            if let Some((file, line)) = handler_user {
-                filename = Some(file.clone());
-                frame.set(Key::from("file"), Zval::Str(file));
-                frame.set(Key::from("line"), Zval::Long(line as i64));
-            } else {
-                match prev {
-                    // `zend_user_exception_handler` runs the handler from a fresh
-                    // top-level call frame, so the caller has no file/line
-                    _ if call.flags & fflags::EXC_HANDLER != 0 => {}
-                    Some(p) if p.is_user() && !(main_done && p.flags & fflags::MAIN != 0) => {
-                        let file = p.oa.as_ref().unwrap().filename.clone();
-                        filename = Some(file.clone());
-                        frame.set(Key::from("file"), Zval::Str(file));
-                        frame.set(Key::from("line"), Zval::Long(p.line() as i64));
-                    }
-                    // the trampoline dummy frame reports its synthetic line
-                    Some(p) if p.flags & fflags::TRAMPOLINE != 0 => {
-                        let file =
-                            p.oa.as_ref()
-                                .map(|oa| oa.filename.clone())
-                                .unwrap_or_default();
-                        filename = Some(file.clone());
-                        frame.set(Key::from("file"), Zval::Str(file));
-                        frame.set(Key::from("line"), Zval::Long(p.call_line as i64));
-                    }
-                    _ => {}
+                // the trampoline dummy frame reports its synthetic line
+                Some(p) if p.flags & fflags::TRAMPOLINE != 0 => {
+                    let file =
+                        p.oa.as_ref()
+                            .map(|oa| oa.filename.clone())
+                            .unwrap_or_default();
+                    filename = Some(file.clone());
+                    frame.set(Key::from("file"), Zval::Str(file));
+                    frame.set(Key::from("line"), Zval::Long(p.call_line as i64));
                 }
+                _ => {}
             }
             let func = &call.func;
             // the trampoline dummy frame only carries the caller file/line

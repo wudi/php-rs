@@ -3823,7 +3823,7 @@ fn cexpr_text_consts(
             }
             format!("[{}]", parts.join(", "))
         }
-        CExpr::Dim(a, i) => match vm {
+        CExpr::Dim(a, i, _) => match vm {
             Some(vm) => {
                 let a = cexpr_text(a, 260, Some(vm));
                 format!("{a}[{}]", cexpr_text(i, 0, Some(vm)))
@@ -3845,6 +3845,7 @@ fn cexpr_text_consts(
             obj,
             name,
             nullsafe,
+            ..
         } => match vm {
             Some(vm) => {
                 let o = cexpr_text(obj, 0, Some(vm));
@@ -4064,7 +4065,7 @@ pub(crate) fn fold_cexpr_scoped(
             }
         }
         CExpr::Const { .. } | CExpr::ClassConst { .. } => None,
-        CExpr::Dim(a, i) => {
+        CExpr::Dim(a, i, _) => {
             let c = fold_cexpr_scoped(vm, a, consts, scope)?;
             let k = fold_cexpr_scoped(vm, i, consts, scope)?;
             let Zval::Arr(arr) = &c else { return None };

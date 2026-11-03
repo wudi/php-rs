@@ -442,7 +442,7 @@ fn filter_program(
 }
 
 pub enum CompileFail {
-    /// parse error (message, line)
+    /// parse error (message, line); line 0 has no location
     Parse(String, u32),
     /// compile error already reported (fatal)
     Fatal,
@@ -506,11 +506,19 @@ impl Vm {
                 // `zenderror` throws a ParseError, so a parse failure in
                 // include/require is catchable (Zend/zend.c:1247)
                 let o = self.new_exception(b"ParseError", msg.as_bytes(), 0);
-                super::errors::set_ex_prop(
-                    &o,
-                    super::errors::EX_FILE,
-                    Zval::Str(ZStr::from_slice(filename)),
-                );
+                // line 0: the scanner raised it with CG(compiled_filename)
+                // cleared (`zend_save_lexical_state`), so Zend takes the
+                // exception's location from the executing frame instead.
+                let (file, line) = if line == 0 {
+                    if self.frames.iter().any(|f| f.is_user()) || self.main_finished {
+                        self.executed_location()
+                    } else {
+                        (ZStr::from("[no active file]"), 0)
+                    }
+                } else {
+                    (ZStr::from_slice(filename), line)
+                };
+                super::errors::set_ex_prop(&o, super::errors::EX_FILE, Zval::Str(file));
                 super::errors::set_ex_prop(&o, super::errors::EX_LINE, Zval::Long(line as i64));
                 self.throw(o);
                 None
@@ -640,7 +648,7 @@ impl Vm {
             Err(e) => {
                 return Err(CompileFail::Parse(
                     crate::builtins::parse_error::zend_message(&e, lex_src),
-                    e.line.max(1),
+                    e.line,
                 ));
             }
         };

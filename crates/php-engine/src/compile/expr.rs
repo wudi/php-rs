@@ -1983,6 +1983,12 @@ impl<'e> Compiler<'e> {
         } else {
             self.compile_expr(value)?
         };
+        // zend_compile_assign (ZEND_AST_VAR) resets CG(zend_lineno) to the
+        // target's line before emitting ASSIGN, so a multi-line value (e.g. a
+        // closure) does not leak its end line into the following ops.
+        if matches!(t, WTarget::Cv(_)) {
+            self.line = target.line;
+        }
         Ok(self.emit_assign(t, v, d, discard))
     }
 

@@ -925,7 +925,7 @@ impl<'e> Compiler<'e> {
                                 String::from_utf8_lossy(&p.name),
                                 req
                             ),
-                            line,
+                            p.line,
                         );
                     }
                     default_node = None;
@@ -2473,6 +2473,9 @@ impl<'e> Compiler<'e> {
             line_end: decl_end,
         });
 
+        // zend_compile_class_decl: reset the lineno for the final opcodes and
+        // errors after compiling the members
+        self.line = line;
         if is_anon {
             let f = self.cur();
             f.classes.push(decl);
