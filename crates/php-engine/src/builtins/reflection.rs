@@ -4489,14 +4489,20 @@ fn prototype_in(ce: &Rc<ClassEntry>, lc: &ZStr, depth: u32) -> Option<Rc<ClassEn
         }
         found
     } else {
-        // inherited: the copy keeps the declaring entry's prototype
+        // inherited: the copy keeps the declaring entry's prototype, which
+        // stays NULL when nothing above it declares the method
         ce.parent
             .as_ref()
             .and_then(|p| prototype_in(p, lc, depth + 1))
-            .or_else(|| m.scope.map(crate::class::class_by_id))
     };
+    // interface-to-interface inheritance only duplicates the entry; it never
+    // sets a prototype (do_inherit_method's is_interface path). A method that
+    // entered the class from an interface keeps its NULL prototype too.
+    let from_interface = m
+        .scope
+        .is_some_and(|id| crate::class::class_by_id(id).is_interface());
     for ic in &ce.interfaces {
-        if ic.methods.contains_key(lc) {
+        if !ce.is_interface() && !from_interface && ic.methods.contains_key(lc) {
             proto = prototype_in(ic, lc, depth + 1)
                 .or_else(|| ic.methods[lc].scope.map(crate::class::class_by_id));
         }
