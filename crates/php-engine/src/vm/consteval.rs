@@ -201,10 +201,24 @@ impl Vm {
                 // guarded against recursion (GH-17711); the silent flag only
                 // covers class-constant evaluation itself, so the guard here
                 // is a stack check around the diagnostic
-                let v = self.class_constant_named(&ce, &n, scope, false, src)?;
+                // const-expr fetches are `zend_get_class_constant_ex`: they mark
+                // the constant visited. The VM opcode does not.
+                let v = self.class_constant_named(&ce, &n, scope, false, src, true)?;
                 v
             }
             CExpr::ClassName(c) => {
+                // `ZEND_AST_CLASS_NAME`: no scope always says "self", even for
+                // `parent::class`. A missing parent says "use", not "access".
+                if scope.is_none() {
+                    self.plain_error("Cannot use \"self\" when no class scope is active");
+                    return None;
+                }
+                if matches!(c, CClass::Parent) && scope.and_then(|s| s.parent.as_ref()).is_none() {
+                    self.plain_error(
+                        "Cannot use \"parent\" when current class scope has no parent",
+                    );
+                    return None;
+                }
                 let ce = self.cclass(c, scope, called)?;
                 Zval::Str(ce.name.clone())
             }

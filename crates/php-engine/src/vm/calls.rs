@@ -1114,7 +1114,10 @@ impl Vm {
                 }
             }
             _ => {
-                self.type_error("Only arrays and Traversables can be unpacked");
+                self.type_error(format!(
+                    "Only arrays and Traversables can be unpacked, {} given",
+                    v.value_name()
+                ));
                 return;
             }
         }

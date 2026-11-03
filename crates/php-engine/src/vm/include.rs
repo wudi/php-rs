@@ -615,6 +615,10 @@ impl Vm {
         // CG(skip_shebang) is set once by the CLI for the whole request, so
         // every file compiled in it skips a leading shebang -- an included
         // script too (Bug #77561). `-r` scans from AFTER_OPEN_TAG instead.
+        // `strip_shebang` rewrites `#!…` as `<?php ?>`, which is longer than
+        // the shebang text. `__COMPILER_HALT_OFFSET__` is a position in the
+        // original file (`zend_get_scanned_file_offset`), so subtract that.
+        let raw_len = src.len();
         let src = if is_eval {
             std::borrow::Cow::Borrowed(src)
         } else {
@@ -702,6 +706,8 @@ impl Vm {
                     }
                 }
                 if let Some(off) = cf.main.halt_offset {
+                    let delta = src.len() as isize - raw_len as isize;
+                    let off = (off as isize - delta) as usize;
                     self.halt_offsets.insert(fname, off);
                 }
                 Ok(cf.main)

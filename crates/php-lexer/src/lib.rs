@@ -88,7 +88,26 @@ fn scan(src: &[u8], short_tags: bool) -> (Vec<Token>, Vec<LexError>) {
     let mut lexer = Lexer::new(src).with_short_tags(short_tags);
     let mut tokens = Vec::new();
     let mut need_tokens: Option<u8> = None;
+    // `zend_stop_lexing` runs only when `__HALT_COMPILER()` reduces as a
+    // top_statement (file scope or a braced namespace). Inside a block the
+    // rest of the file is still PHP, so the inner-statement error can fire.
+    // `true` = the open brace is a namespace body.
+    let mut braces: Vec<bool> = Vec::new();
+    let mut pending_ns = false;
+    let mut stopped = false;
     while let Some(tok) = lexer.next_token() {
+        match tok.kind {
+            T::Namespace => pending_ns = true,
+            T::Char(b';') if pending_ns => pending_ns = false,
+            T::Char(b'{') => {
+                braces.push(pending_ns);
+                pending_ns = false;
+            }
+            T::Char(b'}') => {
+                braces.pop();
+            }
+            _ => {}
+        }
         tokens.push(tok);
         match need_tokens {
             Some(n) => {
@@ -105,14 +124,22 @@ fn scan(src: &[u8], short_tags: bool) -> (Vec<Token>, Vec<LexError>) {
                                 line: lexer.line,
                             });
                         }
+                        stopped = true;
                         break;
                     }
                     need_tokens = Some(n - 1);
                 }
             }
-            None if tok.kind == T::HaltCompiler => need_tokens = Some(3),
+            // empty stack is file scope; a namespace frame is still a top_statement
+            None if tok.kind == T::HaltCompiler && braces.last().copied().unwrap_or(true) => {
+                need_tokens = Some(3);
+            }
             None => {}
         }
+    }
+    // stopping early skips the end-of-input nesting check (`check_nesting_at_end`)
+    if stopped {
+        lexer.check_nesting_at_end();
     }
     (tokens, lexer.errors)
 }

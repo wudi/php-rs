@@ -335,6 +335,9 @@ pub struct Compiler<'e> {
     pub(crate) halt_offset: Option<usize>,
     /// nesting of function bodies (top-level statements are at depth 0)
     pub(crate) stmt_depth: u32,
+    /// `compile_stmt` re-entry. A top-level statement is 1; a statement inside
+    /// it is deeper. `__HALT_COMPILER()` is only legal at 1.
+    pub(crate) inner_stmts: u32,
     /// declare(strict_types) must be the first statement
     pub(crate) seen_non_declare: bool,
     /// `FC(has_bracketed_namespaces)` / `FC(in_namespace)`
@@ -454,6 +457,7 @@ impl<'e> Compiler<'e> {
             declared_fns: Vec::new(),
             halt_offset: None,
             stmt_depth: 0,
+            inner_stmts: 0,
             seen_non_declare: false,
             has_bracketed: false,
             in_namespace: false,

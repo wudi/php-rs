@@ -2,7 +2,9 @@
 
 use php_ast::{Expr, ExprKind, Name, NameKind, Stmt, StmtKind, UseKind};
 
-use super::{BrkCont, CResult, Compiler, FnKind, JumpCheck, LabelInfo, LoopJumps, LoopVar, err};
+use super::{
+    BrkCont, CResult, Compiler, FnKind, JumpCheck, LabelInfo, LoopJumps, LoopVar, err, throw_err,
+};
 use crate::opcode::{Opcode, Operand, TryCatch, path_base};
 use crate::zval::{ZStr, Zval};
 
@@ -203,7 +205,10 @@ impl<'e> Compiler<'e> {
         if !matches!(s.kind, StmtKind::Declare(..) | StmtKind::Nop) {
             self.seen_non_declare = true;
         }
-        self.compile_stmt_inner(s, first)?;
+        self.inner_stmts += 1;
+        let r = self.compile_stmt_inner(s, first);
+        self.inner_stmts -= 1;
+        r?;
         // `zend_compile_stmt` tail: one TICKS per ticked statement
         if self.ticks > 0 && !is_unticked_stmt(&s.kind) {
             self.emit_tick();
@@ -371,8 +376,9 @@ impl<'e> Compiler<'e> {
             }
             StmtKind::Use(items) => self.compile_use(items, s.line),
             StmtKind::HaltCompiler(off) => {
-                if self.stmt_depth > 0 || self.fns.len() > 1 {
-                    return err(
+                if self.stmt_depth > 0 || self.fns.len() > 1 || self.inner_stmts > 1 {
+                    // the parser throws CompileError, reported with no backtrace
+                    return throw_err(
                         "__HALT_COMPILER() can only be used from the outermost scope",
                         s.line,
                     );

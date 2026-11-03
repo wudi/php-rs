@@ -1489,7 +1489,10 @@ impl Vm {
                 }
             }
             _ => {
-                self.plain_error("Only arrays and Traversables can be unpacked");
+                self.plain_error(format!(
+                    "Only arrays and Traversables can be unpacked, {} given",
+                    v.value_name()
+                ));
                 return;
             }
         }
@@ -1676,9 +1679,7 @@ impl Vm {
                             fetch_class::PARENT => "parent",
                             _ => "static",
                         };
-                        self.plain_error(format!(
-                            "Cannot use \"{w}\" when no class scope is active"
-                        ));
+                        self.plain_error(format!("Cannot use \"{w}\" in the global scope"));
                     }
                 }
             }

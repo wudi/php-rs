@@ -2784,11 +2784,16 @@ impl Vm {
         scope: Option<&Rc<ClassEntry>>,
         silent: bool,
     ) -> Option<Zval> {
-        self.class_constant_named(ce, name, scope, silent, &ce.name)
+        self.class_constant_named(ce, name, scope, silent, &ce.name, false)
     }
 
     /// The same, with the text an "Undefined constant" error names: a
     /// const-expression fetch reports the class as written, not resolved.
+    ///
+    /// `mark` is set for `zend_get_class_constant_ex` (const expr, `constant()`,
+    /// `defined()`). The VM opcode and `zend_update_class_constants` pass false:
+    /// they update a constant without marking it, so a cycle is reported on the
+    /// constant the expression fetched, spelled as written.
     pub(crate) fn class_constant_named(
         &mut self,
         ce: &Rc<ClassEntry>,
@@ -2796,6 +2801,7 @@ impl Vm {
         scope: Option<&Rc<ClassEntry>>,
         silent: bool,
         shown: &[u8],
+        mark: bool,
     ) -> Option<Zval> {
         let Some(c) = ce.consts.get(name).cloned() else {
             let mut m = b"Undefined constant ".to_vec();
@@ -2838,7 +2844,23 @@ impl Vm {
         if !silent {
             self.deprecated_class_constant(&c, name);
         }
-        self.const_value(ce, &c)
+        let pending = c.value.borrow().is_undef() && c.expr.is_some();
+        if pending && mark {
+            if c.evaluating.get() {
+                self.plain_error(format!(
+                    "Cannot declare self-referencing constant {}::{}",
+                    String::from_utf8_lossy(shown),
+                    String::from_utf8_lossy(name)
+                ));
+                return None;
+            }
+            c.evaluating.set(true);
+        }
+        let v = self.const_value(ce, &c);
+        if pending && mark {
+            c.evaluating.set(false);
+        }
+        v
     }
 
     /// `zend_update_class_constants`: evaluate every constant AST of `ce` (and
@@ -2879,24 +2901,14 @@ impl Vm {
         let Some(e) = c.expr.clone() else {
             return Some(Zval::Null);
         };
-        if c.evaluating.get() {
-            // a self-referencing constant is still reported before evaluation
-            let owner = class_by_id(c.ce);
-            self.plain_error(format!(
-                "Cannot declare self-referencing constant {}::{}",
-                owner.name.to_string_lossy(),
-                c.name.to_string_lossy()
-            ));
-            return None;
-        }
-        c.evaluating.set(true);
         let owner = class_by_id(c.ce);
         // `zend_update_class_constant` evaluates the AST without deprecation
-        // diagnostics; only later fetches report them (GH-18461)
+        // diagnostics; only later fetches report them (GH-18461). The visited
+        // mark lives on the fetch (`class_constant_named`), not here: the VM
+        // opcode updates a constant without marking it.
         let saved = std::mem::replace(&mut self.const_eval_silent, true);
         let r = self.eval_const_expr(&e, Some(&owner), Some(ce));
         self.const_eval_silent = saved;
-        c.evaluating.set(false);
         let v = r?;
         if let Some(t) = &c.ty {
             // Typed class constants never coerce (no `__toString` for a

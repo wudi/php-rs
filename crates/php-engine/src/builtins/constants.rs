@@ -592,6 +592,23 @@ fn defined(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 return Zval::Bool(false);
             }
         }
+        // `defined()` still evaluates an AST constant (`zend_get_constant_ex`),
+        // so a cycle throws. The silent flag only suppresses the deprecation.
+        if c.value.borrow().is_undef() && c.expr.is_some() {
+            let fi = vm.caller_frame_idx();
+            let scope = vm.scope_of(fi);
+            let _ = vm.class_constant_named(
+                &ce,
+                &name[p + 2..],
+                scope.as_ref(),
+                true,
+                &name[..p],
+                true,
+            );
+            if vm.exception.is_some() {
+                return Zval::Bool(false);
+            }
+        }
         return Zval::Bool(true);
     }
     Zval::Bool(vm.lookup_constant(&name, true).is_some())
@@ -604,8 +621,11 @@ fn constant(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             return Zval::Null;
         };
         let fi = vm.caller_frame_idx();
+        let scope = vm.scope_of(fi);
+        // `constant()` is `zend_get_class_constant_ex`: the fetched constant is
+        // marked, and the error spells the class as it was written.
         return vm
-            .class_constant(fi, &ce, &name[p + 2..], false)
+            .class_constant_named(&ce, &name[p + 2..], scope.as_ref(), false, &name[..p], true)
             .unwrap_or(Zval::Null);
     }
     match vm.lookup_constant(&name, false) {
