@@ -2867,7 +2867,7 @@ impl<'e> Compiler<'e> {
                     }
                 }
             } else if Self::is_call(v) && !matches!(&v.kind, ExprKind::Call(_, None)) {
-                let special = self.call_is_special(v);
+                let special = self.call_is_special(v, true);
                 let val = self.compile_expr(v)?;
                 if special {
                     // a special/frameless call leaves a TMP: SEND_VAL_EX
@@ -2912,7 +2912,10 @@ impl<'e> Compiler<'e> {
     /// IS_VAR of a DO_FCALL? `zend_try_compile_special_func` and the frameless
     /// icall handlers both leave a TMP, so a by-ref parameter raises the
     /// Error instead of SEND_VAR_NO_REF's Notice (zend_compile.c:3889, 5224).
-    fn call_is_special(&self, e: &Expr) -> bool {
+    ///
+    /// `in_r` is Zend's compile type: `chr`/`ord` are only special in BP_VAR_R
+    /// (zend_compile.c:5025); a write/FUNC_ARG context keeps the IS_VAR call.
+    fn call_is_special(&self, e: &Expr, in_r: bool) -> bool {
         let ExprKind::Call(callee, Some(args)) = &e.kind else {
             return false;
         };
@@ -2945,8 +2948,10 @@ impl<'e> Compiler<'e> {
                         Some(ExprKind::Str(_) | ExprKind::Int(_) | ExprKind::Float(_))
                     )
             }
-            b"chr" => n == 1 && matches!(a0, Some(ExprKind::Int(c)) if (0..=255).contains(c)),
-            b"ord" => n == 1 && matches!(a0, Some(ExprKind::Str(s)) if s.len() == 1),
+            b"chr" => {
+                in_r && n == 1 && matches!(a0, Some(ExprKind::Int(c)) if (0..=255).contains(c))
+            }
+            b"ord" => in_r && n == 1 && matches!(a0, Some(ExprKind::Str(s)) if s.len() == 1),
             b"count" | b"sizeof" => n == 1,
             b"get_class" => n <= 1,
             b"get_called_class" => n == 0,
@@ -2976,7 +2981,7 @@ impl<'e> Compiler<'e> {
             // `new`/include leave IS_VAR; a plain call does too, but a
             // special/frameless call is a TMP (FETCH_DIM_FUNC_ARG rejects it)
             _ if Self::is_tmp_var(base) => false,
-            _ if Self::is_call(base) => self.call_is_special(base),
+            _ if Self::is_call(base) => self.call_is_special(base, false),
             _ => true,
         }
     }
