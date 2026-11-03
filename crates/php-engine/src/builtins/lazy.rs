@@ -380,6 +380,17 @@ pub fn init_lazy(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
     init_ghost(vm, o)
 }
 
+/// `GC_DELREF(obj) == 0` at the exit of `zend_lazy_object_init*`: only the
+/// reference held across the initializer is left, so the initializer dropped
+/// every real one.
+fn released_during_init(vm: &mut Vm, o: &ZObj) -> bool {
+    if o.refcount() > 1 {
+        return false;
+    }
+    vm.throw_error("Error", "Lazy object was released during initialization");
+    true
+}
+
 fn init_proxy(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
     let Some(info) = info(o) else {
         return Some(o.clone());
@@ -392,10 +403,12 @@ fn init_proxy(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
     let restore = |o: &ZObj| o.set_flag(oflags::LAZY_UNINIT | oflags::LAZY_PROXY);
     let Some(retval) = retval else {
         restore(o);
+        released_during_init(vm, o);
         return None;
     };
     if vm.exception.is_some() {
         restore(o);
+        released_during_init(vm, o);
         return None;
     }
     let real = match retval.deref() {
@@ -407,6 +420,7 @@ fn init_proxy(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
                 o.ce().name.c_str(),
                 other.value_name()
             ));
+            released_during_init(vm, o);
             return None;
         }
     };
@@ -420,11 +434,13 @@ fn init_proxy(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
             real.ce().name.c_str(),
             o.ce().name.c_str()
         ));
+        released_during_init(vm, o);
         return None;
     }
     if ZObj::ptr_eq(&real, o) || is_lazy(&real) {
         restore(o);
         vm.plain_error("Lazy proxy factory must return a non-lazy object");
+        released_during_init(vm, o);
         return None;
     }
     {
@@ -439,6 +455,9 @@ fn init_proxy(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
     // drop the proxy's own properties: all accesses are delegated to the
     // backing instance from now on
     *o.dyn_props.borrow_mut() = None;
+    // `obj->properties = NULL`: a later debug view rebuilds the table, and
+    // the now-unset declared slots set HAS_EMPTY_IND (so they stop counting)
+    o.clear_flag(oflags::PROPS_REBUILT | oflags::PROPS_EMPTY_IND);
     {
         let mut props = o.props.borrow_mut();
         let mut sflags = o.slot_flags.borrow_mut();
@@ -454,6 +473,9 @@ fn init_proxy(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
             props[i] = Zval::Undef;
             sflags[i] = SLOT_LAZY;
         }
+    }
+    if released_during_init(vm, o) {
+        return None;
     }
     Some(real)
 }
@@ -542,7 +564,11 @@ fn init_ghost(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
         Some(v) => {
             if !matches!(v.deref(), Zval::Null) {
                 revert(o);
+                // `zval_ptr_dtor(&retval)` precedes the error: the returned
+                // object's handle is freed before the exception allocates one
+                drop(v);
                 vm.type_error("Lazy object initializer must return NULL or no value");
+                released_during_init(vm, o);
                 return None;
             }
             Ok(())
@@ -550,11 +576,55 @@ fn init_ghost(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
     };
     if outcome.is_err() {
         revert(o);
+        released_during_init(vm, o);
         return None;
     }
 
     del_info(o);
+    if released_during_init(vm, o) {
+        return None;
+    }
     Some(o.clone())
+}
+
+/// The first dynamic write during a ghost's initializer duplicates the
+/// properties table `zend_lazy_object_init` addref'd; `zend_array_dup`
+/// dereferences the indirect entries, so the copy's declared values stop
+/// following their slots (`zend_std_get_properties_ex`).
+pub fn freeze_props(o: &ZObj) {
+    let f = o.flags();
+    // a ghost is "info present, neither lazy flag set": both flags are
+    // cleared for the duration of the initializer
+    if f & (oflags::LAZY_UNINIT | oflags::LAZY_PROXY) != 0
+        || f & (oflags::PROPS_REBUILT | oflags::PROPS_FROZEN) != oflags::PROPS_REBUILT
+        || info(o).is_none()
+    {
+        return;
+    }
+    let ce = o.ce().clone();
+    let mut entries = Vec::new();
+    {
+        let props = o.props.borrow();
+        for info in &ce.slots {
+            if info.is_virtual() {
+                continue;
+            }
+            let v = &props[info.slot as usize];
+            if !v.is_undef() {
+                entries.push((
+                    crate::array::Key::Str(crate::vm::objects::mangle_prop_name(info)),
+                    v.clone(),
+                ));
+            }
+        }
+    }
+    let mut d = o.dyn_props.borrow_mut();
+    if let Some(old) = d.as_ref() {
+        entries.extend(old.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+    *d = Some(Box::new(crate::array::ZArray::from_entries(entries)));
+    drop(d);
+    o.set_flag(oflags::PROPS_FROZEN);
 }
 
 /// `zend_lazy_object_get_properties`: initialization + the standard table.

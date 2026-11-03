@@ -902,6 +902,7 @@ impl Vm {
                 if !self.check_dynamic_creation(o, name)? {
                     return None;
                 }
+                crate::builtins::lazy::freeze_props(o);
                 let mut d = o.dyn_props.borrow_mut();
                 let d = d.get_or_insert_with(|| Box::new(ZArray::new()));
                 d.set(Key::Str(name.clone()), v.clone());
@@ -2882,6 +2883,9 @@ impl Vm {
             }
             Box::new(out)
         });
+        if o.flags() & crate::object::oflags::PROPS_FROZEN != 0 {
+            n.set_flag(crate::object::oflags::PROPS_FROZEN);
+        }
         if let Some(c) = ce.magic.clone.clone() {
             crate::builtins::classes::enter_clone(self, &n);
             let r = self.call_method_func(n.clone(), c, Vec::new());
@@ -3102,11 +3106,16 @@ impl Vm {
         let mut entries = Vec::new();
         let props = o.props.borrow();
         for info in &ce.slots {
+            let key = Key::Str(mangle_prop_name(info));
+            // a frozen copy of this declared value is already in `dyn_props`
+            if o.frozen_prop(&key) {
+                continue;
+            }
             let v = &props[info.slot as usize];
             if v.is_undef() {
                 continue;
             }
-            entries.push((Key::Str(mangle_prop_name(info)), v.clone()));
+            entries.push((key, v.clone()));
         }
         drop(props);
         if let Some(d) = o.dyn_props.borrow().as_ref() {

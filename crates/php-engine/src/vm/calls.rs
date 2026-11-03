@@ -654,6 +654,10 @@ impl Vm {
         if let Some(c) = self.method_call_for(fi, &o, &name) {
             self.frames[fi].calls.push(c);
         }
+        // ZEND_INIT_METHOD_CALL hands a TMP/VAR receiver's reference to the call
+        // frame (a plain `GC_DELREF` on the failure paths), so it never marks a
+        // possible GC root: a `$f()->method()` temporary must not count.
+        o.drop_borrow();
     }
 
     /// `zend_get_call_trampoline_func`: the trampoline's `function_name` is the
@@ -1604,13 +1608,31 @@ impl Vm {
                 if self.frames.len() <= idx {
                     return None;
                 }
+                // `ZEND_DO_FCALL_SPEC_RETVAL_UNUSED_HANDLER` frees the return
+                // value before releasing `$this` (zend_vm_execute.h:2062/2067)
+                let r = if unused && !nested {
+                    drop(r);
+                    Zval::Undef
+                } else {
+                    r
+                };
                 // drop the internal frame in place (the handler left it on
                 // top): popping it copies the whole frame out first
                 let ctor = self.frames[idx]
                     .this
                     .clone()
                     .filter(|_| self.frames[idx].ctor_this.is_some());
-                let ctor_args = self.frames[idx].args.clone();
+                // only a constructor frame keeps its args alive; an extra clone
+                // here would postpone the args' release past `$this`'s
+                let ctor_args = if self.frames[idx].ctor_this.is_some() {
+                    self.frames[idx].args.clone()
+                } else {
+                    Vec::new()
+                };
+                // `zend_vm_stack_free_args` runs before `OBJ_RELEASE(call->This)`
+                // (zend_vm_def.h:4145-4152), and Frame drops `this` before `args`
+                let call_args = std::mem::take(&mut self.frames[idx].args);
+                crate::vm::gc::suppress_roots(|| drop(call_args));
                 self.frames.truncate(idx);
                 if let Some(o) = ctor {
                     self.assign_promoted_params(&o, &func, &ctor_args);

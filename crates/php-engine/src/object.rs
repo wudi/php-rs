@@ -37,6 +37,10 @@ pub mod oflags {
     pub const PROPS_EMPTY_IND: u32 = 1 << 11;
     /// `GC_PROTECT_RECURSION` while `==` walks this object's properties
     pub const COMPARING: u32 = 1 << 12;
+    /// the declared values were copied into `dyn_props` (Zend duplicated the
+    /// property table that `zend_lazy_object_init` had addref'd): the copy is
+    /// what table views see, the slots keep changing
+    pub const PROPS_FROZEN: u32 = 1 << 13;
 }
 
 /// Slot flag: readonly property initialized at least once.
@@ -104,9 +108,9 @@ struct Store {
 thread_local! {
     static STORE: RefCell<Store> = const { RefCell::new(Store { objects: Vec::new(), free: Vec::new() }) };
     static DTOR_QUEUE: RefCell<Vec<Rc<ZObject>>> = const { RefCell::new(Vec::new()) };
-    /// Handles whose free-list push waits until destructors queued by
-    /// `zend_weakrefs_notify` have released theirs. The key's handle must
-    /// sit above the value's, so the next `new` reuses the key.
+    /// Handles whose free-list push waits until destructors queued while the
+    /// object was freed have released theirs. That nesting runs synchronously
+    /// under `free_obj` in Zend, so such a value's handle is reused first.
     static DEFERRED_HANDLES: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
     /// destructors are not queued during shutdown's final free
     static NO_DTORS: Cell<bool> = const { Cell::new(false) };
@@ -170,10 +174,6 @@ impl Drop for ZObject {
         // registry; the destructor queue may already be gone by then
         let queued = DTOR_QUEUE.try_with(|q| q.borrow().len()).unwrap_or(0);
         crate::builtins::classobj::notify_freed(self);
-        // a value with a destructor is only queued here; its handle is
-        // released when that destructor finishes. Pushing ours first would
-        // make the next allocation reuse the value's handle.
-        let defer_handle = DTOR_QUEUE.try_with(|q| q.borrow().len()).unwrap_or(0) > queued;
         // `zend_object_std_dtor` -> zend_lazy_object_del_info: the handle is
         // about to be reused, so its lazy state must not linger
         crate::builtins::lazy::del_handle(self.handle);
@@ -216,6 +216,12 @@ impl Drop for ZObject {
         drop(std::mem::take(self.props.get_mut()));
         drop(self.dyn_props.get_mut().take());
         drop(std::mem::replace(self.extra.get_mut(), Extra::None));
+        // A value with a destructor is only queued here; Zend's `free_obj`
+        // runs that destructor (and frees its handle) before the object's own
+        // handle goes on the free list, so ours waits for the queue to drain.
+        let defer_handle = DTOR_QUEUE.try_with(|q| q.borrow().len()).unwrap_or(0) > queued
+            // a deferred collection runs before this handle would be reused
+            || crate::vm::gc::is_pending();
         let h = self.handle;
         let _ = STORE.try_with(|s| {
             if let Ok(mut s) = s.try_borrow_mut() {
@@ -304,6 +310,18 @@ impl ZObj {
     }
     pub fn inner(&self) -> &ZObject {
         &self.0
+    }
+
+    /// A frozen copy of a declared property (made during a lazy initializer)
+    /// shadows its slot in every property-table view.
+    pub fn frozen_prop(&self, key: &crate::array::Key) -> bool {
+        self.flags() & oflags::PROPS_FROZEN != 0
+            && self
+                .0
+                .dyn_props
+                .borrow()
+                .as_ref()
+                .is_some_and(|d| d.contains_key(key))
     }
 
     /// `zobj->properties` exists: the property table was materialized (a sort

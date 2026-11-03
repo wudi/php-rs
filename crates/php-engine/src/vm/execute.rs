@@ -1231,9 +1231,16 @@ impl Vm {
                 if self.exception.is_some() {
                     return;
                 }
-                match v {
+                // keep the operand zval alive during the clone: ZEND_CLONE's
+                // handler holds a zval reference, and a lazy object's
+                // "released during initialization" check counts it
+                match &v {
                     Zval::Obj(o) => {
-                        if let Some(c) = self.clone_object(&o) {
+                        // the operand zval is a real reference during the
+                        // handler; `rd` moved a TMP out, so v *is* that one
+                        // reference and the lazy release check needs one more
+                        let _guard = o.clone();
+                        if let Some(c) = self.clone_object(o) {
                             self.set(fi, op.result, Zval::Obj(c));
                         }
                     }
