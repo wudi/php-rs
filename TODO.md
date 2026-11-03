@@ -65,7 +65,7 @@ priority order (all four columns measured in the same run):
 
 | suite | pass | fail | skip | stale |
 |---|---|---|---|---|
-| `Zend/tests` | 5046 | 11 | 126 | 228 |
+| `Zend/tests` | 5046 | 12 | 126 | 227 |
 | `ext/standard` | 3147 | 172 | 519 | 54 |
 | `ext/curl` | 149 | 13 | 18 | 2 |
 | `ext/tokenizer` | 52 | 1 | 0 | 1 |
@@ -83,23 +83,27 @@ priority order (all four columns measured in the same run):
 | also failing (failure counts): `ext/hash` 8, `tests/basic` 7, `ext/reflection` 5, `ext/pcntl` 5, `ext/iconv` 5, `tests/lang` 3, `ext/posix` 3, `ext/pcre` 3, `ext/sodium` 3, `ext/libxml` 2, `ext/random` 2, `ext/zip` 1, `ext/sqlite3` 1, `ext/gettext` 1, `ext/filter` 1, `ext/pdo_odbc` 1, `ext/sysvsem` 1, `ext/sysvshm` 1, `tests/func` 1 | | | | |
 
 `Zend/tests` re-measured 2026-11-04 (master after the reflection fixes): **5046
-passed / 11 failed / 126 skipped / 228 stale**. Ten of the 11 change every run
-because the reference's own output is random or time-based (`anon/004` uses
-`rand()`, `attributes/deprecated/class_constants/value_unknown_at_compile_time_001`
-uses `random_int()`, `constexpr/constant_expressions_cast` and
+passed / 12 failed / 126 skipped / 227 stale**. The failed set is not stable
+between runs because the reference's own output is random or time-based:
+`anon/004` uses `rand()`, the two
+`attributes/deprecated/.../value_unknown_at_compile_time_001` tests use
+`random_int()`, `attributes/deprecated/message_004` and
+`type_coercion/float_to_int/non-rep-float-as-int-extra1` vary by run,
+`constexpr/constant_expressions_cast` and
 `inheritance/deprecation_to_exception_during_inheritance_can_be_caught` print the
 current time, `fibers/signal-async` prints its PID,
 `type_coercion/settype/settype_{array,object}_nan_with_error_handler3` use
-`random_bytes()`), or because two sequential runs cannot agree (`gc/gc_037` and
-`gc/gc_045` print `gc_status()` timing floats). The eleventh,
-`memory_get_peak_usage`, compares our calibrated heap model against Zend's actual
-startup usage; a global constant cannot match it for every script. Re-run any of
-them serially before believing a failure.
+`random_bytes()`, and `gc/gc_037`/`gc/gc_045` print `gc_status()` timing floats
+that differ between two sequential reference runs. Only `memory_get_peak_usage`
+is deterministic: it compares our calibrated heap model against Zend's actual
+startup usage, and a global constant cannot match it for every script. Re-run any
+of them serially before believing a failure.
 
-Also `fibers/gh19983` shows as stale: the reference emits a leading newline the
-test's `--EXPECTF--` does not allow, so `run-tests.php` fails it too. Our output
-matches the reference except that the `(tried to allocate N bytes)` figure adds
-the model's zend_string overhead (16777248 vs 16777216).
+`fibers/gh19983` also flakes under parallel load (it allocates until
+`memory_limit`), but it now matches the reference byte for byte in a serial run:
+the huge-allocation branch reports a power-of-two request without the
+zend_string overhead, since such a request is a growing raw buffer rather than a
+string payload.
 
 The release profile sets `incremental = false` for a reason: with rustc 1.97.1 an
 incremental release build miscompiles `php-engine` (the word match at the top of

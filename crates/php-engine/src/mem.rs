@@ -168,7 +168,10 @@ pub fn note_alloc(n: usize) {
         // huge: a page-aligned mapping, checked against the whole limit
         let mapped = align(req, REAL_PAGE);
         if mapped > LIMIT.load(Relaxed).saturating_sub(real_usage()) {
-            record_overflow(req);
+            // an exactly power-of-two request is a growing raw buffer (the
+            // object/hash store); Zend hands that size to emalloc unchanged,
+            // so only string payloads carry the zend_string overhead
+            record_overflow(if n.is_power_of_two() { n } else { req });
         }
         HUGE_BYTES.fetch_add(mapped, Relaxed);
     } else if req > MAX_SMALL {
