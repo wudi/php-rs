@@ -749,6 +749,21 @@ fn get_called_class(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     }
 }
 
+/// `zend_check_property_access` for an unmangled property name: failure when
+/// the name resolves to a non-public property in the current scope.
+fn shadowed_unmangled(
+    vm: &mut Vm,
+    ce: &Rc<ClassEntry>,
+    name: &[u8],
+    scope: Option<&Rc<ClassEntry>>,
+) -> bool {
+    match vm.prop_lookup(ce, name, scope) {
+        crate::vm::objects::PropLookup::Slot(_, info)
+        | crate::vm::objects::PropLookup::Hooked(info) => info.flags & acc::PUBLIC == 0,
+        _ => false,
+    }
+}
+
 fn get_object_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Zval::Obj(o) = arg(args, 0) else {
         return Zval::Null;
@@ -808,7 +823,19 @@ fn get_object_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         if !vm.prop_visible(info, &ce, scope.as_ref()) {
             continue;
         }
-        out.set(Key::Str(info.name.clone()), v.clone());
+        // `zend_check_property_access` on an unmangled name fails when the
+        // scope's property is private or protected: the child's public
+        // property, and a dynamic one, are shadowed.
+        if info.flags & acc::PUBLIC != 0
+            && shadowed_unmangled(vm, &ce, info.name.as_bytes(), scope.as_ref())
+        {
+            continue;
+        }
+        let key = Key::Str(info.name.clone());
+        // `zend_hash_str_add_new`: the first writer wins
+        if out.get(&key).is_none() {
+            out.set(key, v.clone());
+        }
     }
     if let Some(d) = o.dyn_props.borrow().as_ref() {
         for (k, v) in d.iter() {
@@ -816,6 +843,14 @@ fn get_object_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 Key::Str(s) => Key::from_zstr(s),
                 k => k.clone(),
             };
+            if out.get(&key).is_some() {
+                continue;
+            }
+            if let Key::Str(s) = &key
+                && shadowed_unmangled(vm, &ce, s.as_bytes(), scope.as_ref())
+            {
+                continue;
+            }
             out.set(key, v.clone());
         }
     }

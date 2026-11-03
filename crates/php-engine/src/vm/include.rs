@@ -1127,6 +1127,7 @@ impl Vm {
         self.frames.push(f);
         self.init_superglobals();
         self.create_jit_globals();
+        self.mark_sym_watermark();
         crate::mem::calibrate();
         self.output_activated = true;
         crate::builtins::session::rinit(self);

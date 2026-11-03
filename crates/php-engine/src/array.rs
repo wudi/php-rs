@@ -153,6 +153,15 @@ pub struct ZArray {
     /// foreach cursor re-seeds from `ip` when it changes, standing in for
     /// `zend_hash_iterator_pos_ex` seeing a different HashTable.
     iter_id: u64,
+    /// Bumped when a trailing delete shrinks `nNumUsed`. Foreach cursors
+    /// that sat one past the old end clamp to `shrink_to`, which is where
+    /// the next insert lands (`zend_hash_iterators_clamp_max`).
+    shrink_gen: u32,
+    shrink_to: u32,
+    /// Bumped by `array_splice`. `splice_map[old_pos]` is the cursor's bucket
+    /// index in the rebuilt table (`php_splice`'s `zend_hash_iterators_update`).
+    splice_gen: u32,
+    splice_map: Vec<u32>,
 }
 
 impl Clone for ZArray {
@@ -176,6 +185,10 @@ impl Clone for ZArray {
             foreach_offset: self.foreach_offset,
             foreach_epoch: self.foreach_epoch,
             iter_id: self.iter_id,
+            shrink_gen: self.shrink_gen,
+            shrink_to: self.shrink_to,
+            splice_gen: self.splice_gen,
+            splice_map: self.splice_map.clone(),
         }
     }
 }
@@ -241,6 +254,107 @@ impl Drop for ZArray {
     }
 }
 
+/// `zend_hash_iterators_lower_pos` for the single cursor `at`.
+fn splice_lower(at: usize, start: usize, n_used: usize) -> usize {
+    if at >= start && at < n_used {
+        at
+    } else {
+        n_used
+    }
+}
+
+/// Delete one bucket the way `_zend_hash_packed_del_val` does, including the
+/// tail clamp of a cursor that sat on the discarded end.
+fn splice_del(undef: &mut [bool], idx: usize, n_used: &mut usize, iter_at: &mut usize) {
+    undef[idx] = true;
+    if *n_used > 0 && *n_used - 1 == idx {
+        *n_used -= 1;
+        while *n_used > 0 && undef[*n_used - 1] {
+            *n_used -= 1;
+        }
+        if *iter_at > *n_used {
+            *iter_at = *n_used;
+        }
+    }
+}
+
+fn splice_map_one(
+    data: &[Bucket],
+    packed: bool,
+    start: usize,
+    offset: i64,
+    length: i64,
+    repl: usize,
+    ret_used: bool,
+) -> u32 {
+    let orig_n = data.len();
+    let mut undef: Vec<bool> = data.iter().map(|b| b.val.is_undef()).collect();
+    let mut n_used = orig_n;
+    let mut iter_at = start;
+    let mut local = splice_lower(iter_at, 0, n_used);
+    let mut pos: i64 = 0;
+    let mut idx = 0;
+
+    while pos < offset && idx < n_used {
+        if !undef[idx] {
+            if idx == local {
+                if idx as i64 != pos {
+                    iter_at = pos as usize;
+                }
+                local = splice_lower(iter_at, local + 1, n_used);
+            }
+            pos += 1;
+        }
+        idx += 1;
+    }
+
+    if ret_used {
+        while pos - offset < length && idx < n_used {
+            if !undef[idx] {
+                pos += 1;
+                splice_del(&mut undef, idx, &mut n_used, &mut iter_at);
+                if packed && idx == local {
+                    iter_at = (offset + length) as usize;
+                    local = splice_lower(iter_at, local + 1, n_used);
+                }
+            }
+            idx += 1;
+        }
+    } else {
+        let mut pos2 = pos;
+        while pos2 - offset < length && idx < n_used {
+            if !undef[idx] {
+                pos2 += 1;
+                splice_del(&mut undef, idx, &mut n_used, &mut iter_at);
+                if packed && idx == local {
+                    iter_at = (offset + length) as usize;
+                    local = splice_lower(iter_at, local + 1, n_used);
+                }
+            }
+            idx += 1;
+        }
+    }
+    if !packed {
+        local = splice_lower(iter_at, local, n_used);
+    }
+
+    pos += repl as i64;
+
+    while idx < n_used {
+        if !undef[idx] {
+            if idx == local {
+                if idx as i64 != pos {
+                    iter_at = pos as usize;
+                }
+                local = splice_lower(iter_at, local + 1, n_used);
+            }
+            pos += 1;
+        }
+        idx += 1;
+    }
+    iter_at as u32
+}
+
 impl ZArray {
     pub fn new() -> ZArray {
         ZArray {
@@ -253,6 +367,10 @@ impl ZArray {
             foreach_offset: 0,
             foreach_epoch: 0,
             iter_id: next_table_id(),
+            shrink_gen: 0,
+            shrink_to: 0,
+            splice_gen: 0,
+            splice_map: Vec::new(),
         }
     }
 
@@ -283,6 +401,10 @@ impl ZArray {
             foreach_offset: 0,
             foreach_epoch: 0,
             iter_id: next_table_id(),
+            shrink_gen: 0,
+            shrink_to: 0,
+            splice_gen: 0,
+            splice_map: Vec::new(),
         }
     }
 
@@ -310,6 +432,18 @@ impl ZArray {
     pub fn iter_id(&self) -> u64 {
         self.iter_id
     }
+    pub fn shrink_gen(&self) -> u32 {
+        self.shrink_gen
+    }
+    pub fn shrink_to(&self) -> u32 {
+        self.shrink_to
+    }
+    pub fn splice_gen(&self) -> u32 {
+        self.splice_gen
+    }
+    pub fn splice_map(&self) -> &[u32] {
+        &self.splice_map
+    }
     /// Keep the table's identity across an in-place rebuild (a sort): the
     /// HashTable stays the same object, only bucket positions move, so a
     /// foreach cursor relocates instead of restarting (Zend/zend_hash.c:3250).
@@ -318,6 +452,10 @@ impl ZArray {
         self.generation = old.generation.wrapping_add(1);
         self.foreach_offset = old.foreach_offset;
         self.foreach_epoch = old.foreach_epoch;
+        self.shrink_gen = old.shrink_gen;
+        self.shrink_to = old.shrink_to;
+        self.splice_gen = old.splice_gen;
+        self.splice_map.clone_from(&old.splice_map);
     }
     /// A function replaced the whole table in place: hand out a new identity
     /// and reset the internal pointer, as php_splice does.
@@ -330,10 +468,52 @@ impl ZArray {
         out.foreach_offset = self.foreach_offset + offset;
         out.foreach_epoch = self.foreach_epoch.wrapping_add(1);
         out.iter_id = self.iter_id;
+        out.shrink_gen = self.shrink_gen;
+        out.shrink_to = self.shrink_to;
+        out.splice_gen = self.splice_gen;
+        out.splice_map.clone_from(&self.splice_map);
         out
     }
     pub fn is_packed(&self) -> bool {
         self.index.is_none()
+    }
+
+    /// Keep this table's identity across `php_splice`'s in-place rebuild and
+    /// publish the cursor remap. A reassigned variable is a different table
+    /// and does not come through here.
+    pub fn note_splice(&mut self, old: &ZArray, map: Vec<u32>) {
+        self.iter_id = old.iter_id;
+        self.generation = old.generation.wrapping_add(1);
+        self.foreach_offset = old.foreach_offset;
+        self.foreach_epoch = old.foreach_epoch;
+        self.shrink_gen = old.shrink_gen;
+        self.shrink_to = old.shrink_to;
+        self.splice_gen = old.splice_gen.wrapping_add(1);
+        self.splice_map = map;
+        self.ip = 0;
+    }
+
+    /// Where each foreach cursor bucket index lands after `php_splice`
+    /// (ext/standard/array.c). `offset`/`length` are already clamped to the
+    /// live-element count. One cursor: a second cursor on the same table can
+    /// be rewritten again when the first lands on its index, which this map
+    /// does not model.
+    pub fn splice_cursor_map(
+        &self,
+        offset: i64,
+        length: i64,
+        repl: usize,
+        ret_used: bool,
+    ) -> Vec<u32> {
+        let n = self.data.len();
+        let packed = self.index.is_none();
+        let mut map = Vec::with_capacity(n + 1);
+        for start in 0..=n {
+            map.push(splice_map_one(
+                &self.data, packed, start, offset, length, repl, ret_used,
+            ));
+        }
+        map
     }
 
     /// Force hash mode: `unserialize()` can never produce a packed array
@@ -580,6 +760,10 @@ impl ZArray {
             if self.ip as usize > self.data.len() {
                 self.ip = self.data.len() as u32;
             }
+            // `zend_hash_iterators_clamp_max`: a cursor one past the old end
+            // follows nNumUsed down, so the element appended next is visited
+            self.shrink_to = self.data.len() as u32;
+            self.shrink_gen = self.shrink_gen.wrapping_add(1);
         }
         old
     }
@@ -622,6 +806,23 @@ impl ZArray {
     #[inline]
     pub fn used(&self) -> usize {
         self.data.len()
+    }
+    /// Live entries with bucket index `< at`, then the rest, in table order.
+    pub fn split_at_bucket(&self, at: usize) -> (Vec<(Key, Zval)>, Vec<(Key, Zval)>) {
+        let mut early = Vec::new();
+        let mut late = Vec::new();
+        for (i, b) in self.data.iter().enumerate() {
+            if b.val.is_undef() {
+                continue;
+            }
+            let item = (b.key.clone(), b.val.clone());
+            if i < at {
+                early.push(item);
+            } else {
+                late.push(item);
+            }
+        }
+        (early, late)
     }
     /// First live position at or after `p` (or `used()`).
     #[inline]
@@ -698,17 +899,34 @@ impl ZArray {
     /// Take all live entries out, leaving the array empty.
     pub fn take_entries(&mut self) -> Vec<(Key, Zval)> {
         let data = std::mem::take(&mut self.data);
-        let (generation, foreach_offset, foreach_epoch, iter_id) = (
+        let (
+            generation,
+            foreach_offset,
+            foreach_epoch,
+            iter_id,
+            shrink_gen,
+            shrink_to,
+            splice_gen,
+            splice_map,
+        ) = (
             self.generation,
             self.foreach_offset,
             self.foreach_epoch,
             self.iter_id,
+            self.shrink_gen,
+            self.shrink_to,
+            self.splice_gen,
+            std::mem::take(&mut self.splice_map),
         );
         *self = ZArray::new();
         self.generation = generation;
         self.foreach_offset = foreach_offset;
         self.foreach_epoch = foreach_epoch;
         self.iter_id = iter_id;
+        self.shrink_gen = shrink_gen;
+        self.shrink_to = shrink_to;
+        self.splice_gen = splice_gen;
+        self.splice_map = splice_map;
         data.into_iter()
             .filter(|b| !b.val.is_undef())
             .map(|b| (b.key, b.val))

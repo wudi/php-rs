@@ -36,6 +36,10 @@ pub enum FeIter {
         /// from the table's internal pointer, as `zend_hash_iterator_pos_ex`
         /// does when the array variable was reassigned.
         reset_seen: u64,
+        /// `ZArray::shrink_gen` already applied to `pos`.
+        shrink_seen: u32,
+        /// `ZArray::splice_gen` already applied to `pos`.
+        splice_seen: u32,
     },
     /// plain object properties (by value or by reference)
     Props {
@@ -157,6 +161,8 @@ impl Vm {
                             foreach_offset: a.foreach_offset(),
                             last_key: None,
                             reset_seen: a.iter_id(),
+                            shrink_seen: a.shrink_gen(),
+                            splice_seen: a.splice_gen(),
                         },
                     );
                 } else {
@@ -583,6 +589,8 @@ impl Vm {
                 foreach_offset,
                 last_key,
                 reset_seen,
+                shrink_seen,
+                splice_seen,
             } => {
                 let mut inner = r.borrow_mut();
                 let Zval::Arr(a) = &mut *inner else {
@@ -605,7 +613,28 @@ impl Vm {
                     *foreach_epoch = a.foreach_epoch();
                     *foreach_offset = a.foreach_offset();
                     *last_key = None;
-                } else if a.generation() != *generation {
+                    *shrink_seen = a.shrink_gen();
+                    *splice_seen = a.splice_gen();
+                } else if a.splice_gen() != *splice_seen {
+                    let mapped = a.splice_map().get(*pos).copied();
+                    if let Some(p) = mapped {
+                        *pos = p as usize;
+                    }
+                    *splice_seen = a.splice_gen();
+                    *generation = a.generation();
+                    *foreach_epoch = a.foreach_epoch();
+                    *foreach_offset = a.foreach_offset();
+                    *shrink_seen = a.shrink_gen();
+                    *last_key = None;
+                } else if a.shrink_gen() != *shrink_seen {
+                    // trailing delete clamped nNumUsed before the body
+                    // appended; snap a cursor that was one past the old end
+                    if *pos > a.shrink_to() as usize {
+                        *pos = a.shrink_to() as usize;
+                    }
+                    *shrink_seen = a.shrink_gen();
+                }
+                if a.iter_id() == *reset_seen && a.generation() != *generation {
                     if a.foreach_epoch() != *foreach_epoch {
                         *pos =
                             ((*pos as i64 + a.foreach_offset() - *foreach_offset).max(0)) as usize;

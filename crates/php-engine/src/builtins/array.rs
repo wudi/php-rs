@@ -465,6 +465,7 @@ fn array_splice(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         // `convert_to_array(repl_array)`: a Closure becomes element 0
         Some(v) => vm.convert_to_array(&v).values().cloned().collect(),
     };
+    let ret_used = vm.frame().flags & crate::vm::fflags::RESULT_UNUSED == 0;
     let off_arg = l(args, 1, 0);
     let len_arg = if has_arg(args, 2) && !arg(args, 2).is_null() {
         Some(l(args, 2, 0))
@@ -482,13 +483,25 @@ fn array_splice(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         _ => return Zval::Null,
     };
     let _alone = arr_rc == 1;
-    let entries: Vec<(Key, Zval)> = {
+    let (entries, cursor_map): (Vec<(Key, Zval)>, Vec<u32>) = {
         let cur = r.borrow();
         let Zval::Arr(a) = &*cur else {
             return Zval::Null;
         };
+        let n = a.len() as i64;
+        let mut off = off_arg;
+        if off < 0 {
+            off = (n + off).max(0);
+        }
+        off = off.min(n);
+        let end = match len_arg {
+            None => n,
+            Some(l) if l < 0 => (n + l).max(off),
+            Some(l) => (off + l).min(n),
+        };
+        let map = a.splice_cursor_map(off, end - off, repl.len(), ret_used);
         let mut tmp = (**a).clone();
-        tmp.take_entries()
+        (tmp.take_entries(), map)
     };
     let n = entries.len() as i64;
     let mut off = off_arg;
@@ -547,15 +560,16 @@ fn array_splice(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     // separated first, as zend_hash_splice's caller does
     {
         let mut slot = r.borrow_mut();
-        // php_splice swaps in a whole new table: `HT_SET_ITERATORS_COUNT` moves
-        // the iterator group across, and `zend_hash_iterator_pos_ex` then
-        // re-seeds each foreach cursor from `nInternalPointer` (reset to 0).
-        // Mark it before `hold` takes its share, so the table stays unique.
+        // php_splice rewrites the same HashTable and updates each foreach
+        // cursor in place. A table somebody else still shares is separated,
+        // and that new id makes the cursor re-seed (zend_hash_iterator_pos_ex).
         match &mut *slot {
             Zval::Arr(a) if Rc::strong_count(a) == 1 => {
                 let t = Rc::get_mut(a).unwrap();
+                // same HashTable: cursors keep their identity and land on the
+                // bucket php_splice's iterator update computed
+                out.note_splice(t, cursor_map);
                 *t = out;
-                t.bump_iter_id();
                 hold = a.clone();
             }
             _ => {

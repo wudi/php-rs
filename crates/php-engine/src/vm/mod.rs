@@ -168,6 +168,10 @@ pub struct Frame {
     pub path: Path,
     /// variables not in CVs (dynamic `$$x`, extract())
     pub sym: Option<Box<ZArray>>,
+    /// `sym` bucket count after the main frame's autoglobals exist and before
+    /// its compiled variables. `get_defined_vars` emits that prefix, then the
+    /// CVs, then symbols created later (`$GLOBALS` insertion order).
+    sym_before_cvs: usize,
     pub closure: Option<ZObj>,
     pub generator: Option<std::rc::Weak<crate::object::ZObject>>,
     /// foreach iterators by TMP slot
@@ -207,6 +211,7 @@ impl Frame {
             flags: 0,
             path: Path::default(),
             sym: None,
+            sym_before_cvs: 0,
             closure: None,
             generator: None,
             prev: None,
@@ -1121,24 +1126,34 @@ impl Vm {
         // Zend's main symbol table is one hash: CVs and dynamic names share
         // its insertion order, so sort the merged entries by slot position
         // (CVs first, then `sym`) is what the frames do here.
-        let mut entries: Vec<(crate::array::Key, Zval)> = Vec::new();
+        let (early, late) = match &f.sym {
+            Some(s) => s.split_at_bucket(f.sym_before_cvs),
+            None => (Vec::new(), Vec::new()),
+        };
+        let mut seen = Vec::new();
+        for (k, v) in early {
+            if !v.is_undef() {
+                seen.push(k.clone());
+                a.set(k, v);
+            }
+        }
         if let Some(oa) = &f.oa {
             for (i, n) in oa.vars.iter().enumerate() {
                 let v = &f.slots[i];
-                if !v.is_undef() {
-                    entries.push((crate::array::Key::Str(n.clone()), v.clone()));
+                if v.is_undef() {
+                    continue;
                 }
+                let k = crate::array::Key::Str(n.clone());
+                if seen.iter().any(|s| s == &k) {
+                    continue;
+                }
+                a.set(k, v.clone());
             }
         }
-        if let Some(s) = &f.sym {
-            for (k, v) in s.iter() {
-                if !v.is_undef() {
-                    entries.push((k.clone(), v.clone()));
-                }
+        for (k, v) in late {
+            if !v.is_undef() && a.get(&k).is_none() {
+                a.set(k, v);
             }
-        }
-        for (k, v) in entries {
-            a.set(k, v);
         }
         a
     }
@@ -1321,6 +1336,7 @@ impl Vm {
                         self.create_jit_globals();
                     }
                 }
+                self.mark_sym_watermark();
                 // the engine's own footprint (compiler, stub tables, globals)
                 // is outside the counter, as Zend's persistent allocations are
                 crate::mem::calibrate();
@@ -1449,6 +1465,19 @@ impl Vm {
             if slot.is_undef() {
                 *slot = v.clone();
             }
+        }
+    }
+
+    /// Record how far `sym` had been filled before this frame's compiled
+    /// variables, so `get_defined_vars` keeps the autoglobals in front.
+    fn mark_sym_watermark(&mut self) {
+        let n = self
+            .frames
+            .last()
+            .and_then(|f| f.sym.as_ref().map(|s| s.used()))
+            .unwrap_or(0);
+        if let Some(f) = self.frames.last_mut() {
+            f.sym_before_cvs = n;
         }
     }
 
