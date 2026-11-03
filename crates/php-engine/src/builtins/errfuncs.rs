@@ -5,6 +5,7 @@ use std::rc::Rc;
 use super::{arg, has_arg};
 use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
+use crate::object::ZObj;
 use crate::vm::ops::to_long;
 use crate::vm::{E, Vm};
 use crate::zval::{ZStr, Zval};
@@ -321,7 +322,16 @@ fn register_shutdown_function(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Null;
     }
     let rest: Vec<Zval> = a[1..].to_vec();
+    // the call keeps the callable, and the argument is consumed (Z_PARAM_FUNC):
+    // releasing it here must not buffer the closure as a GC root
+    let borrowed = match (&cb, &call.closure) {
+        (Zval::Obj(o), Some(c)) => ZObj::ptr_eq(c, o),
+        _ => false,
+    };
     vm.shutdown_functions.push((call, rest));
+    if borrowed && let Zval::Obj(o) = cb {
+        o.drop_borrow();
+    }
     Zval::Null
 }
 

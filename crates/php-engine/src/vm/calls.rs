@@ -1379,10 +1379,19 @@ impl Vm {
             return None;
         }
         if self.frames.len() >= MAX_FRAMES {
-            self.plain_error(
-                "Maximum call stack size of 8339456 bytes reached. Infinite recursion?",
-            );
-            return None;
+            // generator frames are heap-allocated execute_data in Zend, not
+            // C stack: a `yield from` chain never reaches the stack limit
+            let depth = self
+                .frames
+                .iter()
+                .filter(|f| f.flags & fflags::GENERATOR == 0)
+                .count();
+            if depth >= MAX_FRAMES {
+                self.plain_error(
+                    "Maximum call stack size of 8339456 bytes reached. Infinite recursion?",
+                );
+                return None;
+            }
         }
         match &func.body {
             FuncBody::User(oa) => {

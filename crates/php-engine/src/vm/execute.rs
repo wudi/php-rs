@@ -357,29 +357,17 @@ impl Vm {
     /// the temp's last read, so the constructed object is released when the
     /// throwing op sits inside it (only reached on the way to a catch block).
     fn free_new_tmpvars(&mut self, fi: usize, oa: &OpArray, op_num: u32) {
-        let mut last_use: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
-        for (i, op) in oa.ops.iter().enumerate() {
-            for o in [op.op1, op.op2] {
-                if let Operand::Tmp(t) = o {
-                    last_use.insert(t, i as u32);
-                }
-            }
-        }
         let frame = &mut self.frames[fi];
         let mut dead: Vec<u32> = Vec::new();
-        for op in &oa.ops {
-            if op.code != Opcode::New {
+        // the range runs from the DO_FCALL through the last read
+        for r in &oa.new_live {
+            if r.start > op_num {
+                break;
+            }
+            if r.call > op_num || op_num >= r.end {
                 continue;
             }
-            let Operand::Tmp(t) = op.result else { continue };
-            let Some(&end) = last_use.get(&t) else {
-                continue;
-            };
-            // the range runs from the DO_FCALL through the last read
-            if op.jmp > op_num || op_num >= end + 1 {
-                continue;
-            }
-            dead.push(t);
+            dead.push(r.slot);
         }
         dead.sort_unstable();
         for t in dead {
@@ -404,16 +392,15 @@ impl Vm {
         let mut freed: Vec<crate::object::ZObj> = Vec::new();
         {
             let frame = &mut self.frames[fi];
-            for (i, op) in oa.ops.iter().enumerate() {
-                if i as u32 >= op_num {
+            for r in &oa.new_live {
+                if r.start > op_num {
                     // ranges start after their NEW op: later ones cannot cover it
                     break;
                 }
-                if op.code != Opcode::New || op_num >= op.jmp {
+                if op_num >= r.call {
                     continue;
                 }
-                let Operand::Tmp(t) = op.result else { continue };
-                if let Zval::Obj(o) = std::mem::take(&mut frame.slots[t as usize]) {
+                if let Zval::Obj(o) = std::mem::take(&mut frame.slots[r.slot as usize]) {
                     o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
                     // `OBJ_RELEASE`: the handle goes back to the store right
                     // away, so the address can be reused by a later NEW

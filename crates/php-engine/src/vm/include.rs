@@ -635,6 +635,10 @@ impl Vm {
             Err(e) => return Err(e),
         };
         let lex_src = mb.as_ref().map_or(src.as_ref(), |(s, _, _)| s.as_slice());
+        // Zend frees each statement's AST as it compiles, so the tree never
+        // reaches `memory_limit`; this engine keeps the whole tree until the
+        // op array is built, so those bytes are not charged (see `mem::pause`).
+        let parse = crate::mem::pause();
         let prog = match php_parser::parse_with(lex_src, short_tags) {
             Ok(p) => p,
             Err(e) => {
@@ -648,6 +652,7 @@ impl Vm {
             Some((_, from, to)) => filter_program(&prog, from, to),
             None => prog,
         };
+        drop(parse);
         let env = super::Env { vm: self };
         let r = crate::compile::compile(&env, &prog, filename, lex_src, is_eval, short_tags);
         // an auto_globals_jit superglobal first named here is created now

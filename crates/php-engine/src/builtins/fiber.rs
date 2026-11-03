@@ -141,7 +141,9 @@ fn construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     if status(&o) != Status::Init || with_fiber(&o, |f| f.constructed).unwrap_or(true) {
-        return fiber_error(vm, "Cannot call constructor twice");
+        let r = fiber_error(vm, "Cannot call constructor twice");
+        o.drop_borrow();
+        return r;
     }
     // the callable is resolved in the constructing scope (Z_PARAM_FUNC).
     // Take the argument out of the frame: copying it and then freeing the
@@ -153,6 +155,7 @@ fn construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         std::mem::take(&mut args[0])
     };
     let Some(mut call) = vm.callable_to_call(fi, &cb, false) else {
+        o.drop_borrow();
         return Zval::Null;
     };
     // `fci.function_name` is the closure's only ref until the fiber runs.
@@ -184,6 +187,8 @@ fn construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         };
         f.constructed = true;
     });
+    // reading `$this` is not a read of the object (Zend does not incref it)
+    o.drop_borrow();
     Zval::Null
 }
 

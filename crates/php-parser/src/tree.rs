@@ -248,15 +248,20 @@ impl<'a> Ctx<'a> {
 /// original spelling is not legal when a semi-reserved token is reduced to
 /// an identifier.
 pub(crate) fn invalid_open_echo_identifier(ctx: &Ctx<'_>, n: &PNode) -> Option<(u32, usize)> {
-    if ridx_if(n) == Some(zend_y::R_IDENTIFIER) && ctx.text(n) == b"<?=" {
-        return Some((ctx.line_of(n), ctx.line_byte(n)));
+    // the left-recursive statement list makes the tree as deep as the file is
+    // long, so walk it with an explicit stack
+    let mut stack = vec![n];
+    while let Some(n) = stack.pop() {
+        if ridx_if(n) == Some(zend_y::R_IDENTIFIER) && ctx.text(n) == b"<?=" {
+            return Some((ctx.line_of(n), ctx.line_byte(n)));
+        }
+        if let Node::Nonterm { nodes, .. } = n {
+            for c in nodes.iter().rev() {
+                stack.push(c);
+            }
+        }
     }
-    match n {
-        Node::Term { .. } => None,
-        Node::Nonterm { nodes, .. } => nodes
-            .iter()
-            .find_map(|n| invalid_open_echo_identifier(ctx, n)),
-    }
+    None
 }
 
 /// Children of a nonterminal (empty for terminals).
@@ -303,25 +308,33 @@ fn top_statement_list(ctx: &Ctx, n: &PNode, out: &mut Vec<Stmt>) {
     //   list list-continued item | <empty>
     // The item is a top_statement at file level and an inner_statement inside
     // bodies; both dispatch to the same statement/declaration forms.
-    if let Node::Nonterm { nodes, .. } = n {
-        if nodes.len() == 2 {
-            top_statement_list(ctx, &nodes[0], out);
-            // item is a top_statement / inner_statement; dispatch on its first child
-            let item = &nodes[1];
-            let inner = &children(item)[0];
-            if matches!(inner, Node::Term { .. }) {
-                out.push(keyword_top_statement(ctx, item));
-            } else if ridx(inner) == zend_y::R_STATEMENT {
-                out.push(statement(ctx, inner));
-            } else if ridx(inner) == zend_y::R_ATTRIBUTES {
-                // attributes attributed_top_statement
-                let attrs = attributes(ctx, inner);
-                let mut s = attributed_top_statement(ctx, &children(item)[1]);
-                attach_attrs(attrs, &mut s);
-                out.push(s);
-            } else {
-                out.push(attributed_top_statement(ctx, inner));
-            }
+    // The list is left-recursive, so the spine can be as deep as the file has
+    // statements; walk it iteratively rather than recursing (zend_compile.c
+    // appends statement by statement too).
+    let mut spine = Vec::new();
+    let mut cur = n;
+    while let Node::Nonterm { nodes, .. } = cur {
+        if nodes.len() != 2 {
+            break;
+        }
+        spine.push(&nodes[1]);
+        cur = &nodes[0];
+    }
+    for item in spine.into_iter().rev() {
+        // item is a top_statement / inner_statement; dispatch on its first child
+        let inner = &children(item)[0];
+        if matches!(inner, Node::Term { .. }) {
+            out.push(keyword_top_statement(ctx, item));
+        } else if ridx(inner) == zend_y::R_STATEMENT {
+            out.push(statement(ctx, inner));
+        } else if ridx(inner) == zend_y::R_ATTRIBUTES {
+            // attributes attributed_top_statement
+            let attrs = attributes(ctx, inner);
+            let mut s = attributed_top_statement(ctx, &children(item)[1]);
+            attach_attrs(attrs, &mut s);
+            out.push(s);
+        } else {
+            out.push(attributed_top_statement(ctx, inner));
         }
     }
 }

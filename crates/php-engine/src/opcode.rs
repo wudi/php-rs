@@ -383,6 +383,19 @@ pub struct OpArray {
     /// The op that last writes each TMP slot. Zend's `live_range` is derived
     /// from the last write the same way.
     pub tmp_def: std::collections::HashMap<u32, usize>,
+    /// `ZEND_LIVE_NEW` ranges, sorted by `start`: the TMP slots that hold a
+    /// half-constructed object. `start` is the op after the `NEW`, `call` the
+    /// `DO_FCALL` that finishes it, `end` the op after the temp's last read.
+    pub new_live: Vec<NewLive>,
+}
+
+/// One `NEW` result's live range (see `OpArray::new_live`).
+#[derive(Debug)]
+pub struct NewLive {
+    pub start: u32,
+    pub call: u32,
+    pub end: u32,
+    pub slot: u32,
 }
 
 impl OpArray {

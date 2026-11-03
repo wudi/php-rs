@@ -60,19 +60,24 @@ fn weakref_create(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let weak = o.downgrade();
     // zend_weakref_find: a referent has at most one WeakReference
-    let existing = WEAKREFS.with(|m| {
-        m.borrow()
-            .iter()
-            .filter_map(|x| x.upgrade())
-            .find(|rc| {
-                ZObj::from_rc(rc.clone())
-                    .native::<WeakRefData, bool>(|d| {
-                        d.0.strong_count() > 0 && Weak::ptr_eq(&d.0, &weak)
-                    })
-                    .unwrap_or(false)
-            })
-            .map(ZObj::from_rc)
-    });
+    let known = WEAKREFS.with(|m| m.borrow().clone());
+    let existing = (|| {
+        for x in &known {
+            let Some(rc) = x.upgrade() else { continue };
+            let z = ZObj::from_rc(rc);
+            let hit = z
+                .native::<WeakRefData, bool>(|d| {
+                    d.0.strong_count() > 0 && Weak::ptr_eq(&d.0, &weak)
+                })
+                .unwrap_or(false);
+            if hit {
+                return Some(z);
+            }
+            // upgrading to inspect is not a read of the object
+            z.drop_borrow();
+        }
+        None
+    })();
     if let Some(r) = existing {
         return Zval::Obj(r);
     }

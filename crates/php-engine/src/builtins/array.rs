@@ -1974,7 +1974,18 @@ fn do_sort(
         };
         if reverse { -c } else { c }
     };
+    // Zend sorts the table in place and resets its hash first, so a comparison
+    // that reaches this array through a recursive reference misses every key
+    // lookup (bug63882_2). The Rc is dropped before installing the result,
+    // which would otherwise copy-on-write instead of updating in place.
+    let sorted = match &*r.borrow() {
+        Zval::Arr(a) => a.clone(),
+        _ => return Zval::Bool(true),
+    };
+    sorted.set_hash_reset(true);
     sort_entries(vm, &mut entries, &mut cmp);
+    sorted.set_hash_reset(false);
+    drop(sorted);
     with_ref_array(&r, |a| {
         // A comparison callback may resize or overwrite the array being
         // sorted. Zend leaves that mutation in place instead of installing

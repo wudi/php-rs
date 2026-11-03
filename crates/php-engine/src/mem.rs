@@ -8,6 +8,7 @@
 //! units.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 const PAGE: usize = 4096;
@@ -319,38 +320,104 @@ impl crate::vm::Vm {
     }
 }
 
+thread_local! {
+    /// Depth of the `pause` guards on this thread.
+    static PAUSED: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Stop charging this thread's allocations (and their frees) to the heap.
+///
+/// Zend parses and compiles in one pass, freeing each statement's AST as it
+/// goes, so a file's parse tree never reaches `memory_limit`; this engine
+/// keeps the whole tree alive at once, so its bytes are left out of the model.
+pub fn pause() -> Pause {
+    PAUSED.with(|p| p.set(p.get() + 1));
+    Pause
+}
+
+pub struct Pause;
+
+impl Drop for Pause {
+    fn drop(&mut self) {
+        PAUSED.with(|p| p.set(p.get() - 1));
+    }
+}
+
+#[inline]
+fn paused() -> bool {
+    PAUSED.with(|p| p.get() != 0)
+}
+
+/// Offset from an allocation's base to the pointer handed out: the tracked
+/// flag lives in the first word. One alignment unit keeps `l.align()`.
+#[inline]
+fn header(align: usize) -> usize {
+    align.max(16)
+}
+
 /// Count every allocation so the VM can enforce `memory_limit`.
 pub struct Counting;
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc(l) };
-        if !p.is_null() {
+        let h = header(l.align());
+        let layout = unsafe { Layout::from_size_align_unchecked(l.size().max(1) + h, h) };
+        let p = unsafe { System.alloc(layout) };
+        if p.is_null() {
+            return p;
+        }
+        let tracked = !paused();
+        unsafe { (p as *mut usize).write(tracked as usize) };
+        if tracked {
             note_alloc(l.size());
         }
-        p
+        unsafe { p.add(h) }
     }
 
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc_zeroed(l) };
-        if !p.is_null() {
+        let h = header(l.align());
+        let layout = unsafe { Layout::from_size_align_unchecked(l.size().max(1) + h, h) };
+        let p = unsafe { System.alloc_zeroed(layout) };
+        if p.is_null() {
+            return p;
+        }
+        let tracked = !paused();
+        unsafe { (p as *mut usize).write(tracked as usize) };
+        if tracked {
             note_alloc(l.size());
         }
-        p
+        unsafe { p.add(h) }
     }
 
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        unsafe { System.dealloc(p, l) };
-        note_free(l.size());
+        let h = header(l.align());
+        let base = unsafe { p.sub(h) };
+        let tracked = unsafe { (base as *const usize).read() } != 0;
+        let layout = unsafe { Layout::from_size_align_unchecked(l.size().max(1) + h, h) };
+        unsafe { System.dealloc(base, layout) };
+        if tracked {
+            note_free(l.size());
+        }
     }
 
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new_size: usize) -> *mut u8 {
-        let q = unsafe { System.realloc(p, l, new_size) };
-        if !q.is_null() {
+        let h = header(l.align());
+        let base = unsafe { p.sub(h) };
+        let tracked = unsafe { (base as *const usize).read() } != 0;
+        let old = unsafe { Layout::from_size_align_unchecked(l.size().max(1) + h, h) };
+        let layout = unsafe { Layout::from_size_align_unchecked(new_size.max(1) + h, h) };
+        let q = unsafe { System.alloc(layout) };
+        if q.is_null() {
+            return q;
+        }
+        unsafe { std::ptr::copy_nonoverlapping(p, q.add(h), l.size().min(new_size)) };
+        unsafe { System.dealloc(base, old) };
+        if tracked {
             note_free(l.size());
             note_alloc(new_size);
         }
-        q
+        unsafe { (q as *mut usize).write(tracked as usize) };
+        unsafe { q.add(h) }
     }
 }
 

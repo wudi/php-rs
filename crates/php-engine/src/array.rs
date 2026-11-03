@@ -5,6 +5,7 @@
 //! tombstones (`Zval::Undef`) until the table is compacted. In packed mode
 //! `data[i]` holds key `i` (holes are tombstones) and there is no index.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use hashbrown::HashTable;
@@ -164,6 +165,9 @@ pub struct ZArray {
     /// index in the rebuilt table (`php_splice`'s `zend_hash_iterators_update`).
     splice_gen: u32,
     splice_map: Vec<u32>,
+    /// While this table is being sorted its hash chains are gone
+    /// (`HT_HASH_RESET`), so every key lookup misses (zend_hash.c:3231).
+    hash_reset: Cell<bool>,
 }
 
 impl Clone for ZArray {
@@ -194,6 +198,7 @@ impl Clone for ZArray {
             shrink_to: self.shrink_to,
             splice_gen: self.splice_gen,
             splice_map: self.splice_map.clone(),
+            hash_reset: Cell::new(false),
         }
     }
 }
@@ -386,6 +391,7 @@ impl ZArray {
             shrink_to: 0,
             splice_gen: 0,
             splice_map: Vec::new(),
+            hash_reset: Cell::new(false),
         }
     }
 
@@ -420,7 +426,14 @@ impl ZArray {
             shrink_to: 0,
             splice_gen: 0,
             splice_map: Vec::new(),
+            hash_reset: Cell::new(false),
         }
+    }
+
+    /// `zend_hash_sort_internal`: hash chains are unusable until the sort
+    /// finishes and `zend_hash_rehash` runs, so lookups miss meanwhile.
+    pub fn set_hash_reset(&self, on: bool) {
+        self.hash_reset.set(on);
     }
 
     #[inline]
@@ -541,6 +554,9 @@ impl ZArray {
 
     #[inline]
     pub fn find_pos(&self, k: &Key) -> Option<usize> {
+        if self.hash_reset.get() {
+            return None;
+        }
         match &self.index {
             None => match k {
                 Key::Int(i) if *i >= 0 && (*i as usize) < self.data.len() => {
@@ -563,6 +579,9 @@ impl ZArray {
     }
 
     pub fn find_str_pos(&self, k: &[u8]) -> Option<usize> {
+        if self.hash_reset.get() {
+            return None;
+        }
         let ix = self.index.as_ref()?;
         let h = hash_bytes(k);
         let data = &self.data;
