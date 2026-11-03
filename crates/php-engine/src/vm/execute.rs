@@ -1461,9 +1461,13 @@ impl Vm {
         match &v {
             Zval::Arr(a) => {
                 for (k, v) in a.iter() {
+                    // int keys, including numeric strings, are reindexed
                     match k {
                         crate::array::Key::Int(_) => items.push((None, v.deref())),
-                        k => items.push((Some(k.clone()), v.deref())),
+                        crate::array::Key::Str(s) => match crate::array::Key::from_zstr(s) {
+                            crate::array::Key::Int(_) => items.push((None, v.deref())),
+                            other => items.push((Some(other), v.deref())),
+                        },
                     }
                 }
             }
@@ -1473,7 +1477,10 @@ impl Vm {
                 self.iterate_object(&o, &mut |vm, k, v| {
                     match k {
                         Zval::Long(_) => items.push((None, v)),
-                        Zval::Str(s) => items.push((Some(crate::array::Key::Str(s)), v)),
+                        Zval::Str(s) => match crate::array::Key::from_zstr(&s) {
+                            crate::array::Key::Int(_) => items.push((None, v)),
+                            other => items.push((Some(other), v)),
+                        },
                         _ => {
                             vm.plain_error(
                                 "Keys must be of type int|string during array unpacking",
