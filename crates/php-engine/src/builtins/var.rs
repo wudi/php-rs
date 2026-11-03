@@ -657,9 +657,10 @@ fn debug_zval_dump_into(
         Zval::Str(s) => {
             out.extend_from_slice(format!("string({}) \"", s.len()).as_bytes());
             out.extend_from_slice(s);
-            // var.c:348: Z_REFCOUNTED_P decides; an interned (literal) string
-            // prints "interned" whatever the op array's own references are
-            if s.is_interned() && literal {
+            // var.c:348: Z_REFCOUNTED_P decides; interned strings (including
+            // enum case names) print "interned" even when reached via a
+            // property slot rather than an op-array literal
+            if s.is_interned() {
                 out.extend_from_slice(b"\" interned\n");
             } else {
                 out.extend_from_slice(

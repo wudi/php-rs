@@ -139,9 +139,11 @@ impl Vm {
         called: Option<&Rc<ClassEntry>>,
     ) -> Option<Zval> {
         // zend_ast.c:569: an enclosing class puts every node under the
-        // declaring file and its own line, which an exception reports
+        // declaring file and its own line, which an exception reports.
+        // `zval_update_constant_with_ctx` evaluates a bare `ZEND_AST_CONSTANT`
+        // without that override, so `CExpr::Const` stays unscoped too.
         let saved = match scope {
-            Some(ce) if !matches!(e, CExpr::Lit(_)) => {
+            Some(ce) if !matches!(e, CExpr::Lit(_) | CExpr::Const { .. }) => {
                 let prev = self.const_expr_loc.clone();
                 self.const_expr_loc = Some((class_file(ce), e.line()));
                 prev
@@ -149,7 +151,7 @@ impl Vm {
             _ => None,
         };
         let r = self.eval_const_expr_inner(e, scope, called);
-        if scope.is_some() && !matches!(e, CExpr::Lit(_)) {
+        if scope.is_some() && !matches!(e, CExpr::Lit(_) | CExpr::Const { .. }) {
             self.const_expr_loc = saved;
         }
         r
@@ -332,6 +334,12 @@ impl Vm {
             CExpr::Dim(a, k) => {
                 let c = self.eval_const_expr(a, scope, called)?;
                 let k = self.eval_const_expr(k, scope, called)?;
+                // `zend_ast.c` ZEND_AST_DIM: objects are rejected in const exprs
+                // (ArrayAccess / offsetGet never runs here)
+                if matches!(c, Zval::Obj(_)) {
+                    self.plain_error("Cannot use [] on objects in constant expression");
+                    return None;
+                }
                 let r = self.fetch_dim_read(&c, &k, false);
                 if self.exception.is_some() {
                     return None;
@@ -521,6 +529,10 @@ impl Vm {
             CExpr::Dim(a, k) => {
                 let c = self.eval_const_expr_is(a, scope, called)?;
                 let k = self.eval_const_expr(k, scope, called)?;
+                if matches!(c, Zval::Obj(_)) {
+                    self.plain_error("Cannot use [] on objects in constant expression");
+                    return None;
+                }
                 let r = self.fetch_dim_read(&c, &k, true);
                 if self.exception.is_some() {
                     return None;

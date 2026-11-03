@@ -3066,35 +3066,9 @@ impl<'e> Compiler<'e> {
                                     self.line,
                                 );
                             }
-                            let e = self.compile_const_expr_ex(v, false)?;
-                            if let CExpr::Lit(lv) = &e {
-                                let ok = match c.backing_type.as_ref() {
-                                    Some(Type::Named(n)) if n.text.eq_ignore_ascii_case(b"int") => {
-                                        matches!(lv, Zval::Long(_))
-                                    }
-                                    Some(Type::Named(n))
-                                        if n.text.eq_ignore_ascii_case(b"string") =>
-                                    {
-                                        matches!(lv, Zval::Str(_))
-                                    }
-                                    _ => true,
-                                };
-                                if !ok {
-                                    return err(
-                                        format!(
-                                            "Enum case type {} does not match enum backing type {}",
-                                            lit_type_name(lv),
-                                            match c.backing_type.as_ref() {
-                                                Some(Type::Named(n)) =>
-                                                    String::from_utf8_lossy(&n.text).to_lowercase(),
-                                                _ => String::new(),
-                                            }
-                                        ),
-                                        self.line,
-                                    );
-                                }
-                            }
-                            Some(e)
+                            // type/duplicate checks run when the backed table
+                            // is built (`zend_enum_build_backed_enum_table`)
+                            Some(self.compile_const_expr_ex(v, false)?)
                         }
                         None => {
                             if c.backing_type.is_some() {

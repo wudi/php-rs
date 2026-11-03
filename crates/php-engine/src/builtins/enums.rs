@@ -1,5 +1,6 @@
 //! Enums (`zend_enum.c`): case objects, cases()/from()/tryFrom().
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use indexmap::IndexMap;
@@ -42,35 +43,19 @@ pub fn rounding_mode_value(o: &ZObj) -> i64 {
     }
 }
 
-/// The singleton object for `Enum::Case`.
-pub fn enum_case(vm: &mut Vm, ce: &Rc<ClassEntry>, name: &ZStr) -> Option<Zval> {
+/// Materialize one case object without running the backed-table checks.
+fn make_case(vm: &mut Vm, ce: &Rc<ClassEntry>, name: &ZStr) -> Option<Zval> {
     if let Some(v) = ce.enum_cases.borrow().get(name) {
         return Some(v.clone());
     }
     let c = ce.consts.get(name.as_bytes())?.clone();
-    let mut props = vec![Zval::Str(name.clone())];
+    // Zend stores the case name as an interned string on the object
+    let mut props = vec![Zval::Str(ZStr::interned(name.rc()))];
     if ce.enum_backing != 0 {
         let v = match &c.expr {
             Some(e) => vm.eval_const_expr(e, Some(ce), Some(ce))?,
             None => Zval::Null,
         };
-        let ok = match (&v, ce.enum_backing) {
-            (Zval::Long(_), mask::LONG) => true,
-            (Zval::Str(_), mask::STRING) => true,
-            _ => false,
-        };
-        if !ok {
-            vm.type_error(format!(
-                "Enum case value must be {}, {} given",
-                if ce.enum_backing == mask::LONG {
-                    "int"
-                } else {
-                    "string"
-                },
-                v.value_name()
-            ));
-            return None;
-        }
         props.push(v);
     }
     let n = ce.slots.len();
@@ -81,12 +66,96 @@ pub fn enum_case(vm: &mut Vm, ce: &Rc<ClassEntry>, name: &ZStr) -> Option<Zval> 
         *f |= crate::object::SLOT_RO_INIT;
     }
     let z = Zval::Obj(o);
-    // the case may have been created while evaluating (recursion)
     if let Some(v) = ce.enum_cases.borrow().get(name) {
         return Some(v.clone());
     }
     ce.enum_cases.borrow_mut().insert(name.clone(), z.clone());
     Some(z)
+}
+
+/// `zend_enum_build_backed_enum_table`: evaluate every case, reject type
+/// mismatches and duplicate backing values. Re-run until it succeeds so a
+/// failed attempt keeps throwing on later accesses.
+fn ensure_backed(vm: &mut Vm, ce: &Rc<ClassEntry>) -> bool {
+    if ce.enum_backing == 0 || ce.backed_ok.get() {
+        return true;
+    }
+    let names: Vec<ZStr> = ce
+        .consts
+        .values()
+        .filter(|c| c.flags & acc::CASE != 0)
+        .map(|c| c.name.clone())
+        .collect();
+    let mut by_long: HashMap<i64, ZStr> = HashMap::new();
+    let mut by_str: HashMap<Vec<u8>, ZStr> = HashMap::new();
+    let want = if ce.enum_backing == mask::LONG {
+        "int"
+    } else {
+        "string"
+    };
+    for n in &names {
+        let Some(case) = make_case(vm, ce, n) else {
+            return false;
+        };
+        let Zval::Obj(o) = &case else {
+            return false;
+        };
+        let v = case_value(o);
+        let ok = match (&v, ce.enum_backing) {
+            (Zval::Long(_), mask::LONG) => true,
+            (Zval::Str(_), mask::STRING) => true,
+            _ => false,
+        };
+        if !ok {
+            // `zend_type_error`: catchable TypeError, same message as Zend
+            vm.type_error(format!(
+                "Enum case type {} does not match enum backing type {want}",
+                v.value_name()
+            ));
+            return false;
+        }
+        match &v {
+            Zval::Long(k) => {
+                if let Some(prev) = by_long.insert(*k, n.clone()) {
+                    vm.throw_error(
+                        "Error",
+                        format!(
+                            "Duplicate value in enum {} for cases {} and {}",
+                            ce.name.to_string_lossy(),
+                            prev.to_string_lossy(),
+                            n.to_string_lossy()
+                        ),
+                    );
+                    return false;
+                }
+            }
+            Zval::Str(s) => {
+                if let Some(prev) = by_str.insert(s.as_bytes().to_vec(), n.clone()) {
+                    vm.throw_error(
+                        "Error",
+                        format!(
+                            "Duplicate value in enum {} for cases {} and {}",
+                            ce.name.to_string_lossy(),
+                            prev.to_string_lossy(),
+                            n.to_string_lossy()
+                        ),
+                    );
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    ce.backed_ok.set(true);
+    true
+}
+
+/// The singleton object for `Enum::Case`.
+pub fn enum_case(vm: &mut Vm, ce: &Rc<ClassEntry>, name: &ZStr) -> Option<Zval> {
+    if ce.enum_backing != 0 && !ensure_backed(vm, ce) {
+        return None;
+    }
+    make_case(vm, ce, name)
 }
 
 fn called_enum(vm: &Vm) -> Option<Rc<ClassEntry>> {
@@ -122,7 +191,8 @@ fn from_impl(vm: &mut Vm, args: &[Zval], try_: bool) -> Zval {
         return Zval::Null;
     };
     let mut v = arg(args, 0);
-    // coerce to the backing type
+    // coerce / type-check the argument before building the backed table
+    // (`zend_enum_from_base` runs ZEND_PARSE_PARAMETERS first)
     if ce.enum_backing == mask::LONG {
         if let Zval::Str(s) = &v {
             match crate::vm::ops::is_numeric_str(s, false) {
@@ -142,6 +212,9 @@ fn from_impl(vm: &mut Vm, args: &[Zval], try_: bool) -> Zval {
         }
     } else if let Zval::Long(l) = &v {
         v = Zval::Str(ZStr::from(l.to_string()));
+    }
+    if !ensure_backed(vm, &ce) {
+        return Zval::Null;
     }
     let names: Vec<ZStr> = ce
         .consts
@@ -208,20 +281,54 @@ fn mk(
 }
 
 pub fn add_enum_methods(
-    _vm: &mut Vm,
+    vm: &mut Vm,
     methods: &mut IndexMap<ZStr, Rc<Func>>,
     id: ClassId,
     backed: bool,
-) {
-    methods.insert(
-        ZStr::from("cases"),
+    decl: &crate::compile::ClassDecl,
+) -> bool {
+    let cn = decl.name.to_string_lossy();
+    let insert = |vm: &mut Vm,
+                  methods: &mut IndexMap<ZStr, Rc<Func>>,
+                  key: &str,
+                  display: &str,
+                  f: Rc<Func>|
+     -> bool {
+        let k = ZStr::from(key);
+        if let Some(existing) = methods.get(&k) {
+            // a user method declared on the enum itself conflicts; a trait's
+            // `cases()`/`from()` is silently ignored (`traits-no-cases-method`)
+            // and interface abstracts are overwritten
+            if existing.scope == Some(id) && existing.trait_scope.is_none() && existing.is_user() {
+                vm.error_at(
+                    crate::vm::E::COMPILE_ERROR,
+                    &format!("Cannot redeclare {cn}::{display}()"),
+                    decl.filename.clone(),
+                    decl.line_start,
+                );
+                return false;
+            }
+        }
+        methods.insert(k, f);
+        true
+    };
+    if !insert(
+        vm,
+        methods,
+        "cases",
+        "cases",
         mk("cases", id, cases, vec![], TypeDecl::simple(mask::ARRAY)),
-    );
+    ) {
+        return false;
+    }
     if backed {
         let mut p = ParamInfo::new("value");
         p.ty = Some(TypeDecl::simple(mask::LONG | mask::STRING));
-        methods.insert(
-            ZStr::from("from"),
+        if !insert(
+            vm,
+            methods,
+            "from",
+            "from",
             mk(
                 "from",
                 id,
@@ -229,9 +336,14 @@ pub fn add_enum_methods(
                 vec![p.clone()],
                 TypeDecl::simple(mask::STATIC),
             ),
-        );
-        methods.insert(
-            ZStr::from("tryfrom"),
+        ) {
+            return false;
+        }
+        if !insert(
+            vm,
+            methods,
+            "tryfrom",
+            "tryFrom",
             mk(
                 "tryFrom",
                 id,
@@ -239,6 +351,9 @@ pub fn add_enum_methods(
                 vec![p],
                 TypeDecl::simple(mask::STATIC | mask::NULL),
             ),
-        );
+        ) {
+            return false;
+        }
     }
+    true
 }

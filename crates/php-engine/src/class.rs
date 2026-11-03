@@ -150,6 +150,8 @@ pub struct ClassEntry {
     pub builtin: Option<&'static crate::builtins::BuiltinClass>,
     /// enum case objects (by case name), created lazily
     pub enum_cases: RefCell<IndexMap<ZStr, Zval>>,
+    /// `zend_enum_build_backed_enum_table` succeeded for this class
+    pub backed_ok: Cell<bool>,
 }
 
 impl std::fmt::Debug for ClassEntry {
@@ -188,6 +190,7 @@ impl ClassEntry {
             line_end: 0,
             builtin: None,
             enum_cases: RefCell::new(IndexMap::new()),
+            backed_ok: Cell::new(false),
         }
     }
 

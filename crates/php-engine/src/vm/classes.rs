@@ -354,10 +354,10 @@ impl Vm {
                 self.link_error(
                     format!(
                         "{} {} cannot implement previously implemented interface {}",
-                        if decl.kind == php_ast::ClassKind::Interface {
-                            "Interface"
-                        } else {
-                            "Class"
+                        match decl.kind {
+                            php_ast::ClassKind::Interface => "Interface",
+                            php_ast::ClassKind::Enum => "Enum",
+                            _ => "Class",
                         },
                         name.to_string_lossy(),
                         ic.name.to_string_lossy()
@@ -366,7 +366,7 @@ impl Vm {
                 );
                 return None;
             }
-            // non-enum classes cannot implement UnitEnum
+            // non-enum classes cannot implement UnitEnum / BackedEnum
             if !matches!(
                 decl.kind,
                 php_ast::ClassKind::Enum | php_ast::ClassKind::Interface
@@ -375,6 +375,33 @@ impl Vm {
                 self.link_error(
                     format!(
                         "Non-enum class {} cannot implement interface {}",
+                        name.to_string_lossy(),
+                        ic.name.to_string_lossy()
+                    ),
+                    decl,
+                );
+                return None;
+            }
+            // `zend_implement_backed_enum`: a pure enum cannot implement BackedEnum
+            if decl.kind == php_ast::ClassKind::Enum
+                && decl.enum_backing == 0
+                && ic.lcname.as_bytes() == b"backedenum"
+            {
+                self.link_error(
+                    format!(
+                        "Non-backed enum {} cannot implement interface {}",
+                        name.to_string_lossy(),
+                        ic.name.to_string_lossy()
+                    ),
+                    decl,
+                );
+                return None;
+            }
+            // `zend_implement_throwable`: enums cannot implement Throwable
+            if decl.kind == php_ast::ClassKind::Enum && ic.lcname.as_bytes() == b"throwable" {
+                self.link_error(
+                    format!(
+                        "Enum {} cannot implement interface {}",
                         name.to_string_lossy(),
                         ic.name.to_string_lossy()
                     ),
@@ -1306,6 +1333,21 @@ impl Vm {
                         // trait's declaration is the implementation
                         continue;
                     }
+                    // trait constant vs enum case (`do_trait_constant_check`)
+                    if existing.flags & acc::CASE != 0 {
+                        self.link_error(
+                            format!(
+                                "Cannot use trait {}, because {}::{} conflicts with enum case {}::{}",
+                                t.name.to_string_lossy(),
+                                t.name.to_string_lossy(),
+                                cn.to_string_lossy(),
+                                name.to_string_lossy(),
+                                cn.to_string_lossy()
+                            ),
+                            decl,
+                        );
+                        return None;
+                    }
                     // the trait's constant lands in the class before the
                     // parent is inherited, so an inherited final one then
                     // cannot be overridden (do_inherit_constant_check)
@@ -1510,6 +1552,28 @@ impl Vm {
                             );
                             return None;
                         }
+                        // `do_inherit_constant_check`: two foreign constants
+                        // of the same name are ambiguous
+                        if existing.ce != c.ce && existing.ce != id {
+                            self.link_error(
+                                format!(
+                                    "{} {} inherits both {}::{} and {}::{}, which is ambiguous",
+                                    match decl.kind {
+                                        php_ast::ClassKind::Interface => "Interface",
+                                        php_ast::ClassKind::Enum => "Enum",
+                                        php_ast::ClassKind::Trait => "Trait",
+                                        php_ast::ClassKind::Class => "Class",
+                                    },
+                                    name.to_string_lossy(),
+                                    class_by_id(existing.ce).name.to_string_lossy(),
+                                    cn.to_string_lossy(),
+                                    class_by_id(c.ce).name.to_string_lossy(),
+                                    cn.to_string_lossy()
+                                ),
+                                decl,
+                            );
+                            return None;
+                        }
                         if existing.ce == id
                             && let Some(parent_ty) = &c.ty
                         {
@@ -1632,12 +1696,15 @@ impl Vm {
         // enum builtin methods; `zend_register_internal_enum` registers them
         // before the interfaces are implemented, so they come first
         if decl.kind == php_ast::ClassKind::Enum {
-            crate::builtins::enums::add_enum_methods(
+            if !crate::builtins::enums::add_enum_methods(
                 self,
                 &mut b.methods,
                 id,
                 decl.enum_backing != 0,
-            );
+                decl,
+            ) {
+                return None;
+            }
             if decl.flags & cflags::INTERNAL != 0 {
                 for n in ["cases", "from", "tryfrom"] {
                     let k = ZStr::from(n);
@@ -1718,13 +1785,37 @@ impl Vm {
             let n = abstract_methods.len();
             self.link_error(
                 format!(
-                    "Enum {} must implement {n} abstract private method{} ({})",
+                    "Enum {} must implement {n} abstract method{} ({})",
                     name.to_string_lossy(),
                     if n == 1 { "" } else { "s" },
                     abstract_methods.join(", ")
                 ),
                 decl,
             );
+            return None;
+        }
+        // `zend_implement_traversable`: must also implement Iterator or
+        // IteratorAggregate (E_CORE_ERROR reports Unknown on line 0)
+        if decl.kind != php_ast::ClassKind::Interface
+            && flags & cflags::ABSTRACT == 0
+            && b.interfaces
+                .iter()
+                .any(|i| i.lcname.as_bytes() == b"traversable")
+            && !b
+                .interfaces
+                .iter()
+                .any(|i| matches!(i.lcname.as_bytes(), b"iterator" | b"iteratoraggregate"))
+        {
+            let msg = format!(
+                "{} {} must implement interface Traversable as part of either Iterator or IteratorAggregate",
+                match decl.kind {
+                    php_ast::ClassKind::Enum => "Enum",
+                    php_ast::ClassKind::Trait => "Trait",
+                    _ => "Class",
+                },
+                name.to_string_lossy()
+            );
+            self.error_at(E::CORE_ERROR, &msg, ZStr::from("Unknown"), 0);
             return None;
         }
         if decl.kind == php_ast::ClassKind::Interface || decl.kind == php_ast::ClassKind::Trait {
@@ -1844,6 +1935,7 @@ impl Vm {
             },
             builtin,
             enum_cases: RefCell::new(IndexMap::new()),
+            backed_ok: Cell::new(false),
         });
         let _ = b.defaults_n;
         register_class(ce.clone());
@@ -1855,7 +1947,10 @@ impl Vm {
         }
         // interface_gets_implemented hooks (e.g. Stringable auto-impl is compile-time)
         if decl.flags & cflags::INTERNAL == 0
-            && decl.kind == php_ast::ClassKind::Class
+            && matches!(
+                decl.kind,
+                php_ast::ClassKind::Class | php_ast::ClassKind::Enum
+            )
             && flags & cflags::ABSTRACT == 0
             && (ce.magic.serialize.is_none() || ce.magic.unserialize.is_none())
             && crate::builtins::serialize::is_serializable_impl(&ce)
@@ -1870,7 +1965,66 @@ impl Vm {
                 decl.line_start,
             );
         }
+        // `zend_verify_enum` after traits/interfaces are bound
+        if decl.kind == php_ast::ClassKind::Enum && !self.verify_enum(&ce, decl) {
+            return None;
+        }
         Some(ce)
+    }
+
+    /// `zend_verify_enum`: properties, forbidden magic methods, Serializable.
+    fn verify_enum(&mut self, ce: &Rc<ClassEntry>, decl: &ClassDecl) -> bool {
+        let cn = ce.name.to_string_lossy();
+        for (pn, pi) in &ce.props {
+            if pn.as_bytes() == b"name" {
+                continue;
+            }
+            if ce.enum_backing != 0 && pn.as_bytes() == b"value" {
+                continue;
+            }
+            // a property that originated on this enum as name/value is fine;
+            // everything else (including trait props) is rejected
+            let _ = pi;
+            self.link_error(format!("Enum {cn} cannot include properties"), decl);
+            return false;
+        }
+        const FORBIDDEN: &[&[u8]] = &[
+            b"__construct",
+            b"__destruct",
+            b"__clone",
+            b"__get",
+            b"__set",
+            b"__unset",
+            b"__isset",
+            b"__tostring",
+            b"__debuginfo",
+            b"__serialize",
+            b"__unserialize",
+            b"__sleep",
+            b"__wakeup",
+            b"__set_state",
+        ];
+        for name in FORBIDDEN {
+            if let Some(f) = ce.methods.get(*name) {
+                // only reject methods that are present after trait composition;
+                // compile already rejected those declared on the enum itself,
+                // so anything still here came via a trait (or slipped through)
+                let shown = f.name.to_string_lossy();
+                self.link_error(
+                    format!("Enum {cn} cannot include magic method {shown}"),
+                    decl,
+                );
+                return false;
+            }
+        }
+        if crate::builtins::serialize::is_serializable_impl(ce) {
+            self.link_error(
+                format!("Enum {cn} cannot implement the Serializable interface"),
+                decl,
+            );
+            return false;
+        }
+        true
     }
 
     /// `zend_inheritance_check_override`: an `#[\Override]` member must

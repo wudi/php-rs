@@ -1464,6 +1464,9 @@ impl<'e> Compiler<'e> {
                 err("Can't use nullsafe operator in write context", line)
             }
             ExprKind::Parenthesized(i) => self.delayed_obj_container(i, d),
+            ExprKind::ClassConst(..) | ExprKind::Const(_) | ExprKind::Name(_) => {
+                err("Cannot use temporary expression in write context", line)
+            }
             _ => {
                 if Self::contains_nullsafe(base) {
                     return err("Can't use nullsafe operator in write context", line);

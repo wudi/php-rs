@@ -1478,7 +1478,13 @@ impl<'a> Parser<'a> {
         if !valid_class_name(enum_name) {
             return false;
         }
-        let Some(ce) = vm.find_class(enum_name) else {
+        // `var_unserializer.re`: enum class lookup and case evaluation run
+        // with serialize_lock held so a nested unserialize() gets a fresh
+        // context (and runs __unserialize immediately)
+        vm.ext.serialize_lock += 1;
+        let ce = vm.find_class(enum_name);
+        vm.ext.serialize_lock -= 1;
+        let Some(ce) = ce else {
             if vm.exception.is_none() {
                 vm.warn(format!(
                     "unserialize(): Class '{}' not found",
@@ -1512,7 +1518,10 @@ impl<'a> Parser<'a> {
             ));
             return false;
         }
-        match super::enums::enum_case(vm, &ce, &ZStr::from_slice(case_name)) {
+        vm.ext.serialize_lock += 1;
+        let got = super::enums::enum_case(vm, &ce, &ZStr::from_slice(case_name));
+        vm.ext.serialize_lock -= 1;
+        match got {
             Some(v) => {
                 rval.set(v);
                 true
