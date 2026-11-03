@@ -55,6 +55,12 @@ pub trait CompileEnv {
     /// exist from request start, `auto_globals_jit` creates the rest on the
     /// first compiled reference (zend_compile.c:1974).
     fn auto_global(&self, _name: &[u8]) {}
+    /// `zend_try_ct_eval_const`: the value of a constant already defined when
+    /// the code is compiled, when it may be substituted into the op array
+    /// (a scalar or a constant array, not deprecated).
+    fn ct_eval_const(&self, _name: &[u8]) -> Option<Zval> {
+        None
+    }
 }
 
 /// Compiled class declaration (bound to a `ClassEntry` by DECLARE_CLASS).
@@ -854,6 +860,35 @@ impl<'e> Compiler<'e> {
         Ok(OpArray {
             auto_globals,
             fn_cache: (0..f.ops.len()).map(|_| Default::default()).collect(),
+            new_live: {
+                // `zend_add_live_range`: an exception at op N releases the
+                // NEW results whose range covers N
+                let mut last_use: std::collections::HashMap<u32, u32> = Default::default();
+                for (i, op) in f.ops.iter().enumerate() {
+                    for o in [op.op1, op.op2] {
+                        if let Operand::Tmp(t) = o {
+                            last_use.insert(t, i as u32);
+                        }
+                    }
+                }
+                let mut v = Vec::new();
+                for (i, op) in f.ops.iter().enumerate() {
+                    if op.code != crate::opcode::Opcode::New {
+                        continue;
+                    }
+                    let Operand::Tmp(slot) = op.result else {
+                        continue;
+                    };
+                    let end = last_use.get(&slot).map_or(i as u32 + 1, |&l| l + 1);
+                    v.push(crate::opcode::NewLive {
+                        start: i as u32 + 1,
+                        call: op.jmp,
+                        end,
+                        slot,
+                    });
+                }
+                v
+            },
             tmp_def: {
                 let mut m: std::collections::HashMap<u32, usize> = Default::default();
                 for (i, op) in f.ops.iter().enumerate() {

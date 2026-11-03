@@ -537,6 +537,49 @@ impl crate::compile::CompileEnv for Env<'_> {
                 !matches!(v.as_bytes(), b"" | b"0") && !v.as_bytes().eq_ignore_ascii_case(b"off")
             })
     }
+    fn ct_eval_const(&self, name: &[u8]) -> Option<Zval> {
+        let c = self.vm.find_constant_entry(name)?;
+        // can_ct_eval_const: deprecated constants keep their runtime lookup
+        if crate::builtins::stubs::deprecated_const(name).is_some()
+            || c.attrs
+                .iter()
+                .any(|a| a.name.eq_ignore_ascii_case(b"Deprecated"))
+        {
+            return None;
+        }
+        match &c.value {
+            Zval::Arr(a) => {
+                let mut checks = 50u32;
+                array_is_const(a, &mut checks).then(|| c.value.clone())
+            }
+            Zval::Undef
+            | Zval::Null
+            | Zval::Bool(_)
+            | Zval::Long(_)
+            | Zval::Double(_)
+            | Zval::Str(_) => Some(c.value.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// `array_is_const`: every element is a scalar or an array of those.
+fn array_is_const(a: &ZArray, checks: &mut u32) -> bool {
+    let n = a.len() as u32;
+    if n > *checks {
+        return false;
+    }
+    *checks -= n;
+    a.values().all(|v| match v {
+        Zval::Arr(inner) => array_is_const(inner, checks),
+        Zval::Undef
+        | Zval::Null
+        | Zval::Bool(_)
+        | Zval::Long(_)
+        | Zval::Double(_)
+        | Zval::Str(_) => true,
+        _ => false,
+    })
 }
 
 /// Compile environment for builtin stubs: nothing is "already declared".
@@ -886,6 +929,19 @@ impl Vm {
             crate::vm::errors::E::DEPRECATED
         };
         self.error_at_bytes(level, &msg, file, line);
+    }
+
+    /// The constant table entry for `name`, without triggering a lazy
+    /// registration (compile-time substitution only sees defined constants).
+    fn find_constant_entry(&self, name: &[u8]) -> Option<&Constant> {
+        let name = name.strip_prefix(b"\\").unwrap_or(name);
+        if let Some(c) = self.constants.get(name) {
+            return Some(c);
+        }
+        let p = name.iter().rposition(|&c| c == b'\\')?;
+        let mut k = name[..p].to_ascii_lowercase();
+        k.extend_from_slice(&name[p..]);
+        self.constants.get(k.as_slice())
     }
 
     pub fn lookup_constant(&mut self, name: &[u8], silent: bool) -> Option<Zval> {

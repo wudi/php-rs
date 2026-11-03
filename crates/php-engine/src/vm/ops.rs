@@ -1753,6 +1753,7 @@ impl Zval {
     fn value_name_for_bwnot(&self) -> String {
         match self {
             Zval::Obj(o) => o.class_name().c_str(),
+            Zval::Bool(b) => if *b { "true" } else { "false" }.to_string(),
             v => v.type_name().to_string(),
         }
     }

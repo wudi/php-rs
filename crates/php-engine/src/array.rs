@@ -5,42 +5,12 @@
 //! tombstones (`Zval::Undef`) until the table is compacted. In packed mode
 //! `data[i]` holds key `i` (holes are tombstones) and there is no index.
 
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::rc::Rc;
 
 use hashbrown::HashTable;
 
 use crate::zval::{ZStr, Zval};
-
-thread_local! {
-    /// Tables whose hash index `zend_hash_sort_internal` reset (`HT_HASH_RESET`)
-    /// before sorting. Key lookups in them fail until the sort ends, so a
-    /// comparison that reaches the table being sorted sees no keys instead of
-    /// recursing into its elements (Zend/tests/bug63882_2.phpt).
-    static SORTING: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Marks a table as being sorted; the reset index comes back when dropped.
-pub struct Sorting(usize);
-
-impl Sorting {
-    pub fn begin(a: &ZArray) -> Sorting {
-        let p = a as *const ZArray as usize;
-        SORTING.with(|s| s.borrow_mut().push(p));
-        Sorting(p)
-    }
-}
-
-impl Drop for Sorting {
-    fn drop(&mut self) {
-        SORTING.with(|s| {
-            let mut s = s.borrow_mut();
-            if let Some(i) = s.iter().rposition(|&p| p == self.0) {
-                s.remove(i);
-            }
-        });
-    }
-}
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Key {
@@ -199,6 +169,9 @@ pub struct ZArray {
     /// follows a copy of its table to the same position
     /// (`zend_array_dup_ht_iterators`); a different table re-seeds from `ip`.
     copy_src: Option<usize>,
+    /// While this table is being sorted its hash chains are gone
+    /// (`HT_HASH_RESET`), so every key lookup misses (zend_hash.c:3231).
+    hash_reset: Cell<bool>,
 }
 
 impl Clone for ZArray {
@@ -230,6 +203,7 @@ impl Clone for ZArray {
             splice_gen: self.splice_gen,
             splice_map: self.splice_map.clone(),
             copy_src: Some(source as usize),
+            hash_reset: Cell::new(false),
         }
     }
 }
@@ -423,6 +397,7 @@ impl ZArray {
             splice_gen: 0,
             splice_map: Vec::new(),
             copy_src: None,
+            hash_reset: Cell::new(false),
         }
     }
 
@@ -458,7 +433,14 @@ impl ZArray {
             splice_gen: 0,
             splice_map: Vec::new(),
             copy_src: None,
+            hash_reset: Cell::new(false),
         }
+    }
+
+    /// `zend_hash_sort_internal`: hash chains are unusable until the sort
+    /// finishes and `zend_hash_rehash` runs, so lookups miss meanwhile.
+    pub fn set_hash_reset(&self, on: bool) {
+        self.hash_reset.set(on);
     }
 
     #[inline]
@@ -582,9 +564,7 @@ impl ZArray {
 
     #[inline]
     pub fn find_pos(&self, k: &Key) -> Option<usize> {
-        // HT_HASH_RESET during a sort: the index is gone until it is rebuilt
-        let me = self as *const ZArray as usize;
-        if SORTING.with(|s| s.borrow().contains(&me)) {
+        if self.hash_reset.get() {
             return None;
         }
         match &self.index {
@@ -609,8 +589,7 @@ impl ZArray {
     }
 
     pub fn find_str_pos(&self, k: &[u8]) -> Option<usize> {
-        let me = self as *const ZArray as usize;
-        if SORTING.with(|s| s.borrow().contains(&me)) {
+        if self.hash_reset.get() {
             return None;
         }
         let ix = self.index.as_ref()?;

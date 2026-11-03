@@ -38,6 +38,9 @@ pub struct GeneratorData {
     pub send_target: Operand,
     pub retval: Zval,
     pub delegate: Option<Delegate>,
+    /// ZEND_GENERATOR_DO_INIT: the next resumption must not advance a delegate
+    /// that already has a value
+    pub do_init: bool,
     /// the generator advanced beyond its first yield (rewind forbidden)
     pub advanced: bool,
     /// returned normally (getReturn allowed)
@@ -104,6 +107,7 @@ impl Vm {
             send_target: Operand::Unused,
             retval: Zval::Null,
             delegate: None,
+            do_init: false,
             advanced: false,
             returned: false,
             parent: None,
@@ -125,96 +129,220 @@ impl Vm {
         }
     }
 
-    /// Resume a generator once (`zend_generator_resume`).
-    pub fn gen_resume(&mut self, o: &ZObj, send: Option<Zval>, throw: Option<ZObj>) {
-        // Resuming a delegate recurses on the Rust stack (`yield from`), which
-        // Zend's frame count does not see. Stop before the native stack runs
-        // out: a deeper chain is reported the way Zend reports its own limit
-        // instead of aborting the process.
-        // shortcut: a depth-based cap; a heap-allocated delegate chain would
-        // remove the native recursion entirely.
-        if self.stack_limit != 0
-            && crate::vm::stack_position() <= self.stack_limit.saturating_add(192 * 1024)
-        {
-            crate::vm::stack_size_error(self);
-            return;
-        }
-        let state = with_gen(o, |g| g.state).unwrap_or(GenState::Finished);
-        match state {
-            GenState::Finished => {
-                if let Some(ex) = throw {
-                    self.throw(ex);
-                }
-                return;
-            }
-            GenState::Running => {
-                self.plain_error("Cannot resume an already running generator");
-                return;
-            }
-            _ => {}
-        }
-        // delegation: resume the inner generator first
-        let Some(mut frame) = with_gen(o, |g| g.frame.take()).flatten() else {
-            return;
-        };
-        let aborted = Self::gen_delegate_aborted(o);
-        let target = with_gen(o, |g| {
-            g.state = GenState::Running;
-            g.send_target
+    /// The generator a suspended `yield from` is waiting on (`node.child`).
+    fn delegate_gen(o: &ZObj) -> Option<ZObj> {
+        with_gen(o, |g| match &g.delegate {
+            Some(Delegate::Gen(inner)) if g.state == GenState::Suspended => Some(inner.clone()),
+            _ => None,
         })
-        .unwrap();
-        // suspended inside YIELD_FROM: the stored ip is the next op, but Zend's
-        // opline points at the YIELD_FROM itself and resumes by re-polling the
-        // delegate
-        if with_gen(o, |g| g.delegate.is_some()).unwrap() {
-            let at = frame.ip as usize;
-            if let Some(oa) = &frame.oa
-                && at > 0
-                && matches!(oa.ops[at - 1].code, Opcode::YieldFrom)
-            {
-                frame.ip = at as u32 - 1;
-            }
+        .flatten()
+    }
+
+    /// `zend_generator_update_current`: step a delegating generator past its
+    /// `yield from` once the delegate has finished. `fi` is the parent's frame
+    /// on the VM stack (`None` while it is parked in the generator).
+    fn promote_delegate(&mut self, parent: &ZObj, inner: &ZObj, fi: Option<usize>) {
+        let (returned, retval) =
+            with_gen(inner, |g| (g.returned, g.retval.clone())).unwrap_or((true, Zval::Null));
+        let target = with_gen(parent, |p| {
+            p.delegate = None;
+            p.child = None;
+            p.send_target
+        })
+        .unwrap_or(Operand::Unused);
+        if self.exception.is_some() {
+            return; // the delegate's exception is rethrown in the parent
         }
-        if let Some(v) = send {
-            if let Operand::Tmp(i) | Operand::Cv(i) = target {
-                frame.slots[i as usize] = v;
-            }
-        }
-        frame.flags |= fflags::NESTED | fflags::GENERATOR;
-        let base = self.frames.len();
-        self.frames.push(*frame);
-        // the delegated generator finished by throwing: every other
-        // `yield from` of it raises ClosedGeneratorException at the
-        // YIELD_FROM opcode (zend_generator_update_current)
-        if aborted {
-            // `line()` is `ops[ip - 1]`. The resume ip points at YIELD_FROM,
-            // so step once to attribute the exception to that opcode.
-            if let Some(f) = self.frames.last_mut() {
-                f.ip = f.ip.saturating_add(1);
-            }
-            with_gen(o, |g| {
-                g.delegate = None;
-                g.child = None;
-            });
+        if !returned {
             self.throw_error(
                 "ClosedGeneratorException",
                 "Generator yielded from aborted, no return value available",
             );
+            return;
         }
-        let pending = with_gen(o, |g| g.pending_throw.take()).flatten();
-        if let Some(ex) = throw.or(pending) {
-            self.throw(ex);
-            // `zend_generator_throw_exception` frees an array / iterator
-            // delegate while the generator frame is current, so a destructor
-            // it runs is attributed to the `yield from` (GH-14387)
-            self.discard_yield_values(o);
+        if let Operand::Tmp(i) | Operand::Cv(i) = target {
+            match fi {
+                Some(fi) => self.frames[fi].slots[i as usize] = retval,
+                None => {
+                    with_gen(parent, |p| {
+                        if let Some(f) = p.frame.as_mut() {
+                            f.slots[i as usize] = retval;
+                        }
+                    });
+                }
+            }
         }
-        self.execute(base);
-        // still running = exception escaped / exit: mark finished
-        let st = with_gen(o, |g| g.state).unwrap();
-        if st == GenState::Running {
-            with_gen(o, |g| g.state = GenState::Finished);
+        // `ZVAL_COPY(&new_root->value, &new_root_parent->value)`: a delegating
+        // generator keeps showing the last element of its finished delegate
+        let value = with_gen(inner, |g| g.value.clone()).unwrap_or(Zval::Null);
+        with_gen(parent, |p| p.value = value);
+    }
+
+    /// Lift a suspended generator's frame onto the VM stack, so a delegating
+    /// `yield from` chain is visible to backtraces and to a dying fiber, which
+    /// unwinds the frames on its stack (`zend_generator_update_current` keeps
+    /// the parents as `execute_fake` placeholders in Zend).
+    fn lift_frame(&mut self, g: &ZObj, stacked: &mut Vec<ZObj>) -> bool {
+        if stacked.last().is_some_and(|s| ZObj::ptr_eq(s, g)) {
+            return true;
         }
+        let Some(mut f) = with_gen(g, |gd| gd.frame.take()).flatten() else {
+            return false;
+        };
+        f.flags |= fflags::NESTED | fflags::GENERATOR;
+        self.frames.push(*f);
+        stacked.push(g.clone());
+        true
+    }
+
+    /// Put lifted frames back into their generators before returning to the
+    /// caller, which must only see its own frames.
+    fn unlift_frames(&mut self, stacked: &mut Vec<ZObj>) {
+        while let Some(g) = stacked.pop() {
+            let Some(f) = self.frames.pop() else { break };
+            with_gen(&g, |gd| gd.frame = Some(Box::new(f)));
+        }
+    }
+
+    /// Resume a generator once (`zend_generator_resume`). The `yield from`
+    /// chain is walked iteratively and its frames are lifted onto the VM
+    /// stack instead of recursing on the Rust stack, so the depth is not
+    /// limited by the native stack (yield_from_deep_recursion.phpt).
+    pub fn gen_resume(&mut self, o: &ZObj, send: Option<Zval>, throw: Option<ZObj>) {
+        let mut cur = o.clone();
+        let mut send = send;
+        let mut throw = throw;
+        // generators whose frames this call lifted onto the VM stack
+        // (outer to inner; the last one is the delegator of `cur`)
+        let mut stacked: Vec<ZObj> = Vec::new();
+        loop {
+            let mut already = stacked.last().is_some_and(|s| ZObj::ptr_eq(s, &cur));
+            // a suspended yield-from: step into the delegate, or over it
+            // once it has returned (`zend_generator_get_current`)
+            if let Some(inner) = Self::delegate_gen(&cur) {
+                let inner_state = Self::gen_state(&inner);
+                if inner_state == GenState::Finished {
+                    // the parent's frame attributes the ClosedGeneratorException
+                    // and receives the delegate's return value
+                    if !already {
+                        if !self.lift_frame(&cur, &mut stacked) {
+                            break;
+                        }
+                        already = true;
+                    }
+                    let fi = Some(self.frames.len() - 1);
+                    self.promote_delegate(&cur, &inner, fi);
+                } else {
+                    // ZEND_GENERATOR_DO_INIT: the first resumption does not
+                    // advance a delegate that already has a value
+                    let do_init =
+                        with_gen(&cur, |g| std::mem::take(&mut g.do_init)).unwrap_or(false);
+                    if do_init && inner_state != GenState::Created {
+                        break;
+                    }
+                    if !self.lift_frame(&cur, &mut stacked) {
+                        break;
+                    }
+                    cur = inner;
+                    continue;
+                }
+            }
+            let state = with_gen(&cur, |g| g.state).unwrap_or(GenState::Finished);
+            match state {
+                GenState::Finished => {
+                    if let Some(ex) = throw.take() {
+                        self.throw(ex);
+                    }
+                    break;
+                }
+                GenState::Running => {
+                    self.plain_error("Cannot resume an already running generator");
+                    break;
+                }
+                _ => {}
+            }
+            let target = with_gen(&cur, |g| {
+                g.state = GenState::Running;
+                g.send_target
+            })
+            .unwrap();
+            let (fi, lifted) = if already {
+                (self.frames.len() - 1, None)
+            } else {
+                let Some(mut frame) = with_gen(&cur, |g| g.frame.take()).flatten() else {
+                    break;
+                };
+                // suspended on an array / iterator delegate: the stored ip is
+                // the next op, but Zend's opline points at the YIELD_FROM
+                // itself and resumes by re-polling the delegate
+                let array_delegate = with_gen(&cur, |g| {
+                    g.delegate
+                        .as_ref()
+                        .is_some_and(|d| !matches!(d, Delegate::Gen(_)))
+                })
+                .unwrap_or(false);
+                if array_delegate {
+                    let at = frame.ip as usize;
+                    if let Some(oa) = &frame.oa
+                        && at > 0
+                        && matches!(oa.ops[at - 1].code, Opcode::YieldFrom)
+                    {
+                        frame.ip = at as u32 - 1;
+                    }
+                }
+                frame.flags |= fflags::NESTED | fflags::GENERATOR;
+                self.frames.push(*frame);
+                (self.frames.len() - 1, Some(cur.clone()))
+            };
+            if let Some(v) = send.take() {
+                if let Operand::Tmp(i) | Operand::Cv(i) = target {
+                    self.frames[fi].slots[i as usize] = v;
+                }
+            }
+            let pending = with_gen(&cur, |g| g.pending_throw.take()).flatten();
+            if lifted.is_some() {
+                stacked.push(cur.clone());
+            }
+            if let Some(ex) = throw.take().or(pending) {
+                self.throw(ex);
+                // `zend_generator_throw_exception` frees an array / iterator
+                // delegate while the generator frame is current, so a destructor
+                // it runs is attributed to the `yield from` (GH-14387)
+                self.discard_yield_values(&cur);
+            }
+            self.execute(fi);
+            // the frame is popped on yield and on return alike
+            if stacked.last().is_some_and(|s| ZObj::ptr_eq(s, &cur)) {
+                stacked.pop();
+            }
+            // still running = exception escaped / exit: mark finished
+            if with_gen(&cur, |g| g.state) == Some(GenState::Running) {
+                with_gen(&cur, |g| {
+                    g.state = GenState::Finished;
+                    g.frame = None;
+                });
+            }
+            if with_gen(&cur, |g| g.state) != Some(GenState::Finished) {
+                // yielded a value, or parked on a fresh `yield from` whose
+                // delegate the next iteration steps into
+                if Self::delegate_gen(&cur).is_some() {
+                    continue;
+                }
+                break;
+            }
+            // the delegate returned (or unwound with an exception, which
+            // `promote_delegate` leaves pending): carry on in its delegating
+            // parent, whose frame is the top one now
+            let Some(parent) = stacked.last().cloned() else {
+                break;
+            };
+            let fi = Some(self.frames.len() - 1);
+            self.promote_delegate(&parent, &cur, fi);
+            cur = parent;
+            send = None;
+            throw = None;
+        }
+        self.unlift_frames(&mut stacked);
     }
 
     /// Drop an array or Traversable being `yield from`ed. A generator
@@ -281,14 +409,13 @@ impl Vm {
     /// generator that is currently suspended.
     pub fn gen_innermost(o: &ZObj) -> ZObj {
         let mut cur = o.clone();
-        for _ in 0..1000 {
-            // the child link survives while the delegate runs (the delegate
-            // itself is taken out of `delegate` during a resume)
-            let Some(next) =
-                with_gen(&cur, |g| g.child.as_ref().and_then(|w| w.upgrade())).flatten()
-            else {
-                break;
-            };
+        // the child link survives while the delegate runs (the delegate
+        // itself is taken out of `delegate` during a resume); a `yield from`
+        // cycle cannot be created (`Impossible to yield from ...`), and the
+        // chain is heap-allocated, so its depth is unbounded
+        while let Some(next) =
+            with_gen(&cur, |g| g.child.as_ref().and_then(|w| w.upgrade())).flatten()
+        {
             let next = ZObj::from_rc(next);
             if Self::gen_state(&next) == GenState::Finished {
                 break;
@@ -384,6 +511,14 @@ impl Vm {
         }
         if Self::gen_delegate_aborted(o) {
             self.gen_resume(o, None, None);
+            return;
+        }
+        // `zend_generator_get_current` promotes a delegating generator whose
+        // leaf returned: it becomes the current element (update_current)
+        if let Some(inner) = Self::delegate_gen(o)
+            && Self::gen_state(&inner) == GenState::Finished
+        {
+            self.promote_delegate(o, &inner, None);
         }
     }
 
@@ -476,6 +611,13 @@ impl Vm {
     /// `zend_generator_dtor_storage`: a suspended generator being destroyed
     /// runs the finally block enclosing its current position.
     pub(crate) fn generator_dtor(&mut self, o: &ZObj) {
+        // A suspended generator whose frame is not parked in it is running on
+        // a (fiber) stack: that stack's unwinding closes it, and its `finally`
+        // must still run (gh15275). The shutdown dtor pass reaches the
+        // generator before the fiber that holds its frame.
+        if with_gen(o, |g| g.state == GenState::Suspended && g.frame.is_none()).unwrap_or(false) {
+            return;
+        }
         let frame = with_gen(o, |g| {
             g.delegate = None;
             if g.state == GenState::Suspended {
@@ -733,8 +875,9 @@ impl Vm {
                 gd.retval = v;
                 gd.returned = true;
                 gd.state = GenState::Finished;
-                gd.value = Zval::Null;
-                gd.key = Zval::Null;
+                // `value`/`key` keep the last yielded element: a delegating
+                // generator whose leaf returned reads them (update_current
+                // copies them into the new root)
                 gd.delegate = None;
                 gd.child = None;
                 gd.parent = None;
@@ -824,12 +967,6 @@ impl Vm {
         }
         // advance the delegate and yield its current element
         let d = with_gen(&g, |gd| gd.delegate.take()).unwrap().unwrap();
-        let sent = match op.result {
-            Operand::Tmp(i) | Operand::Cv(i) => {
-                std::mem::take(&mut self.frames[fi].slots[i as usize])
-            }
-            _ => Zval::Null,
-        };
         let (next, d): (Option<(Zval, Zval)>, Option<Delegate>) = match d {
             Delegate::Array { arr, mut pos } => {
                 pos = arr.valid_pos(pos);
@@ -848,22 +985,26 @@ impl Vm {
                 }
             }
             Delegate::Gen(inner) => {
-                let st = Self::gen_state(&inner);
-                if st == GenState::Created {
-                    self.gen_resume(&inner, None, None);
-                } else if has_delegate {
-                    self.gen_resume(&inner, Some(sent), None);
-                }
-                if self.exception.is_some() {
-                    return;
-                }
                 if Self::gen_state(&inner) == GenState::Finished {
+                    // already returned: the expression is its return value
+                    // (the handler's `Z_ISUNDEF(new_gen->retval)` check)
                     let rv = Self::gen_retval(&inner).unwrap_or(Zval::Null);
                     self.set(fi, op.result, rv);
                     return;
                 }
-                let (v, k) = Self::gen_current(&inner);
-                (Some((k, v)), Some(Delegate::Gen(inner)))
+                // Park the delegating generator on the child and let
+                // `gen_resume` step into it, instead of recursing here.
+                with_gen(&g, |gd| {
+                    gd.delegate = Some(Delegate::Gen(inner.clone()));
+                    gd.do_init = true;
+                    gd.send_target = op.result;
+                    gd.state = GenState::Suspended;
+                });
+                self.frames[fi].ip = ip + 1;
+                let mut f = self.frames.pop().unwrap();
+                f.flags &= !fflags::NESTED;
+                with_gen(&g, |gd| gd.frame = Some(Box::new(f)));
+                return;
             }
             Delegate::Iter { obj, started } => {
                 if !started {

@@ -128,8 +128,22 @@ pub fn suppress_roots<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// The root buffers are thread-locals: at thread exit their destructors free
+/// the deferred roots, and a drop there must not buffer again (the buffer it
+/// would push into may be the one being destroyed, which recurses forever).
+/// Zend's shutdown frees the store without collecting, so nothing is lost.
+fn buffers_gone() -> bool {
+    ROOTS
+        .try_with(|_| ())
+        .and_then(|()| OVERFLOW.try_with(|_| ()))
+        .is_err()
+}
+
 /// `gc_check_possible_root` for an object whose refcount was decremented.
 pub fn possible_root(o: &Rc<ZObject>) {
+    if buffers_gone() {
+        return;
+    }
     if o.gc_idx.get() != 0 || COLLECTING.with(|a| a.get()) || SUPPRESS.with(|s| s.get()) {
         return;
     }
@@ -145,6 +159,9 @@ pub fn possible_root(o: &Rc<ZObject>) {
 
 /// ... for a reference.
 pub fn possible_ref_root(r: &Rc<Reference>) {
+    if buffers_gone() {
+        return;
+    }
     if r.gc_idx.get() != 0 || COLLECTING.with(|a| a.get()) || SUPPRESS.with(|s| s.get()) {
         return;
     }
@@ -303,11 +320,19 @@ enum Color {
     Black,
     Grey,
     White,
+    /// collected as garbage (not yet freed)
+    Dead,
+    /// on the destruction-order stack
+    Visiting,
+    /// already in the destruction order
+    Done,
 }
 
 struct Node {
     rc: isize,
     color: Color,
+    /// position in `zend_gc_collect_cycles`'s free order
+    rank: u32,
 }
 
 fn strong_count(k: Key) -> isize {
@@ -419,100 +444,7 @@ fn children(k: Key) -> Vec<Key> {
                         zval_key(v, &mut out);
                     }
                 }
-                match &*o.extra.borrow() {
-                    Extra::Closure(c) => {
-                        if let Some(t) = &c.this {
-                            out.push(Key::Obj(t.as_ptr()));
-                        }
-                        for v in c.statics.borrow().iter() {
-                            zval_key(v, &mut out);
-                        }
-                    }
-                    Extra::Generator(g) => {
-                        if let Some(f) = &g.frame {
-                            frame_children(f, &mut out);
-                        }
-                        if let Some(c) = &g.closure {
-                            out.push(Key::Obj(c.as_ptr()));
-                        }
-                        for v in [&g.value, &g.key, &g.retval] {
-                            zval_key(v, &mut out);
-                        }
-                        match &g.delegate {
-                            Some(crate::vm::generator::Delegate::Array { arr, .. }) => {
-                                zval_key(&Zval::Arr(arr.clone()), &mut out);
-                                // the clone above is temporary; count the real holder only
-                            }
-                            Some(crate::vm::generator::Delegate::Gen(o))
-                            | Some(crate::vm::generator::Delegate::Iter { obj: o, .. }) => {
-                                out.push(Key::Obj(o.as_ptr()))
-                            }
-                            None => {}
-                        }
-                    }
-                    Extra::Native(b) => {
-                        // a suspended fiber's values live on its own stack
-                        if let Some(fd) = b.downcast_ref::<crate::builtins::fiber::FiberData>() {
-                            crate::builtins::fiber::gc_values(fd, &mut |v, o| {
-                                if let Some(o) = o {
-                                    out.push(Key::Obj(o.as_ptr()));
-                                }
-                                zval_key(v, &mut out);
-                            });
-                        }
-                        // native object state that holds zvals
-                        if let Some(d) = b.downcast_ref::<crate::builtins::xml::XmlData>() {
-                            d.for_each_zval(&mut |v| zval_key(v, &mut out));
-                        }
-                        if let Some(d) =
-                            b.downcast_ref::<crate::builtins::spl_storage::StorageData>()
-                        {
-                            d.for_each_zval(&mut |v| zval_key(v, &mut out));
-                        }
-                        if let Some(d) = b.downcast_ref::<crate::builtins::spl_multiple::MiData>() {
-                            d.for_each_zval(&mut |v| zval_key(v, &mut out));
-                        }
-                        if let Some(d) = b.downcast_ref::<crate::builtins::spl_heap::HeapData>() {
-                            for e in &d.elems {
-                                e.for_each_zval(&mut |v| zval_key(v, &mut out));
-                            }
-                        }
-                        if let Some(d) = b.downcast_ref::<std::cell::RefCell<
-                            crate::builtins::spl_dllist::DllData,
-                        >>() {
-                            d.borrow().for_each_zval(&mut |v| zval_key(v, &mut out));
-                        }
-                        if let Some(d) =
-                            b.downcast_ref::<crate::builtins::spl_array::SplArrayData>()
-                        {
-                            d.for_each_zval(&mut |v| zval_key(v, &mut out));
-                        }
-                        if let Some(d) = b.downcast_ref::<crate::builtins::spl_fixed::FixedData>() {
-                            d.for_each_zval(&mut |v| zval_key(v, &mut out));
-                        }
-                        if let Some(d) = b.downcast_ref::<crate::builtins::spl_iterators::DitData>()
-                        {
-                            d.for_each_zval(&mut |v| zval_key(v, &mut out));
-                        }
-                        if let Some(d) = b.downcast_ref::<crate::builtins::spl_iterators::RiiData>()
-                        {
-                            d.for_each_zval(&mut |v| zval_key(v, &mut out));
-                        }
-                        // IntlIterator holds its own object (zoi_with_current)
-                        if let Some(d) =
-                            b.downcast_ref::<crate::builtins::intl::iterator::IterData>()
-                        {
-                            d.for_each_zval(&mut |v| zval_key(v, &mut out));
-                        }
-                        // ResourceBundle's InternalIterator holds the bundle
-                        if let Some(d) =
-                            b.downcast_ref::<crate::builtins::intl::resourcebundle::RbIterData>()
-                        {
-                            d.for_each_zval(&mut |v| zval_key(v, &mut out));
-                        }
-                    }
-                    _ => {}
-                }
+                extra_children(o, &mut out);
             }
             Key::Arr(p) => {
                 for (_, v) in (*p).iter() {
@@ -523,6 +455,122 @@ fn children(k: Key) -> Vec<Key> {
         }
     }
     out
+}
+
+/// The values a native or closure `Extra` holds.
+fn extra_children(o: &ZObject, mut out: &mut Vec<Key>) {
+    match &*o.extra.borrow() {
+        Extra::Closure(c) => {
+            if let Some(t) = &c.this {
+                out.push(Key::Obj(t.as_ptr()));
+            }
+            for v in c.statics.borrow().iter() {
+                zval_key(v, &mut out);
+            }
+        }
+        Extra::Generator(g) => {
+            if let Some(f) = &g.frame {
+                frame_children(f, &mut out);
+            }
+            if let Some(c) = &g.closure {
+                out.push(Key::Obj(c.as_ptr()));
+            }
+            for v in [&g.value, &g.key, &g.retval] {
+                zval_key(v, &mut out);
+            }
+            match &g.delegate {
+                Some(crate::vm::generator::Delegate::Array { arr, .. }) => {
+                    zval_key(&Zval::Arr(arr.clone()), &mut out);
+                    // the clone above is temporary; count the real holder only
+                }
+                Some(crate::vm::generator::Delegate::Gen(o))
+                | Some(crate::vm::generator::Delegate::Iter { obj: o, .. }) => {
+                    out.push(Key::Obj(o.as_ptr()))
+                }
+                None => {}
+            }
+        }
+        Extra::Native(b) => {
+            // a suspended fiber's values live on its own stack
+            if let Some(fd) = b.downcast_ref::<crate::builtins::fiber::FiberData>() {
+                crate::builtins::fiber::gc_values(fd, &mut |v, o| {
+                    if let Some(o) = o {
+                        out.push(Key::Obj(o.as_ptr()));
+                    }
+                    zval_key(v, &mut out);
+                });
+            }
+            // native object state that holds zvals
+            if let Some(d) = b.downcast_ref::<crate::builtins::xml::XmlData>() {
+                d.for_each_zval(&mut |v| zval_key(v, &mut out));
+            }
+            if let Some(d) = b.downcast_ref::<crate::builtins::spl_storage::StorageData>() {
+                d.for_each_zval(&mut |v| zval_key(v, &mut out));
+            }
+            if let Some(d) = b.downcast_ref::<crate::builtins::spl_multiple::MiData>() {
+                d.for_each_zval(&mut |v| zval_key(v, &mut out));
+            }
+            if let Some(d) = b.downcast_ref::<crate::builtins::spl_heap::HeapData>() {
+                for e in &d.elems {
+                    e.for_each_zval(&mut |v| zval_key(v, &mut out));
+                }
+            }
+            if let Some(d) =
+                b.downcast_ref::<std::cell::RefCell<crate::builtins::spl_dllist::DllData>>()
+            {
+                d.borrow().for_each_zval(&mut |v| zval_key(v, &mut out));
+            }
+            if let Some(d) = b.downcast_ref::<crate::builtins::spl_array::SplArrayData>() {
+                d.for_each_zval(&mut |v| zval_key(v, &mut out));
+            }
+            if let Some(d) = b.downcast_ref::<crate::builtins::spl_fixed::FixedData>() {
+                d.for_each_zval(&mut |v| zval_key(v, &mut out));
+            }
+            if let Some(d) = b.downcast_ref::<crate::builtins::spl_iterators::DitData>() {
+                d.for_each_zval(&mut |v| zval_key(v, &mut out));
+            }
+            if let Some(d) = b.downcast_ref::<crate::builtins::spl_iterators::RiiData>() {
+                d.for_each_zval(&mut |v| zval_key(v, &mut out));
+            }
+            // IntlIterator holds its own object (zoi_with_current)
+            if let Some(d) = b.downcast_ref::<crate::builtins::intl::iterator::IterData>() {
+                d.for_each_zval(&mut |v| zval_key(v, &mut out));
+            }
+            // ResourceBundle's InternalIterator holds the bundle
+            if let Some(d) = b.downcast_ref::<crate::builtins::intl::resourcebundle::RbIterData>() {
+                d.for_each_zval(&mut |v| zval_key(v, &mut out));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The order `free_obj` releases an object's values: the dynamic properties
+/// table first, then the declared slots (`zend_object_std_dtor`).
+fn destroy_children(k: Key) -> Vec<Key> {
+    let mut out = Vec::new();
+    // SAFETY: see strong_count
+    unsafe {
+        if let Key::Obj(p) = k {
+            let o = &*p;
+            if o.flags.get() & oflags::FREE_CALLED != 0 {
+                return out;
+            }
+            if o.flags.get() & (oflags::LAZY_UNINIT | oflags::LAZY_PROXY) == 0 {
+                if let Some(d) = o.dyn_props.borrow().as_ref() {
+                    for (_, v) in d.iter() {
+                        zval_key(v, &mut out);
+                    }
+                }
+                for v in o.props.borrow().iter() {
+                    zval_key(v, &mut out);
+                }
+                extra_children(o, &mut out);
+                return out;
+            }
+        }
+    }
+    children(k)
 }
 
 /// One WeakMap entry's trial-deletion flags (`GC_FROM_WEAKMAP_KEY` /
@@ -599,6 +647,7 @@ impl Collector {
         self.nodes.entry(k).or_insert_with(|| Node {
             rc: strong_count(k),
             color: Color::Black,
+            rank: u32::MAX,
         })
     }
 
@@ -785,7 +834,7 @@ impl Collector {
             if n.color != Color::White {
                 continue;
             }
-            n.color = Color::Black;
+            n.color = Color::Dead;
             if !matches!(k, Key::Ref(_)) {
                 count += 1;
             }
@@ -999,37 +1048,55 @@ impl Vm {
                 starts.push(*k);
             }
         }
-        for k in starts {
+        for &k in &starts {
             count += c.collect_white(k, &mut garbage);
         }
         drop(refs);
         // keep everything alive while we work
         let mut held_objs: Vec<ZObj> = Vec::new();
+        // Arrays and references have no handles, but dismantling an object's
+        // properties releases the array that is still later in `garbage`; hold
+        // them too so the destroy loop never touches freed storage (gc_006).
+        let mut held_arrays: Vec<Rc<ZArray>> = Vec::new();
+        let mut held_refs: Vec<Rc<Reference>> = Vec::new();
         for k in &garbage {
-            if let Key::Obj(p) = k {
-                // SAFETY: p is alive (white nodes are only freed below)
-                let rc = unsafe {
-                    Rc::increment_strong_count(*p);
-                    Rc::from_raw(*p)
-                };
-                held_objs.push(ZObj::from_rc(rc));
+            // SAFETY: p is alive (white nodes are only freed below)
+            unsafe {
+                match k {
+                    Key::Obj(p) => {
+                        Rc::increment_strong_count(*p);
+                        held_objs.push(ZObj::from_rc(Rc::from_raw(*p)));
+                    }
+                    Key::Arr(p) => {
+                        Rc::increment_strong_count(*p);
+                        held_arrays.push(Rc::from_raw(*p));
+                    }
+                    Key::Ref(p) => {
+                        Rc::increment_strong_count(*p);
+                        held_refs.push(Rc::from_raw(*p));
+                    }
+                }
             }
         }
         // A live WeakMap key is removed from the buffer once it scans black,
         // and the next refcount drop is often the value array, not the key.
         // Arrays are not roots, so keep the key buffered or the cycle is
-        // invisible to the next collection (gh10043-005).
-        let garbage_ptr: std::collections::HashSet<*const ZObject> = garbage
+        // invisible to the next collection (gh10043-005). Consuming `roots`
+        // here also matches Zend: their handles are gone before the
+        // destructors run, so a destructor sees itself at refcount 1.
+        let garbage_ptr: std::collections::HashSet<usize> = garbage
             .iter()
             .filter_map(|k| match k {
-                Key::Obj(p) => Some(*p),
+                Key::Obj(p) => Some(*p as usize),
                 _ => None,
             })
             .collect();
         let mut weak_alive: Vec<ZObj> = Vec::new();
         for rc in roots {
             let o = ZObj::from_rc(rc);
-            if !garbage_ptr.contains(&o.as_ptr()) && crate::builtins::classobj::has_weak_entry(&o) {
+            if !garbage_ptr.contains(&(o.as_ptr() as usize))
+                && crate::builtins::classobj::has_weak_entry(&o)
+            {
                 weak_alive.push(o);
             }
         }
@@ -1067,6 +1134,12 @@ impl Vm {
                 .filter(|k| removed.contains(k) && !matches!(k, Key::Ref(_)))
                 .count();
             garbage.retain(|k| !removed.contains(k));
+            // what survives this pass is no longer garbage
+            for k in &removed {
+                if let Some(n) = c.nodes.get_mut(k) {
+                    n.color = Color::Black;
+                }
+            }
             count -= removed_count;
             // release our holds on what survives this pass: destructors may
             // free those objects normally
@@ -1128,6 +1201,45 @@ impl Vm {
             zombies = Some(keep);
             COLLECTING.with(|a| a.set(true));
         }
+        // `zend_gc_collect_cycles` frees a garbage root by running `free_obj`,
+        // which releases the object's values and with them the nested
+        // objects; a nested object's handle is therefore put back on the
+        // store's free list before its parent's. Rank the objects in that
+        // post-order (`free_obj`'s release order) and release the holds in it.
+        let mut next_rank = 0u32;
+        for &root in &starts {
+            let mut stack = vec![root];
+            while let Some(k) = stack.pop() {
+                match c.nodes.get(&k).map(|n| n.color) {
+                    Some(Color::Visiting) => {
+                        let n = c.nodes.get_mut(&k).unwrap();
+                        n.color = Color::Done;
+                        n.rank = next_rank;
+                        next_rank += 1;
+                    }
+                    Some(Color::Dead) => {
+                        c.nodes.get_mut(&k).unwrap().color = Color::Visiting;
+                        stack.push(k);
+                        let ch = destroy_children(k);
+                        // only Dead children are work: a Visiting or Done one is
+                        // a back edge or already ranked, and `Visiting` in the
+                        // match arm above is this node's own end marker
+                        for ch in ch.into_iter().rev() {
+                            if c.nodes.get(&ch).is_some_and(|n| n.color == Color::Dead) {
+                                stack.push(ch);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let rank = |o: &ZObj| {
+            c.nodes
+                .get(&Key::Obj(o.as_ptr()))
+                .map_or(u32::MAX, |n| n.rank)
+        };
+        held_objs.sort_by_key(rank);
         // a WeakMap entry dies with its key
         let dead: std::collections::HashSet<usize> = garbage
             .iter()
@@ -1141,8 +1253,11 @@ impl Vm {
         // destroy: release everything the garbage holds, then the garbage
         // itself in buffer order (handles go back to the free list in order)
         let free_start = hrtime();
-        let mut trash: Vec<Zval> = Vec::new();
+        // native `Extra` states are released after every object has been
+        // dismantled; their zvals are not kept, since `held_objs` already
+        // keeps the garbage itself alive
         let mut trash_extra: Vec<Extra> = Vec::new();
+        crate::object::set_no_dtors(true);
         for k in &garbage {
             // SAFETY: see strong_count; arrays may be shared (rc > 1) but all
             // their holders are garbage too (HT_ALLOW_COW_VIOLATION)
@@ -1152,28 +1267,31 @@ impl Vm {
                         let o = &*p;
                         o.flags
                             .set(o.flags.get() | oflags::DESTRUCTOR_CALLED | oflags::FREE_CALLED);
-                        trash.extend(o.props.borrow_mut().iter_mut().map(std::mem::take));
+                        let props = std::mem::take(&mut *o.props.borrow_mut());
+                        drop(props);
                         if let Some(d) = o.dyn_props.borrow_mut().take() {
-                            trash.push(Zval::arr(*d));
+                            drop(Zval::arr(*d));
                         }
-                        trash_extra
-                            .push(std::mem::replace(&mut *o.extra.borrow_mut(), Extra::None));
+                        let ex = std::mem::replace(&mut *o.extra.borrow_mut(), Extra::None);
+                        if !matches!(ex, Extra::None) {
+                            trash_extra.push(ex);
+                        }
                     }
                     Key::Arr(p) => {
                         let a = &mut *(p as *mut ZArray);
-                        trash.push(Zval::arr(std::mem::take(a)));
+                        drop(Zval::arr(std::mem::take(a)));
                     }
                     Key::Ref(p) => {
-                        trash.push(std::mem::replace(&mut *(*p).val.borrow_mut(), Zval::Null));
+                        drop(std::mem::replace(&mut *(*p).val.borrow_mut(), Zval::Null));
                     }
                 }
             }
         }
-        crate::object::set_no_dtors(true);
         drop(trash_extra);
-        drop(trash);
         drop(held_entries);
         drop(held_objs);
+        drop(held_arrays);
+        drop(held_refs);
         crate::object::set_no_dtors(false);
         COLLECTING.with(|a| a.set(false));
         // re-buffer surviving keys now that refcount drops are roots again

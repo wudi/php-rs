@@ -753,6 +753,12 @@ impl<'e> Compiler<'e> {
         }
         let _ = line;
         let (primary, fallback) = self.resolve_const_name(name);
+        // zend_try_ct_eval_const: a constant that already exists is inlined as
+        // a CONST operand (its namespaced name only; the global fallback stays
+        // a runtime lookup).
+        if let Some(v) = self.env.ct_eval_const(&primary) {
+            return Ok(self.lit(v));
+        }
         let p = self.lit(Zval::Str(primary));
         let f = match fallback {
             Some(f) => self.lit(Zval::Str(f)),
