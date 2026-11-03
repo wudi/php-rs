@@ -7,7 +7,7 @@ use super::objects::MethodLookup;
 use super::{Call, Frame, Vm, fflags};
 use crate::array::{Key, ZArray};
 use crate::class::ClassEntry;
-use crate::compile::expr::{SEND_FROM_CALL, SEND_USER, SEND_VAL_EX};
+use crate::compile::expr::{SEND_FROM_CALL, SEND_TEMP_WRITE, SEND_USER, SEND_VAL_EX};
 use crate::func::{Func, FuncBody, acc};
 use crate::object::ZObj;
 use crate::opcode::{Op, Opcode, Operand, fetch_class};
@@ -204,7 +204,7 @@ impl Vm {
                     // self/parent/static callables keep the caller's late
                     // static scope (`zend_is_callable_check_class`)
                     self.forward_relative_scope(fi, &cname, &ce, &mut c);
-                    return Some(c);
+                    return self.finish_dynamic_static(for_dynamic_call, c);
                 }
                 match self.find_function(s) {
                     Some(f) => {
@@ -286,11 +286,12 @@ impl Vm {
                                     mname.to_string_lossy()
                                 ),
                             );
-                            return self.static_call_for(fi, &parent, &mname[p + 2..], None);
+                            let c = self.static_call_for(fi, &parent, &mname[p + 2..], None)?;
+                            return self.finish_dynamic_static(for_dynamic_call, c);
                         }
                         let mut c = self.static_call_for(fi, &ce, &mname, None)?;
                         self.forward_relative_scope(fi, &cname, &ce, &mut c);
-                        Some(c)
+                        self.finish_dynamic_static(for_dynamic_call, c)
                     }
                     _ => {
                         self.plain_error("First array member is not a valid class name or object");
@@ -330,6 +331,30 @@ impl Vm {
                 None
             }
         }
+    }
+
+    /// A dynamic `Class::method` or `['Class', 'method']` call never forwards
+    /// `$this`. A non-static result, including a `__call` trampoline, is an
+    /// error (`zend_init_dynamic_call_string` / `_array`).
+    fn finish_dynamic_static(&mut self, dynamic: bool, c: Call) -> Option<Call> {
+        if dynamic && !c.func.is_static() {
+            let shown = match &c.magic_name {
+                Some(m) => {
+                    let scope = c
+                        .func
+                        .scope
+                        .map(|id| crate::class::class_by_id(id).name.to_string_lossy())
+                        .unwrap_or_default();
+                    format!("{scope}::{}", m.to_string_lossy())
+                }
+                None => super::errors::func_display_name(&c.func),
+            };
+            self.plain_error(format!(
+                "Non-static method {shown}() cannot be called statically"
+            ));
+            return None;
+        }
+        Some(c)
     }
 
     /// INIT_METHOD_CALL semantics for an object and method name.
@@ -757,6 +782,7 @@ impl Vm {
                         })
                     };
                     if !ok {
+                        self.release_failed_ctor(&o, fi);
                         let from = match &scope {
                             Some(s) => format!("scope {}", s.name.c_str()),
                             None => "global scope".into(),
@@ -820,6 +846,10 @@ impl Vm {
                         && func.params.last().is_some_and(|p| p.by_ref)
                 }
             };
+        if by_ref && op.ext & SEND_TEMP_WRITE != 0 {
+            self.plain_error("Cannot use temporary expression in write context");
+            return;
+        }
         // ZEND_SEND_VAR_NO_REF / _EX: a temporary reaching a by-ref parameter
         // is wrapped in a reference with a Notice instead of an Error
         // (zend_vm_def.h:4988, 5019)
@@ -878,9 +908,21 @@ impl Vm {
                         match v {
                             Zval::Ref(r) => Zval::Ref(r),
                             v if pidx.is_some_and(|i| func.arg_prefer_ref(i)) => v,
-                            v => {
-                                self.notice("Only variables should be passed by reference");
-                                Zval::Ref(ZRef::new(v))
+                            // a value return is a TMP: ZEND_SEND_VAL_EX throws
+                            // instead of the IS_VAR notice
+                            _ => {
+                                let shown = pidx.map(|i| i + 1).unwrap_or(argno);
+                                let pname = match func.arg_name(shown) {
+                                    Some(p) => format!(" (${})", p.to_string_lossy()),
+                                    None => String::new(),
+                                };
+                                self.plain_error(format!(
+                                    "{}(): Argument #{}{} could not be passed by reference",
+                                    super::errors::func_display_name(&func),
+                                    shown,
+                                    pname
+                                ));
+                                return;
                             }
                         }
                     } else {
@@ -1216,7 +1258,13 @@ impl Vm {
                 self.iterate_object(&o, &mut |vm, k, v| {
                     match k {
                         Zval::Long(_) => items.push((None, v)),
-                        Zval::Str(s) => items.push((Some(s), v)),
+                        Zval::Str(s) => {
+                            if crate::array::numeric_key(s.as_bytes()).is_some() {
+                                items.push((None, v));
+                            } else {
+                                items.push((Some(s), v));
+                            }
+                        }
                         _ => {
                             vm.plain_error(
                                 "Keys must be of type int|string during argument unpacking",
@@ -1391,6 +1439,10 @@ impl Vm {
                     f.flags |= fflags::EXC_HANDLER;
                     self.exc_handler_call = false;
                 }
+                if self.error_handler_call {
+                    f.flags |= fflags::ERROR_HANDLER;
+                    self.error_handler_call = false;
+                }
                 if nested {
                     f.flags |= fflags::NESTED;
                     let base = self.frames.len();
@@ -1429,6 +1481,10 @@ impl Vm {
                 if self.exc_handler_call {
                     f.flags |= fflags::EXC_HANDLER;
                     self.exc_handler_call = false;
+                }
+                if self.error_handler_call {
+                    f.flags |= fflags::ERROR_HANDLER;
+                    self.error_handler_call = false;
                 }
                 if strict {
                     f.flags |= fflags::STRICT_CALLER;
@@ -2223,18 +2279,29 @@ impl Vm {
             return;
         }
         let strict = self.frames[fi].oa.as_ref().is_some_and(|o| o.strict_types);
-        let raw = self.rd_raw(fi, op.op1);
+        // An undefined CV warns here, before the type check. A handler that
+        // throws stops the return (`ZVAL_UNDEFINED_OP1` in VERIFY_RETURN_TYPE).
+        let raw = match op.op1 {
+            Operand::Cv(i) if self.frames[fi].slots[i as usize].is_undef() => {
+                self.undefined_cv(fi, i);
+                if self.exception.is_some() {
+                    return;
+                }
+                Zval::Null
+            }
+            o => self.rd_raw(fi, o),
+        };
         let (is_ref, v) = match &raw {
             Zval::Ref(r) => (Some(r.clone()), r.get()),
             v => (None, v.clone()),
         };
         if let Some(nv) = self.coerce_return(fi, &func, &t, v, strict) {
             match is_ref {
-                Some(r) => {
+                Some(r) if func.returns_ref() => {
                     r.set(nv);
                     self.set(fi, op.result, Zval::Ref(r));
                 }
-                None => self.set(fi, op.result, nv),
+                _ => self.set(fi, op.result, nv),
             }
         }
     }

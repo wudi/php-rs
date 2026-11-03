@@ -1438,7 +1438,19 @@ fn ex(s: &mut Vec<u8>, e: &Expr, prio: i32, ind: usize) {
             push(s, " => ");
             ex(s, &a.body, 0, ind);
         }
-        ExprKind::Parenthesized(a) => ex(s, a, prio, ind),
+        ExprKind::Parenthesized(a) => {
+            // `'(' expr ')'` keeps the inner node. An arrow function records
+            // that it was parenthesized (`ZEND_PARENTHESIZED_ARROW_FUNC`) and
+            // the export reprints those parentheses; every other expression
+            // drops them.
+            if matches!(a.kind, ExprKind::ArrowFn(_)) {
+                s.push(b'(');
+                ex(s, a, 0, ind);
+                s.push(b')');
+            } else {
+                ex(s, a, prio, ind);
+            }
+        }
     }
 }
 

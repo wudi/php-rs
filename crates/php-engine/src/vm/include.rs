@@ -649,7 +649,7 @@ impl Vm {
             None => prog,
         };
         let env = super::Env { vm: self };
-        let r = crate::compile::compile(&env, &prog, filename, &src, is_eval);
+        let r = crate::compile::compile(&env, &prog, filename, lex_src, is_eval, short_tags);
         // an auto_globals_jit superglobal first named here is created now
         if !self.frames.is_empty() {
             self.create_jit_globals();
@@ -879,6 +879,11 @@ impl Vm {
                         b"Failed to open stream: No such file or directory"
                     };
                     self.docref_error_at(E::WARNING, &origin, why, f.clone(), l);
+                    // a handler that throws owns the failure; the follow-up
+                    // "Failed opening" diagnostic is not raised
+                    if self.exception.is_some() {
+                        return;
+                    }
                     if kind >= 3 {
                         let mut m = b"Failed opening required '".to_vec();
                         m.extend_from_slice(&arg);
@@ -1056,7 +1061,12 @@ impl Vm {
             if name.as_bytes() == b"this" {
                 continue;
             }
-            let entry = self.var_slot(caller, name.as_bytes());
+            let owner = if oa.auto_globals.contains(&(i as u32)) {
+                0
+            } else {
+                caller
+            };
+            let entry = self.var_slot(owner, name.as_bytes());
             let r = match entry {
                 Zval::Ref(r) => r.clone(),
                 v => {
@@ -1073,11 +1083,16 @@ impl Vm {
     /// `zend_detach_symbol_table`: a variable still UNDEF when the nested frame
     /// ends leaves no symbol table entry behind (`zend_hash_del`).
     fn detach_undef(&mut self, caller: usize, oa: &OpArray) {
-        for name in &oa.vars {
+        for (i, name) in oa.vars.iter().enumerate() {
             if name.as_bytes() == b"this" {
                 continue;
             }
-            let (owner, slot) = self.var_owner(caller, name.as_bytes());
+            let start = if oa.auto_globals.contains(&(i as u32)) {
+                0
+            } else {
+                caller
+            };
+            let (owner, slot) = self.var_owner(start, name.as_bytes());
             // a caller CV: unref_frame_vars() unwraps it
             if slot.is_some() {
                 continue;

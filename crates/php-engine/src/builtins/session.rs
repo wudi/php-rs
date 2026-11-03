@@ -3013,20 +3013,21 @@ fn session_register_shutdown_fn(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 }
 
 /// `session_shutdown`: flush the session before the user's later shutdown
-/// functions lose the handler. php-rs keeps shutdown callbacks unnamed, so a
-/// duplicate `session_write_close` entry is the replacement.
+/// functions lose the handler. A duplicate `session_write_close` entry is the
+/// replacement.
 fn register_write_close(vm: &mut Vm) {
-    let cb = Zval::from("session_write_close");
     if vm
         .shutdown_functions
         .iter()
-        .any(|(c, _)| matches!(c, Zval::Str(s) if s.as_bytes() == b"session_write_close"))
+        .any(|(c, _)| c.func.name.as_bytes() == b"session_write_close")
     {
         return;
     }
-    let _ = cb;
-    vm.shutdown_functions
-        .push((Zval::from("session_write_close"), Vec::new()));
+    let cb = Zval::from("session_write_close");
+    let fi = vm.caller_frame_idx();
+    if let Some(call) = vm.callable_to_call(fi, &cb, false) {
+        vm.shutdown_functions.push((call, Vec::new()));
+    }
 }
 
 fn session_cache_limiter(vm: &mut Vm, args: &mut [Zval]) -> Zval {

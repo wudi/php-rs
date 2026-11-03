@@ -3727,6 +3727,7 @@ fn internal_iter_fetch(vm: &mut Vm) -> Option<ZObj> {
     if o.native(|d: &mut PeriodIterData| d.period.is_some())
         .unwrap_or(false)
         || crate::builtins::dom::nodelist::is_list_iter(&o)
+        || crate::builtins::classobj::is_weakmap_iter(&o)
     {
         return Some(o);
     }
@@ -3793,6 +3794,9 @@ fn internal_iter_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some(o) = internal_iter_fetch(vm) else {
         return Zval::Null;
     };
+    if crate::builtins::classobj::is_weakmap_iter(&o) {
+        return crate::builtins::classobj::weakmap_iter_current(&o);
+    }
     // a DOMNodeList's iterator carries its own state (ext/dom/dom_iterators.c)
     if crate::builtins::dom::nodelist::is_list_iter(&o) {
         return crate::builtins::dom::nodelist::iter_current(vm, &o);
@@ -3804,6 +3808,9 @@ fn internal_iter_key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some(o) = internal_iter_fetch(vm) else {
         return Zval::Null;
     };
+    if crate::builtins::classobj::is_weakmap_iter(&o) {
+        return crate::builtins::classobj::weakmap_iter_key(&o);
+    }
     if crate::builtins::dom::nodelist::is_list_iter(&o) {
         return crate::builtins::dom::nodelist::iter_key(&o);
     }
@@ -3814,6 +3821,9 @@ fn internal_iter_valid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some(o) = internal_iter_fetch(vm) else {
         return Zval::Null;
     };
+    if crate::builtins::classobj::is_weakmap_iter(&o) {
+        return Zval::Bool(crate::builtins::classobj::weakmap_iter_valid(&o));
+    }
     if crate::builtins::dom::nodelist::is_list_iter(&o) {
         return Zval::Bool(crate::builtins::dom::nodelist::iter_valid(vm, &o));
     }
@@ -3824,6 +3834,10 @@ fn internal_iter_next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some(o) = internal_iter_fetch(vm) else {
         return Zval::Null;
     };
+    if crate::builtins::classobj::is_weakmap_iter(&o) {
+        crate::builtins::classobj::weakmap_iter_next(&o);
+        return Zval::Null;
+    }
     if crate::builtins::dom::nodelist::is_list_iter(&o) {
         crate::builtins::dom::nodelist::iter_next(vm, &o);
         return Zval::Null;
@@ -3836,6 +3850,10 @@ fn internal_iter_rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some(o) = internal_iter_fetch(vm) else {
         return Zval::Null;
     };
+    if crate::builtins::classobj::is_weakmap_iter(&o) {
+        crate::builtins::classobj::weakmap_iter_rewind(&o);
+        return Zval::Null;
+    }
     if crate::builtins::dom::nodelist::is_list_iter(&o) {
         crate::builtins::dom::nodelist::iter_rewind(vm, &o);
         return Zval::Null;

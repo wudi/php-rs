@@ -5278,15 +5278,22 @@ fn getimagesize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_value_error(1, "must not contain any null bytes");
         return Zval::Null;
     }
-    let mut info_arr = crate::array::ZArray::new();
     let use_info = args.len() > 1;
+    let mut info_arr = crate::array::ZArray::new();
+    if use_info {
+        // zend_try_array_init() clears the output before opening the file;
+        // releasing its previous value may run user destructors.
+        if !try_init_output_array(vm, args, 1, Zval::arr(info_arr.clone())) {
+            return Zval::Null;
+        }
+    }
     let Some(bytes) = super::streams::open_for_read(vm, name.as_bytes(), "getimagesize") else {
         return Zval::Bool(false);
     };
     let shown = name.as_bytes().to_vec();
     if use_info {
         let r = emit_getimagesize(vm, &bytes, Some(&shown), Some(&mut info_arr));
-        write_output_arg(args, 1, Zval::arr(info_arr));
+        write_output_arg(vm, args, 1, Zval::arr(info_arr));
         r
     } else {
         emit_getimagesize(vm, &bytes, Some(&shown), None)
@@ -5303,7 +5310,7 @@ fn getimagesizefromstring(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let bytes = data.as_bytes().to_vec();
     if use_info {
         let r = emit_getimagesize(vm, &bytes, None, Some(&mut info_arr));
-        write_output_arg(args, 1, Zval::arr(info_arr));
+        write_output_arg(vm, args, 1, Zval::arr(info_arr));
         r
     } else {
         emit_getimagesize(vm, &bytes, None, None)
@@ -5312,12 +5319,39 @@ fn getimagesizefromstring(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 /// `ZEND_TRY_ASSIGN_REF`: write through the caller's reference when the
 /// argument is by-ref, otherwise just update the local slot.
-fn write_output_arg(args: &mut [Zval], idx: usize, v: Zval) {
-    if let Some(Zval::Ref(r)) = args.get(idx) {
-        *r.0.val.borrow_mut() = v;
-    } else if let Some(slot) = args.get_mut(idx) {
-        *slot = v;
+fn write_output_arg(vm: &mut Vm, args: &mut [Zval], idx: usize, v: Zval) {
+    let Some(slot) = args.get_mut(idx) else {
+        return;
+    };
+    let p = match slot {
+        Zval::Ref(r) => r.0.val.as_ptr(),
+        slot => slot as *mut Zval,
+    };
+    vm.assign_to_slot(p, v);
+    // zend_try_array_init() releases the old value synchronously, before the
+    // builtin continues to open or inspect the image.
+    vm.run_dtors();
+}
+
+fn try_init_output_array(vm: &mut Vm, args: &mut [Zval], idx: usize, v: Zval) -> bool {
+    let Some(slot) = args.get_mut(idx) else {
+        return false;
+    };
+    let p = match slot {
+        Zval::Ref(r) => r.0.val.as_ptr(),
+        slot => slot as *mut Zval,
+    };
+    // zend_try_array_init() destroys the previous value while the output zval
+    // is NULL. A destructor that reads the same referenced variable observes
+    // null, and a thrown exception prevents the new array from being stored.
+    let old = unsafe { std::mem::replace(&mut *p, Zval::Null) };
+    drop(old);
+    vm.run_dtors();
+    if vm.exception.is_some() {
+        return false;
     }
+    vm.assign_to_slot(p, v);
+    true
 }
 
 /// One byte through the stream: `php_stream_getc` (None at EOF/error).

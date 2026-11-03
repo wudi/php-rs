@@ -1207,16 +1207,7 @@ impl<'e> Compiler<'e> {
                             }
                             _ => false,
                         });
-                    if !ok
-                        || rt.mask
-                            & !(mask::OBJECT
-                                | mask::ITERABLE
-                                | mask::ARRAY
-                                | mask::MIXED
-                                | mask::ANY)
-                            != 0
-                            && !rt.is_mixed()
-                    {
+                    if !ok {
                         return err(
                             format!(
                                 "Generator return type must be a supertype of Generator, {} returned",

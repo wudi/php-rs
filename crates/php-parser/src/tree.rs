@@ -244,6 +244,21 @@ impl<'a> Ctx<'a> {
     }
 }
 
+/// `zend_lex_tstring`: `<?=` is mapped to `T_ECHO` for the grammar, but its
+/// original spelling is not legal when a semi-reserved token is reduced to
+/// an identifier.
+pub(crate) fn invalid_open_echo_identifier(ctx: &Ctx<'_>, n: &PNode) -> Option<(u32, usize)> {
+    if ridx_if(n) == Some(zend_y::R_IDENTIFIER) && ctx.text(n) == b"<?=" {
+        return Some((ctx.line_of(n), ctx.line_byte(n)));
+    }
+    match n {
+        Node::Term { .. } => None,
+        Node::Nonterm { nodes, .. } => nodes
+            .iter()
+            .find_map(|n| invalid_open_echo_identifier(ctx, n)),
+    }
+}
+
 /// Children of a nonterminal (empty for terminals).
 fn children(n: &PNode) -> &[PNode] {
     match n {

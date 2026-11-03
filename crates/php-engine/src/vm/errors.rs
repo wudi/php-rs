@@ -26,7 +26,7 @@ pub mod E {
     pub const RECOVERABLE_ERROR: i64 = 4096;
     pub const DEPRECATED: i64 = 8192;
     pub const USER_DEPRECATED: i64 = 16384;
-    pub const ALL: i64 = 30719 | 2048;
+    pub const ALL: i64 = 30719;
     /// `E_DONT_BAIL`: report the error but let the request carry on. php-src
     /// passes it for an ini handler's failure during module startup
     /// (`zend_register_ini_entries_ex`), which runs before
@@ -324,7 +324,9 @@ impl Vm {
                 Zval::Str(file.clone()),
                 Zval::Long(line as i64),
             ];
+            self.error_handler_call = true;
             let r = self.call_value(&h, args);
+            self.error_handler_call = false;
             self.in_error_handler -= 1;
             if let Some(s) = saved {
                 self.error_handlers.push(s);
@@ -339,22 +341,37 @@ impl Vm {
                 }
             }
         }
-        self.last_error = Some((
-            level,
-            String::from_utf8_lossy(msg).into_owned(),
-            file.clone(),
-            line,
-        ));
-        // EG(last_fatal_error_backtrace): error_get_last() reports it
-        self.last_fatal_trace = if is_fatal && traces {
-            Some(self.debug_backtrace(0, false, false))
-        } else {
-            None
-        };
+        // php_error_cb suppresses a repeated message before replacing
+        // PG(last_error_*). Unless ignore_repeated_source is enabled, both
+        // location fields are part of the repetition key.
+        let display = !self.ini_on(b"ignore_repeated_errors")
+            || self
+                .last_error
+                .as_ref()
+                .is_none_or(|(_, last, last_file, last_line)| {
+                    last.as_bytes() != msg
+                        || (!self.ini_on(b"ignore_repeated_source")
+                            && (*last_line != line || last_file.as_bytes() != file.as_bytes()))
+                });
+        if display {
+            self.last_error = Some((
+                level,
+                String::from_utf8_lossy(msg).into_owned(),
+                file.clone(),
+                line,
+            ));
+            // EG(last_fatal_error_backtrace): error_get_last() reports it
+            self.last_fatal_trace = if is_fatal && traces {
+                Some(self.debug_backtrace(0, false, false))
+            } else {
+                None
+            };
+        }
         let unknown = file.is_empty();
         let file = if unknown { &b"Unknown"[..] } else { &file };
         // php_error_cb logs before it displays
-        if self.ini_on(b"log_errors")
+        if display
+            && self.ini_on(b"log_errors")
             && (self.error_reporting & level != 0 || level & (E::CORE_ERROR | E::CORE_WARNING) != 0)
         {
             let mut m = format!("PHP {}:  ", error_type_str(level)).into_bytes();
@@ -364,7 +381,8 @@ impl Vm {
             m.extend_from_slice(format!(" on line {line}").as_bytes());
             self.log_err(&m);
         }
-        if (self.error_reporting & level != 0 || level & (E::CORE_ERROR | E::CORE_WARNING) != 0)
+        if display
+            && (self.error_reporting & level != 0 || level & (E::CORE_ERROR | E::CORE_WARNING) != 0)
             && self.ini_on(b"display_errors")
         {
             let mut s = Vec::new();
@@ -510,6 +528,20 @@ impl Vm {
             }
         }
         self.exception = Some(ex);
+    }
+
+    /// A parameter error raised from an internal handler belongs to the call
+    /// boundary, before that handler's execute frame exists.
+    pub fn drop_exception_top_trace_frame(&mut self) {
+        let Some(ex) = &self.exception else { return };
+        let mut props = ex.props.borrow_mut();
+        let Some(Zval::Arr(trace)) = props.get_mut(EX_TRACE) else {
+            return;
+        };
+        let trace = Rc::make_mut(trace);
+        if !trace.is_empty() {
+            trace.remove_at(0);
+        }
     }
 
     /// Throw a new instance of a builtin exception class.
@@ -700,14 +732,28 @@ impl Vm {
             } else {
                 self.frame_args_redacted(idx)
             };
-            let call = &self.frames[idx];
-            if call.flags & fflags::FIBER_ENTRY != 0 {
-                if call.flags & fflags::FIBER_UNLINKED != 0 || idx == 0 {
+            let call_flags = self.frames[idx].flags;
+            let next_is_handler = self
+                .frames
+                .get(idx + 1)
+                .is_some_and(|n| n.flags & fflags::ERROR_HANDLER != 0);
+            if call_flags & fflags::FIBER_ENTRY != 0 {
+                if call_flags & fflags::FIBER_UNLINKED != 0 || idx == 0 {
                     break;
                 }
                 idx -= 1;
                 continue;
             }
+            // the builtin that raised the warning is not an execute_data in
+            // Zend (frameless icall), so it is not a trace frame either
+            if call_flags & fflags::INTERNAL != 0 && next_is_handler {
+                if idx == 0 {
+                    break;
+                }
+                idx -= 1;
+                continue;
+            }
+            let call = &self.frames[idx];
             // `-a`'s persistent shell scope is not a caller: Zend runs the
             // shell's eval code with prev_execute_data == NULL
             let prev = match idx.checked_sub(1).map(|i| &self.frames[i]) {
@@ -721,27 +767,58 @@ impl Vm {
             let mut filename: Option<ZStr> = None;
             // after the main script returned (shutdown), it is no longer a caller
             let main_done = self.main_finished;
-            match prev {
-                // `zend_user_exception_handler` runs the handler from a fresh
-                // top-level call frame, so the caller has no file/line
-                _ if call.flags & fflags::EXC_HANDLER != 0 => {}
-                Some(p) if p.is_user() && !(main_done && p.flags & fflags::MAIN != 0) => {
-                    let file = p.oa.as_ref().unwrap().filename.clone();
-                    filename = Some(file.clone());
-                    frame.set(Key::from("file"), Zval::Str(file));
-                    frame.set(Key::from("line"), Zval::Long(p.line() as i64));
+            // walk past the builtin the handler was called from, to the user
+            // op Zend still has as current_execute_data. `call` already
+            // borrows the frame vector, so this uses indexes only.
+            let handler_user = if call_flags & fflags::ERROR_HANDLER != 0 {
+                let mut i = idx;
+                let mut found = None;
+                while i > 0 {
+                    i -= 1;
+                    let internal = self.frames[i].flags & fflags::INTERNAL != 0;
+                    let user = self.frames[i].is_user();
+                    let main = self.frames[i].flags & fflags::MAIN != 0;
+                    if internal {
+                        continue;
+                    }
+                    if user && !(main_done && main) {
+                        let file = self.frames[i].oa.as_ref().unwrap().filename.clone();
+                        let line = self.frames[i].line();
+                        found = Some((file, line));
+                    }
+                    break;
                 }
-                // the trampoline dummy frame reports its synthetic line
-                Some(p) if p.flags & fflags::TRAMPOLINE != 0 => {
-                    let file =
-                        p.oa.as_ref()
-                            .map(|oa| oa.filename.clone())
-                            .unwrap_or_default();
-                    filename = Some(file.clone());
-                    frame.set(Key::from("file"), Zval::Str(file));
-                    frame.set(Key::from("line"), Zval::Long(p.call_line as i64));
+                found
+            } else {
+                None
+            };
+            if let Some((file, line)) = handler_user {
+                filename = Some(file.clone());
+                frame.set(Key::from("file"), Zval::Str(file));
+                frame.set(Key::from("line"), Zval::Long(line as i64));
+            } else {
+                match prev {
+                    // `zend_user_exception_handler` runs the handler from a fresh
+                    // top-level call frame, so the caller has no file/line
+                    _ if call.flags & fflags::EXC_HANDLER != 0 => {}
+                    Some(p) if p.is_user() && !(main_done && p.flags & fflags::MAIN != 0) => {
+                        let file = p.oa.as_ref().unwrap().filename.clone();
+                        filename = Some(file.clone());
+                        frame.set(Key::from("file"), Zval::Str(file));
+                        frame.set(Key::from("line"), Zval::Long(p.line() as i64));
+                    }
+                    // the trampoline dummy frame reports its synthetic line
+                    Some(p) if p.flags & fflags::TRAMPOLINE != 0 => {
+                        let file =
+                            p.oa.as_ref()
+                                .map(|oa| oa.filename.clone())
+                                .unwrap_or_default();
+                        filename = Some(file.clone());
+                        frame.set(Key::from("file"), Zval::Str(file));
+                        frame.set(Key::from("line"), Zval::Long(p.call_line as i64));
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
             let func = &call.func;
             // the trampoline dummy frame only carries the caller file/line
@@ -889,15 +966,33 @@ impl Vm {
         let Some(ce) = self.find_class(b"SensitiveParameterValue") else {
             return a;
         };
-        for (i, p) in func.params.iter().enumerate() {
-            let sensitive = p
-                .attrs
-                .iter()
-                .any(|x| x.name.eq_ignore_ascii_case(b"SensitiveParameter"));
-            if !sensitive {
+        let sensitive_at = |i: usize| {
+            func.params.get(i).is_some_and(|p| {
+                p.attrs
+                    .iter()
+                    .any(|x| x.name.eq_ignore_ascii_case(b"SensitiveParameter"))
+            })
+        };
+        // A sensitive variadic covers every later positional argument and
+        // every extra named argument (`debug_backtrace_get_args`).
+        let variadic_at = func
+            .is_variadic()
+            .then(|| func.params.len().saturating_sub(1))
+            .filter(|&i| sensitive_at(i));
+        let keys: Vec<Key> = a.keys().cloned().collect();
+        for k in keys {
+            let redact = match &k {
+                Key::Int(i) if *i >= 0 => {
+                    let i = *i as usize;
+                    sensitive_at(i) || variadic_at.is_some_and(|v| i >= v)
+                }
+                Key::Str(_) => variadic_at.is_some(),
+                Key::Int(_) => false,
+            };
+            if !redact {
                 continue;
             }
-            let Some(v) = a.get_int(i as i64).map(|v| v.clone()) else {
+            let Some(v) = a.get(&k).cloned() else {
                 continue;
             };
             // the constructor is a no-op stub; set the readonly slot directly
@@ -906,7 +1001,7 @@ impl Vm {
             if let Some(slot) = o.props.borrow_mut().first_mut() {
                 *slot = v;
             }
-            a.set(Key::Int(i as i64), Zval::Obj(o));
+            a.set(k, Zval::Obj(o));
         }
         a
     }
@@ -949,7 +1044,9 @@ impl Vm {
 
     /// The current backtrace formatted like `Exception::getTraceAsString`.
     pub fn backtrace_string(&mut self) -> String {
-        let bt = self.debug_backtrace(0, false, false);
+        // zend_error_cb: a fatal's stack uses EG(exception_ignore_args)
+        let ignore = self.ini_on(b"zend.exception_ignore_args");
+        let bt = self.debug_backtrace(0, false, ignore);
         trace_to_string(self, &bt)
     }
 
@@ -1104,6 +1201,18 @@ impl Vm {
         } else {
             file
         };
+        // `zend_error_va(E_ERROR | E_DONT_BAIL, "Uncaught %S\n  thrown")`
+        // records this text for `error_get_last()`, without the "in file" tail
+        let mut recorded = b"Uncaught ".to_vec();
+        recorded.extend_from_slice(&str_val);
+        recorded.extend_from_slice(b"\n  thrown");
+        self.last_error = Some((
+            severity,
+            String::from_utf8_lossy(&recorded).into_owned(),
+            ZStr::from_slice(&file),
+            line as u32,
+        ));
+        self.last_fatal_trace = None;
         let out = if self.ini_on(b"html_errors") {
             // php_error_cb's E_ERROR branch: "  thrown" is the tail of the
             // message, so the whole message is escaped.

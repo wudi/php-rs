@@ -803,6 +803,12 @@ impl<'a> Scanner<'a> {
             self.pos = e.min(self.buf.len());
             return Tok::Str(self.text(self.start, self.pos));
         }
+        if self.state == St::VarFallback {
+            // `<*>[^] { return 0; }`: a newline has no fallback-state rule,
+            // so an unclosed `${name:-...` ends the scan here.
+            self.pos += 1;
+            return Tok::Eof;
+        }
         // `'` inside a section name has no rule of its own
         self.pos += 1;
         Tok::Char(c)
@@ -900,9 +906,12 @@ impl<'a> Scanner<'a> {
             self.pop_state();
             return Tok::Char(b'}');
         }
+        // `<*>[^] { return 0; }`: a character no ST_VARNAME rule matches is
+        // the end of the scan, not that character. `\t` after `${ ` is
+        // "unexpected end of file", not "unexpected '\t'".
         if !is_label_char(c) {
             self.pos += 1;
-            return Tok::Char(c);
+            return Tok::Eof;
         }
         // the LABEL_CHAR start, then the scanner's own stop set
         let mut e = self.pos + 1;
@@ -1254,9 +1263,11 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
         };
         let mut fallback = None;
+        let mut had_fallback = false;
         match self.peek()? {
             Tok::Fallback => {
                 self.next_tok()?;
+                had_fallback = true;
                 fallback = Some(self.fallback()?);
             }
             _ => {}
@@ -1264,7 +1275,12 @@ impl<'a, 'b> Parser<'a, 'b> {
         match self.next_tok()? {
             Tok::Char(b'}') => {}
             other => {
-                let e = self.err_unexpected(&other, &["TC_FALLBACK", "'}'"]);
+                let expected = if had_fallback {
+                    &["'}'"][..]
+                } else {
+                    &["TC_FALLBACK", "'}'"][..]
+                };
+                let e = self.err_unexpected(&other, expected);
                 return Err(e);
             }
         }

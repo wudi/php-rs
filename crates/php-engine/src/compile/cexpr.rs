@@ -165,7 +165,11 @@ impl<'e> Compiler<'e> {
                     }
                 }
                 let (name, fallback) = self.resolve_const_name(n);
-                CExpr::Const { name, fallback }
+                CExpr::Const {
+                    name,
+                    fallback,
+                    line,
+                }
             }
             ExprKind::Magic(m) => match m {
                 MagicConst::Class => match self.attr_scope.as_ref().or(self.class_ctx.last()) {

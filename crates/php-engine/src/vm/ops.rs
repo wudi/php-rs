@@ -12,6 +12,8 @@ thread_local! {
     static COMPARING: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+const MAX_COMPARISON_DEPTH: usize = 512;
+
 /// Result of `_is_numeric_string_ex`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Num {
@@ -316,6 +318,10 @@ pub fn is_identical(vm: &mut Vm, a: &Zval, b: &Zval) -> bool {
             let id = Rc::as_ptr(x) as usize;
             if COMPARING.with(|c| c.borrow().contains(&id)) {
                 vm.plain_error("Nesting level too deep - recursive dependency?");
+                return false;
+            }
+            if COMPARING.with(|c| c.borrow().len() >= MAX_COMPARISON_DEPTH) {
+                vm.plain_error("Maximum call stack size reached during comparison");
                 return false;
             }
             if x.len() != y.len() {
@@ -1363,6 +1369,10 @@ impl Vm {
             self.plain_error("Nesting level too deep - recursive dependency?");
             return 1;
         }
+        if COMPARING.with(|c| c.borrow().len() >= MAX_COMPARISON_DEPTH) {
+            self.plain_error("Maximum call stack size reached during comparison");
+            return 1;
+        }
         COMPARING.with(|c| c.borrow_mut().push(id));
         let r = self.compare_arrays_impl(x, y);
         COMPARING.with(|c| c.borrow_mut().pop());
@@ -1390,6 +1400,26 @@ impl Vm {
         if !Rc::ptr_eq(a.ce(), b.ce()) {
             return 1;
         }
+        // `Z_PROTECT_RECURSION` on the left object only. A property that
+        // points back at it (`$o->x = $o`) is the same object, so the next
+        // `==` sees the flag instead of recursing forever.
+        if a.flags() & crate::object::oflags::COMPARING != 0 {
+            self.plain_error("Nesting level too deep - recursive dependency?");
+            return 1;
+        }
+        if COMPARING.with(|c| c.borrow().len() >= MAX_COMPARISON_DEPTH) {
+            self.plain_error("Maximum call stack size reached during object comparison");
+            return 1;
+        }
+        a.set_flag(crate::object::oflags::COMPARING);
+        COMPARING.with(|c| c.borrow_mut().push(0));
+        let r = self.compare_objects_props(a, b);
+        COMPARING.with(|c| c.borrow_mut().pop());
+        a.clear_flag(crate::object::oflags::COMPARING);
+        r
+    }
+
+    fn compare_objects_props(&mut self, a: &crate::object::ZObj, b: &crate::object::ZObj) -> i32 {
         let n = a.props.borrow().len();
         for i in 0..n {
             let p1 = a.props.borrow()[i].clone();

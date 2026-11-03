@@ -329,7 +329,18 @@ fn parse_tree(src: &[u8], short_tags: bool) -> Result<ParseTree, ParseError> {
             for (k, v) in &ids {
                 names[*v as usize] = k.as_str();
             }
-            let clause = zend_err::expecting_clause(&stream, &names);
+            let mut clause = zend_err::expecting_clause(&stream, &names);
+            // `namespace NAMEspace\xyz` is scanned as a namespace-relative
+            // name. Bison reports the only valid namespace-declaration
+            // continuation here even though lrpar stops one reduction sooner.
+            if clause.is_empty()
+                && name == "T_NAME_RELATIVE"
+                && text
+                    .get(..10)
+                    .is_some_and(|p| p.eq_ignore_ascii_case(b"namespace\\"))
+            {
+                clause = ", expecting \"{\"".into();
+            }
             let message = format!(
                 "syntax error, unexpected {}{clause}",
                 zend_err::unexpected(&name, text, at_eof)
@@ -547,7 +558,16 @@ pub fn parse(src: &[u8]) -> Result<php_ast::Program, ParseError> {
 /// Like [`parse`], with the `short_open_tag` setting chosen by the caller.
 pub fn parse_with(src: &[u8], short_tags: bool) -> Result<php_ast::Program, ParseError> {
     let p = parse_tree(src, short_tags)?;
-    Ok(tree::program(&tree::Ctx::new(src), &p.tree))
+    let ctx = tree::Ctx::new(src);
+    if let Some((line, offset)) = tree::invalid_open_echo_identifier(&ctx, &p.tree) {
+        return Err(ParseError {
+            line,
+            message: r#"Cannot use "<?=" as an identifier"#.to_string(),
+            offset,
+            scanner: false,
+        });
+    }
+    Ok(tree::program(&ctx, &p.tree))
 }
 
 #[cfg(test)]

@@ -297,7 +297,7 @@ fn register_shutdown_function(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         Some(v) => std::mem::take(v),
         None => Zval::Null,
     };
-    if !vm.is_callable(&cb, None) {
+    if !vm.is_callable_ex(&cb, None, true) {
         vm.type_error(format!(
             "register_shutdown_function(): Argument #1 ($callback) must be a valid callback, {}",
             match &cb {
@@ -310,8 +310,18 @@ fn register_shutdown_function(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         ));
         return Zval::Null;
     }
+    // "F" caches the FCC while this frame is active. Besides resolving
+    // self/parent/static, this preserves the current object for a callable
+    // such as "Test::method" after its registering frame has gone away.
+    let fi = vm.caller_frame_idx();
+    let Some(call) = vm.callable_to_call(fi, &cb, false) else {
+        return Zval::Null;
+    };
+    if vm.exception.is_some() {
+        return Zval::Null;
+    }
     let rest: Vec<Zval> = a[1..].to_vec();
-    vm.shutdown_functions.push((cb, rest));
+    vm.shutdown_functions.push((call, rest));
     Zval::Null
 }
 
@@ -626,6 +636,7 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
     // SG(request_info).argc, so only the query-string path depends on it
     ("register_argc_argv", "0"),
     ("ignore_repeated_errors", "0"),
+    ("ignore_repeated_source", "0"),
     ("track_errors", "0"),
     ("xmlrpc_errors", "0"),
     ("docref_root", ""),
@@ -953,6 +964,11 @@ pub fn parse_quantity(v: &[u8]) -> (i64, Option<String>) {
             "Invalid quantity \"{}\": no valid leading digits, interpreting as \"0\" for backwards compatibility",
         )
     };
+    let no_prefix_digits = || {
+        invalid(
+            "Invalid quantity \"{}\": no digits after base prefix, interpreting as \"0\" for backwards compatibility",
+        )
+    };
     let mut i = 0;
     let neg = match s[0] {
         b'+' => {
@@ -991,7 +1007,7 @@ pub fn parse_quantity(v: &[u8]) -> (i64, Option<String>) {
         if base != 10 {
             i += 2;
             if i >= s.len() || !(s[i] as char).is_digit(base) {
-                return (0, no_digits());
+                return (0, no_prefix_digits());
             }
         }
     }
@@ -1284,6 +1300,15 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
     // ext/intl's OnUpdateStringUnempty refuses an empty default locale
     if n.starts_with(b"intl.")
         && !crate::builtins::intl::common::ini_handler(vm, &n, vs.as_bytes(), startup)
+    {
+        return Zval::Bool(false);
+    }
+    // OnUpdateStrNotEmpty (main.c): an empty arg separator is refused and the
+    // previous value stays
+    if matches!(
+        n.as_slice(),
+        b"arg_separator.output" | b"arg_separator.input"
+    ) && vs.is_empty()
     {
         return Zval::Bool(false);
     }

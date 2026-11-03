@@ -19,6 +19,9 @@ use crate::zval::{ZRef, ZStr, Zval};
 pub enum FetchMode {
     W,
     Rw,
+    /// `FETCH_DIM_RW` with `ZEND_FETCH_DIM_INCDEC`: a string container is
+    /// "Cannot increment/decrement string offsets", not an array error.
+    IncDec,
     /// `BP_VAR_R` read made on behalf of a compound write (Zend's overloaded
     /// incdec/assign-op helpers): unknown keys and magic properties are read
     /// silently, there is no "Indirect modification" notice.
@@ -41,6 +44,9 @@ pub(crate) enum Keep {
     Obj(HeldObj),
     Cell(Rc<RefCell<Zval>>),
     Boxed(Box<Zval>),
+    /// An array whose element is addressed by a raw slot pointer. Error
+    /// handlers may replace the owner variable while that pointer is live.
+    Array(Rc<ZArray>),
     /// the slot just resolved belongs to this declared property: a following
     /// `[]` write must check whether the type allows an array
     /// (`zend_handle_fetch_obj_flags`' FETCH_DIM_WRITE)
@@ -120,13 +126,20 @@ pub(crate) unsafe fn follow(p: *mut Zval, keep: &mut Vec<Keep>) -> *mut Zval {
 impl Vm {
     /// Resolve the frame's pending write path.
     pub(crate) fn resolve_path(&mut self, fi: usize, mode: FetchMode) -> WLoc {
+        self.resolve_path_in(fi, mode, false)
+    }
+
+    /// `container_is_object` is set when this path is the object of
+    /// ASSIGN_OBJ / UNSET_OBJ, so its last dim is `ZEND_FETCH_DIM_OBJ`.
+    fn resolve_path_in(&mut self, fi: usize, mode: FetchMode, container_is_object: bool) -> WLoc {
         let path = std::mem::take(&mut self.frames[fi].path);
         let mut keep: Vec<Keep> = Vec::new();
         let mut loc = match path.base {
             PathBase::None => return WLoc::err(),
             PathBase::Slot(i) => {
                 let undef = self.frames[fi].slots[i as usize].is_undef();
-                if mode == FetchMode::Unset && undef {
+                // `_get_zval_ptr_cv`: a plain write is silent; R/RW/UNSET warn
+                if undef && !matches!(mode, FetchMode::W | FetchMode::Ref | FetchMode::RefAssign) {
                     let nvars = self.frames[fi]
                         .oa
                         .as_ref()
@@ -134,6 +147,9 @@ impl Vm {
                         .unwrap_or(0);
                     if (i as usize) < nvars {
                         self.undefined_cv(fi, i);
+                        if self.exception.is_some() {
+                            return WLoc::err();
+                        }
                     }
                 }
                 let p: *mut Zval = &mut self.frames[fi].slots[i as usize];
@@ -165,6 +181,16 @@ impl Vm {
                 }
             },
             PathBase::Static(cell, info) => {
+                let v = cell.borrow().clone().deref();
+                let scope = self.scope_of(fi);
+                if self.static_indirect_forbidden(
+                    &info,
+                    scope.as_ref(),
+                    &v,
+                    mode == FetchMode::Unset,
+                ) {
+                    return WLoc::err();
+                }
                 let p = cell.as_ptr();
                 keep.push(Keep::Cell(cell));
                 if info.ty.is_some() {
@@ -178,16 +204,40 @@ impl Vm {
                     return WLoc::err();
                 }
                 let p: *mut Zval = self.var_slot(fi, &name);
+                if unsafe { (*p).is_undef() }
+                    && !matches!(mode, FetchMode::W | FetchMode::Ref | FetchMode::RefAssign)
+                {
+                    self.warn(format!("Undefined variable ${}", name.to_string_lossy()));
+                    if self.exception.is_some() {
+                        return WLoc::err();
+                    }
+                }
                 Loc::Ptr(unsafe { follow(p, &mut keep) })
             }
             PathBase::Global(name) => {
                 let p: *mut Zval = self.var_slot(0, &name);
+                if unsafe { (*p).is_undef() } && matches!(mode, FetchMode::Rw | FetchMode::IncDec) {
+                    self.warn(format!(
+                        "Undefined global variable ${}",
+                        name.to_string_lossy()
+                    ));
+                    if self.exception.is_some() {
+                        return WLoc::err();
+                    }
+                    unsafe { *p = Zval::Null };
+                }
                 Loc::Ptr(unsafe { follow(p, &mut keep) })
             }
         };
-        let n = path.segs.len();
-        for (i, seg) in path.segs.into_iter().enumerate() {
+        let segs = path.segs;
+        let n = segs.len();
+        // `ZEND_FETCH_DIM_OBJ`: a dim whose result is fetched as a property
+        let next_is_obj: Vec<bool> = (0..n)
+            .map(|i| matches!(segs.get(i + 1), Some(Seg::Obj(_))))
+            .collect();
+        for (i, seg) in segs.into_iter().enumerate() {
             let last = i + 1 == n;
+            let as_object = next_is_obj[i] || (last && container_is_object);
             // Zend frees an IS_VAR temporary as soon as the next fetch consumed
             // it (FREE_OP1), not at the end of the whole chain. The difference
             // is visible in SimpleXML's object handles: a view kept alive until
@@ -197,13 +247,13 @@ impl Vm {
             let was_temp = matches!(loc, Loc::Temp(_));
             let mark = keep.len();
             loc = match seg {
-                Seg::Dim(k) => self.step_dim(loc, k, mode, &mut keep, last),
+                Seg::Dim(k) => self.step_dim(loc, k, mode, &mut keep, last, as_object),
                 Seg::DimCv(i) => {
                     let k = self.rd(fi, Operand::Cv(i));
                     if self.exception.is_some() {
                         Loc::Err
                     } else {
-                        self.step_dim(loc, Some(k), mode, &mut keep, last)
+                        self.step_dim(loc, Some(k), mode, &mut keep, last, as_object)
                     }
                 }
                 Seg::Obj(name) => self.step_obj(fi, loc, name, mode, &mut keep),
@@ -217,6 +267,15 @@ impl Vm {
             }
         }
         WLoc { loc, keep }
+    }
+
+    /// `zend_wrong_string_offset_error`: `ZEND_FETCH_DIM_OBJ` vs `ZEND_FETCH_DIM_DIM`.
+    fn string_offset_container_error(&mut self, as_object: bool) {
+        self.plain_error(if as_object {
+            "Cannot use string offset as an object"
+        } else {
+            "Cannot use string offset as an array"
+        });
     }
 
     /// `zend_check_string_offset` for `BP_VAR_UNSET`. `true` means the key is a
@@ -258,6 +317,7 @@ impl Vm {
         mode: FetchMode,
         keep: &mut Vec<Keep>,
         _last: bool,
+        as_object: bool,
     ) -> Loc {
         let p = match loc {
             Loc::Ptr(p) => p,
@@ -350,7 +410,15 @@ impl Vm {
                 let a = Rc::make_mut(a);
                 match key {
                     None => match a.push(Zval::Null) {
-                        Some(slot) => Loc::Ptr(slot as *mut Zval),
+                        Some(slot) => {
+                            let slot = slot as *mut Zval;
+                            let owner = match unsafe { &*p } {
+                                Zval::Arr(a) => a.clone(),
+                                _ => return Loc::Err,
+                            };
+                            keep.push(Keep::Array(owner));
+                            Loc::Ptr(slot)
+                        }
                         None => {
                             self.plain_error("Cannot add element to the array as the next element is already occupied");
                             Loc::Err
@@ -359,17 +427,40 @@ impl Vm {
                     Some(k) => {
                         if let Some(pos) = a.find_pos(&k) {
                             let slot: *mut Zval = a.entry_at_pos_mut(pos);
+                            let owner = match unsafe { &*p } {
+                                Zval::Arr(a) => a.clone(),
+                                _ => return Loc::Err,
+                            };
+                            keep.push(Keep::Array(owner));
                             return Loc::Ptr(unsafe { follow(slot, keep) });
                         }
                         match mode {
                             FetchMode::Unset => Loc::Stop,
-                            FetchMode::Rw => {
+                            FetchMode::Rw | FetchMode::IncDec => {
+                                // same guard as `zend_undefined_index_write`
+                                let guard = match unsafe { &*p } {
+                                    Zval::Arr(a) => a.clone(),
+                                    _ => return Loc::Err,
+                                };
                                 self.undefined_key(&k);
+                                if self.exception.is_some() {
+                                    return Loc::Err;
+                                }
                                 let z = unsafe { &mut *p };
                                 let Zval::Arr(a) = z else { return Loc::Err };
+                                if !Rc::ptr_eq(&guard, a) {
+                                    return Loc::Err;
+                                }
+                                drop(guard);
                                 let a = Rc::make_mut(a);
                                 let (pos, _) = a.lookup_or_insert(k, Zval::Null);
-                                Loc::Ptr(a.entry_at_pos_mut(pos))
+                                let slot = a.entry_at_pos_mut(pos) as *mut Zval;
+                                let owner = match unsafe { &*p } {
+                                    Zval::Arr(a) => a.clone(),
+                                    _ => return Loc::Err,
+                                };
+                                keep.push(Keep::Array(owner));
+                                Loc::Ptr(slot)
                             }
                             FetchMode::W
                             | FetchMode::RwQuiet
@@ -379,7 +470,13 @@ impl Vm {
                                     self.undefined_key(&k);
                                 }
                                 let (pos, _) = a.lookup_or_insert(k, Zval::Null);
-                                Loc::Ptr(a.entry_at_pos_mut(pos))
+                                let slot = a.entry_at_pos_mut(pos) as *mut Zval;
+                                let owner = match unsafe { &*p } {
+                                    Zval::Arr(a) => a.clone(),
+                                    _ => return Loc::Err,
+                                };
+                                keep.push(Keep::Array(owner));
+                                Loc::Ptr(slot)
                             }
                         }
                     }
@@ -398,7 +495,7 @@ impl Vm {
                     // a nested fetch, so the error is about using the offset
                     // as an array.
                     if self.unset_string_key_continues(k.as_ref()) {
-                        self.plain_error("Cannot use string offset as an array");
+                        self.string_offset_container_error(as_object);
                     }
                     return Loc::Err;
                 }
@@ -417,8 +514,10 @@ impl Vm {
                 // slot to extend, and any other offset is not an array
                 if k.is_none() {
                     self.plain_error("[] operator not supported for strings");
+                } else if mode == FetchMode::IncDec {
+                    self.plain_error("Cannot increment/decrement string offsets");
                 } else {
-                    self.plain_error("Cannot use string offset as an array");
+                    self.string_offset_container_error(as_object);
                 }
                 Loc::Err
             }
@@ -471,12 +570,14 @@ impl Vm {
         };
         match v {
             Zval::Obj(o) => {
-                keep.push(Keep::obj(o.clone()));
                 // `zend_fetch_dimension_address` on a hooked property: a
                 // read-only fetch only produces a temporary that has no
-                // lasting effect, everything else goes to read_property
+                // lasting effect, everything else goes to read_property.
+                // The keep clone waits until after the fetch: a deprecation
+                // handler must be able to drop the last user reference.
                 let read_only = matches!(mode, FetchMode::RwQuiet);
                 let r = self.property_location(fi, &o, &name, mode, keep);
+                keep.push(Keep::obj(o.clone()));
                 let out = if read_only {
                     match r {
                         Loc::Stop | Loc::Err => r,
@@ -586,7 +687,7 @@ impl Vm {
         match o {
             Operand::Unused => self.this_or_error(fi).map(Zval::Obj),
             Operand::Path => {
-                let w = self.resolve_path(fi, mode);
+                let w = self.resolve_path_in(fi, mode, true);
                 match w.loc {
                     Loc::Ptr(p) => Some(unsafe { (*p).deref() }),
                     Loc::Temp(v) => Some(v.deref()),
@@ -793,7 +894,12 @@ impl Vm {
                             }
                             self.assign_to_slot(p, src.clone());
                         }
-                        _ => return,
+                        Loc::Err => return,
+                        // the fetch was not a real slot (`zend_execute.c:3678`)
+                        _ => {
+                            self.plain_error("Cannot assign by reference to overloaded object");
+                            return;
+                        }
                     }
                 }
                 _ => {}
@@ -854,6 +960,8 @@ impl Vm {
                             );
                             return;
                         }
+                        self.plain_error("Cannot assign by reference to overloaded object");
+                        return;
                     }
                 }
             }
@@ -910,6 +1018,16 @@ impl Vm {
                         }
                     }
                     PathBase::Static(cell, info) => {
+                        let v = cell.borrow().clone().deref();
+                        let scope = self.scope_of(fi);
+                        if self.static_indirect_forbidden(
+                            &info,
+                            scope.as_ref(),
+                            &v,
+                            mode == FetchMode::Unset,
+                        ) {
+                            return WLoc::err();
+                        }
                         let p = cell.as_ptr();
                         // `zend_fetch_reference`: the ref keeps the typed
                         // property as a source so writes are checked
@@ -927,7 +1045,10 @@ impl Vm {
             }
             Some(seg) => {
                 self.frames[fi].path = path;
-                let mut w = self.resolve_path(fi, FetchMode::W);
+                // the popped segment is the write; a property means the
+                // prefix was fetched as an object (`ZEND_FETCH_DIM_OBJ`)
+                let as_obj = matches!(seg, Seg::Obj(_));
+                let mut w = self.resolve_path_in(fi, FetchMode::W, as_obj);
                 let loc = std::mem::replace(&mut w.loc, Loc::Stop);
                 let loc = match seg {
                     Seg::Dim(k) => self.step_dim_noref(loc, k, &mut w.keep),
@@ -964,7 +1085,21 @@ impl Vm {
     fn step_dim_noref(&mut self, loc: Loc, k: Option<Zval>, keep: &mut Vec<Keep>) -> Loc {
         let p = match loc {
             Loc::Ptr(p) => p,
+            // a magic `__get` yields a temporary (often a reference to the
+            // real array). The dimension is taken on that value, not on the
+            // temporary as a whole (`$retval =& $this->settings[$property]`).
+            Loc::Temp(v) => {
+                let mut b = Box::new(v);
+                let p: *mut Zval = &mut *b;
+                keep.push(Keep::Boxed(b));
+                p
+            }
             other => return other,
+        };
+        let p = if matches!(unsafe { &*p }, Zval::Ref(_)) {
+            unsafe { follow(p, keep) }
+        } else {
+            p
         };
         let z = unsafe { &mut *p };
         if z.is_null() {
@@ -1057,8 +1192,11 @@ impl Vm {
         };
         match v {
             Zval::Obj(o) => {
-                keep.push(Keep::obj(o.clone()));
+                // Hold the extra keep until the fetch returns. A deprecation
+                // handler has to be able to drop the last user reference
+                // (`dynamic_prop_deprecation_002`).
                 let (loc, info) = self.property_slot_for_ref(fi, &o, &name, mode, keep);
+                keep.push(Keep::obj(o.clone()));
                 if mode == FetchMode::RefAssign || mode == FetchMode::Ref {
                     self.ref_prop.clone_from(&info);
                 }
@@ -1312,6 +1450,25 @@ impl Vm {
                 FetchMode::W
             },
         );
+        // FETCH_DIM_WRITE promotes false before OP2 is read. Its deprecation
+        // handler may replace the owner, in which case the outer write is
+        // abandoned and the offset expression is never evaluated.
+        if let Loc::Ptr(p) = &w.loc
+            && matches!(unsafe { &**p }, Zval::Bool(false))
+        {
+            self.deprecated("Automatic conversion of false to array is deprecated");
+            if self.exception.is_some() {
+                return;
+            }
+            let owner_released = w.keep.iter().rev().find_map(|k| match k {
+                Keep::Array(a) => Some(Rc::strong_count(a) == 1),
+                _ => None,
+            }) == Some(true);
+            if owner_released || !matches!(unsafe { &**p }, Zval::Bool(false)) {
+                return;
+            }
+            unsafe { **p = Zval::new_arr() };
+        }
         // A string container is captured before the offset is read.
         // `zend_assign_to_string_offset` addrefs the string, then the
         // undefined-offset warning may replace the variable; a refcount of
@@ -1620,9 +1777,23 @@ impl Vm {
                     Some(k) => match a.find_pos(&k) {
                         Some(pos) => unsafe { follow(a.entry_at_pos_mut(pos), &mut keep) },
                         None => {
+                            // `zend_undefined_index_write` holds the array
+                            // across the warning. A handler that writes it
+                            // separates, and the compound assign is abandoned.
+                            let guard = match unsafe { &*p } {
+                                Zval::Arr(a) => a.clone(),
+                                _ => return None,
+                            };
                             self.undefined_key(&k);
+                            if self.exception.is_some() {
+                                return None;
+                            }
                             let z = unsafe { &mut *p };
                             let Zval::Arr(a) = z else { return None };
+                            if !Rc::ptr_eq(&guard, a) {
+                                return None;
+                            }
+                            drop(guard);
                             let a = Rc::make_mut(a);
                             let (pos, _) = a.lookup_or_insert(k, Zval::Null);
                             a.entry_at_pos_mut(pos)
@@ -1665,12 +1836,17 @@ impl Vm {
         let compound = op.code == Opcode::AssignObjOp;
         // promoted ctor params use ext=1 for by-ref assignment
         let by_ref = !compound && op.ext == 1;
-        let n = self.rd(fi, op.op2);
+        // `ZEND_ASSIGN_OBJ` reads OP_DATA before OP2, so `$this->$p = $v`
+        // warns about `$v` before `$p`
         let v = if by_ref {
             self.rd_raw(fi, data)
         } else {
             self.rd(fi, data)
         };
+        if self.exception.is_some() {
+            return;
+        }
+        let n = self.rd(fi, op.op2);
         let c_mode = if compound {
             FetchMode::Rw
         } else {
@@ -1740,6 +1916,21 @@ impl Vm {
         let Some((cell, info)) = self.static_prop_cell(fi, op.op1, op.op2, cext, false) else {
             return;
         };
+        let scope = self.scope_of(fi);
+        if info.flags & crate::func::acc::PPP_SET_MASK != 0
+            && !Self::has_set_access(&info, scope.as_ref())
+            && (compound || info.ty.is_some())
+        {
+            // compound ops are "indirectly modify"; a typed plain assign is
+            // `zend_assign_to_typed_prop`'s "modify"
+            let operation = if compound {
+                "indirectly modify"
+            } else {
+                "modify"
+            };
+            self.asymmetric_visibility_error(&info, operation, scope.as_ref());
+            return;
+        }
         let cell_ptr = cell.as_ptr();
         // a reference stored in the static slot keeps its type sources, so the
         // assignment must go through `zend_assign_to_variable_ex` on the slot
@@ -1832,7 +2023,7 @@ impl Vm {
                 return;
             }
             Operand::Path => {
-                let w = self.resolve_path(fi, FetchMode::Rw);
+                let w = self.resolve_path(fi, FetchMode::IncDec);
                 keep = w.keep;
                 match w.loc {
                     Loc::Ptr(p) => p,
@@ -1889,18 +2080,17 @@ impl Vm {
             _ => return,
         };
         let mut seg_keep = Vec::new();
-        let loc = self.step_dim(Loc::Ptr(p), key, FetchMode::Rw, &mut seg_keep, true);
+        let loc = self.step_dim(
+            Loc::Ptr(p),
+            key,
+            FetchMode::IncDec,
+            &mut seg_keep,
+            true,
+            false,
+        );
         let (slot, temp) = match loc {
             Loc::Ptr(s) => (s, None),
             Loc::Temp(t) => {
-                if !matches!(t, Zval::Obj(_)) {
-                    if let Zval::Obj(o) = unsafe { &*p } {
-                        let cn = o.class_name().c_str();
-                        self.notice(format!(
-                            "Indirect modification of overloaded element of {cn} has no effect"
-                        ));
-                    }
-                }
                 let mut b = Box::new(t);
                 let s: *mut Zval = &mut *b;
                 (s, Some(b))
@@ -1981,6 +2171,13 @@ impl Vm {
         else {
             return;
         };
+        let scope = self.scope_of(fi);
+        if info.flags & crate::func::acc::PPP_SET_MASK != 0
+            && !Self::has_set_access(&info, scope.as_ref())
+        {
+            self.asymmetric_visibility_error(&info, "indirectly modify", scope.as_ref());
+            return;
+        }
         let mut keep = vec![Keep::Cell(cell.clone())];
         let p = unsafe { follow(cell.as_ptr(), &mut keep) };
         let old = unsafe { (*p).clone() };
@@ -2078,7 +2275,7 @@ impl Vm {
                 None => return,
             },
             Operand::Path => {
-                let w = self.resolve_path(fi, FetchMode::Unset);
+                let w = self.resolve_path_in(fi, FetchMode::Unset, true);
                 match w.loc {
                     Loc::Ptr(p) => unsafe { (*p).deref() },
                     Loc::Temp(v) => v,

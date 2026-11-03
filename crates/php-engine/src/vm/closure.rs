@@ -418,7 +418,12 @@ impl Vm {
         }
         if op.ext & STATIC_ASSIGN_INIT != 0 {
             let v = self.rd(fi, op.op2);
-            st.borrow_mut()[idx] = v;
+            // A recursive initializer may have initialized the same static
+            // while this frame was evaluating its expression. The first
+            // completed initialization wins.
+            if st.borrow()[idx].is_undef() {
+                st.borrow_mut()[idx] = v;
+            }
             self.bind_static_slot(fi, cv, st, idx, op.ext);
             return;
         }

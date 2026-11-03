@@ -369,6 +369,21 @@ impl Vm {
         match self.verify_type(v.clone(), t, &ctx) {
             Ok(v) => Some(v),
             Err(v) => {
+                // Callable validation may itself invoke a deprecation handler
+                // that throws. ZPP still raises its callback TypeError and
+                // chains that exception, but has no diagnostic reason left.
+                if internal
+                    && t.mask & crate::types::mask::CALLABLE != 0
+                    && self.exception.is_some()
+                {
+                    let what = if t.allows_null() {
+                        "must be a valid callback or null"
+                    } else {
+                        "must be a valid callback"
+                    };
+                    self.arg_type_error(argno, &format!("{what}, (null)"));
+                    return None;
+                }
                 if self.exception.is_none() {
                     // callable params report Zend's fcall-init diagnostics
                     if internal && t.mask & crate::types::mask::CALLABLE != 0 {

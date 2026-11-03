@@ -139,7 +139,7 @@ pub fn make_builtin_func(vm: &mut Vm, lcname: &[u8], handler: BuiltinFn) -> Rc<F
             Ok(prog) => {
                 let env = crate::vm::StubEnv;
                 let _ = &vm;
-                match crate::compile::compile(&env, &prog, b"", &code, false) {
+                match crate::compile::compile(&env, &prog, b"", &code, false, true) {
                     Ok((cf, _)) => {
                         let f = cf
                             .functions

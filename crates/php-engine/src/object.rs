@@ -35,6 +35,8 @@ pub mod oflags {
     /// `HASH_FLAG_HAS_EMPTY_IND`: an unset declared slot no longer counts.
     /// Set only after the old value's destructor returns.
     pub const PROPS_EMPTY_IND: u32 = 1 << 11;
+    /// `GC_PROTECT_RECURSION` while `==` walks this object's properties
+    pub const COMPARING: u32 = 1 << 12;
 }
 
 /// Slot flag: readonly property initialized at least once.
@@ -141,7 +143,7 @@ impl Drop for ZObj {
         if Rc::strong_count(&self.0) == 1
             && self.0.flags.get() & oflags::DESTRUCTOR_CALLED == 0
             && (self.0.ce.magic.dtor.is_some() || self.0.flags.get() & oflags::NATIVE_DTOR != 0)
-            && !NO_DTORS.with(|n| n.get())
+            && !NO_DTORS.try_with(|n| n.get()).unwrap_or(true)
             // zend_objects_destroy_object: a lazy object has no destructor of
             // its own; a proxy's real instance runs its own when released
             && self.0.flags.get() & (oflags::LAZY_UNINIT | oflags::LAZY_PROXY) == 0
@@ -150,8 +152,9 @@ impl Drop for ZObj {
                 .flags
                 .set(self.0.flags.get() | oflags::DESTRUCTOR_CALLED);
             let rc = self.0.clone();
-            DTOR_QUEUE.with(|q| q.borrow_mut().push(rc));
-            request_safepoint();
+            if DTOR_QUEUE.try_with(|q| q.borrow_mut().push(rc)).is_ok() {
+                let _ = DTOR_PENDING.try_with(|p| p.set(true));
+            }
         } else if Rc::strong_count(&self.0) > 1 {
             crate::vm::gc::possible_root(&self.0);
         }
@@ -163,12 +166,14 @@ impl Drop for ZObject {
         // `zend_object_std_dtor` first calls zend_weakrefs_notify: the entry a
         // WeakMap holds for this object dies here, releasing its value (whose
         // destructor therefore runs now, not at the next map operation)
-        let queued = DTOR_QUEUE.with(|q| q.borrow().len());
+        // class statics outlive the request and are dropped with the class
+        // registry; the destructor queue may already be gone by then
+        let queued = DTOR_QUEUE.try_with(|q| q.borrow().len()).unwrap_or(0);
         crate::builtins::classobj::notify_freed(self);
         // a value with a destructor is only queued here; its handle is
         // released when that destructor finishes. Pushing ours first would
         // make the next allocation reuse the value's handle.
-        let defer_handle = DTOR_QUEUE.with(|q| q.borrow().len()) > queued;
+        let defer_handle = DTOR_QUEUE.try_with(|q| q.borrow().len()).unwrap_or(0) > queued;
         // `zend_object_std_dtor` -> zend_lazy_object_del_info: the handle is
         // about to be reused, so its lazy state must not linger
         crate::builtins::lazy::del_handle(self.handle);
@@ -218,7 +223,7 @@ impl Drop for ZObject {
                     *slot = None;
                 }
                 if defer_handle {
-                    DEFERRED_HANDLES.with(|d| d.borrow_mut().push(h));
+                    let _ = DEFERRED_HANDLES.try_with(|d| d.borrow_mut().push(h));
                 } else if !no_reuse() {
                     s.free.push(h);
                 }

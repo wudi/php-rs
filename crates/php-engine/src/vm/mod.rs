@@ -64,6 +64,9 @@ pub mod fflags {
     pub const DYNAMIC: u32 = 1 << 14;
     /// `set_exception_handler` call: a top-level frame with no caller location
     pub const EXC_HANDLER: u32 = 1 << 15;
+    /// user error handler: its caller is the user op that raised the warning,
+    /// not the builtin frame Zend never pushes for a frameless icall
+    pub const ERROR_HANDLER: u32 = 1 << 18;
     /// `-a`'s persistent shell scope: the snippet frames' caller
     /// (`readline_cli.c:readline_shell_run`'s NULL scope)
     pub const SHELL: u32 = 1 << 16;
@@ -411,6 +414,8 @@ pub struct Vm {
     pub in_error_handler: u32,
     /// the next user call is `set_exception_handler`'s (a top-level frame)
     pub exc_handler_call: bool,
+    /// the next call is the user error handler (`zend_error`'s `call_user_function`)
+    pub error_handler_call: bool,
     /// `EG(exception_string_param_max_len)`: trace arguments truncate here
     pub exception_param_max_len: i64,
     pub included: HashSet<ZStr>,
@@ -428,7 +433,7 @@ pub struct Vm {
     /// `script_filename` in sapi/cli: what `SCRIPT_FILENAME`/`PATH_TRANSLATED`
     /// report. `None` means `$argv[0]`; `php -r` passes an empty string.
     pub script_filename: Option<ZStr>,
-    pub shutdown_functions: Vec<(Zval, Vec<Zval>)>,
+    pub shutdown_functions: Vec<(Call, Vec<Zval>)>,
     /// `BG(user_tick_functions)`: (callback, bound args, `calling`)
     pub tick_functions: Vec<(Zval, Vec<Zval>, bool)>,
     /// `EG(ticks_count)`
@@ -604,6 +609,7 @@ impl Vm {
             exception_handlers: Vec::new(),
             in_error_handler: 0,
             exc_handler_call: false,
+            error_handler_call: false,
             exception_param_max_len: 15,
             included: HashSet::new(),
             included_order: Vec::new(),
@@ -769,10 +775,17 @@ impl Vm {
             return None;
         }
         self.autoloading.insert(lc.clone());
+        // `zend_lookup_class_ex` clears the const-expression location for the
+        // duration of the autoload, so errors inside the loader report the
+        // loader's file and line
+        let saved_loc = self.const_expr_loc.take();
         // `spl_perform_autoload` walks the live list: a loader may register or
         // unregister another one while it runs.
         let mut i = 0;
-        while let Some(l) = self.autoloaders.get(i).cloned() {
+        let found = loop {
+            let Some(l) = self.autoloaders.get(i).cloned() else {
+                break None;
+            };
             i += 1;
             self.call_autoloader(&l, name);
             if self.exception.is_some() {
@@ -780,13 +793,17 @@ impl Vm {
                 // even if that loader went on to declare the class: the fetch
                 // fails with the loader's exception still pending
                 self.autoloading.remove(&lc);
-                return None;
+                break None;
             }
             if let Some(c) = self.classes.get(&lc) {
                 let c = c.clone();
                 self.autoloading.remove(&lc);
-                return Some(c);
+                break Some(c);
             }
+        };
+        self.const_expr_loc = saved_loc;
+        if found.is_some() || self.exception.is_some() {
+            return found;
         }
         self.autoloading.remove(&lc);
         self.classes.get(&lc).cloned()
@@ -1821,32 +1838,34 @@ impl Vm {
         let mut out = String::new();
         let env = Env { vm: self };
         match php_parser::parse(&src) {
-            Ok(prog) => match crate::compile::compile(&env, &prog, path.as_bytes(), &src, false) {
-                Ok((cf, _)) => {
-                    crate::opcode::dump(&cf.main, "main", &mut out);
-                    for f in &cf.functions {
-                        if let Some(o) = f.op_array() {
-                            crate::opcode::dump(o, &f.name.to_string_lossy(), &mut out);
+            Ok(prog) => {
+                match crate::compile::compile(&env, &prog, path.as_bytes(), &src, false, true) {
+                    Ok((cf, _)) => {
+                        crate::opcode::dump(&cf.main, "main", &mut out);
+                        for f in &cf.functions {
+                            if let Some(o) = f.op_array() {
+                                crate::opcode::dump(o, &f.name.to_string_lossy(), &mut out);
+                            }
                         }
-                    }
-                    for c in &cf.classes {
-                        for m in &c.methods {
-                            if let Some(o) = m.op_array() {
-                                crate::opcode::dump(
-                                    o,
-                                    &format!(
-                                        "{}::{}",
-                                        c.name.to_string_lossy(),
-                                        m.name.to_string_lossy()
-                                    ),
-                                    &mut out,
-                                );
+                        for c in &cf.classes {
+                            for m in &c.methods {
+                                if let Some(o) = m.op_array() {
+                                    crate::opcode::dump(
+                                        o,
+                                        &format!(
+                                            "{}::{}",
+                                            c.name.to_string_lossy(),
+                                            m.name.to_string_lossy()
+                                        ),
+                                        &mut out,
+                                    );
+                                }
                             }
                         }
                     }
+                    Err(e) => out.push_str(&format!("compile error: {} line {}\n", e.msg, e.line)),
                 }
-                Err(e) => out.push_str(&format!("compile error: {} line {}\n", e.msg, e.line)),
-            },
+            }
             Err(e) => out.push_str(&format!("parse error: {} line {}\n", e.message, e.line)),
         }
         out
@@ -1922,16 +1941,18 @@ impl Vm {
     pub fn run_shutdown_functions(&mut self) {
         let mut i = 0;
         while i < self.shutdown_functions.len() {
-            let (cb, args) = self.shutdown_functions[i].clone();
+            let (call, args) = self.shutdown_functions[i].clone();
             self.exiting = false;
-            let _ = self.call_value(&cb, args);
+            let _ = self.invoke_call(call, args);
             if self.exception.is_some() && !self.exiting {
                 self.uncaught_exception();
                 // E_ERROR bails out of `zend_hash_apply`, so the remaining
                 // shutdown functions are skipped (basic_functions.c:1650)
                 return;
             }
-            if self.bailout {
+            // exit() bails out of the shutdown-function list
+            // (`php_call_shutdown_functions`'s zend_try); destructors still run
+            if self.bailout || self.exiting {
                 return;
             }
             self.exiting = false;

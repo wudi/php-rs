@@ -361,10 +361,6 @@ impl Vm {
         .flatten()
     }
 
-    pub fn gen_mark_advanced(o: &ZObj) -> bool {
-        with_gen(o, |g| std::mem::replace(&mut g.advanced, true)).unwrap_or(true)
-    }
-
     /// The generator this one is `yield from`ing is finished and never
     /// returned (`retval` is undef). Resuming surfaces ClosedGeneratorException.
     fn gen_delegate_aborted(o: &ZObj) -> bool {
@@ -957,7 +953,7 @@ impl Vm {
                 self.throw_error("Exception", "Cannot traverse an already closed generator");
                 return;
             }
-            if Self::gen_state(&it) != GenState::Created && Self::gen_mark_advanced(&it) {
+            if Self::gen_state(&it) != GenState::Created && Self::gen_mark_advanced_peek(&it) {
                 self.throw_error(
                     "Exception",
                     "Cannot rewind a generator that was already run",

@@ -33,7 +33,15 @@ pub(crate) fn debug_props(vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<Strin
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone(), None))
                 .collect(),
-            Some(Zval::Null) => Vec::new(),
+            Some(Zval::Null) => {
+                // zend_std_get_debug_info: null is an empty property list, and
+                // returning it is deprecated
+                let name = String::from_utf8_lossy(display_class_name(o));
+                vm.deprecated(format!(
+                    "Returning null from {name}::__debugInfo() is deprecated, return an empty array instead"
+                ));
+                Vec::new()
+            }
             Some(_) => {
                 if vm.exception.is_none() {
                     vm.error(

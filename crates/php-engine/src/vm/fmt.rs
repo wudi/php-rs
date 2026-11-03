@@ -13,7 +13,10 @@ pub fn dtoa(f: f64, ndigit: Option<usize>) -> (bool, String, i32) {
     }
     let s = match ndigit {
         None => format!("{a:e}"),
-        Some(n) => format!("{:.*e}", n.max(1) - 1, a),
+        // dtoa stops once every significant decimal digit of the binary64 is
+        // represented; larger requested precisions only add removable zeros.
+        // Capping also avoids allocating from a hostile `precision` INI value.
+        Some(n) => format!("{:.*e}", n.clamp(1, 1074) - 1, a),
     };
     let (mant, exp) = s.split_once('e').unwrap();
     let exp: i32 = exp.parse().unwrap();

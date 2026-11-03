@@ -40,6 +40,8 @@ pub enum CExpr {
     Const {
         name: ZStr,
         fallback: Option<ZStr>,
+        /// the AST's line, which is what a const-expr exception reports
+        line: u32,
     },
     ClassConst {
         class: CClass,
@@ -107,7 +109,8 @@ impl CExpr {
     /// The AST line the node reports through `EG(lineno_override)`.
     pub fn line(&self) -> u32 {
         match self {
-            CExpr::ClassConst { line, .. }
+            CExpr::Const { line, .. }
+            | CExpr::ClassConst { line, .. }
             | CExpr::Binary(_, _, _, line)
             | CExpr::FuncRef { line, .. }
             | CExpr::StaticMethodRef { line, .. }

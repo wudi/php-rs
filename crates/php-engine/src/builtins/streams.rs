@@ -6,7 +6,9 @@ use std::rc::Rc;
 use super::{arg, has_arg};
 use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
-use crate::resource::{ResourceKind, Stream, StreamData, WrapperData, make_resource, stream_of};
+use crate::resource::{
+    ResourceKind, Stream, StreamData, WrapperData, make_resource, stream_of, stream_of_resource,
+};
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
@@ -423,7 +425,49 @@ fn read_all(vm: &mut Vm, path: &[u8], fname: &str, for_include: bool) -> Option<
         for_include,
     )?;
     let mut s = o.into_stream(vm, path, true, false, fname);
-    burn_stream_id(vm, &s);
+    let has_user_filter = s
+        .read_filters
+        .iter()
+        .any(|f| matches!(f.borrow().kind, super::filters::Kind::User { .. }));
+    if !has_user_filter {
+        burn_stream_id(vm, &s);
+    }
+    if for_include && let StreamData::User(user) = &mut s.data {
+        // zend_stream_fixup() disables read buffering and probes the stream
+        // size before reading an include. Userspace wrappers observe both
+        // protocol calls, including through __call().
+        let _ = user.set_option(vm, 2, 0, Some(8192));
+        if vm.exception.is_some() {
+            return None;
+        }
+        let _ = user.stat(vm);
+        if vm.exception.is_some() {
+            return None;
+        }
+    }
+    if has_user_filter {
+        // `$this->stream` in a user filter is the real stream resource. An
+        // internal include/read normally keeps only a bare Stream, so wrap it
+        // for the duration of the filtered read and point the chain back at it.
+        let Zval::Resource(resource) = make_resource(vm, ResourceKind::Stream(s)) else {
+            unreachable!()
+        };
+        if let ResourceKind::Stream(s) = &*resource.kind.borrow() {
+            for filter in s.read_filters.iter().chain(&s.write_filters) {
+                filter.borrow_mut().stream = Some(Rc::downgrade(&resource));
+            }
+        }
+        let mut s = stream_of_resource(vm, &resource)?;
+        let mut out = Vec::new();
+        loop {
+            match s.read_exact_up_to(8192, vm) {
+                Some(b) if b.is_empty() => break,
+                Some(b) => out.extend_from_slice(&b),
+                None => return None,
+            }
+        }
+        return Some(out);
+    }
     let mut out = Vec::new();
     loop {
         match s.read_exact_up_to(8192, vm) {
@@ -2450,7 +2494,7 @@ fn stream_get_meta_data(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
     }
     // userspace.c:360: a user wrapper's stream carries the wrapper object
-    if let StreamData::User(us) = &s.data {
+    if let StreamData::User(us) | StreamData::UserDir(us) = &s.data {
         if let Some(o) = us.obj.borrow().clone() {
             a.set(Key::from("wrapper_data"), Zval::Obj(o));
         }

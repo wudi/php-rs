@@ -3,6 +3,7 @@
 use std::rc::Rc;
 
 use super::{arg, has_arg};
+use crate::array::ZArray;
 use crate::class::ClassEntry;
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
@@ -495,8 +496,44 @@ fn define(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         vm.error_at_bytes(crate::vm::E::WARNING, &m, f, l);
         return Zval::Bool(false);
     }
+    // `copy_constant_array`: a runtime array is copied with every reference
+    // removed, and a cycle is a ValueError
+    let v = if let Zval::Arr(a) = &v {
+        let a = a.clone();
+        match copy_constant_array(vm, &a, &mut Vec::new()) {
+            Some(c) => c,
+            None => return Zval::Null,
+        }
+    } else {
+        v
+    };
     vm.define_constant(name, v, false);
     Zval::Bool(true)
+}
+
+/// `validate_constant_array_argument` + `copy_constant_array`.
+fn copy_constant_array(
+    vm: &mut Vm,
+    src: &Rc<ZArray>,
+    stack: &mut Vec<*const ZArray>,
+) -> Option<Zval> {
+    let p = Rc::as_ptr(src);
+    if stack.iter().any(|q| std::ptr::eq(*q, p)) {
+        vm.arg_value_error(2, "cannot be a recursive array");
+        return None;
+    }
+    stack.push(p);
+    let mut out = ZArray::new();
+    for (k, val) in src.iter() {
+        let val = val.deref();
+        let copied = match &val {
+            Zval::Arr(a) => copy_constant_array(vm, a, stack)?,
+            other => other.clone(),
+        };
+        out.set(k.clone(), copied);
+    }
+    stack.pop();
+    Some(Zval::Arr(Rc::new(out)))
 }
 
 /// `self` / `parent` / `static` in `defined()` and `constant()`

@@ -245,7 +245,7 @@ fn resolve_cvalues(d: &mut crate::compile::ClassDecl) {
     for c in &mut d.consts {
         // a namespaced stub resolves `UNKNOWN` to "Ns\UNKNOWN", keeping the
         // unresolved name as the fallback
-        if !matches!(&c.expr, crate::constexpr::CExpr::Const { name, fallback }
+        if !matches!(&c.expr, crate::constexpr::CExpr::Const { name, fallback, .. }
             if name.as_bytes() == b"UNKNOWN"
                 || fallback.as_ref().is_some_and(|f| f.as_bytes() == b"UNKNOWN"))
         {
@@ -329,7 +329,7 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
     };
     let env = crate::vm::StubEnv;
     let _ = &vm;
-    let (cf, _) = match crate::compile::compile(&env, &prog, b"", &code, false) {
+    let (cf, _) = match crate::compile::compile(&env, &prog, b"", &code, false, true) {
         Ok(x) => x,
         Err(e) => {
             if std::env::var("PHPRS_DEBUG").is_ok() {
@@ -940,6 +940,11 @@ pub fn has_string_cast(o: &ZObj) -> bool {
 }
 
 pub fn object_properties_hook(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<ZArray> {
+    // attributes_sensitive_parameter_value_get_properties_for returns NULL for
+    // every purpose, so var_export, `(array)` and json_encode see no fields
+    if o.ce().lcname.as_bytes() == b"sensitiveparametervalue" {
+        return Some(ZArray::new());
+    }
     // zend_lazy_object_debug_info: an initialized proxy reports ["instance"]
     if for_debug && o.flags() & crate::object::oflags::LAZY_PROXY != 0 {
         return super::lazy::proxy_debug_info(o);

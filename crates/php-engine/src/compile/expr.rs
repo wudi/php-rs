@@ -12,12 +12,15 @@ use crate::zval::{ZStr, Zval};
 
 /// FetchR/IsSet ext flag: the variable-variable is looked up in globals
 pub const FETCH_GLOBAL: u32 = 1;
-/// SendVarEx flag: the value comes from a function call (Notice when by-ref)
+/// SendVarEx flag: the value comes from a function call. A value return is a
+/// TMP (`ZEND_SEND_VAL_EX`, Error); a by-ref return stays a reference.
 pub const SEND_FROM_CALL: u32 = 1 << 8;
 /// SendVal flag: runtime by-ref check (SEND_VAL_EX)
 pub const SEND_VAL_EX: u32 = 1 << 9;
 /// SendVal flag: ZEND_SEND_USER, a by-ref parameter warns and wraps
 pub const SEND_USER: u32 = 1 << 10;
+/// FUNC_ARG fetch whose dimension starts from a temporary expression.
+pub const SEND_TEMP_WRITE: u32 = 1 << 11;
 /// BindLexical flags
 pub const BIND_REF: u32 = 1;
 pub const BIND_IMPLICIT: u32 = 2;
@@ -197,7 +200,7 @@ impl<'e> Compiler<'e> {
             ExprKind::Int(i) => Ok(self.lit(Zval::Long(*i))),
             ExprKind::Float(f) => Ok(self.lit(Zval::Double(*f))),
             ExprKind::Str(s) => Ok(self.lit_str(s)),
-            ExprKind::Encaps(parts) => self.compile_encaps(parts),
+            ExprKind::Encaps(parts) => self.compile_encaps(parts, line),
             ExprKind::ShellExec(parts) => {
                 // zend_compile_shell_exec: E_DEPRECATED at compile time.
                 self.compile_warning(
@@ -205,7 +208,7 @@ impl<'e> Compiler<'e> {
                     "The backtick (`) operator is deprecated, use shell_exec() instead",
                     line,
                 );
-                let s = self.compile_encaps(parts)?;
+                let s = self.compile_encaps(parts, line)?;
                 let name = self.lit_str(b"shell_exec");
                 self.emit(
                     Opcode::InitFcallByName,
@@ -537,7 +540,7 @@ impl<'e> Compiler<'e> {
 
     // ---- literals / strings / arrays ---------------------------------------------
 
-    fn compile_encaps(&mut self, parts: &[EncapsPart]) -> CResult<Operand> {
+    fn compile_encaps(&mut self, parts: &[EncapsPart], line: u32) -> CResult<Operand> {
         let r = self.new_tmp();
         let mut first = true;
         for p in parts {
@@ -561,7 +564,10 @@ impl<'e> Compiler<'e> {
                             .then_some("Using ${var} in strings is deprecated, use {$var} instead")
                     };
                     if let Some(m) = msg {
-                        self.compile_warning(crate::vm::errors::E::DEPRECATED, m, e.line);
+                        // `zend_compile_expr_inner` does not move `CG(zend_lineno)`
+                        // onto the `${` child, so the warning stays on the
+                        // enclosing string (the heredoc body, not the inner expr).
+                        self.compile_warning(crate::vm::errors::E::DEPRECATED, m, line);
                     }
                     self.compile_expr(e)?
                 }
@@ -1277,7 +1283,42 @@ impl<'e> Compiler<'e> {
     pub(crate) fn compile_member_name(&mut self, name: &MemberName) -> CResult<Operand> {
         match name {
             MemberName::Ident(s) => Ok(self.lit_str(s)),
-            MemberName::Expr(e) => self.compile_expr(e),
+            MemberName::Expr(e) => self.compile_const_prop_name(e),
+        }
+    }
+
+    /// A constant property name is converted to string while compiling
+    /// (`convert_to_string` on `FETCH_OBJ`'s `IS_CONST` name), so the
+    /// "Array to string conversion" warning precedes any runtime output.
+    fn compile_const_prop_name(&mut self, e: &Expr) -> CResult<Operand> {
+        let Some(v) = Self::literal_value(e) else {
+            return self.compile_expr(e);
+        };
+        let s = self.const_as_prop_name(&v, e.line);
+        Ok(self.lit_str(&s))
+    }
+
+    fn const_as_prop_name(&mut self, v: &Zval, line: u32) -> Vec<u8> {
+        match v {
+            Zval::Str(s) => s.as_bytes().to_vec(),
+            Zval::Undef | Zval::Null | Zval::Bool(false) => Vec::new(),
+            Zval::Bool(true) => b"1".to_vec(),
+            Zval::Long(l) => crate::vm::ops::long_to_bytes(*l),
+            Zval::Double(d) => {
+                if d.is_nan() {
+                    self.compile_warning(
+                        crate::vm::E::WARNING,
+                        "unexpected NAN value was coerced to string",
+                        line,
+                    );
+                }
+                crate::vm::fmt::format_double_prec(*d, 14).into_bytes()
+            }
+            Zval::Arr(_) => {
+                self.compile_warning(crate::vm::E::WARNING, "Array to string conversion", line);
+                b"Array".to_vec()
+            }
+            _ => b"Array".to_vec(),
         }
     }
 
@@ -1286,7 +1327,7 @@ impl<'e> Compiler<'e> {
             ExprKind::Var(n) => Ok(self.lit_str(n)),
             ExprKind::Str(s) => Ok(self.lit_str(s)),
             ExprKind::VarVar(inner) => self.compile_expr(inner),
-            _ => self.compile_expr(name),
+            _ => self.compile_const_prop_name(name),
         }
     }
 
@@ -2790,6 +2831,7 @@ impl<'e> Compiler<'e> {
                     }
                     _ => {
                         // FUNC_ARG fetch: by-ref decided by the callee at runtime
+                        let temp_write = Self::write_has_temporary_base(v);
                         let mut d = Vec::new();
                         let t = match self.compile_write_target(v, &mut d) {
                             Ok(t) => t,
@@ -2800,14 +2842,22 @@ impl<'e> Compiler<'e> {
                                     val,
                                     name_op,
                                     Operand::Unused,
-                                    argno | SEND_VAL_EX,
+                                    argno
+                                        | SEND_VAL_EX
+                                        | if temp_write { SEND_TEMP_WRITE } else { 0 },
                                 );
                                 continue;
                             }
                         };
                         let p = self.target_to_path(t, &mut d);
                         self.emit_delayed(d);
-                        self.emit_ext(Opcode::SendVarEx, p, name_op, Operand::Unused, argno);
+                        self.emit_ext(
+                            Opcode::SendVarEx,
+                            p,
+                            name_op,
+                            Operand::Unused,
+                            argno | if temp_write { SEND_TEMP_WRITE } else { 0 },
+                        );
                     }
                 }
             } else if Self::is_call(v) && !matches!(&v.kind, ExprKind::Call(_, None)) {
@@ -2838,6 +2888,18 @@ impl<'e> Compiler<'e> {
             }
         }
         Ok(())
+    }
+
+    fn write_has_temporary_base(e: &Expr) -> bool {
+        let base = match &Self::unparen(e).kind {
+            ExprKind::Dim(base, _) | ExprKind::Prop(base, _) => base,
+            _ => return false,
+        };
+        match &Self::unparen(base).kind {
+            ExprKind::Dim(..) | ExprKind::Prop(..) => Self::write_has_temporary_base(base),
+            ExprKind::Var(..) | ExprKind::VarVar(..) | ExprKind::StaticProp(..) => false,
+            _ => true,
+        }
     }
 
     fn compile_method_call_from(

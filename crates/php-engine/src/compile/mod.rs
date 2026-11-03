@@ -678,9 +678,12 @@ impl<'e> Compiler<'e> {
         self.line = line;
         let n = self.lit(Zval::Null);
         let is_gen = self.cur().is_generator;
+        let by_ref = self.cur().returns_ref;
         self.emit(
             if is_gen {
                 Opcode::GeneratorReturn
+            } else if by_ref {
+                Opcode::ReturnByRef
             } else {
                 Opcode::Return
             },
@@ -1016,17 +1019,22 @@ impl<'e> Compiler<'e> {
     }
 }
 
-/// Compile a parsed program for the given file.
+/// Compile a parsed program for the given file. `src` is the text the scanner
+/// saw (`lex_src`), so escape warnings use its line numbers.
 pub fn compile(
     env: &dyn CompileEnv,
     prog: &Program,
     filename: &[u8],
-    // the source text itself is only needed by the lexer stage; compile() keeps
-    // the parameter for API symmetry with the caller's read of the file
-    _src: &[u8],
+    src: &[u8],
     is_eval: bool,
+    short_tags: bool,
 ) -> CResult<(CompiledFile, Vec<(i64, String, u32)>)> {
     let mut c = Compiler::new(env, filename);
     c.is_eval = is_eval;
+    // Raised while the scanner decodes the literal, before any later
+    // compile-time deprecation on the same string.
+    for (line, msg) in php_lexer::string_compile_warnings(src, short_tags) {
+        c.compile_warning(crate::vm::E::COMPILE_WARNING, msg, line);
+    }
     c.compile_file(prog)
 }

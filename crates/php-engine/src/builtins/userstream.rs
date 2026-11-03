@@ -64,12 +64,29 @@ impl UserStream {
             return Called::Missing;
         };
         let lc = method.to_ascii_lowercase();
-        let Some(f) = obj.ce().methods.get(lc.as_bytes()).cloned() else {
-            return Called::Missing;
+        let call = match obj.ce().methods.get(lc.as_bytes()).cloned() {
+            Some(f) => {
+                let mut call = crate::vm::Call::new(f);
+                call.this = Some(obj.clone());
+                call.called_scope = Some(obj.ce().clone());
+                call
+            }
+            None if obj.ce().magic.call.is_some() => {
+                let fi = vm.caller_frame_idx();
+                let Some(call) = vm.method_call_for(fi, &obj, method.as_bytes()) else {
+                    return if vm.exception.is_some() {
+                        Called::Threw
+                    } else {
+                        Called::Missing
+                    };
+                };
+                call
+            }
+            None => return Called::Missing,
         };
         let res = if guard { self.res.upgrade() } else { None };
         let saved = res.as_ref().map(|r| r.no_fclose.replace(true));
-        let r = vm.call_method_func(obj, f, args);
+        let r = vm.invoke_call(call, args);
         if let (Some(r), Some(saved)) = (&res, saved) {
             r.no_fclose.set(saved);
         }

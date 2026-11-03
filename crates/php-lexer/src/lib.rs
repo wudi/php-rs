@@ -53,6 +53,9 @@ pub struct Lexer<'a> {
     heredocs: Vec<HeredocLabel>,
     short_tags: bool,
     pub errors: Vec<LexError>,
+    /// `E_COMPILE_WARNING`s raised while decoding string escapes. Kept apart
+    /// from `errors` because those abort the parse (`T_ERROR`).
+    warnings: Vec<LexError>,
 }
 
 fn is_label_start(b: u8) -> bool {
@@ -78,13 +81,25 @@ pub fn tokenize_with(src: &[u8], short_tags: bool) -> Vec<Token> {
     scan(src, short_tags).0
 }
 
+/// Octal-overflow warnings from the same scan the parser uses
+/// (`zend_scan_escape_string`). Heredoc scan-ahead is not a second pass here,
+/// so each escape is reported once.
+pub fn string_compile_warnings(src: &[u8], short_tags: bool) -> Vec<(u32, String)> {
+    scan(src, short_tags)
+        .2
+        .into_iter()
+        .map(|e| (e.line, e.message))
+        .collect()
+}
+
 /// [`tokenize_with`] plus the scanner errors. The parser reports the first
 /// error raised no later than the token it failed on (`T_ERROR` in Zend).
 pub fn tokenize_and_errors(src: &[u8], short_tags: bool) -> (Vec<Token>, Vec<LexError>) {
-    scan(src, short_tags)
+    let (tokens, errors, _) = scan(src, short_tags);
+    (tokens, errors)
 }
 
-fn scan(src: &[u8], short_tags: bool) -> (Vec<Token>, Vec<LexError>) {
+fn scan(src: &[u8], short_tags: bool) -> (Vec<Token>, Vec<LexError>, Vec<LexError>) {
     let mut lexer = Lexer::new(src).with_short_tags(short_tags);
     let mut tokens = Vec::new();
     let mut need_tokens: Option<u8> = None;
@@ -141,7 +156,7 @@ fn scan(src: &[u8], short_tags: bool) -> (Vec<Token>, Vec<LexError>) {
     if stopped {
         lexer.check_nesting_at_end();
     }
-    (tokens, lexer.errors)
+    (tokens, lexer.errors, lexer.warnings)
 }
 
 impl<'a> Lexer<'a> {
@@ -157,6 +172,7 @@ impl<'a> Lexer<'a> {
             heredocs: Vec::new(),
             short_tags: false,
             errors: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 
@@ -761,6 +777,7 @@ impl<'a> Lexer<'a> {
             match self.src[p] {
                 b'"' => {
                     self.check_unicode_escapes(start + prefix + 1, p);
+                    self.check_octal_overflow(start + prefix + 1, p);
                     return (T::ConstantEncapsedString, p + 1);
                 }
                 b'$' if is_label_start(self.at(p + 1)) || self.at(p + 1) == b'{' => break,
@@ -820,6 +837,51 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Three octal digits above `\377` (`zend_scan_escape_string`). `self.line`
+    /// is still the chunk's first line; newlines inside the chunk count here.
+    fn check_octal_overflow(&mut self, start: usize, end: usize) {
+        let text = &self.src[start..end.min(self.src.len())];
+        let mut i = 0;
+        while i < text.len() {
+            if text[i] != b'\\' || i + 1 >= text.len() {
+                i += 1;
+                continue;
+            }
+            let n = text[i + 1];
+            if !matches!(n, b'0'..=b'7') {
+                i += 2;
+                continue;
+            }
+            let mut digits = [n, 0, 0];
+            let mut k = 1;
+            let mut j = i + 2;
+            while k < 3 && j < text.len() && matches!(text[j], b'0'..=b'7') {
+                digits[k] = text[j];
+                k += 1;
+                j += 1;
+            }
+            if k == 3 && digits[0] > b'3' {
+                let mut line = self.line;
+                let mut p = 0;
+                while p < i {
+                    if text[p] == b'\n' || (text[p] == b'\r' && text.get(p + 1) != Some(&b'\n')) {
+                        line += 1;
+                    }
+                    p += 1;
+                }
+                let seq = std::str::from_utf8(&digits).unwrap_or("000");
+                self.warnings.push(LexError {
+                    line,
+                    message: format!(
+                        "Octal escape sequence overflow \\{seq} is greater than \\377"
+                    ),
+                    offset: start + i,
+                });
+            }
+            i = j;
+        }
+    }
+
     /// `$var`, `${`, `{$` inside a double-quoted/backquoted/heredoc body.
     fn interpolation(&mut self, start: usize) -> Option<(TokenKind, usize)> {
         let c = self.src[start];
@@ -873,6 +935,7 @@ impl<'a> Lexer<'a> {
         }
         if quote == b'"' || quote == b'`' {
             self.check_unicode_escapes(start, p);
+            self.check_octal_overflow(start, p);
         }
         Some((T::EncapsedAndWhitespace, p.min(self.src.len())))
     }
@@ -1073,6 +1136,7 @@ impl<'a> Lexer<'a> {
                         self.state = State::EndHeredoc;
                         if interpolate {
                             self.check_unicode_escapes(start, p);
+                            self.check_octal_overflow(start, p);
                         }
                         return Some((T::EncapsedAndWhitespace, p));
                     }
@@ -1096,6 +1160,7 @@ impl<'a> Lexer<'a> {
         let end = p.max(start + 1).min(self.src.len());
         if interpolate {
             self.check_unicode_escapes(start, end);
+            self.check_octal_overflow(start, end);
         }
         Some((T::EncapsedAndWhitespace, end))
     }

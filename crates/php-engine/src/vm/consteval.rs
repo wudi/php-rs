@@ -138,12 +138,10 @@ impl Vm {
         scope: Option<&Rc<ClassEntry>>,
         called: Option<&Rc<ClassEntry>>,
     ) -> Option<Zval> {
-        // zend_ast.c:569: an enclosing class puts every node under the
-        // declaring file and its own line, which an exception reports.
-        // `zval_update_constant_with_ctx` evaluates a bare `ZEND_AST_CONSTANT`
-        // without that override, so `CExpr::Const` stays unscoped too.
+        // zend_ast_evaluate_ex: an enclosing class puts every node, including
+        // a bare constant, under the declaring file and that node's line.
         let saved = match scope {
-            Some(ce) if !matches!(e, CExpr::Lit(_) | CExpr::Const { .. }) => {
+            Some(ce) if !matches!(e, CExpr::Lit(_)) => {
                 let prev = self.const_expr_loc.clone();
                 self.const_expr_loc = Some((class_file(ce), e.line()));
                 prev
@@ -151,7 +149,7 @@ impl Vm {
             _ => None,
         };
         let r = self.eval_const_expr_inner(e, scope, called);
-        if scope.is_some() && !matches!(e, CExpr::Lit(_) | CExpr::Const { .. }) {
+        if scope.is_some() && !matches!(e, CExpr::Lit(_)) {
             self.const_expr_loc = saved;
         }
         r
@@ -165,7 +163,7 @@ impl Vm {
     ) -> Option<Zval> {
         Some(match e {
             CExpr::Lit(v) => v.clone(),
-            CExpr::Const { name, fallback } => {
+            CExpr::Const { name, fallback, .. } => {
                 if let Some(v) = self.lookup_constant(name, false) {
                     v
                 } else if let Some(v) = fallback
@@ -186,7 +184,6 @@ impl Vm {
             CExpr::ClassConst {
                 class, src, name, ..
             } => {
-                let ce = self.cclass(class, scope, called)?;
                 let n = self.eval_const_expr(name, scope, called)?;
                 let Zval::Str(n) = n else {
                     self.type_error(format!(
@@ -195,6 +192,7 @@ impl Vm {
                     ));
                     return None;
                 };
+                let ce = self.cclass(class, scope, called)?;
                 // an "Undefined constant" here names the class as written
                 // (zend_constants.c:344). `zend_get_constant_ex` reports the
                 // deprecation even while a constant expression is evaluated,
@@ -347,6 +345,9 @@ impl Vm {
             }
             CExpr::Dim(a, k) => {
                 let c = self.eval_const_expr(a, scope, called)?;
+                if c.is_null() && Self::const_chain_is_nullsafe(a) {
+                    return Some(Zval::Null);
+                }
                 let k = self.eval_const_expr(k, scope, called)?;
                 // `zend_ast.c` ZEND_AST_DIM: objects are rejected in const exprs
                 // (ArrayAccess / offsetGet never runs here)
@@ -368,6 +369,15 @@ impl Vm {
                     let v = self.eval_const_expr(a, scope, called)?;
                     match n {
                         Some(n) => {
+                            // a ZArray collapses two string keys, so the
+                            // duplicate has to be reported before the insert
+                            if argv.get_str(n.as_bytes()).is_some() {
+                                self.plain_error(format!(
+                                    "Named parameter ${} overwrites previous argument",
+                                    n.to_string_lossy()
+                                ));
+                                return None;
+                            }
                             argv.set(Key::Str(n.clone()), v);
                         }
                         None => {
@@ -392,6 +402,13 @@ impl Vm {
                                 let idx = call.func.params.iter().position(|p| p.name == *s);
                                 match idx {
                                     Some(i) => {
+                                        if i < call.args.len() && !call.args[i].is_undef() {
+                                            self.plain_error(format!(
+                                                "Named parameter ${} overwrites previous argument",
+                                                s.to_string_lossy()
+                                            ));
+                                            return None;
+                                        }
                                         while call.args.len() <= i {
                                             call.args.push(Zval::Undef);
                                         }
@@ -425,7 +442,7 @@ impl Vm {
                 nullsafe,
             } => {
                 let o = self.eval_const_expr(obj, scope, called)?;
-                if *nullsafe && o.is_null() {
+                if o.is_null() && (*nullsafe || Self::const_chain_is_nullsafe(obj)) {
                     return Some(Zval::Null);
                 }
                 let n = self.eval_const_expr(name, scope, called)?;
@@ -530,6 +547,14 @@ impl Vm {
                 return None;
             }
         })
+    }
+
+    fn const_chain_is_nullsafe(e: &CExpr) -> bool {
+        match e {
+            CExpr::Prop { obj, nullsafe, .. } => *nullsafe || Self::const_chain_is_nullsafe(obj),
+            CExpr::Dim(obj, _) => Self::const_chain_is_nullsafe(obj),
+            _ => false,
+        }
     }
 
     /// `??` left side: missing keys/props are null without warnings.

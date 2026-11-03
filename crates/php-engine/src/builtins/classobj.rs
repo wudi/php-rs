@@ -537,6 +537,69 @@ pub fn iter_len(map: &ZObj) -> usize {
     .unwrap_or(0)
 }
 
+pub struct WeakMapIterData {
+    map: ZObj,
+    pos: usize,
+    _wrapper: crate::object::IterHandle,
+}
+
+pub fn is_weakmap_iter(o: &ZObj) -> bool {
+    match &*o.extra.borrow() {
+        Extra::Native(d) => d.is::<WeakMapIterData>(),
+        _ => false,
+    }
+}
+
+fn weakmap_get_iterator(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(map) = vm.this() else {
+        return Zval::Null;
+    };
+    let Some(ce) = vm.find_class_noload(b"internaliterator") else {
+        return Zval::Null;
+    };
+    let it = vm.instantiate_raw(&ce);
+    *it.extra.borrow_mut() = Extra::Native(Box::new(WeakMapIterData {
+        map,
+        pos: 0,
+        _wrapper: crate::object::IterHandle::take(),
+    }));
+    Zval::Obj(it)
+}
+
+fn weakmap_iter_entry(o: &ZObj) -> Option<(ZObj, Zval)> {
+    let (map, pos) = o.native(|d: &mut WeakMapIterData| (d.map.clone(), d.pos))?;
+    with_map(&map, |d| {
+        purge(d);
+        let (key, value) = d.entries.get(pos)?;
+        Some((ZObj::from_rc(key.upgrade()?), value.deref()))
+    })
+    .flatten()
+}
+
+pub fn weakmap_iter_current(o: &ZObj) -> Zval {
+    weakmap_iter_entry(o)
+        .map(|(_, value)| value)
+        .unwrap_or(Zval::Null)
+}
+
+pub fn weakmap_iter_key(o: &ZObj) -> Zval {
+    weakmap_iter_entry(o)
+        .map(|(key, _)| Zval::Obj(key))
+        .unwrap_or(Zval::Null)
+}
+
+pub fn weakmap_iter_valid(o: &ZObj) -> bool {
+    weakmap_iter_entry(o).is_some()
+}
+
+pub fn weakmap_iter_next(o: &ZObj) {
+    o.native(|d: &mut WeakMapIterData| d.pos += 1);
+}
+
+pub fn weakmap_iter_rewind(o: &ZObj) {
+    o.native(|d: &mut WeakMapIterData| d.pos = 0);
+}
+
 /// `zend_weakmap_get_properties_for(DEBUG)`: a list of `["key", "value"]`
 /// pairs.
 pub fn debug_props(map: &ZObj) -> ZArray {
@@ -565,6 +628,7 @@ pub static WEAK_MAP: BuiltinClass = BuiltinClass {
         ("offsetexists", weakmap_offset_exists),
         ("offsetunset", weakmap_offset_unset),
         ("count", weakmap_count),
+        ("getiterator", weakmap_get_iterator),
     ],
     create: Some(|_, _| {
         Extra::Native(Box::new(WeakMapData {
@@ -797,7 +861,7 @@ fn shadowed_unmangled(
     name: &[u8],
     scope: Option<&Rc<ClassEntry>>,
 ) -> bool {
-    match vm.prop_lookup(ce, name, scope) {
+    match vm.prop_lookup_inner(ce, name, scope, true) {
         crate::vm::objects::PropLookup::Slot(_, info)
         | crate::vm::objects::PropLookup::Hooked(info) => info.flags & acc::PUBLIC == 0,
         _ => false,
@@ -828,7 +892,6 @@ fn get_object_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         o
     };
-    let props = o.props.borrow().clone();
     // `zend_get_properties_for(ZEND_PROP_PURPOSE_GET_OBJECT_VARS)`: a class
     // with hooked properties builds its table from the property info. An
     // object with its own `get_properties` handler (SimpleXMLElement) keeps
@@ -856,10 +919,21 @@ fn get_object_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::arr(out);
     }
     for info in &ce.slots {
-        let v = &props[info.slot as usize];
-        if v.is_undef() {
-            continue;
-        }
+        // check the live refcount: cloning the property table first would
+        // bump a sole reference to 2 and hide the unwrap
+        let v = {
+            let props = o.props.borrow();
+            let Some(v) = props.get(info.slot as usize) else {
+                continue;
+            };
+            if v.is_undef() {
+                continue;
+            }
+            match v {
+                Zval::Ref(r) if r.refcount() == 1 => r.get(),
+                v => v.clone(),
+            }
+        };
         if !vm.prop_visible(info, &ce, scope.as_ref()) {
             continue;
         }
@@ -872,9 +946,12 @@ fn get_object_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             continue;
         }
         let key = Key::Str(info.name.clone());
-        // `zend_hash_str_add_new`: the first writer wins
+        // `zend_hash_str_add_new`: the first writer wins.
+        // A reference nothing else holds was copied by value above
+        // (`Z_REFCOUNT == 1`), so a later write to the property does not
+        // show up in this array (bug 71336).
         if out.get(&key).is_none() {
-            out.set(key, v.clone());
+            out.set(key, v);
         }
     }
     if let Some(d) = o.dyn_props.borrow().as_ref() {
@@ -891,7 +968,11 @@ fn get_object_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             {
                 continue;
             }
-            out.set(key, v.clone());
+            let v = match v {
+                Zval::Ref(r) if r.refcount() == 1 => r.get(),
+                v => v.clone(),
+            };
+            out.set(key, v);
         }
     }
     // DateInterval/DatePeriod install a `get_properties` handler that appends

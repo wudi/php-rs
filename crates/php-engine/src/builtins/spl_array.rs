@@ -462,7 +462,7 @@ fn props_fallback(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
     }
     let scope = vm.frames.last().and_then(|f| f.scope.clone());
     let ce = o.ce().clone();
-    let has = match vm.prop_lookup(&ce, name.as_bytes(), scope.as_ref()) {
+    let has = match vm.prop_lookup_inner(&ce, name.as_bytes(), scope.as_ref(), true) {
         crate::vm::objects::PropLookup::Slot(i, _) => !o.props.borrow()[i].is_undef(),
         crate::vm::objects::PropLookup::Hooked(_) => true,
         crate::vm::objects::PropLookup::Dynamic => o

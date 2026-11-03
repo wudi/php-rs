@@ -4371,7 +4371,7 @@ fn function_string(vm: &mut Vm, f: &Func, scope: Option<&Rc<ClassEntry>>, indent
             }
         }
     }
-    if let Some(proto) = prototype_of(f) {
+    if let Some(proto) = prototype_of(f, scope) {
         s.push_str(&format!(", prototype {}", proto.name.to_string_lossy()));
     }
     if f.flags & acc::CTOR != 0 {
@@ -4447,8 +4447,15 @@ fn function_string(vm: &mut Vm, f: &Func, scope: Option<&Rc<ClassEntry>>, indent
 /// `fptr->common.prototype` (`do_inheritance_check_on_method`): the parent
 /// entry's own prototype, else the parent itself; each interface that declares
 /// the method overrides it (`zend_duplicate_function`).
-fn prototype_of(f: &Func) -> Option<Rc<ClassEntry>> {
-    let p = prototype_class(f);
+fn prototype_of(f: &Func, lookup: Option<&Rc<ClassEntry>>) -> Option<Rc<ClassEntry>> {
+    // `intern->ce` is the class the method was looked up on. An inherited
+    // method's own scope misses interfaces implemented only by the subclass
+    // (`zend_duplicate_function` copies the prototype from that class).
+    let start = match lookup {
+        Some(c) => c.clone(),
+        None => crate::class::class_by_id(f.scope?),
+    };
+    let p = prototype_in(&start, &f.name.to_ascii_lowercase(), 0);
     // constructors only have a prototype when it is abstract
     if f.flags & acc::CTOR != 0 && p.as_ref().is_some_and(|c| !c.is_abstract()) {
         return None;
@@ -5467,22 +5474,21 @@ fn fa_get_closure_used_variables(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 fn rm_has_prototype(vm: &mut Vm, _: &mut [Zval]) -> Zval {
-    Zval::Bool(get_func(&this(vm)).is_some_and(|f| prototype_of(&f).is_some()))
+    let o = this(vm);
+    let lookup = data(&o, |d| d.lookup.clone());
+    Zval::Bool(get_func(&o).is_some_and(|f| prototype_of(&f, lookup.as_ref()).is_some()))
 }
 fn rm_get_prototype(vm: &mut Vm, _: &mut [Zval]) -> Zval {
-    let Some(f) = get_func(&this(vm)) else {
+    let o = this(vm);
+    let Some(f) = get_func(&o) else {
         return Zval::Null;
     };
+    let lookup = data(&o, |d| d.lookup.clone());
     let id = f.scope;
-    let mut cur = id
-        .map(crate::class::class_by_id)
-        .and_then(|c| c.parent.clone());
-    while let Some(c) = cur {
-        if let Some(m) = method(&c, &f.name.to_ascii_lowercase()) {
-            let owner = c.clone();
-            return method_object(vm, owner, m);
-        }
-        cur = c.parent.clone();
+    if let Some(proto) = prototype_of(&f, lookup.as_ref())
+        && let Some(m) = method(&proto, &f.name.to_ascii_lowercase())
+    {
+        return method_object(vm, proto, m);
     }
     vm.throw_error(
         "ReflectionException",

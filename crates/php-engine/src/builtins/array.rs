@@ -1874,6 +1874,28 @@ enum SortBy {
     Key,
 }
 
+fn same_sort_value(a: &Zval, b: &Zval) -> bool {
+    match (a, b) {
+        (Zval::Undef, Zval::Undef) | (Zval::Null, Zval::Null) => true,
+        (Zval::Bool(a), Zval::Bool(b)) => a == b,
+        (Zval::Long(a), Zval::Long(b)) => a == b,
+        (Zval::Double(a), Zval::Double(b)) => a.to_bits() == b.to_bits(),
+        (Zval::Str(a), Zval::Str(b)) => a == b,
+        (Zval::Arr(a), Zval::Arr(b)) => Rc::ptr_eq(a, b),
+        (Zval::Obj(a), Zval::Obj(b)) => crate::object::ZObj::ptr_eq(a, b),
+        (Zval::Ref(a), Zval::Ref(b)) => crate::zval::ZRef::ptr_eq(a, b),
+        (Zval::Resource(a), Zval::Resource(b)) => Rc::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
+fn sort_source_unchanged(a: &ZArray, source: &[(Key, Zval)]) -> bool {
+    a.len() == source.len()
+        && a.iter()
+            .zip(source)
+            .all(|((ak, av), (bk, bv))| ak == bk && same_sort_value(av, bv))
+}
+
 fn do_sort(
     vm: &mut Vm,
     args: &mut [Zval],
@@ -1894,17 +1916,15 @@ fn do_sort(
     } else {
         None
     };
-    // php_usort sorts a dup so the callback still sees the original array
-    let mut entries = match with_ref_array(&r, |a| {
-        if user {
-            a.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-        } else {
-            a.take_entries()
-        }
+    // Sorting keeps the original table alive while comparisons run. Even a
+    // built-in comparison can call userland through __toString().
+    let mut entries: Vec<(Key, Zval)> = match with_ref_array(&r, |a| {
+        a.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
     }) {
         Some(e) => e,
         None => return Zval::Bool(true),
     };
+    let source = entries.clone();
     // ARRAYG(compare_deprecation_thrown): one deprecation per sort call
     let mut deprecation_thrown = false;
     let mut cmp = |vm: &mut Vm, a: &(Key, Zval), b: &(Key, Zval)| -> i32 {
@@ -1956,6 +1976,12 @@ fn do_sort(
     };
     sort_entries(vm, &mut entries, &mut cmp);
     with_ref_array(&r, |a| {
+        // A comparison callback may resize or overwrite the array being
+        // sorted. Zend leaves that mutation in place instead of installing
+        // the now-stale sorted bucket snapshot (GH-16648).
+        if !sort_source_unchanged(a, &source) {
+            return;
+        }
         let mut out = ZArray::new();
         for (k, v) in entries {
             if keep_keys {
@@ -3453,7 +3479,9 @@ fn obj_ptr_op(vm: &mut Vm, o: &crate::object::ZObj, op: u8) -> Zval {
         b'r' => p = 0,
         b'e' => p = n.saturating_sub(1),
         b'n' => p += 1,
-        b'p' => p = p.saturating_sub(1),
+        b'p' => {
+            p = if p == 0 { n } else { p - 1 };
+        }
         _ => {}
     }
     // php_array_iter_seek_current: move past uninitialized properties,

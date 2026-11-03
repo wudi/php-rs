@@ -8,6 +8,20 @@ pub enum Num {
     Float(f64),
 }
 
+fn radix_overflow_float(digits: &str, radix: u32) -> f64 {
+    digits.bytes().fold(0.0, |value, c| {
+        let digit = (c as char).to_digit(radix).unwrap_or(0) as f64;
+        if matches!(radix, 2 | 8) {
+            // zend_bin_strtod/zend_oct_strtod spell this as
+            // `(value * radix + c) - '0'`. The intermediate rounding before
+            // the subtraction is observable for literals near 2^64.
+            (value * radix as f64 + c as f64) - b'0' as f64
+        } else {
+            value * radix as f64 + digit
+        }
+    })
+}
+
 pub fn parse_number(text: &[u8]) -> Num {
     let clean: Vec<u8> = text.iter().copied().filter(|&b| b != b'_').collect();
     let s = std::str::from_utf8(&clean).unwrap_or("0");
@@ -16,9 +30,7 @@ pub fn parse_number(text: &[u8]) -> Num {
         let d = lower.strip_prefix(prefix)?;
         Some(match i64::from_str_radix(d, radix) {
             Ok(v) => Num::Int(v),
-            Err(_) => Num::Float(d.chars().fold(0f64, |a, c| {
-                a * radix as f64 + c.to_digit(radix).unwrap_or(0) as f64
-            })),
+            Err(_) => Num::Float(radix_overflow_float(d, radix)),
         })
     };
     if let Some(n) = radix_digits("0x", 16)
@@ -37,10 +49,7 @@ pub fn parse_number(text: &[u8]) -> Num {
                 .collect();
             return match i64::from_str_radix(&d, 8) {
                 Ok(v) => Num::Int(v),
-                Err(_) => Num::Float(
-                    d.chars()
-                        .fold(0f64, |a, c| a * 8.0 + c.to_digit(8).unwrap() as f64),
-                ),
+                Err(_) => Num::Float(radix_overflow_float(&d, 8)),
             };
         }
         if let Ok(v) = lower.parse::<i64>() {
@@ -172,6 +181,10 @@ mod tests {
         assert!(matches!(
             parse_number(b"9223372036854775808"),
             Num::Float(_)
+        ));
+        assert!(matches!(
+            parse_number(b"0b1111111111111111111111111111111111111111111111111111111111111111"),
+            Num::Float(f) if f.to_bits() == 0x43ef_ffff_ffff_ffff
         ));
         assert!(matches!(parse_number(b"1e3"), Num::Float(f) if f == 1000.0));
         assert!(matches!(parse_number(b".5"), Num::Float(f) if f == 0.5));

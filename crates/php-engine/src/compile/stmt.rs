@@ -462,6 +462,16 @@ impl<'e> Compiler<'e> {
                     self.use_class.insert(lc, full.clone());
                 }
                 UseKind::Function => {
+                    if !it.name.text.contains(&b'\\') && self.ns.is_none() && it.alias.is_none() {
+                        self.compile_warning(
+                            2,
+                            format!(
+                                "The use statement with non-compound name '{}' has no effect",
+                                String::from_utf8_lossy(&it.name.text)
+                            ),
+                            line,
+                        );
+                    }
                     let lc = alias.to_ascii_lowercase();
                     if self.use_fn.contains_key(&lc) {
                         return err(
@@ -1209,6 +1219,20 @@ impl<'e> Compiler<'e> {
         }
         let n = self.cur().loop_vars.len() + 1;
         self.handle_loops_and_finally(n, Some(val));
+        // A by-reference return can be changed by a finally block after the
+        // first VERIFY_RETURN_TYPE. Zend verifies it again at the return site.
+        if by_ref
+            && has_finally
+            && self
+                .cur()
+                .return_type
+                .as_ref()
+                .is_some_and(|rt| !rt.is_void() && !rt.is_mixed())
+        {
+            let t = self.new_tmp();
+            self.emit(Opcode::VerifyReturnType, val, Operand::Unused, t);
+            val = t;
+        }
         self.line = line;
         let code = if is_gen {
             Opcode::GeneratorReturn

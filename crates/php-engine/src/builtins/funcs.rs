@@ -311,13 +311,26 @@ fn method_reason(
     String::new()
 }
 
+fn resolve_callback_param(vm: &mut Vm, fi: usize, cb: &Zval) -> Option<crate::vm::Call> {
+    let call = vm.callable_to_call(fi, cb, false);
+    if vm.exception.is_some() {
+        // ZPP still raises the callable parameter TypeError when resolving
+        // self/parent/static invoked a deprecation handler that threw. The
+        // handler's exception becomes the TypeError's previous exception.
+        vm.arg_type_error(1, "must be a valid callback, (null)");
+        vm.drop_exception_top_trace_frame();
+        return None;
+    }
+    call
+}
+
 fn call_user_func(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let cb = arg(args, 0);
     let rest: Vec<Zval> = args[1..].iter().map(|v| v.deref()).collect();
     // ZPP for the `callable` parameter already resolved it; resolve again only
     // if it was not validated (e.g. forwarded from a dynamic call)
     let fi = vm.caller_frame_idx();
-    let Some(call) = vm.callable_to_call(fi, &cb, false) else {
+    let Some(call) = resolve_callback_param(vm, fi, &cb) else {
         return Zval::Null;
     };
     // ZEND_INIT_USER_CALL checks the resolved function's #\NoDiscard when the
@@ -350,7 +363,7 @@ fn call_user_func_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let fi = vm.caller_frame_idx();
-    let Some(call) = vm.callable_to_call(fi, &cb, false) else {
+    let Some(call) = resolve_callback_param(vm, fi, &cb) else {
         return Zval::Null;
     };
     vm.nodiscard_at_init_call(&call, vm.frames.last().map(|f| f.flags));
@@ -369,7 +382,7 @@ fn forward_static_call(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     let cb = arg(args, 0);
     let rest: Vec<Zval> = args[1..].iter().map(|v| v.deref()).collect();
-    let Some(mut call) = vm.callable_to_call(fi, &cb, false) else {
+    let Some(mut call) = resolve_callback_param(vm, fi, &cb) else {
         return Zval::Null;
     };
     // "called_scope" of this function is the class the caller was called on:
@@ -394,7 +407,7 @@ fn forward_static_call_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let fi = vm.caller_frame_idx();
-    let Some(mut call) = vm.callable_to_call(fi, &cb, false) else {
+    let Some(mut call) = resolve_callback_param(vm, fi, &cb) else {
         return Zval::Null;
     };
     if let Some(cs) = vm.frames[fi].called_scope.clone()
@@ -488,16 +501,22 @@ pub fn closure_debug_info(_vm: &mut Vm, o: &ZObj) -> ZArray {
             let statics = statics.borrow();
             for (i, d) in oa.statics.iter().enumerate() {
                 // `zend_closure_get_debug_info`: a reference with no other
-                // holder is dumped by value (checked before we take a copy)
+                // holder is dumped by value. An undef slot (an implicit
+                // arrow-fn bind of a variable that was never set) is skipped
+                // by the hash walk, so it does not count as a static.
                 let v = match statics.get(i) {
                     Some(Zval::Ref(r)) if r.refcount() == 1 => r.get(),
                     Some(v) => v.clone(),
                     None => Zval::Undef,
                 };
-                let v = if v.is_undef() { Zval::Null } else { v };
+                if v.is_undef() {
+                    continue;
+                }
                 st.set(Key::Str(d.name.clone()), v);
             }
-            a.set(Key::from("static"), Zval::arr(st));
+            if !st.is_empty() {
+                a.set(Key::from("static"), Zval::arr(st));
+            }
         }
     }
     if let Some(t) = this {

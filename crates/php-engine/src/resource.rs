@@ -1677,6 +1677,10 @@ pub fn burn_resource_id(vm: &mut Vm) {
 pub fn make_resource(vm: &mut Vm, kind: ResourceKind) -> Zval {
     let id = vm.next_resource_id;
     vm.next_resource_id += 1;
+    // A Weak keeps the Rc allocation's control block alive after the PHP
+    // resource itself dies. Zend removes destroyed resources from its list,
+    // so discard those dead entries before adding another one.
+    vm.resources.retain(|w| w.strong_count() != 0);
     let r = Rc::new(Resource {
         id,
         kind: RefCell::new(kind),

@@ -5,6 +5,8 @@
 //! tombstones (`Zval::Undef`) until the table is compacted. In packed mode
 //! `data[i]` holds key `i` (holes are tombstones) and there is no index.
 
+use std::rc::Rc;
+
 use hashbrown::HashTable;
 
 use crate::zval::{ZStr, Zval};
@@ -166,15 +168,18 @@ pub struct ZArray {
 
 impl Clone for ZArray {
     /// `zend_array_dup`: a reference held only by the table being copied is
-    /// dropped (array.c/zend_hash.c:2317), so the copy holds the value itself.
+    /// unwrapped, unless it points at this table (`$a[] = &$a`). That
+    /// self-reference is shared so a later write through it is visible in
+    /// every copy (bug #69376).
     fn clone(&self) -> ZArray {
+        let source = self as *const ZArray;
         ZArray {
             data: self
                 .data
                 .iter()
                 .map(|b| Bucket {
                     key: b.key.clone(),
-                    val: unshare_ref(&b.val),
+                    val: dup_bucket_val(source, &b.val),
                 })
                 .collect(),
             index: self.index.clone(),
@@ -194,8 +199,18 @@ impl Clone for ZArray {
 }
 
 fn unshare_ref(v: &Zval) -> Zval {
-    if let Zval::Ref(r) = v {
-        if r.refcount() == 1 {
+    dup_bucket_val(std::ptr::null(), v)
+}
+
+/// `zend_array_dup_value`: unwrap a reference only this table holds, but keep
+/// one whose value is the table being copied.
+fn dup_bucket_val(source: *const ZArray, v: &Zval) -> Zval {
+    if let Zval::Ref(r) = v
+        && r.refcount() == 1
+    {
+        let keep = !source.is_null()
+            && matches!(&*r.borrow(), Zval::Arr(a) if std::ptr::eq(Rc::as_ptr(a), source));
+        if !keep {
             return r.get();
         }
     }

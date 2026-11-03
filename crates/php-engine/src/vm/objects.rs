@@ -138,6 +138,18 @@ impl Vm {
         name: &[u8],
         scope: Option<&Rc<ClassEntry>>,
     ) -> PropLookup {
+        self.prop_lookup_inner(ce, name, scope, false)
+    }
+
+    /// `zend_get_property_offset`. `silent` is set for `BP_VAR_IS`, `isset`,
+    /// and a class that has the corresponding magic method.
+    pub(crate) fn prop_lookup_inner(
+        &mut self,
+        ce: &Rc<ClassEntry>,
+        name: &[u8],
+        scope: Option<&Rc<ClassEntry>>,
+        silent: bool,
+    ) -> PropLookup {
         let Some(info) = ce.props.get(name).cloned() else {
             // zend_get_property_offset: an undeclared "\0..." name is never a
             // dynamic property (it would collide with the mangled names)
@@ -188,6 +200,10 @@ impl Vm {
             }
         }
         if flags & acc::STATIC != 0 {
+            // the instance fetch continues as a dynamic property, after the notice
+            if !silent {
+                self.notice_static_as_instance(ce, name);
+            }
             return PropLookup::Dynamic;
         }
         if info.has_hooks() {
@@ -326,7 +342,7 @@ impl Vm {
     ) -> bool {
         if name.as_bytes().first() != Some(&0) {
             // unmangled: `zend_get_property_info` then the public check
-            return match self.prop_lookup(ce, name.as_bytes(), scope) {
+            return match self.prop_lookup_inner(ce, name.as_bytes(), scope, true) {
                 PropLookup::Dynamic => true,
                 PropLookup::Wrong(_) => false,
                 PropLookup::Slot(_, info) | PropLookup::Hooked(info) => {
@@ -338,7 +354,7 @@ impl Vm {
         // and its mangled form must match the one asked for
         let (class, plain) = unmangle(name.as_bytes());
         let Some(class) = class else { return false };
-        let info = match self.prop_lookup(ce, plain, scope) {
+        let info = match self.prop_lookup_inner(ce, plain, scope, true) {
             PropLookup::Dynamic | PropLookup::Wrong(_) => return false,
             PropLookup::Slot(_, info) | PropLookup::Hooked(info) => info,
         };
@@ -388,21 +404,18 @@ impl Vm {
         r
     }
 
+    fn notice_static_as_instance(&mut self, ce: &ClassEntry, name: &[u8]) {
+        let mut m = b"Accessing static property ".to_vec();
+        m.extend_from_slice(crate::zval::prefix_nul(ce.name.as_bytes()));
+        m.extend_from_slice(b"::$");
+        m.extend_from_slice(name);
+        m.extend_from_slice(b" as non static");
+        let (f, l) = self.current_location();
+        self.error_at_bytes(super::E::NOTICE, &m, f, l);
+    }
+
     fn undefined_property(&mut self, o: &ZObj, name: &[u8]) {
-        // `zend_std_read_property`: a declared static property of the same
-        // name is announced before the "Undefined property" warning
-        let ce = o.ce().clone();
-        if let Some(p) = ce.props.get(name)
-            && p.is_static()
-        {
-            let mut m = b"Accessing static property ".to_vec();
-            m.extend_from_slice(crate::zval::prefix_nul(ce.name.as_bytes()));
-            m.extend_from_slice(b"::$");
-            m.extend_from_slice(name);
-            m.extend_from_slice(b" as non static");
-            let (f, l) = self.current_location();
-            self.error_at_bytes(super::E::NOTICE, &m, f, l);
-        }
+        // the static-as-instance notice already ran in `prop_lookup`
         let mut m = b"Undefined property: ".to_vec();
         m.extend_from_slice(crate::zval::prefix_nul(o.class_name().as_bytes()));
         m.extend_from_slice(b"::$");
@@ -482,7 +495,8 @@ impl Vm {
                 return self.read_property(&inst, name, scope, is);
             }
         }
-        match self.prop_lookup(&ce, name, scope) {
+        let silent = is || ce.magic.get.is_some();
+        match self.prop_lookup_inner(&ce, name, scope, silent) {
             PropLookup::Slot(i, info) => {
                 let v = o.props.borrow()[i].clone();
                 if !v.is_undef() {
@@ -764,7 +778,8 @@ impl Vm {
         {
             return self.write_property_scoped(&inst, name, v, scope, strict);
         }
-        match self.prop_lookup(&ce, name, scope) {
+        let silent = ce.magic.set.is_some();
+        match self.prop_lookup_inner(&ce, name, scope, silent) {
             PropLookup::Slot(i, info) => {
                 let cur_undef = o.props.borrow()[i].is_undef();
                 // an uninitialized lazy slot behaves like an unset one for
@@ -809,7 +824,23 @@ impl Vm {
                     return None;
                 }
                 let v = match &info.ty {
-                    Some(t) => self.coerce_prop_value_strict(&info, t, v, strict)?,
+                    Some(t) => {
+                        // `zend_std_write_property` ADDREFs across type
+                        // verification so `__toString()` cannot free the object
+                        // out from under the write
+                        let before = o.refcount();
+                        let v = self.coerce_prop_value_strict(&info, t, v, strict)?;
+                        if self.object_released(o, before) {
+                            let decl = crate::class::class_by_id(info.ce);
+                            self.plain_error(format!(
+                                "Object was released while assigning to property {}::${}",
+                                decl.name.c_str(),
+                                name.to_string_lossy()
+                            ));
+                            return None;
+                        }
+                        v
+                    }
                     None => v,
                 };
                 if info.is_readonly() {
@@ -915,6 +946,28 @@ impl Vm {
         check_protected(&proto, Some(s))
     }
 
+    /// Fetch of a static property for a write that is not a plain assignment
+    /// (`++`, `+=`, `&$prop`, `$prop[]`, `$prop =&`). An object value is
+    /// separated and the write lands on the object (`zend_fetch_static_prop_helper`).
+    /// Unset of an uninitialized value is silent. Anything else is
+    /// "indirectly modify".
+    pub(crate) fn static_indirect_forbidden(
+        &mut self,
+        info: &PropInfo,
+        scope: Option<&Rc<ClassEntry>>,
+        v: &Zval,
+        unset: bool,
+    ) -> bool {
+        if info.flags & acc::PPP_SET_MASK == 0 || Self::has_set_access(info, scope) {
+            return false;
+        }
+        if matches!(v, Zval::Obj(_)) || (unset && v.is_undef()) {
+            return false;
+        }
+        self.asymmetric_visibility_error(info, "indirectly modify", scope);
+        true
+    }
+
     pub(crate) fn asymmetric_visibility_error(
         &mut self,
         info: &PropInfo,
@@ -992,6 +1045,9 @@ impl Vm {
             return Some(false);
         }
         if !allows_dynamic(&ce) {
+            // `zend_deprecated_dynamic_property` ADDREFs, then throws if the
+            // handler released the last user reference
+            let before = o.refcount();
             self.deprecated(format!(
                 "Creation of dynamic property {}::${} is deprecated",
                 String::from_utf8_lossy(crate::builtins::var::display_class_name(o)),
@@ -1000,8 +1056,24 @@ impl Vm {
             if self.exception.is_some() {
                 return None;
             }
+            if self.object_released(o, before) {
+                self.plain_error(format!(
+                    "Cannot create dynamic property {}::${}",
+                    ce.name.c_str(),
+                    String::from_utf8_lossy(name)
+                ));
+                return None;
+            }
         }
         Some(true)
+    }
+
+    /// The caller holds one `Rc` as the guard PHP's `GC_ADDREF` is. A drop
+    /// during the callback that leaves only that guard means the object was
+    /// released (`GC_DELREF == 0`).
+    fn object_released(&self, o: &ZObj, before: usize) -> bool {
+        let after = o.refcount();
+        after < before && after == 1
     }
 
     /// Dynamic property creation during unserialize (`process_nested_object_data`).
@@ -1401,11 +1473,10 @@ impl Vm {
                     }
                     return loc;
                 }
-                if mode == FetchMode::Unset {
-                    return Loc::Stop;
-                }
-                // the creation deprecation comes from the property table insert,
-                // the read warning from the increment that follows it
+                // BP_VAR_UNSET still inserts a null dynamic property, so
+                // `unset($a->b->c)` leaves `$a->b` as null. The undefined
+                // property warning is R/RW only; the creation deprecation
+                // comes from the insert (zend_std_get_property_ptr_ptr).
                 match self.check_dynamic_creation(o, name) {
                     Some(true) => {}
                     _ => return Loc::Err,
@@ -1865,7 +1936,7 @@ impl Vm {
         {
             return self.isset_property_scoped(&inst, name, scope, check_empty);
         }
-        let found = match self.prop_lookup(&ce, name, scope) {
+        let found = match self.prop_lookup_inner(&ce, name, scope, true) {
             PropLookup::Slot(i, info) => {
                 let v = o.props.borrow()[i].clone();
                 if !v.is_undef() {
@@ -2084,7 +2155,8 @@ impl Vm {
     ) {
         let _ = fi;
         let ce = o.ce().clone();
-        match self.prop_lookup(&ce, name, scope) {
+        let silent = ce.magic.unset.is_some();
+        match self.prop_lookup_inner(&ce, name, scope, silent) {
             PropLookup::Slot(i, info) => {
                 let undef = o.props.borrow()[i].is_undef();
                 // a lazy slot under __unset() becomes a plain unset slot
@@ -2692,6 +2764,11 @@ impl Vm {
         if !self.ensure_class_constants(ce) {
             return None;
         }
+        // `zend_update_class_constants` also evaluates static-property ASTs,
+        // so `new` reports an undefined constant in the default
+        if !self.init_statics(ce) {
+            return None;
+        }
         let o = self.instantiate_raw(ce);
         if self.exception.is_some() {
             return None;
@@ -2940,7 +3017,8 @@ impl Vm {
         {
             hooked
         } else {
-            self.object_props_no_init(o)
+            // no properties hash yet: `zend_std_build_object_properties_array`
+            return self.std_array_cast(o);
         };
         let mut out = ZArray::with_capacity(a.len());
         for (k, v) in a.iter() {
@@ -2949,6 +3027,51 @@ impl Vm {
                 k => k.clone(),
             };
             out.set(k, v.clone());
+        }
+        out
+    }
+
+    /// `(array)` of a std object whose properties hash was never built.
+    /// A reference held only by the property is copied as its value
+    /// (`zend_std_build_object_properties_array`).
+    fn std_array_cast(&mut self, o: &ZObj) -> ZArray {
+        if o.flags() & crate::object::oflags::LAZY_PROXY != 0
+            && crate::builtins::lazy::initialized(o)
+        {
+            let inst = crate::builtins::lazy::get_instance(o);
+            return self.std_array_cast(&inst);
+        }
+        let ce = o.ce().clone();
+        // a dynamic property builds the properties hash, and that path keeps
+        // the reference (`zend_proptable_to_symtable`)
+        let unwrap_sole = o.dyn_props.borrow().is_none();
+        let mut entries = Vec::new();
+        let props = o.props.borrow();
+        for info in &ce.slots {
+            let v = &props[info.slot as usize];
+            if v.is_undef() {
+                continue;
+            }
+            let v = match v {
+                Zval::Ref(r) if unwrap_sole && r.refcount() == 1 => r.get(),
+                v => v.clone(),
+            };
+            entries.push((Key::Str(mangle_prop_name(info)), v));
+        }
+        drop(props);
+        if let Some(d) = o.dyn_props.borrow().as_ref() {
+            for (k, v) in d.iter() {
+                entries.push((k.clone(), v.clone()));
+            }
+        }
+        o.order_props(&mut entries);
+        let mut out = ZArray::with_capacity(entries.len());
+        for (k, v) in entries {
+            let k = match k {
+                Key::Str(s) => Key::from_zstr(&s),
+                k => k,
+            };
+            out.set(k, v);
         }
         out
     }

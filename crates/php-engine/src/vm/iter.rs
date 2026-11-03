@@ -181,18 +181,21 @@ impl Vm {
                         );
                         return;
                     }
-                    if Self::gen_state(&o) != GenState::Created && Self::gen_mark_advanced(&o) {
-                        if Self::gen_state(&o) == GenState::Finished {
-                            self.throw_error(
-                                "Exception",
-                                "Cannot traverse an already closed generator",
-                            );
-                        } else {
-                            self.throw_error(
-                                "Exception",
-                                "Cannot rewind a generator that was already run",
-                            );
-                        }
+                    // rewind is legal while the generator is still at its first
+                    // yield; `advanced` is set only by next/send/throw
+                    if Self::gen_state(&o) == GenState::Finished {
+                        self.throw_error(
+                            "Exception",
+                            "Cannot traverse an already closed generator",
+                        );
+                        return;
+                    }
+                    if Self::gen_state(&o) != GenState::Created && Self::gen_mark_advanced_peek(&o)
+                    {
+                        self.throw_error(
+                            "Exception",
+                            "Cannot rewind a generator that was already run",
+                        );
                         return;
                     }
                     self.gen_ensure_initialized(&o);
@@ -296,7 +299,15 @@ impl Vm {
                             );
                             return;
                         }
-                        if Self::gen_state(&it) != GenState::Created && Self::gen_mark_advanced(&it)
+                        if Self::gen_state(&it) == GenState::Finished {
+                            self.throw_error(
+                                "Exception",
+                                "Cannot traverse an already closed generator",
+                            );
+                            return;
+                        }
+                        if Self::gen_state(&it) != GenState::Created
+                            && Self::gen_mark_advanced_peek(&it)
                         {
                             self.throw_error(
                                 "Exception",
@@ -797,7 +808,7 @@ impl Vm {
                         return Some((key, props[i].deref()));
                     }
                     let key = Zval::Str(name.clone());
-                    match self.prop_lookup(&ce, &name, scope.as_ref()) {
+                    match self.prop_lookup_inner(&ce, &name, scope.as_ref(), true) {
                         super::objects::PropLookup::Slot(i, info) => {
                             // an unmangled key is a dynamic-table entry or a
                             // public slot: `zend_check_property_access(...,
