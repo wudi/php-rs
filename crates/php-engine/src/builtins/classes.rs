@@ -227,7 +227,7 @@ pub fn find_builtin(lc: &[u8]) -> Option<&'static BuiltinClass> {
 }
 
 pub fn is_builtin_class(lc: &[u8]) -> bool {
-    stubs::class_stub(lc).is_some()
+    stubs::class_stub(lc).is_some() || stubs::class_alias(lc).is_some()
 }
 
 fn not_implemented(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
@@ -310,6 +310,15 @@ fn resolve_handler(lc: &[u8], builtin: Option<&'static BuiltinClass>) -> Option<
 
 /// Compile and declare a builtin class from its stub.
 pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
+    // a stub `@alias`: the same class entry registered under a second name
+    if let Some(target) = stubs::class_alias(lc) {
+        let ce = match vm.classes.get(target.as_bytes()).cloned() {
+            Some(c) => c,
+            None => load_builtin_class(vm, target.as_bytes())?,
+        };
+        vm.classes.insert(ZStr::from_slice(lc), ce.clone());
+        return Some(ce);
+    }
     let src = stubs::class_stub(lc)?;
     let mut code = b"<?php ".to_vec();
     code.extend_from_slice(src.as_bytes());

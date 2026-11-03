@@ -2604,9 +2604,8 @@ impl<'e> Compiler<'e> {
                 let declared = match &args[0].value.kind {
                     ExprKind::Str(name) => {
                         let target = name.to_ascii_lowercase();
-                        (self.env.function_exists(&target)
-                            || self.declared_fns.contains(&target))
-                        .then_some(target)
+                        (self.env.function_exists(&target) || self.declared_fns.contains(&target))
+                            .then_some(target)
                     }
                     _ => None,
                 };

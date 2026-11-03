@@ -492,6 +492,8 @@ fn main() {
     // lowercase class/function name -> extension name
     let mut modules: BTreeMap<String, String> = BTreeMap::new();
     let mut not_serializable: Vec<String> = Vec::new();
+    // `@alias Name` on a class docblock: `zend_register_class_alias`
+    let mut class_aliases: Vec<(String, String)> = Vec::new();
     let mut strict_properties: Vec<String> = Vec::new();
     let mut virtual_props: Vec<(String, String)> = Vec::new();
     let mut deprecated_consts: BTreeMap<String, (String, String)> = BTreeMap::new();
@@ -655,6 +657,15 @@ fn main() {
                     if doc.iter().any(|l| l.contains("@strict-properties")) {
                         strict_properties.push(full.to_ascii_lowercase());
                     }
+                    // `/** @alias Dom\DOMException */`: a class alias shares the
+                    // target's class entry (`zend_register_class_alias_ex`)
+                    if let Some(alias) = doc.iter().find_map(|l| {
+                        let r = l.split_once("@alias ")?.1;
+                        let name = r.split([' ', '*']).next()?.trim();
+                        (!name.is_empty() && !name.contains("::")).then_some(name)
+                    }) {
+                        class_aliases.push((alias.to_ascii_lowercase(), full.to_ascii_lowercase()));
+                    }
                 }
                 let snippet = if ns.is_empty() {
                     body
@@ -686,6 +697,12 @@ fn main() {
     out.push_str("pub static CLASS_ORDER: &[&str] = &[\n");
     for n in &class_order {
         out.push_str(&format!("    {n:?},\n"));
+    }
+    out.push_str("];\n");
+    class_aliases.sort();
+    out.push_str("pub static CLASS_ALIASES: &[(&str, &str)] = &[\n");
+    for (a, t) in &class_aliases {
+        out.push_str(&format!("    ({a:?}, {t:?}),\n"));
     }
     out.push_str("];\n");
     out.push_str("pub static FUNC_ORDER: &[&str] = &[\n");

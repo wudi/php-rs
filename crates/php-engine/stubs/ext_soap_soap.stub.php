@@ -85,3 +85,39 @@ const XSD_UNSIGNEDBYTE = UNKNOWN;
 const XSD_UNSIGNEDINT = UNKNOWN;
 const XSD_UNSIGNEDLONG = UNKNOWN;
 const XSD_UNSIGNEDSHORT = UNKNOWN;
+
+namespace Soap {
+    final class Url
+    {
+    }
+
+    final class Sdl
+    {
+    }
+}
+
+namespace {
+    class SoapParam
+    {
+    }
+
+    class SoapHeader
+    {
+    }
+
+    class SoapFault extends Exception
+    {
+    }
+
+    class SoapVar
+    {
+    }
+
+    class SoapServer
+    {
+    }
+
+    class SoapClient
+    {
+    }
+}

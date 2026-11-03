@@ -61,3 +61,13 @@ const SQL_VARCHAR = UNKNOWN;
 const SQL_WCHAR = UNKNOWN;
 const SQL_WLONGVARCHAR = UNKNOWN;
 const SQL_WVARCHAR = UNKNOWN;
+
+namespace Odbc {
+    class Connection
+    {
+    }
+
+    class Result
+    {
+    }
+}

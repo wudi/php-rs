@@ -9,3 +9,7 @@ const MSG_ENOMSG = UNKNOWN;
 const MSG_EXCEPT = UNKNOWN;
 const MSG_IPC_NOWAIT = UNKNOWN;
 const MSG_NOERROR = UNKNOWN;
+
+final class SysvMessageQueue
+{
+}

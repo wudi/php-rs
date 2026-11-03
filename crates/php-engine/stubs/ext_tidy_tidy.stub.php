@@ -165,3 +165,11 @@ const TIDY_TAG_VAR = UNKNOWN;
 const TIDY_TAG_VIDEO = UNKNOWN;
 const TIDY_TAG_WBR = UNKNOWN;
 const TIDY_TAG_XMP = UNKNOWN;
+
+class tidy
+{
+}
+
+final class tidyNode
+{
+}

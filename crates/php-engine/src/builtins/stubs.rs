@@ -24,6 +24,13 @@ pub fn class_stub(lcname: &[u8]) -> Option<&'static str> {
         .map(|i| CLASS_STUBS[i].1)
 }
 
+/// The class a stub `@alias` name refers to (`Dom\DOMException`).
+pub fn class_alias(lcname: &[u8]) -> Option<&'static str> {
+    let k = std::str::from_utf8(lcname).ok()?;
+    let i = CLASS_ALIASES.binary_search_by(|(n, _)| (*n).cmp(k)).ok()?;
+    Some(CLASS_ALIASES[i].1)
+}
+
 /// Extension name a builtin class/function belongs to (`Core`, `standard`,
 /// `Reflection`, ...), as `zend_module_entry.name` reports it.
 pub fn module_name(lcname: &[u8]) -> Option<&'static str> {

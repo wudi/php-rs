@@ -25,3 +25,11 @@ const SNMP_UNSIGNED = UNKNOWN;
 const SNMP_VALUE_LIBRARY = UNKNOWN;
 const SNMP_VALUE_OBJECT = UNKNOWN;
 const SNMP_VALUE_PLAIN = UNKNOWN;
+
+class SNMP
+{
+}
+
+class SNMPException extends RuntimeException
+{
+}
