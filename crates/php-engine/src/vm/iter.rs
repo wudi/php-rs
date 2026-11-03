@@ -49,6 +49,12 @@ pub enum FeIter {
         keys: Vec<PropKey>,
         pos: usize,
         by_ref: bool,
+        /// FE_RESET_RW's result holds the CV's reference; `FE_FETCH_RW`
+        /// dereferences it again, so the body may replace the object
+        tracked: Option<ZRef>,
+        /// the object the entries were built from (the proxy, not the real
+        /// instance); weak so it does not outlive the loop's own reference
+        src: std::rc::Weak<crate::object::ZObject>,
     },
     /// SplDoublyLinkedList's native iterator (own cursor)
     Dll {
@@ -409,6 +415,7 @@ impl Vm {
                 }
                 // plain object: visible properties
                 // (zend_vm_def.h FE_RESET_R: a lazy object initializes first)
+                let src = o.clone();
                 let o = if crate::builtins::lazy::must_init(&o) {
                     match crate::builtins::lazy::init_lazy(self, &o) {
                         Some(inst) => inst,
@@ -416,6 +423,22 @@ impl Vm {
                     }
                 } else {
                     o
+                };
+                // FE_RESET_RW makes the CV itself a reference
+                // (zend_vm_def.h:7006-7011): FE_FETCH_RW dereferences it again,
+                // so a body assignment to the variable switches the object
+                let tracked = if by_ref {
+                    match (r, op.op1) {
+                        (Some(r), _) => Some(r),
+                        (None, Operand::Cv(i)) => {
+                            let r = ZRef::new(Zval::Obj(src.clone()));
+                            self.frames[fi].slots[i as usize] = Zval::Ref(r.clone());
+                            Some(r)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
                 };
                 let scope = self.scope_of(fi);
                 // `zend_hooked_object_get_iterator`: a class with hooked
@@ -438,6 +461,8 @@ impl Vm {
                         keys,
                         pos: 0,
                         by_ref,
+                        tracked,
+                        src: src.downgrade(),
                     },
                 );
             }
@@ -467,8 +492,12 @@ impl Vm {
         // object may have a materialized table, where every entry is plain.
         let all_visible = !crate::builtins::classes::hooked_props(o) && o.props_materialized();
         let mut out: Vec<(Key, PropKey)> = Vec::new();
+        // A frozen table copy made during a lazy initializer is what the
+        // iteration sees: it shadows the declared slots, whose live values
+        // may have changed since (and gains no entry for a later init).
+        let frozen = o.flags() & crate::object::oflags::PROPS_FROZEN != 0;
         let props = o.props.borrow();
-        for info in &ce.slots {
+        for info in ce.slots.iter().filter(|_| !frozen) {
             // a hooked property is in the iteration table even with no value:
             // `zho_build_properties_ex` asks for `force_ptr`
             if props[info.slot as usize].is_undef() && !info.has_hooks() {
@@ -675,7 +704,42 @@ impl Vm {
                 keys,
                 pos,
                 by_ref,
+                tracked,
+                src,
             } => {
+                // FE_FETCH_RW reads the CV's reference again: a body
+                // assignment to it switches the iterated object (and
+                // initializes it if lazy)
+                if let Some(r) = tracked {
+                    let cur = match r.get() {
+                        Zval::Obj(cur) => cur,
+                        // shortcut: a body that replaces the object with an
+                        // array/non-object ends the loop here
+                        _ => return None,
+                    };
+                    let same = src
+                        .upgrade()
+                        .is_some_and(|old| ZObj::ptr_eq(&ZObj::from_rc(old), &cur));
+                    if !same {
+                        *src = cur.downgrade();
+                        let cur = if crate::builtins::lazy::must_init(&cur) {
+                            match crate::builtins::lazy::init_lazy(self, &cur) {
+                                Some(inst) => inst,
+                                None => return None,
+                            }
+                        } else {
+                            cur
+                        };
+                        *obj = cur;
+                        let scope = self.scope_of(fi);
+                        *keys = if crate::builtins::classes::hooked_props(obj) {
+                            self.hooked_iter_prop_names(obj, scope.as_ref())
+                        } else {
+                            self.visible_prop_names(obj, scope.as_ref())
+                        };
+                        *pos = 0;
+                    }
+                }
                 let scope = self.scope_of(fi);
                 let hooked = crate::builtins::classes::hooked_props(obj);
                 loop {
@@ -704,6 +768,19 @@ impl Vm {
                         info: entry,
                     } = keys.get(*pos)?.clone();
                     *pos += 1;
+                    // the frozen table copy is the value, not the live slot
+                    if obj.frozen_prop(&Key::Str(name.clone())) {
+                        let mut d = obj.dyn_props.borrow_mut();
+                        let Some(d) = d.as_mut() else { continue };
+                        let Some(slot) = d.get_mut(&Key::Str(name.clone())) else {
+                            continue;
+                        };
+                        if *by_ref {
+                            let r = super::make_ref(slot);
+                            return Some((Zval::Str(display), Zval::Ref(r)));
+                        }
+                        return Some((Zval::Str(display), slot.deref()));
+                    }
                     // `zho_declared_it_fetch_current`: a hooked property with
                     // no get hook is skipped; by-reference iteration needs a
                     // `&get` hook, and the value comes from read_property

@@ -113,9 +113,24 @@ fn defer_overflow(item: Overflow) {
     crate::object::request_safepoint();
 }
 
+thread_local! {
+    /// set while releasing zvals that Zend destroys without `gc_check_possible_root`
+    static SUPPRESS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// `zend_vm_stack_free_args` frees argument zvals with `zval_ptr_dtor_nogc`,
+/// which does not call `gc_check_possible_root`; releasing them in Rust must
+/// not register a possible root the reference never had.
+pub fn suppress_roots<R>(f: impl FnOnce() -> R) -> R {
+    let old = SUPPRESS.with(|s| s.replace(true));
+    let r = f();
+    SUPPRESS.with(|s| s.set(old));
+    r
+}
+
 /// `gc_check_possible_root` for an object whose refcount was decremented.
 pub fn possible_root(o: &Rc<ZObject>) {
-    if o.gc_idx.get() != 0 || COLLECTING.with(|a| a.get()) {
+    if o.gc_idx.get() != 0 || COLLECTING.with(|a| a.get()) || SUPPRESS.with(|s| s.get()) {
         return;
     }
     // `gc_possible_root_when_full`: collect before this root is inserted, and
@@ -130,7 +145,7 @@ pub fn possible_root(o: &Rc<ZObject>) {
 
 /// ... for a reference.
 pub fn possible_ref_root(r: &Rc<Reference>) {
-    if r.gc_idx.get() != 0 || COLLECTING.with(|a| a.get()) {
+    if r.gc_idx.get() != 0 || COLLECTING.with(|a| a.get()) || SUPPRESS.with(|s| s.get()) {
         return;
     }
     // only references holding collectable values can be in a cycle
@@ -211,6 +226,13 @@ pub fn is_immutable(a: &Rc<ZArray>) -> bool {
 
 pub fn take_pending() -> bool {
     PENDING.with(|p| p.replace(false))
+}
+
+/// A root-buffer overflow is waiting for the next safepoint. Zend collects
+/// synchronously inside the `gc_possible_root` call instead, so whatever the
+/// interrupted destruction does afterwards happens after the collection.
+pub fn is_pending() -> bool {
+    PENDING.with(|p| p.get())
 }
 
 /// `gc_reset`: request startup restores the collector's globals. A worker

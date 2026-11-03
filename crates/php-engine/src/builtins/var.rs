@@ -87,21 +87,22 @@ pub(crate) fn debug_props_std(_vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<
         if info.is_virtual() {
             continue;
         }
+        let key = Key::Str(mangle_prop_name(info));
+        // a frozen copy of this declared value is already in `dyn_props`
+        if o.frozen_prop(&key) {
+            continue;
+        }
         let v = &props[info.slot as usize];
         if v.is_undef() {
             // a lazy slot is only listed with a type: the debug table keeps
             // the indirect entry, and var.c prints it only for a prop_info
             // (zend_get_typed_property_info_for_slot)
             if let Some(t) = &info.ty {
-                out.push((
-                    Key::Str(mangle_prop_name(info)),
-                    Zval::Undef,
-                    Some(t.to_string_plain()),
-                ));
+                out.push((key, Zval::Undef, Some(t.to_string_plain())));
             }
             continue;
         }
-        out.push((Key::Str(mangle_prop_name(info)), v.clone(), None));
+        out.push((key, v.clone(), None));
     }
     drop(props);
     if let Some(d) = o.dyn_props.borrow().as_ref() {
@@ -122,6 +123,7 @@ fn prop_table_count(o: &ZObj, props: &[(Key, Zval, Option<String>)]) -> usize {
     let f = o.flags();
     if f & crate::object::oflags::PROPS_REBUILT != 0
         && f & crate::object::oflags::PROPS_EMPTY_IND == 0
+        && f & crate::object::oflags::PROPS_FROZEN == 0
     {
         o.ce().slots.iter().filter(|i| !i.is_virtual()).count()
             + o.dyn_props.borrow().as_ref().map_or(0, |d| d.len())
@@ -803,10 +805,13 @@ fn debug_zval_dump_into(
                     out.extend_from_slice(format!("uninitialized({t})\n").as_bytes());
                     continue;
                 }
-                // Zend dumps the property slot itself; `props` holds one clone
+                // Zend dumps the property slot itself; `props` holds one clone.
+                // An initialized proxy's entries are its debug table's values
+                // (`["instance"]`), so that clone *is* Zend's table entry.
                 // shortcut: refcounts inside one shared object graph can be off
                 // by one, upgrade when a test needs them exact
-                debug_zval_dump_into(vm, out, &val, level + 2, false, 1);
+                let borrowed = usize::from(o.flags() & crate::object::oflags::LAZY_PROXY == 0);
+                debug_zval_dump_into(vm, out, &val, level + 2, false, borrowed);
             }
             if level > 1 {
                 pad(out, level - 1);
