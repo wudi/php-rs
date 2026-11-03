@@ -82,17 +82,22 @@ priority order (all four columns measured in the same run):
 | `ext/sockets`, `ext/mbstring` | 66, 405 | 10 each | 43, 9 | 1, 24 |
 | also failing (failure counts): `ext/hash` 8, `tests/basic` 7, `ext/reflection` 5, `ext/pcntl` 5, `ext/iconv` 5, `tests/lang` 3, `ext/posix` 3, `ext/pcre` 3, `ext/sodium` 3, `ext/libxml` 2, `ext/random` 2, `ext/zip` 1, `ext/sqlite3` 1, `ext/gettext` 1, `ext/filter` 1, `ext/pdo_odbc` 1, `ext/sysvsem` 1, `ext/sysvshm` 1, `tests/func` 1 | | | | |
 
-`Zend/tests` re-measured 2026-11-04 (master `dc3b667`): **5038 passed / 18 failed /
-126 skipped / 229 stale**. Eleven of the 18 are nondeterministic tests whose reference
-output changes every run (`anon/004`, `attributes/deprecated/*/value_unknown_at_compile_time_001`,
-`constexpr/constant_expressions_cast`, `fibers/signal-async`, `fibers/gh19983`,
+`Zend/tests` re-measured 2026-11-04 (master after the GC/generator merge): **5044
+passed / 12 failed / 126 skipped / 229 stale**. Ten of the 12 are nondeterministic
+tests whose reference output changes every run (`anon/004`,
+`attributes/deprecated/message_004`, `constexpr/constant_expressions_cast`,
+`fibers/signal-async`, `fibers/gh19983`,
 `inheritance/deprecation_to_exception_during_inheritance_can_be_caught`,
 `memory_get_peak_usage`, `type_coercion/float_to_int/non-rep-float-as-int-extra1`,
 `type_coercion/settype/settype_{array,object}_nan_with_error_handler3`), so re-run
-those serially before believing them. The rest are GC ordering and depth
-(`gc/bug77345_gc_2`, `gc/bug78379`, `gc/gc_037`, `gc/gc_045`,
-`generators/yield_from_deep_recursion`, `fibers/destructors_005`) and the stack
-overflow in `runtime_compile_time_binary_operands`.
+those serially before believing them. The other two (`gc/gc_037`, `gc/gc_045`) fail
+on the absolute `memory_get_usage` figures they print.
+
+The release profile sets `incremental = false` for a reason: with rustc 1.97.1 an
+incremental release build miscompiles `php-engine` (the word match at the top of
+`ini_eval` collapses every arm into its `false` arm, so every unquoted `-d` value
+becomes empty). The same source built without incremental is correct — do not turn
+incremental back on without first checking `php-rs -d precision=20`.
 
 `ext/standard`'s 172 split as: `tests/file` 36, `tests/http` 36, `tests/array` 19,
 `tests/general_functions` 15, `tests/streams` 15, `tests/filters` 10, `tests/image` 9,

@@ -233,6 +233,13 @@ impl Vm {
                     let fi = Some(self.frames.len() - 1);
                     self.promote_delegate(&cur, &inner, fi);
                 } else {
+                    // zend_generator_resume checks CURRENTLY_RUNNING before
+                    // ZEND_GENERATOR_DO_INIT, so a delegate whose fiber
+                    // suspended inside it still rejects the resume
+                    if inner_state == GenState::Running {
+                        self.plain_error("Cannot resume an already running generator");
+                        break;
+                    }
                     // ZEND_GENERATOR_DO_INIT: the first resumption does not
                     // advance a delegate that already has a value
                     let do_init =
@@ -321,6 +328,12 @@ impl Vm {
                     g.state = GenState::Finished;
                     g.frame = None;
                 });
+            }
+            // exit()/fatal: Zend's zend_bailout longjmps out of the delegate's
+            // frame, so the delegating parent never looks at the aborted
+            // delegate and no ClosedGeneratorException is raised
+            if self.bailout || self.exiting {
+                break;
             }
             if with_gen(&cur, |g| g.state) != Some(GenState::Finished) {
                 // yielded a value, or parked on a fresh `yield from` whose
