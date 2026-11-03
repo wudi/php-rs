@@ -2507,11 +2507,22 @@ impl<'e> Compiler<'e> {
                 None => true,
                 Some(p) => {
                     let plc = p.to_ascii_lowercase().to_vec();
-                    self.env.class_exists(&plc) || self.bound_classes.contains(&plc)
+                    if self.env.class_exists(&plc) || self.bound_classes.contains(&plc) {
+                        // A parent bound in this compilation also lets the
+                        // inheritance check run now; unresolved type names
+                        // defer the class to `DECLARE_CLASS`.
+                        match self.known_classes.get(&plc) {
+                            Some(pd) => self.members_can_early_bind(pd, &decl),
+                            None => true,
+                        }
+                    } else {
+                        false
+                    }
                 }
             };
         if can_early_bind && !self.env.class_exists(&lc) && !self.bound_classes.contains(&lc) {
-            self.bound_classes.push(lc);
+            self.bound_classes.push(lc.clone());
+            self.known_classes.insert(lc, decl.clone());
             self.hoisted_classes.push(decl);
             return Ok(None);
         }
@@ -2527,6 +2538,91 @@ impl<'e> Compiler<'e> {
             idx,
         );
         Ok(None)
+    }
+
+    /// Does every class named by `ty` exist in the class table right now?
+    /// Symbolic `self`/`parent`/`static` need no lookup.
+    fn type_resolves(&self, ty: &TypeDecl) -> bool {
+        let resolves = |n: &ZStr| {
+            let lc = n.to_ascii_lowercase().to_vec();
+            let lc = lc.as_slice();
+            lc == b"self"
+                || lc == b"parent"
+                || lc == b"static"
+                || self.env.class_exists(lc)
+                || self.known_classes.contains_key(lc)
+        };
+        ty.classes.iter().all(|c| match c {
+            TypeClass::Name(n) => resolves(n),
+            TypeClass::Inter(ns) => ns.iter().all(resolves),
+        })
+    }
+
+    /// `zend_can_early_bind`: the inheritance check of an overridden member
+    /// that has to look up a class not yet in the class table yields
+    /// INHERITANCE_UNRESOLVED, and the class is declared at runtime instead.
+    fn members_can_early_bind(&self, parent: &ClassDecl, child: &ClassDecl) -> bool {
+        let resolves = |t: &Option<TypeDecl>| t.as_ref().is_none_or(|t| self.type_resolves(t));
+        for pm in &parent.methods {
+            // private non-abstract parent methods are not inheritance-checked,
+            // and neither is a non-abstract constructor
+            if (pm.flags & acc::PRIVATE != 0 && pm.flags & acc::ABSTRACT == 0)
+                || (pm.flags & acc::CTOR != 0 && pm.flags & acc::ABSTRACT == 0)
+            {
+                continue;
+            }
+            let Some(cm) = child
+                .methods
+                .iter()
+                .find(|m| m.name.eq_ignore_ascii_case(&pm.name))
+            else {
+                continue;
+            };
+            if !resolves(&pm.ret_type) || !resolves(&cm.ret_type) {
+                return false;
+            }
+            for p in pm.params.iter().chain(cm.params.iter()) {
+                if !resolves(&p.ty) {
+                    return false;
+                }
+            }
+        }
+        for pp in &parent.props {
+            if pp.flags & acc::PRIVATE != 0 {
+                continue;
+            }
+            let (Some(pt), Some(cp)) = (
+                &pp.ty,
+                child
+                    .props
+                    .iter()
+                    .find(|p| p.name.eq_ignore_ascii_case(&pp.name)),
+            ) else {
+                continue;
+            };
+            if let Some(ct) = &cp.ty {
+                if !self.type_resolves(pt) || !self.type_resolves(ct) {
+                    return false;
+                }
+            }
+        }
+        for pc in &parent.consts {
+            let (Some(pt), Some(cc)) = (
+                &pc.ty,
+                child
+                    .consts
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(&pc.name)),
+            ) else {
+                continue;
+            };
+            if let Some(ct) = &cc.ty {
+                if !self.type_resolves(pt) || !self.type_resolves(ct) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     #[allow(clippy::type_complexity)]

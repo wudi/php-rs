@@ -1297,7 +1297,7 @@ impl Vm {
                 self.set(fi, op.result, Zval::Long(n));
             }
             FuncGetArgs => {
-                let a = self.frame_args(fi);
+                let a = self.frame_args_positional(fi);
                 self.set(fi, op.result, Zval::arr(a));
             }
 

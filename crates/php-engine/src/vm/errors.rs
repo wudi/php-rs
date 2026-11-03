@@ -973,6 +973,23 @@ impl Vm {
     }
 
     pub fn frame_args(&self, idx: usize) -> ZArray {
+        let mut a = self.frame_args_positional(idx);
+        // Extra named params live outside ZEND_CALL_NUM_ARGS; only a
+        // debug trace shows them, and only for a variadic function.
+        let f = &self.frames[idx];
+        if f.func.is_variadic() {
+            if let Some(named) = &f.named_extra {
+                for (k, v) in named.iter() {
+                    a.set(k.clone(), v.deref());
+                }
+            }
+        }
+        a
+    }
+
+    /// The positional arguments only (`ZEND_CALL_NUM_ARGS`), as
+    /// `func_get_args` and `func_get_arg` see them.
+    pub fn frame_args_positional(&self, idx: usize) -> ZArray {
         let f = &self.frames[idx];
         let mut a = ZArray::new();
         if !f.is_user() {
@@ -980,11 +997,6 @@ impl Vm {
             // actually passed — not the default-filled args array
             for v in f.args.iter().take((f.num_args as usize).min(f.args.len())) {
                 a.push(v.deref());
-            }
-            if let Some(named) = &f.named_extra {
-                for (k, v) in named.iter() {
-                    a.set(k.clone(), v.deref());
-                }
             }
             return a;
         }
@@ -998,11 +1010,6 @@ impl Vm {
         if f.func.is_variadic() || n > nparams {
             for v in &f.args {
                 a.push(v.deref());
-            }
-        }
-        if let Some(named) = &f.named_extra {
-            for (k, v) in named.iter() {
-                a.set(k.clone(), v.deref());
             }
         }
         a

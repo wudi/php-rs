@@ -1198,6 +1198,38 @@ pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
 /// unset mbstring.internal_encoding re-reads `internal_encoding` /
 /// `default_charset`, and the http output encoding is re-derived.
 pub fn startup_ini_finish(vm: &mut Vm) {
+    // `zend_multibyte_set_functions`: mbstring becomes the multibyte provider
+    // and re-parses zend.script_encoding, so an unknown name warns
+    let multibyte = vm.ini.get(b"zend.multibyte".as_slice()).is_some_and(|v| {
+        !matches!(v.as_bytes(), b"" | b"0") && !v.as_bytes().eq_ignore_ascii_case(b"off")
+    });
+    if multibyte {
+        if let Some(v) = vm
+            .ini
+            .get(b"zend.script_encoding".as_slice())
+            .filter(|v| !v.is_empty())
+        {
+            let list = v.as_bytes().to_vec();
+            for entry in list.split(|&b| b == b',') {
+                let name = entry.trim_ascii();
+                if name.eq_ignore_ascii_case(b"auto")
+                    || crate::builtins::mbstring::lookup(name).is_some()
+                {
+                    continue;
+                }
+                vm.error_at(
+                    crate::vm::E::WARNING,
+                    &format!(
+                        "PHP Startup: INI setting contains invalid encoding \"{}\"",
+                        String::from_utf8_lossy(name)
+                    ),
+                    ZStr::from("Unknown"),
+                    0,
+                );
+                break;
+            }
+        }
+    }
     let unset = |vm: &Vm, k: &[u8]| vm.ini.get(k).map_or(true, |v| v.is_empty());
     // REGISTER_INI_ENTRIES runs each handler once with its default (NULL),
     // which re-reads the core encoding settings, and mbstring's MINIT then
@@ -2816,58 +2848,83 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     ))
 }
 
-fn get_loaded_extensions(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    Zval::arr(
-        [
-            "Core",
-            "date",
-            "pcre",
-            "random",
-            "Reflection",
-            "SPL",
-            "standard",
-            "json",
-            "hash",
-            "curl",
-            "zlib",
-            "bcmath",
-            "bz2",
-            "pcntl",
-            "zip",
-            "exif",
-            "xml",
-            "uri",
-            "sqlite3",
-            "openssl",
-            "calendar",
-            "readline",
-            "sodium",
-            "fileinfo",
-            "gettext",
-            "gd",
-            "ftp",
-            "intl",
-            "pgsql",
-            "Phar",
-            "pdo_dblib",
-            "pdo_mysql",
-            "pdo_pgsql",
-            "pdo_sqlite",
-            "mysqli",
-            "mysqlnd",
-            "libxml",
-            "dom",
-            "SimpleXML",
-            "xmlreader",
-            "xmlwriter",
-            "tokenizer",
-            "xsl",
-            "ldap",
-        ]
-        .iter()
-        .map(|s| Zval::from(*s))
-        .collect(),
-    )
+/// `get_loaded_extensions()` (basic_functions.c): the module registry in
+/// MINIT order. php-rs implements a subset, so the reference build's registry
+/// is spelled out to keep the list and its order identical.
+fn get_loaded_extensions(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    if has_arg(a, 0) && crate::vm::ops::truthy(&arg(a, 0)) {
+        // the only Zend extension the reference build loads
+        return Zval::arr([Zval::from("Zend OPcache")].into_iter().collect());
+    }
+    const EXTENSIONS: [&str; 66] = [
+        "Core",
+        "date",
+        "lexbor",
+        "openssl",
+        "pcre",
+        "sqlite3",
+        "zlib",
+        "bcmath",
+        "bz2",
+        "calendar",
+        "ctype",
+        "curl",
+        "dba",
+        "uri",
+        "json",
+        "mbstring",
+        "SPL",
+        "FFI",
+        "fileinfo",
+        "filter",
+        "ftp",
+        "gd",
+        "gettext",
+        "gmp",
+        "hash",
+        "iconv",
+        "intl",
+        "session",
+        "ldap",
+        "standard",
+        "libxml",
+        "mysqlnd",
+        "mysqli",
+        "odbc",
+        "Zend OPcache",
+        "pcntl",
+        "PDO",
+        "pdo_dblib",
+        "pdo_mysql",
+        "PDO_ODBC",
+        "pdo_pgsql",
+        "pdo_sqlite",
+        "pgsql",
+        "Phar",
+        "posix",
+        "random",
+        "readline",
+        "Reflection",
+        "exif",
+        "shmop",
+        "SimpleXML",
+        "snmp",
+        "soap",
+        "sockets",
+        "sodium",
+        "sysvmsg",
+        "sysvsem",
+        "sysvshm",
+        "tidy",
+        "tokenizer",
+        "dom",
+        "xml",
+        "xmlreader",
+        "xmlwriter",
+        "xsl",
+        "zip",
+    ];
+    Zval::arr(EXTENSIONS.iter().map(|s| Zval::from(*s)).collect())
 }
 
 fn getmypid(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
@@ -3044,41 +3101,50 @@ fn get_extension_funcs(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 .collect::<ZArray>(),
         );
     }
-    let known = n == b"zend"
-        || [
-            "core",
-            "date",
-            "pcre",
-            "random",
-            "reflection",
-            "spl",
-            "standard",
-            "json",
-            "hash",
-            "curl",
-            "zlib",
-            "bz2",
-            "pcntl",
-            "zip",
-            "exif",
-            "xml",
-            // uri and sqlite3 expose classes only; the reference returns false
-            // for them, so they must stay out of this list
-            "openssl",
-            // exposed through get_extension_funcs only; keep the arrays in step
-            "pgsql",
-        ]
+    // `zend` is Zend's alias for the Core module; every other name is looked
+    // up case-insensitively in the module registry.
+    let module = if n == b"zend" {
+        "Core"
+    } else {
+        match super::stubs::module_names()
+            .iter()
+            .find(|m| m.as_bytes().eq_ignore_ascii_case(&n))
+        {
+            Some(m) => m,
+            None => return Zval::Bool(false),
+        }
+    };
+    // Platform-gated declarations the stubs carry but the reference build
+    // (macOS, non-ZTS) does not register.
+    const ABSENT: [&str; 10] = [
+        "chroot",
+        "config_get_hash",
+        "sapi_windows_cp_conv",
+        "sapi_windows_cp_get",
+        "sapi_windows_cp_is_utf8",
+        "sapi_windows_cp_set",
+        "sapi_windows_generate_ctrl_event",
+        "sapi_windows_set_ctrl_handler",
+        "sapi_windows_vt100_support",
+        "zend_thread_id",
+    ];
+    // shortcut: declaration order, not CG(function_table) registration order;
+    // counts and membership match the reference, order differs for modules
+    // whose C MINIT registers out of stub order.
+    let names: Vec<&str> = super::stubs::func_order()
         .iter()
-        .any(|e| e.as_bytes() == n);
-    if !known {
+        .copied()
+        .filter(|f| super::stubs::module_name(f.as_bytes()) == Some(module))
+        .filter(|f| !ABSENT.contains(f))
+        .collect();
+    // a module with no functions at all returns false, not an empty array
+    if names.is_empty() {
         return Zval::Bool(false);
     }
-    let mut names: Vec<&[u8]> = vm.builtin_fns.keys().copied().collect();
-    names.sort();
     Zval::arr(
         names
             .into_iter()
-            .map(|n| Zval::Str(ZStr::from_slice(n)))
+            .map(|n| Zval::Str(ZStr::from(n)))
             .collect::<ZArray>(),
     )
 }

@@ -107,9 +107,6 @@ pub fn register(vm: &mut Vm) {
         ("PHP_ROUND_HALF_ODD", 4),
         ("MT_RAND_MT19937", 0),
         ("MT_RAND_PHP", 1),
-        ("ENT_HTML_QUOTE_NONE", 0),
-        ("ENT_HTML_QUOTE_SINGLE", 1),
-        ("ENT_HTML_QUOTE_DOUBLE", 2),
         ("ENT_COMPAT", 2),
         ("ENT_QUOTES", 3),
         ("ENT_NOQUOTES", 0),
@@ -150,7 +147,6 @@ pub fn register(vm: &mut Vm) {
         ("PHP_OUTPUT_HANDLER_STARTED", 4096),
         ("PHP_OUTPUT_HANDLER_DISABLED", 8192),
         ("PHP_OUTPUT_HANDLER_PROCESSED", 16384),
-        ("PHP_OUTPUT_HANDLER_PRODUCED_OUTPUT", 32768),
         ("PHP_OUTPUT_HANDLER_STDFLAGS", 112),
         ("PHP_OUTPUT_HANDLER_STARTED", 4096),
         ("PHP_OUTPUT_HANDLER_DISABLED", 8192),
@@ -250,7 +246,6 @@ pub fn register(vm: &mut Vm) {
         ("SCANDIR_SORT_ASCENDING", 0),
         ("SCANDIR_SORT_DESCENDING", 1),
         ("SCANDIR_SORT_NONE", 2),
-        ("ARRAY_UNIQUE_REGULAR", 0),
         // stream transports (main/streams/streams.c, ext/openssl/openssl.c)
         ("STREAM_NOTIFY_RESOLVE", 1),
         ("STREAM_NOTIFY_CONNECT", 2),
@@ -688,9 +683,11 @@ fn get_defined_constants(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         vec![("Core", crate::array::ZArray::new())];
     for k in &vm.constant_order {
         if let Some(c) = vm.constants.get(k) {
-            all.set(crate::array::Key::Str(k.clone()), c.value.clone());
+            // the hashtable key lowercases a namespaced name; the arrays
+            // report `zend_constant.name`, which keeps its spelling
+            all.set(crate::array::Key::Str(c.name.clone()), c.value.clone());
             if !c.internal {
-                user.set(crate::array::Key::Str(k.clone()), c.value.clone());
+                user.set(crate::array::Key::Str(c.name.clone()), c.value.clone());
                 continue;
             }
             // SID is registered by ext/session even though its stub is Core's
@@ -701,11 +698,11 @@ fn get_defined_constants(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             };
             match modules.iter_mut().find(|(m, _)| *m == module) {
                 Some((_, arr)) => {
-                    arr.set(crate::array::Key::Str(k.clone()), c.value.clone());
+                    arr.set(crate::array::Key::Str(c.name.clone()), c.value.clone());
                 }
                 None => {
                     let mut arr = crate::array::ZArray::new();
-                    arr.set(crate::array::Key::Str(k.clone()), c.value.clone());
+                    arr.set(crate::array::Key::Str(c.name.clone()), c.value.clone());
                     modules.push((module, arr));
                 }
             }
