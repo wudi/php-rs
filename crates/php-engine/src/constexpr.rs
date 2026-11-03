@@ -64,7 +64,8 @@ pub enum CExpr {
     Coalesce(Box<CExpr>, Box<CExpr>),
     /// items, and the AST line a failure inside the literal reports
     Array(Vec<CArrayItem>, u32),
-    Dim(Box<CExpr>, Box<CExpr>),
+    /// the AST line, which is what a const-expr exception reports
+    Dim(Box<CExpr>, Box<CExpr>, u32),
     New {
         class: CClass,
         args: Vec<(Option<ZStr>, CExpr)>,
@@ -73,6 +74,8 @@ pub enum CExpr {
         obj: Box<CExpr>,
         name: Box<CExpr>,
         nullsafe: bool,
+        /// the AST line, which is what a const-expr exception reports
+        line: u32,
     },
     Cast(CastKind, Box<CExpr>),
     /// a static closure (`static fn() => ...` in a constant expression)
@@ -114,7 +117,9 @@ impl CExpr {
             | CExpr::Binary(_, _, _, line)
             | CExpr::FuncRef { line, .. }
             | CExpr::StaticMethodRef { line, .. }
-            | CExpr::Array(_, line) => *line,
+            | CExpr::Array(_, line)
+            | CExpr::Dim(_, _, line)
+            | CExpr::Prop { line, .. } => *line,
             _ => 0,
         }
     }

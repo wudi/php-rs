@@ -138,18 +138,31 @@ impl Vm {
         scope: Option<&Rc<ClassEntry>>,
         called: Option<&Rc<ClassEntry>>,
     ) -> Option<Zval> {
-        // zend_ast_evaluate_ex: an enclosing class puts every node, including
-        // a bare constant, under the declaring file and that node's line.
-        let saved = match scope {
-            Some(ce) if !matches!(e, CExpr::Lit(_)) => {
-                let prev = self.const_expr_loc.clone();
-                self.const_expr_loc = Some((class_file(ce), e.line()));
-                prev
-            }
-            _ => None,
-        };
+        self.eval_const_expr_ex(e, scope, called, false)
+    }
+
+    /// `root`: `zval_update_constant_with_ctx` stores a bare unresolved name
+    /// as ZEND_AST_CONSTANT and fetches it directly, without the lineno
+    /// override an enclosing `zend_ast_evaluate_ex` would install.
+    pub fn eval_const_expr_ex(
+        &mut self,
+        e: &CExpr,
+        scope: Option<&Rc<ClassEntry>>,
+        called: Option<&Rc<ClassEntry>>,
+        root: bool,
+    ) -> Option<Zval> {
+        // zend_ast_evaluate_ex: an enclosing class puts every node under the
+        // declaring file and that node's line.
+        let override_loc = scope.is_some()
+            && !matches!(e, CExpr::Lit(_))
+            && !(root && matches!(e, CExpr::Const { .. }));
+        let saved = override_loc.then(|| {
+            let prev = self.const_expr_loc.clone();
+            self.const_expr_loc = Some((class_file(scope.unwrap()), e.line()));
+            prev
+        });
         let r = self.eval_const_expr_inner(e, scope, called);
-        if scope.is_some() && !matches!(e, CExpr::Lit(_)) {
+        if let Some(saved) = saved {
             self.const_expr_loc = saved;
         }
         r
@@ -343,7 +356,7 @@ impl Vm {
                 }
                 Zval::arr(arr)
             }
-            CExpr::Dim(a, k) => {
+            CExpr::Dim(a, k, _) => {
                 let c = self.eval_const_expr(a, scope, called)?;
                 if c.is_null() && Self::const_chain_is_nullsafe(a) {
                     return Some(Zval::Null);
@@ -440,6 +453,7 @@ impl Vm {
                 obj,
                 name,
                 nullsafe,
+                ..
             } => {
                 let o = self.eval_const_expr(obj, scope, called)?;
                 if o.is_null() && (*nullsafe || Self::const_chain_is_nullsafe(obj)) {
@@ -552,7 +566,7 @@ impl Vm {
     fn const_chain_is_nullsafe(e: &CExpr) -> bool {
         match e {
             CExpr::Prop { obj, nullsafe, .. } => *nullsafe || Self::const_chain_is_nullsafe(obj),
-            CExpr::Dim(obj, _) => Self::const_chain_is_nullsafe(obj),
+            CExpr::Dim(obj, _, _) => Self::const_chain_is_nullsafe(obj),
             _ => false,
         }
     }
@@ -565,7 +579,7 @@ impl Vm {
         called: Option<&Rc<ClassEntry>>,
     ) -> Option<Zval> {
         match e {
-            CExpr::Dim(a, k) => {
+            CExpr::Dim(a, k, _) => {
                 let c = self.eval_const_expr_is(a, scope, called)?;
                 let k = self.eval_const_expr(k, scope, called)?;
                 if matches!(c, Zval::Obj(_)) {

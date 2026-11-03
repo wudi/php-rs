@@ -31,6 +31,7 @@ struct HeredocLabel {
     uses_spaces: bool,
     /// first byte of the body (just past the opening line's newline)
     body_start: usize,
+    nowdoc: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -984,6 +985,7 @@ impl<'a> Lexer<'a> {
             indentation: 0,
             uses_spaces: true,
             body_start: p,
+            nowdoc,
         };
 
         // closing label directly on the first body line?
@@ -1056,7 +1058,18 @@ impl<'a> Lexer<'a> {
         end: usize,
         indent: usize,
         uses_spaces: bool,
+        nowdoc: bool,
     ) {
+        // zend_language_scanner.l:2801: a heredoc whose first body byte starts
+        // an interpolation rejects an indented closing label from the
+        // scan-ahead, which runs after `zend_save_lexical_state` cleared
+        // CG(compiled_filename): Zend reports it with no active file, line 0.
+        let scan_ahead = !nowdoc
+            && match self.at(body) {
+                b'$' => is_label_start(self.at(body + 1)) || self.at(body + 1) == b'{',
+                b'{' => self.at(body + 1) == b'$',
+                _ => false,
+            };
         // `self.line` is the line the body chunk starts on, which is not
         // necessarily the body's first line when the scan resumed mid-body
         let body_line = self.body_start_line(body, end);
@@ -1079,7 +1092,7 @@ impl<'a> Lexer<'a> {
                         r += 1;
                     }
                     _ => {
-                        self.line = body_line + line;
+                        self.line = if scan_ahead { 0 } else { body_line + line };
                         self.error(&format!(
                             "Invalid body indentation level (expecting an indentation level of at least {indent})"
                         ));
@@ -1176,7 +1189,13 @@ impl<'a> Lexer<'a> {
     fn lex_end_heredoc(&mut self, start: usize) -> Option<(TokenKind, usize)> {
         let h = self.heredocs.pop()?;
         if h.indentation > 0 {
-            self.check_body_indentation(h.body_start, start, h.indentation, h.uses_spaces);
+            self.check_body_indentation(
+                h.body_start,
+                start,
+                h.indentation,
+                h.uses_spaces,
+                h.nowdoc,
+            );
         }
         self.state = State::InScripting;
         Some((

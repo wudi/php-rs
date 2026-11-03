@@ -693,6 +693,7 @@ impl Vm {
     }
 
     pub(crate) fn generator_returned(&mut self, f: Frame, v: Zval) {
+        let mut placeholder = false;
         if let Some(g) = Self::frame_gen(&f) {
             // a `yield from` still suspended on this generator keeps the last
             // yielded value (`zend_generator_update_current` copies it before
@@ -705,9 +706,9 @@ impl Vm {
                 )
             })
             .unwrap_or((Zval::Null, Zval::Null, None));
-            if let Some(p) = parent {
-                let p = ZObj::from_rc(p);
-                with_gen(&p, |pd| {
+            let parent = parent.map(ZObj::from_rc);
+            if let Some(p) = &parent {
+                with_gen(p, |pd| {
                     if let Some(Delegate::Gen(inner)) = &pd.delegate
                         && ZObj::ptr_eq(inner, &g)
                     {
@@ -715,6 +716,18 @@ impl Vm {
                         pd.key = key;
                     }
                 });
+            }
+            // ZEND_GENERATOR_RETURN leaves EG(current_execute_data) on the
+            // delegator's `execute_fake` placeholder while the delegate's
+            // frame (and its CVs' destructors) is cleaned up
+            placeholder = parent.as_ref().is_some_and(|p| {
+                self.frames
+                    .last()
+                    .and_then(Self::frame_gen)
+                    .is_some_and(|g| ZObj::ptr_eq(&g, p))
+            });
+            if placeholder && let Some(p) = self.frames.last_mut() {
+                p.flags |= fflags::PLACEHOLDER;
             }
             with_gen(&g, |gd| {
                 gd.retval = v;
@@ -730,6 +743,9 @@ impl Vm {
         drop(f);
         if crate::object::dtors_pending() {
             self.run_dtors();
+        }
+        if placeholder && let Some(p) = self.frames.last_mut() {
+            p.flags &= !fflags::PLACEHOLDER;
         }
     }
 

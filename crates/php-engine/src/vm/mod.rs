@@ -74,6 +74,10 @@ pub mod fflags {
     /// (`ZEND_CALL_HAS_SYMBOL_TABLE`): a CV aliased to an UNDEF cell is an
     /// undefined variable, exactly like Zend's plain UNDEF CV slot
     pub const ATTACHED: u32 = 1 << 17;
+    /// a delegating generator's frame standing in for
+    /// `orig_generator->execute_fake` while its delegate is cleaned up: the
+    /// trace skips it when it is the caller of a destructor
+    pub const PLACEHOLDER: u32 = 1 << 19;
 }
 
 /// A call being prepared by INIT_* and SEND_* ops.
@@ -1371,6 +1375,9 @@ impl Vm {
                 }
                 if self.exception.is_none() && !self.bailout && !self.exiting {
                     self.execute(0);
+                    // zend_execute has returned: EG(current_execute_data) is
+                    // NULL, so post-main calls have no caller script frame
+                    self.main_finished = true;
                     if self.exception.is_some() && !self.exiting {
                         self.uncaught_exception();
                     }

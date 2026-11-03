@@ -172,6 +172,8 @@ pub(crate) fn heredoc_parts(
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct ParseError {
+    /// 0 means the scanner had no compiled filename (Zend reports the
+    /// executing location instead).
     pub line: u32,
     pub message: String,
     /// Byte offset where scanning stopped, and whether it came from a scanner
@@ -182,6 +184,10 @@ pub struct ParseError {
     pub offset: usize,
     pub scanner: bool,
 }
+
+/// Bison's parser stack cap (`YYMAXDEPTH` in zend_language_parser.c): the
+/// shift that would exceed it aborts the parse with "memory exhausted".
+const YYMAXDEPTH: usize = 10000;
 
 type LT = DefaultLexerTypes;
 
@@ -273,16 +279,48 @@ fn parse_tree(src: &[u8], short_tags: bool) -> Result<ParseTree, ParseError> {
         }
         Some(lrpar::LexParseError::LexError(_)) => Some((0, false)),
     };
-    if let Some(e) = lex_errors.iter().find(|e| match parse_fail {
-        None => true,
-        Some((start, at_eof)) => e.offset <= start || at_eof,
-    }) {
+    // Nesting is what fills bison's stack: the opener that would push past
+    // YYMAXDEPTH aborts before the parser can report a syntax error.
+    let mut depth = 0usize;
+    let mut overflow = None;
+    for t in &tokens {
+        match t.kind {
+            K::Char(b'[' | b'(' | b'{') => {
+                depth += 1;
+                if depth > YYMAXDEPTH {
+                    overflow = Some((t.start, t.line));
+                    break;
+                }
+            }
+            K::Char(b']' | b')' | b'}') => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    // A scanner error the scanner only reaches after the parser has already
+    // overflowed loses to the overflow.
+    let lex_stop = match (parse_fail, overflow) {
+        (Some((start, false)), Some((o, _))) => start.min(o),
+        (Some((start, false)), None) => start,
+        (None, Some((o, _))) | (Some((_, true)), Some((o, _))) => o,
+        (None, None) | (Some((_, true)), None) => usize::MAX,
+    };
+    if let Some(e) = lex_errors.iter().find(|e| e.offset <= lex_stop) {
         return Err(ParseError {
             line: e.line,
             message: e.message.clone(),
             offset: e.offset,
             scanner: true,
         });
+    }
+    if let Some((start, line)) = overflow {
+        if parse_fail.is_none_or(|(s, _)| start <= s) {
+            return Err(ParseError {
+                line,
+                message: "memory exhausted".into(),
+                offset: start,
+                scanner: false,
+            });
+        }
     }
     match errs.first() {
         None => tree
@@ -302,11 +340,14 @@ fn parse_tree(src: &[u8], short_tags: bool) -> Result<ParseTree, ParseError> {
                 lrpar::LexParseError::LexError(_) => (0, 0, None),
             };
             let at_eof = start >= src.len() || tok.is_none_or(|t| !ids.values().any(|v| *v == t));
-            // errors at end of file are reported on the last line
+            // Errors at end of file are reported on the last line. Zend reports
+            // the scanner's lineno, which has already counted the newlines
+            // inside the offending token (a T_START_HEREDOC ends on the next
+            // line), so use the token's end.
             let line_at = if at_eof {
                 src.len()
             } else {
-                start.min(src.len())
+                (start + len).min(src.len())
             };
             let line = 1 + src[..line_at].iter().filter(|&&b| b == b'\n').count() as u32;
             let name = tok

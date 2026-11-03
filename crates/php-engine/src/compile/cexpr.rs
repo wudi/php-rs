@@ -159,6 +159,10 @@ impl<'e> Compiler<'e> {
             ExprKind::Float(f) => CExpr::Lit(Zval::Double(*f)),
             ExprKind::Str(s) => CExpr::Lit(Zval::Str(ZStr::from_slice(s))),
             ExprKind::Const(n) | ExprKind::Name(n) => {
+                // zend_compile_const_expr_const: the constant node becomes
+                // ZEND_AST_CONSTANT with the current lineno, so the enclosing
+                // DECLARE_CONST op keeps this line
+                self.line = line;
                 if n.text.eq_ignore_ascii_case(b"__COMPILER_HALT_OFFSET__") {
                     if let Some(off) = self.halt_offset {
                         return Ok(CExpr::Lit(Zval::Long(off as i64)));
@@ -309,9 +313,11 @@ impl<'e> Compiler<'e> {
                 }
                 CExpr::Array(out, line)
             }
-            ExprKind::Dim(a, Some(i)) => {
-                CExpr::Dim(b(self.cexpr(a, allow_new)?), b(self.cexpr(i, allow_new)?))
-            }
+            ExprKind::Dim(a, Some(i)) => CExpr::Dim(
+                b(self.cexpr(a, allow_new)?),
+                b(self.cexpr(i, allow_new)?),
+                line,
+            ),
             ExprKind::New(c, args) => {
                 if !allow_new {
                     return err("New expressions are not supported in this context", line);
@@ -370,6 +376,7 @@ impl<'e> Compiler<'e> {
                     MemberName::Expr(x) => self.cexpr(x, allow_new)?,
                 }),
                 nullsafe: matches!(e.kind, ExprKind::NullsafeProp(..)),
+                line,
             },
             ExprKind::Cast(k, a) => CExpr::Cast(*k, b(self.cexpr(a, allow_new)?)),
             ExprKind::Parenthesized(a) => return self.cexpr(a, allow_new),

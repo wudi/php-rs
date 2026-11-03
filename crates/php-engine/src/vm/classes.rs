@@ -2907,7 +2907,7 @@ impl Vm {
         // mark lives on the fetch (`class_constant_named`), not here: the VM
         // opcode updates a constant without marking it.
         let saved = std::mem::replace(&mut self.const_eval_silent, true);
-        let r = self.eval_const_expr(&e, Some(&owner), Some(ce));
+        let r = self.eval_const_expr_ex(&e, Some(&owner), Some(ce), true);
         self.const_eval_silent = saved;
         let v = r?;
         if let Some(t) = &c.ty {
