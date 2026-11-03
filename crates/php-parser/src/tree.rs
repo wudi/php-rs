@@ -2246,9 +2246,23 @@ fn expr_node(ctx: &Ctx, n: &PNode) -> Expr {
                 line,
             ),
             (b"exit", 2) | (b"die", 2) => {
-                // T_EXIT ctor_arguments
-                let arg = ctor_arguments(ctx, &c[1]);
-                expr(ExprKind::Exit(arg.map(boxed)), line)
+                // T_EXIT ctor_arguments is a call of the fully-qualified
+                // function `exit` (`die` is the same function). `(...)` is a
+                // first-class callable, not an immediate exit.
+                let cc = children(&c[1]);
+                let args = if cc.is_empty() {
+                    Some(Vec::new())
+                } else {
+                    argument_list_node(ctx, &cc[0])
+                };
+                let callee = expr(
+                    ExprKind::Name(Name {
+                        kind: NameKind::FullyQualified,
+                        text: b"exit".to_vec(),
+                    }),
+                    line,
+                );
+                expr(ExprKind::Call(boxed(callee), args), line)
             }
             (b"fn", _) | (b"function", _) if is_inline_function(ctx, n) => {
                 return inline_function(ctx, n, line, Vec::new(), false);
@@ -2572,18 +2586,21 @@ fn clone_with(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
         if ridx_if(x) == Some(zend_y::R_NON_EMPTY_CLONE_ARGUMENT_LIST) {
             let mut items = Vec::new();
             clone_list_rec(ctx, x, &mut items);
-            let mut iter = items.into_iter();
-            let obj = iter
-                .next()
-                .map(|a| a.value)
-                .unwrap_or_else(|| expr(ExprKind::Int(0), line));
-            let mut all = vec![Arg {
-                name: None,
-                unpack: false,
-                value: obj,
-            }];
-            all.extend(iter);
-            return expr(ExprKind::CloneWith(all), line);
+            return expr(ExprKind::CloneWith(items), line);
+        }
+    }
+    // '(' T_ELLIPSIS ')' is the first-class callable `clone(...)`, same as
+    // `argument_list`'s FCC form. `clone()` with no arguments stays a call.
+    for x in &c[1..c.len().saturating_sub(1)] {
+        if ctx.is_kw(x, "...") {
+            let callee = expr(
+                ExprKind::Name(Name {
+                    kind: NameKind::FullyQualified,
+                    text: b"clone".to_vec(),
+                }),
+                line,
+            );
+            return expr(ExprKind::Call(boxed(callee), None), line);
         }
     }
     // '(' expr ',' ')' — clone with a single trailing-comma argument
@@ -2599,24 +2616,6 @@ fn clone_with(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
         );
     }
     expr(ExprKind::CloneWith(Vec::new()), line)
-}
-
-fn ctor_arguments(ctx: &Ctx, n: &PNode) -> Option<Expr> {
-    // ctor_arguments: <empty> | argument_list
-    let c = children(n);
-    if c.is_empty() {
-        return None;
-    }
-    // exit/die: a single optional positional argument
-    let al = children(&c[0]);
-    // argument_list: '(' ')' | '(' non_empty_argument_list possible_comma ')' | '(' T_ELLIPSIS ')'
-    for x in &al[1..al.len() - 1] {
-        if ridx_if(x) == Some(zend_y::R_NON_EMPTY_ARGUMENT_LIST) {
-            let args = comma_list(ctx, x, argument);
-            return args.into_iter().next().map(|a| a.value);
-        }
-    }
-    None
 }
 
 /// argument_list node -> Vec<Arg> including first-class-callable `(...)` as None.

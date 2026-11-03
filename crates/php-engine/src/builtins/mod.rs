@@ -501,6 +501,10 @@ pub fn register(vm: &mut Vm) {
             vm.builtin_fns.insert(name.as_bytes(), *f);
         }
     }
+    // `exit` / `die` are real functions (the `exit(...)` closure), and the
+    // compiler still lowers a direct call to the EXIT opcode
+    vm.builtin_fns.insert(b"exit", errfuncs::exit_fn);
+    vm.builtin_fns.insert(b"die", errfuncs::exit_fn);
     constants::register(vm);
     datetime::register(vm);
     curl::register(vm);

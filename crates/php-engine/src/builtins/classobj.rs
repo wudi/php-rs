@@ -1124,13 +1124,24 @@ fn is_subclass_of(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     is_a_impl(vm, a, true)
 }
 
+/// `get_declared_class_impl`: the declaring entry keeps `ce->name`; an alias
+/// key (`IS_ALIAS_PTR`) is the lowercased name `zend_register_class_alias_ex`
+/// stored, so the same class entry is listed again under that spelling.
+fn declared_name(key: &ZStr, ce: &ClassEntry) -> Zval {
+    if ce.lcname.as_bytes() == key.as_bytes() {
+        Zval::Str(ce.name.clone())
+    } else {
+        Zval::Str(key.clone())
+    }
+}
+
 fn get_declared_classes(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     let names: Vec<Zval> = vm
         .class_order
         .iter()
-        .filter_map(|n| vm.classes.get(n))
-        .filter(|c| !c.is_interface() && !c.is_trait())
-        .map(|c| Zval::Str(c.name.clone()))
+        .filter_map(|n| vm.classes.get(n).map(|c| (n, c)))
+        .filter(|(_, c)| !c.is_interface() && !c.is_trait())
+        .map(|(n, c)| declared_name(n, c))
         .collect();
     Zval::arr(ZArray::from_list(names))
 }
@@ -1139,30 +1150,20 @@ fn get_declared_interfaces(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     let names: Vec<Zval> = vm
         .class_order
         .iter()
-        .filter_map(|n| vm.classes.get(n))
-        .filter(|c| c.is_interface())
-        .map(|c| Zval::Str(c.name.clone()))
+        .filter_map(|n| vm.classes.get(n).map(|c| (n, c)))
+        .filter(|(_, c)| c.is_interface())
+        .map(|(n, c)| declared_name(n, c))
         .collect();
     Zval::arr(ZArray::from_list(names))
 }
 
 fn get_declared_traits(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    // walks CG(class_table) like get_declared_classes, so an alias key shows
-    // the same class entry again under its own spelling
     let names: Vec<Zval> = vm
         .class_order
         .iter()
         .filter_map(|n| vm.classes.get(n).map(|c| (n, c)))
         .filter(|(_, c)| c.is_trait())
-        // the declaring entry keeps its declared spelling; an alias key is
-        // the lowercased name `zend_register_class_alias_ex` stored
-        .map(|(n, c)| {
-            if c.lcname.as_bytes() == n.as_bytes() {
-                Zval::Str(c.name.clone())
-            } else {
-                Zval::Str(n.clone())
-            }
-        })
+        .map(|(n, c)| declared_name(n, c))
         .collect();
     Zval::arr(ZArray::from_list(names))
 }
@@ -1684,26 +1685,22 @@ fn class_alias(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if vm.classes.contains_key(&lc)
         || crate::builtins::classes::is_builtin_class(&lc) && vm.find_class_noload(&lc).is_some()
     {
-        // `zend_class_redeclaration_error_ex` names the kind and origin of the
-        // class that already owns the name (zend_API.c:455)
-        let taken = vm.find_class_noload(&lc);
-        let msg = match taken {
-            Some(t) if t.is_internal() => format!(
-                "Cannot redeclare {} {}",
-                class_kind_name(&t),
-                String::from_utf8_lossy(&alias)
-            ),
-            Some(t) => format!(
-                "Cannot redeclare {} {} (previously declared in {}:{})",
-                class_kind_name(&t),
-                String::from_utf8_lossy(&alias),
-                t.filename
+        // `zend_class_redeclaration_error_ex(E_WARNING, alias_name, ce)`: the
+        // class in the message is the one being aliased, not the entry that
+        // already owns the name (zend_builtin_functions.c class_alias).
+        let alias_name = String::from_utf8_lossy(&alias);
+        let msg = if ce.is_internal() {
+            format!("Cannot redeclare {} {alias_name}", class_kind_name(&ce))
+        } else {
+            format!(
+                "Cannot redeclare {} {alias_name} (previously declared in {}:{})",
+                class_kind_name(&ce),
+                ce.filename
                     .as_ref()
                     .map(|f| f.to_string_lossy())
                     .unwrap_or_default(),
-                t.line_start
-            ),
-            None => format!("Cannot redeclare class {}", String::from_utf8_lossy(&alias)),
+                ce.line_start
+            )
         };
         vm.warn(msg);
         return Zval::Bool(false);
@@ -1731,14 +1728,31 @@ fn clone_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Zval::Obj(o) = arg(args, 0) else {
         return Zval::Null;
     };
-    let with = match arg(args, 1) {
-        Zval::Arr(a) => a,
-        _ => Rc::new(ZArray::new()),
+    // `Z_PARAM_ARRAY_HT`: omitted means `[]`; a present non-array is a TypeError.
+    let with = if has_arg(args, 1) {
+        match arg(args, 1).deref() {
+            Zval::Arr(a) => a,
+            v => {
+                vm.arg_type_error(
+                    2,
+                    &format!(
+                        "($withProperties) must be of type array, {} given",
+                        v.type_name()
+                    ),
+                );
+                return Zval::Null;
+            }
+        }
+    } else {
+        Rc::new(ZArray::new())
     };
-    // zend_get_executed_scope: the calling user frame
-    let caller = vm.frames.len().checked_sub(2);
-    let scope = caller.and_then(|i| vm.frames[i].scope.clone());
-    let strict = caller.is_some_and(|i| vm.frames[i].oa.as_ref().is_some_and(|o| o.strict_types));
+    // `zend_get_executed_scope` skips internal frames (array_map, this
+    // function) and uses the user frame that created the call. A first-class
+    // `clone(...)` made inside a method therefore still sees that method's
+    // private `__clone`.
+    let user = vm.user_frame_idx();
+    let scope = user.and_then(|i| vm.frames[i].scope.clone());
+    let strict = user.is_some_and(|i| vm.frames[i].oa.as_ref().is_some_and(|o| o.strict_types));
     let Some(n) = vm.clone_object_scoped(&o, scope.as_ref()) else {
         return Zval::Null;
     };

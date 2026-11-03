@@ -450,6 +450,11 @@ impl Vm {
                     cur = i.checked_sub(1);
                     continue;
                 }
+                // `cleanup_live_vars(op_num, finally_op)` before the jump: a
+                // foreach started in the try is released (and its array
+                // destroyed) before the finally body runs.
+                self.cleanup_live_loops(fi, oa, tc.try_op, op_num);
+                self.run_dtors_keep_exception();
                 let fc = oa.ops[tc.finally_end as usize].op1;
                 let ex = self.exception.take();
                 let v = match ex {
@@ -646,7 +651,13 @@ impl Vm {
                 self.set(fi, op.result, a);
             }
             CopyTmp => {
-                let a = self.peek(fi, op.op1);
+                // ZEND_COPY_TMP is ZVAL_COPY: a reference stays a reference
+                // so a later dim/prop write still goes through it
+                let a = match op.op1 {
+                    Operand::Const(i) => self.lit(fi, i),
+                    Operand::Cv(i) | Operand::Tmp(i) => self.frames[fi].slots[i as usize].clone(),
+                    _ => Zval::Null,
+                };
                 self.set(fi, op.result, a);
             }
             Free => {
@@ -811,22 +822,23 @@ impl Vm {
                 self.set(fi, op.result, Zval::Bool(r));
             }
             MatchError => {
-                let v = self.peek(fi, op.op1);
-                let msg = match &v {
-                    Zval::Undef
-                    | Zval::Null
-                    | Zval::Bool(_)
-                    | Zval::Long(_)
-                    | Zval::Double(_)
-                    | Zval::Str(_) => {
-                        let mut s = b"Unhandled match case ".to_vec();
-                        super::errors::append_scalar(self, &mut s, &v, 15);
-                        s
+                // zend_match_unhandled_error: scalars and enum cases are
+                // printed, unless args are ignored or a string is cut to
+                // nothing. Everything else is "of type ...".
+                let v = self.peek(fi, op.op1).deref();
+                let max_len = self.exception_param_max_len;
+                let ignore = self.ini_on(b"zend.exception_ignore_args");
+                let mut msg = b"Unhandled match case ".to_vec();
+                let typed = ignore
+                    || (matches!(v, Zval::Str(_)) && max_len == 0)
+                    || !match_value_text(self, &mut msg, &v, max_len.max(0) as usize);
+                if typed {
+                    msg.extend_from_slice(b"of type ");
+                    match &v {
+                        Zval::Obj(o) => msg.extend_from_slice(o.class_name().c_str().as_bytes()),
+                        other => msg.extend_from_slice(other.type_name().as_bytes()),
                     }
-                    other => {
-                        format!("Unhandled match case of type {}", other.value_name()).into_bytes()
-                    }
-                };
+                }
                 self.throw_error_bytes("UnhandledMatchError", &msg);
             }
 
@@ -1055,11 +1067,19 @@ impl Vm {
                     },
                     o => self.rd_is(fi, o),
                 };
-                let n = self.rd(fi, op.op2);
-                let Some(name) = self.to_zstr(&n) else { return };
+                // a non-object never looks at the name, so `$a-> $array`
+                // does not warn about converting that array to a string
+                let is_empty = op.ext & 1 != 0;
                 let r = match &obj {
-                    Zval::Obj(o) => self.isset_property(fi, o, &name, op.ext & 1 != 0),
-                    _ => op.ext & 1 != 0,
+                    Zval::Obj(o) => {
+                        let n = self.rd(fi, op.op2);
+                        let Some(name) = self.to_zstr(&n) else { return };
+                        self.isset_property(fi, o, &name, is_empty)
+                    }
+                    _ => {
+                        let _ = self.rd(fi, op.op2);
+                        is_empty
+                    }
                 };
                 if self.exception.is_none() {
                     self.set(fi, op.result, Zval::Bool(r));
@@ -1304,6 +1324,11 @@ impl Vm {
                         Zval::Str(s) => {
                             let s = s.clone();
                             self.echo_bytes(&s);
+                            // an output handler that throws aborts the exit
+                            // (`ZEND_FUNCTION(exit)` returns on EG(exception))
+                            if self.exception.is_some() {
+                                return;
+                            }
                         }
                         Zval::Bool(b) => self.exit_status = *b as i32,
                         Zval::Double(d) => self.exit_status = *d as i64 as i32,
@@ -2198,7 +2223,9 @@ impl Vm {
                         }) if !st.first().is_some_and(|c| super::ops::is_ws_pub(*c)) => Some(l),
                         _ => None,
                     },
-                    Zval::Double(f) => Some(*f as i64),
+                    // `zval_get_long_ex(..., is_strict: true)` deprecates a
+                    // fractional float. `isset($str[-1.1])` still sees index -1
+                    Zval::Double(f) => Some(self.dval_to_lval_safe(*f)),
                     Zval::Bool(b) => Some(*b as i64),
                     Zval::Null | Zval::Undef => Some(0),
                     _ => None,
@@ -2231,6 +2258,29 @@ impl Vm {
             }
             _ => empty,
         }
+    }
+}
+
+/// `smart_str_append_zval` for a match subject. Returns false when the
+/// value has no printed form (arrays, resources, non-enum objects).
+fn match_value_text(vm: &Vm, s: &mut Vec<u8>, v: &Zval, max_len: usize) -> bool {
+    match v {
+        Zval::Undef
+        | Zval::Null
+        | Zval::Bool(_)
+        | Zval::Long(_)
+        | Zval::Double(_)
+        | Zval::Str(_) => {
+            super::errors::append_scalar(vm, s, v, max_len);
+            true
+        }
+        Zval::Obj(o) if o.ce().is_enum() => {
+            s.extend_from_slice(o.class_name().c_str().as_bytes());
+            s.extend_from_slice(b"::");
+            s.extend_from_slice(crate::builtins::enums::case_name(o).as_bytes());
+            true
+        }
+        _ => false,
     }
 }
 

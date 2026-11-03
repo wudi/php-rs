@@ -30,6 +30,11 @@ pub mod oflags {
     pub const GRACEFUL_EXIT: u32 = 1 << 7;
     /// freed by the cycle collector (IS_OBJ_FREE_CALLED)
     pub const FREE_CALLED: u32 = 1 << 9;
+    /// `zobj->properties` has been built (`rebuild_object_properties`)
+    pub const PROPS_REBUILT: u32 = 1 << 10;
+    /// `HASH_FLAG_HAS_EMPTY_IND`: an unset declared slot no longer counts.
+    /// Set only after the old value's destructor returns.
+    pub const PROPS_EMPTY_IND: u32 = 1 << 11;
 }
 
 /// Slot flag: readonly property initialized at least once.

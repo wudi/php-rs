@@ -497,10 +497,12 @@ impl Vm {
                 if let Operand::Tmp(t) = oa.ops[tc.finally_end as usize].op1 {
                     frame.slots[t as usize] = Zval::Undef;
                 }
-                // zend_generator_cleanup_unfinished_execution: the abandoned
-                // live temps are released (running destructors) before the
-                // finally block starts (bug #71980)
-                Self::cleanup_live_temps(&mut frame);
+                // zend_generator_cleanup_unfinished_execution: temps whose
+                // live range ends before the finally are released now. A
+                // fast_call slot of an enclosing try stays: its FAST_RET is
+                // past this finally and still holds the pending exception
+                // (bug #71604).
+                Self::cleanup_live_temps(&mut frame, tc.finally_op);
                 // zval_ptr_dtor runs synchronously, so those destructors have
                 // finished before the finally block's first op
                 self.run_dtors_keep_exception();
@@ -559,12 +561,29 @@ impl Vm {
     /// (`cleanup_live_vars`: its live ranges are exactly the slots the op
     /// array has defined at this point). CVs stay, as Zend keeps them until
     /// `zend_generator_close` frees the frame.
-    fn cleanup_live_temps(frame: &mut Frame) {
+    fn cleanup_live_temps(frame: &mut Frame, finally_op: u32) {
         let Some(oa) = frame.oa.clone() else { return };
         let op_num = frame.ip as usize;
         for (&t, &def) in &oa.tmp_def {
-            if def < op_num
-                && let Some(v) = frame.slots.get_mut(t as usize)
+            if def >= op_num {
+                continue;
+            }
+            // `cleanup_live_vars`: free only a range that ends at or before
+            // the finally. A temp the finally (or an enclosing FAST_RET)
+            // still reads is live.
+            let mut last = def;
+            for (i, op) in oa.ops.iter().enumerate() {
+                if matches!(op.op1, Operand::Tmp(x) if x == t)
+                    || matches!(op.op2, Operand::Tmp(x) if x == t)
+                    || matches!(op.result, Operand::Tmp(x) if x == t)
+                {
+                    last = i;
+                }
+            }
+            if last >= finally_op as usize {
+                continue;
+            }
+            if let Some(v) = frame.slots.get_mut(t as usize)
                 && !v.is_undef()
             {
                 *v = Zval::Undef;
@@ -572,7 +591,8 @@ impl Vm {
         }
         // ZEND_LIVE_LOOP: an abandoned foreach releases its iterator (and the
         // array it walks) here, so its elements' destructors run before the
-        // finally block, not after it (bug #71980)
+        // finally block, not after it (bug #71980). A loop whose FE_FREE is
+        // past the finally is still running and stays.
         let bound = frame.ip.saturating_sub(1);
         let iter_tmps: Vec<u32> = frame
             .iters
@@ -586,7 +606,8 @@ impl Vm {
                 let end = oa.ops.iter().position(|op| {
                     op.code == Opcode::FeFree && matches!(op.op1, Operand::Tmp(r) if r == *t)
                 });
-                matches!((start, end), (Some(s), Some(e)) if s as u32 <= bound && bound < e as u32)
+                matches!((start, end), (Some(s), Some(e))
+                    if s as u32 <= bound && bound < e as u32 && (e as u32) <= finally_op)
             })
             .map(|(t, _)| *t)
             .collect();

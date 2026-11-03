@@ -9,6 +9,38 @@ use crate::vm::ops::to_long;
 use crate::vm::{E, Vm};
 use crate::zval::{ZStr, Zval};
 
+/// `ZEND_FUNCTION(exit)`. `die` is the same function.
+pub(crate) fn exit_fn(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    if has_arg(a, 0) {
+        match &arg(a, 0) {
+            Zval::Long(l) => vm.exit_status = *l as i32,
+            Zval::Bool(b) => vm.exit_status = i32::from(*b),
+            Zval::Double(d) => vm.exit_status = *d as i64 as i32,
+            Zval::Str(s) => {
+                let s = s.clone();
+                vm.echo_bytes(&s);
+                if vm.exception.is_some() {
+                    return Zval::Null;
+                }
+            }
+            Zval::Null => {
+                vm.deprecated(
+                    "exit(): Passing null to parameter #1 ($status) of type string|int is deprecated",
+                );
+            }
+            other => {
+                vm.type_error(format!(
+                    "exit(): Argument #1 ($status) must be of type string|int, {} given",
+                    other.value_name()
+                ));
+                return Zval::Null;
+            }
+        }
+    }
+    vm.exiting = true;
+    Zval::Null
+}
+
 fn error_reporting(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let old = vm.error_reporting;
     if has_arg(a, 0) && !arg(a, 0).is_null() {
@@ -3319,10 +3351,14 @@ fn assert_fn(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         vm.docref_warning("assert", &full);
     }
     if vm.ext.assert_flags[ASSERT_BAIL] {
+        // the callback may have thrown. Report that as a warning, then
+        // stop the request (assert.c: zend_exception_error + unwind_exit)
         if vm.exception.is_some() {
-            vm.exception = None;
+            vm.uncaught_exception_with(E::WARNING);
         }
-        vm.exiting = true;
+        if vm.exception.is_none() {
+            vm.exiting = true;
+        }
         return Zval::Null;
     }
     Zval::Bool(false)

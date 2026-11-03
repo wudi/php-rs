@@ -62,6 +62,18 @@ pub(crate) fn debug_props_std(_vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<
     let ce = o.ce().clone();
     let mut out = Vec::new();
     let props = o.props.borrow();
+    // the first debug view builds `zobj->properties`. An undef slot at that
+    // moment sets HASH_FLAG_HAS_EMPTY_IND, so it is not part of the count
+    if o.flags() & crate::object::oflags::PROPS_REBUILT == 0 {
+        o.set_flag(crate::object::oflags::PROPS_REBUILT);
+        if ce
+            .slots
+            .iter()
+            .any(|info| !info.is_virtual() && props[info.slot as usize].is_undef())
+        {
+            o.set_flag(crate::object::oflags::PROPS_EMPTY_IND);
+        }
+    }
     for info in &ce.slots {
         // a virtual (hook-only) property has no backing store to dump
         if info.is_virtual() {
@@ -93,6 +105,21 @@ pub(crate) fn debug_props_std(_vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<
         out.into_iter().map(|e| (e.0.clone(), e)).collect();
     o.order_props(&mut keyed);
     keyed.into_iter().map(|(_, e)| e).collect()
+}
+
+/// `zend_array_count` of the rebuilt property table. Until
+/// `HASH_FLAG_HAS_EMPTY_IND` is set, `nNumOfElements` still counts a declared
+/// slot whose value was unset while its destructor runs.
+fn prop_table_count(o: &ZObj, props: &[(Key, Zval, Option<String>)]) -> usize {
+    let f = o.flags();
+    if f & crate::object::oflags::PROPS_REBUILT != 0
+        && f & crate::object::oflags::PROPS_EMPTY_IND == 0
+    {
+        o.ce().slots.iter().filter(|i| !i.is_virtual()).count()
+            + o.dyn_props.borrow().as_ref().map_or(0, |d| d.len())
+    } else {
+        props.iter().filter(|(_, v, _)| !v.is_undef()).count()
+    }
 }
 
 struct Dumper {
@@ -214,11 +241,7 @@ fn var_dump_into(
                 o.ce().slots.iter().filter(|i| !i.is_virtual()).count()
                     + o.dyn_props.borrow().as_ref().map_or(0, |d| d.len())
             } else {
-                props
-                    .iter()
-                    .filter(|(_, v, t)| !v.is_undef() || t.is_none())
-                    .filter(|(_, v, _)| !v.is_undef())
-                    .count()
+                prop_table_count(o, &props)
             };
             let prefix = super::lazy::var_dump_prefix(o);
             out.extend_from_slice(prefix.as_bytes());
@@ -719,9 +742,7 @@ fn debug_zval_dump_into(
             // slot itself, so take it before `debug_props` copies them
             let own_rc = o.refcount();
             let props = debug_props(vm, o);
-            // `zend_array_count(myht)` still counts the uninitialized slots:
-            // they are INDIRECT entries in the property table
-            let count = props.iter().filter(|(_, v, _)| !v.is_undef()).count();
+            let count = prop_table_count(o, &props);
             // php_var_dump_object_prefix: debug_zval_dump shows it too
             out.extend_from_slice(super::lazy::var_dump_prefix(o).as_bytes());
             out.extend_from_slice(b"object(");

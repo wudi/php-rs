@@ -108,6 +108,29 @@ pub(crate) fn expand_stub_type(t: &mut crate::types::TypeDecl) {
 }
 
 pub fn make_builtin_func(vm: &mut Vm, lcname: &[u8], handler: BuiltinFn) -> Rc<Func> {
+    // `function exit` / `function die` is not a legal declaration (`exit` is
+    // T_EXIT, not T_STRING), so the stub cannot be parsed. The signature is
+    // `string|int $status = 0`.
+    if matches!(lcname, b"exit" | b"die") {
+        let mut p = crate::func::ParamInfo::new("status");
+        p.default = Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(0)));
+        return Rc::new(Func {
+            name: ZStr::from_slice(lcname),
+            scope: None,
+            flags: acc::USER_ARG_INFO,
+            params: vec![p],
+            required: 0,
+            ret_type: None,
+            body: FuncBody::Builtin(handler),
+            attrs: Vec::new(),
+            doc: None,
+            line_start: 0,
+            line_end: 0,
+            trait_scope: None,
+            hook: None,
+            statics: Default::default(),
+        });
+    }
     if let Some(src) = func_stub(lcname) {
         let mut code = b"<?php ".to_vec();
         code.extend_from_slice(src.as_bytes());

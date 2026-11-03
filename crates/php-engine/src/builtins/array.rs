@@ -1104,14 +1104,23 @@ fn array_unshift(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn array_reverse(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let a = arr(args, 0);
     let preserve = has_arg(args, 1) && truthy(&arg(args, 1));
+    // array.c:4823: a packed reverse copies through a reference only when
+    // something else still holds it. A leftover foreach reference (refcount 1)
+    // is the value itself.
+    let unwrap = a.is_packed() && !preserve;
     let mut out = ZArray::new();
     for (k, v) in a.iter().rev() {
+        let v = if unwrap {
+            crate::array::unref_copy(v)
+        } else {
+            v.clone()
+        };
         match k {
             Key::Int(_) if !preserve => {
-                out.push(v.clone());
+                out.push(v);
             }
             k => {
-                out.set(k.clone(), v.clone());
+                out.set(k.clone(), v);
             }
         }
     }

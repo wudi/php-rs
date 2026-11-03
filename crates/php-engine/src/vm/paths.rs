@@ -125,6 +125,17 @@ impl Vm {
         let mut loc = match path.base {
             PathBase::None => return WLoc::err(),
             PathBase::Slot(i) => {
+                let undef = self.frames[fi].slots[i as usize].is_undef();
+                if mode == FetchMode::Unset && undef {
+                    let nvars = self.frames[fi]
+                        .oa
+                        .as_ref()
+                        .map(|o| o.vars.len())
+                        .unwrap_or(0);
+                    if (i as usize) < nvars {
+                        self.undefined_cv(fi, i);
+                    }
+                }
                 let p: *mut Zval = &mut self.frames[fi].slots[i as usize];
                 Loc::Ptr(unsafe { follow(p, &mut keep) })
             }
@@ -208,6 +219,38 @@ impl Vm {
         WLoc { loc, keep }
     }
 
+    /// `zend_check_string_offset` for `BP_VAR_UNSET`. `true` means the key is a
+    /// legal offset, so the caller still throws the nested-fetch error. An
+    /// illegal key has already thrown "Cannot unset string offsets".
+    fn unset_string_key_continues(&mut self, k: Option<&Zval>) -> bool {
+        let Some(k) = k else {
+            self.plain_error("[] operator not supported for strings");
+            return false;
+        };
+        match k.deref() {
+            Zval::Long(_) => true,
+            Zval::Str(st) => {
+                if let Some(info) = super::ops::is_numeric_str(&st, true)
+                    && matches!(info.num, super::ops::Num::Long(_))
+                {
+                    // trailing data is not warned under BP_VAR_UNSET
+                    true
+                } else {
+                    self.plain_error("Cannot unset string offsets");
+                    false
+                }
+            }
+            Zval::Double(_) | Zval::Null | Zval::Bool(_) | Zval::Undef => {
+                self.warn("String offset cast occurred");
+                true
+            }
+            _ => {
+                self.plain_error("Cannot unset string offsets");
+                false
+            }
+        }
+    }
+
     fn step_dim(
         &mut self,
         loc: Loc,
@@ -276,6 +319,7 @@ impl Vm {
             }
             Zval::Bool(false) => {
                 if mode == FetchMode::Unset {
+                    self.deprecated("Automatic conversion of false to array is deprecated");
                     return Loc::Stop;
                 }
                 self.deprecated("Automatic conversion of false to array is deprecated");
@@ -348,7 +392,14 @@ impl Vm {
                 // "[] operator not supported" error for a read-write fetch and
                 // "Cannot use string offset as an array" otherwise
                 if mode == FetchMode::Unset {
-                    self.plain_error("Cannot unset string offsets");
+                    // `zend_check_string_offset` then `zend_wrong_string_offset`.
+                    // An illegal key throws "Cannot unset string offsets" and
+                    // that exception suppresses the follow-up. A numeric key is
+                    // a nested fetch, so the error is about using the offset
+                    // as an array.
+                    if self.unset_string_key_continues(k.as_ref()) {
+                        self.plain_error("Cannot use string offset as an array");
+                    }
                     return Loc::Err;
                 }
                 if let Some(k) = &k
@@ -637,18 +688,42 @@ impl Vm {
             }
         });
         if typed_ref.is_none() {
-            // fast path: string append
-            if code == Opcode::Concat {
-                if let Zval::Str(_) = unsafe { &*p } {
-                    let s = match &v {
-                        Zval::Str(s) => s.clone(),
-                        other => self.to_zstr(other)?,
-                    };
+            // fast path: string append. Snapshot the left string before the
+            // right side is converted: that conversion's error handler may
+            // replace the slot (bug #81705), and the append still uses the
+            // string that was there when the operation started.
+            if code == Opcode::Concat && matches!(unsafe { &*p }, Zval::Str(_)) {
+                if let Zval::Str(s) = &v {
                     let z = unsafe { &mut *p };
                     if let Zval::Str(cur) = z {
-                        cur.make_mut().extend_from_slice(&s);
+                        cur.make_mut().extend_from_slice(s);
                         return Some(z.clone());
                     }
+                } else {
+                    // the conversion can replace the slot (an error handler).
+                    // remember the string, then drop that extra ref before
+                    // appending so `make_mut` does not copy the whole buffer
+                    let left = match unsafe { &*p } {
+                        Zval::Str(cur) => cur.clone(),
+                        _ => unreachable!(),
+                    };
+                    let right = self.to_zstr(&v)?;
+                    let z = unsafe { &mut *p };
+                    if let Zval::Str(cur) = z
+                        && ZStr::ptr_eq(cur, &left)
+                    {
+                        drop(left);
+                        cur.make_mut().extend_from_slice(&right);
+                        return Some(z.clone());
+                    }
+                    let mut bytes = left.as_bytes().to_vec();
+                    bytes.extend_from_slice(&right);
+                    let s = if left.is_valid_utf8() && right.is_valid_utf8() {
+                        ZStr::new_valid_utf8(bytes)
+                    } else {
+                        ZStr::new(bytes)
+                    };
+                    return Some(self.assign_to_slot(p, Zval::Str(s)));
                 }
             }
         }
@@ -945,7 +1020,16 @@ impl Vm {
                 }
             }
             Zval::Str(_) => {
-                self.plain_error("Cannot create references to/from string offsets");
+                // `zend_fetch_dimension_address`: the offset is checked before
+                // the reference error, so an illegal offset warns first
+                if let Some(k) = &k {
+                    let _ = self.string_offset(k, false, true);
+                    if self.exception.is_none() {
+                        self.plain_error("Cannot create references to/from string offsets");
+                    }
+                } else {
+                    self.plain_error("[] operator not supported for strings");
+                }
                 Loc::Err
             }
             _ => {
@@ -1717,6 +1801,26 @@ impl Vm {
                 }
                 unsafe { follow(p, &mut keep) }
             }
+            Operand::Tmp(i) => {
+                // `++$this` increments the fetched object. A type error
+                // leaves `$this` itself alone.
+                let old = std::mem::take(&mut self.frames[fi].slots[i as usize]).unref();
+                let inc = matches!(op.code, Opcode::PreInc | Opcode::PostInc);
+                let new = if inc {
+                    self.increment(&old)
+                } else {
+                    self.decrement(&old)
+                };
+                if self.exception.is_some() {
+                    return;
+                }
+                let r = match op.code {
+                    Opcode::PreInc | Opcode::PreDec => new,
+                    _ => old,
+                };
+                self.set(fi, op.result, r);
+                return;
+            }
             Operand::Path => {
                 let w = self.resolve_path(fi, FetchMode::Rw);
                 keep = w.keep;
@@ -1901,6 +2005,8 @@ impl Vm {
         let w = match op.op1 {
             Operand::Cv(i) => {
                 if self.frames[fi].slots[i as usize].is_undef() {
+                    // ZVAL_UNDEFINED_OP1: warn, then the null container is a no-op
+                    self.undefined_cv(fi, i);
                     return;
                 }
                 self.container(fi, op.op1, FetchMode::Unset)
@@ -1915,7 +2021,10 @@ impl Vm {
             Loc::Temp(t) => {
                 match t {
                     Zval::Obj(o) => self.array_access_unset(&o, &key),
-                    Zval::Undef | Zval::Null | Zval::Bool(false) | Zval::Arr(_) => {}
+                    Zval::Undef | Zval::Null | Zval::Arr(_) => {}
+                    Zval::Bool(false) => {
+                        self.deprecated("Automatic conversion of false to array is deprecated");
+                    }
                     Zval::Str(_) => self.plain_error("Cannot unset string offsets"),
                     _ => self.plain_error("Cannot unset offset in a non-array variable"),
                 }
@@ -1944,7 +2053,9 @@ impl Vm {
             }
             Zval::Str(_) => self.plain_error("Cannot unset string offsets"),
             Zval::Undef | Zval::Null => {}
-            Zval::Bool(false) => {}
+            Zval::Bool(false) => {
+                self.deprecated("Automatic conversion of false to array is deprecated");
+            }
             _ => self.plain_error("Cannot unset offset in a non-array variable"),
         }
     }

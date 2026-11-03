@@ -1283,9 +1283,15 @@ impl Vm {
                         }
                     } else if mode == FetchMode::Rw || mode == FetchMode::RwQuiet {
                         // a compound write reads BP_VAR_RW too, so an unset
-                        // plain slot warns as well
+                        // plain slot warns as well. The handler may store a
+                        // value; only a slot it left undefined becomes null
                         self.undefined_property(o, name);
-                        o.props.borrow_mut()[i] = Zval::Null;
+                        if self.exception.is_some() {
+                            return Loc::Err;
+                        }
+                        if o.props.borrow()[i].is_undef() {
+                            o.props.borrow_mut()[i] = Zval::Null;
+                        }
                     }
                 }
                 // a hooked property resolves through read_property, which
@@ -2131,7 +2137,17 @@ impl Vm {
                     r.0.sources.borrow_mut().retain(|s| !Rc::ptr_eq(s, &info));
                 }
                 o.slot_flags.borrow_mut()[i] |= SLOT_UNSET;
+                let defined = !old.is_undef();
+                // the slot is already undef, but HASH_FLAG_HAS_EMPTY_IND is
+                // stored only after zval_ptr_dtor. Destructors of the value
+                // must run before that, while the empty slot still counts
                 drop(old);
+                if defined && o.flags() & crate::object::oflags::PROPS_REBUILT != 0 {
+                    if crate::object::dtors_pending() {
+                        self.run_dtors();
+                    }
+                    o.set_flag(crate::object::oflags::PROPS_EMPTY_IND);
+                }
             }
             PropLookup::Dynamic => {
                 if crate::builtins::classes::unset_property_hook(self, o, name) {
@@ -2691,6 +2707,20 @@ impl Vm {
         ZObj::new(ce, Vec::new(), Extra::None)
     }
 
+    /// A property reference only the source object holds is copied as its
+    /// value, so a later write does not alias the original (bug #68262). A
+    /// reference something else still aliases is shared. Typed references
+    /// stay references so their type source is not dropped.
+    fn separate_clone_prop(v: &Zval) -> Zval {
+        if let Zval::Ref(r) = v
+            && r.refcount() == 1
+            && !r.has_sources()
+        {
+            return r.get();
+        }
+        v.clone()
+    }
+
     /// `zend_objects_clone_obj` + __clone.
     pub fn clone_object(&mut self, o: &ZObj) -> Option<ZObj> {
         let fi = self.frames.len() - 1;
@@ -2753,22 +2783,25 @@ impl Vm {
             // real instance, and never calls __clone
             return crate::builtins::lazy::clone_object(self, o);
         }
-        let props = o.props.borrow().clone();
+        let props: Vec<Zval> = o
+            .props
+            .borrow()
+            .iter()
+            .map(Self::separate_clone_prop)
+            .collect();
         let extra = crate::builtins::classes::clone_extra(self, o)?;
         let n = ZObj::new(ce.clone(), props, extra);
         if crate::builtins::classobj::is_weakmap(&n) {
             crate::builtins::classobj::register_map(&n);
         }
         *n.slot_flags.borrow_mut() = o.slot_flags.borrow().clone();
-        *n.dyn_props.borrow_mut() = o.dyn_props.borrow().clone();
-        // references with refcount 1 are separated (zend_objects_clone_members)
-        for v in n.props.borrow_mut().iter_mut() {
-            if let Zval::Ref(r) = v {
-                if r.refcount() == 2 && !r.has_sources() && false {
-                    *v = r.get();
-                }
+        *n.dyn_props.borrow_mut() = o.dyn_props.borrow().as_ref().map(|a| {
+            let mut out = ZArray::new();
+            for (k, v) in a.iter() {
+                out.set(k.clone(), Self::separate_clone_prop(v));
             }
-        }
+            Box::new(out)
+        });
         if let Some(c) = ce.magic.clone.clone() {
             crate::builtins::classes::enter_clone(self, &n);
             let r = self.call_method_func(n.clone(), c, Vec::new());

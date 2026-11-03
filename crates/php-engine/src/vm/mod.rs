@@ -1987,6 +1987,25 @@ impl Vm {
         self.exiting = false;
         // destroy globals (reverse order) whose only reference is the symbol table
         if !self.frames.is_empty() {
+            // the main execute_data is already gone, so its temporaries are
+            // not roots. A `new` passed into a call otherwise keeps that
+            // object alive until this sweep and its destructor runs too late
+            let ncv = self.frames[0]
+                .oa
+                .as_ref()
+                .map(|o| o.vars.len())
+                .unwrap_or(0);
+            let n = self.frames[0].slots.len();
+            for i in (ncv..n).rev() {
+                let old = std::mem::take(&mut self.frames[0].slots[i]);
+                drop(old);
+            }
+            if crate::object::dtors_pending() {
+                self.run_dtors();
+                if self.bailout {
+                    return;
+                }
+            }
             loop {
                 let mut changed = false;
                 // dynamic symbols
@@ -2035,7 +2054,18 @@ impl Vm {
         crate::object::set_no_reuse(true);
         loop {
             let mut ran = false;
-            for o in crate::object::live_objects() {
+            // `live_objects` addrefs every object. Holding that for the whole
+            // pass would keep a child alive across its parent's destructor,
+            // so `unset($this->children)` could not destroy it. Snapshot the
+            // handles, then look up one object at a time.
+            let handles: Vec<u32> = crate::object::live_objects()
+                .iter()
+                .map(|o| o.handle())
+                .collect();
+            for h in handles {
+                let Some(o) = crate::object::object_by_handle(h) else {
+                    continue;
+                };
                 if o.flags() & crate::object::oflags::DESTRUCTOR_CALLED != 0 {
                     continue;
                 }

@@ -2,9 +2,9 @@
 //! reflection default values.
 
 use php_ast::{
-    Arg, ArrayItem, ArraySyntax, Attribute, BinOp, CastKind, ClassDecl, ClassKind, ConstItem,
-    EncapsPart, Expr, ExprKind, FuncDecl, HookBody, IncludeKind, MagicConst, Member, MemberName,
-    Method, Modifiers, Name, NameKind, Param, PropertyHook, Stmt, StmtKind, Type, UnaryOp,
+    Arg, ArrayItem, Attribute, BinOp, CastKind, ClassDecl, ClassKind, ConstItem, EncapsPart, Expr,
+    ExprKind, FuncDecl, HookBody, IfBranch, IncludeKind, MagicConst, Member, MemberName, Method,
+    Modifiers, Name, NameKind, Param, PropertyHook, Stmt, StmtKind, TraitAdaptation, Type, UnaryOp,
 };
 
 pub fn export_assert(arg: &Arg) -> Vec<u8> {
@@ -107,7 +107,8 @@ fn member(s: &mut Vec<u8>, m: &MemberName, ind: usize) {
             }
         }
         MemberName::Expr(e) => {
-            if let ExprKind::Var(_) = e.kind {
+            // a variable (including `$$` / `${expr}`) already prints its `$`
+            if let ExprKind::Var(_) | ExprKind::VarVar(_) = e.kind {
                 ex(s, e, 0, ind);
             } else {
                 s.push(b'{');
@@ -446,6 +447,48 @@ fn params(s: &mut Vec<u8>, ps: &[Param], ind: usize) {
     }
 }
 
+fn comma_exprs(s: &mut Vec<u8>, es: &[Expr], ind: usize) {
+    for (i, e) in es.iter().enumerate() {
+        if i > 0 {
+            push(s, ", ");
+        }
+        ex(s, e, 0, ind);
+    }
+}
+
+/// `else if` is an else whose body is another if: `} else if (`, not a
+/// nested braced if and not `elseif`.
+fn write_if(s: &mut Vec<u8>, branches: &[IfBranch], else_body: Option<&Vec<Stmt>>, ind: usize) {
+    for (i, b) in branches.iter().enumerate() {
+        if i == 0 {
+            push(s, "if (");
+        } else {
+            indent(s, ind);
+            push(s, "} elseif (");
+        }
+        ex(s, &b.cond, 0, ind);
+        push(s, ") {\n");
+        stmts(s, &b.body, ind + 1);
+    }
+    if let Some(e) = else_body {
+        indent(s, ind);
+        if e.len() == 1
+            && let StmtKind::If {
+                branches,
+                else_body,
+            } = &e[0].kind
+        {
+            push(s, "} else ");
+            write_if(s, branches, else_body.as_ref(), ind);
+            return;
+        }
+        push(s, "} else {\n");
+        stmts(s, e, ind + 1);
+    }
+    indent(s, ind);
+    s.push(b'}');
+}
+
 fn stmts(s: &mut Vec<u8>, list: &[Stmt], ind: usize) {
     for st in list {
         stmt(s, st, ind);
@@ -455,6 +498,10 @@ fn stmts(s: &mut Vec<u8>, list: &[Stmt], ind: usize) {
 fn stmt(s: &mut Vec<u8>, st: &Stmt, ind: usize) {
     if let StmtKind::Block(b) = &st.kind {
         stmts(s, b, ind);
+        return;
+    }
+    // an empty statement is not part of the exported AST
+    if let StmtKind::Nop = &st.kind {
         return;
     }
     indent(s, ind);
@@ -485,24 +532,7 @@ fn stmt(s: &mut Vec<u8>, st: &Stmt, ind: usize) {
             branches,
             else_body,
         } => {
-            for (i, b) in branches.iter().enumerate() {
-                if i == 0 {
-                    push(s, "if (");
-                } else {
-                    indent(s, ind);
-                    push(s, "} elseif (");
-                }
-                ex(s, &b.cond, 0, ind);
-                push(s, ") {\n");
-                stmts(s, &b.body, ind + 1);
-            }
-            if let Some(e) = else_body {
-                indent(s, ind);
-                push(s, "} else {\n");
-                stmts(s, e, ind + 1);
-            }
-            indent(s, ind);
-            s.push(b'}');
+            write_if(s, branches, else_body.as_ref(), ind);
             false
         }
         StmtKind::While(c, b) => {
@@ -543,12 +573,17 @@ fn stmt(s: &mut Vec<u8>, st: &Stmt, ind: usize) {
             false
         }
         StmtKind::Global(vs) => {
-            push(s, "global ");
+            // each name is its own `global` statement in the AST
             for (i, v) in vs.iter().enumerate() {
                 if i > 0 {
-                    push(s, ", ");
+                    s.push(b'\n');
+                    indent(s, ind);
                 }
+                push(s, "global ");
                 ex(s, v, 0, ind);
+                if i + 1 < vs.len() {
+                    s.push(b';');
+                }
             }
             true
         }
@@ -590,18 +625,137 @@ fn stmt(s: &mut Vec<u8>, st: &Stmt, ind: usize) {
             false
         }
         StmtKind::Static(vars) => {
-            push(s, "static ");
+            // `static $a, $b = 1;` is a statement list of one static each
             for (i, v) in vars.iter().enumerate() {
                 if i > 0 {
-                    push(s, ", ");
+                    s.push(b'\n');
+                    indent(s, ind);
                 }
-                s.push(b'$');
+                push(s, "static $");
                 s.extend_from_slice(&v.name);
                 if let Some(init) = &v.init {
                     push(s, " = ");
                     ex(s, init, 0, ind);
                 }
+                if i + 1 < vars.len() {
+                    s.push(b';');
+                }
             }
+            true
+        }
+        StmtKind::For {
+            init,
+            cond,
+            step,
+            body,
+        } => {
+            push(s, "for (");
+            comma_exprs(s, init, ind);
+            s.push(b';');
+            if !cond.is_empty() {
+                s.push(b' ');
+                comma_exprs(s, cond, ind);
+            }
+            s.push(b';');
+            if !step.is_empty() {
+                s.push(b' ');
+                comma_exprs(s, step, ind);
+            }
+            push(s, ") {\n");
+            stmts(s, body, ind + 1);
+            indent(s, ind);
+            s.push(b'}');
+            false
+        }
+        StmtKind::DoWhile(body, cond) => {
+            push(s, "do {\n");
+            stmts(s, body, ind + 1);
+            indent(s, ind);
+            push(s, "} while (");
+            ex(s, cond, 0, ind);
+            s.push(b')');
+            true
+        }
+        StmtKind::Switch(subject, cases) => {
+            push(s, "switch (");
+            ex(s, subject, 0, ind);
+            push(s, ") {\n");
+            for c in cases {
+                indent(s, ind + 1);
+                if let Some(cond) = &c.cond {
+                    push(s, "case ");
+                    ex(s, cond, 0, ind);
+                    push(s, ":\n");
+                } else {
+                    push(s, "default:\n");
+                }
+                stmts(s, &c.body, ind + 2);
+            }
+            indent(s, ind);
+            s.push(b'}');
+            false
+        }
+        StmtKind::Try {
+            body,
+            catches,
+            finally,
+        } => {
+            push(s, "try {\n");
+            stmts(s, body, ind + 1);
+            for c in catches {
+                indent(s, ind);
+                push(s, "} catch (");
+                for (i, t) in c.types.iter().enumerate() {
+                    if i > 0 {
+                        s.push(b'|');
+                    }
+                    ns_name(s, t);
+                }
+                if let Some(v) = &c.var {
+                    push(s, " $");
+                    s.extend_from_slice(v);
+                }
+                push(s, ") {\n");
+                stmts(s, &c.body, ind + 1);
+            }
+            if let Some(f) = finally {
+                indent(s, ind);
+                push(s, "} finally {\n");
+                stmts(s, f, ind + 1);
+            }
+            indent(s, ind);
+            s.push(b'}');
+            false
+        }
+        StmtKind::Declare(items, body) => {
+            push(s, "declare(");
+            for (i, c) in items.iter().enumerate() {
+                if i > 0 {
+                    push(s, ", ");
+                }
+                s.extend_from_slice(&c.name);
+                push(s, " = ");
+                ex(s, &c.value, 0, ind);
+            }
+            s.push(b')');
+            if let Some(b) = body {
+                push(s, " {\n");
+                stmts(s, b, ind + 1);
+                indent(s, ind);
+                s.push(b'}');
+                false
+            } else {
+                true
+            }
+        }
+        StmtKind::Label(name) => {
+            s.extend_from_slice(name);
+            s.push(b':');
+            false
+        }
+        StmtKind::Goto(name) => {
+            push(s, "goto ");
+            s.extend_from_slice(name);
             true
         }
         StmtKind::Const(items_) => {
@@ -810,7 +964,11 @@ fn class_member(s: &mut Vec<u8>, m: &Member, ind: usize) {
             }
             true
         }
-        Member::UseTrait { traits, .. } => {
+        Member::UseTrait {
+            traits,
+            adaptations,
+            ..
+        } => {
             push(s, "use ");
             for (i, t) in traits.iter().enumerate() {
                 if i > 0 {
@@ -818,7 +976,61 @@ fn class_member(s: &mut Vec<u8>, m: &Member, ind: usize) {
                 }
                 ns_name(s, t);
             }
-            true
+            if adaptations.is_empty() {
+                true
+            } else {
+                push(s, " {\n");
+                for a in adaptations {
+                    indent(s, ind + 1);
+                    match a {
+                        TraitAdaptation::Precedence {
+                            trait_name,
+                            method,
+                            instead_of,
+                        } => {
+                            ns_name(s, trait_name);
+                            push(s, "::");
+                            s.extend_from_slice(method);
+                            push(s, " insteadof ");
+                            for (i, n) in instead_of.iter().enumerate() {
+                                if i > 0 {
+                                    push(s, ", ");
+                                }
+                                ns_name(s, n);
+                            }
+                        }
+                        TraitAdaptation::Alias {
+                            trait_name,
+                            method,
+                            modifiers,
+                            alias,
+                        } => {
+                            if let Some(t) = trait_name {
+                                ns_name(s, t);
+                                push(s, "::");
+                            }
+                            s.extend_from_slice(method);
+                            if modifiers.public {
+                                push(s, " as public");
+                            } else if modifiers.protected {
+                                push(s, " as protected");
+                            } else if modifiers.private {
+                                push(s, " as private");
+                            } else if alias.is_some() {
+                                push(s, " as");
+                            }
+                            if let Some(n) = alias {
+                                s.push(b' ');
+                                s.extend_from_slice(n);
+                            }
+                        }
+                    }
+                    push(s, ";\n");
+                }
+                indent(s, ind);
+                s.push(b'}');
+                false
+            }
         }
         Member::EnumCase {
             attrs: a,
@@ -857,16 +1069,11 @@ fn ex(s: &mut Vec<u8>, e: &Expr, prio: i32, ind: usize) {
             encaps(s, b'`', parts, ind);
             s.push(b'`');
         }
-        ExprKind::Array(syntax, its) => {
-            if *syntax == ArraySyntax::List {
-                push(s, "list(");
-                items(s, its, ind);
-                s.push(b')');
-            } else {
-                s.push(b'[');
-                items(s, its, ind);
-                s.push(b']');
-            }
+        ExprKind::Array(_, its) => {
+            // `list()` and `[]` are the same array node; both print as `[]`
+            s.push(b'[');
+            items(s, its, ind);
+            s.push(b']');
         }
         ExprKind::Const(n) | ExprKind::Name(n) => ns_name(s, n),
         ExprKind::Magic(m) => push(
@@ -927,7 +1134,14 @@ fn ex(s: &mut Vec<u8>, e: &Expr, prio: i32, ind: usize) {
             class_ref(s, c, ind);
             push(s, "::$");
             match &n.kind {
+                // `::$` already supplies the dollar of a plain name
                 ExprKind::Var(v) => s.extend_from_slice(v),
+                // `${expr}` is a variable-variable; print the inner expression
+                ExprKind::VarVar(inner) => {
+                    s.push(b'{');
+                    ex(s, inner, 0, ind);
+                    s.push(b'}');
+                }
                 _ => {
                     s.push(b'{');
                     ex(s, n, 0, ind);
@@ -1076,9 +1290,14 @@ fn ex(s: &mut Vec<u8>, e: &Expr, prio: i32, ind: usize) {
             push(s, " instanceof ");
             class_ref(s, c, ind);
         }
-        ExprKind::Clone(a) => prefix(s, a, "clone ", 270, 271, prio, ind),
+        // `zend_ast_export` prints every clone as the `\clone()` function.
+        ExprKind::Clone(a) => {
+            push(s, "\\clone(");
+            ex(s, a, 0, ind);
+            s.push(b')');
+        }
         ExprKind::CloneWith(a) => {
-            push(s, "clone(");
+            push(s, "\\clone(");
             args(s, a, ind);
             s.push(b')');
         }
@@ -1227,7 +1446,33 @@ fn encaps(s: &mut Vec<u8>, quote: u8, parts: &[EncapsPart], ind: usize) {
     for (i, p) in parts.iter().enumerate() {
         match p {
             EncapsPart::Lit(l) => export_qstr(s, quote, l),
-            EncapsPart::Expr(e) | EncapsPart::DollarCurly(e, _) => {
+            EncapsPart::DollarCurly(e, _) => {
+                // `${'---'}` is a variable whose name is a constant string.
+                // The exporter prints the bytes bare: `${---}`.
+                if let ExprKind::VarVar(inner) = &e.kind
+                    && let ExprKind::Str(b) = &inner.kind
+                {
+                    s.push(b'$');
+                    s.push(b'{');
+                    s.extend_from_slice(b);
+                    s.push(b'}');
+                } else {
+                    let next_needs_braces = match parts.get(i + 1) {
+                        Some(EncapsPart::Lit(l)) => l.first().is_some_and(|&c| {
+                            c == b'[' || c == b'_' || c >= 127 || c.is_ascii_alphanumeric()
+                        }),
+                        _ => false,
+                    };
+                    if matches!(e.kind, ExprKind::Var(_)) && !next_needs_braces {
+                        ex(s, e, 0, ind);
+                    } else {
+                        s.push(b'{');
+                        ex(s, e, 0, ind);
+                        s.push(b'}');
+                    }
+                }
+            }
+            EncapsPart::Expr(e) => {
                 let next_needs_braces = match parts.get(i + 1) {
                     Some(EncapsPart::Lit(l)) => l.first().is_some_and(|&c| {
                         c == b'[' || c == b'_' || c >= 127 || c.is_ascii_alphanumeric()

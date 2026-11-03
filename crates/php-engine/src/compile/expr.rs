@@ -1146,25 +1146,68 @@ impl<'e> Compiler<'e> {
             }
             ExprKind::MethodCall(obj, name, args)
             | ExprKind::NullsafeMethodCall(obj, name, args) => {
-                // calls are not delayed: flush what we have, then emit
-                let nullsafe = matches!(e.kind, ExprKind::NullsafeMethodCall(..));
-                let o = if Self::is_this(obj) {
-                    Operand::Unused
-                } else {
-                    self.delayed_read(obj, false, d)?
-                };
-                let pending = std::mem::take(d);
-                self.emit_delayed(pending);
-                if nullsafe {
-                    let j = self.emit(Opcode::JmpNull, o, Operand::Unused, Operand::Unused);
-                    self.cur().ops[j].ext = if is { SC_EXPR | SC_BP_VAR_IS } else { SC_EXPR };
-                    self.short_circuit.push(j);
+                // `??=` memoizes the call (`zend_compile_var` on a method
+                // call). The write path then reuses that value.
+                let ptr = e as *const Expr;
+                if self.memo.as_ref().is_some_and(|m| !m.compile)
+                    && let Some(&(_, o)) = self
+                        .memo
+                        .as_ref()
+                        .unwrap()
+                        .map
+                        .iter()
+                        .find(|(q, _)| *q == ptr)
+                {
+                    return Ok(o);
                 }
-                self.line = line;
-                self.compile_method_call_from(o, name, args.as_deref(), line)
+                let recording = self.memo.as_ref().is_some_and(|m| m.compile);
+                // nested calls compile with memoization off, matching
+                // `zend_compile_memoized_expr`
+                let saved_memo = if recording { self.memo.take() } else { None };
+                let compiled = (|| {
+                    let nullsafe = matches!(e.kind, ExprKind::NullsafeMethodCall(..));
+                    let o = if Self::is_this(obj) {
+                        Operand::Unused
+                    } else {
+                        self.delayed_read(obj, false, d)?
+                    };
+                    let pending = std::mem::take(d);
+                    self.emit_delayed(pending);
+                    if nullsafe {
+                        let j = self.emit(Opcode::JmpNull, o, Operand::Unused, Operand::Unused);
+                        self.cur().ops[j].ext = if is { SC_EXPR | SC_BP_VAR_IS } else { SC_EXPR };
+                        self.short_circuit.push(j);
+                    }
+                    self.line = line;
+                    self.compile_method_call_from(o, name, args.as_deref(), line)
+                })();
+                if let Some(saved) = saved_memo {
+                    self.memo = Some(saved);
+                }
+                let r = compiled?;
+                if recording {
+                    let keep = match r {
+                        Operand::Tmp(_) => {
+                            let k = self.new_tmp();
+                            self.emit(Opcode::CopyTmp, r, Operand::Unused, k);
+                            k
+                        }
+                        o => o,
+                    };
+                    self.memo.as_mut().unwrap().map.push((ptr, keep));
+                }
+                Ok(r)
             }
             ExprKind::Var(n) if n == b"this" => {
                 Ok(self.emit_tmp(Opcode::FetchThis, Operand::Unused, Operand::Unused))
+            }
+            ExprKind::VarVar(inner) => {
+                // isset/empty fetch the named variable without a warning
+                let n = self.compile_expr(inner)?;
+                let pending = std::mem::take(d);
+                self.emit_delayed(pending);
+                let code = if is { Opcode::FetchIs } else { Opcode::FetchR };
+                Ok(self.emit_tmp(code, n, Operand::Unused))
             }
             ExprKind::Var(n) if n == b"GLOBALS" => self.compile_expr(e),
             ExprKind::Var(n) if n == b"_SESSION" => {
@@ -2144,6 +2187,17 @@ impl<'e> Compiler<'e> {
         let saved = self.memo.take();
         let mut m = memo.unwrap();
         m.compile = false;
+        // copies kept for the write path; both paths are done with them
+        // after the assignment, and the short-circuit must drop them too
+        // (a `new Dtor` key would otherwise live until shutdown)
+        let memo_frees: Vec<u32> = m
+            .map
+            .iter()
+            .filter_map(|(_, o)| match o {
+                Operand::Tmp(t) => Some(*t),
+                _ => None,
+            })
+            .collect();
         self.memo = Some(m);
         let mut d = Vec::new();
         let t = self.compile_write_target(target, &mut d);
@@ -2151,7 +2205,17 @@ impl<'e> Compiler<'e> {
         let t = t?;
         let a = self.emit_assign(t, v, d);
         self.emit(Opcode::QmAssign, a, Operand::Unused, r);
-        self.patch_to_here(j);
+        // the short-circuit jumps here, so it drops the memo copies too
+        let frees_at = self.next_op();
+        for t in memo_frees {
+            self.emit(
+                Opcode::Free,
+                Operand::Tmp(t),
+                Operand::Unused,
+                Operand::Unused,
+            );
+        }
+        self.patch_jmp(j, frees_at);
         Ok(r)
     }
 
@@ -2159,10 +2223,6 @@ impl<'e> Compiler<'e> {
         if Self::contains_nullsafe(t) {
             return err("Can't use nullsafe operator in write context", line);
         }
-        let mut d = Vec::new();
-        let target = self.compile_write_target(t, &mut d)?;
-        self.emit_delayed(d);
-        let r = self.new_tmp();
         let (cv_code, obj_code, sp_code) = match kind {
             INC_PRE => (Opcode::PreInc, Opcode::PreIncObj, Opcode::PreIncStaticProp),
             DEC_PRE => (Opcode::PreDec, Opcode::PreDecObj, Opcode::PreDecStaticProp),
@@ -2177,6 +2237,18 @@ impl<'e> Compiler<'e> {
                 Opcode::PostDecStaticProp,
             ),
         };
+        // `++$this` fetches the object and increments that value. It is not
+        // an assignment, so it is a TypeError at runtime, not a compile error.
+        if matches!(&t.kind, ExprKind::Var(n) if n == b"this") {
+            let this = self.emit_tmp(Opcode::FetchThis, Operand::Unused, Operand::Unused);
+            let r = self.new_tmp();
+            self.emit(cv_code, this, Operand::Unused, r);
+            return Ok(r);
+        }
+        let mut d = Vec::new();
+        let target = self.compile_write_target(t, &mut d)?;
+        self.emit_delayed(d);
+        let r = self.new_tmp();
         match target {
             WTarget::Cv(cv) => {
                 self.emit(cv_code, Operand::Cv(cv), Operand::Unused, r);
@@ -2403,6 +2475,20 @@ impl<'e> Compiler<'e> {
             return Ok(None);
         }
         match lc {
+            b"exit" | b"die" => {
+                // `exit($status)` / `die($status)`. A first-class `exit(...)`
+                // has no argument list and is compiled as a normal callable.
+                if args.len() > 1 {
+                    return Ok(None);
+                }
+                let v = if let Some(a) = args.first() {
+                    self.compile_expr(&a.value)?
+                } else {
+                    Operand::Unused
+                };
+                self.emit(Opcode::Exit, v, Operand::Unused, Operand::Unused);
+                Ok(Some(self.lit(Zval::Null)))
+            }
             b"func_get_args" if args.is_empty() => {
                 if self.cur_kind() == FnKind::Main {
                     return Ok(None);
