@@ -170,6 +170,44 @@ impl Vm {
         }
     }
 
+    /// `ZEND_INIT_USER_CALL` (`zend_compile_init_user_func`): the callee is a
+    /// runtime callable, so it runs in the caller's frame instead of adding an
+    /// internal `call_user_func` frame to the trace.
+    pub(crate) fn op_init_user_call(&mut self, fi: usize, op: &Op) {
+        let Operand::Const(i) = op.op2 else { return };
+        let Zval::Str(name) = self.lit(fi, i) else {
+            return;
+        };
+        let v = self.rd(fi, op.op1);
+        if self.exception.is_some() {
+            return;
+        }
+        // ZPP's is_callable (suppressed); the resolver below emits the
+        // once-per-call "Use of self/parent/static" deprecation
+        if !self.is_callable_at(&v, None, fi, true) {
+            let reason = crate::builtins::funcs::validate_reason(self, &v, 1)
+                .unwrap_or_else(|| "no array or string given".to_string());
+            self.type_error(format!(
+                "{}(): Argument #1 ($callback) must be a valid callback, {reason}",
+                name.to_string_lossy()
+            ));
+            return;
+        }
+        let call = self.callable_to_call(fi, &v, false);
+        if self.exception.is_some() {
+            // the resolution's deprecation handler threw: zend_is_callable_ex
+            // has no error text to report
+            self.type_error(format!(
+                "{}(): Argument #1 ($callback) must be a valid callback, (null)",
+                name.to_string_lossy()
+            ));
+            return;
+        }
+        let Some(mut call) = call else { return };
+        call.dynamic = true;
+        self.frames[fi].calls.push(call);
+    }
+
     pub(crate) fn op_init_dynamic_call(&mut self, fi: usize, op: &Op) {
         let v = self.rd(fi, op.op2);
         // ZEND_INIT_DYNAMIC_CALL checks EG(exception) right after resolving an

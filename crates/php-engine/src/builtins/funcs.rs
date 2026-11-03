@@ -113,7 +113,7 @@ pub(crate) fn callback_type_error(vm: &mut Vm, cb: &Zval, argno: usize, nullable
 
 /// The `zend_fcall_info_init` diagnostic for a non-callable value
 /// (`zend_is_callable_at_frame` + `zend_is_callable_check_func`).
-fn validate_reason(vm: &mut Vm, cb: &Zval, _argno: usize) -> Option<String> {
+pub(crate) fn validate_reason(vm: &mut Vm, cb: &Zval, _argno: usize) -> Option<String> {
     match cb.deref() {
         Zval::Str(s) => {
             if let Some(p) = crate::vm::calls::find_double_colon(&s) {

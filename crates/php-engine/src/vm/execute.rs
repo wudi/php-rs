@@ -1113,6 +1113,7 @@ impl Vm {
             }
 
             InitFcallByName | InitNsFcallByName => self.op_init_fcall(fi, op),
+            InitUserCall => self.op_init_user_call(fi, op),
             InitDynamicCall => self.op_init_dynamic_call(fi, op),
             InitMethodCall => self.op_init_method_call(fi, op),
             InitStaticMethodCall => self.op_init_static_method_call(fi, op),

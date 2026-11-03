@@ -178,6 +178,8 @@ pub enum Opcode {
     InitNsFcallByName,
     /// op2 = callable value
     InitDynamicCall,
+    /// op1 = callable value, op2 = the cuf name const (for error messages)
+    InitUserCall,
     /// op1 = object, op2 = method name
     InitMethodCall,
     /// op1 = class (const name / FetchClass tmp / Unused with ext fetch kind), op2 = method

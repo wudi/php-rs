@@ -2583,27 +2583,50 @@ impl<'e> Compiler<'e> {
                 )))
             }
             b"call_user_func" | b"call_user_func_array" if !args.is_empty() => {
+                // the special compile needs the callee in CG(function_table)
+                // (zend_compile.c:5215): disable_functions removed it
+                if !self.env.function_exists(lc) {
+                    return Ok(None);
+                }
                 let spread = lc == b"call_user_func_array";
-                // zend_compile_func_cuf: a literal callee name becomes
-                // INIT_FCALL, so it is not a dynamic call (zend_compile.c:4343)
-                let ExprKind::Str(name) = &args[0].value.kind else {
+                // zend_try_compile_special_func declines unpack/named args
+                if args.iter().any(|a| a.unpack || a.name.is_some()) {
                     return Ok(None);
+                }
+                // zend_compile_func_cuf(a) fails on the argument count alone
+                if spread && args.len() != 2 {
+                    return Ok(None);
+                }
+                // zend_try_compile_ct_bound_init_user_func: the literal name
+                // of an already declared function becomes INIT_FCALL; any
+                // other callable is resolved at runtime by INIT_USER_CALL, in
+                // the caller's frame rather than an internal cuf call
+                let declared = match &args[0].value.kind {
+                    ExprKind::Str(name) => {
+                        let target = name.to_ascii_lowercase();
+                        (self.env.function_exists(&target)
+                            || self.declared_fns.contains(&target))
+                        .then_some(target)
+                    }
+                    _ => None,
                 };
-                let target = name.to_ascii_lowercase();
-                // CG(function_table) already holds the hoisted declarations
-                if !self.env.function_exists(&target) && !self.declared_fns.contains(&target) {
-                    return Ok(None);
+                match declared {
+                    Some(target) => {
+                        let fname = self.lit_str(&target);
+                        self.emit(
+                            Opcode::InitFcallByName,
+                            Operand::Unused,
+                            fname,
+                            Operand::Unused,
+                        );
+                    }
+                    None => {
+                        let fname = self.lit_str(lc);
+                        self.line = args[0].value.line;
+                        let cb = self.compile_expr(&args[0].value)?;
+                        self.emit(Opcode::InitUserCall, cb, fname, Operand::Unused);
+                    }
                 }
-                if spread && (args.len() != 2 || args[1].unpack || args[1].name.is_some()) {
-                    return Ok(None);
-                }
-                let fname = self.lit_str(&target);
-                self.emit(
-                    Opcode::InitFcallByName,
-                    Operand::Unused,
-                    fname,
-                    Operand::Unused,
-                );
                 // cufa's args array is spread into the call (SEND_ARRAY)
                 if spread {
                     let arr = self.compile_expr(&args[1].value)?;
@@ -2613,9 +2636,6 @@ impl<'e> Compiler<'e> {
                     // a plain expression, and a by-ref parameter warns and is
                     // wrapped instead of raising SEND_VAL_EX's Error
                     for (i, a) in args[1..].iter().enumerate() {
-                        if a.unpack || a.name.is_some() {
-                            return Ok(None);
-                        }
                         self.line = a.value.line;
                         let v = self.compile_expr(&a.value)?;
                         self.emit_ext(
