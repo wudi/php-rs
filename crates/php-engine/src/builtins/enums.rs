@@ -6,7 +6,7 @@ use std::rc::Rc;
 use indexmap::IndexMap;
 
 use super::{BuiltinClass, arg};
-use crate::class::{ClassEntry, ClassId, class_by_id};
+use crate::class::{ClassEntry, ClassId, cflags, class_by_id};
 use crate::func::{Func, FuncBody, ParamInfo, acc};
 use crate::object::{Extra, ZObj, oflags};
 use crate::types::{TypeDecl, mask};
@@ -78,6 +78,13 @@ fn make_case(vm: &mut Vm, ce: &Rc<ClassEntry>, name: &ZStr) -> Option<Zval> {
 /// failed attempt keeps throwing on later accesses.
 fn ensure_backed(vm: &mut Vm, ce: &Rc<ClassEntry>) -> bool {
     if ce.enum_backing == 0 || ce.backed_ok.get() {
+        return true;
+    }
+    // an internal enum's table is built in C from known-good values; Zend
+    // evaluates a case constant's AST only when that case is first fetched,
+    // so the case objects (and their handles) appear in fetch order
+    if ce.flags & cflags::INTERNAL != 0 {
+        ce.backed_ok.set(true);
         return true;
     }
     let names: Vec<ZStr> = ce

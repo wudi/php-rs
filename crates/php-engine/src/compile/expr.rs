@@ -1425,7 +1425,12 @@ impl<'e> Compiler<'e> {
                 );
             }
         }
-        let n = self.compile_member_name(name)?;
+        // the name is compiled as an ordinary expression; FETCH_CLASS_CONSTANT
+        // rejects a non-string at runtime (zend_compile_class_const)
+        let n = match name {
+            MemberName::Ident(s) => self.lit_str(s),
+            MemberName::Expr(e) => self.compile_expr(e)?,
+        };
         let t = self.new_tmp();
         self.emit_ext(Opcode::FetchClassConstant, c, n, t, ext);
         Ok(t)

@@ -2361,27 +2361,28 @@ impl Vm {
         scope: Option<&Rc<ClassEntry>>,
     ) -> Option<Zval> {
         let in_hook = self.in_property_hook(o, name, true);
-        // zend_std_write_property's lazy_init: a lazy backing slot unsets the
-        // object before the (simple) write
-        if !info.is_virtual() && Self::must_init_slot(o, Some(info)) && !self.lazy_in_hook(o, name)
-        {
-            let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
-                return None;
-            };
-            return self.write_property_scoped(&inst, name, v, scope, false);
-        }
         // zend_std_write_property checks the set visibility before it calls
         // the set hook and before a plain backing-slot write
         if info.flags & acc::PPP_SET_MASK != 0 && !Self::has_set_access(info, scope) {
             self.asymmetric_visibility_error(info, "modify", scope);
             return None;
         }
+        // a set hook runs on the lazy proxy shell without initializing it; the
+        // hook's own backing-store write is what initializes the object
         match (&info.hooks[1], in_hook) {
             (Some(s), false) => {
                 self.call_method_func(o.clone(), s.clone(), vec![v.clone()])?;
                 Some(v)
             }
             _ => {
+                // zend_std_write_property's lazy_init: a lazy backing slot
+                // initializes the object before the (simple) write
+                if !info.is_virtual() && Self::must_init_slot(o, Some(info)) {
+                    let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
+                        return None;
+                    };
+                    return self.write_property_scoped(&inst, name, v, scope, false);
+                }
                 if info.is_virtual() && info.hooks[1].is_none() {
                     self.plain_error(format!(
                         "Property {}::${} is read-only",
@@ -2477,7 +2478,14 @@ impl Vm {
                 .hook
                 .as_ref()
                 .is_some_and(|(p, _)| p.as_bytes() == name)
-                && f.this.as_ref().is_some_and(|t| ZObj::ptr_eq(t, o))
+                && f.this.as_ref().is_some_and(|t| {
+                    ZObj::ptr_eq(t, o)
+                        // a hook running on a lazy proxy's shell also suppresses
+                        // the hook on the proxy's real instance
+                        || self
+                            .lazy_proxy_instance(t)
+                            .is_some_and(|inst| ZObj::ptr_eq(&inst, o))
+                })
         })
     }
 
