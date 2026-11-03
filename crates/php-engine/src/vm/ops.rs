@@ -31,11 +31,6 @@ pub struct NumInfo {
 }
 
 #[inline]
-pub fn is_ws_pub(c: u8) -> bool {
-    is_ws(c)
-}
-
-#[inline]
 fn is_ws(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
 }

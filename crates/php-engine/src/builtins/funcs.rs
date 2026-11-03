@@ -501,15 +501,20 @@ pub fn closure_debug_info(_vm: &mut Vm, o: &ZObj) -> ZArray {
             let statics = statics.borrow();
             for (i, d) in oa.statics.iter().enumerate() {
                 // `zend_closure_get_debug_info`: a reference with no other
-                // holder is dumped by value. An undef slot (an implicit
-                // arrow-fn bind of a variable that was never set) is skipped
-                // by the hash walk, so it does not count as a static.
+                // holder is dumped by value. A declared static that has not
+                // run its initializer yet is an UNDEF placeholder in Zend's
+                // table, which the debug view reports as NULL. An unbound
+                // implicit arrow-fn capture is not in the table at all.
                 let v = match statics.get(i) {
                     Some(Zval::Ref(r)) if r.refcount() == 1 => r.get(),
                     Some(v) => v.clone(),
                     None => Zval::Undef,
                 };
                 if v.is_undef() {
+                    if d.bound {
+                        continue;
+                    }
+                    st.set(Key::Str(d.name.clone()), Zval::Null);
                     continue;
                 }
                 st.set(Key::Str(d.name.clone()), v);
@@ -525,7 +530,12 @@ pub fn closure_debug_info(_vm: &mut Vm, o: &ZObj) -> ZArray {
     if !f.params.is_empty() {
         let mut p = ZArray::new();
         for pi in &f.params {
-            let mut k = b"$".to_vec();
+            // ZEND_ARG_SEND_MODE prefixes a by-ref parameter with '&'
+            let mut k = if pi.by_ref {
+                b"&$".to_vec()
+            } else {
+                b"$".to_vec()
+            };
             k.extend_from_slice(&pi.name);
             let tag = if pi.default.is_some() || pi.variadic {
                 "<optional>"

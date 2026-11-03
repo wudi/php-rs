@@ -694,6 +694,13 @@ pub(crate) enum OffsetCtx {
     Write,
 }
 
+fn indirect_modification_notice(vm: &mut Vm, o: &ZObj) {
+    vm.notice(format!(
+        "Indirect modification of overloaded element of {} has no effect",
+        o.class_name().c_str()
+    ));
+}
+
 /// `spl_array_read_dimension_ex` for a write context (`$ao['k']['k2'] = ...`).
 /// The store returns a reference to the slot (created as NULL when missing),
 /// so the nested write lands in the backing array.
@@ -704,29 +711,51 @@ pub(crate) fn read_dim_w(
     mode: crate::vm::paths::FetchMode,
 ) -> Option<Zval> {
     let rw = mode == crate::vm::paths::FetchMode::Rw;
+    let unset = mode == crate::vm::paths::FetchMode::Unset;
     if overrides(o, b"offsetget") {
+        if d.is_none() {
+            // spl_array_read_dimension_ex passes an UNDEF offset, which the
+            // callee sees as a missing argument; rv stays uninitialized, so
+            // the fetch reports the indirect modification
+            vm.call_method_by_name(&Zval::Obj(o.clone()), b"offsetget", vec![Zval::Undef]);
+            indirect_modification_notice(vm, o);
+            return Some(Zval::Undef);
+        }
         return None;
     }
     let Some(d) = d else {
         // read_dimension returns uninitialized for a NULL offset, which Zend
         // reports like any other temporary result
-        vm.notice(format!(
-            "Indirect modification of overloaded element of {} has no effect",
-            o.class_name().c_str()
-        ));
+        indirect_modification_notice(vm, o);
         return Some(Zval::Undef);
     };
     if sorting(o) {
         sorting_error(vm);
         return Some(Zval::Undef);
     }
-    let key = hash_key(vm, o, d, OffsetCtx::Write)?;
+    let ctx = if unset {
+        OffsetCtx::Unset
+    } else {
+        OffsetCtx::Write
+    };
+    let Some(key) = hash_key(vm, o, d, ctx) else {
+        if unset {
+            indirect_modification_notice(vm, o);
+        }
+        return Some(Zval::Undef);
+    };
     match store(o) {
         Store::Arr(owner, a) => {
             let mut arr = (*a).clone();
             let _v = match arr.get(&key) {
                 Some(v) => v.clone(),
                 None => {
+                    // BP_VAR_UNSET leaves a missing element alone and reports
+                    // the uninitialized result
+                    if unset {
+                        indirect_modification_notice(vm, o);
+                        return Some(Zval::Undef);
+                    }
                     // only BP_VAR_RW warns; BP_VAR_W creates the slot quietly
                     if rw {
                         undefined_key(vm, &key);
@@ -747,6 +776,10 @@ pub(crate) fn read_dim_w(
         }
         Store::Obj(obj) => {
             if obj_get(&obj, &key).is_none() {
+                if unset {
+                    indirect_modification_notice(vm, o);
+                    return Some(Zval::Undef);
+                }
                 if rw {
                     undefined_key(vm, &key);
                 }
