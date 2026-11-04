@@ -880,7 +880,7 @@ fn get_object_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let scope = caller_scope(vm);
     // an object with its own `get_properties` handler (SimpleXMLElement) hands
     // its table back as is, without the scope filtering
-    if let Some(a) = crate::builtins::classes::object_properties_hook(vm, &o, false) {
+    if let Some(a) = crate::builtins::classes::object_properties_hook(vm, &o, false, true) {
         return Zval::arr(a);
     }
     let mut out = ZArray::new();

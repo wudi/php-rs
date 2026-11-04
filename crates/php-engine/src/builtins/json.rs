@@ -320,7 +320,7 @@ fn object_entries(vm: &mut Vm, o: &ZObj) -> Option<Vec<(Key, Zval)>> {
         }
         return Some(out);
     }
-    if let Some(a) = super::classes::object_properties_hook(vm, o, false) {
+    if let Some(a) = super::classes::object_properties_hook(vm, o, false, false) {
         for (k, v) in a.iter() {
             out.push((k.clone(), v.clone()));
         }

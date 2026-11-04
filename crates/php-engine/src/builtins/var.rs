@@ -64,7 +64,7 @@ pub(crate) fn debug_props(
     // `zend_std_get_properties_for(DEBUG)` never builds the hooked table: it
     // falls through to `get_debug_info`, which returns `get_properties` —
     // the backing slots with references intact (zend_std_get_properties_for)
-    if let Some(a) = super::classes::object_properties_hook(vm, o, true) {
+    if let Some(a) = super::classes::object_properties_hook(vm, o, true, false) {
         return (
             a.iter()
                 .map(|(k, v)| (k.clone(), v.clone(), None))

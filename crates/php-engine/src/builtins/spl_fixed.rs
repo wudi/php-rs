@@ -63,6 +63,7 @@ fn this_fixed(vm: &Vm) -> Option<ZObj> {
 /// size is in place, and a resize requested from one of their destructors is
 /// applied once they have all run.
 fn resize(vm: &mut Vm, o: &ZObj, mut size: i64) {
+    let mut overflow = None;
     loop {
         let tail = with_fixed(o, |d| {
             if size as usize == d.elems.len() {
@@ -75,6 +76,12 @@ fn resize(vm: &mut Vm, o: &ZObj, mut size: i64) {
                 return None;
             }
             if size as usize > d.elems.len() {
+                // `safe_femalloc(size, sizeof(zval), 0)` or `safe_ferealloc`:
+                // the byte count overflows size_t (zend_alloc.c:2971)
+                if size.unsigned_abs() > u64::MAX / std::mem::size_of::<Zval>() as u64 {
+                    overflow = Some(size);
+                    return None;
+                }
                 d.elems.resize(size as usize, Zval::Null);
                 return None;
             }
@@ -85,6 +92,13 @@ fn resize(vm: &mut Vm, o: &ZObj, mut size: i64) {
         })
         .flatten();
         let Some(mut tail) = tail else {
+            if let Some(n) = overflow.take() {
+                // zend_mm_delayed_error_or_panic: a fatal at this call site
+                vm.error(
+                    crate::vm::E::ERROR,
+                    format!("Possible integer overflow in memory allocation ({n} * 16 + 0)"),
+                );
+            }
             return;
         };
         // the removed elements' destructors run now: their `getSize()` sees
@@ -236,9 +250,13 @@ pub(crate) fn iter_at(o: &ZObj, pos: i64) -> Option<(Zval, Zval)> {
 /// properties, so `get_object_vars` skips them and everything else sees them.
 /// `for_debug` keeps the raw string keys (var_dump); the array cast goes
 /// through `zend_proptable_to_symtable`, which folds numeric-string keys.
-pub(crate) fn object_properties(o: &ZObj, for_debug: bool) -> ZArray {
-    let elems = with_fixed(o, |d| d.elems.clone()).unwrap_or_default();
-    let mut a = ZArray::from_list(elems);
+pub(crate) fn object_properties(o: &ZObj, for_debug: bool, object_vars: bool) -> ZArray {
+    let mut a = if object_vars {
+        ZArray::new()
+    } else {
+        let elems = with_fixed(o, |d| d.elems.clone()).unwrap_or_default();
+        ZArray::from_list(elems)
+    };
     for (k, v) in own_props(o).iter() {
         let k = match k {
             Key::Str(s) if !for_debug => Key::from_zstr(s),

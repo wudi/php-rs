@@ -277,7 +277,7 @@ fn exposed_doc(d: &ZStr) -> bool {
 }
 
 /// The `Target::method` of a stub docblock's `@implementation-alias`.
-fn alias_target(doc: &ZStr) -> Option<ZStr> {
+fn alias_target(doc: &ZStr) -> Option<(ZStr, ZStr)> {
     const TAG: &[u8] = b"@implementation-alias ";
     let d = doc.as_bytes();
     let i = d.windows(TAG.len()).position(|w| w == TAG)? + TAG.len();
@@ -287,20 +287,28 @@ fn alias_target(doc: &ZStr) -> Option<ZStr> {
         .map(|e| i + e)
         .unwrap_or(d.len());
     let target = &d[i..end];
-    let method = target.rsplit(|&c| c == b':').next()?;
-    Some(ZStr::from_slice(method).to_ascii_lowercase())
+    let at = target.windows(2).position(|w| w == b"::")? + 2;
+    Some((
+        ZStr::from_slice(&target[..at - 2]).to_ascii_lowercase(),
+        ZStr::from_slice(&target[at..]).to_ascii_lowercase(),
+    ))
 }
 
-/// The handler a method name maps to: this class's table, then the class its
-/// stub aliases point at.
-fn resolve_handler(lc: &[u8], builtin: Option<&'static BuiltinClass>) -> Option<BuiltinFn> {
+/// The handler a method name maps to: this class's table, then the named
+/// alias target's table, then any table that declares the name.
+fn resolve_handler(
+    lc: &[u8],
+    builtin: Option<&'static BuiltinClass>,
+    target_ce: Option<&[u8]>,
+) -> Option<BuiltinFn> {
     if let Some(b) = builtin
         && let Some((_, h)) = b.methods.iter().find(|(n, _)| n.as_bytes() == lc)
     {
         return Some(*h);
     }
-    // an alias onto another dom / reflection class: look that class's table up
-    for b in registry() {
+    let target = target_ce.and_then(find_builtin);
+    let tables = target.into_iter().chain(registry().iter().copied());
+    for b in tables {
         if let Some((_, h)) = b.methods.iter().find(|(n, _)| n.as_bytes() == lc) {
             return Some(*h);
         }
@@ -380,13 +388,13 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
                 let lcm = f.name.to_ascii_lowercase();
                 // `@implementation-alias Target::method`: the stub declares the
                 // method under its own name but the body is the target's
-                let alias = f
-                    .doc
-                    .as_ref()
-                    .and_then(|d| alias_target(d))
-                    .unwrap_or_else(|| lcm.clone());
-                let h: BuiltinFn =
-                    resolve_handler(alias.as_bytes(), builtin).unwrap_or(not_implemented);
+                let alias = f.doc.as_ref().and_then(|d| alias_target(d));
+                let (alias, target_ce) = match &alias {
+                    Some((ce, m)) => (m.clone(), Some(ce.as_bytes())),
+                    None => (lcm.clone(), None),
+                };
+                let h: BuiltinFn = resolve_handler(alias.as_bytes(), builtin, target_ce)
+                    .unwrap_or(not_implemented);
                 f.body = crate::func::FuncBody::Builtin(h);
             }
             // a variadic by-reference parameter is always ZPP's `*`/`+`
@@ -948,7 +956,12 @@ pub fn has_string_cast(o: &ZObj) -> bool {
     lc == b"gmp" || lc == b"simplexmlelement" || lc == b"simplexmliterator"
 }
 
-pub fn object_properties_hook(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<ZArray> {
+pub fn object_properties_hook(
+    vm: &mut Vm,
+    o: &ZObj,
+    for_debug: bool,
+    purpose_object_vars: bool,
+) -> Option<ZArray> {
     // attributes_sensitive_parameter_value_get_properties_for returns NULL for
     // every purpose, so var_export, `(array)` and json_encode see no fields
     if o.ce().lcname.as_bytes() == b"sensitiveparametervalue" {
@@ -1010,14 +1023,23 @@ pub fn object_properties_hook(vm: &mut Vm, o: &ZObj, for_debug: bool) -> Option<
         return super::reflection::debug_info(o);
     }
     if super::spl_fixed::is_fixed(o) {
-        // spl_fixedarray_object_get_properties_for: the elements lead, then
-        // the real properties.
-        return Some(super::spl_fixed::object_properties(o, for_debug));
+        // spl_fixedarray_object_get_properties_for: GET_OBJECT_VARS leaves
+        // the elements out ("not *real properties*"), every other purpose
+        // puts them first.
+        return Some(super::spl_fixed::object_properties(
+            o,
+            for_debug,
+            purpose_object_vars,
+        ));
     }
-    if super::spl_array::is_spl_array(o) && !super::spl_array::std_prop_list(o) && !for_debug {
-        // spl_array_get_properties_for: array cast, var_export and json all see
-        // the backing store. var_dump uses get_debug_info instead (var.rs).
-        return Some(super::spl_array::store_symtable(o));
+    if super::spl_array::is_spl_array(o) && !super::spl_array::std_prop_list(o) {
+        // spl_array_get_properties_for: only ARRAY_CAST, VAR_EXPORT and JSON
+        // see the backing store; GET_OBJECT_VARS and debug fall through to
+        // `zend_std_get_properties_for`
+        if !for_debug && !purpose_object_vars {
+            return Some(super::spl_array::store_symtable(o));
+        }
+        return None;
     }
     // `zend_hooked_object_build_properties` (a class with hooked properties)
     // is not a handler: `zend_std_get_properties_for` builds that table per

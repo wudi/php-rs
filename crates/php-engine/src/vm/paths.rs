@@ -553,7 +553,10 @@ impl Vm {
                 // ZVAL_MAKE_REF + immediate ZVAL_UNREF) is addressed directly.
                 // A BP_VAR_UNSET fetch must not create a missing element, so
                 // it takes the read_dimension path instead.
+                // a BP_VAR_INCDEC fetch is a RW read_dimension call in Zend:
+                // it warns about a missing key, so it takes the read path
                 if mode != FetchMode::Unset
+                    && mode != FetchMode::IncDec
                     && let Some(p) = crate::builtins::classes::dim_ref_slot(self, &o, k.as_ref())
                 {
                     return Loc::Ptr(p);
