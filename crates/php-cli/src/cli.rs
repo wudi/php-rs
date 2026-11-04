@@ -22,7 +22,7 @@ pub struct Cli {
     pub interactive: Vec<bool>,
 
     /// No configuration (ini) files will be used
-    #[arg(short = 'n', action = ArgAction::Append, num_args = 0,
+    #[arg(short = 'n', long = "no-php-ini", action = ArgAction::Append, num_args = 0,
           value_parser = BoolishValueParser::new(), default_missing_value = "true")]
     pub no_ini: Vec<bool>,
 

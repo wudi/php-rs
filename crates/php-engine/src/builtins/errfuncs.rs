@@ -16,7 +16,19 @@ pub(crate) fn exit_fn(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         match &arg(a, 0) {
             Zval::Long(l) => vm.exit_status = *l as i32,
             Zval::Bool(b) => vm.exit_status = i32::from(*b),
-            Zval::Double(d) => vm.exit_status = *d as i64 as i32,
+            Zval::Double(d) => {
+                // ZPP's "l" conversion warns before truncating
+                if d.fract() != 0.0 && d.is_finite() {
+                    let shown = vm
+                        .to_zstr(&Zval::Double(*d))
+                        .map(|s| String::from_utf8_lossy(s.as_bytes()).into_owned())
+                        .unwrap_or_default();
+                    vm.deprecated(format!(
+                        "Implicit conversion from float {shown} to int loses precision"
+                    ));
+                }
+                vm.exit_status = *d as i64 as i32
+            }
             Zval::Str(s) => {
                 let s = s.clone();
                 vm.echo_bytes(&s);

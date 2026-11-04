@@ -551,12 +551,11 @@ impl Vm {
                 keep.push(Keep::obj(o.clone()));
                 // a handler that hands back the slot itself (WeakMap's
                 // ZVAL_MAKE_REF + immediate ZVAL_UNREF) is addressed directly.
-                // A BP_VAR_UNSET fetch must not create a missing element, so
-                // it takes the read_dimension path instead.
-                // a BP_VAR_INCDEC fetch is a RW read_dimension call in Zend:
-                // it warns about a missing key, so it takes the read path
+                // A BP_VAR_UNSET fetch must not create a missing element, and
+                // an SPL array's INCDEC goes through read_dimension(), which
+                // warns about a missing key — both take the read path.
                 if mode != FetchMode::Unset
-                    && mode != FetchMode::IncDec
+                    && !(mode == FetchMode::IncDec && crate::builtins::spl_array::is_spl_array(&o))
                     && let Some(p) = crate::builtins::classes::dim_ref_slot(self, &o, k.as_ref())
                 {
                     return Loc::Ptr(p);

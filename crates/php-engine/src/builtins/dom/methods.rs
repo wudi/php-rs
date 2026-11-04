@@ -2842,9 +2842,9 @@ pub fn text_split_text(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let docp = doc_of(&o);
     let ct = cstr(tail);
     let newnode = unsafe { ffi::xmlNewDocText(docp, ct.as_ptr()) };
-    if node_parent(n).is_null() {
-        unsafe { ffi::xmlAddNextSibling(n, newnode) };
-    } else {
+    // text.c:143 -- only a node that already has a parent gets the sibling;
+    // xmlAddNextSibling on a parentless node frees it, leaving `nnode` dangling
+    if !node_parent(n).is_null() {
         // Zend flips the type to element so libxml2's merge does not absorb
         // the new node into the one being split
         unsafe {
