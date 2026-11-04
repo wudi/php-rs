@@ -346,7 +346,7 @@ impl Vm {
                         // spl_array_get_iterator: the object's own cursor is
                         // the iteration state (shared with current()/next())
                         crate::builtins::spl_array::it_rewind(&it);
-                        if crate::builtins::spl_array::it_current(&it).is_none() {
+                        if crate::builtins::spl_array::it_current_vm(self, &it).is_none() {
                             self.frames[fi].ip = op.jmp;
                             return;
                         }
@@ -988,14 +988,14 @@ impl Vm {
                 // the start of every later fetch, so the body still sees the
                 // element it was handed through current()/key()
                 if !*first {
-                    crate::builtins::spl_array::it_next(obj);
+                    crate::builtins::spl_array::it_next(self, obj);
                 }
                 *first = false;
                 let (obj, by_ref) = (obj.clone(), *by_ref);
                 let (k, v) = if by_ref {
                     crate::builtins::spl_array::it_current_ref_vm(self, &obj)?
                 } else {
-                    crate::builtins::spl_array::it_current(&obj)?
+                    crate::builtins::spl_array::it_current_vm(self, &obj)?
                 };
                 Some((k.to_zval(), v))
             }

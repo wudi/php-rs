@@ -251,10 +251,24 @@ fn obj_unset(obj: &ZObj, key: &Key) {
     }
 }
 
-fn store_get(o: &ZObj, key: &Key) -> Option<Zval> {
+/// `spl_array_get_hash_table_ptr`: an object backing store initializes when
+/// lazy, and a proxy's real instance replaces it (`zend_lazy_object_init`).
+/// Returns the object whose properties are the table, or None when the
+/// initializer threw (the caller then sees the empty sentinel array).
+fn resolve_store_back(vm: &mut Vm, obj: &ZObj) -> Option<ZObj> {
+    if !crate::builtins::lazy::must_init(obj) {
+        return Some(obj.clone());
+    }
+    crate::builtins::lazy::init_lazy(vm, obj)
+}
+
+/// `spl_array_get_hash_table` lookup, initializing a lazy backing object.
+pub(crate) fn store_get_vm(vm: &mut Vm, o: &ZObj, key: &Key) -> Option<Zval> {
     match store(o) {
         Store::Arr(_, a) => a.get(key).cloned(),
-        Store::Obj(obj) => obj_get(&obj, key),
+        Store::Obj(obj) => resolve_store_back(vm, &obj)
+            .as_ref()
+            .and_then(|obj| obj_get(obj, key)),
     }
 }
 
@@ -383,9 +397,9 @@ pub(crate) fn ref_slot(vm: &mut Vm, o: &ZObj, d: Option<&Zval>) -> Option<*mut Z
 }
 
 /// `spl_array_it_valid` + `spl_array_it_get_current_data`/`_key`.
-pub(crate) fn it_current(o: &ZObj) -> Option<(Key, Zval)> {
+pub(crate) fn it_current_vm(vm: &mut Vm, o: &ZObj) -> Option<(Key, Zval)> {
     let pos = with_data(o, |d| d.pos)?;
-    entry_at(o, pos)
+    entry_at_vm(vm, o, pos)
 }
 
 /// `spl_array_it_get_current_data` for `foreach ... as &$v`: the entry
@@ -394,9 +408,12 @@ pub(crate) fn it_current_ref_vm(vm: &mut Vm, o: &ZObj) -> Option<(Key, Zval)> {
     it_current_ref_inner(Some(vm), o)
 }
 
-fn it_current_ref_inner(vm: Option<&mut Vm>, o: &ZObj) -> Option<(Key, Zval)> {
+fn it_current_ref_inner(mut vm: Option<&mut Vm>, o: &ZObj) -> Option<(Key, Zval)> {
     let pos = with_data(o, |d| d.pos)?;
-    let (k, _) = entry_at(o, pos)?;
+    let (k, _) = match vm.as_deref_mut() {
+        Some(vm) => entry_at_vm(vm, o, pos)?,
+        None => entry_at(o, pos)?,
+    };
     let r = match store(o) {
         Store::Arr(owner, _) => with_data(&owner, |d| {
             let arr = Rc::make_mut(&mut d.storage);
@@ -404,6 +421,10 @@ fn it_current_ref_inner(vm: Option<&mut Vm>, o: &ZObj) -> Option<(Key, Zval)> {
             crate::vm::make_ref(arr.entry_at_pos_mut(p))
         })?,
         Store::Obj(obj) => {
+            let obj = match vm.as_deref_mut() {
+                Some(vm) => resolve_store_back(vm, &obj)?,
+                None => obj,
+            };
             if let Some(i) = obj_slot(&obj, &k) {
                 let info = obj.ce().slots[i].clone();
                 // `spl_array_it_get_current_data`: a readonly typed property
@@ -435,10 +456,10 @@ fn it_current_ref_inner(vm: Option<&mut Vm>, o: &ZObj) -> Option<(Key, Zval)> {
 }
 
 /// `spl_array_it_move_forward`.
-pub(crate) fn it_next(o: &ZObj) {
+pub(crate) fn it_next(vm: &mut Vm, o: &ZObj) {
     // zend_hash_move_forward_ex stops at nNumUsed, so a later append can put
     // the cursor back in range (bug77903)
-    let n = iter_len(o);
+    let n = iter_len_vm(vm, o);
     with_data(o, |d| d.pos = (d.pos + 1).min(n));
 }
 
@@ -446,10 +467,31 @@ fn entry_at(o: &ZObj, pos: usize) -> Option<(Key, Zval)> {
     iter_entries(o).into_iter().nth(pos)
 }
 
-fn iter_len(o: &ZObj) -> usize {
+fn entry_at_vm(vm: &mut Vm, o: &ZObj, pos: usize) -> Option<(Key, Zval)> {
+    iter_entries_vm(vm, o).into_iter().nth(pos)
+}
+
+fn iter_len_vm(vm: &mut Vm, o: &ZObj) -> usize {
     match store(o) {
         Store::Arr(_, a) => a.len(),
-        Store::Obj(obj) => obj_table(&obj).iter().filter(|(k, _)| visible(k)).count(),
+        Store::Obj(obj) => resolve_store_back(vm, &obj).map_or(0, |obj| {
+            obj_table(&obj).iter().filter(|(k, _)| visible(k)).count()
+        }),
+    }
+}
+
+/// `iter_entries` for a caller that can initialize a lazy backing object.
+pub(crate) fn iter_entries_vm(vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval)> {
+    match store(o) {
+        Store::Arr(_, a) => a.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        Store::Obj(obj) => match resolve_store_back(vm, &obj) {
+            Some(obj) => obj_table(&obj)
+                .iter()
+                .filter(|(k, _)| visible(k))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            None => Vec::new(),
+        },
     }
 }
 
@@ -505,7 +547,7 @@ pub(crate) fn read_property(vm: &mut Vm, o: &ZObj, name: &ZStr, is: bool) -> Opt
         return Some(v.unwrap_or(Zval::Undef));
     }
     let key = hash_key(vm, o, &Zval::Str(name.clone()), OffsetCtx::Read)?;
-    match store_get(o, &key) {
+    match store_get_vm(vm, o, &key) {
         Some(v) => Some(v),
         // BP_VAR_IS on a missing key is uninitialized, without a warning
         None if is => Some(Zval::Undef),
@@ -578,7 +620,7 @@ pub(crate) fn has_property(
                 .is_some_and(|v| crate::vm::ops::truthy(&v))
         } else {
             hash_key(vm, o, &member, OffsetCtx::Isset)
-                .and_then(|k| store_get(o, &k))
+                .and_then(|k| store_get_vm(vm, o, &k))
                 .is_some_and(|v| crate::vm::ops::truthy(&v))
         };
         return Some(if empty { !t } else { t });
@@ -594,7 +636,7 @@ pub(crate) fn read_dim_is(vm: &mut Vm, o: &ZObj, d: &Zval) -> Option<Zval> {
         return None;
     }
     let key = hash_key(vm, o, d, OffsetCtx::Isset)?;
-    Some(match store_get(o, &key) {
+    Some(match store_get_vm(vm, o, &key) {
         // BP_VAR_IS on a missing key is uninitialized, without a warning
         None => Zval::Undef,
         Some(v) => v.deref(),
@@ -617,7 +659,7 @@ pub(crate) fn has_dimension(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> Opt
         let Some(key) = hash_key(vm, o, d, OffsetCtx::Isset) else {
             return Some(true);
         };
-        if store_get(o, &key).is_none() {
+        if store_get_vm(vm, o, &key).is_none() {
             return Some(true);
         }
         let v = vm.call_method_by_name(&Zval::Obj(o.clone()), b"offsetget", vec![d.clone()]);
@@ -630,7 +672,7 @@ fn has_dimension_in(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool, exists: bool) 
     let Some(key) = hash_key(vm, o, d, OffsetCtx::Isset) else {
         return false;
     };
-    match store_get(o, &key) {
+    match store_get_vm(vm, o, &key) {
         Some(_v) if exists => true,
         Some(v) if empty => !crate::vm::ops::truthy(&v.deref()),
         Some(v) => !v.deref().is_null(),
@@ -996,7 +1038,7 @@ fn offset_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     };
     // offsetExists reports an offset holding NULL as present
-    Zval::Bool(store_get(&o, &key).is_some())
+    Zval::Bool(store_get_vm(vm, &o, &key).is_some())
 }
 
 fn offset_get(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -1007,7 +1049,7 @@ fn offset_get(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(key) = hash_key(vm, &o, &raw, OffsetCtx::Read) else {
         return Zval::Null;
     };
-    match store_get(&o, &key) {
+    match store_get_vm(vm, &o, &key) {
         Some(v) => v,
         None => {
             undefined_key(vm, &key);
@@ -1604,7 +1646,7 @@ fn current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let pos = with_data(&o, |d| d.pos).unwrap_or(0);
-    entry_at(&o, pos).map_or(Zval::Null, |(_, v)| v.deref())
+    entry_at_vm(vm, &o, pos).map_or(Zval::Null, |(_, v)| v.deref())
 }
 
 fn key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
@@ -1612,14 +1654,14 @@ fn key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let pos = with_data(&o, |d| d.pos).unwrap_or(0);
-    entry_at(&o, pos).map_or(Zval::Null, |(k, _)| k.to_zval())
+    entry_at_vm(vm, &o, pos).map_or(Zval::Null, |(k, _)| k.to_zval())
 }
 
 fn next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    it_next(&o);
+    it_next(vm, &o);
     Zval::Null
 }
 
@@ -1628,7 +1670,7 @@ fn valid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let pos = with_data(&o, |d| d.pos).unwrap_or(0);
-    Zval::Bool(pos < iter_len(&o))
+    Zval::Bool(pos < iter_len_vm(vm, &o))
 }
 
 fn seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -1640,7 +1682,7 @@ fn seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         _ => 0,
     };
     // negative positions are not supported
-    if opos < 0 || opos as usize >= iter_len(&o) {
+    if opos < 0 || opos as usize >= iter_len_vm(vm, &o) {
         vm.throw_error(
             "OutOfBoundsException",
             format!("Seek position {opos} is out of range"),
@@ -1657,7 +1699,7 @@ fn seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn current_entry(vm: &mut Vm) -> Option<(ZObj, Zval)> {
     let o = this_obj(vm)?;
     let pos = with_data(&o, |d| d.pos)?;
-    let v = entry_at(&o, pos)?.1;
+    let v = entry_at_vm(vm, &o, pos)?.1;
     Some((o, v.deref()))
 }
 
