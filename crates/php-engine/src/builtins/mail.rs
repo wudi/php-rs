@@ -158,7 +158,7 @@ fn build_checked(out: &mut Vec<u8>, vm: &mut Vm, key: &[u8], val: &Zval, target:
 }
 
 /// `php_mail_build_headers` (mail.c:228). Returns None when it threw.
-fn build_headers(vm: &mut Vm, headers: &crate::array::ZArray) -> Option<Vec<u8>> {
+pub(crate) fn build_headers(vm: &mut Vm, headers: &crate::array::ZArray) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     for (k, v) in headers.iter() {
         let Key::Str(key) = k else {
@@ -203,7 +203,7 @@ fn build_headers(vm: &mut Vm, headers: &crate::array::ZArray) -> Option<Vec<u8>>
 }
 
 /// `php_trim(s, NULL, 0, 2)`: trailing " \t\n\r\v\0".
-fn rtrim_ws(s: &[u8]) -> Vec<u8> {
+pub(crate) fn rtrim_ws(s: &[u8]) -> Vec<u8> {
     let mut e = s.len();
     while e > 0 && matches!(s[e - 1], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0) {
         e -= 1;
@@ -298,7 +298,7 @@ fn run_sendmail(cmd: &[u8], body: &[u8]) -> Option<(i64, libc::c_int)> {
     Some((st.code().map(i64::from).unwrap_or(0), st.into_raw()))
 }
 
-fn mail(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub(crate) fn mail_call(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if has_arg(a, 4) {
         let p = vm.zval_to_bytes_silent(&arg(a, 4));
         if p.contains(&0) {
@@ -516,4 +516,4 @@ fn mail(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[("mail", mail)];
+pub static FUNCS: &[(&str, BuiltinFn)] = &[("mail", mail_call)];

@@ -7708,9 +7708,9 @@ fn mb_language(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-/// `mb_send_mail`: ZPP's `Z_PARAM_PATH` rejects null bytes before the mail
-/// is handed to the MTA. php-rs has no `php_mail`, so a valid call returns
-/// false.
+/// `mb_send_mail`: encode the subject and body per the mbstring language,
+/// add the MIME headers php-src's implementation always writes, then hand the
+/// lot to `mail()`. ZPP's `Z_PARAM_PATH` rejects null bytes first.
 fn mb_send_mail(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     for i in 0..5 {
         if !has_arg(a, i) {
@@ -7723,7 +7723,194 @@ fn mb_send_mail(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             }
         }
     }
-    Zval::Bool(false)
+    if !has_arg(a, 2) {
+        return Zval::Null;
+    }
+    let (tran_cs, head_enc, body_enc) = mail_language_encodings(vm);
+    let line_sep: &[u8] = if vm.ini_on(b"mail.mixed_lf_and_crlf") {
+        b"\n"
+    } else {
+        b"\r\n"
+    };
+
+    // headers: an array builds the block, a string is trimmed of trailing
+    // whitespace (mbstring.c:4602)
+    let mut headers = match a.get(3) {
+        Some(Zval::Arr(h)) => match super::mail::build_headers(vm, h) {
+            Some(s) => s,
+            None => return Zval::Null,
+        },
+        Some(Zval::Str(s)) if !s.is_empty() => super::mail::rtrim_ws(s.as_bytes()),
+        _ => Vec::new(),
+    };
+    let fields = parse_mail_headers(&headers);
+
+    let mut suppress_ct = false;
+    let mut tran_cs = tran_cs;
+    if let Some(v) = find_header(&fields, b"content-type") {
+        suppress_ct = true;
+        // "; charset=..." in the Content-Type overrides the language's charset
+        if let Some(p) = v.iter().position(|&c| c == b';') {
+            // php_strtok_r(p, "= "): the parameter name, then its value
+            let rest = String::from_utf8_lossy(&v[p + 1..]).into_owned();
+            let mut it = rest
+                .split(|c: char| c == '=' || c == ' ' || c == '"')
+                .filter(|s| !s.is_empty())
+                .skip(1);
+            if let Some(charset) = it.next() {
+                tran_cs = match lookup(charset.as_bytes()) {
+                    Some(e) => e,
+                    None => {
+                        vm.warn(format!(
+                            "mb_send_mail(): Unsupported charset \"{charset}\" - will be regarded as ascii"
+                        ));
+                        lookup(b"ASCII").unwrap_or(tran_cs)
+                    }
+                };
+            }
+        }
+    }
+    let mut suppress_cte = false;
+    let mut body_enc = body_enc;
+    if let Some(v) = find_header(&fields, b"content-transfer-encoding") {
+        suppress_cte = true;
+        body_enc = match lookup(v) {
+            Some(e) if matches!(e.kind, Kind::Base64 | Kind::SevenBit | Kind::EightBit) => e,
+            _ => {
+                vm.warn(format!(
+                    "mb_send_mail(): Unsupported transfer encoding \"{}\" - will be regarded as 8bit",
+                    String::from_utf8_lossy(v)
+                ));
+                lookup(b"8bit").unwrap_or(body_enc)
+            }
+        };
+    }
+
+    let to = vm.zval_to_bytes_silent(&arg(a, 0));
+    let subject = vm.zval_to_bytes_silent(&arg(a, 1));
+    let message = vm.zval_to_bytes_silent(&arg(a, 2));
+
+    let subject = mime_header_encode(
+        &subject,
+        current(vm),
+        tran_cs,
+        head_enc.kind == Kind::Base64,
+        line_sep,
+        ("Subject: [PHP-jp nnnnnnnn]".len() + line_sep.len()) as i64,
+    );
+    let message = convert_script(current(vm), tran_cs, &message);
+    let message = convert_script(lookup(b"8bit").unwrap_or(tran_cs), body_enc, &message);
+
+    // strip one trailing line break, then append the generated headers
+    let mut len = headers.len();
+    if headers.last() == Some(&b'\n') {
+        len -= 1;
+    }
+    if headers.get(len.wrapping_sub(1)) == Some(&b'\r') && len > 0 {
+        len -= 1;
+    }
+    headers.truncate(len);
+    let mut empty = headers.is_empty();
+    let mut push = |headers: &mut Vec<u8>, line: &[u8]| {
+        if !empty {
+            headers.extend_from_slice(line_sep);
+        }
+        headers.extend_from_slice(line);
+        empty = false;
+    };
+    if find_header(&fields, b"mime-version").is_none() {
+        push(&mut headers, b"MIME-Version: 1.0");
+    }
+    if !suppress_ct {
+        push(&mut headers, b"Content-Type: text/plain");
+        if !tran_cs.mime.is_empty() {
+            let line = format!("; charset={}", tran_cs.mime);
+            headers.extend_from_slice(line.as_bytes());
+        }
+    }
+    if !suppress_cte {
+        let name = if body_enc.mime.is_empty() {
+            "7bit"
+        } else {
+            body_enc.mime
+        };
+        push(
+            &mut headers,
+            format!("Content-Transfer-Encoding: {name}").as_bytes(),
+        );
+    }
+
+    let mut call = [
+        Zval::Str(ZStr::from(to)),
+        Zval::Str(ZStr::from(subject)),
+        Zval::Str(ZStr::from(message)),
+        Zval::Str(ZStr::from(headers)),
+    ];
+    if has_arg(a, 4) {
+        let extra = arg(a, 4);
+        let mut v = call.to_vec();
+        v.push(extra);
+        return super::mail::mail_call(vm, &mut v);
+    }
+    super::mail::mail_call(vm, &mut call)
+}
+
+/// `mbfl_language`'s mail parameters: `(transfer charset, header encoding,
+/// body encoding)`.
+fn mail_language_encodings(vm: &Vm) -> (Enc, Enc, Enc) {
+    let lang = vm
+        .ini
+        .get(b"mbstring.language".as_slice())
+        .map(|v| v.as_bytes().to_ascii_lowercase())
+        .unwrap_or_default();
+    let (cs, head, body): (&[u8], &[u8], &[u8]) = match lang.as_slice() {
+        b"japanese" | b"ja" => (b"ISO-2022-JP", b"BASE64", b"7bit"),
+        b"korean" | b"ko" => (b"ISO-2022-KR", b"BASE64", b"7bit"),
+        b"simplified_chinese" | b"zh-cn" => (b"HZ", b"BASE64", b"7bit"),
+        b"traditional_chinese" | b"zh-tw" => (b"BIG-5", b"BASE64", b"7bit"),
+        b"russian" | b"ru" => (b"KOI8-R", b"Quoted-Printable", b"8bit"),
+        b"ukrainian" | b"ua" => (b"KOI8-U", b"Quoted-Printable", b"8bit"),
+        b"armenian" | b"hy" => (b"ArmSCII-8", b"Quoted-Printable", b"8bit"),
+        b"turkish" | b"tr" => (b"ISO-8859-9", b"Quoted-Printable", b"8bit"),
+        b"english" | b"en" => (b"ISO-8859-1", b"Quoted-Printable", b"8bit"),
+        b"german" | b"de" => (b"ISO-8859-15", b"Quoted-Printable", b"8bit"),
+        _ => (b"UTF-8", b"BASE64", b"BASE64"),
+    };
+    let get = |n: &[u8]| lookup(n).unwrap_or_else(|| lookup(b"UTF-8").unwrap());
+    (get(cs), get(head), get(body))
+}
+
+/// `_php_mbstr_parse_mail_headers`: lowercased field name to value.
+fn parse_mail_headers(s: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut out = Vec::new();
+    for line in s.split(|&c| c == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            continue;
+        }
+        match line.iter().position(|&c| c == b':') {
+            Some(i) => {
+                let name = line[..i].trim_ascii().to_ascii_lowercase();
+                let val = line[i + 1..].trim_ascii().to_vec();
+                out.push((name, val));
+            }
+            // a folded continuation line belongs to the previous value
+            None => {
+                if let Some(last) = out.last_mut() {
+                    last.1.push(b' ');
+                    last.1.extend_from_slice(line.trim_ascii());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn find_header<'a>(fields: &'a [(Vec<u8>, Vec<u8>)], name: &[u8]) -> Option<&'a [u8]> {
+    fields
+        .iter()
+        .find(|(n, _)| n.as_slice() == name)
+        .map(|(_, v)| v.as_slice())
 }
 
 /// `_php_mb_encoding_handler_ex` for `PARSE_STRING`.
