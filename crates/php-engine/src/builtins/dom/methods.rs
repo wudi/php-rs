@@ -2501,7 +2501,10 @@ pub fn element_get_attribute_names(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 }
 
 pub fn element_get_elements_by_tag_name(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let Some((o, n)) = this_element(vm) else {
+    // `dom_element_get_elements_by_tag_name` only reads `DOM_GET_THIS_INTERN`
+    // and uses it as the map's base object, so a Document is a valid `this`
+    // (its descendants are every element in the document).
+    let Some((o, n)) = this_node_unset_err(vm) else {
         return Zval::Null;
     };
     let name = arg_bytes(vm, a, 0);
@@ -2510,7 +2513,7 @@ pub fn element_get_elements_by_tag_name(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 pub fn element_get_elements_by_tag_name_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let Some((o, n)) = this_element(vm) else {
+    let Some((o, n)) = this_node_unset_err(vm) else {
         return Zval::Null;
     };
     let ns = arg_opt_bytes(vm, a, 0);
@@ -3369,7 +3372,9 @@ pub fn doc_import_legacy_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 /// `Dom\Element::getElementsByClassName(string $classNames)`.
 pub fn element_get_elements_by_class_name(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let Some((o, n)) = this_element(vm) else {
+    // same shape as getElementsByTagName: the base object is whatever `this`
+    // is, a Document included
+    let Some((o, n)) = this_node_unset_err(vm) else {
         return Zval::Null;
     };
     let classes = arg_bytes(vm, a, 0);
