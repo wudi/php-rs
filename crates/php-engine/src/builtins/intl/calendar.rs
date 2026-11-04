@@ -1796,6 +1796,7 @@ pub static CALENDAR: BuiltinClass = BuiltinClass {
         ("islenient", is_lenient),
         ("isweekend", is_weekend),
         ("roll", roll),
+        ("set", set),
         ("isset", is_set),
         ("intlcal_set", set),
         ("setdate", set_date),
