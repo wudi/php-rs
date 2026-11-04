@@ -107,8 +107,31 @@ fn store(o: &ZObj) -> Store {
     match back {
         None => Store::Arr(o.clone(), storage),
         Some(b) if flags & SPL_ARRAY_USE_OTHER != 0 => store(&b),
-        Some(b) => Store::Obj(b),
+        // `spl_array_get_hash_table_ptr` initializes a lazy object store and
+        // then reads *that* object's properties; for an initialized proxy that
+        // is its real instance. `init_store()` did the Vm-requiring part, so
+        // the unwrap here is enough.
+        Some(b) => Store::Obj(super::lazy::unwrap_instance(b)),
     }
+}
+
+/// `spl_array_get_hash_table_ptr`: an object store is realized before its
+/// properties are read, so an uninitialized lazy proxy is initialized here
+/// (the only part of the store lookup that needs the `Vm`).
+pub(crate) fn init_store(vm: &mut Vm, o: &ZObj) {
+    let Some(back) = with_data(o, |d| d.back.clone()).flatten() else {
+        return;
+    };
+    if super::lazy::must_init(&back) {
+        super::lazy::init_lazy(vm, &back);
+    }
+}
+
+/// `this` as an SPL array with its backing store initialized.
+fn this_spl(vm: &mut Vm) -> Option<ZObj> {
+    let o = this_obj(vm)?;
+    init_store(vm, &o);
+    Some(o)
 }
 
 /// An object's property table: mangled declared names first, then dynamics.
@@ -961,7 +984,7 @@ fn set_array(vm: &mut Vm, o: &ZObj, array: &Zval, flags: i64, just_array: bool) 
 }
 
 fn construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else {
+    let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
     // the args vec is nparams wide after default filling, so "given" must come
@@ -988,7 +1011,7 @@ fn construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn offset_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else {
+    let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
     let raw = arg(args, 0);
@@ -1000,7 +1023,7 @@ fn offset_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn offset_get(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else {
+    let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
     let raw = arg(args, 0);
@@ -1017,7 +1040,7 @@ fn offset_get(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn offset_set(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else {
+    let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
     if sorting(&o) {
@@ -1038,7 +1061,7 @@ fn offset_set(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn offset_unset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else {
+    let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
     if sorting(&o) {
@@ -1054,7 +1077,7 @@ fn offset_unset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn append(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else {
+    let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
     if let Store::Obj(_) = store(&o) {
@@ -1074,14 +1097,14 @@ fn append(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn get_array_copy(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else {
+    let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
     Zval::Arr(store_array(&o))
 }
 
 fn count(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else {
+    let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
     Zval::Long(store_count(&o))
@@ -1109,7 +1132,7 @@ fn set_flags(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn asort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else {
+    let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
     if sort_fn_missing(vm, "asort") {
@@ -1129,7 +1152,7 @@ fn asort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn ksort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else {
+    let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
     if sort_fn_missing(vm, "ksort") {
@@ -1149,7 +1172,7 @@ fn ksort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn uasort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else {
+    let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
     if sort_fn_missing(vm, "uasort") {
@@ -1169,7 +1192,7 @@ fn uasort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn uksort(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else {
+    let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
     if sort_fn_missing(vm, "uksort") {
@@ -1220,7 +1243,7 @@ fn sort_with(
 }
 
 fn natsort(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else {
+    let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
     if sort_fn_missing(vm, "natsort") {
@@ -1237,7 +1260,7 @@ fn natsort(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 }
 
 fn natcasesort(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else {
+    let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
     if sort_fn_missing(vm, "natcasesort") {
@@ -1254,7 +1277,7 @@ fn natcasesort(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 }
 
 fn serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else {
+    let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
     let flags = with_data(&o, |d| d.flags & SPL_ARRAY_CLONE_MASK).unwrap_or(0);
@@ -1316,7 +1339,7 @@ fn load_members(vm: &mut Vm, o: &ZObj, members: &Rc<ZArray>) {
 }
 
 fn unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else {
+    let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
     let data = match arg(args, 0) {
@@ -1399,7 +1422,7 @@ fn unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn php_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else {
+    let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
     let flags = with_data(&o, |d| d.flags & SPL_ARRAY_CLONE_MASK).unwrap_or(0);
@@ -1423,7 +1446,7 @@ fn php_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 }
 
 fn php_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else {
+    let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
     let Zval::Arr(data) = arg(args, 0) else {
@@ -1505,7 +1528,7 @@ fn php_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn get_iterator(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else {
+    let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
     let cname =
@@ -1525,7 +1548,7 @@ fn get_iterator(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 }
 
 fn exchange_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else {
+    let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
     if sorting(&o) {
@@ -1592,7 +1615,7 @@ fn debug_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 // ---- ArrayIterator methods ------------------------------------------------------------------
 
 fn rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else {
+    let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
     with_data(&o, |d| d.pos = 0);
@@ -1600,7 +1623,7 @@ fn rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 }
 
 fn current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else {
+    let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
     let pos = with_data(&o, |d| d.pos).unwrap_or(0);
@@ -1608,7 +1631,7 @@ fn current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 }
 
 fn key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else {
+    let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
     let pos = with_data(&o, |d| d.pos).unwrap_or(0);
@@ -1616,7 +1639,7 @@ fn key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 }
 
 fn next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else {
+    let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
     it_next(&o);
@@ -1624,7 +1647,7 @@ fn next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 }
 
 fn valid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else {
+    let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
     let pos = with_data(&o, |d| d.pos).unwrap_or(0);
@@ -1632,7 +1655,7 @@ fn valid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 }
 
 fn seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(o) = this_obj(vm) else {
+    let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
     let opos = match arg(args, 0) {
