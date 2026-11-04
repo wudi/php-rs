@@ -2979,7 +2979,8 @@ impl Vm {
             return self.hooked_object_props(o, HookedProps::VarExport);
         }
         if for_debug {
-            if let Some(a) = crate::builtins::classes::object_properties_hook(self, o, true) {
+            if let Some(a) = crate::builtins::classes::object_properties_hook(self, o, true, false)
+            {
                 return a;
             }
             return self.object_std_props(o, true);
@@ -2989,12 +2990,14 @@ impl Vm {
             let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
                 return ZArray::new();
             };
-            if let Some(a) = crate::builtins::classes::object_properties_hook(self, &inst, false) {
+            if let Some(a) =
+                crate::builtins::classes::object_properties_hook(self, &inst, false, false)
+            {
                 return a;
             }
             return self.object_std_props(&inst, false);
         }
-        if let Some(a) = crate::builtins::classes::object_properties_hook(self, o, false) {
+        if let Some(a) = crate::builtins::classes::object_properties_hook(self, o, false, false) {
             return a;
         }
         self.object_std_props(o, false)
@@ -3030,7 +3033,7 @@ impl Vm {
         let a = if crate::builtins::classes::hooked_props(o) {
             self.object_slot_table(o)
         } else if let Some(hooked) =
-            crate::builtins::classes::object_properties_hook(self, o, false)
+            crate::builtins::classes::object_properties_hook(self, o, false, false)
         {
             hooked
         } else {

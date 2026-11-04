@@ -542,11 +542,16 @@ fn glob_entries(vm: &mut Vm, pattern: &[u8]) -> Option<Vec<Vec<u8>>> {
     if rc == 0 {
         for i in 0..gl.gl_pathc {
             let p = unsafe { std::ffi::CStr::from_ptr(*gl.gl_pathv.add(i)) };
-            out.push(p.to_bytes().to_vec());
+            let b = p.to_bytes().to_vec();
+            // glob_wrapper.c:253: paths outside open_basedir are filtered
+            // out silently (warn = 0)
+            if fs::check_open_basedir_ex(vm, &b, false) {
+                continue;
+            }
+            out.push(b);
         }
     }
     unsafe { libc::globfree(&mut gl) };
-    let _ = vm;
     Some(out)
 }
 
