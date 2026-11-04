@@ -844,8 +844,11 @@ pub fn fetch_row_into(vm: &mut Vm, r: &ResState, fetchtype: i64) -> Option<Zval>
         r.eof.set(true);
         // mysqlnd's row buffer is gone, so `fetch_lengths` reports false
         r.last_lengths.borrow_mut().clear();
+        // `mysqlnd_result_buffered::fetch_row` clears the connection's
+        // error_info before looking for another row; a buffered result's EOF
+        // therefore cannot re-report a later query's error.
         if let Some(c) = r.conn.borrow().as_ref() {
-            if c.fetch_err() && report_mode() & REPORT_ERROR != 0 {
+            if r.unbuffered.get() && c.fetch_err() && report_mode() & REPORT_ERROR != 0 {
                 let (code, state, msg) = c.err_tuple();
                 report_error(vm, &state, code as i64, &msg);
             }
@@ -2058,10 +2061,12 @@ fn take_result(vm: &mut Vm, c: &Rc<Conn>, mode: i64, query: &[u8]) -> Zval {
         }
     };
     if res.is_null() {
-        // no result set: `store_result`/`use_result` report false with an
-        // *empty* error info. libmysql leaves CR_COMMANDS_OUT_OF_SYNC behind,
-        // which mysqlnd never raises here.
-        c.clear_err();
+        // `mysql_store_result()` can surface the server's ERR packet for a
+        // query that `mysql_real_query()` accepted (e.g. a failing scalar
+        // subquery); mysqlnd records it in the connection's error_info and
+        // every caller reports it via MYSQLI_REPORT_MYSQL_ERROR.
+        c.fetch_err();
+        report_conn_error(vm, c);
         return Zval::Bool(false);
     }
     let r = Rc::new(ResState::new());
