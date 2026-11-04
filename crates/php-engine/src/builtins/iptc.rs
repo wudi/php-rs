@@ -21,6 +21,9 @@ struct Cursor<'a> {
     data: &'a [u8],
     pos: usize,
     spool: Vec<u8>,
+    /// `spoolbuf_end`: the collected buffer's length. A read or write past it
+    /// fails the way `php_iptc_get1`/`put1` report EOF (iptc.c:76)
+    cap: usize,
     /// `spoolbuf != NULL`: only then is the output collected
     collect: bool,
     /// `spool > 0`: PUTC writes each byte to the output buffer as it goes
@@ -28,25 +31,30 @@ struct Cursor<'a> {
 }
 
 impl Cursor<'_> {
-    fn new(data: &[u8], collect: bool, emit: bool) -> Cursor<'_> {
+    fn new(data: &[u8], cap: usize, collect: bool, emit: bool) -> Cursor<'_> {
         Cursor {
             data,
             pos: 0,
             spool: Vec::new(),
+            cap,
             collect,
             emit,
         }
     }
     /// `php_iptc_get1` with the spoolbuf: a byte read this way is collected,
-    /// and written out when `spool > 0`.
+    /// and written out when `spool > 0`. None is the helper's EOF, which the
+    /// callers treat as end-of-image.
     fn get(&mut self, vm: &mut Vm) -> Option<u8> {
         let c = *self.data.get(self.pos)?;
         self.pos += 1;
-        if self.collect {
-            self.spool.push(c);
-        }
         if self.emit {
             vm.echo_bytes(&[c]);
+        }
+        if self.collect {
+            if self.spool.len() >= self.cap {
+                return None;
+            }
+            self.spool.push(c);
         }
         Some(c)
     }
@@ -56,14 +64,19 @@ impl Cursor<'_> {
         self.pos += 1;
         Some(c)
     }
-    /// `php_iptc_put1`: collected only.
-    fn put(&mut self, vm: &mut Vm, c: u8) {
-        if self.collect {
-            self.spool.push(c);
-        }
+    /// `php_iptc_put1`: collected only. A full buffer is the `-1` the caller
+    /// turns into `goto err`.
+    fn put(&mut self, vm: &mut Vm, c: u8) -> bool {
         if self.emit {
             vm.echo_bytes(&[c]);
         }
+        if self.collect {
+            if self.spool.len() >= self.cap {
+                return false;
+            }
+            self.spool.push(c);
+        }
+        true
     }
     /// `php_iptc_skip_variable`.
     fn skip_variable(&mut self, vm: &mut Vm) {
@@ -73,6 +86,19 @@ impl Cursor<'_> {
         let len = (((c1 as i32) << 8) + c2 as i32) - 2;
         for _ in 0..len.max(0) {
             if self.get(vm).is_none() {
+                return;
+            }
+        }
+    }
+    /// `php_iptc_skip_variable(fp, 0, 0, ...)`: the old APP13 is consumed
+    /// without copying anything, so the replacement is the only one left.
+    fn skip_variable_raw(&mut self) {
+        let (Some(c1), Some(c2)) = (self.get_raw(), self.get_raw()) else {
+            return;
+        };
+        let len = (((c1 as i32) << 8) + c2 as i32) - 2;
+        for _ in 0..len.max(0) {
+            if self.get_raw().is_none() {
                 return;
             }
         }
@@ -89,7 +115,9 @@ impl Cursor<'_> {
             if c != 0xFF {
                 return Some(c);
             }
-            self.put(vm, 0xFF);
+            if !self.put(vm, 0xFF) {
+                return None;
+            }
         }
     }
     /// `php_iptc_read_remaining`: collect everything left.
@@ -118,29 +146,40 @@ fn iptcembed(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     };
     // php_iptc_get1 with spool>0 copies to stdout too; a spool of 0 or 1
-    // collects into spoolbuf when the buffer exists (spool < 2)
-    let mut cur = Cursor::new(&data, spool < 2, spool > 0);
+    // collects into spoolbuf when the buffer exists (spool < 2). The buffer is
+    // `iptcdata_len + sizeof(psheader) + 1024 + 1 + st_size` bytes, and a
+    // write past its end is an error (iptc.c:222).
+    let st_size = {
+        use std::os::unix::ffi::OsStrExt;
+        std::fs::metadata(std::ffi::OsStr::from_bytes(&jpeg_file))
+            .map(|m| m.len() as usize)
+            .unwrap_or(0)
+    };
+    let cap = iptcdata.len() + PSHEADER.len() + 1 + 1024 + 1 + st_size;
+    let mut cur = Cursor::new(&data, cap, spool < 2, spool > 0);
     if cur.get_raw() != Some(0xFF) {
         return Zval::Bool(false);
     }
     if cur.get_raw() != Some(0xD8) {
         return Zval::Bool(false);
     }
-    cur.put(vm, 0xFF);
-    cur.put(vm, 0xD8);
+    if !cur.put(vm, 0xFF) || !cur.put(vm, 0xD8) {
+        return Zval::Bool(false);
+    }
     let mut done = false;
     let mut written = false;
     while !done {
         let Some(marker) = cur.next_marker(vm) else {
             break;
         };
-        if marker != M_APP13 {
-            cur.put(vm, marker);
+        if marker != M_APP13 && !cur.put(vm, marker) {
+            return Zval::Bool(false);
         }
         match marker {
             M_APP13 => {
-                // the old APP13 is dropped; the new one is not written here
-                cur.skip_variable(vm);
+                // `php_iptc_skip_variable(fp, 0, 0, ...)`: the old block is
+                // consumed and *not* copied, so it never reaches spoolbuf
+                cur.skip_variable_raw();
                 cur.get_raw(); // the already-copied 0xFF
                 cur.read_remaining(vm);
                 done = true;
@@ -155,13 +194,15 @@ fn iptcembed(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 let mut hdr = PSHEADER.to_vec();
                 hdr[2] = (total >> 8) as u8;
                 hdr[3] = (total & 0xff) as u8;
-                for &b in &hdr {
-                    cur.put(vm, b);
-                }
-                cur.put(vm, (iptcdata.len() >> 8) as u8);
-                cur.put(vm, (iptcdata.len() & 0xff) as u8);
-                for i in 0..iptcdata.len() {
-                    cur.put(vm, iptcdata[i]);
+                let mut body = Vec::with_capacity(hdr.len() + 2 + iptcdata.len());
+                body.extend_from_slice(&hdr);
+                body.push((iptcdata.len() >> 8) as u8);
+                body.push((iptcdata.len() & 0xff) as u8);
+                body.extend_from_slice(&iptcdata);
+                for b in body {
+                    if !cur.put(vm, b) {
+                        return Zval::Bool(false);
+                    }
                 }
             }
             M_SOS => {

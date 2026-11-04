@@ -4943,15 +4943,33 @@ fn handle_xbm(bytes: &[u8]) -> Option<GfxInfo> {
 /// `php_handle_jpeg`'s SOF scan. `info` collects the APPn payloads when the
 /// caller passed the by-ref array. `php_getimagetype` stopped after the three
 /// signature bytes, so the scan starts at offset 3.
-fn handle_jpeg(bytes: &[u8], mut info: Option<&mut crate::array::ZArray>) -> Option<GfxInfo> {
+fn handle_jpeg(
+    vm: &mut Vm,
+    bytes: &[u8],
+    mut info: Option<&mut crate::array::ZArray>,
+) -> Option<GfxInfo> {
     let mut i = 3usize;
     let mut result: Option<GfxInfo> = None;
     let mut ff_read = true;
     loop {
-        // php_next_marker
+        // php_next_marker: the bytes skipped before the 0xff are reported. A
+        // run that reaches EOF returns before the warning (image.c:363).
         if !ff_read {
+            let start = i;
             while i < bytes.len() && bytes[i] != 0xff {
                 i += 1;
+            }
+            if i >= bytes.len() {
+                return result;
+            }
+            if i > start {
+                warn_docref(
+                    vm,
+                    &format!(
+                        "Corrupt JPEG data: {} extraneous bytes before marker",
+                        i - start
+                    ),
+                );
             }
         }
         ff_read = false;
@@ -5318,7 +5336,7 @@ fn emit_getimagesize(
     let itype = getimagesize_type(bytes, input, vm);
     let (result, mime_override) = match itype {
         1 => (handle_gif(bytes), None),
-        2 => (handle_jpeg(bytes, info.take()), None),
+        2 => (handle_jpeg(vm, bytes, info.take()), None),
         3 => (handle_png(bytes), None),
         4 => (handle_swf(bytes), None),
         13 => (handle_swc(bytes), None),
