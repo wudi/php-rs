@@ -288,7 +288,7 @@ impl crate::vm::Vm {
             return true;
         }
         if self.timer.expired() {
-            self.execution_timeout_next();
+            self.execution_timeout();
             return false;
         }
         let (file, line) = self.next_location();
