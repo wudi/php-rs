@@ -508,6 +508,10 @@ pub struct Vm {
     /// the shutdown close: closed ones stay here as a weak ref that no longer
     /// upgrades
     pub resources: Vec<std::rc::Weak<crate::resource::Resource>>,
+    /// Streams an internal include opened through a user wrapper. Zend keeps
+    /// them in EG(regular_list) until the file handle is destroyed, so a
+    /// read that bails leaves them for the shutdown close (gh19844).
+    pub include_streams: Vec<std::rc::Rc<crate::resource::Resource>>,
     /// `FG(default_context)`, created on first use
     pub default_context: Option<Zval>,
     /// `auto_globals_jit` superglobals the compiler has referenced
@@ -711,6 +715,7 @@ impl Vm {
             pending_builtin: None,
             next_resource_id: 1,
             resources: Vec::new(),
+            include_streams: Vec::new(),
             default_context: None,
             jit_globals: std::cell::RefCell::new(Vec::new()),
         };
@@ -1978,9 +1983,15 @@ impl Vm {
         let _ = self.out.flush();
     }
 
-    /// `zend_close_rsrc_list`: the resource list, newest first.
+    /// `zend_close_rsrc_list`: the resource list, newest first. A
+    /// `stream_close()` that bails does not stop it: Zend catches the bailout
+    /// and retries the list, so the remaining streams still close.
     fn close_resources(&mut self) {
         let list: Vec<_> = std::mem::take(&mut self.resources);
+        let had = self.bailout;
+        let had_exiting = self.exiting;
+        let mut bailed = false;
+        let mut exited = false;
         for w in list.into_iter().rev() {
             let Some(r) = w.upgrade() else { continue };
             if r.is_closed() {
@@ -1995,6 +2006,10 @@ impl Vm {
                     _ => continue,
                 }
             };
+            // a pending bailout or exit from the script must not keep the
+            // userland close from running (zend_close_rsrc_list retries)
+            self.bailout = false;
+            self.exiting = false;
             match filter {
                 Some(f) => {
                     *r.kind.borrow_mut() = crate::resource::ResourceKind::Closed;
@@ -2002,10 +2017,12 @@ impl Vm {
                 }
                 None => crate::builtins::streams::close_stream(self, &r, true),
             }
-            if self.bailout {
-                break;
-            }
+            bailed |= self.bailout;
+            exited |= self.exiting;
         }
+        self.bailout = had || bailed;
+        self.exiting = had_exiting || exited;
+        self.include_streams.clear();
     }
 
     pub fn run_shutdown_functions(&mut self) {

@@ -802,7 +802,13 @@ impl Vm {
             // zend_fetch_debug_backtrace) -- but only for a
             // ZEND_CALL_TOP_FUNCTION frame, never for an include/eval frame.
             let is_pseudo = call.flags & (fflags::INCLUDE | fflags::EVAL | fflags::MAIN) != 0;
-            let fake_kind = if call.flags & fflags::NESTED != 0 && !is_pseudo {
+            // zend_fetch_debug_backtrace fakes the include() frame only when
+            // the caller is the op that is still running. After the main
+            // script returned (shutdown), its leftover frame is no caller.
+            let fake_kind = if call.flags & fflags::NESTED != 0
+                && !is_pseudo
+                && !(main_done && prev.is_some_and(|p| p.flags & fflags::MAIN != 0))
+            {
                 prev.and_then(Self::include_kind_at)
             } else {
                 None
@@ -878,13 +884,20 @@ impl Vm {
                 }
             }
             if let Some(kind) = fake_kind {
-                // the duplicate frame has no args; it carries the same file/line
+                // the duplicate frame carries the same file/line and, when the
+                // caller's file is known, the include() argument
                 let mut fake = ZArray::new();
                 if let Some(Zval::Str(f)) = frame.get_str(b"file".as_slice()) {
                     fake.set(Key::from("file"), Zval::Str(f.clone()));
                 }
                 if let Some(Zval::Long(l)) = frame.get_str(b"line".as_slice()) {
                     fake.set(Key::from("line"), Zval::Long(*l));
+                }
+                if let Some(f) = &include_filename {
+                    fake.set(
+                        Key::from("args"),
+                        Zval::arr(ZArray::from_list(vec![Zval::Str(f.clone())])),
+                    );
                 }
                 fake.set(Key::from("function"), Zval::from(kind));
                 fake_frame = Some(Zval::arr(fake));
@@ -893,7 +906,9 @@ impl Vm {
             if let Some(f) = fake_frame {
                 out.push(f);
             }
-            include_filename = call.oa.as_ref().map(|o| o.filename.clone()).or(filename);
+            // zend_fetch_debug_backtrace: the next pseudo include() frame's
+            // argument is the file this frame was called from
+            include_filename = filename;
             if idx == 0 {
                 break;
             }

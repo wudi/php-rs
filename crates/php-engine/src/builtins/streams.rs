@@ -429,7 +429,8 @@ fn read_all(vm: &mut Vm, path: &[u8], fname: &str, for_include: bool) -> Option<
         .read_filters
         .iter()
         .any(|f| matches!(f.borrow().kind, super::filters::Kind::User { .. }));
-    if !has_user_filter {
+    let user_stream = matches!(s.data, StreamData::User(_));
+    if !has_user_filter && !user_stream {
         burn_stream_id(vm, &s);
     }
     if for_include && let StreamData::User(user) = &mut s.data {
@@ -445,10 +446,10 @@ fn read_all(vm: &mut Vm, path: &[u8], fname: &str, for_include: bool) -> Option<
             return None;
         }
     }
-    if has_user_filter {
-        // `$this->stream` in a user filter is the real stream resource. An
-        // internal include/read normally keeps only a bare Stream, so wrap it
-        // for the duration of the filtered read and point the chain back at it.
+    if has_user_filter || user_stream {
+        // `$this->stream` in a user filter is the real stream resource, and a
+        // user wrapper's stream is a resource in EG(regular_list): wrap it for
+        // the duration of the read and point the filter chain back at it.
         let Zval::Resource(resource) = make_resource(vm, ResourceKind::Stream(s)) else {
             unreachable!()
         };
@@ -457,16 +458,39 @@ fn read_all(vm: &mut Vm, path: &[u8], fname: &str, for_include: bool) -> Option<
                 filter.borrow_mut().stream = Some(Rc::downgrade(&resource));
             }
         }
-        let mut s = stream_of_resource(vm, &resource)?;
+        if user_stream {
+            // zend_destroy_file_handle closes this when the include finishes;
+            // a read that bails leaves it for the executor's resource list
+            vm.include_streams.push(resource.clone());
+        }
         let mut out = Vec::new();
-        loop {
-            match s.read_exact_up_to(8192, vm) {
-                Some(b) if b.is_empty() => break,
-                Some(b) => out.extend_from_slice(&b),
-                None => return None,
+        let mut ok = true;
+        {
+            let mut s = stream_of_resource(vm, &resource)?;
+            loop {
+                match s.read_exact_up_to(8192, vm) {
+                    Some(b) if b.is_empty() => break,
+                    Some(b) => out.extend_from_slice(&b),
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
             }
         }
-        return Some(out);
+        // the bailout path keeps the stream open: zend_close_rsrc_list runs
+        // its stream_close at shutdown instead
+        if !vm.bailout && vm.exception.is_none() {
+            vm.include_streams.retain(|r| !Rc::ptr_eq(r, &resource));
+            close_stream(vm, &resource, false);
+        } else if vm.exception.is_some() {
+            // zend_destroy_file_handle closes the handle while the exception
+            // unwinds, and the VM dispatches no user call then, so the
+            // wrapper's stream_close is skipped
+            vm.include_streams.retain(|r| !Rc::ptr_eq(r, &resource));
+            *resource.kind.borrow_mut() = ResourceKind::Closed;
+        }
+        return ok.then_some(out);
     }
     let mut out = Vec::new();
     loop {
