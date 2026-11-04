@@ -24,7 +24,7 @@
 //!   query is 0 even though libmysql leaves the previous value in place.
 //!
 //! Divergences that cannot be closed while linking libmysql are listed in
-//! PROGRESS.md.
+//! AGENTS.md.
 
 #![allow(non_snake_case)]
 

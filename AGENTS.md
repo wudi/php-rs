@@ -130,12 +130,20 @@ reports those as `stale`, not `failed`. Known cases:
 - `ext/zip/tests/bug64342_0.phpt` — echoes `md5(uniqid())`; each interpreter
   prints a different random name (both match the test's own EXPECTF), so the
   differential comparison can never pass. Not a php-rs bug.
-- `ext/mysqli/tests/ghsa-*.phpt` (51) and
-  `ext/mysqli/tests/protocol_{query,stmt}_row_fetch_data.phpt` (2) —
-  `fake_server.inc` binds an ephemeral port with `stream_socket_server(..., 0)`
-  and prints `[*] Server started on 127.0.0.1:<port>`; the EXPECTF allows `%d`,
-  but the two interpreters bind different ports so the raw outputs differ.
-  Normalizing `127.0.0.1:PORT` makes all 53 byte-identical. Not a php-rs bug.
+- `ext/mysqli/tests/ghsa-h35g-vwh6-m678-*.phpt` (13),
+  `ghsa-r6x9-5r99-36j7-*.phpt` (38) and
+  `protocol_{query,stmt}_row_fetch_data.phpt` (2) — all 53 drive
+  `fake_server.inc`, which binds an ephemeral port and prints it (the first
+  differing line, always `[*] Server started on 127.0.0.1:%d`). The real
+  content is a deliberate mysqlnd wire-protocol overread/corruption probe:
+  the reference is PHP's mysqlnd while php-rs drives Homebrew's libmysqlclient
+  through `mysql_shim.c`, so handshakes, malformed packets and warnings differ
+  (`Malformed packet` vs `Premature end of data`, different client flags).
+  The two interpreters also bind different ephemeral ports, so the first
+  differing line is always `[*] Server started on 127.0.0.1:%d` and the
+  differential comparison can never pass; both still match the test's own
+  EXPECTF on the reference side. 4 differ *only* by port/PID/handshake hex,
+  49 have a real wire-protocol difference. Not fixable on libmysql.
 - `Zend/tests/anon/004.phpt` — the output is `rand(1, 100)`; both sides match
   the test's `int(%d)`, but the two interpreters draw different numbers.
 - The `Zend/tests/oom_*.phpt` family, `Zend/tests/bug70258.phpt`,
