@@ -2934,11 +2934,18 @@ fn interval_from_hash(vm: &mut Vm, o: &ZObj, a: &ZArray) {
         });
         return;
     }
+    // `PHP_DATE_INTERVAL_READ_PROPERTY` reads the member only when
+    // `Z_TYPE_P(z_arg) <= IS_STRING`, so an array, object, resource — or the
+    // IS_REFERENCE a `R:` entry leaves in the table — takes the default
+    let scalar = |v: &Zval| {
+        !matches!(
+            v,
+            Zval::Arr(_) | Zval::Obj(_) | Zval::Resource(_) | Zval::Ref(_)
+        )
+    };
     let long = |k: &[u8], def: i64| -> i64 {
         match a.get_str(k) {
-            Some(v) if !matches!(v, Zval::Arr(_) | Zval::Obj(_) | Zval::Resource(_)) => {
-                crate::vm::ops::to_long(v)
-            }
+            Some(v) if scalar(v) => crate::vm::ops::to_long(v),
             _ => def,
         }
     };
