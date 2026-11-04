@@ -3231,6 +3231,24 @@ fn create_modern_document(vm: &mut Vm, version: &[u8], encoding: &[u8], html: bo
     }
 }
 
+/// The document URL a file load ends up with: `file://` plus the resolved
+/// path, with the characters libxml2 escapes in a URI.
+fn file_uri(path: &[u8]) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    let real = std::fs::canonicalize(std::ffi::OsStr::from_bytes(path))
+        .map(|p| p.as_os_str().as_bytes().to_vec())
+        .unwrap_or_else(|_| path.to_vec());
+    let mut out = b"file://".to_vec();
+    for &b in &real {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~' | b':') {
+            out.push(b);
+        } else {
+            out.extend_from_slice(format!("%{b:02X}").as_bytes());
+        }
+    }
+    out
+}
+
 fn modern_parse(vm: &mut Vm, a: &mut [Zval], mode: LoadMode, html: bool) -> Zval {
     let source = arg_bytes(vm, a, 0);
     if source.is_empty() {
@@ -3241,7 +3259,32 @@ fn modern_parse(vm: &mut Vm, a: &mut [Zval], mode: LoadMode, html: bool) -> Zval
     let override_enc = arg_opt_bytes(vm, a, 2);
     let props = DocProps::default();
     let func = vm.current_function_name();
-    let (parsed, errors) = if mode == LoadMode::File {
+    let (parsed, errors) = if mode == LoadMode::File && html {
+        // `Dom\HTMLDocument::createFromFile` reads the file through PHP's
+        // streams and hands the bytes to the HTML parser; only the XML
+        // variant goes through libxml2's file parser
+        // (`php_stream_open_wrapper_ex` + the lexbor bridge in
+        // html_document.c:1053)
+        match super::super::streams::open_for_read(vm, &source, "createFromFile") {
+            Some(bytes) => {
+                let r = document::parse(vm, &props, LoadMode::String, &bytes, options, true, true);
+                // `mode == DOM_LOAD_FILE && lxml_doc->URL != NULL`: the
+                // document's URL becomes the file URI (document.c:199)
+                if let Some(docp) = r.0 {
+                    let uri = file_uri(&source);
+                    let c = cstr(&uri);
+                    unsafe {
+                        ffi::php_dom_shim_doc_set_url(
+                            docp,
+                            ffi::php_dom_shim_xml_strdup(c.as_ptr()),
+                        );
+                    }
+                }
+                r
+            }
+            None => (None, document::ParseErrors::default()),
+        }
+    } else if mode == LoadMode::File {
         document::parse_file(vm, &props, &source, options)
     } else {
         document::parse(vm, &props, mode, &source, options, true, html)
