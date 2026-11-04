@@ -83,11 +83,16 @@ pub fn visit_expr<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr) -> bool) {
         }
         ExprKind::New(c, args) => {
             v(c);
-            for a in args {
+            for a in args.iter().flatten() {
                 v(&a.value);
             }
         }
-        ExprKind::NewAnon(_, args) | ExprKind::CloneWith(args) => {
+        ExprKind::NewAnon(_, args) => {
+            for a in args.iter().flatten() {
+                v(&a.value);
+            }
+        }
+        ExprKind::CloneWith(args) => {
             for a in args {
                 v(&a.value);
             }

@@ -3,7 +3,8 @@
 use php_ast::{Expr, ExprKind, Name, NameKind, Stmt, StmtKind, UseKind};
 
 use super::{
-    BrkCont, CResult, Compiler, FnKind, JumpCheck, LabelInfo, LoopJumps, LoopVar, err, throw_err,
+    BrkCont, CResult, Compiler, FnKind, JumpCheck, LabelInfo, LoopJumps, LoopVar, SEEN_CLASS,
+    SEEN_CONST, SEEN_FUNCTION, err, throw_err,
 };
 use crate::opcode::{Opcode, Operand, TryCatch, path_base};
 use crate::zval::{ZStr, Zval};
@@ -35,10 +36,14 @@ pub const STATIC_IDX_MASK: u32 = (1 << 27) - 1;
 impl<'e> Compiler<'e> {
     pub(crate) fn compile_top_stmts(&mut self, stmts: &[Stmt]) -> CResult<()> {
         let mut first = true;
+        // `declare(encoding)` is stricter than the other first-statement
+        // checks: `zend_is_first_statement` for it disallows a NULL statement
+        let mut encoding_first = true;
         for s in stmts.iter() {
             let was_first = first;
-            self.encoding_first = first;
+            self.encoding_first = encoding_first;
             first &= matches!(s.kind, StmtKind::Declare(..) | StmtKind::Nop);
+            encoding_first &= matches!(s.kind, StmtKind::Declare(..));
             if let StmtKind::Namespace { name, body } = &s.kind {
                 // A namespace before `declare(strict_types)` makes the declare
                 // not the first statement (`zend_is_first_statement`).
@@ -64,6 +69,11 @@ impl<'e> Compiler<'e> {
 
     fn compile_top_stmt(&mut self, s: &Stmt) -> CResult<()> {
         self.line = s.line;
+        // only a top-level `declare` may consume the flag; a function or class
+        // that happens to be the first statement must not leak it into its body
+        if !matches!(s.kind, StmtKind::Declare(..)) {
+            self.encoding_first = false;
+        }
         match &s.kind {
             StmtKind::Function(f) => {
                 self.seen_non_declare = true;
@@ -77,11 +87,15 @@ impl<'e> Compiler<'e> {
                 if self.env.function_exists(&lc) || prev.is_some() {
                     // do_bind_function_error: a user function reports where it
                     // was declared; a built-in or other table entry does not
-                    let msg = match prev {
-                        Some(pl) => format!(
+                    let loc = match prev {
+                        Some(pl) => Some((self.filename.clone(), pl)),
+                        None => self.env.function_location(&lc),
+                    };
+                    let msg = match loc {
+                        Some((file, pl)) => format!(
                             "Cannot redeclare function {}() (previously declared in {}:{})",
                             func.name.to_string_lossy(),
-                            self.filename.to_string_lossy(),
+                            file.to_string_lossy(),
                             pl
                         ),
                         None => format!(
@@ -177,6 +191,7 @@ impl<'e> Compiler<'e> {
         self.use_class.clear();
         self.use_fn.clear();
         self.use_const.clear();
+        self.seen_symbols.clear();
         self.in_namespace = true;
         self.has_bracketed |= with_bracket;
         if let Some(b) = body {
@@ -197,6 +212,7 @@ impl<'e> Compiler<'e> {
             self.use_class.clear();
             self.use_fn.clear();
             self.use_const.clear();
+            self.seen_symbols.clear();
             self.in_namespace = false;
         }
         Ok(())
@@ -268,7 +284,7 @@ impl<'e> Compiler<'e> {
                 by_ref,
                 body,
             } => self.compile_foreach(subject, key.as_ref(), *key_by_ref, value, *by_ref, body),
-            StmtKind::Switch(subject, cases) => self.compile_switch(subject, cases, s.line),
+            StmtKind::Switch(subject, cases) => self.compile_switch(subject, cases),
             StmtKind::Break(n) => self.compile_break_continue(true, n.as_ref(), s.line),
             StmtKind::Continue(n) => self.compile_break_continue(false, n.as_ref(), s.line),
             StmtKind::Return(e) => self.compile_return(e.as_ref(), s.line),
@@ -358,10 +374,26 @@ impl<'e> Compiler<'e> {
                         );
                     }
                     let lc = name.to_ascii_lowercase();
-                    if self.ns.is_none() && (lc == "true" || lc == "false" || lc == "null") {
+                    // `zend_get_special_const`: `true`/`false`/`null` are
+                    // reserved in every namespace
+                    if lc == "true" || lc == "false" || lc == "null" {
                         return err(format!("Cannot redeclare constant '{name}'"), s.line);
                     }
                     let full = self.join_ns_pub(&it.name);
+                    // `FC(imports_const)`: the unqualified name may not clash
+                    // with an import of a different constant
+                    if let Some(imported) = self.use_const.get(&it.name)
+                        && imported.as_bytes() != full.as_bytes()
+                    {
+                        return err(
+                            format!(
+                                "Cannot declare const {} because the name is already in use",
+                                full.to_string_lossy()
+                            ),
+                            s.line,
+                        );
+                    }
+                    self.register_seen_symbol(full.as_bytes(), SEEN_CONST);
                     let ce = self.compile_const_expr(&it.value)?;
                     let n = self.lit(Zval::Str(full));
                     let idx = self.add_cexpr(ce);
@@ -415,6 +447,20 @@ impl<'e> Compiler<'e> {
         }
     }
 
+    /// `zend_compile_use`'s `ns_name`: the alias qualified by the current
+    /// namespace, lowercased.
+    fn seen_check_name(&self, alias: &[u8]) -> Vec<u8> {
+        match &self.ns {
+            Some(ns) => {
+                let mut v = ns.as_bytes().to_ascii_lowercase();
+                v.push(b'\\');
+                v.extend_from_slice(alias);
+                v
+            }
+            None => alias.to_vec(),
+        }
+    }
+
     fn compile_use(&mut self, items: &[php_ast::UseItem], line: u32) -> CResult<()> {
         for it in items {
             // `zend_compile_use` stores the name exactly as the lexeme carries
@@ -459,18 +505,25 @@ impl<'e> Compiler<'e> {
                             line,
                         );
                     }
-                    if let Some(prev) = self.use_class.get(&lc) {
-                        if prev.as_bytes().to_ascii_lowercase() != it.name.text.to_ascii_lowercase()
-                        {
-                            return err(
-                                format!(
-                                    "Cannot use {} as {} because the name is already in use",
-                                    String::from_utf8_lossy(&it.name.text),
-                                    String::from_utf8_lossy(&alias)
-                                ),
-                                line,
-                            );
-                        }
+                    let check_name = self.seen_check_name(&lc);
+                    if self.have_seen_symbol(&check_name, SEEN_CLASS) {
+                        self.check_already_in_use(
+                            SEEN_CLASS,
+                            &it.name.text,
+                            &alias,
+                            &check_name,
+                            line,
+                        )?;
+                    }
+                    if self.use_class.contains_key(&lc) {
+                        return err(
+                            format!(
+                                "Cannot use {} as {} because the name is already in use",
+                                String::from_utf8_lossy(&it.name.text),
+                                String::from_utf8_lossy(&alias)
+                            ),
+                            line,
+                        );
                     }
                     self.use_class.insert(lc, full.clone());
                 }
@@ -486,6 +539,16 @@ impl<'e> Compiler<'e> {
                         );
                     }
                     let lc = alias.to_ascii_lowercase();
+                    let check_name = self.seen_check_name(&lc);
+                    if self.have_seen_symbol(&check_name, SEEN_FUNCTION) {
+                        self.check_already_in_use(
+                            SEEN_FUNCTION,
+                            &it.name.text,
+                            &alias,
+                            &check_name,
+                            line,
+                        )?;
+                    }
                     if self.use_fn.contains_key(&lc) {
                         return err(
                             format!(
@@ -499,6 +562,17 @@ impl<'e> Compiler<'e> {
                     self.use_fn.insert(lc, full.clone());
                 }
                 UseKind::Const => {
+                    // constants stay case-sensitive in the import table
+                    let check_name = self.seen_check_name(&alias);
+                    if self.have_seen_symbol(&check_name, SEEN_CONST) {
+                        self.check_already_in_use(
+                            SEEN_CONST,
+                            &it.name.text,
+                            &alias,
+                            &check_name,
+                            line,
+                        )?;
+                    }
                     if self.use_const.contains_key(&alias) {
                         return err(
                             format!(
@@ -560,7 +634,7 @@ impl<'e> Compiler<'e> {
                 b"encoding" => {
                     // the value check and the "Zend multibyte ... off" warning
                     // both happen while parsing (script_encoding)
-                    if self.env.multibyte() && !first {
+                    if !first {
                         return err(
                             "Encoding declaration pragma must be the very first statement in the script",
                             line,
@@ -802,6 +876,14 @@ impl<'e> Compiler<'e> {
         if matches!(&value.kind, ExprKind::Var(n) if n == b"this") {
             return err("Cannot re-assign $this", value.line);
         }
+        // `zend_emit_assign_znode` / `zend_emit_assign_ref_znode` write to the
+        // value, and `zend_ensure_writable_variable` rejects `$GLOBALS`
+        if Self::is_globals_var(value) {
+            return err(
+                "$GLOBALS can only be modified using the $GLOBALS[$name] = $value syntax",
+                value.line,
+            );
+        }
         // `zend_compile_foreach`: `[&$a]` as the value makes the iteration
         // by-reference even without `foreach ($x as &$v)`
         let by_ref = by_ref
@@ -859,11 +941,11 @@ impl<'e> Compiler<'e> {
             None => {
                 let vt = self.new_tmp();
                 self.emit(fetch_code, reset, vt, key_tmp);
-                if let ExprKind::Array(_, items) = &value.kind {
+                if let ExprKind::Array(syntax, items) = &value.kind {
                     // `zend_compile_list_assign(NULL, ...)` frees the fetched
                     // value; by-ref elements are fetched as references on
                     // their own (`zend_propagate_list_refs`)
-                    self.compile_list_assign(items, vt, value.line)?;
+                    self.compile_list_assign(items, vt, value.line, *syntax)?;
                     self.emit(Opcode::Free, vt, Operand::Unused, Operand::Unused);
                 } else if by_ref {
                     self.compile_assign_ref_from_tmp(value, vt)?;
@@ -886,12 +968,7 @@ impl<'e> Compiler<'e> {
         Ok(())
     }
 
-    fn compile_switch(
-        &mut self,
-        subject: &Expr,
-        cases: &[php_ast::SwitchCase],
-        line: u32,
-    ) -> CResult<()> {
+    fn compile_switch(&mut self, subject: &Expr, cases: &[php_ast::SwitchCase]) -> CResult<()> {
         let subj = self.compile_expr(subject)?;
         // keep the subject alive across CASE ops
         let subj = match subj {
@@ -903,11 +980,10 @@ impl<'e> Compiler<'e> {
             }
             _ => subj,
         };
-        let defaults = cases.iter().filter(|c| c.cond.is_none()).count();
-        if defaults > 1 {
+        if let Some(second) = cases.iter().filter(|c| c.cond.is_none()).nth(1) {
             return err(
                 "Switch statements may only contain one default clause",
-                line,
+                second.line,
             );
         }
         self.begin_loop(LoopVar::Switch(match subj {
@@ -1174,32 +1250,53 @@ impl<'e> Compiler<'e> {
         let f = self.cur();
         let is_gen = f.is_generator;
         let by_ref = f.returns_ref && !is_gen;
-        let kind = f.kind;
+        // zend_emit_return_type_check: CG(active_class_entry) != NULL
+        let what = if f.kind == FnKind::Method {
+            "method"
+        } else {
+            "function"
+        };
         if let Some(rt) = f.return_type.clone() {
             if !is_gen {
                 if rt.is_void() && e.is_some() {
-                    return err("A void function must not return a value", line);
+                    if matches!(e.and_then(Self::literal_value), Some(Zval::Null)) {
+                        return err(
+                            format!(
+                                "A void {what} must not return a value (did you mean \"return;\" instead of \"return null;\"?)"
+                            ),
+                            line,
+                        );
+                    }
+                    return err(format!("A void {what} must not return a value"), line);
                 }
                 if rt.is_never() {
-                    return err("A never-returning function must not return", line);
+                    return err(format!("A never-returning {what} must not return"), line);
                 }
                 if e.is_none() && !rt.is_void() {
                     // mixed allows null, so it takes the "did you mean" form
                     if rt.allows_null() {
                         return err(
-                            "A function with return type must return a value (did you mean \"return null;\" instead of \"return;\"?)",
+                            format!(
+                                "A {what} with return type must return a value (did you mean \"return null;\" instead of \"return;\"?)"
+                            ),
                             line,
                         );
                     }
-                    return err("A function with return type must return a value", line);
+                    return err(
+                        format!("A {what} with return type must return a value"),
+                        line,
+                    );
                 }
             }
         }
-        let _ = kind;
         let mut val = match e {
             None => self.lit(Zval::Null),
             Some(e) => {
-                if by_ref && Self::is_variable(e) && !Self::contains_nullsafe(e) {
+                // `zend_assert_not_short_circuited` in `zend_compile_return`
+                if by_ref && Self::contains_nullsafe(e) {
+                    return err("Cannot take reference of a nullsafe chain", line);
+                }
+                if by_ref && Self::is_variable(e) {
                     self.compile_fetch_ref(e)?
                 } else {
                     self.compile_expr(e)?
@@ -1418,9 +1515,9 @@ impl<'e> Compiler<'e> {
                     && Self::is_special_class(&lc)
                     && !t.text.contains(&b'\\')
                 {
-                    return err("Bad class name in the catch statement", line);
+                    return err("Bad class name in the catch statement", c.line);
                 }
-                let cname = self.resolve_class_name(t, line)?;
+                let cname = self.resolve_class_name(t, c.line)?;
                 let at = self.next_op();
                 if i == 0 && j == 0 {
                     self.cur().try_catch[try_idx as usize].catch_op = at as u32;
@@ -1429,7 +1526,7 @@ impl<'e> Compiler<'e> {
                 let res = match &c.var {
                     Some(v) => {
                         if v == b"this" {
-                            return err("Cannot re-assign $this", line);
+                            return err("Cannot re-assign $this", c.line);
                         }
                         Operand::Cv(self.lookup_cv(v))
                     }
@@ -1512,6 +1609,12 @@ impl<'e> Compiler<'e> {
                 if n == b"this" {
                     return err("Cannot unset $this", v.line);
                 }
+                if n == b"GLOBALS" {
+                    return err(
+                        "$GLOBALS can only be modified using the $GLOBALS[$name] = $value syntax",
+                        v.line,
+                    );
+                }
                 if n == b"_SESSION" {
                     // auto-global: UNSET_VAR on the global symbol table
                     let lit = self.lit_str(n);
@@ -1564,7 +1667,7 @@ impl<'e> Compiler<'e> {
                 self.emit_ext(Opcode::UnsetStaticProp, c, n, Operand::Unused, ext);
             }
             _ => {
-                if Self::is_call(v) {
+                if Self::is_call(v) || matches!(v.kind, ExprKind::Pipe(..)) {
                     return err(super::expr::write_ctx_call_msg(v), v.line);
                 }
                 return err("Cannot unset expression", v.line);

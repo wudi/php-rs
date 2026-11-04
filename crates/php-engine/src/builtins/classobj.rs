@@ -1820,6 +1820,15 @@ fn class_alias(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         );
         return Zval::Bool(false);
     }
+    if lc.as_bytes() == b"_" {
+        let (f, l) = vm.current_location();
+        vm.error_at(
+            crate::vm::E::DEPRECATED,
+            "Using \"_\" as a class alias is deprecated since 8.4",
+            f,
+            l,
+        );
+    }
     if vm.classes.contains_key(&lc)
         || crate::builtins::classes::is_builtin_class(&lc) && vm.find_class_noload(&lc).is_some()
     {

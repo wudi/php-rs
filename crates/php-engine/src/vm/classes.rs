@@ -147,17 +147,32 @@ impl Vm {
                     _ => "class",
                 },
             };
+            // zend_class_redeclaration_error names the existing entry, so the
+            // original spelling (`stdClass`) wins over the new declaration.
+            let old_name = prev
+                .as_ref()
+                .map(|p| p.name.to_string_lossy())
+                .unwrap_or_else(|| {
+                    // a not-yet-registered internal class still reports its
+                    // registry spelling (`stdClass`)
+                    let lc_text = String::from_utf8_lossy(&lc).into_owned();
+                    crate::builtins::class_registry::CLASSES
+                        .iter()
+                        .chain(crate::builtins::class_registry::INTERFACES.iter())
+                        .find(|n| n.eq_ignore_ascii_case(&lc_text))
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| decl.name.to_string_lossy())
+                });
             let msg = match prev
                 .as_ref()
                 .and_then(|p| p.filename.clone().map(|f| (f, p.line_start)))
             {
                 Some((f, l)) => format!(
-                    "Cannot redeclare {what} {} (previously declared in {}:{})",
-                    decl.name.to_string_lossy(),
+                    "Cannot redeclare {what} {old_name} (previously declared in {}:{})",
                     f.to_string_lossy(),
                     l
                 ),
-                None => format!("Cannot redeclare {what} {}", decl.name.to_string_lossy()),
+                None => format!("Cannot redeclare {what} {old_name}"),
             };
             let _ = early;
             self.link_error(msg, decl);
@@ -840,6 +855,18 @@ impl Vm {
                     continue;
                 }
                 let Some(cp) = existing_own else {
+                    if decl.flags & cflags::READONLY != 0 && pi.flags & acc::READONLY == 0 {
+                        self.link_error(
+                            format!(
+                                "Readonly class {} cannot use trait with a non-readonly property {}::${}",
+                                name.to_string_lossy(),
+                                t.name.to_string_lossy(),
+                                pn.to_string_lossy()
+                            ),
+                            decl,
+                        );
+                        return None;
+                    }
                     own_props.push((
                         crate::compile::PropDecl {
                             name: pn.clone(),
@@ -1565,6 +1592,28 @@ impl Vm {
                     b.interfaces.push(x.clone());
                 }
             }
+        }
+        // `zend_implement_iterator` / `zend_implement_aggregate`: a class
+        // (or enum) cannot implement both; interfaces may extend both
+        if matches!(
+            decl.kind,
+            php_ast::ClassKind::Class | php_ast::ClassKind::Enum
+        ) && let (Some(it), Some(agg)) = (
+            self.find_class(b"Iterator"),
+            self.find_class(b"IteratorAggregate"),
+        ) && b.interfaces.iter().any(|y| y.id == it.id)
+            && b.interfaces.iter().any(|y| y.id == agg.id)
+        {
+            self.link_error(
+                format!(
+                    "Class {} cannot implement both Iterator and IteratorAggregate at the same time",
+                    name.c_str()
+                ),
+                decl,
+            );
+            return None;
+        }
+        for ic in &ifaces {
             for (cn, c) in &ic.consts {
                 match b.consts.get(cn) {
                     None => {
@@ -1601,6 +1650,27 @@ impl Vm {
                                     cn.to_string_lossy(),
                                     class_by_id(c.ce).name.to_string_lossy(),
                                     cn.to_string_lossy()
+                                ),
+                                decl,
+                            );
+                            return None;
+                        }
+                        // `do_inherit_constant_check`: an own constant may
+                        // not be more restrictive than the interface's
+                        if existing.ce == id && vis_rank(existing.flags) > vis_rank(c.flags) {
+                            self.link_error(
+                                format!(
+                                    "Access level to {}::{} must be {} (as in {} {}){}",
+                                    name.to_string_lossy(),
+                                    cn.to_string_lossy(),
+                                    super::objects::visibility_str(c.flags),
+                                    kind_name(&class_by_id(c.ce)),
+                                    class_by_id(c.ce).name.to_string_lossy(),
+                                    if c.flags & acc::PUBLIC != 0 {
+                                        ""
+                                    } else {
+                                        " or weaker"
+                                    }
                                 ),
                                 decl,
                             );
@@ -1865,15 +1935,19 @@ impl Vm {
                     list.push_str(", ...");
                 }
                 let plural = if n == 1 { "" } else { "s" };
-                let msg = if !is_explicit_abstract {
+                // zend_verify_abstract_class: an anonymous class or enum can
+                // never be abstract; the name is printed as a C string, which
+                // cuts the anon suffix at its NUL
+                let can_be_abstract = decl.kind != php_ast::ClassKind::Enum && !name.contains(&0);
+                let msg = if !is_explicit_abstract && can_be_abstract {
                     format!(
                         "Class {} contains {n} abstract method{plural} and must therefore be declared abstract or implement the remaining method{plural} ({list})",
-                        name.to_string_lossy()
+                        name.c_str()
                     )
                 } else {
                     format!(
                         "Class {} must implement {n} abstract method{plural} ({list})",
-                        name.to_string_lossy()
+                        name.c_str()
                     )
                 };
                 self.link_error(msg, decl);
@@ -2697,12 +2771,14 @@ impl Vm {
                 }
             })
         };
-        let parent_method = match scope_name(parent_scope.or(parent.scope)) {
+        // `ZEND_FN_SCOPE_NAME` reads the function's own scope, which for a
+        // trait method is still the trait here
+        let parent_method = match scope_name(parent.scope.or(parent_scope)) {
             Some(s) => format!("{}::{}", s, child.name.to_string_lossy()),
             None => child.name.to_string_lossy(),
         };
         let child_class =
-            scope_name(child_scope.or(child.scope)).unwrap_or_else(|| cname.to_string_lossy());
+            scope_name(child.scope.or(child_scope)).unwrap_or_else(|| cname.to_string_lossy());
         if parent.flags & acc::FINAL != 0 && child.scope != parent.scope {
             let msg = format!("Cannot override final method {}()", parent_method);
             self.func_error(msg, child, decl);

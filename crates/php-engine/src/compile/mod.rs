@@ -47,6 +47,11 @@ pub trait CompileEnv {
     fn class_exists(&self, lcname: &[u8]) -> bool;
     /// Is a function with this lowercased name already declared?
     fn function_exists(&self, lcname: &[u8]) -> bool;
+    /// Where an existing user function was declared, for
+    /// `do_bind_function_error`. Built-ins have no location.
+    fn function_location(&self, _lcname: &[u8]) -> Option<(ZStr, u32)> {
+        None
+    }
     /// `CG(multibyte)`: is zend.multibyte on?
     fn multibyte(&self) -> bool {
         false
@@ -329,6 +334,9 @@ pub struct Compiler<'e> {
     pub(crate) use_fn: HashMap<Vec<u8>, ZStr>,
     /// case-sensitive alias → name
     pub(crate) use_const: HashMap<Vec<u8>, ZStr>,
+    /// `FC(seen_symbols)`: declarations registered while compiling the
+    /// current namespace, so `use` and later declarations notice collisions
+    pub(crate) seen_symbols: HashMap<Vec<u8>, u8>,
     pub(crate) fns: Vec<FnCtx>,
     pub(crate) class_ctx: Vec<ClassCtx>,
     pub(crate) line: u32,
@@ -435,8 +443,13 @@ pub(crate) fn throw_err<T>(msg: impl Into<String>, line: u32) -> CResult<T> {
 
 pub(crate) const RESERVED_CLASS_NAMES: &[&str] = &[
     "bool", "false", "float", "int", "null", "parent", "self", "static", "string", "true", "void",
-    "never", "iterable", "object", "mixed",
+    "never", "iterable", "object", "mixed", "array", "callable",
 ];
+
+/// `ZEND_SYMBOL_CLASS` / `ZEND_SYMBOL_FUNCTION` / `ZEND_SYMBOL_CONST`
+pub(crate) const SEEN_CLASS: u8 = 1;
+pub(crate) const SEEN_FUNCTION: u8 = 2;
+pub(crate) const SEEN_CONST: u8 = 4;
 
 /// `zend_resolve_non_class_name` drops the `\` of a fully-qualified import the
 /// first time the alias is used (`zend_string_init(ZSTR_VAL(name) + 1, ...)`).
@@ -456,6 +469,7 @@ impl<'e> Compiler<'e> {
             use_class: HashMap::new(),
             use_fn: HashMap::new(),
             use_const: HashMap::new(),
+            seen_symbols: HashMap::new(),
             fns: Vec::new(),
             class_ctx: Vec::new(),
             line: 1,
@@ -973,6 +987,44 @@ impl<'e> Compiler<'e> {
     pub(crate) fn resolve_class_ref(&self, name: &Name, line: u32) -> CResult<ZStr> {
         let r = self.resolve_class_name(name, line)?;
         Ok(r)
+    }
+
+    /// `zend_register_seen_symbol` / `zend_have_seen_symbol`; class and
+    /// function names are keyed lowercased, constants case-sensitively.
+    pub(crate) fn register_seen_symbol(&mut self, name: &[u8], kind: u8) {
+        *self.seen_symbols.entry(name.to_vec()).or_insert(0) |= kind;
+    }
+
+    pub(crate) fn have_seen_symbol(&self, name: &[u8], kind: u8) -> bool {
+        self.seen_symbols.get(name).is_some_and(|v| v & kind != 0)
+    }
+
+    /// `zend_check_already_in_use`: an import may not shadow a declaration
+    /// unless it points at that same declaration.
+    pub(crate) fn check_already_in_use(
+        &self,
+        kind: u8,
+        old_name: &[u8],
+        new_name: &[u8],
+        check_name: &[u8],
+        line: u32,
+    ) -> CResult<()> {
+        if old_name.eq_ignore_ascii_case(check_name) {
+            return Ok(());
+        }
+        let what = match kind {
+            SEEN_FUNCTION => " function",
+            SEEN_CONST => " const",
+            _ => "",
+        };
+        err(
+            format!(
+                "Cannot use{what} {} as {} because the name is already in use",
+                String::from_utf8_lossy(old_name),
+                String::from_utf8_lossy(new_name)
+            ),
+            line,
+        )
     }
 
     /// `zend_assert_valid_class_name`: `what` is the full kind phrase

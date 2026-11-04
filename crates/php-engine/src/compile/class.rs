@@ -12,7 +12,7 @@ use super::expr::{BIND_IMPLICIT, BIND_REF};
 use super::walk;
 use super::{
     CResult, CaseDecl, ClassCtx, ClassDecl, Compiler, ConstDecl, FnCtx, FnKind, LoopVar, PropDecl,
-    TraitRule, err, throw_err,
+    SEEN_CLASS, SEEN_FUNCTION, TraitRule, err, throw_err,
 };
 use crate::builtins::reflection::{target, target_names};
 use crate::class::cflags;
@@ -796,6 +796,10 @@ impl<'e> Compiler<'e> {
         let strict = self.strict_types;
         let mut out = Vec::new();
         for a in attrs {
+            // `zend_compile_attributes`: ZEND_AST_CALLABLE_CONVERT as args
+            if a.fcc {
+                return err("Cannot create Closure as attribute argument", self.line);
+            }
             let name = self.resolve_class_name(&a.name, self.line)?;
             let mut args = Vec::new();
             let mut seen_named = false;
@@ -1066,7 +1070,7 @@ impl<'e> Compiler<'e> {
                                 String::from_utf8_lossy(&p.name),
                                 t.to_string_plain()
                             ),
-                            line,
+                            p.line,
                         );
                     }
                 }
@@ -1077,7 +1081,7 @@ impl<'e> Compiler<'e> {
                             cname.to_string_lossy(),
                             String::from_utf8_lossy(&p.name)
                         ),
-                        line,
+                        p.line,
                     );
                 }
                 let default = if pty.is_some() || p.hooks.is_some() {
@@ -1257,7 +1261,7 @@ impl<'e> Compiler<'e> {
                     if !ok {
                         return err(
                             format!(
-                                "Generator return type must be a supertype of Generator, {} returned",
+                                "Generator return type must be a supertype of Generator, {} given",
                                 rt.to_string_plain()
                             ),
                             line,
@@ -1405,9 +1409,25 @@ impl<'e> Compiler<'e> {
     ) -> CResult<Rc<Func>> {
         let name = self.join_ns_pub(&d.name);
         let lc = d.name.to_ascii_lowercase();
-        if self.ns.is_none() && false {
-            let _ = lc;
+        let full_lc = name.to_ascii_lowercase();
+        if let Some(imported) = self.use_fn.get(&lc)
+            && imported.to_ascii_lowercase() != full_lc
+        {
+            return err(
+                format!(
+                    "Cannot redeclare function {}() (previously declared as local import)",
+                    name.to_string_lossy()
+                ),
+                line,
+            );
         }
+        if d.name.eq_ignore_ascii_case(b"assert") {
+            return err(
+                "Defining a custom assert() function is not allowed, as the function has special semantics",
+                line,
+            );
+        }
+        self.register_seen_symbol(full_lc.as_bytes(), SEEN_FUNCTION);
         // free functions don't see the enclosing class scope
         let saved_classes = std::mem::take(&mut self.class_ctx);
         let saved_parent = self.cur_parent_name.take();
@@ -2299,39 +2319,20 @@ impl<'e> Compiler<'e> {
                         line,
                     );
                 }
-                let reserved = [
-                    "bool", "false", "float", "int", "null", "parent", "self", "static", "string",
-                    "true", "void", "never", "iterable", "object", "mixed", "array", "callable",
-                ];
-                if reserved.iter().any(|r| r.as_bytes() == lc.as_slice()) {
-                    // `zend_assert_valid_class_name`: full kind phrase + double quotes
-                    let what = match c.kind {
-                        ClassKind::Interface => "an interface name",
-                        ClassKind::Trait => "a trait name",
-                        ClassKind::Enum => "an enum name",
-                        _ => "a class name",
-                    };
-                    // `array`/`callable` are reserved as class names but sit
-                    // outside RESERVED_CLASS_NAMES (they are not soft-reserved
-                    // the same way for aliases); format them here.
-                    if lc.as_slice() == b"array" || lc.as_slice() == b"callable" {
-                        return err(
-                            format!(
-                                "Cannot use \"{}\" as {} as it is reserved",
-                                String::from_utf8_lossy(n),
-                                what
-                            ),
-                            line,
-                        );
-                    }
-                    self.check_class_name_valid(n, line, what)?;
-                }
+                // `zend_assert_valid_class_name`: full kind phrase + double quotes
+                let what = match c.kind {
+                    ClassKind::Interface => "an interface name",
+                    ClassKind::Trait => "a trait name",
+                    ClassKind::Enum => "an enum name",
+                    _ => "a class name",
+                };
+                self.check_class_name_valid(n, line, what)?;
                 let full = self.join_ns_pub(n);
                 if let Some(imported) = self.use_class.get(&lc) {
                     if imported.to_ascii_lowercase() != full.to_ascii_lowercase() {
                         return err(
                             format!(
-                                "Cannot declare {} {} because the name is already in use",
+                                "Cannot redeclare {} {} (previously declared as local import)",
                                 kind_word(c.kind),
                                 full.to_string_lossy()
                             ),
@@ -2339,6 +2340,7 @@ impl<'e> Compiler<'e> {
                         );
                     }
                 }
+                self.register_seen_symbol(full.to_ascii_lowercase().as_bytes(), SEEN_CLASS);
                 full
             }
             None => {
@@ -2358,7 +2360,8 @@ impl<'e> Compiler<'e> {
                 ZStr::new(v)
             }
         };
-        if !is_anon && !toplevel && self.fns.len() > 1 && false {
+        // zend_compile_class_decl: CG(active_class_entry) != NULL
+        if !is_anon && !self.class_ctx.is_empty() {
             return err("Class declarations may not be nested", line);
         }
         let mut flags = 0u32;
@@ -2402,7 +2405,7 @@ impl<'e> Compiler<'e> {
                 if p.kind == NameKind::Unqualified && Self::is_special_class(&lc) {
                     return err(
                         format!(
-                            "Cannot use \"{}\" as a class name as it is reserved",
+                            "Cannot use \"{}\" as class name, as it is reserved",
                             String::from_utf8_lossy(&p.text)
                         ),
                         line,
@@ -2734,7 +2737,11 @@ impl<'e> Compiler<'e> {
                         return err("Interfaces may not include properties", self.line);
                     }
                     if c.kind == ClassKind::Enum {
-                        return err(format!("Enum {cn} cannot include properties"), self.line);
+                        // `zend_compile_prop_decl` reports the property's line
+                        return err(
+                            format!("Enum {cn} cannot include properties"),
+                            ps.first().map_or(self.line, |p| p.line),
+                        );
                     }
                     check_modifiers(modifiers)?;
                     let mut flags = modifiers_to_flags(modifiers);
@@ -2765,7 +2772,7 @@ impl<'e> Compiler<'e> {
                         }
                         flags |= acc::ABSTRACT;
                     }
-                    if c.readonly && flags & acc::STATIC == 0 {
+                    if c.readonly {
                         flags |= acc::READONLY;
                     }
                     let raw_flags = flags;
@@ -2847,11 +2854,14 @@ impl<'e> Compiler<'e> {
                                                 .iter()
                                                 .all(|c| !matches!(c, TypeClass::Inter(_)))
                                         {
+                                            // `ZEND_TYPE_FULL_MASK(type) |= MAY_BE_NULL`
+                                            let mut nullable = t.clone();
+                                            nullable.mask |= crate::types::mask::NULL;
                                             return err(
                                                 format!(
-                                                    "Default value for property of type {} may not be null. Use the nullable type ?{} to allow null default value",
+                                                    "Default value for property of type {} may not be null. Use the nullable type {} to allow null default value",
                                                     t.to_string_plain(),
-                                                    t.to_string_plain()
+                                                    nullable.to_string_plain()
                                                 ),
                                                 p.line,
                                             );
@@ -2996,6 +3006,7 @@ impl<'e> Compiler<'e> {
                     }
                     // reported on the first constant's line
                     let at = cs.first().map_or(self.line, |k| k.value.line);
+                    self.line = at;
                     let attrs = self.compile_attrs(attrs, target::CLASS_CONST, at)?;
                     let td = match ty {
                         Some(t) => {
@@ -3009,7 +3020,7 @@ impl<'e> Compiler<'e> {
                                         String::from_utf8_lossy(&cs[0].name),
                                         td.to_string_plain()
                                     ),
-                                    self.line,
+                                    at,
                                 );
                             }
                             Some(td)
@@ -3059,7 +3070,7 @@ impl<'e> Compiler<'e> {
                                         lit_type_name(v),
                                         t.to_string_plain()
                                     ),
-                                    self.line,
+                                    k.value.line,
                                 );
                             }
                         }
@@ -3126,7 +3137,7 @@ impl<'e> Compiler<'e> {
                         {
                             return err(
                                 format!(
-                                    "Cannot use \"{}\" as a trait name as it is reserved",
+                                    "Cannot use \"{}\" as trait name, as it is reserved",
                                     String::from_utf8_lossy(&t.text)
                                 ),
                                 *use_line,
@@ -3149,7 +3160,7 @@ impl<'e> Compiler<'e> {
                                     {
                                         return err(
                                             format!(
-                                                "Cannot use \"{}\" as a trait name as it is reserved",
+                                                "Cannot use \"{}\" as trait name, as it is reserved",
                                                 String::from_utf8_lossy(&n.text)
                                             ),
                                             *use_line,
@@ -3179,7 +3190,7 @@ impl<'e> Compiler<'e> {
                                 {
                                     return err(
                                         format!(
-                                            "Cannot use \"{}\" as a trait name as it is reserved",
+                                            "Cannot use \"{}\" as trait name, as it is reserved",
                                             String::from_utf8_lossy(&t.text)
                                         ),
                                         *use_line,
@@ -3230,7 +3241,7 @@ impl<'e> Compiler<'e> {
                     line: case_line,
                 } => {
                     if c.kind != ClassKind::Enum {
-                        return err("Case can only be used in enums", self.line);
+                        return err("Case can only be used in enums", *case_line);
                     }
                     let kname = String::from_utf8_lossy(name).into_owned();
                     if consts.iter().any(|x| x.name.as_bytes() == name.as_slice())
@@ -3238,7 +3249,7 @@ impl<'e> Compiler<'e> {
                     {
                         return err(
                             format!("Cannot redefine class constant {cn}::{kname}"),
-                            self.line,
+                            *case_line,
                         );
                     }
                     let attrs = self.compile_attrs(attrs, target::CLASS_CONST, *case_line)?;
@@ -3249,7 +3260,7 @@ impl<'e> Compiler<'e> {
                                     format!(
                                         "Case {kname} of non-backed enum {cn} must not have a value"
                                     ),
-                                    self.line,
+                                    *case_line,
                                 );
                             }
                             // type/duplicate checks run when the backed table
@@ -3260,7 +3271,7 @@ impl<'e> Compiler<'e> {
                             if c.backing_type.is_some() {
                                 return err(
                                     format!("Case {kname} of backed enum {cn} must have a value"),
-                                    self.line,
+                                    *case_line,
                                 );
                             }
                             None

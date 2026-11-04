@@ -647,15 +647,22 @@ fn attribute_decl_into(ctx: &Ctx, n: &PNode, base: Option<Attribute>) -> Attribu
     let name = name_from_class_name(ctx, &c[0]);
     match base {
         Some(a) if c.len() == 1 => a, // group continuation — unreachable this way
-        _ => Attribute {
-            name,
-            args: if c.len() == 2 {
-                argument_list(ctx, &c[1])
+        _ => {
+            let (args, fcc) = if c.len() == 2 {
+                match argument_list_node(ctx, &c[1]) {
+                    Some(v) => (v, false),
+                    None => (Vec::new(), true),
+                }
             } else {
-                Vec::new()
-            },
-            line: ctx.line_of(n),
-        },
+                (Vec::new(), false)
+            };
+            Attribute {
+                name,
+                args,
+                fcc,
+                line: ctx.line_of(n),
+            }
+        }
     }
 }
 
@@ -2548,7 +2555,7 @@ fn new_expr(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
             // T_NEW class_name_reference. ZEND_AST_NEW takes the class's line.
             let class = class_name_reference(ctx, &c[1]);
             let line = class.line;
-            expr(ExprKind::New(boxed(class), Vec::new()), line)
+            expr(ExprKind::New(boxed(class), Some(Vec::new())), line)
         }
         _ => {
             let i = 1;
@@ -2564,7 +2571,7 @@ fn new_expr(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
             // T_NEW class_name_reference argument_list.
             // ZEND_AST_NEW's line is the class name, not `new`.
             let class = class_name_reference(ctx, &c[i]);
-            let args = argument_list(ctx, &c[i + 1]);
+            let args = argument_list_node(ctx, &c[i + 1]);
             let line = class.line;
             expr(ExprKind::New(boxed(class), args), line)
         }
@@ -2646,11 +2653,6 @@ fn clone_with(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
     expr(ExprKind::CloneWith(Vec::new()), line)
 }
 
-/// argument_list node -> Vec<Arg> including first-class-callable `(...)` as None.
-fn argument_list(ctx: &Ctx, n: &PNode) -> Vec<Arg> {
-    argument_list_node(ctx, n).unwrap_or_default()
-}
-
 fn argument_list_node(ctx: &Ctx, n: &PNode) -> Option<Vec<Arg>> {
     // argument_list: '(' ')' | '(' non_empty_argument_list possible_comma ')' | '(' T_ELLIPSIS ')'
     let c = children(n);
@@ -2699,7 +2701,7 @@ fn argument(ctx: &Ctx, n: &PNode) -> Arg {
 }
 
 /// The class declaration and the constructor arguments `new class(...)` passes.
-fn anonymous_class(ctx: &Ctx, n: &PNode) -> (ClassDecl, Vec<Arg>) {
+fn anonymous_class(ctx: &Ctx, n: &PNode) -> (ClassDecl, Option<Vec<Arg>>) {
     // anonymous_class: anonymous_class_modifiers_optional T_CLASS ctor_arguments extends_from implements_list backup_doc_comment '{' class_statement_list '}'
     let c = children(n);
     let mut is_final = false;
@@ -2737,11 +2739,11 @@ fn anonymous_class(ctx: &Ctx, n: &PNode) -> (ClassDecl, Vec<Arg>) {
     }
     // skip T_CLASS
     i += 1;
-    let mut args = Vec::new();
+    let mut args = Some(Vec::new());
     if i < c.len() && ridx_if(&c[i]) == Some(zend_y::R_CTOR_ARGUMENTS) {
         let ac = children(&c[i]);
         if !ac.is_empty() {
-            args = argument_list(ctx, &ac[0]);
+            args = argument_list_node(ctx, &ac[0]);
         }
         i += 1;
     }

@@ -4,6 +4,7 @@
 use crate::func::{Func, ParamInfo};
 use crate::types::{TypeClass, TypeDecl, mask};
 use crate::vm::Vm;
+use crate::zval::Zval;
 
 /// An unbound `self` in a signature (a trait's method, an unbound closure)
 /// is resolved against the scope the check runs in (`fixup_trait_scope`).
@@ -561,33 +562,40 @@ pub fn compatible_scoped(
     if p.returns_ref() && !c.returns_ref() {
         return Compat::Error;
     }
-    let pn = p.num_params();
-    let cn = c.num_params();
+    // "The variadic argument is not included in the stored argument count",
+    // but it still takes part in the comparison
+    let pn = p.params.len();
+    let cn = c.params.len();
     if !c.is_variadic() && pn > cn {
         return Compat::Error;
     }
     if p.is_variadic() && !c.is_variadic() {
         return Compat::Error;
     }
-    let max = pn.max(if p.is_variadic() { cn } else { pn });
+    let max = pn.max(cn);
     let mut status = Compat::Ok;
     for i in 0..max {
-        let pp: Option<&ParamInfo> = p.params.get(i).filter(|x| !x.variadic).or_else(|| {
+        let pp: Option<&ParamInfo> = p.params.get(i).or_else(|| {
             if p.is_variadic() {
                 p.params.last()
             } else {
                 None
             }
         });
-        let cp: Option<&ParamInfo> = c.params.get(i).filter(|x| !x.variadic).or_else(|| {
+        let cp: Option<&ParamInfo> = c.params.get(i).or_else(|| {
             if c.is_variadic() {
                 c.params.last()
             } else {
                 None
             }
         });
-        let (Some(pp), Some(cp)) = (pp, cp) else {
+        let Some(pp) = pp else {
+            // a new (optional) argument has been added, which is fine
             continue;
+        };
+        let Some(cp) = cp else {
+            // an argument has been removed
+            return Compat::Error;
         };
         if pp.by_ref != cp.by_ref {
             return Compat::Error;
@@ -691,6 +699,7 @@ fn declaration_with(f: &Func, text: &dyn Fn(&TypeDecl) -> String) -> String {
     }
     s.push_str(&f.name.to_string_lossy());
     s.push('(');
+    let required = f.required as usize;
     for (i, p) in f.params.iter().enumerate() {
         if i > 0 {
             s.push_str(", ");
@@ -707,21 +716,12 @@ fn declaration_with(f: &Func, text: &dyn Fn(&TypeDecl) -> String) -> String {
         }
         s.push('$');
         s.push_str(&p.name.to_string_lossy());
-        if let Some(d) = &p.default_text {
+        // Zend prints a default only from the first optional parameter on; a
+        // required parameter after an optional one keeps the earlier default
+        // hidden (`function m($a = NULL, $n)`).
+        if i >= required && !p.variadic {
             s.push_str(" = ");
-            let d = if d.len() > 10 && d.starts_with('\'') {
-                format!("{}...'", &d[..10])
-            } else {
-                d.clone()
-            };
-            let d = if d.starts_with('[') && d.len() > 2 {
-                "[...]".to_string()
-            } else {
-                d
-            };
-            s.push_str(&d);
-        } else if p.default.is_some() {
-            s.push_str(" = <default>");
+            s.push_str(&param_default_text(p));
         }
     }
     s.push(')');
@@ -730,4 +730,56 @@ fn declaration_with(f: &Func, text: &dyn Fn(&TypeDecl) -> String) -> String {
         s.push_str(&text(t));
     }
     s
+}
+
+/// `zend_get_function_declaration`'s default rendering: for a user function it
+/// reads the RECV_INIT constant (so `self::class` prints its folded string and
+/// an unvaluable expression prints `<expression>`), not the source text.
+fn param_default_text(p: &ParamInfo) -> String {
+    use crate::constexpr::CExpr;
+    let Some(c) = &p.default else {
+        return p
+            .default_text
+            .clone()
+            .unwrap_or_else(|| "<default>".to_string());
+    };
+    match c {
+        CExpr::Lit(v) => literal_default_text(v),
+        CExpr::Const { name, .. } => name.to_string_lossy(),
+        CExpr::ClassConst { src, name, .. } => match &**name {
+            CExpr::Lit(Zval::Str(n)) => {
+                format!("{}::{}", src.to_string_lossy(), n.to_string_lossy())
+            }
+            _ => "<expression>".to_string(),
+        },
+        _ => "<expression>".to_string(),
+    }
+}
+
+fn literal_default_text(v: &Zval) -> String {
+    match v {
+        Zval::Bool(false) => "false".to_string(),
+        Zval::Bool(true) => "true".to_string(),
+        Zval::Null => "null".to_string(),
+        Zval::Str(s) => {
+            let b = s.as_bytes();
+            let mut out = String::from("'");
+            out.push_str(&String::from_utf8_lossy(&b[..b.len().min(10)]));
+            if b.len() > 10 {
+                out.push_str("...");
+            }
+            out.push('\'');
+            out
+        }
+        Zval::Arr(a) => {
+            if a.len() == 0 {
+                "[]".to_string()
+            } else {
+                "[...]".to_string()
+            }
+        }
+        Zval::Long(l) => l.to_string(),
+        Zval::Double(f) => crate::vm::fmt::format_double_prec(*f, 14),
+        other => format!("{other:?}"),
+    }
 }

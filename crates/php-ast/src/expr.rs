@@ -194,8 +194,8 @@ pub enum ExprKind {
     MethodCall(Box<Expr>, MemberName, Option<Vec<Arg>>),
     NullsafeMethodCall(Box<Expr>, MemberName, Option<Vec<Arg>>),
     StaticCall(Box<Expr>, MemberName, Option<Vec<Arg>>),
-    New(Box<Expr>, Vec<Arg>),
-    NewAnon(Box<crate::ClassDecl>, Vec<Arg>),
+    New(Box<Expr>, Option<Vec<Arg>>),
+    NewAnon(Box<crate::ClassDecl>, Option<Vec<Arg>>),
     /// A bare class name used as an expression operand (`new Foo`, `Foo::x`, `instanceof Foo`).
     Name(Name),
 

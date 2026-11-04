@@ -1,6 +1,6 @@
 //! Constant expressions: AST → `CExpr` (`zend_compile_const_expr`).
 
-use php_ast::{ArraySyntax, Expr, ExprKind, MagicConst, MemberName, NameKind, UnaryOp};
+use php_ast::{ArraySyntax, CastKind, Expr, ExprKind, MagicConst, MemberName, NameKind, UnaryOp};
 
 use super::{CResult, Compiler, FnKind, err};
 use crate::constexpr::{CArrayItem, CClass, CExpr, NameAttr};
@@ -71,9 +71,10 @@ impl<'e> Compiler<'e> {
             }
             ExprKind::New(c, args) => {
                 matches!(c.kind, ExprKind::Name(_))
-                    && args
-                        .iter()
-                        .all(|a| !a.unpack && Self::is_const_expr_shape(&a.value))
+                    && args.as_ref().is_some_and(|args| {
+                        args.iter()
+                            .all(|a| !a.unpack && Self::is_const_expr_shape(&a.value))
+                    })
             }
             _ => false,
         }
@@ -115,6 +116,20 @@ impl<'e> Compiler<'e> {
                         }
                         b"parent" => {
                             self.check_class_scope("parent", line)?;
+                            // `zend_ensure_valid_class_fetch_type` for a
+                            // `::class` name; `parent::CONST` stays unresolved
+                            // and fails at run time instead
+                            if what == "class" {
+                                if let Some(c) = self.attr_scope.as_ref().or(self.class_ctx.last())
+                                {
+                                    if !c.has_parent && !c.is_trait {
+                                        return err(
+                                            "Cannot use \"parent\" when current class scope has no parent",
+                                            line,
+                                        );
+                                    }
+                                }
+                            }
                             return Ok(CClass::Parent);
                         }
                         b"static" => {
@@ -215,7 +230,14 @@ impl<'e> Compiler<'e> {
                                     line,
                                 );
                             }
-                            _ => self.cclass(c, line, "class")?,
+                            ExprKind::Name(_) => self.cclass(c, line, "class")?,
+                            // `zend_compile_const_expr_class_name`
+                            _ => {
+                                return err(
+                                    "(expression)::class cannot be used in constant expressions",
+                                    line,
+                                );
+                            }
                         };
                         return Ok(match cc {
                             CClass::Named { name, .. } => CExpr::Lit(Zval::Str(name)),
@@ -238,7 +260,34 @@ impl<'e> Compiler<'e> {
                         });
                     }
                 }
-                let class = self.cclass(c, line, "constant")?;
+                // `zend_eval_const_expr` folds a constant class expression
+                // first: a non-string constant is the compile "Illegal class
+                // name" when the member name is a constant string, and the
+                // thrown "Class name must be..." otherwise. A constant string
+                // is used verbatim, with no namespace resolution.
+                let member_is_string = match n {
+                    MemberName::Ident(_) => true,
+                    MemberName::Expr(x) => {
+                        matches!(Self::literal_value(x), Some(Zval::Str(_)))
+                    }
+                };
+                let class = match Self::literal_value(c) {
+                    Some(Zval::Str(s)) => CClass::Named {
+                        name: s,
+                        attr: NameAttr::Fq,
+                    },
+                    Some(_) => {
+                        return err(
+                            if member_is_string {
+                                "Illegal class name"
+                            } else {
+                                "Class name must be a valid object or a string"
+                            },
+                            line,
+                        );
+                    }
+                    None => self.cclass(c, line, "constant")?,
+                };
                 // the name a const-expr error prints: `self`/`parent` verbatim,
                 // otherwise the resolved class name (zend_compile.c:11344)
                 let src = match (&class, &c.kind) {
@@ -294,9 +343,17 @@ impl<'e> Compiler<'e> {
                     return err(INVALID, line);
                 }
                 let mut out = Vec::new();
-                for it in items {
+                for (i, it) in items.iter().enumerate() {
                     let Some(it) = it else {
-                        return err("Cannot use empty array elements in arrays", line);
+                        // `zend_try_ct_eval_array`: report at the line of the
+                        // last non-empty element
+                        let ln = items[..i]
+                            .iter()
+                            .rev()
+                            .flatten()
+                            .next()
+                            .map_or(line, Self::array_item_line);
+                        return err("Cannot use empty array elements in arrays", ln);
                     };
                     if it.by_ref {
                         return err("Cannot use reference in constant expression", line)
@@ -313,6 +370,7 @@ impl<'e> Compiler<'e> {
                 }
                 CExpr::Array(out, line)
             }
+            ExprKind::Dim(_, None) => return err("Cannot use [] for reading", line),
             ExprKind::Dim(a, Some(i)) => CExpr::Dim(
                 b(self.cexpr(a, allow_new)?),
                 b(self.cexpr(i, allow_new)?),
@@ -322,6 +380,9 @@ impl<'e> Compiler<'e> {
                 if !allow_new {
                     return err("New expressions are not supported in this context", line);
                 }
+                let Some(args) = args.as_ref() else {
+                    return err("Cannot create Closure for new expression", line);
+                };
                 let class = match &c.kind {
                     ExprKind::Name(n) => {
                         if n.kind == NameKind::Unqualified && !n.text.contains(&b'\\') {
@@ -352,12 +413,19 @@ impl<'e> Compiler<'e> {
                     _ => return err("Cannot use dynamic class name in constant expression", line),
                 };
                 let mut a = Vec::new();
+                // `zend_compile_const_expr_args`
+                let mut seen_named = false;
                 for arg in args {
                     if arg.unpack {
                         return err(
                             "Argument unpacking in constant expressions is not supported",
                             line,
                         );
+                    }
+                    if arg.name.is_some() {
+                        seen_named = true;
+                    } else if seen_named {
+                        return err("Cannot use positional argument after named argument", line);
                     }
                     a.push((
                         arg.name.as_ref().map(|n| ZStr::from_slice(n)),
@@ -378,7 +446,17 @@ impl<'e> Compiler<'e> {
                 nullsafe: matches!(e.kind, ExprKind::NullsafeProp(..)),
                 line,
             },
-            ExprKind::Cast(k, a) => CExpr::Cast(*k, b(self.cexpr(a, allow_new)?)),
+            ExprKind::Cast(k, a) => {
+                // `zend_eval_const_expr`, CAST with IS_NULL
+                if *k == CastKind::Null {
+                    return err("The (unset) cast is no longer supported", line);
+                }
+                // `zend_compile_const_expr_cast`: only with `allow_dynamic`
+                if *k == CastKind::Object && !allow_new {
+                    return err("Object casts are not supported in this context", line);
+                }
+                CExpr::Cast(*k, b(self.cexpr(a, allow_new)?))
+            }
             ExprKind::Parenthesized(a) => return self.cexpr(a, allow_new),
             ExprKind::Closure(c) => {
                 if !c.is_static {

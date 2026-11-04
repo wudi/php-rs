@@ -130,6 +130,28 @@ reports those as `stale`, not `failed`. Known cases:
 - `ext/zip/tests/bug64342_0.phpt` — echoes `md5(uniqid())`; each interpreter
   prints a different random name (both match the test's own EXPECTF), so the
   differential comparison can never pass. Not a php-rs bug.
+- `Zend/tests/anon/004.phpt` — the output is `rand(1, 100)`; both sides match
+  the test's `int(%d)`, but the two interpreters draw different numbers.
+- The `Zend/tests/oom_*.phpt` family, `Zend/tests/bug70258.phpt`,
+  `Zend/tests/class_alias/bug54268.phpt`, `Zend/tests/closures/gh12073.phpt`,
+  `Zend/tests/generators/gh9801.phpt` and `Zend/tests/memory_get_peak_usage.phpt`
+  — memory-limit fatals quote the allocation size (and sometimes the line) that
+  tripped the limit, which depends on the allocator's block layout. Both sides
+  match the tests' `%d` placeholders; the numbers cannot agree.
+- `Zend/tests/constexpr/constant_expressions_cast.phpt`,
+  `Zend/tests/inheritance/deprecation_to_exception_during_inheritance_can_be_caught.phpt`
+  — `DateTime` startup microseconds differ between the two runs.
+- `Zend/tests/attributes/deprecated/message_004.phpt` and
+  `.../constants/value_unknown_at_compile_time_001.phpt` — `random_int()`.
+  `Zend/tests/type_coercion/settype/settype_*_nan_with_error_handler3.phpt` —
+  `random_bytes()` produces different NaN payloads.
+  `Zend/tests/type_coercion/float_to_int/non-rep-float-as-int-extra1.phpt` —
+  `rand(40, 42)` inside the string.
+- `Zend/tests/fibers/signal-async.phpt` — the trace prints `posix_kill(<pid>)`,
+  and the two interpreters are different processes.
+- `Zend/tests/gc/gc_037.phpt` and `gc_045.phpt` — timing floats.
+  `Zend/tests/gh18572.phpt` — its `--EXPECTREGEX--` admits both wordings, but
+  the two interpreters pick different ones.
 - `ext/sqlite3/tests/sqlite3_21_security.phpt` — same class: the filename comes
   from `uniqid()`, so only the hex digits differ. Tests that compare `time()`
   (`sqlite3_10_bound_value_name.phpt`, `sqlite3_12_unfinalized_stmt_cleanup.phpt`,

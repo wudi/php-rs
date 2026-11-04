@@ -2,11 +2,14 @@
 
 use php_ast::{
     Arg, ArrayItem, ArraySyntax, BinOp, CanonCast, CastKind, EncapsPart, Expr, ExprKind,
-    IncludeKind, MagicConst, MemberName, NameKind, UnaryOp,
+    IncludeKind, MagicConst, MemberName, Name, NameKind, UnaryOp,
 };
+
+use std::rc::Rc;
 
 use super::{CResult, Compiler, FnKind, err};
 use crate::array::{Key, ZArray};
+use crate::func::Func;
 use crate::opcode::{Op, Opcode, Operand, PARENT_HOOK, fetch_class, path_base};
 use crate::zval::{ZStr, Zval};
 
@@ -82,6 +85,186 @@ pub(crate) enum WTarget {
 /// UNUSED(0) < CONST(1) < TMP(2) < VAR(4) < CV(8), and op1 < op2 swaps.
 fn commutative_swap(lk: u8, rk: u8) -> bool {
     lk < rk
+}
+
+/// `zend_try_ct_eval_binary_op` for the numeric operators: both operands are
+/// constants, and `zend_binary_op_produces_error` holds, so the fold emits
+/// no warning and cannot throw. Comparisons and array union stay unfolded.
+fn ct_eval_binary(op: BinOp, a: &Zval, b: &Zval) -> Option<Zval> {
+    use crate::vm::ops::{Num, fits_long, is_numeric_str};
+
+    // zendi_try_get_long / zendi_try_get_double
+    fn num(v: &Zval) -> Option<Num> {
+        match v {
+            Zval::Long(l) => Some(Num::Long(*l)),
+            Zval::Double(d) => Some(Num::Double(*d)),
+            Zval::Bool(b) => Some(Num::Long(*b as i64)),
+            Zval::Null => Some(Num::Long(0)),
+            Zval::Str(s) => is_numeric_str(s, false).map(|i| i.num),
+            _ => None,
+        }
+    }
+    // zend_is_op_long_compatible: the value survives a lossless cast to long
+    fn exact_long(v: &Zval) -> Option<i64> {
+        match num(v)? {
+            Num::Long(l) => Some(l),
+            Num::Double(d) if fits_long(d) && d.trunc() == d => Some(d as i64),
+            _ => None,
+        }
+    }
+
+    // `&`, `|`, `^` on two strings work on the bytes
+    if matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor) {
+        if let (Zval::Str(x), Zval::Str(y)) = (a, b) {
+            let (long, short) = if x.len() >= y.len() { (x, y) } else { (y, x) };
+            let r = match op {
+                BinOp::BitOr => {
+                    let mut v = long.to_vec();
+                    for (i, c) in short.iter().enumerate() {
+                        v[i] |= c;
+                    }
+                    v
+                }
+                _ if op == BinOp::BitAnd => {
+                    short.iter().zip(long.iter()).map(|(p, q)| p & q).collect()
+                }
+                _ => short.iter().zip(long.iter()).map(|(p, q)| p ^ q).collect(),
+            };
+            return Some(Zval::Str(ZStr::new(r)));
+        }
+    }
+
+    // `%`, `<<`, `>>`, `&`, `|`, `^` cast both operands to long first
+    let (x, y) = match op {
+        BinOp::Mod | BinOp::Sl | BinOp::Sr | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+            (Num::Long(exact_long(a)?), Num::Long(exact_long(b)?))
+        }
+        _ => (num(a)?, num(b)?),
+    };
+    let ints = match (x, y) {
+        (Num::Long(x), Num::Long(y)) => Some((x, y)),
+        _ => None,
+    };
+    match op {
+        BinOp::Add | BinOp::Sub | BinOp::Mul => match (x, y) {
+            (Num::Long(x), Num::Long(y)) => {
+                let r = match op {
+                    BinOp::Add => x.checked_add(y),
+                    BinOp::Sub => x.checked_sub(y),
+                    _ => x.checked_mul(y),
+                };
+                Some(match r {
+                    Some(r) => Zval::Long(r),
+                    None => Zval::Double(match op {
+                        BinOp::Add => x as f64 + y as f64,
+                        BinOp::Sub => x as f64 - y as f64,
+                        _ => x as f64 * y as f64,
+                    }),
+                })
+            }
+            _ => {
+                let (x, y) = (numf(x), numf(y));
+                Some(Zval::Double(match op {
+                    BinOp::Add => x + y,
+                    BinOp::Sub => x - y,
+                    _ => x * y,
+                }))
+            }
+        },
+        BinOp::Div => {
+            let (x, y) = (numf(x), numf(y));
+            if y == 0.0 {
+                return None; // DivisionByZeroError
+            }
+            Some(match ints {
+                Some((x, y)) if !(y == -1 && x == i64::MIN) && x % y == 0 => Zval::Long(x / y),
+                _ => Zval::Double(x / y),
+            })
+        }
+        BinOp::Mod => {
+            let (x, y) = ints.unwrap();
+            if y == 0 {
+                return None; // DivisionByZeroError
+            }
+            Some(Zval::Long(if y == -1 { 0 } else { x % y }))
+        }
+        BinOp::Pow => match (x, y) {
+            (Num::Long(b), Num::Long(mut e)) => {
+                if e < 0 {
+                    if b == 0 {
+                        return None; // deprecation
+                    }
+                    return Some(Zval::Double((b as f64).powf(e as f64)));
+                }
+                let mut l1: i64 = 1;
+                let mut l2 = b;
+                while e >= 1 {
+                    if e % 2 != 0 {
+                        match l1.checked_mul(l2) {
+                            Some(v) => l1 = v,
+                            None => {
+                                return Some(Zval::Double(l1 as f64 * (l2 as f64).powf(e as f64)));
+                            }
+                        }
+                        e -= 1;
+                    } else {
+                        match l2.checked_mul(l2) {
+                            Some(v) => {
+                                l2 = v;
+                                e /= 2;
+                            }
+                            None => {
+                                return Some(Zval::Double(l1 as f64 * (l2 as f64).powf(e as f64)));
+                            }
+                        }
+                    }
+                }
+                Some(Zval::Long(l1))
+            }
+            _ => {
+                let (b, e) = (numf(x), numf(y));
+                if b == 0.0 && e < 0.0 {
+                    return None; // deprecation
+                }
+                Some(Zval::Double(b.powf(e)))
+            }
+        },
+        BinOp::Sl | BinOp::Sr => {
+            let (x, y) = ints.unwrap();
+            if y < 0 {
+                return None; // ArithmeticError: Bit shift by negative number
+            }
+            if op == BinOp::Sl {
+                Some(Zval::Long(if y >= 64 {
+                    0
+                } else {
+                    x.wrapping_shl(y as u32)
+                }))
+            } else {
+                Some(Zval::Long(if y >= 64 {
+                    if x < 0 { -1 } else { 0 }
+                } else {
+                    x >> y
+                }))
+            }
+        }
+        BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+            let (x, y) = ints.unwrap();
+            Some(Zval::Long(match op {
+                BinOp::BitAnd => x & y,
+                BinOp::BitOr => x | y,
+                _ => x ^ y,
+            }))
+        }
+        _ => None,
+    }
+}
+
+fn numf(n: crate::vm::ops::Num) -> f64 {
+    match n {
+        crate::vm::ops::Num::Long(l) => l as f64,
+        crate::vm::ops::Num::Double(d) => d,
+    }
 }
 
 pub(crate) fn binop_code(op: BinOp) -> Opcode {
@@ -234,7 +417,7 @@ impl<'e> Compiler<'e> {
             }
             ExprKind::Array(syntax, items) => {
                 if *syntax == ArraySyntax::List {
-                    return err("Cannot use list() outside of an assignment context", line);
+                    return err("Cannot use list() as standalone expression", line);
                 }
                 self.compile_array(items, line)
             }
@@ -275,10 +458,10 @@ impl<'e> Compiler<'e> {
             ExprKind::StaticCall(class, name, args) => self.compile_chain_root(e, |c| {
                 c.compile_static_call(class, name, args.as_deref(), line)
             }),
-            ExprKind::New(class, args) => self.compile_new(class, args, line),
+            ExprKind::New(class, args) => self.compile_new(class, args.as_deref(), line),
             ExprKind::NewAnon(decl, args) => {
                 let class_op = self.compile_anon_class(decl)?;
-                self.compile_new_with_class(class_op, 0, args, line)
+                self.compile_new_with_class(class_op, 0, args.as_deref(), line)
             }
             ExprKind::Name(n) => {
                 // a bare name in expression position is a constant
@@ -338,6 +521,33 @@ impl<'e> Compiler<'e> {
                 Ok(r)
             }
             ExprKind::Conditional(cond, then, els) => {
+                // `zend_compile_conditional`: a nested ternary on the left
+                // needs parentheses. Zend keeps this as a flag on the inner
+                // conditional; we keep a Parenthesized node instead.
+                if let ExprKind::Conditional(_, imid, _) = &cond.kind {
+                    match (imid.is_some(), then.is_some()) {
+                        (true, true) => {
+                            return err(
+                                "Unparenthesized `a ? b : c ? d : e` is not supported. Use either `(a ? b : c) ? d : e` or `a ? b : (c ? d : e)`",
+                                line,
+                            );
+                        }
+                        (true, false) => {
+                            return err(
+                                "Unparenthesized `a ? b : c ?: d` is not supported. Use either `(a ? b : c) ?: d` or `a ? b : (c ?: d)`",
+                                line,
+                            );
+                        }
+                        // `a ?: b ?: c` is harmless: both spellings agree
+                        (false, false) => {}
+                        (false, true) => {
+                            return err(
+                                "Unparenthesized `a ?: b ? c : d` is not supported. Use either `(a ?: b) ? c : d` or `a ?: (b ? c : d)`",
+                                line,
+                            );
+                        }
+                    }
+                }
                 let c = self.compile_expr(cond)?;
                 let r = self.new_tmp();
                 match then {
@@ -599,43 +809,74 @@ impl<'e> Compiler<'e> {
     }
 
     /// Try to build a constant array at compile time.
-    fn const_array(&mut self, items: &[Option<ArrayItem>]) -> Option<ZArray> {
+    fn const_array(&mut self, items: &[Option<ArrayItem>]) -> CResult<Option<ZArray>> {
         let mut a = ZArray::new();
         for it in items {
-            let it = it.as_ref()?;
-            if it.by_ref || it.unpack {
-                return None;
+            let Some(it) = it.as_ref() else {
+                return Ok(None);
+            };
+            if it.by_ref {
+                return Ok(None);
+            }
+            if it.unpack {
+                // `zend_try_ct_eval_array`: an unpacked constant array is
+                // merged here; any other constant type is a compile error
+                let Some(v) = Self::literal_value(&it.value) else {
+                    return Ok(None);
+                };
+                let Zval::Arr(src) = v else {
+                    return err(
+                        format!(
+                            "Only arrays and Traversables can be unpacked, {} given",
+                            v.value_name()
+                        ),
+                        it.value.line,
+                    );
+                };
+                for (k, v) in src.iter() {
+                    if k.is_int() {
+                        a.push(v.clone());
+                    } else {
+                        a.set(k.clone(), v.clone());
+                    }
+                }
+                continue;
             }
             // array elements of a literal are interned strings, like the
             // literal strings in the op array
-            let v = Self::intern_elem(Self::literal_value(&it.value)?);
+            let Some(v) = Self::literal_value(&it.value) else {
+                return Ok(None);
+            };
+            let v = Self::intern_elem(v);
             match &it.key {
                 None => {
-                    a.push(v)?;
+                    a.push(v);
                 }
                 Some(k) => {
-                    let kv = Self::literal_value(k)?;
+                    let Some(kv) = Self::literal_value(k) else {
+                        return Ok(None);
+                    };
                     let key = match kv {
                         Zval::Long(l) => Key::Int(l),
                         Zval::Str(s) => Key::from_zstr(&s),
                         Zval::Bool(b) => Key::Int(b as i64),
                         // ZEND_ADD_ARRAY_ELEMENT reports the null offset at
                         // run time, so such a literal must not be folded
-                        Zval::Null => return None,
+                        Zval::Null => return Ok(None),
                         Zval::Double(d) => {
                             if d.is_finite() && d.fract() == 0.0 && d.abs() < 9.2e18 {
                                 Key::Int(d as i64)
                             } else {
-                                return None;
+                                return Ok(None);
                             }
                         }
-                        _ => return None,
+                        _ => return Ok(None),
                     };
                     a.set(key, v);
                 }
             }
         }
-        Some(a)
+        Ok(Some(a))
     }
 
     /// Strings stored in a literal array are not in the op array's literal
@@ -703,11 +944,25 @@ impl<'e> Compiler<'e> {
         }
     }
 
+    /// An `ZEND_AST_ARRAY_ELEM` node's line: its first child, the key when
+    /// there is one.
+    pub(crate) fn array_item_line(it: &ArrayItem) -> u32 {
+        it.key.as_ref().map_or(it.value.line, |k| k.line)
+    }
+
     fn compile_array(&mut self, items: &[Option<ArrayItem>], line: u32) -> CResult<Operand> {
-        if items.iter().any(|i| i.is_none()) {
-            return err("Cannot use empty array elements in arrays", line);
+        if let Some(pos) = items.iter().position(|i| i.is_none()) {
+            // `zend_try_ct_eval_array`: report at the line of the last
+            // non-empty element
+            let ln = items[..pos]
+                .iter()
+                .rev()
+                .flatten()
+                .next()
+                .map_or(line, Self::array_item_line);
+            return err("Cannot use empty array elements in arrays", ln);
         }
-        if let Some(a) = self.const_array(items) {
+        if let Some(a) = self.const_array(items)? {
             return Ok(self.lit(Zval::arr(a)));
         }
         let r = self.new_tmp();
@@ -862,6 +1117,15 @@ impl<'e> Compiler<'e> {
         // fold string concatenation of literals
         let l = self.compile_expr(a)?;
         let r = self.compile_expr(b)?;
+        // `zend_compile_binary_op` folds two constant operands; the result is
+        // then IS_CONST, which `zend_compile_class_name` rejects
+        if let (Operand::Const(li), Operand::Const(ri)) = (l, r) {
+            let va = self.cur().literals[li as usize].clone();
+            let vb = self.cur().literals[ri as usize].clone();
+            if let Some(v) = ct_eval_binary(op, &va, &vb) {
+                return Ok(self.lit(v));
+            }
+        }
         let code = binop_code(op);
         let t = self.new_tmp();
         match op {
@@ -955,6 +1219,14 @@ impl<'e> Compiler<'e> {
     }
 
     fn compile_pipe(&mut self, a: &Expr, b: &Expr, line: u32) -> CResult<Operand> {
+        // `zend_compile_pipe`: a bare arrow function on the right needs
+        // parentheses to show where the pipeline ends
+        if matches!(b.kind, ExprKind::ArrowFn(_)) {
+            return err(
+                "Arrow functions on the right hand side of |> must be parenthesized",
+                line,
+            );
+        }
         let arg = self.compile_expr(a)?;
         // keep the operand in a TMP so it survives the callee evaluation
         let arg = match arg {
@@ -985,12 +1257,6 @@ impl<'e> Compiler<'e> {
                 self.emit_ext(Opcode::InitStaticMethodCall, c, n, Operand::Unused, ext);
             }
             _ => {
-                if matches!(b.kind, ExprKind::ArrowFn(_)) && false {
-                    return err(
-                        "Arrow functions on the right hand side of |> must be parenthesized",
-                        line,
-                    );
-                }
                 let f = self.compile_expr(b)?;
                 self.emit(Opcode::InitDynamicCall, Operand::Unused, f, Operand::Unused);
             }
@@ -1190,6 +1456,17 @@ impl<'e> Compiler<'e> {
                     return Ok(o);
                 }
                 let recording = self.memo.as_ref().is_some_and(|m| m.compile);
+                // `zend_compile_method_call`: a short-circuiting chain makes
+                // the callable conversion fatal
+                if args.is_none()
+                    && (matches!(e.kind, ExprKind::NullsafeMethodCall(..))
+                        || Self::contains_nullsafe(obj))
+                {
+                    return err(
+                        "Cannot combine nullsafe operator with Closure creation",
+                        line,
+                    );
+                }
                 // nested calls compile with memoization off, matching
                 // `zend_compile_memoized_expr`
                 let saved_memo = if recording { self.memo.take() } else { None };
@@ -1303,6 +1580,23 @@ impl<'e> Compiler<'e> {
         match name {
             MemberName::Ident(s) => Ok(self.lit_str(s)),
             MemberName::Expr(e) => self.compile_const_prop_name(e),
+        }
+    }
+
+    /// `zend_compile_method_call` / `zend_compile_static_call`: unlike a
+    /// property name, a constant method name is not converted to string.
+    fn compile_method_name(&mut self, name: &MemberName, line: u32) -> CResult<Operand> {
+        match name {
+            MemberName::Ident(s) => Ok(self.lit_str(s)),
+            MemberName::Expr(e) => {
+                let n = self.compile_expr(e)?;
+                if let Operand::Const(i) = n {
+                    if !matches!(self.cur().literals.get(i as usize), Some(Zval::Str(_))) {
+                        return err("Method name must be a string", line);
+                    }
+                }
+                Ok(n)
+            }
         }
     }
 
@@ -1580,6 +1874,14 @@ impl<'e> Compiler<'e> {
                 if Self::contains_nullsafe(base) {
                     return err("Can't use nullsafe operator in write context", line);
                 }
+                // `zend_separate_if_call_and_write`: only a specially compiled
+                // builtin leaves a TMP; a DO_FCALL result stays a VAR
+                if self.call_is_special(base, false) {
+                    return err(
+                        "Cannot use result of built-in function in write context",
+                        line,
+                    );
+                }
                 let pending = std::mem::take(d);
                 self.emit_delayed(pending);
                 self.compile_expr(base)
@@ -1815,7 +2117,9 @@ impl<'e> Compiler<'e> {
             }
             ExprKind::NullsafeProp(..) => err("Can't use nullsafe operator in write context", line),
             ExprKind::Parenthesized(i) => self.compile_write_target(i, d),
-            _ if Self::is_call(e) => err(write_ctx_call_msg(e), line),
+            _ if Self::is_call(e) || matches!(e.kind, ExprKind::Pipe(..)) => {
+                err(write_ctx_call_msg(e), line)
+            }
             ExprKind::Array(..) => err("Cannot assign to array", line),
             _ => err("Cannot use temporary expression in write context", line),
         }
@@ -1970,7 +2274,7 @@ impl<'e> Compiler<'e> {
         discard: bool,
     ) -> CResult<Operand> {
         let target = Self::unparen_target(target);
-        if let ExprKind::Array(_, items) = &target.kind {
+        if let ExprKind::Array(syntax, items) = &target.kind {
             // list() destructuring
             if items.iter().all(|i| i.is_none()) {
                 return err("Cannot use empty list", line);
@@ -1985,6 +2289,10 @@ impl<'e> Compiler<'e> {
                 // target is still compiled as a write fetch
                 if !Self::is_variable(value) && !Self::is_call(value) {
                     return err("Cannot assign reference to non referenceable value", line);
+                }
+                // `zend_assert_not_short_circuited(expr_ast)`
+                if Self::contains_nullsafe(value) {
+                    return err("Cannot take reference of a nullsafe chain", line);
                 }
                 // `zend_compile_var(..., BP_VAR_W, 1)` + `MAKE_REF`; a call
                 // result stays a VAR, and `MAKE_REF` copies it as-is
@@ -2012,7 +2320,7 @@ impl<'e> Compiler<'e> {
                     v
                 }
             };
-            self.compile_list_assign(items, v, line)?;
+            self.compile_list_assign(items, v, line, *syntax)?;
             // `zend_compile_list_assign(result = NULL)` discards the source
             return Ok(v);
         }
@@ -2077,8 +2385,8 @@ impl<'e> Compiler<'e> {
 
     /// Assign the value in operand `src` to target expression `e`.
     pub(crate) fn compile_assign_from_operand(&mut self, e: &Expr, src: Operand) -> CResult<()> {
-        if let ExprKind::Array(_, items) = &e.kind {
-            return self.compile_list_assign(items, src, e.line);
+        if let ExprKind::Array(syntax, items) = &e.kind {
+            return self.compile_list_assign(items, src, e.line, *syntax);
         }
         let mut d = Vec::new();
         let t = self.compile_write_target(e, &mut d)?;
@@ -2112,32 +2420,55 @@ impl<'e> Compiler<'e> {
         items: &[Option<ArrayItem>],
         src: Operand,
         line: u32,
+        style: ArraySyntax,
     ) -> CResult<()> {
-        let keyed = items.iter().flatten().any(|i| i.key.is_some());
-        let unkeyed = items.iter().flatten().any(|i| i.key.is_none());
-        if keyed && unkeyed {
-            return err(
-                "Cannot mix keyed and unkeyed array entries in assignments",
-                line,
-            );
-        }
+        // `list_is_keyed`: only the first element decides the keyedness
+        let keyed = items
+            .iter()
+            .flatten()
+            .next()
+            .is_some_and(|i| i.key.is_some());
+        let mut has_elems = false;
         let mut idx = 0i64;
+        // zend_error reports at CG(zend_lineno), which compiling the previous
+        // element's key/value left behind
+        let mut elem_line = None;
         for it in items {
             let Some(it) = it else {
+                if keyed {
+                    return err(
+                        "Cannot use empty array entries in keyed array assignment",
+                        elem_line.unwrap_or(line),
+                    );
+                }
                 idx += 1;
                 continue;
             };
             if it.unpack {
                 return err("Spread operator is not supported in assignments", line);
             }
-            let key = match &it.key {
-                Some(k) => self.compile_expr(k)?,
-                None => {
-                    let k = self.lit(Zval::Long(idx));
-                    idx += 1;
-                    k
+            has_elems = true;
+            let key = if keyed {
+                let Some(k) = &it.key else {
+                    return err(
+                        "Cannot mix keyed and unkeyed array entries in assignments",
+                        elem_line.unwrap_or(line),
+                    );
+                };
+                self.compile_expr(k)?
+            } else {
+                if it.key.is_some() {
+                    return err(
+                        "Cannot mix keyed and unkeyed array entries in assignments",
+                        elem_line.unwrap_or(line),
+                    );
                 }
+                let k = self.lit(Zval::Long(idx));
+                idx += 1;
+                k
             };
+            elem_line = Some(it.value.line);
+            self.verify_list_assign_target(&it.value, style, line)?;
             let elem = self.new_tmp();
             // `zend_compile_list_assign`: `elem_ast->attr` selects the by-ref
             // fetch — `ZEND_FETCH_DIM_W` when the container is a CV and
@@ -2159,10 +2490,10 @@ impl<'e> Compiler<'e> {
                 self.emit(Opcode::MakeRef, elem, Operand::Unused, elem);
             }
             match &it.value.kind {
-                ExprKind::Array(_, inner) => {
+                ExprKind::Array(inner_style, inner) => {
                     // the recursive call uses each inner element's own attr,
                     // which `zend_propagate_list_refs` already filled in
-                    self.compile_list_assign(inner, elem, it.value.line)?;
+                    self.compile_list_assign(inner, elem, it.value.line, *inner_style)?;
                     self.emit(Opcode::Free, elem, Operand::Unused, Operand::Unused);
                 }
                 _ => {
@@ -2176,12 +2507,54 @@ impl<'e> Compiler<'e> {
                 }
             }
         }
+        if !has_elems {
+            return err("Cannot use empty list", line);
+        }
         Ok(())
+    }
+
+    /// `zend_verify_list_assign_target`: a nested list target must repeat the
+    /// enclosing syntax, and every other element must be writable.
+    fn verify_list_assign_target(
+        &self,
+        target: &Expr,
+        style: ArraySyntax,
+        line: u32,
+    ) -> CResult<()> {
+        if let ExprKind::Array(inner, _) = &target.kind {
+            if *inner == ArraySyntax::Long {
+                return err("Cannot assign to array(), use [] instead", line);
+            }
+            if *inner != style {
+                return err("Cannot mix [] and list()", line);
+            }
+        } else if !Self::can_write_to_variable(target) {
+            return err("Assignments can only happen to writable values", line);
+        }
+        Ok(())
+    }
+
+    /// `zend_can_write_to_variable`: unwrap dim/prop chains and accept a
+    /// variable or call base, unless the chain short-circuits.
+    fn can_write_to_variable(e: &Expr) -> bool {
+        if Self::contains_nullsafe(e) {
+            return false;
+        }
+        let mut a = e;
+        while let ExprKind::Dim(b, _) | ExprKind::Prop(b, _) = &a.kind {
+            a = b;
+        }
+        // `zend_is_call` also counts `|>`, whose result is a function value
+        Self::is_variable(a) || Self::is_call(a) || matches!(a.kind, ExprKind::Pipe(..))
     }
 
     fn compile_assign_ref(&mut self, target: &Expr, source: &Expr, line: u32) -> CResult<Operand> {
         if let ExprKind::Array(..) = &target.kind {
             return err("Cannot assign reference to non referenceable value", line);
+        }
+        // `zend_compile_assign_ref`: `$var =& $GLOBALS`
+        if Self::is_globals_var(source) {
+            return err("Cannot acquire reference to $GLOBALS", line);
         }
         if !Self::is_variable(source) && !Self::is_call(source) {
             if matches!(source.kind, ExprKind::New(..)) {
@@ -2191,6 +2564,13 @@ impl<'e> Compiler<'e> {
         }
         if Self::contains_nullsafe(source) {
             return err("Cannot take reference of a nullsafe chain", line);
+        }
+        // `zend_compile_assign_ref`: a specially compiled builtin result is a TMP
+        if self.call_is_special(source, false) {
+            return err(
+                "Cannot use result of built-in function in write context",
+                line,
+            );
         }
         let mut d = Vec::new();
         let t = self.compile_write_target(target, &mut d)?;
@@ -2556,6 +2936,50 @@ impl<'e> Compiler<'e> {
         Ok(())
     }
 
+    /// A function already early-bound in this compilation, so its signature is
+    /// known while its call is compiled.
+    fn declared_func_for(&self, name: &Name) -> Option<&Rc<Func>> {
+        let (primary, fallback) = self.resolve_function_name(name);
+        if fallback.is_some() {
+            return None;
+        }
+        self.hoisted_fns
+            .iter()
+            .find(|f| f.name.as_bytes().eq_ignore_ascii_case(primary.as_bytes()))
+    }
+
+    /// `zend_compile_args`: a variable passed to a by-value parameter is
+    /// compiled in read context, so an empty `[]` in it is fatal.
+    fn check_arg_read_context(&self, args: &[Arg], proto: &Func) -> CResult<()> {
+        for (i, a) in args.iter().enumerate() {
+            if a.name.is_some() || a.unpack {
+                return Ok(());
+            }
+            let Some(p) = proto
+                .params
+                .get(i)
+                .or_else(|| proto.params.last().filter(|p| p.variadic))
+            else {
+                // past the declared parameters: FETCH_DIM_FUNC_ARG at runtime
+                continue;
+            };
+            if !p.by_ref && Self::has_empty_dim(Self::unparen(&a.value)) {
+                return err("Cannot use [] for reading", a.value.line);
+            }
+        }
+        Ok(())
+    }
+
+    fn has_empty_dim(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Dim(_, None) => true,
+            ExprKind::Dim(b, Some(_)) | ExprKind::Prop(b, _) | ExprKind::NullsafeProp(b, _) => {
+                Self::has_empty_dim(b)
+            }
+            _ => false,
+        }
+    }
+
     fn compile_call(&mut self, callee: &Expr, args: Option<&[Arg]>, line: u32) -> CResult<Operand> {
         if let ExprKind::Name(n) = &callee.kind {
             let lc = n.text.to_ascii_lowercase();
@@ -2576,6 +3000,11 @@ impl<'e> Compiler<'e> {
         match args {
             None => Ok(self.emit_tmp(Opcode::CallableConvert, Operand::Unused, Operand::Unused)),
             Some(args) => {
+                if let ExprKind::Name(n) = &callee.kind {
+                    if let Some(proto) = self.declared_func_for(n) {
+                        self.check_arg_read_context(args, proto)?;
+                    }
+                }
                 self.compile_args(args)?;
                 self.line = line;
                 Ok(self.emit_tmp(Opcode::DoFcall, Operand::Unused, Operand::Unused))
@@ -3066,7 +3495,7 @@ impl<'e> Compiler<'e> {
         args: Option<&[Arg]>,
         line: u32,
     ) -> CResult<Operand> {
-        let n = self.compile_member_name(name)?;
+        let n = self.compile_method_name(name, line)?;
         self.line = line;
         self.emit(Opcode::InitMethodCall, obj, n, Operand::Unused);
         match args {
@@ -3174,7 +3603,7 @@ impl<'e> Compiler<'e> {
             }
             None => self.compile_class_ref_in_chain(class)?,
         };
-        let n = self.compile_member_name(name)?;
+        let n = self.compile_method_name(name, line)?;
         self.line = line;
         self.emit_ext(Opcode::InitStaticMethodCall, c, n, Operand::Unused, ext);
         match args {
@@ -3187,7 +3616,7 @@ impl<'e> Compiler<'e> {
         }
     }
 
-    fn compile_new(&mut self, class: &Expr, args: &[Arg], line: u32) -> CResult<Operand> {
+    fn compile_new(&mut self, class: &Expr, args: Option<&[Arg]>, line: u32) -> CResult<Operand> {
         // `new int` is an ordinary "Class \"int\" not found", not a reserved-name
         // compile error (`zend_compile_new` does not assert the class name).
         let (c, ext) = self.compile_class_ref(class)?;
@@ -3198,9 +3627,13 @@ impl<'e> Compiler<'e> {
         &mut self,
         c: Operand,
         ext: u32,
-        args: &[Arg],
+        args: Option<&[Arg]>,
         line: u32,
     ) -> CResult<Operand> {
+        // `zend_compile_call_common`: `new Foo(...)`
+        let Some(args) = args else {
+            return err("Cannot create Closure for new expression", line);
+        };
         let r = self.new_tmp();
         self.line = line;
         let new_at = self.emit_ext(Opcode::New, c, Operand::Unused, r, ext);
@@ -3245,7 +3678,11 @@ impl<'e> Compiler<'e> {
         let v = match value {
             None => Operand::Unused,
             Some(v) => {
-                if by_ref && Self::is_variable(v) && !Self::contains_nullsafe(v) {
+                // `zend_compile_yield`: `zend_assert_not_short_circuited`
+                if by_ref && Self::is_variable(v) && Self::contains_nullsafe(v) {
+                    return err("Cannot take reference of a nullsafe chain", v.line);
+                }
+                if by_ref && Self::is_variable(v) {
                     self.compile_fetch_ref(v)?
                 } else {
                     self.compile_expr(v)?

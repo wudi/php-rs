@@ -32,6 +32,8 @@ pub enum Type {
 pub struct Attribute {
     pub name: Name,
     pub args: Vec<Arg>,
+    /// `#[Foo(...)]`: the first-class-callable argument list.
+    pub fcc: bool,
     /// source line of the attribute's name (`zend_attribute.lineno`)
     pub line: u32,
 }

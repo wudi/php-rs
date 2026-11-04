@@ -526,6 +526,10 @@ impl crate::compile::CompileEnv for Env<'_> {
     fn function_exists(&self, lcname: &[u8]) -> bool {
         self.vm.functions.contains_key(lcname) || self.vm.builtin_fns.contains_key(lcname)
     }
+    fn function_location(&self, lcname: &[u8]) -> Option<(ZStr, u32)> {
+        let o = self.vm.functions.get(lcname)?.op_array()?;
+        Some((o.filename.clone(), o.line_start))
+    }
     fn auto_global(&self, name: &[u8]) {
         self.vm.activate_auto_global(name);
     }

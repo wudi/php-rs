@@ -187,45 +187,114 @@ fn encoding_decls_from_tokens(src: &[u8], short_tags: bool) -> Vec<EncodingDecl>
 }
 
 fn collect_encoding_decls(stmts: &[php_ast::Stmt], precision: i32, out: &mut Vec<EncodingDecl>) {
-    use php_ast::StmtKind;
+    use php_ast::{HookBody, Member, StmtKind};
     for s in stmts {
-        let StmtKind::Declare(items, body) = &s.kind else {
-            continue;
-        };
-        for it in items {
-            if !it.name.eq_ignore_ascii_case(b"encoding") {
+        // the directive fires in the grammar action, so nested declarations
+        // (in a function/method body) are seen too; shortcut: closures and
+        // anonymous classes inside expressions are not entered
+        let body = match &s.kind {
+            StmtKind::Declare(items, body) => {
+                collect_encoding_items(items, precision, out);
+                body.as_ref()
+            }
+            StmtKind::Function(f) => {
+                collect_encoding_decls(&f.body, precision, out);
                 continue;
             }
-            let value = &it.value;
-            // `ZEND_AST_ZVAL` only: an array/object/class-constant is rejected
-            let (literal, text): (bool, Vec<u8>) = match &value.kind {
-                php_ast::ExprKind::Int(v) => (true, v.to_string().into_bytes()),
-                php_ast::ExprKind::Float(f) => (
-                    true,
-                    super::fmt::format_double_prec(*f, precision).into_bytes(),
-                ),
-                php_ast::ExprKind::Str(v) => (true, v.clone()),
-                // `null` / `true` / `false` are literals in Zend's AST
-                php_ast::ExprKind::Const(n) if n.text.eq_ignore_ascii_case(b"null") => {
-                    (true, Vec::new())
+            StmtKind::Class(c) => {
+                for m in &c.members {
+                    match m {
+                        Member::Method(m) => {
+                            if let Some(b) = &m.body {
+                                collect_encoding_decls(b, precision, out);
+                            }
+                        }
+                        Member::Properties { props, .. } => {
+                            for h in props.iter().flat_map(|p| p.hooks.iter().flatten()) {
+                                if let HookBody::Block(b) = &h.body {
+                                    collect_encoding_decls(b, precision, out);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                 }
-                php_ast::ExprKind::Const(n) if n.text.eq_ignore_ascii_case(b"true") => {
-                    (true, b"1".to_vec())
+                continue;
+            }
+            StmtKind::Block(b) => Some(b),
+            StmtKind::If {
+                branches,
+                else_body,
+            } => {
+                for br in branches {
+                    collect_encoding_decls(&br.body, precision, out);
                 }
-                php_ast::ExprKind::Const(n) if n.text.eq_ignore_ascii_case(b"false") => {
-                    (true, Vec::new())
+                else_body.as_ref()
+            }
+            StmtKind::While(_, b) | StmtKind::DoWhile(b, _) => Some(b),
+            StmtKind::For { body, .. } | StmtKind::Foreach { body, .. } => Some(body),
+            StmtKind::Switch(_, cases) => {
+                for c in cases {
+                    collect_encoding_decls(&c.body, precision, out);
                 }
-                _ => (false, Vec::new()),
-            };
-            out.push(EncodingDecl {
-                line: it.value.line,
-                literal,
-                text,
-            });
-        }
+                None
+            }
+            StmtKind::Try {
+                body,
+                catches,
+                finally,
+            } => {
+                collect_encoding_decls(body, precision, out);
+                for c in catches {
+                    collect_encoding_decls(&c.body, precision, out);
+                }
+                finally.as_ref()
+            }
+            StmtKind::Namespace { body, .. } => body.as_ref(),
+            _ => continue,
+        };
         if let Some(b) = body {
             collect_encoding_decls(b, precision, out);
         }
+    }
+}
+
+/// The `encoding` items of one `declare(...)` statement.
+fn collect_encoding_items(
+    items: &[php_ast::ConstItem],
+    precision: i32,
+    out: &mut Vec<EncodingDecl>,
+) {
+    for it in items {
+        if !it.name.eq_ignore_ascii_case(b"encoding") {
+            continue;
+        }
+        let value = &it.value;
+        // `ZEND_AST_ZVAL` only: an array/object/class-constant is rejected
+        let (literal, text): (bool, Vec<u8>) = match &value.kind {
+            php_ast::ExprKind::Int(v) => (true, v.to_string().into_bytes()),
+            php_ast::ExprKind::Float(f) => (
+                true,
+                super::fmt::format_double_prec(*f, precision).into_bytes(),
+            ),
+            php_ast::ExprKind::Str(v) => (true, v.clone()),
+            // `null` / `true` / `false` are literals in Zend's AST
+            php_ast::ExprKind::Const(n) if n.text.eq_ignore_ascii_case(b"null") => {
+                (true, Vec::new())
+            }
+            php_ast::ExprKind::Const(n) if n.text.eq_ignore_ascii_case(b"true") => {
+                (true, b"1".to_vec())
+            }
+            php_ast::ExprKind::Const(n) if n.text.eq_ignore_ascii_case(b"false") => {
+                (true, Vec::new())
+            }
+            _ => (false, Vec::new()),
+        };
+        out.push(EncodingDecl {
+            line: it.value.line,
+            literal,
+            text,
+        });
     }
 }
 
@@ -315,11 +384,15 @@ fn filter_program(
             }
             New(k, args) => {
                 walk_expr(k, c);
-                walk_args(args, c);
+                if let Some(args) = args {
+                    walk_args(args, c);
+                }
             }
             NewAnon(decl, args) => {
                 walk_class(decl, c);
-                walk_args(args, c);
+                if let Some(args) = args {
+                    walk_args(args, c);
+                }
             }
             Conditional(a, b, d) => {
                 walk_expr(a, c);

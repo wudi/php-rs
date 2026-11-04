@@ -1225,17 +1225,19 @@ fn ex(s: &mut Vec<u8>, e: &Expr, prio: i32, ind: usize) {
             push(s, "new ");
             class_ref(s, c, ind);
             s.push(b'(');
-            args(s, a, ind);
+            args(s, a.as_deref().unwrap_or_default(), ind);
             s.push(b')');
         }
         ExprKind::NewAnon(c, a) => {
             push(s, "new ");
             attrs(s, &c.attrs, ind, false);
             push(s, "class");
-            if !a.is_empty() {
-                s.push(b'(');
-                args(s, a, ind);
-                s.push(b')');
+            if let Some(a) = a.as_deref() {
+                if !a.is_empty() {
+                    s.push(b'(');
+                    args(s, a, ind);
+                    s.push(b')');
+                }
             }
             class_decl(s, c, ind, true);
         }
