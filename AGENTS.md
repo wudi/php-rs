@@ -143,7 +143,18 @@ reports those as `stale`, not `failed`. Known cases:
   differing line is always `[*] Server started on 127.0.0.1:%d` and the
   differential comparison can never pass; both still match the test's own
   EXPECTF on the reference side. 4 differ *only* by port/PID/handshake hex,
-  49 have a real wire-protocol difference. Not fixable on libmysql.
+  49 have a real wire-protocol difference. Not fixable on libmysql: a C probe
+  against the installed libmysqlclient showed `mysql_real_connect` forces
+  capabilities `0x19bea285` even when asked for mysqlnd's `0x001aa285`,
+  hardcodes 6 connection attributes (`_pid`, `_os`, `_platform`,
+  `_client_version`, `_client_name=libmysql`, `_server_host`) that
+  `MYSQL_OPT_CONNECT_ATTR_RESET/DELETE` cannot remove, and ignores direct
+  patches to `MYSQL::client_flag`. Pinning `MYSQLI_TEST_FAKE_SERVER_PORT` for
+  both interpreters still gives 0/53 because the handshake bytes themselves
+  differ. Closing these needs a mysqlnd-compatible wire protocol (the
+  `ext/mysqlnd/*.c` sources are ~21k lines and depend on Zend internals).
+  `ext/pdo_mysql/tests` shares the shim and is green (5 passed, 164 skipped:
+  all "could not connect", no server).
 - `Zend/tests/anon/004.phpt` — the output is `rand(1, 100)`; both sides match
   the test's `int(%d)`, but the two interpreters draw different numbers.
 - The `Zend/tests/oom_*.phpt` family, `Zend/tests/bug70258.phpt`,

@@ -1732,7 +1732,7 @@ fn do_connect(vm: &mut Vm, c: &Conn, a: &ConnArgs, is_real_connect: bool, in_cto
     let socket = a.socket.clone().filter(|s| !s.is_empty()).or(d.socket);
 
     // `p:` marks a persistent connection; the reconnect cache is not
-    // implemented, so the prefix is only stripped (see PROGRESS.md)
+    // implemented, so the prefix is only stripped (see AGENTS.md)
     let mut _persistent = false;
     if host.len() > 2 && host[..2].eq_ignore_ascii_case(b"p:") {
         host = host[2..].to_vec();
@@ -1796,7 +1796,7 @@ fn do_connect(vm: &mut Vm, c: &Conn, a: &ConnArgs, is_real_connect: bool, in_cto
     // mysqlnd advertises itself in the handshake's connection attributes
     // (`mysqlnd_auth.c`); libmysql sends its own `_client_name=libmysql`, so
     // the mysqlnd ones are added on top and the library's stay (see
-    // PROGRESS.md)
+    // AGENTS.md)
     {
         let k = cstring(b"_client_name");
         let v = cstring(&client_info());
@@ -4807,7 +4807,8 @@ pub fn stats_table(c: Option<&Conn>) -> ZArray {
         } else {
             n
         };
-        Zval::Long(n as i64)
+        // `mysqlnd_fill_stats_hash`: snprintf("%" PRIu64) + add_assoc_string_ex
+        Zval::Str(ZStr::from(n.to_string()))
     };
     for k in STAT_NAMES {
         a.set(Key::from(*k), v(k));
