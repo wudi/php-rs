@@ -596,6 +596,9 @@ impl crate::compile::CompileEnv for StubEnv {
     fn function_exists(&self, _: &[u8]) -> bool {
         false
     }
+    fn is_stub(&self) -> bool {
+        true
+    }
 }
 
 impl Vm {

@@ -1421,7 +1421,7 @@ impl<'e> Compiler<'e> {
                 line,
             );
         }
-        if d.name.eq_ignore_ascii_case(b"assert") {
+        if !self.env.is_stub() && d.name.eq_ignore_ascii_case(b"assert") {
             return err(
                 "Defining a custom assert() function is not allowed, as the function has special semantics",
                 line,

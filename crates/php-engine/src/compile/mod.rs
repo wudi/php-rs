@@ -52,6 +52,12 @@ pub trait CompileEnv {
     fn function_location(&self, _lcname: &[u8]) -> Option<(ZStr, u32)> {
         None
     }
+    /// Is this a builtin stub declaration rather than user code? Zend never
+    /// compiles stubs, so declaration rules that would reject them (the
+    /// custom `assert()` ban) must not fire.
+    fn is_stub(&self) -> bool {
+        false
+    }
     /// `CG(multibyte)`: is zend.multibyte on?
     fn multibyte(&self) -> bool {
         false
