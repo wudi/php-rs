@@ -26,6 +26,7 @@ pub enum FeIter {
     /// by-reference over the array held in `r`
     ArrRef {
         r: ZRef,
+        by_ref: bool,
         pos: usize,
         generation: u32,
         foreach_epoch: u32,
@@ -53,6 +54,9 @@ pub enum FeIter {
         keys: Vec<PropKey>,
         pos: usize,
         by_ref: bool,
+        /// Zend's `FE_FETCH_RW` warns on the next fetch when the result no
+        /// longer holds an array or object; by-value `FE_FETCH_R` does not.
+        checked: bool,
         /// FE_RESET_RW's result holds the CV's reference; `FE_FETCH_RW`
         /// dereferences it again, so the body may replace the object
         tracked: Option<ZRef>,
@@ -160,11 +164,15 @@ impl Vm {
                         }
                     };
                     let generation = a.generation();
+                    // FE_RESET_RW's result is the reference itself, not a
+                    // cursor value (zend_vm_def.h:6988 `ZVAL_COPY_VALUE`).
+                    self.set(fi, op.result, Zval::Ref(r.clone()));
                     self.set_iter(
                         fi,
                         slot,
                         FeIter::ArrRef {
                             r,
+                            by_ref,
                             pos: 0,
                             generation,
                             foreach_epoch: a.foreach_epoch(),
@@ -179,7 +187,9 @@ impl Vm {
                 } else {
                     self.set_iter(fi, slot, FeIter::Arr { arr: a, pos: 0 });
                 }
-                self.frames[fi].slots[slot as usize] = Zval::Long(0);
+                if !by_ref {
+                    self.frames[fi].slots[slot as usize] = Zval::Long(0);
+                }
             }
             Zval::Obj(o) => {
                 if Self::is_generator(&o) {
@@ -466,6 +476,7 @@ impl Vm {
                         keys,
                         pos: 0,
                         by_ref,
+                        checked: false,
                         tracked,
                         src: src.downgrade(),
                     },
@@ -584,6 +595,38 @@ impl Vm {
                 pos: 0,
             },
         );
+        // FE_FETCH_RW re-reads the array/object held by FE_RESET_RW's result.
+        // A body that replaced it with a scalar must warn once and end the loop;
+        // FE_FETCH_R never performs this check (zend_vm_def.h:7429).
+        if op.code == Opcode::FeFetchRw {
+            let (target, checked) = match &mut it {
+                FeIter::ArrRef { r, by_ref, .. } if *by_ref => (Some(r.get()), None),
+                FeIter::Props {
+                    tracked, checked, ..
+                } => (tracked.as_ref().map(|r| r.get()), Some(checked)),
+                _ => (None, None),
+            };
+            if let Some(t) = target {
+                if !matches!(t, Zval::Arr(_) | Zval::Obj(_)) {
+                    if checked.as_ref().is_none_or(|c| !**c) {
+                        self.warn(format!(
+                            "foreach() argument must be of type array|object, {} given",
+                            t.value_name()
+                        ));
+                        if let Some(c) = checked {
+                            *c = true;
+                        }
+                    }
+                    let iters = &mut self.frames[fi].iters;
+                    match iters.iter().position(|(s, _)| *s == slot) {
+                        Some(p) => iters[p].1 = it,
+                        None => iters.push((slot, it)),
+                    }
+                    self.frames[fi].ip = op.jmp;
+                    return;
+                }
+            }
+        }
         let item = self.fe_next(fi, &mut it, op.result.is_unused());
         // the iterator may have been freed by user code (rare): reinsert by slot
         let iters = &mut self.frames[fi].iters;
@@ -628,6 +671,7 @@ impl Vm {
             }
             FeIter::ArrRef {
                 r,
+                by_ref: _,
                 pos,
                 generation,
                 foreach_epoch,
@@ -726,6 +770,7 @@ impl Vm {
                 keys,
                 pos,
                 by_ref,
+                checked: _,
                 tracked,
                 src,
             } => {
