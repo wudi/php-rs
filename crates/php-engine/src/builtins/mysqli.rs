@@ -166,6 +166,9 @@ pub struct Conn {
     pub multi_query: Cell<bool>,
     /// the charset libmysql connected with, for `mysqli_real_escape_string()`
     pub charset: RefCell<Vec<u8>>,
+    /// mysqlnd's `host_info` uses the hostname as given (`host:port` kept);
+    /// libmysql reports only the resolved host, so the suffix is restored here
+    pub host_info_override: RefCell<Option<Vec<u8>>>,
     /// `MYSQLI_OPT_INT_AND_FLOAT_NATIVE` (on by default, as in mysqlnd)
     pub int_and_float_native: Cell<bool>,
     /// `MYSQLI_OPT_LOCAL_INFILE`
@@ -190,6 +193,7 @@ impl Conn {
             status: Cell::new(Status::Unknown),
             multi_query: Cell::new(false),
             charset: RefCell::new(b"utf8mb4".to_vec()),
+            host_info_override: RefCell::new(None),
             // mysqli leaves mysqlnd's `MYSQLND_OPT_INT_AND_FLOAT_NATIVE` off:
             // a text-protocol row is all strings unless the user sets it
             int_and_float_native: Cell::new(false),
@@ -293,6 +297,9 @@ impl Conn {
     }
 
     pub fn host_info(&self) -> Vec<u8> {
+        if let Some(s) = self.host_info_override.borrow().as_ref() {
+            return s.clone();
+        }
         self.conn_info().2
     }
 
@@ -896,20 +903,32 @@ fn fetch_object_into(
             | crate::class::cflags::ABSTRACT)
         != 0
     {
-        let f = vm.current_function_name();
-        vm.plain_error(format!(
-            "{f}(): Class {} cannot be instantiated",
-            ce.name.c_str()
-        ));
+        // `zend_throw_error(NULL, ...)` has no function-name prefix
+        vm.plain_error(format!("Class {} cannot be instantiated", ce.name.c_str()));
         return Zval::Null;
     }
     let Some(o) = vm.instantiate(&ce) else {
         return Zval::Null;
     };
-    // zend_merge_properties: every row column becomes a property
+    // zend_merge_properties: every row column becomes a property. The row's
+    // numeric column name is still an int array key, but
+    // `zend_symtable_to_proptable` turns it into a string property name.
     if let Zval::Arr(a) = &row {
+        let proptable = |a: &ZArray| {
+            ZArray::from_entries(
+                a.iter()
+                    .map(|(k, v)| {
+                        let k = match k {
+                            Key::Int(i) => Key::Str(ZStr::from(i.to_string())),
+                            Key::Str(s) => Key::Str(s.clone()),
+                        };
+                        (k, v.clone())
+                    })
+                    .collect(),
+            )
+        };
         if ce.slots.is_empty() && ce.magic.set.is_none() {
-            *o.dyn_props.borrow_mut() = Some(Box::new((**a).clone()));
+            *o.dyn_props.borrow_mut() = Some(Box::new(proptable(a)));
         } else {
             for (k, v) in a.iter() {
                 let name = match k {
@@ -1749,6 +1768,40 @@ fn do_connect(vm: &mut Vm, c: &Conn, a: &ConnArgs, is_real_connect: bool, in_cto
         }
     }
 
+    // `mysqlnd_conn_data::get_scheme`: a `host:port` in the hostname wins over
+    // the separate port argument ("port doubling", GH-8978). libmysql's
+    // `mysql_real_connect` does not parse the suffix, so split it here. IPv6
+    // uses `[address]:port`; PHP's stream parser keeps the brackets, libmysql
+    // wants them stripped from the hostname.
+    *c.host_info_override.borrow_mut() = None;
+    let mut force_tcp = false;
+    let bracketed = host.starts_with(b"[");
+    let original_host = host.clone();
+    let colon = if bracketed {
+        host.iter()
+            .position(|&b| b == b']')
+            .filter(|&j| host.get(j + 1) == Some(&b':'))
+            .map(|j| j + 1)
+    } else {
+        host.iter().position(|&b| b == b':')
+    };
+    if let Some(i) = colon {
+        if let Ok(p) = std::str::from_utf8(&host[i + 1..])
+            .unwrap_or("")
+            .parse::<i64>()
+        {
+            port = p;
+            force_tcp = true;
+            let start = if bracketed { 1 } else { 0 };
+            let end = if bracketed { i - 1 } else { i };
+            // mysqlnd keeps the hostname as given in `host_info`
+            let mut info = original_host.clone();
+            info.extend_from_slice(b" via TCP/IP");
+            *c.host_info_override.borrow_mut() = Some(info);
+            host = host[start..end].to_vec();
+        }
+    }
+
     // `mysqli.max_links`
     let max_links = to_long(&Zval::Str(ZStr::from_slice(&ini_bytes(
         vm,
@@ -1838,6 +1891,21 @@ fn do_connect(vm: &mut Vm, c: &Conn, a: &ConnArgs, is_real_connect: bool, in_cto
             )
         };
     }
+    // A `host:port` is a TCP transport in mysqlnd, even for `localhost`;
+    // libmysql would otherwise use the Unix socket for that name. Reset it
+    // on every connect because `real_connect` can reuse the same handle.
+    let p: c_uint = if force_tcp {
+        ffi::MYSQL_PROTOCOL_TCP
+    } else {
+        0
+    };
+    unsafe {
+        ffi::mysql_options(
+            h,
+            ffi::MYSQL_OPT_PROTOCOL,
+            &p as *const c_uint as *const c_void,
+        )
+    };
 
     let c_host = cstring(&host);
     let c_user = cstring(&user);
@@ -1892,6 +1960,11 @@ fn do_connect(vm: &mut Vm, c: &Conn, a: &ConnArgs, is_real_connect: bool, in_cto
         if !is_real_connect {
             unsafe { ffi::mysql_close(h) };
             c.handle.set(std::ptr::null_mut());
+            // `mysqli_common_connect` only installs MYSQLI_RESOURCE on
+            // success, so a failed constructor leaves the object with no
+            // resource: later calls report "already closed", not
+            // "not fully initialized" (bug73462).
+            c.status.set(Status::Unknown);
         }
         return false;
     }

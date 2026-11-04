@@ -65,6 +65,8 @@ pub(crate) mod ffi {
     pub const CLIENT_MULTI_RESULTS: c_ulong = 1 << 17;
 
     pub const MYSQL_OPT_CONNECT_TIMEOUT: c_int = 0;
+    pub const MYSQL_OPT_PROTOCOL: c_int = 9;
+    pub const MYSQL_PROTOCOL_TCP: c_uint = 1;
     pub const MYSQL_OPT_COMPRESS: c_int = 1;
     pub const MYSQL_INIT_COMMAND: c_int = 3;
     pub const MYSQL_SET_CHARSET_NAME: c_int = 7;
