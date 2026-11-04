@@ -17,9 +17,15 @@ fn main() { assert_send::<php_engine::Vm>(); }
 #[test]
 fn vm_is_not_send() {
     // The engine rlib is what the test binary itself linked against.
+    // `PROFILE` is a build-script variable, absent here at run time
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
     let deps = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../target")
-        .join(std::env::var("PROFILE").unwrap_or_else(|_| "debug".into()))
+        .join(profile)
         .join("deps");
     let engine = std::fs::read_dir(&deps)
         .expect("no target/deps: build first")
