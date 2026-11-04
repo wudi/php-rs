@@ -109,11 +109,11 @@ impl Vm {
             let msg = match prev {
                 Some((pf, pl)) => format!(
                     "Cannot redeclare function {}() (previously declared in {}:{})",
-                    f.name.to_string_lossy(),
-                    pf.to_string_lossy(),
+                    f.name.c_str(),
+                    pf.c_str(),
                     pl
                 ),
-                None => format!("Cannot redeclare function {}()", f.name.to_string_lossy()),
+                None => format!("Cannot redeclare function {}()", f.name.c_str()),
             };
             let _ = file;
             let line = f.line_start;
@@ -149,27 +149,24 @@ impl Vm {
             };
             // zend_class_redeclaration_error names the existing entry, so the
             // original spelling (`stdClass`) wins over the new declaration.
-            let old_name = prev
-                .as_ref()
-                .map(|p| p.name.to_string_lossy())
-                .unwrap_or_else(|| {
-                    // a not-yet-registered internal class still reports its
-                    // registry spelling (`stdClass`)
-                    let lc_text = String::from_utf8_lossy(&lc).into_owned();
-                    crate::builtins::class_registry::CLASSES
-                        .iter()
-                        .chain(crate::builtins::class_registry::INTERFACES.iter())
-                        .find(|n| n.eq_ignore_ascii_case(&lc_text))
-                        .map(|n| n.to_string())
-                        .unwrap_or_else(|| decl.name.to_string_lossy())
-                });
+            let old_name = prev.as_ref().map(|p| p.name.c_str()).unwrap_or_else(|| {
+                // a not-yet-registered internal class still reports its
+                // registry spelling (`stdClass`)
+                let lc_text = String::from_utf8_lossy(&lc).into_owned();
+                crate::builtins::class_registry::CLASSES
+                    .iter()
+                    .chain(crate::builtins::class_registry::INTERFACES.iter())
+                    .find(|n| n.eq_ignore_ascii_case(&lc_text))
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| decl.name.c_str())
+            });
             let msg = match prev
                 .as_ref()
                 .and_then(|p| p.filename.clone().map(|f| (f, p.line_start)))
             {
                 Some((f, l)) => format!(
                     "Cannot redeclare {what} {old_name} (previously declared in {}:{})",
-                    f.to_string_lossy(),
+                    f.c_str(),
                     l
                 ),
                 None => format!("Cannot redeclare {what} {old_name}"),
@@ -250,8 +247,8 @@ impl Vm {
                         self.link_error(
                             format!(
                                 "Class {} cannot extend interface {}",
-                                name.to_string_lossy(),
-                                pc.name.to_string_lossy()
+                                name.c_str(),
+                                pc.name.c_str()
                             ),
                             decl,
                         );
@@ -261,8 +258,8 @@ impl Vm {
                     self.link_error(
                         format!(
                             "Interface {} cannot extend class {}",
-                            name.to_string_lossy(),
-                            pc.name.to_string_lossy()
+                            name.c_str(),
+                            pc.name.c_str()
                         ),
                         decl,
                     );
@@ -272,8 +269,8 @@ impl Vm {
                     self.link_error(
                         format!(
                             "Class {} cannot extend trait {}",
-                            name.to_string_lossy(),
-                            pc.name.to_string_lossy()
+                            name.c_str(),
+                            pc.name.c_str()
                         ),
                         decl,
                     );
@@ -283,8 +280,8 @@ impl Vm {
                     self.link_error(
                         format!(
                             "Class {} cannot extend enum {}",
-                            name.to_string_lossy(),
-                            pc.name.to_string_lossy()
+                            name.c_str(),
+                            pc.name.c_str()
                         ),
                         decl,
                     );
@@ -294,8 +291,8 @@ impl Vm {
                     self.link_error(
                         format!(
                             "Class {} cannot extend final class {}",
-                            name.to_string_lossy(),
-                            pc.name.to_string_lossy()
+                            name.c_str(),
+                            pc.name.c_str()
                         ),
                         decl,
                     );
@@ -310,8 +307,8 @@ impl Vm {
                     self.link_error(
                         format!(
                             "{a} class {} cannot extend {b} class {}",
-                            name.to_string_lossy(),
-                            pc.name.to_string_lossy()
+                            name.c_str(),
+                            pc.name.c_str()
                         ),
                         decl,
                     );
@@ -359,14 +356,14 @@ impl Vm {
                 let msg = if decl.kind == php_ast::ClassKind::Interface {
                     format!(
                         "{} cannot implement {} - it is not an interface",
-                        name.to_string_lossy(),
-                        ic.name.to_string_lossy()
+                        name.c_str(),
+                        ic.name.c_str()
                     )
                 } else {
                     format!(
                         "{} cannot implement {} - it is not an interface",
-                        name.to_string_lossy(),
-                        ic.name.to_string_lossy()
+                        name.c_str(),
+                        ic.name.c_str()
                     )
                 };
                 self.link_error(msg, decl);
@@ -381,8 +378,8 @@ impl Vm {
                             php_ast::ClassKind::Enum => "Enum",
                             _ => "Class",
                         },
-                        name.to_string_lossy(),
-                        ic.name.to_string_lossy()
+                        name.c_str(),
+                        ic.name.c_str()
                     ),
                     decl,
                 );
@@ -397,8 +394,8 @@ impl Vm {
                 self.link_error(
                     format!(
                         "Non-enum class {} cannot implement interface {}",
-                        name.to_string_lossy(),
-                        ic.name.to_string_lossy()
+                        name.c_str(),
+                        ic.name.c_str()
                     ),
                     decl,
                 );
@@ -412,8 +409,8 @@ impl Vm {
                 self.link_error(
                     format!(
                         "Non-backed enum {} cannot implement interface {}",
-                        name.to_string_lossy(),
-                        ic.name.to_string_lossy()
+                        name.c_str(),
+                        ic.name.c_str()
                     ),
                     decl,
                 );
@@ -437,14 +434,14 @@ impl Vm {
                     let msg = if decl.kind == php_ast::ClassKind::Enum {
                         format!(
                             "Enum {} cannot implement interface {}",
-                            name.to_string_lossy(),
-                            ic.name.to_string_lossy()
+                            name.c_str(),
+                            ic.name.c_str()
                         )
                     } else {
                         format!(
                             "Class {} cannot implement interface {}, extend Exception or Error instead",
-                            name.to_string_lossy(),
-                            ic.name.to_string_lossy()
+                            name.c_str(),
+                            ic.name.c_str()
                         )
                     };
                     self.link_error(msg, decl);
@@ -500,8 +497,8 @@ impl Vm {
                     "Error",
                     format!(
                         "{} cannot use {} - it is not a trait",
-                        name.to_string_lossy(),
-                        tc.name.to_string_lossy()
+                        name.c_str(),
+                        tc.name.c_str()
                     )
                     .as_bytes(),
                 );
@@ -527,8 +524,8 @@ impl Vm {
                 if let Some((since, message)) = deprecation_suffix(self, &tc.attrs, Some(&tc)) {
                     let mut msg = format!(
                         "Trait {} used by {} is deprecated",
-                        tc.name.to_string_lossy(),
-                        name.to_string_lossy()
+                        tc.name.c_str(),
+                        name.c_str()
                     );
                     if !since.is_empty() {
                         msg.push_str(&format!(" since {since}"));
@@ -628,7 +625,7 @@ impl Vm {
         {
             let trait_num = |vm: &mut Vm, n: &ZStr| -> Result<usize, ()> {
                 let Some(t) = vm.find_class(n) else {
-                    let msg = format!("Could not find trait {}", n.to_string_lossy());
+                    let msg = format!("Could not find trait {}", n.c_str());
                     vm.rule_error(msg, decl);
                     return Err(());
                 };
@@ -668,7 +665,7 @@ impl Vm {
                             let msg = format!(
                                 "A precedence rule was defined for {}::{} but this method does not exist",
                                 traits[ti].name.c_str(),
-                                method.to_string_lossy()
+                                method.c_str()
                             );
                             self.rule_error(msg, decl);
                             return None;
@@ -680,7 +677,7 @@ impl Vm {
                             if xi == ti {
                                 let msg = format!(
                                     "Inconsistent insteadof definition. The method {} is to be used from {}, but {} is also on the exclude list",
-                                    method.to_string_lossy(),
+                                    method.c_str(),
                                     traits[ti].name.c_str(),
                                     traits[ti].name.c_str()
                                 );
@@ -690,7 +687,7 @@ impl Vm {
                             if exclude_tables[xi].iter().any(|m| *m == lc) {
                                 let msg = format!(
                                     "Failed to evaluate a trait precedence ({}). Method of trait {} was defined to be excluded multiple times",
-                                    method.to_string_lossy(),
+                                    method.c_str(),
                                     traits[xi].name.c_str()
                                 );
                                 self.rule_error(msg, decl);
@@ -716,7 +713,7 @@ impl Vm {
                                 let msg = format!(
                                     "An alias was defined for {}::{} but this method does not exist",
                                     traits[ti].name.c_str(),
-                                    method.to_string_lossy()
+                                    method.c_str()
                                 );
                                 self.rule_error(msg, decl);
                                 return None;
@@ -732,13 +729,13 @@ impl Vm {
                                 let (a, b) = (found[0], found[1]);
                                 let msg = format!(
                                     "An alias was defined for method {}(), which exists in both {} and {}. Use {}::{} or {}::{} to resolve the ambiguity",
-                                    method.to_string_lossy(),
+                                    method.c_str(),
                                     a.name.c_str(),
                                     b.name.c_str(),
                                     a.name.c_str(),
-                                    method.to_string_lossy(),
+                                    method.c_str(),
                                     b.name.c_str(),
-                                    method.to_string_lossy()
+                                    method.c_str()
                                 );
                                 self.rule_error(msg, decl);
                                 return None;
@@ -747,12 +744,12 @@ impl Vm {
                                 let msg = match alias {
                                     Some(al) => format!(
                                         "An alias ({}) was defined for method {}(), but this method does not exist",
-                                        al.to_string_lossy(),
-                                        method.to_string_lossy()
+                                        al.c_str(),
+                                        method.c_str()
                                     ),
                                     None => format!(
                                         "The modifiers of the trait method {}() are changed, but this method does not exist. Error",
-                                        method.to_string_lossy()
+                                        method.c_str()
                                     ),
                                 };
                                 self.rule_error(msg, decl);
@@ -821,10 +818,10 @@ impl Vm {
                         let first = prop_origins.get(pn).copied().unwrap_or(id);
                         let msg = format!(
                             "{} and {} define the same hooked property (${}) in the composition of {}. Conflict resolution between hooked properties is currently not supported. Class was composed",
-                            class_by_id(first).name.to_string_lossy(),
-                            t.name.to_string_lossy(),
-                            pn.to_string_lossy(),
-                            name.to_string_lossy()
+                            class_by_id(first).name.c_str(),
+                            t.name.c_str(),
+                            pn.c_str(),
+                            name.c_str()
                         );
                         self.link_error(msg, decl);
                         return None;
@@ -884,9 +881,9 @@ impl Vm {
                         self.link_error(
                             format!(
                                 "Readonly class {} cannot use trait with a non-readonly property {}::${}",
-                                name.to_string_lossy(),
-                                t.name.to_string_lossy(),
-                                pn.to_string_lossy()
+                                name.c_str(),
+                                t.name.c_str(),
+                                pn.c_str()
                             ),
                             decl,
                         );
@@ -938,10 +935,10 @@ impl Vm {
                     let first = prop_origins.get(pn).copied().unwrap_or(id);
                     let msg = format!(
                         "{} and {} define the same property (${}) in the composition of {}. However, the definition differs and is considered incompatible. Class was composed",
-                        class_by_id(first).name.to_string_lossy(),
-                        t.name.to_string_lossy(),
-                        pn.to_string_lossy(),
-                        name.to_string_lossy()
+                        class_by_id(first).name.c_str(),
+                        t.name.c_str(),
+                        pn.c_str(),
+                        name.c_str()
                     );
                     self.link_error(msg, decl);
                     return None;
@@ -968,11 +965,11 @@ impl Vm {
                                 } else {
                                     "non static "
                                 },
-                                class_by_id(pi.ce).name.to_string_lossy(),
-                                pd.name.to_string_lossy(),
+                                class_by_id(pi.ce).name.c_str(),
+                                pd.name.c_str(),
                                 if is_static { "static " } else { "non static " },
-                                name.to_string_lossy(),
-                                pd.name.to_string_lossy()
+                                name.c_str(),
+                                pd.name.c_str()
                             ),
                             decl,
                         );
@@ -982,8 +979,8 @@ impl Vm {
                         self.link_error(
                             format!(
                                 "Cannot override final property {}::${}",
-                                class_by_id(pi.ce).name.to_string_lossy(),
-                                pd.name.to_string_lossy()
+                                class_by_id(pi.ce).name.c_str(),
+                                pd.name.c_str()
                             ),
                             decl,
                         );
@@ -1000,15 +997,15 @@ impl Vm {
                                 } else {
                                     "non-readonly"
                                 },
-                                class_by_id(pi.ce).name.to_string_lossy(),
-                                pd.name.to_string_lossy(),
+                                class_by_id(pi.ce).name.c_str(),
+                                pd.name.c_str(),
                                 if flags & acc::READONLY != 0 {
                                     "readonly"
                                 } else {
                                     "non-readonly"
                                 },
-                                name.to_string_lossy(),
-                                pd.name.to_string_lossy()
+                                name.c_str(),
+                                pd.name.c_str()
                             ),
                             decl,
                         );
@@ -1018,10 +1015,10 @@ impl Vm {
                         self.link_error(
                             format!(
                                 "Access level to {}::${} must be {} (as in class {}){}",
-                                name.to_string_lossy(),
-                                pd.name.to_string_lossy(),
+                                name.c_str(),
+                                pd.name.c_str(),
                                 super::objects::visibility_str(pi.flags),
-                                class_by_id(pi.ce).name.to_string_lossy(),
+                                class_by_id(pi.ce).name.c_str(),
                                 if pi.flags & acc::PUBLIC != 0 {
                                     ""
                                 } else {
@@ -1076,8 +1073,8 @@ impl Vm {
                     self.link_error(
                         format!(
                             "Cannot specify default value for virtual hooked property {}::${}",
-                            name.to_string_lossy(),
-                            pd.name.to_string_lossy()
+                            name.c_str(),
+                            pd.name.c_str()
                         ),
                         decl,
                     );
@@ -1135,7 +1132,7 @@ impl Vm {
                                     crate::class::class_by_id(ph.scope.unwrap_or(pi.ce))
                                         .name
                                         .to_string_lossy(),
-                                    ph.name.to_string_lossy()
+                                    ph.name.c_str()
                                 ),
                                 decl,
                             );
@@ -1208,9 +1205,9 @@ impl Vm {
                             E::COMPILE_ERROR,
                             &format!(
                                 "Type of parameter ${} of hook {}::${}::set must be compatible with property type",
-                                param_name.to_string_lossy(),
-                                name.to_string_lossy(),
-                                pd.name.to_string_lossy()
+                                param_name.c_str(),
+                                name.c_str(),
+                                pd.name.c_str()
                             ),
                             decl.filename.clone(),
                             if early { sh.line_start } else { decl.line_start },
@@ -1228,8 +1225,8 @@ impl Vm {
                 self.link_error(
                     format!(
                         "Get hook of backed property {}::{} with set hook may not return by reference",
-                        name.to_string_lossy(),
-                        pd.name.to_string_lossy()
+                        name.c_str(),
+                        pd.name.c_str()
                     ),
                     decl,
                 );
@@ -1287,8 +1284,8 @@ impl Vm {
                         super::E::COMPILE_ERROR,
                         &format!(
                             "{}::{}() has #[\\Override] attribute, but no matching parent method exists",
-                            name.to_string_lossy(),
-                            h.name.to_string_lossy()
+                            name.c_str(),
+                            h.name.c_str()
                         ),
                         decl.filename.clone(),
                         h.line_start,
@@ -1310,10 +1307,10 @@ impl Vm {
                     self.link_error(
                         format!(
                             "{}::{} cannot override final constant {}::{}",
-                            name.to_string_lossy(),
-                            c.name.to_string_lossy(),
-                            class_by_id(pc.ce).name.to_string_lossy(),
-                            c.name.to_string_lossy()
+                            name.c_str(),
+                            c.name.c_str(),
+                            class_by_id(pc.ce).name.c_str(),
+                            c.name.c_str()
                         ),
                         decl,
                     );
@@ -1323,11 +1320,11 @@ impl Vm {
                     self.link_error(
                         format!(
                             "Access level to {}::{} must be {} (as in {} {}){}",
-                            name.to_string_lossy(),
-                            c.name.to_string_lossy(),
+                            name.c_str(),
+                            c.name.c_str(),
                             super::objects::visibility_str(pc.flags),
                             kind_name(&class_by_id(pc.ce)),
-                            class_by_id(pc.ce).name.to_string_lossy(),
+                            class_by_id(pc.ce).name.c_str(),
                             if pc.flags & acc::PUBLIC != 0 {
                                 ""
                             } else {
@@ -1352,10 +1349,10 @@ impl Vm {
                         self.link_error(
                             format!(
                                 "Type of {}::{} must be compatible with {}::{} of type {}",
-                                name.to_string_lossy(),
-                                c.name.to_string_lossy(),
-                                class_by_id(pc.ce).name.to_string_lossy(),
-                                c.name.to_string_lossy(),
+                                name.c_str(),
+                                c.name.c_str(),
+                                class_by_id(pc.ce).name.c_str(),
+                                c.name.c_str(),
                                 parent_ty.to_string_plain()
                             ),
                             decl,
@@ -1422,11 +1419,11 @@ impl Vm {
                         self.link_error(
                             format!(
                                 "Cannot use trait {}, because {}::{} conflicts with enum case {}::{}",
-                                t.name.to_string_lossy(),
-                                t.name.to_string_lossy(),
-                                cn.to_string_lossy(),
-                                name.to_string_lossy(),
-                                cn.to_string_lossy()
+                                t.name.c_str(),
+                                t.name.c_str(),
+                                cn.c_str(),
+                                name.c_str(),
+                                cn.c_str()
                             ),
                             decl,
                         );
@@ -1441,10 +1438,10 @@ impl Vm {
                     {
                         let msg = format!(
                             "{}::{} cannot override final constant {}::{}",
-                            name.to_string_lossy(),
-                            cn.to_string_lossy(),
-                            class_by_id(existing.origin).name.to_string_lossy(),
-                            cn.to_string_lossy()
+                            name.c_str(),
+                            cn.c_str(),
+                            class_by_id(existing.origin).name.c_str(),
+                            cn.c_str()
                         );
                         self.link_error(msg, decl);
                         return None;
@@ -1471,10 +1468,10 @@ impl Vm {
                     if !compatible {
                         let msg = format!(
                             "{} and {} define the same constant ({}) in the composition of {}. However, the definition differs and is considered incompatible. Class was composed",
-                            class_by_id(existing.origin).name.to_string_lossy(),
-                            t.name.to_string_lossy(),
-                            cn.to_string_lossy(),
-                            name.to_string_lossy()
+                            class_by_id(existing.origin).name.c_str(),
+                            t.name.c_str(),
+                            cn.c_str(),
+                            name.c_str()
                         );
                         self.link_error(msg, decl);
                         return None;
@@ -1649,10 +1646,10 @@ impl Vm {
                             self.link_error(
                                 format!(
                                     "{}::{} cannot override final constant {}::{}",
-                                    name.to_string_lossy(),
-                                    cn.to_string_lossy(),
-                                    class_by_id(c.ce).name.to_string_lossy(),
-                                    cn.to_string_lossy()
+                                    name.c_str(),
+                                    cn.c_str(),
+                                    class_by_id(c.ce).name.c_str(),
+                                    cn.c_str()
                                 ),
                                 decl,
                             );
@@ -1670,11 +1667,11 @@ impl Vm {
                                         php_ast::ClassKind::Trait => "Trait",
                                         php_ast::ClassKind::Class => "Class",
                                     },
-                                    name.to_string_lossy(),
-                                    class_by_id(existing.ce).name.to_string_lossy(),
-                                    cn.to_string_lossy(),
-                                    class_by_id(c.ce).name.to_string_lossy(),
-                                    cn.to_string_lossy()
+                                    name.c_str(),
+                                    class_by_id(existing.ce).name.c_str(),
+                                    cn.c_str(),
+                                    class_by_id(c.ce).name.c_str(),
+                                    cn.c_str()
                                 ),
                                 decl,
                             );
@@ -1686,11 +1683,11 @@ impl Vm {
                             self.link_error(
                                 format!(
                                     "Access level to {}::{} must be {} (as in {} {}){}",
-                                    name.to_string_lossy(),
-                                    cn.to_string_lossy(),
+                                    name.c_str(),
+                                    cn.c_str(),
                                     super::objects::visibility_str(c.flags),
                                     kind_name(&class_by_id(c.ce)),
-                                    class_by_id(c.ce).name.to_string_lossy(),
+                                    class_by_id(c.ce).name.c_str(),
                                     if c.flags & acc::PUBLIC != 0 {
                                         ""
                                     } else {
@@ -1717,10 +1714,10 @@ impl Vm {
                                 self.link_error(
                                     format!(
                                         "Type of {}::{} must be compatible with {}::{} of type {}",
-                                        name.to_string_lossy(),
-                                        cn.to_string_lossy(),
-                                        class_by_id(c.ce).name.to_string_lossy(),
-                                        cn.to_string_lossy(),
+                                        name.c_str(),
+                                        cn.c_str(),
+                                        class_by_id(c.ce).name.c_str(),
+                                        cn.c_str(),
                                         parent_ty.to_string_plain()
                                     ),
                                     decl,
@@ -1781,8 +1778,8 @@ impl Vm {
                             self.link_error(
                                 format!(
                                     "Cannot override final property {}::${}",
-                                    class_by_id(pi.ce).name.to_string_lossy(),
-                                    pi.name.to_string_lossy()
+                                    class_by_id(pi.ce).name.c_str(),
+                                    pi.name.c_str()
                                 ),
                                 decl,
                             );
@@ -1797,15 +1794,15 @@ impl Vm {
                                     } else {
                                         "non static "
                                     },
-                                    class_by_id(pi.ce).name.to_string_lossy(),
-                                    pi.name.to_string_lossy(),
+                                    class_by_id(pi.ce).name.c_str(),
+                                    pi.name.c_str(),
                                     if child.is_static() {
                                         "static "
                                     } else {
                                         "non static "
                                     },
-                                    name.to_string_lossy(),
-                                    pi.name.to_string_lossy()
+                                    name.c_str(),
+                                    pi.name.c_str()
                                 ),
                                 decl,
                             );
@@ -1841,7 +1838,7 @@ impl Vm {
                                                 class_by_id(ph.scope.unwrap_or(pi.ce))
                                                     .name
                                                     .to_string_lossy(),
-                                                ph.name.to_string_lossy()
+                                                ph.name.c_str()
                                             ),
                                             decl,
                                         );
@@ -1990,7 +1987,7 @@ impl Vm {
             self.link_error(
                 format!(
                     "Enum {} must implement {n} abstract method{} ({})",
-                    name.to_string_lossy(),
+                    name.c_str(),
                     if n == 1 { "" } else { "s" },
                     abstract_methods.join(", ")
                 ),
@@ -2017,7 +2014,7 @@ impl Vm {
                     php_ast::ClassKind::Trait => "Trait",
                     _ => "Class",
                 },
-                name.to_string_lossy()
+                name.c_str()
             );
             self.error_at(E::CORE_ERROR, &msg, ZStr::from("Unknown"), 0);
             return None;
@@ -2163,7 +2160,7 @@ impl Vm {
                 super::E::DEPRECATED,
                 &format!(
                     "{} implements the Serializable interface, which is deprecated. Implement __serialize() and __unserialize() instead (or in addition, if support for old PHP versions is necessary)",
-                    ce.name.to_string_lossy()
+                    ce.name.c_str()
                 ),
                 decl.filename.clone(),
                 decl.line_start,
@@ -2178,7 +2175,7 @@ impl Vm {
 
     /// `zend_verify_enum`: properties, forbidden magic methods, Serializable.
     fn verify_enum(&mut self, ce: &Rc<ClassEntry>, decl: &ClassDecl) -> bool {
-        let cn = ce.name.to_string_lossy();
+        let cn = ce.name.c_str();
         for (pn, pi) in &ce.props {
             if pn.as_bytes() == b"name" {
                 continue;
@@ -2213,7 +2210,7 @@ impl Vm {
                 // only reject methods that are present after trait composition;
                 // compile already rejected those declared on the enum itself,
                 // so anything still here came via a trait (or slipped through)
-                let shown = f.name.to_string_lossy();
+                let shown = f.name.c_str();
                 self.link_error(
                     format!("Enum {cn} cannot include magic method {shown}"),
                     decl,
@@ -2279,7 +2276,7 @@ impl Vm {
                     E::COMPILE_ERROR,
                     &format!(
                         "{cname}::{}() has #[\\Override] attribute, but no matching parent method exists",
-                        f.name.to_string_lossy()
+                        f.name.c_str()
                     ),
                     file,
                     f.line_start,
@@ -2306,7 +2303,7 @@ impl Vm {
                 self.link_error(
                     format!(
                         "{cname}::${} has #[\\Override] attribute, but no matching parent property exists",
-                        pn.to_string_lossy()
+                        pn.c_str()
                     ),
                     decl,
                 );
@@ -2323,7 +2320,7 @@ impl Vm {
                         E::COMPILE_ERROR,
                         &format!(
                             "{cname}::{}() has #[\\Override] attribute, but no matching parent method exists",
-                            h.name.to_string_lossy()
+                            h.name.c_str()
                         ),
                         file,
                         h.line_start,
@@ -2354,10 +2351,7 @@ impl Vm {
             } = r
             {
                 let Some(t) = self.find_class(trait_name) else {
-                    self.link_error(
-                        format!("Could not find trait {}", trait_name.to_string_lossy()),
-                        decl,
-                    );
+                    self.link_error(format!("Could not find trait {}", trait_name.c_str()), decl);
                     return None;
                 };
                 if !t.is_trait() {
@@ -2380,10 +2374,7 @@ impl Vm {
                 }
                 for io in instead_of {
                     let Some(x) = self.find_class(io) else {
-                        self.link_error(
-                            format!("Could not find trait {}", io.to_string_lossy()),
-                            decl,
-                        );
+                        self.link_error(format!("Could not find trait {}", io.c_str()), decl);
                         return None;
                     };
                     if !traits.iter().any(|y| y.id == x.id) {
@@ -2474,11 +2465,11 @@ impl Vm {
                                         format!(
                                             "Trait method {}::{} has not been applied as {}::{}, because of collision with {}::{}",
                                             t.name.c_str(),
-                                            f.name.to_string_lossy(),
+                                            f.name.c_str(),
                                             decl.name.c_str(),
-                                            al.to_string_lossy(),
+                                            al.c_str(),
                                             et,
-                                            al.to_string_lossy()
+                                            al.c_str()
                                         ),
                                         decl,
                                     );
@@ -2554,11 +2545,11 @@ impl Vm {
                             format!(
                                 "Trait method {}::{} has not been applied as {}::{}, because of collision with {}::{}",
                                 t.name.c_str(),
-                                f.name.to_string_lossy(),
+                                f.name.c_str(),
                                 decl.name.c_str(),
-                                f.name.to_string_lossy(),
+                                f.name.c_str(),
                                 et,
-                                f.name.to_string_lossy()
+                                f.name.c_str()
                             ),
                             decl,
                         );
@@ -2587,18 +2578,15 @@ impl Vm {
                         self.link_error(
                             format!(
                                 "An alias was defined for {}::{} but this method does not exist",
-                                t.name.to_string_lossy(),
-                                method.to_string_lossy()
+                                t.name.c_str(),
+                                method.c_str()
                             ),
                             decl,
                         );
                         return None;
                     }
                 } else if self.find_class(tn).is_none() {
-                    self.link_error(
-                        format!("Could not find trait {}", tn.to_string_lossy()),
-                        decl,
-                    );
+                    self.link_error(format!("Could not find trait {}", tn.c_str()), decl);
                     return None;
                 }
             }
@@ -2624,9 +2612,9 @@ impl Vm {
                 self.link_error(
                     format!(
                         "Type of {}::${} must be omitted to match the parent definition in class {}",
-                        child_class.to_string_lossy(),
-                        prop.to_string_lossy(),
-                        parent_ce.name.to_string_lossy()
+                        child_class.c_str(),
+                        prop.c_str(),
+                        parent_ce.name.c_str()
                     ),
                     decl,
                 );
@@ -2685,11 +2673,11 @@ impl Vm {
             self.link_error(
                 format!(
                     "Type of {}::${} must be {}{} (as in class {})",
-                    child_class.to_string_lossy(),
-                    prop.to_string_lossy(),
+                    child_class.c_str(),
+                    prop.c_str(),
                     prefix,
                     pt,
-                    parent_ce.name.to_string_lossy()
+                    parent_ce.name.c_str()
                 ),
                 decl,
             );
@@ -2745,11 +2733,11 @@ impl Vm {
             self.link_error(
                 format!(
                     "Set type of {}::${} must be supertype of {} (as in {} {})",
-                    child_class.to_string_lossy(),
-                    prop.to_string_lossy(),
+                    child_class.c_str(),
+                    prop.c_str(),
                     ts,
                     kind_name(&parent_ce),
-                    parent_ce.name.to_string_lossy()
+                    parent_ce.name.c_str()
                 ),
                 decl,
             );
@@ -2792,18 +2780,17 @@ impl Vm {
                 if ce.name.contains(&0) {
                     ce.name.c_str()
                 } else {
-                    ce.name.to_string_lossy()
+                    ce.name.c_str()
                 }
             })
         };
         // `ZEND_FN_SCOPE_NAME` reads the function's own scope, which for a
         // trait method is still the trait here
         let parent_method = match scope_name(parent.scope.or(parent_scope)) {
-            Some(s) => format!("{}::{}", s, child.name.to_string_lossy()),
-            None => child.name.to_string_lossy(),
+            Some(s) => format!("{}::{}", s, child.name.c_str()),
+            None => child.name.c_str(),
         };
-        let child_class =
-            scope_name(child.scope.or(child_scope)).unwrap_or_else(|| cname.to_string_lossy());
+        let child_class = scope_name(child.scope.or(child_scope)).unwrap_or_else(|| cname.c_str());
         if parent.flags & acc::FINAL != 0 && child.scope != parent.scope {
             let msg = format!("Cannot override final method {}()", parent_method);
             self.func_error(msg, child, decl);
@@ -2867,7 +2854,7 @@ impl Vm {
                         super::errors::func_display_name(child),
                         super::objects::visibility_str(vis.0),
                         vis.1
-                            .map(|s| class_by_id(s).name.to_string_lossy())
+                            .map(|s| class_by_id(s).name.c_str())
                             .unwrap_or_default(),
                         if vis.0 & acc::PUBLIC != 0 {
                             ""
@@ -3037,7 +3024,7 @@ impl Vm {
                                             "Cannot assign {} to property {}::${} of type {}",
                                             bad.value_name(),
                                             scope.name.c_str(),
-                                            info.name.to_string_lossy(),
+                                            info.name.c_str(),
                                             t.to_string_plain()
                                         ));
                                         return;
@@ -3310,8 +3297,8 @@ impl Vm {
                     self.type_error(format!(
                         "Cannot assign {} to class constant {}::{} of type {}",
                         bad.value_name(),
-                        owner.name.to_string_lossy(),
-                        c.name.to_string_lossy(),
+                        owner.name.c_str(),
+                        c.name.c_str(),
                         t.to_string_plain()
                     ));
                     return None;
@@ -3365,7 +3352,7 @@ impl Vm {
                 self.exception_uncaught_error(&format!(
                     "During inheritance of {}, while autoloading {}",
                     ce.name.c_str(),
-                    name.to_string_lossy()
+                    name.c_str()
                 ));
                 return false;
             }
@@ -3428,9 +3415,9 @@ impl Vm {
                             E::COMPILE_ERROR,
                             &format!(
                                 "Type of parameter ${} of hook {}::${}::set must be compatible with property type",
-                                param_name.to_string_lossy(),
-                                class_name.to_string_lossy(),
-                                prop.to_string_lossy()
+                                param_name.c_str(),
+                                class_name.c_str(),
+                                prop.c_str()
                             ),
                             ce.filename.clone().unwrap_or_default(),
                             ce.line_start,
@@ -3478,7 +3465,7 @@ impl Vm {
         }
         self.exception_uncaught_error(&format!(
             "During inheritance of {} with variance dependencies",
-            name.to_string_lossy()
+            name.c_str()
         ));
     }
 
@@ -3517,7 +3504,7 @@ impl Vm {
             let missing = self
                 .delayed_autoloads
                 .first()
-                .map(|n| n.to_string_lossy())
+                .map(|n| n.c_str())
                 .unwrap_or_default();
             let msg = if missing.is_empty() {
                 format!("Declaration of {child_proto} must be compatible with {parent_proto}")
@@ -3605,10 +3592,10 @@ fn set_visibility_error(
     };
     Some(format!(
         "Set access level of {}::${} must be {} (as in class {}){}",
-        cname.to_string_lossy(),
-        pname.to_string_lossy(),
+        cname.c_str(),
+        pname.c_str(),
         pv,
-        class_by_id(parent.ce).name.to_string_lossy(),
+        class_by_id(parent.ce).name.c_str(),
         if parent.flags & acc::PPP_SET_MASK != 0 {
             " or weaker"
         } else {
@@ -3714,6 +3701,7 @@ pub(crate) fn deprecation_suffix(
     let o = crate::builtins::reflection::deprecated_object(vm, a, scope)?;
     let read = |name: &[u8]| match o.ce().props.get(name) {
         Some(p) => match o.props.borrow().get(p.slot as usize) {
+            // an attribute message is printed whole, NUL bytes included
             Some(Zval::Str(s)) => s.to_string_lossy(),
             _ => String::new(),
         },
