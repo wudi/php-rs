@@ -184,6 +184,17 @@ reports those as `stale`, not `failed`. Known cases:
   `ext/spl/tests/DirectoryIterator_getInode_basic.phpt` compares inodes of
   separately created fixtures, and `SplObjectStorage/gh14639.phpt` quotes the
   allocation that tripped the limit (the `oom_*` family).
+- `tests/basic/timeout_variation_7.phpt` — the fatal names the opline that was
+  running when the alarm fired (`zend_get_executed_lineno`), which differs by
+  one opcode between the two engines. `timeout_variation_0` covers the
+  while-loop form that does agree.
+- `ext/session/tests/{session_create_id_basic,session_basic2,bug36459}.phpt`
+  and the rest of the session id family compare `session_create_id()` output,
+  which is random. `ext/session/tests/gh12504.phpt` needs a fatal raised from
+  an autoloader during `session_start()`, and the class link error it raises
+  has to be deferred to the statement that declares the class: php-rs reports
+  it while compiling the file, before the earlier `echo` runs, so the session
+  warning that follows never appears.
 
 Check a suspicious failure with the harness itself (`-v` prints the first
 differing line of reference vs php-rs output):
