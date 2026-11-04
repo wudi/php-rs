@@ -1290,6 +1290,14 @@ fn get_declared_interfaces(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             .iter()
             .filter_map(|n| vm.classes.get(n).map(|c| (n, c)))
             .filter(|(_, c)| c.is_interface())
+            // Zend walks EG(class_table), where each interface appears once;
+            // ours is also listed in INTERFACES above, and a builtin interface
+            // enters class_order when a class first needs it
+            .filter(|(n, _)| {
+                !crate::builtins::class_registry::INTERFACES
+                    .iter()
+                    .any(|i| i.as_bytes().eq_ignore_ascii_case(n.as_bytes()))
+            })
             .map(|(n, c)| declared_name(n, c)),
     );
     Zval::arr(ZArray::from_list(names))
