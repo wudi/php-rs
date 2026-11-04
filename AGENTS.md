@@ -182,13 +182,8 @@ reports those as `stale`, not `failed`. Known cases:
   it; `--EXPECTF--` accepts `int(%d)`, and the two runs stop at different
   points. `ext/spl/tests/bug65328.phpt` prints `uniqid()` values.
   `ext/spl/tests/DirectoryIterator_getInode_basic.phpt` compares inodes of
-  separately created fixtures.
-- `ext/spl/tests/ArrayObject/gh15833_{1,2}.phpt` — a real gap, not a flake:
-  `spl_array_get_hash_table_ptr` runs `zend_lazy_object_init()` on an object
-  backing store, so an uninitialized lazy proxy is realized on the first
-  element access. Our `spl_array::store()` walks the store without a `Vm`, so
-  it cannot initialize. Fixing it means threading `&mut Vm` through `store()`
-  and its `iter_entries`/`entry_at` callers.
+  separately created fixtures, and `SplObjectStorage/gh14639.phpt` quotes the
+  allocation that tripped the limit (the `oom_*` family).
 
 Check a suspicious failure with the harness itself (`-v` prints the first
 differing line of reference vs php-rs output):
