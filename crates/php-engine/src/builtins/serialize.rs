@@ -1572,7 +1572,9 @@ impl<'a> Parser<'a> {
         let cbv = Zval::Str(cb.clone());
         if vm.is_callable(&cbv, None) {
             let _ = vm.call_value(&cbv, vec![Zval::Str(ZStr::from_slice(name))]);
-        } else {
+        } else if vm.exception.is_none() {
+            // the error handler or autoloader may have thrown during resolution;
+            // let that pending exception win instead of chaining a second error
             vm.plain_error(format!(
                 "Invalid callback {}, function \"{}\" not found or invalid function name",
                 cb.to_string_lossy(),
