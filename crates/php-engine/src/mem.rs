@@ -254,6 +254,16 @@ pub fn demand(request: usize) -> bool {
     failed
 }
 
+/// `safe_emalloc` for a string payload: only a *huge* request (mapped outside
+/// the chunks) is checked up front with the request figure. A large run's own
+/// allocation reports the page run it needed, which is what Zend prints.
+pub fn demand_string(request: usize) -> bool {
+    if request <= MAX_LARGE {
+        return false;
+    }
+    demand(request)
+}
+
 /// Account a freed allocation of `n` bytes. Pages return to the newest chunk,
 /// so fragmentation across chunks is not modelled.
 pub fn note_free(n: usize) {

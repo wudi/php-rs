@@ -316,7 +316,10 @@ fn ob_get_status(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         a.set(Key::from("chunk_size"), Zval::Long(b.chunk_size as i64));
         // `handler->buffer.size`: the real capacity, grown in whole
         // PHP_OUTPUT_HANDLER_INITBUF_SIZE steps by `ob_append`
-        a.set(Key::from("buffer_size"), Zval::Long(b.data.capacity() as i64));
+        a.set(
+            Key::from("buffer_size"),
+            Zval::Long(b.data.capacity() as i64),
+        );
         a.set(Key::from("buffer_used"), Zval::Long(b.data.len() as i64));
         Zval::arr(a)
     };
