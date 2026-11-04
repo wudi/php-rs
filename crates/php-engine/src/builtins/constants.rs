@@ -9,7 +9,7 @@ use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
-pub const PHP_VERSION: &str = "8.5.11";
+pub const PHP_VERSION: &str = "8.5.12";
 
 /// `PHP_OS` / `PHP_OS_FAMILY` (uname -s, as PHP_OS is built from it).
 const OS_NAME: &str = if cfg!(target_os = "macos") {
@@ -52,8 +52,8 @@ pub fn register(vm: &mut Vm) {
     let ints: &[(&str, i64)] = &[
         ("PHP_MAJOR_VERSION", 8),
         ("PHP_MINOR_VERSION", 5),
-        ("PHP_RELEASE_VERSION", 11),
-        ("PHP_VERSION_ID", 80511),
+        ("PHP_RELEASE_VERSION", 12),
+        ("PHP_VERSION_ID", 80512),
         ("PHP_INT_MAX", i64::MAX),
         ("PHP_INT_MIN", i64::MIN),
         ("PHP_INT_SIZE", 8),
@@ -378,24 +378,24 @@ pub fn register(vm: &mut Vm) {
         // records the same --prefix/--localstatedir/--sysconfdir/--with-pear
         (
             "DEFAULT_INCLUDE_PATH",
-            ".:/opt/homebrew/Cellar/php/8.5.11/share/php/pear",
+            ".:/opt/homebrew/Cellar/php/8.5.12_1/share/php/pear",
         ),
         (
             "PEAR_INSTALL_DIR",
-            "/opt/homebrew/Cellar/php/8.5.11/share/php/pear",
+            "/opt/homebrew/Cellar/php/8.5.12_1/share/php/pear",
         ),
         (
             "PEAR_EXTENSION_DIR",
-            "/opt/homebrew/Cellar/php/8.5.11/lib/php/20250925",
+            "/opt/homebrew/Cellar/php/8.5.12_1/lib/php/20250925",
         ),
         (
             "PHP_EXTENSION_DIR",
-            "/opt/homebrew/Cellar/php/8.5.11/lib/php/20250925",
+            "/opt/homebrew/Cellar/php/8.5.12_1/lib/php/20250925",
         ),
-        ("PHP_PREFIX", "/opt/homebrew/Cellar/php/8.5.11"),
-        ("PHP_BINDIR", "/opt/homebrew/Cellar/php/8.5.11/bin"),
-        ("PHP_LIBDIR", "/opt/homebrew/Cellar/php/8.5.11/lib/php"),
-        ("PHP_DATADIR", "/opt/homebrew/Cellar/php/8.5.11/share/php"),
+        ("PHP_PREFIX", "/opt/homebrew/Cellar/php/8.5.12_1"),
+        ("PHP_BINDIR", "/opt/homebrew/Cellar/php/8.5.12_1/bin"),
+        ("PHP_LIBDIR", "/opt/homebrew/Cellar/php/8.5.12_1/lib/php"),
+        ("PHP_DATADIR", "/opt/homebrew/Cellar/php/8.5.12_1/share/php"),
         ("PHP_SYSCONFDIR", "/opt/homebrew/etc/php/8.5"),
         ("PHP_LOCALSTATEDIR", "/opt/homebrew/var"),
         ("PHP_CONFIG_FILE_PATH", "/opt/homebrew/etc/php/8.5"),
@@ -403,8 +403,8 @@ pub fn register(vm: &mut Vm) {
             "PHP_CONFIG_FILE_SCAN_DIR",
             "/opt/homebrew/etc/php/8.5/conf.d",
         ),
-        ("PHP_MANDIR", "/opt/homebrew/Cellar/php/8.5.11/share/man"),
-        ("PHP_BUILD_DATE", "Sep 22 2026 13:32:06"),
+        ("PHP_MANDIR", "/opt/homebrew/Cellar/php/8.5.12_1/share/man"),
+        ("PHP_BUILD_DATE", "Oct 19 2026 17:02:46"),
         // PCRE_* is live-queried from the linked pcre2 in pcre::register, which
         // runs after this table (constants are first-wins)
         ("ICONV_IMPL", "libiconv"),

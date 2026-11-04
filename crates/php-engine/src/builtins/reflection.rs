@@ -6051,7 +6051,7 @@ fn rex_info(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         "gettext" => format!("\n{m}\n\nGetText Support => enabled\n"),
         "ldap" => format!(
             "\n{m}\n\nLDAP Support => enabled\nTotal Links => {}/unlimited\n\
-             API Version => 3001\nVendor Name => OpenLDAP\nVendor Version => 20701\n\
+             API Version => 3001\nVendor Name => OpenLDAP\nVendor Version => 20702\n\
              SASL Support => Enabled\n\nDirective => Local Value => Master Value\n\
              ldap.max_links => Unlimited => Unlimited\n",
             vm.ext.ldap.num_links
@@ -6060,7 +6060,7 @@ fn rex_info(vm: &mut Vm, _: &mut [Zval]) -> Zval {
             let tz = String::from_utf8_lossy(&vm.ext.date_timezone).into_owned();
             let mut t = format!(
                 "\n{m}\n\ndate/time support => enabled\ntimelib version => 2022.17\n\
-                 \"Olson\" Timezone Database Version => 2026.3\nTimezone Database => internal\n\
+                 \"Olson\" Timezone Database Version => 2026.5\nTimezone Database => internal\n\
                  Default timezone => {tz}\n\nDirective => Local Value => Master Value\n"
             );
             for d in [

@@ -14,7 +14,7 @@
     ("enable_post_data_reading", "1"),
     ("error_log_mode", "0644"),
     ("expose_php", "1"),
-    ("extension_dir", "/opt/homebrew/Cellar/php/8.5.11/lib/php/20250925"),
+    ("extension_dir", "/opt/homebrew/Cellar/php/8.5.12_1/lib/php/20250925"),
     ("fastcgi.logging", "1"),
     ("fiber.stack_size", ""),
     ("file_uploads", "1"),

@@ -617,12 +617,12 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
     // DEFAULT_INCLUDE_PATH of the reference build (--with-pear)
     (
         "include_path",
-        ".:/opt/homebrew/Cellar/php/8.5.11/share/php/pear",
+        ".:/opt/homebrew/Cellar/php/8.5.12_1/share/php/pear",
     ),
     // the reference build's extension_dir (PHP_EXTENSION_DIR)
     (
         "extension_dir",
-        "/opt/homebrew/Cellar/php/8.5.11/lib/php/20250925",
+        "/opt/homebrew/Cellar/php/8.5.12_1/lib/php/20250925",
     ),
     ("enable_dl", "1"),
     ("date.timezone", "UTC"),
@@ -2423,7 +2423,7 @@ fn phpversion(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 fn zend_version(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    // ZEND_VERSION of the reference build (PHP 8.5.11)
+    // ZEND_VERSION of the reference build (PHP 8.5.12)
     Zval::from("4.5.11")
 }
 

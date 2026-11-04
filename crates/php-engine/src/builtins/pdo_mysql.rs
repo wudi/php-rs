@@ -24,7 +24,7 @@
 //!   `row_value`).
 //!
 //! Divergences that cannot be closed while linking libmysql are listed in
-//! AGENTS.md: `ATTR_CLIENT_VERSION` (`mysqlnd 8.5.11` vs `9.5.0`),
+//! AGENTS.md: `ATTR_CLIENT_VERSION` (`mysqlnd 8.5.12` vs `9.5.0`),
 //! the `_client_name` connection attribute (`mysqlnd` vs `libmysql`),
 //! `Pdo\Mysql::getWarningCount` is implemented, and persistent-connection
 //! caching is not.
@@ -1811,7 +1811,7 @@ impl PdoDriver for MysqlDriver {
     fn get_attribute(&self, _vm: &mut Vm, attr: i64) -> Option<Zval> {
         match attr {
             // divergence: mysqlnd reports "mysqlnd <php version>", libmysql
-            // its own version. The reference prints `mysqlnd 8.5.11`; see
+            // its own version. The reference prints `mysqlnd 8.5.12`; see
             // PROGRESS.md. Presenting mysqlnd's string here keeps every
             // `isPDOMySQLnd()` consumer (and ATTR_CLIENT_VERSION users) on the
             // reference's path (AGENTS.md).

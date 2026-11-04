@@ -9,7 +9,7 @@
 //! reproduced here on top of libmysql:
 //!
 //! * the identity strings (`mysqli_get_client_info()` returns
-//!   `"mysqlnd 8.5.11"`, `mysqli_get_client_version()` 80511), so the mysqlnd
+//!   `"mysqlnd 8.5.12"`, `mysqli_get_client_version()` 80512), so the mysqlnd
 //!   tests exercise real behaviour instead of self-skipping;
 //! * the text protocol is not re-typed unless `MYSQLI_OPT_INT_AND_FLOAT_NATIVE`
 //!   is set (mysqlnd's `php_mysqlnd_rowp_read_text_protocol` with
@@ -50,7 +50,7 @@ pub fn client_info() -> Vec<u8> {
 
 /// `MYSQLND_VERSION_ID` is `PHP_VERSION_ID`.
 pub fn client_version() -> i64 {
-    80511
+    80512
 }
 
 /// `MYSQLI_VERSION_ID` (ext/mysqli/php_mysqli_structs.h).

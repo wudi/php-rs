@@ -713,7 +713,7 @@ impl Vm {
             argv: Vec::new(),
             // PG(include_path)'s default is PHP_INCLUDE_PATH, the same value
             // ini_get("include_path") reports until a php.ini overrides it
-            include_path: ZStr::from(".:/opt/homebrew/Cellar/php/8.5.11/share/php/pear"),
+            include_path: ZStr::from(".:/opt/homebrew/Cellar/php/8.5.12_1/share/php/pear"),
             depth: 0,
             stack_limit: 0,
             assertions: 1,
