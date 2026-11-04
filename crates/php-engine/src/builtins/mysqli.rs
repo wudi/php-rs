@@ -166,6 +166,8 @@ pub struct Conn {
     pub multi_query: Cell<bool>,
     /// the charset libmysql connected with, for `mysqli_real_escape_string()`
     pub charset: RefCell<Vec<u8>>,
+    /// `MYSQLI_SET_CHARSET_NAME`, reapplied after `change_user()` like mysqlnd
+    pub charset_option: RefCell<Option<Vec<u8>>>,
     /// mysqlnd's `host_info` uses the hostname as given (`host:port` kept);
     /// libmysql reports only the resolved host, so the suffix is restored here
     pub host_info_override: RefCell<Option<Vec<u8>>>,
@@ -193,6 +195,7 @@ impl Conn {
             status: Cell::new(Status::Unknown),
             multi_query: Cell::new(false),
             charset: RefCell::new(b"utf8mb4".to_vec()),
+            charset_option: RefCell::new(None),
             host_info_override: RefCell::new(None),
             // mysqli leaves mysqlnd's `MYSQLND_OPT_INT_AND_FLOAT_NATIVE` off:
             // a text-protocol row is all strings unless the user sets it
@@ -677,7 +680,9 @@ fn row_array(
             }
         };
         if num {
-            out.set(Key::Int(i as i64), v.clone());
+            // `zend_hash_index_add`: a colliding assoc key must not replace
+            // the numeric slot (bug79084_collision).
+            out.lookup_or_insert(Key::Int(i as i64), v.clone());
         }
         if assoc {
             let name = bytes_n(f.name, f.name_length);
@@ -1670,12 +1675,17 @@ fn defaults(vm: &Vm) -> Defaults {
 /// the server ships is accepted; this is a plain membership test over the
 /// names the engines we can talk to actually expose.
 fn charset_known(name: &[u8]) -> bool {
+    // `mysqlnd_charsets` keeps the old name "utf8" for the 3-byte charset;
+    // "utf8mb3" is only libmysql's alias for it.
+    if name.eq_ignore_ascii_case(b"utf8mb3") {
+        return false;
+    }
     const KNOWN: &[&str] = &[
         "armscii8", "ascii", "big5", "binary", "cp1250", "cp1251", "cp1256", "cp1257", "cp850",
         "cp852", "cp866", "cp932", "dec8", "eucjpms", "euckr", "gb18030", "gb2312", "gbk",
         "geostd8", "greek", "hebrew", "hp8", "keybcs2", "koi8r", "koi8u", "latin1", "latin2",
         "latin5", "latin7", "macce", "macroman", "sjis", "swe7", "tis620", "ucs2", "ujis", "utf16",
-        "utf16le", "utf32", "utf8", "utf8mb3", "utf8mb4",
+        "utf16le", "utf32", "utf8", "utf8mb4",
     ];
     let lower = name.to_ascii_lowercase();
     KNOWN.iter().any(|k| k.as_bytes() == lower.as_slice())
@@ -1872,6 +1882,13 @@ fn do_connect(vm: &mut Vm, c: &Conn, a: &ConnArgs, is_real_connect: bool, in_cto
             )
         };
     }
+    // mysqlnd sends `charset_name` in the handshake; libmysql only applies
+    // its own option if it is set on this exact handle. `mysqli_options()`
+    // before the object has a handle is remembered in `charset_option`.
+    if let Some(cs) = c.charset_option.borrow().as_ref() {
+        let q = cstring(cs);
+        unsafe { ffi::mysql_options(h, 7, q.as_ptr() as *const c_void) };
+    }
     let li: c_uint = if local_infile_allowed(vm) { 1 } else { 0 };
     c.local_infile.set(li != 0);
     unsafe {
@@ -1972,7 +1989,11 @@ fn do_connect(vm: &mut Vm, c: &Conn, a: &ConnArgs, is_real_connect: bool, in_cto
     c.status.set(Status::Valid);
     c.clear_err();
     set_connect_error(0, None);
-    *c.charset.borrow_mut() = cstr_bytes(unsafe { ffi::mysql_character_set_name(h) });
+    *c.charset.borrow_mut() = c
+        .charset_option
+        .borrow()
+        .clone()
+        .unwrap_or_else(|| cstr_bytes(unsafe { ffi::mysql_character_set_name(h) }));
     c.multi_query.set(false);
     // `mysqlnd_conn_data::execute_init_commands`
     if let Some(cmd) = c.init_command.borrow().clone() {
@@ -2574,6 +2595,16 @@ fn mysqli_change_user(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         )
     };
     report_conn_error(vm, &c);
+    if rc == 0 {
+        // mysqlnd's COM_CHANGE_USER carries `charset_name` in the packet, so
+        // the client charset survives; libmysql resets it to the server's.
+        if let Some(cs) = c.charset_option.borrow().clone() {
+            let q = cstring(&cs);
+            if unsafe { ffi::mysql_set_character_set(c.h(), q.as_ptr()) } == 0 {
+                *c.charset.borrow_mut() = cs;
+            }
+        }
+    }
     bool_z(rc == 0)
 }
 
@@ -2867,7 +2898,7 @@ fn mysqli_character_set_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some((c, _)) = conn_read(vm, args) else {
         return Zval::Null;
     };
-    zstr(&cstr_bytes(unsafe { ffi::mysql_character_set_name(c.h()) }))
+    zstr(&c.charset.borrow())
 }
 
 fn mysqli_error_list(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -2989,13 +3020,26 @@ fn mysqli_set_charset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let name = vm.zval_to_bytes_silent(&arg(args, begin));
-    let cn = cstring(&name);
+    // mysqlnd's charset table has "utf8" (the 3-byte one) but no "utf8mb3"
+    if !charset_known(&name) {
+        c.err
+            .borrow_mut()
+            .set(2019, b"HY000", b"Invalid character set was provided");
+        report_conn_error(vm, &c);
+        return Zval::Bool(false);
+    }
+    let cn = cstring(if name.eq_ignore_ascii_case(b"utf8") {
+        b"utf8mb3".as_slice()
+    } else {
+        &name
+    });
     c.clear_err();
     if unsafe { ffi::mysql_set_character_set(c.h(), cn.as_ptr()) } != 0 {
         report_conn_error(vm, &c);
         return Zval::Bool(false);
     }
-    *c.charset.borrow_mut() = cstr_bytes(unsafe { ffi::mysql_character_set_name(c.h()) });
+    *c.charset.borrow_mut() = name.clone();
+    *c.charset_option.borrow_mut() = Some(name);
     Zval::Bool(true)
 }
 
@@ -3045,16 +3089,15 @@ fn mysqli_options(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             }
             match opt {
                 3 => *c.init_command.borrow_mut() = Some(s.clone()),
-                7 => *c.charset.borrow_mut() = s.clone(),
+                7 => {
+                    *c.charset.borrow_mut() = s.clone();
+                    *c.charset_option.borrow_mut() = Some(s.clone());
+                }
                 _ => {}
             }
             // the handle may not exist yet (`mysqli_init()` then options)
             let h = c.h();
             if h.is_null() {
-                // remember only; applied at connect time
-                if opt == 7 {
-                    c.charset.borrow_mut().clone_from(&s);
-                }
                 return Zval::Bool(true);
             }
             let cs = cstring(&s);
@@ -3176,11 +3219,11 @@ fn prepare_on(vm: &mut Vm, c: &Rc<Conn>, sql: &[u8]) -> Zval {
         let msg = cstr_bytes(unsafe { ffi::mysql_stmt_error(h) });
         let state = cstr_bytes(unsafe { ffi::mysql_stmt_sqlstate(h) });
         // `mysqli_prepare` saves the connection's error_info, closes the
-        // statement (which would clear the statement's own), and restores the
-        // connection's — so the connection's error info is unchanged
+        // statement (which would clear the statement's own), then restores it
+        // and reports through `MYSQLI_REPORT_MYSQL_ERROR`.
         unsafe { ffi::mysql_stmt_close(h) };
-        let _ = (code, state.clone(), msg.clone());
-        report_error(vm, &state, code as i64, &msg);
+        c.err.borrow_mut().set(code, &state, &msg);
+        report_conn_error(vm, c);
         return Zval::Bool(false);
     }
     let s = Rc::new(StmtState::new());
