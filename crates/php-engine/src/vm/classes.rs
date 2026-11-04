@@ -451,6 +451,31 @@ impl Vm {
                     return None;
                 }
             }
+            // `implement_date_interface_handler` (ext/date/php_date.c:1704):
+            // only DateTime/DateTimeImmutable descendants may implement it
+            if decl.kind == php_ast::ClassKind::Class
+                && ic.lcname.as_bytes() == b"datetimeinterface"
+                && decl.flags & cflags::INTERNAL == 0
+            {
+                let mut anc = parent.clone();
+                let mut is_date = false;
+                while let Some(a) = anc {
+                    if a.lcname.as_bytes() == b"datetime"
+                        || a.lcname.as_bytes() == b"datetimeimmutable"
+                    {
+                        is_date = true;
+                        break;
+                    }
+                    anc = a.parent.clone();
+                }
+                if !is_date {
+                    self.link_error(
+                        "DateTimeInterface can't be implemented by user classes".into(),
+                        decl,
+                    );
+                    return None;
+                }
+            }
             ifaces.push(ic);
         }
         // traits
@@ -849,7 +874,7 @@ impl Vm {
                     && cp.flags & (acc::PPP_MASK | acc::STATIC | acc::READONLY)
                         == pi.flags & (acc::PPP_MASK | acc::STATIC | acc::READONLY)
                     && cp.ty == pi.ty
-                    && default_matches(&cp.default, &pi.default)
+                    && default_matches(&cp.default, &pi.default.borrow())
                 {
                     // the same declaration arriving from two traits
                     continue;
@@ -872,7 +897,7 @@ impl Vm {
                             name: pn.clone(),
                             flags: pi.flags,
                             ty: pi.ty.clone(),
-                            default: pi.default.clone(),
+                            default: pi.default.borrow().clone(),
                             hooks: pi.hooks.clone(),
                             attrs: pi.attrs.clone(),
                             doc: pi.doc.clone(),
@@ -902,7 +927,7 @@ impl Vm {
                             Some(e) => self.eval_const_expr(e, Some(&scope), Some(&scope)),
                         }
                     };
-                    let a = eval(&pi.default, pi.default.is_some(), pi.ty.is_some());
+                    let a = eval(&pi.default.borrow(), pi.has_default, pi.ty.is_some());
                     let bv = eval(&cdefault, cdefault.is_some(), cty.is_some());
                     compatible = match (a, bv) {
                         (Some(a), Some(bv)) => super::ops::is_identical(self, &a, &bv),
@@ -1028,7 +1053,7 @@ impl Vm {
                 && pd.default.is_none()
                 && parent_info.as_ref().is_some_and(|p| {
                     p.flags & (acc::PRIVATE | acc::CHANGED) == 0
-                        && (p.default.is_some() || !p.is_virtual())
+                        && (p.has_default || !p.is_virtual())
                 })
             {
                 flags &= !acc::VIRTUAL;
@@ -1234,7 +1259,7 @@ impl Vm {
                 ty: pd.ty.clone(),
                 ce: id,
                 has_default: pd.default.is_some(),
-                default: pd.default.clone(),
+                default: RefCell::new(pd.default.clone()),
                 hooks,
                 attrs: pd.attrs.clone(),
                 doc: pd.doc.clone(),
@@ -2970,7 +2995,10 @@ impl Vm {
                     }
                 }
             }
-            let v = match &info.default {
+            // Zend consumes the compiled literal into the default table, so the
+            // property info keeps no second reference (`zend_compile_prop_decl`)
+            let mut taken = info.default.borrow_mut().take();
+            let v = match &taken {
                 None => {
                     // a backed untyped property defaults to null, even when
                     // hooked (`zend_verify_hooked_property`)
@@ -2997,6 +3025,7 @@ impl Vm {
                                 match self.verify_type(v, t, &ctx) {
                                     Ok(v) => v,
                                     Err(bad) => {
+                                        *info.default.borrow_mut() = taken.take();
                                         self.type_error(format!(
                                             "Cannot assign {} to property {}::${} of type {}",
                                             bad.value_name(),
@@ -3011,7 +3040,10 @@ impl Vm {
                                 v
                             }
                         }
-                        None => return,
+                        None => {
+                            *info.default.borrow_mut() = taken.take();
+                            return;
+                        }
                     }
                 }
             };
@@ -3043,7 +3075,7 @@ impl Vm {
             if !cell.borrow().is_undef() {
                 continue;
             }
-            let v = match &info.default {
+            let v = match &*info.default.borrow() {
                 None => {
                     if info.ty.is_none() {
                         Zval::Null

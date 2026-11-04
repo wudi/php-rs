@@ -107,22 +107,53 @@ impl Vm {
         // SAPI, otherwise the write is dropped and reported (main/output.c:946)
         if self.ob_running {
             if self.ob.last().is_some_and(|buf| buf.disabled) {
-                self.sapi_write(b);
+                // a disabled handler passes the write down to the next buffer
+                // (php_output_stack_apply_op), not straight to the SAPI
+                let above = self.ob.len() - 1;
+                self.output_write_below(above, b);
             } else {
                 self.ob_produced_output = true;
             }
             return;
         }
-        match self.ob.last_mut() {
-            Some(buf) => {
-                buf.data.extend_from_slice(b);
-                if buf.chunk_size > 0 && buf.data.len() >= buf.chunk_size {
-                    let lvl = self.ob.len() - 1;
+        match self.ob.last() {
+            Some(_) => {
+                let lvl = self.ob.len() - 1;
+                self.ob_append(lvl, b);
+                if self.ob[lvl].chunk_size > 0 && self.ob[lvl].data.len() >= self.ob[lvl].chunk_size
+                {
                     self.ob_write_down(lvl);
                 }
             }
             None => self.sapi_write(b),
         }
+    }
+
+    /// `php_output_handler_append`'s store step (main/output.c:882): the
+    /// buffer grows by whole `PHP_OUTPUT_HANDLER_INITBUF_SIZE` steps, so the
+    /// allocation `memory_limit` sees is neither this engine's Vec doubling
+    /// nor an exact fit (bug45392).
+    fn ob_append(&mut self, level: usize, b: &[u8]) {
+        fn initbuf(s: usize) -> usize {
+            const ALIGN: usize = 0x1000;
+            if s > 0 {
+                s.div_ceil(ALIGN) * ALIGN
+            } else {
+                0x4000
+            }
+        }
+        let buf = &mut self.ob[level];
+        let size = buf.data.capacity();
+        let used = buf.data.len();
+        debug_assert!(size >= used);
+        let free = size - used;
+        if free <= b.len() {
+            let grow = initbuf(buf.chunk_size).max(initbuf(b.len() - free));
+            // this is `safe_erealloc` of a raw buffer, not a zend_string
+            crate::mem::raw_next();
+            buf.data.reserve_exact(size + grow - used);
+        }
+        buf.data.extend_from_slice(b);
     }
 
     /// `sapi_send_headers`: the header callback runs before the flag is set,
@@ -234,9 +265,8 @@ impl Vm {
             return;
         };
         let level = level.min(self.ob.len() - 1);
-        let buf = &mut self.ob[level];
-        buf.data.extend_from_slice(b);
-        if buf.chunk_size > 0 && buf.data.len() >= buf.chunk_size {
+        self.ob_append(level, b);
+        if self.ob[level].chunk_size > 0 && self.ob[level].data.len() >= self.ob[level].chunk_size {
             self.ob_flush_level(level, OB_WRITE);
         }
     }
@@ -245,8 +275,8 @@ impl Vm {
     /// (`php_output_op`'s PHP_OUTPUT_HANDLER_WRITE pass, main/output.c:1118).
     fn ob_write_down(&mut self, level: usize) {
         let data = std::mem::take(&mut self.ob[level].data);
-        let out = self.ob_apply_handler(level, data, OB_WRITE);
-        self.output_write_below(level, &out);
+        let out = self.ob_apply_handler(level, &data, OB_WRITE);
+        self.output_write_below(level, out.as_deref().unwrap_or(&data));
     }
 
     /// `sapi_header_op` for the CLI: validate the line and keep the
@@ -329,6 +359,13 @@ impl Vm {
                 }
             } else if name.eq_ignore_ascii_case(b"WWW-Authenticate") {
                 self.response_code = 401;
+            } else if name.eq_ignore_ascii_case(b"Content-Length") {
+                // req #44164: the script cannot know the compressed size, so a
+                // runtime ini change disables zlib output compression
+                self.ext.output_compression_default = 0;
+                self.ext.output_compression = 0;
+                self.ini
+                    .insert(ZStr::from("zlib.output_compression"), ZStr::from("0"));
             }
         }
         if keep {
@@ -404,17 +441,21 @@ impl Vm {
     }
 
     /// Run a buffer's handler over `data` with mode flags.
-    fn ob_apply_handler(&mut self, level: usize, data: Vec<u8>, mode: i64) -> Vec<u8> {
+    /// Returns the handler's output, or `None` when the buffer passes through
+    /// unchanged (so the caller keeps its own copy instead of paying for one).
+    fn ob_apply_handler(&mut self, level: usize, data: &[u8], mode: i64) -> Option<Vec<u8>> {
         // "URL-Rewriter" is ob_start()'s name for the URL rewriter, which is
         // an internal handler (url_scanner_ex.re)
         if self.ob[level].name.as_bytes() == b"URL-Rewriter" {
             let is_session = self.ob[level].flags & 0x10000 != 0;
             let flush = mode & (OB_FINAL | OB_FLUSH) != 0;
-            return crate::builtins::url_scanner::handler(&data, flush, self, is_session);
+            return Some(crate::builtins::url_scanner::handler(
+                data, flush, self, is_session,
+            ));
         }
         // the internal iconv handler converts internal -> output encoding
         if self.ob[level].name.as_bytes() == b"ob_iconv_handler" {
-            return crate::builtins::iconv::ob_handler(self, &data);
+            return Some(crate::builtins::iconv::ob_handler(self, data));
         }
         // "zlib output compression" / the ob_gzhandler alias (zlib.c:294)
         if self.ob[level].name.as_bytes() == b"zlib output compression"
@@ -426,21 +467,21 @@ impl Vm {
                 self.ob[level].flags |= 0x100;
             }
             let name = self.ob[level].name.clone();
-            let mut out = crate::builtins::zlib_ob::stack_handler(self, level, &data, flags);
+            let mut out = crate::builtins::zlib_ob::stack_handler(self, level, data, flags);
             // an internal handler is a compat wrapper: PHP_OUTPUT_HANDLER_FAILURE
             // passes its buffer through, otherwise the emitted bytes replace it
             if self.ob[level].flags & 0x2000 != 0 {
                 self.ob[level].flags &= !0x2000;
-                out = data;
+                out = data.to_vec();
             }
             let _ = name;
-            return out;
+            return Some(out);
         }
         let Some(cb) = self.ob[level].callback.clone() else {
-            return data;
+            return None;
         };
         if self.ob[level].disabled {
-            return data;
+            return None;
         }
         let mut flags = mode;
         if self.ob[level].flags & 0x100 == 0 {
@@ -453,8 +494,19 @@ impl Vm {
         let was_running = std::mem::replace(&mut self.ob_running, true);
         let r = self.call_value(
             &cb,
-            vec![Zval::Str(ZStr::new(data.clone())), Zval::Long(flags)],
+            vec![Zval::Str(ZStr::new(data.to_vec())), Zval::Long(flags)],
         );
+        // only an exception from the handler itself takes the FAILURE path;
+        // one raised by the deprecation below still uses the handler's return
+        // value (main/output.c:986 keeps `retval`)
+        let threw = r.is_none();
+        if self.bailout {
+            // a fatal in the handler deactivates output (php_output_deactivate
+            // runs before the error): its input never reaches the SAPI
+            self.ob_running = was_running;
+            self.ob_produced_output = false;
+            return Some(Vec::new());
+        }
         // A handler that produced output is disabled before the deprecation is
         // raised, so the message itself passes straight through it
         // (main/output.c:982)
@@ -497,7 +549,7 @@ impl Vm {
         // buffer, plus whatever the exception handler echoed into it, becomes
         // the output. With no execute data (shutdown) that handler runs here,
         // inside zend_call_function's tail (GH-10695)
-        if self.exception.is_some() {
+        if threw {
             if let Some(b) = self.ob.get_mut(level) {
                 b.disabled = true;
             }
@@ -509,53 +561,58 @@ impl Vm {
                     // that is still active, then bails out: the buffer is
                     // dropped, report included (main.c:1987)
                     self.ob.clear();
-                    return Vec::new();
+                    return Some(Vec::new());
                 }
             }
-            let mut out = data;
+            let mut out = data.to_vec();
             if let Some(b) = self.ob.get_mut(level) {
                 out.extend_from_slice(&std::mem::take(&mut b.data));
             }
-            return out;
+            return Some(out);
         }
         match r {
-            Some(Zval::Bool(false)) => data,
-            Some(v) => self.zval_to_bytes_silent(&v),
-            None => Vec::new(),
+            Some(Zval::Bool(false)) => None,
+            Some(v) => Some(self.zval_to_bytes_silent(&v)),
+            None => Some(Vec::new()),
         }
     }
 
     pub fn ob_flush_level(&mut self, level: usize, mode: i64) {
         let data = std::mem::take(&mut self.ob[level].data);
-        let out = self.ob_apply_handler(level, data, mode);
-        self.output_write_below(level, &out);
+        let out = self.ob_apply_handler(level, &data, mode);
+        self.output_write_below(level, out.as_deref().unwrap_or(&data));
     }
 
     /// Discard a buffer after notifying its handler of a clean operation.
     pub fn ob_clean_level(&mut self, level: usize) {
         let data = std::mem::take(&mut self.ob[level].data);
-        self.ob_apply_handler(level, data, OB_CLEAN);
+        self.ob_apply_handler(level, &data, OB_CLEAN);
     }
 
     /// Pop the top buffer, optionally flushing its contents down.
     pub fn ob_end(&mut self, flush: bool) -> Option<Vec<u8>> {
         let level = self.ob.len().checked_sub(1)?;
         let data = std::mem::take(&mut self.ob[level].data);
-        let out = self.ob_apply_handler(
-            level,
-            data.clone(),
-            OB_FINAL | if flush { 0 } else { OB_CLEAN },
-        );
+        let out = self.ob_apply_handler(level, &data, OB_FINAL | if flush { 0 } else { OB_CLEAN });
         self.ob.pop();
         if flush {
-            self.output_write_below(level, &out);
+            self.output_write_below(level, out.as_deref().unwrap_or(&data));
         }
         Some(data)
     }
 
     pub fn ob_start(&mut self, callback: Option<Zval>, chunk_size: usize, flags: i64, name: ZStr) {
+        // php_output_handler_init allocates PHP_OUTPUT_HANDLER_INITBUF_SIZE
+        // (chunk_size) up front, which the memory_limit count includes
+        let init = if chunk_size > 0 {
+            chunk_size.div_ceil(0x1000) * 0x1000
+        } else {
+            0x4000
+        };
+        // `php_output_handler_init`: a raw `emalloc`, no zend_string header
+        crate::mem::raw_next();
         self.ob.push(ObBuffer {
-            data: Vec::new(),
+            data: Vec::with_capacity(init),
             callback,
             chunk_size,
             flags,
@@ -569,7 +626,7 @@ impl Vm {
     pub fn ob_end_all(&mut self) {
         while let Some(level) = self.ob.len().checked_sub(1) {
             let data = std::mem::take(&mut self.ob[level].data);
-            let out = self.ob_apply_handler(level, data, OB_FINAL);
+            let out = self.ob_apply_handler(level, &data, OB_FINAL);
             // an exception nobody consumed bailed out of
             // `php_output_stack_pop`, dropping every remaining buffer, the one
             // that holds the report included (main.c:1987)
@@ -578,7 +635,7 @@ impl Vm {
                 break;
             }
             self.ob.pop();
-            self.output_write_below(level, &out);
+            self.output_write_below(level, out.as_deref().unwrap_or(&data));
         }
         let _ = self.out.flush();
     }

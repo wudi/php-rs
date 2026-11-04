@@ -883,11 +883,22 @@ fn hash_context_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 .iter()
                 .take(st.len().saturating_sub(1))
                 .any(|(_, v)| matches!(v.deref(), Zval::Str(_)));
+            // php_hash_xxh32/64_unserialize reject a memsize past `mem`
+            // (CONTEXT_VALIDATION_FAILURE); the spec stores it at these slots
+            let memsize = match name {
+                "xxh32" => Some((10, 16)),
+                "xxh64" => Some((18, 32)),
+                _ => None,
+            }
+            .and_then(|(i, limit)| match st.get_int(i as i64).map(|v| v.deref()) {
+                Some(Zval::Long(m)) if m >= limit => Some(-2000),
+                _ => None,
+            });
             vm.throw_error(
                 "Exception",
                 format!(
                     "Incomplete or ill-formed serialization data (\"{name}\" code {})",
-                    if wrong { -1024 } else { -1 }
+                    memsize.unwrap_or(if wrong { -1024 } else { -1 })
                 ),
             );
             return Zval::Null;
@@ -930,7 +941,148 @@ pub static HASH_CONTEXT: BuiltinClass = BuiltinClass {
     ctor_error: None,
 };
 
+/// `mhash_to_hash` (hash.c:56): mhash algorithm id -> (MHASH name, hash name).
+/// Ids 4 and 26 have no algorithm.
+const MHASH_TO_HASH: [Option<(&str, &str)>; 42] = [
+    Some(("CRC32", "crc32")),
+    Some(("MD5", "md5")),
+    Some(("SHA1", "sha1")),
+    Some(("HAVAL256", "haval256,3")),
+    None,
+    Some(("RIPEMD160", "ripemd160")),
+    None,
+    Some(("TIGER", "tiger192,3")),
+    Some(("GOST", "gost")),
+    Some(("CRC32B", "crc32b")),
+    Some(("HAVAL224", "haval224,3")),
+    Some(("HAVAL192", "haval192,3")),
+    Some(("HAVAL160", "haval160,3")),
+    Some(("HAVAL128", "haval128,3")),
+    Some(("TIGER128", "tiger128,3")),
+    Some(("TIGER160", "tiger160,3")),
+    Some(("MD4", "md4")),
+    Some(("SHA256", "sha256")),
+    Some(("ADLER32", "adler32")),
+    Some(("SHA224", "sha224")),
+    Some(("SHA512", "sha512")),
+    Some(("SHA384", "sha384")),
+    Some(("WHIRLPOOL", "whirlpool")),
+    Some(("RIPEMD128", "ripemd128")),
+    Some(("RIPEMD256", "ripemd256")),
+    Some(("RIPEMD320", "ripemd320")),
+    None,
+    Some(("SNEFRU256", "snefru256")),
+    Some(("MD2", "md2")),
+    Some(("FNV132", "fnv132")),
+    Some(("FNV1A32", "fnv1a32")),
+    Some(("FNV164", "fnv164")),
+    Some(("FNV1A64", "fnv1a64")),
+    Some(("JOAAT", "joaat")),
+    Some(("CRC32C", "crc32c")),
+    Some(("MURMUR3A", "murmur3a")),
+    Some(("MURMUR3C", "murmur3c")),
+    Some(("MURMUR3F", "murmur3f")),
+    Some(("XXH32", "xxh32")),
+    Some(("XXH64", "xxh64")),
+    Some(("XXH3", "xxh3")),
+    Some(("XXH128", "xxh128")),
+];
+
+fn mhash_lookup(id: i64) -> Option<(&'static str, &'static str)> {
+    usize::try_from(id)
+        .ok()
+        .and_then(|i| MHASH_TO_HASH.get(i))
+        .copied()
+        .flatten()
+}
+
+fn mhash_algo(arg: &Zval) -> Option<(&'static str, &'static str)> {
+    match arg {
+        Zval::Long(i) => mhash_lookup(*i),
+        _ => None,
+    }
+}
+
+fn mhash(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some((_, algo)) = mhash_algo(&arg(args, 0)) else {
+        return Zval::Bool(false);
+    };
+    let data = s(vm, args, 1);
+    let d = match &arg(args, 2) {
+        Zval::Str(key) => {
+            let Some((_, _, block, crypto)) = algo_info(algo.as_bytes()) else {
+                return Zval::Bool(false);
+            };
+            if !crypto {
+                vm.arg_value_error(1, "must be a valid cryptographic hashing algorithm");
+                return Zval::Null;
+            }
+            hmac(algo, block, key.as_bytes(), &data)
+        }
+        _ => digest(algo, &data),
+    };
+    Zval::Str(ZStr::new(d))
+}
+
+fn mhash_get_hash_name(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    match mhash_algo(&arg(args, 0)) {
+        Some((name, _)) => Zval::from(name),
+        None => Zval::Bool(false),
+    }
+}
+
+fn mhash_count(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    Zval::Long(MHASH_TO_HASH.len() as i64 - 1)
+}
+
+fn mhash_get_block_size(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    // the C code reports `ops->digest_size`
+    match mhash_algo(&arg(args, 0)).and_then(|(_, a)| algo_info(a.as_bytes())) {
+        Some((_, digest_size, ..)) => Zval::Long(digest_size as i64),
+        None => Zval::Bool(false),
+    }
+}
+
+/// `mhash_keygen_s2k`: OpenSSL's EVP_BytesToKey-style salt derivation, repeated
+/// `i` times with `i` leading NUL bytes.
+fn mhash_keygen_s2k(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let bytes = match &arg(args, 3) {
+        Zval::Long(l) => *l,
+        _ => 0,
+    };
+    if bytes <= 0 {
+        vm.arg_value_error(4, "must be a greater than 0");
+        return Zval::Null;
+    }
+    let Some((_, algo)) = mhash_algo(&arg(args, 0)) else {
+        return Zval::Bool(false);
+    };
+    let Some((_, digest_size, ..)) = algo_info(algo.as_bytes()) else {
+        return Zval::Bool(false);
+    };
+    let password = s(vm, args, 1);
+    let salt = s(vm, args, 2);
+    let mut padded = [0u8; 8];
+    let n = salt.len().min(8);
+    padded[..n].copy_from_slice(&salt[..n]);
+    let times = (bytes as usize).div_ceil(digest_size);
+    let mut key = Vec::with_capacity(times * digest_size);
+    for i in 0..times {
+        let mut msg = vec![0u8; i];
+        msg.extend_from_slice(&padded);
+        msg.extend_from_slice(&password);
+        key.extend_from_slice(&digest(algo, &msg));
+    }
+    key.truncate(bytes as usize);
+    Zval::Str(ZStr::new(key))
+}
+
 pub static FUNCS: &[(&str, BuiltinFn)] = &[
+    ("mhash", mhash),
+    ("mhash_get_hash_name", mhash_get_hash_name),
+    ("mhash_count", mhash_count),
+    ("mhash_get_block_size", mhash_get_block_size),
+    ("mhash_keygen_s2k", mhash_keygen_s2k),
     ("hash", hash),
     ("hash_file", hash_file),
     ("hash_hmac", hash_hmac),

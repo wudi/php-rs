@@ -161,6 +161,12 @@ reports those as `stale`, not `failed`. Known cases:
 - `ext/standard/tests/file/005_basic.phpt` and `copy_variation4.phpt` — both pass on a
   rerun; they flake under load. `touch_basic.phpt` compares a ctime that can cross a second
   boundary between the two interpreters.
+- `tests/security/open_basedir_disk_free_space.phpt`, `open_basedir_fileinode.phpt`
+  and `open_basedir_tempnam.phpt` — the compared value differs between the two
+  runs: free bytes move, inodes belong to separately created fixtures, and
+  tempnam's suffix is random. Both sides still match the test's own placeholders.
+  `open_basedir_filectime.phpt` flakes the same way when the two runs straddle a
+  second boundary.
 - `ext/zip/tests/gh23747.phpt`, `ext/zip/tests/oo_extract_array_keys.phpt` —
   php-rs matches the test's own `--EXPECT--`; the Homebrew reference build
   differs (an extra libzip close warning, and an extractTo result), so they

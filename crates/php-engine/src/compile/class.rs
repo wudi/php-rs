@@ -2733,9 +2733,6 @@ impl<'e> Compiler<'e> {
                     ty,
                     props: ps,
                 } => {
-                    if c.kind == ClassKind::Interface && ps.iter().all(|p| p.hooks.is_none()) {
-                        return err("Interfaces may not include properties", self.line);
-                    }
                     if c.kind == ClassKind::Enum {
                         // `zend_compile_prop_decl` reports the property's line
                         return err(
@@ -2769,6 +2766,10 @@ impl<'e> Compiler<'e> {
                                 "Property in interface cannot be explicitly abstract. All interface members are implicitly abstract",
                                 self.line,
                             );
+                        }
+                        // `zend_compile_prop_decl`'s per-property loop
+                        if let Some(p) = ps.iter().find(|p| p.hooks.is_none()) {
+                            return err("Interfaces may only include hooked properties", p.line);
                         }
                         flags |= acc::ABSTRACT;
                     }
@@ -2996,12 +2997,14 @@ impl<'e> Compiler<'e> {
                         return err("Cannot use 'readonly' as constant modifier", self.line);
                     }
                     if c.kind == ClassKind::Interface && flags & acc::PPP_MASK != acc::PUBLIC {
+                        // reported on the declaration's line
+                        let at = cs.first().map_or(self.line, |k| k.value.line);
                         return err(
                             format!(
                                 "Access type for interface constant {cn}::{} must be public",
                                 String::from_utf8_lossy(&cs[0].name)
                             ),
-                            self.line,
+                            at,
                         );
                     }
                     // reported on the first constant's line

@@ -1082,13 +1082,39 @@ impl Vm {
                 let mut w = self.resolve_path_in(fi, FetchMode::W, as_obj);
                 let loc = std::mem::replace(&mut w.loc, Loc::Stop);
                 let loc = match seg {
-                    Seg::Dim(k) => self.step_dim_noref(loc, k, &mut w.keep),
+                    Seg::Dim(k) => {
+                        let l = self.step_dim_noref(loc, k, &mut w.keep);
+                        // an ArrayAccess offsetGet leaves a plain temporary,
+                        // and ZEND_ASSIGN_REF's VAR operand is not an indirect
+                        if mode == FetchMode::RefAssign
+                            && matches!(l, Loc::Temp(_))
+                            && self.exception.is_none()
+                        {
+                            self.plain_error(
+                                "Cannot assign by reference to an array dimension of an object",
+                            );
+                            Loc::Err
+                        } else {
+                            l
+                        }
+                    }
                     Seg::DimCv(i) => {
                         let k = self.rd(fi, Operand::Cv(i));
                         if self.exception.is_some() {
                             Loc::Err
                         } else {
-                            self.step_dim_noref(loc, Some(k), &mut w.keep)
+                            let l = self.step_dim_noref(loc, Some(k), &mut w.keep);
+                            if mode == FetchMode::RefAssign
+                                && matches!(l, Loc::Temp(_))
+                                && self.exception.is_none()
+                            {
+                                self.plain_error(
+                                    "Cannot assign by reference to an array dimension of an object",
+                                );
+                                Loc::Err
+                            } else {
+                                l
+                            }
                         }
                     }
                     Seg::Obj(name) => {

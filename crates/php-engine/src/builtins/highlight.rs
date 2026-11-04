@@ -140,7 +140,13 @@ fn strip(src: &[u8]) -> Vec<u8> {
 
 fn php_strip_whitespace(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = vm.zval_to_bytes_silent(&arg(args, 0));
-    if vm.ob_start_locked("php_strip_whitespace") {
+    // `php_output_start_default()`: a deactivated output system fails before
+    // `php_output_handler_start` reaches its lock check
+    if !vm.output_activated {
+        vm.throw_error("Error", "Unable to start output handler");
+        return Zval::Null;
+    }
+    if vm.ob_lock_error("php_strip_whitespace") {
         return Zval::Null;
     }
     match super::streams::open_for_scanning(vm, &path, "php_strip_whitespace") {
@@ -151,7 +157,11 @@ fn php_strip_whitespace(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn highlight_string(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let want = has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1));
-    if want && vm.ob_start_locked("highlight_string") {
+    if want && !vm.output_activated {
+        vm.throw_error("Error", "Unable to start output handler");
+        return Zval::Null;
+    }
+    if want && vm.ob_lock_error("highlight_string") {
         return Zval::Null;
     }
     let st = match arg(args, 0) {
@@ -168,10 +178,12 @@ fn highlight_string(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn highlight_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = vm.zval_to_bytes_silent(&arg(args, 0));
-    if has_arg(args, 1)
-        && crate::vm::ops::truthy(&arg(args, 1))
-        && vm.ob_start_locked("highlight_file")
-    {
+    let want = has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1));
+    if want && !vm.output_activated {
+        vm.throw_error("Error", "Unable to start output handler");
+        return Zval::Null;
+    }
+    if want && vm.ob_lock_error("highlight_file") {
         return Zval::Null;
     }
     let src = match super::streams::open_for_scanning(vm, &path, "highlight_file") {

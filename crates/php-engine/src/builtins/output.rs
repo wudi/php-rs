@@ -8,8 +8,14 @@ use crate::vm::ops::to_long;
 use crate::zval::{ZStr, Zval};
 
 fn ob_start(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    if vm.ob_start_locked("ob_start") {
+    if vm.ob_lock_error("ob_start") {
         return Zval::Null;
+    }
+    // php_output_handler_start refuses once php_output_deactivate() has run
+    // (main/output.c:541)
+    if !vm.output_activated {
+        vm.notice("ob_start(): Failed to create buffer");
+        return Zval::Bool(false);
     }
     let cb = if has_arg(args, 0) && !arg(args, 0).is_null() {
         Some(arg(args, 0))
@@ -74,7 +80,11 @@ fn ob_start(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     if let Some(c) = &cb {
         if !vm.is_callable(c, None) {
-            vm.warn("ob_start(): Invalid callback, no array or string given");
+            // zend_fcall_info_init's error string, e.g. `class C does not
+            // have a method "f"`, is the warning php_output_start_user emits
+            let reason = super::funcs::validate_reason(vm, c, 1)
+                .unwrap_or_else(|| "no array or string given".to_string());
+            vm.warn(format!("ob_start(): {reason}"));
             vm.notice("ob_start(): Failed to create buffer");
             return Zval::Bool(false);
         }
@@ -125,14 +135,40 @@ fn ob_get_level(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Long(vm.ob.len() as i64)
 }
 
+/// `Failed to flush buffer of NAME (LEVEL)` for an operation the handler's
+/// ability flags do not allow (main/output.c:1409).
+fn ob_fail(vm: &mut Vm, fname: &str, what: &str, level: usize) -> Zval {
+    let name = vm.ob[level].name.to_string_lossy();
+    vm.notice(format!(
+        "{fname}(): Failed to {what} buffer of {name} ({level})"
+    ));
+    Zval::Bool(false)
+}
+
 fn ob_get_clean(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    if vm.ob.is_empty() {
+    let Some(last) = vm.ob.last() else {
+        return Zval::Bool(false);
+    };
+    let level = vm.ob.len() - 1;
+    // php_output_get_contents() copies the buffer before the pop
+    let contents = ZStr::from_slice(&last.data);
+    // php_output_discard() -> php_output_stack_pop(POP_TRY) reports, then
+    // ob_get_clean() reports its own failure
+    if vm.ob[level].flags & 0x40 == 0 {
+        let name = vm.ob[level].name.to_string_lossy();
+        vm.notice(format!(
+            "ob_get_clean(): Failed to discard buffer of {name} ({level})"
+        ));
+        vm.notice(format!(
+            "ob_get_clean(): Failed to delete buffer of {name} ({level})"
+        ));
+        return Zval::Str(contents);
+    }
+    if vm.ob_lock_error("ob_get_clean") {
         return Zval::Bool(false);
     }
-    match vm.ob_end(false) {
-        Some(d) => Zval::Str(ZStr::new(d)),
-        None => Zval::Bool(false),
-    }
+    vm.ob_end(false);
+    Zval::Str(contents)
 }
 
 fn ob_get_flush(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
@@ -142,15 +178,35 @@ fn ob_get_flush(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         );
         return Zval::Bool(false);
     }
-    match vm.ob_end(true) {
-        Some(d) => Zval::Str(ZStr::new(d)),
-        None => Zval::Bool(false),
+    let level = vm.ob.len() - 1;
+    let contents = ZStr::from_slice(&vm.ob[level].data);
+    if vm.ob[level].flags & 0x40 == 0 {
+        let name = vm.ob[level].name.to_string_lossy();
+        vm.notice(format!(
+            "ob_get_flush(): Failed to send buffer of {name} ({level})"
+        ));
+        vm.notice(format!(
+            "ob_get_flush(): Failed to delete buffer of {name} ({level})"
+        ));
+        return Zval::Str(contents);
     }
+    if vm.ob_lock_error("ob_get_flush") {
+        return Zval::Bool(false);
+    }
+    vm.ob_end(true);
+    Zval::Str(contents)
 }
 
 fn ob_end_clean(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     if vm.ob.is_empty() {
         vm.notice("ob_end_clean(): Failed to delete buffer. No buffer to delete");
+        return Zval::Bool(false);
+    }
+    let level = vm.ob.len() - 1;
+    if vm.ob[level].flags & 0x40 == 0 {
+        return ob_fail(vm, "ob_end_clean", "discard", level);
+    }
+    if vm.ob_lock_error("ob_end_clean") {
         return Zval::Bool(false);
     }
     vm.ob_end(false);
@@ -164,6 +220,13 @@ fn ob_end_flush(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         );
         return Zval::Bool(false);
     }
+    let level = vm.ob.len() - 1;
+    if vm.ob[level].flags & 0x40 == 0 {
+        return ob_fail(vm, "ob_end_flush", "send", level);
+    }
+    if vm.ob_lock_error("ob_end_flush") {
+        return Zval::Bool(false);
+    }
     vm.ob_end(true);
     Zval::Bool(true)
 }
@@ -174,6 +237,12 @@ fn ob_clean(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     }
     let level = vm.ob.len() - 1;
+    if vm.ob[level].flags & 0x10 == 0 {
+        return ob_fail(vm, "ob_clean", "delete", level);
+    }
+    if vm.ob_lock_error("ob_clean") {
+        return Zval::Bool(false);
+    }
     vm.ob_clean_level(level);
     Zval::Bool(true)
 }
@@ -184,6 +253,12 @@ fn ob_flush(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     }
     let lvl = vm.ob.len() - 1;
+    if vm.ob[lvl].flags & 0x20 == 0 {
+        return ob_fail(vm, "ob_flush", "flush", lvl);
+    }
+    if vm.ob_lock_error("ob_flush") {
+        return Zval::Bool(false);
+    }
     vm.ob_flush_level(lvl, 4);
     Zval::Bool(true)
 }
@@ -224,7 +299,19 @@ fn ob_get_status(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             Key::from("type"),
             Zval::Long(if b.callback.is_some() { 1 } else { 0 }),
         );
-        a.set(Key::from("flags"), Zval::Long(b.flags & 0xffff));
+        // Zend's handler->flags: the ability flags plus STARTED|PROCESSED once
+        // a user handler ran (main/output.c:1053). 0x100 is our own "START was
+        // sent" marker, which handler->flags never carries.
+        let mut flags = b.flags & !0x100;
+        if b.callback.is_some() {
+            if b.flags & 0x100 != 0 {
+                flags |= 0x1000 | 0x4000;
+            }
+            if b.disabled {
+                flags |= 0x2000;
+            }
+        }
+        a.set(Key::from("flags"), Zval::Long(flags & 0xffff));
         a.set(Key::from("level"), Zval::Long(level as i64));
         a.set(Key::from("chunk_size"), Zval::Long(b.chunk_size as i64));
         // PHP_OUTPUT_HANDLER_INITBUF_SIZE: chunk rounded up to 4096, or 16384

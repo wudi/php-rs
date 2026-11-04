@@ -9,7 +9,7 @@ use crate::object::ZObj;
 use crate::vm::Vm;
 use crate::vm::fmt;
 use crate::vm::objects::{mangle_prop_name, unmangle};
-use crate::zval::{ZStr, Zval};
+use crate::zval::{ZRef, ZStr, Zval};
 
 /// `zobj->ce->name` as `%s` prints it: an anonymous class name carries the
 /// declaration site after a NUL byte, which ends the string.
@@ -678,6 +678,18 @@ fn var_export(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 /// so its interned strings are Zend's interned strings. `borrowed` is how many
 /// extra references this dumper itself holds (Zend passes zval pointers), which
 /// must not show up in the printed refcount.
+/// Whether two zvals hold the same refcounted value (so both count as holders).
+fn same_referent(a: &Zval, b: &Zval) -> bool {
+    match (a, b) {
+        (Zval::Str(x), Zval::Str(y)) => ZStr::ptr_eq(x, y),
+        (Zval::Arr(x), Zval::Arr(y)) => Rc::ptr_eq(x, y),
+        (Zval::Obj(x), Zval::Obj(y)) => ZObj::ptr_eq(x, y),
+        (Zval::Ref(x), Zval::Ref(y)) => ZRef::ptr_eq(x, y),
+        (Zval::Resource(x), Zval::Resource(y)) => Rc::ptr_eq(x, y),
+        _ => false,
+    }
+}
+
 fn debug_zval_dump_into(
     vm: &mut Vm,
     out: &mut Vec<u8>,
@@ -783,7 +795,13 @@ fn debug_zval_dump_into(
                 )
                 .as_bytes(),
             );
-            for (k, val, uninit) in props {
+            // Zend iterates the property slots in place; a clone of the same
+            // value still sitting in `props` is an extra holder it never sees
+            let mut props = props;
+            for i in 0..props.len() {
+                let k = std::mem::replace(&mut props[i].0, Key::Int(0));
+                let val = std::mem::replace(&mut props[i].1, Zval::Undef);
+                let uninit = props[i].2.take();
                 // var.c:286 `zval_object_property_dump`
                 if vm.stack_overflowed() {
                     pad(out, level + 1);
@@ -829,10 +847,15 @@ fn debug_zval_dump_into(
                 // (`["instance"]`), so that clone *is* Zend's table entry.
                 // shortcut: refcounts inside one shared object graph can be off
                 // by one, upgrade when a test needs them exact
-                let borrowed = if handler_count.is_some() {
+                let borrowed = if handler_count.is_some()
+                    || o.flags() & crate::object::oflags::LAZY_PROXY != 0
+                {
                     0
                 } else {
-                    usize::from(o.flags() & crate::object::oflags::LAZY_PROXY == 0)
+                    1 + props[i + 1..]
+                        .iter()
+                        .filter(|(_, v, _)| same_referent(v, &val))
+                        .count()
                 };
                 debug_zval_dump_into(vm, out, &val, level + 2, false, borrowed);
             }

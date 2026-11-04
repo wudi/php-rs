@@ -590,6 +590,19 @@ fn array_is_const(a: &ZArray, checks: &mut u32) -> bool {
     })
 }
 
+/// The object an output handler callback method runs on: `$obj` or
+/// `[$obj, 'method']`.
+fn callback_object(cb: &Zval) -> Option<&ZObj> {
+    match cb {
+        Zval::Obj(o) => Some(o),
+        Zval::Arr(a) => match a.get_int(0)? {
+            Zval::Obj(o) => Some(o),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Compile environment for builtin stubs: nothing is "already declared".
 pub struct StubEnv;
 
@@ -1035,16 +1048,38 @@ impl Vm {
         self.frames.iter().rposition(|f| f.is_user())
     }
 
-    /// `php_output_lock_error(PHP_OUTPUT_HANDLER_START)`: starting a buffer
-    /// from inside an output handler is fatal (main/output.c:768).
-    pub fn ob_start_locked(&mut self, fname: &str) -> bool {
+    /// `php_output_lock_error(op)`: any buffer operation from inside an
+    /// output handler is fatal (main/output.c:768).
+    pub fn ob_lock_error(&mut self, fname: &str) -> bool {
         if !self.ob_running {
             return false;
         }
-        // php_output_deactivate() drops every buffer and clears OG(running), so
-        // the handler's own output goes straight out
+        // php_output_deactivate() drops every buffer, clears OG(running) and
+        // OG(ACTIVATED), so the handler's own output goes straight out and a
+        // later ob_start() cannot create a buffer any more
+        self.output_activated = false;
+        let running_cb = self.ob.last_mut().and_then(|b| b.callback.take());
         self.ob.clear();
         self.ob_running = false;
+        // Freeing the running handler drops the last real reference to its
+        // callback. Zend's executing frame only borrows `$this`, so when the
+        // handler was that object's sole owner its destructor runs here,
+        // before the fatal (main/output.c:185, gh20352). This engine's frame
+        // holds a clone, so the object survives at refcount 3 (the frame, the
+        // callback clone `ob_apply_handler` keeps for the call, `running_cb`)
+        // and the destructor must be forced.
+        if let Some(o) = running_cb.as_ref().and_then(callback_object)
+            && o.refcount() <= 3
+            && o.flags() & crate::object::oflags::DESTRUCTOR_CALLED == 0
+            && o.ce().magic.dtor.is_some()
+            && self
+                .frames
+                .iter()
+                .any(|f| f.this.as_ref().is_some_and(|t| t.as_ptr() == o.as_ptr()))
+        {
+            o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
+            self.call_destructor_now(&o);
+        }
         self.fatal_at(
             &format!("{fname}(): Cannot use output buffering in output buffering display handlers"),
             self.current_location().0,
@@ -1082,6 +1117,28 @@ impl Vm {
             }
             None if self.main_finished => (ZStr::from("[no active file]"), 0),
             None => (self.main_file.clone(), 0),
+        }
+    }
+
+    /// `EX(opline)` for the op about to run: the VM's interrupt check fires
+    /// after a handler and before that op executes (`zend_interrupt_helper`
+    /// saves the upcoming opline), so a timeout reports its line.
+    pub fn next_location(&self) -> (ZStr, u32) {
+        let idx = self
+            .frames
+            .iter()
+            .rposition(|f| f.is_user() && !(self.main_finished && f.flags & fflags::MAIN != 0));
+        match idx {
+            Some(i) => {
+                let f = &self.frames[i];
+                let oa = f.oa.as_ref().unwrap();
+                let line = oa
+                    .ops
+                    .get(f.ip as usize)
+                    .map_or_else(|| f.line(), |o| o.line);
+                (oa.filename.clone(), line)
+            }
+            None => self.executed_location(),
         }
     }
 

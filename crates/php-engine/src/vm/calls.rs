@@ -699,6 +699,18 @@ impl Vm {
                     // keeps `EX(This)` when it is an instance of the class
                     // (`parent::__construct()` from a child ctor)
                     let this = self.frames[fi].this.clone();
+                    // a private constructor is only callable on the object's
+                    // own class (zend_vm_def.h:3831)
+                    if let Some(t) = &this
+                        && Some(t.ce().id) != c.func.scope
+                        && c.func.flags & acc::PRIVATE != 0
+                    {
+                        self.plain_error(format!(
+                            "Cannot call private {}::__construct()",
+                            ce.name.to_string_lossy()
+                        ));
+                        return;
+                    }
                     if let Some(t) = &this
                         && t.ce().instance_of(&ce)
                         && !c.func.is_static()

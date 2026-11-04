@@ -169,6 +169,16 @@ fn error_log(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         // case 3: append to the named file, no prefix
         3 => {
             let path = vm.zval_to_bytes_silent(&arg(a, 2));
+            // the plain-files opener refuses an out-of-basedir target, and the
+            // failed open is reported by php_stream_open_wrapper (basic_functions.c:1412)
+            if super::fs::check_open_basedir(vm, &path) {
+                vm.warn(format!(
+                    "error_log({}): Failed to open stream: {}",
+                    String::from_utf8_lossy(&path),
+                    super::streams::os_error_text(libc::EPERM)
+                ));
+                return Zval::Bool(false);
+            }
             let mut f = match std::fs::OpenOptions::new().create(true).append(true).open(
                 std::path::Path::new(&String::from_utf8_lossy(&path).into_owned()),
             ) {
@@ -846,6 +856,11 @@ pub fn ini_eval(vm: &mut Vm, v: &[u8]) -> Vec<u8> {
             while i < v.len() && matches!(v[i], b' ' | b'\t') {
                 i += 1;
             }
+            // the scanner's `{OPERATORS}{TABS_AND_SPACES}*` rule swallows the
+            // spaces after an operator, so they never become an operand
+            if matches!(toks.last(), Some(T::Op(_))) {
+                continue;
+            }
             push(&mut toks, &v[s..i]);
             continue;
         }
@@ -994,16 +1009,27 @@ pub fn parse_quantity(v: &[u8]) -> (i64, Option<String>) {
     if i >= s.len() || !s[i].is_ascii_digit() {
         return (0, no_digits());
     }
-    let mut base = 10u32;
+    // ZEND_STRTOUL is called with base 0, so a leading zero means octal
+    let mut base = if s[i] == b'0' { 8 } else { 10 };
     if s[i] == b'0' && !s.get(i + 1).is_some_and(|c| c.is_ascii_digit()) {
         if i + 1 == s.len() {
             return (0, None);
         }
+        let mut prefixed = false;
         match s[i + 1] {
             b'g' | b'G' | b'm' | b'M' | b'k' | b'K' => {}
-            b'x' | b'X' => base = 16,
-            b'o' | b'O' => base = 8,
-            b'b' | b'B' => base = 2,
+            b'x' | b'X' => {
+                base = 16;
+                prefixed = true;
+            }
+            b'o' | b'O' => {
+                base = 8;
+                prefixed = true;
+            }
+            b'b' | b'B' => {
+                base = 2;
+                prefixed = true;
+            }
             c => {
                 return (
                     0,
@@ -1014,7 +1040,7 @@ pub fn parse_quantity(v: &[u8]) -> (i64, Option<String>) {
                 );
             }
         }
-        if base != 10 {
+        if prefixed {
             i += 2;
             if i >= s.len() || !(s[i] as char).is_digit(base) {
                 return (0, no_prefix_digits());
@@ -1076,7 +1102,7 @@ pub fn parse_quantity(v: &[u8]) -> (i64, Option<String>) {
         b'm' | b'M' => 1 << 20,
         b'k' | b'K' => 1 << 10,
         c => {
-            let interpreted = String::from_utf8_lossy(&v[start..start + digits_end]);
+            let interpreted = String::from_utf8_lossy(&v[..start + rest]);
             return (
                 signed,
                 invalid(&format!(
@@ -1093,7 +1119,7 @@ pub fn parse_quantity(v: &[u8]) -> (i64, Option<String>) {
         return out_of_range(signed.wrapping_mul(factor));
     };
     if digits_end != s.len() - 1 {
-        let interpreted = String::from_utf8_lossy(&v[start..start + digits_end]);
+        let interpreted = String::from_utf8_lossy(&v[..start + rest]);
         let chr = s[s.len() - 1] as char;
         return (
             r,
@@ -1200,6 +1226,16 @@ pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
                     0,
                 );
             }
+            // OnUpdateReportMemleaks (main.c:691) reports at startup, so its
+            // message carries php_error_docref's "PHP Startup" prefix
+            if name == "report_memleaks" && !ini_on_value_pub(value) {
+                vm.error_at(
+                    crate::vm::E::DEPRECATED,
+                    "PHP Startup: Directive 'report_memleaks' is deprecated",
+                    ZStr::from("Unknown"),
+                    0,
+                );
+            }
         }
     }
 }
@@ -1255,6 +1291,44 @@ pub fn startup_ini_finish(vm: &mut Vm) {
     }
     if !vm.ext.mb_http_output_set {
         vm.ext.mb_http_output = crate::builtins::mbstring::http_output_encoding(vm);
+    }
+    // main.c:2451: after module startup, a still-configured removed directive
+    // is a startup fatal (the script never runs)
+    let configured = |vm: &Vm, name: &str| {
+        vm.cfg
+            .get(name.as_bytes())
+            .map(|v| crate::vm::ops::to_long(v))
+            .is_some_and(|v| v != 0)
+    };
+    for name in [
+        "allow_call_time_pass_reference",
+        "asp_tags",
+        "define_syslog_variables",
+        "highlight.bg",
+        "magic_quotes_gpc",
+        "magic_quotes_runtime",
+        "magic_quotes_sybase",
+        "register_globals",
+        "register_long_arrays",
+        "safe_mode",
+        "safe_mode_gid",
+        "safe_mode_include_dir",
+        "safe_mode_exec_dir",
+        "safe_mode_allowed_env_vars",
+        "safe_mode_protected_env_vars",
+        "zend.ze1_compatibility_mode",
+        "track_errors",
+        "disable_classes",
+    ] {
+        if configured(vm, name) {
+            vm.error_at(
+                crate::vm::E::CORE_ERROR,
+                &format!("Directive '{name}' is no longer available in PHP"),
+                ZStr::from("Unknown"),
+                0,
+            );
+            return;
+        }
     }
 }
 
@@ -1334,6 +1408,20 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
         if !crate::builtins::session::ini_handler(vm, &n, vs.as_bytes(), startup) {
             return Zval::Bool(false);
         }
+    }
+    // OnUpdateErrorLog/OnUpdateMailLog (main.c:721): the runtime handler
+    // checks open_basedir and refuses the value; error_log exempts "syslog"
+    let log_ini = match n.as_slice() {
+        b"error_log" => vs.as_bytes() != b"syslog",
+        b"mail.log" => true,
+        _ => false,
+    };
+    if log_ini
+        && !startup
+        && !vs.is_empty()
+        && crate::builtins::fs::check_open_basedir(vm, vs.as_bytes())
+    {
+        return Zval::Bool(false);
     }
     // ext/exif's OnUpdateEncode/OnUpdateDecode reject an unusable encoding
     if n.starts_with(b"exif.") && !crate::builtins::exif::ini_handler(vm, &n, vs.as_bytes()) {
@@ -2323,7 +2411,8 @@ fn phpversion(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 fn zend_version(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    Zval::from("4.5.0-dev")
+    // ZEND_VERSION of the reference build (PHP 8.5.11)
+    Zval::from("4.5.11")
 }
 
 fn php_uname(_vm: &mut Vm, a: &mut [Zval]) -> Zval {

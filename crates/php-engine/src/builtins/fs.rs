@@ -90,9 +90,10 @@ pub(crate) fn open_basedir_violation(vm: &mut Vm, path: &[u8]) -> Option<String>
             .filter(|v| !v.is_empty())?,
     };
     const MAXPATHLEN: usize = 1024;
+    let f = vm.current_function_name();
     if path.len() > MAXPATHLEN - 1 {
         return Some(format!(
-            "File name is longer than the maximum allowed path length on this platform ({MAXPATHLEN}): {}",
+            "{f}(): File name is longer than the maximum allowed path length on this platform ({MAXPATHLEN}): {}",
             String::from_utf8_lossy(path)
         ));
     }
@@ -117,7 +118,6 @@ pub(crate) fn open_basedir_violation(vm: &mut Vm, path: &[u8]) -> Option<String>
             return None;
         }
     }
-    let f = vm.current_function_name();
     Some(format!(
         "{f}(): open_basedir restriction in effect. File({}) is not within the allowed path(s): ({})",
         String::from_utf8_lossy(path),
@@ -1937,6 +1937,11 @@ fn copy_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let from = path_bytes(vm, &arg(args, 0));
     let to = path_bytes(vm, &arg(args, 1));
     let ctx = super::context::resolve(vm, args, 2, false);
+    // file.c:1433 checks a plain-files source before the stat and copy
+    let plain = super::streams::path_scheme(&from).is_none_or(|s| s.eq_ignore_ascii_case(b"file"));
+    if plain && check_open_basedir(vm, &from) {
+        return Zval::Bool(false);
+    }
     // file.c:1433 locates the source before the copy, so an unknown scheme
     // warns once here as well as on each stat and open
     warn_unknown_wrapper(vm, "copy", &from);
@@ -2387,7 +2392,8 @@ pub(crate) fn expand_filepath(vm: &Vm, path: &[u8], relative_to: Option<&[u8]>) 
     if path.is_empty() {
         return None;
     }
-    let full = match relative_to {
+    // expand_filepath_ex ignores `relative_to` for an absolute path
+    let full = match relative_to.filter(|_| !path.starts_with(b"/")) {
         Some(dir) => {
             let mut out = dir.to_vec();
             if !out.ends_with(b"/") {
@@ -2484,11 +2490,7 @@ pub(crate) fn expand_kept_tail(path: &[u8], depth: u32) -> Option<Vec<u8>> {
 fn link_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let target = path_bytes(vm, &arg(args, 0));
     let link = path_bytes(vm, &arg(args, 1));
-    // link.c:256 — both names are checked
-    if check_open_basedir(vm, &target) || check_open_basedir(vm, &link) {
-        return Zval::Bool(false);
-    }
-    // Z_PARAM_PATH rejects null bytes in either name (link.c:256)
+    // Z_PARAM_PATH rejects null bytes in either name (link.c:181)
     if target.contains(&0) || link.contains(&0) {
         vm.arg_value_error(
             if target.contains(&0) { 1 } else { 2 },
@@ -2497,8 +2499,15 @@ fn link_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     }
     // link.c:187: both paths must expand, then link(2) gets the original ones
-    if expand_filepath(vm, &target, None).is_none() || expand_filepath(vm, &link, None).is_none() {
+    let (Some(dest), Some(source)) = (
+        expand_filepath(vm, &target, None),
+        expand_filepath(vm, &link, None),
+    ) else {
         vm.warn("link(): No such file or directory");
+        return Zval::Bool(false);
+    };
+    // link.c:198 checks the expanded destination first, then the source
+    if check_open_basedir(vm, &dest) || check_open_basedir(vm, &source) {
         return Zval::Bool(false);
     }
     match std::fs::hard_link(os_path(&target), os_path(&link)) {
@@ -2514,11 +2523,7 @@ fn link_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn symlink_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let target = path_bytes(vm, &arg(args, 0));
     let link = path_bytes(vm, &arg(args, 1));
-    // link.c:203 — both names are checked
-    if check_open_basedir(vm, &target) || check_open_basedir(vm, &link) {
-        return Zval::Bool(false);
-    }
-    // Z_PARAM_PATH rejects null bytes in either name (link.c:203)
+    // Z_PARAM_PATH rejects null bytes in either name (link.c:112)
     if target.contains(&0) || link.contains(&0) {
         vm.arg_value_error(
             if target.contains(&0) { 1 } else { 2 },
@@ -2535,8 +2540,12 @@ fn symlink_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let mut dirname = source.clone();
     let n = zend_dirname(&mut dirname);
     dirname.truncate(n);
-    if expand_filepath(vm, &target, Some(&dirname)).is_none() {
+    let Some(dest) = expand_filepath(vm, &target, Some(&dirname)) else {
         vm.warn("symlink(): No such file or directory");
+        return Zval::Bool(false);
+    };
+    // link.c:133 checks the expanded destination first, then the source
+    if check_open_basedir(vm, &dest) || check_open_basedir(vm, &source) {
         return Zval::Bool(false);
     }
     // symlink stores the target verbatim; the link path is the expanded one
@@ -2572,6 +2581,13 @@ fn readlink_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn linkinfo(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
+    // link.c:85 checks the name's directory, not the name itself
+    let mut dirname = path.clone();
+    let n = zend_dirname(&mut dirname);
+    dirname.truncate(n);
+    if check_open_basedir(vm, &dirname) {
+        return Zval::Long(-1);
+    }
     // link.c:100 lstats the name as given: "" is ENOENT, not the cwd
     if path.is_empty() {
         vm.warn("linkinfo(): No such file or directory");
@@ -3001,7 +3017,14 @@ fn opendir_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 /// `php_stream_opendir` does, plus its entries.
 fn opendir(vm: &mut Vm, args: &mut [Zval], fname: &str) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
+    // the plain-files dir opener rejects the path and leaves errno=EPERM;
+    // php_stream_opendir then reports the failed open (streams.c:2254)
     if check_open_basedir(vm, &path) {
+        vm.warn(format!(
+            "{fname}({}): Failed to open directory: {}",
+            String::from_utf8_lossy(&path),
+            os_error_text(libc::EPERM)
+        ));
         return Zval::Bool(false);
     }
     // php_stream_context_from_zval(zcontext, 0): creates the default context
@@ -3179,7 +3202,19 @@ fn scandir_entries(vm: &mut Vm, path: &[u8]) -> Result<Vec<Vec<u8>>, std::io::Er
 
 fn scandir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
+    // the refused stream open reports EPERM, then php_stream_scandir
+    // reports the leftover errno (streams.c:2254, dir.c:557)
     if check_open_basedir(vm, &path) {
+        vm.warn(format!(
+            "scandir({}): Failed to open directory: {}",
+            String::from_utf8_lossy(&path),
+            os_error_text(libc::EPERM)
+        ));
+        vm.warn(format!(
+            "scandir(): (errno {}): {}",
+            libc::EPERM,
+            os_error_text(libc::EPERM)
+        ));
         return Zval::Bool(false);
     }
     let order = if has_arg(args, 1) {
@@ -3233,11 +3268,6 @@ fn scandir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn glob_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let pattern = path_bytes(vm, &arg(args, 0));
-    // php_glob_filter is guarded by open_basedir silently: the reference
-    // returns an empty array with no warning (dir.c:456)
-    if !pattern.is_empty() && check_open_basedir_ex(vm, &pattern, false) {
-        return Zval::arr(crate::array::ZArray::new());
-    }
     if pattern.contains(&0) {
         vm.arg_value_error(1, "must not contain any null bytes");
         return Zval::Bool(false);
@@ -3248,8 +3278,18 @@ fn glob_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         0
     };
     let mut a = ZArray::new();
+    // each match is checked silently; a fully filtered result is false
+    // (dir.c:483-518)
+    let mut basedir_limit = false;
     for n in glob_expand(vm, &pattern, flags) {
+        if check_open_basedir_ex(vm, &n, false) {
+            basedir_limit = true;
+            continue;
+        }
         a.push(Zval::Str(ZStr::new(n)));
+    }
+    if basedir_limit && a.is_empty() {
+        return Zval::Bool(false);
     }
     arr(a)
 }
@@ -3482,15 +3522,14 @@ fn disk_space(vm: &mut Vm, args: &mut [Zval], free: bool) -> Zval {
         vm.arg_value_error(1, "must not contain any null bytes");
         return Zval::Null;
     }
-    // the plain wrapper rejects "" before reporting, so this one is silent
-    if path.is_empty() {
+    // filestat.c:259 expands first, and the check quotes that path; "" is a
+    // silent false
+    let Some(full) = expand_filepath(vm, &path, None) else {
+        return Zval::Bool(false);
+    };
+    if super::fs::check_open_basedir(vm, &full) {
         return Zval::Bool(false);
     }
-    // the warning quotes the path as written, not the expanded one
-    if super::fs::check_open_basedir(vm, &path) {
-        return Zval::Bool(false);
-    }
-    let full = abs_path(vm, &path);
     let c = cstring(&full);
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {

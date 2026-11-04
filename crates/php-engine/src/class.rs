@@ -45,7 +45,9 @@ pub struct PropInfo {
     pub ty: Option<TypeDecl>,
     /// declaring class
     pub ce: ClassId,
-    pub default: Option<CExpr>,
+    /// Taken into `ce.defaults` once it is materialized (`zend_compile.c`
+    /// consumes the literal, so the default table is its only holder).
+    pub default: RefCell<Option<CExpr>>,
     pub has_default: bool,
     /// property hooks: [get, set]
     pub hooks: [Option<Rc<Func>>; 2],

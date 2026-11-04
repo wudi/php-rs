@@ -41,6 +41,11 @@ static HUGE_BYTES: AtomicUsize = AtomicUsize::new(0);
 static CHUNKS: AtomicUsize = AtomicUsize::new(0);
 /// Free pages in the newest chunk.
 static FREE_PAGES: AtomicUsize = AtomicUsize::new(0);
+/// Pages free right after the tail block (Zend extends a large run into them
+/// instead of moving it: `zend_mm_realloc_heap`).
+static TAIL_FREE: AtomicUsize = AtomicUsize::new(0);
+/// The allocation currently at the tail of the newest chunk, if any.
+static TAIL_PTR: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 static REAL_PEAK: AtomicUsize = AtomicUsize::new(0);
 /// The configured limit; `usize::MAX` is `memory_limit = -1`.
@@ -54,6 +59,14 @@ fn align(x: usize, a: usize) -> usize {
     (x + a - 1) & !(a - 1)
 }
 
+/// The request size Zend's allocator would have seen for this block. `raw`
+/// marks `emalloc` calls (output buffers, smart_str payloads) that carry no
+/// `zend_string` header.
+#[inline]
+fn zend_size_kind(n: usize, raw: bool) -> usize {
+    if raw { align(n, 8) } else { zend_size(n) }
+}
+
 /// The request size Zend's allocator would have seen for this block.
 #[inline]
 fn zend_size(n: usize) -> usize {
@@ -62,8 +75,8 @@ fn zend_size(n: usize) -> usize {
 
 /// The bytes this allocation contributes to the heap counters.
 #[inline]
-fn charged(n: usize) -> usize {
-    let req = zend_size(n);
+fn charged(n: usize, raw: bool) -> usize {
+    let req = zend_size_kind(n, raw);
     if req > MAX_SMALL {
         req
     } else {
@@ -79,6 +92,11 @@ fn pages_for(bytes: usize) -> usize {
 /// What `php -n` reports for an empty script (`memory_get_usage()`), i.e.
 /// Zend's startup heap.
 const REF_BASE: usize = 489_000;
+/// Pages of the first chunk Zend's startup heap occupies: the chunk header,
+/// the bins and the small runs. The byte counter above cannot express this
+/// (bins round every request up to a class size), yet it decides where a large
+/// run can still grow, so it is modelled separately.
+const REF_BASE_PAGES: usize = 164;
 
 /// The interpreter holds far more live memory than a started PHP process; the
 /// counters are rebased on this at startup so the reported figures and the
@@ -114,7 +132,8 @@ fn real_usage() -> usize {
 pub fn calibrate() {
     BASE.store(usage_raw(), Relaxed);
     BASE_REAL.store(real_raw(), Relaxed);
-    FREE_PAGES.store(CHUNK_PAGES.saturating_sub(pages_for(REF_BASE)), Relaxed);
+    FREE_PAGES.store(CHUNK_PAGES.saturating_sub(REF_BASE_PAGES), Relaxed);
+    TAIL_FREE.store(CHUNK_PAGES.saturating_sub(REF_BASE_PAGES), Relaxed);
     PEAK.store(usage(), Relaxed);
     REAL_PEAK.store(real_usage(), Relaxed);
 }
@@ -163,7 +182,11 @@ fn sub(counter: &AtomicUsize, bytes: usize) {
 
 /// Account a live allocation of `n` bytes.
 pub fn note_alloc(n: usize) {
-    let req = zend_size(n);
+    note_alloc_kind(n, false, 0);
+}
+
+fn note_alloc_kind(n: usize, raw: bool, ptr: usize) {
+    let req = zend_size_kind(n, raw);
     if req > MAX_LARGE {
         // huge: a page-aligned mapping, checked against the whole limit
         let mapped = align(req, REAL_PAGE);
@@ -174,15 +197,35 @@ pub fn note_alloc(n: usize) {
             record_overflow(if n.is_power_of_two() { n } else { req });
         }
         HUGE_BYTES.fetch_add(mapped, Relaxed);
+        TAIL_PTR.store(0, Relaxed);
     } else if req > MAX_SMALL {
         // large run: whole pages from the chunk, Zend's check on a new chunk
         let pages = pages_for(req);
         LARGE_PAGES.fetch_add(pages, Relaxed);
-        take_pages(pages);
+        let free = FREE_PAGES.load(Relaxed);
+        let rest = if pages <= free {
+            FREE_PAGES.store(free - pages, Relaxed);
+            free - pages
+        } else {
+            if CHUNK > LIMIT.load(Relaxed).saturating_sub(real_usage()) {
+                record_overflow(pages * PAGE);
+            }
+            CHUNKS.fetch_add(1, Relaxed);
+            let rest = CHUNK_PAGES.saturating_sub(pages);
+            FREE_PAGES.store(rest, Relaxed);
+            rest
+        };
+        // The first large run sits at the end of the used pages, with all the
+        // free pages after it: `zend_mm_realloc_heap` extends into exactly
+        // those. Later runs first reuse freed gaps below it.
+        if TAIL_PTR.load(Relaxed) == 0 {
+            TAIL_FREE.store(rest, Relaxed);
+            TAIL_PTR.store(ptr, Relaxed);
+        }
     } else {
         // bin-sized blocks share pages: Zend grabs a new page run whenever the
         // bins run out, and that is where the limit is checked
-        let ch = charged(n);
+        let ch = charged(n, raw);
         let before = SMALL_BYTES.load(Relaxed);
         let pages_before = pages_for(before);
         SMALL_BYTES.fetch_add(ch, Relaxed);
@@ -214,7 +257,11 @@ pub fn demand(request: usize) -> bool {
 /// Account a freed allocation of `n` bytes. Pages return to the newest chunk,
 /// so fragmentation across chunks is not modelled.
 pub fn note_free(n: usize) {
-    let req = zend_size(n);
+    note_free_kind(n, false, 0);
+}
+
+fn note_free_kind(n: usize, raw: bool, ptr: usize) {
+    let req = zend_size_kind(n, raw);
     if req > MAX_LARGE {
         sub(&HUGE_BYTES, align(req, REAL_PAGE));
     } else if req > MAX_SMALL {
@@ -222,7 +269,7 @@ pub fn note_free(n: usize) {
         sub(&LARGE_PAGES, pages);
         FREE_PAGES.fetch_add(pages, Relaxed);
     } else {
-        let ch = charged(n);
+        let ch = charged(n, raw);
         let before = SMALL_BYTES.load(Relaxed);
         if ch > before {
             SMALL_BYTES.store(0, Relaxed);
@@ -231,6 +278,71 @@ pub fn note_free(n: usize) {
             FREE_PAGES.fetch_add(pages_for(before) - pages_for(before - ch), Relaxed);
         }
     }
+    if ptr != 0 && TAIL_PTR.load(Relaxed) == ptr {
+        TAIL_PTR.store(0, Relaxed);
+    }
+}
+
+/// Account a realloc that grew: Zend first tries to extend a large run into
+/// the free pages after it (`zend_mm_realloc_heap`), and a huge block grows by
+/// its delta only (`zend_mm_realloc_huge`). Returns true when it stayed put.
+fn note_grow(old_ptr: usize, old_n: usize, new_n: usize, raw: bool, new_ptr: usize) -> bool {
+    let old_req = zend_size_kind(old_n, raw);
+    let new_req = zend_size_kind(new_n, raw);
+    let free_budget = || LIMIT.load(Relaxed).saturating_sub(real_usage());
+    if old_req > MAX_LARGE {
+        // huge -> huge: the delta is what the limit is checked against
+        let old_mapped = align(old_req, REAL_PAGE);
+        let new_mapped = align(new_req, REAL_PAGE);
+        if new_mapped <= old_mapped {
+            return false;
+        }
+        if new_mapped - old_mapped > free_budget() {
+            record_overflow(new_req);
+        } else {
+            HUGE_BYTES.fetch_add(new_mapped - old_mapped, Relaxed);
+        }
+        raise_peaks();
+        return true;
+    }
+    if new_req > MAX_LARGE {
+        // large -> huge: the delta check, then the whole block is mapped
+        // (it does not end at a chunk boundary, so the tail cannot be extended)
+        let old_pages = pages_for(old_req);
+        let new_mapped = align(new_req, REAL_PAGE);
+        if new_mapped.saturating_sub(old_pages * PAGE) > free_budget() || new_mapped > free_budget()
+        {
+            record_overflow(new_req);
+        } else {
+            HUGE_BYTES.fetch_add(new_mapped, Relaxed);
+            sub(&LARGE_PAGES, old_pages);
+            FREE_PAGES.fetch_add(old_pages, Relaxed);
+        }
+        TAIL_PTR.store(0, Relaxed);
+        raise_peaks();
+        return true;
+    }
+    if old_req > MAX_SMALL
+        && new_req > MAX_SMALL
+        && old_ptr != 0
+        && old_ptr == TAIL_PTR.load(Relaxed)
+    {
+        let old_pages = pages_for(old_req);
+        let new_pages = pages_for(new_req);
+        let delta = new_pages.saturating_sub(old_pages);
+        if new_pages > old_pages
+            && delta <= TAIL_FREE.load(Relaxed)
+            && delta <= FREE_PAGES.load(Relaxed)
+        {
+            LARGE_PAGES.fetch_add(delta, Relaxed);
+            sub(&FREE_PAGES, delta);
+            sub(&TAIL_FREE, delta);
+            TAIL_PTR.store(new_ptr, Relaxed);
+            raise_peaks();
+            return true;
+        }
+    }
+    false
 }
 
 /// `memory_get_usage()`.
@@ -280,6 +392,8 @@ pub fn reset_request() {
     HUGE_BYTES.store(0, Relaxed);
     CHUNKS.store(1, Relaxed);
     FREE_PAGES.store(CHUNK_PAGES, Relaxed);
+    TAIL_FREE.store(CHUNK_PAGES, Relaxed);
+    TAIL_PTR.store(0, Relaxed);
     OVERFLOW.store(0, Relaxed);
     LIMIT.store(usize::MAX, Relaxed);
 }
@@ -326,7 +440,25 @@ impl crate::vm::Vm {
 thread_local! {
     /// Depth of the `pause` guards on this thread.
     static PAUSED: Cell<u32> = const { Cell::new(0) };
+    /// The next allocation is a raw `emalloc` block.
+    static RAW_NEXT: Cell<bool> = const { Cell::new(false) };
 }
+
+/// Charge the next allocation on this thread as a raw `emalloc` block (an
+/// output buffer), which carries no `zend_string` header.
+pub fn raw_next() {
+    RAW_NEXT.with(|f| f.set(true));
+}
+
+#[inline]
+fn take_raw() -> bool {
+    RAW_NEXT.with(|f| f.replace(false))
+}
+
+/// What the word before the payload records: how to charge the block.
+const TAG_NONE: usize = 0;
+const TAG_STRING: usize = 1;
+const TAG_RAW: usize = 2;
 
 /// Stop charging this thread's allocations (and their frees) to the heap.
 ///
@@ -369,10 +501,16 @@ unsafe impl GlobalAlloc for Counting {
         if p.is_null() {
             return p;
         }
-        let tracked = !paused();
-        unsafe { (p as *mut usize).write(tracked as usize) };
-        if tracked {
-            note_alloc(l.size());
+        let tag = if paused() {
+            TAG_NONE
+        } else if take_raw() {
+            TAG_RAW
+        } else {
+            TAG_STRING
+        };
+        unsafe { (p as *mut usize).write(tag) };
+        if tag != TAG_NONE {
+            note_alloc_kind(l.size(), tag == TAG_RAW, p as usize + h);
         }
         unsafe { p.add(h) }
     }
@@ -384,10 +522,16 @@ unsafe impl GlobalAlloc for Counting {
         if p.is_null() {
             return p;
         }
-        let tracked = !paused();
-        unsafe { (p as *mut usize).write(tracked as usize) };
-        if tracked {
-            note_alloc(l.size());
+        let tag = if paused() {
+            TAG_NONE
+        } else if take_raw() {
+            TAG_RAW
+        } else {
+            TAG_STRING
+        };
+        unsafe { (p as *mut usize).write(tag) };
+        if tag != TAG_NONE {
+            note_alloc_kind(l.size(), tag == TAG_RAW, p as usize + h);
         }
         unsafe { p.add(h) }
     }
@@ -395,18 +539,18 @@ unsafe impl GlobalAlloc for Counting {
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         let h = header(l.align());
         let base = unsafe { p.sub(h) };
-        let tracked = unsafe { (base as *const usize).read() } != 0;
+        let tag = unsafe { (base as *const usize).read() };
         let layout = unsafe { Layout::from_size_align_unchecked(l.size().max(1) + h, h) };
         unsafe { System.dealloc(base, layout) };
-        if tracked {
-            note_free(l.size());
+        if tag != TAG_NONE {
+            note_free_kind(l.size(), tag == TAG_RAW, p as usize);
         }
     }
 
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new_size: usize) -> *mut u8 {
         let h = header(l.align());
         let base = unsafe { p.sub(h) };
-        let tracked = unsafe { (base as *const usize).read() } != 0;
+        let tag = unsafe { (base as *const usize).read() };
         let old = unsafe { Layout::from_size_align_unchecked(l.size().max(1) + h, h) };
         let layout = unsafe { Layout::from_size_align_unchecked(new_size.max(1) + h, h) };
         let q = unsafe { System.alloc(layout) };
@@ -415,11 +559,27 @@ unsafe impl GlobalAlloc for Counting {
         }
         unsafe { std::ptr::copy_nonoverlapping(p, q.add(h), l.size().min(new_size)) };
         unsafe { System.dealloc(base, old) };
-        if tracked {
-            note_free(l.size());
-            note_alloc(new_size);
+        if tag != TAG_NONE {
+            let raw = tag == TAG_RAW;
+            let qu = q as usize + h;
+            if new_size == l.size() {
+                note_free_kind(l.size(), raw, p as usize);
+                note_alloc_kind(new_size, raw, qu);
+            } else if new_size > l.size() {
+                if !note_grow(p as usize, l.size(), new_size, raw, qu) {
+                    // the old block stays live while the new one is placed
+                    note_alloc_kind(new_size, raw, qu);
+                    note_free_kind(l.size(), raw, p as usize);
+                    // the moved block becomes the top of the used pages
+                    TAIL_PTR.store(qu, Relaxed);
+                    TAIL_FREE.store(FREE_PAGES.load(Relaxed), Relaxed);
+                }
+            } else {
+                note_free_kind(l.size(), raw, p as usize);
+                note_alloc_kind(new_size, raw, q as usize + h);
+            }
         }
-        unsafe { (q as *mut usize).write(tracked as usize) };
+        unsafe { (q as *mut usize).write(tag) };
         unsafe { q.add(h) }
     }
 }

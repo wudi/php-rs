@@ -238,7 +238,10 @@ impl Vm {
         let mut p = ParamInfo::new("arguments");
         p.variadic = true;
         p.ty = Some(TypeDecl::simple(mask::MIXED | mask::ANY));
-        let mut flags = acc::PUBLIC | acc::USER_ARG_INFO;
+        let mut flags = acc::PUBLIC | acc::USER_ARG_INFO
+            // `zend_get_call_trampoline_func` copies these from __call/__callStatic
+            | (f.flags
+                & (acc::RETURN_REFERENCE | acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD));
         let mut params = Vec::new();
         // `zend_closure_from_frame` wraps an internal variadic function, so a
         // named argument reaches the variadic; `zend_create_closure_from_callable`
@@ -258,7 +261,8 @@ impl Vm {
             required: 0,
             ret_type: None,
             body: FuncBody::Builtin(crate::builtins::funcs::closure_call_magic),
-            attrs: Vec::new(),
+            // attributes outlive the trampoline (zend_object_handlers.c:1786)
+            attrs: f.attrs.clone(),
             doc: None,
             line_start: 0,
             line_end: 0,

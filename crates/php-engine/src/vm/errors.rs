@@ -453,9 +453,23 @@ impl Vm {
                 line.extend_from_slice(b"] ");
                 line.extend_from_slice(msg);
                 line.push(b'\n');
-                let mut f = match std::fs::OpenOptions::new().create(true).append(true).open(
-                    std::path::Path::new(&String::from_utf8_lossy(&p).into_owned()),
-                ) {
+                // VCWD_OPEN_MODE with the `error_log_mode` ini (0644 default,
+                // clamped to 1..=0777)
+                let mut mode = match self.ini.get(b"error_log_mode".as_slice()) {
+                    Some(m) => crate::builtins::errfuncs::parse_quantity(m.as_bytes()).0,
+                    None => 0o644,
+                };
+                if !(1..=0o777).contains(&mode) {
+                    mode = 0o644;
+                }
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut f = match std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .mode(mode as u32)
+                    .open(std::path::Path::new(
+                        &String::from_utf8_lossy(&p).into_owned(),
+                    )) {
                     Ok(f) => f,
                     Err(_) => return,
                 };

@@ -118,10 +118,19 @@ pub(crate) fn validate_reason(vm: &mut Vm, cb: &Zval, _argno: usize) -> Option<S
         Zval::Str(s) => {
             if let Some(p) = crate::vm::calls::find_double_colon(&s) {
                 let cname = ZStr::from_slice(&s[..p]);
-                // ZPP's is_callable() already ran the autoloaders; resolving
-                // the name here again also raises the once-per-call
-                // "Use of self in callables" deprecation
-                let ce = match vm.callable_class_ex(&cname, false) {
+                // ZPP's is_callable() already ran the autoloaders, so the
+                // diagnostic lookup must not run them again. self/parent/
+                // static still resolve here, which raises their once-per-call
+                // "Use of ... in callables" deprecation.
+                let relative = matches!(
+                    cname.as_bytes().to_ascii_lowercase().as_slice(),
+                    b"self" | b"parent" | b"static"
+                );
+                let ce = match if relative {
+                    vm.callable_class_ex(&cname, false)
+                } else {
+                    vm.find_class_noload(cname.as_bytes())
+                } {
                     Some(ce) => ce,
                     None => {
                         return Some(callable_class_reason(
@@ -423,6 +432,12 @@ fn forward_static_call_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn get_defined_functions(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    // `$exclude_disabled` has no effect, but passing it is still deprecated
+    if vm.frames.last().map(|f| f.num_args) == Some(1) {
+        vm.deprecated(
+            "get_defined_functions(): The $exclude_disabled parameter has no effect since PHP 8.0",
+        );
+    }
     let mut internal = ZArray::new();
     let mut names: Vec<&[u8]> = vm.builtin_fns.keys().copied().collect();
     names.sort();

@@ -1646,7 +1646,9 @@ impl Vm {
             }
             let scope = self.scope_of(fi);
             let ce = o.ce().clone();
-            match self.prop_lookup(&ce, name, scope.as_ref()) {
+            // property_location already reported the static-as-instance
+            // notice (Zend's get_property_ptr_ptr looks the property up once)
+            match self.prop_lookup_inner(&ce, name, scope.as_ref(), true) {
                 // a hooked property has no addressable slot: get_property_ptr_ptr
                 // gives up and read_property supplies the value, which the
                 // caller cannot bind (`zend_execute.c:3678`)

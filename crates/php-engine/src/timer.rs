@@ -288,10 +288,10 @@ impl crate::vm::Vm {
             return true;
         }
         if self.timer.expired() {
-            self.execution_timeout();
+            self.execution_timeout_next();
             return false;
         }
-        let (file, line) = self.current_location();
+        let (file, line) = self.next_location();
         self.timer.publish(&file, line);
         true
     }
@@ -335,9 +335,19 @@ impl crate::vm::Vm {
     /// for `hard_timeout`, so shutdown functions and destructors still run —
     /// under the hard limit, which is why `045.phpt` sees the message twice.
     pub fn execution_timeout(&mut self) {
+        let loc = self.current_location();
+        self.timeout_error(loc.0, loc.1);
+    }
+
+    /// The dispatch loop's interrupt check reports on the op about to run.
+    pub fn execution_timeout_next(&mut self) {
+        let loc = self.next_location();
+        self.timeout_error(loc.0, loc.1);
+    }
+
+    fn timeout_error(&mut self, file: crate::zval::ZStr, line: u32) {
         self.timer.answered();
         let secs = self.timer.soft_seconds();
-        let (file, line) = self.current_location();
         let msg = format!(
             "Maximum execution time of {secs} second{} exceeded",
             if secs == 1 { "" } else { "s" }

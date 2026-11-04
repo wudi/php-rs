@@ -1587,7 +1587,8 @@ fn rm_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             o
         }
     };
-    if args.len() == 1 {
+    // ZEND_NUM_ARGS(), before the VM fills `$method = null`
+    if vm.frames.last().map(|f| f.num_args) == Some(1) {
         vm.deprecated(
             "Calling ReflectionMethod::__construct() with 1 argument is deprecated, use ReflectionMethod::createFromMethodName() instead",
         );
@@ -2645,7 +2646,15 @@ fn rprop_default_value(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         vm.deprecated(MSG);
         return Zval::Null;
     };
-    match &p.default {
+    if p.has_default && !p.is_static() {
+        // the default table is the only holder once it is materialized
+        let ce = crate::class::class_by_id(p.ce);
+        vm.init_class_defaults(&ce);
+        if let Some(v) = ce.defaults.borrow().get(p.slot as usize) {
+            return v.deref().clone();
+        }
+    }
+    match &*p.default.borrow() {
         Some(e) => vm
             .eval_const_expr(e, Some(&crate::class::class_by_id(p.ce)), None)
             .unwrap_or(Zval::Null),
@@ -4626,7 +4635,9 @@ fn property_string(vm: &mut Vm, p: &Rc<PropInfo>, name: Option<&ZStr>, indent: &
     let hooked_untyped = p.has_hooks() && !p.is_virtual() && p.ty.is_none();
     if (p.has_default || hooked_untyped) && !p.is_virtual() {
         let ce = crate::class::class_by_id(p.ce);
-        let v = match (&p.default, p.is_static()) {
+        // clone out of the RefCell: materializing defaults borrows it mutably
+        let dflt = p.default.borrow().clone();
+        let v = match (&dflt, p.is_static()) {
             (Some(e), _) => vm.eval_const_expr(e, Some(&ce), None),
             (None, true) => vm
                 .init_statics(&ce)
@@ -6282,6 +6293,30 @@ static DEP_RELS: &[(&str, &str, &str)] = &[
     ("session", "spl", "Optional"),
     // ext/pgsql's module_deps asks for pcre
     ("pgsql", "pcre", "Required"),
+    // module_deps order from each ext's config.m4
+    ("dom", "libxml", "Required"),
+    ("dom", "lexbor", "Required"),
+    ("dom", "domxml", "Conflicts"),
+    ("simplexml", "libxml", "Required"),
+    ("simplexml", "spl", "Required"),
+    ("xmlreader", "dom", "Required"),
+    ("xmlreader", "libxml", "Required"),
+    ("xmlwriter", "libxml", "Required"),
+    ("xsl", "libxml", "Required"),
+    ("xsl", "dom", "Required"),
+    ("libxml", "standard", "Required"),
+    ("xml", "libxml", "Required"),
+    ("pdo", "spl", "Required"),
+    ("mysqli", "spl", "Required"),
+    ("mysqli", "mysqlnd", "Required"),
+    ("zip", "pcre", "Required"),
+    ("phar", "apc", "Optional"),
+    ("phar", "bz2", "Optional"),
+    ("phar", "openssl", "Optional"),
+    ("phar", "zlib", "Optional"),
+    ("phar", "standard", "Optional"),
+    ("phar", "hash", "Required"),
+    ("phar", "spl", "Required"),
 ];
 /// `(ini directive, module)` in `EG(ini_directives)` order.
 static INI_MODULES: &[(&str, &str)] = &[

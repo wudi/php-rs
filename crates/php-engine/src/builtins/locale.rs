@@ -8,63 +8,94 @@ use crate::zval::{ZStr, Zval};
 
 use super::arg;
 
-fn ctype_check(_vm: &mut Vm, a: &mut [Zval], kind: &str) -> Zval {
+/// `ctype_impl` from ext/ctype/ctype.c: a string is checked byte by byte; any
+/// other type goes through `ctype_fallback`, which is deprecated and only an
+/// int still selects a character (or the digits/minus allowance).
+fn ctype_check(
+    vm: &mut Vm,
+    a: &mut [Zval],
+    kind: &str,
+    allow_digits: bool,
+    allow_minus: bool,
+) -> Zval {
     let v = &arg(a, 0);
-    let s = match v {
-        Zval::Long(i) if (-128..=255).contains(i) => vec![*i as u8],
-        Zval::Long(i) => i.to_string().into_bytes(),
-        Zval::Str(s) => s.as_bytes().to_vec(),
-        _ => Vec::new(),
+    let iswhat = |c: u8| match kind {
+        "digit" => c.is_ascii_digit(),
+        "alpha" => c.is_ascii_alphabetic(),
+        "alnum" => c.is_ascii_alphanumeric(),
+        "upper" => c.is_ascii_uppercase(),
+        "lower" => c.is_ascii_lowercase(),
+        "punct" => c.is_ascii_punctuation(),
+        "space" => matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C),
+        "print" => (0x20..0x7F).contains(&c),
+        "graph" => (0x21..0x7F).contains(&c),
+        "xdigit" => c.is_ascii_hexdigit(),
+        _ => c < 0x20 || c == 0x7F, // cntrl
     };
-    let ok = !s.is_empty()
-        && s.iter().all(|&c| match kind {
-            "digit" => c.is_ascii_digit(),
-            "alpha" => c.is_ascii_alphabetic(),
-            "alnum" => c.is_ascii_alphanumeric(),
-            "upper" => c.is_ascii_uppercase(),
-            "lower" => c.is_ascii_lowercase(),
-            "punct" => c.is_ascii_punctuation(),
-            "space" => matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C),
-            "print" => (0x20..0x7F).contains(&c),
-            "graph" => (0x21..0x7F).contains(&c),
-            "xdigit" => c.is_ascii_hexdigit(),
-            _ => c < 0x20 || c == 0x7F, // cntrl
-        });
-    Zval::Bool(ok)
+    let s = match v {
+        Zval::Str(s) => s.as_bytes(),
+        _ => {
+            let d = v.deref();
+            let ty = match &d {
+                Zval::Obj(o) => o.class_name().c_str(),
+                other => other.type_name().to_string(),
+            };
+            vm.docref_message(
+                crate::vm::E::DEPRECATED,
+                &format!("ctype_{kind}"),
+                format!("Argument of type {ty} will be interpreted as string in the future")
+                    .as_bytes(),
+            );
+            let i = match v {
+                Zval::Long(i) => *i,
+                _ => return Zval::Bool(false),
+            };
+            return Zval::Bool(if (0..=255).contains(&i) {
+                iswhat(i as u8)
+            } else if (-128..=-1).contains(&i) {
+                iswhat((i + 256) as u8)
+            } else if i >= 0 {
+                allow_digits
+            } else {
+                allow_minus
+            });
+        }
+    };
+    Zval::Bool(!s.is_empty() && s.iter().all(|&c| iswhat(c)))
 }
 
 fn ctype_digit(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    ctype_check(vm, a, "digit")
+    ctype_check(vm, a, "digit", true, false)
 }
 fn ctype_alpha(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    ctype_check(vm, a, "alpha")
+    ctype_check(vm, a, "alpha", false, false)
 }
 fn ctype_alnum(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    ctype_check(vm, a, "alnum")
+    ctype_check(vm, a, "alnum", true, false)
 }
 fn ctype_upper(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    ctype_check(vm, a, "upper")
+    ctype_check(vm, a, "upper", false, false)
 }
 fn ctype_lower(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    ctype_check(vm, a, "lower")
+    ctype_check(vm, a, "lower", false, false)
 }
 fn ctype_punct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    ctype_check(vm, a, "punct")
+    ctype_check(vm, a, "punct", false, false)
 }
 fn ctype_space(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    ctype_check(vm, a, "space")
+    ctype_check(vm, a, "space", false, false)
 }
 fn ctype_print(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    ctype_check(vm, a, "print")
+    ctype_check(vm, a, "print", true, true)
 }
 fn ctype_graph(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    ctype_check(vm, a, "graph")
+    ctype_check(vm, a, "graph", true, true)
 }
 fn ctype_xdigit(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    ctype_check(vm, a, "xdigit")
+    ctype_check(vm, a, "xdigit", true, false)
 }
 fn ctype_cntrl(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    ctype_check(vm, a, "cntrl")
+    ctype_check(vm, a, "cntrl", false, false)
 }
 
 fn setlocale(vm: &mut Vm, a: &mut [Zval]) -> Zval {
