@@ -2995,10 +2995,18 @@ impl Vm {
                     }
                 }
             }
-            // Zend consumes the compiled literal into the default table, so the
-            // property info keeps no second reference (`zend_compile_prop_decl`)
-            let mut taken = info.default.borrow_mut().take();
-            let v = match &taken {
+            // Zend consumes a compiled literal into the default table, so the
+            // property info keeps no second reference (`zend_compile_prop_decl`).
+            // A constant AST stays in place while it evaluates and is only
+            // replaced on success (`update_property`), so a re-entrant
+            // instantiation from an autoloader evaluates it again (gh10709_2).
+            let is_lit = matches!(&*info.default.borrow(), Some(CExpr::Lit(_)));
+            let default = if is_lit {
+                info.default.borrow_mut().take()
+            } else {
+                info.default.borrow().clone()
+            };
+            let v = match &default {
                 None => {
                     // a backed untyped property defaults to null, even when
                     // hooked (`zend_verify_hooked_property`)
@@ -3025,7 +3033,6 @@ impl Vm {
                                 match self.verify_type(v, t, &ctx) {
                                     Ok(v) => v,
                                     Err(bad) => {
-                                        *info.default.borrow_mut() = taken.take();
                                         self.type_error(format!(
                                             "Cannot assign {} to property {}::${} of type {}",
                                             bad.value_name(),
@@ -3041,7 +3048,6 @@ impl Vm {
                             }
                         }
                         None => {
-                            *info.default.borrow_mut() = taken.take();
                             return;
                         }
                     }
