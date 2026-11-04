@@ -171,6 +171,9 @@ pub struct Conn {
     /// mysqlnd's `host_info` uses the hostname as given (`host:port` kept);
     /// libmysql reports only the resolved host, so the suffix is restored here
     pub host_info_override: RefCell<Option<Vec<u8>>>,
+    /// mysqlnd's `upsert_status.last_insert_id`: libmysql zeroes it on
+    /// COM_PING and COM_STATISTICS, mysqlnd keeps it.
+    pub last_insert_id: Cell<u64>,
     /// `MYSQLI_OPT_INT_AND_FLOAT_NATIVE` (on by default, as in mysqlnd)
     pub int_and_float_native: Cell<bool>,
     /// `MYSQLI_OPT_LOCAL_INFILE`
@@ -197,6 +200,7 @@ impl Conn {
             charset: RefCell::new(b"utf8mb4".to_vec()),
             charset_option: RefCell::new(None),
             host_info_override: RefCell::new(None),
+            last_insert_id: Cell::new(0),
             // mysqli leaves mysqlnd's `MYSQLND_OPT_INT_AND_FLOAT_NATIVE` off:
             // a text-protocol row is all strings unless the user sets it
             int_and_float_native: Cell::new(false),
@@ -251,11 +255,14 @@ impl Conn {
     }
 
     pub fn insert_id(&self) -> i64 {
+        self.last_insert_id.get() as i64
+    }
+
+    /// `UPSERT_STATUS_RESET` + the OK/result-set header's `last_insert_id`.
+    pub fn sync_upsert(&self) {
         let h = self.h();
-        if h.is_null() {
-            0
-        } else {
-            (unsafe { ffi::mysql_insert_id(h) }) as i64
+        if !h.is_null() {
+            self.last_insert_id.set(unsafe { ffi::mysql_insert_id(h) });
         }
     }
 
@@ -330,6 +337,7 @@ impl Conn {
             self.fetch_err();
             return false;
         }
+        self.sync_upsert();
         true
     }
 }
@@ -1988,6 +1996,7 @@ fn do_connect(vm: &mut Vm, c: &Conn, a: &ConnArgs, is_real_connect: bool, in_cto
     c.handle.set(h);
     c.status.set(Status::Valid);
     c.clear_err();
+    c.last_insert_id.set(0);
     set_connect_error(0, None);
     *c.charset.borrow_mut() = c
         .charset_option
@@ -2487,6 +2496,7 @@ fn mysqli_next_result(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         report_conn_error(vm, &c);
         return Zval::Bool(false);
     }
+    c.sync_upsert();
     Zval::Bool(true)
 }
 
@@ -2596,6 +2606,7 @@ fn mysqli_change_user(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     report_conn_error(vm, &c);
     if rc == 0 {
+        c.sync_upsert();
         // mysqlnd's COM_CHANGE_USER carries `charset_name` in the packet, so
         // the client charset survives; libmysql resets it to the server's.
         if let Some(cs) = c.charset_option.borrow().clone() {
@@ -3546,6 +3557,9 @@ fn execute_stmt(vm: &mut Vm, s: &Rc<StmtState>, params: Option<&Zval>, argno: us
     }
     *s.long_data.borrow_mut() = vec![Vec::new(); owned.len()];
     s.fetched.set(0);
+    if let Some(c) = s.conn.borrow().as_ref() {
+        c.sync_upsert();
+    }
     s.field_count
         .set((unsafe { ffi::mysql_stmt_field_count(h) }) as usize);
     s.id.set((unsafe { ffi::pdo_mysql_shim_stmt_id(h) }) as u64);
