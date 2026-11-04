@@ -46,13 +46,8 @@ See [CLAUDE.md](CLAUDE.md) for the deeper design notes.
 Parity is measured against a reference PHP 8.5 build:
 
 ```bash
-REF_PHP=/opt/homebrew/bin/php tests/run.sh
-python3 -I scripts/phpt.py -j 16 path/to/php-src/tests
+target/release/php-rs path/to/php-src/run-tests.php path/to/php-src/tests
 ```
-
-`tests/run.sh` discovers `tests/cases/**/*.php` and compares merged output.
-`scripts/phpt.py` runs php-src `.phpt` files, honoring their sections and
-distinguishing real failures from tests whose own expectations are stale.
 
 ## License
 
