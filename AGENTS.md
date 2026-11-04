@@ -130,6 +130,12 @@ reports those as `stale`, not `failed`. Known cases:
 - `ext/zip/tests/bug64342_0.phpt` — echoes `md5(uniqid())`; each interpreter
   prints a different random name (both match the test's own EXPECTF), so the
   differential comparison can never pass. Not a php-rs bug.
+- `ext/mysqli/tests/ghsa-*.phpt` (51) and
+  `ext/mysqli/tests/protocol_{query,stmt}_row_fetch_data.phpt` (2) —
+  `fake_server.inc` binds an ephemeral port with `stream_socket_server(..., 0)`
+  and prints `[*] Server started on 127.0.0.1:<port>`; the EXPECTF allows `%d`,
+  but the two interpreters bind different ports so the raw outputs differ.
+  Normalizing `127.0.0.1:PORT` makes all 53 byte-identical. Not a php-rs bug.
 - `Zend/tests/anon/004.phpt` — the output is `rand(1, 100)`; both sides match
   the test's `int(%d)`, but the two interpreters draw different numbers.
 - The `Zend/tests/oom_*.phpt` family, `Zend/tests/bug70258.phpt`,

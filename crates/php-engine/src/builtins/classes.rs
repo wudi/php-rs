@@ -1004,7 +1004,10 @@ pub fn object_properties_hook(
     if let Some(a) = super::pdo::object_properties(vm, o, for_debug) {
         return Some(a);
     }
-    if let Some(a) = super::mysqli::object_properties(vm, o) {
+    // `mysqli_object_get_debug_info` is only wired to `get_debug_info`, so
+    // just DEBUG sees the virtual property table; every other purpose falls
+    // through to `zend_std_get_properties_for` (declared + dynamic slots).
+    if for_debug && let Some(a) = super::mysqli::object_properties(vm, o) {
         return Some(a);
     }
     if let Some(a) = super::bcmath::number_properties(vm, o, for_debug) {
