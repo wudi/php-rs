@@ -1037,6 +1037,8 @@ pub fn object_properties_hook(
         // see the backing store; GET_OBJECT_VARS and debug fall through to
         // `zend_std_get_properties_for`
         if !for_debug && !purpose_object_vars {
+            // spl_array_get_hash_table initializes an object store first
+            super::spl_array::init_store(vm, o);
             return Some(super::spl_array::store_symtable(o));
         }
         return None;

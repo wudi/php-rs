@@ -435,11 +435,45 @@ fn strtok(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     zs(out)
 }
 
+/// `ZEND_MM_ALIGNED_SIZE(_ZSTR_STRUCT_SIZE(l))`: the 24-byte string header,
+/// `l` bytes and the trailing NUL, rounded to 8. `l` comes from a `zend_long`,
+/// so the sum stays below 2^64.
+fn string_offset(l: u64) -> u64 {
+    (24 + l + 1 + 7) & !7u64
+}
+
+/// `zend_string_safe_falloc(nmemb, size, l)`'s byte request, or None when the
+/// size_t sum wraps (Zend's integer-overflow fatal).
+fn string_request(nmemb: u64, size: u64, l: u64) -> Option<usize> {
+    let request = nmemb.checked_mul(size)?.checked_add(string_offset(l))?;
+    Some(request as usize)
+}
+
+fn string_overflow(vm: &mut Vm, nmemb: u64, size: u64, l: u64) {
+    vm.error(
+        crate::vm::E::ERROR,
+        format!(
+            "Possible integer overflow in memory allocation ({nmemb} * {size} + {})",
+            string_offset(l)
+        ),
+    );
+}
+
 fn str_repeat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let st = s(args, 0);
     let n = l(args, 1, 0);
     if n < 0 {
         vm.arg_value_error(2, "must be greater than or equal to 0");
+        return Zval::Null;
+    }
+    if st.is_empty() || n == 0 {
+        return zs(Vec::new());
+    }
+    let Some(request) = string_request(st.len() as u64, n as u64, 0) else {
+        string_overflow(vm, st.len() as u64, n as u64, 0);
+        return Zval::Null;
+    };
+    if crate::mem::demand_string(request) {
         return Zval::Null;
     }
     zs(st.repeat(n as usize))
@@ -847,6 +881,15 @@ fn str_pad(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     }
     let total = len as usize - st.len();
+    // `zend_string_safe_falloc(1, len, num_pad_chars)`: the whole result is
+    // requested up front, so an impossible size trips the limit right here
+    let Some(request) = string_request(1, st.len() as u64, total as u64) else {
+        string_overflow(vm, 1, st.len() as u64, total as u64);
+        return Zval::Null;
+    };
+    if crate::mem::demand_string(request) {
+        return Zval::Null;
+    }
     let (left, right) = match ty {
         0 => (total, 0),
         2 => (total / 2, total - total / 2),
@@ -2273,6 +2316,36 @@ fn wordwrap(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if text.is_empty() {
         return Zval::Str(text);
     }
+    // The multi-character / forced-cut path sizes the whole result up front
+    // (`zend_string_safe_falloc`), so an impossible size trips the limit
+    // before the loop runs.
+    if !(brk.len() == 1 && !cut) {
+        let req = if width > 0 {
+            string_request(
+                text.len() as u64 / width as u64 + 1,
+                brk.len() as u64,
+                text.len() as u64,
+            )
+        } else {
+            string_request(text.len() as u64, brk.len() as u64 + 1, 0)
+        };
+        let Some(req) = req else {
+            if width > 0 {
+                string_overflow(
+                    vm,
+                    text.len() as u64 / width as u64 + 1,
+                    brk.len() as u64,
+                    text.len() as u64,
+                );
+            } else {
+                string_overflow(vm, text.len() as u64, brk.len() as u64 + 1, 0);
+            }
+            return Zval::Null;
+        };
+        if crate::mem::demand_string(req) {
+            return Zval::Null;
+        }
+    }
     let width = width.max(0) as usize;
     let t = text.as_bytes();
     let bk = brk.as_bytes();
@@ -2325,7 +2398,15 @@ fn chunk_split(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     }
     if n as usize > st.len() {
-        // BC: shorter-than-chunk strings come back with just the ending
+        // BC: shorter-than-chunk strings come back with just the ending, and
+        // the whole result is requested in one `zend_string_safe_falloc`
+        let Some(req) = string_request(st.len() as u64, 1, end.len() as u64) else {
+            string_overflow(vm, st.len() as u64, 1, end.len() as u64);
+            return Zval::Null;
+        };
+        if crate::mem::demand_string(req) {
+            return Zval::Null;
+        }
         let mut out = st.to_vec();
         out.extend_from_slice(&end);
         return zs(out);

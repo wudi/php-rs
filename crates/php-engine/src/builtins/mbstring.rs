@@ -7275,8 +7275,8 @@ fn detect_order(vm: &Vm) -> Vec<Enc> {
     let dflt: &[&[u8]] = match lang.as_slice() {
         b"japanese" | b"ja" => &[b"ASCII", b"JIS", b"UTF-8", b"EUC-JP", b"SJIS"],
         b"korean" | b"ko" => &[b"ASCII", b"UTF-8", b"EUC-KR", b"UHC"],
-        b"simplified_chinese" | b"zh-cn" => &[b"ASCII", b"UTF-8", b"EUC-CN", b"CP936"],
-        b"traditional_chinese" | b"zh-tw" => &[b"ASCII", b"UTF-8", b"EUC-TW", b"BIG-5"],
+        b"simplified chinese" | b"zh-cn" => &[b"ASCII", b"UTF-8", b"EUC-CN", b"CP936"],
+        b"traditional chinese" | b"zh-tw" => &[b"ASCII", b"UTF-8", b"EUC-TW", b"BIG-5"],
         b"russian" | b"ru" => &[b"ASCII", b"UTF-8", b"KOI8-R", b"Windows-1251", b"CP866"],
         b"armenian" | b"hy" => &[b"ASCII", b"UTF-8", b"ArmSCII-8"],
         b"turkish" | b"tr" => &[b"ASCII", b"UTF-8", b"Windows-1254", b"ISO-8859-9"],
@@ -7487,8 +7487,8 @@ fn mb_get_info(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let (mail, header, body): (&str, &str, &str) = match lang.as_slice() {
         b"japanese" | b"ja" => ("ISO-2022-JP", "BASE64", "7bit"),
         b"korean" | b"ko" => ("ISO-2022-KR", "BASE64", "7bit"),
-        b"simplified_chinese" | b"zh-cn" => ("HZ", "BASE64", "7bit"),
-        b"traditional_chinese" | b"zh-tw" => ("BIG-5", "BASE64", "7bit"),
+        b"simplified chinese" | b"zh-cn" => ("HZ", "BASE64", "7bit"),
+        b"traditional chinese" | b"zh-tw" => ("BIG-5", "BASE64", "7bit"),
         b"russian" | b"ru" => ("KOI8-R", "Quoted-Printable", "8bit"),
         b"ukrainian" | b"ua" => ("KOI8-U", "Quoted-Printable", "8bit"),
         b"armenian" | b"hy" => ("ArmSCII-8", "Quoted-Printable", "8bit"),
@@ -7866,8 +7866,8 @@ fn mail_language_encodings(vm: &Vm) -> (Enc, Enc, Enc) {
     let (cs, head, body): (&[u8], &[u8], &[u8]) = match lang.as_slice() {
         b"japanese" | b"ja" => (b"ISO-2022-JP", b"BASE64", b"7bit"),
         b"korean" | b"ko" => (b"ISO-2022-KR", b"BASE64", b"7bit"),
-        b"simplified_chinese" | b"zh-cn" => (b"HZ", b"BASE64", b"7bit"),
-        b"traditional_chinese" | b"zh-tw" => (b"BIG-5", b"BASE64", b"7bit"),
+        b"simplified chinese" | b"zh-cn" => (b"HZ", b"BASE64", b"7bit"),
+        b"traditional chinese" | b"zh-tw" => (b"BIG-5", b"BASE64", b"7bit"),
         b"russian" | b"ru" => (b"KOI8-R", b"Quoted-Printable", b"8bit"),
         b"ukrainian" | b"ua" => (b"KOI8-U", b"Quoted-Printable", b"8bit"),
         b"armenian" | b"hy" => (b"ArmSCII-8", b"Quoted-Printable", b"8bit"),

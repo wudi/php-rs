@@ -235,6 +235,20 @@ pub(crate) fn has_at(vm: &mut Vm, o: &ZObj, index: &Zval, empty: bool) -> bool {
     .unwrap_or(false)
 }
 
+/// How many elements are the object itself. `spl_fixedarray_object_get_
+/// properties_for` copies each element into a temporary table with
+/// `Z_TRY_ADDREF_P`, so `debug_zval_dump` sees that many extra references.
+pub(crate) fn self_element_count(o: &ZObj) -> usize {
+    let p = o.as_ptr();
+    with_fixed(o, |d| {
+        d.elems
+            .iter()
+            .filter(|v| matches!(v.deref(), Zval::Obj(x) if x.as_ptr() == p))
+            .count()
+    })
+    .unwrap_or(0)
+}
+
 /// `spl_fixedarray_it_valid` / `_get_current_data` / `_get_current_key`.
 pub(crate) fn iter_at(o: &ZObj, pos: i64) -> Option<(Zval, Zval)> {
     with_fixed(o, |d| {

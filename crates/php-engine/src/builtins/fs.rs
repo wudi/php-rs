@@ -2759,8 +2759,11 @@ pub(crate) fn dir_entries(vm: &mut Vm, path: &[u8]) -> Result<Vec<Vec<u8>>, std:
     // glob:// expands a pattern and lists the basenames it matched
     // (glob_wrapper.c:200)
     if path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"glob://") {
+        // the wrapper filters the matches through open_basedir itself
+        // (glob_wrapper.c:265), so restricted paths simply drop out
         return Ok(glob_expand(vm, &path[7..], 0)
             .into_iter()
+            .filter(|p| !check_open_basedir_ex(vm, p, false))
             .map(|p| match p.iter().rposition(|&c| c == b'/') {
                 Some(i) => p[i + 1..].to_vec(),
                 None => p,
@@ -3018,8 +3021,11 @@ fn opendir_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn opendir(vm: &mut Vm, args: &mut [Zval], fname: &str) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
     // the plain-files dir opener rejects the path and leaves errno=EPERM;
-    // php_stream_opendir then reports the failed open (streams.c:2254)
-    if check_open_basedir(vm, &path) {
+    // php_stream_opendir then reports the failed open (streams.c:2254). The
+    // glob wrapper opens with STREAM_DISABLE_OPEN_BASEDIR and filters the
+    // matches itself (glob_wrapper.c:265), so it skips the check.
+    let is_glob = path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"glob://");
+    if !is_glob && check_open_basedir(vm, &path) {
         vm.warn(format!(
             "{fname}({}): Failed to open directory: {}",
             String::from_utf8_lossy(&path),

@@ -779,7 +779,13 @@ fn debug_zval_dump_into(
             vm.ext.dump_objects.push(p);
             // the dump's own property clones inflate the count; Zend reads the
             // slot itself, so take it before `debug_props` copies them
-            let own_rc = o.refcount();
+            let mut own_rc = o.refcount();
+            // `spl_fixedarray_object_get_properties_for` copies the elements
+            // into a temporary table with Z_TRY_ADDREF_P, so an element that is
+            // the object itself is an extra holder Zend counts
+            if super::spl_fixed::is_fixed(o) {
+                own_rc += super::spl_fixed::self_element_count(o);
+            }
             let (props, handler_count) = debug_props(vm, o);
             let count = handler_count.unwrap_or_else(|| prop_table_count(o, &props));
             // php_var_dump_object_prefix: debug_zval_dump shows it too

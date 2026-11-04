@@ -314,13 +314,12 @@ fn ob_get_status(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         a.set(Key::from("flags"), Zval::Long(flags & 0xffff));
         a.set(Key::from("level"), Zval::Long(level as i64));
         a.set(Key::from("chunk_size"), Zval::Long(b.chunk_size as i64));
-        // PHP_OUTPUT_HANDLER_INITBUF_SIZE: chunk rounded up to 4096, or 16384
-        let size = if b.chunk_size > 0 {
-            (b.chunk_size.div_ceil(0x1000) * 0x1000) as i64
-        } else {
-            0x4000
-        };
-        a.set(Key::from("buffer_size"), Zval::Long(size));
+        // `handler->buffer.size`: the real capacity, grown in whole
+        // PHP_OUTPUT_HANDLER_INITBUF_SIZE steps by `ob_append`
+        a.set(
+            Key::from("buffer_size"),
+            Zval::Long(b.data.capacity() as i64),
+        );
         a.set(Key::from("buffer_used"), Zval::Long(b.data.len() as i64));
         Zval::arr(a)
     };

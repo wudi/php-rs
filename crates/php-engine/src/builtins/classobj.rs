@@ -1281,9 +1281,6 @@ fn get_declared_classes(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 }
 
 fn get_declared_interfaces(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    // `EG(class_table)` after MINIT already holds every internal interface;
-    // one loaded later for a user class (Iterator, say) is the same entry, so
-    // only user interfaces are listed after the registry's name list
     let mut names: Vec<Zval> = crate::builtins::class_registry::INTERFACES
         .iter()
         .map(|n| Zval::Str(ZStr::from(*n)))
@@ -1292,7 +1289,15 @@ fn get_declared_interfaces(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
         vm.class_order
             .iter()
             .filter_map(|n| vm.classes.get(n).map(|c| (n, c)))
-            .filter(|(_, c)| c.is_interface() && !c.is_internal())
+            .filter(|(_, c)| c.is_interface())
+            // Zend walks EG(class_table), where each interface appears once;
+            // ours is also listed in INTERFACES above, and a builtin interface
+            // enters class_order when a class first needs it
+            .filter(|(n, _)| {
+                !crate::builtins::class_registry::INTERFACES
+                    .iter()
+                    .any(|i| i.as_bytes().eq_ignore_ascii_case(n.as_bytes()))
+            })
             .map(|(n, c)| declared_name(n, c)),
     );
     Zval::arr(ZArray::from_list(names))

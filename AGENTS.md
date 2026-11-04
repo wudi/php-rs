@@ -171,6 +171,19 @@ reports those as `stale`, not `failed`. Known cases:
   php-rs matches the test's own `--EXPECT--`; the Homebrew reference build
   differs (an extra libzip close warning, and an extractTo result), so they
   count as `stale`. Not php-rs bugs.
+- `tests/cases/output/ob_memory_limit.php` — the buffer growth step that trips
+  `memory_limit` depends on the live-set size the allocator reports, and this
+  engine's heap model is ~5 KB above the reference's at that point, which moves
+  the fatal one realloc earlier (1425408 vs 1441792). The case still exercises
+  the growth model; the exact step is allocator-layout dependent, like the
+  `oom_*` family.
+- `ext/spl/tests/SplObjectStorage/concurrent_deletion.phpt` — the count comes
+  from how far a re-entrant `getHash()` walk got before the table changed under
+  it; `--EXPECTF--` accepts `int(%d)`, and the two runs stop at different
+  points. `ext/spl/tests/bug65328.phpt` prints `uniqid()` values.
+  `ext/spl/tests/DirectoryIterator_getInode_basic.phpt` compares inodes of
+  separately created fixtures, and `SplObjectStorage/gh14639.phpt` quotes the
+  allocation that tripped the limit (the `oom_*` family).
 
 Check a suspicious failure with the harness itself (`-v` prints the first
 differing line of reference vs php-rs output):

@@ -583,7 +583,13 @@ fn unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         u.skip();
         u.skip();
         match u.value(vm) {
-            Some(Zval::Long(n)) if n >= 0 => {
+            // a negative count drops out before the ';' is consumed, so the
+            // reported offset is `--p` from just past the number
+            Some(Zval::Long(n)) if n < 0 => {
+                bad = true;
+                u.set_pos(u.pos().saturating_sub(1));
+            }
+            Some(Zval::Long(n)) => {
                 // the `;` after the count was consumed with it (`--p` in C)
                 for _ in 0..n {
                     if !matches!(u.peek(), b'O' | b'C' | b'r') {
