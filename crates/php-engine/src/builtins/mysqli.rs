@@ -1175,7 +1175,8 @@ fn status_ok(need: Status, have: Status, quiet: bool, vm: &mut Vm) -> bool {
 /// The value a handler returns once it has thrown: the property is handled,
 /// so the engine must not fall through to its own typed-slot check.
 fn handled() -> Option<Zval> {
-    Some(Zval::Null)
+    // `EG(uninitialized_zval)`: the debug-info hook skips this property.
+    Some(Zval::Undef)
 }
 
 /// Names with a handler in `mysqli_link_property_entries`.
@@ -1226,7 +1227,7 @@ fn link_prop(vm: &mut Vm, o: &ZObj, c: &Conn, name: &[u8], quiet: bool) -> Optio
     // `MY_MYSQL->ptr` NULL check. `affected_rows` and friends need VALID, so
     // an INITIALIZED-but-failed link reports "not allowed yet"; `errno` and
     // `error` only need INITIALIZED and so reach the NULL-pointer branch.
-    let needs_valid = !matches!(name, b"errno" | b"error" | b"sqlstate");
+    let needs_valid = !matches!(name, b"errno" | b"error");
     if needs_valid && !status_ok(Status::Valid, c.status.get(), quiet, vm) {
         return handled();
     }
@@ -4733,7 +4734,11 @@ pub fn object_properties(vm: &mut Vm, o: &ZObj) -> Option<ZArray> {
     let mut out = ZArray::new();
     for n in names {
         if let Some(v) = read_property(vm, o, &ZStr::from(*n), true) {
-            out.set(Key::from(*n), v);
+            // `EG(uninitialized_zval)`: the debug-info hook skips a failed
+            // quiet read instead of storing NULL.
+            if !v.is_undef() {
+                out.set(Key::from(*n), v);
+            }
         }
     }
     Some(out)
