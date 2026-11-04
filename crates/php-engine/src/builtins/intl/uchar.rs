@@ -446,6 +446,12 @@ fn get_fc_nfkc_closure(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 fn enum_char_types(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     super::error_reset(vm);
     let cb = arg(a, 0);
+    // Z_PARAM_FUNC resolves the callable once, before the walk starts; doing
+    // it per range would repeat its deprecation warnings thousands of times
+    let fi = vm.caller_frame_idx();
+    let Some(call) = vm.callable_to_call(fi, &cb, false) else {
+        return Zval::Null;
+    };
     let mut start = 0i32;
     while start <= CP_MAX as i32 {
         let ty = unsafe { icu::u_charType(start) } as i32;
@@ -454,8 +460,8 @@ fn enum_char_types(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             end += 1;
         }
         // ICU reports (start, limit, type) with limit exclusive
-        let r = vm.call_value(
-            &cb,
+        let r = vm.invoke_call(
+            call.clone(),
             vec![
                 Zval::Long(start as i64),
                 Zval::Long(end as i64),
