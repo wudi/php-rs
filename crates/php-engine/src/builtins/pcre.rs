@@ -109,6 +109,9 @@ struct Globals {
     cctx: *mut pcre2_compile_context_8,
     mctx: *mut pcre2_match_context_8,
     jit_stack: *mut pcre2_jit_stack_8,
+    /// `char_tables`: locale name -> `pcre2_maketables()`. Never freed: a
+    /// compiled code keeps the pointer (`re->tables`) for its whole life.
+    tables: Vec<(Vec<u8>, *const u8)>,
 }
 
 thread_local! {
@@ -131,6 +134,7 @@ fn with_g<R>(f: impl FnOnce(&mut Globals) -> R) -> R {
                 cctx,
                 mctx,
                 jit_stack,
+                tables: Vec::new(),
             }
         });
         f(g)
@@ -216,9 +220,56 @@ fn is_space(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')
 }
 
+/// `BG(ctype_string)`: the current `LC_CTYPE` name, `None` for the C locale
+/// (string.c:5054, "C locale is represented as NULL"). A `setlocale(LC_CTYPE)`
+/// only sets it; `zend_reset_lc_ctype_locale()` at startup does not (main.c:2297).
+fn ctype_string() -> Option<Vec<u8>> {
+    CURRENT_CTYPE.with(|c| c.borrow().clone())
+}
+
+thread_local! {
+    /// Mirrors `BG(ctype_string)`: written by `setlocale()` for LC_CTYPE/LC_ALL.
+    static CURRENT_CTYPE: std::cell::RefCell<Option<Vec<u8>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `try_setlocale`'s bookkeeping for LC_CTYPE/LC_ALL (string.c:5044).
+pub(crate) fn set_ctype_string(retval: &[u8]) {
+    CURRENT_CTYPE.with(|c| {
+        *c.borrow_mut() = if retval == b"C" {
+            None
+        } else {
+            Some(retval.to_vec())
+        }
+    });
+}
+
+/// `char_tables`: `pcre2_maketables()` under the current locale, built once.
+fn char_tables(locale: &[u8]) -> *const u8 {
+    with_g(|g| {
+        if let Some((_, t)) = g.tables.iter().find(|(k, _)| k.as_slice() == locale) {
+            return *t;
+        }
+        let t = unsafe { pcre2_maketables_8(std::ptr::null_mut()) };
+        g.tables.push((locale.to_vec(), t));
+        t
+    })
+}
+
 /// `pcre_get_compiled_regex_cache`.
 pub fn get_compiled(vm: &mut Vm, regex: &[u8]) -> Option<Rc<Pce>> {
-    if let Some(p) = with_g(|g| g.cache.get(regex).cloned()) {
+    // a locale-aware pattern is cached under `LC_CTYPE . regex`, so switching
+    // locale recompiles it against that locale's character tables
+    let ctype = ctype_string();
+    let key: Vec<u8> = match &ctype {
+        Some(c) => {
+            let mut k = c.clone();
+            k.extend_from_slice(regex);
+            k
+        }
+        None => regex.to_vec(),
+    };
+    if let Some(p) = with_g(|g| g.cache.get(&key).cloned()) {
         return Some(p);
     }
     let end = regex.len();
@@ -324,10 +375,15 @@ pub fn get_compiled(vm: &mut Vm, regex: &[u8]) -> Option<Rc<Pce>> {
     }
     let jit_on = ini_jit(vm);
     let cctx = with_g(|g| g.cctx);
+    // the C locale keeps PCRE2's built-in tables (php_pcre.c:755)
+    let tables = match &ctype {
+        Some(c) => char_tables(c),
+        None => std::ptr::null(),
+    };
     let mut errnumber: libc::c_int = 0;
     let mut erroffset: usize = 0;
     let re = unsafe {
-        pcre2_set_character_tables_8(cctx, std::ptr::null());
+        pcre2_set_character_tables_8(cctx, tables);
         pcre2_set_compile_extra_options_8(cctx, eoptions);
         pcre2_compile_8(
             pattern.as_ptr(),
@@ -411,7 +467,7 @@ pub fn get_compiled(vm: &mut Vm, regex: &[u8]) -> Option<Rc<Pce>> {
                 }
             });
         }
-        g.cache.insert(regex.to_vec(), pce.clone());
+        g.cache.insert(key, pce.clone());
     });
     Some(pce)
 }
@@ -423,7 +479,8 @@ pub fn match_caseless(vm: &mut Vm, pattern: &[u8], subject: &[u8]) -> Option<boo
     let mut errnumber: libc::c_int = 0;
     let mut erroffset: usize = 0;
     let re = unsafe {
-        pcre2_set_character_tables_8(cctx, std::ptr::null());
+        // mbstring reuses php_pcre_cctx() as-is, keeping whatever character
+        // tables the last preg_* compile left there (mbstring.c:508)
         pcre2_set_compile_extra_options_8(cctx, 0);
         pcre2_compile_8(
             pattern.as_ptr(),

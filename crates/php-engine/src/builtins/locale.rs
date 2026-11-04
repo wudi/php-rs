@@ -207,8 +207,12 @@ fn try_setlocale(vm: &mut Vm, cat: libc::c_int, loc: &[u8]) -> Option<Vec<u8>> {
     if r.is_null() {
         None
     } else {
-        let s = unsafe { std::ffi::CStr::from_ptr(r) };
-        Some(s.to_bytes().to_vec())
+        let s = unsafe { std::ffi::CStr::from_ptr(r) }.to_bytes().to_vec();
+        // string.c:5044: remember a *set* LC_CTYPE, not a query; "C" is NULL
+        if !query && (cat == libc::LC_CTYPE || cat == libc::LC_ALL) {
+            crate::builtins::pcre::set_ctype_string(&s);
+        }
+        Some(s)
     }
 }
 
