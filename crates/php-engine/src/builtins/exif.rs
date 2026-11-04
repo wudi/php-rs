@@ -4445,6 +4445,80 @@ fn be32(v: &[u8]) -> u32 {
     u32::from_be_bytes([v[0], v[1], v[2], v[3]])
 }
 
+/// `php_error_docref`: the running function's name prefixes the message.
+fn warn_docref(vm: &mut Vm, msg: &str) {
+    let fname = vm.current_function_name();
+    vm.warn(format!("{fname}(): {msg}"));
+}
+
+/// `php_handle_jpc` (image.c:583): a raw JPEG 2000 codestream. `pos` is where
+/// the caller's signature scan left the stream — the SOC marker plus one byte.
+fn handle_jpc(vm: &mut Vm, bytes: &[u8], mut pos: usize) -> Option<GfxInfo> {
+    const JPEG2000_MARKER_SIZ: u8 = 0x51;
+    if *bytes.get(pos)? != JPEG2000_MARKER_SIZ {
+        warn_docref(
+            vm,
+            "JPEG2000 codestream corrupt(Expected SIZ marker not found after SOC)",
+        );
+        return None;
+    }
+    pos += 1;
+    // Lsiz, Rsiz, then Xsiz and Ysiz
+    let dims = bytes.get(pos..pos + 12)?;
+    pos += 12;
+    let width = be32(&dims[4..8]);
+    let height = be32(&dims[8..12]);
+    pos += 24;
+    let c = bytes.get(pos..pos + 2)?;
+    pos += 2;
+    let channels = (u32::from(c[0]) << 8) + u32::from(c[1]);
+    if channels > 256 {
+        return None;
+    }
+    let mut bits = 0;
+    for _ in 0..channels {
+        let ssiz = *bytes.get(pos)?;
+        pos += 3; // Ssiz[i], XRsiz[i], YRsiz[i]
+        bits = bits.max(u32::from(ssiz) + 1);
+    }
+    Some(GfxInfo {
+        width,
+        height,
+        bits,
+        channels,
+    })
+}
+
+/// `php_handle_jp2` (image.c:654): the box wrapper around a codestream.
+fn handle_jp2(vm: &mut Vm, bytes: &[u8], mut pos: usize) -> Option<GfxInfo> {
+    let mut result = None;
+    loop {
+        let Some(h) = bytes.get(pos..pos + 8) else {
+            break;
+        };
+        let box_length = be32(&h[0..4]);
+        let box_type = &h[4..8];
+        pos += 8;
+        if box_length == 1 {
+            return None;
+        }
+        if box_type == b"jp2c" {
+            // skip the first 3 bytes, as php_getimagetype's scan would have
+            pos += 3;
+            result = handle_jpc(vm, bytes, pos);
+            break;
+        }
+        if (box_length as i32) <= 0 {
+            break;
+        }
+        pos += box_length as usize - 8;
+    }
+    if result.is_none() {
+        warn_docref(vm, "JP2 file has no codestreams at root level");
+    }
+    result
+}
+
 // =====================================================================================
 // getimagesize / image_type_to_* (ext/standard/image.c)
 // =====================================================================================
@@ -4642,6 +4716,11 @@ fn handle_avif(bytes: &[u8]) -> Option<GfxInfo> {
             channels = u32::from(px[0]);
             bits = u32::from(px[1]);
         }
+    }
+    // an alpha auxiliary plane adds one more channel (avifinfo.c:280)
+    const ALPHA: &[u8] = b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha";
+    if bytes.windows(ALPHA.len()).any(|w| w == ALPHA) {
+        channels += 1;
     }
     Some(GfxInfo {
         width,
@@ -5025,8 +5104,10 @@ fn handle_tiff(bytes: &[u8], motorola_intel: bool) -> Option<GfxInfo> {
 /// `php_getimagetype`: the type code, with the warnings/notices it raises.
 fn getimagesize_type(bytes: &[u8], input: Option<&[u8]>, vm: &mut Vm) -> i32 {
     let short = |vm: &mut Vm| {
+        // php_error_docref prefixes the running function's name
+        let fname = vm.current_function_name();
         vm.notice(format!(
-            "Error reading from {}!",
+            "{fname}(): Error reading from {}!",
             input
                 .map(|i| String::from_utf8_lossy(i).into_owned())
                 .unwrap_or_default()
@@ -5136,16 +5217,24 @@ fn avif_identify_bytes(bytes: &[u8]) -> bool {
     if size < header || typ != b"ftyp" {
         return false;
     }
-    let compatible = if bytes.len() >= header as usize + 8 {
-        Some(&bytes[header as usize..header as usize + 8])
-    } else {
-        None
-    };
-    while let Some(c) = compatible {
-        if &c[0..4] == b"avif" || &c[4..8] == b"avif" || &c[0..4] == b"avis" {
+    // ParseFtyp (avifinfo.c:813) walks every brand in the ftyp content,
+    // skipping the minor_version word after the major brand
+    let content = (size - header) as usize;
+    if content < 8 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + 4 <= content {
+        let Some(brand) = bytes.get(header as usize + i..header as usize + i + 4) else {
+            return false;
+        };
+        if i != 4 && (brand == b"avif" || brand == b"avis") {
             return true;
         }
-        break;
+        if i > 32 * 4 {
+            return false;
+        }
+        i += 4;
     }
     false
 }
@@ -5243,6 +5332,12 @@ fn emit_getimagesize(
         17 => (handle_ico(bytes), None),
         18 => (handle_webp(bytes), None),
         19 => (handle_avif(bytes), None),
+        // php_getimagetype left the stream 3 bytes into the JPC signature and
+        // 12 bytes into the JP2 one
+        9 => (handle_jpc(vm, bytes, 3), None),
+        10 => (handle_jp2(vm, bytes, 12), None),
+        // IMAGE_FILETYPE_HEIF runs php_handle_avif on the rewound stream
+        20 => (handle_avif(bytes), None),
         _ => (None, None),
     };
     let Some(r) = result else {
