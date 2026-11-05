@@ -854,45 +854,66 @@ impl Drop for ResState {
     }
 }
 
+/// One `php_mysqli_fetch_into_hash_aux` outcome: a row, the end of the result
+/// set (`NULL`), or a fetch failure (`FALSE`, plus the reported warning).
+pub enum Fetched {
+    Row(Zval),
+    Eof,
+    Err,
+}
+
 /// `php_mysqli_fetch_into_hash_aux`: fetch one row into `fetchtype` form.
-/// Returns `None` when there are no rows left (or the fetch failed).
-pub fn fetch_row_into(vm: &mut Vm, r: &ResState, fetchtype: i64) -> Option<Zval> {
+pub fn fetch_row_into(vm: &mut Vm, r: &ResState, fetchtype: i64) -> Fetched {
     // a `get_result()` result reads the statement's buffered binary rows,
     // which are already typed
     if r.rows.borrow().is_some() {
         let raw = {
             let rows = r.rows.borrow();
-            let rows = rows.as_ref()?;
+            let Some(rows) = rows.as_ref() else {
+                return Fetched::Eof;
+            };
             let i = r.fetched.get() as usize;
             if i >= rows.len() {
                 r.eof.set(true);
-                return None;
+                return Fetched::Eof;
             }
             rows[i].clone()
         };
         r.fetched.set(r.fetched.get() + 1);
         let fields = r.fields.borrow();
-        return Some(row_array(&fields, &raw, fetchtype, true, true));
+        return Fetched::Row(row_array(&fields, &raw, fetchtype, true, true));
     }
     let res = r.res.get();
     if res.is_null() || r.is_meta.get() {
-        return None;
+        return Fetched::Eof;
     }
     let row = unsafe { ffi::mysql_fetch_row(res) };
     if row.is_null() {
-        r.eof.set(true);
         // mysqlnd's row buffer is gone, so `fetch_lengths` reports false
         r.last_lengths.borrow_mut().clear();
         // `mysqlnd_result_buffered::fetch_row` clears the connection's
         // error_info before looking for another row; a buffered result's EOF
         // therefore cannot re-report a later query's error.
         if let Some(c) = r.conn.borrow().as_ref() {
-            if r.unbuffered.get() && c.fetch_err() && report_mode() & REPORT_ERROR != 0 {
-                let (code, state, msg) = c.err_tuple();
-                report_error(vm, &state, code as i64, &msg);
+            // an unbuffered fetch refuses to read unless the connection is
+            // still CONN_FETCHING_DATA; a closed link is the common case
+            if r.unbuffered.get() && c.h().is_null() {
+                c.err.borrow_mut().set(
+                    2014,
+                    b"HY000",
+                    b"Commands out of sync; you can't run this command now",
+                );
+            }
+            if r.unbuffered.get() && c.fetch_err() {
+                if report_mode() & REPORT_ERROR != 0 {
+                    let (code, state, msg) = c.err_tuple();
+                    report_error(vm, &state, code as i64, &msg);
+                }
+                return Fetched::Err;
             }
         }
-        return None;
+        r.eof.set(true);
+        return Fetched::Eof;
     }
     let lens = unsafe { ffi::mysql_fetch_lengths(res) };
     let n = r.field_count();
@@ -921,7 +942,7 @@ pub fn fetch_row_into(vm: &mut Vm, r: &ResState, fetchtype: i64) -> Option<Zval>
         .as_ref()
         .is_none_or(|c| c.int_and_float_native.get());
     let fields = r.fields.borrow();
-    Some(row_array(&fields, &raw, fetchtype, false, native))
+    Fetched::Row(row_array(&fields, &raw, fetchtype, false, native))
 }
 
 /// `php_mysqli_fetch_into_hash(..., into_object = 1)`.
@@ -935,8 +956,9 @@ fn fetch_object_into(
     // `php_mysqli_fetch_into_hash_aux` leaves NULL when there is no row, and
     // the into-object path only builds an object from an array
     let row = match fetch_row_into(vm, r, FETCH_ASSOC) {
-        Some(v) => v,
-        None => return Zval::Null,
+        Fetched::Row(v) => v,
+        Fetched::Eof => return Zval::Null,
+        Fetched::Err => return Zval::Bool(false),
     };
     let ce = match class {
         None => vm.find_class_noload(b"stdclass").unwrap(),
@@ -1990,6 +2012,22 @@ fn do_connect(vm: &mut Vm, c: &Conn, a: &ConnArgs, is_real_connect: bool, in_cto
             )
         };
     }
+    // `mysqlnd.net_read_timeout` (default 86400) is the read timeout mysqlnd
+    // puts on its stream; a timed-out read is CR_SERVER_GONE_ERROR there, and
+    // libmysql's socket timeout surfaces as CR_SERVER_LOST, which
+    // `fetch_err()` already maps to it.
+    let rt = vm
+        .ini
+        .get(b"mysqlnd.net_read_timeout".as_slice())
+        .map_or(86400, |v| to_long(&Zval::Str(v.clone())))
+        .max(0) as c_uint;
+    unsafe {
+        ffi::mysql_options(
+            h,
+            ffi::MYSQL_OPT_READ_TIMEOUT,
+            &rt as *const c_uint as *const c_void,
+        )
+    };
     // A `host:port` is a TCP transport in mysqlnd, even for `localhost`;
     // libmysql would otherwise use the Unix socket for that name. Reset it
     // on every connect because `real_connect` can reuse the same handle.
@@ -2484,8 +2522,11 @@ fn query_impl(vm: &mut Vm, args: &mut [Zval], off: usize, o: &ZObj, c: &Rc<Conn>
         // connection, which is what the caller observes.
         c.clear_err();
         if !c.real_query(&sql) {
-            report_conn_error(vm, c);
-            return Zval::Bool(false);
+            // mysqlnd's send_query() returns before the response arrives, so a
+            // server-side failure is only reported by `reap_async_query()`
+            c.async_result_fetch_type.set(mode & !ASYNC);
+            c.async_pending.set(true);
+            return Zval::Bool(true);
         }
         c.async_result_fetch_type.set(mode & !ASYNC);
         c.async_pending.set(true);
@@ -2656,6 +2697,12 @@ fn mysqli_reap_async_query(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     }
     c.async_pending.set(false);
+    // the response was read by the async query itself, so an error surfaces
+    // here (`mysqlnd_reap_async_query` returns FAIL and the wrapper reports it)
+    if c.fetch_err() {
+        report_conn_error(vm, &c);
+        return Zval::Bool(false);
+    }
     if c.field_count() == 0 {
         return Zval::Bool(true);
     }
@@ -3196,7 +3243,14 @@ fn mysqli_options(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 return Zval::Bool(false);
             }
             match opt {
-                3 => *c.init_command.borrow_mut() = Some(s.clone()),
+                3 => {
+                    *c.init_command.borrow_mut() = Some(s.clone());
+                    // run by `execute_init_commands` after the connection is
+                    // up; handing it to libmysql would run it twice and would
+                    // report the failure as HY000 instead of the server's own
+                    // SQLSTATE
+                    return Zval::Bool(true);
+                }
                 7 => {
                     *c.charset.borrow_mut() = s.clone();
                     *c.charset_option.borrow_mut() = Some(s.clone());
@@ -4473,8 +4527,9 @@ fn fetch_common(vm: &mut Vm, args: &mut [Zval], mode: Option<i64>) -> Zval {
         return Zval::Null;
     }
     match fetch_row_into(vm, &r, fetchtype) {
-        Some(v) => v,
-        None => Zval::Null,
+        Fetched::Row(v) => v,
+        Fetched::Eof => Zval::Null,
+        Fetched::Err => Zval::Bool(false),
     }
 }
 
@@ -4510,10 +4565,10 @@ fn mysqli_fetch_all(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let mut out = ZArray::new();
     loop {
         match fetch_row_into(vm, &r, mode) {
-            Some(v) => {
+            Fetched::Row(v) => {
                 out.push(v);
             }
-            None => break,
+            Fetched::Eof | Fetched::Err => break,
         }
     }
     Zval::arr(out)
@@ -4544,8 +4599,8 @@ fn mysqli_fetch_column(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     }
     let row = match fetch_row_into(vm, &r, FETCH_NUM) {
-        Some(v) => v,
-        None => return Zval::Bool(false),
+        Fetched::Row(v) => v,
+        Fetched::Eof | Fetched::Err => return Zval::Bool(false),
     };
     if let Zval::Arr(a) = row {
         return a.get_int(col).cloned().unwrap_or(Zval::Null);
@@ -4921,11 +4976,11 @@ fn result_iter_advance(vm: &mut Vm, o: &ZObj) {
     }
     let v = fetch_row_into(vm, &r, FETCH_ASSOC);
     o.native::<ResultIterData, _>(|d| match v {
-        Some(v) => {
+        Fetched::Row(v) => {
             d.row = Some(v);
             d.key += 1;
         }
-        None => {
+        Fetched::Eof | Fetched::Err => {
             d.row = None;
         }
     });
@@ -5012,7 +5067,9 @@ fn result_get_iterator(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
             _wrapper: Some(wrapper),
         })),
     );
-    result_iter_advance(vm, &it);
+    // no row is fetched here: `zend_create_internal_iterator_zval` only wraps
+    // the iterator, and rewind() does the first fetch (an unbuffered result
+    // cannot skip a row, and a buffered one re-seeks on rewind)
     Zval::Obj(it)
 }
 
@@ -5368,10 +5425,41 @@ fn mysqli_poll(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.docref_warning(&f, b"No stream arrays were passed");
         return Zval::Long(0);
     }
-    // `mysqlnd_zval_array_to_mysqlnd_array` rejects a closed link; then
+    // `mysqlnd_zval_array_to_mysqlnd_array` converts `$read` and `$error`
+    // element by element: a non-mysqli entry is a TypeError, and a closed or
+    // uninitialized link is an Error, before any polling happens
+    for ai in [0usize, 1] {
+        let arr = match arg(args, ai).deref() {
+            Zval::Arr(a) => a.clone(),
+            _ => continue, // NULL: that array was not passed
+        };
+        for (i, (_, v)) in arr.iter().enumerate() {
+            let o = match v.deref() {
+                Zval::Obj(o) if o.ce().is_subclass_of_name(b"mysqli") => o,
+                other => {
+                    vm.arg_type_error(
+                        i + 1,
+                        &format!(
+                            "must be an instance of mysqli, {} given",
+                            other.value_name()
+                        ),
+                    );
+                    return Zval::Null;
+                }
+            };
+            let Some(c) = link_of(&o) else {
+                throw_closed(vm, &o);
+                return Zval::Null;
+            };
+            if !require_conn(vm, &o, &c, Status::Valid) {
+                return Zval::Null;
+            }
+        }
+    }
     // `mysqlnd_zval_array_from_mysqlnd_array` leaves in `$read` only the
     // connections that became readable
     let mut ready: Vec<Zval> = Vec::new();
+    let mut dont: Vec<Zval> = Vec::new();
     if let Zval::Arr(a) = arg(args, 0).deref() {
         for (_, v) in a.iter() {
             if let Zval::Obj(o) = v.deref() {
@@ -5381,6 +5469,10 @@ fn mysqli_poll(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 }
                 if c.async_pending.get() {
                     ready.push(v.clone());
+                } else {
+                    // `mysqlnd_dont_poll_zval_array_from_mysqlnd_array` puts
+                    // every link that had nothing to poll into `$reject`
+                    dont.push(v.clone());
                 }
             }
         }
@@ -5394,7 +5486,15 @@ fn mysqli_poll(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         r.set(Zval::arr(arr));
     }
     clear_array_arg(args, 1);
-    clear_array_arg(args, 2);
+    if let Some(slot) = args.get_mut(2) {
+        if let Zval::Ref(r) = slot {
+            let mut arr = ZArray::new();
+            for v in dont {
+                arr.push(v);
+            }
+            r.set(Zval::arr(arr));
+        }
+    }
     Zval::Long(count)
 }
 
