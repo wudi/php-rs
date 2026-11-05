@@ -1500,6 +1500,7 @@ impl Vm {
                     && call.closure.is_none()
                     && call.args.len() == func.params.len()
                     && let Some(sig) = crate::jit::sig_for(&call.args)
+                    && crate::jit::sig_ok(&func, sig)
                     && let Some(entry) = oa.jit_entry(&func, self, sig)
                 {
                     let mut arena = crate::jit::Arena::default();
