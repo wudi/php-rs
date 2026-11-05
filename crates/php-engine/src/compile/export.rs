@@ -912,6 +912,12 @@ fn class_member(s: &mut Vec<u8>, m: &Member, ind: usize) {
             if modifiers.is_static {
                 push(s, "static ");
             }
+            if modifiers.is_abstract {
+                push(s, "abstract ");
+            }
+            if modifiers.is_final {
+                push(s, "final ");
+            }
             if modifiers.readonly {
                 push(s, "readonly ");
             }
@@ -949,6 +955,9 @@ fn class_member(s: &mut Vec<u8>, m: &Member, ind: usize) {
         } => {
             attrs(s, a, ind, true);
             visibility(s, modifiers, false);
+            if modifiers.is_final {
+                push(s, "final ");
+            }
             push(s, "const ");
             if let Some(t) = ty {
                 export_type(s, t);
@@ -1231,6 +1240,9 @@ fn ex(s: &mut Vec<u8>, e: &Expr, prio: i32, ind: usize) {
         ExprKind::NewAnon(c, a) => {
             push(s, "new ");
             attrs(s, &c.attrs, ind, false);
+            if c.readonly {
+                push(s, "readonly ");
+            }
             push(s, "class");
             if let Some(a) = a.as_deref() {
                 if !a.is_empty() {
