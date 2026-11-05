@@ -27,6 +27,8 @@ pub struct Diagnostics {
     pub undefined_member: bool,
     pub undefined_variable: bool,
     pub undefined_property: bool,
+    pub undefined_constant: bool,
+    pub undefined_class_constant: bool,
     pub type_errors: bool,
 }
 
@@ -61,6 +63,8 @@ impl Default for Diagnostics {
             undefined_member: false,
             undefined_variable: false,
             undefined_property: false,
+            undefined_constant: false,
+            undefined_class_constant: false,
             type_errors: false,
         }
     }
@@ -103,6 +107,8 @@ mod tests {
         assert!(!config.diagnostics.undefined_member);
         assert!(!config.diagnostics.undefined_variable);
         assert!(!config.diagnostics.undefined_property);
+        assert!(!config.diagnostics.undefined_constant);
+        assert!(!config.diagnostics.undefined_class_constant);
         assert!(!config.diagnostics.type_errors);
         assert!(config.inlay_hints.parameter_names);
     }

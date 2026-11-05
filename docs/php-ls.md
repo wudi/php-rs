@@ -102,6 +102,8 @@ Parser errors are always reported. Semantic diagnostics are opt-in:
 | `diagnostics.undefinedMember` | `false` | method calls missing from a known receiver |
 | `diagnostics.undefinedVariable` | `false` | reads with no preceding write in the same scope |
 | `diagnostics.undefinedProperty` | `false` | property reads missing from a known class |
+| `diagnostics.undefinedConstant` | `false` | constant fetches missing from project and builtins |
+| `diagnostics.undefinedClassConstant` | `false` | `Class::CONST` fetches missing from a known class |
 | `diagnostics.typeErrors` | `false` | argument types that cannot match the declared parameter type |
 
 The checks follow PHP semantics and stay quiet when the analysis cannot prove a
@@ -112,6 +114,11 @@ problem:
 - `undefinedMember` is suppressed for `__call` and `__callStatic`.
 - `undefinedProperty` is suppressed for `stdClass` and subclasses, classes
   marked `#[AllowDynamicProperties]`, and classes with `__get` or `__set`.
+- `undefinedConstant` follows PHP's namespace-then-global lookup and stays
+  quiet for a file that calls `define()`, which can create any constant at
+  runtime; constants another file defines that way are not indexed.
+- `undefinedClassConstant` walks class heritage, includes enum cases, skips
+  the implicit `Enum::cases()` and stays quiet for unknown classes.
 - `undefinedVariable` is skipped for a whole file that uses `include`,
   `require`, `eval`, `extract()` or variable variables. Guarded reads
   (`isset`, `empty`, `??`, `??=`, `@`, `unset`), superglobals, by-ref output
@@ -121,7 +128,9 @@ problem:
   understands scalar, class, union, intersection, nullable and DNF types
   (`(A&B)|null`), accepts `int` for `float` and `mixed` for anything, and
   accepts `object`/`callable` where a class could satisfy them. Functions,
-  constructors, instance methods and static methods are all checked.
+  constructors, instance methods and static methods are all checked. Named
+  arguments bind to their declared parameter and report its real position;
+  overlapping positional/named arguments are skipped.
 - Types and receiver classes are flow-sensitive within a function: a use sees
   the last assignment written before it, so a later assignment never rescues an
   earlier read and `$a = new A; $a = new B; $a->onlyOnB();` is checked against
@@ -236,7 +245,10 @@ project with traits, inheritance, enums, closures, promoted properties and a
 vendor-like directory.
 
 The server is also checked end to end with scripted JSON-RPC sessions over
-stdio. The wider repository gates (`REF_PHP=/opt/homebrew/bin/php tests/run.sh`,
+stdio. `.github/workflows/php-ls.yml` runs formatting, a `-Dwarnings` release
+build and these tests on every push and pull request; the job covers `php-ls`
+and the front-end crates only, because `php-engine` links macOS-only native
+libraries. The wider repository gates (`REF_PHP=/opt/homebrew/bin/php tests/run.sh`,
 `scripts/diff_parser.py`) apply when the shared lexer, parser or AST changes.
 
 ## Limits

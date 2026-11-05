@@ -23,7 +23,8 @@ change.
   `untitled:` buffers.
 - Diagnostics: parser errors, plus optional undefined-class,
   undefined-function, undefined-member, undefined-variable,
-  undefined-property and argument-type warnings, pushed
+  undefined-property, undefined-constant, undefined-class-constant and
+  argument-type warnings, pushed
   (`textDocument/publishDiagnostics`) or pulled (`textDocument/diagnostic`).
 - Symbols: `textDocument/documentSymbol`, `workspace/symbol`.
 - Navigation: definition, declaration, type definition, implementation,
@@ -104,6 +105,8 @@ Settings arrive through `initializationOptions` or
 | `diagnostics.undefinedMember` | `false` | report method calls missing from a known receiver |
 | `diagnostics.undefinedVariable` | `false` | report reads no binding declares |
 | `diagnostics.undefinedProperty` | `false` | report property reads missing from a known class |
+| `diagnostics.undefinedConstant` | `false` | report constant fetches missing from project and builtins |
+| `diagnostics.undefinedClassConstant` | `false` | report `Class::CONST` fetches missing from a known class |
 | `diagnostics.typeErrors` | `false` | report argument types that cannot match the declared parameter type |
 | `inlayHints.parameterNames` | `true` | parameter-name hints at call sites |
 | `inlayHints.returnTypes` | `false` | return-type hints on declarations |
@@ -134,6 +137,11 @@ Settings arrive through `initializationOptions` or
   subclasses, for classes marked `#[AllowDynamicProperties]`, and for classes
   with `__get` or `__set`. Reads through a variable whose class cannot be
   inferred are never reported.
+- `diagnostics.undefinedConstant` is skipped for a file that calls `define()`,
+  since the call can create any constant at runtime. Constants defined in
+  another file through `define()` are not visible to the index.
+- `diagnostics.undefinedClassConstant` resolves inherited constants and enum
+  cases, and skips enum `cases()`; unknown classes are never reported.
 - Uses inside `vendor/` are never reported by find-references or rename;
   declarations there are still available for definition, hover and completion.
 - The first query after startup may see a partially built index; the indexer

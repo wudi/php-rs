@@ -76,8 +76,13 @@ Every item is verified by `cargo fmt --all --check`, a 0-warning release build,
       278 ms, one unfiltered `new Wid` completion scans them in 16 ms, which
       is inside the interaction budget; no bucketing added.
 
-- [~] **P2-3 CI, structured logging, editor packaging** — repository-level
-      work (workflow file, `--log-file`, VS Code/nvim-lspconfig entries).
+- [x] **P2-3 CI for php-ls.** `.github/workflows/php-ls.yml` runs
+      `cargo fmt --all --check`, a `-Dwarnings` release build and the php-ls
+      tests (with the front-end crates, which build anywhere) on every push
+      and pull request. Workspace-wide CI stays out of hosted runners because
+      `php-engine` links macOS-only native libraries. Structured logging
+      (`--log-file`) and editor packaging remain deferred as repository-level
+      work; the README and `docs/php-ls.md` carry the editor snippets.
 
 - [x] **P2-4 Deeper diagnostics** — all opt-in, like undefined classes:
       undefined functions (`diagnostics.undefinedFunction`); method calls
@@ -87,13 +92,21 @@ Every item is verified by `cargo fmt --all --check`, a 0-warning release build,
       include/eval/extract/variable variables, and for guarded reads, writes,
       superglobals and by-ref output parameters); property reads
       (`diagnostics.undefinedProperty`, skipped for `stdClass`,
-      `#[AllowDynamicProperties]`, `__get`/`__set` and trait receivers); and
+      `#[AllowDynamicProperties]`, `__get`/`__set` and trait receivers);
+      constant fetches (`diagnostics.undefinedConstant`, namespace-then-global
+      lookup, skipped for files calling `define()`); class-constant fetches
+      (`diagnostics.undefinedClassConstant`, through heritage and enum cases);
+      attribute names are class references too; `Foo::$bar` is a static
+      property reference (diagnostics, navigation and completion), including
+      the `$` in the completion insertion; and
       argument-type mismatches (`diagnostics.typeErrors`) at function,
       constructor, method and static-method calls, comparing declared scalar,
       class, union, intersection, nullable and DNF parameter types through
       project and builtin heritage. Variable reads follow source order: a use
       is reported only when no write precedes it, and receiver types are
-      inferred from the last assignment written before the call.
+      inferred from the last assignment written before the call. Named
+      arguments bind to their declared parameter and report its real
+      1-based position; overlapping positional/named arguments are skipped.
 
 - [x] **P2-5 `untitled:` buffers.** `untitled:` URIs map to a synthetic path
       under `/__php-ls-untitled__/` and back, so the path-keyed analysis and

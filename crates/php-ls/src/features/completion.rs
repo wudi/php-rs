@@ -100,9 +100,33 @@ fn completions(server: &Server, path: &Path, position: Position) -> Option<Vec<C
         return Some(variable_items(analysis, offset, prefix, replace));
     }
 
-    let previous = previous_token_index(&analysis.tokens, word_start);
+    // At `Class::$` the word is empty and `word_start` is the `$` token's
+    // start; use the cursor so the `$` itself is found as the previous token.
+    let previous = previous_token_index(&analysis.tokens, word_start).or_else(|| {
+        (word_start == offset)
+            .then(|| previous_token_index(&analysis.tokens, offset))
+            .flatten()
+    });
     if let Some(index) = previous {
         if analysis.tokens[index].kind == K::Char(b'$') {
+            // `Class::$` starts a static property, while a bare `$` in any
+            // other position starts a local variable.
+            let op = previous_token_index(&analysis.tokens, analysis.tokens[index].start)
+                .filter(|before| analysis.tokens[*before].kind == K::PaamayimNekudotayim);
+            if let Some(op) = op {
+                // Replace the written `$` too: `Service::$ex` becomes
+                // `Service::$exists`, not `Service::$$exists`.
+                let replace = replacement(document, analysis.tokens[index].start, offset);
+                let class = static_receiver(server, analysis, text, op, offset);
+                return Some(class.map_or_else(Vec::new, |class| {
+                    let mut items = member_items(server, &class, true, prefix, replace);
+                    items.extend(token_member_items(
+                        analysis, text, &class, true, prefix, replace,
+                    ));
+                    dollar_static_properties(&mut items);
+                    items
+                }));
+            }
             let replace = replacement(document, analysis.tokens[index].start, offset);
             return Some(variable_items(analysis, offset, prefix, replace));
         }
@@ -893,6 +917,22 @@ fn member_items(
     items
 }
 
+/// A static property is written with `$`; constants and methods keep their
+/// bare names. Completion after `Class::$` replaces the `$` as well.
+fn dollar_static_properties(items: &mut [CompletionItem]) {
+    for item in items {
+        if item.kind != Some(CompletionItemKind::PROPERTY) {
+            continue;
+        }
+        if let Some(insert) = &item.insert_text {
+            item.insert_text = Some(format!("${insert}"));
+        }
+        if let Some(CompletionTextEdit::Edit(edit)) = &mut item.text_edit {
+            edit.new_text = format!("${}", edit.new_text);
+        }
+    }
+}
+
 fn member_decl_kind(kind: DeclKind, static_context: bool) -> Option<MemberKind> {
     match kind {
         DeclKind::Method => Some(MemberKind::Method),
@@ -1119,6 +1159,20 @@ mod tests {
         let items = complete(&server, text, "new Wid", 0);
         let labels = labels(&items);
         assert!(labels.contains(&"Widget"), "{labels:?}");
+    }
+
+    #[test]
+    fn static_property_completion_adds_the_dollar() {
+        let text = "<?php\nclass Service { public static string $exists = 'x'; public const VALUE = 1; public static function ok(): void {} }\necho Service::$";
+        let server = test_server(text);
+        let items = complete(&server, text, "Service::$", 0);
+        let property = items
+            .iter()
+            .find(|item| item.label == "exists")
+            .unwrap_or_else(|| panic!("static property completion: {:?}", labels(&items)));
+        assert_eq!(inserted(property), "$exists");
+        let method = items.iter().find(|item| item.label == "ok").unwrap();
+        assert_eq!(inserted(method), "ok");
     }
 
     #[test]

@@ -529,6 +529,19 @@ mod tests {
     }
 
     #[test]
+    fn hover_shows_a_typed_class_constant_once() {
+        let text = "<?php\nclass C { protected const string B = 'x'; }\necho C::B;\n";
+        let server = test_server(text);
+        let offset = text.find("C::B").unwrap() + 3;
+        let position = server
+            .position(std::path::Path::new("/virtual/hover.php"), offset as u32)
+            .unwrap();
+        let value = hover_text(&server, offset, position);
+        assert!(value.contains("protected const string B"), "{value}");
+        assert!(!value.contains("const const"), "{value}");
+    }
+
+    #[test]
     fn hover_builtin_function() {
         let text = "<?php\nstrlen('x');\n";
         let server = test_server(text);

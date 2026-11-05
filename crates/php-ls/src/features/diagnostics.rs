@@ -75,8 +75,18 @@ pub fn diagnostics(server: &Server, path: &Path) -> Vec<Diagnostic> {
     let members = server.config.diagnostics.undefined_member;
     let variables = server.config.diagnostics.undefined_variable;
     let properties = server.config.diagnostics.undefined_property;
+    let constants = server.config.diagnostics.undefined_constant;
+    let class_constants = server.config.diagnostics.undefined_class_constant;
     let type_errors = server.config.diagnostics.type_errors;
-    if !(classes || functions || members || variables || properties || type_errors) {
+    if !(classes
+        || functions
+        || members
+        || variables
+        || properties
+        || constants
+        || class_constants
+        || type_errors)
+    {
         return diagnostics;
     }
     let text = match server.text(path) {
@@ -112,6 +122,43 @@ pub fn diagnostics(server: &Server, path: &Path) -> Vec<Diagnostic> {
                 severity: Some(DiagnosticSeverity::WARNING),
                 source: Some("php-ls".to_owned()),
                 message: format!("Undefined class {fqn}"),
+                ..Diagnostic::default()
+            });
+        }
+    }
+    if constants && !defines_constants(analysis) {
+        for reference in &analysis.name_refs {
+            if reference.kind != RefKind::Const || reference.name.span.start as usize >= text.len()
+            {
+                continue;
+            }
+            let written = name_text(&reference.name);
+            // `true`, `false` and `null` are constants lexically, but their
+            // tokens never reach the name-ref list; guard anyway.
+            if matches!(
+                written.to_ascii_lowercase().as_str(),
+                "true" | "false" | "null"
+            ) {
+                continue;
+            }
+            if util::const_target(server, analysis, &reference.name, reference.ctx).is_some() {
+                continue;
+            }
+            let Some(context) = analysis.contexts.get(reference.ctx as usize) else {
+                continue;
+            };
+            if context
+                .const_candidates(&reference.name)
+                .iter()
+                .any(|fqn| builtins::constant(fqn).is_some())
+            {
+                continue;
+            }
+            diagnostics.push(Diagnostic {
+                range: server.range(path, reference.name.span.start, reference.name.span.end),
+                severity: Some(DiagnosticSeverity::WARNING),
+                source: Some("php-ls".to_owned()),
+                message: format!("Undefined constant {written}"),
                 ..Diagnostic::default()
             });
         }
@@ -152,6 +199,7 @@ pub fn diagnostics(server: &Server, path: &Path) -> Vec<Diagnostic> {
         for reference in &analysis.member_refs {
             if reference.kind != MemberKind::Method
                 || reference.name.starts_with("__")
+                || reference.name.eq_ignore_ascii_case("cases")
                 || reference.span.start as usize >= text.len()
             {
                 continue;
@@ -277,6 +325,45 @@ pub fn diagnostics(server: &Server, path: &Path) -> Vec<Diagnostic> {
             });
         }
     }
+    if class_constants {
+        for reference in &analysis.member_refs {
+            if reference.kind != MemberKind::ClassConst
+                || reference.name.is_empty()
+                || reference.span.start as usize >= text.len()
+            {
+                continue;
+            }
+            // Enums implicitly have `cases()`; it is not in the source.
+            if reference.name.eq_ignore_ascii_case("cases") {
+                continue;
+            }
+            let Some(class) = util::receiver_class_at(
+                server,
+                analysis,
+                &reference.receiver,
+                reference.enclosing_class.as_deref(),
+                reference.enclosing,
+                reference.span.start,
+            ) else {
+                continue;
+            };
+            // An unknown class is an incomplete index; enum cases share the
+            // class-const key, and `cases()` was skipped above.
+            if !known_class(server, &class)
+                || util::member_target(server, &class, MemberKind::ClassConst, &reference.name)
+                    .is_some()
+            {
+                continue;
+            }
+            diagnostics.push(Diagnostic {
+                range: server.range(path, reference.span.start, reference.span.end),
+                severity: Some(DiagnosticSeverity::WARNING),
+                source: Some("php-ls".to_owned()),
+                message: format!("Undefined class constant {class}::{}", reference.name),
+                ..Diagnostic::default()
+            });
+        }
+    }
     if type_errors {
         for call in &analysis.calls {
             if call.args.is_empty() {
@@ -286,7 +373,7 @@ pub fn diagnostics(server: &Server, path: &Path) -> Vec<Diagnostic> {
                 continue;
             };
             for arg in &call.args {
-                let Some((position, param)) = param_at(&signature, arg) else {
+                let Some((position, param)) = param_at(&signature, &call.args, arg) else {
                     continue;
                 };
                 let Some(ty) = param.ty.as_deref() else {
@@ -326,6 +413,16 @@ pub fn diagnostics(server: &Server, path: &Path) -> Vec<Diagnostic> {
 
 /// `include`, `eval`, `extract()` and variable variables can define locals the
 /// analysis cannot see, so variable checks in such a file would be noise.
+/// `define()` can create any constant at runtime, so a file that calls it is
+/// not checked for undefined constants. Constants defined in other files are
+/// a known blind spot of the same kind.
+fn defines_constants(analysis: &FileAnalysis) -> bool {
+    analysis.calls.iter().any(|call| {
+        matches!(&call.target, CallTarget::Function(name)
+            if name_text(name).eq_ignore_ascii_case("define"))
+    })
+}
+
 fn has_dynamic_scope(analysis: &FileAnalysis) -> bool {
     analysis.tokens.iter().any(|token| {
         matches!(
@@ -497,17 +594,28 @@ fn project_signature(
 }
 
 /// The declared parameter an argument binds to, with its 1-based position.
-fn param_at<'a>(signature: &'a Signature, arg: &CallArg) -> Option<(usize, &'a ParamSig)> {
+fn param_at<'a>(
+    signature: &'a Signature,
+    args: &[CallArg],
+    arg: &CallArg,
+) -> Option<(usize, &'a ParamSig)> {
     // `...$args` fills any remaining position; it cannot be checked.
     if arg.unpack {
         return None;
     }
     if let Some(name) = &arg.name {
+        // A named argument binds to its declaration, but positional arguments
+        // before it have already consumed their slots; PHP rejects an overlap.
+        let positional = args[..arg.index as usize]
+            .iter()
+            .filter(|before| before.name.is_none() && !before.unpack)
+            .count();
         return signature
             .params
             .iter()
             .enumerate()
-            .find(|(_, param)| param.name == *name);
+            .find(|(index, param)| *index >= positional && param.name == *name)
+            .map(|(index, param)| (index + 1, param));
     }
     let index = arg.index as usize;
     if let Some(param) = signature.params.get(index) {
@@ -535,7 +643,7 @@ fn by_ref_writes(server: &Server, analysis: &FileAnalysis) -> Vec<(usize, String
             let Some(var) = &arg.var else {
                 continue;
             };
-            if param_at(&signature, arg).is_some_and(|(_, param)| param.by_ref) {
+            if param_at(&signature, &call.args, arg).is_some_and(|(_, param)| param.by_ref) {
                 let scope = binding_scope(&analysis.scopes, call.scope, var);
                 vars.push((scope, var.clone(), arg.span.start));
             }
@@ -603,6 +711,9 @@ fn compatible_scalar(server: &Server, expected: &str, given: &TypeRef) -> bool {
             (_, _) => true,
         };
     };
+    // The checker is conservative: it accepts only an `int` widening to
+    // `float` and exact scalar matches. PHP's coercive mode also converts
+    // scalars of other families, so a stricter report here would be noise.
     match expected {
         "mixed" | "void" | "never" | "callable" => true,
         "int" => *given_name == "int",
@@ -704,6 +815,71 @@ mod tests {
     }
 
     #[test]
+    fn reports_undefined_classes_in_attributes_and_their_arguments() {
+        let source = "<?php\nnamespace App;\nuse Attribute;\n#[Attribute]\nclass Route {}\n#[Undefined]\n#[Route('/x', options: ['c' => Missing::class])]\nclass Controller {\n    public function handle(#[Undefined] string $x): string { return $x; }\n}\n";
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.undefined_class = true;
+        let path = PathBuf::from("/virtual/attributes.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+
+        let items = diagnostics(&server, &path);
+        let messages: Vec<&str> = items.iter().map(|item| item.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            [
+                "Undefined class App\\Undefined",
+                "Undefined class App\\Missing",
+                "Undefined class App\\Undefined",
+            ]
+        );
+    }
+
+    #[test]
+    fn reports_undefined_constants_and_skips_resolved_ones() {
+        let source = "<?php\nnamespace App;\nconst KNOWN = 1;\nfunction f() {\n    echo KNOWN;\n    echo PHP_EOL;\n    echo \\MISSING;\n    echo MISSING_LOCAL;\n    echo true;\n}\n";
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.undefined_constant = true;
+        let path = PathBuf::from("/virtual/constants.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+
+        let items = diagnostics(&server, &path);
+        let messages: Vec<&str> = items.iter().map(|item| item.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            [
+                "Undefined constant MISSING",
+                "Undefined constant MISSING_LOCAL",
+            ]
+        );
+    }
+
+    #[test]
+    fn constant_diagnostics_skip_files_that_call_define() {
+        let source = "<?php\ndefine('DYNAMIC', 1);\necho MISSING;\n";
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.undefined_constant = true;
+        let path = PathBuf::from("/virtual/define.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+
+        assert!(diagnostics(&server, &path).is_empty());
+    }
+
+    #[test]
+    fn enum_cases_method_is_never_undefined() {
+        let source = "<?php\nenum Status: string { case Active = 'a'; }\necho Status::cases();\n";
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.undefined_member = true;
+        let path = PathBuf::from("/virtual/enum_cases.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+
+        assert!(diagnostics(&server, &path).is_empty());
+    }
+
+    #[test]
     fn reports_undefined_variables() {
         let source = "<?php\nfunction f($given) {\n    echo $given;\n    echo $missing;\n    echo $_GET['x'];\n}\n";
         let (connection, _client) = Connection::memory();
@@ -763,6 +939,35 @@ mod tests {
     }
 
     #[test]
+    fn reports_undefined_static_properties_with_real_ranges() {
+        let source = "<?php\nclass Service { public static string $exists = 'x'; }\nclass Child extends Service {\n    public function go(): void {\n        echo self::$exists;\n        echo static::$missing;\n    }\n}\n";
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.undefined_property = true;
+        let path = PathBuf::from("/virtual/static_properties.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+
+        let items = diagnostics(&server, &path);
+        let messages: Vec<&str> = items.iter().map(|item| item.message.as_str()).collect();
+        assert_eq!(messages, ["Undefined property Child::$missing"]);
+        assert_eq!(items[0].range.start.line, 5);
+    }
+
+    #[test]
+    fn reports_undefined_class_constants_and_resolves_inherited_ones() {
+        let source = "<?php\nclass Base { const OK = 1; }\nclass Service extends Base { const SELF_OK = 2; }\nfunction f(Service $s) {\n    echo Service::OK;\n    echo Service::SELF_OK;\n    echo \\PDO::ATTR_TIMEOUT;\n    echo Service::MISSING;\n    echo \\Unknown::MISSING;\n}\nenum Status: string { case A = 'a'; }\necho Status::cases();\n";
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.undefined_class_constant = true;
+        let path = PathBuf::from("/virtual/class_constants.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+
+        let items = diagnostics(&server, &path);
+        let messages: Vec<&str> = items.iter().map(|item| item.message.as_str()).collect();
+        assert_eq!(messages, ["Undefined class constant Service::MISSING"]);
+    }
+
+    #[test]
     fn property_diagnostics_skip_magic_and_dynamic_classes() {
         let source = "<?php\nclass Magic {\n    public function __get($name) {}\n    public function __set($name, $value) {}\n    public function go() { $this->anything; }\n}\n#[AllowDynamicProperties]\nclass Bag { public function go() { $this->anything; } }\nclass Plain extends stdClass { public function go() { $this->anything; } }\nclass Strict { public function go() { $this->nope; } }\n$o = new stdClass;\necho $o->alsoAnything;\n";
         let (connection, _client) = Connection::memory();
@@ -792,6 +997,26 @@ mod tests {
             [
                 "Argument #1 ($b) must be of type Base, Other given",
                 "Argument #1 ($b) must be of type Base, Other given",
+            ]
+        );
+    }
+
+    #[test]
+    fn named_arguments_bind_by_name_with_real_positions() {
+        let source = "<?php\nfunction f(int $a, string $b): void {}\nf(a: 'x', b: 1);\nf(1, b: 'ok');\nf(1, a: 1);\n";
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.type_errors = true;
+        let path = PathBuf::from("/virtual/named_args.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+
+        let items = diagnostics(&server, &path);
+        let messages: Vec<&str> = items.iter().map(|item| item.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            [
+                "Argument #1 ($a) must be of type int, string given",
+                "Argument #2 ($b) must be of type string, int given",
             ]
         );
     }

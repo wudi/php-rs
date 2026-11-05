@@ -4,9 +4,9 @@
 //! this pass: this data is also all that is retained for closed files.
 
 use php_ast::{
-    Arg, ArrayItem, BinOp, ClassDecl, ClassKind, Closure, EncapsPart, Expr, ExprKind, FuncDecl,
-    HookBody, Member, MemberName, Method, Modifiers, Name, Param, PropDecl, Span, Stmt, StmtKind,
-    TraitAdaptation, Type, UseKind,
+    Arg, ArrayItem, Attribute, BinOp, ClassDecl, ClassKind, Closure, EncapsPart, Expr, ExprKind,
+    FuncDecl, HookBody, Member, MemberName, Method, Modifiers, Name, Param, PropDecl, Span, Stmt,
+    StmtKind, TraitAdaptation, Type, UseKind,
 };
 use php_lexer::{Token, TokenKind};
 
@@ -378,6 +378,7 @@ impl Walker<'_> {
             StmtKind::Class(decl) => self.declare_class(decl),
             StmtKind::Const(items) => {
                 for item in items {
+                    self.attrs(&item.attrs);
                     self.expr(&item.value);
                     let name = bytes_str(&item.name);
                     self.decls.push(Decl {
@@ -439,6 +440,7 @@ impl Walker<'_> {
     // ---- declarations ----
 
     fn declare_function(&mut self, decl: &FuncDecl) {
+        self.attrs(&decl.attrs);
         let name = bytes_str(&decl.name);
         let fqn = self.qualify(&name);
         let index = self.push_function_decl(
@@ -508,6 +510,7 @@ impl Walker<'_> {
     }
 
     fn declare_class(&mut self, decl: &ClassDecl) {
+        self.attrs(&decl.attrs);
         let Some(name_bytes) = &decl.name else {
             // Anonymous class: analyse the members, but there is nothing to name.
             let saved_class = self.class.take();
@@ -608,11 +611,12 @@ impl Walker<'_> {
     fn member(&mut self, member: &Member, class: Option<&str>) {
         match member {
             Member::Properties {
+                attrs,
                 modifiers,
                 ty,
                 props,
-                ..
             } => {
+                self.attrs(attrs);
                 if let Some(ty) = ty {
                     self.ty(ty);
                 }
@@ -621,11 +625,12 @@ impl Walker<'_> {
                 }
             }
             Member::Consts {
+                attrs,
                 modifiers,
                 ty,
                 consts,
-                ..
             } => {
+                self.attrs(attrs);
                 if let Some(ty) = ty {
                     self.ty(ty);
                 }
@@ -643,11 +648,11 @@ impl Walker<'_> {
                         line: self.line(constant.name_span.start),
                         detail: format!(
                             "{}const {}{}",
-                            modifier_text(modifiers, "const "),
-                            name,
+                            modifier_text(modifiers, ""),
                             ty.as_ref()
-                                .map(|ty| format!(": {}", render_type(ty)))
-                                .unwrap_or_default()
+                                .map(|ty| format!("{} ", render_type(ty)))
+                                .unwrap_or_default(),
+                            name,
                         ),
                         doc: clean_doc(constant.doc.as_deref()),
                         params: Vec::new(),
@@ -679,6 +684,7 @@ impl Walker<'_> {
                 }
             }
             Member::EnumCase {
+                attrs,
                 name,
                 value,
                 name_span,
@@ -686,6 +692,7 @@ impl Walker<'_> {
                 doc,
                 ..
             } => {
+                self.attrs(attrs);
                 if let Some(value) = value {
                     self.expr(value);
                 }
@@ -723,6 +730,7 @@ impl Walker<'_> {
         }
         if let Some(hooks) = &prop.hooks {
             for hook in hooks {
+                self.attrs(&hook.attrs);
                 for param in hook.params.iter().flatten() {
                     self.params(std::slice::from_ref(param));
                 }
@@ -761,6 +769,7 @@ impl Walker<'_> {
     }
 
     fn declare_method(&mut self, method: &Method, class: Option<&str>) {
+        self.attrs(&method.attrs);
         let name = bytes_str(&method.name);
         let (kind, fqn, container) = match class {
             Some(class) => (
@@ -848,6 +857,7 @@ impl Walker<'_> {
 
     fn params(&mut self, params: &[Param]) {
         for param in params {
+            self.attrs(&param.attrs);
             self.declare(&bytes_str(&param.name));
             self.var(&param.name, param.name_span, true);
             if let Some(ty) = &param.ty {
@@ -860,6 +870,7 @@ impl Walker<'_> {
             }
             if let Some(hooks) = &param.hooks {
                 for hook in hooks {
+                    self.attrs(&hook.attrs);
                     for param in hook.params.iter().flatten() {
                         self.params(std::slice::from_ref(param));
                     }
@@ -1005,8 +1016,16 @@ impl Walker<'_> {
                 self.member_access(receiver, member, MemberKind::Property, &None);
             }
             ExprKind::StaticProp(class, name) => {
+                // `Foo::$bar` is a property fetch, not a variable read. Zend
+                // parses the `$bar` as a simple variable expression; record it
+                // as a member reference so navigation and diagnostics see it.
                 self.expr(class);
-                self.expr(name);
+                if let ExprKind::Var(var) = &name.kind {
+                    let member = MemberName::Ident(var.clone());
+                    self.member_access(class, &member, MemberKind::Property, &None);
+                } else {
+                    self.expr(name);
+                }
             }
             ExprKind::ClassConst(class, member) => {
                 self.expr(class);
@@ -1186,6 +1205,7 @@ impl Walker<'_> {
             }
             ExprKind::Closure(closure) => self.closure(closure),
             ExprKind::ArrowFn(arrow) => {
+                self.attrs(&arrow.attrs);
                 if let Some(ty) = &arrow.return_type {
                     self.ty(ty);
                 }
@@ -1199,6 +1219,7 @@ impl Walker<'_> {
     }
 
     fn closure(&mut self, closure: &Closure) {
+        self.attrs(&closure.attrs);
         let saved_scope = self.scope;
         let captures = closure
             .uses
@@ -1495,6 +1516,18 @@ impl Walker<'_> {
         });
     }
 
+    /// Attribute names resolve like class names; their arguments are constant
+    /// expressions, so the usual expression walk covers class constants and
+    /// nested attribute argument lists.
+    fn attrs(&mut self, attrs: &[Attribute]) {
+        for attr in attrs {
+            self.class_ref(&attr.name);
+            for arg in &attr.args {
+                self.expr(&arg.value);
+            }
+        }
+    }
+
     fn ty(&mut self, ty: &Type) {
         match ty {
             Type::Named(name) => {
@@ -1526,10 +1559,18 @@ impl Walker<'_> {
             _ => return Span::default(),
         }
         match tokens.next() {
-            Some(token) if token.text(self.src.as_bytes()) == name => Span {
-                start: token.start as u32,
-                end: token.end as u32,
-            },
+            Some(token) => {
+                // `Foo::$bar` writes the property with its `$`, unlike `->bar`.
+                let written = token.text(self.src.as_bytes());
+                let written = written.strip_prefix(b"$").unwrap_or(written);
+                if written == name {
+                    return Span {
+                        start: token.start as u32,
+                        end: token.end as u32,
+                    };
+                }
+                Span::default()
+            }
             _ => Span::default(),
         }
     }
