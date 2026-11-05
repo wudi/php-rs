@@ -1,11 +1,12 @@
-//! Baseline JIT for pure functions over numbers and booleans.
+//! Baseline JIT for pure functions over numbers, booleans and strings.
 //!
 //! A function is compiled when its whole body is a closed computation over
 //! its untyped by-value parameters: integer/float/boolean arithmetic,
-//! comparisons, assignment to its own variables, branches, and calls to itself
-//! or to other compiled functions. Every slot then holds an `int`, a `bool` or
-//! a `float`, so a slot is a plain `i64` (a bool is stored as 0/1, a float as
-//! its bit pattern) and the tag is derived statically at each program point.
+//! comparisons, string concatenation, indexed local arrays, assignment to its
+//! own variables, branches, and calls to itself or to other compiled
+//! functions. Every slot then holds an `int`, a `bool`, a `float`, a `string`
+//! pointer or an `int`-valued array pointer, so a slot is a plain `i64` and the
+//! tag is derived statically at each program point.
 //!
 //! A call to another function goes through a per-op-array table of callee
 //! descriptors, resolved by name on the first compiled invocation (a function
@@ -18,10 +19,11 @@
 //! back to the interpreter: a non-int argument, an overflow, an integer
 //! division that is not exact (PHP makes it a float), a zero divisor (PHP
 //! throws), a NaN in a boolean context (the cast warns), a null returned by a
-//! call, or the native depth cap. That is sound because a compiled body is
-//! side-effect free until it returns - it reads no globals, allocates nothing
-//! and calls only compiled pure functions - so the interpreter re-runs it to
-//! the same effect.
+//! call, a read of a missing array key (PHP warns), or the native depth cap.
+//! That is sound because a compiled body is side-effect free until it returns
+//! - it reads no globals, allocates only in the invocation's own arena and
+//! calls only compiled pure functions - so the interpreter re-runs it to the
+//! same effect.
 //!
 //! The static tag analysis is what keeps `true` and `1` apart: PHP's `===`,
 //! `return` and `++` distinguish them even though both are one machine word.
@@ -30,12 +32,14 @@
 //! still answers a queued signal or the execution timer.
 
 use std::collections::VecDeque;
+use std::rc::Rc;
 
 use cranelift::codegen::ir::UserFuncName;
 use cranelift::jit::{JITBuilder, JITModule};
 use cranelift::module::{Linkage, Module, default_libcall_names};
 use cranelift::prelude::*;
 
+use crate::array::{Key, ZArray};
 use crate::func::Func;
 use crate::opcode::{OpArray, Opcode, Operand};
 use crate::zval::{ZStr, Zval};
@@ -82,6 +86,10 @@ const M_INT: u8 = 2;
 const M_BOOL: u8 = 4;
 const M_FLOAT: u8 = 8;
 const M_STR: u8 = 16;
+/// An array whose elements are all ints: an element read is an int, so it
+/// needs no tag of its own. A store of anything else makes the function
+/// ineligible rather than widening this tag.
+const M_ARR: u8 = 32;
 
 /// A compiled call target: its entry point and its own callee table. Tables
 /// are allocated when a body is compiled and filled by name on first call, so
@@ -132,6 +140,7 @@ unsafe extern "C" fn safepoint(vm: *const crate::vm::Vm) -> i32 {
 #[derive(Default)]
 pub(crate) struct Arena {
     strings: Vec<Box<ZStr>>,
+    arrays: Vec<Box<Rc<ZArray>>>,
 }
 
 impl Arena {
@@ -140,6 +149,16 @@ impl Arena {
         // the box's contents do not move when the vector reallocates
         let p = &*b as *const ZStr;
         self.strings.push(b);
+        p
+    }
+
+    /// One slot's reference to an array: the `Rc` lives in a box the arena
+    /// owns, so copying it bumps the refcount (and a write then separates)
+    /// while the slot stays a plain pointer.
+    fn alloc_arr(&mut self, a: Rc<ZArray>) -> *const Rc<ZArray> {
+        let b = Box::new(a);
+        let p = &*b as *const Rc<ZArray>;
+        self.arrays.push(b);
         p
     }
 }
@@ -151,6 +170,11 @@ thread_local! {
     static LITERALS: std::cell::RefCell<Vec<ZStr>> = const {
         std::cell::RefCell::new(Vec::new())
     };
+    /// Array literals, held the same way: a slot's copy raises the refcount,
+    /// so the first write separates and the literal itself is never mutated.
+    static ARRAY_LITERALS: std::cell::RefCell<Vec<Box<Rc<ZArray>>>> = const {
+        std::cell::RefCell::new(Vec::new())
+    };
 }
 
 /// A separate copy of a string value, for a second slot: what Zend's zval
@@ -159,6 +183,41 @@ thread_local! {
 unsafe extern "C" fn rt_copy(arena: *mut Arena, p: *const ZStr) -> *const ZStr {
     let s = unsafe { &*p }.clone();
     unsafe { &mut *arena }.alloc(s)
+}
+
+/// An empty array for a literal or an `INIT_ARRAY`.
+unsafe extern "C" fn rt_arr_new(arena: *mut Arena) -> *const Rc<ZArray> {
+    unsafe { &mut *arena }.alloc_arr(Rc::new(ZArray::new()))
+}
+
+/// A second slot's reference to an array, as [`rt_copy`] does for a string.
+unsafe extern "C" fn rt_arr_copy(arena: *mut Arena, p: *const Rc<ZArray>) -> *const Rc<ZArray> {
+    let a = unsafe { &*p }.clone();
+    unsafe { &mut *arena }.alloc_arr(a)
+}
+
+/// `$a[$k] = $v` / `$a[] = $v`. `make_mut` separates a shared array first,
+/// which is what Zend's `SEPARATE_ARRAY` does, so an alias never sees the
+/// write. Only int values reach here.
+unsafe extern "C" fn rt_arr_set(p: *mut Rc<ZArray>, has_key: i32, key: i64, val: i64) {
+    let a = Rc::make_mut(unsafe { &mut *p });
+    if has_key != 0 {
+        a.set(Key::Int(key), Zval::Long(val));
+    } else {
+        a.push(Zval::Long(val));
+    }
+}
+
+/// A positional read. `0` writes the value to `out`; a missing key returns `1`
+/// and deoptimises, so the interpreter replays the read and its warning.
+unsafe extern "C" fn rt_arr_get(p: *const Rc<ZArray>, key: i64, out: *mut i64) -> i32 {
+    match unsafe { &*p }.get_int(key) {
+        Some(Zval::Long(v)) => {
+            unsafe { *out = *v };
+            0
+        }
+        _ => 1,
+    }
 }
 
 /// `$slot .= rhs`: append in place when this slot owns the only reference,
@@ -276,6 +335,10 @@ struct Rt {
     truthy: cranelift::codegen::ir::FuncRef,
     append: cranelift::codegen::ir::FuncRef,
     copy: cranelift::codegen::ir::FuncRef,
+    arr_new: cranelift::codegen::ir::FuncRef,
+    arr_copy: cranelift::codegen::ir::FuncRef,
+    arr_set: cranelift::codegen::ir::FuncRef,
+    arr_get: cranelift::codegen::ir::FuncRef,
     vm: Value,
     arena: Value,
 }
@@ -490,6 +553,31 @@ enum Inst {
     Return {
         src: Option<Src>,
     },
+    /// `INIT_ARRAY`: a fresh array holding its first element
+    NewArr {
+        dst: u32,
+        key: Option<Src>,
+        val: Src,
+    },
+    /// `ADD_ARRAY_ELEMENT`
+    ArrPush {
+        arr: u32,
+        key: Option<Src>,
+        val: Src,
+    },
+    /// `ASSIGN_DIM` and the value operand that follows it
+    ArrSet {
+        arr: u32,
+        key: Option<Src>,
+        val: Src,
+        res: Option<u32>,
+    },
+    /// `FETCH_DIM_R` of an int element
+    ArrGet {
+        arr: u32,
+        key: Src,
+        dst: u32,
+    },
     Send {
         argno: u32,
         src: Src,
@@ -534,8 +622,15 @@ fn opt_slot(oa: &OpArray, o: Operand) -> Option<Option<u32>> {
     }
 }
 
-/// A literal int or bool as an operand; every other constant is outside the
-/// compiled subset (a slot cannot hold null, a float or a string).
+fn src_opt(oa: &OpArray, o: Operand) -> Option<Option<Src>> {
+    match o {
+        Operand::Unused => Some(None),
+        _ => src(oa, o).map(Some),
+    }
+}
+
+/// A literal scalar or an all-int array as an operand; every other constant is
+/// outside the compiled subset (a slot cannot hold null).
 fn src(oa: &OpArray, o: Operand) -> Option<Src> {
     match o {
         Operand::Const(i) => match oa.literals.get(i as usize)? {
@@ -548,6 +643,15 @@ fn src(oa: &OpArray, o: Operand) -> Option<Src> {
             Zval::Str(s) => {
                 LITERALS.with(|l| l.borrow_mut().push(s.clone()));
                 Some(Src::Const(Box::into_raw(Box::new(s.clone())) as i64, M_STR))
+            }
+            // an array literal is only usable while every element is an int
+            Zval::Arr(a) if a.values().all(|v| matches!(v, Zval::Long(_))) => {
+                ARRAY_LITERALS.with(|l| {
+                    let mut l = l.borrow_mut();
+                    l.push(Box::new(a.clone()));
+                    let p = &*l[l.len() - 1] as *const Rc<ZArray>;
+                    Some(Src::Const(p as i64, M_ARR))
+                })
             }
             _ => None,
         },
@@ -651,6 +755,8 @@ fn build(func: &Func, oa: &OpArray) -> Option<(Vec<Inst>, Vec<(Box<[u8]>, u64)>)
     let mut callees: Vec<(Box<[u8]>, u64)> = Vec::new();
     // the call being set up: `None` is open, inner `None` is a self-call
     let mut open: Option<Option<u32>> = None;
+    // an ASSIGN_DIM whose value operand has not been seen yet
+    let mut pending_dim: Option<(u32, Option<Src>, Option<u32>)> = None;
     for (i, op) in ops.iter().enumerate() {
         let target = || -> Option<u32> { ((op.jmp as usize) < n).then_some(op.jmp) };
         let inst = match op.code {
@@ -683,6 +789,41 @@ fn build(func: &Func, oa: &OpArray) -> Option<(Vec<Inst>, Vec<(Box<[u8]>, u64)>)
                 rhs: src(oa, op.op2)?,
                 res: opt_slot(oa, op.result)?,
             },
+            Opcode::InitArray | Opcode::AddArrayElement if op.ext == 0 => {
+                let arr = slot(oa, op.result)?;
+                let (key, val) = (src_opt(oa, op.op2)?, src(oa, op.op1)?);
+                if op.code == Opcode::InitArray {
+                    Inst::NewArr { dst: arr, key, val }
+                } else {
+                    Inst::ArrPush { arr, key, val }
+                }
+            }
+            Opcode::FetchDimR => Inst::ArrGet {
+                arr: slot(oa, op.op1)?,
+                key: src(oa, op.op2)?,
+                dst: slot(oa, op.result)?,
+            },
+            // ASSIGN_DIM is followed by the op that carries the value
+            Opcode::AssignDim => {
+                pending_dim = Some((
+                    slot(oa, op.op1)?,
+                    src_opt(oa, op.op2)?,
+                    opt_slot(oa, op.result)?,
+                ));
+                Inst::Nop
+            }
+            Opcode::OpData => {
+                if op.op2 != Operand::Unused || op.result != Operand::Unused {
+                    return None;
+                }
+                let (arr, key, res) = pending_dim.take()?;
+                Inst::ArrSet {
+                    arr,
+                    key,
+                    val: src(oa, op.op1)?,
+                    res,
+                }
+            }
             Opcode::Add
             | Opcode::Sub
             | Opcode::Mul
@@ -801,7 +942,7 @@ fn build(func: &Func, oa: &OpArray) -> Option<(Vec<Inst>, Vec<(Box<[u8]>, u64)>)
         };
         insts.push(inst);
     }
-    if open.is_some() {
+    if open.is_some() || pending_dim.is_some() {
         return None;
     }
     // a jump may not land inside a call's SEND..DO_FCALL
@@ -860,6 +1001,7 @@ fn tag_single(m: &[u8], s: Src) -> Option<u8> {
         M_BOOL => Some(M_BOOL),
         M_FLOAT => Some(M_FLOAT),
         M_STR => Some(M_STR),
+        M_ARR => Some(M_ARR),
         _ => None,
     }
 }
@@ -959,6 +1101,14 @@ fn write_tags(inst: &Inst, m: &[u8], out: &mut [u8], call_tag: u8) {
                 out[d as usize] = if callee.is_none() { call_tag } else { M_INT };
             }
         }
+        // an array stays an array; only an element read makes an int
+        Inst::NewArr { dst, .. } => out[dst as usize] = M_ARR,
+        Inst::ArrGet { dst, .. } => out[dst as usize] = M_INT,
+        Inst::ArrSet { val, res, .. } => {
+            if let Some(r) = res {
+                out[r as usize] = tag_of(m, val);
+            }
+        }
         _ => {}
     }
 }
@@ -982,6 +1132,19 @@ fn reads(inst: &Inst) -> Vec<u32> {
         | Inst::JmpSet { a, .. }
         | Inst::Coalesce { a, .. } => v.extend(a.slot()),
         Inst::Inc { slot, .. } => v.push(slot),
+        Inst::NewArr { key, val, .. } => {
+            v.extend(key.and_then(Src::slot));
+            v.extend(val.slot());
+        }
+        Inst::ArrPush { arr, key, val } | Inst::ArrSet { arr, key, val, .. } => {
+            v.push(arr);
+            v.extend(key.and_then(Src::slot));
+            v.extend(val.slot());
+        }
+        Inst::ArrGet { arr, key, .. } => {
+            v.push(arr);
+            v.extend(key.slot());
+        }
         Inst::Return { src: Some(s) } => v.extend(s.slot()),
         Inst::Send { src, .. } => v.extend(src.slot()),
         _ => {}
@@ -1041,16 +1204,65 @@ fn run(
         debug_assert_eq!(m.len(), nslots);
         // every operand must have one tag: it says whether the slot's word is
         // an int, a bool or the bits of a double
+        let array_op = matches!(
+            inst,
+            Inst::ArrGet { .. }
+                | Inst::ArrPush { .. }
+                | Inst::ArrSet { .. }
+                | Inst::Copy { .. }
+                | Inst::Assign { .. }
+        );
         for r in reads(inst) {
-            tag_single(m, Src::Slot(r))?;
+            let t = tag_single(m, Src::Slot(r))?;
+            // an array pointer is only ever read by the ops that know what it
+            // is; arithmetic, truthiness and calls would misread it
+            if t == M_ARR && !array_op {
+                return None;
+            }
         }
         match *inst {
             Inst::Return { src: Some(s) } => {
                 let t = tag_single(m, s)?;
+                if t == M_ARR {
+                    return None;
+                }
                 match ret {
                     None => ret = Some(t),
                     Some(p) if p == t => {}
                     _ => return None,
+                }
+            }
+            // the array is what these ops address; the key is an int (a bool
+            // is 0/1) and only int elements are representable
+            Inst::NewArr { key, val, .. } => {
+                if !matches!(tag_single(m, val), Some(M_INT)) {
+                    return None;
+                }
+                if let Some(k) = key {
+                    if !matches!(tag_single(m, k), Some(M_INT | M_BOOL)) {
+                        return None;
+                    }
+                }
+            }
+            Inst::ArrPush { arr, key, val } | Inst::ArrSet { arr, key, val, .. } => {
+                if tag_single(m, Src::Slot(arr)) != Some(M_ARR) {
+                    return None;
+                }
+                if !matches!(tag_single(m, val), Some(M_INT)) {
+                    return None;
+                }
+                if let Some(k) = key {
+                    if !matches!(tag_single(m, k), Some(M_INT | M_BOOL)) {
+                        return None;
+                    }
+                }
+            }
+            Inst::ArrGet { arr, key, .. } => {
+                if tag_single(m, Src::Slot(arr)) != Some(M_ARR) {
+                    return None;
+                }
+                if !matches!(tag_single(m, key), Some(M_INT | M_BOOL)) {
+                    return None;
                 }
             }
             // these cast a float operand to an int (or are not implemented
@@ -1155,6 +1367,10 @@ fn make_module() -> Option<JITModule> {
     builder.symbol("php_jit_truthy", rt_str_truthy as *const u8);
     builder.symbol("php_jit_append", rt_append as *const u8);
     builder.symbol("php_jit_copy", rt_copy as *const u8);
+    builder.symbol("php_jit_arr_new", rt_arr_new as *const u8);
+    builder.symbol("php_jit_arr_copy", rt_arr_copy as *const u8);
+    builder.symbol("php_jit_arr_set", rt_arr_set as *const u8);
+    builder.symbol("php_jit_arr_get", rt_arr_get as *const u8);
     Some(JITModule::new(builder))
 }
 
@@ -1285,6 +1501,34 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
     let ofid = module
         .declare_function("php_jit_copy", Linkage::Import, &osig)
         .ok()?;
+    // php_jit_arr_new(arena) -> *const Rc<ZArray>
+    let mut nsig = module.make_signature();
+    nsig.params.push(AbiParam::new(ptr_ty));
+    nsig.returns.push(AbiParam::new(ptr_ty));
+    let nfid = module
+        .declare_function("php_jit_arr_new", Linkage::Import, &nsig)
+        .ok()?;
+    // php_jit_arr_copy(arena, a) -> *const Rc<ZArray>
+    let xfid = module
+        .declare_function("php_jit_arr_copy", Linkage::Import, &osig)
+        .ok()?;
+    // php_jit_arr_set(a, has_key, key, val)
+    let mut psig = module.make_signature();
+    for t in [ptr_ty, types::I32, types::I64, types::I64] {
+        psig.params.push(AbiParam::new(t));
+    }
+    let pfid = module
+        .declare_function("php_jit_arr_set", Linkage::Import, &psig)
+        .ok()?;
+    // php_jit_arr_get(a, key, out) -> i32
+    let mut gsig = module.make_signature();
+    for t in [ptr_ty, types::I64, ptr_ty] {
+        gsig.params.push(AbiParam::new(t));
+    }
+    gsig.returns.push(AbiParam::new(types::I32));
+    let gfid = module
+        .declare_function("php_jit_arr_get", Linkage::Import, &gsig)
+        .ok()?;
     ctx.func.name = UserFuncName::user(0, fid.as_u32());
 
     {
@@ -1324,6 +1568,10 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
             truthy: module.declare_func_in_func(tfid, &mut bcx.func),
             append: module.declare_func_in_func(afid, &mut bcx.func),
             copy: module.declare_func_in_func(ofid, &mut bcx.func),
+            arr_new: module.declare_func_in_func(nfid, &mut bcx.func),
+            arr_copy: module.declare_func_in_func(xfid, &mut bcx.func),
+            arr_set: module.declare_func_in_func(pfid, &mut bcx.func),
+            arr_get: module.declare_func_in_func(gfid, &mut bcx.func),
             vm: vm_ptr,
             arena,
         };
@@ -1395,27 +1643,20 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                 Inst::Copy { src, dst } => {
                     if let Some(d) = dst {
                         let v = read(&mut bcx, src);
-                        let v = if tag_at(i, src) == M_STR {
-                            str_copy(&mut bcx, &rt, v)
-                        } else {
-                            v
-                        };
+                        let v = copy_val(&mut bcx, &rt, v, tag_at(i, src));
                         bcx.def_var(vars[d as usize], v);
                     }
                 }
                 Inst::Assign { src, dst, res } => {
                     let v = read(&mut bcx, src);
-                    // two slots must not share one string: the first append to
-                    // either would be seen by both
-                    let w = if tag_at(i, src) == M_STR {
-                        str_copy(&mut bcx, &rt, v)
-                    } else {
-                        v
-                    };
+                    // two slots must not share one string or array: the first
+                    // append or write to either would be seen by both
+                    let t = tag_at(i, src);
+                    let w = copy_val(&mut bcx, &rt, v, t);
                     bcx.def_var(vars[dst as usize], w);
                     if let Some(r) = res {
-                        let x = if tag_at(i, src) == M_STR && r != dst {
-                            str_copy(&mut bcx, &rt, w)
+                        let x = if r != dst {
+                            copy_val(&mut bcx, &rt, w, t)
                         } else {
                             w
                         };
@@ -1431,7 +1672,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                         bcx.def_var(vars[lhs as usize], v);
                         if let Some(r) = res {
                             let w = if r != lhs {
-                                str_copy(&mut bcx, &rt, v)
+                                copy_val(&mut bcx, &rt, v, M_STR)
                             } else {
                                 v
                             };
@@ -1444,6 +1685,35 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                             bcx.def_var(vars[r as usize], v);
                         }
                     }
+                }
+                Inst::NewArr { dst, key, val } => {
+                    let call = bcx.ins().call(rt.arr_new, &[rt.arena]);
+                    let p = bcx.inst_results(call)[0];
+                    let k = key.map(|k| read(&mut bcx, k));
+                    let v = read(&mut bcx, val);
+                    arr_set(&mut bcx, &rt, p, k, v);
+                    bcx.def_var(vars[dst as usize], p);
+                }
+                Inst::ArrPush { arr, key, val } => {
+                    let p = bcx.use_var(vars[arr as usize]);
+                    let k = key.map(|k| read(&mut bcx, k));
+                    let v = read(&mut bcx, val);
+                    arr_set(&mut bcx, &rt, p, k, v);
+                }
+                Inst::ArrSet { arr, key, val, res } => {
+                    let p = bcx.use_var(vars[arr as usize]);
+                    let k = key.map(|k| read(&mut bcx, k));
+                    let v = read(&mut bcx, val);
+                    arr_set(&mut bcx, &rt, p, k, v);
+                    if let Some(r) = res {
+                        bcx.def_var(vars[r as usize], v);
+                    }
+                }
+                Inst::ArrGet { arr, key, dst } => {
+                    let p = bcx.use_var(vars[arr as usize]);
+                    let k = read(&mut bcx, key);
+                    let v = arr_get(&mut bcx, &rt, deopt, p, k);
+                    bcx.def_var(vars[dst as usize], v);
                 }
                 Inst::Bin { op, a, b, dst } => {
                     let x = read(&mut bcx, a);
@@ -1572,11 +1842,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     bcx.ins().brif(t, then_block, &[], fall, &[]);
                     bcx.switch_to_block(then_block);
                     if let Some(r) = res {
-                        let w = if tag_at(i, a) == M_STR {
-                            str_copy(&mut bcx, &rt, v)
-                        } else {
-                            v
-                        };
+                        let w = copy_val(&mut bcx, &rt, v, tag_at(i, a));
                         bcx.def_var(vars[r as usize], w);
                     }
                     let to = block_at(&mut blocks, &mut bcx, target as usize);
@@ -1587,11 +1853,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     // the operand is never null in the compiled subset
                     let v = read(&mut bcx, a);
                     if let Some(r) = res {
-                        let w = if tag_at(i, a) == M_STR {
-                            str_copy(&mut bcx, &rt, v)
-                        } else {
-                            v
-                        };
+                        let w = copy_val(&mut bcx, &rt, v, tag_at(i, a));
                         bcx.def_var(vars[r as usize], w);
                     }
                     let to = block_at(&mut blocks, &mut bcx, target as usize);
@@ -1817,6 +2079,44 @@ fn as_bools(
 fn str_copy(bcx: &mut FunctionBuilder, rt: &Rt, v: Value) -> Value {
     let call = bcx.ins().call(rt.copy, &[rt.arena, v]);
     bcx.inst_results(call)[0]
+}
+
+/// `$a[$k] = $v`, or `$a[] = $v` when the key is absent.
+fn arr_set(bcx: &mut FunctionBuilder, rt: &Rt, p: Value, key: Option<Value>, v: Value) {
+    let has = bcx.ins().iconst(types::I32, key.is_some() as i64);
+    let k = match key {
+        Some(k) => k,
+        None => bcx.ins().iconst(types::I64, 0),
+    };
+    bcx.ins().call(rt.arr_set, &[p, has, k, v]);
+}
+
+/// A positional read. A missing key deoptimises so the interpreter replays the
+/// read and its warning.
+fn arr_get(bcx: &mut FunctionBuilder, rt: &Rt, deopt: Block, p: Value, k: Value) -> Value {
+    let ptr_ty = bcx.func.dfg.value_type(p);
+    let out = bcx.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+    let o = bcx.ins().stack_addr(ptr_ty, out, 0);
+    let call = bcx.ins().call(rt.arr_get, &[p, k, o]);
+    let status = bcx.inst_results(call)[0];
+    let miss = bcx.ins().icmp_imm_s(IntCC::NotEqual, status, 0);
+    let ok = bcx.create_block();
+    bcx.ins().brif(miss, deopt, &[], ok, &[]);
+    bcx.switch_to_block(ok);
+    bcx.ins().stack_load(ptr_ty, types::I64, out, 0)
+}
+
+/// A slot's own reference to a string or array value, so appending to or
+/// writing into one slot is not seen through another. Scalars copy by value.
+fn copy_val(bcx: &mut FunctionBuilder, rt: &Rt, v: Value, tag: u8) -> Value {
+    match tag {
+        M_STR => str_copy(bcx, rt, v),
+        M_ARR => {
+            let call = bcx.ins().call(rt.arr_copy, &[rt.arena, v]);
+            bcx.inst_results(call)[0]
+        }
+        _ => v,
+    }
 }
 
 /// `slot .= rhs`, appending in place when this slot owns the only reference.
