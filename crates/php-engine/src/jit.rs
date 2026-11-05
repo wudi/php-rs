@@ -675,6 +675,7 @@ struct Rt {
     arr_copy: cranelift::codegen::ir::FuncRef,
     arr_set: cranelift::codegen::ir::FuncRef,
     arr_get: cranelift::codegen::ir::FuncRef,
+    str_get: cranelift::codegen::ir::FuncRef,
     arr_next: cranelift::codegen::ir::FuncRef,
     strlen: cranelift::codegen::ir::FuncRef,
     count: cranelift::codegen::ir::FuncRef,
@@ -1179,7 +1180,7 @@ enum Inst {
         res: Option<u32>,
     },
     /// `FETCH_DIM_R` of an int element
-    ArrGet {
+    DimGet {
         arr: u32,
         key: Src,
         dst: u32,
@@ -1450,7 +1451,7 @@ fn build(
                     Inst::ArrPush { arr, key, val }
                 }
             }
-            Opcode::FetchDimR => Inst::ArrGet {
+            Opcode::FetchDimR => Inst::DimGet {
                 arr: slot(oa, op.op1)?,
                 key: src(oa, op.op2)?,
                 dst: slot(oa, op.result)?,
@@ -1720,7 +1721,7 @@ fn build(
                 let dst = oa.num_slots + extra as u32;
                 extra += 1;
                 path = Some(dst);
-                Inst::ArrGet {
+                Inst::DimGet {
                     arr,
                     key: src(oa, op.op2)?,
                     dst,
@@ -1962,8 +1963,13 @@ fn write_tags(inst: &Inst, m: &[u16], out: &mut [u16], call_tag: u16, site_rets:
                 M_ARR
             };
         }
-        Inst::ArrGet { arr, dst, .. } => {
-            out[dst as usize] = elem_tag(tag_def(m, Src::Slot(arr))).unwrap_or(M_INT);
+        Inst::DimGet { arr, dst, .. } => {
+            let t = tag_def(m, Src::Slot(arr));
+            out[dst as usize] = if t == M_STR {
+                M_STR
+            } else {
+                elem_tag(t).unwrap_or(M_INT)
+            };
         }
         // the cursor is a position, the fetched value an element of the array
         Inst::FeReset { it, .. } => out[it as usize] = M_INT,
@@ -2028,7 +2034,7 @@ fn srcs(inst: &Inst) -> Vec<Src> {
             v.push(val);
         }
         Inst::ArrSetOp { key, val, .. } => v.extend([key, val]),
-        Inst::ArrGet { key, .. } => v.push(key),
+        Inst::DimGet { key, .. } => v.push(key),
         Inst::FeReset { arr, .. } => v.push(arr),
         Inst::FeFetch { arr, .. } => v.push(arr),
         Inst::Return { src } => v.extend(src),
@@ -2078,7 +2084,7 @@ fn reads(inst: &Inst) -> Vec<u32> {
             v.extend(key.slot());
             v.extend(val.slot());
         }
-        Inst::ArrGet { arr, key, .. } => {
+        Inst::DimGet { arr, key, .. } => {
             v.push(arr);
             v.extend(key.slot());
         }
@@ -2101,7 +2107,7 @@ fn write_slots(inst: &Inst) -> Vec<u32> {
     match *inst {
         Inst::Recv { dst, .. }
         | Inst::NewArr { dst, .. }
-        | Inst::ArrGet { dst, .. }
+        | Inst::DimGet { dst, .. }
         | Inst::FeFetch { val: dst, .. }
         | Inst::FeReset { it: dst, .. } => v.push(dst),
         Inst::Copy { dst, .. }
@@ -2191,7 +2197,7 @@ fn run(
         let container = container_of(inst);
         let array_op = matches!(
             inst,
-            Inst::ArrGet { .. }
+            Inst::DimGet { .. }
                 | Inst::ArrPush { .. }
                 | Inst::ArrSet { .. }
                 | Inst::ArrSetOp { .. }
@@ -2293,15 +2299,22 @@ fn run(
                     return None;
                 }
             }
-            Inst::ArrGet { arr, key, .. } => {
-                if !matches!(
-                    tag_single(m, Src::Slot(arr)),
-                    Some(M_ARR | M_ARR_STR | M_ARR_ANY)
-                ) {
-                    return None;
-                }
-                if !matches!(tag_single(m, key), Some(M_INT | M_BOOL | M_STR)) {
-                    return None;
+            Inst::DimGet { arr, key, .. } => {
+                let at = tag_single(m, Src::Slot(arr))?;
+                let kt = tag_single(m, key)?;
+                match at {
+                    M_ARR | M_ARR_STR | M_ARR_ANY => {
+                        if !matches!(kt, M_INT | M_BOOL | M_STR) {
+                            return None;
+                        }
+                    }
+                    M_STR => {
+                        // a bool key prints a "String offset cast" warning
+                        if kt != M_INT {
+                            return None;
+                        }
+                    }
+                    _ => return None,
                 }
             }
             // each builtin accepts one tag per argument and produces its own
@@ -2581,6 +2594,7 @@ fn make_module() -> Option<JITModule> {
     builder.symbol("php_jit_arr_copy", rt_arr_copy as *const u8);
     builder.symbol("php_jit_arr_set", rt_arr_set as *const u8);
     builder.symbol("php_jit_arr_get", rt_arr_get as *const u8);
+    builder.symbol("php_jit_str_get", rt_str_get as *const u8);
     builder.symbol("php_jit_arr_next", rt_arr_next as *const u8);
     builder.symbol("php_jit_strlen", rt_strlen as *const u8);
     builder.symbol("php_jit_count", rt_count as *const u8);
@@ -2783,6 +2797,15 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
     let gfid = module
         .declare_function("php_jit_arr_get", Linkage::Import, &gsig)
         .ok()?;
+    // php_jit_str_get(arena, s, key, out) -> i32
+    let mut sgsig = module.make_signature();
+    for t in [ptr_ty, ptr_ty, types::I64, ptr_ty] {
+        sgsig.params.push(AbiParam::new(t));
+    }
+    sgsig.returns.push(AbiParam::new(types::I32));
+    let sgfid = module
+        .declare_function("php_jit_str_get", Linkage::Import, &sgsig)
+        .ok()?;
     // php_jit_arr_next(a, pos, out, key) -> i32
     let mut jsig = module.make_signature();
     for t in [ptr_ty, ptr_ty, ptr_ty, ptr_ty] {
@@ -2911,6 +2934,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
             arr_copy: module.declare_func_in_func(xfid, &mut bcx.func),
             arr_set: module.declare_func_in_func(pfid, &mut bcx.func),
             arr_get: module.declare_func_in_func(gfid, &mut bcx.func),
+            str_get: module.declare_func_in_func(sgfid, &mut bcx.func),
             arr_next: module.declare_func_in_func(qfid, &mut bcx.func),
             strlen: module.declare_func_in_func(lfid, &mut bcx.func),
             count: module.declare_func_in_func(cfid, &mut bcx.func),
@@ -3111,10 +3135,14 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                         bcx.def_var(vars[r as usize], v);
                     }
                 }
-                Inst::ArrGet { arr, key, dst } => {
+                Inst::DimGet { arr, key, dst } => {
                     let p = bcx.use_var(vars[arr as usize]);
                     let k = read(&mut bcx, key);
-                    let v = arr_get(&mut bcx, &rt, deopt, p, k, tag_at(i, key));
+                    let v = if mask_at(i, arr) == M_STR {
+                        str_get(&mut bcx, &rt, deopt, p, k)
+                    } else {
+                        arr_get(&mut bcx, &rt, deopt, p, k, tag_at(i, key))
+                    };
                     bcx.def_var(vars[dst as usize], v);
                 }
                 Inst::Echo { src } => {
@@ -3782,6 +3810,35 @@ fn container(bcx: &mut FunctionBuilder, rt: &Rt, vars: &[Variable], arr: u32, ta
     bcx.ins().jump(done, &[]);
     bcx.switch_to_block(done);
     bcx.use_var(vars[arr as usize])
+}
+
+/// `$s[$k]` on a string: a one-byte string. A negative or out-of-range
+/// offset deoptimises so the interpreter prints the uninitialized-offset
+/// warning and returns the empty string.
+unsafe extern "C" fn rt_str_get(arena: *mut Arena, p: *const ZStr, key: i64, out: *mut i64) -> i32 {
+    let s = unsafe { &*p };
+    if key < 0 || key as usize >= s.len() {
+        return 1;
+    }
+    let b = s.as_bytes()[key as usize];
+    let z = unsafe { &mut *arena }.alloc(ZStr::new(vec![b]));
+    unsafe { *out = z as *const ZStr as i64 };
+    0
+}
+
+/// `$s[$k]`: a one-byte string, or a deopt to replay the warning for an
+/// out-of-range offset.
+fn str_get(bcx: &mut FunctionBuilder, rt: &Rt, deopt: Block, p: Value, k: Value) -> Value {
+    let ptr_ty = bcx.func.dfg.value_type(p);
+    let out = bcx.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+    let o = bcx.ins().stack_addr(ptr_ty, out, 0);
+    let call = bcx.ins().call(rt.str_get, &[rt.arena, p, k, o]);
+    let status = bcx.inst_results(call)[0];
+    let miss = bcx.ins().icmp_imm_s(IntCC::NotEqual, status, 0);
+    let ok = bcx.create_block();
+    bcx.ins().brif(miss, deopt, &[], ok, &[]);
+    bcx.switch_to_block(ok);
+    bcx.ins().stack_load(ptr_ty, types::I64, out, 0)
 }
 
 /// A positional read. A missing key deoptimises so the interpreter replays the
