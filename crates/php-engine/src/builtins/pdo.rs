@@ -882,12 +882,19 @@ fn construct_driver(vm: &mut Vm, args: &[Zval], creating: bool) -> Option<ZObj> 
             return None;
         }
         let uri = &data_source[4..];
-        match std::fs::read(std::path::Path::new(&*String::from_utf8_lossy(uri)))
-            .ok()
+        // `dsn_from_uri` opens the URI through PHP's streams (so `file://`
+        // and the other wrappers work) and `php_stream_get_line` takes the
+        // first line, newline included, into a 512-byte buffer
+        match crate::builtins::streams::open_for_read(vm, uri, "PDO::__construct")
             .map(|d| {
-                let end = d.iter().position(|&b| b == b'\n').unwrap_or(d.len());
-                d[..end].to_vec()
-            }) {
+                let n = d
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(d.len(), |p| p + 1);
+                d[..n.min(511)].to_vec()
+            })
+            .filter(|d| !d.is_empty())
+        {
             Some(line) => {
                 data_source = line;
                 match data_source.iter().position(|&b| b == b':') {
