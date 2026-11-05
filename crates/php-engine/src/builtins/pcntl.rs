@@ -122,6 +122,7 @@ unsafe extern "C" fn signal_handler(
 }
 
 /// Is there an asynchronous signal to deliver? Clears `EG(vm_interrupt)`.
+#[inline]
 pub fn interrupt_pending() -> bool {
     if !INTERRUPT.load(Ordering::Relaxed) {
         return false;
