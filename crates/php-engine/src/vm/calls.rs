@@ -1489,9 +1489,8 @@ impl Vm {
                     self.plain_error(format!("Cannot call abstract method {disp}()"));
                     return None;
                 }
-                // a pure integer function with one by-value argument can run
-                // as native code; anything it cannot take deoptimises to the
-                // frame path below
+                // a pure int/bool function can run as native code; anything it
+                // cannot take deoptimises to the frame path below
                 if !nested
                     && !call.is_ctor
                     && !self.exc_handler_call
@@ -1499,13 +1498,26 @@ impl Vm {
                     && call.named.is_none()
                     && call.this.is_none()
                     && call.closure.is_none()
-                    && call.args.len() == 1
-                    && let Zval::Long(arg) = call.args[0]
+                    && call.args.len() == func.params.len()
+                    && call.args.iter().all(|a| matches!(a, Zval::Long(_)))
                     && let Some(entry) = oa.jit_entry(&func)
                 {
+                    let mut args = [0i64; crate::jit::MAX_ARGS];
+                    for (slot, a) in args.iter_mut().zip(&call.args) {
+                        if let Zval::Long(v) = a {
+                            *slot = *v;
+                        }
+                    }
                     let mut out = 0;
-                    if unsafe { crate::jit::invoke(entry, arg, &mut out) } == 0 {
-                        let v = Zval::Long(out);
+                    let status = unsafe {
+                        crate::jit::invoke(entry, args.as_ptr(), &mut out, self as *const _)
+                    };
+                    if status != crate::jit::ST_DEOPT {
+                        let v = match status {
+                            crate::jit::ST_BOOL => Zval::Bool(out != 0),
+                            crate::jit::ST_NULL => Zval::Null,
+                            _ => Zval::Long(out),
+                        };
                         if unused {
                             drop(v);
                         } else if let Operand::Tmp(i) | Operand::Cv(i) = ret
