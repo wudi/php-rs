@@ -410,6 +410,18 @@ unsafe extern "C" fn rt_intdiv(a: i64, b: i64, out: *mut i64) -> i32 {
     0
 }
 
+/// `round($x)` with no precision: PHP's own implementation, so the half-way
+/// cases round the way PHP's epsilon-corrected arithmetic does.
+unsafe extern "C" fn rt_round(f: f64) -> f64 {
+    crate::builtins::math::php_round(f, 0, 1)
+}
+
+/// `fmod($a, $b)`; a zero divisor is routed back to the interpreter for its
+/// warning.
+unsafe extern "C" fn rt_fmod(a: f64, b: f64) -> f64 {
+    a % b
+}
+
 /// `(int) $f` for a float inside the int range, where the conversion is the
 /// same truncation PHP does. A float outside it (or NaN) makes PHP warn and
 /// the value is platform-defined, so the cast deoptimises instead.
@@ -548,6 +560,8 @@ struct Rt {
     str_case: cranelift::codegen::ir::FuncRef,
     intdiv: cranelift::codegen::ir::FuncRef,
     dtoi: cranelift::codegen::ir::FuncRef,
+    round: cranelift::codegen::ir::FuncRef,
+    fmod: cranelift::codegen::ir::FuncRef,
     vm: Value,
     arena: Value,
 }
@@ -826,6 +840,8 @@ enum Builtin {
     Sqrt,
     Floor,
     Ceil,
+    Round,
+    Fmod,
     StrRepeat,
     StrLower,
     StrUpper,
@@ -852,6 +868,8 @@ fn builtin_id(name: &[u8]) -> Option<Builtin> {
         b"sqrt" => Builtin::Sqrt,
         b"floor" => Builtin::Floor,
         b"ceil" => Builtin::Ceil,
+        b"round" => Builtin::Round,
+        b"fmod" => Builtin::Fmod,
         b"str_repeat" => Builtin::StrRepeat,
         b"strtolower" => Builtin::StrLower,
         b"strtoupper" => Builtin::StrUpper,
@@ -863,7 +881,7 @@ fn builtin_id(name: &[u8]) -> Option<Builtin> {
 impl Builtin {
     fn arity(self) -> usize {
         match self {
-            Builtin::Min | Builtin::Max | Builtin::StrRepeat | Builtin::IntDiv => 2,
+            Builtin::Min | Builtin::Max | Builtin::StrRepeat | Builtin::IntDiv | Builtin::Fmod => 2,
             _ => 1,
         }
     }
@@ -874,7 +892,9 @@ impl Builtin {
             | Builtin::IsArray
             | Builtin::IsFloat
             | Builtin::IsBool => M_BOOL,
-            Builtin::Sqrt | Builtin::Floor | Builtin::Ceil => M_FLOAT,
+            Builtin::Sqrt | Builtin::Floor | Builtin::Ceil | Builtin::Round | Builtin::Fmod => {
+                M_FLOAT
+            }
             Builtin::StrRepeat | Builtin::StrLower | Builtin::StrUpper => M_STR,
             _ => M_INT,
         }
@@ -1933,13 +1953,17 @@ fn run(
                     }
                     Builtin::ArraySum => matches!(tag_single(m, args[0]?), Some(M_ARR)),
                     Builtin::Abs => matches!(tag_single(m, args[0]?), Some(M_INT | M_FLOAT)),
-                    Builtin::Intval => matches!(tag_single(m, args[0]?), Some(M_INT)),
+                    Builtin::Intval => matches!(tag_single(m, args[0]?), Some(M_INT | M_FLOAT)),
                     Builtin::Min | Builtin::Max | Builtin::IntDiv => {
                         matches!(tag_single(m, args[0]?), Some(M_INT))
                             && matches!(tag_single(m, args[1]?), Some(M_INT))
                     }
-                    Builtin::Sqrt | Builtin::Floor | Builtin::Ceil => {
+                    Builtin::Sqrt | Builtin::Floor | Builtin::Ceil | Builtin::Round => {
                         matches!(tag_single(m, args[0]?), Some(M_INT | M_FLOAT))
+                    }
+                    Builtin::Fmod => {
+                        matches!(tag_single(m, args[0]?), Some(M_INT | M_FLOAT))
+                            && matches!(tag_single(m, args[1]?), Some(M_INT | M_FLOAT))
                     }
                     Builtin::StrRepeat => {
                         matches!(tag_single(m, args[0]?), Some(M_STR))
@@ -2111,6 +2135,8 @@ fn make_module() -> Option<JITModule> {
     builder.symbol("php_jit_str_case", rt_str_case as *const u8);
     builder.symbol("php_jit_intdiv", rt_intdiv as *const u8);
     builder.symbol("php_jit_dtoi", rt_dtoi as *const u8);
+    builder.symbol("php_jit_round", rt_round as *const u8);
+    builder.symbol("php_jit_fmod", rt_fmod as *const u8);
     Some(JITModule::new(builder))
 }
 
@@ -2348,6 +2374,21 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
     let dfid = module
         .declare_function("php_jit_dtoi", Linkage::Import, &dsig)
         .ok()?;
+    // php_jit_round(f) -> f64
+    let mut rnd_sig = module.make_signature();
+    rnd_sig.params.push(AbiParam::new(types::F64));
+    rnd_sig.returns.push(AbiParam::new(types::F64));
+    let rnd_fid = module
+        .declare_function("php_jit_round", Linkage::Import, &rnd_sig)
+        .ok()?;
+    // php_jit_fmod(f64, f64) -> f64
+    let mut fsig = module.make_signature();
+    fsig.params.push(AbiParam::new(types::F64));
+    fsig.params.push(AbiParam::new(types::F64));
+    fsig.returns.push(AbiParam::new(types::F64));
+    let fmod_fid = module
+        .declare_function("php_jit_fmod", Linkage::Import, &fsig)
+        .ok()?;
     ctx.func.name = UserFuncName::user(0, fid.as_u32());
 
     {
@@ -2399,6 +2440,8 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
             str_case: module.declare_func_in_func(kfid2, &mut bcx.func),
             intdiv: module.declare_func_in_func(ifid2, &mut bcx.func),
             dtoi: module.declare_func_in_func(dfid, &mut bcx.func),
+            round: module.declare_func_in_func(rnd_fid, &mut bcx.func),
+            fmod: module.declare_func_in_func(fmod_fid, &mut bcx.func),
             vm: vm_ptr,
             arena,
         };
@@ -2667,19 +2710,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                         truthy(&mut bcx, deopt, &rt, x, tag_at(i, a))
                     } else if tag_at(i, a) == M_FLOAT {
                         let f = bcx.ins().bitcast(types::F64, flags, x);
-                        let out = bcx.create_sized_stack_slot(StackSlotData::new(
-                            StackSlotKind::ExplicitSlot,
-                            8,
-                            3,
-                        ));
-                        let o = bcx.ins().stack_addr(ptr_ty, out, 0);
-                        let call = bcx.ins().call(rt.dtoi, &[f, o]);
-                        let bad = bcx.inst_results(call)[0];
-                        let bad = bcx.ins().icmp_imm_s(IntCC::NotEqual, bad, 0);
-                        let ok = bcx.create_block();
-                        bcx.ins().brif(bad, deopt, &[], ok, &[]);
-                        bcx.switch_to_block(ok);
-                        bcx.ins().stack_load(ptr_ty, types::I64, out, 0)
+                        float_to_int(&mut bcx, deopt, &rt, ptr_ty, f)
                     } else {
                         x
                     };
@@ -2877,7 +2908,16 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                             let lt = bcx.ins().icmp_imm_s(IntCC::SignedLessThan, x, 0);
                             bcx.ins().select(lt, neg, x)
                         }
-                        Builtin::Intval => read(&mut bcx, args[0].unwrap()),
+                        Builtin::Intval => {
+                            let a0 = args[0].unwrap();
+                            let x = read(&mut bcx, a0);
+                            if tag_at(i, a0) == M_FLOAT {
+                                let f = bcx.ins().bitcast(types::F64, flags, x);
+                                float_to_int(&mut bcx, deopt, &rt, ptr_ty, f)
+                            } else {
+                                x
+                            }
+                        }
                         Builtin::Min | Builtin::Max => {
                             let a = read(&mut bcx, args[0].unwrap());
                             let b = read(&mut bcx, args[1].unwrap());
@@ -2889,19 +2929,37 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                             let c = bcx.ins().icmp(cc, a, b);
                             bcx.ins().select(c, a, b)
                         }
-                        Builtin::Sqrt | Builtin::Floor | Builtin::Ceil => {
-                            let x = read(&mut bcx, args[0].unwrap());
-                            let f = if tag_at(i, args[0].unwrap()) == M_FLOAT {
-                                bcx.ins().bitcast(types::F64, flags, x)
-                            } else {
-                                bcx.ins().fcvt_from_sint(types::F64, x)
-                            };
+                        Builtin::Sqrt
+                        | Builtin::Floor
+                        | Builtin::Ceil
+                        | Builtin::Round
+                        | Builtin::Fmod => {
+                            let a0 = args[0].unwrap();
+                            let v = read(&mut bcx, a0);
+                            let f = to_f64(&mut bcx, v, tag_at(i, a0));
                             let f = match which {
                                 Builtin::Sqrt => bcx.ins().sqrt(f),
                                 Builtin::Floor => bcx.ins().floor(f),
-                                _ => bcx.ins().ceil(f),
+                                Builtin::Ceil => bcx.ins().ceil(f),
+                                Builtin::Round => {
+                                    let call = bcx.ins().call(rt.round, &[f]);
+                                    bcx.inst_results(call)[0]
+                                }
+                                _ => {
+                                    let a1 = args[1].unwrap();
+                                    let w = read(&mut bcx, a1);
+                                    let g = to_f64(&mut bcx, w, tag_at(i, a1));
+                                    // fmod(x, 0) warns, so let the interpreter see it
+                                    let zero = bcx.ins().f64const(0.0);
+                                    let is_zero = bcx.ins().fcmp(FloatCC::Equal, g, zero);
+                                    let ok = bcx.create_block();
+                                    bcx.ins().brif(is_zero, deopt, &[], ok, &[]);
+                                    bcx.switch_to_block(ok);
+                                    let call = bcx.ins().call(rt.fmod, &[f, g]);
+                                    bcx.inst_results(call)[0]
+                                }
                             };
-                            bcx.ins().bitcast(types::I64, flags, f)
+                            from_f64(&mut bcx, f)
                         }
                         Builtin::StrRepeat => {
                             let p = read(&mut bcx, args[0].unwrap());
@@ -3049,6 +3107,20 @@ fn to_f64(bcx: &mut FunctionBuilder, v: Value, tag: u8) -> Value {
 
 fn from_f64(bcx: &mut FunctionBuilder, v: Value) -> Value {
     bcx.ins().bitcast(types::I64, MemFlagsData::new(), v)
+}
+
+/// `(int) $f`, deoptimising when PHP's conversion leaves the int range (or
+/// meets a NaN) so the interpreter produces the value and any warning.
+fn float_to_int(bcx: &mut FunctionBuilder, deopt: Block, rt: &Rt, ptr_ty: Type, f: Value) -> Value {
+    let out = bcx.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+    let o = bcx.ins().stack_addr(ptr_ty, out, 0);
+    let call = bcx.ins().call(rt.dtoi, &[f, o]);
+    let bad = bcx.inst_results(call)[0];
+    let bad = bcx.ins().icmp_imm_s(IntCC::NotEqual, bad, 0);
+    let ok = bcx.create_block();
+    bcx.ins().brif(bad, deopt, &[], ok, &[]);
+    bcx.switch_to_block(ok);
+    bcx.ins().stack_load(ptr_ty, types::I64, out, 0)
 }
 
 /// The operand's truthiness as a 0/1 word. Casting a NaN to bool warns in
