@@ -31,6 +31,7 @@ pub struct FileIndex {
     pub member_refs: Vec<MemberRef>,
     pub calls: Vec<CallSite>,
     pub heritage: Vec<Heritage>,
+    pub dynamic_classes: Vec<String>,
 }
 
 impl FileIndex {
@@ -53,6 +54,7 @@ impl FileIndex {
             member_refs: analysis.member_refs,
             calls: analysis.calls,
             heritage: analysis.heritage,
+            dynamic_classes: analysis.dynamic_classes,
         }
     }
 

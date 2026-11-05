@@ -79,10 +79,21 @@ Every item is verified by `cargo fmt --all --check`, a 0-warning release build,
 - [~] **P2-3 CI, structured logging, editor packaging** — repository-level
       work (workflow file, `--log-file`, VS Code/nvim-lspconfig entries).
 
-- [~] **P2-4 Deeper diagnostics** — undefined functions are now reported
-      behind `diagnostics.undefinedFunction` (opt-in, like undefined classes);
-      undefined members/variables and type errors remain a feature project of
-      their own and risk false positives from dynamic code.
+- [x] **P2-4 Deeper diagnostics** — all opt-in, like undefined classes:
+      undefined functions (`diagnostics.undefinedFunction`); method calls
+      (`diagnostics.undefinedMember`, suppressed for unknown classes,
+      `__call`/`__callStatic`, and trait receivers); variable reads
+      (`diagnostics.undefinedVariable`, skipped for a file using
+      include/eval/extract/variable variables, and for guarded reads, writes,
+      superglobals and by-ref output parameters); property reads
+      (`diagnostics.undefinedProperty`, skipped for `stdClass`,
+      `#[AllowDynamicProperties]`, `__get`/`__set` and trait receivers); and
+      argument-type mismatches (`diagnostics.typeErrors`) at function,
+      constructor, method and static-method calls, comparing declared scalar,
+      class, union, intersection, nullable and DNF parameter types through
+      project and builtin heritage. Variable reads follow source order: a use
+      is reported only when no write precedes it, and receiver types are
+      inferred from the last assignment written before the call.
 
 - [x] **P2-5 `untitled:` buffers.** `untitled:` URIs map to a synthetic path
       under `/__php-ls-untitled__/` and back, so the path-keyed analysis and

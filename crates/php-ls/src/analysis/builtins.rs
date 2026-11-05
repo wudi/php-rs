@@ -33,6 +33,7 @@ pub struct BuiltinMember {
     pub lower: &'static str,
     pub kind: MemberKind,
     pub detail: &'static str,
+    pub params: &'static [BuiltinParam],
     pub doc: Option<&'static str>,
     pub return_type: Option<&'static str>,
     pub is_static: bool,

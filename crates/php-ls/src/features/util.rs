@@ -243,6 +243,26 @@ pub fn receiver_class(
     enclosing_class: Option<&str>,
     function: Option<usize>,
 ) -> Option<String> {
+    receiver_class_at(
+        server,
+        analysis,
+        receiver,
+        enclosing_class,
+        function,
+        u32::MAX,
+    )
+}
+
+/// As [`receiver_class`], but a variable takes the type assigned before `at`,
+/// so `$x->run(); $x = new Other;` resolves against the first class.
+pub fn receiver_class_at(
+    server: &Server,
+    analysis: &FileAnalysis,
+    receiver: &Receiver,
+    enclosing_class: Option<&str>,
+    function: Option<usize>,
+    at: u32,
+) -> Option<String> {
     match receiver {
         Receiver::Parent => {
             let child = enclosing_class?.to_lowercase();
@@ -250,7 +270,7 @@ pub fn receiver_class(
         }
         Receiver::Class(class) | Receiver::New(class) => Some(class.clone()),
         Receiver::This | Receiver::SelfType => enclosing_class.map(str::to_owned),
-        Receiver::Var(var) => types::infer_var_class(analysis, function, var),
+        Receiver::Var(var) => types::infer_var_class_at(analysis, function, var, at),
         Receiver::Unknown => None,
     }
 }

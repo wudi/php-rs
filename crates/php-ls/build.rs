@@ -36,6 +36,7 @@ enum MemberEntry {
     Method {
         name: String,
         detail: String,
+        params: String,
         return_type: Option<String>,
         doc: Option<String>,
         is_static: bool,
@@ -243,6 +244,7 @@ fn class_entry(decl: &ClassDecl, namespace: &str, src: &[u8]) -> Option<Class> {
                         "{modifiers}function {method_name}{}{ret}",
                         params_display(&method.params, src)
                     ),
+                    params: render_params(&method.params, src),
                     return_type: method.return_type.as_ref().map(render_type),
                     doc: clean_doc(method.doc.as_deref()),
                     is_static: method.modifiers.is_static,
@@ -421,6 +423,7 @@ fn write_classes(out: &mut String, classes: &[Class]) {
                 MemberEntry::Method {
                     name,
                     detail,
+                    params,
                     return_type,
                     doc,
                     is_static,
@@ -428,10 +431,11 @@ fn write_classes(out: &mut String, classes: &[Class]) {
                 } => {
                     let _ = writeln!(
                         out,
-                        "        BuiltinMember {{ name: {}, lower: {}, kind: MemberKind::Method, detail: {}, doc: {}, return_type: {}, is_static: {}, deprecated: {} }},",
+                        "        BuiltinMember {{ name: {}, lower: {}, kind: MemberKind::Method, detail: {}, params: &[{}], doc: {}, return_type: {}, is_static: {}, deprecated: {} }},",
                         lit(name),
                         lit(&name.to_lowercase()),
                         lit(detail),
+                        params,
                         opt(doc),
                         opt(return_type),
                         is_static,
@@ -441,7 +445,7 @@ fn write_classes(out: &mut String, classes: &[Class]) {
                 MemberEntry::Property { name, detail, doc } => {
                     let _ = writeln!(
                         out,
-                        "        BuiltinMember {{ name: {}, lower: {}, kind: MemberKind::Property, detail: {}, doc: {}, return_type: None, is_static: false, deprecated: false }},",
+                        "        BuiltinMember {{ name: {}, lower: {}, kind: MemberKind::Property, detail: {}, params: &[], doc: {}, return_type: None, is_static: false, deprecated: false }},",
                         lit(name),
                         lit(name),
                         lit(detail),
@@ -451,7 +455,7 @@ fn write_classes(out: &mut String, classes: &[Class]) {
                 MemberEntry::Constant { name, detail, doc } => {
                     let _ = writeln!(
                         out,
-                        "        BuiltinMember {{ name: {}, lower: {}, kind: MemberKind::Const, detail: {}, doc: {}, return_type: None, is_static: false, deprecated: false }},",
+                        "        BuiltinMember {{ name: {}, lower: {}, kind: MemberKind::Const, detail: {}, params: &[], doc: {}, return_type: None, is_static: false, deprecated: false }},",
                         lit(name),
                         lit(name),
                         lit(detail),
@@ -461,7 +465,7 @@ fn write_classes(out: &mut String, classes: &[Class]) {
                 MemberEntry::EnumCase { name, doc } => {
                     let _ = writeln!(
                         out,
-                        "        BuiltinMember {{ name: {}, lower: {}, kind: MemberKind::EnumCase, detail: {}, doc: {}, return_type: None, is_static: false, deprecated: false }},",
+                        "        BuiltinMember {{ name: {}, lower: {}, kind: MemberKind::EnumCase, detail: {}, params: &[], doc: {}, return_type: None, is_static: false, deprecated: false }},",
                         lit(name),
                         lit(name),
                         lit(&format!("case {name}")),

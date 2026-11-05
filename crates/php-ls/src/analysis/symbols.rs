@@ -4,16 +4,17 @@
 //! this pass: this data is also all that is retained for closed files.
 
 use php_ast::{
-    Arg, ArrayItem, ClassDecl, ClassKind, Closure, EncapsPart, Expr, ExprKind, FuncDecl, HookBody,
-    Member, MemberName, Method, Modifiers, Name, Param, PropDecl, Span, Stmt, StmtKind,
+    Arg, ArrayItem, BinOp, ClassDecl, ClassKind, Closure, EncapsPart, Expr, ExprKind, FuncDecl,
+    HookBody, Member, MemberName, Method, Modifiers, Name, Param, PropDecl, Span, Stmt, StmtKind,
     TraitAdaptation, Type, UseKind,
 };
 use php_lexer::{Token, TokenKind};
 
-use super::resolve::{NsContext, is_builtin_type, name_text};
+use super::resolve::{NsContext, binding_scope, is_builtin_type, name_text};
+use super::types::{TypeRef, type_ref_from_ast};
 use super::{
-    CallSite, CallTarget, Decl, DeclKind, Heritage, HeritageKind, MemberKind, MemberRef, NameRef,
-    ParamInfo, Receiver, RefKind, Scope, ScopeKind, VarAssign, VarOccurrence,
+    CallArg, CallSite, CallTarget, Decl, DeclKind, Heritage, HeritageKind, MemberKind, MemberRef,
+    NameRef, ParamInfo, Receiver, RefKind, Scope, ScopeKind, ValueAssign, VarOccurrence,
 };
 
 pub struct Symbols {
@@ -23,9 +24,10 @@ pub struct Symbols {
     pub member_refs: Vec<MemberRef>,
     pub calls: Vec<CallSite>,
     pub heritage: Vec<Heritage>,
-    pub assignments: Vec<VarAssign>,
+    pub assignments: Vec<ValueAssign>,
     pub scopes: Vec<Scope>,
     pub vars: Vec<VarOccurrence>,
+    pub dynamic_classes: Vec<String>,
 }
 
 pub fn build(src: &str, program: &[Stmt], tokens: &[Token]) -> Symbols {
@@ -49,7 +51,9 @@ pub fn build(src: &str, program: &[Stmt], tokens: &[Token]) -> Symbols {
             declared: Vec::new(),
         }],
         vars: Vec::new(),
+        dynamic_classes: Vec::new(),
         scope: 0,
+        guard: 0,
         class: None,
         function: None,
     };
@@ -64,6 +68,7 @@ pub fn build(src: &str, program: &[Stmt], tokens: &[Token]) -> Symbols {
         assignments: walker.assignments,
         scopes: walker.scopes,
         vars: walker.vars,
+        dynamic_classes: walker.dynamic_classes,
     }
 }
 
@@ -78,10 +83,13 @@ struct Walker<'a> {
     member_refs: Vec<MemberRef>,
     calls: Vec<CallSite>,
     heritage: Vec<Heritage>,
-    assignments: Vec<VarAssign>,
+    assignments: Vec<ValueAssign>,
     scopes: Vec<Scope>,
     vars: Vec<VarOccurrence>,
+    dynamic_classes: Vec<String>,
     scope: usize,
+    /// non-zero while visiting a construct that tolerates undefined variables
+    guard: u32,
     /// current class FQN, case preserved
     class: Option<String>,
     /// index into `decls` of the enclosing function-like
@@ -112,12 +120,52 @@ impl Walker<'_> {
     }
 
     fn var(&mut self, name: &[u8], span: Span, write: bool) {
+        self.var_at(name, span, write, span.start);
+    }
+
+    /// Records an occurrence; a write takes effect at `at`, the end of the
+    /// expression that produces the value, so an earlier read is still a read.
+    fn var_at(&mut self, name: &[u8], span: Span, write: bool, at: u32) {
         self.vars.push(VarOccurrence {
             name: bytes_str(name),
             span,
             scope: self.scope,
             write,
+            guarded: self.guard > 0,
+            at,
         });
+    }
+
+    fn push_value(&mut self, var: &[u8], ty: TypeRef, at: u32) {
+        if ty == TypeRef::Unknown {
+            return;
+        }
+        self.assignments.push(ValueAssign {
+            var: bytes_str(var),
+            ty,
+            function: self.function,
+            scope: self.scope,
+            at,
+        });
+    }
+
+    /// The class an unqualified `self`/`static`/`parent` type refers to.
+    fn self_class(&self) -> Option<&str> {
+        self.class.as_deref()
+    }
+
+    fn parent_class(&self) -> Option<String> {
+        let child = self.class.as_deref()?.to_lowercase();
+        self.heritage
+            .iter()
+            .find(|edge| edge.child == child && edge.kind == HeritageKind::Extends)
+            .map(|edge| edge.parent.clone())
+    }
+
+    fn param_type(&self, ty: &Type) -> TypeRef {
+        let context = &self.contexts[self.ctx];
+        let parent = self.parent_class();
+        type_ref_from_ast(ty, context, self.self_class(), parent.as_deref())
     }
 
     fn file(&mut self, stmts: &[Stmt]) {
@@ -243,9 +291,9 @@ impl Walker<'_> {
             } => {
                 self.expr(subject);
                 if let Some(key) = key {
-                    self.assign_target(key);
+                    self.assign_target(key, key.span.end);
                 }
-                self.assign_target(value);
+                self.assign_target(value, value.span.end);
                 self.stmts(body);
             }
             StmtKind::Switch(subject, cases) => {
@@ -270,13 +318,19 @@ impl Walker<'_> {
                     self.expr(expr);
                 }
             }
-            StmtKind::Unset(exprs) => self.exprs(exprs),
+            StmtKind::Unset(exprs) => {
+                self.guard += 1;
+                self.exprs(exprs);
+                self.guard -= 1;
+            }
             StmtKind::Static(vars) => {
                 for var in vars {
                     self.declare(&bytes_str(&var.name));
                     self.var(&var.name, var.name_span, true);
                     if let Some(init) = &var.init {
                         self.expr(init);
+                        let ty = self.value_type(init);
+                        self.push_value(&var.name, ty, var.span.end);
                     }
                 }
             }
@@ -293,6 +347,17 @@ impl Walker<'_> {
                     if let Some(var) = &catch.var {
                         self.declare(&bytes_str(var));
                         self.var(var, catch.name_span, true);
+                        let caught = catch
+                            .types
+                            .iter()
+                            .map(|ty| TypeRef::Class(self.contexts[self.ctx].class_name(ty)))
+                            .collect::<Vec<_>>();
+                        let ty = if caught.len() == 1 {
+                            caught.into_iter().next().unwrap_or_default()
+                        } else {
+                            TypeRef::Union(caught)
+                        };
+                        self.push_value(var, ty, catch.name_span.start);
                     }
                     self.stmts(&catch.body);
                 }
@@ -393,11 +458,11 @@ impl Walker<'_> {
         }
         let saved_scope = self.scope;
         self.push_scope(ScopeKind::Function, false, Vec::new());
-        self.params(&decl.params);
 
         let saved_function = self.function;
         let saved_class = self.class.take();
         self.function = Some(index);
+        self.params(&decl.params);
         self.stmts(&decl.body);
         self.function = saved_function;
         self.class = saved_class;
@@ -491,6 +556,13 @@ impl Walker<'_> {
         }
 
         let container = fqn.to_lowercase();
+        if decl.attrs.iter().any(|attr| {
+            name_text(&attr.name)
+                .trim_start_matches('\\')
+                .eq_ignore_ascii_case("AllowDynamicProperties")
+        }) {
+            self.dynamic_classes.push(container.clone());
+        }
         self.decls.push(Decl {
             kind,
             name,
@@ -699,6 +771,11 @@ impl Walker<'_> {
             None => (DeclKind::Function, name.clone(), None),
         };
         let modifiers = modifier_text(&method.modifiers, "");
+        if name.eq_ignore_ascii_case("__construct") {
+            if let Some(class) = class {
+                self.declare_promoted(&method.params, class);
+            }
+        }
         let index = self.push_function_decl(
             kind,
             &name,
@@ -716,15 +793,57 @@ impl Walker<'_> {
         }
         let saved_scope = self.scope;
         self.push_scope(ScopeKind::Method, false, Vec::new());
-        self.params(&method.params);
 
+        let saved_function = self.function;
+        self.function = Some(index);
+        self.params(&method.params);
         if let Some(body) = &method.body {
-            let saved_function = self.function;
-            self.function = Some(index);
             self.stmts(body);
-            self.function = saved_function;
         }
+        self.function = saved_function;
         self.pop_scope(saved_scope);
+    }
+
+    /// A promoted constructor parameter is also a property; without a
+    /// declaration here `$this->name` in the constructor looks undefined.
+    fn declare_promoted(&mut self, params: &[Param], class: &str) {
+        for param in params {
+            let modifiers = &param.modifiers;
+            if !(modifiers.public
+                || modifiers.protected
+                || modifiers.private
+                || modifiers.public_set
+                || modifiers.protected_set
+                || modifiers.private_set
+                || modifiers.readonly)
+            {
+                continue;
+            }
+            let name = bytes_str(&param.name);
+            let type_text = param.ty.as_ref().map(render_type);
+            self.decls.push(Decl {
+                kind: DeclKind::Property,
+                fqn: member_fqn(class, &name),
+                name: name.clone(),
+                container: Some(class.to_lowercase()),
+                name_span: param.name_span,
+                span: param.span,
+                line: param.line,
+                detail: format!(
+                    "{}{}${name}",
+                    modifier_text(modifiers, ""),
+                    type_text
+                        .as_ref()
+                        .map(|ty| format!("{ty} "))
+                        .unwrap_or_default()
+                ),
+                doc: clean_doc(param.doc.as_deref()),
+                params: Vec::new(),
+                return_type: None,
+                type_text,
+                ctx: self.ctx as u32,
+            });
+        }
     }
 
     fn params(&mut self, params: &[Param]) {
@@ -733,6 +852,8 @@ impl Walker<'_> {
             self.var(&param.name, param.name_span, true);
             if let Some(ty) = &param.ty {
                 self.ty(ty);
+                let ty = self.param_type(ty);
+                self.push_value(&param.name, ty, param.name_span.start);
             }
             if let Some(default) = &param.default {
                 self.expr(default);
@@ -881,7 +1002,7 @@ impl Walker<'_> {
             }
             ExprKind::Prop(receiver, member) | ExprKind::NullsafeProp(receiver, member) => {
                 self.expr(receiver);
-                self.member_access(receiver, member, MemberKind::Property, &expr.span);
+                self.member_access(receiver, member, MemberKind::Property, &None);
             }
             ExprKind::StaticProp(class, name) => {
                 self.expr(class);
@@ -890,42 +1011,49 @@ impl Walker<'_> {
             ExprKind::ClassConst(class, member) => {
                 self.expr(class);
                 if member_name(member) != b"class" {
-                    self.member_access(class, member, MemberKind::ClassConst, &expr.span);
+                    self.member_access(class, member, MemberKind::ClassConst, &None);
                 }
             }
             ExprKind::Call(callee, args) => {
                 if let ExprKind::Name(name) = &callee.kind {
+                    // Arguments first: their assignment targets must be
+                    // visible to the argument types recorded below.
+                    self.args(args);
                     self.name_refs.push(NameRef {
                         kind: RefKind::Function,
                         name: name.clone(),
                         ctx: self.ctx as u32,
                     });
+                    let call_args = self.call_args(args);
                     self.calls.push(CallSite {
                         target: CallTarget::Function(name.clone()),
                         span: name.span,
                         enclosing: self.function,
+                        scope: self.scope,
+                        args: call_args,
+                        enclosing_class: self.class.clone(),
                         ctx: self.ctx as u32,
                     });
                 } else {
                     self.expr(callee);
+                    self.args(args);
                 }
-                self.args(args);
             }
             ExprKind::MethodCall(receiver, member, args)
             | ExprKind::NullsafeMethodCall(receiver, member, args) => {
                 self.expr(receiver);
-                self.member_access(receiver, member, MemberKind::Method, &expr.span);
                 self.args(args);
+                self.member_access(receiver, member, MemberKind::Method, args);
             }
             ExprKind::StaticCall(class, member, args) => {
                 self.expr(class);
-                self.member_access(class, member, MemberKind::Method, &expr.span);
                 self.args(args);
+                self.member_access(class, member, MemberKind::Method, args);
             }
             ExprKind::New(class, args) => {
                 self.expr(class);
-                self.constructor_call(class);
                 self.args(args);
+                self.constructor_call(class, args);
             }
             ExprKind::NewAnon(decl, args) => {
                 self.args(args);
@@ -937,29 +1065,58 @@ impl Walker<'_> {
             }
             ExprKind::Name(name) => self.class_ref(name),
             ExprKind::Assign(left, right) => {
-                self.assign_target(left);
+                // The value exists only once the right side has been
+                // evaluated, so `$x = $x + 1` still reads an undefined `$x`.
+                self.assign_target(left, right.span.end);
                 self.expr(right);
-                if let (ExprKind::Var(var), Some(class)) = (&left.kind, self.new_class(right)) {
-                    self.assignments.push(VarAssign {
-                        var: bytes_str(var),
-                        class,
-                        function: self.function,
-                    });
+                if let ExprKind::Var(var) = &left.kind {
+                    let ty = self.value_type(right);
+                    self.push_value(var, ty, right.span.end);
                 }
             }
             ExprKind::AssignRef(left, right) => {
-                self.assign_target(left);
+                self.assign_target(left, right.span.end);
+                // `$x = &$y` creates an undefined `$y`.
+                self.guard += 1;
+                self.expr(right);
+                self.guard -= 1;
+            }
+            ExprKind::AssignOp(op, left, right) => {
+                self.assign_target(left, right.span.end);
+                self.expr(right);
+                if let ExprKind::Var(var) = &left.kind {
+                    let ty = match op {
+                        BinOp::Concat => TypeRef::Scalar("string"),
+                        _ => TypeRef::Union(vec![TypeRef::Scalar("int"), TypeRef::Scalar("float")]),
+                    };
+                    self.push_value(var, ty, right.span.end);
+                }
+            }
+            ExprKind::AssignCoalesce(left, right) => {
+                let previous = match &left.kind {
+                    ExprKind::Var(var) => self.var_type(var, left.span.start),
+                    _ => TypeRef::Unknown,
+                };
+                // `??=` defines the target and, like `??`, tolerates an
+                // undefined read on the left.
+                self.guard += 1;
+                self.assign_target(left, right.span.end);
+                self.guard -= 1;
+                self.expr(right);
+                if let ExprKind::Var(var) = &left.kind {
+                    let ty = union(previous, self.value_type(right));
+                    self.push_value(var, ty, right.span.end);
+                }
+            }
+            ExprKind::Coalesce(left, right) => {
+                self.guard += 1;
+                self.expr(left);
+                self.guard -= 1;
                 self.expr(right);
             }
-            ExprKind::AssignOp(_, left, right) => {
-                self.assign_target(left);
-                self.expr(right);
-            }
-            ExprKind::AssignCoalesce(left, right)
-            | ExprKind::Binary(_, left, right)
+            ExprKind::Binary(_, left, right)
             | ExprKind::And(left, right)
             | ExprKind::Or(left, right)
-            | ExprKind::Coalesce(left, right)
             | ExprKind::Pipe(left, right) => {
                 self.expr(left);
                 self.expr(right);
@@ -967,19 +1124,22 @@ impl Walker<'_> {
             ExprKind::Unary(_, inner)
             | ExprKind::Cast(_, inner)
             | ExprKind::VoidCast(inner)
-            | ExprKind::Silence(inner)
             | ExprKind::Clone(inner)
             | ExprKind::Print(inner)
             | ExprKind::Throw(inner)
-            | ExprKind::Empty(inner)
             | ExprKind::Include(_, inner)
             | ExprKind::YieldFrom(inner)
             | ExprKind::Parenthesized(inner) => self.expr(inner),
+            ExprKind::Silence(inner) | ExprKind::Empty(inner) => {
+                self.guard += 1;
+                self.expr(inner);
+                self.guard -= 1;
+            }
             ExprKind::PreInc(inner)
             | ExprKind::PreDec(inner)
             | ExprKind::PostInc(inner)
             | ExprKind::PostDec(inner) => {
-                self.assign_target(inner);
+                self.assign_target(inner, expr.span.end);
             }
             ExprKind::Conditional(cond, then, els) => {
                 self.expr(cond);
@@ -1002,7 +1162,11 @@ impl Walker<'_> {
                     self.expr(value);
                 }
             }
-            ExprKind::Isset(exprs) => self.exprs(exprs),
+            ExprKind::Isset(exprs) => {
+                self.guard += 1;
+                self.exprs(exprs);
+                self.guard -= 1;
+            }
             ExprKind::Yield(key, value) => {
                 if let Some(key) = key {
                     self.expr(key);
@@ -1048,7 +1212,13 @@ impl Walker<'_> {
         for capture in &closure.uses {
             // The capture occurrence belongs to the closure scope so
             // `binding_scope` resolves it to the captured outer variable.
-            self.var(&capture.name, capture.name_span, false);
+            // `use (&$x)` also defines it.
+            self.var_at(
+                &capture.name,
+                capture.name_span,
+                capture.by_ref,
+                capture.name_span.start,
+            );
         }
         self.params(&closure.params);
         let saved_function = self.function;
@@ -1071,13 +1241,33 @@ impl Walker<'_> {
         }
     }
 
+    /// The arguments a call-site check can use: plain variables (which a
+    /// by-ref parameter may define) and `new Foo` classes.
+    fn call_args(&self, args: &Option<Vec<Arg>>) -> Vec<CallArg> {
+        args.iter()
+            .flatten()
+            .enumerate()
+            .map(|(index, arg)| CallArg {
+                index: index as u32,
+                name: arg.name.as_deref().map(bytes_str),
+                span: arg.span,
+                unpack: arg.unpack,
+                var: match &arg.value.kind {
+                    ExprKind::Var(name) => Some(bytes_str(name)),
+                    _ => None,
+                },
+                ty: self.value_type(&arg.value),
+            })
+            .collect()
+    }
+
     /// Records `expr->member` / `Class::member`.
     fn member_access(
         &mut self,
         receiver_expr: &Expr,
         member: &MemberName,
         kind: MemberKind,
-        _whole: &Span,
+        args: &Option<Vec<Arg>>,
     ) {
         let name = bytes_str(member_name(member));
         let span = match member {
@@ -1104,26 +1294,33 @@ impl Walker<'_> {
                 },
                 span,
                 enclosing: self.function,
+                scope: self.scope,
+                args: self.call_args(args),
+                enclosing_class: self.class.clone(),
                 ctx: self.ctx as u32,
             });
         }
     }
 
     /// Records assignment targets: the variable itself plus `list()` slots.
-    fn assign_target(&mut self, expr: &Expr) {
+    /// `at` is where the written value becomes visible.
+    fn assign_target(&mut self, expr: &Expr, at: u32) {
         match &expr.kind {
             ExprKind::Var(name) => {
-                self.var(name, expr.span, true);
+                self.var_at(name, expr.span, true, at);
                 let name = bytes_str(name);
                 self.declare(&name);
             }
             ExprKind::Array(_, items) => {
                 for item in items.iter().flatten() {
-                    self.assign_target(&item.value);
+                    self.assign_target(&item.value, at);
                 }
             }
             ExprKind::Dim(base, index) => {
+                // Assigning to a dimension creates an undefined base array.
+                self.guard += 1;
                 self.expr(base);
+                self.guard -= 1;
                 if let Some(index) = index {
                     self.expr(index);
                 }
@@ -1132,26 +1329,135 @@ impl Walker<'_> {
         }
     }
 
-    fn new_class(&self, expr: &Expr) -> Option<String> {
+    /// The type an expression is known to produce. Unknown is never reported,
+    /// so anything this cannot prove stays `Unknown`.
+    fn value_type(&self, expr: &Expr) -> TypeRef {
+        let scalar = |name| TypeRef::Scalar(name);
         match &expr.kind {
-            ExprKind::New(class, _) => match &class.kind {
-                ExprKind::Name(name) => Some(self.contexts[self.ctx].class_name(name)),
-                _ => None,
+            ExprKind::Int(_) => scalar("int"),
+            ExprKind::Float(_) => scalar("float"),
+            ExprKind::Str(_) | ExprKind::Encaps(_) | ExprKind::ShellExec(_) => scalar("string"),
+            ExprKind::Magic(php_ast::MagicConst::Line) => scalar("int"),
+            ExprKind::Magic(_) => scalar("string"),
+            ExprKind::Array(..) => scalar("array"),
+            ExprKind::Const(name) => match name_text(name).to_ascii_lowercase().as_str() {
+                "true" => scalar("true"),
+                "false" => scalar("false"),
+                "null" => scalar("null"),
+                _ => TypeRef::Unknown,
             },
-            ExprKind::Parenthesized(inner) => self.new_class(inner),
-            _ => None,
+            ExprKind::New(class, _) => match &class.kind {
+                ExprKind::Name(name) => TypeRef::Class(self.contexts[self.ctx].class_name(name)),
+                _ => TypeRef::Unknown,
+            },
+            ExprKind::Parenthesized(inner) | ExprKind::Silence(inner) | ExprKind::Clone(inner) => {
+                self.value_type(inner)
+            }
+            ExprKind::Cast(kind, _) => scalar(match kind {
+                php_ast::CastKind::Int => "int",
+                php_ast::CastKind::Float => "float",
+                php_ast::CastKind::String => "string",
+                php_ast::CastKind::Array => "array",
+                php_ast::CastKind::Object => "object",
+                php_ast::CastKind::Bool => "bool",
+                php_ast::CastKind::Null => "null",
+                php_ast::CastKind::NonCanonical(canon) => match canon {
+                    php_ast::CanonCast::Int => "int",
+                    php_ast::CanonCast::Float => "float",
+                    php_ast::CanonCast::String => "string",
+                    php_ast::CanonCast::Bool => "bool",
+                },
+            }),
+            ExprKind::Binary(op, _, _) => match op {
+                BinOp::Concat => scalar("string"),
+                BinOp::Mod
+                | BinOp::Sl
+                | BinOp::Sr
+                | BinOp::BitAnd
+                | BinOp::BitOr
+                | BinOp::BitXor => scalar("int"),
+                BinOp::Identical
+                | BinOp::NotIdentical
+                | BinOp::Equal
+                | BinOp::NotEqual
+                | BinOp::Smaller
+                | BinOp::SmallerOrEqual
+                | BinOp::Greater
+                | BinOp::GreaterOrEqual
+                | BinOp::Spaceship
+                | BinOp::BoolXor => scalar("bool"),
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Pow => {
+                    union(scalar("int"), scalar("float"))
+                }
+            },
+            ExprKind::Unary(op, _) => match op {
+                php_ast::UnaryOp::BoolNot => scalar("bool"),
+                php_ast::UnaryOp::BitNot => scalar("int"),
+                php_ast::UnaryOp::Plus | php_ast::UnaryOp::Minus => {
+                    union(scalar("int"), scalar("float"))
+                }
+            },
+            ExprKind::And(..) | ExprKind::Or(..) | ExprKind::Instanceof(..) => scalar("bool"),
+            ExprKind::Isset(_) | ExprKind::Empty(_) => scalar("bool"),
+            ExprKind::Print(_) => scalar("int"),
+            ExprKind::Coalesce(left, right) => union(self.value_type(left), self.value_type(right)),
+            ExprKind::Conditional(cond, then, els) => union(
+                match then {
+                    Some(then) => self.value_type(then),
+                    None => self.value_type(cond),
+                },
+                self.value_type(els),
+            ),
+            ExprKind::Assign(_, right) => self.value_type(right),
+            ExprKind::AssignOp(op, _, right) => match op {
+                BinOp::Concat => scalar("string"),
+                _ => union(
+                    self.value_type(right),
+                    union(scalar("int"), scalar("float")),
+                ),
+            },
+            ExprKind::AssignCoalesce(left, right) => {
+                union(self.value_type(left), self.value_type(right))
+            }
+            ExprKind::Var(name) => self.var_type(name, expr.span.start),
+            _ => TypeRef::Unknown,
         }
     }
 
-    fn constructor_call(&mut self, class_expr: &Expr) {
+    /// The type of `$name` as visible at `at`: the last assignment written
+    /// before it in the variable's binding scope.
+    fn var_type(&self, name: &[u8], at: u32) -> TypeRef {
+        let name = bytes_str(name);
+        let binding = binding_scope(&self.scopes, self.scope, &name);
+        let mut best: Option<&ValueAssign> = None;
+        for assign in &self.assignments {
+            if assign.var != name
+                || assign.at > at
+                || binding_scope(&self.scopes, assign.scope, &name) != binding
+            {
+                continue;
+            }
+            if best.is_none_or(|best| assign.at >= best.at) {
+                best = Some(assign);
+            }
+        }
+        best.map(|assign| assign.ty.clone())
+            .unwrap_or(TypeRef::Unknown)
+    }
+
+    fn constructor_call(&mut self, class_expr: &Expr, args: &Option<Vec<Arg>>) {
         let ExprKind::Name(name) = &class_expr.kind else {
             return;
         };
         let class = self.contexts[self.ctx].class_name(name);
+        let call_args = self.call_args(args);
         self.calls.push(CallSite {
             target: CallTarget::Constructor { class },
             span: name.span,
             enclosing: self.function,
+            scope: self.scope,
+            args: call_args,
+            enclosing_class: self.class.clone(),
             ctx: self.ctx as u32,
         });
     }
@@ -1238,6 +1544,30 @@ fn bytes_str(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// Joins two known types; an unknown side keeps the whole union unknown so a
+/// partial inference never reports.
+fn union(left: TypeRef, right: TypeRef) -> TypeRef {
+    let mut parts = Vec::new();
+    for ty in [left, right] {
+        match ty {
+            TypeRef::Unknown => return TypeRef::Unknown,
+            TypeRef::Union(more) => parts.extend(more),
+            other => parts.push(other),
+        }
+    }
+    let mut unique = Vec::new();
+    for part in parts {
+        if !unique.contains(&part) {
+            unique.push(part);
+        }
+    }
+    match unique.len() {
+        0 => TypeRef::Unknown,
+        1 => unique.pop().unwrap_or_default(),
+        _ => TypeRef::Union(unique),
+    }
+}
+
 fn member_name(member: &MemberName) -> &[u8] {
     match member {
         MemberName::Ident(name) => name,
@@ -1251,9 +1581,22 @@ fn member_fqn(class: &str, name: &str) -> String {
 
 pub fn render_type(ty: &Type) -> String {
     match ty {
-        Type::Named(name) => name_text(name).to_owned(),
+        // The kind decides resolution, so `\Foo` and `namespace\Foo` must keep
+        // their prefix or the rendered text resolves to a different class.
+        Type::Named(name) => match name.kind {
+            php_ast::NameKind::FullyQualified => format!("\\{}", name_text(name)),
+            php_ast::NameKind::Relative => format!("namespace\\{}", name_text(name)),
+            php_ast::NameKind::Unqualified => name_text(name).to_owned(),
+        },
         Type::Nullable(inner) => format!("?{}", render_type(inner)),
-        Type::Union(types) => types.iter().map(render_type).collect::<Vec<_>>().join("|"),
+        Type::Union(types) => types
+            .iter()
+            .map(|ty| match ty {
+                Type::Intersection(_) => format!("({})", render_type(ty)),
+                _ => render_type(ty),
+            })
+            .collect::<Vec<_>>()
+            .join("|"),
         Type::Intersection(types) => types.iter().map(render_type).collect::<Vec<_>>().join("&"),
     }
 }

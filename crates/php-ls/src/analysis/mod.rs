@@ -166,14 +166,40 @@ pub struct VarOccurrence {
     pub span: Span,
     pub scope: usize,
     pub write: bool,
+    /// read under `isset`/`empty`/`??`/`??=`/`@`/`unset`, where an undefined
+    /// name is legal
+    pub guarded: bool,
+    /// source position at which the occurrence takes effect: the variable
+    /// token for a read, the end of the written expression for a write
+    pub at: u32,
 }
 
-/// `$var = new Class` recorded for best-effort receiver inference.
+/// A value assigned to a variable, kept in source order so a later read sees
+/// only the assignments written before it.
 #[derive(Clone, Debug)]
-pub struct VarAssign {
+pub struct ValueAssign {
     pub var: String,
-    pub class: String,
+    pub ty: types::TypeRef,
     pub function: Option<usize>,
+    pub scope: usize,
+    /// position after the assigned expression
+    pub at: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct CallArg {
+    /// position among the written arguments
+    pub index: u32,
+    /// named-argument name as written
+    pub name: Option<String>,
+    /// the whole argument range
+    pub span: Span,
+    /// `...$args`
+    pub unpack: bool,
+    /// the argument name when it is a plain `$variable`
+    pub var: Option<String>,
+    /// inferred type of the argument expression
+    pub ty: types::TypeRef,
 }
 
 #[derive(Clone, Debug)]
@@ -183,6 +209,11 @@ pub struct CallSite {
     pub span: Span,
     /// index into `decls` of the enclosing function-like, if any
     pub enclosing: Option<usize>,
+    /// the scope the call is written in
+    pub scope: usize,
+    pub args: Vec<CallArg>,
+    /// enclosing class, for resolving `self` in the callee's signature
+    pub enclosing_class: Option<String>,
     pub ctx: u32,
 }
 
@@ -212,9 +243,11 @@ pub struct FileAnalysis {
     pub member_refs: Vec<MemberRef>,
     pub calls: Vec<CallSite>,
     pub heritage: Vec<Heritage>,
-    pub assignments: Vec<VarAssign>,
+    pub assignments: Vec<ValueAssign>,
     pub scopes: Vec<Scope>,
     pub vars: Vec<VarOccurrence>,
+    /// lowercase FQNs of classes marked `#[AllowDynamicProperties]`
+    pub dynamic_classes: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -246,6 +279,7 @@ pub fn analyze(src: &[u8], short_tags: bool) -> FileAnalysis {
             declared: Vec::new(),
         }],
         vars: Vec::new(),
+        dynamic_classes: Vec::new(),
     };
 
     let text = match std::str::from_utf8(src) {
@@ -272,6 +306,7 @@ pub fn analyze(src: &[u8], short_tags: bool) -> FileAnalysis {
             analysis.assignments = symbols.assignments;
             analysis.scopes = symbols.scopes;
             analysis.vars = symbols.vars;
+            analysis.dynamic_classes = symbols.dynamic_classes;
         }
         Err(err) => {
             analysis.parse_error = Some(SyntaxError {

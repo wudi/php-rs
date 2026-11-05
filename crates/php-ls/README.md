@@ -21,9 +21,10 @@ change.
 
 - Lifecycle, incremental `didOpen`/`didChange`/`didClose`/`didSave`, including
   `untitled:` buffers.
-- Diagnostics: parser errors, plus optional undefined-class and
-  undefined-function warnings, pushed (`textDocument/publishDiagnostics`) or
-  pulled (`textDocument/diagnostic`).
+- Diagnostics: parser errors, plus optional undefined-class,
+  undefined-function, undefined-member, undefined-variable,
+  undefined-property and argument-type warnings, pushed
+  (`textDocument/publishDiagnostics`) or pulled (`textDocument/diagnostic`).
 - Symbols: `textDocument/documentSymbol`, `workspace/symbol`.
 - Navigation: definition, declaration, type definition, implementation,
   references, document highlight.
@@ -100,6 +101,10 @@ Settings arrive through `initializationOptions` or
 | `shortOpenTag` | `true` | treat `<?` as an open tag |
 | `diagnostics.undefinedClass` | `false` | report unresolved class references |
 | `diagnostics.undefinedFunction` | `false` | report calls to unresolved functions |
+| `diagnostics.undefinedMember` | `false` | report method calls missing from a known receiver |
+| `diagnostics.undefinedVariable` | `false` | report reads no binding declares |
+| `diagnostics.undefinedProperty` | `false` | report property reads missing from a known class |
+| `diagnostics.typeErrors` | `false` | report argument types that cannot match the declared parameter type |
 | `inlayHints.parameterNames` | `true` | parameter-name hints at call sites |
 | `inlayHints.returnTypes` | `false` | return-type hints on declarations |
 | `builtins` | `true` | offer builtin functions, classes and constants |
@@ -108,8 +113,27 @@ Settings arrive through `initializationOptions` or
 
 - Name resolution follows Zend's namespace and `use` rules, but resolution is
   per file and query time; Composer's autoloader is not consulted.
-- Type inference is flow-insensitive and best effort. Unknown types simply
-  produce no completion or navigation, never a diagnostic.
+- Type inference is best effort and per file. A variable's type at a use is
+  the nearest assignment written before it (literals, `new`, casts, `.`,
+  arithmetic, `??`, typed parameters, catch types and `static` initializers
+  are tracked), so a later assignment never rescues an earlier use. Unknown
+  types simply produce no completion or navigation.
+  `diagnostics.typeErrors` checks function, constructor, method and static
+  method arguments against declared scalar, class, union, intersection and
+  nullable parameter types, resolving `self`/`static`/`parent` and
+  `\Global`/`namespace\` names at the declaration site. It accepts `int` for
+  `float` and `mixed`, `object` and `callable` where they could match, and
+  stays quiet whenever either side is unknown.
+- `diagnostics.undefinedVariable` skips a whole file that uses `include`/
+  `require`, `eval`, `extract()` or variable variables, because those can
+  define locals the analysis cannot see. Within a checked file a read is
+  reported only when no write precedes it in source order; reads under
+  `isset`/`empty`/`??`/`??=`/`@`/`unset`, superglobals, by-ref output
+  parameters and captured variables are not reported.
+- `diagnostics.undefinedProperty` is skipped for `stdClass` and its
+  subclasses, for classes marked `#[AllowDynamicProperties]`, and for classes
+  with `__get` or `__set`. Reads through a variable whose class cannot be
+  inferred are never reported.
 - Uses inside `vendor/` are never reported by find-references or rename;
   declarations there are still available for definition, hover and completion.
 - The first query after startup may see a partially built index; the indexer

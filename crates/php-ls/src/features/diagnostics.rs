@@ -1,6 +1,7 @@
 //! Syntax diagnostics, pushed on document change and pulled by clients that
 //! advertise the diagnostic capability.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use lsp_server::{Request, Response};
@@ -12,8 +13,10 @@ use lsp_types::{
 };
 
 use crate::analysis::builtins;
-use crate::analysis::resolve::name_text;
-use crate::analysis::{CallTarget, RefKind};
+use crate::analysis::resolve::{NsContext, binding_scope, name_text};
+use crate::analysis::types::{self, TypeRef};
+use crate::analysis::{CallArg, CallTarget, DeclKind, FileAnalysis, MemberKind, RefKind};
+use crate::features::util::MemberTarget;
 use crate::features::{ok, params, util};
 use crate::server::Server;
 use crate::uri;
@@ -69,7 +72,11 @@ pub fn diagnostics(server: &Server, path: &Path) -> Vec<Diagnostic> {
     }
     let classes = server.config.diagnostics.undefined_class;
     let functions = server.config.diagnostics.undefined_function;
-    if !classes && !functions {
+    let members = server.config.diagnostics.undefined_member;
+    let variables = server.config.diagnostics.undefined_variable;
+    let properties = server.config.diagnostics.undefined_property;
+    let type_errors = server.config.diagnostics.type_errors;
+    if !(classes || functions || members || variables || properties || type_errors) {
         return diagnostics;
     }
     let text = match server.text(path) {
@@ -141,7 +148,523 @@ pub fn diagnostics(server: &Server, path: &Path) -> Vec<Diagnostic> {
             });
         }
     }
+    if members {
+        for reference in &analysis.member_refs {
+            if reference.kind != MemberKind::Method
+                || reference.name.starts_with("__")
+                || reference.span.start as usize >= text.len()
+            {
+                continue;
+            }
+            let Some(class) = util::receiver_class_at(
+                server,
+                analysis,
+                &reference.receiver,
+                reference.enclosing_class.as_deref(),
+                reference.enclosing,
+                reference.span.start,
+            ) else {
+                continue;
+            };
+            // An unknown class is either incomplete indexing or already
+            // reported by the class check; a trait's `$this` may be any user.
+            if !known_class(server, &class) || is_trait(server, &class) {
+                continue;
+            }
+            // `__call`/`__callStatic` make every name legal.
+            if util::member_target(server, &class, MemberKind::Method, "__call").is_some()
+                || util::member_target(server, &class, MemberKind::Method, "__callStatic").is_some()
+            {
+                continue;
+            }
+            if util::member_target(server, &class, MemberKind::Method, &reference.name).is_some() {
+                continue;
+            }
+            diagnostics.push(Diagnostic {
+                range: server.range(path, reference.span.start, reference.span.end),
+                severity: Some(DiagnosticSeverity::WARNING),
+                source: Some("php-ls".to_owned()),
+                message: format!("Undefined method {class}::{}", reference.name),
+                ..Diagnostic::default()
+            });
+        }
+    }
+    if variables && !has_dynamic_scope(analysis) {
+        // A read is defined only by a write written before it, so
+        // `echo $x; $x = 1;` still reports while the reverse does not.
+        let mut writes: HashMap<(usize, String), Vec<u32>> = HashMap::new();
+        for occurrence in &analysis.vars {
+            if !occurrence.write {
+                continue;
+            }
+            let scope = binding_scope(&analysis.scopes, occurrence.scope, &occurrence.name);
+            writes
+                .entry((scope, occurrence.name.clone()))
+                .or_default()
+                .push(occurrence.at);
+        }
+        for (scope, name, at) in by_ref_writes(server, analysis) {
+            writes.entry((scope, name)).or_default().push(at);
+        }
+        for occurrence in &analysis.vars {
+            if occurrence.write
+                || occurrence.guarded
+                || is_superglobal(&occurrence.name)
+                || occurrence.span.start as usize >= text.len()
+            {
+                continue;
+            }
+            let scope = binding_scope(&analysis.scopes, occurrence.scope, &occurrence.name);
+            // A capture may run after the outer scope has assigned the name,
+            // so its position says nothing about its value.
+            if scope != occurrence.scope {
+                continue;
+            }
+            if writes
+                .get(&(scope, occurrence.name.clone()))
+                .is_some_and(|positions| positions.iter().any(|write| *write <= occurrence.at))
+            {
+                continue;
+            }
+            diagnostics.push(Diagnostic {
+                range: server.range(path, occurrence.span.start, occurrence.span.end),
+                severity: Some(DiagnosticSeverity::WARNING),
+                source: Some("php-ls".to_owned()),
+                message: format!("Undefined variable ${}", occurrence.name),
+                ..Diagnostic::default()
+            });
+        }
+    }
+    if properties {
+        for reference in &analysis.member_refs {
+            if reference.kind != MemberKind::Property
+                || reference.name.is_empty()
+                || reference.span.start as usize >= text.len()
+            {
+                continue;
+            }
+            let Some(class) = util::receiver_class_at(
+                server,
+                analysis,
+                &reference.receiver,
+                reference.enclosing_class.as_deref(),
+                reference.enclosing,
+                reference.span.start,
+            ) else {
+                continue;
+            };
+            // stdClass accepts any name; magic accessors make any name legal.
+            if !known_class(server, &class)
+                || is_trait(server, &class)
+                || class.eq_ignore_ascii_case("stdClass")
+                || is_a(server, &class, "stdClass")
+                || allows_dynamic_properties(server, &class)
+                || util::member_target(server, &class, MemberKind::Method, "__get").is_some()
+                || util::member_target(server, &class, MemberKind::Method, "__set").is_some()
+            {
+                continue;
+            }
+            if util::member_target(server, &class, MemberKind::Property, &reference.name).is_some()
+            {
+                continue;
+            }
+            diagnostics.push(Diagnostic {
+                range: server.range(path, reference.span.start, reference.span.end),
+                severity: Some(DiagnosticSeverity::WARNING),
+                source: Some("php-ls".to_owned()),
+                message: format!("Undefined property {class}::${}", reference.name),
+                ..Diagnostic::default()
+            });
+        }
+    }
+    if type_errors {
+        for call in &analysis.calls {
+            if call.args.is_empty() {
+                continue;
+            }
+            let Some(signature) = call_signature(server, analysis, call) else {
+                continue;
+            };
+            for arg in &call.args {
+                let Some((position, param)) = param_at(&signature, arg) else {
+                    continue;
+                };
+                let Some(ty) = param.ty.as_deref() else {
+                    continue;
+                };
+                let expected = types::parse_type_text(
+                    ty,
+                    &signature.ctx,
+                    signature.class.as_deref(),
+                    signature.parent.as_deref(),
+                );
+                // Unknown on either side means an incomplete index or another
+                // autoloader; staying quiet keeps the check usable.
+                if expected == TypeRef::Unknown
+                    || arg.ty == TypeRef::Unknown
+                    || compatible(server, &expected, &arg.ty)
+                {
+                    continue;
+                }
+                diagnostics.push(Diagnostic {
+                    range: server.range(path, arg.span.start, arg.span.end),
+                    severity: Some(DiagnosticSeverity::WARNING),
+                    source: Some("php-ls".to_owned()),
+                    message: format!(
+                        "Argument #{position} (${}) must be of type {}, {} given",
+                        param.name,
+                        types::describe(&expected),
+                        types::describe(&arg.ty)
+                    ),
+                    ..Diagnostic::default()
+                });
+            }
+        }
+    }
     diagnostics
+}
+
+/// `include`, `eval`, `extract()` and variable variables can define locals the
+/// analysis cannot see, so variable checks in such a file would be noise.
+fn has_dynamic_scope(analysis: &FileAnalysis) -> bool {
+    analysis.tokens.iter().any(|token| {
+        matches!(
+            token.kind,
+            php_lexer::TokenKind::Include
+                | php_lexer::TokenKind::IncludeOnce
+                | php_lexer::TokenKind::Require
+                | php_lexer::TokenKind::RequireOnce
+                | php_lexer::TokenKind::Eval
+                | php_lexer::TokenKind::Char(b'$')
+        )
+    }) || analysis.calls.iter().any(|call| {
+        matches!(&call.target, CallTarget::Function(name)
+            if name_text(name).eq_ignore_ascii_case("extract"))
+    })
+}
+
+fn is_superglobal(name: &str) -> bool {
+    matches!(
+        name,
+        "this"
+            | "GLOBALS"
+            | "_SERVER"
+            | "_GET"
+            | "_POST"
+            | "_FILES"
+            | "_COOKIE"
+            | "_SESSION"
+            | "_REQUEST"
+            | "_ENV"
+            | "http_response_header"
+            | "argc"
+            | "argv"
+    )
+}
+
+struct ParamSig {
+    name: String,
+    ty: Option<String>,
+    by_ref: bool,
+    variadic: bool,
+}
+
+struct Signature {
+    params: Vec<ParamSig>,
+    /// namespace context the parameter types were written in
+    ctx: NsContext,
+    /// declaring class, for `self`/`static`
+    class: Option<String>,
+    /// its parent, for `parent`
+    parent: Option<String>,
+}
+
+fn call_signature(
+    server: &Server,
+    analysis: &FileAnalysis,
+    call: &crate::analysis::CallSite,
+) -> Option<Signature> {
+    match &call.target {
+        CallTarget::Function(name) => function_signature(server, analysis, name, call.ctx),
+        CallTarget::Constructor { class } => constructor_signature(server, class),
+        CallTarget::Method { receiver, name } => {
+            let class = util::receiver_class_at(
+                server,
+                analysis,
+                receiver,
+                call.enclosing_class.as_deref(),
+                call.enclosing,
+                call.span.start,
+            )?;
+            member_signature(server, &class, name)
+        }
+    }
+}
+
+fn function_signature(
+    server: &Server,
+    analysis: &FileAnalysis,
+    name: &php_ast::Name,
+    ctx: u32,
+) -> Option<Signature> {
+    if let Some(location) = util::function_target(server, analysis, name, ctx) {
+        return project_signature(server, &location);
+    }
+    let context = analysis.contexts.get(ctx as usize)?;
+    let builtin = context
+        .function_candidates(name)
+        .iter()
+        .find_map(|fqn| builtins::function(fqn))?;
+    Some(Signature {
+        params: builtin.params.iter().map(builtin_param).collect(),
+        ctx: NsContext::new(String::new()),
+        class: None,
+        parent: None,
+    })
+}
+
+fn constructor_signature(server: &Server, class: &str) -> Option<Signature> {
+    member_signature(server, class, "__construct")
+}
+
+fn member_signature(server: &Server, class: &str, name: &str) -> Option<Signature> {
+    match util::member_target(server, class, MemberKind::Method, name)? {
+        MemberTarget::Project(location) => project_signature(server, &location),
+        MemberTarget::Builtin(member) => {
+            let builtin = builtins::class(class);
+            Some(Signature {
+                params: member.params.iter().map(builtin_param).collect(),
+                ctx: NsContext::new(String::new()),
+                class: Some(builtin.map_or_else(|| class.to_owned(), |class| class.fqn.to_owned())),
+                parent: server
+                    .index
+                    .parents(&class.to_lowercase())
+                    .into_iter()
+                    .next(),
+            })
+        }
+    }
+}
+
+fn builtin_param(param: &builtins::BuiltinParam) -> ParamSig {
+    ParamSig {
+        name: param.name.to_owned(),
+        ty: (!param.ty.is_empty()).then(|| param.ty.to_owned()),
+        by_ref: param.by_ref,
+        variadic: param.variadic,
+    }
+}
+
+fn project_signature(
+    server: &Server,
+    location: &crate::analysis::index::DeclLocation,
+) -> Option<Signature> {
+    let decl = server.index.decl(location)?;
+    let file = server.index.file(&location.path)?;
+    let ctx = file.contexts.get(decl.ctx as usize)?.clone();
+    let class = decl.container.as_deref().map(|container| {
+        server
+            .index
+            .class_decls(container)
+            .into_iter()
+            .next()
+            .and_then(|location| server.index.decl(&location))
+            .map(|decl| decl.fqn.clone())
+            .unwrap_or_else(|| container.to_owned())
+    });
+    let parent = class.as_deref().and_then(|class| {
+        server
+            .index
+            .parents(&class.to_lowercase())
+            .into_iter()
+            .next()
+    });
+    Some(Signature {
+        params: decl
+            .params
+            .iter()
+            .map(|param| ParamSig {
+                name: param.name.clone(),
+                ty: param.type_text.clone(),
+                by_ref: param.by_ref,
+                variadic: param.variadic,
+            })
+            .collect(),
+        ctx,
+        class,
+        parent,
+    })
+}
+
+/// The declared parameter an argument binds to, with its 1-based position.
+fn param_at<'a>(signature: &'a Signature, arg: &CallArg) -> Option<(usize, &'a ParamSig)> {
+    // `...$args` fills any remaining position; it cannot be checked.
+    if arg.unpack {
+        return None;
+    }
+    if let Some(name) = &arg.name {
+        return signature
+            .params
+            .iter()
+            .enumerate()
+            .find(|(_, param)| param.name == *name);
+    }
+    let index = arg.index as usize;
+    if let Some(param) = signature.params.get(index) {
+        return Some((index + 1, param));
+    }
+    signature
+        .params
+        .last()
+        .filter(|param| param.variadic)
+        .map(|param| (signature.params.len(), param))
+}
+
+/// Variables a call writes through by-ref parameters, with the position the
+/// write takes effect at (`preg_match($re, $s, $matches)` defines `$matches`).
+fn by_ref_writes(server: &Server, analysis: &FileAnalysis) -> Vec<(usize, String, u32)> {
+    let mut vars = Vec::new();
+    for call in &analysis.calls {
+        if call.args.is_empty() {
+            continue;
+        }
+        let Some(signature) = call_signature(server, analysis, call) else {
+            continue;
+        };
+        for arg in &call.args {
+            let Some(var) = &arg.var else {
+                continue;
+            };
+            if param_at(&signature, arg).is_some_and(|(_, param)| param.by_ref) {
+                let scope = binding_scope(&analysis.scopes, call.scope, var);
+                vars.push((scope, var.clone(), arg.span.start));
+            }
+        }
+    }
+    vars
+}
+
+/// `$child` is `$parent` or extends/implements it, through project heritage
+/// edges and the builtin table.
+fn is_a(server: &Server, child: &str, parent: &str) -> bool {
+    let parent = parent.to_lowercase();
+    let mut queue = vec![child.to_lowercase()];
+    let mut seen = HashSet::new();
+    while let Some(current) = queue.pop() {
+        if current == parent {
+            return true;
+        }
+        if !seen.insert(current.clone()) {
+            continue;
+        }
+        queue.extend(server.index.parents(&current));
+        if let Some(class) = builtins::class(&current) {
+            queue.extend(
+                class
+                    .extends
+                    .iter()
+                    .chain(class.implements.iter())
+                    .map(|name| (*name).to_owned()),
+            );
+        }
+    }
+    false
+}
+
+fn known_class(server: &Server, class: &str) -> bool {
+    !server.index.class_decls(class).is_empty() || builtins::class(class).is_some()
+}
+
+/// Whether a value of type `given` satisfies `expected`, following PHP's
+/// declaration rules: `int` widens to `float`, `mixed` accepts everything,
+/// and an `object` may be any class.
+fn compatible(server: &Server, expected: &TypeRef, given: &TypeRef) -> bool {
+    if let TypeRef::Union(parts) = given {
+        return parts.iter().all(|part| compatible(server, expected, part));
+    }
+    match expected {
+        TypeRef::Unknown => true,
+        TypeRef::Union(parts) => parts.iter().any(|part| compatible(server, part, given)),
+        TypeRef::Intersection(parts) => parts.iter().all(|part| compatible(server, part, given)),
+        TypeRef::Scalar(name) => compatible_scalar(server, name, given),
+        TypeRef::Class(class) => compatible_class(server, class, given),
+    }
+}
+
+fn compatible_scalar(server: &Server, expected: &str, given: &TypeRef) -> bool {
+    let TypeRef::Scalar(given_name) = given else {
+        return match (expected, given) {
+            ("iterable", TypeRef::Class(class)) => is_a(server, class, "Traversable"),
+            // An unknown object may implement the expected interface; an
+            // unknown scalar never satisfies a class type.
+            ("object", TypeRef::Class(_)) => true,
+            ("callable", TypeRef::Class(_)) => true,
+            (_, TypeRef::Class(_)) => false,
+            (_, _) => true,
+        };
+    };
+    match expected {
+        "mixed" | "void" | "never" | "callable" => true,
+        "int" => *given_name == "int",
+        "float" => matches!(*given_name, "int" | "float"),
+        "string" => *given_name == "string",
+        "bool" => matches!(*given_name, "bool" | "true" | "false"),
+        "true" => *given_name == "true",
+        "false" => *given_name == "false",
+        "array" => *given_name == "array",
+        "iterable" => matches!(*given_name, "array" | "iterable"),
+        "object" => *given_name == "object",
+        "null" => *given_name == "null",
+        _ => *given_name == expected,
+    }
+}
+
+fn compatible_class(server: &Server, expected: &str, given: &TypeRef) -> bool {
+    match given {
+        TypeRef::Class(given) => {
+            // Unknown declarations mean an incomplete index or another
+            // autoloader; traits and enums can satisfy interfaces but their
+            // implicit ones are not in the source, so stay quiet.
+            !known_class(server, expected)
+                || !known_class(server, given)
+                || is_trait(server, given)
+                || is_enum(server, given)
+                || is_a(server, given, expected)
+        }
+        TypeRef::Scalar("object" | "mixed" | "callable") => true,
+        _ => false,
+    }
+}
+
+fn is_trait(server: &Server, class: &str) -> bool {
+    is_decl_kind(server, class, DeclKind::Trait)
+}
+
+fn is_enum(server: &Server, class: &str) -> bool {
+    is_decl_kind(server, class, DeclKind::Enum)
+}
+
+fn is_decl_kind(server: &Server, class: &str, kind: DeclKind) -> bool {
+    server.index.class_decls(class).into_iter().any(|location| {
+        server
+            .index
+            .decl(&location)
+            .is_some_and(|decl| decl.kind == kind)
+    })
+}
+
+fn allows_dynamic_properties(server: &Server, class: &str) -> bool {
+    let class = class.to_lowercase();
+    server
+        .index
+        .class_decls(&class)
+        .into_iter()
+        .any(|location| {
+            server
+                .index
+                .file(&location.path)
+                .is_some_and(|file| file.dynamic_classes.contains(&class))
+        })
 }
 
 #[cfg(test)]
@@ -164,5 +687,221 @@ mod tests {
         let items = diagnostics(&server, &path);
         let messages: Vec<&str> = items.iter().map(|item| item.message.as_str()).collect();
         assert_eq!(messages, ["Undefined function missing"]);
+    }
+
+    #[test]
+    fn reports_undefined_methods() {
+        let source = "<?php\nclass Service { public function run() {} public function go() { $this->run(); $this->missing(); } }\n";
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.undefined_member = true;
+        let path = PathBuf::from("/virtual/methods.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+
+        let items = diagnostics(&server, &path);
+        let messages: Vec<&str> = items.iter().map(|item| item.message.as_str()).collect();
+        assert_eq!(messages, ["Undefined method Service::missing"]);
+    }
+
+    #[test]
+    fn reports_undefined_variables() {
+        let source = "<?php\nfunction f($given) {\n    echo $given;\n    echo $missing;\n    echo $_GET['x'];\n}\n";
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.undefined_variable = true;
+        let path = PathBuf::from("/virtual/variables.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+
+        let items = diagnostics(&server, &path);
+        let messages: Vec<&str> = items.iter().map(|item| item.message.as_str()).collect();
+        assert_eq!(messages, ["Undefined variable $missing"]);
+    }
+
+    #[test]
+    fn variable_diagnostics_skip_guarded_reads_and_output_params() {
+        let source = "<?php\nfunction f($s) {\n    if (isset($opt)) {}\n    if (empty($also)) {}\n    unset($gone);\n    $x = $coalesce ?? 1;\n    $arr['k'] = 1;\n    preg_match('/x/', $s, $m);\n    echo $m[0];\n}\n";
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.undefined_variable = true;
+        let path = PathBuf::from("/virtual/guarded.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+
+        let items = diagnostics(&server, &path);
+        let messages: Vec<&str> = items.iter().map(|item| item.message.as_str()).collect();
+        assert!(messages.is_empty(), "{messages:?}");
+    }
+
+    #[test]
+    fn variable_diagnostics_skip_files_with_dynamic_scope() {
+        for source in [
+            "<?php\nfunction f() {\n    include 'setup.php';\n    echo $from_include;\n}\n",
+            "<?php\nextract($_GET);\necho $from_extract;\n",
+            "<?php\n$name = 'x';\necho $$name;\n",
+        ] {
+            let (connection, _client) = Connection::memory();
+            let mut server = Server::new(connection, Config::default());
+            server.config.diagnostics.undefined_variable = true;
+            let path = PathBuf::from("/virtual/dynamic.php");
+            server.open_document(path.clone(), 1, source.to_owned());
+
+            assert!(diagnostics(&server, &path).is_empty(), "{source}");
+        }
+    }
+
+    #[test]
+    fn reports_undefined_properties() {
+        let source = "<?php\nclass Service {\n    public string $name;\n    public function __construct(private int $id) {}\n    public function go() {\n        $this->name;\n        $this->id;\n        $this->missing;\n    }\n}\n";
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.undefined_property = true;
+        let path = PathBuf::from("/virtual/properties.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+
+        let items = diagnostics(&server, &path);
+        let messages: Vec<&str> = items.iter().map(|item| item.message.as_str()).collect();
+        assert_eq!(messages, ["Undefined property Service::$missing"]);
+    }
+
+    #[test]
+    fn property_diagnostics_skip_magic_and_dynamic_classes() {
+        let source = "<?php\nclass Magic {\n    public function __get($name) {}\n    public function __set($name, $value) {}\n    public function go() { $this->anything; }\n}\n#[AllowDynamicProperties]\nclass Bag { public function go() { $this->anything; } }\nclass Plain extends stdClass { public function go() { $this->anything; } }\nclass Strict { public function go() { $this->nope; } }\n$o = new stdClass;\necho $o->alsoAnything;\n";
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.undefined_property = true;
+        let path = PathBuf::from("/virtual/dynamic_properties.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+
+        let items = diagnostics(&server, &path);
+        let messages: Vec<&str> = items.iter().map(|item| item.message.as_str()).collect();
+        assert_eq!(messages, ["Undefined property Strict::$nope"]);
+    }
+
+    #[test]
+    fn reports_argument_type_mismatches() {
+        let source = "<?php\nclass Base {}\nclass Child extends Base {}\nclass Other {}\nfunction wants(Base $b) {}\nfunction run(Child $c, Other $o) {\n    wants($c);\n    wants($o);\n    wants(new Child);\n    wants(new Other);\n}\n";
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.type_errors = true;
+        let path = PathBuf::from("/virtual/types.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+
+        let items = diagnostics(&server, &path);
+        let messages: Vec<&str> = items.iter().map(|item| item.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            [
+                "Argument #1 ($b) must be of type Base, Other given",
+                "Argument #1 ($b) must be of type Base, Other given",
+            ]
+        );
+    }
+
+    #[test]
+    fn reports_scalar_union_nullable_and_intersection_mismatches() {
+        let sources = [
+            (
+                "<?php\nclass Base {}\nfunction f(int|string $a) {}\nfunction g(?Base $b) {}\nfunction run() {\n    f(1);\n    f('x');\n    f(true);\n    g(new Base);\n    g(null);\n    g('x');\n}\n",
+                vec![
+                    "Argument #1 ($a) must be of type int|string, true given",
+                    "Argument #1 ($b) must be of type ?Base, string given",
+                ],
+            ),
+            (
+                "<?php\ninterface A {}\ninterface B {}\nclass AB implements A, B {}\nclass OnlyA implements A {}\nfunction f(A&B $x) {}\nf(new AB);\nf(new OnlyA);\n",
+                vec!["Argument #1 ($x) must be of type A&B, OnlyA given"],
+            ),
+        ];
+        for (source, expected) in sources {
+            let (connection, _client) = Connection::memory();
+            let mut server = Server::new(connection, Config::default());
+            server.config.diagnostics.type_errors = true;
+            let path = PathBuf::from("/virtual/type_shapes.php");
+            server.open_document(path.clone(), 1, source.to_owned());
+
+            let items = diagnostics(&server, &path);
+            let messages: Vec<&str> = items.iter().map(|item| item.message.as_str()).collect();
+            assert_eq!(messages, expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn qualified_parameter_types_resolve_from_the_global_namespace() {
+        let source = "<?php\nnamespace App;\nclass Other {}\nclass Good implements \\JsonSerializable {\n    public function jsonSerialize(): mixed { return null; }\n}\nfunction wants(\\JsonSerializable $j) {}\nfunction run(Good $good, Other $other) {\n    wants($good);\n    wants($other);\n}\n";
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.type_errors = true;
+        let path = PathBuf::from("/virtual/qualified.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+
+        let items = diagnostics(&server, &path);
+        let messages: Vec<&str> = items.iter().map(|item| item.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            ["Argument #1 ($j) must be of type JsonSerializable, App\\Other given"]
+        );
+    }
+
+    #[test]
+    fn reports_method_constructor_and_builtin_argument_mismatches() {
+        let source = "<?php\nclass Service {\n    public function __construct(string $name) {}\n    public function run(int $n) {}\n}\n$s = new Service('ok');\n$s->run('x');\nnew Service(5);\n$d = new DateTime();\n$d->format(123);\n";
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.type_errors = true;
+        let path = PathBuf::from("/virtual/method_types.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+
+        let items = diagnostics(&server, &path);
+        let messages: Vec<&str> = items.iter().map(|item| item.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            [
+                "Argument #1 ($n) must be of type int, string given",
+                "Argument #1 ($name) must be of type string, int given",
+                "Argument #1 ($format) must be of type string, int given",
+            ]
+        );
+    }
+
+    #[test]
+    fn method_checks_use_the_receiver_type_assigned_before_the_call() {
+        let source = "<?php\nclass A { public function run(int $n) {} }\nclass B { public function run(string $s) {} }\nfunction ok() {\n    $x = new A;\n    $x->run(1);\n    $x = new B;\n    $x->run('s');\n}\nfunction bad() {\n    $x = new A;\n    $x->run('s');\n    $x = new B;\n}\n";
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.type_errors = true;
+        let path = PathBuf::from("/virtual/receiver_order.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+
+        let items = diagnostics(&server, &path);
+        let messages: Vec<&str> = items.iter().map(|item| item.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            ["Argument #1 ($n) must be of type int, string given"]
+        );
+    }
+
+    #[test]
+    fn variable_diagnostics_follow_assignment_order() {
+        let source = "<?php\nfunction before() { echo $x; $x = 1; }\nfunction after() { $x = 1; echo $x; }\nfunction self_ref() { $x = $x + 1; }\nfunction branch(bool $c) { if ($c) { $y = 1; } echo $y; }\n";
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.undefined_variable = true;
+        let path = PathBuf::from("/virtual/order.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+
+        let items = diagnostics(&server, &path);
+        let messages: Vec<&str> = items.iter().map(|item| item.message.as_str()).collect();
+        assert_eq!(messages, ["Undefined variable $x", "Undefined variable $x"]);
+    }
+
+    #[test]
+    fn method_diagnostics_skip_magic_and_trait_receivers() {
+        let source = "<?php\nclass Magic { public function __call($name, $args) {} public function go() { $this->anything(); } }\ntrait Helper { public function a() { $this->b(); } }\n";
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.undefined_member = true;
+        let path = PathBuf::from("/virtual/magic.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+
+        assert!(diagnostics(&server, &path).is_empty());
     }
 }

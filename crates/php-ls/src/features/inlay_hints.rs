@@ -362,8 +362,11 @@ mod tests {
         let call = analysis
             .calls
             .iter()
-            .find(|call| matches!(&call.target, CallTarget::Function(_)))
-            .expect("function call");
+            .find(|call| {
+                matches!(&call.target, CallTarget::Function(name)
+                    if crate::analysis::resolve::name_text(name) == "f")
+            })
+            .expect("call to f");
         let (open, close) =
             matching_parens(&analysis.tokens, call.span.end as usize).expect("argument list");
         split_arguments(&analysis.tokens, open, close)

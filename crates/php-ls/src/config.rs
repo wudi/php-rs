@@ -24,6 +24,10 @@ pub struct Config {
 pub struct Diagnostics {
     pub undefined_class: bool,
     pub undefined_function: bool,
+    pub undefined_member: bool,
+    pub undefined_variable: bool,
+    pub undefined_property: bool,
+    pub type_errors: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -54,6 +58,10 @@ impl Default for Diagnostics {
         Self {
             undefined_class: false,
             undefined_function: false,
+            undefined_member: false,
+            undefined_variable: false,
+            undefined_property: false,
+            type_errors: false,
         }
     }
 }
@@ -92,6 +100,10 @@ mod tests {
         assert_eq!(config.max_index_files, 20_000);
         assert!(!config.diagnostics.undefined_class);
         assert!(!config.diagnostics.undefined_function);
+        assert!(!config.diagnostics.undefined_member);
+        assert!(!config.diagnostics.undefined_variable);
+        assert!(!config.diagnostics.undefined_property);
+        assert!(!config.diagnostics.type_errors);
         assert!(config.inlay_hints.parameter_names);
     }
 

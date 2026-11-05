@@ -22,7 +22,7 @@ use crate::analysis::index::{DeclLocation, FileIndex};
 use crate::analysis::resolve::{self, NsContext};
 use crate::analysis::types;
 use crate::analysis::{
-    Decl, DeclKind, FileAnalysis, MemberKind, MemberRef, NameRef, Receiver, RefKind, VarAssign,
+    Decl, DeclKind, FileAnalysis, MemberKind, MemberRef, NameRef, Receiver, RefKind, ValueAssign,
     VarOccurrence,
 };
 use crate::features::{cancelled, null, ok, params, util};
@@ -238,7 +238,7 @@ pub(crate) struct FileData<'a> {
     decls: &'a [Decl],
     name_refs: &'a [NameRef],
     member_refs: &'a [MemberRef],
-    assignments: &'a [VarAssign],
+    assignments: &'a [ValueAssign],
 }
 
 impl<'a> FileData<'a> {
@@ -318,8 +318,8 @@ fn receiver_class(
             file.assignments
                 .iter()
                 .filter(|assign| assign.function == function && &assign.var == name)
+                .filter_map(|assign| types::class_of(&assign.ty))
                 .next_back()
-                .map(|assign| assign.class.clone())
         }
         Receiver::Unknown => None,
     }
