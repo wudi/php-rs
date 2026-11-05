@@ -1510,8 +1510,16 @@ impl Vm {
                     }
                     let mut out = 0;
                     let table = oa.jit_table.get() as *const crate::jit::JitDesc;
+                    let mut arena = crate::jit::Arena::default();
                     let status = unsafe {
-                        crate::jit::invoke(entry, args.as_ptr(), &mut out, self as *const _, table)
+                        crate::jit::invoke(
+                            entry,
+                            args.as_ptr(),
+                            &mut out,
+                            self as *const _,
+                            table,
+                            &mut arena,
+                        )
                     };
                     if status != crate::jit::ST_DEOPT {
                         oa.jit_deopts.set(0);
@@ -1519,8 +1527,14 @@ impl Vm {
                             crate::jit::ST_BOOL => Zval::Bool(out != 0),
                             crate::jit::ST_NULL => Zval::Null,
                             crate::jit::ST_FLOAT => Zval::Double(f64::from_bits(out as u64)),
+                            // the arena is still alive, so this is a refcount
+                            // bump of the returned string, not a copy
+                            crate::jit::ST_STR => {
+                                Zval::Str(unsafe { (*(out as *const crate::zval::ZStr)).clone() })
+                            }
                             _ => Zval::Long(out),
                         };
+                        drop(arena);
                         if unused {
                             drop(v);
                         } else if let Operand::Tmp(i) | Operand::Cv(i) = ret
