@@ -700,7 +700,7 @@ impl Vm {
         ignore_args: bool,
     ) -> ZArray {
         let saved = std::mem::take(&mut self.frames);
-        self.frames = stack.to_vec();
+        self.frames = stack.iter().map(|f| Box::new(f.clone())).collect();
         let out = self.debug_backtrace_inner(0, provide_object, ignore_args);
         self.frames = saved;
         out
@@ -823,7 +823,7 @@ impl Vm {
                 && !is_pseudo
                 && !(main_done && prev.is_some_and(|p| p.flags & fflags::MAIN != 0))
             {
-                prev.and_then(Self::include_kind_at)
+                prev.and_then(|f| Self::include_kind_at(f))
             } else {
                 None
             };

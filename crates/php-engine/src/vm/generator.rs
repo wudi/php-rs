@@ -62,7 +62,7 @@ pub struct GeneratorData {
 /// `ZEND_GENERATOR_FORCED_CLOSE` on generators parked on a fiber that is
 /// being destroyed. Their `finally` still runs, but `yield` / `yield from`
 /// in it is an error (GH-9916).
-pub fn mark_frames_forced_close(frames: &[Frame]) {
+pub fn mark_frames_forced_close(frames: &[Box<Frame>]) {
     for f in frames {
         let Some(g) = f
             .generator
@@ -119,7 +119,7 @@ impl Vm {
         let o = ZObj::new(ce, Vec::new(), Extra::Generator(Box::new(data)));
         o.set_flag(crate::object::oflags::NATIVE_DTOR);
         f.generator = Some(o.downgrade());
-        with_gen(&o, |g| g.frame = Some(Box::new(f)));
+        with_gen(&o, |g| g.frame = Some(f));
         if nested {
             self.nested_ret = Zval::Obj(o);
         } else if let Some(caller) = self.frames.last_mut() {
@@ -190,7 +190,7 @@ impl Vm {
             return false;
         };
         f.flags |= fflags::NESTED | fflags::GENERATOR;
-        self.frames.push(*f);
+        self.frames.push(f);
         stacked.push(g.clone());
         true
     }
@@ -200,7 +200,7 @@ impl Vm {
     fn unlift_frames(&mut self, stacked: &mut Vec<ZObj>) {
         while let Some(g) = stacked.pop() {
             let Some(f) = self.frames.pop() else { break };
-            with_gen(&g, |gd| gd.frame = Some(Box::new(f)));
+            with_gen(&g, |gd| gd.frame = Some(f));
         }
     }
 
@@ -298,7 +298,7 @@ impl Vm {
                     }
                 }
                 frame.flags |= fflags::NESTED | fflags::GENERATOR;
-                self.frames.push(*frame);
+                self.frames.push(frame);
                 (self.frames.len() - 1, Some(cur.clone()))
             };
             if let Some(v) = send.take() {
@@ -447,7 +447,7 @@ impl Vm {
                 .and_then(|w| w.upgrade())
                 .is_some_and(|r| ZObj::ptr_eq(&ZObj::from_rc(r), g))
         }) {
-            return Some(f.clone());
+            return Some((**f).clone());
         }
         with_gen(g, |d| d.frame.as_ref().map(|f| (**f).clone())).flatten()
     }
@@ -617,7 +617,7 @@ impl Vm {
             gd.value = value;
             gd.send_target = op.result;
             gd.state = GenState::Suspended;
-            gd.frame = Some(Box::new(f));
+            gd.frame = Some(f);
         });
     }
 
@@ -847,7 +847,7 @@ impl Vm {
         self.generator_returned(f, v);
     }
 
-    pub(crate) fn generator_returned(&mut self, f: Frame, v: Zval) {
+    pub(crate) fn generator_returned(&mut self, f: Box<Frame>, v: Zval) {
         let mut placeholder = false;
         if let Some(g) = Self::frame_gen(&f) {
             // a `yield from` still suspended on this generator keeps the last
@@ -878,7 +878,7 @@ impl Vm {
             placeholder = parent.as_ref().is_some_and(|p| {
                 self.frames
                     .last()
-                    .and_then(Self::frame_gen)
+                    .and_then(|f| Self::frame_gen(f))
                     .is_some_and(|g| ZObj::ptr_eq(&g, p))
             });
             if placeholder && let Some(p) = self.frames.last_mut() {
@@ -906,7 +906,7 @@ impl Vm {
     }
 
     /// A generator frame was unwound by an exception / exit.
-    pub(crate) fn generator_frame_unwound(&mut self, f: Frame) {
+    pub(crate) fn generator_frame_unwound(&mut self, f: Box<Frame>) {
         if let Some(g) = Self::frame_gen(&f) {
             with_gen(&g, |gd| {
                 gd.state = GenState::Finished;
@@ -1016,7 +1016,7 @@ impl Vm {
                 self.frames[fi].ip = ip + 1;
                 let mut f = self.frames.pop().unwrap();
                 f.flags &= !fflags::NESTED;
-                with_gen(&g, |gd| gd.frame = Some(Box::new(f)));
+                with_gen(&g, |gd| gd.frame = Some(f));
                 return;
             }
             Delegate::Iter { obj, started } => {
@@ -1065,7 +1065,7 @@ impl Vm {
                     gd.key = k;
                     gd.send_target = op.result;
                     gd.state = GenState::Suspended;
-                    gd.frame = Some(Box::new(f));
+                    gd.frame = Some(f);
                 });
             }
         }

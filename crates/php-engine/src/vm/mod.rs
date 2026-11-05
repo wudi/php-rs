@@ -229,8 +229,96 @@ impl Frame {
         }
     }
 
+    /// Reuse a dead frame for a new call, keeping its heap buffers. The pool
+    /// only takes frames `release_frame` already emptied (and `Frame::new`
+    /// starts empty), so the owned values need no second pass here.
+    #[inline]
+    fn reset(&mut self, func: Rc<Func>, oa: Option<Rc<OpArray>>) {
+        let n = oa.as_ref().map(|o| o.num_slots as usize).unwrap_or(0);
+        if self.slots.len() != n {
+            self.slots.resize(n, Zval::Undef);
+        }
+        self.scope = func.scope.map(crate::class::class_by_id);
+        self.func = func;
+        self.oa = oa;
+        self.called_scope = None;
+        self.ip = 0;
+        self.num_args = 0;
+        self.ret_op = Operand::Unused;
+        self.flags = 0;
+        self.sym_before_cvs = 0;
+        self.call_line = 0;
+    }
+
     pub fn is_user(&self) -> bool {
         self.oa.is_some()
+    }
+}
+
+impl Vm {
+    /// A frame for a new call: a pooled one when there is one to reuse.
+    #[inline]
+    pub(crate) fn new_frame(&mut self, func: Rc<Func>, oa: Option<Rc<OpArray>>) -> Box<Frame> {
+        match self.frame_pool.pop() {
+            Some(mut f) => {
+                f.reset(func, oa);
+                f
+            }
+            None => Box::new(Frame::new(func, oa)),
+        }
+    }
+
+    /// Retire a frame that will not run again; its buffers go to the pool.
+    #[inline]
+    pub(crate) fn release_frame(&mut self, mut f: Box<Frame>) {
+        if self.frame_pool.len() >= 256 {
+            return;
+        }
+        // keep the slot buffer at its length: the next `reset` overwrites it
+        // in place instead of growing an empty `Vec` again
+        for s in f.slots.iter_mut() {
+            Zval::clear_slot(s);
+        }
+        f.calls.clear();
+        f.args.clear();
+        f.iters.clear();
+        f.silence.clear();
+        f.named_extra = None;
+        f.sym = None;
+        f.prev = None;
+        f.closure = None;
+        f.generator = None;
+        // `Path::default()` would drop the segment buffer; clearing keeps it
+        f.path.base = PathBase::None;
+        f.path.segs.clear();
+        f.this = None;
+        f.ctor_this = None;
+        self.frame_pool.push(f);
+    }
+
+    /// Pop frames until `len` remain, recycling them.
+    pub(crate) fn pop_frames_to(&mut self, len: usize) {
+        while self.frames.len() > len {
+            self.pop_frame_silent();
+        }
+    }
+}
+
+impl Frame {
+    /// Write `v` over a slot. The old value is dropped in place unless it is
+    /// a plain scalar: routing those through the drop glue costs a call per
+    /// op, and they own nothing.
+    #[inline(always)]
+    pub(crate) fn write_slot(&mut self, i: u32, v: Zval) {
+        let slot = unsafe { self.slots.get_unchecked_mut(i as usize) };
+        if matches!(
+            *slot,
+            Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+        ) {
+            unsafe { std::ptr::write(slot, v) };
+        } else {
+            drop(std::mem::replace(slot, v));
+        }
     }
 
     /// Current source line (line of the op being executed).
@@ -314,7 +402,12 @@ pub struct ServerRequest {
 }
 
 pub struct Vm {
-    pub frames: Vec<Frame>,
+    /// Boxed so a call push/pop moves a pointer, not the whole frame.
+    pub frames: Vec<Box<Frame>>,
+    /// Dead frames whose slot/argument buffers are reused by the next call.
+    pub frame_pool: Vec<Box<Frame>>,
+    /// argument buffers of finished calls, reused by the next `SEND`
+    pub arg_pool: Vec<Vec<Zval>>,
     pub functions: HashMap<ZStr, Rc<Func>>,
     /// user functions in declaration order (get_defined_functions)
     pub user_function_order: Vec<ZStr>,
@@ -637,6 +730,8 @@ impl Vm {
         crate::vm::gc::reset();
         let mut vm = Vm {
             frames: Vec::new(),
+            frame_pool: Vec::new(),
+            arg_pool: Vec::new(),
             functions: HashMap::new(),
             user_function_order: Vec::new(),
             classes: HashMap::new(),
@@ -1485,7 +1580,7 @@ impl Vm {
                 });
                 let mut f = Frame::new(main, Some(oa.clone()));
                 f.flags = fflags::MAIN | fflags::NESTED;
-                self.frames.push(f);
+                self.frames.push(Box::new(f));
                 match carried {
                     Some(syms) => self.attach_symbols(syms),
                     None => {
