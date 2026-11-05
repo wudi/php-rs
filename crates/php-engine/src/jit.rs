@@ -1,11 +1,11 @@
-//! Baseline JIT for pure functions over integers and booleans.
+//! Baseline JIT for pure functions over numbers and booleans.
 //!
 //! A function is compiled when its whole body is a closed computation over
-//! its untyped by-value parameters: integer/boolean arithmetic, comparisons,
-//! assignment to its own variables, branches, and calls to itself or to other
-//! compiled functions. Every slot then holds either an `int` or a `bool`, so a
-//! slot is a plain `i64` (a bool is stored as 0/1) and the tag is derived
-//! statically at each program point.
+//! its untyped by-value parameters: integer/float/boolean arithmetic,
+//! comparisons, assignment to its own variables, branches, and calls to itself
+//! or to other compiled functions. Every slot then holds an `int`, a `bool` or
+//! a `float`, so a slot is a plain `i64` (a bool is stored as 0/1, a float as
+//! its bit pattern) and the tag is derived statically at each program point.
 //!
 //! A call to another function goes through a per-op-array table of callee
 //! descriptors, resolved by name on the first compiled invocation (a function
@@ -15,11 +15,13 @@
 //! need not know more.
 //!
 //! Anything the compiled subset cannot represent deoptimises the whole call
-//! back to the interpreter: a non-int argument, a float result (division that
-//! is not exact, or an overflow), a null returned by a call, or the native
-//! depth cap. That is sound because a compiled body is side-effect free until
-//! it returns - it reads no globals, allocates nothing and calls only compiled
-//! pure functions - so the interpreter re-runs it to the same effect.
+//! back to the interpreter: a non-int argument, an overflow, an integer
+//! division that is not exact (PHP makes it a float), a zero divisor (PHP
+//! throws), a NaN in a boolean context (the cast warns), a null returned by a
+//! call, or the native depth cap. That is sound because a compiled body is
+//! side-effect free until it returns - it reads no globals, allocates nothing
+//! and calls only compiled pure functions - so the interpreter re-runs it to
+//! the same effect.
 //!
 //! The static tag analysis is what keeps `true` and `1` apart: PHP's `===`,
 //! `return` and `++` distinguish them even though both are one machine word.
@@ -48,11 +50,13 @@ pub(crate) const INELIGIBLE: usize = 1;
 pub(crate) const MAX_ARGS: usize = 8;
 
 /// Result of a compiled call: an int in `out`, "run this call in the
-/// interpreter", "returned null", or a bool (0/1) in `out`.
+/// interpreter", "returned null", a bool (0/1) in `out`, or the bits of an
+/// `f64` in `out`.
 pub(crate) const ST_INT: u32 = 0;
 pub(crate) const ST_DEOPT: u32 = 1;
 pub(crate) const ST_NULL: u32 = 2;
 pub(crate) const ST_BOOL: u32 = 3;
+pub(crate) const ST_FLOAT: u32 = 4;
 
 /// Native recursion is capped well below the process stack; past the cap the
 /// call deoptimises and the interpreter applies its own limit.
@@ -69,10 +73,13 @@ const DEOPT_LIMIT: u32 = 4;
 /// Possible tags of a slot: the bit set says which values may be there.
 /// `M_UNDEF` is part of the set so that "may be uninitialized" survives a
 /// merge, which is what makes a read of an unset variable reject the function
-/// instead of silently reading 0.
+/// instead of silently reading 0. A read whose set is not a single tag is
+/// rejected too: a slot always holds one `i64`, and its tag is what tells the
+/// code whether that word is an int or the bits of a double.
 const M_UNDEF: u8 = 1;
 const M_INT: u8 = 2;
 const M_BOOL: u8 = 4;
+const M_FLOAT: u8 = 8;
 
 /// A compiled call target: its entry point and its own callee table. Tables
 /// are allocated when a body is compiled and filled by name on first call, so
@@ -374,6 +381,7 @@ fn src(oa: &OpArray, o: Operand) -> Option<Src> {
         Operand::Const(i) => match oa.literals.get(i as usize)? {
             Zval::Long(v) => Some(Src::Const(*v, M_INT)),
             Zval::Bool(b) => Some(Src::Const(*b as i64, M_BOOL)),
+            Zval::Double(f) => Some(Src::Const(f.to_bits() as i64, M_FLOAT)),
             _ => None,
         },
         Operand::Cv(_) | Operand::Tmp(_) => Some(Src::Slot(slot(oa, o)?)),
@@ -681,11 +689,15 @@ fn tag_single(m: &[u8], s: Src) -> Option<u8> {
     match tag_of(m, s) {
         M_INT => Some(M_INT),
         M_BOOL => Some(M_BOOL),
+        M_FLOAT => Some(M_FLOAT),
         _ => None,
     }
 }
 
-fn bin_tag(op: Opcode) -> u8 {
+/// The tag a binary op writes. `ta`/`tb` are its operands' tags: an
+/// arithmetic result is a float when either side is (int `/` whose quotient
+/// is not exact deopts instead).
+fn bin_tag(op: Opcode, ta: u8, tb: u8) -> u8 {
     match op {
         Opcode::IsEqual
         | Opcode::IsNotEqual
@@ -696,6 +708,8 @@ fn bin_tag(op: Opcode) -> u8 {
         | Opcode::Case
         | Opcode::CaseStrict
         | Opcode::BoolXor => M_BOOL,
+        Opcode::Spaceship => M_INT,
+        _ if ta == M_FLOAT || tb == M_FLOAT => M_FLOAT,
         _ => M_INT,
     }
 }
@@ -719,15 +733,16 @@ fn write_tags(inst: &Inst, m: &[u8], out: &mut [u8], call_tag: u8) {
                 out[r as usize] = t;
             }
         }
-        Inst::AssignOp { lhs, res, .. } => {
-            out[lhs as usize] = M_INT;
+        Inst::AssignOp { op, lhs, rhs, res } => {
+            let t = bin_tag(op, m[lhs as usize], tag_of(m, rhs));
+            out[lhs as usize] = t;
             if let Some(r) = res {
-                out[r as usize] = M_INT;
+                out[r as usize] = t;
             }
         }
-        Inst::Bin { op, dst, .. } => {
+        Inst::Bin { op, a, b, dst } => {
             if let Some(d) = dst {
-                out[d as usize] = bin_tag(op);
+                out[d as usize] = bin_tag(op, tag_of(m, a), tag_of(m, b));
             }
         }
         Inst::Un { op, dst, .. } => {
@@ -852,10 +867,10 @@ fn run(
             continue;
         };
         debug_assert_eq!(m.len(), nslots);
+        // every operand must have one tag: it says whether the slot's word is
+        // an int, a bool or the bits of a double
         for r in reads(inst) {
-            if m[r as usize] & M_UNDEF != 0 {
-                return None;
-            }
+            tag_single(m, Src::Slot(r))?;
         }
         match *inst {
             Inst::Return { src: Some(s) } => {
@@ -866,38 +881,31 @@ fn run(
                     _ => return None,
                 }
             }
-            // these tell `true` from `1`, so the tag must be exact
-            Inst::Bin {
-                op: Opcode::IsIdentical | Opcode::IsNotIdentical | Opcode::CaseStrict,
+            // these cast a float operand to an int (or are not implemented
+            // for floats at all), which is outside the subset
+            Inst::Bin { op, a, b, .. }
+                if matches!(
+                    op,
+                    Opcode::Mod
+                        | Opcode::Sl
+                        | Opcode::Sr
+                        | Opcode::BwOr
+                        | Opcode::BwAnd
+                        | Opcode::BwXor
+                ) && (tag_of(m, a) == M_FLOAT || tag_of(m, b) == M_FLOAT) =>
+            {
+                return None;
+            }
+            Inst::Un {
+                op: Opcode::BwNot,
                 a,
-                b,
                 ..
-            } => {
-                tag_single(m, a)?;
-                tag_single(m, b)?;
-            }
-            // a bool is compared as truthiness, which the lowering picks from
-            // the static tags, so the comparison cannot take a mixed slot
-            Inst::Bin {
-                op:
-                    Opcode::IsEqual
-                    | Opcode::IsNotEqual
-                    | Opcode::IsSmaller
-                    | Opcode::IsSmallerOrEqual
-                    | Opcode::Spaceship
-                    | Opcode::Case,
-                a,
-                b,
-                ..
-            } => {
-                tag_single(m, a)?;
-                tag_single(m, b)?;
-            }
-            Inst::Inc { slot, .. } => {
-                tag_single(m, Src::Slot(slot))?;
-            }
-            // compiled parameters are seeded as ints, so a bool argument
-            // would come back tagged int from a body that returns its param
+            } if tag_of(m, a) == M_FLOAT => return None,
+            Inst::Cast {
+                to_bool: false, a, ..
+            } if tag_of(m, a) == M_FLOAT => return None,
+            // compiled parameters are seeded as ints, so a bool or float
+            // argument would come back tagged int from a body returning it
             Inst::Send { src, .. } => {
                 if tag_single(m, src) != Some(M_INT) {
                     return None;
@@ -925,11 +933,23 @@ fn analyze(func: &Func, oa: &OpArray) -> Option<Compiled> {
             init[*dst as usize] = M_INT;
         }
     }
-    // a self-call's result has this function's own return tag: try the two
-    // possibilities, in order
-    let (masks, ret) = [M_INT, M_BOOL]
+    // a self-call's result has this function's own return tag, so the tag a
+    // run assumes has to be the tag it then derives for the returns
+    let self_calls = insts
         .iter()
-        .find_map(|&tag| run(&insts, &succs, &init, tag))?;
+        .any(|i| matches!(i, Inst::Call { callee: None, .. }));
+    let (masks, ret) = if self_calls {
+        [M_INT, M_BOOL, M_FLOAT]
+            .iter()
+            .find_map(|&tag| match run(&insts, &succs, &init, tag) {
+                // a body that can fall off the end returns null on that path
+                // and deopts, so the tag of a self-call result is free there
+                Some((m, r)) if r.is_none() || r == Some(tag) => Some((m, r)),
+                _ => None,
+            })?
+    } else {
+        run(&insts, &succs, &init, M_INT)?
+    };
     Some(Compiled {
         insts,
         masks,
@@ -1131,7 +1151,8 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                 Inst::AssignOp { op, lhs, rhs, res } => {
                     let a = bcx.use_var(vars[lhs as usize]);
                     let z = read(&mut bcx, rhs);
-                    let v = binop(&mut bcx, deopt, op, a, z, M_INT, M_INT);
+                    let (ta, tb) = (mask_at(i, lhs), tag_at(i, rhs));
+                    let v = binop(&mut bcx, deopt, op, a, z, ta, tb);
                     bcx.def_var(vars[lhs as usize], v);
                     if let Some(r) = res {
                         bcx.def_var(vars[r as usize], v);
@@ -1151,13 +1172,13 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     let v = if op == Opcode::BwNot {
                         bcx.ins().bnot(x)
                     } else {
-                        let cc = if op == Opcode::BoolNot {
-                            IntCC::Equal
+                        let t = truthy(&mut bcx, deopt, x, tag_at(i, a));
+                        if op == Opcode::BoolNot {
+                            let one = bcx.ins().iconst(types::I64, 1);
+                            bcx.ins().bxor(t, one)
                         } else {
-                            IntCC::NotEqual
-                        };
-                        let t = bcx.ins().icmp_imm_s(cc, x, 0);
-                        bcx.ins().uextend(types::I64, t)
+                            t
+                        }
                     };
                     if let Some(d) = dst {
                         bcx.def_var(vars[d as usize], v);
@@ -1174,6 +1195,19 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                         // ++/-- leaves booleans untouched
                         if let Some(r) = res {
                             bcx.def_var(vars[r as usize], old);
+                        }
+                    } else if mask_at(i, slot) == M_FLOAT {
+                        let f = to_f64(&mut bcx, old, M_FLOAT);
+                        let one = bcx.ins().f64const(1.0);
+                        let f = if dec {
+                            bcx.ins().fsub(f, one)
+                        } else {
+                            bcx.ins().fadd(f, one)
+                        };
+                        let new = from_f64(&mut bcx, f);
+                        bcx.def_var(vars[slot as usize], new);
+                        if let Some(r) = res {
+                            bcx.def_var(vars[r as usize], if post { old } else { new });
                         }
                     } else {
                         let one = bcx.ins().iconst(types::I64, 1);
@@ -1194,8 +1228,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                 Inst::Cast { to_bool, a, dst } => {
                     let x = read(&mut bcx, a);
                     let v = if to_bool {
-                        let t = bcx.ins().icmp_imm_s(IntCC::NotEqual, x, 0);
-                        bcx.ins().uextend(types::I64, t)
+                        truthy(&mut bcx, deopt, x, tag_at(i, a))
                     } else {
                         x
                     };
@@ -1210,6 +1243,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                 }
                 Inst::JmpIf { nz, a, target } => {
                     let v = read(&mut bcx, a);
+                    let v = truthy(&mut bcx, deopt, v, tag_at(i, a));
                     let cc = if nz { IntCC::NotEqual } else { IntCC::Equal };
                     let t = bcx.ins().icmp_imm_s(cc, v, 0);
                     let taken = block_at(&mut blocks, &mut bcx, target as usize);
@@ -1223,10 +1257,9 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                 }
                 Inst::JmpEx { nz, a, target, res } => {
                     let v = read(&mut bcx, a);
-                    let truth = bcx.ins().icmp_imm_s(IntCC::NotEqual, v, 0);
+                    let v = truthy(&mut bcx, deopt, v, tag_at(i, a));
                     if let Some(r) = res {
-                        let b = bcx.ins().uextend(types::I64, truth);
-                        bcx.def_var(vars[r as usize], b);
+                        bcx.def_var(vars[r as usize], v);
                     }
                     let cc = if nz { IntCC::NotEqual } else { IntCC::Equal };
                     let t = bcx.ins().icmp_imm_s(cc, v, 0);
@@ -1241,7 +1274,8 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                 }
                 Inst::JmpSet { a, target, res } => {
                     let v = read(&mut bcx, a);
-                    let t = bcx.ins().icmp_imm_s(IntCC::NotEqual, v, 0);
+                    let c = truthy(&mut bcx, deopt, v, tag_at(i, a));
+                    let t = bcx.ins().icmp_imm_s(IntCC::NotEqual, c, 0);
                     let then_block = bcx.create_block();
                     let fall = if next < n {
                         block_at(&mut blocks, &mut bcx, next)
@@ -1275,7 +1309,11 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                                 Src::Const(_, t) => t,
                                 Src::Slot(k) => mask_at(i, k),
                             };
-                            let status = if tag == M_BOOL { ST_BOOL } else { ST_INT };
+                            let status = match tag {
+                                M_BOOL => ST_BOOL,
+                                M_FLOAT => ST_FLOAT,
+                                _ => ST_INT,
+                            };
                             (status, Some(s))
                         }
                     };
@@ -1423,18 +1461,51 @@ fn poll_call(
     bcx.switch_to_block(body);
 }
 
+/// The operand as an f64; a float slot holds the double's bits.
+fn to_f64(bcx: &mut FunctionBuilder, v: Value, tag: u8) -> Value {
+    if tag == M_FLOAT {
+        bcx.ins().bitcast(types::F64, MemFlagsData::new(), v)
+    } else {
+        bcx.ins().fcvt_from_sint(types::F64, v)
+    }
+}
+
+fn from_f64(bcx: &mut FunctionBuilder, v: Value) -> Value {
+    bcx.ins().bitcast(types::I64, MemFlagsData::new(), v)
+}
+
+/// The operand's truthiness as a 0/1 word. Casting a NaN to bool warns in
+/// PHP, which native code cannot do, so it deoptimises instead.
+fn truthy(bcx: &mut FunctionBuilder, deopt: Block, v: Value, tag: u8) -> Value {
+    if tag == M_FLOAT {
+        let f = to_f64(bcx, v, M_FLOAT);
+        let nan = bcx.ins().fcmp(FloatCC::Unordered, f, f);
+        let cont = bcx.create_block();
+        bcx.ins().brif(nan, deopt, &[], cont, &[]);
+        bcx.switch_to_block(cont);
+        let zero = bcx.ins().f64const(0.0);
+        let t = bcx.ins().fcmp(FloatCC::NotEqual, f, zero);
+        return bcx.ins().uextend(types::I64, t);
+    }
+    let t = bcx.ins().icmp_imm_s(IntCC::NotEqual, v, 0);
+    bcx.ins().uextend(types::I64, t)
+}
+
 /// PHP compares a bool against anything by casting the other side to bool, so
 /// a comparison with a bool operand compares truthiness (the tags are single,
 /// as `run` requires).
-fn as_bools(bcx: &mut FunctionBuilder, a: Value, b: Value, ta: u8, tb: u8) -> (Value, Value) {
+fn as_bools(
+    bcx: &mut FunctionBuilder,
+    deopt: Block,
+    a: Value,
+    b: Value,
+    ta: u8,
+    tb: u8,
+) -> (Value, Value) {
     if ta != M_BOOL && tb != M_BOOL {
         return (a, b);
     }
-    let x = bcx.ins().icmp_imm_s(IntCC::NotEqual, a, 0);
-    let y = bcx.ins().icmp_imm_s(IntCC::NotEqual, b, 0);
-    let x = bcx.ins().uextend(types::I64, x);
-    let y = bcx.ins().uextend(types::I64, y);
-    (x, y)
+    (truthy(bcx, deopt, a, ta), truthy(bcx, deopt, b, tb))
 }
 
 /// Emit `res`, continuing in a new block, and deoptimise when `of` is set.
@@ -1459,6 +1530,16 @@ fn binop(
 ) -> Value {
     match op {
         Opcode::Add | Opcode::Sub | Opcode::Mul => {
+            if ta == M_FLOAT || tb == M_FLOAT {
+                let x = to_f64(bcx, a, ta);
+                let y = to_f64(bcx, b, tb);
+                let r = match op {
+                    Opcode::Add => bcx.ins().fadd(x, y),
+                    Opcode::Sub => bcx.ins().fsub(x, y),
+                    _ => bcx.ins().fmul(x, y),
+                };
+                return from_f64(bcx, r);
+            }
             let (res, of) = match op {
                 Opcode::Add => bcx.ins().sadd_overflow(a, b),
                 Opcode::Sub => bcx.ins().ssub_overflow(a, b),
@@ -1467,6 +1548,18 @@ fn binop(
             checked(bcx, deopt, res, of)
         }
         Opcode::Div => {
+            if ta == M_FLOAT || tb == M_FLOAT {
+                // PHP 8 throws on a zero divisor, float or not
+                let x = to_f64(bcx, a, ta);
+                let y = to_f64(bcx, b, tb);
+                let z = bcx.ins().f64const(0.0);
+                let zero = bcx.ins().fcmp(FloatCC::Equal, y, z);
+                let c = bcx.create_block();
+                bcx.ins().brif(zero, deopt, &[], c, &[]);
+                bcx.switch_to_block(c);
+                let q = bcx.ins().fdiv(x, y);
+                return from_f64(bcx, q);
+            }
             let zero = bcx.ins().icmp_imm_s(IntCC::Equal, b, 0);
             let c1 = bcx.create_block();
             bcx.ins().brif(zero, deopt, &[], c1, &[]);
@@ -1531,26 +1624,55 @@ fn binop(
             _ => bcx.ins().bxor(a, b),
         },
         Opcode::BoolXor => {
-            let x = bcx.ins().icmp_imm_s(IntCC::NotEqual, a, 0);
-            let y = bcx.ins().icmp_imm_s(IntCC::NotEqual, b, 0);
-            let z = bcx.ins().bxor(x, y);
-            bcx.ins().uextend(types::I64, z)
+            let x = truthy(bcx, deopt, a, ta);
+            let y = truthy(bcx, deopt, b, tb);
+            bcx.ins().bxor(x, y)
         }
         Opcode::IsEqual | Opcode::IsNotEqual | Opcode::Case => {
-            let (a, b) = as_bools(bcx, a, b, ta, tb);
-            let cc = if op == Opcode::IsNotEqual {
-                IntCC::NotEqual
+            let t = if ta == M_BOOL || tb == M_BOOL {
+                let (a, b) = as_bools(bcx, deopt, a, b, ta, tb);
+                let cc = if op == Opcode::IsNotEqual {
+                    IntCC::NotEqual
+                } else {
+                    IntCC::Equal
+                };
+                bcx.ins().icmp(cc, a, b)
+            } else if ta == M_FLOAT || tb == M_FLOAT {
+                let x = to_f64(bcx, a, ta);
+                let y = to_f64(bcx, b, tb);
+                // `!=` is true for a NaN, as `compare` is never 0 there
+                let cc = if op == Opcode::IsNotEqual {
+                    FloatCC::NotEqual
+                } else {
+                    FloatCC::Equal
+                };
+                bcx.ins().fcmp(cc, x, y)
             } else {
-                IntCC::Equal
+                let cc = if op == Opcode::IsNotEqual {
+                    IntCC::NotEqual
+                } else {
+                    IntCC::Equal
+                };
+                bcx.ins().icmp(cc, a, b)
             };
-            let t = bcx.ins().icmp(cc, a, b);
             bcx.ins().uextend(types::I64, t)
         }
         Opcode::IsIdentical | Opcode::IsNotIdentical | Opcode::CaseStrict => {
             let eq = matches!(op, Opcode::IsIdentical | Opcode::CaseStrict);
             if ta != tb {
-                // an int and a bool are never identical
+                // an int, a bool and a float are never identical
                 bcx.ins().iconst(types::I64, !eq as i64)
+            } else if ta == M_FLOAT {
+                // IEEE equality: -0.0 is 0.0, but a NaN is not itself
+                let x = to_f64(bcx, a, ta);
+                let y = to_f64(bcx, b, tb);
+                let cc = if eq {
+                    FloatCC::Equal
+                } else {
+                    FloatCC::NotEqual
+                };
+                let t = bcx.ins().fcmp(cc, x, y);
+                bcx.ins().uextend(types::I64, t)
             } else {
                 let cc = if eq { IntCC::Equal } else { IntCC::NotEqual };
                 let t = bcx.ins().icmp(cc, a, b);
@@ -1558,17 +1680,56 @@ fn binop(
             }
         }
         Opcode::IsSmaller | Opcode::IsSmallerOrEqual => {
-            let (a, b) = as_bools(bcx, a, b, ta, tb);
-            let cc = if op == Opcode::IsSmaller {
-                IntCC::SignedLessThan
+            let t = if ta == M_BOOL || tb == M_BOOL {
+                let (a, b) = as_bools(bcx, deopt, a, b, ta, tb);
+                let cc = if op == Opcode::IsSmaller {
+                    IntCC::SignedLessThan
+                } else {
+                    IntCC::SignedLessThanOrEqual
+                };
+                bcx.ins().icmp(cc, a, b)
+            } else if ta == M_FLOAT || tb == M_FLOAT {
+                let x = to_f64(bcx, a, ta);
+                let y = to_f64(bcx, b, tb);
+                // a NaN comparison is false, as `compare` returns 1 there
+                let cc = if op == Opcode::IsSmaller {
+                    FloatCC::LessThan
+                } else {
+                    FloatCC::LessThanOrEqual
+                };
+                bcx.ins().fcmp(cc, x, y)
             } else {
-                IntCC::SignedLessThanOrEqual
+                let cc = if op == Opcode::IsSmaller {
+                    IntCC::SignedLessThan
+                } else {
+                    IntCC::SignedLessThanOrEqual
+                };
+                bcx.ins().icmp(cc, a, b)
             };
-            let t = bcx.ins().icmp(cc, a, b);
             bcx.ins().uextend(types::I64, t)
         }
         Opcode::Spaceship => {
-            let (a, b) = as_bools(bcx, a, b, ta, tb);
+            if ta == M_BOOL || tb == M_BOOL {
+                let (a, b) = as_bools(bcx, deopt, a, b, ta, tb);
+                let lt = bcx.ins().icmp(IntCC::SignedLessThan, a, b);
+                let gt = bcx.ins().icmp(IntCC::SignedGreaterThan, a, b);
+                let lt = bcx.ins().uextend(types::I64, lt);
+                let gt = bcx.ins().uextend(types::I64, gt);
+                return bcx.ins().isub(gt, lt);
+            }
+            if ta == M_FLOAT || tb == M_FLOAT {
+                // ZEND_THREEWAY_COMPARE: equal, else less, else 1 - so a NaN
+                // (neither) is 1
+                let x = to_f64(bcx, a, ta);
+                let y = to_f64(bcx, b, tb);
+                let eq = bcx.ins().fcmp(FloatCC::Equal, x, y);
+                let lt = bcx.ins().fcmp(FloatCC::LessThan, x, y);
+                let zero = bcx.ins().iconst(types::I64, 0);
+                let m1 = bcx.ins().iconst(types::I64, -1);
+                let one = bcx.ins().iconst(types::I64, 1);
+                let r = bcx.ins().select(lt, m1, one);
+                return bcx.ins().select(eq, zero, r);
+            }
             let lt = bcx.ins().icmp(IntCC::SignedLessThan, a, b);
             let gt = bcx.ins().icmp(IntCC::SignedGreaterThan, a, b);
             let lt = bcx.ins().uextend(types::I64, lt);

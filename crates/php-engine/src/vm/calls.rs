@@ -1518,6 +1518,7 @@ impl Vm {
                         let v = match status {
                             crate::jit::ST_BOOL => Zval::Bool(out != 0),
                             crate::jit::ST_NULL => Zval::Null,
+                            crate::jit::ST_FLOAT => Zval::Double(f64::from_bits(out as u64)),
                             _ => Zval::Long(out),
                         };
                         if unused {
