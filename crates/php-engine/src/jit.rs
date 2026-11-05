@@ -179,6 +179,11 @@ pub(crate) struct Arena {
     arrays: Vec<Box<Rc<ZArray>>>,
     /// bytes allocated in this arena, checked at each safepoint poll
     bytes: usize,
+    /// what compiled `echo`s produced, handed to the output on return.
+    /// shortcut: an output handler sees one flush per compiled call, not one
+    /// per `echo`; nothing user-visible can run between them, so only a
+    /// handler that counts its own invocations could tell
+    pub(crate) out: Vec<u8>,
 }
 
 impl Arena {
@@ -458,6 +463,27 @@ unsafe extern "C" fn rt_append(
     unsafe { &mut *arena }.alloc(s)
 }
 
+/// `echo $v`: the value's text, appended to the invocation's output. Compiled
+/// code may deopt and be replayed by the interpreter, and the buffer is
+/// dropped with the arena, so the text only reaches the output once the call
+/// has really returned. Returns nonzero when the value has no text form.
+unsafe extern "C" fn rt_echo(vm: *mut crate::vm::Vm, arena: *mut Arena, v: i64, tag: i32) -> i32 {
+    let arena = unsafe { &mut *arena };
+    let Some(z) = (unsafe { zval_word(v, tag) }) else {
+        return 1;
+    };
+    let s = match z {
+        Zval::Str(s) => s,
+        z => match unsafe { &mut *vm }.to_zstr(&z) {
+            Some(s) => s,
+            None => return 1,
+        },
+    };
+    arena.bytes += s.len();
+    arena.out.extend_from_slice(&s);
+    0
+}
+
 /// The scalar a slot word holds, for a runtime helper. `None` is a tag a slot
 /// never carries at a helper call.
 unsafe fn zval_word(word: i64, tag: i32) -> Option<Zval> {
@@ -535,6 +561,7 @@ struct Rt {
     ident: cranelift::codegen::ir::FuncRef,
     truthy: cranelift::codegen::ir::FuncRef,
     append: cranelift::codegen::ir::FuncRef,
+    echo: cranelift::codegen::ir::FuncRef,
     arr_new: cranelift::codegen::ir::FuncRef,
     arr_copy: cranelift::codegen::ir::FuncRef,
     arr_set: cranelift::codegen::ir::FuncRef,
@@ -1038,6 +1065,10 @@ enum Inst {
         key: Src,
         dst: u32,
     },
+    /// `ECHO`: the value's text joins the invocation's buffered output
+    Echo {
+        src: Src,
+    },
     /// `FE_RESET_R`: the cursor slot starts at the first position
     FeReset {
         arr: Src,
@@ -1526,6 +1557,9 @@ fn build(
                     }
                 }
             }
+            Opcode::Echo => Inst::Echo {
+                src: src(oa, op.op1)?,
+            },
             // a path argument resolves a writable location; only a plain
             // variable base with dim fetches is in the compiled subset, and
             // each fetch is read like FETCH_DIM_R
@@ -2197,6 +2231,16 @@ fn analyze(func: &Func, oa: &OpArray, sig: u64, vm: &mut crate::vm::Vm) -> Optio
             return None;
         }
     }
+    // an array's text form is "Array" plus the conversion warning, which the
+    // interpreter prints on the spot; the warning would be repeated by its
+    // replay of a later deopt, so such a body stays in the interpreter
+    for (i, inst) in insts.iter().enumerate() {
+        let Inst::Echo { src } = *inst else { continue };
+        let Some(m) = masks[i].as_ref() else { continue };
+        if matches!(tag_of(m, src), M_ARR | M_ARR_STR | M_ARR_ANY) {
+            return None;
+        }
+    }
     Some(Compiled {
         insts,
         masks,
@@ -2248,6 +2292,7 @@ fn make_module() -> Option<JITModule> {
     builder.symbol("php_jit_ident", rt_str_ident as *const u8);
     builder.symbol("php_jit_truthy", rt_str_truthy as *const u8);
     builder.symbol("php_jit_append", rt_append as *const u8);
+    builder.symbol("php_jit_echo", rt_echo as *const u8);
     builder.symbol("php_jit_arr_new", rt_arr_new as *const u8);
     builder.symbol("php_jit_arr_copy", rt_arr_copy as *const u8);
     builder.symbol("php_jit_arr_set", rt_arr_set as *const u8);
@@ -2395,6 +2440,15 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
     asig.returns.push(AbiParam::new(ptr_ty));
     let afid = module
         .declare_function("php_jit_append", Linkage::Import, &asig)
+        .ok()?;
+    // php_jit_echo(vm, arena, v, tv) -> i32
+    let mut esig = module.make_signature();
+    for t in [ptr_ty, ptr_ty, types::I64, types::I32] {
+        esig.params.push(AbiParam::new(t));
+    }
+    esig.returns.push(AbiParam::new(types::I32));
+    let efid = module
+        .declare_function("php_jit_echo", Linkage::Import, &esig)
         .ok()?;
     // php_jit_arr_new(arena) -> *const Rc<ZArray>
     let mut nsig = module.make_signature();
@@ -2558,6 +2612,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
             ident: module.declare_func_in_func(ifid, &mut bcx.func),
             truthy: module.declare_func_in_func(tfid, &mut bcx.func),
             append: module.declare_func_in_func(afid, &mut bcx.func),
+            echo: module.declare_func_in_func(efid, &mut bcx.func),
             arr_new: module.declare_func_in_func(nfid, &mut bcx.func),
             arr_copy: module.declare_func_in_func(xfid, &mut bcx.func),
             arr_set: module.declare_func_in_func(pfid, &mut bcx.func),
@@ -2649,8 +2704,8 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                 }
                 Inst::Assign { src, dst, res } => {
                     let v = read(&mut bcx, src);
-                    // two slots must not share one string or array: the first
-                    // append or write to either would be seen by both
+                    // two slots must not share one array: a write through
+                    // either would be seen by both
                     let t = tag_at(i, src);
                     let w = copy_val(&mut bcx, &rt, v, t);
                     bcx.def_var(vars[dst as usize], w);
@@ -2714,6 +2769,16 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     let k = read(&mut bcx, key);
                     let v = arr_get(&mut bcx, &rt, deopt, p, k, tag_at(i, key));
                     bcx.def_var(vars[dst as usize], v);
+                }
+                Inst::Echo { src } => {
+                    let v = read(&mut bcx, src);
+                    let t = bcx.ins().iconst(types::I32, tag_at(i, src) as i64);
+                    let call = bcx.ins().call(rt.echo, &[rt.vm, rt.arena, v, t]);
+                    let bad = bcx.inst_results(call)[0];
+                    let fail = bcx.ins().icmp_imm_s(IntCC::NotEqual, bad, 0);
+                    let ok = bcx.create_block();
+                    bcx.ins().brif(fail, deopt, &[], ok, &[]);
+                    bcx.switch_to_block(ok);
                 }
                 Inst::FeReset { it, .. } => {
                     let z = bcx.ins().iconst(types::I64, 0);
