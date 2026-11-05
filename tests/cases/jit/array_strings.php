@@ -56,6 +56,21 @@ function foreach_grow() {
     foreach ($a as $v) { $v .= "!"; $s .= $v; }
     return $s . $a[0];
 }
+// a string read out of an array is shared with the element, not copied, so a
+// later append must leave the element alone
+function elem_into_slot() {
+    $a = ["aa", "bb"];
+    $v = $a[0];
+    $v .= "!";
+    return $v . "|" . $a[0];
+}
+function elem_shared() {
+    $a = ["one", "two"];
+    $v = $a[1];
+    $w = $v;
+    $v .= "!";
+    return $a[1] . "|" . $w . "|" . $v;
+}
 // a copy is a separate array once either side is written
 function alias_str() {
     $a = ["a", "b"];
@@ -98,6 +113,7 @@ var_dump(slen_arg(9), slen_tmp(5));
 var_dump(write_then_read(), append_elem(1), append_elem(0));
 var_dump(concat_all(7), foreach_join(), foreach_grow());
 var_dump(alias_str(), nested(), upper_elem());
+var_dump(elem_into_slot(), elem_shared());
 var_dump(strkeys(), mixed(), sum_str());
 var_dump(missing(0));
 var_dump(missing(3));
