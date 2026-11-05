@@ -21,7 +21,7 @@ time. Read this before starting a task.
 | script | what it does |
 |---|---|
 | `tests/run.sh` | every `tests/cases/**/*.php` through php-rs and `$REF_PHP -n`; merged output must match. `REF_PHP=/opt/homebrew/bin/php tests/run.sh` |
-| `scripts/phpt.py` | **the PHPT runner.** `-j N`, `-t SECONDS`, `-v`, `-o failures.txt`, `--self-test`. Parses every section, honors `--EXTENSIONS--`/`--SKIPIF--`/`--ENV--`/`--INI--`/`--CLEAN--`, translates `--EXPECTF--` exactly as `run-tests.php` does. Prints `passed N, failed M, skipped K, stale S`. `REF_PHP=/opt/homebrew/bin/php python3 -I scripts/phpt.py -j 16 DIR...` |
+| `scripts/phpt.py` | **the PHPT runner.** After the reference's CLEAN it reruns `--SKIPIF--` so a fixture SKIPIF created (a DB user, a table) exists for php-rs's run too; `-j N`, `-t SECONDS`, `-v`, `-o failures.txt`, `--self-test`. Parses every section, honors `--EXTENSIONS--`/`--SKIPIF--`/`--ENV--`/`--INI--`/`--CLEAN--`, translates `--EXPECTF--` exactly as `run-tests.php` does. Prints `passed N, failed M, skipped K, stale S`. `REF_PHP=/opt/homebrew/bin/php python3 -I scripts/phpt.py -j 16 DIR...` |
 | `scripts/phpt_suites.py` | same `check()` over a whole corpus, but records **every** verdict to a TSV and aggregates a per-suite table (`--table`). Use it to refresh TODO.md's baseline; `-o` on `phpt.py` only keeps failures. |
 | `tests/run_phpt.sh` | older PHPT shell runner; no `--EXTENSIONS--`, no stale verdict, fixed `/tmp` paths. Superseded by `scripts/phpt.py`. |
 | `scripts/diff_phpt.py` | older Python PHPT runner. Still correct for a single test (`-v path/to/x.phpt`), but it skips every `--EXTENSIONS--` test and has no stale verdict. Prefer `phpt.py`. |
@@ -156,11 +156,11 @@ reports those as `stale`, not `failed`. Known cases:
   With a live server (OrbStack container `php-rs-mysql`, host port 53306)
   `MYSQL_TEST_PORT=53306` unlocks the rest of `ext/mysqli/tests`: `-j 8` is
   236 passed / 99 failed / 30 skipped / 126 stale, and a clean `-j 1` run is
-  383 / 78 / 26 / 4. Parallel runs race on several `CONFLICTS` tests (they
+  385 / 76 / 26 / 4. Parallel runs race on several `CONFLICTS` tests (they
   share the `test` database and `table.inc`), so only `-j 1` counts mean
   anything. `pdo_mysql` needs `PDO_MYSQL_TEST_DSN` in addition to the
   host/port vars (`getDSN()` otherwise ignores the port):
-  with `mysql:host=127.0.0.1;port=53306;dbname=test` it is 152 / 6 / 10 / 1.
+  with `mysql:host=127.0.0.1;port=53306;dbname=test` it is 153 / 5 / 10 / 1.
   Without the server those suites are 21 / 53 / 416 / 1 and 5 / 0 / 164 / 0.
 - `Zend/tests/anon/004.phpt` — the output is `rand(1, 100)`; both sides match
   the test's `int(%d)`, but the two interpreters draw different numbers.

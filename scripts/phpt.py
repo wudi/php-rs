@@ -368,8 +368,10 @@ def _check_locked(secs, path, d, timeout, verbose):
         # Without it, neither side gets the variable (the historical setup).
         env = env_for(secs, d, REF if BIN_INTERPRETER else None)
         bin_env = env_for(secs, d, BIN_INTERPRETER)
+        skip = None
         if b"SKIPIF" in secs:
-            _write(skip_file, secs[b"SKIPIF"])
+            skip = secs[b"SKIPIF"]
+            _write(skip_file, skip)
             # SKIPIF decides for php-rs, so it sees the same environment
             out = run([REF, "-n"] + _DEFAULT_INI + [skip_file], d, timeout, bin_env)
             os.unlink(skip_file)
@@ -399,6 +401,13 @@ def _check_locked(secs, path, d, timeout, verbose):
                   d, timeout, env)
         if clean is not None:
             run([REF, "-n"] + _DEFAULT_INI + [clean_file], d, timeout, env)
+            if skip is not None:
+                # run-tests.php runs SKIPIF once per test *run*; the CLEAN above
+                # may have dropped a fixture SKIPIF created (a user, a table),
+                # so recreate the preconditions php-rs's run expects
+                _write(skip_file, skip)
+                run([REF, "-n"] + _DEFAULT_INI + [skip_file], d, timeout, bin_env)
+                os.unlink(skip_file)
         got = run([BIN] + _DEFAULT_INI + ini + ["--run", test_file] + args, d, timeout, bin_env)
         if clean is not None:
             run([REF, "-n"] + _DEFAULT_INI + [clean_file], d, timeout, env)
