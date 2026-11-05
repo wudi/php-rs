@@ -38,7 +38,7 @@ use super::{BuiltinClass, arg, has_arg, this_obj};
 use crate::array::{Key, ZArray};
 use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
-use crate::vm::ops::to_long;
+use crate::vm::ops::{to_double, to_long};
 use crate::zval::{ZStr, Zval};
 
 // ---- mysqlnd-visible identity -------------------------------------------------
@@ -2668,8 +2668,10 @@ fn mysqli_next_result(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     c.clear_err();
-    // mysqlnd drops the current set when moving on; libmysql needs it read
-    discard_pending_result(&c);
+    // mysqlnd drops the current set only when it moves to another one
+    if unsafe { ffi::mysql_more_results(c.h()) } != 0 {
+        discard_pending_result(&c);
+    }
     if unsafe { ffi::mysql_next_result(c.h()) } != 0 {
         report_conn_error(vm, &c);
         return Zval::Bool(false);
@@ -3715,30 +3717,20 @@ fn execute_stmt(vm: &mut Vm, s: &Rc<StmtState>, params: Option<&Zval>, argno: us
                     p.dval = d;
                 }
                 (b'i', other) => {
-                    // mysqlnd sends a value that does not fit a long as a
-                    // string (bug #52891)
-                    let as_str = match other {
-                        Zval::Str(t) => {
-                            let d = crate::vm::ops::strtod_prefix(t.as_bytes()).0;
-                            d >= i64::MAX as f64 || d < i64::MIN as f64
-                        }
-                        Zval::Double(d) => *d >= i64::MAX as f64 || *d < i64::MIN as f64,
-                        _ => false,
+                    // mysqlnd copies and converts the value to a long; one
+                    // that does not fit is sent as a string instead (bug
+                    // #52891), and the conversion is a true integer parse
+                    // (bug #66124)
+                    let as_str = matches!(other, Zval::Str(_) | Zval::Double(_)) && {
+                        let d = to_double(other);
+                        d >= i64::MAX as f64 || d < i64::MIN as f64
                     };
                     if as_str {
                         sb.bytes = vm.zval_to_bytes_silent(other);
                         p.ty = ffi::SHIM_STRING as c_int;
                     } else {
                         p.ty = ffi::SHIM_LONG as c_int;
-                        p.lval = match other {
-                            Zval::Long(l) => *l,
-                            Zval::Double(d) => *d as i64,
-                            Zval::Bool(x) => *x as i64,
-                            other => {
-                                crate::vm::ops::strtod_prefix(&vm.zval_to_bytes_silent(other)).0
-                                    as i64
-                            }
-                        };
+                        p.lval = to_long(other);
                     }
                 }
                 _ => {
