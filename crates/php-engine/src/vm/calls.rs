@@ -1500,7 +1500,7 @@ impl Vm {
                     && call.closure.is_none()
                     && call.args.len() == func.params.len()
                     && call.args.iter().all(|a| matches!(a, Zval::Long(_)))
-                    && let Some(entry) = oa.jit_entry(&func)
+                    && let Some(entry) = oa.jit_entry(&func, self)
                 {
                     let mut args = [0i64; crate::jit::MAX_ARGS];
                     for (slot, a) in args.iter_mut().zip(&call.args) {
@@ -1509,8 +1509,9 @@ impl Vm {
                         }
                     }
                     let mut out = 0;
+                    let table = oa.jit_table.get() as *const crate::jit::JitDesc;
                     let status = unsafe {
-                        crate::jit::invoke(entry, args.as_ptr(), &mut out, self as *const _)
+                        crate::jit::invoke(entry, args.as_ptr(), &mut out, self as *const _, table)
                     };
                     if status != crate::jit::ST_DEOPT {
                         oa.jit_deopts.set(0);

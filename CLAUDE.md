@@ -89,9 +89,11 @@ Cross-cutting details:
 - By-ref call arguments are resolved at the call site at runtime (`arg_refs`/`arg_paths` on
   `Op`, like Zend's `FETCH_DIM_FUNC_ARG`), because the callee isn't known at compile time.
 - `jit.rs` compiles a pure scalar user function (int/bool parameters, locals, loops, and calls
-  to itself) to Cranelift code the first time it is called with longs; anything the subset
-  cannot represent deopts the whole call, which is sound because such a body has no effect
-  before it returns. A slot's int/bool tag is derived statically, and loops and calls poll the
+  to itself or to other compiled functions) to Cranelift code the first time it is called with
+  longs; anything the subset cannot represent deopts the whole call, which is sound because
+  such a body has no effect before it returns. A cross-function call goes through a per-op-array
+  table of callee descriptors resolved by name on the first compiled invocation (an indirect
+  call), so a callee may be declared later and two functions may call each other. A slot's int/bool tag is derived statically, and loops and calls poll the
   interpreter's safepoint so signals and `max_execution_time` still land. A function that
   keeps deopting stops being entered after `DEOPT_LIMIT` calls.
 - To add or correct behavior, add a focused `tests/cases/<area>/*.php` differential case. For

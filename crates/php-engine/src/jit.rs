@@ -2,16 +2,24 @@
 //!
 //! A function is compiled when its whole body is a closed computation over
 //! its untyped by-value parameters: integer/boolean arithmetic, comparisons,
-//! assignment to its own variables, branches, and calls to itself. Every slot
-//! then holds either an `int` or a `bool`, so a slot is a plain `i64` (a bool
-//! is stored as 0/1) and the tag is derived statically at each program point.
+//! assignment to its own variables, branches, and calls to itself or to other
+//! compiled functions. Every slot then holds either an `int` or a `bool`, so a
+//! slot is a plain `i64` (a bool is stored as 0/1) and the tag is derived
+//! statically at each program point.
+//!
+//! A call to another function goes through a per-op-array table of callee
+//! descriptors, resolved by name on the first compiled invocation (a function
+//! may be declared after its caller). An unresolvable callee leaves its entry
+//! empty and the call site deoptimises. Only callees whose compiled body
+//! always returns an int may be called: the caller's static tag analysis then
+//! need not know more.
 //!
 //! Anything the compiled subset cannot represent deoptimises the whole call
 //! back to the interpreter: a non-int argument, a float result (division that
-//! is not exact, or an overflow), a null returned by a recursive call, or the
-//! native depth cap. That is sound because a compiled body is side-effect
-//! free until it returns - it reads no globals, allocates nothing and calls
-//! nothing but itself - so the interpreter re-runs it to the same effect.
+//! is not exact, or an overflow), a null returned by a call, or the native
+//! depth cap. That is sound because a compiled body is side-effect free until
+//! it returns - it reads no globals, allocates nothing and calls only compiled
+//! pure functions - so the interpreter re-runs it to the same effect.
 //!
 //! The static tag analysis is what keeps `true` and `1` apart: PHP's `===`,
 //! `return` and `++` distinguish them even though both are one machine word.
@@ -66,8 +74,34 @@ const M_UNDEF: u8 = 1;
 const M_INT: u8 = 2;
 const M_BOOL: u8 = 4;
 
-/// `extern "C" fn(args, out, depth, vm, polls) -> u32`
-type JitFn = unsafe extern "C" fn(*const i64, *mut i64, u32, *const crate::vm::Vm, *mut u32) -> u32;
+/// A compiled call target: its entry point and its own callee table. Tables
+/// are allocated when a body is compiled and filled by name on first call, so
+/// two mutually recursive functions can point at each other.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct JitDesc {
+    entry: usize,
+    table: *const JitDesc,
+}
+
+impl JitDesc {
+    /// An entry no compiled call site may use: the lowering checks `entry >
+    /// INELIGIBLE` and deoptimises otherwise.
+    const EMPTY: JitDesc = JitDesc {
+        entry: INELIGIBLE,
+        table: std::ptr::null(),
+    };
+}
+
+/// `extern "C" fn(args, out, depth, vm, polls, callees) -> u32`
+type JitFn = unsafe extern "C" fn(
+    *const i64,
+    *mut i64,
+    u32,
+    *const crate::vm::Vm,
+    *mut u32,
+    *const JitDesc,
+) -> u32;
 
 /// The interpreter's post-opcode safepoint, polled from compiled loop back
 /// edges every [`crate::timer::POLL_INTERVAL`] iterations. A queued signal or
@@ -88,24 +122,100 @@ thread_local! {
 
 impl OpArray {
     /// The compiled entry point, if this op array is (or can be) JITed.
-    pub(crate) fn jit_entry(&self, func: &Func) -> Option<usize> {
+    /// Resolving callees needs the function table, so this takes the VM.
+    pub(crate) fn jit_entry(&self, func: &Func, vm: &mut crate::vm::Vm) -> Option<usize> {
         if self.jit_deopts.get() >= DEOPT_LIMIT {
             return None;
         }
-        match self.jit.get() {
+        let entry = match self.jit.get() {
             UNTRIED => {
-                let entry = if eligible(func, self) {
-                    compile(func, self).unwrap_or(INELIGIBLE)
-                } else {
-                    INELIGIBLE
-                };
+                if !eligible(func, self) {
+                    self.jit.set(INELIGIBLE);
+                    return None;
+                }
+                // a callee being compiled may name this function: it cannot
+                // use it yet, so leave the site empty and retry the next call
+                if self.jit_busy.get() {
+                    return None;
+                }
+                self.jit_busy.set(true);
+                let entry = compile(func, self).unwrap_or(INELIGIBLE);
+                // visible to a callee before its own sites are filled, so a
+                // mutual recursion can point back at this function
                 self.jit.set(entry);
-                (entry > INELIGIBLE).then_some(entry)
+                if entry > INELIGIBLE && !self.jit_resolved.get() {
+                    self.resolve(vm);
+                }
+                self.jit_busy.set(false);
+                entry
             }
-            INELIGIBLE => None,
-            entry => Some(entry),
-        }
+            INELIGIBLE => return None,
+            // a function already being resolved above: hand out the entry and
+            // let its own pass fill the table (the compile has finished, so
+            // `jit_ret` and the table pointer are already published)
+            entry => {
+                if entry > INELIGIBLE && !self.jit_resolved.get() && !self.jit_busy.get() {
+                    self.jit_busy.set(true);
+                    self.resolve(vm);
+                    self.jit_busy.set(false);
+                }
+                entry
+            }
+        };
+        (entry > INELIGIBLE).then_some(entry)
     }
+
+    /// Fill the callee table by name. Entries that cannot be resolved stay
+    /// empty (their call sites deoptimise); `jit_resolved` is set unless a
+    /// callee is merely not declared yet, in which case the next call retries.
+    fn resolve(&self, vm: &mut crate::vm::Vm) {
+        let names = self.jit_names.borrow().clone();
+        if names.is_empty() {
+            self.jit_resolved.set(true);
+            return;
+        }
+        let table = self.jit_table.get() as *mut JitDesc;
+        let mut pending = false;
+        for (k, (name, mask)) in names.iter().enumerate() {
+            let desc = match resolve_callee(vm, name, *mask) {
+                Some(desc) => desc,
+                None => {
+                    pending = true;
+                    JitDesc::EMPTY
+                }
+            };
+            // the table was allocated with this length and is not shared
+            unsafe { *table.add(k) = desc };
+        }
+        self.jit_resolved.set(!pending);
+    }
+}
+
+/// Look up one call site's callee. `None` means "not declared yet" and keeps
+/// the table unresolved so a later call retries; a callee that cannot ever be
+/// called from compiled code yields an empty descriptor.
+fn resolve_callee(vm: &mut crate::vm::Vm, name: &[u8], mask: u64) -> Option<JitDesc> {
+    let f = vm.find_function(name)?;
+    let crate::func::FuncBody::User(oa) = &f.body else {
+        return Some(JitDesc::EMPTY);
+    };
+    // the compiled call stores each argument at its parameter slot, so the
+    // site has to pass exactly one value per parameter
+    if f.params.len() > MAX_ARGS || mask != (1u64 << f.params.len()) - 1 {
+        return Some(JitDesc::EMPTY);
+    }
+    // a site compiled against a body that returns something else would need
+    // a runtime tag, which the caller's analysis does not model
+    let Some(entry) = oa.jit_entry(&f, vm) else {
+        return Some(JitDesc::EMPTY);
+    };
+    if oa.jit_ret.get() != M_INT {
+        return Some(JitDesc::EMPTY);
+    }
+    Some(JitDesc {
+        entry,
+        table: oa.jit_table.get() as *const JitDesc,
+    })
 }
 
 /// Run a compiled function. `args` holds one already-validated `Long` per
@@ -117,10 +227,11 @@ pub(crate) unsafe fn invoke(
     args: *const i64,
     out: &mut i64,
     vm: *const crate::vm::Vm,
+    table: *const JitDesc,
 ) -> u32 {
     let f: JitFn = unsafe { std::mem::transmute(entry) };
     let mut polls = crate::timer::POLL_INTERVAL;
-    unsafe { f(args, out as *mut i64, 0, vm, &mut polls) }
+    unsafe { f(args, out as *mut i64, 0, vm, &mut polls, table) }
 }
 
 /// One operand of a compiled op: a literal int/bool or a slot.
@@ -218,6 +329,8 @@ enum Inst {
     },
     Call {
         dst: Option<u32>,
+        /// index into the callee table; `None` is a self-call
+        callee: Option<u32>,
     },
 }
 
@@ -226,8 +339,11 @@ struct Compiled {
     insts: Vec<Inst>,
     /// tags a slot may hold before each op (`None` = unreachable)
     masks: Vec<Option<Vec<u8>>>,
-    nparams: usize,
     nslots: usize,
+    /// name and argument mask per non-self call site
+    callees: Vec<(Box<[u8]>, u64)>,
+    /// the tag every `return` uses (0 = the function can return null)
+    ret: u8,
 }
 
 fn lit_long(oa: &OpArray, i: u32) -> Option<i64> {
@@ -296,9 +412,9 @@ fn eligible(func: &Func, oa: &OpArray) -> bool {
         && !oa.ops.is_empty()
 }
 
-/// The `DoFcall` that finishes the self-call opened at `start`, after checking
-/// that the arguments between are exactly the parameters in order.
-fn call_end(oa: &OpArray, name: &[u8], start: usize, nparams: usize) -> Option<usize> {
+/// The `DoFcall` that finishes the call opened at `start`: its op index, the
+/// set of argument numbers sent, and the callee name.
+fn call_end(oa: &OpArray, start: usize) -> Option<(usize, u64, &crate::zval::ZStr)> {
     let ops = &oa.ops;
     let op = &ops[start];
     if op.op1 != Operand::Unused || op.result != Operand::Unused {
@@ -310,9 +426,6 @@ fn call_end(oa: &OpArray, name: &[u8], start: usize, nparams: usize) -> Option<u
     let Some(Zval::Str(s)) = oa.literals.get(c as usize) else {
         return None;
     };
-    if !s.as_bytes().eq_ignore_ascii_case(name) {
-        return None;
-    }
     let mut seen = 0u64;
     let mut j = start + 1;
     while j < ops.len() {
@@ -322,16 +435,14 @@ fn call_end(oa: &OpArray, name: &[u8], start: usize, nparams: usize) -> Option<u
                     return None;
                 }
                 let argno = (ops[j].ext & 0xff) as usize;
-                if argno == 0 || argno > nparams || seen & (1 << (argno - 1)) != 0 {
+                // the argument buffer has MAX_ARGS slots
+                if argno == 0 || argno > MAX_ARGS || seen & (1 << (argno - 1)) != 0 {
                     return None;
                 }
                 seen |= 1 << (argno - 1);
                 j += 1;
             }
-            Opcode::DoFcall => {
-                // exactly the parameters, each once
-                return (seen == (1u64 << nparams) - 1).then_some(j);
-            }
+            Opcode::DoFcall => return Some((j, seen, s)),
             // a jump may not split the call setup, and an inner call would
             // need its own pending-call slot
             Opcode::Jmp
@@ -355,13 +466,15 @@ fn call_end(oa: &OpArray, name: &[u8], start: usize, nparams: usize) -> Option<u
     None
 }
 
-fn build(func: &Func, oa: &OpArray) -> Option<Vec<Inst>> {
+fn build(func: &Func, oa: &OpArray) -> Option<(Vec<Inst>, Vec<(Box<[u8]>, u64)>)> {
     let ops = &oa.ops;
     let n = ops.len();
     let nparams = func.params.len();
     let mut middle = vec![false; n];
     let mut insts = Vec::with_capacity(n);
-    let mut in_call = false;
+    let mut callees: Vec<(Box<[u8]>, u64)> = Vec::new();
+    // the call being set up: `None` is open, inner `None` is a self-call
+    let mut open: Option<Option<u32>> = None;
     for (i, op) in ops.iter().enumerate() {
         let target = || -> Option<u32> { ((op.jmp as usize) < n).then_some(op.jmp) };
         let inst = match op.code {
@@ -471,15 +584,26 @@ fn build(func: &Func, oa: &OpArray) -> Option<Vec<Inst>> {
                 },
             },
             Opcode::InitFcallByName => {
-                let end = call_end(oa, func.name.as_bytes(), i, nparams)?;
+                let (end, mask, name) = call_end(oa, i)?;
                 for m in &mut middle[i + 1..=end] {
                     *m = true;
                 }
-                in_call = true;
+                open = Some(
+                    if name.as_bytes().eq_ignore_ascii_case(func.name.as_bytes()) {
+                        // exactly the parameters, each once
+                        if mask != (1u64 << nparams) - 1 {
+                            return None;
+                        }
+                        None
+                    } else {
+                        callees.push((name.as_bytes().to_vec().into_boxed_slice(), mask));
+                        Some(callees.len() as u32 - 1)
+                    },
+                );
                 Inst::Nop
             }
             Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx => {
-                if !in_call {
+                if open.is_none() {
                     return None;
                 }
                 Inst::Send {
@@ -488,19 +612,17 @@ fn build(func: &Func, oa: &OpArray) -> Option<Vec<Inst>> {
                 }
             }
             Opcode::DoFcall => {
-                if !in_call {
-                    return None;
-                }
-                in_call = false;
+                let callee = open.take()?;
                 Inst::Call {
                     dst: opt_slot(oa, op.result)?,
+                    callee,
                 }
             }
             _ => return None,
         };
         insts.push(inst);
     }
-    if in_call {
+    if open.is_some() {
         return None;
     }
     // a jump may not land inside a call's SEND..DO_FCALL
@@ -519,7 +641,7 @@ fn build(func: &Func, oa: &OpArray) -> Option<Vec<Inst>> {
             return None;
         }
     }
-    Some(insts)
+    Some((insts, callees))
 }
 
 fn successors(inst: &Inst, i: usize, n: usize) -> Vec<usize> {
@@ -639,9 +761,11 @@ fn write_tags(inst: &Inst, m: &[u8], out: &mut [u8], call_tag: u8) {
                 out[r as usize] = tag_of(m, a);
             }
         }
-        Inst::Call { dst } => {
+        // a self-call returns this function's own tag; a resolved callee is
+        // only callable when its compiled body always returns an int
+        Inst::Call { dst, callee } => {
             if let Some(d) = dst {
-                out[d as usize] = call_tag;
+                out[d as usize] = if callee.is_none() { call_tag } else { M_INT };
             }
         }
         _ => {}
@@ -751,6 +875,13 @@ fn run(
             Inst::Inc { slot, .. } => {
                 tag_single(m, Src::Slot(slot))?;
             }
+            // compiled parameters are seeded as ints, so a bool argument
+            // would come back tagged int from a body that returns its param
+            Inst::Send { src, .. } => {
+                if tag_single(m, src) != Some(M_INT) {
+                    return None;
+                }
+            }
             _ => {}
         }
     }
@@ -758,7 +889,7 @@ fn run(
 }
 
 fn analyze(func: &Func, oa: &OpArray) -> Option<Compiled> {
-    let insts = build(func, oa)?;
+    let (insts, callees) = build(func, oa)?;
     let n = insts.len();
     let nslots = oa.num_slots as usize;
     let succs: Vec<Vec<usize>> = insts
@@ -773,16 +904,17 @@ fn analyze(func: &Func, oa: &OpArray) -> Option<Compiled> {
             init[*dst as usize] = M_INT;
         }
     }
-    // the only calls are self-calls, so their result has this function's own
-    // return tag: try the two possibilities, in order
-    let masks = [M_INT, M_BOOL]
+    // a self-call's result has this function's own return tag: try the two
+    // possibilities, in order
+    let (masks, ret) = [M_INT, M_BOOL]
         .iter()
-        .find_map(|&tag| run(&insts, &succs, &init, tag).map(|(masks, _)| masks))?;
+        .find_map(|&tag| run(&insts, &succs, &init, tag))?;
     Some(Compiled {
         insts,
         masks,
-        nparams: func.params.len(),
         nslots,
+        callees,
+        ret: ret.unwrap_or(0),
     })
 }
 
@@ -801,6 +933,15 @@ fn make_module() -> Option<JITModule> {
 
 fn compile(func: &Func, oa: &OpArray) -> Option<usize> {
     let c = analyze(func, oa)?;
+    // the table lives as long as the code, which is never freed either; it is
+    // allocated before lowering so a callee may already point at it
+    let table = vec![JitDesc::EMPTY; c.callees.len()].into_boxed_slice();
+    if !table.is_empty() {
+        oa.jit_table
+            .set(Box::into_raw(table).cast::<JitDesc>() as usize);
+        oa.jit_names.borrow_mut().extend(c.callees.iter().cloned());
+    }
+    oa.jit_ret.set(c.ret);
     ENGINE.with(|engine| {
         let mut engine = engine.borrow_mut();
         if engine.is_none() {
@@ -833,8 +974,11 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
     sig.params.push(AbiParam::new(types::I32));
     sig.params.push(AbiParam::new(ptr_ty));
     sig.params.push(AbiParam::new(ptr_ty));
+    sig.params.push(AbiParam::new(ptr_ty));
     sig.returns.push(AbiParam::new(types::I32));
     ctx.func.signature = sig.clone();
+    // the callee-table entries have the compiled ABI too
+    let call_sig = ctx.func.import_signature(sig.clone());
     // A fresh name per compile: an address-derived one collides when an op
     // array is dropped (`eval`, re-includes) and a new one lands on its
     // address, and `define_function` then refuses the second definition.
@@ -863,8 +1007,9 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
         bcx.switch_to_block(entry);
         bcx.append_block_params_for_function_params(entry);
         let params = bcx.block_params(entry).to_vec();
-        let (args_ptr, out_ptr, depth, vm_ptr, counter) =
-            (params[0], params[1], params[2], params[3], params[4]);
+        let (args_ptr, out_ptr, depth, vm_ptr, counter, callees) = (
+            params[0], params[1], params[2], params[3], params[4], params[5],
+        );
 
         let vars: Vec<Variable> = (0..c.nslots).map(|_| bcx.declare_var(types::I64)).collect();
         let zero = bcx.ins().iconst(types::I64, 0);
@@ -872,9 +1017,11 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
             bcx.def_var(v, zero);
         }
 
+        // one outgoing buffer for every call made by this body: SENDs of one
+        // call never interleave with another's
         let args_slot = bcx.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
-            (c.nparams.max(1) * 8) as u32,
+            (MAX_ARGS * 8) as u32,
             3,
         ));
         let out_slot =
@@ -1124,15 +1271,38 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     bcx.ins()
                         .store(flags, v, args_base, ((argno - 1) * 8) as i32);
                 }
-                Inst::Call { dst } => {
-                    // a compiled recursion never returns to the dispatch loop,
-                    // so it polls here as well as at a loop back edge
+                Inst::Call { dst, callee } => {
+                    // a compiled call never returns to the dispatch loop, so
+                    // it polls here as well as at a loop back edge
                     poll_call(&mut bcx, deopt, counter, safep, vm_ptr);
                     let o = bcx.ins().stack_addr(ptr_ty, out_slot, 0);
                     let deeper = bcx.ins().iadd_imm_s(depth, 1);
-                    let call = bcx
-                        .ins()
-                        .call(self_ref, &[args_base, o, deeper, vm_ptr, counter]);
+                    let call = match callee {
+                        None => bcx
+                            .ins()
+                            .call(self_ref, &[args_base, o, deeper, vm_ptr, counter, callees]),
+                        Some(k) => {
+                            // a table entry is 16 bytes: entry, then the
+                            // callee's own table
+                            let at = bcx.ins().iadd_imm_s(callees, k as i64 * 16);
+                            let target = bcx.ins().load(ptr_ty, flags, at, 0);
+                            let table = bcx.ins().load(ptr_ty, flags, at, 8);
+                            // unresolved sites keep the EMPTY entry
+                            let empty = bcx.ins().icmp_imm_u(
+                                IntCC::UnsignedLessThanOrEqual,
+                                target,
+                                INELIGIBLE as i64,
+                            );
+                            let ok = bcx.create_block();
+                            bcx.ins().brif(empty, deopt, &[], ok, &[]);
+                            bcx.switch_to_block(ok);
+                            bcx.ins().call_indirect(
+                                call_sig,
+                                target,
+                                &[args_base, o, deeper, vm_ptr, counter, table],
+                            )
+                        }
+                    };
                     let status = bcx.inst_results(call)[0];
                     let bad = bcx.ins().icmp_imm_s(IntCC::Equal, status, ST_DEOPT as i64);
                     let null = bcx.ins().icmp_imm_s(IntCC::Equal, status, ST_NULL as i64);

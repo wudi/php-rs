@@ -387,6 +387,20 @@ pub struct OpArray {
     /// Consecutive deopts: a function that keeps bailing out of its compiled
     /// body is run interpreted instead of paying for both.
     pub jit_deopts: std::cell::Cell<u32>,
+    /// The compiled body's static return tag (0 = it can return null); a
+    /// caller may only treat a compiled call as an int when this is int.
+    pub jit_ret: std::cell::Cell<u8>,
+    /// Callee descriptors (`crate::jit::JitDesc`) indexed by call site, or 0
+    /// when the compiled body calls nothing but itself.
+    pub jit_table: std::cell::Cell<usize>,
+    /// Callee name and argument mask per call site, from the compiled body.
+    pub jit_names: std::cell::RefCell<Vec<(Box<[u8]>, u64)>>,
+    /// Whether every `jit_table` entry is filled; a callee declared later
+    /// leaves it false so the next call retries.
+    pub jit_resolved: std::cell::Cell<bool>,
+    /// Set while this body is being compiled, so a mutually recursive callee
+    /// leaves its call site unresolved instead of compiling this body twice.
+    pub jit_busy: std::cell::Cell<bool>,
     /// The op that last writes each TMP slot. Zend's `live_range` is derived
     /// from the last write the same way.
     pub tmp_def: std::collections::HashMap<u32, usize>,

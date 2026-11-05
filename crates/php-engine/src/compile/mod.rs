@@ -882,6 +882,11 @@ impl<'e> Compiler<'e> {
             auto_globals,
             jit: Default::default(),
             jit_deopts: Default::default(),
+            jit_ret: Default::default(),
+            jit_table: Default::default(),
+            jit_names: Default::default(),
+            jit_resolved: Default::default(),
+            jit_busy: Default::default(),
             fn_cache: (0..f.ops.len()).map(|_| Default::default()).collect(),
             new_live: {
                 // `zend_add_live_range`: an exception at op N releases the
