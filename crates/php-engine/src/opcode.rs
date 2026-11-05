@@ -398,8 +398,8 @@ pub struct OpArray {
     /// Callee descriptors (`crate::jit::JitDesc`) indexed by call site, or 0
     /// when the compiled body calls nothing but itself.
     pub jit_table: std::cell::Cell<usize>,
-    /// Callee name and argument mask per call site, from the compiled body.
-    pub jit_names: std::cell::RefCell<Vec<(Box<[u8]>, u64)>>,
+    /// Callee name, argument mask and argument signature per call site.
+    pub jit_names: std::cell::RefCell<Vec<(Box<[u8]>, u64, u64)>>,
     /// Whether every `jit_table` entry is filled; a callee declared later
     /// leaves it false so the next call retries.
     pub jit_resolved: std::cell::Cell<bool>,

@@ -47,8 +47,8 @@ var_dump(call_default(4));
 function strlen_plus($s) { return strlen($s) + 1; }
 var_dump(strlen_plus("abcd"));
 
-// bool arguments are not passed to a compiled parameter (it is seeded as
-// int): the caller stays interpreted and reports the bool
+// a bool argument reaches the callee at its own tag; a callee that returns the
+// bool has no int return tag to promise the caller, so the site deoptimises
 function ident($x) { return $x; }
 function pass_flag($a, $b) { $t = $a < $b; return ident($t); }
 var_dump(pass_flag(1, 2), pass_flag(2, 1));
@@ -79,3 +79,39 @@ var_dump(l1(5));
 function big($n) { return $n * 4611686018427387904; }
 function use_big($n) { return big($n); }
 var_dump(use_big(1), use_big(3));
+
+// a string, bool or float argument crosses a compiled call at the tag it has
+// at the site; the callee is compiled for exactly that signature
+function slen($s) { return strlen($s); }
+function call_slen($s) {
+    $t = 0;
+    for ($i = 0; $i < 4; $i++) { $t += slen($s); }
+    return $t;
+}
+function flag($b) { return $b ? 10 : 20; }
+function call_flag($b) {
+    $t = 0;
+    for ($i = 0; $i < 3; $i++) { $t += flag($b); }
+    return $t;
+}
+function pos($x) { return $x > 0 ? 1 : 0; }
+function call_pos($x) {
+    $t = 0;
+    for ($i = 0; $i < 3; $i++) { $t += pos($x); }
+    return $t;
+}
+function shout2($s) { return strlen(strtoupper($s)); }
+function call_shout($s) { return shout2($s) + slen($s); }
+var_dump(call_slen("abcd"), call_flag(true), call_flag(false));
+var_dump(call_pos(1.5), call_pos(-0.5));
+var_dump(call_shout("abc"));
+
+// a second variant whose site sends other tags than the variant that built the
+// shared callee table is not compiled: it stays interpreted and stays right
+function addone($x) { return $x + 1; }
+function twice_add($x) {
+    $t = 0;
+    for ($i = 0; $i < 3; $i++) { $t += addone($x); }
+    return $t;
+}
+var_dump(twice_add(1), twice_add(1.5), twice_add(2));

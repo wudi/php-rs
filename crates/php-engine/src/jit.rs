@@ -5,18 +5,20 @@
 //! comparisons, string concatenation, indexed local arrays, assignment to its
 //! own variables, branches, and calls to itself or to other compiled
 //! functions. Every slot then holds an `int`, a `bool`, a `float`, a `string`
-//! pointer or an `int`-valued array pointer, so a slot is a plain `i64` and the
-//! tag is derived statically at each program point.
+//! pointer or an array pointer (all-int or all-string elements), so a slot is a
+//! plain `i64` and the tag is derived statically at each program point.
 //!
 //! A call to another function goes through a per-op-array table of callee
 //! descriptors, resolved by name on the first compiled invocation (a function
 //! may be declared after its caller). An unresolvable callee leaves its entry
-//! empty and the call site deoptimises. Only callees whose compiled body
-//! always returns an int may be called: the caller's static tag analysis then
-//! need not know more.
+//! empty and the call site deoptimises. Each site also carries the tags its
+//! arguments have there, and the callee is compiled for exactly that
+//! signature, so a string, bool or float crosses a compiled call as itself.
+//! Only callees whose compiled body always returns an int may be called: the
+//! caller's static tag analysis then need not know more.
 //!
 //! Anything the compiled subset cannot represent deoptimises the whole call
-//! back to the interpreter: a non-int argument, an overflow, an integer
+//! back to the interpreter: an array argument, an overflow, an integer
 //! division that is not exact (PHP makes it a float), a zero divisor (PHP
 //! throws), a NaN in a boolean context (the cast warns), a null returned by a
 //! call, a read of a missing array key (PHP warns), or the native depth cap.
@@ -690,8 +692,8 @@ impl OpArray {
         }
         let table = self.jit_table.get() as *mut JitDesc;
         let mut pending = false;
-        for (k, (name, mask)) in names.iter().enumerate() {
-            let desc = match resolve_callee(vm, name, *mask) {
+        for (k, (name, mask, sig)) in names.iter().enumerate() {
+            let desc = match resolve_callee(vm, name, *mask, *sig) {
                 Some(desc) => desc,
                 None => {
                     pending = true;
@@ -708,7 +710,7 @@ impl OpArray {
 /// Look up one call site's callee. `None` means "not declared yet" and keeps
 /// the table unresolved so a later call retries; a callee that cannot ever be
 /// called from compiled code yields an empty descriptor.
-fn resolve_callee(vm: &mut crate::vm::Vm, name: &[u8], mask: u64) -> Option<JitDesc> {
+fn resolve_callee(vm: &mut crate::vm::Vm, name: &[u8], mask: u64, sig: u64) -> Option<JitDesc> {
     let f = vm.find_function(name)?;
     let crate::func::FuncBody::User(oa) = &f.body else {
         return Some(JitDesc::EMPTY);
@@ -720,10 +722,10 @@ fn resolve_callee(vm: &mut crate::vm::Vm, name: &[u8], mask: u64) -> Option<JitD
     }
     // a site compiled against a body that returns something else would need
     // a runtime tag, which the caller's analysis does not model
-    let Some(JitEntry { entry, .. }) = oa.jit_entry(&f, vm, INT_SIG) else {
+    let Some(JitEntry { entry, .. }) = oa.jit_entry(&f, vm, sig) else {
         return Some(JitDesc::EMPTY);
     };
-    if oa.variant_ret(INT_SIG) != M_INT {
+    if oa.variant_ret(sig) != M_INT {
         return Some(JitDesc::EMPTY);
     }
     Some(JitDesc {
@@ -994,8 +996,8 @@ struct Compiled {
     /// tags a slot may hold before each op (`None` = unreachable)
     masks: Vec<Option<Vec<u8>>>,
     nslots: usize,
-    /// name and argument mask per non-self call site
-    callees: Vec<(Box<[u8]>, u64)>,
+    /// name, argument mask and argument-tag signature per non-self call site
+    callees: Vec<(Box<[u8]>, u64, u64)>,
     /// the tag every `return` uses (0 = the function can return null)
     ret: u8,
 }
@@ -1163,13 +1165,20 @@ fn build(
     func: &Func,
     oa: &OpArray,
     tags: &[u8],
-) -> Option<(Vec<Inst>, Vec<(Box<[u8]>, u64)>, usize)> {
+) -> Option<(
+    Vec<Inst>,
+    Vec<(Box<[u8]>, u64, u64)>,
+    usize,
+    Vec<[Option<Src>; MAX_ARGS]>,
+)> {
     let ops = &oa.ops;
     let n = ops.len();
     let nparams = func.params.len();
     let mut middle = vec![false; n];
     let mut insts = Vec::with_capacity(n);
-    let mut callees: Vec<(Box<[u8]>, u64)> = Vec::new();
+    let mut callees: Vec<(Box<[u8]>, u64, u64)> = Vec::new();
+    // the sources each call site sends, by argument number
+    let mut site_args: Vec<[Option<Src>; MAX_ARGS]> = Vec::new();
     // the call being set up: `None` is open, inner `None` is a self-call
     let mut open: Option<Open> = None;
     let mut sent: Vec<(u32, Src)> = Vec::new();
@@ -1366,7 +1375,8 @@ fn build(
                     } else if let Some(b) = builtin_id(name.as_bytes()) {
                         Open::Builtin(b)
                     } else {
-                        callees.push((name.as_bytes().to_vec().into_boxed_slice(), mask));
+                        callees.push((name.as_bytes().to_vec().into_boxed_slice(), mask, 0));
+                        site_args.push([None; MAX_ARGS]);
                         Open::User(callees.len() as u32 - 1)
                     },
                 );
@@ -1386,7 +1396,13 @@ fn build(
                         sent.push((argno, s));
                         Inst::Nop
                     }
-                    _ => Inst::Send { argno, src: s },
+                    Open::User(k) => {
+                        if let Some(at) = site_args[*k as usize].get_mut(argno as usize - 1) {
+                            *at = Some(s);
+                        }
+                        Inst::Send { argno, src: s }
+                    }
+                    Open::SelfCall => Inst::Send { argno, src: s },
                 }
             }
             Opcode::DoFcall => {
@@ -1466,7 +1482,7 @@ fn build(
             return None;
         }
     }
-    Some((insts, callees, extra))
+    Some((insts, callees, extra, site_args))
 }
 
 fn successors(inst: &Inst, i: usize, n: usize) -> Vec<usize> {
@@ -1911,10 +1927,9 @@ fn run(
             Inst::Cast {
                 to_bool: false, a, ..
             } if tag_of(m, a) == M_FLOAT || tag_of(m, a) == M_STR => return None,
-            // compiled parameters are seeded as ints, so a bool or float
-            // argument would come back tagged int from a body returning it
+            // an argument is passed at the tag the callee's signature names
             Inst::Send { src, .. } => {
-                if tag_single(m, src) != Some(M_INT) {
+                if !matches!(tag_single(m, src), Some(M_INT | M_BOOL | M_FLOAT | M_STR)) {
                     return None;
                 }
             }
@@ -1926,7 +1941,7 @@ fn run(
 
 fn analyze(func: &Func, oa: &OpArray, sig: u64) -> Option<Compiled> {
     let tags = tags_of(sig);
-    let (insts, callees, extra) = build(func, oa, &tags)?;
+    let (insts, callees, extra, site_args) = build(func, oa, &tags)?;
     let n = insts.len();
     let nslots = oa.num_slots as usize + extra;
     let succs: Vec<Vec<usize>> = insts
@@ -1959,6 +1974,36 @@ fn analyze(func: &Func, oa: &OpArray, sig: u64) -> Option<Compiled> {
     } else {
         run(&insts, &succs, &init, M_INT)?
     };
+    // a call site passes its arguments with the tags they carry there; a tag
+    // no signature can name (an array) rejects the body
+    let mut callees = callees;
+    for (k, args) in site_args.iter().enumerate() {
+        let mut at = None;
+        for (j, inst) in insts.iter().enumerate() {
+            if let Inst::Call {
+                callee: Some(c), ..
+            } = inst
+            {
+                if *c as usize == k {
+                    at = Some(j);
+                    break;
+                }
+            }
+        }
+        let i = at?;
+        let m = masks[i].as_ref()?;
+        let mut tags = [M_INT; MAX_ARGS];
+        for (n, a) in args.iter().enumerate() {
+            if let Some(a) = *a {
+                let t = tag_single(m, a)?;
+                if !matches!(t, M_INT | M_BOOL | M_FLOAT | M_STR) {
+                    return None;
+                }
+                tags[n] = t;
+            }
+        }
+        callees[k].2 = sig_of(&tags);
+    }
     Some(Compiled {
         insts,
         masks,
@@ -2008,6 +2053,12 @@ fn compile(func: &Func, oa: &OpArray, sig: u64) -> Option<(usize, usize, u8)> {
         oa.jit_table
             .set(Box::into_raw(table).cast::<JitDesc>() as usize);
         oa.jit_names.borrow_mut().extend(c.callees.iter().cloned());
+    } else if !c.callees.is_empty() {
+        // the table is per op array, so a second variant can use it only
+        // while its sites send the same tags as the variant that built it
+        if *oa.jit_names.borrow() != c.callees {
+            return None;
+        }
     }
     let entry = ENGINE.with(|engine| {
         let mut engine = engine.borrow_mut();
