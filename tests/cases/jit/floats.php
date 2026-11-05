@@ -160,3 +160,31 @@ function wide($x) {
 }
 var_dump(wide(1.5));
 var_dump(wide(1e30));
+
+// round/fmod/intval run natively over int and float arguments
+function rounded($n) {
+    $t = 0;
+    for ($i = 0; $i < $n; $i++) { $t += (int) round($i * 0.5 + 1.25); }
+    return $t;
+}
+function modded($n) {
+    $t = 0.0;
+    for ($i = 1; $i <= $n; $i++) { $t += fmod($i * 7.5, 4.0); }
+    return $t;
+}
+function intvals($n) {
+    $t = 0;
+    for ($i = 0; $i < $n; $i++) { $t += intval($i * 1.75) + intval($i); }
+    return $t;
+}
+var_dump(rounded(5), modded(4), intvals(4));
+var_dump(round(2.5), round(-2.5), round(3), fmod(17.5, 4.0), fmod(7, 2));
+var_dump(intval(3.99), intval(-3.99), intval(7), intval(1.0e30));
+
+// fmod by zero warns, so the site deoptimises and the interpreter reports it
+function modzero($n) {
+    $t = 0.0;
+    for ($i = 0; $i < $n; $i++) { $t += fmod($i + 1.0, 0.0); }
+    return $t;
+}
+var_dump(modzero(1));
