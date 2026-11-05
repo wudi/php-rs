@@ -66,8 +66,8 @@ const M_UNDEF: u8 = 1;
 const M_INT: u8 = 2;
 const M_BOOL: u8 = 4;
 
-/// `extern "C" fn(args: *const i64, out: *mut i64, depth: u32, vm: *const Vm) -> u32`
-type JitFn = unsafe extern "C" fn(*const i64, *mut i64, u32, *const crate::vm::Vm) -> u32;
+/// `extern "C" fn(args, out, depth, vm, polls) -> u32`
+type JitFn = unsafe extern "C" fn(*const i64, *mut i64, u32, *const crate::vm::Vm, *mut u32) -> u32;
 
 /// The interpreter's post-opcode safepoint, polled from compiled loop back
 /// edges every [`crate::timer::POLL_INTERVAL`] iterations. A queued signal or
@@ -119,7 +119,8 @@ pub(crate) unsafe fn invoke(
     vm: *const crate::vm::Vm,
 ) -> u32 {
     let f: JitFn = unsafe { std::mem::transmute(entry) };
-    unsafe { f(args, out as *mut i64, 0, vm) }
+    let mut polls = crate::timer::POLL_INTERVAL;
+    unsafe { f(args, out as *mut i64, 0, vm, &mut polls) }
 }
 
 /// One operand of a compiled op: a literal int/bool or a slot.
@@ -831,6 +832,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
     sig.params.push(AbiParam::new(ptr_ty));
     sig.params.push(AbiParam::new(types::I32));
     sig.params.push(AbiParam::new(ptr_ty));
+    sig.params.push(AbiParam::new(ptr_ty));
     sig.returns.push(AbiParam::new(types::I32));
     ctx.func.signature = sig.clone();
     // A fresh name per compile: an address-derived one collides when an op
@@ -861,7 +863,8 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
         bcx.switch_to_block(entry);
         bcx.append_block_params_for_function_params(entry);
         let params = bcx.block_params(entry).to_vec();
-        let (args_ptr, out_ptr, depth, vm_ptr) = (params[0], params[1], params[2], params[3]);
+        let (args_ptr, out_ptr, depth, vm_ptr, counter) =
+            (params[0], params[1], params[2], params[3], params[4]);
 
         let vars: Vec<Variable> = (0..c.nslots).map(|_| bcx.declare_var(types::I64)).collect();
         let zero = bcx.ins().iconst(types::I64, 0);
@@ -931,20 +934,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
             let b = block_at(&mut blocks, &mut bcx, i);
             bcx.switch_to_block(b);
             if loop_head[i] {
-                let left = bcx.use_var(poll);
-                let left = bcx.ins().iadd_imm_s(left, -1);
-                bcx.def_var(poll, left);
-                let due = bcx.ins().icmp_imm_s(IntCC::Equal, left, 0);
-                let check = bcx.create_block();
-                let body = bcx.create_block();
-                bcx.ins().brif(due, check, &[], body, &[]);
-                bcx.switch_to_block(check);
-                bcx.def_var(poll, interval);
-                let call = bcx.ins().call(safep, &[vm_ptr]);
-                let hit = bcx.inst_results(call)[0];
-                let hit = bcx.ins().icmp_imm_s(IntCC::NotEqual, hit, 0);
-                bcx.ins().brif(hit, deopt, &[], body, &[]);
-                bcx.switch_to_block(body);
+                poll_point(&mut bcx, deopt, poll, safep, vm_ptr);
             }
             let inst = c.insts[i];
             let next = i + 1;
@@ -1135,9 +1125,14 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                         .store(flags, v, args_base, ((argno - 1) * 8) as i32);
                 }
                 Inst::Call { dst } => {
+                    // a compiled recursion never returns to the dispatch loop,
+                    // so it polls here as well as at a loop back edge
+                    poll_call(&mut bcx, deopt, counter, safep, vm_ptr);
                     let o = bcx.ins().stack_addr(ptr_ty, out_slot, 0);
                     let deeper = bcx.ins().iadd_imm_s(depth, 1);
-                    let call = bcx.ins().call(self_ref, &[args_base, o, deeper, vm_ptr]);
+                    let call = bcx
+                        .ins()
+                        .call(self_ref, &[args_base, o, deeper, vm_ptr, counter]);
                     let status = bcx.inst_results(call)[0];
                     let bad = bcx.ins().icmp_imm_s(IntCC::Equal, status, ST_DEOPT as i64);
                     let null = bcx.ins().icmp_imm_s(IntCC::Equal, status, ST_NULL as i64);
@@ -1175,6 +1170,66 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
     module.clear_context(&mut ctx);
     module.finalize_definitions().ok()?;
     Some(module.get_finalized_function(fid) as usize)
+}
+
+/// Poll the interpreter safepoint every `POLL_INTERVAL` calls or loop
+/// iterations, and deoptimise when it reports a pending signal or deadline.
+fn poll_point(
+    bcx: &mut FunctionBuilder,
+    deopt: Block,
+    poll: Variable,
+    safep: cranelift::codegen::ir::FuncRef,
+    vm_ptr: Value,
+) {
+    let left = bcx.use_var(poll);
+    let left = bcx.ins().iadd_imm_s(left, -1);
+    bcx.def_var(poll, left);
+    let due = bcx.ins().icmp_imm_s(IntCC::Equal, left, 0);
+    let check = bcx.create_block();
+    let body = bcx.create_block();
+    bcx.ins().brif(due, check, &[], body, &[]);
+    bcx.switch_to_block(check);
+    let interval = bcx
+        .ins()
+        .iconst(types::I64, crate::timer::POLL_INTERVAL as i64);
+    bcx.def_var(poll, interval);
+    let call = bcx.ins().call(safep, &[vm_ptr]);
+    let hit = bcx.inst_results(call)[0];
+    let hit = bcx.ins().icmp_imm_s(IntCC::NotEqual, hit, 0);
+    bcx.ins().brif(hit, deopt, &[], body, &[]);
+    bcx.switch_to_block(body);
+}
+
+/// The call-site poll: the counter lives in the caller's stack frame and a
+/// compiled recursion passes its address down, so a deep recursion keeps
+/// counting (`depth` cannot serve - it only grows past the poll interval for
+/// a recursion deeper than the native cap). Loops keep the counter in a
+/// register instead: their iterations are the hot path.
+fn poll_call(
+    bcx: &mut FunctionBuilder,
+    deopt: Block,
+    counter: Value,
+    safep: cranelift::codegen::ir::FuncRef,
+    vm_ptr: Value,
+) {
+    let flags = MemFlagsData::new();
+    let left = bcx.ins().load(types::I32, flags, counter, 0);
+    let left = bcx.ins().iadd_imm_s(left, -1);
+    bcx.ins().store(flags, left, counter, 0);
+    let due = bcx.ins().icmp_imm_s(IntCC::Equal, left, 0);
+    let check = bcx.create_block();
+    let body = bcx.create_block();
+    bcx.ins().brif(due, check, &[], body, &[]);
+    bcx.switch_to_block(check);
+    let reset = bcx
+        .ins()
+        .iconst(types::I32, crate::timer::POLL_INTERVAL as i64);
+    bcx.ins().store(flags, reset, counter, 0);
+    let call = bcx.ins().call(safep, &[vm_ptr]);
+    let hit = bcx.inst_results(call)[0];
+    let hit = bcx.ins().icmp_imm_s(IntCC::NotEqual, hit, 0);
+    bcx.ins().brif(hit, deopt, &[], body, &[]);
+    bcx.switch_to_block(body);
 }
 
 /// Emit `res`, continuing in a new block, and deoptimise when `of` is set.
