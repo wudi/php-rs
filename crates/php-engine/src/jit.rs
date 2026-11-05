@@ -300,8 +300,10 @@ unsafe extern "C" fn rt_arr_get(p: *const Rc<ZArray>, key: i64, ktag: i32, out: 
 }
 
 /// `FE_FETCH_R`: take the value at the cursor, advance it, and return `1`; `0`
-/// means the array is exhausted and `2` deoptimises (a non-int element or a
-/// string key, which the cursor slot cannot represent).
+/// means the array is exhausted and `2` deoptimises (an element that is not a
+/// long or a string, or any key kind when `out_key` is null). A null
+/// `out_key` is a `foreach` that does not name the key, so the key kind does
+/// not matter.
 unsafe extern "C" fn rt_arr_next(
     p: *const Rc<ZArray>,
     pos: *mut i64,
@@ -312,23 +314,24 @@ unsafe extern "C" fn rt_arr_next(
     let i = a.valid_pos(unsafe { *pos } as usize);
     match a.entry_at(i) {
         None => 0,
-        Some((Key::Int(k), Zval::Long(v))) => {
+        Some((k, v)) => {
+            let word = match v {
+                Zval::Long(v) => *v,
+                Zval::Str(s) => s as *const ZStr as i64,
+                _ => return 2,
+            };
+            match k {
+                Key::Int(k) if !out_key.is_null() => unsafe { *out_key = *k },
+                Key::Int(_) => {}
+                _ if out_key.is_null() => {}
+                _ => return 2,
+            }
             unsafe {
-                *out = *v;
-                *out_key = *k;
+                *out = word;
                 *pos = i as i64 + 1;
             }
             1
         }
-        Some((Key::Int(k), Zval::Str(s))) => {
-            unsafe {
-                *out = s as *const ZStr as i64;
-                *out_key = *k;
-                *pos = i as i64 + 1;
-            }
-            1
-        }
-        Some(_) => 2,
     }
 }
 
@@ -1033,6 +1036,9 @@ enum Inst {
         key: Option<u32>,
         val: u32,
         end: u32,
+        /// whether the loop variable needs its own copy of a string element
+        /// (the body writes it, so the element must stay untouched)
+        copy: bool,
     },
     Send {
         argno: u32,
@@ -1220,7 +1226,7 @@ fn build(
     // the array each live foreach iterator walks (`FE_FETCH` only names the
     // cursor slot), and the loop bodies to check for writes to that array
     let mut iters: Vec<Option<(Src, usize)>> = vec![None; oa.num_slots as usize];
-    let mut loops: Vec<(usize, usize, Option<u32>)> = Vec::new();
+    let mut loops: Vec<(usize, usize, Option<u32>, u32, usize)> = Vec::new();
     for (i, op) in ops.iter().enumerate() {
         let target = || -> Option<u32> { ((op.jmp as usize) < n).then_some(op.jmp) };
         let inst = match op.code {
@@ -1299,13 +1305,15 @@ fn build(
                 let it = slot(oa, op.op1)?;
                 let (arr, start) = iters[it as usize]?;
                 let end = target()?;
-                loops.push((start, end as usize, arr.slot()));
+                let val = slot(oa, op.op2)?;
+                loops.push((start, end as usize, arr.slot(), val, insts.len()));
                 Inst::FeFetch {
                     arr,
                     it,
                     key: opt_slot(oa, op.result)?,
-                    val: slot(oa, op.op2)?,
+                    val,
                     end,
+                    copy: true,
                 }
             }
             Opcode::FeFree => Inst::Nop,
@@ -1527,13 +1535,26 @@ fn build(
     }
     // The interpreter's foreach iterates a snapshot; the compiled loop reads
     // the array in place, so a body that writes the same variable would see
-    // its own changes.
-    for (start, end, arr) in loops {
-        let Some(s) = arr else { continue };
-        for inst in &insts[start..end.min(insts.len())] {
-            if write_slots(inst).contains(&s) {
+    // its own changes. A loop variable the body never writes keeps the
+    // element's own string instead of copying it every iteration, so the loop
+    // allocates nothing.
+    for (start, end, arr, val, fetch) in loops {
+        let mut writes_val = false;
+        let stop = end.min(insts.len());
+        for (j, inst) in insts.iter().enumerate().take(stop).skip(start) {
+            if j == fetch {
+                continue;
+            }
+            let w = write_slots(inst);
+            if arr.is_some_and(|s| w.contains(&s)) {
                 return None;
             }
+            if w.contains(&val) {
+                writes_val = true;
+            }
+        }
+        if let Some(Inst::FeFetch { copy, .. }) = insts.get_mut(fetch) {
+            *copy = writes_val;
         }
     }
     // a jump may not land inside a call's SEND..DO_FCALL
@@ -2686,6 +2707,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     key,
                     val,
                     end,
+                    copy,
                 } => {
                     let p = read(&mut bcx, arr);
                     // a cursor is a position in the array's bucket list
@@ -2696,7 +2718,12 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     ));
                     let pos = bcx.ins().stack_addr(ptr_ty, st, 0);
                     let out = bcx.ins().stack_addr(ptr_ty, st, 8);
-                    let out_key = bcx.ins().stack_addr(ptr_ty, st, 16);
+                    // a foreach that does not name the key takes any key kind
+                    let out_key = if key.is_some() {
+                        bcx.ins().stack_addr(ptr_ty, st, 16)
+                    } else {
+                        bcx.ins().iconst(ptr_ty, 0)
+                    };
                     let cur = bcx.use_var(vars[it as usize]);
                     let f = MemFlagsData::new();
                     bcx.ins().store(f, cur, pos, 0);
@@ -2715,9 +2742,9 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     let next_pos = bcx.ins().stack_load(ptr_ty, types::I64, st, 0);
                     bcx.def_var(vars[it as usize], next_pos);
                     let v = bcx.ins().stack_load(ptr_ty, types::I64, st, 8);
-                    // the loop variable owns its string: appending to it must
-                    // not reach the element it was read from
-                    let v = if elem_tag(tag_at(i, arr)) == Some(M_STR) {
+                    // a body that writes the loop variable gets its own
+                    // string, so the element it was read from stays untouched
+                    let v = if copy && elem_tag(tag_at(i, arr)) == Some(M_STR) {
                         str_copy(&mut bcx, &rt, v)
                     } else {
                         v

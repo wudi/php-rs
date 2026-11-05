@@ -127,8 +127,8 @@ function empty_int($n) {
     return $a[0] + $a[1];
 }
 
-// outside the subset (float elements, count/foreach): the whole function
-// stays in the interpreter, and must still be right
+// outside the subset (float elements): the whole function stays in the
+// interpreter, and must still be right
 function floats($n) {
     $a = [];
     $a[] = $n + 0.5;
@@ -149,3 +149,19 @@ var_dump(alias_one(4), alias_three(2), alias_append(9), selfref(5), call_fill(7)
 var_dump(missing(1));
 var_dump(strkeys(3), numstrkeys(5), keyvar(4), empty_then(1), empty_int(3));
 var_dump(floats(2), counted(10));
+
+// foreach takes the values of a string-keyed array; a body that does not write
+// the loop variable leaves the element's string alone
+function assoc_sum($n) {
+    $a = ["x" => 1, "y" => 2, "z" => 3];
+    $t = 0;
+    for ($i = 0; $i < $n; $i++) { foreach ($a as $v) { $t += $v; } }
+    return $t;
+}
+function assoc_append($n) {
+    $a = ["x" => "ab"];
+    $t = 0;
+    for ($i = 0; $i < $n; $i++) { foreach ($a as $v) { $v = $v . "!"; $t += strlen($v); } }
+    return $t;
+}
+var_dump(assoc_sum(3), assoc_append(2));
