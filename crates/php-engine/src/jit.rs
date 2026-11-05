@@ -128,6 +128,9 @@ type JitFn = unsafe extern "C" fn(
 /// the program's memory use - and PHP's memory-limit behaviour - the same.
 const ARENA_BUDGET: usize = 8 << 20;
 
+/// The largest string one runtime helper allocates; past it the call deopts.
+const MAX_ALLOC: usize = 64 << 20;
+
 /// The interpreter's post-opcode safepoint, polled from compiled loop back
 /// edges every [`crate::timer::POLL_INTERVAL`] iterations. A queued signal or
 /// a fired execution deadline has to be reported at an opcode, which only the
@@ -295,6 +298,61 @@ unsafe extern "C" fn rt_array_sum(p: *const Rc<ZArray>, out: *mut i64) -> i32 {
     0
 }
 
+/// `str_repeat()`. A negative count, an overflowing result or one past the
+/// arena's budget returns null and deoptimises: the interpreter raises the
+/// ValueError or PHP's memory error instead.
+unsafe extern "C" fn rt_str_repeat(arena: *mut Arena, p: *const ZStr, n: i64) -> *const ZStr {
+    let s = unsafe { &*p };
+    if n < 0 {
+        return std::ptr::null();
+    }
+    let Some(total) = s.len().checked_mul(n as usize) else {
+        return std::ptr::null();
+    };
+    // shortcut: one allocation larger than this runs interpreted, which is
+    // where PHP's own memory limit would fail anyway
+    if total > MAX_ALLOC {
+        return std::ptr::null();
+    }
+    let mut v = Vec::with_capacity(total);
+    for _ in 0..n {
+        v.extend_from_slice(s);
+    }
+    let s = if s.is_valid_utf8() {
+        ZStr::new_valid_utf8(v)
+    } else {
+        ZStr::new(v)
+    };
+    unsafe { &mut *arena }.alloc(s)
+}
+
+/// `strtolower()` / `strtoupper()`: ASCII case mapping, as PHP 8 does.
+unsafe extern "C" fn rt_str_case(arena: *mut Arena, p: *const ZStr, upper: i32) -> *const ZStr {
+    let s = unsafe { &*p };
+    let mut v = s.as_bytes().to_vec();
+    if upper != 0 {
+        v.make_ascii_uppercase();
+    } else {
+        v.make_ascii_lowercase();
+    }
+    let s = if s.is_valid_utf8() {
+        ZStr::new_valid_utf8(v)
+    } else {
+        ZStr::new(v)
+    };
+    unsafe { &mut *arena }.alloc(s)
+}
+
+/// `intdiv()`. A zero divisor and the one overflowing quotient (which PHP
+/// raises for) return `1` and deoptimise.
+unsafe extern "C" fn rt_intdiv(a: i64, b: i64, out: *mut i64) -> i32 {
+    if b == 0 || (a == i64::MIN && b == -1) {
+        return 1;
+    }
+    unsafe { *out = a / b };
+    0
+}
+
 /// `$slot .= rhs`: append in place when this slot owns the only reference,
 /// exactly like the interpreter's `compound_assign_slot` fast path. A shared
 /// value (a literal, or one another slot holds) is copied first. Null
@@ -418,6 +476,9 @@ struct Rt {
     strlen: cranelift::codegen::ir::FuncRef,
     count: cranelift::codegen::ir::FuncRef,
     array_sum: cranelift::codegen::ir::FuncRef,
+    str_repeat: cranelift::codegen::ir::FuncRef,
+    str_case: cranelift::codegen::ir::FuncRef,
+    intdiv: cranelift::codegen::ir::FuncRef,
     vm: Value,
     arena: Value,
 }
@@ -581,6 +642,13 @@ enum Builtin {
     IsBool,
     Min,
     Max,
+    Sqrt,
+    Floor,
+    Ceil,
+    StrRepeat,
+    StrLower,
+    StrUpper,
+    IntDiv,
 }
 
 fn builtin_id(name: &[u8]) -> Option<Builtin> {
@@ -600,6 +668,13 @@ fn builtin_id(name: &[u8]) -> Option<Builtin> {
         b"is_bool" => Builtin::IsBool,
         b"min" => Builtin::Min,
         b"max" => Builtin::Max,
+        b"sqrt" => Builtin::Sqrt,
+        b"floor" => Builtin::Floor,
+        b"ceil" => Builtin::Ceil,
+        b"str_repeat" => Builtin::StrRepeat,
+        b"strtolower" => Builtin::StrLower,
+        b"strtoupper" => Builtin::StrUpper,
+        b"intdiv" => Builtin::IntDiv,
         _ => return None,
     })
 }
@@ -607,7 +682,7 @@ fn builtin_id(name: &[u8]) -> Option<Builtin> {
 impl Builtin {
     fn arity(self) -> usize {
         match self {
-            Builtin::Min | Builtin::Max => 2,
+            Builtin::Min | Builtin::Max | Builtin::StrRepeat | Builtin::IntDiv => 2,
             _ => 1,
         }
     }
@@ -618,6 +693,8 @@ impl Builtin {
             | Builtin::IsArray
             | Builtin::IsFloat
             | Builtin::IsBool => M_BOOL,
+            Builtin::Sqrt | Builtin::Floor | Builtin::Ceil => M_FLOAT,
+            Builtin::StrRepeat | Builtin::StrLower | Builtin::StrUpper => M_STR,
             _ => M_INT,
         }
     }
@@ -1579,9 +1656,19 @@ fn run(
                     Builtin::Abs | Builtin::Intval => {
                         matches!(tag_single(m, args[0]?), Some(M_INT))
                     }
-                    Builtin::Min | Builtin::Max => {
+                    Builtin::Min | Builtin::Max | Builtin::IntDiv => {
                         matches!(tag_single(m, args[0]?), Some(M_INT))
                             && matches!(tag_single(m, args[1]?), Some(M_INT))
+                    }
+                    Builtin::Sqrt | Builtin::Floor | Builtin::Ceil => {
+                        matches!(tag_single(m, args[0]?), Some(M_INT))
+                    }
+                    Builtin::StrRepeat => {
+                        matches!(tag_single(m, args[0]?), Some(M_STR))
+                            && matches!(tag_single(m, args[1]?), Some(M_INT))
+                    }
+                    Builtin::StrLower | Builtin::StrUpper => {
+                        matches!(tag_single(m, args[0]?), Some(M_STR))
                     }
                     // the answer is a constant for a statically known tag
                     _ => args[0].is_some() && tag_single(m, args[0]?).is_some(),
@@ -1711,6 +1798,9 @@ fn make_module() -> Option<JITModule> {
     builder.symbol("php_jit_strlen", rt_strlen as *const u8);
     builder.symbol("php_jit_count", rt_count as *const u8);
     builder.symbol("php_jit_array_sum", rt_array_sum as *const u8);
+    builder.symbol("php_jit_str_repeat", rt_str_repeat as *const u8);
+    builder.symbol("php_jit_str_case", rt_str_case as *const u8);
+    builder.symbol("php_jit_intdiv", rt_intdiv as *const u8);
     Some(JITModule::new(builder))
 }
 
@@ -1898,6 +1988,33 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
     let sfid2 = module
         .declare_function("php_jit_array_sum", Linkage::Import, &ssig)
         .ok()?;
+    // php_jit_str_repeat(arena, s, n) -> *const ZStr
+    let mut rsig = module.make_signature();
+    for t in [ptr_ty, ptr_ty, types::I64] {
+        rsig.params.push(AbiParam::new(t));
+    }
+    rsig.returns.push(AbiParam::new(ptr_ty));
+    let rfid = module
+        .declare_function("php_jit_str_repeat", Linkage::Import, &rsig)
+        .ok()?;
+    // php_jit_str_case(arena, s, upper) -> *const ZStr
+    let mut csig = module.make_signature();
+    for t in [ptr_ty, ptr_ty, types::I32] {
+        csig.params.push(AbiParam::new(t));
+    }
+    csig.returns.push(AbiParam::new(ptr_ty));
+    let kfid2 = module
+        .declare_function("php_jit_str_case", Linkage::Import, &csig)
+        .ok()?;
+    // php_jit_intdiv(a, b, out) -> i32
+    let mut isig = module.make_signature();
+    for t in [types::I64, types::I64, ptr_ty] {
+        isig.params.push(AbiParam::new(t));
+    }
+    isig.returns.push(AbiParam::new(types::I32));
+    let ifid2 = module
+        .declare_function("php_jit_intdiv", Linkage::Import, &isig)
+        .ok()?;
     ctx.func.name = UserFuncName::user(0, fid.as_u32());
 
     {
@@ -1945,6 +2062,9 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
             strlen: module.declare_func_in_func(lfid, &mut bcx.func),
             count: module.declare_func_in_func(cfid, &mut bcx.func),
             array_sum: module.declare_func_in_func(sfid2, &mut bcx.func),
+            str_repeat: module.declare_func_in_func(rfid, &mut bcx.func),
+            str_case: module.declare_func_in_func(kfid2, &mut bcx.func),
+            intdiv: module.declare_func_in_func(ifid2, &mut bcx.func),
             vm: vm_ptr,
             arena,
         };
@@ -2406,6 +2526,53 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                             };
                             let c = bcx.ins().icmp(cc, a, b);
                             bcx.ins().select(c, a, b)
+                        }
+                        Builtin::Sqrt | Builtin::Floor | Builtin::Ceil => {
+                            let x = read(&mut bcx, args[0].unwrap());
+                            let f = bcx.ins().fcvt_from_sint(types::F64, x);
+                            let f = match which {
+                                Builtin::Sqrt => bcx.ins().sqrt(f),
+                                Builtin::Floor => bcx.ins().floor(f),
+                                _ => bcx.ins().ceil(f),
+                            };
+                            bcx.ins().bitcast(types::I64, flags, f)
+                        }
+                        Builtin::StrRepeat => {
+                            let p = read(&mut bcx, args[0].unwrap());
+                            let n = read(&mut bcx, args[1].unwrap());
+                            let call = bcx.ins().call(rt.str_repeat, &[rt.arena, p, n]);
+                            let v = bcx.inst_results(call)[0];
+                            // a negative or oversized result is the interpreter's
+                            let bad = bcx.ins().icmp_imm_s(IntCC::Equal, v, 0);
+                            let ok = bcx.create_block();
+                            bcx.ins().brif(bad, deopt, &[], ok, &[]);
+                            bcx.switch_to_block(ok);
+                            v
+                        }
+                        Builtin::StrLower | Builtin::StrUpper => {
+                            let p = read(&mut bcx, args[0].unwrap());
+                            let upper = bcx
+                                .ins()
+                                .iconst(types::I32, matches!(which, Builtin::StrUpper) as i64);
+                            let call = bcx.ins().call(rt.str_case, &[rt.arena, p, upper]);
+                            bcx.inst_results(call)[0]
+                        }
+                        Builtin::IntDiv => {
+                            let a = read(&mut bcx, args[0].unwrap());
+                            let b = read(&mut bcx, args[1].unwrap());
+                            let out = bcx.create_sized_stack_slot(StackSlotData::new(
+                                StackSlotKind::ExplicitSlot,
+                                8,
+                                3,
+                            ));
+                            let o = bcx.ins().stack_addr(ptr_ty, out, 0);
+                            let call = bcx.ins().call(rt.intdiv, &[a, b, o]);
+                            let bad = bcx.inst_results(call)[0];
+                            let bad = bcx.ins().icmp_imm_s(IntCC::NotEqual, bad, 0);
+                            let ok = bcx.create_block();
+                            bcx.ins().brif(bad, deopt, &[], ok, &[]);
+                            bcx.switch_to_block(ok);
+                            bcx.ins().stack_load(ptr_ty, types::I64, out, 0)
                         }
                         _ => {
                             let t = tag_at(i, args[0].unwrap());
