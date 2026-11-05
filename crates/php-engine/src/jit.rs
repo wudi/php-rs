@@ -524,7 +524,9 @@ fn build(func: &Func, oa: &OpArray) -> Option<(Vec<Inst>, Vec<(Box<[u8]>, u64)>)
             | Opcode::IsNotEqual
             | Opcode::IsSmaller
             | Opcode::IsSmallerOrEqual
-            | Opcode::Spaceship => Inst::Bin {
+            | Opcode::Spaceship
+            | Opcode::Case
+            | Opcode::CaseStrict => Inst::Bin {
                 op: op.code,
                 a: src(oa, op.op1)?,
                 b: src(oa, op.op2)?,
@@ -691,6 +693,8 @@ fn bin_tag(op: Opcode) -> u8 {
         | Opcode::IsNotIdentical
         | Opcode::IsSmaller
         | Opcode::IsSmallerOrEqual
+        | Opcode::Case
+        | Opcode::CaseStrict
         | Opcode::BoolXor => M_BOOL,
         _ => M_INT,
     }
@@ -864,7 +868,24 @@ fn run(
             }
             // these tell `true` from `1`, so the tag must be exact
             Inst::Bin {
-                op: Opcode::IsIdentical | Opcode::IsNotIdentical,
+                op: Opcode::IsIdentical | Opcode::IsNotIdentical | Opcode::CaseStrict,
+                a,
+                b,
+                ..
+            } => {
+                tag_single(m, a)?;
+                tag_single(m, b)?;
+            }
+            // a bool is compared as truthiness, which the lowering picks from
+            // the static tags, so the comparison cannot take a mixed slot
+            Inst::Bin {
+                op:
+                    Opcode::IsEqual
+                    | Opcode::IsNotEqual
+                    | Opcode::IsSmaller
+                    | Opcode::IsSmallerOrEqual
+                    | Opcode::Spaceship
+                    | Opcode::Case,
                 a,
                 b,
                 ..
@@ -1402,6 +1423,20 @@ fn poll_call(
     bcx.switch_to_block(body);
 }
 
+/// PHP compares a bool against anything by casting the other side to bool, so
+/// a comparison with a bool operand compares truthiness (the tags are single,
+/// as `run` requires).
+fn as_bools(bcx: &mut FunctionBuilder, a: Value, b: Value, ta: u8, tb: u8) -> (Value, Value) {
+    if ta != M_BOOL && tb != M_BOOL {
+        return (a, b);
+    }
+    let x = bcx.ins().icmp_imm_s(IntCC::NotEqual, a, 0);
+    let y = bcx.ins().icmp_imm_s(IntCC::NotEqual, b, 0);
+    let x = bcx.ins().uextend(types::I64, x);
+    let y = bcx.ins().uextend(types::I64, y);
+    (x, y)
+}
+
 /// Emit `res`, continuing in a new block, and deoptimise when `of` is set.
 fn checked(bcx: &mut FunctionBuilder, deopt: Block, res: Value, of: Value) -> Value {
     let cont = bcx.create_block();
@@ -1501,31 +1536,29 @@ fn binop(
             let z = bcx.ins().bxor(x, y);
             bcx.ins().uextend(types::I64, z)
         }
-        Opcode::IsEqual | Opcode::IsNotEqual => {
-            let cc = if op == Opcode::IsEqual {
-                IntCC::Equal
-            } else {
+        Opcode::IsEqual | Opcode::IsNotEqual | Opcode::Case => {
+            let (a, b) = as_bools(bcx, a, b, ta, tb);
+            let cc = if op == Opcode::IsNotEqual {
                 IntCC::NotEqual
+            } else {
+                IntCC::Equal
             };
             let t = bcx.ins().icmp(cc, a, b);
             bcx.ins().uextend(types::I64, t)
         }
-        Opcode::IsIdentical | Opcode::IsNotIdentical => {
+        Opcode::IsIdentical | Opcode::IsNotIdentical | Opcode::CaseStrict => {
+            let eq = matches!(op, Opcode::IsIdentical | Opcode::CaseStrict);
             if ta != tb {
                 // an int and a bool are never identical
-                bcx.ins()
-                    .iconst(types::I64, (op == Opcode::IsNotIdentical) as i64)
+                bcx.ins().iconst(types::I64, !eq as i64)
             } else {
-                let cc = if op == Opcode::IsIdentical {
-                    IntCC::Equal
-                } else {
-                    IntCC::NotEqual
-                };
+                let cc = if eq { IntCC::Equal } else { IntCC::NotEqual };
                 let t = bcx.ins().icmp(cc, a, b);
                 bcx.ins().uextend(types::I64, t)
             }
         }
         Opcode::IsSmaller | Opcode::IsSmallerOrEqual => {
+            let (a, b) = as_bools(bcx, a, b, ta, tb);
             let cc = if op == Opcode::IsSmaller {
                 IntCC::SignedLessThan
             } else {
@@ -1535,6 +1568,7 @@ fn binop(
             bcx.ins().uextend(types::I64, t)
         }
         Opcode::Spaceship => {
+            let (a, b) = as_bools(bcx, a, b, ta, tb);
             let lt = bcx.ins().icmp(IntCC::SignedLessThan, a, b);
             let gt = bcx.ins().icmp(IntCC::SignedGreaterThan, a, b);
             let lt = bcx.ins().uextend(types::I64, lt);
