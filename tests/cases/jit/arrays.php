@@ -90,14 +90,45 @@ function missing($n) {
     return $a[3];
 }
 
-// outside the subset (string keys, float elements, count/foreach): the whole
-// function stays in the interpreter, and must still be right
+// a key may be a string: the key word is the string pointer and the runtime
+// helper normalizes it like any PHP key ("0" is the int key 0, "01" is not)
 function strkeys($n) {
     $a = [];
     $a["k"] = $n;
     $a["j"] = $a["k"] + 1;
     return $a["j"];
 }
+function numstrkeys($n) {
+    $a = [];
+    $a[0] = $n;
+    $a["0"] = $a["0"] + 1;
+    $a["01"] = 7;
+    return $a[0] * 100 + $a["01"];
+}
+function keyvar($n) {
+    $a = [];
+    $a["x"] = 1;
+    $a["y"] = 2;
+    $t = 0;
+    for ($i = 0; $i < $n; $i++) { $k = $i % 2 ? "y" : "x"; $t += $a[$k]; }
+    return $t;
+}
+// an empty literal's array takes its element kind from the first store
+function empty_then($n) {
+    $a = [];
+    $a[] = "s" . ($n % 3);
+    $a[] = "t";
+    return $a[0] . $a[1];
+}
+function empty_int($n) {
+    $a = [];
+    $a[] = $n;
+    $a[] = 2;
+    return $a[0] + $a[1];
+}
+
+// outside the subset (float elements, count/foreach): the whole function
+// stays in the interpreter, and must still be right
 function floats($n) {
     $a = [];
     $a[] = $n + 0.5;
@@ -116,4 +147,5 @@ var_dump(sum_squares(6), literal(9), holey(4), keyed(10), keyed(3));
 var_dump(overwrite(5), negative(6), boolkeys(8));
 var_dump(alias_one(4), alias_three(2), alias_append(9), selfref(5), call_fill(7));
 var_dump(missing(1));
-var_dump(strkeys(3), floats(2), counted(10));
+var_dump(strkeys(3), numstrkeys(5), keyvar(4), empty_then(1), empty_int(3));
+var_dump(floats(2), counted(10));

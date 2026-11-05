@@ -95,14 +95,23 @@ const M_ARR: u8 = 32;
 /// the pointer to a `ZStr`, which the ops that take strings already handle.
 const M_ARR_STR: u8 = 64;
 
+/// An empty array literal: which tag it takes for its elements is decided by
+/// the first store into it, so `write_tags` refines it there.
+const M_ARR_ANY: u8 = 128;
+
 /// The tag of one element of an array with this tag, if the subset can hold
-/// it. This is also the test for "is an array".
+/// it. An empty array has no element tag yet.
 fn elem_tag(t: u8) -> Option<u8> {
     match t {
         M_ARR => Some(M_INT),
         M_ARR_STR => Some(M_STR),
         _ => None,
     }
+}
+
+/// Whether this tag holds an array pointer (any element kind, or none yet).
+fn is_array(t: u8) -> bool {
+    elem_tag(t).is_some() || t == M_ARR_ANY
 }
 
 /// A compiled call target: its entry point and its own callee table. Tables
@@ -234,7 +243,7 @@ unsafe extern "C" fn rt_arr_copy(arena: *mut Arena, p: *const Rc<ZArray>) -> *co
 unsafe extern "C" fn rt_arr_set(
     arena: *mut Arena,
     p: *mut Rc<ZArray>,
-    has_key: i32,
+    ktag: i32,
     key: i64,
     val: i64,
     vtag: i32,
@@ -251,17 +260,30 @@ unsafe extern "C" fn rt_arr_set(
     } else {
         Zval::Long(val)
     };
-    if has_key != 0 {
-        a.set(Key::Int(key), v);
-    } else {
-        a.push(v);
+    match ktag as u8 {
+        // a string key is the arena's string, normalized like any PHP key
+        M_STR => {
+            a.set(Key::from_zstr(unsafe { &*(key as *const ZStr) }), v);
+        }
+        0 => {
+            a.push(v);
+        }
+        _ => {
+            a.set(Key::Int(key), v);
+        }
     }
 }
 
-/// A positional read. `0` writes the value to `out`; a missing key returns `1`
-/// and deoptimises, so the interpreter replays the read and its warning.
-unsafe extern "C" fn rt_arr_get(p: *const Rc<ZArray>, key: i64, out: *mut i64) -> i32 {
-    match unsafe { &*p }.get_int(key) {
+/// A keyed read. `0` writes the value to `out`; a missing key returns `1` and
+/// deoptimises, so the interpreter replays the read and its warning.
+unsafe extern "C" fn rt_arr_get(p: *const Rc<ZArray>, key: i64, ktag: i32, out: *mut i64) -> i32 {
+    let a = unsafe { &*p };
+    let v = if ktag as u8 == M_STR {
+        a.get(&Key::from_zstr(unsafe { &*(key as *const ZStr) }))
+    } else {
+        a.get_int(key)
+    };
+    match v {
         Some(Zval::Long(v)) => {
             unsafe { *out = *v };
             0
@@ -1059,7 +1081,9 @@ fn src(oa: &OpArray, o: Operand) -> Option<Src> {
             }
             // an array literal is only usable while every element has one tag
             Zval::Arr(a) => {
-                let tag = if a.values().all(|v| matches!(v, Zval::Long(_))) {
+                let tag = if a.is_empty() {
+                    M_ARR_ANY
+                } else if a.values().all(|v| matches!(v, Zval::Long(_))) {
                     M_ARR
                 } else if a.values().all(|v| matches!(v, Zval::Str(_))) {
                     M_ARR_STR
@@ -1535,7 +1559,7 @@ fn tag_single(m: &[u8], s: Src) -> Option<u8> {
         M_BOOL => Some(M_BOOL),
         M_FLOAT => Some(M_FLOAT),
         M_STR => Some(M_STR),
-        t @ (M_ARR | M_ARR_STR) => Some(t),
+        t @ (M_ARR | M_ARR_STR | M_ARR_ANY) => Some(t),
         _ => None,
     }
 }
@@ -1665,8 +1689,18 @@ fn write_tags(inst: &Inst, m: &[u8], out: &mut [u8], call_tag: u8) {
                 out[k as usize] = M_INT;
             }
         }
-        Inst::ArrSet { val, res, .. } => {
-            if let Some(r) = res {
+        // a store into an empty literal's array fixes its element kind
+        Inst::ArrPush { arr, val, .. } | Inst::ArrSet { arr, val, .. } => {
+            if m[arr as usize] == M_ARR_ANY {
+                out[arr as usize] = if tag_of(m, val) == M_STR {
+                    M_ARR_STR
+                } else {
+                    M_ARR
+                };
+            }
+            if let Inst::ArrSet { res, .. } = *inst
+                && let Some(r) = res
+            {
                 out[r as usize] = tag_of(m, val);
             }
         }
@@ -1823,14 +1857,14 @@ fn run(
             let t = tag_single(m, Src::Slot(r))?;
             // an array pointer is only ever read by the ops that know what it
             // is; arithmetic, truthiness and calls would misread it
-            if elem_tag(t).is_some() && !array_op {
+            if is_array(t) && !array_op {
                 return None;
             }
         }
         match *inst {
             Inst::Return { src: Some(s) } => {
                 let t = tag_single(m, s)?;
-                if elem_tag(t).is_some() {
+                if is_array(t) {
                     return None;
                 }
                 match ret {
@@ -1846,29 +1880,46 @@ fn run(
                     return None;
                 }
                 if let Some(k) = key {
-                    if !matches!(tag_single(m, k), Some(M_INT | M_BOOL)) {
+                    if !matches!(tag_single(m, k), Some(M_INT | M_BOOL | M_STR)) {
                         return None;
                     }
                 }
             }
             Inst::ArrPush { arr, key, val } | Inst::ArrSet { arr, key, val, .. } => {
-                if !matches!(tag_single(m, Src::Slot(arr)), Some(M_ARR | M_ARR_STR)) {
+                let Some(t) = tag_single(m, Src::Slot(arr)) else {
+                    return None;
+                };
+                if !is_array(t) {
                     return None;
                 }
-                if tag_single(m, val) != elem_tag(m[arr as usize]) {
-                    return None;
+                // an empty array takes the element kind of what is stored,
+                // and only an int or a string can be stored
+                match elem_tag(t) {
+                    Some(want) => {
+                        if tag_single(m, val) != Some(want) {
+                            return None;
+                        }
+                    }
+                    None => {
+                        if !matches!(tag_single(m, val), Some(M_INT | M_STR)) {
+                            return None;
+                        }
+                    }
                 }
                 if let Some(k) = key {
-                    if !matches!(tag_single(m, k), Some(M_INT | M_BOOL)) {
+                    if !matches!(tag_single(m, k), Some(M_INT | M_BOOL | M_STR)) {
                         return None;
                     }
                 }
             }
             Inst::ArrGet { arr, key, .. } => {
-                if !matches!(tag_single(m, Src::Slot(arr)), Some(M_ARR | M_ARR_STR)) {
+                if !matches!(
+                    tag_single(m, Src::Slot(arr)),
+                    Some(M_ARR | M_ARR_STR | M_ARR_ANY)
+                ) {
                     return None;
                 }
-                if !matches!(tag_single(m, key), Some(M_INT | M_BOOL)) {
+                if !matches!(tag_single(m, key), Some(M_INT | M_BOOL | M_STR)) {
                     return None;
                 }
             }
@@ -1877,7 +1928,9 @@ fn run(
                 let ok = match which {
                     Builtin::Strlen => matches!(tag_single(m, args[0]?), Some(M_STR)),
                     // array_sum of a string array would add strings
-                    Builtin::Count => matches!(tag_single(m, args[0]?), Some(M_ARR | M_ARR_STR)),
+                    Builtin::Count => {
+                        matches!(tag_single(m, args[0]?), Some(M_ARR | M_ARR_STR | M_ARR_ANY))
+                    }
                     Builtin::ArraySum => matches!(tag_single(m, args[0]?), Some(M_ARR)),
                     Builtin::Abs => matches!(tag_single(m, args[0]?), Some(M_INT | M_FLOAT)),
                     Builtin::Intval => matches!(tag_single(m, args[0]?), Some(M_INT)),
@@ -1904,7 +1957,7 @@ fn run(
             }
             // iteration walks an int array with an int cursor
             Inst::FeReset { arr, .. } | Inst::FeFetch { arr, .. } => {
-                if !matches!(tag_single(m, arr), Some(M_ARR | M_ARR_STR)) {
+                if !matches!(tag_single(m, arr), Some(M_ARR | M_ARR_STR | M_ARR_ANY)) {
                     return None;
                 }
                 if let Inst::FeFetch { it, .. } = *inst
@@ -2222,9 +2275,9 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
     let pfid = module
         .declare_function("php_jit_arr_set", Linkage::Import, &psig)
         .ok()?;
-    // php_jit_arr_get(a, key, out) -> i32
+    // php_jit_arr_get(a, key, key_tag, out) -> i32
     let mut gsig = module.make_signature();
-    for t in [ptr_ty, types::I64, ptr_ty] {
+    for t in [ptr_ty, types::I64, types::I32, ptr_ty] {
         gsig.params.push(AbiParam::new(t));
     }
     gsig.returns.push(AbiParam::new(types::I32));
@@ -2463,20 +2516,20 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                 Inst::NewArr { dst, key, val } => {
                     let call = bcx.ins().call(rt.arr_new, &[rt.arena]);
                     let p = bcx.inst_results(call)[0];
-                    let k = key.map(|k| read(&mut bcx, k));
+                    let k = key.map(|k| (read(&mut bcx, k), tag_at(i, k)));
                     let v = read(&mut bcx, val);
                     arr_set(&mut bcx, &rt, p, k, v, tag_at(i, val));
                     bcx.def_var(vars[dst as usize], p);
                 }
                 Inst::ArrPush { arr, key, val } => {
                     let p = bcx.use_var(vars[arr as usize]);
-                    let k = key.map(|k| read(&mut bcx, k));
+                    let k = key.map(|k| (read(&mut bcx, k), tag_at(i, k)));
                     let v = read(&mut bcx, val);
                     arr_set(&mut bcx, &rt, p, k, v, tag_at(i, val));
                 }
                 Inst::ArrSet { arr, key, val, res } => {
                     let p = bcx.use_var(vars[arr as usize]);
-                    let k = key.map(|k| read(&mut bcx, k));
+                    let k = key.map(|k| (read(&mut bcx, k), tag_at(i, k)));
                     let v = read(&mut bcx, val);
                     arr_set(&mut bcx, &rt, p, k, v, tag_at(i, val));
                     if let Some(r) = res {
@@ -2486,7 +2539,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                 Inst::ArrGet { arr, key, dst } => {
                     let p = bcx.use_var(vars[arr as usize]);
                     let k = read(&mut bcx, key);
-                    let v = arr_get(&mut bcx, &rt, deopt, p, k);
+                    let v = arr_get(&mut bcx, &rt, deopt, p, k, tag_at(i, key));
                     bcx.def_var(vars[dst as usize], v);
                 }
                 Inst::FeReset { it, .. } => {
@@ -3046,11 +3099,21 @@ fn str_copy(bcx: &mut FunctionBuilder, rt: &Rt, v: Value) -> Value {
 
 /// `$a[$k] = $v`, or `$a[] = $v` when the key is absent. `vtag` says whether
 /// the word is an int or a string pointer.
-fn arr_set(bcx: &mut FunctionBuilder, rt: &Rt, p: Value, key: Option<Value>, v: Value, vtag: u8) {
-    let has = bcx.ins().iconst(types::I32, key.is_some() as i64);
-    let k = match key {
-        Some(k) => k,
-        None => bcx.ins().iconst(types::I64, 0),
+fn arr_set(
+    bcx: &mut FunctionBuilder,
+    rt: &Rt,
+    p: Value,
+    key: Option<(Value, u8)>,
+    v: Value,
+    vtag: u8,
+) {
+    // the key tag doubles as "is there a key" (0 is an append)
+    let (has, k) = match key {
+        Some((k, t)) => (bcx.ins().iconst(types::I32, t as i64), k),
+        None => (
+            bcx.ins().iconst(types::I32, 0),
+            bcx.ins().iconst(types::I64, 0),
+        ),
     };
     let vt = bcx.ins().iconst(types::I32, vtag as i64);
     bcx.ins().call(rt.arr_set, &[rt.arena, p, has, k, v, vt]);
@@ -3058,11 +3121,19 @@ fn arr_set(bcx: &mut FunctionBuilder, rt: &Rt, p: Value, key: Option<Value>, v: 
 
 /// A positional read. A missing key deoptimises so the interpreter replays the
 /// read and its warning.
-fn arr_get(bcx: &mut FunctionBuilder, rt: &Rt, deopt: Block, p: Value, k: Value) -> Value {
+fn arr_get(
+    bcx: &mut FunctionBuilder,
+    rt: &Rt,
+    deopt: Block,
+    p: Value,
+    k: Value,
+    ktag: u8,
+) -> Value {
     let ptr_ty = bcx.func.dfg.value_type(p);
     let out = bcx.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
     let o = bcx.ins().stack_addr(ptr_ty, out, 0);
-    let call = bcx.ins().call(rt.arr_get, &[p, k, o]);
+    let kt = bcx.ins().iconst(types::I32, ktag as i64);
+    let call = bcx.ins().call(rt.arr_get, &[p, k, kt, o]);
     let status = bcx.inst_results(call)[0];
     let miss = bcx.ins().icmp_imm_s(IntCC::NotEqual, status, 0);
     let ok = bcx.create_block();
@@ -3076,7 +3147,7 @@ fn arr_get(bcx: &mut FunctionBuilder, rt: &Rt, deopt: Block, p: Value, k: Value)
 fn copy_val(bcx: &mut FunctionBuilder, rt: &Rt, v: Value, tag: u8) -> Value {
     match tag {
         M_STR => str_copy(bcx, rt, v),
-        M_ARR | M_ARR_STR => {
+        M_ARR | M_ARR_STR | M_ARR_ANY => {
             let call = bcx.ins().call(rt.arr_copy, &[rt.arena, v]);
             bcx.inst_results(call)[0]
         }
