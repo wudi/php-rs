@@ -624,6 +624,34 @@ pub(crate) fn sig_for(args: &[Zval]) -> Option<u64> {
     Some(sig_of(&tags[..args.len()]))
 }
 
+/// Whether a value with this static tag already satisfies a declared type, so
+/// the frame path would store it unchanged (no coercion, no widening).
+fn type_takes(ty: &crate::types::TypeDecl, tag: u8) -> bool {
+    use crate::types::mask;
+    if ty.is_mixed() {
+        return true;
+    }
+    match tag {
+        M_INT => ty.mask & mask::LONG != 0,
+        // a `true`-or-`false` type would reject the other value
+        M_BOOL => ty.mask & mask::BOOL == mask::BOOL,
+        M_FLOAT => ty.mask & mask::DOUBLE != 0,
+        M_STR => ty.mask & mask::STRING != 0,
+        _ => false,
+    }
+}
+
+/// Whether every declared parameter type takes the signature's tags as they
+/// are; a coercion or a widening would make the compiled body see another
+/// value than the interpreter frame would.
+pub(crate) fn sig_ok(func: &Func, sig: u64) -> bool {
+    let tags = tags_of(sig);
+    func.params
+        .iter()
+        .enumerate()
+        .all(|(i, p)| p.ty.as_ref().is_none_or(|ty| type_takes(ty, tags[i])))
+}
+
 /// One argument's slot word. A string is copied into the arena: the body owns
 /// the value it was given, so an append in place cannot reach the caller's.
 pub(crate) fn arg_word(arena: &mut Arena, v: &Zval) -> i64 {
@@ -777,6 +805,11 @@ fn resolve_callee(
     // the compiled call stores each argument at its parameter slot, so the
     // site has to pass exactly one value per parameter
     if f.params.len() > MAX_ARGS || mask != (1u64 << f.params.len()) - 1 {
+        return Some(JitDesc::EMPTY);
+    }
+    // a declared parameter type the argument tag does not satisfy would be
+    // coerced by the frame path, so this call stays in the interpreter
+    if !sig_ok(&f, sig) {
         return Some(JitDesc::EMPTY);
     }
     // the caller's tag analysis was built for this return tag; a variant that
@@ -1163,12 +1196,12 @@ fn eligible(func: &Func, oa: &OpArray) -> bool {
     !func.is_closure()
         && !func.returns_ref()
         && !func.is_variadic()
-        && func.ret_type.is_none()
         && func.params.len() <= MAX_ARGS
         && func.required as usize == func.params.len()
-        && func.params.iter().all(|p| {
-            p.ty.is_none() && !p.by_ref && !p.prefer_ref && !p.variadic && p.default.is_none()
-        })
+        && func
+            .params
+            .iter()
+            .all(|p| !p.by_ref && !p.prefer_ref && !p.variadic && p.default.is_none())
         && oa.auto_globals.is_empty()
         && oa.try_catch.is_empty()
         && !oa.is_generator
@@ -1226,11 +1259,22 @@ fn build(
     // the array each live foreach iterator walks (`FE_FETCH` only names the
     // cursor slot), and the loop bodies to check for writes to that array
     let mut iters: Vec<Option<(Src, usize)>> = vec![None; oa.num_slots as usize];
-    let mut loops: Vec<(usize, usize, Option<u32>, u32, usize)> = Vec::new();
+    let mut loops: Vec<(usize, usize, Option<u32>)> = Vec::new();
     for (i, op) in ops.iter().enumerate() {
         let target = || -> Option<u32> { ((op.jmp as usize) < n).then_some(op.jmp) };
         let inst = match op.code {
             Opcode::Nop | Opcode::Free => Inst::Nop,
+            // the analysis only accepts return tags the declared type already
+            // takes, so the check and any coercion cannot fire: the op is
+            // just the copy of the value into its result slot. The implicit
+            // null return verifies no value, and its `RETURN` tells the story.
+            Opcode::VerifyReturnType => match op.op1 {
+                Operand::Unused => Inst::Nop,
+                o => Inst::Copy {
+                    src: src(oa, o)?,
+                    dst: opt_slot(oa, op.result)?,
+                },
+            },
             Opcode::Recv => {
                 let arg = match op.op1 {
                     Operand::Const(c) => lit_long(oa, c)?,
@@ -2176,6 +2220,22 @@ fn analyze(func: &Func, oa: &OpArray, sig: u64, vm: &mut crate::vm::Vm) -> Optio
         callees[k].3 = r;
     }
     let (masks, ret) = result?;
+    // the compiled value must already be of the declared return type, and a
+    // reachable fall-off-the-end path would throw a TypeError in the
+    // interpreter rather than return null
+    if let Some(ty) = &func.ret_type {
+        let ok = match ret {
+            Some(t) => type_takes(ty, t),
+            _ => ty.allows_null() || ty.is_void(),
+        };
+        let falls_off = insts
+            .iter()
+            .enumerate()
+            .any(|(i, inst)| masks[i].is_some() && matches!(inst, Inst::Return { src: None }));
+        if !ok || (falls_off && !ty.allows_null() && !ty.is_void()) {
+            return None;
+        }
+    }
     Some(Compiled {
         insts,
         masks,
@@ -2197,6 +2257,9 @@ fn site_ret(vm: &mut crate::vm::Vm, site: &JitSite) -> u8 {
     let crate::func::FuncBody::User(oa) = &f.body else {
         return M_INT;
     };
+    // a declared parameter type is not checked here: this signature is only a
+    // guess made to learn the return tag, and `resolve_callee` checks the
+    // signature the site finally sends
     if f.params.len() > MAX_ARGS || *mask != (1u64 << f.params.len()) - 1 {
         return M_INT;
     }
