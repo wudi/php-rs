@@ -38,7 +38,7 @@ use cranelift::prelude::*;
 
 use crate::func::Func;
 use crate::opcode::{OpArray, Opcode, Operand};
-use crate::zval::Zval;
+use crate::zval::{ZStr, Zval};
 
 /// `OpArray::jit` sentinels. A code address is at least 4-byte aligned, so it
 /// never collides with either.
@@ -50,13 +50,14 @@ pub(crate) const INELIGIBLE: usize = 1;
 pub(crate) const MAX_ARGS: usize = 8;
 
 /// Result of a compiled call: an int in `out`, "run this call in the
-/// interpreter", "returned null", a bool (0/1) in `out`, or the bits of an
-/// `f64` in `out`.
+/// interpreter", "returned null", a bool (0/1) in `out`, the bits of an `f64`
+/// in `out`, or a `*const ZStr` in `out`.
 pub(crate) const ST_INT: u32 = 0;
 pub(crate) const ST_DEOPT: u32 = 1;
 pub(crate) const ST_NULL: u32 = 2;
 pub(crate) const ST_BOOL: u32 = 3;
 pub(crate) const ST_FLOAT: u32 = 4;
+pub(crate) const ST_STR: u32 = 5;
 
 /// Native recursion is capped well below the process stack; past the cap the
 /// call deoptimises and the interpreter applies its own limit.
@@ -80,6 +81,7 @@ const M_UNDEF: u8 = 1;
 const M_INT: u8 = 2;
 const M_BOOL: u8 = 4;
 const M_FLOAT: u8 = 8;
+const M_STR: u8 = 16;
 
 /// A compiled call target: its entry point and its own callee table. Tables
 /// are allocated when a body is compiled and filled by name on first call, so
@@ -100,7 +102,7 @@ impl JitDesc {
     };
 }
 
-/// `extern "C" fn(args, out, depth, vm, polls, callees) -> u32`
+/// `extern "C" fn(args, out, depth, vm, polls, callees, arena) -> u32`
 type JitFn = unsafe extern "C" fn(
     *const i64,
     *mut i64,
@@ -108,6 +110,7 @@ type JitFn = unsafe extern "C" fn(
     *const crate::vm::Vm,
     *mut u32,
     *const JitDesc,
+    *mut Arena,
 ) -> u32;
 
 /// The interpreter's post-opcode safepoint, polled from compiled loop back
@@ -119,6 +122,162 @@ type JitFn = unsafe extern "C" fn(
 unsafe extern "C" fn safepoint(vm: *const crate::vm::Vm) -> i32 {
     let vm = unsafe { &*vm };
     (crate::builtins::pcntl::interrupt_queued() | (vm.timer.armed() && vm.timer.expired())) as i32
+}
+
+/// The strings one compiled invocation allocates. The native code moves raw
+/// pointers between its slots, so nothing owns them individually: the caller
+/// of [`invoke`] drops the arena after the call, which frees every string
+/// exactly once - on return, and equally on a deopt, whose replay in the
+/// interpreter must not see any lasting effect of the abandoned native run.
+#[derive(Default)]
+pub(crate) struct Arena {
+    strings: Vec<Box<ZStr>>,
+}
+
+impl Arena {
+    fn alloc(&mut self, s: ZStr) -> *const ZStr {
+        let b = Box::new(s);
+        // the box's contents do not move when the vector reallocates
+        let p = &*b as *const ZStr;
+        self.strings.push(b);
+        p
+    }
+}
+
+thread_local! {
+    /// The string literals compiled bodies read. Holding a second reference
+    /// keeps their refcount above one, so `make_mut` never appends to a
+    /// literal in place - it is shared by every invocation of that code.
+    static LITERALS: std::cell::RefCell<Vec<ZStr>> = const {
+        std::cell::RefCell::new(Vec::new())
+    };
+}
+
+/// A separate copy of a string value, for a second slot: what Zend's zval
+/// copy does (a refcount bump), so a later append separates instead of
+/// writing through the first slot.
+unsafe extern "C" fn rt_copy(arena: *mut Arena, p: *const ZStr) -> *const ZStr {
+    let s = unsafe { &*p }.clone();
+    unsafe { &mut *arena }.alloc(s)
+}
+
+/// `$slot .= rhs`: append in place when this slot owns the only reference,
+/// exactly like the interpreter's `compound_assign_slot` fast path. A shared
+/// value (a literal, or one another slot holds) is copied first. Null
+/// deoptimises for the same reason as [`rt_concat`].
+unsafe extern "C" fn rt_append(
+    vm: *mut crate::vm::Vm,
+    arena: *mut Arena,
+    p: *const ZStr,
+    b: i64,
+    tb: i32,
+) -> *const ZStr {
+    let vm = unsafe { &mut *vm };
+    if tb as u8 == M_FLOAT && f64::from_bits(b as u64).is_nan() {
+        return std::ptr::null();
+    }
+    let Some(y) = (unsafe { zval_word(b, tb) }) else {
+        return std::ptr::null();
+    };
+    let Some(y) = vm.to_zstr(&y) else {
+        return std::ptr::null();
+    };
+    let z = unsafe { &mut *(p as *mut ZStr) };
+    if z.rc_count() > 1 {
+        let mut v = Vec::with_capacity(z.len() + y.len());
+        v.extend_from_slice(z);
+        v.extend_from_slice(&y);
+        let s = if z.is_valid_utf8() && y.is_valid_utf8() {
+            ZStr::new_valid_utf8(v)
+        } else {
+            ZStr::new(v)
+        };
+        return unsafe { &mut *arena }.alloc(s);
+    }
+    z.make_mut().extend_from_slice(&y);
+    p
+}
+
+/// The scalar a slot word holds, for a runtime helper. `None` is a tag a slot
+/// never carries at a helper call.
+unsafe fn zval_word(word: i64, tag: i32) -> Option<Zval> {
+    Some(match tag as u8 {
+        M_INT => Zval::Long(word),
+        M_BOOL => Zval::Bool(word != 0),
+        M_FLOAT => Zval::Double(f64::from_bits(word as u64)),
+        M_STR => Zval::Str(unsafe { (*(word as *const ZStr)).clone() }),
+        _ => return None,
+    })
+}
+
+/// `.`: convert both operands the way `zval_get_string` does and join them.
+/// Null deoptimises, so a warning (a NaN conversion) stays with the
+/// interpreter that replays the call.
+unsafe extern "C" fn rt_concat(
+    vm: *mut crate::vm::Vm,
+    arena: *mut Arena,
+    a: i64,
+    ta: i32,
+    b: i64,
+    tb: i32,
+) -> *const ZStr {
+    let vm = unsafe { &mut *vm };
+    let arena = unsafe { &mut *arena };
+    if (ta as u8 == M_FLOAT && f64::from_bits(a as u64).is_nan())
+        || (tb as u8 == M_FLOAT && f64::from_bits(b as u64).is_nan())
+    {
+        return std::ptr::null();
+    }
+    let (Some(x), Some(y)) = (unsafe { zval_word(a, ta) }, unsafe { zval_word(b, tb) }) else {
+        return std::ptr::null();
+    };
+    let (Some(x), Some(y)) = (vm.to_zstr(&x), vm.to_zstr(&y)) else {
+        return std::ptr::null();
+    };
+    let mut v = Vec::with_capacity(x.len() + y.len());
+    v.extend_from_slice(&x);
+    v.extend_from_slice(&y);
+    // ZSTR_COPY_CONCAT_PROPERTIES_BOTH
+    let s = if x.is_valid_utf8() && y.is_valid_utf8() {
+        ZStr::new_valid_utf8(v)
+    } else {
+        ZStr::new(v)
+    };
+    arena.alloc(s)
+}
+
+/// `zend_compare` on two scalars, as `<=>`.
+unsafe extern "C" fn rt_compare(vm: *mut crate::vm::Vm, a: i64, ta: i32, b: i64, tb: i32) -> i32 {
+    let vm = unsafe { &mut *vm };
+    let (Some(x), Some(y)) = (unsafe { zval_word(a, ta) }, unsafe { zval_word(b, tb) }) else {
+        return 0;
+    };
+    vm.compare(&x, &y)
+}
+
+/// `===` on two strings: `zend_string_equal_content`.
+unsafe extern "C" fn rt_str_ident(a: *const ZStr, b: *const ZStr) -> i32 {
+    let (a, b) = unsafe { (&*a, &*b) };
+    (ZStr::ptr_eq(a, b) || a.as_bytes() == b.as_bytes()) as i32
+}
+
+/// `zend_is_true` on a string: empty and `"0"` are false.
+unsafe extern "C" fn rt_str_truthy(a: *const ZStr) -> i32 {
+    let a = unsafe { &*a };
+    (!a.is_empty() && !(a.len() == 1 && a.as_bytes()[0] == b'0')) as i32
+}
+
+/// The runtime helpers a lowered body may call, with the values they need.
+#[derive(Clone, Copy)]
+struct Rt {
+    concat: cranelift::codegen::ir::FuncRef,
+    compare: cranelift::codegen::ir::FuncRef,
+    ident: cranelift::codegen::ir::FuncRef,
+    truthy: cranelift::codegen::ir::FuncRef,
+    append: cranelift::codegen::ir::FuncRef,
+    copy: cranelift::codegen::ir::FuncRef,
+    vm: Value,
+    arena: Value,
 }
 
 thread_local! {
@@ -235,10 +394,11 @@ pub(crate) unsafe fn invoke(
     out: &mut i64,
     vm: *const crate::vm::Vm,
     table: *const JitDesc,
+    arena: &mut Arena,
 ) -> u32 {
     let f: JitFn = unsafe { std::mem::transmute(entry) };
     let mut polls = crate::timer::POLL_INTERVAL;
-    unsafe { f(args, out as *mut i64, 0, vm, &mut polls, table) }
+    unsafe { f(args, out as *mut i64, 0, vm, &mut polls, table, arena) }
 }
 
 /// One operand of a compiled op: a literal int/bool or a slot.
@@ -382,6 +542,13 @@ fn src(oa: &OpArray, o: Operand) -> Option<Src> {
             Zval::Long(v) => Some(Src::Const(*v, M_INT)),
             Zval::Bool(b) => Some(Src::Const(*b as i64, M_BOOL)),
             Zval::Double(f) => Some(Src::Const(f.to_bits() as i64, M_FLOAT)),
+            // the code outlives every op array (the module never frees it), so
+            // a literal's pointer is as permanent as the code that reads it;
+            // the pinned copy keeps its refcount above one as well
+            Zval::Str(s) => {
+                LITERALS.with(|l| l.borrow_mut().push(s.clone()));
+                Some(Src::Const(Box::into_raw(Box::new(s.clone())) as i64, M_STR))
+            }
             _ => None,
         },
         Operand::Cv(_) | Operand::Tmp(_) => Some(Src::Slot(slot(oa, o)?)),
@@ -401,6 +568,7 @@ const ASSIGN_OPS: &[Opcode] = &[
     Opcode::BwOr,
     Opcode::BwAnd,
     Opcode::BwXor,
+    Opcode::Concat,
 ];
 
 /// Cheap checks done before the body scan.
@@ -534,7 +702,8 @@ fn build(func: &Func, oa: &OpArray) -> Option<(Vec<Inst>, Vec<(Box<[u8]>, u64)>)
             | Opcode::IsSmallerOrEqual
             | Opcode::Spaceship
             | Opcode::Case
-            | Opcode::CaseStrict => Inst::Bin {
+            | Opcode::CaseStrict
+            | Opcode::Concat => Inst::Bin {
                 op: op.code,
                 a: src(oa, op.op1)?,
                 b: src(oa, op.op2)?,
@@ -690,6 +859,7 @@ fn tag_single(m: &[u8], s: Src) -> Option<u8> {
         M_INT => Some(M_INT),
         M_BOOL => Some(M_BOOL),
         M_FLOAT => Some(M_FLOAT),
+        M_STR => Some(M_STR),
         _ => None,
     }
 }
@@ -709,6 +879,8 @@ fn bin_tag(op: Opcode, ta: u8, tb: u8) -> u8 {
         | Opcode::CaseStrict
         | Opcode::BoolXor => M_BOOL,
         Opcode::Spaceship => M_INT,
+        // `.` stringifies whatever it is given
+        Opcode::Concat => M_STR,
         _ if ta == M_FLOAT || tb == M_FLOAT => M_FLOAT,
         _ => M_INT,
     }
@@ -883,27 +1055,35 @@ fn run(
             }
             // these cast a float operand to an int (or are not implemented
             // for floats at all), which is outside the subset
-            Inst::Bin { op, a, b, .. }
-                if matches!(
-                    op,
+            Inst::Bin { op, a, b, .. } => {
+                let (ta, tb) = (tag_of(m, a), tag_of(m, b));
+                let unsupported = match op {
                     Opcode::Mod
-                        | Opcode::Sl
-                        | Opcode::Sr
-                        | Opcode::BwOr
-                        | Opcode::BwAnd
-                        | Opcode::BwXor
-                ) && (tag_of(m, a) == M_FLOAT || tag_of(m, b) == M_FLOAT) =>
-            {
-                return None;
+                    | Opcode::Sl
+                    | Opcode::Sr
+                    | Opcode::BwOr
+                    | Opcode::BwAnd
+                    | Opcode::BwXor => [ta, tb].contains(&M_FLOAT) || [ta, tb].contains(&M_STR),
+                    // PHP's numeric-string arithmetic is not lowered
+                    Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div => {
+                        [ta, tb].contains(&M_STR)
+                    }
+                    _ => false,
+                };
+                if unsupported {
+                    return None;
+                }
             }
             Inst::Un {
                 op: Opcode::BwNot,
                 a,
                 ..
-            } if tag_of(m, a) == M_FLOAT => return None,
+            } if tag_of(m, a) == M_FLOAT || tag_of(m, a) == M_STR => return None,
+            // `++` on a string is the alphanumeric increment
+            Inst::Inc { slot, .. } if m[slot as usize] == M_STR => return None,
             Inst::Cast {
                 to_bool: false, a, ..
-            } if tag_of(m, a) == M_FLOAT => return None,
+            } if tag_of(m, a) == M_FLOAT || tag_of(m, a) == M_STR => return None,
             // compiled parameters are seeded as ints, so a bool or float
             // argument would come back tagged int from a body returning it
             Inst::Send { src, .. } => {
@@ -939,14 +1119,14 @@ fn analyze(func: &Func, oa: &OpArray) -> Option<Compiled> {
         .iter()
         .any(|i| matches!(i, Inst::Call { callee: None, .. }));
     let (masks, ret) = if self_calls {
-        [M_INT, M_BOOL, M_FLOAT]
-            .iter()
-            .find_map(|&tag| match run(&insts, &succs, &init, tag) {
+        [M_INT, M_BOOL, M_FLOAT, M_STR].iter().find_map(|&tag| {
+            match run(&insts, &succs, &init, tag) {
                 // a body that can fall off the end returns null on that path
                 // and deopts, so the tag of a self-call result is free there
                 Some((m, r)) if r.is_none() || r == Some(tag) => Some((m, r)),
                 _ => None,
-            })?
+            }
+        })?
     } else {
         run(&insts, &succs, &init, M_INT)?
     };
@@ -969,6 +1149,12 @@ fn make_module() -> Option<JITModule> {
         .ok()?;
     let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
     builder.symbol("php_jit_safepoint", safepoint as *const u8);
+    builder.symbol("php_jit_concat", rt_concat as *const u8);
+    builder.symbol("php_jit_compare", rt_compare as *const u8);
+    builder.symbol("php_jit_ident", rt_str_ident as *const u8);
+    builder.symbol("php_jit_truthy", rt_str_truthy as *const u8);
+    builder.symbol("php_jit_append", rt_append as *const u8);
+    builder.symbol("php_jit_copy", rt_copy as *const u8);
     Some(JITModule::new(builder))
 }
 
@@ -1016,6 +1202,8 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
     sig.params.push(AbiParam::new(ptr_ty));
     sig.params.push(AbiParam::new(ptr_ty));
     sig.params.push(AbiParam::new(ptr_ty));
+    // the arena the call's strings are allocated in
+    sig.params.push(AbiParam::new(ptr_ty));
     sig.returns.push(AbiParam::new(types::I32));
     ctx.func.signature = sig.clone();
     // the callee-table entries have the compiled ABI too
@@ -1038,6 +1226,65 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
     let sfid = module
         .declare_function("php_jit_safepoint", Linkage::Import, &ssig)
         .ok()?;
+    // php_jit_concat(vm, arena, a, ta, b, tb) -> *const ZStr
+    let mut ksig = module.make_signature();
+    for t in [
+        ptr_ty,
+        ptr_ty,
+        types::I64,
+        types::I32,
+        types::I64,
+        types::I32,
+    ] {
+        ksig.params.push(AbiParam::new(t));
+    }
+    ksig.returns.push(AbiParam::new(ptr_ty));
+    let kfid = module
+        .declare_function("php_jit_concat", Linkage::Import, &ksig)
+        .ok()?;
+    // php_jit_compare(vm, a, ta, b, tb) -> i32
+    let mut msig = module.make_signature();
+    for t in [ptr_ty, types::I64, types::I32, types::I64, types::I32] {
+        msig.params.push(AbiParam::new(t));
+    }
+    msig.returns.push(AbiParam::new(types::I32));
+    let mfid = module
+        .declare_function("php_jit_compare", Linkage::Import, &msig)
+        .ok()?;
+    // php_jit_ident(a, b) -> i32
+    let mut isig = module.make_signature();
+    for t in [ptr_ty, ptr_ty] {
+        isig.params.push(AbiParam::new(t));
+    }
+    isig.returns.push(AbiParam::new(types::I32));
+    let ifid = module
+        .declare_function("php_jit_ident", Linkage::Import, &isig)
+        .ok()?;
+    // php_jit_truthy(a) -> i32
+    let mut tsig = module.make_signature();
+    tsig.params.push(AbiParam::new(ptr_ty));
+    tsig.returns.push(AbiParam::new(types::I32));
+    let tfid = module
+        .declare_function("php_jit_truthy", Linkage::Import, &tsig)
+        .ok()?;
+    // php_jit_append(vm, arena, slot, b, tb) -> *const ZStr
+    let mut asig = module.make_signature();
+    for t in [ptr_ty, ptr_ty, ptr_ty, types::I64, types::I32] {
+        asig.params.push(AbiParam::new(t));
+    }
+    asig.returns.push(AbiParam::new(ptr_ty));
+    let afid = module
+        .declare_function("php_jit_append", Linkage::Import, &asig)
+        .ok()?;
+    // php_jit_copy(arena, a) -> *const ZStr
+    let mut osig = module.make_signature();
+    for t in [ptr_ty, ptr_ty] {
+        osig.params.push(AbiParam::new(t));
+    }
+    osig.returns.push(AbiParam::new(ptr_ty));
+    let ofid = module
+        .declare_function("php_jit_copy", Linkage::Import, &osig)
+        .ok()?;
     ctx.func.name = UserFuncName::user(0, fid.as_u32());
 
     {
@@ -1048,8 +1295,8 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
         bcx.switch_to_block(entry);
         bcx.append_block_params_for_function_params(entry);
         let params = bcx.block_params(entry).to_vec();
-        let (args_ptr, out_ptr, depth, vm_ptr, counter, callees) = (
-            params[0], params[1], params[2], params[3], params[4], params[5],
+        let (args_ptr, out_ptr, depth, vm_ptr, counter, callees, arena) = (
+            params[0], params[1], params[2], params[3], params[4], params[5], params[6],
         );
 
         let vars: Vec<Variable> = (0..c.nslots).map(|_| bcx.declare_var(types::I64)).collect();
@@ -1070,6 +1317,16 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
         let args_base = bcx.ins().stack_addr(ptr_ty, args_slot, 0);
         let self_ref = module.declare_func_in_func(fid, &mut bcx.func);
         let safep = module.declare_func_in_func(sfid, &mut bcx.func);
+        let rt = Rt {
+            concat: module.declare_func_in_func(kfid, &mut bcx.func),
+            compare: module.declare_func_in_func(mfid, &mut bcx.func),
+            ident: module.declare_func_in_func(ifid, &mut bcx.func),
+            truthy: module.declare_func_in_func(tfid, &mut bcx.func),
+            append: module.declare_func_in_func(afid, &mut bcx.func),
+            copy: module.declare_func_in_func(ofid, &mut bcx.func),
+            vm: vm_ptr,
+            arena,
+        };
         let flags = MemFlagsData::new();
         let poll = bcx.declare_var(types::I64);
         let interval = bcx
@@ -1138,31 +1395,61 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                 Inst::Copy { src, dst } => {
                     if let Some(d) = dst {
                         let v = read(&mut bcx, src);
+                        let v = if tag_at(i, src) == M_STR {
+                            str_copy(&mut bcx, &rt, v)
+                        } else {
+                            v
+                        };
                         bcx.def_var(vars[d as usize], v);
                     }
                 }
                 Inst::Assign { src, dst, res } => {
                     let v = read(&mut bcx, src);
-                    bcx.def_var(vars[dst as usize], v);
+                    // two slots must not share one string: the first append to
+                    // either would be seen by both
+                    let w = if tag_at(i, src) == M_STR {
+                        str_copy(&mut bcx, &rt, v)
+                    } else {
+                        v
+                    };
+                    bcx.def_var(vars[dst as usize], w);
                     if let Some(r) = res {
-                        bcx.def_var(vars[r as usize], v);
+                        let x = if tag_at(i, src) == M_STR && r != dst {
+                            str_copy(&mut bcx, &rt, w)
+                        } else {
+                            w
+                        };
+                        bcx.def_var(vars[r as usize], x);
                     }
                 }
                 Inst::AssignOp { op, lhs, rhs, res } => {
                     let a = bcx.use_var(vars[lhs as usize]);
                     let z = read(&mut bcx, rhs);
                     let (ta, tb) = (mask_at(i, lhs), tag_at(i, rhs));
-                    let v = binop(&mut bcx, deopt, op, a, z, ta, tb);
-                    bcx.def_var(vars[lhs as usize], v);
-                    if let Some(r) = res {
-                        bcx.def_var(vars[r as usize], v);
+                    if op == Opcode::Concat && ta == M_STR {
+                        let v = str_append(&mut bcx, &rt, deopt, a, z, tb);
+                        bcx.def_var(vars[lhs as usize], v);
+                        if let Some(r) = res {
+                            let w = if r != lhs {
+                                str_copy(&mut bcx, &rt, v)
+                            } else {
+                                v
+                            };
+                            bcx.def_var(vars[r as usize], w);
+                        }
+                    } else {
+                        let v = binop(&mut bcx, deopt, &rt, op, a, z, ta, tb);
+                        bcx.def_var(vars[lhs as usize], v);
+                        if let Some(r) = res {
+                            bcx.def_var(vars[r as usize], v);
+                        }
                     }
                 }
                 Inst::Bin { op, a, b, dst } => {
                     let x = read(&mut bcx, a);
                     let z = read(&mut bcx, b);
                     let (ta, tb) = (tag_at(i, a), tag_at(i, b));
-                    let v = binop(&mut bcx, deopt, op, x, z, ta, tb);
+                    let v = binop(&mut bcx, deopt, &rt, op, x, z, ta, tb);
                     if let Some(d) = dst {
                         bcx.def_var(vars[d as usize], v);
                     }
@@ -1172,7 +1459,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     let v = if op == Opcode::BwNot {
                         bcx.ins().bnot(x)
                     } else {
-                        let t = truthy(&mut bcx, deopt, x, tag_at(i, a));
+                        let t = truthy(&mut bcx, deopt, &rt, x, tag_at(i, a));
                         if op == Opcode::BoolNot {
                             let one = bcx.ins().iconst(types::I64, 1);
                             bcx.ins().bxor(t, one)
@@ -1228,7 +1515,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                 Inst::Cast { to_bool, a, dst } => {
                     let x = read(&mut bcx, a);
                     let v = if to_bool {
-                        truthy(&mut bcx, deopt, x, tag_at(i, a))
+                        truthy(&mut bcx, deopt, &rt, x, tag_at(i, a))
                     } else {
                         x
                     };
@@ -1243,7 +1530,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                 }
                 Inst::JmpIf { nz, a, target } => {
                     let v = read(&mut bcx, a);
-                    let v = truthy(&mut bcx, deopt, v, tag_at(i, a));
+                    let v = truthy(&mut bcx, deopt, &rt, v, tag_at(i, a));
                     let cc = if nz { IntCC::NotEqual } else { IntCC::Equal };
                     let t = bcx.ins().icmp_imm_s(cc, v, 0);
                     let taken = block_at(&mut blocks, &mut bcx, target as usize);
@@ -1257,7 +1544,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                 }
                 Inst::JmpEx { nz, a, target, res } => {
                     let v = read(&mut bcx, a);
-                    let v = truthy(&mut bcx, deopt, v, tag_at(i, a));
+                    let v = truthy(&mut bcx, deopt, &rt, v, tag_at(i, a));
                     if let Some(r) = res {
                         bcx.def_var(vars[r as usize], v);
                     }
@@ -1274,7 +1561,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                 }
                 Inst::JmpSet { a, target, res } => {
                     let v = read(&mut bcx, a);
-                    let c = truthy(&mut bcx, deopt, v, tag_at(i, a));
+                    let c = truthy(&mut bcx, deopt, &rt, v, tag_at(i, a));
                     let t = bcx.ins().icmp_imm_s(IntCC::NotEqual, c, 0);
                     let then_block = bcx.create_block();
                     let fall = if next < n {
@@ -1285,7 +1572,12 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     bcx.ins().brif(t, then_block, &[], fall, &[]);
                     bcx.switch_to_block(then_block);
                     if let Some(r) = res {
-                        bcx.def_var(vars[r as usize], v);
+                        let w = if tag_at(i, a) == M_STR {
+                            str_copy(&mut bcx, &rt, v)
+                        } else {
+                            v
+                        };
+                        bcx.def_var(vars[r as usize], w);
                     }
                     let to = block_at(&mut blocks, &mut bcx, target as usize);
                     bcx.ins().jump(to, &[]);
@@ -1295,7 +1587,12 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     // the operand is never null in the compiled subset
                     let v = read(&mut bcx, a);
                     if let Some(r) = res {
-                        bcx.def_var(vars[r as usize], v);
+                        let w = if tag_at(i, a) == M_STR {
+                            str_copy(&mut bcx, &rt, v)
+                        } else {
+                            v
+                        };
+                        bcx.def_var(vars[r as usize], w);
                     }
                     let to = block_at(&mut blocks, &mut bcx, target as usize);
                     bcx.ins().jump(to, &[]);
@@ -1312,6 +1609,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                             let status = match tag {
                                 M_BOOL => ST_BOOL,
                                 M_FLOAT => ST_FLOAT,
+                                M_STR => ST_STR,
                                 _ => ST_INT,
                             };
                             (status, Some(s))
@@ -1337,9 +1635,10 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     let o = bcx.ins().stack_addr(ptr_ty, out_slot, 0);
                     let deeper = bcx.ins().iadd_imm_s(depth, 1);
                     let call = match callee {
-                        None => bcx
-                            .ins()
-                            .call(self_ref, &[args_base, o, deeper, vm_ptr, counter, callees]),
+                        None => bcx.ins().call(
+                            self_ref,
+                            &[args_base, o, deeper, vm_ptr, counter, callees, arena],
+                        ),
                         Some(k) => {
                             // a table entry is 16 bytes: entry, then the
                             // callee's own table
@@ -1358,7 +1657,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                             bcx.ins().call_indirect(
                                 call_sig,
                                 target,
-                                &[args_base, o, deeper, vm_ptr, counter, table],
+                                &[args_base, o, deeper, vm_ptr, counter, table, arena],
                             )
                         }
                     };
@@ -1476,7 +1775,12 @@ fn from_f64(bcx: &mut FunctionBuilder, v: Value) -> Value {
 
 /// The operand's truthiness as a 0/1 word. Casting a NaN to bool warns in
 /// PHP, which native code cannot do, so it deoptimises instead.
-fn truthy(bcx: &mut FunctionBuilder, deopt: Block, v: Value, tag: u8) -> Value {
+fn truthy(bcx: &mut FunctionBuilder, deopt: Block, rt: &Rt, v: Value, tag: u8) -> Value {
+    if tag == M_STR {
+        let call = bcx.ins().call(rt.truthy, &[v]);
+        let t = bcx.inst_results(call)[0];
+        return bcx.ins().uextend(types::I64, t);
+    }
     if tag == M_FLOAT {
         let f = to_f64(bcx, v, M_FLOAT);
         let nan = bcx.ins().fcmp(FloatCC::Unordered, f, f);
@@ -1497,6 +1801,7 @@ fn truthy(bcx: &mut FunctionBuilder, deopt: Block, v: Value, tag: u8) -> Value {
 fn as_bools(
     bcx: &mut FunctionBuilder,
     deopt: Block,
+    rt: &Rt,
     a: Value,
     b: Value,
     ta: u8,
@@ -1505,7 +1810,40 @@ fn as_bools(
     if ta != M_BOOL && tb != M_BOOL {
         return (a, b);
     }
-    (truthy(bcx, deopt, a, ta), truthy(bcx, deopt, b, tb))
+    (truthy(bcx, deopt, rt, a, ta), truthy(bcx, deopt, rt, b, tb))
+}
+
+/// Give a second slot its own reference to a string.
+fn str_copy(bcx: &mut FunctionBuilder, rt: &Rt, v: Value) -> Value {
+    let call = bcx.ins().call(rt.copy, &[rt.arena, v]);
+    bcx.inst_results(call)[0]
+}
+
+/// `slot .= rhs`, appending in place when this slot owns the only reference.
+fn str_append(
+    bcx: &mut FunctionBuilder,
+    rt: &Rt,
+    deopt: Block,
+    p: Value,
+    b: Value,
+    tb: u8,
+) -> Value {
+    let t = bcx.ins().iconst(types::I32, tb as i64);
+    let call = bcx.ins().call(rt.append, &[rt.vm, rt.arena, p, b, t]);
+    let v = bcx.inst_results(call)[0];
+    let fail = bcx.ins().icmp_imm_s(IntCC::Equal, v, 0);
+    let ok = bcx.create_block();
+    bcx.ins().brif(fail, deopt, &[], ok, &[]);
+    bcx.switch_to_block(ok);
+    v
+}
+
+/// `zend_compare` on two scalar words, as the interpreter would.
+fn cmp_scalars(bcx: &mut FunctionBuilder, rt: &Rt, a: Value, ta: u8, b: Value, tb: u8) -> Value {
+    let x = bcx.ins().iconst(types::I32, ta as i64);
+    let y = bcx.ins().iconst(types::I32, tb as i64);
+    let call = bcx.ins().call(rt.compare, &[rt.vm, a, x, b, y]);
+    bcx.inst_results(call)[0]
 }
 
 /// Emit `res`, continuing in a new block, and deoptimise when `of` is set.
@@ -1522,6 +1860,7 @@ fn checked(bcx: &mut FunctionBuilder, deopt: Block, res: Value, of: Value) -> Va
 fn binop(
     bcx: &mut FunctionBuilder,
     deopt: Block,
+    rt: &Rt,
     op: Opcode,
     a: Value,
     b: Value,
@@ -1623,20 +1962,41 @@ fn binop(
             Opcode::BwAnd => bcx.ins().band(a, b),
             _ => bcx.ins().bxor(a, b),
         },
+        Opcode::Concat => {
+            let x = bcx.ins().iconst(types::I32, ta as i64);
+            let y = bcx.ins().iconst(types::I32, tb as i64);
+            let call = bcx.ins().call(rt.concat, &[rt.vm, rt.arena, a, x, b, y]);
+            let s = bcx.inst_results(call)[0];
+            // a null answer means "replay this in the interpreter", so that
+            // any conversion warning is the interpreter's to print
+            let fail = bcx.ins().icmp_imm_s(IntCC::Equal, s, 0);
+            let ok = bcx.create_block();
+            bcx.ins().brif(fail, deopt, &[], ok, &[]);
+            bcx.switch_to_block(ok);
+            s
+        }
         Opcode::BoolXor => {
-            let x = truthy(bcx, deopt, a, ta);
-            let y = truthy(bcx, deopt, b, tb);
+            let x = truthy(bcx, deopt, rt, a, ta);
+            let y = truthy(bcx, deopt, rt, b, tb);
             bcx.ins().bxor(x, y)
         }
         Opcode::IsEqual | Opcode::IsNotEqual | Opcode::Case => {
             let t = if ta == M_BOOL || tb == M_BOOL {
-                let (a, b) = as_bools(bcx, deopt, a, b, ta, tb);
+                let (a, b) = as_bools(bcx, deopt, rt, a, b, ta, tb);
                 let cc = if op == Opcode::IsNotEqual {
                     IntCC::NotEqual
                 } else {
                     IntCC::Equal
                 };
                 bcx.ins().icmp(cc, a, b)
+            } else if ta == M_STR || tb == M_STR {
+                let c = cmp_scalars(bcx, rt, a, ta, b, tb);
+                let cc = if op == Opcode::IsNotEqual {
+                    IntCC::NotEqual
+                } else {
+                    IntCC::Equal
+                };
+                bcx.ins().icmp_imm_s(cc, c, 0)
             } else if ta == M_FLOAT || tb == M_FLOAT {
                 let x = to_f64(bcx, a, ta);
                 let y = to_f64(bcx, b, tb);
@@ -1660,8 +2020,19 @@ fn binop(
         Opcode::IsIdentical | Opcode::IsNotIdentical | Opcode::CaseStrict => {
             let eq = matches!(op, Opcode::IsIdentical | Opcode::CaseStrict);
             if ta != tb {
-                // an int, a bool and a float are never identical
+                // values of different types are never identical
                 bcx.ins().iconst(types::I64, !eq as i64)
+            } else if ta == M_STR {
+                // `zend_string_equal_content`, not the bytes-as-number compare
+                let call = bcx.ins().call(rt.ident, &[a, b]);
+                let t = bcx.inst_results(call)[0];
+                let t = bcx.ins().uextend(types::I64, t);
+                if eq {
+                    t
+                } else {
+                    let one = bcx.ins().iconst(types::I64, 1);
+                    bcx.ins().bxor(t, one)
+                }
             } else if ta == M_FLOAT {
                 // IEEE equality: -0.0 is 0.0, but a NaN is not itself
                 let x = to_f64(bcx, a, ta);
@@ -1681,13 +2052,22 @@ fn binop(
         }
         Opcode::IsSmaller | Opcode::IsSmallerOrEqual => {
             let t = if ta == M_BOOL || tb == M_BOOL {
-                let (a, b) = as_bools(bcx, deopt, a, b, ta, tb);
+                let (a, b) = as_bools(bcx, deopt, rt, a, b, ta, tb);
                 let cc = if op == Opcode::IsSmaller {
                     IntCC::SignedLessThan
                 } else {
                     IntCC::SignedLessThanOrEqual
                 };
                 bcx.ins().icmp(cc, a, b)
+            } else if ta == M_STR || tb == M_STR {
+                // the interpreter compares `compare(...) < 0`
+                let c = cmp_scalars(bcx, rt, a, ta, b, tb);
+                let cc = if op == Opcode::IsSmaller {
+                    IntCC::SignedLessThan
+                } else {
+                    IntCC::SignedLessThanOrEqual
+                };
+                bcx.ins().icmp_imm_s(cc, c, 0)
             } else if ta == M_FLOAT || tb == M_FLOAT {
                 let x = to_f64(bcx, a, ta);
                 let y = to_f64(bcx, b, tb);
@@ -1710,12 +2090,16 @@ fn binop(
         }
         Opcode::Spaceship => {
             if ta == M_BOOL || tb == M_BOOL {
-                let (a, b) = as_bools(bcx, deopt, a, b, ta, tb);
+                let (a, b) = as_bools(bcx, deopt, rt, a, b, ta, tb);
                 let lt = bcx.ins().icmp(IntCC::SignedLessThan, a, b);
                 let gt = bcx.ins().icmp(IntCC::SignedGreaterThan, a, b);
                 let lt = bcx.ins().uextend(types::I64, lt);
                 let gt = bcx.ins().uextend(types::I64, gt);
                 return bcx.ins().isub(gt, lt);
+            }
+            if ta == M_STR || tb == M_STR {
+                let c = cmp_scalars(bcx, rt, a, ta, b, tb);
+                return bcx.ins().sextend(types::I64, c);
             }
             if ta == M_FLOAT || tb == M_FLOAT {
                 // ZEND_THREEWAY_COMPARE: equal, else less, else 1 - so a NaN
