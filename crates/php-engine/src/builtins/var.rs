@@ -433,6 +433,11 @@ fn print_r_into(vm: &mut Vm, d: &mut Dumper, buf: &mut Vec<u8>, v: &Zval, indent
         }
         Zval::Str(s) => buf.extend_from_slice(s),
         Zval::Long(l) => buf.extend_from_slice(l.to_string().as_bytes()),
+        // Zend prints doubles straight into the buffer (smart_str_append_double
+        // with precision), skipping zval->string conversion, so NAN never warns.
+        Zval::Double(d) => {
+            buf.extend_from_slice(fmt::format_double_prec(*d, vm.precision).as_bytes())
+        }
         other => {
             let s = match vm.to_zstr(other) {
                 Some(s) => s,

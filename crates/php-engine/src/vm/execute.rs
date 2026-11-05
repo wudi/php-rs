@@ -1312,34 +1312,18 @@ impl Vm {
                 }
             }
             Exit => {
-                if !op.op1.is_unused() {
-                    let v = self.rd(fi, op.op1);
-                    match &v {
-                        Zval::Long(l) => self.exit_status = *l as i32,
-                        Zval::Str(s) => {
-                            let s = s.clone();
-                            self.echo_bytes(&s);
-                            // an output handler that throws aborts the exit
-                            // (`ZEND_FUNCTION(exit)` returns on EG(exception))
-                            if self.exception.is_some() {
-                                return;
-                            }
-                        }
-                        Zval::Bool(b) => self.exit_status = *b as i32,
-                        Zval::Double(d) => self.exit_status = *d as i64 as i32,
-                        Zval::Null => {
-                            self.deprecated("exit(): Passing null to parameter #1 ($status) of type string|int is deprecated");
-                        }
-                        other => {
-                            self.type_error(format!(
-                                "exit(): Argument #1 ($status) must be of type string|int, {} given",
-                                other.value_name()
-                            ));
-                            return;
-                        }
-                    }
+                // `exit`/`die` share ZEND_FUNCTION(exit)'s argument handling,
+                // including the fractional-float deprecation (ZPP's "l").
+                let mut args: Vec<Zval> = if op.op1.is_unused() {
+                    Vec::new()
+                } else {
+                    vec![self.rd(fi, op.op1)]
+                };
+                crate::builtins::errfuncs::exit_fn(self, &mut args);
+                // an output handler that throws aborts the exit
+                if self.exception.is_some() {
+                    return;
                 }
-                self.exiting = true;
             }
             BeginSilence => {
                 let old = self.error_reporting;
