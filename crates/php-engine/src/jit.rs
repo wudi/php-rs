@@ -1029,8 +1029,9 @@ enum Inst {
         slot: u32,
         res: Option<u32>,
     },
+    /// `CAST_*`: `kind` is the cast the op carries
     Cast {
-        to_bool: bool,
+        kind: u8,
         a: Src,
         dst: Option<u32>,
     },
@@ -1436,9 +1437,8 @@ fn build(
                 res: opt_slot(oa, op.result)?,
             },
             Opcode::Cast => Inst::Cast {
-                to_bool: match op.ext {
-                    1 => true,
-                    2 => false,
+                kind: match op.ext {
+                    1..=4 => op.ext as u8,
                     _ => return None,
                 },
                 a: src(oa, op.op1)?,
@@ -1766,9 +1766,14 @@ fn write_tags(inst: &Inst, m: &[u8], out: &mut [u8], call_tag: u8, site_rets: &[
                 out[r as usize] = t;
             }
         }
-        Inst::Cast { to_bool, dst, .. } => {
+        Inst::Cast { kind, dst, .. } => {
             if let Some(d) = dst {
-                out[d as usize] = if to_bool { M_BOOL } else { M_INT };
+                out[d as usize] = match kind {
+                    1 => M_BOOL,
+                    2 => M_INT,
+                    3 => M_FLOAT,
+                    _ => M_STR,
+                };
             }
         }
         // the rope ops always leave a string behind
@@ -2148,9 +2153,10 @@ fn run(
             } if tag_of(m, a) == M_FLOAT || tag_of(m, a) == M_STR => return None,
             // `++` on a string is the alphanumeric increment
             Inst::Inc { slot, .. } if m[slot as usize] == M_STR => return None,
-            Inst::Cast {
-                to_bool: false, a, ..
-            } if tag_of(m, a) == M_STR => return None,
+            // a numeric string's value needs the interpreter's parser
+            Inst::Cast { kind, a, .. } if matches!(kind, 2 | 3) && tag_of(m, a) == M_STR => {
+                return None;
+            }
             // an argument is passed at the tag the callee's signature names
             Inst::Send { src, .. } => {
                 if !matches!(tag_single(m, src), Some(M_INT | M_BOOL | M_FLOAT | M_STR)) {
@@ -2978,15 +2984,31 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                         }
                     }
                 }
-                Inst::Cast { to_bool, a, dst } => {
+                Inst::Cast { kind, a, dst } => {
                     let x = read(&mut bcx, a);
-                    let v = if to_bool {
-                        truthy(&mut bcx, deopt, &rt, x, tag_at(i, a))
-                    } else if tag_at(i, a) == M_FLOAT {
-                        let f = bcx.ins().bitcast(types::F64, flags, x);
-                        float_to_int(&mut bcx, deopt, &rt, ptr_ty, f)
-                    } else {
-                        x
+                    let t = tag_at(i, a);
+                    let v = match kind {
+                        1 => truthy(&mut bcx, deopt, &rt, x, t),
+                        2 if t == M_FLOAT => {
+                            let f = bcx.ins().bitcast(types::F64, flags, x);
+                            float_to_int(&mut bcx, deopt, &rt, ptr_ty, f)
+                        }
+                        3 if t == M_INT || t == M_BOOL => {
+                            let f = to_f64(&mut bcx, x, t);
+                            bcx.ins().bitcast(types::I64, flags, f)
+                        }
+                        4 if t == M_STR => x,
+                        4 => {
+                            let tg = bcx.ins().iconst(types::I32, t as i64);
+                            let call = bcx.ins().call(rt.rope, &[rt.vm, rt.arena, x, tg]);
+                            let p = bcx.inst_results(call)[0];
+                            let bad = bcx.ins().icmp_imm_s(IntCC::Equal, p, 0);
+                            let ok = bcx.create_block();
+                            bcx.ins().brif(bad, deopt, &[], ok, &[]);
+                            bcx.switch_to_block(ok);
+                            p
+                        }
+                        _ => x,
                     };
                     if let Some(d) = dst {
                         bcx.def_var(vars[d as usize], v);
