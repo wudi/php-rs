@@ -61,6 +61,7 @@ pub(crate) mod ffi {
     pub const CLIENT_FOUND_ROWS: c_ulong = 2;
     pub const CLIENT_LOCAL_FILES: c_ulong = 128;
     pub const CLIENT_IGNORE_SPACE: c_ulong = 256;
+    pub const CLIENT_SSL: c_ulong = 2048;
     pub const CLIENT_MULTI_STATEMENTS: c_ulong = 1 << 16;
     pub const CLIENT_MULTI_RESULTS: c_ulong = 1 << 17;
 

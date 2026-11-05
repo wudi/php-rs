@@ -198,6 +198,9 @@ pub struct Conn {
     /// the first result set of a `mysqli_multi_query()`, buffered so that
     /// `mysqli_more_results()` already sees the later sets
     pub pending_result: Cell<*mut ffi::MysqlRes>,
+    /// `mysqli_ssl_set()`'s CA file: mysqlnd loads it through a PHP stream at
+    /// connect time and warns when that fails (ext/openssl/xp_ssl.c)
+    pub ssl_ca: RefCell<Option<Vec<u8>>>,
 }
 
 impl Conn {
@@ -223,6 +226,7 @@ impl Conn {
             err: RefCell::new(ErrInfo::default()),
             stmt_seq: Cell::new(0),
             pending_result: Cell::new(std::ptr::null_mut()),
+            ssl_ca: RefCell::new(None),
         })
     }
 
@@ -1454,6 +1458,10 @@ fn result_prop(vm: &mut Vm, o: &ZObj, r: &ResState, name: &[u8], quiet: bool) ->
                 Some(Zval::arr(a))
             }
         }
+        // mysqlnd's unbuffered num_rows reports its row count only at EOF
+        b"num_rows" if r.unbuffered.get() && r.rows.borrow().is_none() => {
+            Some(long_or_str(if r.eof.get() { r.fetched.get() } else { 0 }))
+        }
         b"num_rows" => Some(long_or_str(r.num_rows.get())),
         b"type" => Some(Zval::Long(r.result_type.get())),
         _ => None,
@@ -1861,6 +1869,42 @@ fn parse_conn_args(vm: &mut Vm, args: &[Zval], off: usize, with_flags: bool) -> 
     }
 }
 
+/// `mysqli_common_connect`'s failure path: record `conn->error_info`, let the
+/// report mode fire, and free the handle the non-`real_connect` paths own.
+fn connect_failed(
+    vm: &mut Vm,
+    c: &Conn,
+    h: *mut ffi::Mysql,
+    code: i64,
+    msg: Vec<u8>,
+    is_real_connect: bool,
+) -> bool {
+    set_connect_error(
+        code,
+        if msg.is_empty() {
+            None
+        } else {
+            Some(msg.clone())
+        },
+    );
+    // mysqlnd reports a handshake failure with SQLSTATE "HY000"
+    report_error(vm, b"HY000", code, &msg);
+    // `mysqli_common_connect`: only the non-`real_connect` paths free the
+    // MYSQL (`mysqli_close(...DISCONNECTED)`); `real_connect` keeps it, so a
+    // second `real_connect` on the same link still finds it INITIALIZED
+    if !is_real_connect {
+        unsafe { ffi::mysql_close(h) };
+        c.handle.set(std::ptr::null_mut());
+        // a reconnect drops the link to INITIALIZED before it tries; a link
+        // that never had a resource (failed constructor) stays Unknown, so
+        // later calls report "already closed" (bug73462)
+        if c.status.get() > Status::Initialized {
+            c.status.set(Status::Initialized);
+        }
+    }
+    false
+}
+
 /// `mysqli_common_connect`'s real work: open the connection on `c`.
 /// Returns true on success; on failure the error is recorded for
 /// `mysqli_connect_error()` and `is_real_connect` decides whether a strict
@@ -2057,6 +2101,25 @@ fn do_connect(vm: &mut Vm, c: &Conn, a: &ConnArgs, is_real_connect: bool, in_cto
         )
     };
 
+    // mysqlnd loads the CA file through a PHP stream while setting up TLS; an
+    // unreadable one is a warning plus CR_CONNECTION_ERROR
+    if flags & ffi::CLIENT_SSL != 0 {
+        if let Some(ca) = c.ssl_ca.borrow().clone().filter(|p| !p.is_empty()) {
+            let path = String::from_utf8_lossy(&ca);
+            if std::fs::File::open(path.as_ref()).is_err() {
+                vm.warn(format!("failed loading cafile stream: `{path}'"));
+                return connect_failed(
+                    vm,
+                    c,
+                    h,
+                    2002,
+                    b"Cannot connect to MySQL using SSL".to_vec(),
+                    is_real_connect,
+                );
+            }
+        }
+    }
+
     let c_host = cstring(&host);
     let c_user = cstring(&user);
     let c_pass = cstring(&passwd);
@@ -2094,30 +2157,7 @@ fn do_connect(vm: &mut Vm, c: &Conn, a: &ConnArgs, is_real_connect: bool, in_cto
     if r.is_null() {
         let code = (unsafe { ffi::mysql_errno(h) }) as i64;
         let msg = cstr_bytes(unsafe { ffi::mysql_error(h) });
-        set_connect_error(
-            code,
-            if msg.is_empty() {
-                None
-            } else {
-                Some(msg.clone())
-            },
-        );
-        // mysqlnd reports a handshake failure with SQLSTATE "HY000"
-        report_error(vm, b"HY000", code, &msg);
-        // `mysqli_common_connect`: only the non-`real_connect` paths free the
-        // MYSQL (`mysqli_close(...DISCONNECTED)`); `real_connect` keeps it, so
-        // a second `real_connect` on the same link still finds it INITIALIZED
-        if !is_real_connect {
-            unsafe { ffi::mysql_close(h) };
-            c.handle.set(std::ptr::null_mut());
-            // a reconnect drops the link to INITIALIZED before it tries; a
-            // link that never had a resource (failed constructor) stays
-            // Unknown, so later calls report "already closed" (bug73462)
-            if c.status.get() > Status::Initialized {
-                c.status.set(Status::Initialized);
-            }
-        }
-        return false;
+        return connect_failed(vm, c, h, code, msg, is_real_connect);
     }
     c.handle.set(h);
     c.status.set(Status::Valid);
@@ -3364,6 +3404,7 @@ fn mysqli_ssl_set(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
     }
     let p = |o: &Option<CString>| o.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+    *c.ssl_ca.borrow_mut() = parts[2].as_ref().map(|s| s.as_bytes().to_vec());
     let h = c.h();
     if !h.is_null() {
         unsafe {
