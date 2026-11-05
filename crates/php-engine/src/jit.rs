@@ -248,14 +248,20 @@ unsafe extern "C" fn rt_arr_get(p: *const Rc<ZArray>, key: i64, out: *mut i64) -
 /// `FE_FETCH_R`: take the value at the cursor, advance it, and return `1`; `0`
 /// means the array is exhausted and `2` deoptimises (a non-int element or a
 /// string key, which the cursor slot cannot represent).
-unsafe extern "C" fn rt_arr_next(p: *const Rc<ZArray>, pos: *mut i64, out: *mut i64) -> i32 {
+unsafe extern "C" fn rt_arr_next(
+    p: *const Rc<ZArray>,
+    pos: *mut i64,
+    out: *mut i64,
+    out_key: *mut i64,
+) -> i32 {
     let a = unsafe { &*p };
     let i = a.valid_pos(unsafe { *pos } as usize);
     match a.entry_at(i) {
         None => 0,
-        Some((Key::Int(_), Zval::Long(v))) => {
+        Some((Key::Int(k), Zval::Long(v))) => {
             unsafe {
                 *out = *v;
+                *out_key = *k;
                 *pos = i as i64 + 1;
             }
             1
@@ -633,6 +639,7 @@ enum Inst {
     FeFetch {
         arr: Src,
         it: u32,
+        key: Option<u32>,
         val: u32,
         end: u32,
     },
@@ -892,11 +899,7 @@ fn build(func: &Func, oa: &OpArray) -> Option<(Vec<Inst>, Vec<(Box<[u8]>, u64)>)
                 iters[it as usize] = Some((arr, i));
                 Inst::FeReset { arr, it }
             }
-            // a keyed foreach would need a dynamic key tag
             Opcode::FeFetchR => {
-                if !op.result.is_unused() {
-                    return None;
-                }
                 let it = slot(oa, op.op1)?;
                 let (arr, start) = iters[it as usize]?;
                 let end = target()?;
@@ -904,6 +907,7 @@ fn build(func: &Func, oa: &OpArray) -> Option<(Vec<Inst>, Vec<(Box<[u8]>, u64)>)
                 Inst::FeFetch {
                     arr,
                     it,
+                    key: opt_slot(oa, op.result)?,
                     val: slot(oa, op.op2)?,
                     end,
                 }
@@ -1203,7 +1207,12 @@ fn write_tags(inst: &Inst, m: &[u8], out: &mut [u8], call_tag: u8) {
         Inst::ArrGet { dst, .. } => out[dst as usize] = M_INT,
         // the cursor is a position, the fetched value an int element
         Inst::FeReset { it, .. } => out[it as usize] = M_INT,
-        Inst::FeFetch { val, .. } => out[val as usize] = M_INT,
+        Inst::FeFetch { key, val, .. } => {
+            out[val as usize] = M_INT;
+            if let Some(k) = key {
+                out[k as usize] = M_INT;
+            }
+        }
         Inst::ArrSet { val, res, .. } => {
             if let Some(r) = res {
                 out[r as usize] = tag_of(m, val);
@@ -1680,9 +1689,14 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
     let gfid = module
         .declare_function("php_jit_arr_get", Linkage::Import, &gsig)
         .ok()?;
-    // php_jit_arr_next(a, pos, out) -> i32
+    // php_jit_arr_next(a, pos, out, key) -> i32
+    let mut jsig = module.make_signature();
+    for t in [ptr_ty, ptr_ty, ptr_ty, ptr_ty] {
+        jsig.params.push(AbiParam::new(t));
+    }
+    jsig.returns.push(AbiParam::new(types::I32));
     let qfid = module
-        .declare_function("php_jit_arr_next", Linkage::Import, &gsig)
+        .declare_function("php_jit_arr_next", Linkage::Import, &jsig)
         .ok()?;
     ctx.func.name = UserFuncName::user(0, fid.as_u32());
 
@@ -1876,21 +1890,26 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     bcx.def_var(vars[it as usize], z);
                 }
                 Inst::FeFetch {
-                    arr, it, val, end, ..
+                    arr,
+                    it,
+                    key,
+                    val,
+                    end,
                 } => {
                     let p = read(&mut bcx, arr);
                     // a cursor is a position in the array's bucket list
                     let st = bcx.create_sized_stack_slot(StackSlotData::new(
                         StackSlotKind::ExplicitSlot,
-                        16,
+                        24,
                         3,
                     ));
                     let pos = bcx.ins().stack_addr(ptr_ty, st, 0);
                     let out = bcx.ins().stack_addr(ptr_ty, st, 8);
+                    let out_key = bcx.ins().stack_addr(ptr_ty, st, 16);
                     let cur = bcx.use_var(vars[it as usize]);
                     let f = MemFlagsData::new();
                     bcx.ins().store(f, cur, pos, 0);
-                    let call = bcx.ins().call(rt.arr_next, &[p, pos, out]);
+                    let call = bcx.ins().call(rt.arr_next, &[p, pos, out, out_key]);
                     let status = bcx.inst_results(call)[0];
                     let more = bcx.ins().icmp_imm_s(IntCC::Equal, status, 1);
                     let cont = bcx.create_block();
@@ -1906,6 +1925,10 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     bcx.def_var(vars[it as usize], next_pos);
                     let v = bcx.ins().stack_load(ptr_ty, types::I64, st, 8);
                     bcx.def_var(vars[val as usize], v);
+                    if let Some(k) = key {
+                        let kv = bcx.ins().stack_load(ptr_ty, types::I64, st, 16);
+                        bcx.def_var(vars[k as usize], kv);
+                    }
                 }
                 Inst::Bin { op, a, b, dst } => {
                     let x = read(&mut bcx, a);
