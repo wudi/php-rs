@@ -794,7 +794,7 @@ fn compile(func: &Func, oa: &OpArray) -> Option<usize> {
         if engine.is_none() {
             *engine = make_module();
         }
-        lower(engine.as_mut()?, &c, oa)
+        lower(engine.as_mut()?, &c)
     })
 }
 
@@ -811,7 +811,7 @@ fn block_at(blocks: &mut [Option<Block>], bcx: &mut FunctionBuilder, i: usize) -
     }
 }
 
-fn lower(module: &mut JITModule, c: &Compiled, oa: &OpArray) -> Option<usize> {
+fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
     let n = c.insts.len();
     let ptr_ty = module.target_config().pointer_type();
     let mut ctx = module.make_context();
@@ -822,7 +822,14 @@ fn lower(module: &mut JITModule, c: &Compiled, oa: &OpArray) -> Option<usize> {
     sig.params.push(AbiParam::new(ptr_ty));
     sig.returns.push(AbiParam::new(types::I32));
     ctx.func.signature = sig.clone();
-    let sym = format!("php_jit_{:x}", oa as *const OpArray as usize);
+    // A fresh name per compile: an address-derived one collides when an op
+    // array is dropped (`eval`, re-includes) and a new one lands on its
+    // address, and `define_function` then refuses the second definition.
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let sym = format!(
+        "php_jit_{}",
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
     let fid = match module.declare_function(&sym, Linkage::Local, &sig) {
         Ok(v) => v,
         Err(_) => return None,
