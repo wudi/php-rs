@@ -130,3 +130,33 @@ function nan_if($x) {
     return 0;
 }
 var_dump(nan_if(10));
+
+// (int) truncates toward zero; abs keeps a float's floatness
+function trunc($x, $n) {
+    $t = 0;
+    for ($i = 0; $i < $n; $i++) { $t += (int)($x + $i * 0.5); }
+    return $t;
+}
+function trunc_neg($x) {
+    $t = 0;
+    for ($i = 0; $i < 3; $i++) { $t += (int)($x - $i); }
+    return $t;
+}
+function absf($x, $n) {
+    $t = 0.0;
+    for ($i = 0; $i < $n; $i++) { $t += abs($x - $i * 0.25); }
+    return $t;
+}
+function absi($x) { return abs($x); }
+var_dump(trunc(1.75, 5), trunc_neg(2.9), absf(-3.5, 6));
+var_dump(absi(-4.5), absi(-4), absi(4));
+
+// a float outside the int range makes PHP warn and its value is platform
+// defined: the cast deoptimises and the interpreter does both
+function wide($x) {
+    $t = 0;
+    for ($i = 0; $i < 2; $i++) { $t += (int)$x; }
+    return $t;
+}
+var_dump(wide(1.5));
+var_dump(wide(1e30));
