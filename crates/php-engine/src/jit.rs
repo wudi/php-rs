@@ -245,6 +245,25 @@ unsafe extern "C" fn rt_arr_get(p: *const Rc<ZArray>, key: i64, out: *mut i64) -
     }
 }
 
+/// `FE_FETCH_R`: take the value at the cursor, advance it, and return `1`; `0`
+/// means the array is exhausted and `2` deoptimises (a non-int element or a
+/// string key, which the cursor slot cannot represent).
+unsafe extern "C" fn rt_arr_next(p: *const Rc<ZArray>, pos: *mut i64, out: *mut i64) -> i32 {
+    let a = unsafe { &*p };
+    let i = a.valid_pos(unsafe { *pos } as usize);
+    match a.entry_at(i) {
+        None => 0,
+        Some((Key::Int(_), Zval::Long(v))) => {
+            unsafe {
+                *out = *v;
+                *pos = i as i64 + 1;
+            }
+            1
+        }
+        Some(_) => 2,
+    }
+}
+
 /// `$slot .= rhs`: append in place when this slot owns the only reference,
 /// exactly like the interpreter's `compound_assign_slot` fast path. A shared
 /// value (a literal, or one another slot holds) is copied first. Null
@@ -364,6 +383,7 @@ struct Rt {
     arr_copy: cranelift::codegen::ir::FuncRef,
     arr_set: cranelift::codegen::ir::FuncRef,
     arr_get: cranelift::codegen::ir::FuncRef,
+    arr_next: cranelift::codegen::ir::FuncRef,
     vm: Value,
     arena: Value,
 }
@@ -603,6 +623,19 @@ enum Inst {
         key: Src,
         dst: u32,
     },
+    /// `FE_RESET_R`: the cursor slot starts at the first position
+    FeReset {
+        arr: Src,
+        it: u32,
+    },
+    /// `FE_FETCH_R`: read the value at the cursor and advance, or jump to
+    /// `end` when the array is exhausted
+    FeFetch {
+        arr: Src,
+        it: u32,
+        val: u32,
+        end: u32,
+    },
     Send {
         argno: u32,
         src: Src,
@@ -782,6 +815,10 @@ fn build(func: &Func, oa: &OpArray) -> Option<(Vec<Inst>, Vec<(Box<[u8]>, u64)>)
     let mut open: Option<Option<u32>> = None;
     // an ASSIGN_DIM whose value operand has not been seen yet
     let mut pending_dim: Option<(u32, Option<Src>, Option<u32>)> = None;
+    // the array each live foreach iterator walks (`FE_FETCH` only names the
+    // cursor slot), and the loop bodies to check for writes to that array
+    let mut iters: Vec<Option<(Src, usize)>> = vec![None; oa.num_slots as usize];
+    let mut loops: Vec<(usize, usize, Option<u32>)> = Vec::new();
     for (i, op) in ops.iter().enumerate() {
         let target = || -> Option<u32> { ((op.jmp as usize) < n).then_some(op.jmp) };
         let inst = match op.code {
@@ -849,6 +886,29 @@ fn build(func: &Func, oa: &OpArray) -> Option<(Vec<Inst>, Vec<(Box<[u8]>, u64)>)
                     res,
                 }
             }
+            Opcode::FeResetR => {
+                let it = slot(oa, op.result)?;
+                let arr = src(oa, op.op1)?;
+                iters[it as usize] = Some((arr, i));
+                Inst::FeReset { arr, it }
+            }
+            // a keyed foreach would need a dynamic key tag
+            Opcode::FeFetchR => {
+                if !op.result.is_unused() {
+                    return None;
+                }
+                let it = slot(oa, op.op1)?;
+                let (arr, start) = iters[it as usize]?;
+                let end = target()?;
+                loops.push((start, end as usize, arr.slot()));
+                Inst::FeFetch {
+                    arr,
+                    it,
+                    val: slot(oa, op.op2)?,
+                    end,
+                }
+            }
+            Opcode::FeFree => Inst::Nop,
             Opcode::Add
             | Opcode::Sub
             | Opcode::Mul
@@ -970,6 +1030,17 @@ fn build(func: &Func, oa: &OpArray) -> Option<(Vec<Inst>, Vec<(Box<[u8]>, u64)>)
     if open.is_some() || pending_dim.is_some() {
         return None;
     }
+    // The interpreter's foreach iterates a snapshot; the compiled loop reads
+    // the array in place, so a body that writes the same variable would see
+    // its own changes.
+    for (start, end, arr) in loops {
+        let Some(s) = arr else { continue };
+        for inst in &insts[start..end.min(insts.len())] {
+            if write_slots(inst).contains(&s) {
+                return None;
+            }
+        }
+    }
     // a jump may not land inside a call's SEND..DO_FCALL
     for op in ops {
         if matches!(
@@ -996,7 +1067,8 @@ fn successors(inst: &Inst, i: usize, n: usize) -> Vec<usize> {
         Inst::JmpIf { target, .. }
         | Inst::JmpEx { target, .. }
         | Inst::JmpSet { target, .. }
-        | Inst::Coalesce { target, .. } => {
+        | Inst::Coalesce { target, .. }
+        | Inst::FeFetch { end: target, .. } => {
             v.push(target as usize);
             if i + 1 < n {
                 v.push(i + 1);
@@ -1129,6 +1201,9 @@ fn write_tags(inst: &Inst, m: &[u8], out: &mut [u8], call_tag: u8) {
         // an array stays an array; only an element read makes an int
         Inst::NewArr { dst, .. } => out[dst as usize] = M_ARR,
         Inst::ArrGet { dst, .. } => out[dst as usize] = M_INT,
+        // the cursor is a position, the fetched value an int element
+        Inst::FeReset { it, .. } => out[it as usize] = M_INT,
+        Inst::FeFetch { val, .. } => out[val as usize] = M_INT,
         Inst::ArrSet { val, res, .. } => {
             if let Some(r) = res {
                 out[r as usize] = tag_of(m, val);
@@ -1170,8 +1245,44 @@ fn reads(inst: &Inst) -> Vec<u32> {
             v.push(arr);
             v.extend(key.slot());
         }
+        Inst::FeReset { arr, .. } => v.extend(arr.slot()),
+        Inst::FeFetch { arr, it, .. } => {
+            v.extend(arr.slot());
+            v.push(it);
+        }
         Inst::Return { src: Some(s) } => v.extend(s.slot()),
         Inst::Send { src, .. } => v.extend(src.slot()),
+        _ => {}
+    }
+    v
+}
+
+/// The slots an op assigns.
+fn write_slots(inst: &Inst) -> Vec<u32> {
+    let mut v = Vec::new();
+    match *inst {
+        Inst::Recv { dst, .. }
+        | Inst::NewArr { dst, .. }
+        | Inst::ArrGet { dst, .. }
+        | Inst::FeFetch { val: dst, .. }
+        | Inst::FeReset { it: dst, .. } => v.push(dst),
+        Inst::Copy { dst, .. }
+        | Inst::Bin { dst, .. }
+        | Inst::Un { dst, .. }
+        | Inst::Cast { dst, .. }
+        | Inst::Call { dst, .. } => v.extend(dst),
+        Inst::Assign { dst, res, .. } | Inst::AssignOp { lhs: dst, res, .. } => {
+            v.push(dst);
+            v.extend(res);
+        }
+        Inst::Inc { slot, res, .. } => {
+            v.push(slot);
+            v.extend(res);
+        }
+        Inst::ArrSet { res, .. }
+        | Inst::JmpEx { res, .. }
+        | Inst::JmpSet { res, .. }
+        | Inst::Coalesce { res, .. } => v.extend(res),
         _ => {}
     }
     v
@@ -1234,6 +1345,8 @@ fn run(
             Inst::ArrGet { .. }
                 | Inst::ArrPush { .. }
                 | Inst::ArrSet { .. }
+                | Inst::FeReset { .. }
+                | Inst::FeFetch { .. }
                 | Inst::Copy { .. }
                 | Inst::Assign { .. }
         );
@@ -1287,6 +1400,17 @@ fn run(
                     return None;
                 }
                 if !matches!(tag_single(m, key), Some(M_INT | M_BOOL)) {
+                    return None;
+                }
+            }
+            // iteration walks an int array with an int cursor
+            Inst::FeReset { arr, .. } | Inst::FeFetch { arr, .. } => {
+                if tag_single(m, arr) != Some(M_ARR) {
+                    return None;
+                }
+                if let Inst::FeFetch { it, .. } = *inst
+                    && tag_single(m, Src::Slot(it)) != Some(M_INT)
+                {
                     return None;
                 }
             }
@@ -1396,6 +1520,7 @@ fn make_module() -> Option<JITModule> {
     builder.symbol("php_jit_arr_copy", rt_arr_copy as *const u8);
     builder.symbol("php_jit_arr_set", rt_arr_set as *const u8);
     builder.symbol("php_jit_arr_get", rt_arr_get as *const u8);
+    builder.symbol("php_jit_arr_next", rt_arr_next as *const u8);
     Some(JITModule::new(builder))
 }
 
@@ -1555,6 +1680,10 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
     let gfid = module
         .declare_function("php_jit_arr_get", Linkage::Import, &gsig)
         .ok()?;
+    // php_jit_arr_next(a, pos, out) -> i32
+    let qfid = module
+        .declare_function("php_jit_arr_next", Linkage::Import, &gsig)
+        .ok()?;
     ctx.func.name = UserFuncName::user(0, fid.as_u32());
 
     {
@@ -1598,6 +1727,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
             arr_copy: module.declare_func_in_func(xfid, &mut bcx.func),
             arr_set: module.declare_func_in_func(pfid, &mut bcx.func),
             arr_get: module.declare_func_in_func(gfid, &mut bcx.func),
+            arr_next: module.declare_func_in_func(qfid, &mut bcx.func),
             vm: vm_ptr,
             arena,
         };
@@ -1740,6 +1870,42 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     let k = read(&mut bcx, key);
                     let v = arr_get(&mut bcx, &rt, deopt, p, k);
                     bcx.def_var(vars[dst as usize], v);
+                }
+                Inst::FeReset { it, .. } => {
+                    let z = bcx.ins().iconst(types::I64, 0);
+                    bcx.def_var(vars[it as usize], z);
+                }
+                Inst::FeFetch {
+                    arr, it, val, end, ..
+                } => {
+                    let p = read(&mut bcx, arr);
+                    // a cursor is a position in the array's bucket list
+                    let st = bcx.create_sized_stack_slot(StackSlotData::new(
+                        StackSlotKind::ExplicitSlot,
+                        16,
+                        3,
+                    ));
+                    let pos = bcx.ins().stack_addr(ptr_ty, st, 0);
+                    let out = bcx.ins().stack_addr(ptr_ty, st, 8);
+                    let cur = bcx.use_var(vars[it as usize]);
+                    let f = MemFlagsData::new();
+                    bcx.ins().store(f, cur, pos, 0);
+                    let call = bcx.ins().call(rt.arr_next, &[p, pos, out]);
+                    let status = bcx.inst_results(call)[0];
+                    let more = bcx.ins().icmp_imm_s(IntCC::Equal, status, 1);
+                    let cont = bcx.create_block();
+                    let check = bcx.create_block();
+                    bcx.ins().brif(more, cont, &[], check, &[]);
+                    bcx.switch_to_block(check);
+                    // 2 is an element (or key) the subset cannot hold
+                    let bad = bcx.ins().icmp_imm_s(IntCC::Equal, status, 2);
+                    let done = block_at(&mut blocks, &mut bcx, end as usize);
+                    bcx.ins().brif(bad, deopt, &[], done, &[]);
+                    bcx.switch_to_block(cont);
+                    let next_pos = bcx.ins().stack_load(ptr_ty, types::I64, st, 0);
+                    bcx.def_var(vars[it as usize], next_pos);
+                    let v = bcx.ins().stack_load(ptr_ty, types::I64, st, 8);
+                    bcx.def_var(vars[val as usize], v);
                 }
                 Inst::Bin { op, a, b, dst } => {
                     let x = read(&mut bcx, a);
