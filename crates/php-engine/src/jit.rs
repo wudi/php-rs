@@ -101,6 +101,10 @@ const M_ARR_STR: u16 = 64;
 /// the first store into it, so `write_tags` refines it there.
 const M_ARR_ANY: u16 = 128;
 
+/// Null has no word: the slot carries 0 and the tag says what it means. It is
+/// not a parameter type, so it only reaches a slot from a literal or a cast.
+const M_NULL: u16 = 256;
+
 /// The tag of one element of an array with this tag, if the subset can hold
 /// it. An empty array has no element tag yet.
 fn elem_tag(t: u16) -> Option<u16> {
@@ -135,6 +139,49 @@ fn is_single(t: u16) -> bool {
         t,
         M_INT | M_BOOL | M_FLOAT | M_STR | M_ARR | M_ARR_STR | M_ARR_ANY
     )
+}
+
+/// Ops that know how to use a null operand (see `zval_word`, `truthy`,
+/// `binop` and the cast lowering).
+fn null_ok(inst: &Inst) -> bool {
+    match *inst {
+        Inst::Copy { .. }
+        | Inst::Assign { .. }
+        | Inst::Return { .. }
+        | Inst::Cast { .. }
+        | Inst::JmpIf { .. }
+        | Inst::JmpEx { .. }
+        | Inst::JmpSet { .. }
+        | Inst::Echo { .. }
+        | Inst::RopeInit { .. }
+        | Inst::RopeAdd { .. }
+        | Inst::CallRt { .. }
+        | Inst::Send { .. } => true,
+        // arithmetic, concat and `<=>` use null as 0 / the empty string;
+        // every other binary op and every unary op deopts to the interpreter
+        Inst::Bin { op, .. } => matches!(
+            op,
+            Opcode::Add
+                | Opcode::Sub
+                | Opcode::Mul
+                | Opcode::Div
+                | Opcode::Mod
+                | Opcode::Concat
+                | Opcode::IsEqual
+                | Opcode::IsNotEqual
+                | Opcode::IsIdentical
+                | Opcode::IsNotIdentical
+                | Opcode::IsSmaller
+                | Opcode::IsSmallerOrEqual
+                | Opcode::Spaceship
+                | Opcode::BoolXor
+        ),
+        Inst::AssignOp { op, .. } => matches!(
+            op,
+            Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div | Opcode::Mod | Opcode::Concat
+        ),
+        _ => false,
+    }
 }
 
 /// The slot a store auto-vivifies, which is written rather than read.
@@ -281,6 +328,8 @@ unsafe extern "C" fn rt_arr_set(
     // that same arena, so it cannot outlive the value it points at
     let v = if vtag as u16 == M_STR {
         Zval::Str(unsafe { (*(val as *const ZStr)).clone() })
+    } else if vtag as u16 == M_NULL {
+        Zval::Null
     } else {
         Zval::Long(val)
     };
@@ -310,6 +359,10 @@ unsafe extern "C" fn rt_arr_get(p: *const Rc<ZArray>, key: i64, ktag: i32, out: 
     match v {
         Some(Zval::Long(v)) => {
             unsafe { *out = *v };
+            0
+        }
+        Some(Zval::Null) => {
+            unsafe { *out = 0 };
             0
         }
         // the caller copies it (or only reads it) before the array can change
@@ -511,6 +564,9 @@ unsafe extern "C" fn rt_echo(vm: *mut crate::vm::Vm, arena: *mut Arena, v: i64, 
 /// The text a scalar converts to, as `zval_get_string` would. `None` is a
 /// conversion the subset does not perform: one that warns, or throws.
 unsafe fn word_text(vm: &mut crate::vm::Vm, v: i64, tag: i32) -> Option<ZStr> {
+    if tag as u16 == M_NULL {
+        return Some(ZStr::new(Vec::new()));
+    }
     match unsafe { zval_word(v, tag) }? {
         Zval::Str(s) => Some(s),
         z => vm.to_zstr(&z),
@@ -543,6 +599,7 @@ unsafe fn zval_word(word: i64, tag: i32) -> Option<Zval> {
         M_BOOL => Zval::Bool(word != 0),
         M_FLOAT => Zval::Double(f64::from_bits(word as u64)),
         M_STR => Zval::Str(unsafe { (*(word as *const ZStr)).clone() }),
+        M_NULL => Zval::Null,
         _ => return None,
     })
 }
@@ -698,6 +755,7 @@ fn type_takes(ty: &crate::types::TypeDecl, tag: u16) -> bool {
         M_BOOL => ty.mask & mask::BOOL == mask::BOOL,
         M_FLOAT => ty.mask & mask::DOUBLE != 0,
         M_STR => ty.mask & mask::STRING != 0,
+        M_NULL => ty.allows_null(),
         _ => false,
     }
 }
@@ -1229,6 +1287,7 @@ fn src(oa: &OpArray, o: Operand) -> Option<Src> {
             // the code outlives every op array (the module never frees it), so
             // a leaked box keeps the literal alive for the code that reads it
             Zval::Str(s) => Some(Src::Const(Box::into_raw(Box::new(s.clone())) as i64, M_STR)),
+            Zval::Null => Some(Src::Const(0, M_NULL)),
             // an array literal is only usable while every element has one tag
             Zval::Arr(a) => {
                 let tag = if a.is_empty() {
@@ -1520,11 +1579,6 @@ fn build(
             Opcode::Return => Inst::Return {
                 src: match op.op1 {
                     Operand::Unused => None,
-                    Operand::Const(c)
-                        if matches!(oa.literals.get(c as usize), Some(Zval::Null)) =>
-                    {
-                        None
-                    }
                     o => Some(src(oa, o)?),
                 },
             },
@@ -1753,6 +1807,9 @@ fn tag_def(m: &[u16], s: Src) -> u16 {
 fn tag_single(m: &[u16], s: Src) -> Option<u16> {
     let t = tag_of(m, s);
     let rest = t & !M_UNDEF;
+    if rest == M_NULL {
+        return Some(M_NULL);
+    }
     if is_single(rest) {
         return Some(rest);
     }
@@ -1766,6 +1823,19 @@ fn tag_single(m: &[u16], s: Src) -> Option<u16> {
 /// arithmetic result is a float when either side is (int `/` whose quotient
 /// is not exact deopts instead).
 fn bin_tag(op: Opcode, ta: u16, tb: u16) -> u16 {
+    if matches!(
+        op,
+        Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div | Opcode::Mod
+    ) && (ta == M_NULL || tb == M_NULL)
+    {
+        // PHP's arithmetic on null gives an int (a float only if the other
+        // side is a float); null is the word 0, so the int path is exact
+        return if ta == M_FLOAT || tb == M_FLOAT {
+            M_FLOAT
+        } else {
+            M_INT
+        };
+    }
     match op {
         Opcode::IsEqual
         | Opcode::IsNotEqual
@@ -1934,6 +2004,42 @@ fn write_tags(inst: &Inst, m: &[u16], out: &mut [u16], call_tag: u16, site_rets:
     }
 }
 
+/// Every operand source an instruction reads, constants included.
+fn srcs(inst: &Inst) -> Vec<Src> {
+    let mut v = Vec::new();
+    match *inst {
+        Inst::Copy { src, .. } | Inst::Assign { src, .. } => v.push(src),
+        Inst::AssignOp { rhs, .. } => v.push(rhs),
+        Inst::Bin { a, b, .. } => v.extend([a, b]),
+        Inst::Un { a, .. }
+        | Inst::Cast { a, .. }
+        | Inst::JmpIf { a, .. }
+        | Inst::JmpEx { a, .. }
+        | Inst::JmpSet { a, .. }
+        | Inst::Coalesce { a, .. } => v.push(a),
+        Inst::RopeInit { src, .. } => v.push(src),
+        Inst::RopeAdd { src, .. } => v.push(src),
+        Inst::NewArr { key, val, .. } => {
+            v.extend(key);
+            v.push(val);
+        }
+        Inst::ArrPush { key, val, .. } | Inst::ArrSet { key, val, .. } => {
+            v.extend(key);
+            v.push(val);
+        }
+        Inst::ArrSetOp { key, val, .. } => v.extend([key, val]),
+        Inst::ArrGet { key, .. } => v.push(key),
+        Inst::FeReset { arr, .. } => v.push(arr),
+        Inst::FeFetch { arr, .. } => v.push(arr),
+        Inst::Return { src } => v.extend(src),
+        Inst::Send { src, .. } => v.push(src),
+        Inst::CallRt { args, .. } => v.extend(args.iter().flatten().copied()),
+        Inst::Echo { src } => v.push(src),
+        _ => {}
+    }
+    v
+}
+
 fn reads(inst: &Inst) -> Vec<u32> {
     let mut v = Vec::new();
     match *inst {
@@ -2100,9 +2206,17 @@ fn run(
                 continue;
             }
             let t = tag_single(m, Src::Slot(r))?;
+            if t == M_NULL && !null_ok(inst) {
+                return None;
+            }
             // an array pointer is only ever read by the ops that know what it
             // is; arithmetic, truthiness and calls would misread it
             if is_array(t) && !array_op {
+                return None;
+            }
+        }
+        for s in srcs(inst) {
+            if tag_single(m, s) == Some(M_NULL) && !null_ok(inst) {
                 return None;
             }
         }
@@ -2441,7 +2555,7 @@ fn site_ret(vm: &mut crate::vm::Vm, site: &JitSite) -> u16 {
         return M_INT;
     }
     match oa.variant_ret(*sig) {
-        t @ (M_INT | M_BOOL | M_FLOAT | M_STR) => t,
+        t @ (M_INT | M_BOOL | M_FLOAT | M_STR | M_NULL) => t,
         _ => M_INT,
     }
 }
@@ -2838,6 +2952,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                 0 => M_ARR_ANY,
                 M_ARR => M_ARR,
                 M_ARR_STR => M_ARR_STR,
+                M_NULL => M_NULL,
                 rest if is_single(rest) => rest,
                 _ => M_INT,
             }
@@ -3257,6 +3372,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                                 M_BOOL => ST_BOOL,
                                 M_FLOAT => ST_FLOAT,
                                 M_STR => ST_STR,
+                                M_NULL => ST_NULL,
                                 _ => ST_INT,
                             };
                             (status, Some(s))
@@ -3311,8 +3427,6 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     };
                     let status = bcx.inst_results(call)[0];
                     let bad = bcx.ins().icmp_imm_s(IntCC::Equal, status, ST_DEOPT as i64);
-                    let null = bcx.ins().icmp_imm_s(IntCC::Equal, status, ST_NULL as i64);
-                    let bad = bcx.ins().bor(bad, null);
                     let cont = bcx.create_block();
                     bcx.ins().brif(bad, deopt, &[], cont, &[]);
                     bcx.switch_to_block(cont);
@@ -3587,6 +3701,9 @@ fn float_to_int(bcx: &mut FunctionBuilder, deopt: Block, rt: &Rt, ptr_ty: Type, 
 /// The operand's truthiness as a 0/1 word. Casting a NaN to bool warns in
 /// PHP, which native code cannot do, so it deoptimises instead.
 fn truthy(bcx: &mut FunctionBuilder, deopt: Block, rt: &Rt, v: Value, tag: u16) -> Value {
+    if tag == M_NULL {
+        return bcx.ins().iconst(types::I64, 0);
+    }
     if tag == M_STR {
         let call = bcx.ins().call(rt.truthy, &[v]);
         let t = bcx.inst_results(call)[0];
@@ -3866,7 +3983,15 @@ fn binop(
             bcx.ins().bxor(x, y)
         }
         Opcode::IsEqual | Opcode::IsNotEqual | Opcode::Case => {
-            let t = if ta == M_BOOL || tb == M_BOOL {
+            let t = if ta == M_NULL || tb == M_NULL {
+                let c = cmp_scalars(bcx, rt, a, ta, b, tb);
+                let cc = if op == Opcode::IsNotEqual {
+                    IntCC::NotEqual
+                } else {
+                    IntCC::Equal
+                };
+                bcx.ins().icmp_imm_s(cc, c, 0)
+            } else if ta == M_BOOL || tb == M_BOOL {
                 let (a, b) = as_bools(bcx, deopt, rt, a, b, ta, tb);
                 let cc = if op == Opcode::IsNotEqual {
                     IntCC::NotEqual
@@ -3904,6 +4029,9 @@ fn binop(
         }
         Opcode::IsIdentical | Opcode::IsNotIdentical | Opcode::CaseStrict => {
             let eq = matches!(op, Opcode::IsIdentical | Opcode::CaseStrict);
+            if ta == M_NULL || tb == M_NULL {
+                return bcx.ins().iconst(types::I64, ((ta == tb) == eq) as i64);
+            }
             if ta != tb {
                 // values of different types are never identical
                 bcx.ins().iconst(types::I64, !eq as i64)
@@ -3936,7 +4064,15 @@ fn binop(
             }
         }
         Opcode::IsSmaller | Opcode::IsSmallerOrEqual => {
-            let t = if ta == M_BOOL || tb == M_BOOL {
+            let t = if ta == M_NULL || tb == M_NULL {
+                let c = cmp_scalars(bcx, rt, a, ta, b, tb);
+                let cc = if op == Opcode::IsSmaller {
+                    IntCC::SignedLessThan
+                } else {
+                    IntCC::SignedLessThanOrEqual
+                };
+                bcx.ins().icmp_imm_s(cc, c, 0)
+            } else if ta == M_BOOL || tb == M_BOOL {
                 let (a, b) = as_bools(bcx, deopt, rt, a, b, ta, tb);
                 let cc = if op == Opcode::IsSmaller {
                     IntCC::SignedLessThan
@@ -3974,6 +4110,10 @@ fn binop(
             bcx.ins().uextend(types::I64, t)
         }
         Opcode::Spaceship => {
+            if ta == M_NULL || tb == M_NULL {
+                let c = cmp_scalars(bcx, rt, a, ta, b, tb);
+                return bcx.ins().sextend(types::I64, c);
+            }
             if ta == M_BOOL || tb == M_BOOL {
                 let (a, b) = as_bools(bcx, deopt, rt, a, b, ta, tb);
                 let lt = bcx.ins().icmp(IntCC::SignedLessThan, a, b);
