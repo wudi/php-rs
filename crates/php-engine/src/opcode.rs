@@ -384,6 +384,9 @@ pub struct OpArray {
     pub fn_cache: Vec<std::cell::RefCell<Option<Rc<crate::func::Func>>>>,
     /// JIT entry point: 0 = not analysed, 1 = ineligible, else a code address
     pub jit: std::cell::Cell<usize>,
+    /// Consecutive deopts: a function that keeps bailing out of its compiled
+    /// body is run interpreted instead of paying for both.
+    pub jit_deopts: std::cell::Cell<u32>,
     /// The op that last writes each TMP slot. Zend's `live_range` is derived
     /// from the last write the same way.
     pub tmp_def: std::collections::HashMap<u32, usize>,
