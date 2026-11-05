@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use super::objects::MethodLookup;
-use super::{Call, Frame, Vm, fflags};
+use super::{Call, Vm, fflags};
 use crate::array::{Key, ZArray};
 use crate::class::ClassEntry;
 use crate::compile::expr::{SEND_FROM_CALL, SEND_TEMP_WRITE, SEND_USER, SEND_VAL_EX};
@@ -868,6 +868,25 @@ impl Vm {
 
     pub(crate) fn op_send(&mut self, fi: usize, op: &Op) {
         let argno = (op.ext & 0xff) as usize;
+        // The hot shape: a positional value for a by-value parameter. It needs
+        // no name lookup, no `__call` trampoline and no reference check.
+        if op.op2 == Operand::Unused
+            && !matches!(op.op1, Operand::Path)
+            && matches!(
+                op.code,
+                Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+            )
+            && self.frames[fi]
+                .calls
+                .last()
+                .is_some_and(|c| c.magic_name.is_none() && !c.func.arg_by_ref(argno - 1))
+        {
+            let v = self.rd(fi, op.op1);
+            if self.exception.is_none() {
+                self.push_arg(fi, None, Some(argno - 1), v);
+            }
+            return;
+        }
         let named: Option<ZStr> = match op.op2 {
             Operand::Const(i) => match self.lit(fi, i) {
                 Zval::Str(s) => Some(s),
@@ -1013,6 +1032,17 @@ impl Vm {
     }
 
     fn push_arg(&mut self, fi: usize, named: Option<ZStr>, pidx: Option<usize>, v: Zval) {
+        // the pending call's buffer is empty the first time: take a recycled
+        // one so an ordinary call does not allocate per `SEND`
+        if named.is_none()
+            && self.frames[fi]
+                .calls
+                .last()
+                .is_some_and(|c| c.args.capacity() == 0)
+            && let Some(buf) = self.arg_pool.pop()
+        {
+            self.frames[fi].calls.last_mut().unwrap().args = buf;
+        }
         let call = self.frames[fi].calls.last_mut().unwrap();
         match named {
             None => call.args.push(v),
@@ -1460,19 +1490,24 @@ impl Vm {
                     return None;
                 }
                 let oa = oa.clone();
-                let mut f = Frame::new(func.clone(), Some(oa.clone()));
+                let nparams = func.num_params();
+                let mut f = self.new_frame(func, Some(oa.clone()));
                 for &i in &oa.auto_globals {
                     let r = self.var_ref(0, oa.vars[i as usize].as_bytes());
                     f.slots[i as usize] = Zval::Ref(r);
                 }
-                let nparams = func.num_params();
-                let n = call.args.len();
-                let mut args = std::mem::take(&mut call.args).into_iter();
+                let mut args = std::mem::take(&mut call.args);
+                let n = args.len();
                 for i in 0..n.min(nparams) {
-                    f.slots[i] = args.next().unwrap();
+                    f.write_slot(i as u32, std::mem::take(&mut args[i]));
                 }
-                for v in args {
+                for v in args.drain(n.min(nparams)..) {
                     f.args.push(v);
+                }
+                // keep the buffer for the next call's `SEND`
+                if self.arg_pool.len() < 64 {
+                    args.clear();
+                    self.arg_pool.push(args);
                 }
                 f.num_args = n as u32;
                 f.named_extra = call.named.take();
@@ -1482,7 +1517,9 @@ impl Vm {
                     self.setup_closure_frame(&mut f, c);
                 }
                 f.ret_op = ret;
-                f.call_line = self.frames.get(fi).map(|x| x.line()).unwrap_or(0);
+                // `call_line` is only the fallback `Frame::line` for a frame
+                // without an op_array; a user frame reads its line from its ops.
+                f.call_line = 0;
                 if call.is_ctor {
                     f.flags |= fflags::CTOR;
                     f.ctor_this = f.this.clone();
@@ -1528,7 +1565,7 @@ impl Vm {
                     .and_then(|f| f.oa.as_ref())
                     .is_some_and(|o| o.strict_types);
                 let args = std::mem::take(&mut call.args);
-                let mut f = Frame::new(func.clone(), None);
+                let mut f = self.new_frame(func.clone(), None);
                 f.flags |= fflags::INTERNAL;
                 if call.dynamic {
                     f.flags |= fflags::DYNAMIC;
@@ -1577,12 +1614,12 @@ impl Vm {
                     if let Some(o) = self.frames.get(idx).and_then(|f| f.ctor_this.clone()) {
                         self.release_failed_ctor(&o, fi);
                     }
-                    self.frames.pop();
+                    self.pop_frames_to(idx);
                     return None;
                 }
                 let ok = self.prepare_builtin_args(&func, idx, named.as_deref(), strict);
                 if !ok {
-                    self.frames.pop();
+                    self.pop_frames_to(idx);
                     return None;
                 }
                 let args_ptr: *mut [Zval] = &mut self.frames[idx].args[..];
@@ -1615,7 +1652,7 @@ impl Vm {
                 if crate::builtins::pcntl::interrupt_pending() {
                     crate::builtins::pcntl::dispatch_interrupt(self);
                     if self.exception.is_some() || self.exiting || self.bailout {
-                        self.frames.truncate(idx);
+                        self.pop_frames_to(idx);
                         return None;
                     }
                 }
@@ -1654,7 +1691,7 @@ impl Vm {
                 // (zend_vm_def.h:4145-4152), and Frame drops `this` before `args`
                 let call_args = std::mem::take(&mut self.frames[idx].args);
                 crate::vm::gc::suppress_roots(|| drop(call_args));
-                self.frames.truncate(idx);
+                self.pop_frames_to(idx);
                 if let Some(o) = ctor {
                     self.assign_promoted_params(&o, &func, &ctor_args);
                 }
@@ -2109,6 +2146,18 @@ impl Vm {
                 .is_some_and(|o| o.strict_types);
         match op.code {
             Opcode::Recv => {
+                // The common shape: the argument is present and the parameter
+                // is untyped, so no coercion, strictness or diagnostic path
+                // can apply. Resolve the frame once and leave.
+                {
+                    let fr = unsafe { self.frames.get_unchecked_mut(fi) };
+                    if i < fr.num_args as usize
+                        && unsafe { !fr.slots.get_unchecked(i).is_undef() }
+                        && fr.func.params[i].ty.is_none()
+                    {
+                        return;
+                    }
+                }
                 if i >= num_args {
                     self.missing_arg_error(fi);
                     return;
@@ -2292,7 +2341,7 @@ impl Vm {
             if crate::object::dtors_pending() {
                 self.run_dtors_safe();
             }
-            self.frames.pop();
+            self.pop_frame_silent();
             // popping the frame frees its locals, which may queue destructors
             if crate::object::dtors_pending() {
                 self.run_dtors_safe();
@@ -2304,14 +2353,13 @@ impl Vm {
             self.generator_returned(f, v);
             return;
         }
-        drop(f);
+        self.release_frame(f);
         if flags & fflags::NESTED != 0 {
             self.nested_ret = v;
         } else if flags & fflags::CTOR == 0 {
             if let Some(caller) = self.frames.last_mut() {
-                match ret {
-                    Operand::Tmp(i) | Operand::Cv(i) => caller.slots[i as usize] = v,
-                    _ => {}
+                if let Operand::Tmp(i) | Operand::Cv(i) = ret {
+                    caller.write_slot(i, v);
                 }
             }
         }

@@ -1446,7 +1446,7 @@ impl Vm {
             crate::opcode::Operand::Unused,
             line,
         ));
-        let mut f = crate::vm::Frame::new(func, Some(Rc::new(oa)));
+        let mut f = Box::new(crate::vm::Frame::new(func, Some(Rc::new(oa))));
         f.flags |= fflags::TRAMPOLINE;
         f.ip = 1;
         f.call_line = line;

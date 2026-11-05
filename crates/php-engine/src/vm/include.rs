@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use super::{E, Frame, Vm, fflags};
+use super::{E, Vm, fflags};
 use crate::builtins::{mb_tables, mbstring};
 use crate::func::{Func, FuncBody};
 use crate::opcode::{Op, OpArray};
@@ -1277,7 +1277,7 @@ impl Vm {
             hook: None,
             statics: Default::default(),
         });
-        let mut f = Frame::new(main, Some(oa.clone()));
+        let mut f = self.new_frame(main, Some(oa.clone()));
         f.scope = self.frames[fi].scope.clone();
         f.called_scope = self.frames[fi].called_scope.clone();
         f.this = self.frames[fi].this.clone();
@@ -1402,7 +1402,7 @@ impl Vm {
             hook: None,
             statics: Default::default(),
         });
-        let mut f = Frame::new(main, Some(oa));
+        let mut f = self.new_frame(main, Some(oa));
         f.flags = fflags::MAIN | fflags::NESTED | fflags::SHELL;
         self.frames.push(f);
         self.init_superglobals();
@@ -1448,7 +1448,7 @@ impl Vm {
             hook: None,
             statics: Default::default(),
         });
-        let mut f = Frame::new(main, Some(oa.clone()));
+        let mut f = self.new_frame(main, Some(oa.clone()));
         f.flags = fflags::NESTED | fflags::EVAL | fflags::ATTACHED;
         // a NULL scope shares the global symbol table: every CV of the
         // snippet is the same variable the previous snippets used

@@ -258,6 +258,20 @@ pub enum Ty {
 }
 
 impl Zval {
+    /// Drop what the slot owns and leave it undefined. The plain scalars
+    /// need no drop-glue call, which the plain `*slot = Undef` always makes.
+    #[inline(always)]
+    pub fn clear_slot(slot: &mut Zval) {
+        if matches!(
+            slot,
+            Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+        ) {
+            unsafe { std::ptr::write(slot, Zval::Undef) };
+        } else {
+            drop(std::mem::replace(slot, Zval::Undef));
+        }
+    }
+
     #[inline]
     pub fn str(b: impl Into<ZStr>) -> Zval {
         Zval::Str(b.into())

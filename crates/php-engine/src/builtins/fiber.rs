@@ -57,9 +57,9 @@ pub struct FiberData {
     co: Option<Co>,
     yielder: *const Yielder<Transfer, Transfer>,
     /// this fiber's frames (above main) while it is suspended
-    saved_frames: Vec<Frame>,
+    saved_frames: Vec<Box<Frame>>,
     /// the resumer's frames (above main) while this fiber runs
-    pub caller_frames: Vec<Frame>,
+    pub caller_frames: Vec<Box<Frame>>,
     result: Zval,
     /// `EG(stack_limit)` while this fiber runs; 0 until it is first entered
     stack_limit: usize,
@@ -348,14 +348,14 @@ fn start_with(vm: &mut Vm, o: &ZObj, call: Call, args: Vec<Zval>, gc_dtor: bool)
             if let Some(f) = fiber() {
                 with_fiber(&f, |f| f.yielder = yielder as *const _);
             }
-            let mut entry = Frame::new(vm.dummy_func(), None);
+            let mut entry = Box::new(Frame::new(vm.dummy_func(), None));
             entry.flags |= fflags::INTERNAL | fflags::FIBER_ENTRY;
             entry.call_line = start_line;
             vm.frames.push(entry);
             let r = if gc_dtor {
                 // `gc_destructor_fiber`'s own frame sits above the fiber
                 // entry, so destructor backtraces show it
-                let mut dtor = Frame::new(Rc::new(gc_dtor_func()), None);
+                let mut dtor = Box::new(Frame::new(Rc::new(gc_dtor_func()), None));
                 dtor.flags |= fflags::INTERNAL;
                 vm.frames.push(dtor);
                 gc_dtor_run(vm, yielder);
@@ -845,10 +845,17 @@ pub fn fiber_frames(vm: &Vm, o: &ZObj) -> Vec<Frame> {
         // a fiber running inside this one parked this fiber's frames as its
         // resumer frames, entry frame first
         let mut frames = if last {
-            vm.frames.iter().skip(1).cloned().collect::<Vec<_>>()
+            vm.frames
+                .iter()
+                .skip(1)
+                .map(|f| (**f).clone())
+                .collect::<Vec<_>>()
         } else {
             let inner = vm.ext.fiber_chain[i + 1].clone();
-            with_fiber(&inner, |f| f.caller_frames.clone()).unwrap_or_default()
+            with_fiber(&inner, |f| {
+                f.caller_frames.iter().map(|b| (**b).clone()).collect()
+            })
+            .unwrap_or_default()
         };
         if !last {
             // the entry frame is `Fiber::start`'s caller; a backtrace reports
@@ -865,7 +872,10 @@ pub fn fiber_frames(vm: &Vm, o: &ZObj) -> Vec<Frame> {
         }
         return frames;
     }
-    with_fiber(o, |f| f.saved_frames.clone()).unwrap_or_default()
+    with_fiber(o, |f| {
+        f.saved_frames.iter().map(|b| (**b).clone()).collect()
+    })
+    .unwrap_or_default()
 }
 
 /// Temporarily rebuild the logical call stack (resumer frames below each
@@ -893,7 +903,7 @@ pub fn unsplice_frames(vm: &mut Vm, lens: Vec<usize>) {
     let mut rest = vm.frames.split_off(1).into_iter();
     let chain = vm.ext.fiber_chain.clone();
     for (f, n) in chain.iter().zip(lens) {
-        let parked: Vec<Frame> = rest.by_ref().take(n).collect();
+        let parked: Vec<Box<Frame>> = rest.by_ref().take(n).collect();
         with_fiber(f, |d| d.caller_frames = parked);
     }
     vm.frames.extend(rest);
