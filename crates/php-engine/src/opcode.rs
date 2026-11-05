@@ -354,6 +354,11 @@ pub struct StaticVarDecl {
     pub bound: bool,
 }
 
+/// One compiled call site: the callee's name, the mask of parameters the site
+/// passes, the signature (tags) of the arguments it sends, and the return tag
+/// the compiled caller assumes there.
+pub type JitSite = (Box<[u8]>, u64, u64, u8);
+
 /// Compiled code for a function, method, closure or file.
 #[derive(Debug, Default)]
 pub struct OpArray {
@@ -392,14 +397,14 @@ pub struct OpArray {
     /// Consecutive deopts: a function that keeps bailing out of its compiled
     /// body is run interpreted instead of paying for both.
     pub jit_deopts: std::cell::Cell<u32>,
-    /// The compiled body's static return tag (0 = it can return null); a
-    /// caller may only treat a compiled call as an int when this is int.
+    /// The compiled body's static return tag (0 = it can return null).
     pub jit_ret: std::cell::Cell<u8>,
     /// Callee descriptors (`crate::jit::JitDesc`) indexed by call site, or 0
     /// when the compiled body calls nothing but itself.
     pub jit_table: std::cell::Cell<usize>,
-    /// Callee name, argument mask and argument signature per call site.
-    pub jit_names: std::cell::RefCell<Vec<(Box<[u8]>, u64, u64)>>,
+    /// Callee name, argument mask, argument signature and assumed return tag
+    /// per call site (see `JitSite`).
+    pub jit_names: std::cell::RefCell<Vec<JitSite>>,
     /// Whether every `jit_table` entry is filled; a callee declared later
     /// leaves it false so the next call retries.
     pub jit_resolved: std::cell::Cell<bool>,
