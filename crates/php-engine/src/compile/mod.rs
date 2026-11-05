@@ -881,6 +881,8 @@ impl<'e> Compiler<'e> {
         Ok(OpArray {
             auto_globals,
             jit: Default::default(),
+            jit_sig: Default::default(),
+            jit_variants: Default::default(),
             jit_deopts: Default::default(),
             jit_ret: Default::default(),
             jit_table: Default::default(),
