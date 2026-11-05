@@ -1118,8 +1118,21 @@ impl StmtState {
     }
 }
 
+impl StmtState {
+    /// `SET_EMPTY_ERROR(conn->error_info)` at the start of mysqlnd's
+    /// `stmt_close`.
+    fn clear_conn_err(&self) {
+        if let Ok(conn) = self.conn.try_borrow() {
+            if let Some(c) = conn.as_ref() {
+                c.clear_err();
+            }
+        }
+    }
+}
+
 impl Drop for StmtState {
     fn drop(&mut self) {
+        self.clear_conn_err();
         let h = self.stmt.get();
         if !h.is_null() {
             unsafe { ffi::mysql_stmt_close(h) };
@@ -2063,10 +2076,19 @@ fn take_result(vm: &mut Vm, c: &Rc<Conn>, mode: i64, query: &[u8]) -> Zval {
     if res.is_null() {
         // `mysql_store_result()` can surface the server's ERR packet for a
         // query that `mysql_real_query()` accepted (e.g. a failing scalar
-        // subquery); mysqlnd records it in the connection's error_info and
-        // every caller reports it via MYSQLI_REPORT_MYSQL_ERROR.
-        c.fetch_err();
-        report_conn_error(vm, c);
+        // subquery); mysqlnd records it in error_info and every caller reports
+        // it via MYSQLI_REPORT_MYSQL_ERROR. With no result set at all mysqlnd
+        // leaves error_info empty, but libmysql sets client-side
+        // CR_COMMANDS_OUT_OF_SYNC (2014); only a server error (below
+        // CR_ERROR_FIRST = 2000) counts.
+        const CR_ERROR_FIRST: c_uint = 2000;
+        let errno = unsafe { ffi::mysql_errno(c.h()) };
+        if errno != 0 && errno < CR_ERROR_FIRST {
+            c.fetch_err();
+            report_conn_error(vm, c);
+        } else {
+            c.clear_err();
+        }
         return Zval::Bool(false);
     }
     let r = Rc::new(ResState::new());
@@ -3894,6 +3916,7 @@ fn mysqli_stmt_close(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some((o, s, _begin)) = stmt_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
+    s.clear_conn_err();
     let h = s.h();
     if !h.is_null() {
         unsafe { ffi::mysql_stmt_close(h) };
