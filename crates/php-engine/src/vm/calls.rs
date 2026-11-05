@@ -1513,6 +1513,7 @@ impl Vm {
                         crate::jit::invoke(entry, args.as_ptr(), &mut out, self as *const _)
                     };
                     if status != crate::jit::ST_DEOPT {
+                        oa.jit_deopts.set(0);
                         let v = match status {
                             crate::jit::ST_BOOL => Zval::Bool(out != 0),
                             crate::jit::ST_NULL => Zval::Null,
@@ -1527,6 +1528,7 @@ impl Vm {
                         }
                         return None;
                     }
+                    oa.jit_deopts.set(oa.jit_deopts.get() + 1);
                 }
                 let oa = oa.clone();
                 let nparams = func.num_params();

@@ -50,6 +50,14 @@ pub(crate) const ST_BOOL: u32 = 3;
 /// call deoptimises and the interpreter applies its own limit.
 const MAX_DEPTH: i64 = 8000;
 
+/// Consecutive deopts after which the call site stops entering the compiled
+/// body. A deopt replays the call from the start in the interpreter, so a
+/// function that always bails out late (a value that divides to a float, say)
+/// would otherwise cost the JIT run *and* the interpreted run on every call.
+/// A success resets the count, so a function that only deopts for some inputs
+/// keeps its compiled body.
+const DEOPT_LIMIT: u32 = 4;
+
 /// Possible tags of a slot: the bit set says which values may be there.
 /// `M_UNDEF` is part of the set so that "may be uninitialized" survives a
 /// merge, which is what makes a read of an unset variable reject the function
@@ -81,6 +89,9 @@ thread_local! {
 impl OpArray {
     /// The compiled entry point, if this op array is (or can be) JITed.
     pub(crate) fn jit_entry(&self, func: &Func) -> Option<usize> {
+        if self.jit_deopts.get() >= DEOPT_LIMIT {
+            return None;
+        }
         match self.jit.get() {
             UNTRIED => {
                 let entry = if eligible(func, self) {

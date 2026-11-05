@@ -881,6 +881,7 @@ impl<'e> Compiler<'e> {
         Ok(OpArray {
             auto_globals,
             jit: Default::default(),
+            jit_deopts: Default::default(),
             fn_cache: (0..f.ops.len()).map(|_| Default::default()).collect(),
             new_live: {
                 // `zend_add_live_range`: an exception at op N releases the
