@@ -132,6 +132,21 @@ var_dump(alias_copy(0), alias_copy(1), alias_lit(1), alias_lit(2));
 var_dump(alias_elvis(3), alias_coalesce(4), alias_self(5), alias_temp(6));
 var_dump(wrap(4));
 
+// a string from a compiled callee's return, or one passed to a callee that
+// appends to its own parameter: the caller's value must not see the append
+function call_ret($n) {
+    $s = name($n);
+    $t = $s;
+    $s .= "!";
+    return $t . "|" . $s;
+}
+function pass_and_keep() {
+    $t = "a" . "b";
+    return $t . "|" . app($t);
+}
+function app($s) { $s .= "x"; return strlen($s); }
+var_dump(call_ret(3), pass_and_keep());
+
 // the arena of an abandoned native run is freed, and the interpreter's replay
 // reports the error
 try { var_dump(leak_check(3)); } catch (DivisionByZeroError $e) { echo get_class($e), "\n"; }

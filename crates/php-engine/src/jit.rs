@@ -207,25 +207,11 @@ impl Arena {
 }
 
 thread_local! {
-    /// The string literals compiled bodies read. Holding a second reference
-    /// keeps their refcount above one, so `make_mut` never appends to a
-    /// literal in place - it is shared by every invocation of that code.
-    static LITERALS: std::cell::RefCell<Vec<ZStr>> = const {
-        std::cell::RefCell::new(Vec::new())
-    };
-    /// Array literals, held the same way: a slot's copy raises the refcount,
-    /// so the first write separates and the literal itself is never mutated.
+    /// Array literals stay alive here: a slot's copy raises the refcount, so
+    /// the first write separates and the literal itself is never mutated.
     static ARRAY_LITERALS: std::cell::RefCell<Vec<Box<Rc<ZArray>>>> = const {
         std::cell::RefCell::new(Vec::new())
     };
-}
-
-/// A separate copy of a string value, for a second slot: what Zend's zval
-/// copy does (a refcount bump), so a later append separates instead of
-/// writing through the first slot.
-unsafe extern "C" fn rt_copy(arena: *mut Arena, p: *const ZStr) -> *const ZStr {
-    let s = unsafe { &*p }.clone();
-    unsafe { &mut *arena }.alloc(s)
 }
 
 /// An empty array for a literal or an `INIT_ARRAY`.
@@ -438,10 +424,11 @@ unsafe extern "C" fn rt_dtoi(f: f64, out: *mut i64) -> i32 {
     0
 }
 
-/// `$slot .= rhs`: append in place when this slot owns the only reference,
-/// exactly like the interpreter's `compound_assign_slot` fast path. A shared
-/// value (a literal, or one another slot holds) is copied first. Null
-/// deoptimises for the same reason as [`rt_concat`].
+/// `$slot .= rhs`: always a fresh string, exactly like [`rt_concat`]. Compiled
+/// slots share a string by holding the same pointer, so its refcount cannot
+/// say whether another slot or an array element still holds it; appending in
+/// place would be seen through that alias. Null deoptimises for the same
+/// reason as [`rt_concat`].
 unsafe extern "C" fn rt_append(
     vm: *mut crate::vm::Vm,
     arena: *mut Arena,
@@ -459,20 +446,16 @@ unsafe extern "C" fn rt_append(
     let Some(y) = vm.to_zstr(&y) else {
         return std::ptr::null();
     };
-    let z = unsafe { &mut *(p as *mut ZStr) };
-    if z.rc_count() > 1 {
-        let mut v = Vec::with_capacity(z.len() + y.len());
-        v.extend_from_slice(z);
-        v.extend_from_slice(&y);
-        let s = if z.is_valid_utf8() && y.is_valid_utf8() {
-            ZStr::new_valid_utf8(v)
-        } else {
-            ZStr::new(v)
-        };
-        return unsafe { &mut *arena }.alloc(s);
-    }
-    z.make_mut().extend_from_slice(&y);
-    p
+    let z = unsafe { &*p };
+    let mut v = Vec::with_capacity(z.len() + y.len());
+    v.extend_from_slice(z);
+    v.extend_from_slice(&y);
+    let s = if z.is_valid_utf8() && y.is_valid_utf8() {
+        ZStr::new_valid_utf8(v)
+    } else {
+        ZStr::new(v)
+    };
+    unsafe { &mut *arena }.alloc(s)
 }
 
 /// The scalar a slot word holds, for a runtime helper. `None` is a tag a slot
@@ -552,7 +535,6 @@ struct Rt {
     ident: cranelift::codegen::ir::FuncRef,
     truthy: cranelift::codegen::ir::FuncRef,
     append: cranelift::codegen::ir::FuncRef,
-    copy: cranelift::codegen::ir::FuncRef,
     arr_new: cranelift::codegen::ir::FuncRef,
     arr_copy: cranelift::codegen::ir::FuncRef,
     arr_set: cranelift::codegen::ir::FuncRef,
@@ -1069,9 +1051,6 @@ enum Inst {
         key: Option<u32>,
         val: u32,
         end: u32,
-        /// whether the loop variable needs its own copy of a string element
-        /// (the body writes it, so the element must stay untouched)
-        copy: bool,
     },
     Send {
         argno: u32,
@@ -1145,12 +1124,8 @@ fn src(oa: &OpArray, o: Operand) -> Option<Src> {
             Zval::Bool(b) => Some(Src::Const(*b as i64, M_BOOL)),
             Zval::Double(f) => Some(Src::Const(f.to_bits() as i64, M_FLOAT)),
             // the code outlives every op array (the module never frees it), so
-            // a literal's pointer is as permanent as the code that reads it;
-            // the pinned copy keeps its refcount above one as well
-            Zval::Str(s) => {
-                LITERALS.with(|l| l.borrow_mut().push(s.clone()));
-                Some(Src::Const(Box::into_raw(Box::new(s.clone())) as i64, M_STR))
-            }
+            // a leaked box keeps the literal alive for the code that reads it
+            Zval::Str(s) => Some(Src::Const(Box::into_raw(Box::new(s.clone())) as i64, M_STR)),
             // an array literal is only usable while every element has one tag
             Zval::Arr(a) => {
                 let tag = if a.is_empty() {
@@ -1350,14 +1325,13 @@ fn build(
                 let (arr, start) = iters[it as usize]?;
                 let end = target()?;
                 let val = slot(oa, op.op2)?;
-                loops.push((start, end as usize, arr.slot(), val, insts.len()));
+                loops.push((start, end as usize, arr.slot()));
                 Inst::FeFetch {
                     arr,
                     it,
                     key: opt_slot(oa, op.result)?,
                     val,
                     end,
-                    copy: true,
                 }
             }
             Opcode::FeFree => Inst::Nop,
@@ -1578,27 +1552,14 @@ fn build(
         return None;
     }
     // The interpreter's foreach iterates a snapshot; the compiled loop reads
-    // the array in place, so a body that writes the same variable would see
-    // its own changes. A loop variable the body never writes keeps the
-    // element's own string instead of copying it every iteration, so the loop
-    // allocates nothing.
-    for (start, end, arr, val, fetch) in loops {
-        let mut writes_val = false;
+    // the array in place, so a body that writes the array would see its own
+    // changes. Only arrays the body leaves untouched are compiled.
+    for (start, end, arr) in loops {
         let stop = end.min(insts.len());
-        for (j, inst) in insts.iter().enumerate().take(stop).skip(start) {
-            if j == fetch {
-                continue;
-            }
-            let w = write_slots(inst);
-            if arr.is_some_and(|s| w.contains(&s)) {
+        for inst in insts.iter().take(stop).skip(start) {
+            if arr.is_some_and(|s| write_slots(inst).contains(&s)) {
                 return None;
             }
-            if w.contains(&val) {
-                writes_val = true;
-            }
-        }
-        if let Some(Inst::FeFetch { copy, .. }) = insts.get_mut(fetch) {
-            *copy = writes_val;
         }
     }
     // a jump may not land inside a call's SEND..DO_FCALL
@@ -2287,7 +2248,6 @@ fn make_module() -> Option<JITModule> {
     builder.symbol("php_jit_ident", rt_str_ident as *const u8);
     builder.symbol("php_jit_truthy", rt_str_truthy as *const u8);
     builder.symbol("php_jit_append", rt_append as *const u8);
-    builder.symbol("php_jit_copy", rt_copy as *const u8);
     builder.symbol("php_jit_arr_new", rt_arr_new as *const u8);
     builder.symbol("php_jit_arr_copy", rt_arr_copy as *const u8);
     builder.symbol("php_jit_arr_set", rt_arr_set as *const u8);
@@ -2436,15 +2396,6 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
     let afid = module
         .declare_function("php_jit_append", Linkage::Import, &asig)
         .ok()?;
-    // php_jit_copy(arena, a) -> *const ZStr
-    let mut osig = module.make_signature();
-    for t in [ptr_ty, ptr_ty] {
-        osig.params.push(AbiParam::new(t));
-    }
-    osig.returns.push(AbiParam::new(ptr_ty));
-    let ofid = module
-        .declare_function("php_jit_copy", Linkage::Import, &osig)
-        .ok()?;
     // php_jit_arr_new(arena) -> *const Rc<ZArray>
     let mut nsig = module.make_signature();
     nsig.params.push(AbiParam::new(ptr_ty));
@@ -2453,6 +2404,11 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
         .declare_function("php_jit_arr_new", Linkage::Import, &nsig)
         .ok()?;
     // php_jit_arr_copy(arena, a) -> *const Rc<ZArray>
+    let mut osig = module.make_signature();
+    for t in [ptr_ty, ptr_ty] {
+        osig.params.push(AbiParam::new(t));
+    }
+    osig.returns.push(AbiParam::new(ptr_ty));
     let xfid = module
         .declare_function("php_jit_arr_copy", Linkage::Import, &osig)
         .ok()?;
@@ -2602,7 +2558,6 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
             ident: module.declare_func_in_func(ifid, &mut bcx.func),
             truthy: module.declare_func_in_func(tfid, &mut bcx.func),
             append: module.declare_func_in_func(afid, &mut bcx.func),
-            copy: module.declare_func_in_func(ofid, &mut bcx.func),
             arr_new: module.declare_func_in_func(nfid, &mut bcx.func),
             arr_copy: module.declare_func_in_func(xfid, &mut bcx.func),
             arr_set: module.declare_func_in_func(pfid, &mut bcx.func),
@@ -2770,7 +2725,6 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     key,
                     val,
                     end,
-                    copy,
                 } => {
                     let p = read(&mut bcx, arr);
                     // a cursor is a position in the array's bucket list
@@ -2804,14 +2758,9 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     bcx.switch_to_block(cont);
                     let next_pos = bcx.ins().stack_load(ptr_ty, types::I64, st, 0);
                     bcx.def_var(vars[it as usize], next_pos);
+                    // a string element is shared, not copied: a body that
+                    // rewrites the loop variable stores a new string
                     let v = bcx.ins().stack_load(ptr_ty, types::I64, st, 8);
-                    // a body that writes the loop variable gets its own
-                    // string, so the element it was read from stays untouched
-                    let v = if copy && elem_tag(tag_at(i, arr)) == Some(M_STR) {
-                        str_copy(&mut bcx, &rt, v)
-                    } else {
-                        v
-                    };
                     bcx.def_var(vars[val as usize], v);
                     if let Some(k) = key {
                         let kv = bcx.ins().stack_load(ptr_ty, types::I64, st, 16);
@@ -3345,12 +3294,6 @@ fn as_bools(
     (truthy(bcx, deopt, rt, a, ta), truthy(bcx, deopt, rt, b, tb))
 }
 
-/// Give a second slot its own reference to a string.
-fn str_copy(bcx: &mut FunctionBuilder, rt: &Rt, v: Value) -> Value {
-    let call = bcx.ins().call(rt.copy, &[rt.arena, v]);
-    bcx.inst_results(call)[0]
-}
-
 /// `$a[$k] = $v`, or `$a[] = $v` when the key is absent. `vtag` says whether
 /// the word is an int or a string pointer.
 fn arr_set(
@@ -3396,11 +3339,12 @@ fn arr_get(
     bcx.ins().stack_load(ptr_ty, types::I64, out, 0)
 }
 
-/// A slot's own reference to a string or array value, so appending to or
-/// writing into one slot is not seen through another. Scalars copy by value.
+/// A slot's own reference to an array value, so writing into one slot is not
+/// seen through another. Strings need no copy: nothing in compiled code
+/// mutates one in place, so two slots may share the same `ZStr`. Scalars copy
+/// by value.
 fn copy_val(bcx: &mut FunctionBuilder, rt: &Rt, v: Value, tag: u8) -> Value {
     match tag {
-        M_STR => str_copy(bcx, rt, v),
         M_ARR | M_ARR_STR | M_ARR_ANY => {
             let call = bcx.ins().call(rt.arr_copy, &[rt.arena, v]);
             bcx.inst_results(call)[0]
