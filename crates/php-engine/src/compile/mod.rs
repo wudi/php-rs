@@ -880,6 +880,7 @@ impl<'e> Compiler<'e> {
             .collect();
         Ok(OpArray {
             auto_globals,
+            jit: Default::default(),
             fn_cache: (0..f.ops.len()).map(|_| Default::default()).collect(),
             new_live: {
                 // `zend_add_live_range`: an exception at op N releases the
