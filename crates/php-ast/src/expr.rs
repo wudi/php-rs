@@ -1,9 +1,10 @@
-use crate::{Attribute, Bytes, Name, Param, Stmt, Type};
+use crate::{Attribute, Bytes, Name, Param, Span, Stmt, Type};
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Expr {
     pub kind: ExprKind,
     pub line: u32,
+    pub span: Span,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -115,6 +116,8 @@ pub struct Arg {
     pub name: Option<Bytes>,
     pub unpack: bool,
     pub value: Expr,
+    /// the whole argument range (`name: expr`, `...expr` or `expr`)
+    pub span: Span,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -136,6 +139,9 @@ pub struct MatchArm {
 pub struct ClosureUse {
     pub name: Bytes,
     pub by_ref: bool,
+    /// the `$name` token
+    pub name_span: Span,
+    pub span: Span,
 }
 
 #[derive(Clone, PartialEq, Debug)]

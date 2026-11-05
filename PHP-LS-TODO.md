@@ -1,0 +1,95 @@
+# php-ls production-readiness TODO
+
+Status: `[ ]` todo · `[x]` done · `[~]` deferred (reason recorded)
+
+Every item is verified by `cargo fmt --all --check`, a 0-warning release build,
+`cargo test --workspace`, and the php-ls protocol probe where it touches the wire.
+
+## P0 — wrong results
+
+- [x] **P0-1 Closing a file must not remove it from the workspace index.**
+      `Server::close_document` currently deletes the index entry and nothing
+      re-adds it, so every cross-file feature loses the file until restart.
+      Re-read it from disk (respecting the vendor tier) on close.
+
+- [x] **P0-2 Watch the filesystem.**
+      No `client/registerCapability` is ever sent, so clients never send
+      `workspace/didChangeWatchedFiles`; `FileIndex::is_stale` is dead code.
+      Register `**/*.php|inc|phtml` when the client supports dynamic
+      registration; otherwise re-stat indexed files periodically from the idle
+      loop and re-queue stale ones.
+
+- [x] **P0-3 Tell the user what indexing is doing.**
+      Send `window/workDoneProgress/create` + `$/progress` begin/report/end
+      after `initialized` when the client supports progress, else
+      `window/logMessage`; report `maxIndexFiles` truncation with
+      `window/showMessage` (the `overflowed` flag is currently never read).
+      Index parsing is already batched; only the directory walk stays in
+      `set_root`.
+
+- [x] **P0-4 Multi-root workspaces.**
+      Only `workspaceFolders[0]` is used; adding a folder calls `set_root`,
+      which wipes the whole index, and removals are ignored. Keep a list of
+      roots, add/remove incrementally, and re-index open documents after a
+      rescan.
+
+## P1 — protocol and robustness
+
+- [x] **P1-1 A handler that owns its method must not answer MethodNotFound.**
+      When params or the URI cannot be decoded, return `null` / an empty list
+      (or an empty diagnostic report) instead of `None`.
+
+- [x] **P1-2 Exit without shutdown returns exit code 1** (LSP spec).
+
+- [x] **P1-3 Run the server loop on a large stack.**
+      Parsing is recursive; deep nesting can abort the process (stack overflow
+      is not catchable). Spawn the loop on a 64 MiB-stack thread.
+
+- [x] **P1-4 Index-affecting settings reload.**
+      `didChangeConfiguration` only swaps the config; changing
+      `exclude`/`extensions`/`indexVendor`/`maxIndexFiles` must rescan the
+      roots and re-index open documents.
+
+- [x] **P1-5 Honour `$/cancelRequest` for long requests.**
+      The single-threaded loop cannot see a cancel while a handler runs.
+      Drain the receiver with `try_recv` at checkpoints in the workspace scans
+      (references, rename, symbols), parking unrelated messages in a queue the
+      main loop drains first; answer `RequestCancelled`.
+
+- [~] **P1-6 Debounce `didChange` analysis** — not needed at the 2 MiB
+      `maxFileSize` cap; revisit if large-file typing latency is reported.
+
+- [x] **P1-7 Non-UTF-8 source files** are skipped. LSP positions are UTF-16 in
+      a UTF-8 document, so such files cannot be served correctly; documented
+      in the README limits instead of indexing lossy text.
+
+## P2 — scale and product
+
+- [x] **P2-1 Cache semantic tokens per document version** (the plan promised
+      it; currently every request re-tokenizes and re-encodes the file).
+      Cached per `(document version, index epoch)`; range and full requests
+      share the classification.
+
+- [~] **P2-2 Measure and, if needed, bucket the completion scans.**
+      `class_items`/`member_items`/code-action candidates walk every indexed
+      file per request. Measured in release: 20k synthetic files index in
+      278 ms, one unfiltered `new Wid` completion scans them in 16 ms, which
+      is inside the interaction budget; no bucketing added.
+
+- [~] **P2-3 CI, structured logging, editor packaging** — repository-level
+      work (workflow file, `--log-file`, VS Code/nvim-lspconfig entries).
+
+- [~] **P2-4 Deeper diagnostics** — undefined functions are now reported
+      behind `diagnostics.undefinedFunction` (opt-in, like undefined classes);
+      undefined members/variables and type errors remain a feature project of
+      their own and risk false positives from dynamic code.
+
+- [x] **P2-5 `untitled:` buffers.** `untitled:` URIs map to a synthetic path
+      under `/__php-ls-untitled__/` and back, so the path-keyed analysis and
+      index serve open buffers without a URI-keyed store. Closing one drops it.
+
+## Out of scope (deliberate)
+
+Formatting, code lens (needs a client-side command), embedded HTML/JS/CSS,
+Xdebug inline values, PHPDoc auto-generation and implement-abstract-method
+actions.

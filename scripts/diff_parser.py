@@ -20,15 +20,20 @@ files = []
 for dirpath, _, names in os.walk(src_root):
     for n in names:
         p = pathlib.Path(dirpath) / n
+        try:
+            data = p.read_bytes()
+        except OSError:
+            # Dangling symlinks and files removed mid-walk are test debris.
+            continue
         if n.endswith(".phpt"):
-            m = re.search(rb"^--FILE--\r?\n(.*?)(?=^--[A-Z_]+--\r?$)", p.read_bytes(), re.S | re.M)
+            m = re.search(rb"^--FILE--\r?\n(.*?)(?=^--[A-Z_]+--\r?$)", data, re.S | re.M)
             if m:
                 out = scratch / f"{len(files)}.php"
                 out.write_bytes(m.group(1))
                 files.append((p, out))
         elif n.endswith(".php"):
             out = scratch / f"{len(files)}.php"
-            out.write_bytes(p.read_bytes())
+            out.write_bytes(data)
             files.append((p, out))
 
 print(f"{len(files)} files -> {scratch}")

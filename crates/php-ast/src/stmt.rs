@@ -1,4 +1,4 @@
-use crate::{Arg, Expr};
+use crate::{Arg, Expr, Span};
 
 pub type Bytes = Vec<u8>;
 
@@ -17,6 +17,8 @@ pub enum NameKind {
 pub struct Name {
     pub kind: NameKind,
     pub text: Bytes,
+    /// the name token as written (leading `\` / `namespace\` included)
+    pub span: Span,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -36,6 +38,8 @@ pub struct Attribute {
     pub fcc: bool,
     /// source line of the attribute's name (`zend_attribute.lineno`)
     pub line: u32,
+    /// the `Name(...)` declaration, without the group's `#[`/`]`
+    pub span: Span,
 }
 
 /// A `zend_modifier_list_to_flags` / `zend_add_class_modifier` error. Zend
@@ -89,6 +93,9 @@ pub struct Param {
     pub doc: Option<Bytes>,
     /// line the parameter is declared on (compile-time diagnostics)
     pub line: u32,
+    /// the `$name` token
+    pub name_span: Span,
+    pub span: Span,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -110,12 +117,16 @@ pub struct PropertyHook {
     pub body: HookBody,
     /// first line of the hook (`zend_ast_decl.start_lineno`)
     pub line: u32,
+    /// the hook's name token
+    pub name_span: Span,
+    pub span: Span,
 }
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Stmt {
     pub kind: StmtKind,
     pub line: u32,
+    pub span: Span,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -130,6 +141,9 @@ pub struct UseItem {
     pub kind: UseKind,
     pub name: Name,
     pub alias: Option<Bytes>,
+    /// the name as written (for a group use, only the item text)
+    pub name_span: Span,
+    pub span: Span,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -139,6 +153,9 @@ pub struct ConstItem {
     /// `#[...]` on a top-level `const` statement (Zend attaches one list to
     /// the whole declaration)
     pub attrs: Vec<Attribute>,
+    /// the constant name token
+    pub name_span: Span,
+    pub span: Span,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -165,12 +182,18 @@ pub struct CatchClause {
     pub body: Vec<Stmt>,
     /// `catch_ast->lineno`: the CATCH op's line (the `catch (...)` line)
     pub line: u32,
+    /// the caught variable token (`Span::default()` for `catch (E)`)
+    pub name_span: Span,
+    pub span: Span,
 }
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct StaticVar {
     pub name: Bytes,
     pub init: Option<Expr>,
+    /// the `$name` token
+    pub name_span: Span,
+    pub span: Span,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -185,6 +208,9 @@ pub struct FuncDecl {
     pub body: Vec<Stmt>,
     /// last line of the declaration (its closing `}`)
     pub end_line: u32,
+    /// the function name token
+    pub name_span: Span,
+    pub span: Span,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -219,6 +245,9 @@ pub struct ClassDecl {
     pub mod_err: Option<ModifierError>,
     /// line `mod_err` is reported on
     pub mod_err_line: u32,
+    /// the class name token (`Span::default()` for an anonymous class)
+    pub name_span: Span,
+    pub span: Span,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -229,6 +258,9 @@ pub struct PropDecl {
     pub hooks: Option<Vec<PropertyHook>>,
     /// line of the `$name` (`zend_compile_prop_decl` diagnostics)
     pub line: u32,
+    /// the `$name` token
+    pub name_span: Span,
+    pub span: Span,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -236,6 +268,9 @@ pub struct ClassConstDecl {
     pub name: Bytes,
     pub doc: Option<Bytes>,
     pub value: Expr,
+    /// the constant name token
+    pub name_span: Span,
+    pub span: Span,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -244,12 +279,18 @@ pub enum TraitAdaptation {
         trait_name: Name,
         method: Bytes,
         instead_of: Vec<Name>,
+        /// the adapted method name token
+        name_span: Span,
+        span: Span,
     },
     Alias {
         trait_name: Option<Name>,
         method: Bytes,
         modifiers: Modifiers,
         alias: Option<Bytes>,
+        /// the adapted method name token
+        name_span: Span,
+        span: Span,
     },
 }
 
@@ -267,6 +308,9 @@ pub struct Method {
     pub line: u32,
     /// last line of the declaration (its closing `}`)
     pub end_line: u32,
+    /// the method name token
+    pub name_span: Span,
+    pub span: Span,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -297,6 +341,9 @@ pub enum Member {
         value: Option<Expr>,
         /// line of the case name
         line: u32,
+        /// the case name token
+        name_span: Span,
+        span: Span,
     },
 }
 

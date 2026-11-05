@@ -996,6 +996,7 @@ fn class_member(s: &mut Vec<u8>, m: &Member, ind: usize) {
                             trait_name,
                             method,
                             instead_of,
+                            ..
                         } => {
                             ns_name(s, trait_name);
                             push(s, "::");
@@ -1013,6 +1014,7 @@ fn class_member(s: &mut Vec<u8>, m: &Member, ind: usize) {
                             method,
                             modifiers,
                             alias,
+                            ..
                         } => {
                             if let Some(t) = trait_name {
                                 ns_name(s, t);

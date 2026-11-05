@@ -30,12 +30,12 @@ fn boxed(e: Expr) -> Box<Expr> {
     Box::new(e)
 }
 
-fn expr(kind: ExprKind, line: u32) -> Expr {
-    Expr { kind, line }
+fn expr(kind: ExprKind, line: u32, span: Span) -> Expr {
+    Expr { kind, line, span }
 }
 
-fn stmt(kind: StmtKind, line: u32) -> Stmt {
-    Stmt { kind, line }
+fn stmt(kind: StmtKind, line: u32, span: Span) -> Stmt {
+    Stmt { kind, line, span }
 }
 
 // ---------------------------------------------------------------------------
@@ -179,6 +179,35 @@ impl<'a> Ctx<'a> {
             return same.then(|| self.src[start.start..start.end].to_vec());
         }
         None
+    }
+
+    /// Byte span from the subtree's first terminal to its last. An empty
+    /// production has no terminal, so it is synthetic.
+    fn span(&self, n: &PNode) -> Span {
+        match (first_tok(n), last_tok(n)) {
+            (Some(a), Some(b)) => {
+                let a = crate::lexeme_span(a);
+                let b = crate::lexeme_span(b);
+                Span {
+                    start: a.start() as u32,
+                    end: b.end() as u32,
+                }
+            }
+            _ => Span::default(),
+        }
+    }
+
+    /// Span from `a`'s first terminal to `b`'s last.
+    fn span_from(&self, a: &PNode, b: &PNode) -> Span {
+        let (Some(a), Some(b)) = (first_tok(a), last_tok(b)) else {
+            return Span::default();
+        };
+        let a = crate::lexeme_span(a);
+        let b = crate::lexeme_span(b);
+        Span {
+            start: a.start() as u32,
+            end: b.end() as u32,
+        }
     }
 
     /// Line of the first terminal in the subtree.
@@ -329,9 +358,11 @@ fn top_statement_list(ctx: &Ctx, n: &PNode, out: &mut Vec<Stmt>) {
             out.push(statement(ctx, inner));
         } else if ridx(inner) == zend_y::R_ATTRIBUTES {
             // attributes attributed_top_statement
+            let span = ctx.span(item);
             let attrs = attributes(ctx, inner);
             let mut s = attributed_top_statement(ctx, &children(item)[1]);
             attach_attrs(attrs, &mut s);
+            widen_decl_span(&mut s, span);
             out.push(s);
         } else {
             out.push(attributed_top_statement(ctx, inner));
@@ -354,9 +385,11 @@ fn attributed_top_statement(ctx: &Ctx, n: &PNode) -> Stmt {
     }
     if ridx(inner) == zend_y::R_ATTRIBUTES {
         // attributes attributed_top_statement
+        let span = ctx.span(n);
         let attrs = attributes(ctx, inner);
         let mut s = attributed_top_statement(ctx, &c[1]);
         attach_attrs(attrs, &mut s);
+        widen_decl_span(&mut s, span);
         return s;
     }
     if ridx(inner) == zend_y::R_ATTRIBUTED_STATEMENT {
@@ -377,12 +410,13 @@ fn attributed_top_statement(ctx: &Ctx, n: &PNode) -> Stmt {
 /// children (including the keyword) are `n`'s own children.
 fn keyword_top_statement(ctx: &Ctx, n: &PNode) -> Stmt {
     let line = ctx.line_of(n);
+    let span = ctx.span(n);
     let c = children(n);
     let kw = ctx.kw(&c[0]);
     match kw.as_ref() {
         b"const" => {
             // T_CONST const_list ';'
-            stmt(StmtKind::Const(const_list(ctx, &c[1])), line)
+            stmt(StmtKind::Const(const_list(ctx, &c[1])), line, span)
         }
         b"use" => {
             // T_USE mixed_group_use_declaration ';'
@@ -403,7 +437,7 @@ fn keyword_top_statement(ctx: &Ctx, n: &PNode) -> Stmt {
                 }
                 _ => (None, plain_use(ctx, &c[1])),
             };
-            stmt(StmtKind::Use(apply_use_kind(decls, kind)), line)
+            stmt(StmtKind::Use(apply_use_kind(decls, kind)), line, span)
         }
         b"namespace" => {
             // T_NAMESPACE namespace_declaration_name ';'
@@ -414,7 +448,7 @@ fn keyword_top_statement(ctx: &Ctx, n: &PNode) -> Stmt {
                 .filter(|x| ridx_if(x) == Some(zend_y::R_NAMESPACE_DECLARATION_NAME))
                 .map(|nd| name_from_tok(ctx, &children(nd)[0]));
             if c.len() == 3 {
-                stmt(StmtKind::Namespace { name, body: None }, line)
+                stmt(StmtKind::Namespace { name, body: None }, line, span)
             } else {
                 let body_idx = if name.is_some() { 3 } else { 2 };
                 let mut body = Vec::new();
@@ -425,6 +459,7 @@ fn keyword_top_statement(ctx: &Ctx, n: &PNode) -> Stmt {
                         body: Some(body),
                     },
                     line,
+                    span,
                 )
             }
         }
@@ -447,7 +482,7 @@ fn halt_compiler(ctx: &Ctx, n: &PNode, line: u32) -> Stmt {
         .map(|t| t.end)
         .or_else(|| first_tok(n).map(|l| crate::lexeme_span(l).end()))
         .unwrap_or(start);
-    stmt(StmtKind::HaltCompiler(end), line)
+    stmt(StmtKind::HaltCompiler(end), line, ctx.span(n))
 }
 
 /// use_declarations: use_declaration (',')...
@@ -458,7 +493,7 @@ fn plain_use(ctx: &Ctx, n: &PNode) -> Vec<RawUse> {
         let uc = children(u);
         let name = name_from_use(ctx, &uc[0]);
         let alias = uc.len().eq(&3).then(|| ctx.text(&uc[2]).to_vec());
-        (None, name, alias)
+        (None, name, alias, ctx.span(u))
     })
 }
 
@@ -493,6 +528,8 @@ fn group_use(ctx: &Ctx, n: &PNode) -> Vec<RawUse> {
                 _ => NameKind::Unqualified,
             },
             text,
+            // the written span is only the item text: the prefix was not written here
+            span: u.1.span,
         };
     }
     items
@@ -510,7 +547,7 @@ fn inline_use(ctx: &Ctx, n: &PNode) -> RawUse {
     {
         let kind = use_type_kind(ctx, &c[0]);
         let u = unprefixed_use(ctx, &c[1]);
-        (Some(kind), u.1, u.2)
+        (Some(kind), u.1, u.2, u.3)
     } else if ridx_if(n) == Some(zend_y::R_INLINE_USE_DECLARATION) {
         unprefixed_use(ctx, &c[0])
     } else {
@@ -531,36 +568,44 @@ fn unprefixed_use(ctx: &Ctx, n: &PNode) -> RawUse {
     let c = children(n);
     let name = name_from_use(ctx, &c[0]);
     let alias = (c.len() == 3).then(|| ctx.text(&c[2]).to_vec());
-    (None, name, alias)
+    (None, name, alias, ctx.span(n))
 }
 
 fn name_from_use(ctx: &Ctx, n: &PNode) -> Name {
     // legacy_namespace_name: namespace_name | T_NAME_FULLY_QUALIFIED ; namespace_name: T_STRING | T_NAME_QUALIFIED
     let t = ctx.text(n);
+    let span = ctx.span(n);
     if t.starts_with(b"\\") {
         // `RETURN_TOKEN_WITH_STR(T_NAME_FULLY_QUALIFIED, 1)`: the lexeme value
         // drops the leading separator
         Name {
             kind: NameKind::FullyQualified,
             text: t[1..].to_vec(),
+            span,
         }
     } else {
         Name {
             kind: NameKind::Unqualified,
             text: t.to_vec(),
+            span,
         }
     }
 }
 
-type RawUse = (Option<UseKind>, Name, Option<Bytes>);
+type RawUse = (Option<UseKind>, Name, Option<Bytes>, Span);
 
 fn apply_use_kind(items: Vec<RawUse>, kind: Option<UseKind>) -> Vec<UseItem> {
     items
         .into_iter()
-        .map(|(k, name, alias)| UseItem {
-            kind: k.or(kind).unwrap_or(UseKind::Class),
-            name,
-            alias,
+        .map(|(k, name, alias, span)| {
+            let name_span = name.span;
+            UseItem {
+                kind: k.or(kind).unwrap_or(UseKind::Class),
+                name,
+                alias,
+                name_span,
+                span,
+            }
         })
         .collect()
 }
@@ -577,7 +622,7 @@ fn attributed_statement(ctx: &Ctx, n: &PNode) -> Stmt {
         | zend_y::R_ENUM_DECLARATION_STATEMENT => StmtKind::Class(class_decl(ctx, inner)),
         _ => panic!("unexpected attributed_statement child"),
     };
-    stmt(kind, line)
+    stmt(kind, line, ctx.span(n))
 }
 
 fn attach_attrs(attrs: Vec<Attribute>, s: &mut Stmt) {
@@ -591,6 +636,40 @@ fn attach_attrs(attrs: Vec<Attribute>, s: &mut Stmt) {
             }
         }
         _ => {}
+    }
+}
+
+/// Attributes are attached after the declaration is built, so extend its span
+/// back over the wrapper that holds them.
+fn widen_decl_span(s: &mut Stmt, span: Span) {
+    s.span = span;
+    match &mut s.kind {
+        StmtKind::Function(f) => f.span = span,
+        StmtKind::Class(c) => c.span = span,
+        StmtKind::Const(items) => {
+            for it in items {
+                it.span.start = span.start;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn widen_member_span(m: &mut Member, span: Span) {
+    match m {
+        Member::Method(m) => m.span.start = span.start,
+        Member::Properties { props, .. } => {
+            for p in props {
+                p.span.start = span.start;
+            }
+        }
+        Member::Consts { consts, .. } => {
+            for c in consts {
+                c.span.start = span.start;
+            }
+        }
+        Member::EnumCase { span: s, .. } => s.start = span.start,
+        Member::UseTrait { .. } => {}
     }
 }
 
@@ -661,6 +740,7 @@ fn attribute_decl_into(ctx: &Ctx, n: &PNode, base: Option<Attribute>) -> Attribu
                 args,
                 fcc,
                 line: ctx.line_of(n),
+                span: ctx.span(n),
             }
         }
     }
@@ -673,6 +753,7 @@ fn name_from_class_name(ctx: &Ctx, n: &PNode) -> Name {
         return Name {
             kind: NameKind::Unqualified,
             text: Vec::new(),
+            span: Span::default(),
         };
     }
     if matches!(c[0], Node::Term { .. }) {
@@ -680,6 +761,7 @@ fn name_from_class_name(ctx: &Ctx, n: &PNode) -> Name {
         return Name {
             kind: NameKind::Unqualified,
             text: ctx.text(&c[0]).to_vec(),
+            span: ctx.span(&c[0]),
         };
     }
     name_from_tok(ctx, &c[0])
@@ -688,20 +770,24 @@ fn name_from_class_name(ctx: &Ctx, n: &PNode) -> Name {
 fn name_from_tok(ctx: &Ctx, n: &PNode) -> Name {
     // name: T_STRING | T_NAME_QUALIFIED | T_NAME_FULLY_QUALIFIED | T_NAME_RELATIVE
     let t = ctx.text(n);
+    let span = ctx.span(n);
     if t.starts_with(b"\\") {
         Name {
             kind: NameKind::FullyQualified,
             text: t[1..].to_vec(),
+            span,
         }
     } else if t.starts_with(b"namespace\\") {
         Name {
             kind: NameKind::Relative,
             text: t["namespace\\".len()..].to_vec(),
+            span,
         }
     } else {
         Name {
             kind: NameKind::Unqualified,
             text: t.to_vec(),
+            span,
         }
     }
 }
@@ -748,6 +834,8 @@ fn const_list(ctx: &Ctx, n: &PNode) -> Vec<ConstItem> {
             name: ctx.text(&cc[0]).to_vec(),
             value: expr_node(ctx, &cc[2]),
             attrs: Vec::new(),
+            name_span: ctx.span(&cc[0]),
+            span: ctx.span(c),
         }
     })
 }
@@ -759,8 +847,9 @@ fn const_list(ctx: &Ctx, n: &PNode) -> Vec<ConstItem> {
 fn statement(ctx: &Ctx, n: &PNode) -> Stmt {
     let c = children(n);
     let line = ctx.line_of(n);
+    let span = ctx.span(n);
     if c.is_empty() {
-        return stmt(StmtKind::Nop, line);
+        return stmt(StmtKind::Nop, line, Span::default());
     }
     let kind = match ctx.kw(&c[0]).as_ref() {
         b"{" => {
@@ -829,6 +918,8 @@ fn statement(ctx: &Ctx, n: &PNode) -> Stmt {
                 StaticVar {
                     name: var_name(ctx, &sc[0]),
                     init: (sc.len() == 3).then(|| expr_node(ctx, &sc[2])),
+                    name_span: ctx.span(&sc[0]),
+                    span: ctx.span(sv),
                 }
             });
             StmtKind::Static(vars)
@@ -924,8 +1015,17 @@ fn statement(ctx: &Ctx, n: &PNode) -> Stmt {
             StmtKind::Label(ctx.text(&c[0]).to_vec())
         }
         _ if is_void_cast_stmt(ctx, c) => {
-            // T_VOID_CAST expr ';'
-            StmtKind::Expr(expr(ExprKind::VoidCast(boxed(expr_node(ctx, &c[1]))), line))
+            // T_VOID_CAST expr ';' — the cast's span excludes the `;`
+            let span = ctx.span_from(&c[0], &c[1]);
+            return stmt(
+                StmtKind::Expr(expr(
+                    ExprKind::VoidCast(boxed(expr_node(ctx, &c[1]))),
+                    line,
+                    span,
+                )),
+                line,
+                span,
+            );
         }
         _ if c.len() == 1 => {
             // statement: expr ';' | expr reached via single non-expr child is invalid;
@@ -964,7 +1064,7 @@ fn statement(ctx: &Ctx, n: &PNode) -> Stmt {
             }
         }
     };
-    stmt(kind, line)
+    stmt(kind, line, span)
 }
 
 fn is_void_cast_stmt(ctx: &Ctx, c: &[PNode]) -> bool {
@@ -1017,12 +1117,21 @@ fn for_items(ctx: &Ctx, n: &PNode, out: &mut Vec<Expr>) {
         4 => {
             for_items(ctx, &c[0], out);
             let line = ctx.line_of(&c[2]);
-            out.push(expr(ExprKind::VoidCast(boxed(expr_node(ctx, &c[3]))), line));
+            let span = ctx.span_from(&c[2], &c[3]);
+            out.push(expr(
+                ExprKind::VoidCast(boxed(expr_node(ctx, &c[3]))),
+                line,
+                span,
+            ));
         }
         // T_VOID_CAST expr
         2 => {
             let line = ctx.line_of(&c[0]);
-            out.push(expr(ExprKind::VoidCast(boxed(expr_node(ctx, &c[1]))), line));
+            out.push(expr(
+                ExprKind::VoidCast(boxed(expr_node(ctx, &c[1]))),
+                line,
+                ctx.span(n),
+            ));
         }
         // expr
         _ => out.push(expr_node(ctx, &c[0])),
@@ -1078,7 +1187,11 @@ fn foreach_variable(ctx: &Ctx, n: &PNode) -> (Expr, bool) {
             };
             let items = array_pair_list(ctx, list);
             (
-                expr(ExprKind::Array(syntax, items), ctx.line_of(&c[0])),
+                expr(
+                    ExprKind::Array(syntax, items),
+                    ctx.line_of(&c[0]),
+                    ctx.span(n),
+                ),
                 false,
             )
         }
@@ -1099,10 +1212,11 @@ fn loop_body(ctx: &Ctx, n: &PNode, _alt_ridx: u32, _kw: &[u8]) -> Vec<Stmt> {
 
 fn body_stmts(ctx: &Ctx, s: &PNode) -> Vec<Stmt> {
     // a statement used as a body: '{ ... }' flattens, ';' is empty
-    match statement(ctx, s).kind {
+    let Stmt { kind, line, span } = statement(ctx, s);
+    match kind {
         StmtKind::Block(v) => v,
         StmtKind::Nop => vec![],
-        other => vec![stmt(other, ctx.line_of(s))],
+        other => vec![stmt(other, line, span)],
     }
 }
 
@@ -1158,10 +1272,11 @@ fn declare_body(ctx: &Ctx, n: &PNode) -> Option<Vec<Stmt>> {
     // declare_statement: statement | ':' inner_statement_list T_ENDDECLARE ';'
     let c = children(n);
     if c.len() == 1 {
-        match statement(ctx, &c[0]).kind {
+        let Stmt { kind, line, span } = statement(ctx, &c[0]);
+        match kind {
             StmtKind::Nop => None,
             StmtKind::Block(v) => Some(v),
-            other => Some(vec![stmt(other, ctx.line_of(&c[0]))]),
+            other => Some(vec![stmt(other, line, span)]),
         }
     } else {
         let mut out = Vec::new();
@@ -1185,21 +1300,29 @@ fn catch_list(ctx: &Ctx, n: &PNode, out: &mut Vec<CatchClause>) {
         (&c[2], &c[3], &c[6])
     };
     let types = catch_name_list(ctx, name_list);
+    let mut name_span = Span::default();
     let var = children(var).first().and_then(|v| {
         // optional_variable: <empty> | T_VARIABLE
         match v {
-            Node::Term { .. } if ctx.tok_text(v)[0] == b'$' => Some(var_name(ctx, v)),
+            Node::Term { .. } if ctx.tok_text(v)[0] == b'$' => {
+                name_span = ctx.span(v);
+                Some(var_name(ctx, v))
+            }
             _ => None,
         }
     });
     let mut body = Vec::new();
     top_statement_list(ctx, body_list, &mut body);
+    // the individual clause starts at `catch`, not at the first catch of the list
+    let clause_start = if c.len() == 9 { &c[1] } else { &c[0] };
     out.push(CatchClause {
         types,
         var,
         body,
         // the `catch` keyword's line (zend_compile_try's catch_ast->lineno)
         line: ctx.line_of(n),
+        name_span,
+        span: ctx.span_from(clause_start, c.last().unwrap()),
     });
 }
 
@@ -1225,6 +1348,7 @@ fn if_stmt(ctx: &Ctx, n: &PNode) -> Stmt {
             else_body,
         },
         line,
+        ctx.span(n),
     )
 }
 
@@ -1273,6 +1397,7 @@ fn alt_if_stmt(ctx: &Ctx, n: &PNode) -> Stmt {
             else_body,
         },
         line,
+        ctx.span(n),
     )
 }
 
@@ -1325,6 +1450,8 @@ fn function_decl(ctx: &Ctx, n: &PNode) -> FuncDecl {
         return_type,
         body,
         end_line: ctx.end_line_of(n),
+        name_span: ctx.span(&c[2]),
+        span: ctx.span(n),
     }
 }
 
@@ -1352,6 +1479,7 @@ fn attributed_parameter(ctx: &Ctx, n: &PNode) -> Param {
     if ridx(&c[0]) == zend_y::R_ATTRIBUTES {
         let mut p = parameter(ctx, &c[1]);
         p.attrs = attributes(ctx, &c[0]);
+        p.span = ctx.span(n);
         p
     } else {
         parameter(ctx, &c[0])
@@ -1399,6 +1527,8 @@ fn parameter(ctx: &Ctx, n: &PNode) -> Param {
         hooks,
         doc,
         line: ctx.line_of(&c[4]),
+        name_span: ctx.span(&c[4]),
+        span: ctx.span(n),
     }
 }
 
@@ -1417,6 +1547,7 @@ fn property_hook_list(ctx: &Ctx, n: &PNode) -> Vec<PropertyHook> {
     if c.len() == 3 {
         let mut h = property_hook(ctx, &c[2]);
         h.attrs = attributes(ctx, &c[1]);
+        h.span = ctx.span_from(&c[1], &c[2]);
         out.push(h);
     } else {
         out.push(property_hook(ctx, &c[1]));
@@ -1468,6 +1599,8 @@ fn property_hook(ctx: &Ctx, n: &PNode) -> PropertyHook {
         params,
         body,
         line: ctx.line_of(n),
+        name_span: ctx.span(&c[2]),
+        span: ctx.span(n),
     }
 }
 
@@ -1612,6 +1745,7 @@ fn class_like(ctx: &Ctx, n: &PNode, kind: ClassKind, line: u32) -> ClassDecl {
     let mut mod_err = None;
     let mut mod_err_line = 0;
     let mut name: Option<Bytes> = None;
+    let mut name_span = Span::default();
     let mut extends = Vec::new();
     let mut implements = Vec::new();
     let mut backing_type = None;
@@ -1653,6 +1787,7 @@ fn class_like(ctx: &Ctx, n: &PNode, kind: ClassKind, line: u32) -> ClassDecl {
     if i < c.len() {
         if let Node::Term { .. } = c[i] {
             name = Some(ctx.tok_text(&c[i]).to_vec());
+            name_span = ctx.span(&c[i]);
             i += 1;
         }
     }
@@ -1717,6 +1852,8 @@ fn class_like(ctx: &Ctx, n: &PNode, kind: ClassKind, line: u32) -> ClassDecl {
         end_line: ctx.end_line_of(n),
         mod_err,
         mod_err_line,
+        name_span,
+        span: ctx.span(n),
     }
 }
 
@@ -1745,12 +1882,17 @@ fn class_statement(ctx: &Ctx, n: &PNode) -> Member {
             line: ctx.line_of(n),
         };
     }
-    let (acs, attrs) = if ridx(&c[0]) == zend_y::R_ATTRIBUTES {
+    let attributed = ridx(&c[0]) == zend_y::R_ATTRIBUTES;
+    let (acs, attrs) = if attributed {
         (&c[1], attributes(ctx, &c[0]))
     } else {
         (&c[0], Vec::new())
     };
-    attributed_class_statement(ctx, acs, attrs)
+    let mut m = attributed_class_statement(ctx, acs, attrs);
+    if attributed {
+        widen_member_span(&mut m, ctx.span(n));
+    }
+    m
 }
 
 fn attributed_class_statement(ctx: &Ctx, n: &PNode, attrs: Vec<Attribute>) -> Member {
@@ -1775,6 +1917,8 @@ fn attributed_class_statement(ctx: &Ctx, n: &PNode, attrs: Vec<Attribute>) -> Me
                         default: (pc.len() > 2).then(|| expr_node(ctx, &pc[2])),
                         hooks: None,
                         line: ctx.line_of(p),
+                        name_span: ctx.span(&pc[0]),
+                        span: ctx.span(p),
                     }
                 });
                 Member::Properties {
@@ -1806,6 +1950,8 @@ fn attributed_class_statement(ctx: &Ctx, n: &PNode, attrs: Vec<Attribute>) -> Me
                         default,
                         hooks: Some(hooks),
                         line: ctx.line_of(&hc[0]),
+                        name_span: ctx.span(&hc[0]),
+                        span: ctx.span(&c[2]),
                     }],
                 }
             }
@@ -1831,6 +1977,8 @@ fn attributed_class_statement(ctx: &Ctx, n: &PNode, attrs: Vec<Attribute>) -> Me
                     name: ctx.text(&dc[0]).to_vec(),
                     doc: ctx.doc_before(ctx.line_byte(d), true),
                     value: expr_node(ctx, &dc[2]),
+                    name_span: ctx.span(&dc[0]),
+                    span: ctx.span(d),
                 }
             });
             Member::Consts {
@@ -1873,6 +2021,8 @@ fn attributed_class_statement(ctx: &Ctx, n: &PNode, attrs: Vec<Attribute>) -> Me
                 body,
                 line: mline,
                 end_line: ctx.end_line_of(n),
+                name_span: ctx.span(&c[3]),
+                span: ctx.span(n),
             })
         }
         _ => {
@@ -1901,6 +2051,8 @@ fn attributed_class_statement(ctx: &Ctx, n: &PNode, attrs: Vec<Attribute>) -> Me
                 name: ctx.text(&ec[name_idx]).to_vec(),
                 value,
                 line: ctx.line_of(&ec[name_idx]),
+                name_span: ctx.span(&ec[name_idx]),
+                span: ctx.span(case),
             }
         }
     }
@@ -1931,18 +2083,21 @@ fn trait_adaptation(ctx: &Ctx, n: &PNode) -> TraitAdaptation {
     // trait_adaptation: trait_precedence ';' | trait_alias ';'
     let inner = &children(n)[0];
     let c = children(inner);
+    let span = ctx.span(n);
     if ridx(inner) == zend_y::R_TRAIT_PRECEDENCE {
         // absolute_trait_method_reference T_INSTEADOF class_name_list
-        let (tname, method) = absolute_trait_method_reference(ctx, &c[0]);
+        let (tname, method, name_span) = absolute_trait_method_reference(ctx, &c[0]);
         let instead_of = class_name_list(ctx, &c[2]);
         TraitAdaptation::Precedence {
             trait_name: tname,
             method,
             instead_of,
+            name_span,
+            span,
         }
     } else {
         // trait_alias: trait_method_reference T_AS ...
-        let (tname, method) = trait_method_reference(ctx, &c[0]);
+        let (tname, method, name_span) = trait_method_reference(ctx, &c[0]);
         let mut modifiers = Modifiers::default();
         let mut alias: Option<Bytes> = None;
         match &c[2] {
@@ -1962,24 +2117,30 @@ fn trait_adaptation(ctx: &Ctx, n: &PNode) -> TraitAdaptation {
             method,
             modifiers,
             alias,
+            name_span,
+            span,
         }
     }
 }
 
-fn absolute_trait_method_reference(ctx: &Ctx, n: &PNode) -> (Name, Bytes) {
+fn absolute_trait_method_reference(ctx: &Ctx, n: &PNode) -> (Name, Bytes, Span) {
     // class_name T_DOUBLE_COLON identifier
     let c = children(n);
-    (name_from_class_name(ctx, &c[0]), ctx.text(&c[2]).to_vec())
+    (
+        name_from_class_name(ctx, &c[0]),
+        ctx.text(&c[2]).to_vec(),
+        ctx.span(&c[2]),
+    )
 }
 
-fn trait_method_reference(ctx: &Ctx, n: &PNode) -> (Option<Name>, Bytes) {
+fn trait_method_reference(ctx: &Ctx, n: &PNode) -> (Option<Name>, Bytes, Span) {
     // trait_method_reference: identifier | absolute_trait_method_reference
     let n = children(n).first().unwrap_or(n);
     if ridx(n) == zend_y::R_ABSOLUTE_TRAIT_METHOD_REFERENCE {
-        let (t, m) = absolute_trait_method_reference(ctx, n);
-        (Some(t), m)
+        let (t, m, s) = absolute_trait_method_reference(ctx, n);
+        (Some(t), m, s)
     } else {
-        (None, ctx.text(n).to_vec())
+        (None, ctx.text(n).to_vec(), ctx.span(n))
     }
 }
 
@@ -2007,6 +2168,7 @@ fn type_like(ctx: &Ctx, n: &PNode, allow_static: bool) -> Type {
         return Type::Named(Name {
             kind: NameKind::Unqualified,
             text: Vec::new(),
+            span: Span::default(),
         });
     }
     if ctx.is_tok(&c[0], b'?') {
@@ -2109,6 +2271,7 @@ fn type_atom(ctx: &Ctx, n: &PNode, allow_static: bool) -> Type {
     Type::Named(Name {
         kind: NameKind::Unqualified,
         text: name.as_bytes().to_vec(),
+        span: ctx.span(target),
     })
 }
 
@@ -2130,6 +2293,7 @@ fn return_type(ctx: &Ctx, n: &PNode) -> Option<Type> {
 // ---------------------------------------------------------------------------
 
 fn expr_node(ctx: &Ctx, n: &PNode) -> Expr {
+    let span = ctx.span(n);
     // expr: <all the alternatives>
     let c = children(n);
     let line = ctx.line_of(n);
@@ -2144,97 +2308,126 @@ fn expr_node(ctx: &Ctx, n: &PNode) -> Expr {
             (b"list", _) => {
                 // T_LIST '(' array_pair_list ')' '=' expr
                 let items = array_pair_list(ctx, &c[2]);
-                let target = expr(ExprKind::Array(ArraySyntax::List, items), line);
+                let target = expr(
+                    ExprKind::Array(ArraySyntax::List, items),
+                    line,
+                    ctx.span_from(&c[0], &c[3]),
+                );
                 let value = expr_node(ctx, &c[5]);
-                return expr(ExprKind::Assign(boxed(target), boxed(value)), line);
+                return expr(ExprKind::Assign(boxed(target), boxed(value)), line, span);
             }
             (b"[", 5) => {
                 // '[' array_pair_list ']' '=' expr
                 let items = array_pair_list(ctx, &c[1]);
-                let target = expr(ExprKind::Array(ArraySyntax::Short, items), line);
+                let target = expr(
+                    ExprKind::Array(ArraySyntax::Short, items),
+                    line,
+                    ctx.span_from(&c[0], &c[2]),
+                );
                 let value = expr_node(ctx, &c[4]);
-                return expr(ExprKind::Assign(boxed(target), boxed(value)), line);
+                return expr(ExprKind::Assign(boxed(target), boxed(value)), line, span);
             }
             (b"clone", 2) => {
                 // T_CLONE clone_argument_list | T_CLONE expr
                 if ridx(&c[1]) == zend_y::R_CLONE_ARGUMENT_LIST {
-                    return clone_with(ctx, &c[1], line);
+                    return clone_with(ctx, n, &c[1], line, span);
                 }
-                return expr(ExprKind::Clone(boxed(expr_node(ctx, &c[1]))), line);
+                return expr(ExprKind::Clone(boxed(expr_node(ctx, &c[1]))), line, span);
             }
             (b"++", 2) => expr(
                 ExprKind::PreInc(boxed(expr_from_variable(ctx, &c[1]))),
                 line,
+                span,
             ),
             (b"--", 2) => expr(
                 ExprKind::PreDec(boxed(expr_from_variable(ctx, &c[1]))),
                 line,
+                span,
             ),
             (b"!", 2) => expr(
                 ExprKind::Unary(UnaryOp::BoolNot, boxed(expr_node(ctx, &c[1]))),
                 line,
+                span,
             ),
             (b"~", 2) => expr(
                 ExprKind::Unary(UnaryOp::BitNot, boxed(expr_node(ctx, &c[1]))),
                 line,
+                span,
             ),
             (b"+", 2) => expr(
                 ExprKind::Unary(UnaryOp::Plus, boxed(expr_node(ctx, &c[1]))),
                 line,
+                span,
             ),
             (b"-", 2) => expr(
                 ExprKind::Unary(UnaryOp::Minus, boxed(expr_node(ctx, &c[1]))),
                 line,
+                span,
             ),
-            (b"(", 3) => expr(ExprKind::Parenthesized(boxed(expr_node(ctx, &c[1]))), line),
-            (b"@", 2) => expr(ExprKind::Silence(boxed(expr_node(ctx, &c[1]))), line),
+            (b"(", 3) => expr(
+                ExprKind::Parenthesized(boxed(expr_node(ctx, &c[1]))),
+                line,
+                span,
+            ),
+            (b"@", 2) => expr(ExprKind::Silence(boxed(expr_node(ctx, &c[1]))), line, span),
             (b"`", 3) => {
                 let parts = decode_parts(backticks_parts(ctx, &c[1]), b'`');
-                expr(ExprKind::ShellExec(parts), line)
+                expr(ExprKind::ShellExec(parts), line, span)
             }
-            (b"print", 2) => expr(ExprKind::Print(boxed(expr_node(ctx, &c[1]))), line),
-            (b"yield", 1) => expr(ExprKind::Yield(None, None), line),
+            (b"print", 2) => expr(ExprKind::Print(boxed(expr_node(ctx, &c[1]))), line, span),
+            (b"yield", 1) => expr(ExprKind::Yield(None, None), line, span),
             (b"yield", 2) => expr(
                 ExprKind::Yield(Some(boxed(expr_node(ctx, &c[1]))), None),
                 line,
+                span,
             ),
             (b"yield", 4) => {
                 // T_YIELD expr T_DOUBLE_ARROW expr
                 let k = expr_node(ctx, &c[1]);
                 let v = expr_node(ctx, &c[3]);
-                expr(ExprKind::Yield(Some(boxed(v)), Some(boxed(k))), line)
+                expr(ExprKind::Yield(Some(boxed(v)), Some(boxed(k))), line, span)
             }
             (t, 2) if is_yield_from(t) => {
                 // the opcode line is whatever compiling the operand leaves in
                 // the compiler (`CG(zend_lineno)`), not this span
-                expr(ExprKind::YieldFrom(boxed(expr_node(ctx, &c[1]))), line)
+                expr(
+                    ExprKind::YieldFrom(boxed(expr_node(ctx, &c[1]))),
+                    line,
+                    span,
+                )
             }
-            (b"throw", 2) => expr(ExprKind::Throw(boxed(expr_node(ctx, &c[1]))), line),
-            (b"isset", 5) => expr(ExprKind::Isset(unset_variables(ctx, &c[2])), line),
-            (b"empty", 4) => expr(ExprKind::Empty(boxed(expr_node(ctx, &c[2]))), line),
+            (b"throw", 2) => expr(ExprKind::Throw(boxed(expr_node(ctx, &c[1]))), line, span),
+            (b"isset", 5) => expr(ExprKind::Isset(unset_variables(ctx, &c[2])), line, span),
+            (b"empty", 4) => expr(ExprKind::Empty(boxed(expr_node(ctx, &c[2]))), line, span),
             (b"include", 2) => expr(
                 ExprKind::Include(IncludeKind::Include, boxed(expr_node(ctx, &c[1]))),
                 line,
+                span,
             ),
             (b"include_once", 2) => expr(
                 ExprKind::Include(IncludeKind::IncludeOnce, boxed(expr_node(ctx, &c[1]))),
                 line,
+                span,
             ),
             (b"eval", 4) => expr(
                 ExprKind::Include(IncludeKind::Eval, boxed(expr_node(ctx, &c[2]))),
                 line,
+                span,
             ),
             (b"require", 2) => expr(
                 ExprKind::Include(IncludeKind::Require, boxed(expr_node(ctx, &c[1]))),
                 line,
+                span,
             ),
             (b"require_once", 2) => expr(
                 ExprKind::Include(IncludeKind::RequireOnce, boxed(expr_node(ctx, &c[1]))),
                 line,
+                span,
             ),
             (b"(int)", 2) => expr(
                 ExprKind::Cast(CastKind::Int, boxed(expr_node(ctx, &c[1]))),
                 line,
+                span,
             ),
             (b"(integer)", 2) => expr(
                 ExprKind::Cast(
@@ -2242,10 +2435,12 @@ fn expr_node(ctx: &Ctx, n: &PNode) -> Expr {
                     boxed(expr_node(ctx, &c[1])),
                 ),
                 line,
+                span,
             ),
             (b"(float)", 2) => expr(
                 ExprKind::Cast(CastKind::Float, boxed(expr_node(ctx, &c[1]))),
                 line,
+                span,
             ),
             (b"(double)", 2) | (b"(real)", 2) => expr(
                 ExprKind::Cast(
@@ -2253,10 +2448,12 @@ fn expr_node(ctx: &Ctx, n: &PNode) -> Expr {
                     boxed(expr_node(ctx, &c[1])),
                 ),
                 line,
+                span,
             ),
             (b"(string)", 2) => expr(
                 ExprKind::Cast(CastKind::String, boxed(expr_node(ctx, &c[1]))),
                 line,
+                span,
             ),
             (b"(binary)", 2) => expr(
                 ExprKind::Cast(
@@ -2264,18 +2461,22 @@ fn expr_node(ctx: &Ctx, n: &PNode) -> Expr {
                     boxed(expr_node(ctx, &c[1])),
                 ),
                 line,
+                span,
             ),
             (b"(array)", 2) => expr(
                 ExprKind::Cast(CastKind::Array, boxed(expr_node(ctx, &c[1]))),
                 line,
+                span,
             ),
             (b"(object)", 2) => expr(
                 ExprKind::Cast(CastKind::Object, boxed(expr_node(ctx, &c[1]))),
                 line,
+                span,
             ),
             (b"(bool)", 2) => expr(
                 ExprKind::Cast(CastKind::Bool, boxed(expr_node(ctx, &c[1]))),
                 line,
+                span,
             ),
             (b"(boolean)", 2) => expr(
                 ExprKind::Cast(
@@ -2283,10 +2484,12 @@ fn expr_node(ctx: &Ctx, n: &PNode) -> Expr {
                     boxed(expr_node(ctx, &c[1])),
                 ),
                 line,
+                span,
             ),
             (b"(unset)", 2) => expr(
                 ExprKind::Cast(CastKind::Null, boxed(expr_node(ctx, &c[1]))),
                 line,
+                span,
             ),
             (b"exit", 2) | (b"die", 2) => {
                 // T_EXIT ctor_arguments is a call of the fully-qualified
@@ -2298,25 +2501,28 @@ fn expr_node(ctx: &Ctx, n: &PNode) -> Expr {
                 } else {
                     argument_list_node(ctx, &cc[0])
                 };
+                // the callee spans the `exit`/`die` keyword, not the call
                 let callee = expr(
                     ExprKind::Name(Name {
                         kind: NameKind::FullyQualified,
                         text: b"exit".to_vec(),
+                        span: ctx.span(&c[0]),
                     }),
                     line,
+                    ctx.span(&c[0]),
                 );
-                expr(ExprKind::Call(boxed(callee), args), line)
+                expr(ExprKind::Call(boxed(callee), args), line, span)
             }
             (b"fn", _) | (b"function", _) if is_inline_function(ctx, n) => {
-                return inline_function(ctx, n, line, Vec::new(), false);
+                return inline_function(ctx, n, line, Vec::new(), false, span);
             }
             (b"static", _) => {
                 // T_STATIC inline_function (attributes handled at start)
                 if c.len() == 3 && ridx(&c[0]) == zend_y::R_ATTRIBUTES {
                     let attrs = attributes(ctx, &c[0]);
-                    return inline_function(ctx, &c[2], line, attrs, true);
+                    return inline_function(ctx, &c[2], line, attrs, true, span);
                 }
-                return inline_function(ctx, &c[1], line, Vec::new(), true);
+                return inline_function(ctx, &c[1], line, Vec::new(), true, span);
             }
             _ => {
                 // fall through to nonterminal dispatch below
@@ -2330,9 +2536,9 @@ fn expr_node(ctx: &Ctx, n: &PNode) -> Expr {
         let attrs = attributes(ctx, first);
         if c.len() == 3 {
             // T_STATIC inline_function
-            return inline_function(ctx, &c[2], line, attrs, true);
+            return inline_function(ctx, &c[2], line, attrs, true, span);
         }
-        return inline_function(ctx, &c[1], line, attrs, false);
+        return inline_function(ctx, &c[1], line, attrs, false, span);
     }
 
     expr_from_nonterm(ctx, n, line)
@@ -2355,30 +2561,36 @@ fn is_inline_function(ctx: &Ctx, n: &PNode) -> bool {
 ///   T_ISSET '(' isset_variables possible_comma ')' | T_EMPTY '(' expr ')'
 ///   T_INCLUDE/T_INCLUDE_ONCE/T_REQUIRE/T_REQUIRE_ONCE expr | T_EVAL '(' expr ')'
 fn internal_functions(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
+    let span = ctx.span(n);
     let c = children(n);
     let kw = ctx.kw(&c[0]);
     match kw.as_ref() {
-        b"isset" => expr(ExprKind::Isset(isset_variables(ctx, &c[2])), line),
-        b"empty" => expr(ExprKind::Empty(boxed(expr_node(ctx, &c[2]))), line),
+        b"isset" => expr(ExprKind::Isset(isset_variables(ctx, &c[2])), line, span),
+        b"empty" => expr(ExprKind::Empty(boxed(expr_node(ctx, &c[2]))), line, span),
         b"eval" => expr(
             ExprKind::Include(IncludeKind::Eval, boxed(expr_node(ctx, &c[2]))),
             line,
+            span,
         ),
         b"include" => expr(
             ExprKind::Include(IncludeKind::Include, boxed(expr_node(ctx, &c[1]))),
             line,
+            span,
         ),
         b"include_once" => expr(
             ExprKind::Include(IncludeKind::IncludeOnce, boxed(expr_node(ctx, &c[1]))),
             line,
+            span,
         ),
         b"require" => expr(
             ExprKind::Include(IncludeKind::Require, boxed(expr_node(ctx, &c[1]))),
             line,
+            span,
         ),
         b"require_once" => expr(
             ExprKind::Include(IncludeKind::RequireOnce, boxed(expr_node(ctx, &c[1]))),
             line,
+            span,
         ),
         _ => panic!("unhandled internal function {kw:?}"),
     }
@@ -2386,6 +2598,7 @@ fn internal_functions(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
 
 /// expr alternatives whose first child is a nonterminal.
 fn expr_from_nonterm(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
+    let span = ctx.span(n);
     let c = children(n);
     let first = &c[0];
     match ridx(first) {
@@ -2397,14 +2610,14 @@ fn expr_from_nonterm(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
             new_expr(ctx, first, line)
         }
         zend_y::R_MATCH => match_expr(ctx, first, line),
-        zend_y::R_INLINE_FUNCTION => inline_function(ctx, first, line, Vec::new(), false),
+        zend_y::R_INLINE_FUNCTION => inline_function(ctx, first, line, Vec::new(), false, span),
         zend_y::R_ATTRIBUTES => {
             let attrs = attributes(ctx, first);
             let rest = &c[1];
             if ctx.is_kw(rest, "static") {
-                inline_function(ctx, &children(rest)[0], line, attrs, true)
+                inline_function(ctx, &children(rest)[0], line, attrs, true, span)
             } else {
-                inline_function(ctx, rest, line, attrs, false)
+                inline_function(ctx, rest, line, attrs, false, span)
             }
         }
         _ => {
@@ -2416,11 +2629,11 @@ fn expr_from_nonterm(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
                     if op.eq_ignore_ascii_case(b"instanceof") {
                         // expr T_INSTANCEOF class_name_reference
                         let class = class_name_reference(ctx, &c[2]);
-                        return expr(ExprKind::Instanceof(boxed(lhs), boxed(class)), line);
+                        return expr(ExprKind::Instanceof(boxed(lhs), boxed(class)), line, span);
                     }
                     let rhs = expr_node(ctx, &c[2]);
                     if let Some(kind) = binary_kind(op) {
-                        return expr(kind(lhs, rhs), line);
+                        return expr(kind(lhs, rhs), line, span);
                     }
                 }
             }
@@ -2433,7 +2646,7 @@ fn expr_from_nonterm(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
                     b"--" => ExprKind::PostDec(boxed(lhs)),
                     _ => panic!("unhandled 2-child expr op {op:?}"),
                 };
-                return expr(kind, line);
+                return expr(kind, line, span);
             }
             // expr '?' ... ':' forms
             if c.len() == 5 && ctx.is_tok(&c[1], b'?') && ctx.is_tok(&c[3], b':') {
@@ -2443,12 +2656,17 @@ fn expr_from_nonterm(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
                 return expr(
                     ExprKind::Conditional(boxed(cond), Some(boxed(mid)), boxed(els)),
                     line,
+                    span,
                 );
             }
             if c.len() == 4 && ctx.is_tok(&c[1], b'?') && ctx.is_tok(&c[2], b':') {
                 let cond = expr_node(ctx, first);
                 let els = expr_node(ctx, &c[3]);
-                return expr(ExprKind::Conditional(boxed(cond), None, boxed(els)), line);
+                return expr(
+                    ExprKind::Conditional(boxed(cond), None, boxed(els)),
+                    line,
+                    span,
+                );
             }
             panic!(
                 "unhandled expr shape: first child rule {:?}",
@@ -2463,6 +2681,7 @@ fn expr_from_nonterm(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
 
 /// variable-led alternatives: plain variable, assignment, compound assign, inc/dec
 fn variable_or_assign(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
+    let span = ctx.span(n);
     let c = children(n);
     let lhs = expr_from_variable(ctx, &c[0]);
     if c.len() == 1 {
@@ -2473,16 +2692,18 @@ fn variable_or_assign(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
         (b"=", 3) => expr(
             ExprKind::Assign(boxed(lhs), boxed(expr_node(ctx, &c[2]))),
             line,
+            span,
         ),
         (b"=", 4) => {
             // variable '=' ampersand variable
             expr(
                 ExprKind::AssignRef(boxed(lhs), boxed(expr_from_variable(ctx, &c[3]))),
                 line,
+                span,
             )
         }
-        (b"++", 2) => expr(ExprKind::PostInc(boxed(lhs)), line),
-        (b"--", 2) => expr(ExprKind::PostDec(boxed(lhs)), line),
+        (b"++", 2) => expr(ExprKind::PostInc(boxed(lhs)), line, span),
+        (b"--", 2) => expr(ExprKind::PostDec(boxed(lhs)), line, span),
         (b"+=", 3) => assign_op(ctx, n, BinOp::Add, lhs, line),
         (b"-=", 3) => assign_op(ctx, n, BinOp::Sub, lhs, line),
         (b"*=", 3) => assign_op(ctx, n, BinOp::Mul, lhs, line),
@@ -2497,7 +2718,7 @@ fn variable_or_assign(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
         (b"**=", 3) => assign_op(ctx, n, BinOp::Pow, lhs, line),
         (b"??=", 3) => {
             let rhs = expr_node(ctx, &c[2]);
-            expr(ExprKind::AssignCoalesce(boxed(lhs), boxed(rhs)), line)
+            expr(ExprKind::AssignCoalesce(boxed(lhs), boxed(rhs)), line, span)
         }
         _ => panic!(
             "unhandled variable-led expr: op={:?}",
@@ -2507,8 +2728,9 @@ fn variable_or_assign(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
 }
 
 fn assign_op(ctx: &Ctx, n: &PNode, op: BinOp, lhs: Expr, line: u32) -> Expr {
+    let span = ctx.span(n);
     let rhs = expr_node(ctx, &children(n)[2]);
-    expr(ExprKind::AssignOp(op, boxed(lhs), boxed(rhs)), line)
+    expr(ExprKind::AssignOp(op, boxed(lhs), boxed(rhs)), line, span)
 }
 
 /// Binary operators + assignment/special dispatch for `expr OP expr`.
@@ -2555,6 +2777,7 @@ fn binary_kind(op: &[u8]) -> Option<fn(Expr, Expr) -> ExprKind> {
 // ---------------------------------------------------------------------------
 
 fn new_expr(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
+    let span = ctx.span(n);
     // new_dereferenceable: T_NEW class_name_reference argument_list | T_NEW anonymous_class | T_NEW attributes anonymous_class
     // new_non_dereferenceable: T_NEW class_name_reference
     let c = children(n);
@@ -2563,25 +2786,27 @@ fn new_expr(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
             // T_NEW class_name_reference. ZEND_AST_NEW takes the class's line.
             let class = class_name_reference(ctx, &c[1]);
             let line = class.line;
-            expr(ExprKind::New(boxed(class), Some(Vec::new())), line)
+            expr(ExprKind::New(boxed(class), Some(Vec::new())), line, span)
         }
         _ => {
             let i = 1;
             if ridx(&c[i]) == zend_y::R_ANONYMOUS_CLASS {
                 let (decl, args) = anonymous_class(ctx, &c[i]);
-                return expr(ExprKind::NewAnon(Box::new(decl), args), line);
+                return expr(ExprKind::NewAnon(Box::new(decl), args), line, span);
             }
             if ridx(&c[i]) == zend_y::R_ATTRIBUTES {
                 let (mut decl, args) = anonymous_class(ctx, &c[i + 1]);
                 decl.attrs = attributes(ctx, &c[i]);
-                return expr(ExprKind::NewAnon(Box::new(decl), args), line);
+                // attributes attached after the declaration widen its span
+                decl.span.start = ctx.span(&c[i]).start;
+                return expr(ExprKind::NewAnon(Box::new(decl), args), line, span);
             }
             // T_NEW class_name_reference argument_list.
             // ZEND_AST_NEW's line is the class name, not `new`.
             let class = class_name_reference(ctx, &c[i]);
             let args = argument_list_node(ctx, &c[i + 1]);
             let line = class.line;
-            expr(ExprKind::New(boxed(class), args), line)
+            expr(ExprKind::New(boxed(class), args), line, span)
         }
     }
 }
@@ -2592,7 +2817,7 @@ fn class_name_reference(ctx: &Ctx, n: &PNode) -> Expr {
     match &c[0] {
         x if ridx_if(x) == Some(zend_y::R_CLASS_NAME) => {
             let name = name_from_class_name(ctx, x);
-            expr(ExprKind::Name(name), ctx.line_of(x))
+            expr(ExprKind::Name(name), ctx.line_of(x), ctx.span(x))
         }
         x if ridx_if(x) == Some(zend_y::R_NEW_VARIABLE) => new_variable_chain(ctx, x),
         _ => expr_node(ctx, &c[1]), // '(' expr ')'
@@ -2608,10 +2833,13 @@ fn clone_list_rec(ctx: &Ctx, n: &PNode, out: &mut Vec<Arg>) {
         out.push(argument(ctx, &c[2]));
     } else if c.len() == 3 {
         // base `expr ',' argument`
+        let value = expr_node(ctx, &c[0]);
+        let span = value.span;
         out.push(Arg {
             name: None,
             unpack: false,
-            value: expr_node(ctx, &c[0]),
+            value,
+            span,
         });
         out.push(argument(ctx, &c[2]));
     } else if c.len() == 1 {
@@ -2620,7 +2848,7 @@ fn clone_list_rec(ctx: &Ctx, n: &PNode, out: &mut Vec<Arg>) {
     }
 }
 
-fn clone_with(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
+fn clone_with(ctx: &Ctx, outer: &PNode, n: &PNode, line: u32, span: Span) -> Expr {
     // clone_argument_list: '(' ')' | '(' non_empty_clone_argument_list possible_comma ')'
     //                    | '(' expr ',' ')' | '(' T_ELLIPSIS ')'
     let c = children(n);
@@ -2629,36 +2857,43 @@ fn clone_with(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
         if ridx_if(x) == Some(zend_y::R_NON_EMPTY_CLONE_ARGUMENT_LIST) {
             let mut items = Vec::new();
             clone_list_rec(ctx, x, &mut items);
-            return expr(ExprKind::CloneWith(items), line);
+            return expr(ExprKind::CloneWith(items), line, span);
         }
     }
     // '(' T_ELLIPSIS ')' is the first-class callable `clone(...)`, same as
     // `argument_list`'s FCC form. `clone()` with no arguments stays a call.
     for x in &c[1..c.len().saturating_sub(1)] {
         if ctx.is_kw(x, "...") {
+            // the synthetic callee spans the `clone` keyword
+            let kw = ctx.span(&children(outer)[0]);
             let callee = expr(
                 ExprKind::Name(Name {
                     kind: NameKind::FullyQualified,
                     text: b"clone".to_vec(),
+                    span: kw,
                 }),
                 line,
+                kw,
             );
-            return expr(ExprKind::Call(boxed(callee), None), line);
+            return expr(ExprKind::Call(boxed(callee), None), line, span);
         }
     }
     // '(' expr ',' ')' — clone with a single trailing-comma argument
     if c.len() == 4 && matches!(c[1], Node::Nonterm { .. }) && ridx(&c[1]) == zend_y::R_EXPR {
         let obj = expr_node(ctx, &c[1]);
+        let obj_span = obj.span;
         return expr(
             ExprKind::CloneWith(vec![Arg {
                 name: None,
                 unpack: false,
                 value: obj,
+                span: obj_span,
             }]),
             line,
+            span,
         );
     }
-    expr(ExprKind::CloneWith(Vec::new()), line)
+    expr(ExprKind::CloneWith(Vec::new()), line, span)
 }
 
 fn argument_list_node(ctx: &Ctx, n: &PNode) -> Option<Vec<Arg>> {
@@ -2683,6 +2918,7 @@ fn argument(ctx: &Ctx, n: &PNode) -> Arg {
     // argument: expr | argument_no_expr
     // argument_no_expr: identifier ':' expr | T_ELLIPSIS expr
     let c = children(n);
+    let span = ctx.span(n);
     match ridx(&c[0]) {
         zend_y::R_ARGUMENT_NO_EXPR => {
             let nc = children(&c[0]);
@@ -2691,12 +2927,14 @@ fn argument(ctx: &Ctx, n: &PNode) -> Arg {
                     name: None,
                     unpack: true,
                     value: expr_node(ctx, &nc[1]),
+                    span,
                 }
             } else {
                 Arg {
                     name: Some(ctx.text(&nc[0]).to_vec()),
                     unpack: false,
                     value: expr_node(ctx, &nc[2]),
+                    span,
                 }
             }
         }
@@ -2704,6 +2942,7 @@ fn argument(ctx: &Ctx, n: &PNode) -> Arg {
             name: None,
             unpack: false,
             value: expr_node(ctx, &c[0]),
+            span,
         },
     }
 }
@@ -2793,6 +3032,8 @@ fn anonymous_class(ctx: &Ctx, n: &PNode) -> (ClassDecl, Option<Vec<Arg>>) {
         end_line: ctx.end_line_of(n),
         mod_err,
         mod_err_line,
+        name_span: Span::default(),
+        span: ctx.span(n),
     };
     (decl, args)
 }
@@ -2810,11 +3051,12 @@ fn modifier_list<'a>(ctx: &Ctx, n: &'a PNode) -> Vec<&'a PNode> {
 }
 
 fn match_expr(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
+    let span = ctx.span(n);
     // match: T_MATCH '(' expr ')' '{' match_arm_list '}'
     let c = children(n);
     let subject = expr_node(ctx, &c[2]);
     let arms = match_arm_list(ctx, &c[5]);
-    expr(ExprKind::Match(boxed(subject), arms), line)
+    expr(ExprKind::Match(boxed(subject), arms), line, span)
 }
 
 fn match_arm_list(ctx: &Ctx, n: &PNode) -> Vec<MatchArm> {
@@ -2876,6 +3118,7 @@ fn inline_function(
     line: u32,
     attrs: Vec<Attribute>,
     is_static: bool,
+    span: Span,
 ) -> Expr {
     // inline_function:
     //   function returns_ref backup_doc_comment '(' parameter_list ')' lexical_vars return_type backup_fn_flags '{' inner_statement_list '}' backup_fn_flags
@@ -2892,7 +3135,7 @@ fn inline_function(
             .iter()
             .find(|x| ridx_if(x) == Some(zend_y::R_EXPR))
             .map(|x| expr_node(ctx, x))
-            .unwrap_or_else(|| expr(ExprKind::Int(0), line));
+            .unwrap_or_else(|| expr(ExprKind::Int(0), line, span));
         expr(
             ExprKind::ArrowFn(Box::new(ArrowFn {
                 is_static,
@@ -2905,6 +3148,7 @@ fn inline_function(
                 kw_line: ctx.line_of(&c[0]),
             })),
             line,
+            span,
         )
     } else {
         // closure: function returns_ref backup_doc_comment '(' parameter_list ')'
@@ -2926,6 +3170,7 @@ fn inline_function(
                 kw_line: ctx.line_of(&c[0]),
             })),
             line,
+            span,
         )
     }
 }
@@ -2958,11 +3203,15 @@ fn lexical_var(ctx: &Ctx, n: &PNode) -> ClosureUse {
         ClosureUse {
             name: var_name(ctx, &c[1]),
             by_ref: true,
+            name_span: ctx.span(&c[1]),
+            span: ctx.span(n),
         }
     } else {
         ClosureUse {
             name: var_name(ctx, &c[0]),
             by_ref: false,
+            name_span: ctx.span(&c[0]),
+            span: ctx.span(n),
         }
     }
 }
@@ -2972,6 +3221,7 @@ fn lexical_var(ctx: &Ctx, n: &PNode) -> ClosureUse {
 // ---------------------------------------------------------------------------
 
 fn scalar(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
+    let span = ctx.span(n);
     // scalar: T_LNUMBER | T_DNUMBER | heredoc/nowdoc | dereferenceable_scalar | constant | class_constant
     let c = children(n);
     let first = &c[0];
@@ -2985,7 +3235,7 @@ fn scalar(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
             return heredoc(ctx, n);
         }
         // number literal
-        return crate::build_num(ctx.src, t, line);
+        return crate::build_num(ctx.src, t, line, span);
     }
     match ridx(first) {
         zend_y::R_DEREFERENCEABLE_SCALAR => dereferenceable_scalar(ctx, first, line),
@@ -2996,6 +3246,7 @@ fn scalar(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
 }
 
 fn dereferenceable_scalar(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
+    let span = ctx.span(n);
     // T_ARRAY '(' array_pair_list ')' | '[' array_pair_list ']' | T_CONSTANT_ENCAPSED_STRING | '"' encaps_list '"'
     let c = children(n);
     let first = &c[0];
@@ -3003,30 +3254,35 @@ fn dereferenceable_scalar(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
         let t = ctx.tok_text(first);
         if t.eq_ignore_ascii_case(b"array") {
             let items = array_pair_list(ctx, &c[2]);
-            return expr(ExprKind::Array(ArraySyntax::Long, items), line);
+            return expr(ExprKind::Array(ArraySyntax::Long, items), line, span);
         }
         if t == b"[" {
             let items = array_pair_list(ctx, &c[1]);
-            return expr(ExprKind::Array(ArraySyntax::Short, items), line);
+            return expr(ExprKind::Array(ArraySyntax::Short, items), line, span);
         }
         if t == b"\"" || t == b"b\"" {
             let parts = decode_parts(encaps_list(ctx, &c[1]), b'"');
-            return crate::encaps_to_expr(parts, line);
+            return crate::encaps_to_expr(parts, line, span);
         }
         // T_CONSTANT_ENCAPSED_STRING
-        return crate::build_const_string(ctx.src, t, line);
+        return crate::build_const_string(ctx.src, t, line, span);
     }
     panic!("unhandled dereferenceable_scalar")
 }
 
 fn constant(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
+    let span = ctx.span(n);
     // constant: name | magic constants
     let c = children(n);
     let first = &c[0];
     if let Node::Term { .. } = first {
-        return expr(ExprKind::Magic(magic_const(ctx.tok_text(first))), line);
+        return expr(
+            ExprKind::Magic(magic_const(ctx.tok_text(first))),
+            line,
+            span,
+        );
     }
-    expr(ExprKind::Const(name_from_tok(ctx, first)), line)
+    expr(ExprKind::Const(name_from_tok(ctx, first)), line, span)
 }
 
 fn magic_const(t: &[u8]) -> MagicConst {
@@ -3045,11 +3301,12 @@ fn magic_const(t: &[u8]) -> MagicConst {
 }
 
 fn class_constant(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
+    let span = ctx.span(n);
     // class_constant: (class_name|variable_class_name) T_DOUBLE_COLON (identifier | '{' expr '}')
     let c = children(n);
     let class = if ridx(&c[0]) == zend_y::R_CLASS_NAME {
         let name = name_from_class_name(ctx, &c[0]);
-        expr(ExprKind::Name(name), line)
+        expr(ExprKind::Name(name), line, ctx.span(&c[0]))
     } else {
         // variable_class_name: fully_dereferenceable
         fully_dereferenceable(ctx, &children(&c[0])[0], line)
@@ -3059,10 +3316,11 @@ fn class_constant(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
     } else {
         MemberName::Ident(ctx.text(&c[2]).to_vec())
     };
-    expr(ExprKind::ClassConst(boxed(class), member), line)
+    expr(ExprKind::ClassConst(boxed(class), member), line, span)
 }
 
 fn fully_dereferenceable(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
+    let span = ctx.span(n);
     // fully_dereferenceable: variable | '(' expr ')' | dereferenceable_scalar | class_constant | new_dereferenceable
     let c = children(n);
     match ridx(&c[0]) {
@@ -3075,7 +3333,7 @@ fn fully_dereferenceable(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
         _ => {
             let inner = expr_node(ctx, &c[1]);
             let line = inner.line;
-            expr(ExprKind::Parenthesized(boxed(inner)), line)
+            expr(ExprKind::Parenthesized(boxed(inner)), line, span)
         }
     }
 }
@@ -3090,15 +3348,16 @@ fn expr_from_variable(ctx: &Ctx, n: &PNode) -> Expr {
 }
 
 fn expr_from_simple_variable(ctx: &Ctx, n: &PNode) -> Expr {
+    let span = ctx.span(n);
     // simple_variable: T_VARIABLE | '$' '{' expr '}' | '$' simple_variable
     let c = children(n);
     let line = ctx.line_of(n);
     match c.len() {
-        1 => expr(ExprKind::Var(var_name(ctx, &c[0])), line),
-        4 => expr(ExprKind::VarVar(boxed(expr_node(ctx, &c[2]))), line),
+        1 => expr(ExprKind::Var(var_name(ctx, &c[0])), line, span),
+        4 => expr(ExprKind::VarVar(boxed(expr_node(ctx, &c[2]))), line, span),
         _ => {
             let inner = expr_from_simple_variable(ctx, &c[1]);
-            expr(ExprKind::VarVar(boxed(inner)), line)
+            expr(ExprKind::VarVar(boxed(inner)), line, span)
         }
     }
 }
@@ -3106,6 +3365,7 @@ fn expr_from_simple_variable(ctx: &Ctx, n: &PNode) -> Expr {
 /// variable: callable_variable | static_member | array_object_dereferenceable (->|?->) property_name
 /// callable_variable: simple_variable | aod '[' expr ']' | aod (->|?->) property_name argument_list | function_call
 fn variable_forms(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
+    let span = ctx.span(n);
     let c = children(n);
     match ridx(&c[0]) {
         zend_y::R_CALLABLE_VARIABLE => callable_variable(ctx, &c[0], line),
@@ -3114,12 +3374,12 @@ fn variable_forms(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
             let sc = children(&c[0]);
             let class = if ridx(&sc[0]) == zend_y::R_CLASS_NAME {
                 let name = name_from_class_name(ctx, &sc[0]);
-                expr(ExprKind::Name(name), line)
+                expr(ExprKind::Name(name), line, ctx.span(&sc[0]))
             } else {
                 fully_dereferenceable(ctx, &children(&sc[0])[0], line)
             };
             let prop = expr_from_simple_variable(ctx, &sc[2]);
-            expr(ExprKind::StaticProp(boxed(class), boxed(prop)), line)
+            expr(ExprKind::StaticProp(boxed(class), boxed(prop)), line, span)
         }
         _ => {
             // array_object_dereferenceable T_OBJECT_OPERATOR property_name
@@ -3136,7 +3396,7 @@ fn variable_forms(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
             } else {
                 ExprKind::Prop
             };
-            expr(kind(boxed(obj), name), line)
+            expr(kind(boxed(obj), name), line, span)
         }
     }
 }
@@ -3164,6 +3424,7 @@ fn array_object_dereferenceable(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
 }
 
 fn callable_variable(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
+    let span = ctx.span(n);
     let c = children(n);
     match ridx(&c[0]) {
         zend_y::R_SIMPLE_VARIABLE => expr_from_simple_variable(ctx, &c[0]),
@@ -3174,7 +3435,7 @@ fn callable_variable(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
             let base = array_object_dereferenceable(ctx, &c[0], line);
             if ctx.is_tok(&c[1], b'[') {
                 let idx = optional_expr(ctx, &c[2]);
-                expr(ExprKind::Dim(boxed(base), idx.map(boxed)), line)
+                expr(ExprKind::Dim(boxed(base), idx.map(boxed)), line, span)
             } else {
                 let nullsafe = ctx.is_kw(&c[1], "?->");
                 let name = property_name(ctx, &c[2]);
@@ -3183,16 +3444,21 @@ fn callable_variable(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
                 // (zend_compile_method_call: zend_ast_get_lineno(method_ast))
                 let line = ctx.line_of(&c[2]);
                 match (nullsafe, args) {
-                    (false, None) => expr(ExprKind::MethodCall(boxed(base), name, None), line),
-                    (true, None) => {
-                        expr(ExprKind::NullsafeMethodCall(boxed(base), name, None), line)
+                    (false, None) => {
+                        expr(ExprKind::MethodCall(boxed(base), name, None), line, span)
                     }
+                    (true, None) => expr(
+                        ExprKind::NullsafeMethodCall(boxed(base), name, None),
+                        line,
+                        span,
+                    ),
                     (false, Some(a)) => {
-                        expr(ExprKind::MethodCall(boxed(base), name, Some(a)), line)
+                        expr(ExprKind::MethodCall(boxed(base), name, Some(a)), line, span)
                     }
                     (true, Some(a)) => expr(
                         ExprKind::NullsafeMethodCall(boxed(base), name, Some(a)),
                         line,
+                        span,
                     ),
                 }
             }
@@ -3201,6 +3467,7 @@ fn callable_variable(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
 }
 
 fn function_call(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
+    let span = ctx.span(n);
     // function_call: name argument_list | T_READONLY argument_list
     //              | class_name '::' member_name argument_list | variable_class_name '::' member_name argument_list
     //              | callable_expr argument_list
@@ -3215,42 +3482,42 @@ fn function_call(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
     // name argument_list
     if ridx(&c[0]) == zend_y::R_NAME && c.len() == 2 {
         let name = name_from_tok(ctx, &c[0]);
-        let callee = expr(ExprKind::Name(name), line);
-        return make_call(callee, args, line);
+        let callee = expr(ExprKind::Name(name), line, ctx.span(&c[0]));
+        return make_call(callee, args, line, span);
     }
     // T_READONLY argument_list: Zend builds a *string* callee, so the lookup
     // is global and never namespace-resolved (zend_language_parser.y:1448)
     if ctx.is_kw(&c[0], "readonly") && c.len() == 2 {
-        let callee = expr(ExprKind::Str(b"readonly".to_vec()), line);
-        return make_call(callee, args, line);
+        let callee = expr(ExprKind::Str(b"readonly".to_vec()), line, ctx.span(&c[0]));
+        return make_call(callee, args, line, span);
     }
     // class_name '::' member_name argument_list
     if c.len() == 4 && ridx_if(&c[1]).is_none() && ctx.is_kw(&c[1], "::") {
         let class = if ridx(&c[0]) == zend_y::R_CLASS_NAME {
             let name = name_from_class_name(ctx, &c[0]);
-            expr(ExprKind::Name(name), line)
+            expr(ExprKind::Name(name), line, ctx.span(&c[0]))
         } else {
             fully_dereferenceable(ctx, &children(&c[0])[0], line)
         };
         let member = member_name(ctx, &c[2]);
         // same as a method call: the member name's line, not the class
         let line = ctx.line_of(&c[2]);
-        return expr(ExprKind::StaticCall(boxed(class), member, args), line);
+        return expr(ExprKind::StaticCall(boxed(class), member, args), line, span);
     }
     // callable_expr argument_list. The call line is CG(zend_lineno) once
     // `(` is the lookahead, i.e. the line of the argument list
     // (zend_language_parser.y callable_expr argument_list).
     let callee = callable_expr(ctx, &c[0], line);
     let line = ctx.line_of(al);
-    make_call(callee, args, line)
+    make_call(callee, args, line, span)
 }
 
-fn make_call(callee: Expr, args: Option<Vec<Arg>>, line: u32) -> Expr {
+fn make_call(callee: Expr, args: Option<Vec<Arg>>, line: u32, span: Span) -> Expr {
     // `callable_expr argument_list` is always a dynamic call (ZEND_AST_CALL):
     // `$o->m()` and `Foo::m()` have their own grammar rules, so a member access
     // reaching here came from `(...)` or a variable and must not become one
     // (zend_compile_call / zend_compile_dynamic_call).
-    expr(ExprKind::Call(Box::new(callee), args), line)
+    expr(ExprKind::Call(Box::new(callee), args), line, span)
 }
 
 fn member_name(ctx: &Ctx, n: &PNode) -> MemberName {
@@ -3282,6 +3549,7 @@ fn callable_expr(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
 }
 
 fn new_variable_chain(ctx: &Ctx, n: &PNode) -> Expr {
+    let span = ctx.span(n);
     // new_variable: simple_variable | new_variable '[' optional_expr ']'
     //             | new_variable (->|?->) property_name | class_name '::' simple_variable
     //             | new_variable '::' simple_variable
@@ -3290,20 +3558,24 @@ fn new_variable_chain(ctx: &Ctx, n: &PNode) -> Expr {
     if ctx.is_kw(&c[0], "static")
         || ridx_if(&c[0]) == Some(zend_y::R_CLASS_NAME) && c.len() == 3 && ctx.is_kw(&c[1], "::")
     {
+        // the synthetic `static` class name spans the keyword
+        let kw_span = ctx.span(&c[0]);
         let class = if ridx(&c[0]) == zend_y::R_CLASS_NAME {
             let name = name_from_class_name(ctx, &c[0]);
-            expr(ExprKind::Name(name), line)
+            expr(ExprKind::Name(name), line, kw_span)
         } else {
             expr(
                 ExprKind::Const(Name {
                     kind: NameKind::Unqualified,
                     text: b"static".to_vec(),
+                    span: kw_span,
                 }),
                 line,
+                kw_span,
             )
         };
         let prop = expr_from_simple_variable(ctx, &c[2]);
-        return expr(ExprKind::StaticProp(boxed(class), boxed(prop)), line);
+        return expr(ExprKind::StaticProp(boxed(class), boxed(prop)), line, span);
     }
     if ridx(&c[0]) == zend_y::R_SIMPLE_VARIABLE && c.len() == 1 {
         return expr_from_simple_variable(ctx, &c[0]);
@@ -3312,11 +3584,11 @@ fn new_variable_chain(ctx: &Ctx, n: &PNode) -> Expr {
     let base = new_variable_chain(ctx, &c[0]);
     if ctx.is_tok(&c[1], b'[') {
         let idx = optional_expr(ctx, &c[2]);
-        return expr(ExprKind::Dim(boxed(base), idx.map(boxed)), line);
+        return expr(ExprKind::Dim(boxed(base), idx.map(boxed)), line, span);
     }
     if ctx.is_kw(&c[1], "::") {
         let prop = expr_from_simple_variable(ctx, &c[2]);
-        return expr(ExprKind::StaticProp(boxed(base), boxed(prop)), line);
+        return expr(ExprKind::StaticProp(boxed(base), boxed(prop)), line, span);
     }
     let name = property_name(ctx, &c[2]);
     let kind = if ctx.is_kw(&c[1], "?->") {
@@ -3324,7 +3596,7 @@ fn new_variable_chain(ctx: &Ctx, n: &PNode) -> Expr {
     } else {
         ExprKind::Prop
     };
-    expr(kind(boxed(base), name), line)
+    expr(kind(boxed(base), name), line, span)
 }
 
 // ---------------------------------------------------------------------------
@@ -3363,6 +3635,7 @@ fn possible_array_pair(ctx: &Ctx, n: &PNode) -> Option<ArrayItem> {
 }
 
 fn array_pair(ctx: &Ctx, n: &PNode) -> ArrayItem {
+    let span = ctx.span(n);
     // array_pair: expr T_DOUBLE_ARROW expr | expr | expr T_DOUBLE_ARROW ampersand variable
     //           | ampersand variable | T_ELLIPSIS expr
     //           | expr T_DOUBLE_ARROW T_LIST '(' array_pair_list ')' | T_LIST '(' array_pair_list ')'
@@ -3390,7 +3663,7 @@ fn array_pair(ctx: &Ctx, n: &PNode) -> ArrayItem {
         let items = array_pair_list(ctx, &c[2]);
         return ArrayItem {
             key: None,
-            value: expr(ExprKind::Array(ArraySyntax::List, items), line),
+            value: expr(ExprKind::Array(ArraySyntax::List, items), line, span),
             by_ref: false,
             unpack: false,
         };
@@ -3419,7 +3692,7 @@ fn array_pair(ctx: &Ctx, n: &PNode) -> ArrayItem {
         let items = array_pair_list(ctx, &c[4]);
         return ArrayItem {
             key: Some(value),
-            value: expr(ExprKind::Array(ArraySyntax::List, items), line),
+            value: expr(ExprKind::Array(ArraySyntax::List, items), line, span),
             by_ref: false,
             unpack: false,
         };
@@ -3492,6 +3765,7 @@ fn encaps_part(ctx: &Ctx, n: &PNode) -> EncapsPart {
 }
 
 fn encaps_var(ctx: &Ctx, n: &PNode) -> Expr {
+    let span = ctx.span(n);
     // encaps_var: T_VARIABLE | T_VARIABLE '[' encaps_var_offset ']' | T_VARIABLE (->|?->) T_STRING
     //           | T_DOLLAR_OPEN_CURLY_BRACES expr '}' | T_DOLLAR_OPEN_CURLY_BRACES T_STRING_VARNAME '}'
     //           | T_DOLLAR_OPEN_CURLY_BRACES T_STRING_VARNAME '[' expr ']' '}'
@@ -3499,55 +3773,68 @@ fn encaps_var(ctx: &Ctx, n: &PNode) -> Expr {
     let c = children(n);
     let line = ctx.line_of(n);
     match c.len() {
-        1 => expr(ExprKind::Var(var_name(ctx, &c[0])), line),
+        1 => expr(ExprKind::Var(var_name(ctx, &c[0])), line, span),
         4 => {
             // T_VARIABLE '[' encaps_var_offset ']'
-            let base = expr(ExprKind::Var(var_name(ctx, &c[0])), line);
+            let base = expr(ExprKind::Var(var_name(ctx, &c[0])), line, ctx.span(&c[0]));
             let idx = encaps_var_offset(ctx, &c[2]);
-            expr(ExprKind::Dim(boxed(base), Some(boxed(idx))), line)
+            expr(ExprKind::Dim(boxed(base), Some(boxed(idx))), line, span)
         }
         3 => {
             if ctx.text(&c[0]) == b"${" {
                 if ridx_if(&c[1]) == Some(zend_y::R_EXPR) {
                     // T_DOLLAR_OPEN_CURLY_BRACES expr '}'
-                    expr(ExprKind::VarVar(boxed(expr_node(ctx, &c[1]))), line)
+                    expr(ExprKind::VarVar(boxed(expr_node(ctx, &c[1]))), line, span)
                 } else {
                     // T_DOLLAR_OPEN_CURLY_BRACES T_STRING_VARNAME '}'
-                    expr(ExprKind::Var(ctx.text(&c[1]).to_vec()), line)
+                    expr(
+                        ExprKind::Var(ctx.text(&c[1]).to_vec()),
+                        line,
+                        ctx.span(&c[1]),
+                    )
                 }
             } else if ridx_if(&c[1]) == Some(zend_y::R_VARIABLE) {
                 // T_CURLY_OPEN variable '}'
                 expr_from_variable(ctx, &c[1])
             } else {
                 // T_VARIABLE (->|?->) T_STRING
-                let base = expr(ExprKind::Var(var_name(ctx, &c[0])), line);
+                let base = expr(ExprKind::Var(var_name(ctx, &c[0])), line, ctx.span(&c[0]));
                 let name = ctx.text(&c[2]).to_vec();
                 let kind = if ctx.is_kw(&c[1], "?->") {
                     ExprKind::NullsafeProp
                 } else {
                     ExprKind::Prop
                 };
-                expr(kind(boxed(base), MemberName::Ident(name)), line)
+                expr(kind(boxed(base), MemberName::Ident(name)), line, span)
             }
         }
         6 => {
             // T_DOLLAR_OPEN_CURLY_BRACES T_STRING_VARNAME '[' expr ']' '}'
-            let base = expr(ExprKind::Var(ctx.text(&c[1]).to_vec()), line);
+            let base = expr(
+                ExprKind::Var(ctx.text(&c[1]).to_vec()),
+                line,
+                ctx.span(&c[1]),
+            );
             let idx = expr_node(ctx, &c[3]);
-            expr(ExprKind::Dim(boxed(base), Some(boxed(idx))), line)
+            expr(ExprKind::Dim(boxed(base), Some(boxed(idx))), line, span)
         }
         _ => {
             // T_DOLLAR_OPEN_CURLY_BRACES expr '}' | T_DOLLAR_OPEN_CURLY_BRACES T_STRING_VARNAME '}'
             if ridx_if(&c[1]) == Some(zend_y::R_EXPR) {
-                expr(ExprKind::VarVar(boxed(expr_node(ctx, &c[1]))), line)
+                expr(ExprKind::VarVar(boxed(expr_node(ctx, &c[1]))), line, span)
             } else {
-                expr(ExprKind::Var(ctx.text(&c[1]).to_vec()), line)
+                expr(
+                    ExprKind::Var(ctx.text(&c[1]).to_vec()),
+                    line,
+                    ctx.span(&c[1]),
+                )
             }
         }
     }
 }
 
 fn encaps_var_offset(ctx: &Ctx, n: &PNode) -> Expr {
+    let span = ctx.span(n);
     // encaps_var_offset: T_STRING | T_NUM_STRING | '-' T_NUM_STRING | T_VARIABLE
     let c = children(n);
     let line = ctx.line_of(n);
@@ -3555,15 +3842,15 @@ fn encaps_var_offset(ctx: &Ctx, n: &PNode) -> Expr {
         let neg = b"-".to_vec();
         let mut text = neg;
         text.extend_from_slice(ctx.text(&c[1]));
-        return crate::build_num_offset(&text, line);
+        return crate::build_num_offset(&text, line, span);
     }
     let t = ctx.text(&c[0]);
     if t.first() == Some(&b'$') {
-        expr(ExprKind::Var(var_name(ctx, &c[0])), line)
+        expr(ExprKind::Var(var_name(ctx, &c[0])), line, span)
     } else if t.iter().all(u8::is_ascii_digit) {
-        crate::build_num_offset(t, line)
+        crate::build_num_offset(t, line, span)
     } else {
-        expr(ExprKind::Str(t.to_vec()), line)
+        expr(ExprKind::Str(t.to_vec()), line, span)
     }
 }
 
@@ -3580,6 +3867,7 @@ fn backticks_parts(ctx: &Ctx, n: &PNode) -> Vec<EncapsPart> {
 }
 
 fn heredoc(ctx: &Ctx, n: &PNode) -> Expr {
+    let span = ctx.span(n);
     // scalar heredoc productions:
     //   T_START_HEREDOC T_ENCAPSED_AND_WHITESPACE T_END_HEREDOC
     //   T_START_HEREDOC T_END_HEREDOC
@@ -3604,5 +3892,5 @@ fn heredoc(ctx: &Ctx, n: &PNode) -> Expr {
     } else {
         ctx.line_of(c.last().unwrap())
     };
-    crate::encaps_to_expr(parts, line)
+    crate::encaps_to_expr(parts, line, span)
 }

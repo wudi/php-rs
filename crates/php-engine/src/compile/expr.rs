@@ -1234,6 +1234,7 @@ impl<'e> Compiler<'e> {
                 if let Some(v) = Self::literal_value(&Expr {
                     kind: ExprKind::Unary(op, Box::new(a.clone())),
                     line: a.line,
+                    span: a.span,
                 }) {
                     return Ok(self.lit(v));
                 }

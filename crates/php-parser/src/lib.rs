@@ -20,17 +20,17 @@ pub(crate) mod tree;
 use lit::Num;
 
 /// Numeric literal token text -> expression.
-pub(crate) fn build_num(src: &[u8], t: &[u8], line: u32) -> php_ast::Expr {
+pub(crate) fn build_num(src: &[u8], t: &[u8], line: u32, span: php_ast::Span) -> php_ast::Expr {
     let _ = src;
     let kind = match lit::parse_number(t) {
         Num::Int(v) => php_ast::ExprKind::Int(v),
         Num::Float(v) => php_ast::ExprKind::Float(v),
     };
-    php_ast::Expr { kind, line }
+    php_ast::Expr { kind, line, span }
 }
 
 /// `T_NUM_STRING` / `-T_NUM_STRING` array offset inside an interpolated string.
-pub(crate) fn build_num_offset(t: &[u8], line: u32) -> php_ast::Expr {
+pub(crate) fn build_num_offset(t: &[u8], line: u32, span: php_ast::Span) -> php_ast::Expr {
     let negative = t.first() == Some(&b'-');
     let digits = if negative { &t[1..] } else { t };
     let canonical =
@@ -42,6 +42,7 @@ pub(crate) fn build_num_offset(t: &[u8], line: u32) -> php_ast::Expr {
                 return php_ast::Expr {
                     kind: php_ast::ExprKind::Int(v),
                     line,
+                    span,
                 };
             }
         }
@@ -49,11 +50,17 @@ pub(crate) fn build_num_offset(t: &[u8], line: u32) -> php_ast::Expr {
     php_ast::Expr {
         kind: php_ast::ExprKind::Str(t.to_vec()),
         line,
+        span,
     }
 }
 
 /// A `'...'` / `"..."` constant string token (with optional `b` prefix).
-pub(crate) fn build_const_string(src: &[u8], tok: &[u8], line: u32) -> php_ast::Expr {
+pub(crate) fn build_const_string(
+    src: &[u8],
+    tok: &[u8],
+    line: u32,
+    span: php_ast::Span,
+) -> php_ast::Expr {
     let _ = src;
     let raw = if matches!(tok.first(), Some(b'b' | b'B')) {
         &tok[1..]
@@ -70,11 +77,16 @@ pub(crate) fn build_const_string(src: &[u8], tok: &[u8], line: u32) -> php_ast::
     php_ast::Expr {
         kind: php_ast::ExprKind::Str(value),
         line,
+        span,
     }
 }
 
 /// Collapse a part list: all-literal becomes a plain string.
-pub(crate) fn encaps_to_expr(parts: Vec<php_ast::EncapsPart>, line: u32) -> php_ast::Expr {
+pub(crate) fn encaps_to_expr(
+    parts: Vec<php_ast::EncapsPart>,
+    line: u32,
+    span: php_ast::Span,
+) -> php_ast::Expr {
     if parts
         .iter()
         .all(|p| matches!(p, php_ast::EncapsPart::Lit(_)))
@@ -88,11 +100,13 @@ pub(crate) fn encaps_to_expr(parts: Vec<php_ast::EncapsPart>, line: u32) -> php_
         return php_ast::Expr {
             kind: php_ast::ExprKind::Str(s),
             line,
+            span,
         };
     }
     php_ast::Expr {
         kind: php_ast::ExprKind::Encaps(parts),
         line,
+        span,
     }
 }
 

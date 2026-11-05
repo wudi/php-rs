@@ -2173,6 +2173,8 @@ impl<'e> Compiler<'e> {
                         hooks: None,
                         doc: None,
                         line: 0,
+                        name_span: h.span,
+                        span: h.span,
                     }],
                 }
             } else {
@@ -2202,19 +2204,23 @@ impl<'e> Compiler<'e> {
                                         Box::new(Expr {
                                             kind: ExprKind::Var(b"this".to_vec()),
                                             line: e.line,
+                                            span: e.span,
                                         }),
                                         php_ast::MemberName::Ident(prop.to_vec()),
                                     ),
                                     line: e.line,
+                                    span: e.span,
                                 }),
                                 Box::new(e.clone()),
                             ),
                             line: e.line,
+                            span: e.span,
                         };
                         (
                             vec![Stmt {
                                 kind: StmtKind::Expr(assign),
                                 line: e.line,
+                                span: e.span,
                             }],
                             None,
                         )
@@ -2223,6 +2229,7 @@ impl<'e> Compiler<'e> {
                             vec![Stmt {
                                 kind: StmtKind::Return(Some(e.clone())),
                                 line: e.line,
+                                span: e.span,
                             }],
                             None,
                         )
@@ -2240,6 +2247,7 @@ impl<'e> Compiler<'e> {
                     Type::Named(php_ast::Name {
                         kind: NameKind::Unqualified,
                         text: t.to_string_plain().into_bytes(),
+                        span: h.span,
                     })
                 })
             };
@@ -3154,6 +3162,7 @@ impl<'e> Compiler<'e> {
                                 trait_name,
                                 method,
                                 instead_of,
+                                ..
                             } => {
                                 // `zend_resolve_const_class_name_reference`:
                                 // self/parent/static are not trait names
@@ -3186,6 +3195,7 @@ impl<'e> Compiler<'e> {
                                 method,
                                 modifiers,
                                 alias,
+                                ..
                             } => {
                                 if let Some(t) = trait_name
                                     && let NameKind::Unqualified = t.kind
@@ -3242,6 +3252,7 @@ impl<'e> Compiler<'e> {
                     name,
                     value,
                     line: case_line,
+                    ..
                 } => {
                     if c.kind != ClassKind::Enum {
                         return err("Case can only be used in enums", *case_line);

@@ -1,0 +1,31 @@
+[package]
+name = "php-ls"
+description = "PHP 8.5 language server built on the php-lexer/php-parser front end"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "php-ls"
+path = "src/main.rs"
+
+[lib]
+name = "php_ls"
+path = "src/lib.rs"
+
+[dependencies]
+php-lexer = { path = "../php-lexer" }
+php-parser = { path = "../php-parser" }
+php-ast = { path = "../php-ast" }
+lsp-server = "0.10.0"
+lsp-types = "0.97.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+ignore = "0.4"
+clap = { version = "4.6.7", features = ["derive"] }
+crossbeam-channel = "0.5"
+
+[build-dependencies]
+php-parser = { path = "../php-parser" }
+php-ast = { path = "../php-ast" }
