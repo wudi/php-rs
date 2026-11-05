@@ -500,6 +500,8 @@ pub struct Vm {
     pub strict_types_main: bool,
     /// the main script returned (its frame stays as the global scope)
     pub main_finished: bool,
+    /// `opcache.preload` ran once (it happens at startup, not per request)
+    pub preload_done: bool,
     /// native behavior for the builtin class being linked
     pub pending_builtin: Option<&'static crate::builtins::BuiltinClass>,
     /// next id handed out by `resource::make_resource` (ids start at 1)
@@ -725,6 +727,7 @@ impl Vm {
             in_shutdown: false,
             strict_types_main: false,
             main_finished: false,
+            preload_done: false,
             pending_builtin: None,
             next_resource_id: 1,
             resources: Vec::new(),
@@ -1453,6 +1456,10 @@ impl Vm {
         // after the primary script, all in the same request
         let prepend = self.ini_script(b"auto_prepend_file");
         let append = self.ini_script(b"auto_append_file");
+        // `opcache.preload` compiles/executes a file at engine startup so its
+        // classes and traits exist before the main script. We have no separate
+        // startup: run it once, before the request's auto_prepend_file.
+        let preload = self.ini_script(b"opcache.preload");
         let mut ret = None;
         match self.compile_source(src, abs.as_bytes(), direct) {
             Some(oa) => {
@@ -1495,6 +1502,12 @@ impl Vm {
                 // zlib RINIT runs before main.c starts `output_handler`
                 self.start_zlib_output();
                 self.start_output_handler();
+                if !self.preload_done {
+                    self.preload_done = true;
+                    if let Some(p) = &preload {
+                        self.run_ini_script(p);
+                    }
+                }
                 if let Some(p) = &prepend {
                     self.run_ini_script(p);
                 }

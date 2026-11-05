@@ -809,6 +809,36 @@ impl<'e> Compiler<'e> {
     }
 
     /// Try to build a constant array at compile time.
+    /// `zend_try_ct_eval_class_name`: a plain `Name::class` folds to its
+    /// resolved class-name string, like php-src, so `[A::class, 'm']` is a
+    /// compile-time (immutable) array literal and not a GC-counted runtime one.
+    /// self/parent/static stay runtime (`compile_class_name_fetch`).
+    fn ct_eval_class_name(&self, e: &Expr) -> Option<Zval> {
+        let ExprKind::ClassConst(class, MemberName::Ident(n)) = &e.kind else {
+            return None;
+        };
+        if !n.eq_ignore_ascii_case(b"class") {
+            return None;
+        }
+        let class = Self::unparen(class);
+        let ExprKind::Name(name) = &class.kind else {
+            return None;
+        };
+        let lc = name.text.to_ascii_lowercase();
+        if name.kind == NameKind::Unqualified
+            && !name.text.contains(&b'\\')
+            && matches!(lc.as_slice(), b"self" | b"parent" | b"static")
+        {
+            return None;
+        }
+        self.resolve_class_ref(name, e.line).ok().map(Zval::Str)
+    }
+
+    /// A constant array element: the plain-literal fold, plus `::class`.
+    fn const_array_elem(&self, e: &Expr) -> Option<Zval> {
+        Self::literal_value(e).or_else(|| self.ct_eval_class_name(e))
+    }
+
     fn const_array(&mut self, items: &[Option<ArrayItem>]) -> CResult<Option<ZArray>> {
         let mut a = ZArray::new();
         for it in items {
@@ -844,7 +874,7 @@ impl<'e> Compiler<'e> {
             }
             // array elements of a literal are interned strings, like the
             // literal strings in the op array
-            let Some(v) = Self::literal_value(&it.value) else {
+            let Some(v) = self.const_array_elem(&it.value) else {
                 return Ok(None);
             };
             let v = Self::intern_elem(v);
@@ -853,7 +883,7 @@ impl<'e> Compiler<'e> {
                     a.push(v);
                 }
                 Some(k) => {
-                    let Some(kv) = Self::literal_value(k) else {
+                    let Some(kv) = self.const_array_elem(k) else {
                         return Ok(None);
                     };
                     let key = match kv {

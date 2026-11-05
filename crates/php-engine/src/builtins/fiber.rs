@@ -801,6 +801,15 @@ pub fn fiber_status(o: &ZObj) -> Status {
 pub fn gc_values(d: &FiberData, f: &mut dyn FnMut(&Zval, Option<&ZObj>)) {
     f(&d.callable, None);
     f(&d.result, None);
+    // `fci.object`: for [A::class, 'm'] or "A::m" created in a method of A,
+    // the callable resolves to the caller's $this, which the fiber holds until
+    // the call is released. Report it so a fiber stored on that object is a
+    // collectable cycle (zend_fiber_get_gc_callable).
+    if let Some(c) = &d.call {
+        if let Some(t) = &c.this {
+            f(&Zval::Null, Some(t));
+        }
+    }
     let frames = d.saved_frames.iter().chain(d.caller_frames.iter());
     for fr in frames {
         for v in fr.slots.iter().chain(fr.args.iter()) {
