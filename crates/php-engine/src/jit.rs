@@ -270,6 +270,31 @@ unsafe extern "C" fn rt_arr_next(
     }
 }
 
+/// `strlen()`, on a string the subset already holds.
+unsafe extern "C" fn rt_strlen(p: *const ZStr) -> i64 {
+    unsafe { &*p }.len() as i64
+}
+
+/// `count()`, on a live array.
+unsafe extern "C" fn rt_count(p: *const Rc<ZArray>) -> i64 {
+    unsafe { &*p }.len() as i64
+}
+
+/// `array_sum()` of an int array. `0` writes the sum; an element that is not
+/// an int, or a sum that overflows into PHP's float result, returns `1`.
+unsafe extern "C" fn rt_array_sum(p: *const Rc<ZArray>, out: *mut i64) -> i32 {
+    let mut s = 0i64;
+    for v in unsafe { &*p }.values() {
+        let Zval::Long(x) = v else { return 1 };
+        match s.checked_add(*x) {
+            Some(t) => s = t,
+            None => return 1,
+        }
+    }
+    unsafe { *out = s };
+    0
+}
+
 /// `$slot .= rhs`: append in place when this slot owns the only reference,
 /// exactly like the interpreter's `compound_assign_slot` fast path. A shared
 /// value (a literal, or one another slot holds) is copied first. Null
@@ -390,6 +415,9 @@ struct Rt {
     arr_set: cranelift::codegen::ir::FuncRef,
     arr_get: cranelift::codegen::ir::FuncRef,
     arr_next: cranelift::codegen::ir::FuncRef,
+    strlen: cranelift::codegen::ir::FuncRef,
+    count: cranelift::codegen::ir::FuncRef,
+    array_sum: cranelift::codegen::ir::FuncRef,
     vm: Value,
     arena: Value,
 }
@@ -531,6 +559,81 @@ impl Src {
     }
 }
 
+/// The builtins with a native lowering. `INIT_FCALL_BY_NAME` only carries a
+/// global, unqualified name, so a match is the builtin: a user function of that
+/// name is a redeclaration error, and a namespaced call compiles to
+/// `INIT_NS_FCALL_BY_NAME` instead.
+///
+/// shortcut: only core functions every PHP build has are listed, so the call
+/// cannot be undefined; a `disable_functions` entry would still be ignored,
+/// which needs a check against the VM's function table to upgrade.
+#[derive(Clone, Copy)]
+enum Builtin {
+    Strlen,
+    Count,
+    ArraySum,
+    Abs,
+    Intval,
+    IsInt,
+    IsString,
+    IsArray,
+    IsFloat,
+    IsBool,
+    Min,
+    Max,
+}
+
+fn builtin_id(name: &[u8]) -> Option<Builtin> {
+    if name.contains(&b'\\') {
+        return None;
+    }
+    Some(match name.to_ascii_lowercase().as_slice() {
+        b"strlen" => Builtin::Strlen,
+        b"count" | b"sizeof" => Builtin::Count,
+        b"array_sum" => Builtin::ArraySum,
+        b"abs" => Builtin::Abs,
+        b"intval" => Builtin::Intval,
+        b"is_int" | b"is_integer" | b"is_long" => Builtin::IsInt,
+        b"is_string" => Builtin::IsString,
+        b"is_array" => Builtin::IsArray,
+        b"is_float" | b"is_double" => Builtin::IsFloat,
+        b"is_bool" => Builtin::IsBool,
+        b"min" => Builtin::Min,
+        b"max" => Builtin::Max,
+        _ => return None,
+    })
+}
+
+impl Builtin {
+    fn arity(self) -> usize {
+        match self {
+            Builtin::Min | Builtin::Max => 2,
+            _ => 1,
+        }
+    }
+    fn tag(self) -> u8 {
+        match self {
+            Builtin::IsInt
+            | Builtin::IsString
+            | Builtin::IsArray
+            | Builtin::IsFloat
+            | Builtin::IsBool => M_BOOL,
+            _ => M_INT,
+        }
+    }
+    /// `is_*` answers from the operand's static tag alone.
+    fn is_of(self, tag: u8) -> bool {
+        match self {
+            Builtin::IsInt => tag == M_INT,
+            Builtin::IsString => tag == M_STR,
+            Builtin::IsArray => tag == M_ARR,
+            Builtin::IsFloat => tag == M_FLOAT,
+            Builtin::IsBool => tag == M_BOOL,
+            _ => false,
+        }
+    }
+}
+
 /// A lowered op. Building these is also the eligibility check: any shape the
 /// interpreter supports but this enum does not makes `build` return `None`.
 #[derive(Clone, Copy)]
@@ -651,6 +754,13 @@ enum Inst {
         dst: Option<u32>,
         /// index into the callee table; `None` is a self-call
         callee: Option<u32>,
+    },
+    /// A builtin lowered to native code: its arguments and result tag are
+    /// static, so no table entry or type check is needed.
+    CallRt {
+        which: Builtin,
+        args: [Option<Src>; 2],
+        dst: Option<u32>,
     },
 }
 
@@ -811,6 +921,13 @@ fn call_end(oa: &OpArray, start: usize) -> Option<(usize, u64, &crate::zval::ZSt
     None
 }
 
+/// The call being set up between its `INIT` and `DO`.
+enum Open {
+    SelfCall,
+    User(u32),
+    Builtin(Builtin),
+}
+
 fn build(func: &Func, oa: &OpArray) -> Option<(Vec<Inst>, Vec<(Box<[u8]>, u64)>)> {
     let ops = &oa.ops;
     let n = ops.len();
@@ -819,7 +936,8 @@ fn build(func: &Func, oa: &OpArray) -> Option<(Vec<Inst>, Vec<(Box<[u8]>, u64)>)
     let mut insts = Vec::with_capacity(n);
     let mut callees: Vec<(Box<[u8]>, u64)> = Vec::new();
     // the call being set up: `None` is open, inner `None` is a self-call
-    let mut open: Option<Option<u32>> = None;
+    let mut open: Option<Open> = None;
+    let mut sent: Vec<(u32, Src)> = Vec::new();
     // an ASSIGN_DIM whose value operand has not been seen yet
     let mut pending_dim: Option<(u32, Option<Src>, Option<u32>)> = None;
     // the array each live foreach iterator walks (`FE_FETCH` only names the
@@ -997,34 +1115,60 @@ fn build(func: &Func, oa: &OpArray) -> Option<(Vec<Inst>, Vec<(Box<[u8]>, u64)>)
                 for m in &mut middle[i + 1..=end] {
                     *m = true;
                 }
+                sent.clear();
                 open = Some(
                     if name.as_bytes().eq_ignore_ascii_case(func.name.as_bytes()) {
                         // exactly the parameters, each once
                         if mask != (1u64 << nparams) - 1 {
                             return None;
                         }
-                        None
+                        Open::SelfCall
+                    } else if let Some(b) = builtin_id(name.as_bytes()) {
+                        Open::Builtin(b)
                     } else {
                         callees.push((name.as_bytes().to_vec().into_boxed_slice(), mask));
-                        Some(callees.len() as u32 - 1)
+                        Open::User(callees.len() as u32 - 1)
                     },
                 );
                 Inst::Nop
             }
             Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx => {
-                if open.is_none() {
-                    return None;
-                }
-                Inst::Send {
-                    argno: op.ext & 0xff,
-                    src: src(oa, op.op1)?,
+                let o = open.as_ref()?;
+                let argno = op.ext & 0xff;
+                let s = src(oa, op.op1)?;
+                match o {
+                    // a builtin takes its arguments inline; its parameters are
+                    // by value, so a SEND_VAR_EX sent for a variable is too
+                    Open::Builtin(_) => {
+                        sent.push((argno, s));
+                        Inst::Nop
+                    }
+                    _ => Inst::Send { argno, src: s },
                 }
             }
             Opcode::DoFcall => {
-                let callee = open.take()?;
-                Inst::Call {
-                    dst: opt_slot(oa, op.result)?,
-                    callee,
+                let dst = opt_slot(oa, op.result)?;
+                match open.take()? {
+                    Open::SelfCall => Inst::Call { dst, callee: None },
+                    Open::User(k) => Inst::Call {
+                        dst,
+                        callee: Some(k),
+                    },
+                    Open::Builtin(which) => {
+                        let n = which.arity();
+                        if sent.len() != n {
+                            return None;
+                        }
+                        let mut args = [None; 2];
+                        for (argno, s) in sent.drain(..) {
+                            let at = argno as usize;
+                            if at == 0 || at > n || args[at - 1].is_some() {
+                                return None;
+                            }
+                            args[at - 1] = Some(s);
+                        }
+                        Inst::CallRt { which, args, dst }
+                    }
                 }
             }
             _ => return None,
@@ -1202,6 +1346,11 @@ fn write_tags(inst: &Inst, m: &[u8], out: &mut [u8], call_tag: u8) {
                 out[d as usize] = if callee.is_none() { call_tag } else { M_INT };
             }
         }
+        Inst::CallRt { dst, which, .. } => {
+            if let Some(d) = dst {
+                out[d as usize] = which.tag();
+            }
+        }
         // an array stays an array; only an element read makes an int
         Inst::NewArr { dst, .. } => out[dst as usize] = M_ARR,
         Inst::ArrGet { dst, .. } => out[dst as usize] = M_INT,
@@ -1261,6 +1410,7 @@ fn reads(inst: &Inst) -> Vec<u32> {
         }
         Inst::Return { src: Some(s) } => v.extend(s.slot()),
         Inst::Send { src, .. } => v.extend(src.slot()),
+        Inst::CallRt { args, .. } => v.extend(args.iter().flatten().filter_map(|a| a.slot())),
         _ => {}
     }
     v
@@ -1294,9 +1444,10 @@ fn write_slots(inst: &Inst) -> Vec<u32> {
             v.extend(res);
         }
         Inst::ArrPush { arr, .. } => v.push(arr),
-        Inst::JmpEx { res, .. } | Inst::JmpSet { res, .. } | Inst::Coalesce { res, .. } => {
-            v.extend(res)
-        }
+        Inst::JmpEx { res, .. }
+        | Inst::JmpSet { res, .. }
+        | Inst::CallRt { dst: res, .. }
+        | Inst::Coalesce { res, .. } => v.extend(res),
         _ => {}
     }
     v
@@ -1361,6 +1512,7 @@ fn run(
                 | Inst::ArrSet { .. }
                 | Inst::FeReset { .. }
                 | Inst::FeFetch { .. }
+                | Inst::CallRt { .. }
                 | Inst::Copy { .. }
                 | Inst::Assign { .. }
         );
@@ -1414,6 +1566,27 @@ fn run(
                     return None;
                 }
                 if !matches!(tag_single(m, key), Some(M_INT | M_BOOL)) {
+                    return None;
+                }
+            }
+            // each builtin accepts one tag per argument and produces its own
+            Inst::CallRt { which, args, .. } => {
+                let ok = match which {
+                    Builtin::Strlen => matches!(tag_single(m, args[0]?), Some(M_STR)),
+                    Builtin::Count | Builtin::ArraySum => {
+                        matches!(tag_single(m, args[0]?), Some(M_ARR))
+                    }
+                    Builtin::Abs | Builtin::Intval => {
+                        matches!(tag_single(m, args[0]?), Some(M_INT))
+                    }
+                    Builtin::Min | Builtin::Max => {
+                        matches!(tag_single(m, args[0]?), Some(M_INT))
+                            && matches!(tag_single(m, args[1]?), Some(M_INT))
+                    }
+                    // the answer is a constant for a statically known tag
+                    _ => args[0].is_some() && tag_single(m, args[0]?).is_some(),
+                };
+                if !ok {
                     return None;
                 }
             }
@@ -1535,6 +1708,9 @@ fn make_module() -> Option<JITModule> {
     builder.symbol("php_jit_arr_set", rt_arr_set as *const u8);
     builder.symbol("php_jit_arr_get", rt_arr_get as *const u8);
     builder.symbol("php_jit_arr_next", rt_arr_next as *const u8);
+    builder.symbol("php_jit_strlen", rt_strlen as *const u8);
+    builder.symbol("php_jit_count", rt_count as *const u8);
+    builder.symbol("php_jit_array_sum", rt_array_sum as *const u8);
     Some(JITModule::new(builder))
 }
 
@@ -1703,6 +1879,25 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
     let qfid = module
         .declare_function("php_jit_arr_next", Linkage::Import, &jsig)
         .ok()?;
+    // php_jit_strlen(s) / php_jit_count(a) -> i64
+    let mut lsig = module.make_signature();
+    lsig.params.push(AbiParam::new(ptr_ty));
+    lsig.returns.push(AbiParam::new(types::I64));
+    let lfid = module
+        .declare_function("php_jit_strlen", Linkage::Import, &lsig)
+        .ok()?;
+    let cfid = module
+        .declare_function("php_jit_count", Linkage::Import, &lsig)
+        .ok()?;
+    // php_jit_array_sum(a, out) -> i32
+    let mut ssig = module.make_signature();
+    for t in [ptr_ty, ptr_ty] {
+        ssig.params.push(AbiParam::new(t));
+    }
+    ssig.returns.push(AbiParam::new(types::I32));
+    let sfid2 = module
+        .declare_function("php_jit_array_sum", Linkage::Import, &ssig)
+        .ok()?;
     ctx.func.name = UserFuncName::user(0, fid.as_u32());
 
     {
@@ -1747,6 +1942,9 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
             arr_set: module.declare_func_in_func(pfid, &mut bcx.func),
             arr_get: module.declare_func_in_func(gfid, &mut bcx.func),
             arr_next: module.declare_func_in_func(qfid, &mut bcx.func),
+            strlen: module.declare_func_in_func(lfid, &mut bcx.func),
+            count: module.declare_func_in_func(cfid, &mut bcx.func),
+            array_sum: module.declare_func_in_func(sfid2, &mut bcx.func),
             vm: vm_ptr,
             arena,
         };
@@ -2152,6 +2350,69 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     bcx.switch_to_block(cont);
                     if let Some(d) = dst {
                         let v = bcx.ins().stack_load(ptr_ty, types::I64, out_slot, 0);
+                        bcx.def_var(vars[d as usize], v);
+                    }
+                }
+                Inst::CallRt { which, args, dst } => {
+                    let v = match which {
+                        Builtin::Strlen | Builtin::Count => {
+                            let p = read(&mut bcx, args[0].unwrap());
+                            let f = match which {
+                                Builtin::Strlen => rt.strlen,
+                                _ => rt.count,
+                            };
+                            let call = bcx.ins().call(f, &[p]);
+                            bcx.inst_results(call)[0]
+                        }
+                        Builtin::ArraySum => {
+                            let p = read(&mut bcx, args[0].unwrap());
+                            let out = bcx.create_sized_stack_slot(StackSlotData::new(
+                                StackSlotKind::ExplicitSlot,
+                                8,
+                                3,
+                            ));
+                            let o = bcx.ins().stack_addr(ptr_ty, out, 0);
+                            let call = bcx.ins().call(rt.array_sum, &[p, o]);
+                            let bad = bcx.inst_results(call)[0];
+                            let bad = bcx.ins().icmp_imm_s(IntCC::Equal, bad, 0);
+                            let ok = bcx.create_block();
+                            let fail = bcx.create_block();
+                            bcx.ins().brif(bad, ok, &[], fail, &[]);
+                            bcx.switch_to_block(fail);
+                            bcx.ins().jump(deopt, &[]);
+                            bcx.switch_to_block(ok);
+                            bcx.ins().stack_load(ptr_ty, types::I64, out, 0)
+                        }
+                        Builtin::Abs => {
+                            let x = read(&mut bcx, args[0].unwrap());
+                            // abs(PHP_INT_MIN) is a float, so hand that back
+                            let min = bcx.ins().iconst(types::I64, i64::MIN);
+                            let is_min = bcx.ins().icmp(IntCC::Equal, x, min);
+                            let ok = bcx.create_block();
+                            bcx.ins().brif(is_min, deopt, &[], ok, &[]);
+                            bcx.switch_to_block(ok);
+                            let neg = bcx.ins().ineg(x);
+                            let lt = bcx.ins().icmp_imm_s(IntCC::SignedLessThan, x, 0);
+                            bcx.ins().select(lt, neg, x)
+                        }
+                        Builtin::Intval => read(&mut bcx, args[0].unwrap()),
+                        Builtin::Min | Builtin::Max => {
+                            let a = read(&mut bcx, args[0].unwrap());
+                            let b = read(&mut bcx, args[1].unwrap());
+                            // equal operands pick the first, as PHP does
+                            let cc = match which {
+                                Builtin::Min => IntCC::SignedLessThanOrEqual,
+                                _ => IntCC::SignedGreaterThanOrEqual,
+                            };
+                            let c = bcx.ins().icmp(cc, a, b);
+                            bcx.ins().select(c, a, b)
+                        }
+                        _ => {
+                            let t = tag_at(i, args[0].unwrap());
+                            bcx.ins().iconst(types::I64, which.is_of(t) as i64)
+                        }
+                    };
+                    if let Some(d) = dst {
                         bcx.def_var(vars[d as usize], v);
                     }
                 }
