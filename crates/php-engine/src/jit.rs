@@ -469,19 +469,39 @@ unsafe extern "C" fn rt_append(
 /// has really returned. Returns nonzero when the value has no text form.
 unsafe extern "C" fn rt_echo(vm: *mut crate::vm::Vm, arena: *mut Arena, v: i64, tag: i32) -> i32 {
     let arena = unsafe { &mut *arena };
-    let Some(z) = (unsafe { zval_word(v, tag) }) else {
+    let Some(s) = (unsafe { word_text(&mut *vm, v, tag) }) else {
         return 1;
-    };
-    let s = match z {
-        Zval::Str(s) => s,
-        z => match unsafe { &mut *vm }.to_zstr(&z) {
-            Some(s) => s,
-            None => return 1,
-        },
     };
     arena.bytes += s.len();
     arena.out.extend_from_slice(&s);
     0
+}
+
+/// The text a scalar converts to, as `zval_get_string` would. `None` is a
+/// conversion the subset does not perform: one that warns, or throws.
+unsafe fn word_text(vm: &mut crate::vm::Vm, v: i64, tag: i32) -> Option<ZStr> {
+    match unsafe { zval_word(v, tag) }? {
+        Zval::Str(s) => Some(s),
+        z => vm.to_zstr(&z),
+    }
+}
+
+/// `ROPE_INIT`: the operand's text, for the rope the following `ROPE_ADD`s
+/// extend. A string operand already is its own text, and compiled code never
+/// rewrites one in place, so it is shared rather than copied.
+unsafe extern "C" fn rt_rope(
+    vm: *mut crate::vm::Vm,
+    arena: *mut Arena,
+    v: i64,
+    tag: i32,
+) -> *const ZStr {
+    if tag as u8 == M_STR {
+        return v as *const ZStr;
+    }
+    match unsafe { word_text(&mut *vm, v, tag) } {
+        Some(s) => unsafe { &mut *arena }.alloc(s),
+        None => std::ptr::null(),
+    }
 }
 
 /// The scalar a slot word holds, for a runtime helper. `None` is a tag a slot
@@ -562,6 +582,7 @@ struct Rt {
     truthy: cranelift::codegen::ir::FuncRef,
     append: cranelift::codegen::ir::FuncRef,
     echo: cranelift::codegen::ir::FuncRef,
+    rope: cranelift::codegen::ir::FuncRef,
     arr_new: cranelift::codegen::ir::FuncRef,
     arr_copy: cranelift::codegen::ir::FuncRef,
     arr_set: cranelift::codegen::ir::FuncRef,
@@ -1069,6 +1090,17 @@ enum Inst {
     Echo {
         src: Src,
     },
+    /// `ROPE_INIT`: the operand's text, as a string
+    RopeInit {
+        src: Src,
+        dst: u32,
+    },
+    /// `ROPE_ADD`: the accumulator's text followed by the operand's
+    RopeAdd {
+        acc: u32,
+        src: Src,
+        dst: u32,
+    },
     /// `FE_RESET_R`: the cursor slot starts at the first position
     FeReset {
         arr: Src,
@@ -1560,6 +1592,17 @@ fn build(
             Opcode::Echo => Inst::Echo {
                 src: src(oa, op.op1)?,
             },
+            // PHP 8.5 builds a `.` chain in a rope: the first operand's text
+            // starts it, each later one is appended
+            Opcode::RopeInit => Inst::RopeInit {
+                src: src(oa, op.op1)?,
+                dst: slot(oa, op.result)?,
+            },
+            Opcode::RopeAdd => Inst::RopeAdd {
+                acc: slot(oa, op.op1)?,
+                src: src(oa, op.op2)?,
+                dst: slot(oa, op.result)?,
+            },
             // a path argument resolves a writable location; only a plain
             // variable base with dim fetches is in the compiled subset, and
             // each fetch is read like FETCH_DIM_R
@@ -1728,6 +1771,8 @@ fn write_tags(inst: &Inst, m: &[u8], out: &mut [u8], call_tag: u8, site_rets: &[
                 out[d as usize] = if to_bool { M_BOOL } else { M_INT };
             }
         }
+        // the rope ops always leave a string behind
+        Inst::RopeInit { dst, .. } | Inst::RopeAdd { dst, .. } => out[dst as usize] = M_STR,
         // `&&`/`||` store the truthiness, whatever the operand was
         Inst::JmpEx { res, .. } => {
             if let Some(r) = res {
@@ -1825,6 +1870,11 @@ fn reads(inst: &Inst) -> Vec<u32> {
         | Inst::JmpSet { a, .. }
         | Inst::Coalesce { a, .. } => v.extend(a.slot()),
         Inst::Inc { slot, .. } => v.push(slot),
+        Inst::RopeInit { src, .. } => v.extend(src.slot()),
+        Inst::RopeAdd { acc, src, .. } => {
+            v.push(acc);
+            v.extend(src.slot());
+        }
         Inst::NewArr { key, val, .. } => {
             v.extend(key.and_then(Src::slot));
             v.extend(val.slot());
@@ -1865,6 +1915,7 @@ fn write_slots(inst: &Inst) -> Vec<u32> {
         | Inst::Un { dst, .. }
         | Inst::Cast { dst, .. }
         | Inst::Call { dst, .. } => v.extend(dst),
+        Inst::RopeInit { dst, .. } | Inst::RopeAdd { dst, .. } => v.push(dst),
         Inst::Assign { dst, res, .. } | Inst::AssignOp { lhs: dst, res, .. } => {
             v.push(dst);
             v.extend(res);
@@ -2293,6 +2344,7 @@ fn make_module() -> Option<JITModule> {
     builder.symbol("php_jit_truthy", rt_str_truthy as *const u8);
     builder.symbol("php_jit_append", rt_append as *const u8);
     builder.symbol("php_jit_echo", rt_echo as *const u8);
+    builder.symbol("php_jit_rope", rt_rope as *const u8);
     builder.symbol("php_jit_arr_new", rt_arr_new as *const u8);
     builder.symbol("php_jit_arr_copy", rt_arr_copy as *const u8);
     builder.symbol("php_jit_arr_set", rt_arr_set as *const u8);
@@ -2449,6 +2501,15 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
     esig.returns.push(AbiParam::new(types::I32));
     let efid = module
         .declare_function("php_jit_echo", Linkage::Import, &esig)
+        .ok()?;
+    // php_jit_rope(vm, arena, v, tv) -> *const ZStr
+    let mut rsig = module.make_signature();
+    for t in [ptr_ty, ptr_ty, types::I64, types::I32] {
+        rsig.params.push(AbiParam::new(t));
+    }
+    rsig.returns.push(AbiParam::new(ptr_ty));
+    let rope_fid = module
+        .declare_function("php_jit_rope", Linkage::Import, &rsig)
         .ok()?;
     // php_jit_arr_new(arena) -> *const Rc<ZArray>
     let mut nsig = module.make_signature();
@@ -2613,6 +2674,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
             truthy: module.declare_func_in_func(tfid, &mut bcx.func),
             append: module.declare_func_in_func(afid, &mut bcx.func),
             echo: module.declare_func_in_func(efid, &mut bcx.func),
+            rope: module.declare_func_in_func(rope_fid, &mut bcx.func),
             arr_new: module.declare_func_in_func(nfid, &mut bcx.func),
             arr_copy: module.declare_func_in_func(xfid, &mut bcx.func),
             arr_set: module.declare_func_in_func(pfid, &mut bcx.func),
@@ -2779,6 +2841,23 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     let ok = bcx.create_block();
                     bcx.ins().brif(fail, deopt, &[], ok, &[]);
                     bcx.switch_to_block(ok);
+                }
+                Inst::RopeInit { src, dst } => {
+                    let v = read(&mut bcx, src);
+                    let t = bcx.ins().iconst(types::I32, tag_at(i, src) as i64);
+                    let call = bcx.ins().call(rt.rope, &[rt.vm, rt.arena, v, t]);
+                    let p = bcx.inst_results(call)[0];
+                    let bad = bcx.ins().icmp_imm_s(IntCC::Equal, p, 0);
+                    let ok = bcx.create_block();
+                    bcx.ins().brif(bad, deopt, &[], ok, &[]);
+                    bcx.switch_to_block(ok);
+                    bcx.def_var(vars[dst as usize], p);
+                }
+                Inst::RopeAdd { acc, src, dst } => {
+                    let a = bcx.use_var(vars[acc as usize]);
+                    let z = read(&mut bcx, src);
+                    let v = str_append(&mut bcx, &rt, deopt, a, z, tag_at(i, src));
+                    bcx.def_var(vars[dst as usize], v);
                 }
                 Inst::FeReset { it, .. } => {
                     let z = bcx.ins().iconst(types::I64, 0);
