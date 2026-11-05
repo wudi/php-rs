@@ -1,7 +1,7 @@
 <?php
-// foreach over a local int array runs as a compiled cursor walk. A keyed
-// foreach, a non-int element, a string key or a write to the array inside the
-// loop leaves the function to the interpreter, so those stay here too.
+// foreach over a local int array runs as a compiled cursor walk, keyed or not.
+// A non-int element, a string key or a write to the array inside the loop
+// leaves the function to the interpreter, so those stay here too.
 
 function sum($n) {
     $a = [];
@@ -51,7 +51,11 @@ function lit() {
     return $s;
 }
 
-// out of the subset
+function keyed_lit() {
+    $s = 0;
+    foreach ([7 => 1, 8 => 2, 9 => 3] as $k => $v) { $s += $k * $v; }
+    return $s;
+}
 function keysum($n) {
     $a = [];
     for ($i = 0; $i < $n; $i++) { $a[$i * 2] = $i; }
@@ -83,6 +87,7 @@ var_dump(nested(50));
 var_dump(brk());
 var_dump(alias_ev());
 var_dump(lit());
+var_dump(keyed_lit());
 var_dump(keysum(100));
 var_dump(strs());
 var_dump(mixed());
