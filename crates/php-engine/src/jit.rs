@@ -14,8 +14,10 @@
 //! empty and the call site deoptimises. Each site also carries the tags its
 //! arguments have there, and the callee is compiled for exactly that
 //! signature, so a string, bool or float crosses a compiled call as itself.
-//! Only callees whose compiled body always returns an int may be called: the
-//! caller's static tag analysis then need not know more.
+//! The callee is compiled before the caller's tags are finalised, so the
+//! caller knows the tag its call returns (an int, bool, float or string) and
+//! the result flows on with that tag. A callee that cannot be compiled yet, or
+//! that may return null, leaves its site unresolved and the call deoptimises.
 //!
 //! Anything the compiled subset cannot represent deoptimises the whole call
 //! back to the interpreter: an array argument, an overflow, an integer
@@ -43,7 +45,7 @@ use cranelift::prelude::*;
 
 use crate::array::{Key, ZArray};
 use crate::func::Func;
-use crate::opcode::{OpArray, Opcode, Operand};
+use crate::opcode::{JitSite, OpArray, Opcode, Operand};
 use crate::zval::{ZStr, Zval};
 
 /// `OpArray::jit` sentinels. A code address is at least 4-byte aligned, so it
@@ -686,7 +688,7 @@ impl OpArray {
                 return None;
             }
             self.jit_busy.set(true);
-            let e = match compile(func, self, sig) {
+            let e = match compile(func, self, sig, vm) {
                 Some((entry, table, ret)) => JitEntry { entry, table, ret },
                 None => JitEntry {
                     entry: INELIGIBLE,
@@ -740,8 +742,8 @@ impl OpArray {
         }
         let table = self.jit_table.get() as *mut JitDesc;
         let mut pending = false;
-        for (k, (name, mask, sig)) in names.iter().enumerate() {
-            let desc = match resolve_callee(vm, name, *mask, *sig) {
+        for (k, (name, mask, sig, ret)) in names.iter().enumerate() {
+            let desc = match resolve_callee(vm, name, *mask, *sig, *ret) {
                 Some(desc) => desc,
                 None => {
                     pending = true;
@@ -758,7 +760,13 @@ impl OpArray {
 /// Look up one call site's callee. `None` means "not declared yet" and keeps
 /// the table unresolved so a later call retries; a callee that cannot ever be
 /// called from compiled code yields an empty descriptor.
-fn resolve_callee(vm: &mut crate::vm::Vm, name: &[u8], mask: u64, sig: u64) -> Option<JitDesc> {
+fn resolve_callee(
+    vm: &mut crate::vm::Vm,
+    name: &[u8],
+    mask: u64,
+    sig: u64,
+    ret: u8,
+) -> Option<JitDesc> {
     let f = vm.find_function(name)?;
     let crate::func::FuncBody::User(oa) = &f.body else {
         return Some(JitDesc::EMPTY);
@@ -768,12 +776,12 @@ fn resolve_callee(vm: &mut crate::vm::Vm, name: &[u8], mask: u64, sig: u64) -> O
     if f.params.len() > MAX_ARGS || mask != (1u64 << f.params.len()) - 1 {
         return Some(JitDesc::EMPTY);
     }
-    // a site compiled against a body that returns something else would need
-    // a runtime tag, which the caller's analysis does not model
+    // the caller's tag analysis was built for this return tag; a variant that
+    // returns anything else would hand back a value it would misread
     let Some(JitEntry { entry, .. }) = oa.jit_entry(&f, vm, sig) else {
         return Some(JitDesc::EMPTY);
     };
-    if oa.variant_ret(sig) != M_INT {
+    if oa.variant_ret(sig) != ret {
         return Some(JitDesc::EMPTY);
     }
     Some(JitDesc {
@@ -1029,11 +1037,14 @@ enum Inst {
     Send {
         argno: u32,
         src: Src,
+        /// which argument buffer this call uses (one per nesting depth)
+        buf: u32,
     },
     Call {
         dst: Option<u32>,
         /// index into the callee table; `None` is a self-call
         callee: Option<u32>,
+        buf: u32,
     },
     /// A builtin lowered to native code: its arguments and result tag are
     /// static, so no table entry or type check is needed.
@@ -1051,9 +1062,11 @@ struct Compiled {
     masks: Vec<Option<Vec<u8>>>,
     nslots: usize,
     /// name, argument mask and argument-tag signature per non-self call site
-    callees: Vec<(Box<[u8]>, u64, u64)>,
+    callees: Vec<JitSite>,
     /// the tag every `return` uses (0 = the function can return null)
     ret: u8,
+    /// argument buffers the body needs, one per call nesting depth
+    bufs: u32,
 }
 
 fn lit_long(oa: &OpArray, i: u32) -> Option<i64> {
@@ -1156,58 +1169,16 @@ fn eligible(func: &Func, oa: &OpArray) -> bool {
         && !oa.ops.is_empty()
 }
 
-/// The `DoFcall` that finishes the call opened at `start`: its op index, the
-/// set of argument numbers sent, and the callee name.
-fn call_end(oa: &OpArray, start: usize) -> Option<(usize, u64, &crate::zval::ZStr)> {
-    let ops = &oa.ops;
-    let op = &ops[start];
-    if op.op1 != Operand::Unused || op.result != Operand::Unused {
-        return None;
-    }
-    let Operand::Const(c) = op.op2 else {
-        return None;
-    };
-    let Some(Zval::Str(s)) = oa.literals.get(c as usize) else {
-        return None;
-    };
-    let mut seen = 0u64;
-    let mut j = start + 1;
-    while j < ops.len() {
-        match ops[j].code {
-            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx => {
-                if ops[j].op2 != Operand::Unused {
-                    return None;
-                }
-                let argno = (ops[j].ext & 0xff) as usize;
-                // the argument buffer has MAX_ARGS slots
-                if argno == 0 || argno > MAX_ARGS || seen & (1 << (argno - 1)) != 0 {
-                    return None;
-                }
-                seen |= 1 << (argno - 1);
-                j += 1;
-            }
-            Opcode::DoFcall => return Some((j, seen, s)),
-            // a jump may not split the call setup, and an inner call would
-            // need its own pending-call slot
-            Opcode::Jmp
-            | Opcode::JmpZ
-            | Opcode::JmpNz
-            | Opcode::JmpZEx
-            | Opcode::JmpNzEx
-            | Opcode::JmpSet
-            | Opcode::Coalesce
-            | Opcode::Return
-            | Opcode::InitFcallByName
-            | Opcode::InitNsFcallByName
-            | Opcode::InitDynamicCall
-            | Opcode::InitUserCall
-            | Opcode::InitMethodCall
-            | Opcode::InitStaticMethodCall
-            | Opcode::New => return None,
-            _ => j += 1,
-        }
-    }
-    None
+/// The call being set up between its `INIT` and `DO`: what it is, the
+/// arguments sent so far, and the op index of its `INIT`. Calls nest, so the
+/// outermost is first and a `DO_FCALL` closes the innermost.
+struct OpenCall {
+    open: Open,
+    sent: Vec<(u32, Src)>,
+    seen: u64,
+    init: usize,
+    /// nesting depth, which picks the call's argument buffer
+    depth: u32,
 }
 
 /// The call being set up between its `INIT` and `DO`.
@@ -1223,21 +1194,23 @@ fn build(
     tags: &[u8],
 ) -> Option<(
     Vec<Inst>,
-    Vec<(Box<[u8]>, u64, u64)>,
+    Vec<JitSite>,
     usize,
     Vec<[Option<Src>; MAX_ARGS]>,
+    u32,
 )> {
     let ops = &oa.ops;
     let n = ops.len();
     let nparams = func.params.len();
     let mut middle = vec![false; n];
     let mut insts = Vec::with_capacity(n);
-    let mut callees: Vec<(Box<[u8]>, u64, u64)> = Vec::new();
+    let mut callees: Vec<JitSite> = Vec::new();
     // the sources each call site sends, by argument number
     let mut site_args: Vec<[Option<Src>; MAX_ARGS]> = Vec::new();
-    // the call being set up: `None` is open, inner `None` is a self-call
-    let mut open: Option<Open> = None;
-    let mut sent: Vec<(u32, Src)> = Vec::new();
+    // the calls being set up, outermost first
+    let mut opens: Vec<OpenCall> = Vec::new();
+    // how many argument buffers the body needs
+    let mut bufs = 1u32;
     // an ASSIGN_DIM whose value operand has not been seen yet
     let mut pending_dim: Option<(u32, Option<Src>, Option<u32>)> = None;
     // the value a PATH_BEGIN/PATH_DIM chain has resolved so far, and the
@@ -1416,71 +1389,112 @@ fn build(
                 },
             },
             Opcode::InitFcallByName => {
-                let (end, mask, name) = call_end(oa, i)?;
-                for m in &mut middle[i + 1..=end] {
-                    *m = true;
+                if op.op1 != Operand::Unused || op.result != Operand::Unused {
+                    return None;
                 }
-                sent.clear();
-                open = Some(
-                    if name.as_bytes().eq_ignore_ascii_case(func.name.as_bytes()) {
-                        // exactly the parameters, each once
-                        if mask != (1u64 << nparams) - 1 {
-                            return None;
-                        }
-                        Open::SelfCall
-                    } else if let Some(b) = builtin_id(name.as_bytes()) {
-                        Open::Builtin(b)
-                    } else {
-                        callees.push((name.as_bytes().to_vec().into_boxed_slice(), mask, 0));
-                        site_args.push([None; MAX_ARGS]);
-                        Open::User(callees.len() as u32 - 1)
-                    },
-                );
+                let Operand::Const(c) = op.op2 else {
+                    return None;
+                };
+                let Some(Zval::Str(name)) = oa.literals.get(c as usize) else {
+                    return None;
+                };
+                let open = if name.as_bytes().eq_ignore_ascii_case(func.name.as_bytes()) {
+                    Open::SelfCall
+                } else if let Some(b) = builtin_id(name.as_bytes()) {
+                    Open::Builtin(b)
+                } else {
+                    callees.push((name.as_bytes().to_vec().into_boxed_slice(), 0, 0, 0));
+                    site_args.push([None; MAX_ARGS]);
+                    Open::User(callees.len() as u32 - 1)
+                };
+                opens.push(OpenCall {
+                    open,
+                    sent: Vec::new(),
+                    seen: 0,
+                    init: i,
+                    depth: opens.len() as u32,
+                });
                 Inst::Nop
             }
             Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx => {
-                let o = open.as_ref()?;
+                let call = opens.last_mut()?;
+                if op.op2 != Operand::Unused {
+                    return None;
+                }
                 let argno = op.ext & 0xff;
+                // the argument buffer has MAX_ARGS slots, each sent once
+                if argno == 0 || argno as usize > MAX_ARGS || call.seen & (1 << (argno - 1)) != 0 {
+                    return None;
+                }
+                call.seen |= 1 << (argno - 1);
                 let s = match op.op1 {
                     Operand::Path => Src::Slot(path.take()?),
                     o => src(oa, o)?,
                 };
-                match o {
+                match call.open {
                     // a builtin takes its arguments inline; its parameters are
                     // by value, so a SEND_VAR_EX sent for a variable is too
                     Open::Builtin(_) => {
-                        sent.push((argno, s));
+                        call.sent.push((argno, s));
                         Inst::Nop
                     }
                     Open::User(k) => {
-                        if let Some(at) = site_args[*k as usize].get_mut(argno as usize - 1) {
+                        if let Some(at) = site_args[k as usize].get_mut(argno as usize - 1) {
                             *at = Some(s);
                         }
-                        Inst::Send { argno, src: s }
+                        Inst::Send {
+                            argno,
+                            src: s,
+                            buf: call.depth,
+                        }
                     }
-                    Open::SelfCall => Inst::Send { argno, src: s },
+                    Open::SelfCall => Inst::Send {
+                        argno,
+                        src: s,
+                        buf: call.depth,
+                    },
                 }
             }
             Opcode::DoFcall => {
+                let call = opens.pop()?;
+                for m in &mut middle[call.init + 1..=i] {
+                    *m = true;
+                }
                 let dst = opt_slot(oa, op.result)?;
-                match open.take()? {
-                    Open::SelfCall => Inst::Call { dst, callee: None },
-                    Open::User(k) => Inst::Call {
-                        dst,
-                        callee: Some(k),
-                    },
-                    Open::Builtin(which) => {
-                        let n = which.arity();
-                        if sent.len() != n {
+                match call.open {
+                    Open::SelfCall => {
+                        // exactly the parameters, each once
+                        if call.seen != (1u64 << nparams) - 1 {
                             return None;
                         }
+                        bufs = bufs.max(call.depth + 1);
+                        Inst::Call {
+                            dst,
+                            callee: None,
+                            buf: call.depth,
+                        }
+                    }
+                    Open::User(k) => {
+                        callees[k as usize].1 = call.seen;
+                        bufs = bufs.max(call.depth + 1);
+                        Inst::Call {
+                            dst,
+                            callee: Some(k),
+                            buf: call.depth,
+                        }
+                    }
+                    Open::Builtin(which) => {
+                        let n = which.arity();
                         let mut args = [None; 2];
-                        for (argno, s) in sent.drain(..) {
+                        for (argno, s) in call.sent {
                             let at = argno as usize;
                             if at == 0 || at > n || args[at - 1].is_some() {
                                 return None;
                             }
                             args[at - 1] = Some(s);
+                        }
+                        if args.iter().take(n).any(|a| a.is_none()) {
+                            return None;
                         }
                         Inst::CallRt { which, args, dst }
                     }
@@ -1508,7 +1522,7 @@ fn build(
         };
         insts.push(inst);
     }
-    if open.is_some() || pending_dim.is_some() || path.is_some() {
+    if !opens.is_empty() || pending_dim.is_some() || path.is_some() {
         return None;
     }
     // The interpreter's foreach iterates a snapshot; the compiled loop reads
@@ -1538,7 +1552,7 @@ fn build(
             return None;
         }
     }
-    Some((insts, callees, extra, site_args))
+    Some((insts, callees, extra, site_args, bufs))
 }
 
 fn successors(inst: &Inst, i: usize, n: usize) -> Vec<usize> {
@@ -1610,7 +1624,7 @@ fn un_tag(op: Opcode) -> u8 {
     if op == Opcode::BwNot { M_INT } else { M_BOOL }
 }
 
-fn write_tags(inst: &Inst, m: &[u8], out: &mut [u8], call_tag: u8) {
+fn write_tags(inst: &Inst, m: &[u8], out: &mut [u8], call_tag: u8, site_rets: &[u8]) {
     match *inst {
         Inst::Recv { dst, tag, .. } => out[dst as usize] = tag,
         Inst::Copy { src, dst } => {
@@ -1672,11 +1686,15 @@ fn write_tags(inst: &Inst, m: &[u8], out: &mut [u8], call_tag: u8) {
                 out[r as usize] = tag_of(m, a);
             }
         }
-        // a self-call returns this function's own tag; a resolved callee is
-        // only callable when its compiled body always returns an int
-        Inst::Call { dst, callee } => {
+        // a self-call returns this function's own tag; another callee's tag is
+        // the one its compiled variant returns (the resolver refuses a callee
+        // that disagrees)
+        Inst::Call { dst, callee, .. } => {
             if let Some(d) = dst {
-                out[d as usize] = if callee.is_none() { call_tag } else { M_INT };
+                out[d as usize] = match callee {
+                    None => call_tag,
+                    Some(k) => site_rets.get(k as usize).copied().unwrap_or(M_INT),
+                };
             }
         }
         Inst::CallRt {
@@ -1818,6 +1836,7 @@ fn run(
     succs: &[Vec<usize>],
     init: &[u8],
     call_tag: u8,
+    site_rets: &[u8],
 ) -> Option<(Vec<Option<Vec<u8>>>, Option<u8>)> {
     let n = insts.len();
     let nslots = init.len();
@@ -1827,7 +1846,7 @@ fn run(
     while let Some(i) = work.pop_front() {
         let cur = masks[i].clone()?;
         let mut out = cur.clone();
-        write_tags(&insts[i], &cur, &mut out, call_tag);
+        write_tags(&insts[i], &cur, &mut out, call_tag, site_rets);
         // JmpSet's result is only written on the branch that jumps
         let taken_only = matches!(insts[i], Inst::JmpSet { .. });
         for &s in &succs[i] {
@@ -2033,9 +2052,9 @@ fn run(
     Some((masks, ret))
 }
 
-fn analyze(func: &Func, oa: &OpArray, sig: u64) -> Option<Compiled> {
+fn analyze(func: &Func, oa: &OpArray, sig: u64, vm: &mut crate::vm::Vm) -> Option<Compiled> {
     let tags = tags_of(sig);
-    let (insts, callees, extra, site_args) = build(func, oa, &tags)?;
+    let (insts, mut callees, extra, site_args, bufs) = build(func, oa, &tags)?;
     let n = insts.len();
     let nslots = oa.num_slots as usize + extra;
     let succs: Vec<Vec<usize>> = insts
@@ -2056,55 +2075,117 @@ fn analyze(func: &Func, oa: &OpArray, sig: u64) -> Option<Compiled> {
     let self_calls = insts
         .iter()
         .any(|i| matches!(i, Inst::Call { callee: None, .. }));
-    let (masks, ret) = if self_calls {
-        [M_INT, M_BOOL, M_FLOAT, M_STR].iter().find_map(|&tag| {
-            match run(&insts, &succs, &init, tag) {
-                // a body that can fall off the end returns null on that path
-                // and deopts, so the tag of a self-call result is free there
-                Some((m, r)) if r.is_none() || r == Some(tag) => Some((m, r)),
-                _ => None,
-            }
-        })?
-    } else {
-        run(&insts, &succs, &init, M_INT)?
-    };
-    // a call site passes its arguments with the tags they carry there; a tag
-    // no signature can name (an array) rejects the body
-    let mut callees = callees;
+    // A site's result tag is the tag its callee's variant returns, so the
+    // callee is compiled first (when that is possible yet). Its tag then feeds
+    // the caller's tag analysis; if that changes what a site sends, the
+    // callee's signature changes too, so this iterates to a fixed point.
+    // A first guess uses the tags the site's literals name, since starting
+    // every result as an int would reject e.g. `strlen(f())` outright.
+    let mut rets = vec![M_INT; callees.len()];
     for (k, args) in site_args.iter().enumerate() {
-        let mut at = None;
-        for (j, inst) in insts.iter().enumerate() {
-            if let Inst::Call {
-                callee: Some(c), ..
-            } = inst
-            {
-                if *c as usize == k {
-                    at = Some(j);
-                    break;
-                }
-            }
-        }
-        let i = at?;
-        let m = masks[i].as_ref()?;
         let mut tags = [M_INT; MAX_ARGS];
         for (n, a) in args.iter().enumerate() {
-            if let Some(a) = *a {
-                let t = tag_single(m, a)?;
-                if !matches!(t, M_INT | M_BOOL | M_FLOAT | M_STR) {
-                    return None;
-                }
+            if let Some(Src::Const(_, t)) = *a {
                 tags[n] = t;
             }
         }
         callees[k].2 = sig_of(&tags);
+        rets[k] = site_ret(vm, &callees[k]);
     }
+    let mut settled = false;
+    let mut result = None;
+    for _ in 0..4 {
+        let (masks, ret) = if self_calls {
+            [M_INT, M_BOOL, M_FLOAT, M_STR].iter().find_map(|&tag| {
+                match run(&insts, &succs, &init, tag, &rets) {
+                    // a body that can fall off the end returns null on that path
+                    // and deopts, so the tag of a self-call result is free there
+                    Some((m, r)) if r.is_none() || r == Some(tag) => Some((m, r)),
+                    _ => None,
+                }
+            })?
+        } else {
+            run(&insts, &succs, &init, M_INT, &rets)?
+        };
+        // a call site passes its arguments with the tags they carry there; a
+        // tag no signature can name (an array) rejects the body
+        let mut changed = false;
+        for (k, args) in site_args.iter().enumerate() {
+            let mut at = None;
+            for (j, inst) in insts.iter().enumerate() {
+                if let Inst::Call {
+                    callee: Some(c), ..
+                } = inst
+                {
+                    if *c as usize == k {
+                        at = Some(j);
+                        break;
+                    }
+                }
+            }
+            let i = at?;
+            let m = masks[i].as_ref()?;
+            let mut tags = [M_INT; MAX_ARGS];
+            for (n, a) in args.iter().enumerate() {
+                if let Some(a) = *a {
+                    let t = tag_single(m, a)?;
+                    if !matches!(t, M_INT | M_BOOL | M_FLOAT | M_STR) {
+                        return None;
+                    }
+                    tags[n] = t;
+                }
+            }
+            callees[k].2 = sig_of(&tags);
+            let want = site_ret(vm, &callees[k]);
+            if want != rets[k] {
+                rets[k] = want;
+                changed = true;
+            }
+        }
+        result = Some((masks, ret));
+        if !changed {
+            settled = true;
+            break;
+        }
+    }
+    if !settled {
+        return None;
+    }
+    for (k, r) in rets.into_iter().enumerate() {
+        callees[k].3 = r;
+    }
+    let (masks, ret) = result?;
     Some(Compiled {
         insts,
         masks,
         nslots,
         callees,
         ret: ret.unwrap_or(0),
+        bufs,
     })
+}
+
+/// The tag the callee's compiled variant returns for this site's signature;
+/// `M_INT` while that cannot be known yet - the resolver then only accepts an
+/// int-returning variant, so assuming int stays sound.
+fn site_ret(vm: &mut crate::vm::Vm, site: &JitSite) -> u8 {
+    let (name, mask, sig, _) = site;
+    let Some(f) = vm.find_function(name) else {
+        return M_INT;
+    };
+    let crate::func::FuncBody::User(oa) = &f.body else {
+        return M_INT;
+    };
+    if f.params.len() > MAX_ARGS || *mask != (1u64 << f.params.len()) - 1 {
+        return M_INT;
+    }
+    if oa.jit_entry(&f, vm, *sig).is_none() {
+        return M_INT;
+    }
+    match oa.variant_ret(*sig) {
+        t @ (M_INT | M_BOOL | M_FLOAT | M_STR) => t,
+        _ => M_INT,
+    }
 }
 
 fn make_module() -> Option<JITModule> {
@@ -2140,8 +2221,13 @@ fn make_module() -> Option<JITModule> {
     Some(JITModule::new(builder))
 }
 
-fn compile(func: &Func, oa: &OpArray, sig: u64) -> Option<(usize, usize, u8)> {
-    let c = analyze(func, oa, sig)?;
+fn compile(
+    func: &Func,
+    oa: &OpArray,
+    sig: u64,
+    vm: &mut crate::vm::Vm,
+) -> Option<(usize, usize, u8)> {
+    let c = analyze(func, oa, sig, vm)?;
     // the table lives as long as the code, which is never freed either; it is
     // allocated before lowering so a callee may already point at it. Every
     // variant of a body names the same call sites, so they share one table.
@@ -2409,16 +2495,21 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
             bcx.def_var(v, zero);
         }
 
-        // one outgoing buffer for every call made by this body: SENDs of one
-        // call never interleave with another's
+        // one outgoing buffer per call nesting depth: a nested call's SENDs
+        // must not overwrite the arguments of the call it sits inside
         let args_slot = bcx.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
-            (MAX_ARGS * 8) as u32,
+            (MAX_ARGS * 8 * c.bufs as usize) as u32,
             3,
         ));
+        let args_bases: Vec<_> = (0..c.bufs)
+            .map(|k| {
+                bcx.ins()
+                    .stack_addr(ptr_ty, args_slot, (k * MAX_ARGS as u32 * 8) as i32)
+            })
+            .collect();
         let out_slot =
             bcx.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
-        let args_base = bcx.ins().stack_addr(ptr_ty, args_slot, 0);
         let self_ref = module.declare_func_in_func(fid, &mut bcx.func);
         let safep = module.declare_func_in_func(sfid, &mut bcx.func);
         let rt = Rt {
@@ -2810,12 +2901,13 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     bcx.ins().return_(&[r]);
                     terminated = true;
                 }
-                Inst::Send { argno, src } => {
+                Inst::Send { argno, src, buf } => {
                     let v = read(&mut bcx, src);
-                    bcx.ins()
-                        .store(flags, v, args_base, ((argno - 1) * 8) as i32);
+                    let base = args_bases[buf as usize];
+                    bcx.ins().store(flags, v, base, ((argno - 1) * 8) as i32);
                 }
-                Inst::Call { dst, callee } => {
+                Inst::Call { dst, callee, buf } => {
+                    let args_base = args_bases[buf as usize];
                     // a compiled call never returns to the dispatch loop, so
                     // it polls here as well as at a loop back edge
                     poll_call(&mut bcx, deopt, counter, safep, vm_ptr, arena);
