@@ -357,6 +357,7 @@ pub(crate) mod ffi {
         pub fn pdo_mysql_shim_field_count(res: *mut MysqlRes) -> c_uint;
         pub fn pdo_mysql_shim_num_rows(res: *mut MysqlRes) -> u64;
         pub fn pdo_mysql_shim_server_status(m: *mut Mysql) -> c_uint;
+        pub fn pdo_mysql_shim_conn_ready(m: *mut Mysql) -> c_int;
         pub fn pdo_mysql_shim_warning_count(m: *mut Mysql) -> c_uint;
         pub fn pdo_mysql_shim_proto_info(m: *mut Mysql) -> c_uint;
         pub fn pdo_mysql_shim_result_new(s: *mut MysqlStmt, n: c_uint) -> *mut c_void;
@@ -457,6 +458,9 @@ pub struct MysqlDb {
     /// info per command. This holds the value last observed on a *successful*
     /// command, so a stale one is not reported as a new failure.
     stale_errno: Cell<u32>,
+    /// statements whose owner went away while another statement was still
+    /// reading rows; see `close_when_idle`
+    deferred: RefCell<Vec<*mut ffi::MysqlStmt>>,
     err: RefCell<ErrInfo>,
     owner: RefCell<Weak<Db>>,
 }
@@ -467,6 +471,25 @@ impl Drop for MysqlDb {
         if !h.is_null() {
             unsafe { ffi::mysql_close(h) };
             self.server.set(std::ptr::null_mut());
+        }
+    }
+}
+
+impl MysqlDb {
+    /// mysqlnd closes one statement without disturbing the rows another
+    /// statement is still reading; libmysql's `mysql_stmt_close` cancels them
+    /// with error 2050, so the close waits for an idle connection.
+    fn close_when_idle(&self, s: *mut ffi::MysqlStmt) {
+        self.deferred.borrow_mut().push(s);
+    }
+
+    fn flush_deferred(&self) {
+        let c = self.server.get();
+        if c.is_null() || unsafe { ffi::pdo_mysql_shim_conn_ready(c) } == 0 {
+            return;
+        }
+        for s in self.deferred.borrow_mut().drain(..) {
+            unsafe { ffi::mysql_stmt_close(s) };
         }
     }
 }
@@ -1381,6 +1404,7 @@ pub fn open(
         autocommit: Cell::new(true),
         charset: RefCell::new(Vec::new()),
         stale_errno: Cell::new(0),
+        deferred: RefCell::new(Vec::new()),
         err: RefCell::new(ErrInfo::default()),
         owner: RefCell::new(Rc::downgrade(db)),
     });
@@ -2044,6 +2068,15 @@ impl MysqlStmtState {
 
 impl Drop for MysqlStmtState {
     fn drop(&mut self) {
+        let s = self.stmt.get();
+        let c = self.sh.server.get();
+        // libmysql's `mysql_stmt_close` cancels the rows *another* statement
+        // is still reading (mysqlnd does not), so a busy connection queues it
+        if !s.is_null() && !c.is_null() && unsafe { ffi::pdo_mysql_shim_conn_ready(c) } == 0 {
+            self.stmt.set(std::ptr::null_mut());
+            self.sh.close_when_idle(s);
+            return;
+        }
         self.free_result();
         // `pdo_mysql_stmt_dtor`: an unfinished statement consumes the rest of
         // its result sets, so the *next* query on the connection is not
@@ -2051,7 +2084,6 @@ impl Drop for MysqlStmtState {
         // which libmysql uses to discard the pending sets (mysqlnd leaves
         // them to the connection, and the reference therefore still sees
         // them here).
-        let s = self.stmt.get();
         if !self.done.get() {
             if !s.is_null() {
                 // a prepared statement's extra rowsets advance on the
@@ -2059,11 +2091,16 @@ impl Drop for MysqlStmtState {
                 // instead cancel them ("Row retrieval was canceled by
                 // mysql_stmt_close")
                 unsafe { ffi::mysql_stmt_free_result(s) };
-                while unsafe { ffi::pdo_mysql_shim_stmt_next_result(s) } == 0 {
+                // only advance when a further set is pending: with none,
+                // libmysql's `mysql_stmt_next_result` consumes whatever the
+                // *connection* is retrieving (another statement's rows) and
+                // fails with "Row retrieval was canceled by mysql_stmt_close"
+                while unsafe { ffi::pdo_mysql_shim_stmt_more_results(s) } != 0
+                    && unsafe { ffi::pdo_mysql_shim_stmt_next_result(s) } == 0
+                {
                     unsafe { ffi::mysql_stmt_free_result(s) };
                 }
             } else {
-                let c = self.sh.server.get();
                 if !c.is_null() {
                     while unsafe { ffi::mysql_more_results(c) } != 0 {
                         if unsafe { ffi::mysql_next_result(c) } != 0 {
@@ -2083,11 +2120,11 @@ impl Drop for MysqlStmtState {
             // mysqlnd clears its error info per command; libmysql keeps
             // whatever the close left behind (2050 for a canceled row), so
             // record it as stale rather than let a later command report it
-            let c = self.sh.server.get();
             if !c.is_null() {
                 self.sh.stale_errno.set(unsafe { ffi::mysql_errno(c) });
             }
         }
+        self.sh.flush_deferred();
     }
 }
 
@@ -2367,7 +2404,11 @@ impl MysqlStmtState {
         let r = b.result?;
         match unsafe { ffi::pdo_mysql_shim_result_fetch(r) } {
             0 => {}
-            1 => return None,
+            1 => {
+                // the set is read out, so the connection is idle again
+                self.sh.flush_deferred();
+                return None;
+            }
             _ => {
                 drop(guard);
                 record_error(&self.sh, Some(st));
@@ -2413,6 +2454,7 @@ impl PdoStmt for MysqlStmtState {
     fn execute(&self, vm: &mut Vm, st: &Stmt) -> bool {
         // `pdo_mysql_stmt_execute`: free the previous row set first
         self.free_result();
+        self.sh.flush_deferred();
         self.done.set(false);
         // mysqlnd resets its error info per command; remember what libmysql is
         // still carrying so a later probe does not read it as new
@@ -2691,6 +2733,7 @@ impl MysqlStmtState {
                 }
             }
         }
+        self.sh.flush_deferred();
         true
     }
 }

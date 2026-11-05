@@ -39,6 +39,9 @@ unsigned long long pdo_mysql_shim_num_rows(MYSQL_RES *res) {
 }
 
 unsigned int pdo_mysql_shim_server_status(MYSQL *m) { return m->server_status; }
+int pdo_mysql_shim_conn_ready(MYSQL *m) {
+  return m && m->status == MYSQL_STATUS_READY;
+}
 unsigned int pdo_mysql_shim_warning_count(MYSQL *m) { return m->warning_count; }
 unsigned int pdo_mysql_shim_proto_info(MYSQL *m) {
   return mysql_get_proto_info(m);
