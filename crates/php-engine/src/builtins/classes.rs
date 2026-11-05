@@ -242,13 +242,16 @@ fn resolve_cvalues(d: &mut crate::compile::ClassDecl) {
     use super::stub_consts::{CLASS_CONSTANTS, ConstVal};
     let lc = d.name.to_ascii_lowercase();
     let strip_ns = lc.rsplit(|&b| b == b'\\').next().unwrap_or(&lc);
-    for c in &mut d.consts {
+    let mut i = 0;
+    while i < d.consts.len() {
+        let c = &mut d.consts[i];
         // a namespaced stub resolves `UNKNOWN` to "Ns\UNKNOWN", keeping the
         // unresolved name as the fallback
         if !matches!(&c.expr, crate::constexpr::CExpr::Const { name, fallback, .. }
             if name.as_bytes() == b"UNKNOWN"
                 || fallback.as_ref().is_some_and(|f| f.as_bytes() == b"UNKNOWN"))
         {
+            i += 1;
             continue;
         }
         // the table is keyed by the declaration's name; constant names keep
@@ -257,6 +260,9 @@ fn resolve_cvalues(d: &mut crate::compile::ClassDecl) {
             (cls.as_bytes() == lc.as_bytes() || cls.as_bytes() == strip_ns)
                 && n.as_bytes() == c.name.as_bytes()
         }) else {
+            // the reference build does not define it (an `#ifndef` in the
+            // stub, e.g. `PDO_USE_MYSQLND`), so the class must not have it
+            d.consts.remove(i);
             continue;
         };
         c.expr = crate::constexpr::CExpr::Lit(match *v {
@@ -266,6 +272,7 @@ fn resolve_cvalues(d: &mut crate::compile::ClassDecl) {
             ConstVal::Bool(b) => Zval::Bool(b),
             ConstVal::Null => Zval::Null,
         });
+        i += 1;
     }
 }
 

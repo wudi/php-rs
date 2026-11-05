@@ -160,7 +160,7 @@ reports those as `stale`, not `failed`. Known cases:
   share the `test` database and `table.inc`), so only `-j 1` counts mean
   anything. `pdo_mysql` needs `PDO_MYSQL_TEST_DSN` in addition to the
   host/port vars (`getDSN()` otherwise ignores the port):
-  with `mysql:host=127.0.0.1;port=53306;dbname=test` it is 146 / 12 / 10 / 1.
+  with `mysql:host=127.0.0.1;port=53306;dbname=test` it is 150 / 8 / 10 / 1.
   Without the server those suites are 21 / 53 / 416 / 1 and 5 / 0 / 164 / 0.
 - `Zend/tests/anon/004.phpt` — the output is `rand(1, 100)`; both sides match
   the test's `int(%d)`, but the two interpreters draw different numbers.
