@@ -3379,8 +3379,15 @@ fn mysqli_options(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             if h.is_null() {
                 return Zval::Bool(true);
             }
-            let rc =
-                unsafe { ffi::mysql_options(h, opt as c_int, &n as *const u32 as *const c_void) };
+            // mysqlnd's option numbers are not libmysql's here: 37 is
+            // MYSQL_OPT_CAN_HANDLE_EXPIRED_PASSWORDS (31), libmysql would read
+            // 37 as MYSQL_OPT_RETRY_COUNT
+            let lib_opt = if opt == 37 {
+                ffi::MYSQL_OPT_CAN_HANDLE_EXPIRED_PASSWORDS
+            } else {
+                opt as c_int
+            };
+            let rc = unsafe { ffi::mysql_options(h, lib_opt, &n as *const u32 as *const c_void) };
             if rc != 0 {
                 report_conn_error(vm, &c);
             }
