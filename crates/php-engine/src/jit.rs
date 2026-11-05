@@ -84,26 +84,26 @@ const DEOPT_LIMIT: u32 = 4;
 /// instead of silently reading 0. A read whose set is not a single tag is
 /// rejected too: a slot always holds one `i64`, and its tag is what tells the
 /// code whether that word is an int or the bits of a double.
-const M_UNDEF: u8 = 1;
-const M_INT: u8 = 2;
-const M_BOOL: u8 = 4;
-const M_FLOAT: u8 = 8;
-const M_STR: u8 = 16;
+const M_UNDEF: u16 = 1;
+const M_INT: u16 = 2;
+const M_BOOL: u16 = 4;
+const M_FLOAT: u16 = 8;
+const M_STR: u16 = 16;
 /// An array whose elements are all ints: an element read is an int, so it
 /// needs no tag of its own. A store of anything else makes the function
 /// ineligible rather than widening this tag.
-const M_ARR: u8 = 32;
+const M_ARR: u16 = 32;
 /// The same for an array whose elements are all strings: an element read is
 /// the pointer to a `ZStr`, which the ops that take strings already handle.
-const M_ARR_STR: u8 = 64;
+const M_ARR_STR: u16 = 64;
 
 /// An empty array literal: which tag it takes for its elements is decided by
 /// the first store into it, so `write_tags` refines it there.
-const M_ARR_ANY: u8 = 128;
+const M_ARR_ANY: u16 = 128;
 
 /// The tag of one element of an array with this tag, if the subset can hold
 /// it. An empty array has no element tag yet.
-fn elem_tag(t: u8) -> Option<u8> {
+fn elem_tag(t: u16) -> Option<u16> {
     match t {
         M_ARR => Some(M_INT),
         M_ARR_STR => Some(M_STR),
@@ -112,7 +112,7 @@ fn elem_tag(t: u8) -> Option<u8> {
 }
 
 /// Whether this tag holds an array pointer (any element kind, or none yet).
-fn is_array(t: u8) -> bool {
+fn is_array(t: u16) -> bool {
     elem_tag(t).is_some() || t == M_ARR_ANY
 }
 
@@ -248,12 +248,12 @@ unsafe extern "C" fn rt_arr_set(
     }
     // a string element is the arena's own allocation: the array is kept in
     // that same arena, so it cannot outlive the value it points at
-    let v = if vtag as u8 == M_STR {
+    let v = if vtag as u16 == M_STR {
         Zval::Str(unsafe { (*(val as *const ZStr)).clone() })
     } else {
         Zval::Long(val)
     };
-    match ktag as u8 {
+    match ktag as u16 {
         // a string key is the arena's string, normalized like any PHP key
         M_STR => {
             a.set(Key::from_zstr(unsafe { &*(key as *const ZStr) }), v);
@@ -271,7 +271,7 @@ unsafe extern "C" fn rt_arr_set(
 /// deoptimises, so the interpreter replays the read and its warning.
 unsafe extern "C" fn rt_arr_get(p: *const Rc<ZArray>, key: i64, ktag: i32, out: *mut i64) -> i32 {
     let a = unsafe { &*p };
-    let v = if ktag as u8 == M_STR {
+    let v = if ktag as u16 == M_STR {
         a.get(&Key::from_zstr(unsafe { &*(key as *const ZStr) }))
     } else {
         a.get_int(key)
@@ -442,7 +442,7 @@ unsafe extern "C" fn rt_append(
     tb: i32,
 ) -> *const ZStr {
     let vm = unsafe { &mut *vm };
-    if tb as u8 == M_FLOAT && f64::from_bits(b as u64).is_nan() {
+    if tb as u16 == M_FLOAT && f64::from_bits(b as u64).is_nan() {
         return std::ptr::null();
     }
     let Some(y) = (unsafe { zval_word(b, tb) }) else {
@@ -495,7 +495,7 @@ unsafe extern "C" fn rt_rope(
     v: i64,
     tag: i32,
 ) -> *const ZStr {
-    if tag as u8 == M_STR {
+    if tag as u16 == M_STR {
         return v as *const ZStr;
     }
     match unsafe { word_text(&mut *vm, v, tag) } {
@@ -507,7 +507,7 @@ unsafe extern "C" fn rt_rope(
 /// The scalar a slot word holds, for a runtime helper. `None` is a tag a slot
 /// never carries at a helper call.
 unsafe fn zval_word(word: i64, tag: i32) -> Option<Zval> {
-    Some(match tag as u8 {
+    Some(match tag as u16 {
         M_INT => Zval::Long(word),
         M_BOOL => Zval::Bool(word != 0),
         M_FLOAT => Zval::Double(f64::from_bits(word as u64)),
@@ -529,8 +529,8 @@ unsafe extern "C" fn rt_concat(
 ) -> *const ZStr {
     let vm = unsafe { &mut *vm };
     let arena = unsafe { &mut *arena };
-    if (ta as u8 == M_FLOAT && f64::from_bits(a as u64).is_nan())
-        || (tb as u8 == M_FLOAT && f64::from_bits(b as u64).is_nan())
+    if (ta as u16 == M_FLOAT && f64::from_bits(a as u64).is_nan())
+        || (tb as u16 == M_FLOAT && f64::from_bits(b as u64).is_nan())
     {
         return std::ptr::null();
     }
@@ -613,7 +613,7 @@ pub struct JitEntry {
     pub entry: usize,
     /// the callee table this variant's call sites read
     pub table: usize,
-    pub ret: u8,
+    pub ret: u16,
 }
 
 /// The parameter signature of a body whose parameters are all ints, which is
@@ -623,7 +623,7 @@ pub(crate) const INT_SIG: u64 = 1 << (4 * MAX_ARGS);
 /// Pack a parameter tag list into a signature: four bits per parameter, plus
 /// a bit past the last one so that "no variant yet" (0) is distinct from the
 /// signature of a body with no parameters.
-pub(crate) fn sig_of(tags: &[u8]) -> u64 {
+pub(crate) fn sig_of(tags: &[u16]) -> u64 {
     let mut s = INT_SIG;
     for (i, t) in tags.iter().enumerate() {
         let code = match *t {
@@ -656,7 +656,7 @@ pub(crate) fn sig_for(args: &[Zval]) -> Option<u64> {
 
 /// Whether a value with this static tag already satisfies a declared type, so
 /// the frame path would store it unchanged (no coercion, no widening).
-fn type_takes(ty: &crate::types::TypeDecl, tag: u8) -> bool {
+fn type_takes(ty: &crate::types::TypeDecl, tag: u16) -> bool {
     use crate::types::mask;
     if ty.is_mixed() {
         return true;
@@ -703,7 +703,7 @@ pub(crate) fn arg_word(arena: &mut Arena, v: &Zval) -> i64 {
     }
 }
 
-fn tags_of(sig: u64) -> Vec<u8> {
+fn tags_of(sig: u64) -> Vec<u16> {
     (0..MAX_ARGS)
         .map(|i| match (sig >> (4 * i)) & 0xf {
             1 => M_BOOL,
@@ -781,7 +781,7 @@ impl OpArray {
     }
 
     /// The static return tag of the signature's variant, once compiled.
-    fn variant_ret(&self, sig: u64) -> u8 {
+    fn variant_ret(&self, sig: u64) -> u16 {
         if self.jit_sig.get() == sig {
             return self.jit_ret.get();
         }
@@ -826,7 +826,7 @@ fn resolve_callee(
     name: &[u8],
     mask: u64,
     sig: u64,
-    ret: u8,
+    ret: u16,
 ) -> Option<JitDesc> {
     let f = vm.find_function(name)?;
     let crate::func::FuncBody::User(oa) = &f.body else {
@@ -876,7 +876,7 @@ pub(crate) unsafe fn invoke(
 /// One operand of a compiled op: a literal int/bool or a slot.
 #[derive(Clone, Copy)]
 enum Src {
-    Const(i64, u8),
+    Const(i64, u16),
     Slot(u32),
 }
 
@@ -959,7 +959,7 @@ impl Builtin {
             _ => 1,
         }
     }
-    fn tag(self) -> u8 {
+    fn tag(self) -> u16 {
         match self {
             Builtin::IsInt
             | Builtin::IsString
@@ -974,7 +974,7 @@ impl Builtin {
         }
     }
     /// `is_*` answers from the operand's static tag alone.
-    fn is_of(self, tag: u8) -> bool {
+    fn is_of(self, tag: u16) -> bool {
         match self {
             Builtin::IsInt => tag == M_INT,
             Builtin::IsString => tag == M_STR,
@@ -995,7 +995,7 @@ enum Inst {
         arg: u32,
         dst: u32,
         /// the tag the signature says the argument carries
-        tag: u8,
+        tag: u16,
     },
     Copy {
         src: Src,
@@ -1141,12 +1141,12 @@ enum Inst {
 struct Compiled {
     insts: Vec<Inst>,
     /// tags a slot may hold before each op (`None` = unreachable)
-    masks: Vec<Option<Vec<u8>>>,
+    masks: Vec<Option<Vec<u16>>>,
     nslots: usize,
     /// name, argument mask and argument-tag signature per non-self call site
     callees: Vec<JitSite>,
     /// the tag every `return` uses (0 = the function can return null)
-    ret: u8,
+    ret: u16,
     /// argument buffers the body needs, one per call nesting depth
     bufs: u32,
 }
@@ -1269,7 +1269,7 @@ enum Open {
 fn build(
     func: &Func,
     oa: &OpArray,
-    tags: &[u8],
+    tags: &[u16],
 ) -> Option<(
     Vec<Inst>,
     Vec<JitSite>,
@@ -1682,7 +1682,7 @@ fn successors(inst: &Inst, i: usize, n: usize) -> Vec<usize> {
     v
 }
 
-fn tag_of(m: &[u8], s: Src) -> u8 {
+fn tag_of(m: &[u16], s: Src) -> u16 {
     match s {
         Src::Const(_, t) => t,
         Src::Slot(k) => m[k as usize],
@@ -1690,7 +1690,7 @@ fn tag_of(m: &[u8], s: Src) -> u8 {
 }
 
 /// The single definite tag of an operand, if it has one.
-fn tag_single(m: &[u8], s: Src) -> Option<u8> {
+fn tag_single(m: &[u16], s: Src) -> Option<u16> {
     match tag_of(m, s) {
         M_INT => Some(M_INT),
         M_BOOL => Some(M_BOOL),
@@ -1704,7 +1704,7 @@ fn tag_single(m: &[u8], s: Src) -> Option<u8> {
 /// The tag a binary op writes. `ta`/`tb` are its operands' tags: an
 /// arithmetic result is a float when either side is (int `/` whose quotient
 /// is not exact deopts instead).
-fn bin_tag(op: Opcode, ta: u8, tb: u8) -> u8 {
+fn bin_tag(op: Opcode, ta: u16, tb: u16) -> u16 {
     match op {
         Opcode::IsEqual
         | Opcode::IsNotEqual
@@ -1723,11 +1723,11 @@ fn bin_tag(op: Opcode, ta: u8, tb: u8) -> u8 {
     }
 }
 
-fn un_tag(op: Opcode) -> u8 {
+fn un_tag(op: Opcode) -> u16 {
     if op == Opcode::BwNot { M_INT } else { M_BOOL }
 }
 
-fn write_tags(inst: &Inst, m: &[u8], out: &mut [u8], call_tag: u8, site_rets: &[u8]) {
+fn write_tags(inst: &Inst, m: &[u16], out: &mut [u16], call_tag: u16, site_rets: &[u16]) {
     match *inst {
         Inst::Recv { dst, tag, .. } => out[dst as usize] = tag,
         Inst::Copy { src, dst } => {
@@ -1950,13 +1950,13 @@ fn write_slots(inst: &Inst) -> Vec<u32> {
 fn run(
     insts: &[Inst],
     succs: &[Vec<usize>],
-    init: &[u8],
-    call_tag: u8,
-    site_rets: &[u8],
-) -> Option<(Vec<Option<Vec<u8>>>, Option<u8>)> {
+    init: &[u16],
+    call_tag: u16,
+    site_rets: &[u16],
+) -> Option<(Vec<Option<Vec<u16>>>, Option<u16>)> {
     let n = insts.len();
     let nslots = init.len();
-    let mut masks: Vec<Option<Vec<u8>>> = vec![None; n];
+    let mut masks: Vec<Option<Vec<u16>>> = vec![None; n];
     masks[0] = Some(init.to_vec());
     let mut work = VecDeque::from([0usize]);
     while let Some(i) = work.pop_front() {
@@ -1989,7 +1989,7 @@ fn run(
         }
     }
 
-    let mut ret: Option<u8> = None;
+    let mut ret: Option<u16> = None;
     for (i, inst) in insts.iter().enumerate() {
         let Some(m) = &masks[i] else {
             continue;
@@ -2311,7 +2311,7 @@ fn analyze(func: &Func, oa: &OpArray, sig: u64, vm: &mut crate::vm::Vm) -> Optio
 /// The tag the callee's compiled variant returns for this site's signature;
 /// `M_INT` while that cannot be known yet - the resolver then only accepts an
 /// int-returning variant, so assuming int stays sound.
-fn site_ret(vm: &mut crate::vm::Vm, site: &JitSite) -> u8 {
+fn site_ret(vm: &mut crate::vm::Vm, site: &JitSite) -> u16 {
     let (name, mask, sig, _) = site;
     let Some(f) = vm.find_function(name) else {
         return M_INT;
@@ -2373,7 +2373,7 @@ fn compile(
     oa: &OpArray,
     sig: u64,
     vm: &mut crate::vm::Vm,
-) -> Option<(usize, usize, u8)> {
+) -> Option<(usize, usize, u16)> {
     let c = analyze(func, oa, sig, vm)?;
     // the table lives as long as the code, which is never freed either; it is
     // allocated before lowering so a callee may already point at it. Every
@@ -2718,8 +2718,8 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
             }
         };
         let mask_at =
-            |i: usize, k: u32| -> u8 { c.masks[i].as_ref().map_or(M_INT, |m| m[k as usize]) };
-        let tag_at = |i: usize, s: Src| -> u8 {
+            |i: usize, k: u32| -> u16 { c.masks[i].as_ref().map_or(M_INT, |m| m[k as usize]) };
+        let tag_at = |i: usize, s: Src| -> u16 {
             match s {
                 Src::Const(_, t) => t,
                 Src::Slot(k) => mask_at(i, k),
@@ -3394,7 +3394,7 @@ fn poll_call(
 }
 
 /// The operand as an f64; a float slot holds the double's bits.
-fn to_f64(bcx: &mut FunctionBuilder, v: Value, tag: u8) -> Value {
+fn to_f64(bcx: &mut FunctionBuilder, v: Value, tag: u16) -> Value {
     if tag == M_FLOAT {
         bcx.ins().bitcast(types::F64, MemFlagsData::new(), v)
     } else {
@@ -3422,7 +3422,7 @@ fn float_to_int(bcx: &mut FunctionBuilder, deopt: Block, rt: &Rt, ptr_ty: Type, 
 
 /// The operand's truthiness as a 0/1 word. Casting a NaN to bool warns in
 /// PHP, which native code cannot do, so it deoptimises instead.
-fn truthy(bcx: &mut FunctionBuilder, deopt: Block, rt: &Rt, v: Value, tag: u8) -> Value {
+fn truthy(bcx: &mut FunctionBuilder, deopt: Block, rt: &Rt, v: Value, tag: u16) -> Value {
     if tag == M_STR {
         let call = bcx.ins().call(rt.truthy, &[v]);
         let t = bcx.inst_results(call)[0];
@@ -3451,8 +3451,8 @@ fn as_bools(
     rt: &Rt,
     a: Value,
     b: Value,
-    ta: u8,
-    tb: u8,
+    ta: u16,
+    tb: u16,
 ) -> (Value, Value) {
     if ta != M_BOOL && tb != M_BOOL {
         return (a, b);
@@ -3466,9 +3466,9 @@ fn arr_set(
     bcx: &mut FunctionBuilder,
     rt: &Rt,
     p: Value,
-    key: Option<(Value, u8)>,
+    key: Option<(Value, u16)>,
     v: Value,
-    vtag: u8,
+    vtag: u16,
 ) {
     // the key tag doubles as "is there a key" (0 is an append)
     let (has, k) = match key {
@@ -3490,7 +3490,7 @@ fn arr_get(
     deopt: Block,
     p: Value,
     k: Value,
-    ktag: u8,
+    ktag: u16,
 ) -> Value {
     let ptr_ty = bcx.func.dfg.value_type(p);
     let out = bcx.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
@@ -3509,7 +3509,7 @@ fn arr_get(
 /// seen through another. Strings need no copy: nothing in compiled code
 /// mutates one in place, so two slots may share the same `ZStr`. Scalars copy
 /// by value.
-fn copy_val(bcx: &mut FunctionBuilder, rt: &Rt, v: Value, tag: u8) -> Value {
+fn copy_val(bcx: &mut FunctionBuilder, rt: &Rt, v: Value, tag: u16) -> Value {
     match tag {
         M_ARR | M_ARR_STR | M_ARR_ANY => {
             let call = bcx.ins().call(rt.arr_copy, &[rt.arena, v]);
@@ -3526,7 +3526,7 @@ fn str_append(
     deopt: Block,
     p: Value,
     b: Value,
-    tb: u8,
+    tb: u16,
 ) -> Value {
     let t = bcx.ins().iconst(types::I32, tb as i64);
     let call = bcx.ins().call(rt.append, &[rt.vm, rt.arena, p, b, t]);
@@ -3539,7 +3539,7 @@ fn str_append(
 }
 
 /// `zend_compare` on two scalar words, as the interpreter would.
-fn cmp_scalars(bcx: &mut FunctionBuilder, rt: &Rt, a: Value, ta: u8, b: Value, tb: u8) -> Value {
+fn cmp_scalars(bcx: &mut FunctionBuilder, rt: &Rt, a: Value, ta: u16, b: Value, tb: u16) -> Value {
     let x = bcx.ins().iconst(types::I32, ta as i64);
     let y = bcx.ins().iconst(types::I32, tb as i64);
     let call = bcx.ins().call(rt.compare, &[rt.vm, a, x, b, y]);
@@ -3564,8 +3564,8 @@ fn binop(
     op: Opcode,
     a: Value,
     b: Value,
-    ta: u8,
-    tb: u8,
+    ta: u16,
+    tb: u16,
 ) -> Value {
     match op {
         Opcode::Add | Opcode::Sub | Opcode::Mul => {
