@@ -1489,7 +1489,7 @@ impl Vm {
                     self.plain_error(format!("Cannot call abstract method {disp}()"));
                     return None;
                 }
-                // a pure int/bool function can run as native code; anything it
+                // a pure scalar function can run as native code; anything it
                 // cannot take deoptimises to the frame path below
                 if !nested
                     && !call.is_ctor
@@ -1499,21 +1499,19 @@ impl Vm {
                     && call.this.is_none()
                     && call.closure.is_none()
                     && call.args.len() == func.params.len()
-                    && call.args.iter().all(|a| matches!(a, Zval::Long(_)))
-                    && let Some(entry) = oa.jit_entry(&func, self)
+                    && let Some(sig) = crate::jit::sig_for(&call.args)
+                    && let Some(entry) = oa.jit_entry(&func, self, sig)
                 {
+                    let mut arena = crate::jit::Arena::default();
                     let mut args = [0i64; crate::jit::MAX_ARGS];
                     for (slot, a) in args.iter_mut().zip(&call.args) {
-                        if let Zval::Long(v) = a {
-                            *slot = *v;
-                        }
+                        *slot = crate::jit::arg_word(&mut arena, a);
                     }
                     let mut out = 0;
-                    let table = oa.jit_table.get() as *const crate::jit::JitDesc;
-                    let mut arena = crate::jit::Arena::default();
+                    let table = entry.table as *const crate::jit::JitDesc;
                     let status = unsafe {
                         crate::jit::invoke(
-                            entry,
+                            entry.entry,
                             args.as_ptr(),
                             &mut out,
                             self as *const _,

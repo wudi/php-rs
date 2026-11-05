@@ -384,6 +384,11 @@ pub struct OpArray {
     pub fn_cache: Vec<std::cell::RefCell<Option<Rc<crate::func::Func>>>>,
     /// JIT entry point: 0 = not analysed, 1 = ineligible, else a code address
     pub jit: std::cell::Cell<usize>,
+    /// Parameter-tag signature of the entry above (0 = none yet): a body is
+    /// compiled once per parameter signature, since `Recv` slots have one tag.
+    pub jit_sig: std::cell::Cell<u64>,
+    /// Other compiled parameter signatures, as (signature, entry).
+    pub jit_variants: std::cell::RefCell<Vec<(u64, crate::jit::JitEntry)>>,
     /// Consecutive deopts: a function that keeps bailing out of its compiled
     /// body is run interpreted instead of paying for both.
     pub jit_deopts: std::cell::Cell<u32>,

@@ -45,8 +45,7 @@ use crate::opcode::{OpArray, Opcode, Operand};
 use crate::zval::{ZStr, Zval};
 
 /// `OpArray::jit` sentinels. A code address is at least 4-byte aligned, so it
-/// never collides with either.
-pub(crate) const UNTRIED: usize = 0;
+/// never collides with either; 0 means no variant has been compiled yet.
 pub(crate) const INELIGIBLE: usize = 1;
 
 /// Most parameters a compiled function may take (the caller builds the
@@ -489,49 +488,161 @@ thread_local! {
     };
 }
 
+/// One compiled variant of a body: where to call it and what it returns.
+#[derive(Clone, Copy, Debug)]
+pub struct JitEntry {
+    pub entry: usize,
+    /// the callee table this variant's call sites read
+    pub table: usize,
+    pub ret: u8,
+}
+
+/// The parameter signature of a body whose parameters are all ints, which is
+/// what a compiled call site passes (see `Inst::Send`).
+pub(crate) const INT_SIG: u64 = 1 << (4 * MAX_ARGS);
+
+/// Pack a parameter tag list into a signature: four bits per parameter, plus
+/// a bit past the last one so that "no variant yet" (0) is distinct from the
+/// signature of a body with no parameters.
+pub(crate) fn sig_of(tags: &[u8]) -> u64 {
+    let mut s = INT_SIG;
+    for (i, t) in tags.iter().enumerate() {
+        let code = match *t {
+            M_BOOL => 1,
+            M_FLOAT => 2,
+            M_STR => 3,
+            _ => 0,
+        };
+        s |= code << (4 * i);
+    }
+    s
+}
+
+/// The parameter signature of a call, when every argument is a scalar the
+/// compiled body can hold in a slot. Arrays and objects are heap references
+/// whose operations are not lowered, and null has no slot tag.
+pub(crate) fn sig_for(args: &[Zval]) -> Option<u64> {
+    let mut tags = [M_INT; MAX_ARGS];
+    for (t, a) in tags.iter_mut().zip(args) {
+        *t = match a {
+            Zval::Long(_) => M_INT,
+            Zval::Bool(_) => M_BOOL,
+            Zval::Double(_) => M_FLOAT,
+            Zval::Str(_) => M_STR,
+            _ => return None,
+        };
+    }
+    Some(sig_of(&tags[..args.len()]))
+}
+
+/// One argument's slot word. A string is copied into the arena: the body owns
+/// the value it was given, so an append in place cannot reach the caller's.
+pub(crate) fn arg_word(arena: &mut Arena, v: &Zval) -> i64 {
+    match v {
+        Zval::Long(n) => *n,
+        Zval::Bool(b) => *b as i64,
+        Zval::Double(f) => f.to_bits() as i64,
+        Zval::Str(s) => {
+            let v = s.as_bytes().to_vec();
+            let s = if s.is_valid_utf8() {
+                ZStr::new_valid_utf8(v)
+            } else {
+                ZStr::new(v)
+            };
+            arena.alloc(s) as i64
+        }
+        // sig_for rejects everything else before this is reached
+        _ => 0,
+    }
+}
+
+fn tags_of(sig: u64) -> Vec<u8> {
+    (0..MAX_ARGS)
+        .map(|i| match (sig >> (4 * i)) & 0xf {
+            1 => M_BOOL,
+            2 => M_FLOAT,
+            3 => M_STR,
+            _ => M_INT,
+        })
+        .collect()
+}
+
 impl OpArray {
     /// The compiled entry point, if this op array is (or can be) JITed.
     /// Resolving callees needs the function table, so this takes the VM.
-    pub(crate) fn jit_entry(&self, func: &Func, vm: &mut crate::vm::Vm) -> Option<usize> {
+    pub(crate) fn jit_entry(
+        &self,
+        func: &Func,
+        vm: &mut crate::vm::Vm,
+        sig: u64,
+    ) -> Option<JitEntry> {
         if self.jit_deopts.get() >= DEOPT_LIMIT {
             return None;
         }
-        let entry = match self.jit.get() {
-            UNTRIED => {
-                if !eligible(func, self) {
-                    self.jit.set(INELIGIBLE);
-                    return None;
-                }
-                // a callee being compiled may name this function: it cannot
-                // use it yet, so leave the site empty and retry the next call
-                if self.jit_busy.get() {
-                    return None;
-                }
-                self.jit_busy.set(true);
-                let entry = compile(func, self).unwrap_or(INELIGIBLE);
-                // visible to a callee before its own sites are filled, so a
-                // mutual recursion can point back at this function
-                self.jit.set(entry);
-                if entry > INELIGIBLE && !self.jit_resolved.get() {
-                    self.resolve(vm);
-                }
-                self.jit_busy.set(false);
-                entry
+        if self.jit.get() == INELIGIBLE {
+            return None;
+        }
+        // the common case: the signature compiled last time
+        let entry = if self.jit.get() > INELIGIBLE && self.jit_sig.get() == sig {
+            JitEntry {
+                entry: self.jit.get(),
+                table: self.jit_table.get(),
+                ret: self.jit_ret.get(),
             }
-            INELIGIBLE => return None,
-            // a function already being resolved above: hand out the entry and
-            // let its own pass fill the table (the compile has finished, so
-            // `jit_ret` and the table pointer are already published)
-            entry => {
-                if entry > INELIGIBLE && !self.jit_resolved.get() && !self.jit_busy.get() {
-                    self.jit_busy.set(true);
-                    self.resolve(vm);
-                    self.jit_busy.set(false);
-                }
-                entry
+        } else if let Some(&(_, entry)) = self.jit_variants.borrow().iter().find(|v| v.0 == sig) {
+            entry
+        } else {
+            if !eligible(func, self) {
+                self.jit.set(INELIGIBLE);
+                return None;
             }
+            // a callee being compiled may name this function: it cannot
+            // use it yet, so leave the site empty and retry the next call
+            if self.jit_busy.get() {
+                return None;
+            }
+            self.jit_busy.set(true);
+            let e = match compile(func, self, sig) {
+                Some((entry, table, ret)) => JitEntry { entry, table, ret },
+                None => JitEntry {
+                    entry: INELIGIBLE,
+                    table: 0,
+                    ret: 0,
+                },
+            };
+            self.jit_variants.borrow_mut().push((sig, e));
+            // visible to a callee before its own sites are filled, so a
+            // mutual recursion can point back at this function
+            if e.entry > INELIGIBLE && self.jit.get() <= INELIGIBLE {
+                self.jit.set(e.entry);
+                self.jit_sig.set(sig);
+                self.jit_table.set(e.table);
+                self.jit_ret.set(e.ret);
+            }
+            if e.entry > INELIGIBLE && !self.jit_resolved.get() {
+                self.resolve(vm);
+            }
+            self.jit_busy.set(false);
+            e
         };
-        (entry > INELIGIBLE).then_some(entry)
+        if entry.entry > INELIGIBLE && !self.jit_resolved.get() && !self.jit_busy.get() {
+            self.jit_busy.set(true);
+            self.resolve(vm);
+            self.jit_busy.set(false);
+        }
+        (entry.entry > INELIGIBLE).then_some(entry)
+    }
+
+    /// The static return tag of the signature's variant, once compiled.
+    fn variant_ret(&self, sig: u64) -> u8 {
+        if self.jit_sig.get() == sig {
+            return self.jit_ret.get();
+        }
+        self.jit_variants
+            .borrow()
+            .iter()
+            .find(|v| v.0 == sig)
+            .map_or(0, |v| v.1.ret)
     }
 
     /// Fill the callee table by name. Entries that cannot be resolved stay
@@ -575,10 +686,10 @@ fn resolve_callee(vm: &mut crate::vm::Vm, name: &[u8], mask: u64) -> Option<JitD
     }
     // a site compiled against a body that returns something else would need
     // a runtime tag, which the caller's analysis does not model
-    let Some(entry) = oa.jit_entry(&f, vm) else {
+    let Some(JitEntry { entry, .. }) = oa.jit_entry(&f, vm, INT_SIG) else {
         return Some(JitDesc::EMPTY);
     };
-    if oa.jit_ret.get() != M_INT {
+    if oa.variant_ret(INT_SIG) != M_INT {
         return Some(JitDesc::EMPTY);
     }
     Some(JitDesc {
@@ -719,6 +830,8 @@ enum Inst {
     Recv {
         arg: u32,
         dst: u32,
+        /// the tag the signature says the argument carries
+        tag: u8,
     },
     Copy {
         src: Src,
@@ -1005,7 +1118,7 @@ enum Open {
     Builtin(Builtin),
 }
 
-fn build(func: &Func, oa: &OpArray) -> Option<(Vec<Inst>, Vec<(Box<[u8]>, u64)>)> {
+fn build(func: &Func, oa: &OpArray, tags: &[u8]) -> Option<(Vec<Inst>, Vec<(Box<[u8]>, u64)>)> {
     let ops = &oa.ops;
     let n = ops.len();
     let nparams = func.params.len();
@@ -1036,6 +1149,7 @@ fn build(func: &Func, oa: &OpArray) -> Option<(Vec<Inst>, Vec<(Box<[u8]>, u64)>)
                 Inst::Recv {
                     arg: arg as u32,
                     dst: slot(oa, op.result)?,
+                    tag: tags[arg as usize - 1],
                 }
             }
             Opcode::QmAssign => Inst::Copy {
@@ -1356,7 +1470,7 @@ fn un_tag(op: Opcode) -> u8 {
 
 fn write_tags(inst: &Inst, m: &[u8], out: &mut [u8], call_tag: u8) {
     match *inst {
-        Inst::Recv { dst, .. } => out[dst as usize] = M_INT,
+        Inst::Recv { dst, tag, .. } => out[dst as usize] = tag,
         Inst::Copy { src, dst } => {
             if let Some(d) = dst {
                 out[d as usize] = tag_of(m, src);
@@ -1661,7 +1775,7 @@ fn run(
                             && matches!(tag_single(m, args[1]?), Some(M_INT))
                     }
                     Builtin::Sqrt | Builtin::Floor | Builtin::Ceil => {
-                        matches!(tag_single(m, args[0]?), Some(M_INT))
+                        matches!(tag_single(m, args[0]?), Some(M_INT | M_FLOAT))
                     }
                     Builtin::StrRepeat => {
                         matches!(tag_single(m, args[0]?), Some(M_STR))
@@ -1732,8 +1846,9 @@ fn run(
     Some((masks, ret))
 }
 
-fn analyze(func: &Func, oa: &OpArray) -> Option<Compiled> {
-    let (insts, callees) = build(func, oa)?;
+fn analyze(func: &Func, oa: &OpArray, sig: u64) -> Option<Compiled> {
+    let tags = tags_of(sig);
+    let (insts, callees) = build(func, oa, &tags)?;
     let n = insts.len();
     let nslots = oa.num_slots as usize;
     let succs: Vec<Vec<usize>> = insts
@@ -1741,11 +1856,12 @@ fn analyze(func: &Func, oa: &OpArray) -> Option<Compiled> {
         .enumerate()
         .map(|(i, inst)| successors(inst, i, n))
         .collect();
-    // a parameter slot is initialized by its RECV; nothing else is
+    // a parameter slot is initialized by its RECV with the tag the caller's
+    // signature promises; nothing else is
     let mut init = vec![M_UNDEF; nslots];
     for inst in &insts {
-        if let Inst::Recv { dst, .. } = inst {
-            init[*dst as usize] = M_INT;
+        if let Inst::Recv { dst, tag, .. } = *inst {
+            init[dst as usize] = tag;
         }
     }
     // a self-call's result has this function's own return tag, so the tag a
@@ -1804,24 +1920,25 @@ fn make_module() -> Option<JITModule> {
     Some(JITModule::new(builder))
 }
 
-fn compile(func: &Func, oa: &OpArray) -> Option<usize> {
-    let c = analyze(func, oa)?;
+fn compile(func: &Func, oa: &OpArray, sig: u64) -> Option<(usize, usize, u8)> {
+    let c = analyze(func, oa, sig)?;
     // the table lives as long as the code, which is never freed either; it is
-    // allocated before lowering so a callee may already point at it
-    let table = vec![JitDesc::EMPTY; c.callees.len()].into_boxed_slice();
-    if !table.is_empty() {
+    // allocated before lowering so a callee may already point at it. Every
+    // variant of a body names the same call sites, so they share one table.
+    if oa.jit_table.get() == 0 && !c.callees.is_empty() {
+        let table = vec![JitDesc::EMPTY; c.callees.len()].into_boxed_slice();
         oa.jit_table
             .set(Box::into_raw(table).cast::<JitDesc>() as usize);
         oa.jit_names.borrow_mut().extend(c.callees.iter().cloned());
     }
-    oa.jit_ret.set(c.ret);
-    ENGINE.with(|engine| {
+    let entry = ENGINE.with(|engine| {
         let mut engine = engine.borrow_mut();
         if engine.is_none() {
             *engine = make_module();
         }
         lower(engine.as_mut()?, &c)
-    })
+    })?;
+    Some((entry, oa.jit_table.get(), c.ret))
 }
 
 /// One block per op that can be reached. Blocks created for jump targets are
@@ -2127,7 +2244,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
             let mut terminated = false;
             match inst {
                 Inst::Nop => {}
-                Inst::Recv { arg, dst } => {
+                Inst::Recv { arg, dst, .. } => {
                     let v = bcx
                         .ins()
                         .load(types::I64, flags, args_ptr, ((arg - 1) * 8) as i32);
@@ -2529,7 +2646,11 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                         }
                         Builtin::Sqrt | Builtin::Floor | Builtin::Ceil => {
                             let x = read(&mut bcx, args[0].unwrap());
-                            let f = bcx.ins().fcvt_from_sint(types::F64, x);
+                            let f = if tag_at(i, args[0].unwrap()) == M_FLOAT {
+                                bcx.ins().bitcast(types::F64, flags, x)
+                            } else {
+                                bcx.ins().fcvt_from_sint(types::F64, x)
+                            };
                             let f = match which {
                                 Builtin::Sqrt => bcx.ins().sqrt(f),
                                 Builtin::Floor => bcx.ins().floor(f),
