@@ -388,6 +388,17 @@ unsafe extern "C" fn rt_intdiv(a: i64, b: i64, out: *mut i64) -> i32 {
     0
 }
 
+/// `(int) $f` for a float inside the int range, where the conversion is the
+/// same truncation PHP does. A float outside it (or NaN) makes PHP warn and
+/// the value is platform-defined, so the cast deoptimises instead.
+unsafe extern "C" fn rt_dtoi(f: f64, out: *mut i64) -> i32 {
+    if !(f >= -9_223_372_036_854_775_808.0 && f < 9_223_372_036_854_775_808.0) {
+        return 1;
+    }
+    unsafe { *out = f as i64 };
+    0
+}
+
 /// `$slot .= rhs`: append in place when this slot owns the only reference,
 /// exactly like the interpreter's `compound_assign_slot` fast path. A shared
 /// value (a literal, or one another slot holds) is copied first. Null
@@ -514,6 +525,7 @@ struct Rt {
     str_repeat: cranelift::codegen::ir::FuncRef,
     str_case: cranelift::codegen::ir::FuncRef,
     intdiv: cranelift::codegen::ir::FuncRef,
+    dtoi: cranelift::codegen::ir::FuncRef,
     vm: Value,
     arena: Value,
 }
@@ -1623,9 +1635,15 @@ fn write_tags(inst: &Inst, m: &[u8], out: &mut [u8], call_tag: u8) {
                 out[d as usize] = if callee.is_none() { call_tag } else { M_INT };
             }
         }
-        Inst::CallRt { dst, which, .. } => {
+        Inst::CallRt {
+            dst, which, args, ..
+        } => {
             if let Some(d) = dst {
-                out[d as usize] = which.tag();
+                // abs() answers with its argument's own tag
+                out[d as usize] = match which {
+                    Builtin::Abs => args[0].map_or(M_INT, |a| tag_of(m, a)),
+                    _ => which.tag(),
+                };
             }
         }
         // an array stays an array; only an element read makes an int
@@ -1861,9 +1879,8 @@ fn run(
                     // array_sum of a string array would add strings
                     Builtin::Count => matches!(tag_single(m, args[0]?), Some(M_ARR | M_ARR_STR)),
                     Builtin::ArraySum => matches!(tag_single(m, args[0]?), Some(M_ARR)),
-                    Builtin::Abs | Builtin::Intval => {
-                        matches!(tag_single(m, args[0]?), Some(M_INT))
-                    }
+                    Builtin::Abs => matches!(tag_single(m, args[0]?), Some(M_INT | M_FLOAT)),
+                    Builtin::Intval => matches!(tag_single(m, args[0]?), Some(M_INT)),
                     Builtin::Min | Builtin::Max | Builtin::IntDiv => {
                         matches!(tag_single(m, args[0]?), Some(M_INT))
                             && matches!(tag_single(m, args[1]?), Some(M_INT))
@@ -1926,7 +1943,7 @@ fn run(
             Inst::Inc { slot, .. } if m[slot as usize] == M_STR => return None,
             Inst::Cast {
                 to_bool: false, a, ..
-            } if tag_of(m, a) == M_FLOAT || tag_of(m, a) == M_STR => return None,
+            } if tag_of(m, a) == M_STR => return None,
             // an argument is passed at the tag the callee's signature names
             Inst::Send { src, .. } => {
                 if !matches!(tag_single(m, src), Some(M_INT | M_BOOL | M_FLOAT | M_STR)) {
@@ -2040,6 +2057,7 @@ fn make_module() -> Option<JITModule> {
     builder.symbol("php_jit_str_repeat", rt_str_repeat as *const u8);
     builder.symbol("php_jit_str_case", rt_str_case as *const u8);
     builder.symbol("php_jit_intdiv", rt_intdiv as *const u8);
+    builder.symbol("php_jit_dtoi", rt_dtoi as *const u8);
     Some(JITModule::new(builder))
 }
 
@@ -2268,6 +2286,15 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
     let ifid2 = module
         .declare_function("php_jit_intdiv", Linkage::Import, &isig)
         .ok()?;
+    // php_jit_dtoi(f, out) -> i32
+    let mut dsig = module.make_signature();
+    for t in [types::F64, ptr_ty] {
+        dsig.params.push(AbiParam::new(t));
+    }
+    dsig.returns.push(AbiParam::new(types::I32));
+    let dfid = module
+        .declare_function("php_jit_dtoi", Linkage::Import, &dsig)
+        .ok()?;
     ctx.func.name = UserFuncName::user(0, fid.as_u32());
 
     {
@@ -2318,6 +2345,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
             str_repeat: module.declare_func_in_func(rfid, &mut bcx.func),
             str_case: module.declare_func_in_func(kfid2, &mut bcx.func),
             intdiv: module.declare_func_in_func(ifid2, &mut bcx.func),
+            dtoi: module.declare_func_in_func(dfid, &mut bcx.func),
             vm: vm_ptr,
             arena,
         };
@@ -2584,6 +2612,21 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     let x = read(&mut bcx, a);
                     let v = if to_bool {
                         truthy(&mut bcx, deopt, &rt, x, tag_at(i, a))
+                    } else if tag_at(i, a) == M_FLOAT {
+                        let f = bcx.ins().bitcast(types::F64, flags, x);
+                        let out = bcx.create_sized_stack_slot(StackSlotData::new(
+                            StackSlotKind::ExplicitSlot,
+                            8,
+                            3,
+                        ));
+                        let o = bcx.ins().stack_addr(ptr_ty, out, 0);
+                        let call = bcx.ins().call(rt.dtoi, &[f, o]);
+                        let bad = bcx.inst_results(call)[0];
+                        let bad = bcx.ins().icmp_imm_s(IntCC::NotEqual, bad, 0);
+                        let ok = bcx.create_block();
+                        bcx.ins().brif(bad, deopt, &[], ok, &[]);
+                        bcx.switch_to_block(ok);
+                        bcx.ins().stack_load(ptr_ty, types::I64, out, 0)
                     } else {
                         x
                     };
@@ -2762,6 +2805,12 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                             bcx.ins().jump(deopt, &[]);
                             bcx.switch_to_block(ok);
                             bcx.ins().stack_load(ptr_ty, types::I64, out, 0)
+                        }
+                        Builtin::Abs if tag_at(i, args[0].unwrap()) == M_FLOAT => {
+                            let x = read(&mut bcx, args[0].unwrap());
+                            let f = bcx.ins().bitcast(types::F64, flags, x);
+                            let f = bcx.ins().fabs(f);
+                            bcx.ins().bitcast(types::I64, flags, f)
                         }
                         Builtin::Abs => {
                             let x = read(&mut bcx, args[0].unwrap());
