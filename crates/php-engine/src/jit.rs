@@ -116,6 +116,37 @@ fn is_array(t: u16) -> bool {
     elem_tag(t).is_some() || t == M_ARR_ANY
 }
 
+/// The array a stored-into slot holds, when there is exactly one such tag.
+/// `M_UNDEF` is ignored: a store makes the array first (auto-vivification), so
+/// a slot that may still be unset is a valid container; so is `M_ARR_ANY` next
+/// to a definite element kind, which says the same thing about it.
+fn array_tag(t: u16) -> Option<u16> {
+    match t & !(M_UNDEF | M_ARR_ANY) {
+        0 => Some(M_ARR_ANY),
+        M_ARR => Some(M_ARR),
+        M_ARR_STR => Some(M_ARR_STR),
+        _ => None,
+    }
+}
+
+/// Whether this is one value kind, which is what a slot's word can hold.
+fn is_single(t: u16) -> bool {
+    matches!(
+        t,
+        M_INT | M_BOOL | M_FLOAT | M_STR | M_ARR | M_ARR_STR | M_ARR_ANY
+    )
+}
+
+/// The slot a store auto-vivifies, which is written rather than read.
+fn container_of(inst: &Inst) -> Option<u32> {
+    match *inst {
+        Inst::ArrPush { arr, .. } | Inst::ArrSet { arr, .. } | Inst::ArrSetOp { arr, .. } => {
+            Some(arr)
+        }
+        _ => None,
+    }
+}
+
 /// A compiled call target: its entry point and its own callee table. Tables
 /// are allocated when a body is compiled and filled by name on first call, so
 /// two mutually recursive functions can point at each other.
@@ -1081,6 +1112,14 @@ enum Inst {
         val: Src,
         res: Option<u32>,
     },
+    /// `ASSIGN_DIM_OP` and the value operand that follows it: `$a[$k] op= $v`
+    ArrSetOp {
+        arr: u32,
+        key: Src,
+        op: Opcode,
+        val: Src,
+        res: Option<u32>,
+    },
     /// `FETCH_DIM_R` of an int element
     ArrGet {
         arr: u32,
@@ -1290,7 +1329,7 @@ fn build(
     // how many argument buffers the body needs
     let mut bufs = 1u32;
     // an ASSIGN_DIM whose value operand has not been seen yet
-    let mut pending_dim: Option<(u32, Option<Src>, Option<u32>)> = None;
+    let mut pending_dim: Option<(u32, Option<Src>, Option<u32>, Option<Opcode>)> = None;
     // the value a PATH_BEGIN/PATH_DIM chain has resolved so far, and the
     // slots the compiler never allocated for the values it reads
     let mut path: Option<u32> = None;
@@ -1358,11 +1397,17 @@ fn build(
                 dst: slot(oa, op.result)?,
             },
             // ASSIGN_DIM is followed by the op that carries the value
-            Opcode::AssignDim => {
+            Opcode::AssignDim | Opcode::AssignDimOp => {
+                let bin = if op.code == Opcode::AssignDimOp {
+                    Some(*ASSIGN_OPS.iter().find(|o| **o as u32 == op.ext)?)
+                } else {
+                    None
+                };
                 pending_dim = Some((
                     slot(oa, op.op1)?,
                     src_opt(oa, op.op2)?,
                     opt_slot(oa, op.result)?,
+                    bin,
                 ));
                 Inst::Nop
             }
@@ -1370,12 +1415,18 @@ fn build(
                 if op.op2 != Operand::Unused || op.result != Operand::Unused {
                     return None;
                 }
-                let (arr, key, res) = pending_dim.take()?;
-                Inst::ArrSet {
-                    arr,
-                    key,
-                    val: src(oa, op.op1)?,
-                    res,
+                let (arr, key, res, bin) = pending_dim.take()?;
+                let val = src(oa, op.op1)?;
+                match bin {
+                    // a compound write reads the element first, so it needs a key
+                    Some(op) => Inst::ArrSetOp {
+                        arr,
+                        key: key?,
+                        op,
+                        val,
+                        res,
+                    },
+                    None => Inst::ArrSet { arr, key, val, res },
                 }
             }
             Opcode::FeResetR => {
@@ -1689,16 +1740,26 @@ fn tag_of(m: &[u16], s: Src) -> u16 {
     }
 }
 
-/// The single definite tag of an operand, if it has one.
+/// The one kind a word has when the read succeeds; the full mask may still
+/// carry `M_UNDEF`, which a run-time check handles.
+fn tag_def(m: &[u16], s: Src) -> u16 {
+    tag_single(m, s).unwrap_or(M_INT)
+}
+
+/// The single definite tag of an operand, if it has one. `M_UNDEF` may still
+/// be part of the set; it is checked at run time, and the kind it names is
+/// definite. An empty array literal that holds elements of one kind is that
+/// kind.
 fn tag_single(m: &[u16], s: Src) -> Option<u16> {
-    match tag_of(m, s) {
-        M_INT => Some(M_INT),
-        M_BOOL => Some(M_BOOL),
-        M_FLOAT => Some(M_FLOAT),
-        M_STR => Some(M_STR),
-        t @ (M_ARR | M_ARR_STR | M_ARR_ANY) => Some(t),
-        _ => None,
+    let t = tag_of(m, s);
+    let rest = t & !M_UNDEF;
+    if is_single(rest) {
+        return Some(rest);
     }
+    if rest & (M_ARR | M_ARR_STR | M_ARR_ANY) != 0 {
+        return array_tag(t);
+    }
+    None
 }
 
 /// The tag a binary op writes. `ta`/`tb` are its operands' tags: an
@@ -1723,6 +1784,11 @@ fn bin_tag(op: Opcode, ta: u16, tb: u16) -> u16 {
     }
 }
 
+/// The array tag that holds elements of `tag`.
+fn elem_kind(tag: u16) -> u16 {
+    if tag == M_STR { M_ARR_STR } else { M_ARR }
+}
+
 fn un_tag(op: Opcode) -> u16 {
     if op == Opcode::BwNot { M_INT } else { M_BOOL }
 }
@@ -1732,18 +1798,18 @@ fn write_tags(inst: &Inst, m: &[u16], out: &mut [u16], call_tag: u16, site_rets:
         Inst::Recv { dst, tag, .. } => out[dst as usize] = tag,
         Inst::Copy { src, dst } => {
             if let Some(d) = dst {
-                out[d as usize] = tag_of(m, src);
+                out[d as usize] = tag_def(m, src);
             }
         }
         Inst::Assign { src, dst, res } => {
-            let t = tag_of(m, src);
+            let t = tag_def(m, src);
             out[dst as usize] = t;
             if let Some(r) = res {
                 out[r as usize] = t;
             }
         }
         Inst::AssignOp { op, lhs, rhs, res } => {
-            let t = bin_tag(op, m[lhs as usize], tag_of(m, rhs));
+            let t = bin_tag(op, tag_def(m, Src::Slot(lhs)), tag_def(m, rhs));
             out[lhs as usize] = t;
             if let Some(r) = res {
                 out[r as usize] = t;
@@ -1751,7 +1817,7 @@ fn write_tags(inst: &Inst, m: &[u16], out: &mut [u16], call_tag: u16, site_rets:
         }
         Inst::Bin { op, a, b, dst } => {
             if let Some(d) = dst {
-                out[d as usize] = bin_tag(op, tag_of(m, a), tag_of(m, b));
+                out[d as usize] = bin_tag(op, tag_def(m, a), tag_def(m, b));
             }
         }
         Inst::Un { op, dst, .. } => {
@@ -1760,7 +1826,7 @@ fn write_tags(inst: &Inst, m: &[u16], out: &mut [u16], call_tag: u16, site_rets:
             }
         }
         Inst::Inc { slot, res, .. } => {
-            let t = m[slot as usize];
+            let t = tag_def(m, Src::Slot(slot));
             out[slot as usize] = t;
             if let Some(r) = res {
                 out[r as usize] = t;
@@ -1788,12 +1854,12 @@ fn write_tags(inst: &Inst, m: &[u16], out: &mut [u16], call_tag: u16, site_rets:
         // edge on the pre-op state
         Inst::JmpSet { a, res, .. } => {
             if let Some(r) = res {
-                out[r as usize] = tag_of(m, a);
+                out[r as usize] = tag_def(m, a);
             }
         }
         Inst::Coalesce { a, res, .. } => {
             if let Some(r) = res {
-                out[r as usize] = tag_of(m, a);
+                out[r as usize] = tag_def(m, a);
             }
         }
         // a self-call returns this function's own tag; another callee's tag is
@@ -1813,43 +1879,55 @@ fn write_tags(inst: &Inst, m: &[u16], out: &mut [u16], call_tag: u16, site_rets:
             if let Some(d) = dst {
                 // abs() answers with its argument's own tag
                 out[d as usize] = match which {
-                    Builtin::Abs => args[0].map_or(M_INT, |a| tag_of(m, a)),
+                    Builtin::Abs => args[0].map_or(M_INT, |a| tag_def(m, a)),
                     _ => which.tag(),
                 };
             }
         }
         // an array stays an array; only an element read makes an int
         Inst::NewArr { dst, val, .. } => {
-            out[dst as usize] = if tag_of(m, val) == M_STR {
+            out[dst as usize] = if tag_def(m, val) == M_STR {
                 M_ARR_STR
             } else {
                 M_ARR
             };
         }
         Inst::ArrGet { arr, dst, .. } => {
-            out[dst as usize] = elem_tag(m[arr as usize]).unwrap_or(M_INT);
+            out[dst as usize] = elem_tag(tag_def(m, Src::Slot(arr))).unwrap_or(M_INT);
         }
         // the cursor is a position, the fetched value an element of the array
         Inst::FeReset { it, .. } => out[it as usize] = M_INT,
         Inst::FeFetch { arr, key, val, .. } => {
-            out[val as usize] = elem_tag(tag_of(m, arr)).unwrap_or(M_INT);
+            out[val as usize] = elem_tag(tag_def(m, arr)).unwrap_or(M_INT);
             if let Some(k) = key {
                 out[k as usize] = M_INT;
             }
         }
-        // a store into an empty literal's array fixes its element kind
+        // a store defines the slot it addresses, and an empty (or still
+        // unset) array takes its element kind from the value stored
         Inst::ArrPush { arr, val, .. } | Inst::ArrSet { arr, val, .. } => {
-            if m[arr as usize] == M_ARR_ANY {
-                out[arr as usize] = if tag_of(m, val) == M_STR {
-                    M_ARR_STR
-                } else {
-                    M_ARR
-                };
-            }
+            out[arr as usize] = match array_tag(m[arr as usize]) {
+                Some(M_ARR_ANY) | None => elem_kind(tag_def(m, val)),
+                Some(t) => t,
+            };
             if let Inst::ArrSet { res, .. } = *inst
                 && let Some(r) = res
             {
-                out[r as usize] = tag_of(m, val);
+                out[r as usize] = tag_def(m, val);
+            }
+        }
+        Inst::ArrSetOp {
+            arr, op, val, res, ..
+        } => {
+            let vt = tag_def(m, val);
+            let t = match array_tag(m[arr as usize]) {
+                Some(M_ARR_ANY) | None => elem_kind(vt),
+                Some(t) => t,
+            };
+            out[arr as usize] = t;
+            let et = elem_tag(t).unwrap_or(vt);
+            if let Some(r) = res {
+                out[r as usize] = bin_tag(op, et, vt);
             }
         }
         _ => {}
@@ -1887,6 +1965,11 @@ fn reads(inst: &Inst) -> Vec<u32> {
         Inst::ArrPush { arr, key, val } | Inst::ArrSet { arr, key, val, .. } => {
             v.push(arr);
             v.extend(key.and_then(Src::slot));
+            v.extend(val.slot());
+        }
+        Inst::ArrSetOp { arr, key, val, .. } => {
+            v.push(arr);
+            v.extend(key.slot());
             v.extend(val.slot());
         }
         Inst::ArrGet { arr, key, .. } => {
@@ -1930,7 +2013,7 @@ fn write_slots(inst: &Inst) -> Vec<u32> {
             v.extend(res);
         }
         // a write through the slot reaches the array the slot points at
-        Inst::ArrSet { arr, res, .. } => {
+        Inst::ArrSet { arr, res, .. } | Inst::ArrSetOp { arr, res, .. } => {
             v.push(arr);
             v.extend(res);
         }
@@ -1997,11 +2080,15 @@ fn run(
         debug_assert_eq!(m.len(), nslots);
         // every operand must have one tag: it says whether the slot's word is
         // an int, a bool or the bits of a double
+        // a store's container is written, not read: it may still be unset,
+        // and the store is what makes the array
+        let container = container_of(inst);
         let array_op = matches!(
             inst,
             Inst::ArrGet { .. }
                 | Inst::ArrPush { .. }
                 | Inst::ArrSet { .. }
+                | Inst::ArrSetOp { .. }
                 | Inst::FeReset { .. }
                 | Inst::FeFetch { .. }
                 | Inst::CallRt { .. }
@@ -2009,6 +2096,9 @@ fn run(
                 | Inst::Assign { .. }
         );
         for r in reads(inst) {
+            if container == Some(r) {
+                continue;
+            }
             let t = tag_single(m, Src::Slot(r))?;
             // an array pointer is only ever read by the ops that know what it
             // is; arithmetic, truthiness and calls would misread it
@@ -2041,12 +2131,9 @@ fn run(
                 }
             }
             Inst::ArrPush { arr, key, val } | Inst::ArrSet { arr, key, val, .. } => {
-                let Some(t) = tag_single(m, Src::Slot(arr)) else {
+                let Some(t) = array_tag(m[arr as usize]) else {
                     return None;
                 };
-                if !is_array(t) {
-                    return None;
-                }
                 // an empty array takes the element kind of what is stored,
                 // and only an int or a string can be stored
                 match elem_tag(t) {
@@ -2065,6 +2152,31 @@ fn run(
                     if !matches!(tag_single(m, k), Some(M_INT | M_BOOL | M_STR)) {
                         return None;
                     }
+                }
+            }
+            // `$a[$k] op= $v`: the element read is the array's kind and the
+            // stored result must still be of that kind
+            Inst::ArrSetOp {
+                arr, op, key, val, ..
+            } => {
+                let Some(t) = array_tag(m[arr as usize]) else {
+                    return None;
+                };
+                let vt = tag_single(m, val)?;
+                match elem_tag(t) {
+                    Some(want) => {
+                        if vt != want || bin_tag(op, want, vt) != want {
+                            return None;
+                        }
+                    }
+                    None => {
+                        if !matches!(vt, M_INT | M_STR) || bin_tag(op, vt, vt) != vt {
+                            return None;
+                        }
+                    }
+                }
+                if !matches!(tag_single(m, key), Some(M_INT | M_BOOL | M_STR)) {
+                    return None;
                 }
             }
             Inst::ArrGet { arr, key, .. } => {
@@ -2128,7 +2240,7 @@ fn run(
             // these cast a float operand to an int (or are not implemented
             // for floats at all), which is outside the subset
             Inst::Bin { op, a, b, .. } => {
-                let (ta, tb) = (tag_of(m, a), tag_of(m, b));
+                let (ta, tb) = (tag_def(m, a), tag_def(m, b));
                 let unsupported = match op {
                     Opcode::Mod
                     | Opcode::Sl
@@ -2150,11 +2262,11 @@ fn run(
                 op: Opcode::BwNot,
                 a,
                 ..
-            } if tag_of(m, a) == M_FLOAT || tag_of(m, a) == M_STR => return None,
+            } if matches!(tag_def(m, a), M_FLOAT | M_STR) => return None,
             // `++` on a string is the alphanumeric increment
             Inst::Inc { slot, .. } if m[slot as usize] == M_STR => return None,
             // a numeric string's value needs the interpreter's parser
-            Inst::Cast { kind, a, .. } if matches!(kind, 2 | 3) && tag_of(m, a) == M_STR => {
+            Inst::Cast { kind, a, .. } if matches!(kind, 2 | 3) && tag_def(m, a) == M_STR => {
                 return None;
             }
             // an argument is passed at the tag the callee's signature names
@@ -2294,7 +2406,7 @@ fn analyze(func: &Func, oa: &OpArray, sig: u64, vm: &mut crate::vm::Vm) -> Optio
     for (i, inst) in insts.iter().enumerate() {
         let Inst::Echo { src } = *inst else { continue };
         let Some(m) = masks[i].as_ref() else { continue };
-        if matches!(tag_of(m, src), M_ARR | M_ARR_STR | M_ARR_ANY) {
+        if matches!(tag_def(m, src), M_ARR | M_ARR_STR | M_ARR_ANY) {
             return None;
         }
     }
@@ -2717,12 +2829,26 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                 Src::Slot(k) => bcx.use_var(vars[k as usize]),
             }
         };
-        let mask_at =
+        // A slot whose mask still includes M_UNDEF is checked at run time;
+        // the word it holds has the one kind left in the mask. Empty-array
+        // bits are the same array as its definite element kind.
+        let static_tag = |i: usize, k: u32| -> u16 {
+            let t = c.masks[i].as_ref().map_or(M_INT, |m| m[k as usize]);
+            match t & !(M_UNDEF | M_ARR_ANY) {
+                0 => M_ARR_ANY,
+                M_ARR => M_ARR,
+                M_ARR_STR => M_ARR_STR,
+                rest if is_single(rest) => rest,
+                _ => M_INT,
+            }
+        };
+        let raw_at =
             |i: usize, k: u32| -> u16 { c.masks[i].as_ref().map_or(M_INT, |m| m[k as usize]) };
+        let mask_at = |i: usize, k: u32| -> u16 { static_tag(i, k) };
         let tag_at = |i: usize, s: Src| -> u16 {
             match s {
                 Src::Const(_, t) => t,
-                Src::Slot(k) => mask_at(i, k),
+                Src::Slot(k) => static_tag(i, k),
             }
         };
 
@@ -2753,6 +2879,21 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                 poll_point(&mut bcx, deopt, poll, safep, vm_ptr, arena);
             }
             let inst = c.insts[i];
+            // A read of a slot that may still be unset deoptimises here, so the
+            // interpreter replays it and its warning. Slots start at zero, so
+            // an unset slot is the word 0; an assigned int 0 deoptimises too,
+            // which only costs the compiled run.
+            let vivified = container_of(&inst);
+            for r in reads(&inst) {
+                if vivified == Some(r) || raw_at(i, r) & M_UNDEF == 0 {
+                    continue;
+                }
+                let w = bcx.use_var(vars[r as usize]);
+                let unset = bcx.ins().icmp_imm_s(IntCC::Equal, w, 0);
+                let ok = bcx.create_block();
+                bcx.ins().brif(unset, deopt, &[], ok, &[]);
+                bcx.switch_to_block(ok);
+            }
             let next = i + 1;
             let mut terminated = false;
             match inst {
@@ -2818,16 +2959,39 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     bcx.def_var(vars[dst as usize], p);
                 }
                 Inst::ArrPush { arr, key, val } => {
-                    let p = bcx.use_var(vars[arr as usize]);
+                    let p = container(&mut bcx, &rt, &vars, arr, raw_at(i, arr));
                     let k = key.map(|k| (read(&mut bcx, k), tag_at(i, k)));
                     let v = read(&mut bcx, val);
                     arr_set(&mut bcx, &rt, p, k, v, tag_at(i, val));
                 }
                 Inst::ArrSet { arr, key, val, res } => {
-                    let p = bcx.use_var(vars[arr as usize]);
+                    let p = container(&mut bcx, &rt, &vars, arr, raw_at(i, arr));
                     let k = key.map(|k| (read(&mut bcx, k), tag_at(i, k)));
                     let v = read(&mut bcx, val);
                     arr_set(&mut bcx, &rt, p, k, v, tag_at(i, val));
+                    if let Some(r) = res {
+                        bcx.def_var(vars[r as usize], v);
+                    }
+                }
+                Inst::ArrSetOp {
+                    arr,
+                    key,
+                    op,
+                    val,
+                    res,
+                } => {
+                    let at = mask_at(i, arr);
+                    let p = container(&mut bcx, &rt, &vars, arr, raw_at(i, arr));
+                    let k = read(&mut bcx, key);
+                    let vt = tag_at(i, val);
+                    // an empty or still unset array takes the value's own kind;
+                    // a missing key deoptimises so the interpreter warns
+                    let et = elem_tag(at).unwrap_or(vt);
+                    let cur = arr_get(&mut bcx, &rt, deopt, p, k, tag_at(i, key));
+                    let z = read(&mut bcx, val);
+                    let v = binop(&mut bcx, deopt, &rt, op, cur, z, et, vt);
+                    let key = Some((k, tag_at(i, key)));
+                    arr_set(&mut bcx, &rt, p, key, v, et);
                     if let Some(r) = res {
                         bcx.def_var(vars[r as usize], v);
                     }
@@ -3480,6 +3644,27 @@ fn arr_set(
     };
     let vt = bcx.ins().iconst(types::I32, vtag as i64);
     bcx.ins().call(rt.arr_set, &[rt.arena, p, has, k, v, vt]);
+}
+
+/// The array a store addresses. A slot that may still be unset becomes a fresh
+/// empty array here, which is PHP's auto-vivification; slots are zeroed on
+/// entry, so an unset slot is the word 0.
+fn container(bcx: &mut FunctionBuilder, rt: &Rt, vars: &[Variable], arr: u32, tag: u16) -> Value {
+    let p = bcx.use_var(vars[arr as usize]);
+    if tag & M_UNDEF == 0 {
+        return p;
+    }
+    let fresh = bcx.create_block();
+    let done = bcx.create_block();
+    let unset = bcx.ins().icmp_imm_s(IntCC::Equal, p, 0);
+    bcx.ins().brif(unset, fresh, &[], done, &[]);
+    bcx.switch_to_block(fresh);
+    let call = bcx.ins().call(rt.arr_new, &[rt.arena]);
+    let empty = bcx.inst_results(call)[0];
+    bcx.def_var(vars[arr as usize], empty);
+    bcx.ins().jump(done, &[]);
+    bcx.switch_to_block(done);
+    bcx.use_var(vars[arr as usize])
 }
 
 /// A positional read. A missing key deoptimises so the interpreter replays the
