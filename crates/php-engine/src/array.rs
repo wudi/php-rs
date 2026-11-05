@@ -401,6 +401,15 @@ impl ZArray {
         }
     }
 
+    /// A rough byte size of the storage, for the JIT's allocation budget.
+    pub(crate) fn memory_usage(&self) -> usize {
+        self.data.capacity() * std::mem::size_of::<Bucket>()
+            + self
+                .index
+                .as_ref()
+                .map_or(0, |_| self.data.capacity() * std::mem::size_of::<u32>())
+    }
+
     pub fn with_capacity(n: usize) -> ZArray {
         let mut a = ZArray::new();
         a.data = Vec::with_capacity(n);

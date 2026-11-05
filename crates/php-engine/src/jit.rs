@@ -121,31 +121,42 @@ type JitFn = unsafe extern "C" fn(
     *mut Arena,
 ) -> u32;
 
+/// How much one native call may allocate before it gives up. The arena only
+/// grows: a loop that discards a value every iteration (`$s = "x" . $i;`)
+/// holds all of them here, where the interpreter would have freed each one, so
+/// a runaway arena deoptimises and the interpreter replays the call, keeping
+/// the program's memory use - and PHP's memory-limit behaviour - the same.
+const ARENA_BUDGET: usize = 8 << 20;
+
 /// The interpreter's post-opcode safepoint, polled from compiled loop back
 /// edges every [`crate::timer::POLL_INTERVAL`] iterations. A queued signal or
 /// a fired execution deadline has to be reported at an opcode, which only the
 /// interpreter can do, so answering nonzero deoptimises the call and replays
-/// it there. Only asynchronous events are polled: the compiled body allocates
-/// nothing, so the memory-limit and destructor flags cannot turn on inside it.
-unsafe extern "C" fn safepoint(vm: *const crate::vm::Vm) -> i32 {
+/// it there. The same poll bounds the arena.
+unsafe extern "C" fn safepoint(vm: *const crate::vm::Vm, arena: *const Arena) -> i32 {
     let vm = unsafe { &*vm };
-    (crate::builtins::pcntl::interrupt_queued() | (vm.timer.armed() && vm.timer.expired())) as i32
+    let over = unsafe { &*arena }.bytes > ARENA_BUDGET;
+    (over | crate::builtins::pcntl::interrupt_queued() | (vm.timer.armed() && vm.timer.expired()))
+        as i32
 }
 
-/// The strings one compiled invocation allocates. The native code moves raw
+/// The values one compiled invocation allocates. The native code moves raw
 /// pointers between its slots, so nothing owns them individually: the caller
-/// of [`invoke`] drops the arena after the call, which frees every string
+/// of [`invoke`] drops the arena after the call, which frees everything
 /// exactly once - on return, and equally on a deopt, whose replay in the
 /// interpreter must not see any lasting effect of the abandoned native run.
 #[derive(Default)]
 pub(crate) struct Arena {
     strings: Vec<Box<ZStr>>,
     arrays: Vec<Box<Rc<ZArray>>>,
+    /// bytes allocated in this arena, checked at each safepoint poll
+    bytes: usize,
 }
 
 impl Arena {
     fn alloc(&mut self, s: ZStr) -> *const ZStr {
         let b = Box::new(s);
+        self.bytes += std::mem::size_of::<ZStr>() + b.len();
         // the box's contents do not move when the vector reallocates
         let p = &*b as *const ZStr;
         self.strings.push(b);
@@ -156,6 +167,10 @@ impl Arena {
     /// owns, so copying it bumps the refcount (and a write then separates)
     /// while the slot stays a plain pointer.
     fn alloc_arr(&mut self, a: Rc<ZArray>) -> *const Rc<ZArray> {
+        // the array's own header counts as well: a loop that makes a small
+        // array per iteration must reach the budget, not just its box
+        self.bytes +=
+            std::mem::size_of::<Rc<ZArray>>() + std::mem::size_of::<ZArray>() + a.memory_usage();
         let b = Box::new(a);
         let p = &*b as *const Rc<ZArray>;
         self.arrays.push(b);
@@ -199,8 +214,18 @@ unsafe extern "C" fn rt_arr_copy(arena: *mut Arena, p: *const Rc<ZArray>) -> *co
 /// `$a[$k] = $v` / `$a[] = $v`. `make_mut` separates a shared array first,
 /// which is what Zend's `SEPARATE_ARRAY` does, so an alias never sees the
 /// write. Only int values reach here.
-unsafe extern "C" fn rt_arr_set(p: *mut Rc<ZArray>, has_key: i32, key: i64, val: i64) {
+unsafe extern "C" fn rt_arr_set(
+    arena: *mut Arena,
+    p: *mut Rc<ZArray>,
+    has_key: i32,
+    key: i64,
+    val: i64,
+) {
+    let shared = Rc::strong_count(unsafe { &*p }) > 1;
     let a = Rc::make_mut(unsafe { &mut *p });
+    if shared {
+        unsafe { &mut *arena }.bytes += a.memory_usage();
+    }
     if has_key != 0 {
         a.set(Key::Int(key), Zval::Long(val));
     } else {
@@ -1438,6 +1463,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
     };
     let mut ssig = module.make_signature();
     ssig.params.push(AbiParam::new(ptr_ty));
+    ssig.params.push(AbiParam::new(ptr_ty));
     ssig.returns.push(AbiParam::new(types::I32));
     let sfid = module
         .declare_function("php_jit_safepoint", Linkage::Import, &ssig)
@@ -1512,9 +1538,9 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
     let xfid = module
         .declare_function("php_jit_arr_copy", Linkage::Import, &osig)
         .ok()?;
-    // php_jit_arr_set(a, has_key, key, val)
+    // php_jit_arr_set(arena, a, has_key, key, val)
     let mut psig = module.make_signature();
-    for t in [ptr_ty, types::I32, types::I64, types::I64] {
+    for t in [ptr_ty, ptr_ty, types::I32, types::I64, types::I64] {
         psig.params.push(AbiParam::new(t));
     }
     let pfid = module
@@ -1627,7 +1653,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
             let b = block_at(&mut blocks, &mut bcx, i);
             bcx.switch_to_block(b);
             if loop_head[i] {
-                poll_point(&mut bcx, deopt, poll, safep, vm_ptr);
+                poll_point(&mut bcx, deopt, poll, safep, vm_ptr, arena);
             }
             let inst = c.insts[i];
             let next = i + 1;
@@ -1893,7 +1919,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                 Inst::Call { dst, callee } => {
                     // a compiled call never returns to the dispatch loop, so
                     // it polls here as well as at a loop back edge
-                    poll_call(&mut bcx, deopt, counter, safep, vm_ptr);
+                    poll_call(&mut bcx, deopt, counter, safep, vm_ptr, arena);
                     let o = bcx.ins().stack_addr(ptr_ty, out_slot, 0);
                     let deeper = bcx.ins().iadd_imm_s(depth, 1);
                     let call = match callee {
@@ -1970,6 +1996,7 @@ fn poll_point(
     poll: Variable,
     safep: cranelift::codegen::ir::FuncRef,
     vm_ptr: Value,
+    arena: Value,
 ) {
     let left = bcx.use_var(poll);
     let left = bcx.ins().iadd_imm_s(left, -1);
@@ -1983,7 +2010,7 @@ fn poll_point(
         .ins()
         .iconst(types::I64, crate::timer::POLL_INTERVAL as i64);
     bcx.def_var(poll, interval);
-    let call = bcx.ins().call(safep, &[vm_ptr]);
+    let call = bcx.ins().call(safep, &[vm_ptr, arena]);
     let hit = bcx.inst_results(call)[0];
     let hit = bcx.ins().icmp_imm_s(IntCC::NotEqual, hit, 0);
     bcx.ins().brif(hit, deopt, &[], body, &[]);
@@ -2001,6 +2028,7 @@ fn poll_call(
     counter: Value,
     safep: cranelift::codegen::ir::FuncRef,
     vm_ptr: Value,
+    arena: Value,
 ) {
     let flags = MemFlagsData::new();
     let left = bcx.ins().load(types::I32, flags, counter, 0);
@@ -2015,7 +2043,7 @@ fn poll_call(
         .ins()
         .iconst(types::I32, crate::timer::POLL_INTERVAL as i64);
     bcx.ins().store(flags, reset, counter, 0);
-    let call = bcx.ins().call(safep, &[vm_ptr]);
+    let call = bcx.ins().call(safep, &[vm_ptr, arena]);
     let hit = bcx.inst_results(call)[0];
     let hit = bcx.ins().icmp_imm_s(IntCC::NotEqual, hit, 0);
     bcx.ins().brif(hit, deopt, &[], body, &[]);
@@ -2088,7 +2116,7 @@ fn arr_set(bcx: &mut FunctionBuilder, rt: &Rt, p: Value, key: Option<Value>, v: 
         Some(k) => k,
         None => bcx.ins().iconst(types::I64, 0),
     };
-    bcx.ins().call(rt.arr_set, &[p, has, k, v]);
+    bcx.ins().call(rt.arr_set, &[rt.arena, p, has, k, v]);
 }
 
 /// A positional read. A missing key deoptimises so the interpreter replays the
