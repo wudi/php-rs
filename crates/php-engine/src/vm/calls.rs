@@ -1489,6 +1489,33 @@ impl Vm {
                     self.plain_error(format!("Cannot call abstract method {disp}()"));
                     return None;
                 }
+                // a pure integer function with one by-value argument can run
+                // as native code; anything it cannot take deoptimises to the
+                // frame path below
+                if !nested
+                    && !call.is_ctor
+                    && !self.exc_handler_call
+                    && !self.error_handler_call
+                    && call.named.is_none()
+                    && call.this.is_none()
+                    && call.closure.is_none()
+                    && call.args.len() == 1
+                    && let Zval::Long(arg) = call.args[0]
+                    && let Some(entry) = oa.jit_entry(&func)
+                {
+                    let mut out = 0;
+                    if unsafe { crate::jit::invoke(entry, arg, &mut out) } == 0 {
+                        let v = Zval::Long(out);
+                        if unused {
+                            drop(v);
+                        } else if let Operand::Tmp(i) | Operand::Cv(i) = ret
+                            && let Some(caller) = self.frames.get_mut(fi)
+                        {
+                            caller.write_slot(i, v);
+                        }
+                        return None;
+                    }
+                }
                 let oa = oa.clone();
                 let nparams = func.num_params();
                 let mut f = self.new_frame(func, Some(oa.clone()));

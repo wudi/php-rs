@@ -382,6 +382,8 @@ pub struct OpArray {
     pub auto_globals: Vec<u32>,
     /// `ZEND_INIT_FCALL` runtime cache, per op index
     pub fn_cache: Vec<std::cell::RefCell<Option<Rc<crate::func::Func>>>>,
+    /// JIT entry point: 0 = not analysed, 1 = ineligible, else a code address
+    pub jit: std::cell::Cell<usize>,
     /// The op that last writes each TMP slot. Zend's `live_range` is derived
     /// from the last write the same way.
     pub tmp_def: std::collections::HashMap<u32, usize>,
