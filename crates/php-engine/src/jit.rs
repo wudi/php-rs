@@ -1288,10 +1288,15 @@ fn write_slots(inst: &Inst) -> Vec<u32> {
             v.push(slot);
             v.extend(res);
         }
-        Inst::ArrSet { res, .. }
-        | Inst::JmpEx { res, .. }
-        | Inst::JmpSet { res, .. }
-        | Inst::Coalesce { res, .. } => v.extend(res),
+        // a write through the slot reaches the array the slot points at
+        Inst::ArrSet { arr, res, .. } => {
+            v.push(arr);
+            v.extend(res);
+        }
+        Inst::ArrPush { arr, .. } => v.push(arr),
+        Inst::JmpEx { res, .. } | Inst::JmpSet { res, .. } | Inst::Coalesce { res, .. } => {
+            v.extend(res)
+        }
         _ => {}
     }
     v
