@@ -1522,6 +1522,11 @@ impl Vm {
                     };
                     if status != crate::jit::ST_DEOPT {
                         oa.jit_deopts.set(0);
+                        // the body's `echo`s were buffered so a deopt would
+                        // not repeat them; a real return sends them now
+                        if !arena.out.is_empty() {
+                            self.echo_bytes(&arena.out);
+                        }
                         let v = match status {
                             crate::jit::ST_BOOL => Zval::Bool(out != 0),
                             crate::jit::ST_NULL => Zval::Null,
