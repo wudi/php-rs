@@ -231,6 +231,21 @@ impl Vm {
         self.depth -= 1;
     }
 
+    /// `ZEND_VM_LOOP_INTERRUPT_CHECK` for the execution timer. The countdown
+    /// is 0 only after an op that owed the poll, so this must also be reached
+    /// from the paths that skip the post-op checks (a call/return, a pending
+    /// exception): the next op decrements it, and an unreset 0 wraps to
+    /// `u32::MAX`, missing the limit for billions of ops. Returns false when
+    /// the deadline expired and the fatal was raised.
+    #[inline]
+    fn poll_timeout(&mut self, countdown: &mut u32) -> bool {
+        if *countdown != 0 {
+            return true;
+        }
+        *countdown = crate::timer::POLL_INTERVAL;
+        self.timer_tick()
+    }
+
     /// Run `base`'s frames, following calls and returns without leaving the
     /// loop (the callee's frame replaces `fi`/`oa` in place).
     fn run_ops(&mut self, base: usize, mut fi: usize, mut oa: Rc<OpArray>) {
@@ -305,6 +320,9 @@ impl Vm {
                 if self.exception.is_some() || self.exiting || self.bailout {
                     return;
                 }
+                if !self.poll_timeout(&mut timeout_countdown) {
+                    return;
+                }
                 continue;
             }
             // zval_ptr_dtor runs a destructor synchronously at the op that
@@ -322,6 +340,9 @@ impl Vm {
             }
             if self.exception.is_some() {
                 if op.code == Opcode::Catch && op.ext & 1 == 0 {
+                    if !self.poll_timeout(&mut timeout_countdown) {
+                        return;
+                    }
                     continue;
                 }
                 return;
@@ -348,11 +369,8 @@ impl Vm {
                 return;
             }
             // a fired deadline is reported here, at the op about to run
-            if timeout_countdown == 0 {
-                timeout_countdown = crate::timer::POLL_INTERVAL;
-                if !self.timer_tick() {
-                    return;
-                }
+            if !self.poll_timeout(&mut timeout_countdown) {
+                return;
             }
         }
     }
