@@ -101,3 +101,12 @@ var_dump(alias_str(), nested(), upper_elem());
 var_dump(strkeys(), mixed(), sum_str());
 var_dump(missing(0));
 var_dump(missing(3));
+
+// foreach over a string-valued, string-keyed array
+function fe_str($n) {
+    $a = ["x" => "aa", "y" => "bbb"];
+    $t = 0;
+    for ($i = 0; $i < $n; $i++) { foreach ($a as $v) { $t += strlen($v); } }
+    return $t;
+}
+var_dump(fe_str(3));
