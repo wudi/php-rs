@@ -1,6 +1,7 @@
 /* Thin C bridge over libmysqlclient for ext/pdo_mysql. See mysql_shim.h. */
 #include "mysql_shim.h"
 
+#include <errmsg.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -140,6 +141,12 @@ int pdo_mysql_shim_result_column(pdo_mysql_shim_result *r, unsigned int i,
 
 void pdo_mysql_shim_result_free(pdo_mysql_shim_result *r) {
   if (!r) return;
+  if (r->bind && r->stmt->bind == r->bind) {
+    /* libmysql has no unbind call (bind_result(NULL) dereferences it) and
+     * keeps the array attached, so the next fetch would read freed memory */
+    r->stmt->bind = NULL;
+    r->stmt->bind_result_done = 0;
+  }
   if (r->buf) {
     for (unsigned int i = 0; i < r->nfields; i++) free(r->buf[i]);
   }
@@ -151,11 +158,13 @@ void pdo_mysql_shim_result_free(pdo_mysql_shim_result *r) {
   free(r);
 }
 
-int pdo_mysql_shim_stmt_execute(MYSQL_STMT *stmt,
-                                const pdo_mysql_shim_param *params,
-                                unsigned int nparams) {
+static int bind_params(MYSQL_STMT *stmt, const pdo_mysql_shim_param *params,
+                       unsigned int nparams, MYSQL_BIND **out_bind,
+                       unsigned long **out_lens) {
   MYSQL_BIND *bind = NULL;
   unsigned long *lens = NULL;
+  *out_bind = NULL;
+  *out_lens = NULL;
   if (nparams) {
     bind = calloc(nparams, sizeof(MYSQL_BIND));
     lens = calloc(nparams, sizeof(unsigned long));
@@ -194,7 +203,31 @@ int pdo_mysql_shim_stmt_execute(MYSQL_STMT *stmt,
       return -1;
     }
   }
+  *out_bind = bind;
+  *out_lens = lens;
+  return 0;
+}
+
+int pdo_mysql_shim_stmt_execute(MYSQL_STMT *stmt,
+                                const pdo_mysql_shim_param *params,
+                                unsigned int nparams, const char *sql,
+                                unsigned long sqllen) {
+  MYSQL_BIND *bind = NULL;
+  unsigned long *lens = NULL;
+  if (bind_params(stmt, params, nparams, &bind, &lens)) return -1;
   int rc = mysql_stmt_execute(stmt);
+  if (rc && sql && mysql_stmt_errno(stmt) == CR_NEW_STMT_METADATA) {
+    /* the result metadata changed (ALTER TABLE): libmysql keeps the previous
+     * result bindings and rejects the new column count, so prepare again,
+     * which is what its own error message prescribes */
+    free(bind);
+    free(lens);
+    bind = lens = NULL;
+    if (!mysql_stmt_prepare(stmt, sql, sqllen) &&
+        !bind_params(stmt, params, nparams, &bind, &lens)) {
+      rc = mysql_stmt_execute(stmt);
+    }
+  }
   free(bind);
   free(lens);
   return rc ? -1 : 0;
@@ -235,9 +268,32 @@ int pdo_mysql_shim_stmt_more_results(MYSQL_STMT *stmt) {
   return stmt->mysql && (stmt->mysql->server_status & SERVER_MORE_RESULTS_EXISTS);
 }
 
+void pdo_mysql_shim_stmt_drain(MYSQL_STMT *stmt) {
+  if (!stmt) return;
+  for (;;) {
+    /* read the unread rows first: only reaching the end of a result set makes
+     * libmysql read the packet that carries SERVER_MORE_RESULTS_EXISTS */
+    if ((stmt->state == MYSQL_STMT_EXECUTE_DONE ||
+         stmt->state == MYSQL_STMT_FETCH_DONE) &&
+        stmt->field_count) {
+      pdo_mysql_shim_result *r =
+          pdo_mysql_shim_result_new(stmt, stmt->field_count);
+      if (!r) break;
+      while (pdo_mysql_shim_result_fetch(r) == 0) {
+      }
+      pdo_mysql_shim_result_free(r);
+    }
+    if (!stmt->mysql ||
+        !(stmt->mysql->server_status & SERVER_MORE_RESULTS_EXISTS))
+      break;
+    if (mysql_stmt_next_result(stmt)) break;
+  }
+}
+
 int pdo_mysql_shim_stmt_next_result(MYSQL_STMT *stmt) {
-  if (!stmt->mysql) return -1;
-  return mysql_next_result(stmt->mysql);
+  /* the statement-level call also refreshes stmt->field_count for the next
+     result set; the connection-level one leaves it at the previous value */
+  return mysql_stmt_next_result(stmt);
 }
 
 static void field_out(const MYSQL_FIELD *f, pdo_mysql_shim_field *out) {

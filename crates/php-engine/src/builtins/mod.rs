@@ -682,6 +682,15 @@ pub fn zpp_arg_override(
             mask::MIXED
         }
         n if gmp_mpz_arg(name, n) => return Some(TypeDecl::simple(mask::MIXED)),
+        // `mysqli_fetch_object` parses "O|Ch": `C` runs `try_convert_to_string`,
+        // so an object reaches the handler and raises the conversion Error
+        // instead of the stub's `string` TypeError
+        1 if eq(b"fetch_object") => mask::STRING | mask::OBJECT,
+        2 if eq(b"mysqli_fetch_object") => mask::STRING | mask::OBJECT,
+        // same handler: the class argument is parsed first, so an object there
+        // must fail before "h" rejects the constructor-args argument
+        2 if eq(b"fetch_object") => mask::ARRAY | mask::OBJECT,
+        3 if eq(b"mysqli_fetch_object") => mask::ARRAY | mask::OBJECT,
         // `Closure::fromCallable`'s stub says `callable`, but its body runs
         // `zend_create_closure_from_callable` itself and reports "Failed to
         // create closure from callable: ..." (zend_closures.c:410)

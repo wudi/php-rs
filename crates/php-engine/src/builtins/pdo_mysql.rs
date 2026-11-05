@@ -339,6 +339,7 @@ pub(crate) mod ffi {
         pub fn mysql_stmt_attr_get(s: *mut MysqlStmt, attr: c_int, val: *mut c_void) -> c_int;
         pub fn mysql_stmt_bind_param(s: *mut MysqlStmt, b: *mut c_void) -> c_int;
         pub fn pdo_mysql_shim_stmt_more_results(s: *mut MysqlStmt) -> c_int;
+        pub fn pdo_mysql_shim_stmt_drain(s: *mut MysqlStmt);
 
         pub fn pdo_mysql_shim_conn_info(m: *mut Mysql, out: *mut ShimConnInfo);
         pub fn pdo_mysql_shim_charset_info(m: *mut Mysql, out: *mut ShimCharset);
@@ -369,6 +370,8 @@ pub(crate) mod ffi {
             s: *mut MysqlStmt,
             params: *const ShimParam,
             n: c_uint,
+            sql: *const c_char,
+            sqllen: c_ulong,
         ) -> c_int;
         pub fn pdo_mysql_shim_float_to_double(f: c_float, decimals: c_int) -> c_double;
     }
@@ -2171,7 +2174,18 @@ impl MysqlStmtState {
                 len: sidx.map_or(0, |i| owned[i].len() as c_ulong),
             })
             .collect();
-        let rc = unsafe { ffi::pdo_mysql_shim_stmt_execute(h, raw.as_ptr(), raw.len() as c_uint) };
+        let rc = {
+            let q = self.query.borrow();
+            unsafe {
+                ffi::pdo_mysql_shim_stmt_execute(
+                    h,
+                    raw.as_ptr(),
+                    raw.len() as c_uint,
+                    q.as_ptr() as *const c_char,
+                    q.len() as c_ulong,
+                )
+            }
+        };
         if rc != 0 {
             record_error(&self.sh, Some(st));
             return false;

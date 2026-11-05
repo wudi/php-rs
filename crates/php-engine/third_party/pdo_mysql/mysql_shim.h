@@ -75,10 +75,13 @@ typedef struct {
 } pdo_mysql_shim_param;
 
 /* Binds every parameter, then executes; the buffers only have to live for the
- * duration of this call. */
+ * duration of this call. `sql` is the prepared text: libmysql refuses to
+ * re-execute over changed result metadata (CR_NEW_STMT_METADATA) until the
+ * statement is prepared again. */
 int pdo_mysql_shim_stmt_execute(MYSQL_STMT *stmt,
                                 const pdo_mysql_shim_param *params,
-                                unsigned int nparams);
+                                unsigned int nparams, const char *sql,
+                                unsigned long sqllen);
 
 /* `mysql_float_to_double` (ext/mysqlnd/mysql_float_to_double.h): a float read
  * from the binary protocol is rounded through a textual form, not widened. */
@@ -119,9 +122,12 @@ unsigned int pdo_mysql_shim_stmt_warning_count(MYSQL_STMT *stmt);
 /* `mysqlnd_stmt_more_results`: SERVER_MORE_RESULTS_EXISTS in the connection's
  * server status after the statement's execute. */
 int pdo_mysql_shim_stmt_more_results(MYSQL_STMT *stmt);
-/* `mysql_stmt_next_result` is not in libmysql's public API; the equivalent is
- * `mysql_next_result` on the statement's connection. */
+/* Advance to the statement's next result set. The statement-level call also
+ * refreshes stmt->field_count; the connection-level one does not. */
 int pdo_mysql_shim_stmt_next_result(MYSQL_STMT *stmt);
+/* Read and discard every unread row and result set of the last execute, which
+ * mysqlnd does implicitly when the statement is executed again. */
+void pdo_mysql_shim_stmt_drain(MYSQL_STMT *stmt);
 /* The connection a statement belongs to (`mysqli_stmt_get_connection`). */
 MYSQL *pdo_mysql_shim_stmt_connection(MYSQL_STMT *stmt);
 

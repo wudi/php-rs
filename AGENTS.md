@@ -156,10 +156,11 @@ reports those as `stale`, not `failed`. Known cases:
   With a live server (OrbStack container `php-rs-mysql`, host port 53306)
   `MYSQL_TEST_PORT=53306` unlocks the rest of `ext/mysqli/tests`: `-j 8` is
   236 passed / 99 failed / 30 skipped / 126 stale, and a clean `-j 1` run is
-  339 / 120 / 26 / 6. Parallel runs race on several `CONFLICTS` tests, so
-  only compare `-j 1` counts. `pdo_mysql` needs `PDO_MYSQL_TEST_DSN` in
-  addition to the host/port vars (`getDSN()` otherwise ignores the port):
-  with `mysql:host=127.0.0.1;port=53306;dbname=test` it is 140 / 18 / 10 / 1.
+  370 / 91 / 26 / 4. Parallel runs race on several `CONFLICTS` tests (they
+  share the `test` database and `table.inc`), so only `-j 1` counts mean
+  anything. `pdo_mysql` needs `PDO_MYSQL_TEST_DSN` in addition to the
+  host/port vars (`getDSN()` otherwise ignores the port):
+  with `mysql:host=127.0.0.1;port=53306;dbname=test` it is 146 / 12 / 10 / 1.
   Without the server those suites are 21 / 53 / 416 / 1 and 5 / 0 / 164 / 0.
 - `Zend/tests/anon/004.phpt` — the output is `rand(1, 100)`; both sides match
   the test's `int(%d)`, but the two interpreters draw different numbers.

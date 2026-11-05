@@ -174,6 +174,12 @@ pub struct Conn {
     /// mysqlnd's `upsert_status.last_insert_id`: libmysql zeroes it on
     /// COM_PING and COM_STATISTICS, mysqlnd keeps it.
     pub last_insert_id: Cell<u64>,
+    /// mysqlnd's `conn->last_message` (`$link->info`): a result set clears
+    /// it, a failed command keeps it, where libmysql clears it on any error
+    pub last_message: RefCell<Option<Vec<u8>>>,
+    /// `close_stmt_and_copy_errors` restores `upsert_status->affected_rows`
+    /// after `mysql_stmt_close` zeroes it
+    pub affected_rows_override: Cell<Option<i64>>,
     /// `MYSQLI_OPT_INT_AND_FLOAT_NATIVE` (on by default, as in mysqlnd)
     pub int_and_float_native: Cell<bool>,
     /// `MYSQLI_OPT_LOCAL_INFILE`
@@ -201,6 +207,8 @@ impl Conn {
             charset_option: RefCell::new(None),
             host_info_override: RefCell::new(None),
             last_insert_id: Cell::new(0),
+            last_message: RefCell::new(None),
+            affected_rows_override: Cell::new(None),
             // mysqli leaves mysqlnd's `MYSQLND_OPT_INT_AND_FLOAT_NATIVE` off:
             // a text-protocol row is all strings unless the user sets it
             int_and_float_native: Cell::new(false),
@@ -235,17 +243,26 @@ impl Conn {
         if h.is_null() {
             return self.err.borrow().code != 0;
         }
-        let code = unsafe { ffi::mysql_errno(h) };
+        let mut code = unsafe { ffi::mysql_errno(h) };
         if code == 0 {
             return self.err.borrow().code != 0;
         }
-        let msg = cstr_bytes(unsafe { ffi::mysql_error(h) });
+        let mut msg = cstr_bytes(unsafe { ffi::mysql_error(h) });
         let state = cstr_bytes(unsafe { ffi::mysql_sqlstate(h) });
+        // mysqlnd reports any failed read as CR_SERVER_GONE_ERROR; libmysql
+        // splits it into CR_SERVER_LOST when the write itself went through
+        if code == 2013 {
+            code = 2006;
+            msg = b"MySQL server has gone away".to_vec();
+        }
         self.err.borrow_mut().set(code, &state, &msg);
         true
     }
 
     pub fn affected_rows(&self) -> i64 {
+        if let Some(n) = self.affected_rows_override.get() {
+            return n;
+        }
         let h = self.h();
         if h.is_null() {
             return -1;
@@ -260,9 +277,23 @@ impl Conn {
 
     /// `UPSERT_STATUS_RESET` + the OK/result-set header's `last_insert_id`.
     pub fn sync_upsert(&self) {
+        self.affected_rows_override.set(None);
         let h = self.h();
         if !h.is_null() {
-            self.last_insert_id.set(unsafe { ffi::mysql_insert_id(h) });
+            // mysqlnd resets the upsert status for a result set; libmysql
+            // leaves the previous INSERT's id in place
+            if unsafe { ffi::mysql_field_count(h) } != 0 {
+                self.last_insert_id.set(0);
+                *self.last_message.borrow_mut() = None;
+            } else {
+                self.last_insert_id.set(unsafe { ffi::mysql_insert_id(h) });
+                let p = unsafe { ffi::mysql_info(h) };
+                *self.last_message.borrow_mut() = if p.is_null() {
+                    None
+                } else {
+                    Some(cstr_bytes(p))
+                };
+            }
         }
     }
 
@@ -314,16 +345,7 @@ impl Conn {
     }
 
     pub fn info_string(&self) -> Option<Vec<u8>> {
-        let h = self.h();
-        if h.is_null() {
-            return None;
-        }
-        let p = unsafe { ffi::mysql_info(h) };
-        if p.is_null() {
-            None
-        } else {
-            Some(cstr_bytes(p))
-        }
+        self.last_message.borrow().clone()
     }
 
     /// `mysql_real_query` with mysqlnd's per-command error reset.
@@ -774,6 +796,11 @@ pub struct ResState {
     pub rows: RefCell<Option<Vec<Vec<Option<Vec<u8>>>>>>,
     /// the query that produced it, for MYSQLI_REPORT_INDEX
     pub query: RefCell<Vec<u8>>,
+    /// `mysql_stmt_result_metadata()`'s row-less result: never hand it to
+    /// `mysql_fetch_row`
+    pub is_meta: Cell<bool>,
+    /// `mysql_field_tell` for a result without a MYSQL_RES (`get_result`)
+    pub field_tell: Cell<usize>,
 }
 
 impl ResState {
@@ -791,6 +818,18 @@ impl ResState {
             result_type: Cell::new(STORE_RESULT),
             rows: RefCell::new(None),
             query: RefCell::new(Vec::new()),
+            is_meta: Cell::new(false),
+            field_tell: Cell::new(0),
+        }
+    }
+
+    /// `mysql_field_tell()`; a row-less result tracks the cursor itself
+    pub fn field_pos(&self) -> usize {
+        let p = self.res.get();
+        if p.is_null() {
+            self.field_tell.get()
+        } else {
+            (unsafe { ffi::mysql_field_tell(p) }) as usize
         }
     }
 
@@ -836,7 +875,7 @@ pub fn fetch_row_into(vm: &mut Vm, r: &ResState, fetchtype: i64) -> Option<Zval>
         return Some(row_array(&fields, &raw, fetchtype, true, true));
     }
     let res = r.res.get();
-    if res.is_null() {
+    if res.is_null() || r.is_meta.get() {
         return None;
     }
     let row = unsafe { ffi::mysql_fetch_row(res) };
@@ -890,6 +929,7 @@ fn fetch_object_into(
     vm: &mut Vm,
     r: &ResState,
     class: Option<&[u8]>,
+    class_argno: usize,
     ctor_args: Option<Zval>,
 ) -> Zval {
     // `php_mysqli_fetch_into_hash_aux` leaves NULL when there is no row, and
@@ -906,7 +946,7 @@ fn fetch_object_into(
                 let given = String::from_utf8_lossy(c).into_owned();
                 let f = vm.current_function_name();
                 vm.type_error(format!(
-                    "{f}(): Argument #2 ($class) must be a valid class name, {given} given"
+                    "{f}(): Argument #{class_argno} ($class) must be a valid class name, {given} given"
                 ));
                 return Zval::Null;
             }
@@ -1078,18 +1118,30 @@ impl StmtState {
         (e.code, e.state.clone(), e.msg.clone())
     }
 
+    /// mysqlnd's `CONN_QUIT_SENT`: the connection object outlives its handle,
+    /// and every MYSQL_STMT call would run against freed memory
+    fn conn_gone(&self) -> bool {
+        self.conn.borrow().as_ref().is_some_and(|c| c.h().is_null())
+    }
+
     /// Fill the error info from the MYSQL_STMT (`MYSQLI_REPORT_STMT_ERROR`).
     pub fn refresh_err(&self) {
         let h = self.h();
-        if h.is_null() {
+        if h.is_null() || self.conn_gone() {
             return;
         }
-        let code = unsafe { ffi::mysql_stmt_errno(h) };
+        let mut code = unsafe { ffi::mysql_stmt_errno(h) };
         if code == 0 {
             return;
         }
-        let msg = cstr_bytes(unsafe { ffi::mysql_stmt_error(h) });
+        let mut msg = cstr_bytes(unsafe { ffi::mysql_stmt_error(h) });
         let state = cstr_bytes(unsafe { ffi::mysql_stmt_sqlstate(h) });
+        // see `Conn::fetch_err`: mysqlnd always calls a dead read
+        // CR_SERVER_GONE_ERROR
+        if code == 2013 {
+            code = 2006;
+            msg = b"MySQL server has gone away".to_vec();
+        }
         self.err.borrow_mut().set(code, &state, &msg);
     }
 
@@ -1134,7 +1186,7 @@ impl Drop for StmtState {
     fn drop(&mut self) {
         self.clear_conn_err();
         let h = self.stmt.get();
-        if !h.is_null() {
+        if !h.is_null() && !self.conn_gone() {
             unsafe { ffi::mysql_stmt_close(h) };
             self.stmt.set(std::ptr::null_mut());
         }
@@ -1239,29 +1291,37 @@ fn link_prop(vm: &mut Vm, o: &ZObj, c: &Conn, name: &[u8], quiet: bool) -> Optio
         }
         _ => {}
     }
-    // `MYSQLI_GET_MYSQL` expands to `CHECK_STATUS(statusval)` first, then the
-    // `MY_MYSQL->ptr` NULL check. `affected_rows` and friends need VALID, so
-    // an INITIALIZED-but-failed link reports "not allowed yet"; `errno` and
-    // `error` only need INITIALIZED and so reach the NULL-pointer branch.
-    let needs_valid = !matches!(name, b"errno" | b"error");
-    if needs_valid && !status_ok(Status::Valid, c.status.get(), quiet, vm) {
-        return handled();
-    }
-    if c.status.get() == Status::Unknown {
-        if !quiet {
-            throw_closed(vm, o);
+    // `affected_rows`/`error_list` use `CHECK_STATUS` alone, so they report
+    // "Property access is not allowed yet" below VALID. Every other name uses
+    // `MYSQLI_GET_MYSQL`: a link without any resource says "already closed",
+    // a failed connect leaves the handle NULL below VALID and says "not
+    // allowed yet", and only a status that reaches the check reports "not
+    // fully initialized" for that NULL handle.
+    if matches!(name, b"affected_rows" | b"error_list") {
+        if !status_ok(Status::Valid, c.status.get(), quiet, vm) {
+            return handled();
         }
-        return handled();
-    }
-    if !status_ok(Status::Initialized, c.status.get(), quiet, vm) {
-        return handled();
-    }
-    // the MYSQL pointer is NULL: `mysqli_common_connect` failed
-    if c.h().is_null() {
-        if !quiet {
-            throw_closed(vm, o);
+    } else {
+        if c.status.get() == Status::Unknown {
+            if !quiet {
+                throw_closed(vm, o);
+            }
+            return handled();
         }
-        return handled();
+        let need = if matches!(name, b"errno" | b"error") {
+            Status::Initialized
+        } else {
+            Status::Valid
+        };
+        if !status_ok(need, c.status.get(), quiet, vm) {
+            return handled();
+        }
+        if c.h().is_null() {
+            if !quiet {
+                throw_uninitialized(vm, o);
+            }
+            return handled();
+        }
     }
     match name {
         b"errno" => Some(Zval::Long(c.err.borrow().code as i64)),
@@ -1345,10 +1405,7 @@ fn result_prop(vm: &mut Vm, o: &ZObj, r: &ResState, name: &[u8], quiet: bool) ->
         return handled();
     }
     match name {
-        b"current_field" => {
-            let n = (unsafe { ffi::mysql_field_tell(r.res.get()) }) as i64;
-            Some(Zval::Long(n))
-        }
+        b"current_field" => Some(Zval::Long(r.field_pos() as i64)),
         b"field_count" => Some(Zval::Long(r.field_count() as i64)),
         b"lengths" => {
             let l = r.last_lengths.borrow();
@@ -2002,11 +2059,12 @@ fn do_connect(vm: &mut Vm, c: &Conn, a: &ConnArgs, is_real_connect: bool, in_cto
         if !is_real_connect {
             unsafe { ffi::mysql_close(h) };
             c.handle.set(std::ptr::null_mut());
-            // `mysqli_common_connect` only installs MYSQLI_RESOURCE on
-            // success, so a failed constructor leaves the object with no
-            // resource: later calls report "already closed", not
-            // "not fully initialized" (bug73462).
-            c.status.set(Status::Unknown);
+            // a reconnect drops the link to INITIALIZED before it tries; a
+            // link that never had a resource (failed constructor) stays
+            // Unknown, so later calls report "already closed" (bug73462)
+            if c.status.get() > Status::Initialized {
+                c.status.set(Status::Initialized);
+            }
         }
         return false;
     }
@@ -2187,7 +2245,9 @@ fn mysqli_connect_impl(vm: &mut Vm, args: &mut [Zval], in_ctor: bool) -> Zval {
             vm.plain_error("Cannot call constructor twice");
             return Zval::Null;
         }
-        c.status.set(Status::Initialized);
+        // no resource is installed until the connection succeeds
+        // (`php_mysqli_init` only runs for the no-argument constructor), so a
+        // failed constructor leaves the link without one
         let a = parse_conn_args(vm, args, 0, false);
         let _ = ce;
         do_connect(vm, &c, &a, false, true);
@@ -2222,11 +2282,17 @@ fn mysqli_connect(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 c
             }
         };
-        if !c.h().is_null() {
-            unsafe { ffi::mysql_close(c.h()) };
-            c.handle.set(std::ptr::null_mut());
+        // a connected link is closed first; it stays INITIALIZED even when
+        // the new attempt fails, and `php_mysqli_close` drops it from the
+        // link count
+        if c.status.get() > Status::Initialized {
+            STATE.with(|s| s.borrow_mut().num_links -= 1);
+            if !c.h().is_null() {
+                unsafe { ffi::mysql_close(c.h()) };
+                c.handle.set(std::ptr::null_mut());
+            }
+            c.status.set(Status::Initialized);
         }
-        c.status.set(Status::Initialized);
         let a = parse_conn_args(vm, args, 0, false);
         return bool_z(do_connect(vm, &c, &a, false, true));
     }
@@ -2243,9 +2309,12 @@ fn mysqli_real_connect(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     // a live connection is closed first: the link is "not connected anymore,
     // even if the new connection fails"
-    if !c.h().is_null() {
-        unsafe { ffi::mysql_close(c.h()) };
-        c.handle.set(std::ptr::null_mut());
+    if c.status.get() > Status::Initialized {
+        STATE.with(|s| s.borrow_mut().num_links -= 1);
+        if !c.h().is_null() {
+            unsafe { ffi::mysql_close(c.h()) };
+            c.handle.set(std::ptr::null_mut());
+        }
         c.status.set(Status::Initialized);
     }
     let a = parse_conn_args(vm, args, begin, true);
@@ -3481,6 +3550,16 @@ fn execute_stmt(vm: &mut Vm, s: &Rc<StmtState>, params: Option<&Zval>, argno: us
     s.clear_err();
     if let Some(c) = s.conn.borrow().as_ref() {
         c.clear_err();
+        if s.conn_gone() {
+            // mysqlnd refuses every command on a quit-sent connection;
+            // libmysql would only run against the freed handle
+            c.err
+                .borrow_mut()
+                .set(2006, b"HY000", b"MySQL server has gone away");
+            let e = c.err.borrow();
+            s.err.borrow_mut().set(e.code, &e.state, &e.msg);
+            return false;
+        }
     }
     s.rows.borrow_mut().take();
     s.fetched.set(0);
@@ -3488,6 +3567,13 @@ fn execute_stmt(vm: &mut Vm, s: &Rc<StmtState>, params: Option<&Zval>, argno: us
     s.stmt_eof.set(false);
     s.transferred.set(false);
     let h = s.h();
+
+    // mysqlnd's execute frees the previous result set, including the result
+    // sets of a `CALL` the user never read; libmysql leaves those on the wire
+    // and answers the new execute with CR_COMMANDS_OUT_OF_SYNC
+    if !h.is_null() {
+        unsafe { ffi::pdo_mysql_shim_stmt_drain(h) };
+    }
 
     // Bind every parameter the way mysqlnd's `mysqlnd_stmt_execute` does.
     let bound = s.params.borrow().clone();
@@ -3570,15 +3656,20 @@ fn execute_stmt(vm: &mut Vm, s: &Rc<StmtState>, params: Option<&Zval>, argno: us
                 p.len = b.bytes.len() as c_ulong;
             }
         }
-        let rc = unsafe {
-            ffi::pdo_mysql_shim_stmt_execute(h, bindings.as_ptr(), bindings.len() as c_uint)
-        };
-        if rc != 0 {
-            s.refresh_err();
-            s.copy_err_to_conn();
-            return false;
+    }
+    let rc = {
+        let q = s.query.borrow();
+        unsafe {
+            ffi::pdo_mysql_shim_stmt_execute(
+                h,
+                bindings.as_ptr(),
+                bindings.len() as c_uint,
+                q.as_ptr() as *const c_char,
+                q.len() as c_ulong,
+            )
         }
-    } else if unsafe { ffi::mysql_stmt_execute(h) } != 0 {
+    };
+    if rc != 0 {
         s.refresh_err();
         s.copy_err_to_conn();
         return false;
@@ -3634,7 +3725,7 @@ fn mysqli_stmt_execute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if ok {
         if report_mode() & REPORT_INDEX != 0 {
             let q = s.query.borrow().clone();
-            let st = unsafe { ffi::pdo_mysql_shim_stmt_server_status(s.h()) };
+            let st = s.conn.borrow().as_ref().map_or(0, |c| c.server_status());
             maybe_report_index(vm, &q, st);
         }
         return Zval::Bool(true);
@@ -3698,6 +3789,16 @@ fn buffer_stmt_rows(s: &Rc<StmtState>) -> bool {
 /// `mysqli_stmt_store_result`'s body: drain the server's rows into the
 /// statement so `num_rows`/`data_seek` work.
 fn store_stmt_result(vm: &mut Vm, s: &Rc<StmtState>) -> bool {
+    // `mysqlnd_stmt_check_state`: once fetching has started the statement is no
+    // longer WAITING_USE_OR_STORE, so buffering the result is out of sync
+    if s.fetched.get() > 0 && s.rows.borrow().is_none() {
+        s.err.borrow_mut().set(
+            2014,
+            b"HY000",
+            b"Commands out of sync; you can't run this command now",
+        );
+        return false;
+    }
     let h = s.h();
     if unsafe { ffi::mysql_stmt_store_result(h) } != 0 {
         s.refresh_err();
@@ -3773,6 +3874,7 @@ fn mysqli_stmt_result_metadata(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     r.unbuffered.set(true);
     // `result_metadata` builds an unbuffered result that already reports EOF
     r.eof.set(true);
+    r.is_meta.set(true);
     r.result_type.set(USE_RESULT);
     *r.conn.borrow_mut() = s.conn.borrow().clone();
     *r.fields.borrow_mut() = read_meta(md);
@@ -3918,7 +4020,7 @@ fn mysqli_stmt_close(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     s.clear_conn_err();
     let h = s.h();
-    if !h.is_null() {
+    if !h.is_null() && !s.conn_gone() {
         unsafe { ffi::mysql_stmt_close(h) };
         s.stmt.set(std::ptr::null_mut());
     }
@@ -4459,6 +4561,13 @@ fn mysqli_fetch_object(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         let c = arg(args, begin);
         if c.is_null() {
             None
+        } else if let Zval::Obj(o) = &c {
+            // ZPP "C": `try_convert_to_string` casts an object through
+            // `__toString` and otherwise raises the conversion Error
+            match vm.object_to_string(o) {
+                Some(s) => Some(s.as_bytes().to_vec()),
+                None => return Zval::Null,
+            }
         } else {
             Some(vm.zval_to_bytes_silent(&c))
         }
@@ -4470,21 +4579,34 @@ fn mysqli_fetch_object(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             let given = String::from_utf8_lossy(c).into_owned();
             let f = vm.current_function_name();
             vm.type_error(format!(
-                "{f}(): Argument #2 ($class) must be a valid class name, {given} given"
+                "{f}(): Argument #{} ($class) must be a valid class name, {given} given",
+                begin + 1
             ));
             return Zval::Null;
         }
     }
-    let Some((_o, r, _begin)) = result_this(vm, args) else {
-        return Zval::Null;
-    };
+    // ZPP parses `$class` and then `$constructor_args` before the resource
+    // check, so a bad class above wins over a bad array type here.
     let ctor_args = if has_arg(args, begin + 1) {
         let a = arg(args, begin + 1);
-        if a.is_null() { None } else { Some(a) }
+        match a.deref() {
+            Zval::Null => None,
+            Zval::Arr(_) => Some(a),
+            other => {
+                vm.arg_type_error(
+                    begin + 2,
+                    &format!("must be of type array, {} given", other.value_name()),
+                );
+                return Zval::Null;
+            }
+        }
     } else {
         None
     };
-    fetch_object_into(vm, &r, class.as_deref(), ctor_args)
+    let Some((_o, r, _begin)) = result_this(vm, args) else {
+        return Zval::Null;
+    };
+    fetch_object_into(vm, &r, class.as_deref(), begin + 1, ctor_args)
 }
 
 fn mysqli_fetch_field_direct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -4532,10 +4654,10 @@ fn mysqli_fetch_field(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let p = r.res.get();
     if p.is_null() {
+        let i = r.field_pos();
+        r.field_tell.set(i + 1);
         let fields = r.fields.borrow();
-        let i = (unsafe { ffi::mysql_field_tell(p) }) as usize;
-        let _ = i;
-        return match fields.first() {
+        return match fields.get(i) {
             Some(f) => field_object(vm, f),
             None => Zval::Bool(false),
         };
@@ -4592,8 +4714,7 @@ fn mysqli_field_tell(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some((_o, r, _begin)) = result_this(vm, args) else {
         return Zval::Null;
     };
-    let p = r.res.get();
-    Zval::Long((unsafe { ffi::mysql_field_tell(p) }) as i64)
+    Zval::Long(r.field_pos() as i64)
 }
 
 fn mysqli_field_seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -4616,7 +4737,11 @@ fn mysqli_field_seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         );
         return Zval::Null;
     }
-    unsafe { ffi::mysql_field_seek(r.res.get(), idx as c_uint) };
+    if r.res.get().is_null() {
+        r.field_tell.set(idx as usize);
+    } else {
+        unsafe { ffi::mysql_field_seek(r.res.get(), idx as c_uint) };
+    }
     Zval::Bool(true)
 }
 
@@ -4644,6 +4769,11 @@ fn mysqli_data_seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     if offset as u64 >= r.num_rows.get() {
         return Zval::Bool(false);
+    }
+    if r.res.get().is_null() {
+        // a `get_result()` row buffer: the row cursor is our own index
+        r.fetched.set(offset as u64);
+        return Zval::Bool(true);
     }
     unsafe { ffi::mysql_data_seek(r.res.get(), offset as u64) };
     Zval::Bool(true)
@@ -4686,7 +4816,9 @@ fn mysqli_result_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             *o.extra.borrow_mut() = Extra::Native(Box::new(ObjState::Result(r)));
         }
     } else {
-        *o.extra.borrow_mut() = Extra::Native(Box::new(ObjState::Empty));
+        // no result set: the object stays resource-less, and every property
+        // read reports "already closed" (`MYSQLI_GET_RESULT` on a NULL ptr)
+        *o.extra.borrow_mut() = Extra::Native(Box::new(ObjState::Result(Rc::new(ResState::new()))));
         return Zval::Bool(false);
     }
     maybe_report_index(vm, b"from previous query", c.server_status());
@@ -4890,14 +5022,20 @@ fn result_get_iterator(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 /// errors (and affected_rows), so they are moved to the connection first.
 fn close_stmt_and_copy_errors(s: &Rc<StmtState>, c: &Conn) {
     let (code, state, msg) = s.err_tuple();
-    if code != 0 {
-        c.err.borrow_mut().set(code, &state, &msg);
-    }
+    // `mysql_stmt_close` also clears the connection's affected_rows
+    let affected = c.affected_rows();
     let h = s.h();
     if !h.is_null() {
         unsafe { ffi::mysql_stmt_close(h) };
         s.stmt.set(std::ptr::null_mut());
     }
+    // closing the statement clears the connection's error info, and so does
+    // the statement's own drop; restore it afterwards like php-src does
+    *s.conn.borrow_mut() = None;
+    if code != 0 {
+        c.err.borrow_mut().set(code, &state, &msg);
+    }
+    c.affected_rows_override.set(Some(affected));
 }
 
 /// `mysqli_execute_query()`: prepare, bind every `$params` value as a string,
@@ -4933,8 +5071,15 @@ fn mysqli_execute_query(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     s.param_count
         .set((unsafe { ffi::mysql_stmt_param_count(h) }) as usize);
     let argno = if begin == 0 { 2 } else { 3 };
+    if report_mode() & REPORT_INDEX != 0 {
+        *s.query.borrow_mut() = sql.clone();
+    }
     if !execute_stmt(vm, &s, params.as_ref(), argno) {
         report_stmt_error(vm, &s);
+        if report_mode() & REPORT_INDEX != 0 {
+            let q = s.query.borrow().clone();
+            maybe_report_index(vm, &q, c.server_status());
+        }
         close_stmt_and_copy_errors(&s, &c);
         return Zval::Bool(false);
     }
@@ -4943,6 +5088,13 @@ fn mysqli_execute_query(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(true);
     }
     let v = stmt_get_result(vm, &s);
+    // libmysql leaves `stmt->server_status` at the pre-execute state; the
+    // connection's copy is fresh only once the result set was buffered, and
+    // mysqlnd copies that one into the statement after execute
+    if report_mode() & REPORT_INDEX != 0 {
+        let q = s.query.borrow().clone();
+        maybe_report_index(vm, &q, c.server_status());
+    }
     close_stmt_and_copy_errors(&s, &c);
     v
 }
