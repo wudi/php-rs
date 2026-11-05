@@ -88,6 +88,12 @@ Cross-cutting details:
   synced into `globals`.
 - By-ref call arguments are resolved at the call site at runtime (`arg_refs`/`arg_paths` on
   `Op`, like Zend's `FETCH_DIM_FUNC_ARG`), because the callee isn't known at compile time.
+- `jit.rs` compiles a pure scalar user function (int/bool parameters, locals, loops, and calls
+  to itself) to Cranelift code the first time it is called with longs; anything the subset
+  cannot represent deopts the whole call, which is sound because such a body has no effect
+  before it returns. A slot's int/bool tag is derived statically, and loops and calls poll the
+  interpreter's safepoint so signals and `max_execution_time` still land. A function that
+  keeps deopting stops being entered after `DEOPT_LIMIT` calls.
 - To add or correct behavior, add a focused `tests/cases/<area>/*.php` differential case. For
   php-src regressions, retain the extracted case under `tests/cases/php_src_lang/` and run the
   original `.phpt` against the local source tree as well.
