@@ -195,6 +195,9 @@ pub struct Conn {
     pub err: RefCell<ErrInfo>,
     /// statement ids are per connection (`stmt_id` in mysqlnd)
     pub stmt_seq: Cell<u64>,
+    /// the first result set of a `mysqli_multi_query()`, buffered so that
+    /// `mysqli_more_results()` already sees the later sets
+    pub pending_result: Cell<*mut ffi::MysqlRes>,
 }
 
 impl Conn {
@@ -219,6 +222,7 @@ impl Conn {
             async_pending: Cell::new(false),
             err: RefCell::new(ErrInfo::default()),
             stmt_seq: Cell::new(0),
+            pending_result: Cell::new(std::ptr::null_mut()),
         })
     }
 
@@ -364,8 +368,17 @@ impl Conn {
     }
 }
 
+/// Free the fully-buffered result `mysqli_multi_query()` left in the handle.
+fn discard_pending_result(c: &Conn) {
+    let res = c.pending_result.replace(std::ptr::null_mut());
+    if !res.is_null() {
+        unsafe { ffi::mysql_free_result(res) };
+    }
+}
+
 impl Drop for Conn {
     fn drop(&mut self) {
+        discard_pending_result(self);
         let h = self.handle.get();
         if !h.is_null() {
             unsafe { ffi::mysql_close(h) };
@@ -2162,11 +2175,18 @@ fn php_mysqli_init(vm: &mut Vm) -> Zval {
 /// `MYSQLI_STORE_RESULT` or `MYSQLI_USE_RESULT`.
 fn take_result(vm: &mut Vm, c: &Rc<Conn>, mode: i64, query: &[u8]) -> Zval {
     let h = c.h();
-    let res = unsafe {
-        if mode == USE_RESULT {
-            ffi::mysql_use_result(h)
-        } else {
-            ffi::mysql_store_result(h)
+    // `mysqli_multi_query()` already buffered the first set, so the handle
+    // may hold it here
+    let pending = c.pending_result.replace(std::ptr::null_mut());
+    let res = if !pending.is_null() {
+        pending
+    } else {
+        unsafe {
+            if mode == USE_RESULT {
+                ffi::mysql_use_result(h)
+            } else {
+                ffi::mysql_store_result(h)
+            }
         }
     };
     if res.is_null() {
@@ -2181,25 +2201,31 @@ fn take_result(vm: &mut Vm, c: &Rc<Conn>, mode: i64, query: &[u8]) -> Zval {
         let errno = unsafe { ffi::mysql_errno(c.h()) };
         if errno != 0 && errno < CR_ERROR_FIRST {
             c.fetch_err();
-            report_conn_error(vm, c);
-        } else {
+        }
+        // mysqlnd reports whatever `error_info` holds: `next_result()` may
+        // have recorded the server's error there before libmysql lost it
+        if c.err.borrow().code == 0 {
             c.clear_err();
+            return Zval::Bool(false);
+        }
+        if report_mode() & REPORT_ERROR != 0 {
+            let (code, state, msg) = c.err_tuple();
+            report_error(vm, &state, code as i64, &msg);
         }
         return Zval::Bool(false);
     }
     let r = Rc::new(ResState::new());
+    *r.fields.borrow_mut() = read_meta(res);
     r.res.set(res);
-    r.unbuffered.set(mode == USE_RESULT);
+    if mode == USE_RESULT {
+        r.unbuffered.set(true);
+    } else {
+        r.num_rows.set(unsafe { ffi::pdo_mysql_shim_num_rows(res) });
+    }
     r.result_type.set(mode);
     r.alive.set(true);
     *r.conn.borrow_mut() = Some(c.clone());
     *r.query.borrow_mut() = query.to_vec();
-    *r.fields.borrow_mut() = read_meta(res);
-    r.num_rows.set(if mode == USE_RESULT {
-        0
-    } else {
-        unsafe { ffi::pdo_mysql_shim_num_rows(res) }
-    });
     match new_result_obj(vm, r) {
         Some(o) => Zval::Obj(o),
         None => Zval::Bool(false),
@@ -2325,6 +2351,7 @@ fn mysqli_connect(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         // link count
         if c.status.get() > Status::Initialized {
             STATE.with(|s| s.borrow_mut().num_links -= 1);
+            discard_pending_result(&c);
             if !c.h().is_null() {
                 unsafe { ffi::mysql_close(c.h()) };
                 c.handle.set(std::ptr::null_mut());
@@ -2383,6 +2410,7 @@ fn mysqli_close(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let was_valid = c.status.get() >= Status::Valid;
+    discard_pending_result(&c);
     let h = c.h();
     if !h.is_null() {
         unsafe { ffi::mysql_close(h) };
@@ -2614,6 +2642,16 @@ fn mysqli_multi_query(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         disable_multi_query(&c);
         return Zval::Bool(false);
     }
+    // mysqlnd reads the first set at query time and its EOF carries
+    // SERVER_MORE_RESULTS_EXISTS; libmysql only learns it once the set is
+    // read, so buffer the first set here and let `store_result()` /
+    // `use_result()` hand it out.
+    if c.field_count() > 0 {
+        let res = unsafe { ffi::mysql_store_result(c.h()) };
+        if !res.is_null() {
+            c.pending_result.set(res);
+        }
+    }
     Zval::Bool(true)
 }
 
@@ -2630,6 +2668,8 @@ fn mysqli_next_result(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     c.clear_err();
+    // mysqlnd drops the current set when moving on; libmysql needs it read
+    discard_pending_result(&c);
     if unsafe { ffi::mysql_next_result(c.h()) } != 0 {
         report_conn_error(vm, &c);
         return Zval::Bool(false);
@@ -2664,7 +2704,12 @@ fn mysqli_use_result(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some((_o, c, _begin)) = conn_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
-    let res = unsafe { ffi::mysql_use_result(c.h()) };
+    let pending = c.pending_result.replace(std::ptr::null_mut());
+    let res = if pending.is_null() {
+        unsafe { ffi::mysql_use_result(c.h()) }
+    } else {
+        pending
+    };
     if res.is_null() {
         // mysqlnd reports false with an empty error info here too
         c.clear_err();
@@ -3104,7 +3149,10 @@ fn mysqli_kill(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     c.clear_err();
-    if unsafe { ffi::mysql_kill(c.h(), pid as c_ulong) } != 0 {
+    // mysqlnd skips the response when the pid is the connection's own, so the
+    // KILL's own "query was interrupted" error is never read (or reported)
+    let own = unsafe { ffi::mysql_thread_id(c.h()) } as i64 == pid;
+    if unsafe { ffi::mysql_kill(c.h(), pid as c_ulong) } != 0 && !own {
         report_conn_error(vm, &c);
         return Zval::Bool(false);
     }

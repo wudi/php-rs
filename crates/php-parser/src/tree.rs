@@ -712,22 +712,30 @@ fn name_from_tok(ctx: &Ctx, n: &PNode) -> Name {
 // comma lists (various left-recursive list rules; children = [list, ',', item])
 // ---------------------------------------------------------------------------
 
-fn comma_list_rec<T>(ctx: &Ctx, n: &PNode, out: &mut Vec<T>, f: impl Fn(&Ctx, &PNode) -> T + Copy) {
-    let c = children(n);
-    if c.len() == 3 {
-        comma_list_rec(ctx, &c[0], out, f);
-        out.push(f(ctx, &c[2]));
-    } else if c.len() == 1 {
+fn comma_list<T>(ctx: &Ctx, n: &PNode, f: impl Fn(&Ctx, &PNode) -> T + Copy) -> Vec<T> {
+    // the list is left-recursive, so collect the spine iteratively: a call
+    // with 65520 arguments would otherwise recurse that deep
+    let mut items: Vec<&PNode> = Vec::new();
+    let mut cur = n;
+    loop {
+        let c = children(cur);
+        if c.len() != 3 {
+            break;
+        }
+        items.push(&c[2]);
+        cur = &c[0];
+    }
+    let mut out = Vec::with_capacity(items.len() + 1);
+    let c = children(cur);
+    if c.len() == 1 {
         // base production `item` — the single child is the item itself
         out.push(f(ctx, &c[0]));
     } else {
-        out.push(f(ctx, n));
+        out.push(f(ctx, cur));
     }
-}
-
-fn comma_list<T>(ctx: &Ctx, n: &PNode, f: impl Fn(&Ctx, &PNode) -> T + Copy) -> Vec<T> {
-    let mut out = Vec::new();
-    comma_list_rec(ctx, n, &mut out, f);
+    for it in items.iter().rev() {
+        out.push(f(ctx, it));
+    }
     out
 }
 

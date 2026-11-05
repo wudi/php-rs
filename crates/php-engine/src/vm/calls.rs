@@ -7,7 +7,7 @@ use super::objects::MethodLookup;
 use super::{Call, Frame, Vm, fflags};
 use crate::array::{Key, ZArray};
 use crate::class::ClassEntry;
-use crate::compile::expr::{SEND_FROM_CALL, SEND_TEMP_WRITE, SEND_USER, SEND_VAL_EX};
+use crate::compile::expr::{SEND_ARGS, SEND_FROM_CALL, SEND_TEMP_WRITE, SEND_USER, SEND_VAL_EX};
 use crate::func::{Func, FuncBody, acc};
 use crate::object::ZObj;
 use crate::opcode::{Op, Opcode, Operand, fetch_class};
@@ -867,7 +867,7 @@ impl Vm {
     }
 
     pub(crate) fn op_send(&mut self, fi: usize, op: &Op) {
-        let argno = (op.ext & 0xff) as usize;
+        let argno = (op.ext & SEND_ARGS) as usize;
         let named: Option<ZStr> = match op.op2 {
             Operand::Const(i) => match self.lit(fi, i) {
                 Zval::Str(s) => Some(s),

@@ -15,15 +15,19 @@ use crate::zval::{ZStr, Zval};
 
 /// FetchR/IsSet ext flag: the variable-variable is looked up in globals
 pub const FETCH_GLOBAL: u32 = 1;
+// SEND_* `ext` holds the 1-based argument number in the low 24 bits (a
+// mysqli_stmt_bind_param() call can carry 65522 of them); flags sit above it.
 /// SendVarEx flag: the value comes from a function call. A value return is a
 /// TMP (`ZEND_SEND_VAL_EX`, Error); a by-ref return stays a reference.
-pub const SEND_FROM_CALL: u32 = 1 << 8;
+pub const SEND_FROM_CALL: u32 = 1 << 24;
 /// SendVal flag: runtime by-ref check (SEND_VAL_EX)
-pub const SEND_VAL_EX: u32 = 1 << 9;
+pub const SEND_VAL_EX: u32 = 1 << 25;
 /// SendVal flag: ZEND_SEND_USER, a by-ref parameter warns and wraps
-pub const SEND_USER: u32 = 1 << 10;
+pub const SEND_USER: u32 = 1 << 26;
 /// FUNC_ARG fetch whose dimension starts from a temporary expression.
-pub const SEND_TEMP_WRITE: u32 = 1 << 11;
+pub const SEND_TEMP_WRITE: u32 = 1 << 27;
+/// The argument number mask in a SEND_* `ext`.
+pub const SEND_ARGS: u32 = 0xff_ffff;
 /// BindLexical flags
 pub const BIND_REF: u32 = 1;
 pub const BIND_IMPLICIT: u32 = 2;
