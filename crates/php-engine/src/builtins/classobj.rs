@@ -1136,6 +1136,10 @@ fn method_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(true);
     }
     if let Zval::Obj(o) = arg(args, 0) {
+        // PDO's driver methods come from the object handler, not the class
+        if super::pdo::driver_method(vm, &o, m.as_slice()).is_some() {
+            return Zval::Bool(true);
+        }
         // SPL delegating iterators forward to the inner iterator
         if super::spl_iterators::forward(vm, &o, &m).is_some() {
             return Zval::Bool(true);

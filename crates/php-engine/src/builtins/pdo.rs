@@ -4226,6 +4226,83 @@ fn pgsql_get_pid(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     super::pdo_pgsql::get_pid(vm, args)
 }
 
+// ---- driver-specific methods (`pdo_hash_methods`) -----------------------------
+
+/// The legacy methods a driver adds to each *connection object* rather than to
+/// the `PDO` class, so `get_class_methods()` never lists them.
+fn driver_method_names(driver: &str) -> &'static [&'static [u8]] {
+    match driver {
+        "sqlite" => &[
+            b"sqlitecreatefunction",
+            b"sqlitecreateaggregate",
+            b"sqlitecreatecollation",
+        ],
+        "pgsql" => &[
+            b"pgsqlcopyfromarray",
+            b"pgsqlcopyfromfile",
+            b"pgsqlcopytoarray",
+            b"pgsqlcopytofile",
+            b"pgsqllobcreate",
+            b"pgsqllobopen",
+            b"pgsqllobunlink",
+            b"pgsqlgetnotify",
+            b"pgsqlgetpid",
+        ],
+        _ => &[],
+    }
+}
+
+thread_local! {
+    /// Those methods' arginfo, lifted from the PDO stub at class load because
+    /// php's copies are built-in functions created per handle.
+    static DRIVER_METHODS: RefCell<Vec<Rc<crate::func::Func>>> = RefCell::new(Vec::new());
+}
+
+/// Split the driver-specific methods out of the `PDO` class table (they are
+/// only reachable through `get_method` on a connected object).
+pub fn split_instance_methods(lc: &[u8], methods: &mut Vec<Rc<crate::func::Func>>) {
+    if lc != b"pdo" {
+        return;
+    }
+    let mut kept = Vec::with_capacity(methods.len());
+    let mut taken = Vec::new();
+    for m in methods.drain(..) {
+        let known = ["sqlite", "pgsql"].iter().any(|d| {
+            driver_method_names(d)
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(m.name.as_bytes()))
+        });
+        if known { taken.push(m) } else { kept.push(m) }
+    }
+    *methods = kept;
+    DRIVER_METHODS.with(|d| *d.borrow_mut() = taken);
+}
+
+/// `dbh_method_get`: the driver methods of this connection, if the object has
+/// one and the driver owns `name`.
+pub fn driver_method(vm: &mut Vm, o: &ZObj, name: &[u8]) -> Option<Rc<crate::func::Func>> {
+    let db = o.native::<DbObj, _>(|d| d.d.clone())?;
+    let driver = db.driver()?;
+    let lc = name.to_ascii_lowercase();
+    if !driver_method_names(driver.driver_name()).contains(&lc.as_slice()) {
+        return None;
+    }
+    // php builds these functions with `scope = pdo_dbh_ce`, which is what the
+    // deprecation message reads ("Method PDO::sqliteCreateFunction()"); the
+    // stub was compiled before the class was declared, so bind it here
+    let pdo = vm.find_class_noload(b"pdo");
+    DRIVER_METHODS.with(|m| {
+        let mut m = m.borrow_mut();
+        let f = m
+            .iter_mut()
+            .find(|f| f.name.as_bytes().eq_ignore_ascii_case(name))?;
+        if let Some(pdo) = pdo {
+            Rc::make_mut(f).scope = Some(pdo.id);
+        }
+        Some(f.clone())
+    })
+}
+
 // ---- class registration -------------------------------------------------------
 
 pub static PDO: BuiltinClass = BuiltinClass {

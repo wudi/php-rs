@@ -425,6 +425,8 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
         })
         .collect();
     d.methods = methods;
+    // methods that belong to each object rather than the class (PDO drivers)
+    super::pdo::split_instance_methods(lc, &mut d.methods);
     // gen_stub stores only `@genstubs-expose-comment-block` docblocks
     d.doc = d.doc.take().filter(|d| exposed_doc(d));
     for m in &mut d.methods {
@@ -463,11 +465,11 @@ fn is_reflection_class(ce: &crate::class::ClassEntry) -> bool {
 /// `zend_closure_get_method`: a closure object answers `__invoke` from its
 /// own function, which the class table does not contain.
 pub fn get_method_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<Rc<crate::func::Func>> {
-    let _ = vm;
     if o.ce().lcname.as_bytes() == b"closure" && name.as_bytes().eq_ignore_ascii_case(b"__invoke") {
         return super::reflection::closure_invoke_func(o);
     }
-    None
+    // PDO's driver-specific methods (`dbh_method_get`)
+    super::pdo::driver_method(vm, o, name.as_bytes())
 }
 
 pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Option<Zval> {
