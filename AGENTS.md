@@ -156,10 +156,8 @@ reports those as `stale`, not `failed`. Known cases:
   With a live server (OrbStack container `php-rs-mysql`, host port 53306)
   `MYSQL_TEST_PORT=53306` unlocks the rest of `ext/mysqli/tests`: `-j 8` is
   236 passed / 99 failed / 30 skipped / 126 stale, and a clean `-j 1` run is
-  393 / 68 / 26 / 4. The remaining failures are the 53 fake-server tests above,
-  the mysqlnd-only counters (`{client,connection}_stats`), the two PAM key-file
-  tests (mysqlnd reads the file with a PHP stream and then fails auth with 1045;
-  libmysql ignores the file and asks the server for the key),
+  395 / 66 / 26 / 4. The remaining failures are the 53 fake-server tests above,
+  the mysqlnd-only counters (`{client,connection}_stats`),
   `mysqli_connect_attr` (hardcoded libmysql attributes), six tests that print a
   server-assigned `thread_id` or an ephemeral port, and two timing tests:
   `mysqli_fetch_array_large` stops at a 128 MB packet or a time limit, and
@@ -177,6 +175,13 @@ reports those as `stale`, not `failed`. Known cases:
   `mysql_change_user` on the cached handle (a failure closes it and connects
   fresh), `mysqli.max_persistent` and `mysqli.rollback_on_cached_plink` are
   honoured, and `mysqli_get_links_stats()` / phpinfo report the live counters.
+  mysqlnd negotiates TLS only when the caller passes `CLIENT_SSL`, so `do_connect`
+  sets `MYSQL_OPT_SSL_MODE=DISABLED` otherwise (and
+  `MYSQL_OPT_GET_SERVER_PUBLIC_KEY=1`, which is what makes a caching_sha2_password
+  login work without TLS). `MYSQLI_SERVER_PUBLIC_KEY` /
+  `mysqlnd.sha256_server_public_key` is not passed to libmysql: mysqlnd reads
+  that file itself and fails auth with 1045 when it will not parse, which
+  `sha256_key_unusable()` reproduces.
   Without the server those suites are 21 / 53 / 416 / 1 and 5 / 0 / 164 / 0.
 - `Zend/tests/anon/004.phpt` — the output is `rand(1, 100)`; both sides match
   the test's `int(%d)`, but the two interpreters draw different numbers.

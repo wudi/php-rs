@@ -222,6 +222,8 @@ pub struct Conn {
     /// `mysqli_ssl_set()`'s CA file: mysqlnd loads it through a PHP stream at
     /// connect time and warns when that fails (ext/openssl/xp_ssl.c)
     pub ssl_ca: RefCell<Option<Vec<u8>>>,
+    /// `MYSQLI_SERVER_PUBLIC_KEY`: the file mysqlnd reads for SHA-256 auth
+    pub server_public_key: RefCell<Option<Vec<u8>>>,
     /// `mysql->persistent` / `mysql->hash_key`: this handle lives in the
     /// persistent pool rather than being closed with the PHP object
     persistent: Cell<bool>,
@@ -252,6 +254,7 @@ impl Conn {
             stmt_seq: Cell::new(0),
             pending_result: Cell::new(std::ptr::null_mut()),
             ssl_ca: RefCell::new(None),
+            server_public_key: RefCell::new(None),
             persistent: Cell::new(false),
             hash_key: RefCell::new(None),
         })
@@ -1992,6 +1995,93 @@ fn connect_failed(
     None
 }
 
+/// `MYSQLI_SERVER_PUBLIC_KEY`, falling back to `mysqlnd.sha256_server_public_key`
+/// (`mysqlnd_sha256_get_rsa_key`: an empty per-connection value defers to the INI).
+fn server_public_key(vm: &Vm, c: &Conn) -> Option<Vec<u8>> {
+    c.server_public_key
+        .borrow()
+        .clone()
+        .filter(|p| !p.is_empty())
+        .or_else(|| {
+            let ini = ini_bytes(vm, b"mysqlnd.sha256_server_public_key");
+            (!ini.is_empty()).then_some(ini)
+        })
+}
+
+/// One value from a statement run straight on the handle, `None` on any error.
+fn scalar_query(h: *mut ffi::Mysql, q: &[u8]) -> Option<Vec<u8>> {
+    let q = CString::new(q).ok()?;
+    unsafe {
+        if ffi::mysql_real_query(h, q.as_ptr(), q.as_bytes().len() as c_ulong) != 0 {
+            return None;
+        }
+        let res = ffi::mysql_store_result(h);
+        if res.is_null() {
+            return None;
+        }
+        let row = ffi::mysql_fetch_row(res);
+        let lens = ffi::mysql_fetch_lengths(res);
+        let mut out = None;
+        if !row.is_null() && !lens.is_null() && !(*row).is_null() {
+            out = Some(std::slice::from_raw_parts(*row as *const u8, *lens as usize).to_vec());
+        }
+        ffi::mysql_free_result(res);
+        out
+    }
+}
+
+/// The account's auth plugin: `SHOW CREATE USER CURRENT_USER()` needs no
+/// privilege for one's own account and names the plugin. `None` where the
+/// statement does not exist (MySQL 5.7) or fails.
+fn account_auth_plugin(h: *mut ffi::Mysql) -> Option<Vec<u8>> {
+    let stmt = scalar_query(h, b"SHOW CREATE USER CURRENT_USER()")?;
+    let start = stmt
+        .windows(b"IDENTIFIED WITH '".len())
+        .position(|w| w == b"IDENTIFIED WITH '")?
+        + b"IDENTIFIED WITH '".len();
+    let end = stmt[start..].iter().position(|&b| b == b'\'')? + start;
+    Some(stmt[start..end].to_vec())
+}
+
+/// `mysqlnd_sha256_get_rsa_key` reads the configured key with a PHP stream
+/// (`REPORT_ERRORS`), so a file that will not open warns; a key that will not
+/// parse leaves the auth data empty and the server answers 1045.
+fn sha256_key_unusable(vm: &mut Vm, path: &[u8]) -> bool {
+    let fname = vm.current_function_name();
+    let Some(mut s) = super::streams::open_read(vm, path, &fname, &None) else {
+        return true;
+    };
+    let mut pem = Vec::new();
+    loop {
+        match s.read_exact_up_to(8192, vm) {
+            Some(b) if b.is_empty() => break,
+            Some(b) => pem.extend_from_slice(&b),
+            None => break,
+        }
+    }
+    // `PEM_read_bio_PUBKEY`: the message emitted for an empty key is the same
+    openssl::pkey::PKey::<openssl::pkey::Public>::public_key_from_pem(&pem).is_err()
+}
+
+/// The server's `ER_ACCESS_DENIED_ERROR` for the empty auth data mysqlnd sends
+/// when the key cannot be loaded. `USER()` is the client's `user@host`, the
+/// same pair the server quotes.
+fn access_denied_no_password(h: *mut ffi::Mysql, user: &[u8]) -> Vec<u8> {
+    let host = scalar_query(h, b"SELECT USER()")
+        .and_then(|v| {
+            v.iter()
+                .rposition(|&b| b == b'@')
+                .map(|i| v[i + 1..].to_vec())
+        })
+        .unwrap_or_default();
+    let mut m = b"Access denied for user '".to_vec();
+    m.extend_from_slice(user);
+    m.extend_from_slice(b"'@'");
+    m.extend_from_slice(&host);
+    m.extend_from_slice(b"' (using password: NO)");
+    m
+}
+
 /// `mysqli_change_user_silent`: COM_CHANGE_USER on a pooled handle with the
 /// new credentials, reporting nothing. A handle that never connected fails
 /// here instead of crashing, as in mysqlnd.
@@ -2305,6 +2395,29 @@ fn do_connect(
         )
     };
 
+    // mysqlnd negotiates TLS only when the caller passes CLIENT_SSL; libmysql's
+    // default SSL_MODE_PREFERRED would otherwise encrypt every connection
+    if flags & ffi::CLIENT_SSL == 0 {
+        let mode: c_uint = ffi::SSL_MODE_DISABLED;
+        unsafe {
+            ffi::mysql_options(
+                h,
+                ffi::MYSQL_OPT_SSL_MODE,
+                &mode as *const c_uint as *const c_void,
+            )
+        };
+        // without TLS, mysqlnd asks the server for the RSA key of a
+        // caching_sha2_password account (`mysqlnd_sha256_get_rsa_key`);
+        // libmysql only does that when this option is on
+        let on = true;
+        unsafe {
+            ffi::mysql_options(
+                h,
+                ffi::MYSQL_OPT_GET_SERVER_PUBLIC_KEY,
+                &on as *const bool as *const c_void,
+            )
+        };
+    }
     // mysqlnd loads the CA file through a PHP stream while setting up TLS; an
     // unreadable one is a warning plus CR_CONNECTION_ERROR
     if flags & ffi::CLIENT_SSL != 0 {
@@ -2372,6 +2485,24 @@ fn do_connect(
         let code = (unsafe { ffi::mysql_errno(h) }) as i64;
         let msg = cstr_bytes(unsafe { ffi::mysql_error(h) });
         return connect_failed(vm, c, h, code, msg, is_real_connect);
+    }
+    // mysqlnd's SHA-256 auth loads a configured key file while authenticating,
+    // without asking the server for one; libmysql always falls back to the
+    // server's key, so the failure mysqlnd reports is reproduced here.
+    if flags & ffi::CLIENT_SSL == 0
+        && !passwd.is_empty()
+        && let Some(key) = server_public_key(vm, c)
+        && account_auth_plugin(h).as_deref() == Some(b"sha256_password")
+        && sha256_key_unusable(vm, &key)
+    {
+        let msg = access_denied_no_password(h, &user);
+        // a failed `real_connect` keeps an initialized handle, as in mysqlnd
+        if is_real_connect {
+            unsafe { ffi::mysql_close(h) };
+            c.handle.set(std::ptr::null_mut());
+            c.status.set(Status::Initialized);
+        }
+        return connect_failed(vm, c, h, 1045, msg, is_real_connect);
     }
     c.handle.set(h);
     c.status.set(Status::Valid);
@@ -3568,6 +3699,13 @@ fn mysqli_options(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                     *c.charset.borrow_mut() = s.clone();
                     *c.charset_option.borrow_mut() = Some(s.clone());
                 }
+                // `MYSQLI_SERVER_PUBLIC_KEY` (35) is only read by mysqlnd's
+                // SHA-256 auth; libmysql would print its own "Failed to locate
+                // server public key" warning and fall back to the server's key
+                35 => {
+                    *c.server_public_key.borrow_mut() = Some(s.clone());
+                    return Zval::Bool(true);
+                }
                 _ => {}
             }
             // the handle may not exist yet (`mysqli_init()` then options)
@@ -3576,14 +3714,7 @@ fn mysqli_options(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 return Zval::Bool(true);
             }
             let cs = cstring(&s);
-            // mysqlnd numbers this option 35; libmysql's MYSQL_SERVER_PUBLIC_KEY
-            // is 29 (its 35 is MYSQL_OPT_SSL_MODE — a certificate check)
-            let lib_opt = if opt == 35 {
-                ffi::MYSQL_SERVER_PUBLIC_KEY
-            } else {
-                opt as c_int
-            };
-            let rc = unsafe { ffi::mysql_options(h, lib_opt, cs.as_ptr() as *const c_void) };
+            let rc = unsafe { ffi::mysql_options(h, opt as c_int, cs.as_ptr() as *const c_void) };
             if rc != 0 {
                 report_conn_error(vm, &c);
             }
