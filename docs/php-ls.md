@@ -122,15 +122,20 @@ problem:
 - `undefinedVariable` is skipped for a whole file that uses `include`,
   `require`, `eval`, `extract()` or variable variables. Guarded reads
   (`isset`, `empty`, `??`, `??=`, `@`, `unset`), superglobals, by-ref output
-  parameters and captured variables are never reported.
+  parameters and captured variables are never reported. `global $x` and
+  `use ($x)` define the name from their statement onward, while `.=` and
+  `++` read the old value before writing, so they warn on an undefined name.
 - `typeErrors` parses parameter types at the declaration site, so `self`,
   `static`, `parent`, `\Global` and `namespace\` names resolve correctly. It
   understands scalar, class, union, intersection, nullable and DNF types
-  (`(A&B)|null`), accepts `int` for `float` and `mixed` for anything, and
-  accepts `object`/`callable` where a class could satisfy them. Functions,
-  constructors, instance methods and static methods are all checked. Named
-  arguments bind to their declared parameter and report its real position;
-  overlapping positional/named arguments are skipped.
+  (`(A&B)|null`), and accepts `mixed` for anything and `object`/`callable`
+  where a class could satisfy them. Scalar conversions follow PHP's coercive
+  mode by default, including numeric string literals; a call site in a file
+  with `declare(strict_types=1)` instead requires an exact match (only `int`
+  widens to `float`). Functions, constructors, instance methods and static
+  methods are all checked. Named arguments bind to their declared parameter
+  and report its real position; overlapping positional/named arguments are
+  skipped.
 - Types and receiver classes are flow-sensitive within a function: a use sees
   the last assignment written before it, so a later assignment never rescues an
   earlier read and `$a = new A; $a = new B; $a->onlyOnB();` is checked against
@@ -256,9 +261,18 @@ libraries. The wider repository gates (`REF_PHP=/opt/homebrew/bin/php tests/run.
 - Name resolution is per file and does not consult Composer's autoloader.
   A project class is found if it is inside an indexed root or is a builtin.
 - Type inference is best effort: literals, `new`, casts, concatenation,
-  arithmetic, `??`, ternaries, typed parameters, catch types, `static`
-  initializers and docblock `@var`/`@param` are tracked; arbitrary function
-  return types and generics are not. Unknown types produce no completion,
+  arithmetic (following the operand types), `??`, ternaries, typed
+  parameters, catch types and `static` initializers are tracked, as are
+  declared return types of same-file and builtin functions and methods, and
+  declared property types. Method returns follow inherited declarations, chained
+  calls, and `static` resolved against the receiver; property reads follow
+  inherited, static and promoted properties, with `self` bound to the declaring
+  class. `void`/`never` returns are not values. `match` arms and the declared
+  return types of closures/arrow functions called through variables are
+  tracked, including a later reassignment. Same-file docblock `@return`,
+  `@param` on untyped parameters and a `/** @var T */` immediately before an
+  assignment refine these types. Cross-file function returns, generics and
+  array element types are not inferred. Unknown types produce no completion,
   navigation or diagnostic.
 - A file that does not parse keeps token-level features (completion,
   folding, semantic tokens) but loses declarations, heritage and docblock

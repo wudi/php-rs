@@ -118,21 +118,32 @@ Settings arrive through `initializationOptions` or
   per file and query time; Composer's autoloader is not consulted.
 - Type inference is best effort and per file. A variable's type at a use is
   the nearest assignment written before it (literals, `new`, casts, `.`,
-  arithmetic, `??`, typed parameters, catch types and `static` initializers
-  are tracked), so a later assignment never rescues an earlier use. Unknown
-  types simply produce no completion or navigation.
+  operand-aware arithmetic, `??`, typed parameters, catch types, `static`
+  initializers, return types of same-file and builtin functions and methods
+  (including inherited methods and `self`/`static`), and declared property types
+  (including inherited and promoted properties), `match` expressions and the
+  declared return types of closures/arrow functions called through variables
+  are tracked), so a later assignment never rescues an earlier use. Same-file
+  docblock `@return`, `@param` on untyped parameters and a `/** @var T */`
+  immediately before an assignment refine these types; `@return void`/`never`
+  is not a value. Cross-file return types, generics and array element types
+  are not inferred; unknown types simply produce no completion or navigation.
   `diagnostics.typeErrors` checks function, constructor, method and static
   method arguments against declared scalar, class, union, intersection and
   nullable parameter types, resolving `self`/`static`/`parent` and
-  `\Global`/`namespace\` names at the declaration site. It accepts `int` for
-  `float` and `mixed`, `object` and `callable` where they could match, and
-  stays quiet whenever either side is unknown.
+  `\Global`/`namespace\` names at the declaration site. It follows PHP's
+  coercive scalar conversions by default (including numeric string literals)
+  and the exact rules of a call site's `declare(strict_types=1)`, where only
+  `int` widens to `float`. `mixed`, `object` and `callable` are accepted where
+  they could match, and an unknown side always stays quiet.
 - `diagnostics.undefinedVariable` skips a whole file that uses `include`/
   `require`, `eval`, `extract()` or variable variables, because those can
   define locals the analysis cannot see. Within a checked file a read is
   reported only when no write precedes it in source order; reads under
   `isset`/`empty`/`??`/`??=`/`@`/`unset`, superglobals, by-ref output
-  parameters and captured variables are not reported.
+  parameters and captured variables are not reported. `global $x` and
+  `use ($x)` define the name from their statement onward; compound
+  assignments (`.=`, `++`) read the old value before writing.
 - `diagnostics.undefinedProperty` is skipped for `stdClass` and its
   subclasses, for classes marked `#[AllowDynamicProperties]`, and for classes
   with `__get` or `__set`. Reads through a variable whose class cannot be

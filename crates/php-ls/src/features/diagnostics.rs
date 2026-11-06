@@ -389,7 +389,13 @@ pub fn diagnostics(server: &Server, path: &Path) -> Vec<Diagnostic> {
                 // autoloader; staying quiet keeps the check usable.
                 if expected == TypeRef::Unknown
                     || arg.ty == TypeRef::Unknown
-                    || compatible(server, &expected, &arg.ty)
+                    || compatible(
+                        server,
+                        &expected,
+                        &arg.ty,
+                        !analysis.strict_types,
+                        arg.numeric_string,
+                    )
                 {
                     continue;
                 }
@@ -683,23 +689,41 @@ fn known_class(server: &Server, class: &str) -> bool {
     !server.index.class_decls(class).is_empty() || builtins::class(class).is_some()
 }
 
-/// Whether a value of type `given` satisfies `expected`, following PHP's
-/// declaration rules: `int` widens to `float`, `mixed` accepts everything,
-/// and an `object` may be any class.
-fn compatible(server: &Server, expected: &TypeRef, given: &TypeRef) -> bool {
+/// Whether a value of type `given` satisfies `expected`. `coercive` is the
+/// call site's `declare(strict_types=1)` state; a numeric string literal is
+/// accepted where PHP would convert it to a number.
+fn compatible(
+    server: &Server,
+    expected: &TypeRef,
+    given: &TypeRef,
+    coercive: bool,
+    numeric_string: bool,
+) -> bool {
     if let TypeRef::Union(parts) = given {
-        return parts.iter().all(|part| compatible(server, expected, part));
+        return parts
+            .iter()
+            .all(|part| compatible(server, expected, part, coercive, numeric_string));
     }
     match expected {
         TypeRef::Unknown => true,
-        TypeRef::Union(parts) => parts.iter().any(|part| compatible(server, part, given)),
-        TypeRef::Intersection(parts) => parts.iter().all(|part| compatible(server, part, given)),
-        TypeRef::Scalar(name) => compatible_scalar(server, name, given),
+        TypeRef::Union(parts) => parts
+            .iter()
+            .any(|part| compatible(server, part, given, coercive, numeric_string)),
+        TypeRef::Intersection(parts) => parts
+            .iter()
+            .all(|part| compatible(server, part, given, coercive, numeric_string)),
+        TypeRef::Scalar(name) => compatible_scalar(server, name, given, coercive, numeric_string),
         TypeRef::Class(class) => compatible_class(server, class, given),
     }
 }
 
-fn compatible_scalar(server: &Server, expected: &str, given: &TypeRef) -> bool {
+fn compatible_scalar(
+    server: &Server,
+    expected: &str,
+    given: &TypeRef,
+    coercive: bool,
+    numeric_string: bool,
+) -> bool {
     let TypeRef::Scalar(given_name) = given else {
         return match (expected, given) {
             ("iterable", TypeRef::Class(class)) => is_a(server, class, "Traversable"),
@@ -711,10 +735,7 @@ fn compatible_scalar(server: &Server, expected: &str, given: &TypeRef) -> bool {
             (_, _) => true,
         };
     };
-    // The checker is conservative: it accepts only an `int` widening to
-    // `float` and exact scalar matches. PHP's coercive mode also converts
-    // scalars of other families, so a stricter report here would be noise.
-    match expected {
+    let exact = match expected {
         "mixed" | "void" | "never" | "callable" => true,
         "int" => *given_name == "int",
         "float" => matches!(*given_name, "int" | "float"),
@@ -727,6 +748,25 @@ fn compatible_scalar(server: &Server, expected: &str, given: &TypeRef) -> bool {
         "object" => *given_name == "object",
         "null" => *given_name == "null",
         _ => *given_name == expected,
+    };
+    if exact || !coercive {
+        return exact;
+    }
+    // Coercive PHP converts between the scalar families. `null`, arrays and
+    // objects never convert; a non-numeric string only reaches string/bool.
+    let numeric = matches!(*given_name, "int" | "float" | "bool" | "true" | "false")
+        || (*given_name == "string" && numeric_string);
+    match expected {
+        "int" | "float" => numeric,
+        "string" => matches!(
+            *given_name,
+            "int" | "float" | "bool" | "true" | "false" | "string"
+        ),
+        "bool" => matches!(
+            *given_name,
+            "int" | "float" | "bool" | "true" | "false" | "string"
+        ),
+        _ => false,
     }
 }
 
@@ -894,6 +934,48 @@ mod tests {
     }
 
     #[test]
+    fn compound_assignments_read_before_they_write() {
+        let source = "<?php\nfunction f() {\n    $a = 1;\n    $a .= 'x';\n    $a++;\n    $b .= 'x';\n    ++$c;\n    $d ??= 1;\n}\n";
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.undefined_variable = true;
+        let path = PathBuf::from("/virtual/compound_assign.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+
+        let items = diagnostics(&server, &path);
+        let messages: Vec<&str> = items.iter().map(|item| item.message.as_str()).collect();
+        assert_eq!(messages, ["Undefined variable $b", "Undefined variable $c"]);
+    }
+
+    #[test]
+    fn closure_captures_define_their_locals() {
+        let source = "<?php\nfunction f() {\n    $x = 1;\n    $g = function () use ($x, &$y) {\n        echo $x, $y;\n        $x = 2;\n        echo $free;\n    };\n}\n";
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.undefined_variable = true;
+        let path = PathBuf::from("/virtual/captures.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+
+        let items = diagnostics(&server, &path);
+        let messages: Vec<&str> = items.iter().map(|item| item.message.as_str()).collect();
+        assert_eq!(messages, ["Undefined variable $free"]);
+    }
+
+    #[test]
+    fn global_declarations_define_their_names() {
+        let source = "<?php\nfunction f() {\n    global $g;\n    echo $g;\n    echo $missing;\n}\n";
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.undefined_variable = true;
+        let path = PathBuf::from("/virtual/globals.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+
+        let items = diagnostics(&server, &path);
+        let messages: Vec<&str> = items.iter().map(|item| item.message.as_str()).collect();
+        assert_eq!(messages, ["Undefined variable $missing"]);
+    }
+
+    #[test]
     fn variable_diagnostics_skip_guarded_reads_and_output_params() {
         let source = "<?php\nfunction f($s) {\n    if (isset($opt)) {}\n    if (empty($also)) {}\n    unset($gone);\n    $x = $coalesce ?? 1;\n    $arr['k'] = 1;\n    preg_match('/x/', $s, $m);\n    echo $m[0];\n}\n";
         let (connection, _client) = Connection::memory();
@@ -1002,8 +1084,119 @@ mod tests {
     }
 
     #[test]
+    fn match_and_callable_returns_drive_argument_checks() {
+        let source = "<?php\ndeclare(strict_types=1);\nfunction takesString(string $x): void {}\nfunction takesInt(int $x): void {}\n$f = function (): int { return 1; };\ntakesString($f());\n$g = fn (): string => 'x';\ntakesInt($g());\n/** @return float */\n$h = function () { return 1.5; };\ntakesInt($h());\ntakesString((function (): int { return 1; })());\n$m = match (true) { default => 42 };\ntakesString($m);\n$later = fn (): string => 'a';\ntakesInt($later());\n$later = fn (): int => 1;\ntakesString($later());\n";
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.type_errors = true;
+        let path = PathBuf::from("/virtual/callable_returns.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+
+        let items = diagnostics(&server, &path);
+        let messages: Vec<&str> = items.iter().map(|item| item.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            [
+                "Argument #1 ($x) must be of type string, int given",
+                "Argument #1 ($x) must be of type int, string given",
+                "Argument #1 ($x) must be of type int, float given",
+                "Argument #1 ($x) must be of type string, int given",
+                "Argument #1 ($x) must be of type string, int given",
+                "Argument #1 ($x) must be of type int, string given",
+                "Argument #1 ($x) must be of type string, int given",
+            ]
+        );
+    }
+
+    #[test]
+    fn docblock_types_refine_returns_parameters_and_local_assignments() {
+        let source = "<?php\nclass Base { public function base(): void {} }\nclass Other { public function other(): void {} }\nfunction takesBase(Base $x): void {}\n/** @return Base */\nfunction makeBase() { return new Base(); }\n/** @param Other $o */\nfunction useOther($o): void { takesBase($o); $o->base(); }\nfunction f(): void {\n    $a = makeBase();\n    $a->other();\n    /** @var Other $b */\n    $b = makeBase();\n    $b->base();\n    takesBase($b);\n    $stale = $b;\n    $stale->base();\n}\n";
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.type_errors = true;
+        server.config.diagnostics.undefined_member = true;
+        let path = PathBuf::from("/virtual/docblock_types.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+
+        let items = diagnostics(&server, &path);
+        let messages: Vec<&str> = items.iter().map(|item| item.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            [
+                "Undefined method Other::base",
+                "Undefined method Base::other",
+                "Undefined method Other::base",
+                "Undefined method Other::base",
+                "Argument #1 ($x) must be of type Base, Other given",
+                "Argument #1 ($x) must be of type Base, Other given",
+            ]
+        );
+    }
+
+    #[test]
+    fn coercive_and_strict_types_follow_the_call_site() {
+        let sources = [
+            (
+                "<?php\nfunction i(int $x): void {}\nfunction s(string $x): void {}\nfunction b(bool $x): void {}\ni('5');\ni('abc');\ni(1.5);\ni(true);\ni(null);\ni([1]);\ns(5);\ns(1.5);\ns(true);\ns(null);\nb(5);\nb('abc');\nb(null);\n",
+                vec![
+                    "Argument #1 ($x) must be of type int, string given",
+                    "Argument #1 ($x) must be of type int, null given",
+                    "Argument #1 ($x) must be of type int, array given",
+                    "Argument #1 ($x) must be of type string, null given",
+                    "Argument #1 ($x) must be of type bool, null given",
+                ],
+            ),
+            (
+                "<?php\ndeclare(strict_types=1);\nfunction i(int $x): void {}\nfunction s(string $x): void {}\nfunction f(float $x): void {}\ni('5');\ni(1.5);\ni(true);\ns(5);\ns(1.5);\nf(1);\n",
+                vec![
+                    "Argument #1 ($x) must be of type int, string given",
+                    "Argument #1 ($x) must be of type int, float given",
+                    "Argument #1 ($x) must be of type int, true given",
+                    "Argument #1 ($x) must be of type string, int given",
+                    "Argument #1 ($x) must be of type string, float given",
+                ],
+            ),
+        ];
+        for (source, expected) in sources {
+            let (connection, _client) = Connection::memory();
+            let mut server = Server::new(connection, Config::default());
+            server.config.diagnostics.type_errors = true;
+            let path = PathBuf::from("/virtual/coercion.php");
+            server.open_document(path.clone(), 1, source.to_owned());
+
+            let items = diagnostics(&server, &path);
+            let messages: Vec<&str> = items.iter().map(|item| item.message.as_str()).collect();
+            assert_eq!(messages, expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn numeric_string_literals_follow_php_conversion_rules() {
+        let source = "<?php\nfunction i(int $x): void {}\nfunction f(float $x): void {}\ni('5');\nf(' 5.5 ');\ni('+5');\nf('1e2');\ni('0x1A');\nf('1_000');\ni('INF');\nf('NaN');\ni('');\nf('5abc');\n";
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.type_errors = true;
+        let path = PathBuf::from("/virtual/numeric_strings.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+
+        let items = diagnostics(&server, &path);
+        let messages: Vec<&str> = items.iter().map(|item| item.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            [
+                "Argument #1 ($x) must be of type int, string given",
+                "Argument #1 ($x) must be of type float, string given",
+                "Argument #1 ($x) must be of type int, string given",
+                "Argument #1 ($x) must be of type float, string given",
+                "Argument #1 ($x) must be of type int, string given",
+                "Argument #1 ($x) must be of type float, string given",
+            ]
+        );
+    }
+
+    #[test]
     fn named_arguments_bind_by_name_with_real_positions() {
-        let source = "<?php\nfunction f(int $a, string $b): void {}\nf(a: 'x', b: 1);\nf(1, b: 'ok');\nf(1, a: 1);\n";
+        let source = "<?php\ndeclare(strict_types=1);\nfunction f(int $a, string $b): void {}\nf(a: 'x', b: 1);\nf(1, b: 'ok');\nf(1, a: 1);\n";
         let (connection, _client) = Connection::memory();
         let mut server = Server::new(connection, Config::default());
         server.config.diagnostics.type_errors = true;
@@ -1022,10 +1215,135 @@ mod tests {
     }
 
     #[test]
+    fn builtin_return_types_drive_argument_checks() {
+        let source = "<?php\ndeclare(strict_types=1);\nnamespace App;\nfunction i(int $x): void {}\nfunction s(string $x): void {}\nfunction run() {\n    $a = \\strlen('x');\n    i($a);\n    s($a);\n    $b = \\strtoupper('x');\n    s($b);\n    i($b);\n    $c = \\var_dump(1);\n    i($c);\n}\n";
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.type_errors = true;
+        let path = PathBuf::from("/virtual/builtin_returns.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+
+        let items = diagnostics(&server, &path);
+        let messages: Vec<&str> = items.iter().map(|item| item.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            [
+                "Argument #1 ($x) must be of type string, int given",
+                "Argument #1 ($x) must be of type int, string given",
+            ]
+        );
+    }
+
+    #[test]
+    fn same_file_return_types_drive_receiver_and_argument_checks() {
+        let source = "<?php\nnamespace App;\nclass Base { public function base(): void {} }\nclass Other {}\nfunction makeBase(): Base { return new Base(); }\nfunction makeOther(): Other { return new Other(); }\nfunction takes(Base $x): void {}\nfunction run() {\n    $a = makeBase();\n    takes($a);\n    $a->base();\n    $a->other();\n    $b = makeOther();\n    takes($b);\n}\n";
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.type_errors = true;
+        server.config.diagnostics.undefined_member = true;
+        let path = PathBuf::from("/virtual/return_types.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+
+        let items = diagnostics(&server, &path);
+        let messages: Vec<&str> = items.iter().map(|item| item.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            [
+                "Undefined method App\\Base::other",
+                "Argument #1 ($x) must be of type App\\Base, App\\Other given",
+            ]
+        );
+    }
+
+    #[test]
+    fn method_return_types_drive_receiver_and_argument_checks() {
+        let source = "<?php\ndeclare(strict_types=1);\nclass Factory {\n    public function makeInt(): int { return 1; }\n    public static function makeString(): string { return 'x'; }\n    public function makeSelf(): Factory { return $this; }\n}\nclass Base { public function number(): int { return 1; } public function selfType(): self { return $this; } }\nclass Child extends Base {}\nfunction takesInt(int $x): void {}\nfunction takesString(string $x): void {}\nfunction f(Factory $factory, Child $child): void {\n    $a = $factory->makeInt();\n    takesString($a);\n    $b = Factory::makeString();\n    takesInt($b);\n    $c = $factory->makeSelf();\n    $c->makeInt();\n    $c->missing();\n    $d = (new Factory())->makeInt();\n    takesString($d);\n    $e = $child->number();\n    takesString($e);\n    takesString($child->selfType());\n}\n";
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.type_errors = true;
+        server.config.diagnostics.undefined_member = true;
+        let path = PathBuf::from("/virtual/method_returns.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+
+        let items = diagnostics(&server, &path);
+        let messages: Vec<&str> = items.iter().map(|item| item.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            [
+                "Undefined method Factory::missing",
+                "Argument #1 ($x) must be of type string, int given",
+                "Argument #1 ($x) must be of type int, string given",
+                "Argument #1 ($x) must be of type string, int given",
+                "Argument #1 ($x) must be of type string, int given",
+                "Argument #1 ($x) must be of type string, Child given",
+            ]
+        );
+    }
+
+    #[test]
+    fn typed_property_reads_drive_argument_checks() {
+        let source = "<?php\ndeclare(strict_types=1);\nclass Base { public int $baseInt; public self $same; public static string $tag; }\nclass Child extends Base { public string $childStr; }\nfunction takesInt(int $x): void {}\nfunction takesString(string $x): void {}\nfunction takesBase(Base $x): void {}\nfunction takesChild(Child $x): void {}\nfunction f(Child $c): void {\n    takesInt($c->baseInt);\n    takesString($c->childStr);\n    takesInt($c->childStr);\n    $n = $c->baseInt;\n    takesString($n);\n    takesBase($c->same);\n    takesChild($c->same);\n    takesString(Base::$tag);\n    takesInt(Base::$tag);\n}\n";
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.type_errors = true;
+        let path = PathBuf::from("/virtual/property_types.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+
+        let items = diagnostics(&server, &path);
+        let messages: Vec<&str> = items.iter().map(|item| item.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            [
+                "Argument #1 ($x) must be of type int, string given",
+                "Argument #1 ($x) must be of type string, int given",
+                "Argument #1 ($x) must be of type Child, Base given",
+                "Argument #1 ($x) must be of type int, string given",
+            ]
+        );
+    }
+
+    #[test]
+    fn builtin_method_return_types_drive_argument_checks() {
+        let source = "<?php\nfunction takesString(string $x): void {}\nfunction takesInt(int $x): void {}\nfunction f(DateTime $d): void {\n    $a = $d->format('Y');\n    takesString($a);\n    takesInt($a);\n    $b = $d->modify('+1 day');\n    takesString($b);\n}\n";
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.type_errors = true;
+        let path = PathBuf::from("/virtual/builtin_method_returns.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+
+        let items = diagnostics(&server, &path);
+        let messages: Vec<&str> = items.iter().map(|item| item.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            [
+                "Argument #1 ($x) must be of type int, string given",
+                "Argument #1 ($x) must be of type string, DateTime given",
+            ]
+        );
+    }
+
+    #[test]
+    fn arithmetic_results_follow_their_operand_types() {
+        let source = "<?php\ndeclare(strict_types=1);\nfunction i(int $x): void {}\nfunction f(float $x): void {}\nfunction run() {\n    $a = 1 + 2;\n    i($a);\n    $b = 1 / 2;\n    f($b);\n    $c = 2 ** 3;\n    i($c);\n    $d = -1;\n    i($d);\n    $e = 1.5 + 1;\n    f($e);\n    i(1.5);\n}\n";
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.type_errors = true;
+        let path = PathBuf::from("/virtual/arithmetic.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+
+        let items = diagnostics(&server, &path);
+        let messages: Vec<&str> = items.iter().map(|item| item.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            ["Argument #1 ($x) must be of type int, float given"]
+        );
+    }
+
+    #[test]
     fn reports_scalar_union_nullable_and_intersection_mismatches() {
         let sources = [
             (
-                "<?php\nclass Base {}\nfunction f(int|string $a) {}\nfunction g(?Base $b) {}\nfunction run() {\n    f(1);\n    f('x');\n    f(true);\n    g(new Base);\n    g(null);\n    g('x');\n}\n",
+                "<?php\ndeclare(strict_types=1);\nclass Base {}\nfunction f(int|string $a) {}\nfunction g(?Base $b) {}\nfunction run() {\n    f(1);\n    f('x');\n    f(true);\n    g(new Base);\n    g(null);\n    g('x');\n}\n",
                 vec![
                     "Argument #1 ($a) must be of type int|string, true given",
                     "Argument #1 ($b) must be of type ?Base, string given",
@@ -1068,7 +1386,7 @@ mod tests {
 
     #[test]
     fn reports_method_constructor_and_builtin_argument_mismatches() {
-        let source = "<?php\nclass Service {\n    public function __construct(string $name) {}\n    public function run(int $n) {}\n}\n$s = new Service('ok');\n$s->run('x');\nnew Service(5);\n$d = new DateTime();\n$d->format(123);\n";
+        let source = "<?php\ndeclare(strict_types=1);\nclass Service {\n    public function __construct(string $name) {}\n    public function run(int $n) {}\n}\n$s = new Service('ok');\n$s->run('x');\nnew Service(5);\n$d = new DateTime();\n$d->format(123);\n";
         let (connection, _client) = Connection::memory();
         let mut server = Server::new(connection, Config::default());
         server.config.diagnostics.type_errors = true;

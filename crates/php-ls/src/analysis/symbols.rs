@@ -1,7 +1,4 @@
-//! Walks the AST and collects declarations and references.
-//!
-//! Local variable bindings and inferred types are deliberately not part of
-//! this pass: this data is also all that is retained for closed files.
+//! Walks the AST and collects declarations, references and local value types.
 
 use php_ast::{
     Arg, ArrayItem, Attribute, BinOp, ClassDecl, ClassKind, Closure, EncapsPart, Expr, ExprKind,
@@ -10,8 +7,10 @@ use php_ast::{
 };
 use php_lexer::{Token, TokenKind};
 
+use super::builtins;
+use super::docblock;
 use super::resolve::{NsContext, binding_scope, is_builtin_type, name_text};
-use super::types::{TypeRef, type_ref_from_ast};
+use super::types::{self, TypeRef, type_ref_from_ast};
 use super::{
     CallArg, CallSite, CallTarget, Decl, DeclKind, Heritage, HeritageKind, MemberKind, MemberRef,
     NameRef, ParamInfo, Receiver, RefKind, Scope, ScopeKind, ValueAssign, VarOccurrence,
@@ -28,6 +27,8 @@ pub struct Symbols {
     pub scopes: Vec<Scope>,
     pub vars: Vec<VarOccurrence>,
     pub dynamic_classes: Vec<String>,
+    pub strict_types: bool,
+    pub callable_returns: Vec<ValueAssign>,
 }
 
 pub fn build(src: &str, program: &[Stmt], tokens: &[Token]) -> Symbols {
@@ -52,6 +53,8 @@ pub fn build(src: &str, program: &[Stmt], tokens: &[Token]) -> Symbols {
         }],
         vars: Vec::new(),
         dynamic_classes: Vec::new(),
+        strict_types: false,
+        callable_returns: Vec::new(),
         scope: 0,
         guard: 0,
         class: None,
@@ -69,6 +72,8 @@ pub fn build(src: &str, program: &[Stmt], tokens: &[Token]) -> Symbols {
         scopes: walker.scopes,
         vars: walker.vars,
         dynamic_classes: walker.dynamic_classes,
+        strict_types: walker.strict_types,
+        callable_returns: walker.callable_returns,
     }
 }
 
@@ -87,6 +92,8 @@ struct Walker<'a> {
     scopes: Vec<Scope>,
     vars: Vec<VarOccurrence>,
     dynamic_classes: Vec<String>,
+    strict_types: bool,
+    callable_returns: Vec<ValueAssign>,
     scope: usize,
     /// non-zero while visiting a construct that tolerates undefined variables
     guard: u32,
@@ -147,6 +154,67 @@ impl Walker<'_> {
             scope: self.scope,
             at,
         });
+    }
+
+    /// An untyped parameter's `@param` type from the enclosing declaration.
+    fn doc_param_type(&self, name: &str) -> Option<TypeRef> {
+        let decl = self.decls.get(self.function?)?;
+        let doc = decl.doc.as_deref()?;
+        let param = docblock::parse(doc)
+            .params
+            .into_iter()
+            .find(|param| param.name == name)?;
+        self.doc_type(&param.type_text, self.contexts.get(decl.ctx as usize)?)
+    }
+
+    /// A docblock type parsed in the namespace where it was written.
+    /// Unresolvable text gives `None`, so the inferred type is kept instead.
+    fn doc_type(&self, text: &str, ctx: &NsContext) -> Option<TypeRef> {
+        // A void/never return is not a value, so it must not become an
+        // argument type (the same rule as a declared return type).
+        if matches!(text.trim().to_ascii_lowercase().as_str(), "void" | "never") {
+            return None;
+        }
+        let ty = types::parse_type_text(text, ctx, None, None);
+        (!matches!(ty, TypeRef::Unknown)).then_some(ty)
+    }
+
+    /// The declared (or documented) return type of a closure/arrow function
+    /// expression. The closure itself is not this type; only calling it is.
+    fn closure_return_type(&self, expr: &Expr) -> Option<TypeRef> {
+        let (ty, doc) = match &expr.kind {
+            ExprKind::Closure(closure) => (&closure.return_type, closure.doc.as_deref()),
+            ExprKind::ArrowFn(arrow) => (&arrow.return_type, arrow.doc.as_deref()),
+            _ => return None,
+        };
+        if let Some(ty) = ty {
+            let rendered = render_type(ty);
+            let ret = call_return_type(&rendered, &self.contexts[self.ctx], None, None);
+            return (ret != TypeRef::Unknown).then_some(ret);
+        }
+        let doc = clean_doc(doc)?;
+        let text = docblock::parse(&doc).return_type?;
+        self.doc_type(&text, &self.contexts[self.ctx])
+    }
+
+    /// The `/** ... */` immediately before `at`, with only whitespace between
+    /// it and the expression. A stale docblock must not type a later assign.
+    fn doc_before(&self, at: u32) -> Option<String> {
+        let doc = self
+            .tokens
+            .iter()
+            .rev()
+            .find(|token| token.end as u32 <= at && token.kind == TokenKind::DocComment)?;
+        // Only whitespace may separate the docblock from the expression.
+        if self.tokens.iter().any(|token| {
+            token.start >= doc.end
+                && (token.start as u32) < at
+                && token.kind != TokenKind::Whitespace
+                && token.kind != TokenKind::OpenTag
+        }) {
+            return None;
+        }
+        clean_doc(Some(doc.text(self.src.as_bytes())))
     }
 
     /// The class an unqualified `self`/`static`/`parent` type refers to.
@@ -314,6 +382,10 @@ impl Walker<'_> {
                 for expr in exprs {
                     if let ExprKind::Var(name) = &expr.kind {
                         self.declare(&bytes_str(name));
+                        // `global $g` binds the name to the file-scope global,
+                        // so it is defined from this statement onward. Use the
+                        // name token: the statement's own read precedes its end.
+                        self.var_at(name, expr.span, true, expr.span.start);
                     }
                     self.expr(expr);
                 }
@@ -368,6 +440,17 @@ impl Walker<'_> {
             StmtKind::Declare(consts, body) => {
                 for constant in consts {
                     self.expr(&constant.value);
+                    // PHP applies strict_types at each call site; block mode
+                    // is a compile error and must not change the checks.
+                    if body.is_none()
+                        && constant
+                            .name
+                            .as_slice()
+                            .eq_ignore_ascii_case(b"strict_types")
+                        && matches!(constant.value.kind, ExprKind::Int(1))
+                    {
+                        self.strict_types = true;
+                    }
                 }
                 if let Some(body) = body {
                     self.stmts(body);
@@ -864,6 +947,8 @@ impl Walker<'_> {
                 self.ty(ty);
                 let ty = self.param_type(ty);
                 self.push_value(&param.name, ty, param.name_span.start);
+            } else if let Some(ty) = self.doc_param_type(&bytes_str(&param.name)) {
+                self.push_value(&param.name, ty, param.name_span.start);
             }
             if let Some(default) = &param.default {
                 self.expr(default);
@@ -1089,8 +1174,22 @@ impl Walker<'_> {
                 self.assign_target(left, right.span.end);
                 self.expr(right);
                 if let ExprKind::Var(var) = &left.kind {
-                    let ty = self.value_type(right);
+                    // A preceding `/** @var T */` refines the inferred type.
+                    let documented = self.doc_before(left.span.start).and_then(|doc| {
+                        let text = docblock::parse(&doc).var?;
+                        self.doc_type(&text, &self.contexts[self.ctx])
+                    });
+                    let ty = documented.unwrap_or_else(|| self.value_type(right));
                     self.push_value(var, ty, right.span.end);
+                    if let Some(ret) = self.closure_return_type(right) {
+                        self.callable_returns.push(ValueAssign {
+                            var: bytes_str(var),
+                            ty: ret,
+                            function: self.function,
+                            scope: self.scope,
+                            at: right.span.end,
+                        });
+                    }
                 }
             }
             ExprKind::AssignRef(left, right) => {
@@ -1101,6 +1200,8 @@ impl Walker<'_> {
                 self.guard -= 1;
             }
             ExprKind::AssignOp(op, left, right) => {
+                // `$x .= y` reads `$x` before the write takes effect.
+                self.expr(left);
                 self.assign_target(left, right.span.end);
                 self.expr(right);
                 if let ExprKind::Var(var) = &left.kind {
@@ -1158,6 +1259,8 @@ impl Walker<'_> {
             | ExprKind::PreDec(inner)
             | ExprKind::PostInc(inner)
             | ExprKind::PostDec(inner) => {
+                // `$x++` reads the old value before writing the new one.
+                self.expr(inner);
                 self.assign_target(inner, expr.span.end);
             }
             ExprKind::Conditional(cond, then, els) => {
@@ -1233,11 +1336,13 @@ impl Walker<'_> {
         for capture in &closure.uses {
             // The capture occurrence belongs to the closure scope so
             // `binding_scope` resolves it to the captured outer variable.
-            // `use (&$x)` also defines it.
+            // It also defines the closure-local: `use ($x)` initializes that
+            // binding when the closure is created, so a read inside the body
+            // never needs an outer assignment to be considered defined.
             self.var_at(
                 &capture.name,
                 capture.name_span,
-                capture.by_ref,
+                true,
                 capture.name_span.start,
             );
         }
@@ -1278,6 +1383,7 @@ impl Walker<'_> {
                     _ => None,
                 },
                 ty: self.value_type(&arg.value),
+                numeric_string: numeric_string_literal(&arg.value),
             })
             .collect()
     }
@@ -1371,6 +1477,58 @@ impl Walker<'_> {
                 ExprKind::Name(name) => TypeRef::Class(self.contexts[self.ctx].class_name(name)),
                 _ => TypeRef::Unknown,
             },
+            // A declared return type in the same file is enough for member
+            // lookup and argument checks. Calls into other files stay Unknown.
+            ExprKind::Call(callee, _) => match &callee.kind {
+                ExprKind::Name(name) => {
+                    let candidates = self.contexts[self.ctx].function_candidates(name);
+                    self.decls
+                        .iter()
+                        .find(|decl| {
+                            decl.kind == DeclKind::Function
+                                && candidates
+                                    .iter()
+                                    .any(|fqn| fqn.eq_ignore_ascii_case(&decl.fqn))
+                        })
+                        .and_then(|decl| {
+                            let ctx = self.contexts.get(decl.ctx as usize)?;
+                            if let Some(text) = decl.return_type.as_deref() {
+                                return Some(call_return_type(text, ctx, None, None));
+                            }
+                            let text = docblock::parse(decl.doc.as_deref()?).return_type?;
+                            self.doc_type(&text, ctx)
+                        })
+                        .or_else(|| {
+                            let ctx = &self.contexts[self.ctx];
+                            ctx.function_candidates(name)
+                                .iter()
+                                .find_map(|fqn| builtins::function(fqn))
+                                .and_then(|function| function.return_type)
+                                .map(|text| call_return_type(text, ctx, None, None))
+                        })
+                        .unwrap_or(TypeRef::Unknown)
+                }
+                ExprKind::Var(name) => self.callable_return_at(name, expr.span.start),
+                ExprKind::Parenthesized(inner) | ExprKind::Silence(inner) => {
+                    self.closure_return_type(inner).unwrap_or(TypeRef::Unknown)
+                }
+                _ => self.closure_return_type(callee).unwrap_or(TypeRef::Unknown),
+            },
+            ExprKind::MethodCall(receiver, member, _)
+            | ExprKind::NullsafeMethodCall(receiver, member, _)
+            | ExprKind::StaticCall(receiver, member, _) => {
+                self.member_return_type(receiver, member, expr.span.start)
+            }
+            ExprKind::Prop(receiver, member) | ExprKind::NullsafeProp(receiver, member) => {
+                self.member_value_type(receiver, member, expr.span.start)
+            }
+            ExprKind::StaticProp(receiver, name) => {
+                let member = match &name.kind {
+                    ExprKind::Var(ident) => MemberName::Ident(ident.clone()),
+                    _ => return TypeRef::Unknown,
+                };
+                self.member_value_type(receiver, &member, expr.span.start)
+            }
             ExprKind::Parenthesized(inner) | ExprKind::Silence(inner) | ExprKind::Clone(inner) => {
                 self.value_type(inner)
             }
@@ -1389,7 +1547,7 @@ impl Walker<'_> {
                     php_ast::CanonCast::Bool => "bool",
                 },
             }),
-            ExprKind::Binary(op, _, _) => match op {
+            ExprKind::Binary(op, left, right) => match op {
                 BinOp::Concat => scalar("string"),
                 BinOp::Mod
                 | BinOp::Sl
@@ -1408,20 +1566,46 @@ impl Walker<'_> {
                 | BinOp::Spaceship
                 | BinOp::BoolXor => scalar("bool"),
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Pow => {
-                    union(scalar("int"), scalar("float"))
+                    let left = self.value_type(left);
+                    let right = self.value_type(right);
+                    // PHP keeps int arithmetic on int operands; division may
+                    // still produce a float when it does not divide evenly.
+                    let ints = |ty: &TypeRef| matches!(ty, TypeRef::Scalar("int"));
+                    match (ints(&left), ints(&right)) {
+                        (true, true) if !matches!(op, BinOp::Div) => scalar("int"),
+                        (true, true) => union(scalar("int"), scalar("float")),
+                        _ if matches!(left, TypeRef::Scalar("float"))
+                            || matches!(right, TypeRef::Scalar("float")) =>
+                        {
+                            scalar("float")
+                        }
+                        _ => union(scalar("int"), scalar("float")),
+                    }
                 }
             },
-            ExprKind::Unary(op, _) => match op {
+            ExprKind::Unary(op, inner) => match op {
                 php_ast::UnaryOp::BoolNot => scalar("bool"),
                 php_ast::UnaryOp::BitNot => scalar("int"),
                 php_ast::UnaryOp::Plus | php_ast::UnaryOp::Minus => {
-                    union(scalar("int"), scalar("float"))
+                    let ty = self.value_type(inner);
+                    if matches!(ty, TypeRef::Scalar("int")) {
+                        scalar("int")
+                    } else if matches!(ty, TypeRef::Scalar("float")) {
+                        scalar("float")
+                    } else {
+                        union(scalar("int"), scalar("float"))
+                    }
                 }
             },
             ExprKind::And(..) | ExprKind::Or(..) | ExprKind::Instanceof(..) => scalar("bool"),
             ExprKind::Isset(_) | ExprKind::Empty(_) => scalar("bool"),
             ExprKind::Print(_) => scalar("int"),
             ExprKind::Coalesce(left, right) => union(self.value_type(left), self.value_type(right)),
+            ExprKind::Match(_, arms) => arms
+                .iter()
+                .map(|arm| self.value_type(&arm.body))
+                .reduce(union)
+                .unwrap_or(TypeRef::Unknown),
             ExprKind::Conditional(cond, then, els) => union(
                 match then {
                     Some(then) => self.value_type(then),
@@ -1443,6 +1627,22 @@ impl Walker<'_> {
             ExprKind::Var(name) => self.var_type(name, expr.span.start),
             _ => TypeRef::Unknown,
         }
+    }
+
+    /// The return type of the closure bound to `$name` before `at`.
+    fn callable_return_at(&self, name: &[u8], at: u32) -> TypeRef {
+        let name = bytes_str(name);
+        let binding = binding_scope(&self.scopes, self.scope, &name);
+        self.callable_returns
+            .iter()
+            .filter(|assign| {
+                assign.var == name
+                    && assign.at <= at
+                    && binding_scope(&self.scopes, assign.scope, &name) == binding
+            })
+            .next_back()
+            .map(|assign| assign.ty.clone())
+            .unwrap_or(TypeRef::Unknown)
     }
 
     /// The type of `$name` as visible at `at`: the last assignment written
@@ -1483,8 +1683,149 @@ impl Walker<'_> {
         });
     }
 
+    /// Resolves a method call's declared return type. The receiver's class is
+    /// inferred from assignments written before the call, so a chain like
+    /// `$x = make(); $x->run();` sees the type written first.
+    fn member_return_type(&self, receiver: &Expr, member: &MemberName, at: u32) -> TypeRef {
+        let name = bytes_str(member_name(member));
+        let Some(class) = self.local_receiver_class(&self.receiver_of(receiver), at) else {
+            return TypeRef::Unknown;
+        };
+        let parent = self.parent_of(&class);
+        for container in self.class_and_ancestors(&class) {
+            if let Some(decl) = self.decls.iter().find(|decl| {
+                decl.kind == DeclKind::Method
+                    && decl.name.eq_ignore_ascii_case(&name)
+                    && decl
+                        .container
+                        .as_deref()
+                        .is_some_and(|owner| owner.eq_ignore_ascii_case(&container))
+            }) {
+                let Some(text) = decl.return_type.as_deref() else {
+                    return TypeRef::Unknown;
+                };
+                let Some(ctx) = self.contexts.get(decl.ctx as usize) else {
+                    return TypeRef::Unknown;
+                };
+                // `self`/`static` in the declaration means the runtime
+                // receiver, including a subclass that inherits the method.
+                return call_return_type(text, ctx, Some(&class), parent.as_deref());
+            }
+            if let Some(text) = builtins::class(&container)
+                .and_then(|builtin| builtins::member(builtin, builtins::MemberKind::Method, &name))
+                .and_then(|member| member.return_type)
+            {
+                return call_return_type(text, &self.contexts[0], Some(&class), parent.as_deref());
+            }
+        }
+        TypeRef::Unknown
+    }
+
+    /// A typed property read carries the declared type at its declaration site.
+    /// Promoted properties are ordinary property declarations here too.
+    fn member_value_type(&self, receiver: &Expr, member: &MemberName, at: u32) -> TypeRef {
+        let name = bytes_str(member_name(member));
+        let Some(class) = self.local_receiver_class(&self.receiver_of(receiver), at) else {
+            return TypeRef::Unknown;
+        };
+        for container in self.class_and_ancestors(&class) {
+            let Some(decl) = self.decls.iter().find(|decl| {
+                decl.kind == DeclKind::Property
+                    && decl.name == name
+                    && decl
+                        .container
+                        .as_deref()
+                        .is_some_and(|owner| owner.eq_ignore_ascii_case(&container))
+            }) else {
+                continue;
+            };
+            let Some(text) = decl.type_text.as_deref() else {
+                return TypeRef::Unknown;
+            };
+            let Some(ctx) = self.contexts.get(decl.ctx as usize) else {
+                return TypeRef::Unknown;
+            };
+            // A property's `self` binds to the declaring class, unlike a
+            // `static` return type, which binds to the runtime receiver.
+            let owner = self
+                .decls
+                .iter()
+                .find(|class| {
+                    class.kind.is_class_like() && class.fqn.eq_ignore_ascii_case(&container)
+                })
+                .map(|class| class.fqn.as_str())
+                .unwrap_or(&container);
+            return types::parse_type_text(
+                text,
+                ctx,
+                Some(owner),
+                self.parent_of(owner).as_deref(),
+            );
+        }
+        TypeRef::Unknown
+    }
+
+    /// The receiver's class and its nearest ancestors, as lowercase FQNs.
+    fn class_and_ancestors(&self, class: &str) -> Vec<String> {
+        let mut result = vec![class.to_lowercase()];
+        let mut index = 0;
+        while index < result.len() {
+            let current = result[index].clone();
+            for edge in &self.heritage {
+                if edge.child.eq_ignore_ascii_case(&current) && !result.contains(&edge.parent) {
+                    result.push(edge.parent.clone());
+                }
+            }
+            if let Some(builtin) = builtins::class(&current) {
+                for parent in builtin.extends.iter().chain(builtin.implements.iter()) {
+                    let parent = (*parent).to_owned();
+                    if !result.contains(&parent) {
+                        result.push(parent);
+                    }
+                }
+            }
+            index += 1;
+        }
+        result
+    }
+
+    /// `self`/`static`/`parent` in a return type refer to the receiver's class,
+    /// not the class of the file that happens to declare the method.
+    fn local_receiver_class(&self, receiver: &Receiver, at: u32) -> Option<String> {
+        match receiver {
+            Receiver::This | Receiver::SelfType => self.class.clone(),
+            Receiver::Parent => self.parent_of(self.class.as_deref()?),
+            Receiver::Class(class) | Receiver::New(class) => Some(class.clone()),
+            Receiver::Var(var) => types::class_of(&self.var_type(var.as_bytes(), at)),
+            Receiver::Unknown => None,
+        }
+    }
+
+    fn parent_of(&self, class: &str) -> Option<String> {
+        let child = class.to_lowercase();
+        self.heritage
+            .iter()
+            .find(|edge| edge.child == child && edge.kind == HeritageKind::Extends)
+            .map(|edge| edge.parent.clone())
+            .or_else(|| {
+                builtins::class(class)
+                    .and_then(|builtin| builtin.extends.first().map(|parent| (*parent).to_owned()))
+            })
+    }
+
     fn receiver_of(&self, expr: &Expr) -> Receiver {
         match &expr.kind {
+            ExprKind::Parenthesized(inner) | ExprKind::Silence(inner) | ExprKind::Clone(inner) => {
+                self.receiver_of(inner)
+            }
+            ExprKind::MethodCall(receiver, member, _)
+            | ExprKind::NullsafeMethodCall(receiver, member, _)
+            | ExprKind::StaticCall(receiver, member, _) => {
+                let ty = self.member_return_type(receiver, member, expr.span.start);
+                types::class_of(&ty)
+                    .map(Receiver::Class)
+                    .unwrap_or(Receiver::Unknown)
+            }
             ExprKind::Var(name) if name == b"this" => Receiver::This,
             ExprKind::Name(name) => match name_text(name).to_lowercase().as_str() {
                 "self" | "static" => Receiver::SelfType,
@@ -1583,6 +1924,42 @@ fn namespace_name(name: Option<&Name>) -> String {
 
 fn bytes_str(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// PHP's `is_numeric_string` for a literal: leading/trailing whitespace and
+/// an optional sign are allowed, but `INF`, `NaN`, hex, underscores and
+/// non-numeric trailing text are not. Rust's float parser accepts the first
+/// two, so check the leading digit/sign/dot explicitly.
+fn numeric_string_literal(expr: &Expr) -> bool {
+    let ExprKind::Str(bytes) = &expr.kind else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let text = text.trim_matches(|c: char| c.is_ascii_whitespace());
+    let body = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let starts_numeric = body
+        .as_bytes()
+        .first()
+        .is_some_and(|first| first.is_ascii_digit() || *first == b'.');
+    starts_numeric && text.parse::<f64>().is_ok()
+}
+
+/// A `void`/`never` return produces no value; using that result is an error,
+/// but not an argument-type mismatch. Other types parse in the context where
+/// the return type was written (`ctx` is global for builtins); `class`/`parent`
+/// resolve `self`/`static`/`parent` in a method's return type.
+fn call_return_type(
+    text: &str,
+    ctx: &NsContext,
+    class: Option<&str>,
+    parent: Option<&str>,
+) -> TypeRef {
+    if matches!(text.to_ascii_lowercase().as_str(), "void" | "never") {
+        return TypeRef::Unknown;
+    }
+    types::parse_type_text(text, ctx, class, parent)
 }
 
 /// Joins two known types; an unknown side keeps the whole union unknown so a

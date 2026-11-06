@@ -200,6 +200,8 @@ pub struct CallArg {
     pub var: Option<String>,
     /// inferred type of the argument expression
     pub ty: types::TypeRef,
+    /// a string literal PHP accepts as a number in coercive mode
+    pub numeric_string: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -248,6 +250,10 @@ pub struct FileAnalysis {
     pub vars: Vec<VarOccurrence>,
     /// lowercase FQNs of classes marked `#[AllowDynamicProperties]`
     pub dynamic_classes: Vec<String>,
+    /// the file's `declare(strict_types=1)`; PHP applies it at each call site
+    pub strict_types: bool,
+    /// declared return types of closures/arrow functions bound to variables
+    pub callable_returns: Vec<ValueAssign>,
 }
 
 #[derive(Clone, Debug)]
@@ -280,6 +286,8 @@ pub fn analyze(src: &[u8], short_tags: bool) -> FileAnalysis {
         }],
         vars: Vec::new(),
         dynamic_classes: Vec::new(),
+        strict_types: false,
+        callable_returns: Vec::new(),
     };
 
     let text = match std::str::from_utf8(src) {
@@ -307,6 +315,8 @@ pub fn analyze(src: &[u8], short_tags: bool) -> FileAnalysis {
             analysis.scopes = symbols.scopes;
             analysis.vars = symbols.vars;
             analysis.dynamic_classes = symbols.dynamic_classes;
+            analysis.strict_types = symbols.strict_types;
+            analysis.callable_returns = symbols.callable_returns;
         }
         Err(err) => {
             analysis.parse_error = Some(SyntaxError {

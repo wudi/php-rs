@@ -104,9 +104,20 @@ Every item is verified by `cargo fmt --all --check`, a 0-warning release build,
       class, union, intersection, nullable and DNF parameter types through
       project and builtin heritage. Variable reads follow source order: a use
       is reported only when no write precedes it, and receiver types are
-      inferred from the last assignment written before the call. Named
-      arguments bind to their declared parameter and report its real
+      inferred from the last assignment written before the call. Arithmetic
+      follows its operand types, and declared return types of same-file and
+      builtin functions and methods feed receiver/argument checks (including
+      inherited methods, chained calls and `self`/`static`), as do declared
+      property types (inherited, static and promoted). `global` and `use`
+      captures define their names; `.=`/`++` read before writing.
+      Named arguments bind to their declared parameter and report its real
       1-based position; overlapping positional/named arguments are skipped.
+      Scalar checks follow PHP's coercive conversions (including numeric string
+      literals) and honour `declare(strict_types=1)` at the call site.
+      Same-file docblock `@return`, `@param` on untyped parameters and an
+      adjacent `/** @var T */` refine inferred types. `match` arms and the
+      declared returns of closures/arrow functions called through variables are
+      tracked flow-sensitively.
 
 - [x] **P2-5 `untitled:` buffers.** `untitled:` URIs map to a synthetic path
       under `/__php-ls-untitled__/` and back, so the path-keyed analysis and
