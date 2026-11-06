@@ -5804,9 +5804,10 @@ impl Encoder {
         let e = self.enc;
         match e.kind {
             Kind::Utf8 => {
-                // surrogates (from UCS-2/4 or numeric entities) are written
-                // out as ordinary 3-byte sequences, like mb_wchar_to_utf8
-                if cp >= 0x110000 {
+                // surrogates may come from UCS-2/4 or numeric entities; they
+                // are not valid UTF-8 and become an error, unlike the
+                // Docomo/KDDI/SoftBank variants which pass them through
+                if cp >= 0x110000 || (0xD800..0xE000).contains(&cp) {
                     return None;
                 }
                 self.out.extend_from_slice(&utf8_bytes(cp));

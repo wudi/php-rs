@@ -23,7 +23,8 @@ var_dump(ini_set('mbstring.detect_order', 'SJIS,EUC-JP'));
 var_dump(mb_detect_order());
 var_dump(mb_http_input('L'));
 
-// a string mbstring wrote out as UTF-8 is flagged valid, surrogates included
+// a surrogate from UCS-4 is not valid UTF-8; it becomes the substitute
+// character, and the result is still flagged as valid UTF-8
 $s = mb_convert_encoding("\x00\x00\xD8\x00", 'UTF-8', 'UCS-4BE');
 var_dump(bin2hex($s), mb_check_encoding($s, 'UTF-8'));
 var_dump(mb_check_encoding($s . "", 'UTF-8'));

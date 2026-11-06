@@ -1048,8 +1048,9 @@ fn install_handler(d: &XmlData, which: u8) {
     }
 }
 
-// The handler setters do not check `isparsing`: PHP 8.5.11 has no such check
-// (GH-23818 added it later); the reference silently replaces the handler.
+// A handler set while `XML_Parse` is on the stack is an Error, after the
+// arguments have been parsed (xml.c's `set_handlers:` label and the
+// `XML_SET_HANDLER_PHP_FUNCTION` macro both check `parser->isparsing` late).
 
 fn xml_set_element_handler(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Zval::Obj(obj) = arg(a, 0) else {
@@ -1135,6 +1136,11 @@ fn xml_set_element_handler(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 return;
             }
         }
+        if get_isparsing(d) {
+            vm.throw_error("Error", "Cannot change handlers while parsing");
+            failed = true;
+            return;
+        }
         d.start = start.take();
         d.end = end.take();
         install_handler(d, 0);
@@ -1157,6 +1163,11 @@ fn set_single_handler(vm: &mut Vm, a: &mut [Zval], which: u8) -> Zval {
                 return;
             }
         };
+        if get_isparsing(d) {
+            vm.throw_error("Error", "Cannot change handlers while parsing");
+            failed = true;
+            return;
+        }
         match which {
             1 => d.cdata = h,
             2 => d.pi = h,
