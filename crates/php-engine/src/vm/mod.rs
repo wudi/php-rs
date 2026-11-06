@@ -1578,7 +1578,7 @@ impl Vm {
                     hook: None,
                     statics: Default::default(),
                 });
-                let mut f = Frame::new(main, Some(oa.clone()));
+                let mut f = Frame::new(main.clone(), Some(oa.clone()));
                 f.flags = fflags::MAIN | fflags::NESTED;
                 self.frames.push(Box::new(f));
                 match carried {
@@ -1611,7 +1611,13 @@ impl Vm {
                     self.run_ini_script(p);
                 }
                 if self.exception.is_none() && !self.bailout && !self.exiting {
-                    self.execute(0);
+                    // the entry point as native code, when its body fits the
+                    // compiled subset: it leaves the same main-frame state as
+                    // `execute(0)` and declines (having done nothing visible)
+                    // when it cannot run the whole script
+                    if !crate::jit::run_main(self, &main, &oa) {
+                        self.execute(0);
+                    }
                     // zend_execute has returned: EG(current_execute_data) is
                     // NULL, so post-main calls have no caller script frame
                     self.main_finished = true;

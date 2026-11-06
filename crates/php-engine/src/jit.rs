@@ -105,6 +105,18 @@ const M_ARR_ANY: u16 = 128;
 /// not a parameter type, so it only reaches a slot from a literal or a cast.
 const M_NULL: u16 = 256;
 
+/// A node of the program's one arena class: a pointer to its property words.
+/// Word 0 is null (`$node->l` of a leaf), so the tag covers "object or null"
+/// and `=== null` is a word test. This tag only exists in whole-program mode,
+/// where the entry point is compiled too and the nodes never reach a `Zval`.
+const M_OBJ: u16 = 512;
+
+/// Marks a signature as belonging to whole-program mode (the entry point and
+/// every function it calls). It sits past the last 4-bit parameter field, so
+/// `tags_of` ignores it while the variant cache keeps it separate: an
+/// interpreter call site can never share a node-mode variant.
+const PROG_BIT: u64 = 1 << 60;
+
 /// The tag of one element of an array with this tag, if the subset can hold
 /// it. An empty array has no element tag yet.
 fn elem_tag(t: u16) -> Option<u16> {
@@ -137,7 +149,7 @@ fn array_tag(t: u16) -> Option<u16> {
 fn is_single(t: u16) -> bool {
     matches!(
         t,
-        M_INT | M_BOOL | M_FLOAT | M_STR | M_ARR | M_ARR_STR | M_ARR_ANY
+        M_INT | M_BOOL | M_FLOAT | M_STR | M_ARR | M_ARR_STR | M_ARR_ANY | M_OBJ
     )
 }
 
@@ -255,6 +267,18 @@ unsafe extern "C" fn safepoint(vm: *const crate::vm::Vm, arena: *const Arena) ->
 pub(crate) struct Arena {
     strings: Vec<Box<ZStr>>,
     arrays: Vec<Box<Rc<ZArray>>>,
+    /// Node storage for whole-program mode: fixed-size zeroed chunks. These
+    /// bytes are deliberately not counted in `bytes` (the 8 MB budget would
+    /// deopt every real tree) nor in the interpreter's heap model; the arena
+    /// is internal and freed whole when the compiled entry point returns.
+    nodes: Vec<Box<[i64]>>,
+    /// words used in the last node chunk, and words one node takes
+    node_pos: usize,
+    node_words: usize,
+    node_count: usize,
+    /// `$argc`, and `$argv[i]` parsed as a decimal int (`None` = not one)
+    pub(crate) argc: i64,
+    argv: Vec<Option<i64>>,
     /// bytes allocated in this arena, checked at each safepoint poll
     bytes: usize,
     /// what compiled `echo`s produced, handed to the output on return.
@@ -286,6 +310,32 @@ impl Arena {
         let p = &*b as *const Rc<ZArray>;
         self.arrays.push(b);
         p
+    }
+
+    /// One zeroed node. `None` past the cap: a tree that large deopts and
+    /// replays interpreted rather than trading a wrong answer for speed.
+    fn alloc_node(&mut self) -> Option<*mut i64> {
+        /// 512 KiB of node words per chunk; the pointer stays valid because a
+        /// chunk is never moved or grown.
+        const CHUNK: usize = 1 << 16;
+        /// 16M nodes bounds this arena at 256 MB for a two-property class.
+        const NODE_LIMIT: usize = 16 << 20;
+        if self.node_words == 0 || self.node_count >= NODE_LIMIT {
+            return None;
+        }
+        if self.nodes.is_empty() || self.node_pos + self.node_words > CHUNK {
+            // the arena's nodes are outside the interpreter's heap model, like
+            // Zend's persistent allocations
+            let _p = crate::mem::pause();
+            self.nodes.push(vec![0i64; CHUNK].into_boxed_slice());
+            self.node_pos = 0;
+        }
+        let at = self.node_pos;
+        let chunk = self.nodes.last_mut()?;
+        let p = unsafe { chunk.as_mut_ptr().add(at) };
+        self.node_pos += self.node_words;
+        self.node_count += 1;
+        Some(p)
     }
 }
 
@@ -573,6 +623,80 @@ unsafe fn word_text(vm: &mut crate::vm::Vm, v: i64, tag: i32) -> Option<ZStr> {
     }
 }
 
+/// `NEW`: one zeroed node in the arena.
+unsafe extern "C" fn rt_obj_new(arena: *mut Arena) -> *mut i64 {
+    match unsafe { &mut *arena }.alloc_node() {
+        Some(p) => p,
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// `$argc`.
+unsafe extern "C" fn rt_argc(arena: *mut Arena) -> i64 {
+    unsafe { &*arena }.argc
+}
+
+/// `$argv[i]` parsed as a decimal int; `1` when it is missing or is not one.
+unsafe extern "C" fn rt_argv(arena: *mut Arena, i: i64, out: *mut i64) -> i32 {
+    match usize::try_from(i)
+        .ok()
+        .and_then(|i| unsafe { &*arena }.argv.get(i))
+    {
+        Some(Some(v)) => {
+            unsafe { *out = *v };
+            0
+        }
+        _ => 1,
+    }
+}
+
+/// One slot word as the `Zval` its tag names.
+unsafe fn arg_zval(v: i64, tag: i32) -> Option<Zval> {
+    match tag as u16 {
+        M_INT => Some(Zval::Long(v)),
+        M_BOOL => Some(Zval::Bool(v != 0)),
+        M_STR => Some(Zval::Str(unsafe { (*(v as *const ZStr)).clone() })),
+        M_NULL => Some(Zval::Null),
+        _ => None,
+    }
+}
+
+/// `printf`: the reference formatter, its text going to the arena's buffered
+/// output. `build` only admits `%d`/`%s` with matching arguments, so no
+/// conversion can warn; `1` means the format took the interpreter's path.
+unsafe extern "C" fn rt_printf(
+    vm: *mut crate::vm::Vm,
+    arena: *mut Arena,
+    fmt: *const ZStr,
+    n: i32,
+    w0: i64,
+    t0: i32,
+    w1: i64,
+    t1: i32,
+    w2: i64,
+    t2: i32,
+) -> i64 {
+    let mut args = Vec::with_capacity(n as usize);
+    for (w, t) in [(w0, t0), (w1, t1), (w2, t2)]
+        .into_iter()
+        .take(n.max(0) as usize)
+    {
+        let Some(v) = (unsafe { arg_zval(w, t) }) else {
+            return -1;
+        };
+        args.push(v);
+    }
+    let vm = unsafe { &mut *vm };
+    let Some(s) = crate::builtins::string::php_sprintf(vm, unsafe { &*fmt }.as_bytes(), &args, 1)
+    else {
+        return -1;
+    };
+    let arena = unsafe { &mut *arena };
+    arena.bytes += s.len();
+    arena.out.extend_from_slice(&s);
+    s.len() as i64
+}
+
 /// `ROPE_INIT`: the operand's text, for the rope the following `ROPE_ADD`s
 /// extend. A string operand already is its own text, and compiled code never
 /// rewrites one in place, so it is shared rather than copied.
@@ -686,6 +810,10 @@ struct Rt {
     dtoi: cranelift::codegen::ir::FuncRef,
     round: cranelift::codegen::ir::FuncRef,
     fmod: cranelift::codegen::ir::FuncRef,
+    obj_new: cranelift::codegen::ir::FuncRef,
+    argc: cranelift::codegen::ir::FuncRef,
+    argv: cranelift::codegen::ir::FuncRef,
+    printf: cranelift::codegen::ir::FuncRef,
     vm: Value,
     arena: Value,
 }
@@ -719,6 +847,7 @@ pub(crate) fn sig_of(tags: &[u16]) -> u64 {
             M_BOOL => 1,
             M_FLOAT => 2,
             M_STR => 3,
+            M_OBJ => 4,
             _ => 0,
         };
         s |= code << (4 * i);
@@ -799,6 +928,7 @@ fn tags_of(sig: u64) -> Vec<u16> {
             1 => M_BOOL,
             2 => M_FLOAT,
             3 => M_STR,
+            4 => M_OBJ,
             _ => M_INT,
         })
         .collect()
@@ -1010,7 +1140,14 @@ enum Builtin {
     StrLower,
     StrUpper,
     IntDiv,
+    /// Whole-program mode only: the format string is a literal this lowering
+    /// checks, and the text joins the arena's buffered output.
+    Printf,
 }
+
+/// The most arguments one lowered builtin call can carry (`printf`'s format
+/// plus three conversions).
+const MAX_RT_ARGS: usize = 4;
 
 fn builtin_id(name: &[u8]) -> Option<Builtin> {
     if name.contains(&b'\\') {
@@ -1038,6 +1175,7 @@ fn builtin_id(name: &[u8]) -> Option<Builtin> {
         b"strtolower" => Builtin::StrLower,
         b"strtoupper" => Builtin::StrUpper,
         b"intdiv" => Builtin::IntDiv,
+        b"printf" => Builtin::Printf,
         _ => return None,
     })
 }
@@ -1045,6 +1183,7 @@ fn builtin_id(name: &[u8]) -> Option<Builtin> {
 impl Builtin {
     fn arity(self) -> usize {
         match self {
+            Builtin::Printf => MAX_RT_ARGS,
             Builtin::Min | Builtin::Max | Builtin::StrRepeat | Builtin::IntDiv | Builtin::Fmod => 2,
             _ => 1,
         }
@@ -1230,8 +1369,36 @@ enum Inst {
     /// static, so no table entry or type check is needed.
     CallRt {
         which: Builtin,
-        args: [Option<Src>; 2],
+        args: [Option<Src>; MAX_RT_ARGS],
         dst: Option<u32>,
+    },
+    /// `NEW` of the program's node class: a zeroed run of `nprops` words in
+    /// the arena. No constructor, no handle, no destructor.
+    ObjNew {
+        dst: u32,
+    },
+    /// `FETCH_OBJ_R`: the node's word at `slot` (0 = null).
+    ObjGet {
+        obj: Src,
+        slot: u32,
+        dst: u32,
+    },
+    /// `ASSIGN_OBJ` and the value operand that follows it.
+    ObjSet {
+        obj: Src,
+        slot: u32,
+        val: Src,
+        res: Option<u32>,
+    },
+    /// `FETCH_DIM_R` of `$argv`: the argument parsed as a decimal int.
+    ArgvN {
+        index: i64,
+        dst: u32,
+    },
+    /// `UNSET_CV`: the slot becomes undefined, which only whole-program mode
+    /// may see, since its reads deopt on the null the slot then holds.
+    Unset {
+        slot: u32,
     },
 }
 
@@ -1247,6 +1414,8 @@ struct Compiled {
     ret: u16,
     /// argument buffers the body needs, one per call nesting depth
     bufs: u32,
+    /// the entry point's `$argc` slot, loaded from the arena on entry
+    argc: Option<u32>,
 }
 
 fn lit_long(oa: &OpArray, i: u32) -> Option<i64> {
@@ -1300,9 +1469,12 @@ fn src(oa: &OpArray, o: Operand) -> Option<Src> {
                 } else {
                     return None;
                 };
+                // an independent snapshot: holding a clone of the op array's
+                // own `Rc` would leave its refcount raised for good, which
+                // `debug_zval_dump` shows even when the code never runs
                 ARRAY_LITERALS.with(|l| {
                     let mut l = l.borrow_mut();
-                    l.push(Box::new(a.clone()));
+                    l.push(Box::new(Rc::new((**a).clone())));
                     let p = &*l[l.len() - 1] as *const Rc<ZArray>;
                     Some(Src::Const(p as i64, tag))
                 })
@@ -1329,6 +1501,266 @@ const ASSIGN_OPS: &[Opcode] = &[
     Opcode::Concat,
 ];
 
+/// The class whole-program mode can hold in an arena: a plain, final-shaped
+/// value type with no constructor, destructor, magic or typed property.
+#[derive(Clone, Default)]
+struct NodeClass {
+    /// lowercased name, compared with `New`'s literal
+    name: Vec<u8>,
+    /// declared property name → node word index
+    props: Vec<(ZStr, u32)>,
+}
+
+/// What the entry point needs to be compiled as native code: the arena node
+/// class, and the two auto-global slots it reads.
+#[derive(Clone, Default)]
+struct Prog {
+    class: NodeClass,
+    /// `$argc` / `$argv` CV slots
+    argc: Option<u32>,
+    argv: Option<u32>,
+}
+
+impl Prog {
+    fn prop(&self, name: &[u8]) -> Option<u32> {
+        self.class
+            .props
+            .iter()
+            .find(|(n, _)| n.as_bytes().eq_ignore_ascii_case(name))
+            .map(|(_, s)| *s)
+    }
+}
+
+thread_local! {
+    /// Set while a whole-program variant and its callees are being compiled,
+    /// since a callee's `analyze` has no other way to learn the node class.
+    static PROG: std::cell::RefCell<Option<Prog>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+fn prog() -> Option<Prog> {
+    PROG.with(|p| p.borrow().clone())
+}
+
+/// The one class every `NEW` in the program names, if it can be represented.
+/// The scan covers the entry body and every user function, because the
+/// entry's own ops need not allocate anything (binarytrees' `main` never says
+/// `new`). The class must be trivially constructible and destructible: the
+/// arena never runs any of its code, so a class with any would diverge.
+fn detect_class(oa: &OpArray, vm: &mut crate::vm::Vm) -> Option<NodeClass> {
+    fn scan(oa: &OpArray, name: &mut Option<Vec<u8>>) -> Option<()> {
+        for op in &oa.ops {
+            if op.code != Opcode::New {
+                continue;
+            }
+            let Operand::Const(c) = op.op1 else {
+                return None;
+            };
+            let Zval::Str(s) = oa.literals.get(c as usize)? else {
+                return None;
+            };
+            let lc = s.as_bytes().to_ascii_lowercase();
+            match name {
+                Some(n) if *n != lc => return None,
+                Some(_) => {}
+                None => *name = Some(lc),
+            }
+        }
+        Some(())
+    }
+    let mut name: Option<Vec<u8>> = None;
+    scan(oa, &mut name)?;
+    for f in vm.functions.values() {
+        if let crate::func::FuncBody::User(o) = &f.body {
+            scan(o, &mut name)?;
+        }
+    }
+    let Some(lc) = name else {
+        // nothing is instantiated, so no node is ever allocated
+        return Some(NodeClass::default());
+    };
+    let ce = vm.find_class_noload(&lc)?;
+    if ce.parent.is_some() || ce.builtin.is_some() || ce.flags & crate::class::cflags::ENUM != 0 {
+        return None;
+    }
+    let m = &ce.magic;
+    if m.ctor.is_some()
+        || m.dtor.is_some()
+        || m.clone.is_some()
+        || m.get.is_some()
+        || m.set.is_some()
+        || m.isset.is_some()
+        || m.unset.is_some()
+    {
+        return None;
+    }
+    // a node word is 8 bytes and zero means null, so only plain untyped
+    // public properties with a null default can live there
+    if ce.slots.len() > 8 {
+        return None;
+    }
+    // the default table is the authority once it exists (`PropInfo::default`
+    // is consumed when it is built); before that, an absent expression means
+    // the null default an untyped property gets
+    if ce.defaults_ready.get() {
+        let defaults = ce.defaults.borrow();
+        if (0..ce.slots.len()).any(|i| !matches!(defaults.get(i), Some(Zval::Null))) {
+            return None;
+        }
+    }
+    let mut props = Vec::with_capacity(ce.slots.len());
+    for (i, p) in ce.slots.iter().enumerate() {
+        use crate::func::acc;
+        if p.is_static()
+            || p.is_readonly()
+            || p.is_virtual()
+            || p.ty.is_some()
+            || p.hooks[0].is_some()
+            || p.hooks[1].is_some()
+            || p.flags & acc::PPP_MASK != acc::PUBLIC
+        {
+            return None;
+        }
+        if !ce.defaults_ready.get() {
+            match &*p.default.borrow() {
+                None => {}
+                Some(crate::constexpr::CExpr::Lit(Zval::Null)) => {}
+                Some(_) => return None,
+            }
+        }
+        props.push((p.name.clone(), i as u32));
+    }
+    Some(NodeClass { name: lc, props })
+}
+
+/// The entry point's `$argc`/`$argv` CV slots. Neither is a superglobal: the
+/// CLI fills the globals of those names before the script starts, and the
+/// main frame's CVs are those globals.
+fn detect_globals(oa: &OpArray) -> (Option<u32>, Option<u32>) {
+    let (mut argc, mut argv) = (None, None);
+    for (i, v) in oa.vars.iter().enumerate() {
+        match v.as_bytes() {
+            b"argc" => argc = Some(i as u32),
+            b"argv" => argv = Some(i as u32),
+            _ => {}
+        }
+    }
+    (argc, argv)
+}
+
+/// A command-line argument as the int its text prints, or `None` when the
+/// text is not exactly that int (`"015"` prints as `"015"`, `"-0"` as
+/// `"-0"`), where keeping the string is the only way to match PHP.
+fn decimal(s: &[u8]) -> Option<i64> {
+    let (neg, digits) = match s.split_first() {
+        Some((b'-', rest)) => (true, rest),
+        _ => (false, s),
+    };
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    if digits.len() > 1 && digits[0] == b'0' || neg && digits == b"0" {
+        return None;
+    }
+    std::str::from_utf8(s).ok()?.parse().ok()
+}
+
+/// Run `$this->execute(0)` for the entry point as whole-program native code,
+/// if the body can be compiled. `false` leaves the interpreted path in charge:
+/// everything a native run does is arena-local and its output is buffered, so
+/// a caller that gets `false` can simply execute the frame again.
+pub(crate) fn run_main(vm: &mut crate::vm::Vm, func: &Func, oa: &OpArray) -> bool {
+    if oa.jit_deopts.get() >= DEOPT_LIMIT || !eligible(func, oa) {
+        return false;
+    }
+    let (argc_slot, argv_slot) = detect_globals(oa);
+    let Some(class) = detect_class(oa, vm) else {
+        return false;
+    };
+    // the values the entry point reads, as the request left them
+    let Some(frame) = vm.frames.last() else {
+        return false;
+    };
+    let argc = match argc_slot {
+        Some(k) => match frame.slots.get(k as usize).map(|v| v.deref()) {
+            Some(Zval::Long(n)) => n,
+            _ => return false,
+        },
+        None => 0,
+    };
+    let argv = match argv_slot {
+        Some(k) => {
+            let Some(Zval::Arr(a)) = frame.slots.get(k as usize).map(|v| v.deref()) else {
+                return false;
+            };
+            a.values()
+                .map(|v| match v.deref() {
+                    Zval::Str(s) => decimal(s.as_bytes()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        }
+        None => Vec::new(),
+    };
+    let node_words = class.props.len();
+    PROG.with(|p| {
+        *p.borrow_mut() = Some(Prog {
+            class,
+            argc: argc_slot,
+            argv: argv_slot,
+        })
+    });
+    let entry = oa.jit_entry(func, vm, INT_SIG | PROG_BIT);
+    PROG.with(|p| *p.borrow_mut() = None);
+    // the script's `return` value is handed back as a `Zval`, which a node
+    // cannot become; such a body stays in the interpreter
+    let Some(entry) = entry.filter(|e| e.ret & M_OBJ == 0) else {
+        return false;
+    };
+    let mut arena = Arena {
+        node_words,
+        argc,
+        argv,
+        ..Arena::default()
+    };
+    let mut out = 0;
+    let args = [0i64; MAX_ARGS];
+    let table = entry.table as *const JitDesc;
+    let status = unsafe {
+        invoke(
+            entry.entry,
+            args.as_ptr(),
+            &mut out,
+            vm as *const _,
+            table,
+            &mut arena,
+        )
+    };
+    if status == ST_DEOPT {
+        oa.jit_deopts.set(oa.jit_deopts.get() + 1);
+        return false;
+    }
+    oa.jit_deopts.set(0);
+    if !arena.out.is_empty() {
+        vm.echo_bytes(&arena.out);
+    }
+    let v = match status {
+        ST_BOOL => Zval::Bool(out != 0),
+        ST_NULL => Zval::Null,
+        ST_FLOAT => Zval::Double(f64::from_bits(out as u64)),
+        // the arena is still alive: this is a refcount bump, not a copy
+        ST_STR => Zval::Str(unsafe { (*(out as *const ZStr)).clone() }),
+        _ => Zval::Long(out),
+    };
+    drop(arena);
+    // `leave_frame` for the main frame does exactly this and leaves the frame
+    // in place, so the state after the hook is the state after `execute(0)`
+    vm.main_finished = true;
+    vm.nested_ret = v;
+    true
+}
+
 /// Cheap checks done before the body scan.
 fn eligible(func: &Func, oa: &OpArray) -> bool {
     !func.is_closure()
@@ -1340,6 +1772,8 @@ fn eligible(func: &Func, oa: &OpArray) -> bool {
             .params
             .iter()
             .all(|p| !p.by_ref && !p.prefer_ref && !p.variadic && p.default.is_none())
+        // a superglobal read would see the interpreter's global table, which a
+        // compiled body does not have
         && oa.auto_globals.is_empty()
         && oa.try_catch.is_empty()
         && !oa.is_generator
@@ -1369,6 +1803,7 @@ fn build(
     func: &Func,
     oa: &OpArray,
     tags: &[u16],
+    prog: Option<&Prog>,
 ) -> Option<(
     Vec<Inst>,
     Vec<JitSite>,
@@ -1390,6 +1825,13 @@ fn build(
     let mut bufs = 1u32;
     // an ASSIGN_DIM whose value operand has not been seen yet
     let mut pending_dim: Option<(u32, Option<Src>, Option<u32>, Option<Opcode>)> = None;
+    // an ASSIGN_OBJ waiting for its value operand
+    let mut pending_obj: Option<(Src, u32, Option<u32>)> = None;
+    // the nullary constructor call a `NEW` skips
+    let mut skip_dofcall: Option<usize> = None;
+    // the entry point's `$argv` slot, whose element reads become `ArgvN`
+    let entry = prog.filter(|_| func.name.is_empty());
+    let argv_slot = entry.and_then(|p| p.argv);
     // the value a PATH_BEGIN/PATH_DIM chain has resolved so far, and the
     // slots the compiler never allocated for the values it reads
     let mut path: Option<u32> = None;
@@ -1399,8 +1841,95 @@ fn build(
     let mut iters: Vec<Option<(Src, usize)>> = vec![None; oa.num_slots as usize];
     let mut loops: Vec<(usize, usize, Option<u32>)> = Vec::new();
     for (i, op) in ops.iter().enumerate() {
+        // the `DO_FCALL` a constructor-less `NEW` jumps over: its arguments
+        // are never evaluated, so no call is open at this op
+        if skip_dofcall == Some(i) {
+            skip_dofcall = None;
+            insts.push(Inst::Nop);
+            continue;
+        }
         let target = || -> Option<u32> { ((op.jmp as usize) < n).then_some(op.jmp) };
         let inst = match op.code {
+            // every body of a whole-program run allocates its nodes in the
+            // arena, so `NEW` names the one detected class wherever it is
+            Opcode::New if prog.is_some() => {
+                let p = prog?;
+                let Operand::Const(c) = op.op1 else {
+                    return None;
+                };
+                let Some(Zval::Str(name)) = oa.literals.get(c as usize) else {
+                    return None;
+                };
+                if !name.as_bytes().eq_ignore_ascii_case(&p.class.name) {
+                    return None;
+                }
+                // a constructor would run its body, which the arena cannot
+                // represent; `patch_to_here` makes the skip a fixed shape
+                if op.jmp as usize != i + 2
+                    || ops.get(i + 1).map(|o| o.code) != Some(Opcode::DoFcall)
+                {
+                    return None;
+                }
+                skip_dofcall = Some(i + 1);
+                Inst::ObjNew {
+                    dst: slot(oa, op.result)?,
+                }
+            }
+            Opcode::FetchObjR if prog.is_some() => {
+                if op.ext != 0 {
+                    return None;
+                }
+                let p = prog?;
+                let Operand::Const(c) = op.op2 else {
+                    return None;
+                };
+                let Some(Zval::Str(name)) = oa.literals.get(c as usize) else {
+                    return None;
+                };
+                Inst::ObjGet {
+                    obj: src(oa, op.op1)?,
+                    slot: p.prop(name.as_bytes())?,
+                    dst: slot(oa, op.result)?,
+                }
+            }
+            Opcode::AssignObj if prog.is_some() => {
+                let p = prog?;
+                let Operand::Const(c) = op.op2 else {
+                    return None;
+                };
+                let Some(Zval::Str(name)) = oa.literals.get(c as usize) else {
+                    return None;
+                };
+                pending_obj = Some((
+                    src(oa, op.op1)?,
+                    p.prop(name.as_bytes())?,
+                    opt_slot(oa, op.result)?,
+                ));
+                Inst::Nop
+            }
+            // `$argv[1]`: the argument as the int its text names
+            Opcode::FetchDimR if argv_slot.is_some() && slot(oa, op.op1) == argv_slot => {
+                let Operand::Const(c) = op.op2 else {
+                    return None;
+                };
+                let Some(Zval::Long(k)) = oa.literals.get(c as usize) else {
+                    return None;
+                };
+                Inst::ArgvN {
+                    index: *k,
+                    dst: slot(oa, op.result)?,
+                }
+            }
+            // only a local of the program's own body is unset; a read after
+            // it sees the slot's defopt null
+            Opcode::UnsetCv if prog.is_some() => {
+                if op.op2 != Operand::Unused || op.result != Operand::Unused {
+                    return None;
+                }
+                Inst::Unset {
+                    slot: slot(oa, op.op1)?,
+                }
+            }
             Opcode::Nop | Opcode::Free => Inst::Nop,
             // the analysis only accepts return tags the declared type already
             // takes, so the check and any coercion cannot fire: the op is
@@ -1474,6 +2003,15 @@ fn build(
             Opcode::OpData => {
                 if op.op2 != Operand::Unused || op.result != Operand::Unused {
                     return None;
+                }
+                if let Some((obj, slot, res)) = pending_obj.take() {
+                    insts.push(Inst::ObjSet {
+                        obj,
+                        slot,
+                        val: src(oa, op.op1)?,
+                        res,
+                    });
+                    continue;
                 }
                 let (arr, key, res, bin) = pending_dim.take()?;
                 let val = src(oa, op.op1)?;
@@ -1680,7 +2218,7 @@ fn build(
                     }
                     Open::Builtin(which) => {
                         let n = which.arity();
-                        let mut args = [None; 2];
+                        let mut args = [None; MAX_RT_ARGS];
                         for (argno, s) in call.sent {
                             let at = argno as usize;
                             if at == 0 || at > n || args[at - 1].is_some() {
@@ -1688,7 +2226,13 @@ fn build(
                             }
                             args[at - 1] = Some(s);
                         }
-                        if args.iter().take(n).any(|a| a.is_none()) {
+                        // `printf` takes a format plus as many conversions as
+                        // it names (always a prefix of the buffer)
+                        if matches!(which, Builtin::Printf) {
+                            if args[0].is_none() {
+                                return None;
+                            }
+                        } else if args.iter().take(n).any(|a| a.is_none()) {
                             return None;
                         }
                         Inst::CallRt { which, args, dst }
@@ -1727,11 +2271,35 @@ fn build(
                     dst,
                 }
             }
+            // `$node->l` in a write path: the object is the value so far
+            Opcode::PathObj if prog.is_some() => {
+                let obj = path?;
+                let p = prog?;
+                let Operand::Const(c) = op.op2 else {
+                    return None;
+                };
+                let Some(Zval::Str(name)) = oa.literals.get(c as usize) else {
+                    return None;
+                };
+                let dst = oa.num_slots + extra as u32;
+                extra += 1;
+                path = Some(dst);
+                Inst::ObjGet {
+                    obj: Src::Slot(obj),
+                    slot: p.prop(name.as_bytes())?,
+                    dst,
+                }
+            }
             _ => return None,
         };
         insts.push(inst);
     }
-    if !opens.is_empty() || pending_dim.is_some() || path.is_some() {
+    if !opens.is_empty()
+        || pending_dim.is_some()
+        || pending_obj.is_some()
+        || skip_dofcall.is_some()
+        || path.is_some()
+    {
         return None;
     }
     // The interpreter's foreach iterates a snapshot; the compiled loop reads
@@ -1955,6 +2523,17 @@ fn write_tags(inst: &Inst, m: &[u16], out: &mut [u16], call_tag: u16, site_rets:
                 };
             }
         }
+        // a node stays a node, and a property read is another one (or null)
+        Inst::ObjNew { dst } | Inst::ObjGet { dst, .. } => out[dst as usize] = M_OBJ,
+        Inst::ObjSet { val, res, .. } => {
+            if let Some(r) = res {
+                out[r as usize] = tag_def(m, val);
+            }
+        }
+        Inst::ArgvN { dst, .. } => out[dst as usize] = M_INT,
+        // the slot holds 0 from here on; any later read deopts to the
+        // interpreter, which reports the undefined variable
+        Inst::Unset { slot } => out[slot as usize] = M_UNDEF,
         // an array stays an array; only an element read makes an int
         Inst::NewArr { dst, val, .. } => {
             out[dst as usize] = if tag_def(m, val) == M_STR {
@@ -2041,6 +2620,8 @@ fn srcs(inst: &Inst) -> Vec<Src> {
         Inst::Send { src, .. } => v.push(src),
         Inst::CallRt { args, .. } => v.extend(args.iter().flatten().copied()),
         Inst::Echo { src } => v.push(src),
+        Inst::ObjGet { obj, .. } => v.push(obj),
+        Inst::ObjSet { obj, val, .. } => v.extend([obj, val]),
         _ => {}
     }
     v
@@ -2096,6 +2677,11 @@ fn reads(inst: &Inst) -> Vec<u32> {
         Inst::Return { src: Some(s) } => v.extend(s.slot()),
         Inst::Send { src, .. } => v.extend(src.slot()),
         Inst::CallRt { args, .. } => v.extend(args.iter().flatten().filter_map(|a| a.slot())),
+        Inst::ObjGet { obj, .. } => v.extend(obj.slot()),
+        Inst::ObjSet { obj, val, .. } => {
+            v.extend(obj.slot());
+            v.extend(val.slot());
+        }
         _ => {}
     }
     v
@@ -2109,7 +2695,11 @@ fn write_slots(inst: &Inst) -> Vec<u32> {
         | Inst::NewArr { dst, .. }
         | Inst::DimGet { dst, .. }
         | Inst::FeFetch { val: dst, .. }
-        | Inst::FeReset { it: dst, .. } => v.push(dst),
+        | Inst::FeReset { it: dst, .. }
+        | Inst::ObjNew { dst }
+        | Inst::ObjGet { dst, .. }
+        | Inst::ArgvN { dst, .. } => v.push(dst),
+        Inst::Unset { slot } => v.push(slot),
         Inst::Copy { dst, .. }
         | Inst::Bin { dst, .. }
         | Inst::Un { dst, .. }
@@ -2133,10 +2723,52 @@ fn write_slots(inst: &Inst) -> Vec<u32> {
         Inst::JmpEx { res, .. }
         | Inst::JmpSet { res, .. }
         | Inst::CallRt { dst: res, .. }
-        | Inst::Coalesce { res, .. } => v.extend(res),
+        | Inst::Coalesce { res, .. }
+        | Inst::ObjSet { res, .. } => v.extend(res),
         _ => {}
     }
     v
+}
+
+/// Whether `printf`'s literal format is one the arena helper reproduces
+/// exactly (`%%`, `%d`, `%s`, no other conversion) and each conversion's
+/// argument carries a tag that helper accepts.
+fn printf_ok(m: &[u16], args: &[Option<Src>; MAX_RT_ARGS]) -> bool {
+    let Some(Src::Const(p, M_STR)) = args[0] else {
+        return false;
+    };
+    // `src` leaked this box so the code could read it; the code outlives it
+    let fmt = unsafe { &*(p as *const ZStr) }.as_bytes();
+    let (mut n, mut i) = (0usize, 0usize);
+    while i < fmt.len() {
+        if fmt[i] != b'%' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let spec = match fmt.get(i) {
+            Some(b'%') => {
+                i += 1;
+                continue;
+            }
+            Some(&c @ (b'd' | b's')) => c,
+            _ => return false,
+        };
+        n += 1;
+        let Some(a) = args.get(n).copied().flatten() else {
+            return false;
+        };
+        let ok = match spec {
+            b'd' => matches!(tag_single(m, a), Some(M_INT | M_BOOL)),
+            _ => matches!(tag_single(m, a), Some(M_INT | M_BOOL | M_STR)),
+        };
+        if !ok {
+            return false;
+        }
+        i += 1;
+    }
+    // exactly the arguments the format names
+    n + 1 == args.iter().take_while(|a| a.is_some()).count()
 }
 
 /// Propagate slot tags to a fixed point. The result is `None` when a read
@@ -2148,6 +2780,7 @@ fn run(
     init: &[u16],
     call_tag: u16,
     site_rets: &[u16],
+    prog: bool,
 ) -> Option<(Vec<Option<Vec<u16>>>, Option<u16>)> {
     let n = insts.len();
     let nslots = init.len();
@@ -2207,6 +2840,20 @@ fn run(
                 | Inst::Copy { .. }
                 | Inst::Assign { .. }
         );
+        // a node pointer only reaches the ops that carry one opaquely
+        let obj_op = matches!(
+            inst,
+            Inst::ObjGet { .. }
+                | Inst::ObjSet { .. }
+                | Inst::Send { .. }
+                | Inst::Return { .. }
+                | Inst::Copy { .. }
+                | Inst::Assign { .. }
+                | Inst::Bin {
+                    op: Opcode::IsIdentical | Opcode::IsNotIdentical,
+                    ..
+                }
+        );
         for r in reads(inst) {
             if container == Some(r) {
                 continue;
@@ -2218,6 +2865,9 @@ fn run(
             // an array pointer is only ever read by the ops that know what it
             // is; arithmetic, truthiness and calls would misread it
             if is_array(t) && !array_op {
+                return None;
+            }
+            if t == M_OBJ && !obj_op {
                 return None;
             }
         }
@@ -2346,7 +2996,19 @@ fn run(
                     Builtin::StrLower | Builtin::StrUpper => {
                         matches!(tag_single(m, args[0]?), Some(M_STR))
                     }
-                    // the answer is a constant for a statically known tag
+                    Builtin::Printf => printf_ok(m, &args),
+                    // the answer is a constant for a statically known tag;
+                    // in whole-program mode `$argv` was turned into ints, so a
+                    // type predicate would answer for the wrong type
+                    Builtin::IsInt
+                    | Builtin::IsString
+                    | Builtin::IsArray
+                    | Builtin::IsFloat
+                    | Builtin::IsBool
+                        if prog =>
+                    {
+                        return None;
+                    }
                     _ => args[0].is_some() && tag_single(m, args[0]?).is_some(),
                 };
                 if !ok {
@@ -2368,6 +3030,24 @@ fn run(
             // for floats at all), which is outside the subset
             Inst::Bin { op, a, b, .. } => {
                 let (ta, tb) = (tag_def(m, a), tag_def(m, b));
+                // a node only compares for identity
+                if [ta, tb].contains(&M_OBJ)
+                    && !matches!(op, Opcode::IsIdentical | Opcode::IsNotIdentical)
+                {
+                    return None;
+                }
+                // `$argv` became ints: a strict compare of one would tell
+                // `"15"` and `15` apart the wrong way, and a node cannot
+                if prog
+                    && matches!(
+                        op,
+                        Opcode::IsIdentical | Opcode::IsNotIdentical | Opcode::CaseStrict
+                    )
+                    && ta != M_OBJ
+                    && tb != M_OBJ
+                {
+                    return None;
+                }
                 let unsupported = match op {
                     Opcode::Mod
                     | Opcode::Sl
@@ -2398,7 +3078,24 @@ fn run(
             }
             // an argument is passed at the tag the callee's signature names
             Inst::Send { src, .. } => {
-                if !matches!(tag_single(m, src), Some(M_INT | M_BOOL | M_FLOAT | M_STR)) {
+                if !matches!(
+                    tag_single(m, src),
+                    Some(M_INT | M_BOOL | M_FLOAT | M_STR | M_OBJ)
+                ) {
+                    return None;
+                }
+            }
+            // a node read/write takes a node; anything else would dereference
+            // an arbitrary word
+            Inst::ObjGet { obj, .. } => {
+                if tag_single(m, obj) != Some(M_OBJ) {
+                    return None;
+                }
+            }
+            Inst::ObjSet { obj, val, .. } => {
+                if tag_single(m, obj) != Some(M_OBJ)
+                    || !matches!(tag_single(m, val), Some(M_OBJ | M_NULL))
+                {
                     return None;
                 }
             }
@@ -2409,8 +3106,15 @@ fn run(
 }
 
 fn analyze(func: &Func, oa: &OpArray, sig: u64, vm: &mut crate::vm::Vm) -> Option<Compiled> {
+    let prog_on = sig & PROG_BIT != 0;
+    let prog = prog().filter(|_| prog_on);
+    if prog_on && prog.is_none() {
+        return None;
+    }
+    let bit = if prog_on { PROG_BIT } else { 0 };
     let tags = tags_of(sig);
-    let (insts, mut callees, extra, site_args, bufs) = build(func, oa, &tags)?;
+    let built = build(func, oa, &tags, prog.as_ref());
+    let (insts, mut callees, extra, site_args, bufs) = built?;
     let n = insts.len();
     let nslots = oa.num_slots as usize + extra;
     let succs: Vec<Vec<usize>> = insts
@@ -2425,6 +3129,11 @@ fn analyze(func: &Func, oa: &OpArray, sig: u64, vm: &mut crate::vm::Vm) -> Optio
         if let Inst::Recv { dst, tag, .. } = *inst {
             init[dst as usize] = tag;
         }
+    }
+    // the entry point's `$argc` is the int the command line passed
+    let argc = prog.filter(|_| func.name.is_empty()).and_then(|p| p.argc);
+    if let Some(k) = argc {
+        init[k as usize] = M_INT;
     }
     // a self-call's result has this function's own return tag, so the tag a
     // run assumes has to be the tag it then derives for the returns
@@ -2445,23 +3154,25 @@ fn analyze(func: &Func, oa: &OpArray, sig: u64, vm: &mut crate::vm::Vm) -> Optio
                 tags[n] = t;
             }
         }
-        callees[k].2 = sig_of(&tags);
+        callees[k].2 = sig_of(&tags) | bit;
         rets[k] = site_ret(vm, &callees[k]);
     }
     let mut settled = false;
     let mut result = None;
     for _ in 0..4 {
         let (masks, ret) = if self_calls {
-            [M_INT, M_BOOL, M_FLOAT, M_STR].iter().find_map(|&tag| {
-                match run(&insts, &succs, &init, tag, &rets) {
-                    // a body that can fall off the end returns null on that path
-                    // and deopts, so the tag of a self-call result is free there
-                    Some((m, r)) if r.is_none() || r == Some(tag) => Some((m, r)),
-                    _ => None,
-                }
-            })?
+            [M_INT, M_BOOL, M_FLOAT, M_STR, M_OBJ]
+                .iter()
+                .find_map(|&tag| {
+                    match run(&insts, &succs, &init, tag, &rets, prog_on) {
+                        // a body that can fall off the end returns null on that path
+                        // and deopts, so the tag of a self-call result is free there
+                        Some((m, r)) if r.is_none() || r == Some(tag) => Some((m, r)),
+                        _ => None,
+                    }
+                })?
         } else {
-            run(&insts, &succs, &init, M_INT, &rets)?
+            run(&insts, &succs, &init, M_INT, &rets, prog_on)?
         };
         // a call site passes its arguments with the tags they carry there; a
         // tag no signature can name (an array) rejects the body
@@ -2485,13 +3196,13 @@ fn analyze(func: &Func, oa: &OpArray, sig: u64, vm: &mut crate::vm::Vm) -> Optio
             for (n, a) in args.iter().enumerate() {
                 if let Some(a) = *a {
                     let t = tag_single(m, a)?;
-                    if !matches!(t, M_INT | M_BOOL | M_FLOAT | M_STR) {
+                    if !matches!(t, M_INT | M_BOOL | M_FLOAT | M_STR | M_OBJ) {
                         return None;
                     }
                     tags[n] = t;
                 }
             }
-            callees[k].2 = sig_of(&tags);
+            callees[k].2 = sig_of(&tags) | bit;
             let want = site_ret(vm, &callees[k]);
             if want != rets[k] {
                 rets[k] = want;
@@ -2544,6 +3255,7 @@ fn analyze(func: &Func, oa: &OpArray, sig: u64, vm: &mut crate::vm::Vm) -> Optio
         callees,
         ret: ret.unwrap_or(0),
         bufs,
+        argc,
     })
 }
 
@@ -2568,7 +3280,7 @@ fn site_ret(vm: &mut crate::vm::Vm, site: &JitSite) -> u16 {
         return M_INT;
     }
     match oa.variant_ret(*sig) {
-        t @ (M_INT | M_BOOL | M_FLOAT | M_STR | M_NULL) => t,
+        t @ (M_INT | M_BOOL | M_FLOAT | M_STR | M_NULL | M_OBJ) => t,
         _ => M_INT,
     }
 }
@@ -2605,6 +3317,10 @@ fn make_module() -> Option<JITModule> {
     builder.symbol("php_jit_dtoi", rt_dtoi as *const u8);
     builder.symbol("php_jit_round", rt_round as *const u8);
     builder.symbol("php_jit_fmod", rt_fmod as *const u8);
+    builder.symbol("php_jit_obj_new", rt_obj_new as *const u8);
+    builder.symbol("php_jit_argc", rt_argc as *const u8);
+    builder.symbol("php_jit_argv", rt_argv as *const u8);
+    builder.symbol("php_jit_printf", rt_printf as *const u8);
     Some(JITModule::new(builder))
 }
 
@@ -2885,6 +3601,43 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
     let fmod_fid = module
         .declare_function("php_jit_fmod", Linkage::Import, &fsig)
         .ok()?;
+    // php_jit_obj_new(arena) -> *mut i64
+    let mut onsig = module.make_signature();
+    onsig.params.push(AbiParam::new(ptr_ty));
+    onsig.returns.push(AbiParam::new(ptr_ty));
+    let onfid = module
+        .declare_function("php_jit_obj_new", Linkage::Import, &onsig)
+        .ok()?;
+    // php_jit_argc(arena) -> i64
+    let mut acsig = module.make_signature();
+    acsig.params.push(AbiParam::new(ptr_ty));
+    acsig.returns.push(AbiParam::new(types::I64));
+    let acfid = module
+        .declare_function("php_jit_argc", Linkage::Import, &acsig)
+        .ok()?;
+    // php_jit_argv(arena, i, out) -> i32
+    let mut avsig = module.make_signature();
+    for t in [ptr_ty, types::I64, ptr_ty] {
+        avsig.params.push(AbiParam::new(t));
+    }
+    avsig.returns.push(AbiParam::new(types::I32));
+    let avfid = module
+        .declare_function("php_jit_argv", Linkage::Import, &avsig)
+        .ok()?;
+    // php_jit_printf(vm, arena, fmt, n, w0, t0, w1, t1, w2, t2) -> i64
+    let mut prsig = module.make_signature();
+    prsig.params.push(AbiParam::new(ptr_ty));
+    prsig.params.push(AbiParam::new(ptr_ty));
+    prsig.params.push(AbiParam::new(ptr_ty));
+    prsig.params.push(AbiParam::new(types::I32));
+    for _ in 0..3 {
+        prsig.params.push(AbiParam::new(types::I64));
+        prsig.params.push(AbiParam::new(types::I32));
+    }
+    prsig.returns.push(AbiParam::new(types::I64));
+    let prfid = module
+        .declare_function("php_jit_printf", Linkage::Import, &prsig)
+        .ok()?;
     ctx.func.name = UserFuncName::user(0, fid.as_u32());
 
     {
@@ -2945,6 +3698,10 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
             dtoi: module.declare_func_in_func(dfid, &mut bcx.func),
             round: module.declare_func_in_func(rnd_fid, &mut bcx.func),
             fmod: module.declare_func_in_func(fmod_fid, &mut bcx.func),
+            obj_new: module.declare_func_in_func(onfid, &mut bcx.func),
+            argc: module.declare_func_in_func(acfid, &mut bcx.func),
+            argv: module.declare_func_in_func(avfid, &mut bcx.func),
+            printf: module.declare_func_in_func(prfid, &mut bcx.func),
             vm: vm_ptr,
             arena,
         };
@@ -2954,6 +3711,13 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
             .ins()
             .iconst(types::I64, crate::timer::POLL_INTERVAL as i64);
         bcx.def_var(poll, interval);
+
+        // the entry point's `$argc` comes from the request, not a slot
+        if let Some(k) = c.argc {
+            let call = bcx.ins().call(rt.argc, &[arena]);
+            let v = bcx.inst_results(call)[0];
+            bcx.def_var(vars[k as usize], v);
+        }
 
         let start = bcx.create_block();
         let too_deep = bcx
@@ -3223,6 +3987,59 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                         let kv = bcx.ins().stack_load(ptr_ty, types::I64, st, 16);
                         bcx.def_var(vars[k as usize], kv);
                     }
+                }
+                Inst::ObjNew { dst } => {
+                    let call = bcx.ins().call(rt.obj_new, &[rt.arena]);
+                    let p = bcx.inst_results(call)[0];
+                    let bad = bcx.ins().icmp_imm_s(IntCC::Equal, p, 0);
+                    let ok = bcx.create_block();
+                    bcx.ins().brif(bad, deopt, &[], ok, &[]);
+                    bcx.switch_to_block(ok);
+                    bcx.def_var(vars[dst as usize], p);
+                }
+                Inst::ObjGet { obj, slot, dst } => {
+                    let p = read(&mut bcx, obj);
+                    // a read through null warns in the interpreter
+                    let null = bcx.ins().icmp_imm_s(IntCC::Equal, p, 0);
+                    let ok = bcx.create_block();
+                    bcx.ins().brif(null, deopt, &[], ok, &[]);
+                    bcx.switch_to_block(ok);
+                    let v = bcx.ins().load(types::I64, flags, p, (slot * 8) as i32);
+                    bcx.def_var(vars[dst as usize], v);
+                }
+                Inst::ObjSet {
+                    obj,
+                    slot,
+                    val,
+                    res,
+                } => {
+                    let p = read(&mut bcx, obj);
+                    let v = read(&mut bcx, val);
+                    let null = bcx.ins().icmp_imm_s(IntCC::Equal, p, 0);
+                    let ok = bcx.create_block();
+                    bcx.ins().brif(null, deopt, &[], ok, &[]);
+                    bcx.switch_to_block(ok);
+                    bcx.ins().store(flags, v, p, (slot * 8) as i32);
+                    if let Some(r) = res {
+                        bcx.def_var(vars[r as usize], v);
+                    }
+                }
+                Inst::ArgvN { index, dst } => {
+                    let o = bcx.ins().stack_addr(ptr_ty, out_slot, 0);
+                    let k = bcx.ins().iconst(types::I64, index);
+                    let call = bcx.ins().call(rt.argv, &[rt.arena, k, o]);
+                    let status = bcx.inst_results(call)[0];
+                    let bad = bcx.ins().icmp_imm_s(IntCC::NotEqual, status, 0);
+                    let ok = bcx.create_block();
+                    bcx.ins().brif(bad, deopt, &[], ok, &[]);
+                    bcx.switch_to_block(ok);
+                    let v = bcx.ins().stack_load(ptr_ty, types::I64, out_slot, 0);
+                    bcx.def_var(vars[dst as usize], v);
+                }
+                // zero makes any later read of the slot deopt
+                Inst::Unset { slot } => {
+                    let zero = bcx.ins().iconst(types::I64, 0);
+                    bcx.def_var(vars[slot as usize], zero);
                 }
                 Inst::Bin { op, a, b, dst } => {
                     let x = read(&mut bcx, a);
@@ -3600,6 +4417,27 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                             bcx.ins().brif(bad, deopt, &[], ok, &[]);
                             bcx.switch_to_block(ok);
                             bcx.ins().stack_load(ptr_ty, types::I64, out, 0)
+                        }
+                        Builtin::Printf => {
+                            let fmt = read(&mut bcx, args[0].unwrap());
+                            let n = args.iter().skip(1).take_while(|a| a.is_some()).count() as i64;
+                            let nv = bcx.ins().iconst(types::I32, n);
+                            let mut ops = vec![rt.vm, rt.arena, fmt, nv];
+                            for k in 1..MAX_RT_ARGS {
+                                let (w, t) = match args[k] {
+                                    Some(s) => (read(&mut bcx, s), tag_at(i, s) as i64),
+                                    None => (bcx.ins().iconst(types::I64, 0), -1),
+                                };
+                                let tv = bcx.ins().iconst(types::I32, t);
+                                ops.extend([w, tv]);
+                            }
+                            let call = bcx.ins().call(rt.printf, &ops);
+                            let v = bcx.inst_results(call)[0];
+                            let bad = bcx.ins().icmp_imm_s(IntCC::SignedLessThan, v, 0);
+                            let ok = bcx.create_block();
+                            bcx.ins().brif(bad, deopt, &[], ok, &[]);
+                            bcx.switch_to_block(ok);
+                            v
                         }
                         _ => {
                             let t = tag_at(i, args[0].unwrap());
@@ -4086,6 +4924,21 @@ fn binop(
         }
         Opcode::IsIdentical | Opcode::IsNotIdentical | Opcode::CaseStrict => {
             let eq = matches!(op, Opcode::IsIdentical | Opcode::CaseStrict);
+            // a node word of 0 is null, any other word an object
+            if ta == M_OBJ || tb == M_OBJ {
+                let (v, other) = if ta == M_OBJ { (a, tb) } else { (b, ta) };
+                let cc = if eq { IntCC::Equal } else { IntCC::NotEqual };
+                if other == M_NULL {
+                    let zero = bcx.ins().iconst(types::I64, 0);
+                    let t = bcx.ins().icmp(cc, v, zero);
+                    return bcx.ins().uextend(types::I64, t);
+                }
+                if other == M_OBJ {
+                    let t = bcx.ins().icmp(cc, a, b);
+                    return bcx.ins().uextend(types::I64, t);
+                }
+                return bcx.ins().iconst(types::I64, !eq as i64);
+            }
             if ta == M_NULL || tb == M_NULL {
                 return bcx.ins().iconst(types::I64, ((ta == tb) == eq) as i64);
             }
