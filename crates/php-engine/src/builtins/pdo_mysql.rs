@@ -25,9 +25,8 @@
 //!
 //! Divergences that cannot be closed while linking libmysql are listed in
 //! AGENTS.md: `ATTR_CLIENT_VERSION` (`mysqlnd 8.5.12` vs `9.5.0`),
-//! the `_client_name` connection attribute (`mysqlnd` vs `libmysql`),
-//! `Pdo\Mysql::getWarningCount` is implemented, and persistent-connection
-//! caching is not.
+//! the `_client_name` connection attribute (`mysqlnd` vs `libmysql`), and
+//! `Pdo\Mysql::getWarningCount` is implemented.
 
 #![allow(non_snake_case)]
 
@@ -1736,6 +1735,14 @@ impl PdoDriver for MysqlDriver {
         "mysql"
     }
 
+    /// `pdo_mysql_check_liveness`: `mysql_ping` reports a connection the
+    /// server closed. PHP-enabled builds would set `MYSQL_OPT_RECONNECT` (and
+    /// then `mysql_ping` silently reconnects, which is why the mysqlnd-only
+    /// test skips them); we leave it off, so a dead handle is detected.
+    fn check_liveness(&self) -> bool {
+        unsafe { ffi::mysql_ping(self.sh.server.get()) == 0 }
+    }
+
     fn prepare(&self, _vm: &mut Vm, sql: &[u8], st: &Stmt) -> bool {
         // `mysql_handle_preparer`: an emulated statement has no MYSQL_STMT at
         // all, and the server's native placeholders are positional only
@@ -1833,6 +1840,13 @@ impl PdoDriver for MysqlDriver {
             return false;
         }
         true
+    }
+
+    fn rollback_on_close(&self) {
+        let h = self.sh.server.get();
+        if !h.is_null() {
+            unsafe { ffi::mysql_rollback(h) };
+        }
     }
 
     fn in_transaction(&self) -> bool {

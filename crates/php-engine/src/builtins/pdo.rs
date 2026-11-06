@@ -133,6 +133,15 @@ pub trait PdoDriver {
     fn commit(&self, vm: &mut Vm) -> bool;
     fn rollback(&self, vm: &mut Vm) -> bool;
     fn in_transaction(&self) -> bool;
+    /// `methods->check_liveness`: false discards a cached `ATTR_PERSISTENT`
+    /// handle; a driver without the method always passes.
+    fn check_liveness(&self) -> bool {
+        true
+    }
+    /// `pdo_dbh_free_storage`: a persistent handle whose last PHP object is
+    /// being destroyed rolls back an open transaction. There is no VM here to
+    /// report a failed rollback to, and php ignores it too.
+    fn rollback_on_close(&self) {}
     fn get_attribute(&self, vm: &mut Vm, attr: i64) -> Option<Zval>;
     /// false = attribute unsupported (the caller reports it).
     fn set_attribute(&self, vm: &mut Vm, attr: i64, v: &Zval) -> bool;
@@ -332,6 +341,21 @@ pub struct DbObj {
     pub d: Rc<Db>,
 }
 
+impl Drop for DbObj {
+    fn drop(&mut self) {
+        // the persistent list's reference is the `<= 2` other one; statements
+        // share the `Db` too, but php counts only PDO objects, so a live
+        // statement here only makes us skip a rollback php would do
+        if self.d.is_persistent.get()
+            && Rc::strong_count(&self.d) <= 2
+            && let Some(d) = self.d.driver()
+            && d.in_transaction()
+        {
+            d.rollback_on_close();
+        }
+    }
+}
+
 /// `php_pdo_stmt_fetch_object`: the statement state. `driver` is None for an
 /// object that was never prepared by a PDO connection.
 pub struct Stmt {
@@ -461,6 +485,13 @@ fn db_of(o: &ZObj) -> Option<Rc<Db>> {
 fn stmt_of(o: &ZObj) -> Option<Rc<Stmt>> {
     o.native::<Option<StmtObj>, _>(|s| s.as_ref().map(|s| s.s.clone()))
         .flatten()
+}
+
+// `EG(persistent_list)`: `ATTR_PERSISTENT` connections, keyed as
+// `PDO:DBH:DSN=<dsn>:<user>:<password>[:<user key>]` (pdo_dbh.c).
+thread_local! {
+    static PERSISTENT: RefCell<std::collections::HashMap<Vec<u8>, Rc<Db>>> =
+        RefCell::new(std::collections::HashMap::new());
 }
 
 // ---- error reporting (ext/pdo/pdo_dbh.c) --------------------------------------
@@ -938,7 +969,7 @@ fn construct_driver(vm: &mut Vm, args: &[Zval], creating: bool) -> Option<ZObj> 
     } else {
         this_obj(vm)?
     };
-    let db = db_of(&obj)?;
+    let mut db = db_of(&obj)?;
     // constructor options
     let username = if has_arg(args, 1) && !arg(args, 1).is_null() {
         Some(vm.zval_to_bytes_silent(&arg(args, 1)))
@@ -954,26 +985,74 @@ fn construct_driver(vm: &mut Vm, args: &[Zval], creating: bool) -> Option<ZObj> 
         Zval::Arr(a) => Some((*a).clone()),
         _ => None,
     };
+    // `php_pdo_internal_construct_driver`: a persistent handle is looked up
+    // before the driver's factory runs; the key uses the constructor's own
+    // user/password, not the DSN's
+    let mut key: Option<Vec<u8>> = None;
     if let Some(opts) = &options {
-        let p = opts.get_int(attr::PERSISTENT).map(|v| v.deref());
-        if let Some(p) = p {
-            db.is_persistent.set(crate::vm::ops::truthy(&p));
+        if let Some(p) = opts.get_int(attr::PERSISTENT).map(|v| v.deref()) {
+            // a non-empty, non-numeric string is a user-chosen key suffix
+            let suffix = match &p {
+                Zval::Str(s)
+                    if !s.as_bytes().is_empty()
+                        && crate::vm::ops::is_numeric_str(s.as_bytes(), false).is_none() =>
+                {
+                    Some(s.as_bytes().to_vec())
+                }
+                _ => None,
+            };
+            if suffix.is_some() || crate::vm::ops::truthy(&p) {
+                let mut k = b"PDO:DBH:DSN=".to_vec();
+                k.extend_from_slice(&data_source);
+                k.push(b':');
+                k.extend_from_slice(username.as_deref().unwrap_or_default());
+                k.push(b':');
+                k.extend_from_slice(password.as_deref().unwrap_or_default());
+                if let Some(sfx) = suffix {
+                    k.push(b':');
+                    k.extend_from_slice(&sfx);
+                }
+                db.is_persistent.set(true);
+                key = Some(k);
+            }
         }
     }
-    db.default_fetch_type.set(fetch::BOTH);
+    let mut fresh = true;
+    if let Some(k) = &key {
+        let cached = PERSISTENT.with(|p| p.borrow().get(k).cloned());
+        if let Some(cached) = cached {
+            // `check_liveness`: a handle whose server side went away is
+            // dropped and the factory runs again
+            if cached.driver().map_or(true, |d| d.check_liveness()) {
+                obj.native::<DbObj, _>(|d| d.d = cached.clone());
+                db = cached;
+                fresh = false;
+            } else {
+                PERSISTENT.with(|p| p.borrow_mut().remove(k));
+            }
+        }
+    }
+    if fresh {
+        db.default_fetch_type.set(fetch::BOTH);
+    }
     db.error_mode.set(attr_lval(
         options.as_ref(),
         attr::ERRMODE,
         errmode::EXCEPTION,
     ));
     let source = data_source[colon + 1..].to_vec();
-    let old_mode = db.error_mode.get();
-    // a constructor error is thrown even in ERRMODE_WARNING
-    db.error_mode.set(errmode::EXCEPTION);
-    let ok = open(vm, &db, &source, &username, &password, options.as_ref());
-    db.error_mode.set(old_mode);
-    if !ok {
-        return None;
+    if fresh {
+        let old_mode = db.error_mode.get();
+        // a constructor error is thrown even in ERRMODE_WARNING
+        db.error_mode.set(errmode::EXCEPTION);
+        let ok = open(vm, &db, &source, &username, &password, options.as_ref());
+        db.error_mode.set(old_mode);
+        if !ok {
+            return None;
+        }
+        if let Some(k) = key {
+            PERSISTENT.with(|p| p.borrow_mut().insert(k, db.clone()));
+        }
     }
     // numeric option keys are applied after the connection exists
     if let Some(opts) = &options {
@@ -987,7 +1066,6 @@ fn construct_driver(vm: &mut Vm, args: &[Zval], creating: bool) -> Option<ZObj> 
         }
     }
     if let Some(opts) = &options {
-        db.error_mode.set(old_mode);
         for (k, v) in opts.iter() {
             let Key::Int(idx) = k else { continue };
             let idx = *idx;

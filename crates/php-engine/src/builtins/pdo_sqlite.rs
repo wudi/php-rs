@@ -459,6 +459,22 @@ impl PdoDriver for SqliteDriver {
         self.exec_simple(vm, b"ROLLBACK")
     }
 
+    fn rollback_on_close(&self) {
+        let h = self.sh.db.get();
+        if !h.is_null() {
+            let sql = CString::new("ROLLBACK").unwrap_or_default();
+            unsafe {
+                ffi::sqlite3_exec(
+                    h,
+                    sql.as_ptr(),
+                    None,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+        }
+    }
+
     fn in_transaction(&self) -> bool {
         let h = self.sh.db.get();
         !h.is_null() && unsafe { ffi::sqlite3_get_autocommit(h) } == 0
