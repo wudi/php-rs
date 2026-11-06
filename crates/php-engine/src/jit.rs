@@ -66,6 +66,9 @@ pub(crate) const ST_BOOL: u32 = 3;
 pub(crate) const ST_FLOAT: u32 = 4;
 pub(crate) const ST_STR: u32 = 5;
 
+/// A call site whose result the body discards accepts any return tag.
+const RET_ANY: u16 = u16::MAX;
+
 /// Native recursion is capped well below the process stack; past the cap the
 /// call deoptimises and the interpreter applies its own limit.
 const MAX_DEPTH: i64 = 8000;
@@ -110,6 +113,13 @@ const M_NULL: u16 = 256;
 /// and `=== null` is a word test. This tag only exists in whole-program mode,
 /// where the entry point is compiled too and the nodes never reach a `Zval`.
 const M_OBJ: u16 = 512;
+
+/// A scalar node property that no store has reached yet: its word is 0, which
+/// is the same word an int 0 has. The bit follows the value through copies so
+/// that the uses where null and 0 differ (text, keys, arguments) reject the
+/// body, while the uses where they agree (arithmetic, truthiness, `== null`)
+/// read it as the scalar.
+const M_NULLISH: u16 = 1024;
 
 /// Marks a signature as belonging to whole-program mode (the entry point and
 /// every function it calls). It sits past the last 4-bit parameter field, so
@@ -188,6 +198,10 @@ fn null_ok(inst: &Inst) -> bool {
                 | Opcode::Spaceship
                 | Opcode::BoolXor
         ),
+        Inst::Un {
+            op: Opcode::Bool | Opcode::BoolNot,
+            ..
+        } => true,
         Inst::AssignOp { op, .. } => matches!(
             op,
             Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div | Opcode::Mod | Opcode::Concat
@@ -1038,6 +1052,17 @@ impl OpArray {
     }
 }
 
+/// The function or method a call site names. A method site's name is
+/// "class::method" (both lowercased): the whole program has one class, so the
+/// method is the one that class declares.
+fn lookup_callable(vm: &mut crate::vm::Vm, name: &[u8]) -> Option<Rc<Func>> {
+    if let Some(i) = name.windows(2).position(|w| w == b"::") {
+        let ce = vm.find_class_noload(&name[..i])?;
+        return ce.find_method(&name[i + 2..]).cloned();
+    }
+    vm.find_function(name)
+}
+
 /// Look up one call site's callee. `None` means "not declared yet" and keeps
 /// the table unresolved so a later call retries; a callee that cannot ever be
 /// called from compiled code yields an empty descriptor.
@@ -1048,7 +1073,7 @@ fn resolve_callee(
     sig: u64,
     ret: u16,
 ) -> Option<JitDesc> {
-    let f = vm.find_function(name)?;
+    let f = lookup_callable(vm, name)?;
     let crate::func::FuncBody::User(oa) = &f.body else {
         return Some(JitDesc::EMPTY);
     };
@@ -1067,7 +1092,7 @@ fn resolve_callee(
     let Some(JitEntry { entry, .. }) = oa.jit_entry(&f, vm, sig) else {
         return Some(JitDesc::EMPTY);
     };
-    if oa.variant_ret(sig) != ret {
+    if ret != RET_ANY && oa.variant_ret(sig) != ret {
         return Some(JitDesc::EMPTY);
     }
     Some(JitDesc {
@@ -1359,6 +1384,13 @@ enum Inst {
         /// which argument buffer this call uses (one per nesting depth)
         buf: u32,
     },
+    /// The receiver of a method call, passed in the last argument slot.
+    /// Calling a method on null throws before the body runs, so the null
+    /// word deopts to the interpreter instead of entering the callee.
+    SendThis {
+        src: Src,
+        buf: u32,
+    },
     Call {
         dst: Option<u32>,
         /// index into the callee table; `None` is a self-call
@@ -1416,6 +1448,8 @@ struct Compiled {
     bufs: u32,
     /// the entry point's `$argc` slot, loaded from the arena on entry
     argc: Option<u32>,
+    /// a method body's `$this`, loaded from the last argument slot
+    this_slot: Option<u32>,
 }
 
 fn lit_long(oa: &OpArray, i: u32) -> Option<i64> {
@@ -1509,6 +1543,8 @@ struct NodeClass {
     name: Vec<u8>,
     /// declared property name → node word index
     props: Vec<(ZStr, u32)>,
+    /// the public, non-static methods a call site may name
+    methods: Vec<(ZStr, Rc<Func>)>,
 }
 
 /// What the entry point needs to be compiled as native code: the arena node
@@ -1519,6 +1555,8 @@ struct Prog {
     /// `$argc` / `$argv` CV slots
     argc: Option<u32>,
     argv: Option<u32>,
+    /// tag of each node property word (`M_OBJ` when unknown)
+    prop_tags: Vec<u16>,
 }
 
 impl Prog {
@@ -1528,6 +1566,13 @@ impl Prog {
             .iter()
             .find(|(n, _)| n.as_bytes().eq_ignore_ascii_case(name))
             .map(|(_, s)| *s)
+    }
+    fn method(&self, name: &[u8]) -> Option<&Rc<Func>> {
+        self.class
+            .methods
+            .iter()
+            .find(|(n, _)| n.as_bytes().eq_ignore_ascii_case(name))
+            .map(|(_, f)| f)
     }
 }
 
@@ -1631,7 +1676,22 @@ fn detect_class(oa: &OpArray, vm: &mut crate::vm::Vm) -> Option<NodeClass> {
         }
         props.push((p.name.clone(), i as u32));
     }
-    Some(NodeClass { name: lc, props })
+    // a method call site names the method statically, so it must resolve in
+    // this class; anything the compiled call could not represent (a non-public
+    // or static method) simply stays unresolved and deopts on first call
+    let methods = ce
+        .methods
+        .iter()
+        .filter(|(_, f)| {
+            !f.is_static() && !f.is_abstract() && f.visibility() == crate::func::acc::PUBLIC
+        })
+        .map(|(k, f)| (k.clone(), f.clone()))
+        .collect();
+    Some(NodeClass {
+        name: lc,
+        props,
+        methods,
+    })
 }
 
 /// The entry point's `$argc`/`$argv` CV slots. Neither is a superglobal: the
@@ -1664,6 +1724,183 @@ fn decimal(s: &[u8]) -> Option<i64> {
         return None;
     }
     std::str::from_utf8(s).ok()?.parse().ok()
+}
+
+/// One mask bit per kind a body stores into a property.
+fn prop_from_kinds(m: u16) -> Option<u16> {
+    match m & !M_NULL {
+        0 => Some(M_NULL),
+        M_OBJ => Some(M_OBJ),
+        M_INT => Some(M_INT | M_NULLISH),
+        _ => None,
+    }
+}
+
+/// The tag of each node property word, from the kinds the program stores into
+/// it. A property no body stores into is null. The result is a hint: `run`
+/// rejects any body whose store disagrees, so a wrong guess costs a compiled
+/// run, never correctness.
+fn infer_props(
+    class: &NodeClass,
+    func: &Func,
+    oa: &OpArray,
+    bodies: &[(Vec<u8>, Rc<Func>, Rc<OpArray>)],
+) -> (Vec<u16>, Vec<usize>) {
+    let nprops = class.props.len();
+    if nprops == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    // A method compiles only after the methods it calls do: a callee that
+    // cannot compile leaves its site unresolved for good (the table is
+    // resolved once), so checkStr must wait for check.
+    let mut visit = vec![false; bodies.len()];
+    let mut order = Vec::with_capacity(bodies.len());
+    loop {
+        let before = order.len();
+        for i in 0..bodies.len() {
+            if visit[i] {
+                continue;
+            }
+            let (_, f, body) = &bodies[i];
+            let deps: Vec<Vec<u8>> = body
+                .ops
+                .iter()
+                .filter(|op| op.code == Opcode::InitMethodCall)
+                .filter(|op| match op.op2 {
+                    Operand::Const(c) => {
+                        !matches!(body.literals.get(c as usize), Some(Zval::Str(s))
+                        if s.as_bytes().eq_ignore_ascii_case(f.name.as_bytes()))
+                    }
+                    _ => true,
+                })
+                .filter_map(|op| match op.op2 {
+                    Operand::Const(c) => match body.literals.get(c as usize) {
+                        Some(Zval::Str(s)) => {
+                            let mut n = class.name.clone();
+                            n.extend_from_slice(b"::");
+                            n.extend_from_slice(&s.as_bytes().to_ascii_lowercase());
+                            Some(n)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect();
+            if deps.iter().any(|d| {
+                bodies
+                    .iter()
+                    .position(|(k, ..)| k == d)
+                    .is_some_and(|k| !visit[k])
+            }) {
+                continue;
+            }
+            visit[i] = true;
+            order.push(i);
+        }
+        if order.len() == before {
+            // a cycle: any order works, since the table is resolved after
+            // all of the cycle's bodies are compiled
+            order.extend((0..bodies.len()).filter(|i| !visit[*i]));
+            break;
+        }
+    }
+
+    let mut kinds = vec![0u16; nprops];
+    // the tag each body returns, by the name a call site uses for it
+    // the tag a void or unused call result may actually carry: inference
+    // starts at M_NULL, the tag a body with no value-returning path has
+    let mut rets = vec![M_INT; bodies.len() + 1];
+    let mut have_ret = vec![false; bodies.len() + 1];
+    let mut all: Vec<(&Func, &OpArray)> = Vec::with_capacity(bodies.len() + 1);
+    all.push((func, oa));
+    all.extend(bodies.iter().map(|(_, f, o)| (&**f, &**o)));
+    let idx = |name: &[u8]| bodies.iter().position(|(k, ..)| k == name).map(|i| i + 1);
+    let order: Vec<usize> = order.into_iter().map(|i| i + 1).collect();
+    for _round in 0..4 {
+        let before = kinds.clone();
+        let props: Vec<u16> = kinds
+            .iter()
+            .map(|m| prop_from_kinds(*m).unwrap_or(M_OBJ))
+            .collect();
+        let prog = Prog {
+            class: class.clone(),
+            prop_tags: props.clone(),
+            ..Prog::default()
+        };
+        let mut changed = false;
+        for &bi in order.iter().chain(std::iter::once(&0)) {
+            let (f, body) = all[bi];
+            let tags = [M_INT; MAX_ARGS];
+            let Some((insts, callees, extra, _, _, this_slot)) = build(f, body, &tags, Some(&prog))
+            else {
+                continue;
+            };
+            let n = insts.len();
+            let succs: Vec<Vec<usize>> = insts
+                .iter()
+                .enumerate()
+                .map(|(i, inst)| successors(inst, i, n))
+                .collect();
+            let mut init = vec![M_UNDEF; body.num_slots as usize + extra];
+            for inst in &insts {
+                if let Inst::Recv { dst, tag, .. } = *inst {
+                    init[dst as usize] = tag;
+                }
+            }
+            if let Some(k) = this_slot {
+                init[k as usize] = M_OBJ;
+            }
+            let site_rets: Vec<u16> = callees
+                .iter()
+                .map(|c| idx(&c.0).map_or(M_NULL, |k| rets[k]))
+                .collect();
+            let self_calls = insts
+                .iter()
+                .any(|i| matches!(i, Inst::Call { callee: None, .. }));
+            let found = if self_calls {
+                [M_INT, M_BOOL, M_FLOAT, M_STR, M_NULL, M_OBJ]
+                    .into_iter()
+                    .find_map(|t| {
+                        run(&insts, &succs, &init, t, &site_rets, true, &props, false)
+                            .filter(|(_, r)| r.is_none() || *r == Some(t))
+                    })
+            } else {
+                run(
+                    &insts, &succs, &init, M_INT, &site_rets, true, &props, false,
+                )
+            };
+            // a body this subset cannot compile never runs compiled, so what
+            // it stores cannot reach a compiled read
+            let Some((masks, ret)) = found else {
+                continue;
+            };
+            for (i, inst) in insts.iter().enumerate() {
+                let Inst::ObjSet { slot, val, .. } = *inst else {
+                    continue;
+                };
+                let Some(m) = &masks[i] else { continue };
+                let Some(t) = tag_single(m, val) else {
+                    continue;
+                };
+                let bit = if t == M_NULL { M_NULL } else { t };
+                kinds[slot as usize] |= bit;
+            }
+            let r = ret.unwrap_or(M_NULL);
+            if !have_ret[bi] || rets[bi] != r {
+                rets[bi] = r;
+                have_ret[bi] = true;
+                changed = true;
+            }
+        }
+        if !changed && kinds == before {
+            break;
+        }
+    }
+    let props = kinds
+        .iter()
+        .map(|m| prop_from_kinds(*m).unwrap_or(M_OBJ))
+        .collect();
+    (props, order)
 }
 
 /// Run `$this->execute(0)` for the entry point as whole-program native code,
@@ -1703,14 +1940,41 @@ pub(crate) fn run_main(vm: &mut crate::vm::Vm, func: &Func, oa: &OpArray) -> boo
         }
         None => Vec::new(),
     };
+    // every body a compiled call can reach, named the way its call site names
+    // it: a plain function by its lowercase name, a method by "class::method"
+    let mut bodies: Vec<(Vec<u8>, Rc<Func>, Rc<OpArray>)> = Vec::new();
+    for (k, f) in vm.functions.iter() {
+        if let crate::func::FuncBody::User(o) = &f.body {
+            bodies.push((k.as_bytes().to_vec(), f.clone(), o.clone()));
+        }
+    }
+    for (k, f) in &class.methods {
+        if let crate::func::FuncBody::User(o) = &f.body {
+            let mut name = class.name.clone();
+            name.extend_from_slice(b"::");
+            name.extend_from_slice(k.as_bytes());
+            bodies.push((name, f.clone(), o.clone()));
+        }
+    }
+    let (prop_tags, order) = infer_props(&class, func, oa, &bodies);
     let node_words = class.props.len();
     PROG.with(|p| {
         *p.borrow_mut() = Some(Prog {
-            class,
+            class: class.clone(),
             argc: argc_slot,
             argv: argv_slot,
+            prop_tags: prop_tags.clone(),
         })
     });
+    // Compile the methods in dependency order before the entry point: a
+    // method's call table is resolved once, so every callee must have its
+    // variant before its caller's table is filled.
+    for &i in &order {
+        let Some((_, f, o)) = bodies.get(i - 1) else {
+            continue;
+        };
+        let _ = o.jit_entry(f, vm, INT_SIG | PROG_BIT);
+    }
     let entry = oa.jit_entry(func, vm, INT_SIG | PROG_BIT);
     PROG.with(|p| *p.borrow_mut() = None);
     // the script's `return` value is handed back as a `Zval`, which a node
@@ -1796,6 +2060,11 @@ struct OpenCall {
 enum Open {
     SelfCall,
     User(u32),
+    /// a method site (index into the callee table) and its argument count
+    Method(u32, u8),
+    /// a call to this same method: the receiver is sent, but the call goes
+    /// straight to this function's own entry point
+    MethodSelf(u8),
     Builtin(Builtin),
 }
 
@@ -1810,6 +2079,7 @@ fn build(
     usize,
     Vec<[Option<Src>; MAX_ARGS]>,
     u32,
+    Option<u32>,
 )> {
     let ops = &oa.ops;
     let n = ops.len();
@@ -1836,6 +2106,22 @@ fn build(
     // slots the compiler never allocated for the values it reads
     let mut path: Option<u32> = None;
     let mut extra = 0usize;
+    // A method body reads `$this` from the op the compiler leaves UNUSED; the
+    // caller passes the node pointer in the last argument slot, so the body
+    // gets a slot of its own to hold it.
+    let this_slot = if prog.is_some() && func.scope.is_some() {
+        let k = oa.num_slots + extra as u32;
+        extra += 1;
+        Some(k)
+    } else {
+        None
+    };
+    let this_src = |o: Operand| -> Option<Src> {
+        match o {
+            Operand::Unused => Some(Src::Slot(this_slot?)),
+            _ => src(oa, o),
+        }
+    };
     // the array each live foreach iterator walks (`FE_FETCH` only names the
     // cursor slot), and the loop bodies to check for writes to that array
     let mut iters: Vec<Option<(Src, usize)>> = vec![None; oa.num_slots as usize];
@@ -1887,7 +2173,7 @@ fn build(
                     return None;
                 };
                 Inst::ObjGet {
-                    obj: src(oa, op.op1)?,
+                    obj: this_src(op.op1)?,
                     slot: p.prop(name.as_bytes())?,
                     dst: slot(oa, op.result)?,
                 }
@@ -1901,7 +2187,7 @@ fn build(
                     return None;
                 };
                 pending_obj = Some((
-                    src(oa, op.op1)?,
+                    this_src(op.op1)?,
                     p.prop(name.as_bytes())?,
                     opt_slot(oa, op.result)?,
                 ));
@@ -2121,6 +2407,57 @@ fn build(
                     o => Some(src(oa, o)?),
                 },
             },
+            // every object the program can hold is a node of the detected
+            // class, so the method is resolved by name through that class
+            Opcode::InitMethodCall if prog.is_some() => {
+                let p = prog?;
+                if op.result != Operand::Unused {
+                    return None;
+                }
+                let Operand::Const(c) = op.op2 else {
+                    return None;
+                };
+                let Some(Zval::Str(name)) = oa.literals.get(c as usize) else {
+                    return None;
+                };
+                let callee = p.method(name.as_bytes())?;
+                // `$this` shares the argument buffer, which has MAX_ARGS slots
+                if callee.params.len() >= MAX_ARGS {
+                    return None;
+                }
+                let mut full = p.class.name.clone();
+                full.extend_from_slice(b"::");
+                full.extend_from_slice(&name.as_bytes().to_ascii_lowercase());
+                let depth = opens.len() as u32;
+                let nparams = callee.params.len() as u8;
+                // a recursive method call needs no table entry: its own entry
+                // point is already known even while its table is unresolved
+                if func.scope.is_some()
+                    && name.as_bytes().eq_ignore_ascii_case(func.name.as_bytes())
+                {
+                    opens.push(OpenCall {
+                        open: Open::MethodSelf(nparams),
+                        sent: Vec::new(),
+                        seen: 1 << (MAX_ARGS - 1),
+                        init: i,
+                        depth,
+                    });
+                } else {
+                    callees.push((full.into_boxed_slice(), 0, 0, 0));
+                    site_args.push([None; MAX_ARGS]);
+                    opens.push(OpenCall {
+                        open: Open::Method(callees.len() as u32 - 1, nparams),
+                        sent: Vec::new(),
+                        seen: 1 << (MAX_ARGS - 1),
+                        init: i,
+                        depth,
+                    });
+                }
+                Inst::SendThis {
+                    src: this_src(op.op1)?,
+                    buf: depth,
+                }
+            }
             Opcode::InitFcallByName => {
                 if op.op1 != Operand::Unused || op.result != Operand::Unused {
                     return None;
@@ -2181,7 +2518,7 @@ fn build(
                             buf: call.depth,
                         }
                     }
-                    Open::SelfCall => Inst::Send {
+                    Open::SelfCall | Open::Method(..) | Open::MethodSelf(..) => Inst::Send {
                         argno,
                         src: s,
                         buf: call.depth,
@@ -2209,6 +2546,32 @@ fn build(
                     }
                     Open::User(k) => {
                         callees[k as usize].1 = call.seen;
+                        bufs = bufs.max(call.depth + 1);
+                        Inst::Call {
+                            dst,
+                            callee: Some(k),
+                            buf: call.depth,
+                        }
+                    }
+                    Open::MethodSelf(nparams) => {
+                        let want = (1u64 << nparams) - 1 | 1 << (MAX_ARGS - 1);
+                        if call.seen != want {
+                            return None;
+                        }
+                        bufs = bufs.max(call.depth + 1);
+                        Inst::Call {
+                            dst,
+                            callee: None,
+                            buf: call.depth,
+                        }
+                    }
+                    Open::Method(k, nparams) => {
+                        // the parameters, each once, plus the receiver
+                        let want = (1u64 << nparams) - 1 | 1 << (MAX_ARGS - 1);
+                        if call.seen != want {
+                            return None;
+                        }
+                        callees[k as usize].1 = (1u64 << nparams) - 1;
                         bufs = bufs.max(call.depth + 1);
                         Inst::Call {
                             dst,
@@ -2257,7 +2620,10 @@ fn build(
             // variable base with dim fetches is in the compiled subset, and
             // each fetch is read like FETCH_DIM_R
             Opcode::PathBegin if op.ext == crate::opcode::path_base::VAR => {
-                path = Some(slot(oa, op.op1)?);
+                path = Some(match op.op1 {
+                    Operand::Unused => this_slot?,
+                    o => slot(oa, o)?,
+                });
                 Inst::Nop
             }
             Opcode::PathDim => {
@@ -2290,7 +2656,9 @@ fn build(
                     dst,
                 }
             }
-            _ => return None,
+            _ => {
+                return None;
+            }
         };
         insts.push(inst);
     }
@@ -2329,7 +2697,7 @@ fn build(
             return None;
         }
     }
-    Some((insts, callees, extra, site_args, bufs))
+    Some((insts, callees, extra, site_args, bufs, this_slot))
 }
 
 fn successors(inst: &Inst, i: usize, n: usize) -> Vec<usize> {
@@ -2369,13 +2737,44 @@ fn tag_def(m: &[u16], s: Src) -> u16 {
     tag_single(m, s).unwrap_or(M_INT)
 }
 
+/// The mask a copy of an operand leaves in its destination. A null-capable
+/// property keeps that fact, so `$h = $node->hash; echo $h;` still sees it.
+fn tag_flow(m: &[u16], s: Src) -> u16 {
+    let t = tag_def(m, s);
+    match s {
+        Src::Slot(k) if !is_array(t) && t != M_NULL => t | (m[k as usize] & M_NULLISH),
+        _ => t,
+    }
+}
+
+/// Ops whose result is the same for the null word and for an int 0, which is
+/// what a null-capable scalar property may hold. Everything else (text, keys,
+/// call arguments, returns, array stores, `++`/`--`, `??`) rejects the body.
+fn nullish_ok(inst: &Inst) -> bool {
+    match *inst {
+        Inst::Copy { .. } | Inst::Assign { .. } => true,
+        // an int builtin reads the null word as 0; `printf` checks its own
+        // conversions (`%s` rejects it)
+        Inst::CallRt { .. } => true,
+        Inst::Bin { op, .. } => op != Opcode::Concat,
+        Inst::Un { .. } => true,
+        Inst::Cast { kind, .. } => kind != 4,
+        Inst::JmpIf { .. } | Inst::JmpEx { .. } | Inst::JmpSet { .. } => true,
+        // a property store keeps the property's own kind, verified by
+        // `ObjSet`'s store check
+        Inst::ObjSet { .. } => true,
+        Inst::AssignOp { op, .. } => op != Opcode::Concat,
+        _ => false,
+    }
+}
+
 /// The single definite tag of an operand, if it has one. `M_UNDEF` may still
 /// be part of the set; it is checked at run time, and the kind it names is
 /// definite. An empty array literal that holds elements of one kind is that
 /// kind.
 fn tag_single(m: &[u16], s: Src) -> Option<u16> {
     let t = tag_of(m, s);
-    let rest = t & !M_UNDEF;
+    let rest = t & !(M_UNDEF | M_NULLISH);
     if rest == M_NULL {
         return Some(M_NULL);
     }
@@ -2432,16 +2831,23 @@ fn un_tag(op: Opcode) -> u16 {
     if op == Opcode::BwNot { M_INT } else { M_BOOL }
 }
 
-fn write_tags(inst: &Inst, m: &[u16], out: &mut [u16], call_tag: u16, site_rets: &[u16]) {
+fn write_tags(
+    inst: &Inst,
+    m: &[u16],
+    out: &mut [u16],
+    call_tag: u16,
+    site_rets: &[u16],
+    props: &[u16],
+) {
     match *inst {
         Inst::Recv { dst, tag, .. } => out[dst as usize] = tag,
         Inst::Copy { src, dst } => {
             if let Some(d) = dst {
-                out[d as usize] = tag_def(m, src);
+                out[d as usize] = tag_flow(m, src);
             }
         }
         Inst::Assign { src, dst, res } => {
-            let t = tag_def(m, src);
+            let t = tag_flow(m, src);
             out[dst as usize] = t;
             if let Some(r) = res {
                 out[r as usize] = t;
@@ -2493,7 +2899,7 @@ fn write_tags(inst: &Inst, m: &[u16], out: &mut [u16], call_tag: u16, site_rets:
         // edge on the pre-op state
         Inst::JmpSet { a, res, .. } => {
             if let Some(r) = res {
-                out[r as usize] = tag_def(m, a);
+                out[r as usize] = tag_flow(m, a);
             }
         }
         Inst::Coalesce { a, res, .. } => {
@@ -2523,11 +2929,14 @@ fn write_tags(inst: &Inst, m: &[u16], out: &mut [u16], call_tag: u16, site_rets:
                 };
             }
         }
-        // a node stays a node, and a property read is another one (or null)
-        Inst::ObjNew { dst } | Inst::ObjGet { dst, .. } => out[dst as usize] = M_OBJ,
+        // a node stays a node; a property read is whatever the stores left
+        Inst::ObjNew { dst } => out[dst as usize] = M_OBJ,
+        Inst::ObjGet { dst, slot, .. } => {
+            out[dst as usize] = props.get(slot as usize).copied().unwrap_or(M_OBJ);
+        }
         Inst::ObjSet { val, res, .. } => {
             if let Some(r) = res {
-                out[r as usize] = tag_def(m, val);
+                out[r as usize] = tag_flow(m, val);
             }
         }
         Inst::ArgvN { dst, .. } => out[dst as usize] = M_INT,
@@ -2617,7 +3026,7 @@ fn srcs(inst: &Inst) -> Vec<Src> {
         Inst::FeReset { arr, .. } => v.push(arr),
         Inst::FeFetch { arr, .. } => v.push(arr),
         Inst::Return { src } => v.extend(src),
-        Inst::Send { src, .. } => v.push(src),
+        Inst::Send { src, .. } | Inst::SendThis { src, .. } => v.push(src),
         Inst::CallRt { args, .. } => v.extend(args.iter().flatten().copied()),
         Inst::Echo { src } => v.push(src),
         Inst::ObjGet { obj, .. } => v.push(obj),
@@ -2675,7 +3084,7 @@ fn reads(inst: &Inst) -> Vec<u32> {
             v.push(it);
         }
         Inst::Return { src: Some(s) } => v.extend(s.slot()),
-        Inst::Send { src, .. } => v.extend(src.slot()),
+        Inst::Send { src, .. } | Inst::SendThis { src, .. } => v.extend(src.slot()),
         Inst::CallRt { args, .. } => v.extend(args.iter().flatten().filter_map(|a| a.slot())),
         Inst::ObjGet { obj, .. } => v.extend(obj.slot()),
         Inst::ObjSet { obj, val, .. } => {
@@ -2759,8 +3168,13 @@ fn printf_ok(m: &[u16], args: &[Option<Src>; MAX_RT_ARGS]) -> bool {
             return false;
         };
         let ok = match spec {
+            // `%d` prints the null word as 0, which is what PHP prints
             b'd' => matches!(tag_single(m, a), Some(M_INT | M_BOOL)),
-            _ => matches!(tag_single(m, a), Some(M_INT | M_BOOL | M_STR)),
+            // `%s` prints null as nothing but an int 0 as "0"
+            _ => {
+                matches!(tag_single(m, a), Some(M_INT | M_BOOL | M_STR))
+                    && tag_of(m, a) & M_NULLISH == 0
+            }
         };
         if !ok {
             return false;
@@ -2781,6 +3195,8 @@ fn run(
     call_tag: u16,
     site_rets: &[u16],
     prog: bool,
+    props: &[u16],
+    strict: bool,
 ) -> Option<(Vec<Option<Vec<u16>>>, Option<u16>)> {
     let n = insts.len();
     let nslots = init.len();
@@ -2790,7 +3206,7 @@ fn run(
     while let Some(i) = work.pop_front() {
         let cur = masks[i].clone()?;
         let mut out = cur.clone();
-        write_tags(&insts[i], &cur, &mut out, call_tag, site_rets);
+        write_tags(&insts[i], &cur, &mut out, call_tag, site_rets, props);
         // JmpSet's result is only written on the branch that jumps
         let taken_only = matches!(insts[i], Inst::JmpSet { .. });
         for &s in &succs[i] {
@@ -2846,6 +3262,7 @@ fn run(
             Inst::ObjGet { .. }
                 | Inst::ObjSet { .. }
                 | Inst::Send { .. }
+                | Inst::SendThis { .. }
                 | Inst::Return { .. }
                 | Inst::Copy { .. }
                 | Inst::Assign { .. }
@@ -2857,6 +3274,10 @@ fn run(
         for r in reads(inst) {
             if container == Some(r) {
                 continue;
+            }
+            // a null-capable property's word may be the null one
+            if m[r as usize] & M_NULLISH != 0 && !nullish_ok(inst) {
+                return None;
             }
             let t = tag_single(m, Src::Slot(r))?;
             if t == M_NULL && !null_ok(inst) {
@@ -2873,6 +3294,9 @@ fn run(
         }
         for s in srcs(inst) {
             if tag_single(m, s) == Some(M_NULL) && !null_ok(inst) {
+                return None;
+            }
+            if tag_of(m, s) & M_NULLISH != 0 && !nullish_ok(inst) {
                 return None;
             }
         }
@@ -3092,10 +3516,22 @@ fn run(
                     return None;
                 }
             }
-            Inst::ObjSet { obj, val, .. } => {
-                if tag_single(m, obj) != Some(M_OBJ)
-                    || !matches!(tag_single(m, val), Some(M_OBJ | M_NULL))
-                {
+            // the stored value must be of the kind every read of the property
+            // assumes, and null (the word 0) is part of every property's kind
+            Inst::ObjSet { obj, val, slot, .. } => {
+                let t = tag_single(m, val)?;
+                let want = props.get(slot as usize).copied().unwrap_or(M_OBJ) & !M_NULLISH;
+                let ok = if want == M_OBJ {
+                    matches!(t, M_OBJ | M_NULL)
+                } else {
+                    t == want || t == M_NULL
+                };
+                if tag_single(m, obj) != Some(M_OBJ) || (strict && !ok) {
+                    return None;
+                }
+            }
+            Inst::SendThis { src, .. } => {
+                if tag_single(m, src) != Some(M_OBJ) {
                     return None;
                 }
             }
@@ -3114,9 +3550,10 @@ fn analyze(func: &Func, oa: &OpArray, sig: u64, vm: &mut crate::vm::Vm) -> Optio
     let bit = if prog_on { PROG_BIT } else { 0 };
     let tags = tags_of(sig);
     let built = build(func, oa, &tags, prog.as_ref());
-    let (insts, mut callees, extra, site_args, bufs) = built?;
+    let (insts, mut callees, extra, site_args, bufs, this_slot) = built?;
     let n = insts.len();
     let nslots = oa.num_slots as usize + extra;
+    let prop_tags: Vec<u16> = prog.as_ref().map_or_else(Vec::new, |p| p.prop_tags.clone());
     let succs: Vec<Vec<usize>> = insts
         .iter()
         .enumerate()
@@ -3135,6 +3572,10 @@ fn analyze(func: &Func, oa: &OpArray, sig: u64, vm: &mut crate::vm::Vm) -> Optio
     if let Some(k) = argc {
         init[k as usize] = M_INT;
     }
+    // a method body's receiver is the node the caller passed
+    if let Some(k) = this_slot {
+        init[k as usize] = M_OBJ;
+    }
     // a self-call's result has this function's own return tag, so the tag a
     // run assumes has to be the tag it then derives for the returns
     let self_calls = insts
@@ -3146,8 +3587,33 @@ fn analyze(func: &Func, oa: &OpArray, sig: u64, vm: &mut crate::vm::Vm) -> Optio
     // callee's signature changes too, so this iterates to a fixed point.
     // A first guess uses the tags the site's literals name, since starting
     // every result as an int would reject e.g. `strlen(f())` outright.
-    let mut rets = vec![M_INT; callees.len()];
+    // A callee with no value-returning path (`return null` / falling off)
+    // is M_NULL. Starting at M_INT makes that body unreachable on its first
+    // analysis, so such a call is never compiled.
+    let mut rets: Vec<u16> = vec![M_INT; callees.len()];
+    // a method body's site names a method, whose `analyze` may not have been
+    // called yet; seed it from the class's compiled variant when there is one
+    for (k, c) in callees.iter().enumerate() {
+        let Some(i) = c.0.windows(2).position(|w| w == b"::") else {
+            continue;
+        };
+        if let Some(f) = PROG.with(|p| {
+            p.borrow()
+                .as_ref()
+                .and_then(|p| p.method(&c.0[i + 2..]).cloned())
+        }) {
+            if let crate::func::FuncBody::User(o) = &f.body {
+                if let Some(e) = o.jit_variants.borrow().iter().find(|v| v.0 == c.2) {
+                    rets[k] = e.1.ret;
+                }
+            }
+        }
+    }
     for (k, args) in site_args.iter().enumerate() {
+        // a method's whole-program variant may already have been compiled in
+        // dependency order; ask for that signature before guessing
+        callees[k].2 = INT_SIG | bit;
+        rets[k] = site_ret(vm, &callees[k]);
         let mut tags = [M_INT; MAX_ARGS];
         for (n, a) in args.iter().enumerate() {
             if let Some(Src::Const(_, t)) = *a {
@@ -3161,10 +3627,10 @@ fn analyze(func: &Func, oa: &OpArray, sig: u64, vm: &mut crate::vm::Vm) -> Optio
     let mut result = None;
     for _ in 0..4 {
         let (masks, ret) = if self_calls {
-            [M_INT, M_BOOL, M_FLOAT, M_STR, M_OBJ]
+            [M_INT, M_BOOL, M_FLOAT, M_STR, M_NULL, M_OBJ]
                 .iter()
                 .find_map(|&tag| {
-                    match run(&insts, &succs, &init, tag, &rets, prog_on) {
+                    match run(&insts, &succs, &init, tag, &rets, prog_on, &prop_tags, true) {
                         // a body that can fall off the end returns null on that path
                         // and deopts, so the tag of a self-call result is free there
                         Some((m, r)) if r.is_none() || r == Some(tag) => Some((m, r)),
@@ -3172,7 +3638,9 @@ fn analyze(func: &Func, oa: &OpArray, sig: u64, vm: &mut crate::vm::Vm) -> Optio
                     }
                 })?
         } else {
-            run(&insts, &succs, &init, M_INT, &rets, prog_on)?
+            run(
+                &insts, &succs, &init, M_INT, &rets, prog_on, &prop_tags, true,
+            )?
         };
         // a call site passes its arguments with the tags they carry there; a
         // tag no signature can name (an array) rejects the body
@@ -3221,6 +3689,18 @@ fn analyze(func: &Func, oa: &OpArray, sig: u64, vm: &mut crate::vm::Vm) -> Optio
     for (k, r) in rets.into_iter().enumerate() {
         callees[k].3 = r;
     }
+    // a call whose result is discarded (a void method like `calHash`) accepts
+    // any return tag, including the "returns null" variant
+    for inst in &insts {
+        if let Inst::Call {
+            dst: None,
+            callee: Some(k),
+            ..
+        } = *inst
+        {
+            callees[k as usize].3 = RET_ANY;
+        }
+    }
     let (masks, ret) = result?;
     // the compiled value must already be of the declared return type, and a
     // reachable fall-off-the-end path would throw a TypeError in the
@@ -3256,6 +3736,7 @@ fn analyze(func: &Func, oa: &OpArray, sig: u64, vm: &mut crate::vm::Vm) -> Optio
         ret: ret.unwrap_or(0),
         bufs,
         argc,
+        this_slot,
     })
 }
 
@@ -3263,8 +3744,11 @@ fn analyze(func: &Func, oa: &OpArray, sig: u64, vm: &mut crate::vm::Vm) -> Optio
 /// `M_INT` while that cannot be known yet - the resolver then only accepts an
 /// int-returning variant, so assuming int stays sound.
 fn site_ret(vm: &mut crate::vm::Vm, site: &JitSite) -> u16 {
-    let (name, mask, sig, _) = site;
-    let Some(f) = vm.find_function(name) else {
+    let (name, mask, sig, ret) = site;
+    if *ret != 0 && *ret != M_INT {
+        return *ret;
+    }
+    let Some(f) = lookup_callable(vm, name) else {
         return M_INT;
     };
     let crate::func::FuncBody::User(oa) = &f.body else {
@@ -3279,7 +3763,8 @@ fn site_ret(vm: &mut crate::vm::Vm, site: &JitSite) -> u16 {
     if oa.jit_entry(&f, vm, *sig).is_none() {
         return M_INT;
     }
-    match oa.variant_ret(*sig) {
+    let t = oa.variant_ret(*sig);
+    match t {
         t @ (M_INT | M_BOOL | M_FLOAT | M_STR | M_NULL | M_OBJ) => t,
         _ => M_INT,
     }
@@ -3718,6 +4203,13 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
             let v = bcx.inst_results(call)[0];
             bcx.def_var(vars[k as usize], v);
         }
+        // a method's receiver rides in the last argument slot
+        if let Some(k) = c.this_slot {
+            let v = bcx
+                .ins()
+                .load(types::I64, flags, args_ptr, ((MAX_ARGS - 1) * 8) as i32);
+            bcx.def_var(vars[k as usize], v);
+        }
 
         let start = bcx.create_block();
         let too_deep = bcx
@@ -3736,7 +4228,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
         // bits are the same array as its definite element kind.
         let static_tag = |i: usize, k: u32| -> u16 {
             let t = c.masks[i].as_ref().map_or(M_INT, |m| m[k as usize]);
-            match t & !(M_UNDEF | M_ARR_ANY) {
+            match t & !(M_UNDEF | M_ARR_ANY | M_NULLISH) {
                 0 => M_ARR_ANY,
                 M_ARR => M_ARR,
                 M_ARR_STR => M_ARR_STR,
@@ -3752,6 +4244,12 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
             match s {
                 Src::Const(_, t) => t,
                 Src::Slot(k) => static_tag(i, k),
+            }
+        };
+        let tag_of_src = |i: usize, s: Src| -> u16 {
+            match s {
+                Src::Const(_, t) => t,
+                Src::Slot(k) => raw_at(i, k),
             }
         };
 
@@ -4045,7 +4543,26 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     let x = read(&mut bcx, a);
                     let z = read(&mut bcx, b);
                     let (ta, tb) = (tag_at(i, a), tag_at(i, b));
-                    let v = binop(&mut bcx, deopt, &rt, op, x, z, ta, tb);
+                    let raw_a = tag_of_src(i, a);
+                    let raw_b = tag_of_src(i, b);
+                    // a null-capable scalar is the null word; PHP's loose
+                    // comparison of it with null is exactly that word test
+                    let nullish_eq = matches!(op, Opcode::IsEqual | Opcode::IsNotEqual)
+                        && ((ta == M_NULL && raw_b & M_NULLISH != 0)
+                            || (tb == M_NULL && raw_a & M_NULLISH != 0));
+                    let v = if nullish_eq {
+                        let w = if ta == M_NULL { z } else { x };
+                        let zero = bcx.ins().icmp_imm_s(IntCC::Equal, w, 0);
+                        let eq = bcx.ins().uextend(types::I64, zero);
+                        if op == Opcode::IsNotEqual {
+                            let one = bcx.ins().iconst(types::I64, 1);
+                            bcx.ins().bxor(eq, one)
+                        } else {
+                            eq
+                        }
+                    } else {
+                        binop(&mut bcx, deopt, &rt, op, x, z, ta, tb)
+                    };
                     if let Some(d) = dst {
                         bcx.def_var(vars[d as usize], v);
                     }
@@ -4235,6 +4752,16 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     let v = read(&mut bcx, src);
                     let base = args_bases[buf as usize];
                     bcx.ins().store(flags, v, base, ((argno - 1) * 8) as i32);
+                }
+                Inst::SendThis { src, buf } => {
+                    let v = read(&mut bcx, src);
+                    // calling a method on null throws before the body runs
+                    let null = bcx.ins().icmp_imm_s(IntCC::Equal, v, 0);
+                    let ok = bcx.create_block();
+                    bcx.ins().brif(null, deopt, &[], ok, &[]);
+                    bcx.switch_to_block(ok);
+                    let base = args_bases[buf as usize];
+                    bcx.ins().store(flags, v, base, ((MAX_ARGS - 1) * 8) as i32);
                 }
                 Inst::Call { dst, callee, buf } => {
                     let args_base = args_bases[buf as usize];
