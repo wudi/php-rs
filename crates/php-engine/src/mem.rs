@@ -163,10 +163,10 @@ fn take_pages(pages: usize) {
     if pages <= free {
         FREE_PAGES.store(free - pages, Relaxed);
     } else {
-        // Zend needs a whole new chunk: the limit check. The figure is the
-        // page count the failing request asked for.
+        // Zend needs a whole new chunk: the limit check, which is against the
+        // chunk size (zend_mm_chunk_alloc_int), whatever the request was
         if CHUNK > LIMIT.load(Relaxed).saturating_sub(real_usage()) {
-            record_overflow(pages * PAGE);
+            record_overflow(CHUNK);
         }
         CHUNKS.fetch_add(1, Relaxed);
         FREE_PAGES.store(CHUNK_PAGES.saturating_sub(pages), Relaxed);
@@ -194,7 +194,7 @@ fn note_alloc_kind(n: usize, raw: bool, ptr: usize) {
             // an exactly power-of-two request is a growing raw buffer (the
             // object/hash store); Zend hands that size to emalloc unchanged,
             // so only string payloads carry the zend_string overhead
-            record_overflow(if n.is_power_of_two() { n } else { req });
+            record_overflow(if n.is_power_of_two() { n } else { mapped });
         }
         HUGE_BYTES.fetch_add(mapped, Relaxed);
         TAIL_PTR.store(0, Relaxed);
@@ -208,7 +208,7 @@ fn note_alloc_kind(n: usize, raw: bool, ptr: usize) {
             free - pages
         } else {
             if CHUNK > LIMIT.load(Relaxed).saturating_sub(real_usage()) {
-                record_overflow(pages * PAGE);
+                record_overflow(CHUNK);
             }
             CHUNKS.fetch_add(1, Relaxed);
             let rest = CHUNK_PAGES.saturating_sub(pages);
@@ -241,15 +241,18 @@ fn note_alloc_kind(n: usize, raw: bool, ptr: usize) {
 /// only the limit is checked. `request` is the figure Zend would print.
 /// Returns true when the request trips the limit.
 pub fn demand(request: usize) -> bool {
-    let failed = if request > MAX_LARGE {
-        align(request, REAL_PAGE) > LIMIT.load(Relaxed).saturating_sub(real_usage())
+    // Zend checks the page-aligned mapping for a huge request and the whole
+    // chunk for a large one (zend_mm_alloc_huge / zend_mm_chunk_alloc)
+    let tried = if request > MAX_LARGE {
+        align(request, REAL_PAGE)
     } else if request > MAX_SMALL {
-        CHUNK > LIMIT.load(Relaxed).saturating_sub(real_usage())
+        CHUNK
     } else {
-        false
+        return false;
     };
+    let failed = tried > LIMIT.load(Relaxed).saturating_sub(real_usage());
     if failed {
-        record_overflow(request);
+        record_overflow(tried);
     }
     failed
 }
@@ -308,7 +311,7 @@ fn note_grow(old_ptr: usize, old_n: usize, new_n: usize, raw: bool, new_ptr: usi
             return false;
         }
         if new_mapped - old_mapped > free_budget() {
-            record_overflow(new_req);
+            record_overflow(new_mapped - old_mapped);
         } else {
             HUGE_BYTES.fetch_add(new_mapped - old_mapped, Relaxed);
         }
@@ -316,13 +319,12 @@ fn note_grow(old_ptr: usize, old_n: usize, new_n: usize, raw: bool, new_ptr: usi
         return true;
     }
     if new_req > MAX_LARGE {
-        // large -> huge: the delta check, then the whole block is mapped
-        // (it does not end at a chunk boundary, so the tail cannot be extended)
+        // large -> huge: zend_mm_realloc_slow allocates the new huge block
+        // before freeing the old run, so the whole mapping is checked
         let old_pages = pages_for(old_req);
         let new_mapped = align(new_req, REAL_PAGE);
-        if new_mapped.saturating_sub(old_pages * PAGE) > free_budget() || new_mapped > free_budget()
-        {
-            record_overflow(new_req);
+        if new_mapped > free_budget() {
+            record_overflow(new_mapped);
         } else {
             HUGE_BYTES.fetch_add(new_mapped, Relaxed);
             sub(&LARGE_PAGES, old_pages);
@@ -441,7 +443,9 @@ impl crate::vm::Vm {
             limit()
         );
         let (file, line) = self.current_location();
+        self.oom_unwind = true;
         self.error_at(crate::vm::E::ERROR, &msg, file, line);
+        self.oom_unwind = false;
         // reporting allocated more; that trip is not a new error
         let _ = take_overflow();
     }

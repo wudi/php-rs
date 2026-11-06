@@ -310,22 +310,21 @@ pub fn dispatch(vm: &mut Vm) {
     // call_user_function does nothing in that state, so set it aside.
     let old_exception = vm.exception.take();
 
-    let mut queue: Vec<SigInfo> = Vec::new();
     while let Some(s) = pop_signal() {
-        queue.push(s);
-    }
-    for s in queue.iter() {
         if let Some(h) = handler_of(vm, s.signo) {
             if !matches!(h, Zval::Long(_)) {
                 // errors are not reported and the return value is ignored
                 let _ = vm.call_value(
                     &h,
-                    vec![zl(s.signo), Zval::arr(siginfo_to_zval(s.signo, s))],
+                    vec![zl(s.signo), Zval::arr(siginfo_to_zval(s.signo, &s))],
                 );
-                // no other handler can run while the exception propagates; the
-                // signals behind it are dropped (the reference build does not
-                // re-queue them — that arrived after 8.5.11)
+                // No other handler can run while the exception propagates; the
+                // signals behind it stay in the ring for the next dispatch
+                // (pcntl.c puts the rest back and re-arms the interrupt).
                 if vm.exception.is_some() || vm.exiting || vm.bailout {
+                    if vm.ext.pcntl.async_signals {
+                        INTERRUPT.store(true, Ordering::Release);
+                    }
                     break;
                 }
             }

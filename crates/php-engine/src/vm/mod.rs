@@ -359,6 +359,9 @@ pub struct Vm {
     pub exit_status: i32,
     /// fatal error raised: stop executing
     pub bailout: bool,
+    /// a delayed OOM is being raised: Zend unwinds the userland stack first,
+    /// so the fatal's trace keeps only the allocating call
+    pub oom_unwind: bool,
     pub ob: Vec<ObBuffer>,
     /// OG(running): an output handler is executing, so ob_* is locked
     pub ob_running: bool,
@@ -653,6 +656,7 @@ impl Vm {
             exiting: false,
             exit_status: 0,
             bailout: false,
+            oom_unwind: false,
             ob: Vec::new(),
             ob_running: false,
             ob_produced_output: false,

@@ -1048,7 +1048,12 @@ impl Vm {
     pub fn backtrace_string(&mut self) -> String {
         // zend_error_cb: a fatal's stack uses EG(exception_ignore_args)
         let ignore = self.ini_on(b"zend.exception_ignore_args");
-        let bt = self.debug_backtrace(0, false, ignore);
+        let mut bt = self.debug_backtrace(0, false, ignore);
+        // zend_handle_delayed_oom unwinds the userland stack before raising
+        // the error, so only the allocating call is left
+        if self.oom_unwind {
+            bt = ZArray::from_list(bt.values().take(1).cloned().collect());
+        }
         trace_to_string(self, &bt)
     }
 

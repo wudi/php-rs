@@ -9,7 +9,6 @@ var_dump(pcntl_getqos_class());
 var_dump(pcntl_setqos_class(Pcntl\QosClass::UserInitiated));
 var_dump(pcntl_getqos_class());
 
-// the stub makes the argument required even though the C parser accepts zero
 foreach ((new ReflectionEnum('Pcntl\QosClass'))->getCases() as $c) {
     echo $c->getName(), "\n";
 }

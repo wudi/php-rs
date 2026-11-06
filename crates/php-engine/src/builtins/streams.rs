@@ -2000,6 +2000,8 @@ pub(crate) fn close_stream(
         super::filters::close_chain(vm, &write);
         super::filters::close_chain(vm, &read);
         match &mut s.data {
+            // xp_ssl.c's close op sends close_notify on an active session
+            StreamData::Net(n) => n.close_tls(),
             StreamData::User(us) => us.close(vm),
             // userspace.c:691: a dir stream closes with dir_closedir
             StreamData::UserDir(us) => us.closedir(vm),

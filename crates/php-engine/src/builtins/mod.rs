@@ -529,21 +529,6 @@ pub fn register(vm: &mut Vm) {
     ftp::register(vm);
 }
 
-/// Arity the runtime ZPP enforces when it differs from the stub arginfo.
-/// `pcntl_setqos_class` declares an optional default in its stub, yet ZPP is
-/// `START(1, 1)` and rejects both zero and two arguments.
-pub fn zpp_count_override(func: &crate::func::Func) -> Option<(usize, usize)> {
-    if func.scope.is_none()
-        && func
-            .name
-            .as_bytes()
-            .eq_ignore_ascii_case(b"pcntl_setqos_class")
-    {
-        return Some((1, 1));
-    }
-    None
-}
-
 /// Builtin arguments whose runtime ZPP type differs from the generated stub
 /// signature. `strtr` is frameless (ext/standard/string.c:3457: the 2-arg form
 /// takes an array, the 3-arg form a string); `hash_equals` parses raw zvals

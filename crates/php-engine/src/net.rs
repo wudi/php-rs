@@ -1710,6 +1710,14 @@ impl NetSocket {
         }
     }
 
+    /// `php_openssl_sockop_close`: a completed TLS session sends a
+    /// close_notify before the socket is closed.
+    pub fn close_tls(&mut self) {
+        if let Sock::Tls(t) = &mut self.sock {
+            t.shutdown_to_peer();
+        }
+    }
+
     /// `stream_socket_shutdown`; `how` is STREAM_SHUT_*.
     pub fn shutdown(&mut self, how: i64) -> bool {
         let sh = match how {
