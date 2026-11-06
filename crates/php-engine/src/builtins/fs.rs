@@ -534,19 +534,49 @@ fn file_get_contents(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Str(crate::zval::ZStr::new(body));
     }
     let ctx = super::context::resolve(vm, args, 2, false);
-    let Some(mut s) =
-        crate::builtins::streams::open_read(vm, &path, "file_get_contents", &Some(ctx))
+    let Some(opened) =
+        crate::builtins::streams::open_read_wrapped(vm, &path, "file_get_contents", &Some(ctx))
     else {
         return Zval::Bool(false);
     };
-    if offset != 0 {
-        let whence = if offset > 0 { 0 } else { 2 };
-        if !s.seek_sync(offset, whence, vm) {
-            drop(s);
+    match opened {
+        crate::builtins::streams::OpenedRead::Plain(mut s) => {
+            let read = read_body(vm, &mut s, offset, length);
+            finish_read(vm, read, offset)
+        }
+        crate::builtins::streams::OpenedRead::WithResource(r) => {
+            // the borrow must end before the close
+            let read = {
+                let mut s = crate::resource::stream_of_resource(vm, &r).unwrap();
+                read_body(vm, &mut s, offset, length)
+            };
+            // a user filter's stream stays open until the function is done
+            // with it, and Zend closes it here rather than at a safepoint
+            crate::builtins::streams::close_stream(vm, &r, false);
+            finish_read(vm, read, offset)
+        }
+    }
+}
+
+fn finish_read(vm: &mut Vm, read: Result<Vec<u8>, ()>, offset: i64) -> Zval {
+    match read {
+        Ok(buf) => Zval::Str(ZStr::new(buf)),
+        Err(()) => {
             vm.warn(format!(
                 "file_get_contents(): Failed to seek to position {offset} in the stream"
             ));
-            return Zval::Bool(false);
+            Zval::Bool(false)
+        }
+    }
+}
+
+/// The seek and read loop `file_get_contents` runs once the stream is open.
+/// `Err(())` is a failed seek, which the caller warns about after closing.
+fn read_body(vm: &mut Vm, s: &mut Stream, offset: i64, length: Option<u64>) -> Result<Vec<u8>, ()> {
+    if offset != 0 {
+        let whence = if offset > 0 { 0 } else { 2 };
+        if !s.seek_sync(offset, whence, vm) {
+            return Err(());
         }
     }
     // `file_get_contents` disables the read buffer on a stdio stream
@@ -556,7 +586,7 @@ fn file_get_contents(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let mut buf = Vec::new();
     // `_php_stream_copy_to_mem`: the first read asks for the stream's size
     // plus CHUNK_SIZE, and that count is what a read error quotes
-    let mut chunk = stream_stat(&s)
+    let mut chunk = stream_stat(s)
         .map(|b| {
             (b.size as u64)
                 .saturating_sub(offset.max(0) as u64)
@@ -574,7 +604,7 @@ fn file_get_contents(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             None => break, // copy_to_mem treats a failed read as end of data
         }
     }
-    Zval::Str(ZStr::new(buf))
+    Ok(buf)
 }
 
 fn file_put_contents(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -1204,6 +1234,16 @@ pub(crate) fn do_stat(vm: &mut Vm, path: &[u8], flags: i64) -> Option<StatBuf> {
     if path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"phar://") {
         return super::phar::stream::stat_buf(vm, path);
     }
+    // the ftp wrapper answers its own url_stat; stat() passes no context
+    if let Some(scheme) = crate::builtins::streams::path_scheme(path) {
+        if scheme.eq_ignore_ascii_case(b"ftp") || scheme.eq_ignore_ascii_case(b"ftps") {
+            let b = super::ftp_wrapper::url_stat(vm, path, &None)?;
+            if follow {
+                vm.ext.stat_cache.insert(key, b);
+            }
+            return Some(b);
+        }
+    }
     // php_stat locates a wrapper first: a user wrapper's url_stat answers,
     // and only the plain-files wrapper reaches the filesystem
     if let Some(class) = crate::builtins::streams::user_wrapper_class(vm, path) {
@@ -1731,6 +1771,13 @@ fn mkdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     ) {
         return Zval::Bool(ok);
     }
+    // the ftp wrapper's stream_mkdir (ftp_fopen_wrapper.c:1056)
+    if let Some(scheme) = crate::builtins::streams::path_scheme(&path) {
+        if scheme.eq_ignore_ascii_case(b"ftp") || scheme.eq_ignore_ascii_case(b"ftps") {
+            let ctx = Some(super::context::resolve(vm, args, 3, false));
+            return Zval::Bool(super::ftp_wrapper::mkdir(vm, &path, recursive, &ctx));
+        }
+    }
     let full = abs_path(vm, &path);
     let shown = String::from_utf8_lossy(&path);
     // umask applies to the created directory (php mkdir -> mkdir(2))
@@ -1955,7 +2002,10 @@ fn copy_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             // The QUIET stat reports nothing of its own. Zend's copy() ends
             // here (file.c:1450), but the caller still sees the stream error
             // the failed open would have produced.
-            if open_basedir_violation(vm, path).is_some() {
+            let plain_path = !path.starts_with(b"data:")
+                && super::streams::path_scheme(path)
+                    .is_none_or(|s| s.eq_ignore_ascii_case(b"file"));
+            if plain_path && open_basedir_violation(vm, path).is_some() {
                 let fname = vm.current_function_name();
                 check_open_basedir(vm, path);
                 vm.warn(format!(
@@ -2092,13 +2142,18 @@ pub(crate) fn stat_path_quiet(
     // streams.c:2088: locate warns for an unknown scheme even for a QUIET stat
     warn_unknown_wrapper(vm, fname, path);
     // `php_plain_files_url_stater`: a `file://` prefix is stripped, then
-    // open_basedir is checked silently
+    // open_basedir is checked silently. Every other wrapper here has no
+    // url_stat (`_php_stream_stat_path` reports -1), so neither open_basedir
+    // nor the filesystem applies: a data:// URL can be far longer than a path.
     let bare = if path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"file://") {
         &path[7..]
     } else {
         path
     };
-    if check_open_basedir_ex(vm, bare, false) {
+    if super::streams::path_scheme(bare).is_some()
+        || bare.starts_with(b"data:")
+        || check_open_basedir_ex(vm, bare, false)
+    {
         return None;
     }
     std::fs::metadata(os_path(&abs_path(vm, bare)))
@@ -3034,14 +3089,15 @@ fn opendir(vm: &mut Vm, args: &mut [Zval], fname: &str) -> Zval {
         return Zval::Bool(false);
     }
     // php_stream_context_from_zval(zcontext, 0): creates the default context
-    if has_arg(args, 1) && !arg(args, 1).is_null() {
-        super::context::resolve(vm, args, 1, false);
+    let ctx = Some(if has_arg(args, 1) && !arg(args, 1).is_null() {
+        let c = super::context::resolve(vm, args, 1, false);
         if vm.exception.is_some() {
             return Zval::Null;
         }
+        c
     } else {
-        super::context::default_context(vm);
-    }
+        super::context::default_context(vm)
+    });
     // a registered wrapper class lists through its own dir_* methods
     if let Some(class) = super::streams::user_wrapper_class(vm, &path) {
         let z = super::streams::open_user_dir(vm, &path, &class, fname);
@@ -3049,6 +3105,25 @@ fn opendir(vm: &mut Vm, args: &mut [Zval], fname: &str) -> Zval {
             set_default_dir(&z);
         }
         return z;
+    }
+    // the ftp wrapper's dir_opener (ftp_fopen_wrapper.c:701)
+    if let Some(scheme) = crate::builtins::streams::path_scheme(&path) {
+        if scheme.eq_ignore_ascii_case(b"ftp") || scheme.eq_ignore_ascii_case(b"ftps") {
+            return match super::ftp_wrapper::read_dir(vm, &path, &ctx) {
+                Ok(names) => {
+                    let z = dir_resource(vm, names);
+                    set_default_dir(&z);
+                    z
+                }
+                Err(text) => {
+                    vm.warn(format!(
+                        "{fname}({}): Failed to open directory: {text}",
+                        String::from_utf8_lossy(&path)
+                    ));
+                    Zval::Bool(false)
+                }
+            };
+        }
     }
     // streams.c:2206: a wrapper without dir_opener logs "not implemented",
     // and the caption joins it; an empty path is rejected before any wrapper

@@ -34,6 +34,7 @@ pub use vm::{ServerRequest, Vm};
 /// only feed `memory_get_usage`), and the tokio runtime.
 pub fn reset_thread_state() {
     object::reset_store();
+    resource::reset_stream_dtors();
     class::reset_classes();
     vm::gc::reset();
     builtins::pcre::reset();

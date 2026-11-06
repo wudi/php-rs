@@ -1389,7 +1389,9 @@ fn get_headers(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     }
     let format = has_arg(a, 1) && truthy(&arg(a, 1));
-    let ctx = a.get(2).map(|v| v.deref());
+    // php_stream_context_from_zval(zcontext, 0): a missing argument is the
+    // default context, so `stream_context_set_default` applies here too
+    let ctx = Some(super::context::resolve(vm, a, 2, false));
     // STREAM_ONLY_GET_HEADERS is not modelled: the http wrapper issues its
     // normal request and the headers are read off the last response
     let Some(o) = super::streams::open_wrapper_as(vm, &url, b"r", true, false, "get_headers", &ctx)

@@ -53,10 +53,19 @@ static LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// The size of the first request that exceeded the limit, 0 if none
 /// (`zend_mm_safe_error` reports it, then bails out).
 static OVERFLOW: AtomicUsize = AtomicUsize::new(0);
+/// The first non-fallible request past the hard limit: Zend aborts at once.
+static HARD_TRIED: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
 fn align(x: usize, a: usize) -> usize {
     (x + a - 1) & !(a - 1)
+}
+
+/// `ZEND_MM_ALIGNED_SIZE_EX`: a huge request whose rounding wraps size_t is
+/// an integer-overflow fatal, not an allocation.
+#[inline]
+fn align_checked(x: usize, a: usize) -> Option<usize> {
+    x.checked_add(a - 1).map(|n| n & !(a - 1))
 }
 
 /// The request size Zend's allocator would have seen for this block. `raw`
@@ -156,6 +165,27 @@ fn record_overflow(tried: usize) {
     }
 }
 
+/// `zend_mm_update_hard_limit`: twice the limit, or limit + 1G above 1G.
+fn hard_limit() -> usize {
+    let lim = LIMIT.load(Relaxed);
+    let g = 1024 * 1024 * 1024;
+    if lim > g {
+        lim.saturating_add(g)
+    } else {
+        lim.saturating_mul(2)
+    }
+    .min(isize::MAX as usize)
+}
+
+/// `zend_mm_check_limit`: only a non-fallible allocation past the remaining
+/// hard budget aborts, and fallible allocations (strings, arrays, streams)
+/// get the delayed soft error instead.
+fn record_hard(request: usize) {
+    if request > hard_limit().saturating_sub(real_usage()) {
+        HARD_TRIED.store(request, Relaxed);
+    }
+}
+
 /// Take `pages` from the newest chunk, mapping a new one when it has no room —
 /// which is exactly where Zend checks the limit (zend_alloc.c:1038).
 fn take_pages(pages: usize) {
@@ -241,20 +271,69 @@ fn note_alloc_kind(n: usize, raw: bool, ptr: usize) {
 /// only the limit is checked. `request` is the figure Zend would print.
 /// Returns true when the request trips the limit.
 pub fn demand(request: usize) -> bool {
+    demand_impl(request, false)
+}
+
+/// A plain `emalloc` (fgetcsv's line buffer): unlike the fallible string and
+/// array helpers, this is non-fallible and reaches the hard-limit abort.
+pub fn demand_infallible(request: usize) -> bool {
+    demand_impl(request, true)
+}
+
+fn demand_impl(request: usize, infallible: bool) -> bool {
     // Zend checks the page-aligned mapping for a huge request and the whole
     // chunk for a large one (zend_mm_alloc_huge / zend_mm_chunk_alloc)
-    let tried = if request > MAX_LARGE {
-        align(request, REAL_PAGE)
-    } else if request > MAX_SMALL {
-        CHUNK
-    } else {
+    if request > MAX_LARGE {
+        let Some(tried) = align_checked(request, REAL_PAGE) else {
+            // zend_mm_alloc_huge: size_t overflow is a delayed fatal with
+            // the unrounded request, not a mapping attempt
+            if infallible {
+                HARD_TRIED.store(request, Relaxed);
+            }
+            record_overflow(request);
+            return true;
+        };
+        if tried > LIMIT.load(Relaxed).saturating_sub(real_usage()) {
+            if infallible {
+                record_hard(tried);
+            }
+            record_overflow(tried);
+            return true;
+        }
         return false;
-    };
-    let failed = tried > LIMIT.load(Relaxed).saturating_sub(real_usage());
-    if failed {
-        record_overflow(tried);
     }
-    failed
+    if request > MAX_SMALL && CHUNK > LIMIT.load(Relaxed).saturating_sub(real_usage()) {
+        if infallible {
+            record_hard(CHUNK);
+        }
+        record_overflow(CHUNK);
+        return true;
+    }
+    false
+}
+
+/// Check a fallible raw allocation Zend does before a Rust `Vec` grows. The
+/// request is a plain `emalloc` size (`ZEND_MM_ALIGNED_SIZE` is applied by the
+/// allocator), so the limit error quotes the rounded mapping for huge blocks.
+pub fn demand_raw(request: usize) -> bool {
+    if request > MAX_LARGE {
+        return match align_checked(align(request, 8), REAL_PAGE) {
+            Some(mapped) if mapped <= LIMIT.load(Relaxed).saturating_sub(real_usage()) => false,
+            Some(mapped) => {
+                record_overflow(mapped);
+                true
+            }
+            None => {
+                record_overflow(request);
+                true
+            }
+        };
+    }
+    if request > MAX_SMALL && CHUNK > LIMIT.load(Relaxed).saturating_sub(real_usage()) {
+        record_overflow(CHUNK);
+        return true;
+    }
+    false
 }
 
 /// `safe_emalloc` for a string payload: only a *huge* request (mapped outside
@@ -407,6 +486,7 @@ pub fn reset_request() {
     TAIL_FREE.store(CHUNK_PAGES, Relaxed);
     TAIL_PTR.store(0, Relaxed);
     OVERFLOW.store(0, Relaxed);
+    HARD_TRIED.store(0, Relaxed);
     LIMIT.store(usize::MAX, Relaxed);
 }
 
@@ -429,6 +509,21 @@ impl crate::vm::Vm {
     /// dispatch loop rather than inside the allocator, which cannot run PHP
     /// code (the trace, the shutdown).
     pub fn memory_overflow(&mut self) {
+        // zend_mm_hard_limit_error: fprintf(stderr) then _exit(137), with no
+        // error handling, trace or shutdown. Output already written stays.
+        if let Some(tried) = match HARD_TRIED.swap(0, Relaxed) {
+            0 => None,
+            n => Some(n),
+        } {
+            let (file, line) = self.current_location();
+            let _ = std::io::Write::flush(&mut self.out);
+            eprintln!(
+                "Hard memory limit of {} bytes exhausted (tried to allocate {tried} bytes) in {} on line {line}",
+                hard_limit(),
+                String::from_utf8_lossy(file.as_bytes())
+            );
+            std::process::exit(137);
+        }
         let Some(tried) = take_overflow() else {
             return;
         };

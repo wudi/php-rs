@@ -788,6 +788,9 @@ impl Vm {
             return Some(f.clone());
         }
         let handler = *self.builtin_fns.get(key)?;
+        // An internal function entry lives in Zend's persistent heap, so its
+        // first call does not show up in memory_get_usage()
+        let _persistent = crate::mem::pause();
         let f = crate::builtins::stubs::make_builtin_func(self, key, handler);
         self.functions.insert(ZStr::new(key.to_vec()), f.clone());
         Some(f)
@@ -2061,12 +2064,19 @@ impl Vm {
     /// `stream_close()` that bails does not stop it: Zend catches the bailout
     /// and retries the list, so the remaining streams still close.
     fn close_resources(&mut self) {
-        let list: Vec<_> = std::mem::take(&mut self.resources);
         let had = self.bailout;
         let had_exiting = self.exiting;
         let mut bailed = false;
         let mut exited = false;
-        for w in list.into_iter().rev() {
+        // zend_close_rsrc_list walks the list newest first and restarts from
+        // the top when a destructor registers a resource (an include inside a
+        // user wrapper's stream_close), so STDERR outlives those callbacks
+        loop {
+            // streams freed during the last op never reached a safepoint
+            while self.drain_stream_dtors() {}
+            let Some(w) = self.resources.pop() else {
+                break;
+            };
             let Some(r) = w.upgrade() else { continue };
             if r.is_closed() {
                 continue;
@@ -2285,18 +2295,44 @@ impl Vm {
         }
     }
 
+    /// Close streams whose last reference was dropped without `fclose()`:
+    /// Zend's resource destructor still runs the write chain's closing flush
+    /// and the wrapper's `stream_close`. True when it closed at least one.
+    fn drain_stream_dtors(&mut self) -> bool {
+        let streams = crate::resource::take_stream_dtors();
+        let had = !streams.is_empty();
+        for (id, kind) in streams {
+            let r = std::rc::Rc::new(crate::resource::Resource {
+                id,
+                kind: std::cell::RefCell::new(kind),
+                nested_eof: std::cell::Cell::new(false),
+                pending_close: std::cell::Cell::new(false),
+                no_fclose: std::cell::Cell::new(false),
+            });
+            crate::builtins::streams::close_stream(self, &r, true);
+        }
+        had
+    }
+
     /// Run queued destructors (objects whose last reference went away).
     pub fn run_dtors(&mut self) {
         self.gc_safepoint();
-        while crate::object::dtors_pending() {
+        loop {
             let q = crate::object::take_dtor_queue();
-            for rc in q {
-                let o = ZObj::from_rc(rc);
-                if o.flags() & crate::object::oflags::NATIVE_DTOR != 0 {
-                    self.native_dtor(&o);
-                } else if let Some(d) = o.ce().magic.dtor.clone() {
-                    self.call_destructor(&o, &d);
+            if !q.is_empty() {
+                for rc in q {
+                    let o = ZObj::from_rc(rc);
+                    if o.flags() & crate::object::oflags::NATIVE_DTOR != 0 {
+                        self.native_dtor(&o);
+                    } else if let Some(d) = o.ce().magic.dtor.clone() {
+                        self.call_destructor(&o, &d);
+                    }
                 }
+                continue;
+            }
+            // streams whose last reference went away unclosed
+            if !self.drain_stream_dtors() {
+                break;
             }
         }
         crate::object::flush_deferred_handles();

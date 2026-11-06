@@ -27,6 +27,7 @@ pub mod filter;
 pub mod filters;
 pub mod fs;
 pub mod ftp;
+pub mod ftp_wrapper;
 pub mod funcs;
 pub mod gd;
 pub mod gettext;

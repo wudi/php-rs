@@ -398,7 +398,10 @@ impl Stream {
             vm.ext.stat_cache.clear();
         }
         match got {
-            0 => self.eof = true,
+            // a userspace read reports EOF through stream_eof only (userspace.c:664),
+            // never through a zero-length stream_read
+            0 if !matches!(self.data, StreamData::User(_)) => self.eof = true,
+            0 => {}
             k => {
                 // php_stream_temp_read propagates the inner memory stream's
                 // eof, and that inner read is greedy (memory.c:392): a short
@@ -574,6 +577,12 @@ impl Stream {
         // flushes a stateful filter's tail and runs a user filter one last
         // time with $closing = true.
         if !self.read_filters.is_empty() {
+            // streams.c:575: femalloc(chunk_size) before the first filter
+            // round, a plain raw allocation (no zend_string header). Only the
+            // huge-mapping path checks the limit up front.
+            if self.chunk_size > 2 * 1024 * 1024 - 4096 && crate::mem::demand_raw(self.chunk_size) {
+                return Err(std::io::Error::from_raw_os_error(libc::ENOMEM));
+            }
             let filters = self.read_filters.clone();
             let to_read_now = size.min(self.chunk_size);
             while !self.eof && self.writepos - self.readpos < to_read_now {
@@ -662,7 +671,14 @@ impl Stream {
         // one chunk_size, and the ops read that free space
         // the growth test is against chunk_size only, never the caller's size
         if self.readbuflen.saturating_sub(self.writepos) < self.chunk_size {
-            self.readbuflen += self.chunk_size;
+            let newlen = self.readbuflen.saturating_add(self.chunk_size);
+            // streams.c:719: fperealloc of the raw buffer is fallible; only a
+            // huge mapping checks the limit up front. Small buffer growth is
+            // paid by the allocator's own counters as the Vec grows.
+            if newlen > 2 * 1024 * 1024 - 4096 && crate::mem::demand_raw(newlen) {
+                return Err(std::io::Error::from_raw_os_error(libc::ENOMEM));
+            }
+            self.readbuflen = newlen;
         }
         let want = self.readbuflen.saturating_sub(self.writepos).max(1);
         let got = match self.ops_read(want, vm) {
@@ -1664,6 +1680,49 @@ impl Resource {
             ResourceKind::Closed => "Unknown",
         }
     }
+}
+
+thread_local! {
+    /// Streams freed without an explicit `fclose()`: Zend's resource
+    /// destructor still runs the write chain's closing flush and the
+    /// wrapper's `stream_close`, which need `&mut Vm`. The kind is moved here
+    /// and closed at the next safepoint.
+    static STREAM_DTORS: std::cell::RefCell<Vec<(i64, ResourceKind)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl Drop for Resource {
+    fn drop(&mut self) {
+        // only a stream that runs userland code needs the VM: everything else
+        // closes through its own Rust Drop (the fd, the socket)
+        let needs = match &*self.kind.get_mut() {
+            ResourceKind::Stream(s) => {
+                matches!(s.data, StreamData::User(_) | StreamData::UserDir(_))
+                    || s.read_filters.iter().chain(&s.write_filters).any(|f| {
+                        matches!(f.borrow().kind, crate::builtins::filters::Kind::User { .. })
+                    })
+            }
+            _ => false,
+        };
+        if !needs || crate::object::no_dtors() {
+            return;
+        }
+        let kind = std::mem::replace(self.kind.get_mut(), ResourceKind::Closed);
+        let pushed = STREAM_DTORS
+            .try_with(|q| q.borrow_mut().push((self.id, kind)))
+            .is_ok();
+        if pushed {
+            crate::object::request_safepoint();
+        }
+    }
+}
+
+pub fn take_stream_dtors() -> Vec<(i64, ResourceKind)> {
+    STREAM_DTORS.with(|q| std::mem::take(&mut *q.borrow_mut()))
+}
+
+pub fn reset_stream_dtors() {
+    STREAM_DTORS.with(|q| q.borrow_mut().clear());
 }
 
 /// Take the next resource id without keeping it: Zend's `zend_list_insert`
