@@ -2308,6 +2308,16 @@ fn do_connect(
     // mysqlnd loads the CA file through a PHP stream while setting up TLS; an
     // unreadable one is a warning plus CR_CONNECTION_ERROR
     if flags & ffi::CLIENT_SSL != 0 {
+        // mysqlnd's PHP stream offers OpenSSL's default TLS 1.3 order, so the
+        // server picks AES-256; libmysql's own order picks AES-128
+        let suites = c"TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256";
+        unsafe {
+            ffi::mysql_options(
+                h,
+                ffi::MYSQL_OPT_TLS_CIPHERSUITES,
+                suites.as_ptr() as *const c_void,
+            )
+        };
         if let Some(ca) = c.ssl_ca.borrow().clone().filter(|p| !p.is_empty()) {
             let path = String::from_utf8_lossy(&ca);
             if std::fs::File::open(path.as_ref()).is_err() {
@@ -2785,6 +2795,17 @@ fn query_impl(vm: &mut Vm, args: &mut [Zval], off: usize, o: &ZObj, c: &Rc<Conn>
         return Zval::Null;
     }
     disable_multi_query(c);
+    // `mysqlnd_protocol::send_command` only accepts a command in CONN_READY;
+    // an async query whose result has not been reaped leaves CONN_QUERY_SENT
+    if c.async_pending.get() {
+        c.err.borrow_mut().set(
+            2014,
+            b"HY000",
+            b"Commands out of sync; you can't run this command now",
+        );
+        report_conn_error(vm, c);
+        return Zval::Bool(false);
+    }
     if mode & ASYNC != 0 {
         // mysqlnd sends the query and returns; the rows arrive later, at
         // `mysqli_reap_async_query()`. libmysql has no non-blocking path here,
@@ -3555,7 +3576,14 @@ fn mysqli_options(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 return Zval::Bool(true);
             }
             let cs = cstring(&s);
-            let rc = unsafe { ffi::mysql_options(h, opt as c_int, cs.as_ptr() as *const c_void) };
+            // mysqlnd numbers this option 35; libmysql's MYSQL_SERVER_PUBLIC_KEY
+            // is 29 (its 35 is MYSQL_OPT_SSL_MODE — a certificate check)
+            let lib_opt = if opt == 35 {
+                ffi::MYSQL_SERVER_PUBLIC_KEY
+            } else {
+                opt as c_int
+            };
+            let rc = unsafe { ffi::mysql_options(h, lib_opt, cs.as_ptr() as *const c_void) };
             if rc != 0 {
                 report_conn_error(vm, &c);
             }

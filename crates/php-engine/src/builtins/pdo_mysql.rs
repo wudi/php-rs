@@ -79,7 +79,8 @@ pub(crate) mod ffi {
     pub const MYSQL_OPT_SSL_CA: c_int = 21;
     pub const MYSQL_OPT_SSL_CAPATH: c_int = 22;
     pub const MYSQL_OPT_SSL_CIPHER: c_int = 23;
-    pub const MYSQL_SERVER_PUBLIC_KEY: c_int = 28;
+    pub const MYSQL_OPT_TLS_CIPHERSUITES: c_int = 40;
+    pub const MYSQL_SERVER_PUBLIC_KEY: c_int = 29;
     pub const MYSQL_OPT_LOAD_DATA_LOCAL_DIR: c_int = 43;
     pub const MYSQL_OPT_CAN_HANDLE_EXPIRED_PASSWORDS: c_int = 31;
     /// `MYSQL_OPT_CONNECT_ATTR_ADD` (enum mysql_option position 27)

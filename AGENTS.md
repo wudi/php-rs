@@ -156,9 +156,15 @@ reports those as `stale`, not `failed`. Known cases:
   With a live server (OrbStack container `php-rs-mysql`, host port 53306)
   `MYSQL_TEST_PORT=53306` unlocks the rest of `ext/mysqli/tests`: `-j 8` is
   236 passed / 99 failed / 30 skipped / 126 stale, and a clean `-j 1` run is
-  389 / 72 / 26 / 4. `mysqli_fetch_array_large` stops at a 128 MB packet or a
-  time limit, whichever comes first, so it flips under load (one count either
-  way). Parallel runs race on several `CONFLICTS` tests (they
+  393 / 68 / 26 / 4. The remaining failures are the 53 fake-server tests above,
+  the mysqlnd-only counters (`{client,connection}_stats`), the two PAM key-file
+  tests (mysqlnd reads the file with a PHP stream and then fails auth with 1045;
+  libmysql ignores the file and asks the server for the key),
+  `mysqli_connect_attr` (hardcoded libmysql attributes), six tests that print a
+  server-assigned `thread_id` or an ephemeral port, and two timing tests:
+  `mysqli_fetch_array_large` stops at a 128 MB packet or a time limit, and
+  `mysqli_stmt_close_killed_connection` races a 1 ms sleep against COM_STMT_CLOSE
+  writes; both pass when run alone. Parallel runs race on several `CONFLICTS` tests (they
   share the `test` database and `table.inc`), so only `-j 1` counts mean
   anything. `pdo_mysql` needs `PDO_MYSQL_TEST_DSN` in addition to the
   host/port vars (`getDSN()` otherwise ignores the port):
