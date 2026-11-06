@@ -1062,12 +1062,13 @@ fn text_value(raw: &[u8], f: &Field, native: bool) -> Zval {
         };
     }
     if !native {
-        return Zval::Str(ZStr::from_slice(raw));
+        // `ZVAL_STRINGL_FAST`, the text protocol's string path
+        return Zval::Str(ZStr::finit_fast(raw.to_vec()));
     }
     match f.ty {
         ty::TINY | ty::SHORT | ty::LONG | ty::INT24 | ty::YEAR | ty::LONGLONG => {
             if f.flags & ffi::ZEROFILL_FLAG != 0 {
-                return Zval::Str(ZStr::from_slice(raw));
+                return Zval::Str(ZStr::finit_fast(raw.to_vec()));
             }
             let s = std::str::from_utf8(raw).unwrap_or("");
             match f.ty {
@@ -1090,7 +1091,7 @@ fn text_value(raw: &[u8], f: &Field, native: bool) -> Zval {
             }
         }
         ty::FLOAT | ty::DOUBLE => Zval::Double(crate::vm::ops::strtod_prefix(raw).0),
-        _ => Zval::Str(ZStr::from_slice(raw)),
+        _ => Zval::Str(ZStr::finit_fast(raw.to_vec())),
     }
 }
 
@@ -1328,7 +1329,8 @@ fn binary_value(raw: &[u8], f: &Field, native: bool) -> Zval {
         ty::TINY | ty::SHORT | ty::LONG | ty::INT24 | ty::YEAR | ty::LONGLONG => {
             text_value(raw, f, true)
         }
-        _ => Zval::Str(ZStr::from_slice(raw)),
+        // `ps_fetch_string` also uses `ZVAL_STRINGL_FAST`
+        _ => Zval::Str(ZStr::finit_fast(raw.to_vec())),
     }
 }
 

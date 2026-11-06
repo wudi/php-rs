@@ -1223,7 +1223,13 @@ impl<'a> Parser<'a> {
         if big {
             vm.deprecated("unserialize(): Unserializing the 'S' format is deprecated");
         }
-        Some(Zval::Str(ZStr::new(s)))
+        // `zend_string_finit_fast` interns one-byte strings; the deprecated
+        // `S:` form allocates with `unserialize_str` instead
+        Some(Zval::Str(if big {
+            ZStr::new(s)
+        } else {
+            ZStr::finit_fast(s)
+        }))
     }
 
     fn depth_enter(&self, vm: &mut Vm) -> bool {

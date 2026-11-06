@@ -156,11 +156,13 @@ reports those as `stale`, not `failed`. Known cases:
   With a live server (OrbStack container `php-rs-mysql`, host port 53306)
   `MYSQL_TEST_PORT=53306` unlocks the rest of `ext/mysqli/tests`: `-j 8` is
   236 passed / 99 failed / 30 skipped / 126 stale, and a clean `-j 1` run is
-  387 / 74 / 26 / 4. Parallel runs race on several `CONFLICTS` tests (they
+  389 / 72 / 26 / 4. `mysqli_fetch_array_large` stops at a 128 MB packet or a
+  time limit, whichever comes first, so it flips under load (one count either
+  way). Parallel runs race on several `CONFLICTS` tests (they
   share the `test` database and `table.inc`), so only `-j 1` counts mean
   anything. `pdo_mysql` needs `PDO_MYSQL_TEST_DSN` in addition to the
   host/port vars (`getDSN()` otherwise ignores the port):
-  with `mysql:host=127.0.0.1;port=53306;dbname=test` it is 155 / 3 / 10 / 1.
+  with `mysql:host=127.0.0.1;port=53306;dbname=test` it is 156 / 2 / 10 / 1.
   Persistent (`PDO::ATTR_PERSISTENT`) handles are pooled in `pdo.rs` and
   reused across objects; the pool pings a cached handle before reuse (mysqlnd
   semantics: a dead one is replaced), and destroying the last object using it

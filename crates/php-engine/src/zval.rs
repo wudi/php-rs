@@ -36,6 +36,15 @@ impl ZStr {
         thread_local!(static EMPTY: ZStr = ZStr(Rc::new(Vec::new()), true, false));
         EMPTY.with(|e| e.clone())
     }
+    /// `zend_string_finit_fast`: the empty string and one-byte strings are
+    /// interned, longer ones are ordinary strings.
+    pub fn finit_fast(v: Vec<u8>) -> ZStr {
+        if v.len() <= 1 {
+            ZStr::interned(Rc::new(v))
+        } else {
+            ZStr::new(v)
+        }
+    }
     /// `ZSTR_IS_VALID_UTF8`: a flag on the string, copied along with it.
     #[inline]
     pub fn is_valid_utf8(&self) -> bool {
@@ -48,7 +57,10 @@ impl ZStr {
     /// Mutable access, separating first if shared (`zend_string_separate`).
     #[inline]
     pub fn make_mut(&mut self) -> &mut Vec<u8> {
+        // the result is never an interned string (`zend_string_separate`
+        // allocates a copy), so drop both flags
         self.1 = false;
+        self.2 = false;
         Rc::make_mut(&mut self.0)
     }
     pub fn into_vec(self) -> Vec<u8> {
