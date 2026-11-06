@@ -156,7 +156,7 @@ reports those as `stale`, not `failed`. Known cases:
   With a live server (OrbStack container `php-rs-mysql`, host port 53306)
   `MYSQL_TEST_PORT=53306` unlocks the rest of `ext/mysqli/tests`: `-j 8` is
   236 passed / 99 failed / 30 skipped / 126 stale, and a clean `-j 1` run is
-  385 / 76 / 26 / 4. Parallel runs race on several `CONFLICTS` tests (they
+  387 / 74 / 26 / 4. Parallel runs race on several `CONFLICTS` tests (they
   share the `test` database and `table.inc`), so only `-j 1` counts mean
   anything. `pdo_mysql` needs `PDO_MYSQL_TEST_DSN` in addition to the
   host/port vars (`getDSN()` otherwise ignores the port):
@@ -164,7 +164,11 @@ reports those as `stale`, not `failed`. Known cases:
   Persistent (`PDO::ATTR_PERSISTENT`) handles are pooled in `pdo.rs` and
   reused across objects; the pool pings a cached handle before reuse (mysqlnd
   semantics: a dead one is replaced), and destroying the last object using it
-  rolls back an open transaction.
+  rolls back an open transaction. `mysqli` (`p:` host prefix) has its own pool
+  in `mysqli.rs`: `free_links` is a per-key stack, reuse is
+  `mysql_change_user` on the cached handle (a failure closes it and connects
+  fresh), `mysqli.max_persistent` and `mysqli.rollback_on_cached_plink` are
+  honoured, and `mysqli_get_links_stats()` / phpinfo report the live counters.
   Without the server those suites are 21 / 53 / 416 / 1 and 5 / 0 / 164 / 0.
 - `Zend/tests/anon/004.phpt` — the output is `rand(1, 100)`; both sides match
   the test's `int(%d)`, but the two interpreters draw different numbers.

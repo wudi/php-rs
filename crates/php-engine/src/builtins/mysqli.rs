@@ -29,6 +29,7 @@
 #![allow(non_snake_case)]
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ffi::CString;
 use std::os::raw::{c_char, c_int, c_uint, c_ulong, c_void};
 use std::rc::Rc;
@@ -98,6 +99,26 @@ impl Default for MysqliState {
 
 thread_local! {
     static STATE: RefCell<MysqliState> = RefCell::new(MysqliState::default());
+    /// `EG(persistent_list)`'s `mysqli_plist_entry` stack, keyed as
+    /// `mysqli_<host>_<socket><port><user><db><pass>` (mysqli_nonapi.c).
+    static PERSISTENT: RefCell<HashMap<Vec<u8>, Vec<Rc<Conn>>>> =
+        RefCell::new(HashMap::new());
+    /// `MyG(rollback_on_cached_plink)`. The directive is PHP_INI_SYSTEM, so it
+    /// never changes after startup; it is copied here by `do_connect` because
+    /// the object destructor that caches the link cannot reach the INI map.
+    static ROLLBACK_ON_CACHE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The three counters `mysqli_get_links_stats()` and phpinfo report.
+pub fn links_stats() -> (i64, i64, i64) {
+    STATE.with(|s| {
+        let s = s.borrow();
+        (
+            s.num_links,
+            s.num_active_persistent,
+            s.num_inactive_persistent,
+        )
+    })
 }
 
 pub fn report_mode() -> i64 {
@@ -201,6 +222,10 @@ pub struct Conn {
     /// `mysqli_ssl_set()`'s CA file: mysqlnd loads it through a PHP stream at
     /// connect time and warns when that fails (ext/openssl/xp_ssl.c)
     pub ssl_ca: RefCell<Option<Vec<u8>>>,
+    /// `mysql->persistent` / `mysql->hash_key`: this handle lives in the
+    /// persistent pool rather than being closed with the PHP object
+    persistent: Cell<bool>,
+    hash_key: RefCell<Option<Vec<u8>>>,
 }
 
 impl Conn {
@@ -227,6 +252,8 @@ impl Conn {
             stmt_seq: Cell::new(0),
             pending_result: Cell::new(std::ptr::null_mut()),
             ssl_ca: RefCell::new(None),
+            persistent: Cell::new(false),
+            hash_key: RefCell::new(None),
         })
     }
 
@@ -391,6 +418,53 @@ impl Drop for Conn {
     }
 }
 
+/// `php_mysqli_close`: drop the link from the link count and either close the
+/// handle or hand it to the persistent pool.
+fn php_mysqli_close(c: &Rc<Conn>, status: Status) {
+    if status > Status::Initialized {
+        STATE.with(|s| s.borrow_mut().num_links -= 1);
+    }
+    discard_pending_result(c);
+    if c.persistent.replace(false) {
+        if let Some(key) = c.hash_key.borrow_mut().take() {
+            // `mysqlnd_end_psession` only resets persistent-session stats
+            let h = c.h();
+            let rolled_back = ROLLBACK_ON_CACHE.with(|f| f.get())
+                && !h.is_null()
+                && unsafe { ffi::mysql_rollback(h) } != 0;
+            STATE.with(|s| s.borrow_mut().num_active_persistent -= 1);
+            if rolled_back {
+                // a failed rollback closes the handle instead of caching it
+                let h = c.handle.replace(std::ptr::null_mut());
+                if !h.is_null() {
+                    unsafe { ffi::mysql_close(h) };
+                }
+            } else {
+                PERSISTENT.with(|p| p.borrow_mut().entry(key).or_default().push(c.clone()));
+                STATE.with(|s| s.borrow_mut().num_inactive_persistent += 1);
+            }
+        }
+    } else {
+        let h = c.handle.replace(std::ptr::null_mut());
+        if !h.is_null() {
+            unsafe { ffi::mysql_close(h) };
+        }
+    }
+    // the object keeps its state so later calls report "already closed"; this
+    // also disarms the `ObjState` destructor when the state is replaced
+    c.status.set(Status::Unknown);
+}
+
+/// `php_mysqli_close` + `MYSQLI_CLEAR_RESOURCE`: close the link and give the
+/// object a fresh, dead wrapper, so a pooled connection stays private (the old
+/// object must keep reporting "already closed" even after a reuse).
+fn close_link(o: &ZObj, c: &Rc<Conn>, status: Status) -> Rc<Conn> {
+    php_mysqli_close(c, status);
+    let dead = Conn::new();
+    *o.extra.borrow_mut() = Extra::Native(Box::new(ObjState::Link(dead.clone())));
+    dead
+}
+
 // ---- small conversions -------------------------------------------------------
 
 fn cstr_bytes(p: *const c_char) -> Vec<u8> {
@@ -449,6 +523,19 @@ pub enum ObjState {
     Driver,
     /// a freshly allocated object whose constructor has not run yet
     Empty,
+}
+
+impl Drop for ObjState {
+    fn drop(&mut self) {
+        // `mysqli_link_free_storage`: an object destroyed while still
+        // connected closes its link, which returns it to the persistent pool
+        if let ObjState::Link(c) = self
+            && !c.h().is_null()
+            && c.status.get() != Status::Unknown
+        {
+            php_mysqli_close(c, c.status.get());
+        }
+    }
 }
 
 fn create_link(_vm: &mut Vm, _ce: &Rc<crate::class::ClassEntry>) -> Extra {
@@ -1878,7 +1965,7 @@ fn connect_failed(
     code: i64,
     msg: Vec<u8>,
     is_real_connect: bool,
-) -> bool {
+) -> Option<Rc<Conn>> {
     set_connect_error(
         code,
         if msg.is_empty() {
@@ -1902,14 +1989,53 @@ fn connect_failed(
             c.status.set(Status::Initialized);
         }
     }
-    false
+    None
+}
+
+/// `mysqli_change_user_silent`: COM_CHANGE_USER on a pooled handle with the
+/// new credentials, reporting nothing. A handle that never connected fails
+/// here instead of crashing, as in mysqlnd.
+fn change_user_silent(c: &Conn, user: &[u8], passwd: &[u8], db: &[u8]) -> bool {
+    let h = c.h();
+    if h.is_null() {
+        return false;
+    }
+    let cu = cstring(user);
+    let cp = cstring(passwd);
+    let cd = if db.is_empty() {
+        None
+    } else {
+        Some(cstring(db))
+    };
+    unsafe {
+        ffi::mysql_change_user(
+            h,
+            cu.as_ptr(),
+            cp.as_ptr(),
+            cd.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
+        ) == 0
+    }
 }
 
 /// `mysqli_common_connect`'s real work: open the connection on `c`.
-/// Returns true on success; on failure the error is recorded for
-/// `mysqli_connect_error()` and `is_real_connect` decides whether a strict
-/// report mode throws.
-fn do_connect(vm: &mut Vm, c: &Conn, a: &ConnArgs, is_real_connect: bool, in_ctor: bool) -> bool {
+/// Returns the connection the object should use on success (a fresh persistent
+/// connection may reuse the pooled one and replace the wrapper); on failure the
+/// error is recorded for `mysqli_connect_error()` and `is_real_connect` decides
+/// whether a strict report mode throws.
+fn do_connect(
+    vm: &mut Vm,
+    c: &Rc<Conn>,
+    a: &ConnArgs,
+    is_real_connect: bool,
+    in_ctor: bool,
+) -> Option<Rc<Conn>> {
+    // `mysqli.rollback_on_cached_plink` is startup-only, so caching it now is
+    // enough for the destructor that later returns the link to the pool
+    let rollback = crate::vm::ops::truthy(&Zval::Str(ZStr::from_slice(&ini_bytes(
+        vm,
+        b"mysqli.rollback_on_cached_plink",
+    ))));
+    ROLLBACK_ON_CACHE.with(|f| f.set(rollback));
     let d = defaults(vm);
     let mut host = a.host.clone().unwrap_or_else(|| d.host.clone());
     let user = a.user.clone().unwrap_or_else(|| d.user.clone());
@@ -1921,11 +2047,11 @@ fn do_connect(vm: &mut Vm, c: &Conn, a: &ConnArgs, is_real_connect: bool, in_cto
     }
     let socket = a.socket.clone().filter(|s| !s.is_empty()).or(d.socket);
 
-    // `p:` marks a persistent connection; the reconnect cache is not
-    // implemented, so the prefix is only stripped (see AGENTS.md)
-    let mut _persistent = false;
+    // `p:` marks a persistent connection
+    let mut persistent = false;
+    let mut hash_key: Option<Vec<u8>> = None;
     if host.len() > 2 && host[..2].eq_ignore_ascii_case(b"p:") {
-        host = host[2..].to_vec();
+        host.drain(..2);
         if !crate::vm::ops::truthy(&Zval::Str(ZStr::from_slice(&ini_bytes(
             vm,
             b"mysqli.allow_persistent",
@@ -1935,7 +2061,19 @@ fn do_connect(vm: &mut Vm, c: &Conn, a: &ConnArgs, is_real_connect: bool, in_cto
                 b"Persistent connections are disabled. Downgrading to normal",
             );
         } else {
-            _persistent = true;
+            persistent = true;
+            // the separators are only the ones php's format string has: none
+            let mut key = b"mysqli_".to_vec();
+            key.extend_from_slice(&host);
+            key.push(b'_');
+            key.extend_from_slice(socket.as_deref().unwrap_or_default());
+            key.extend_from_slice(port.to_string().as_bytes());
+            key.extend_from_slice(&user);
+            key.extend_from_slice(&db);
+            key.extend_from_slice(&passwd);
+            c.persistent.set(true);
+            *c.hash_key.borrow_mut() = Some(key.clone());
+            hash_key = Some(key);
         }
     }
 
@@ -1989,7 +2127,71 @@ fn do_connect(vm: &mut Vm, c: &Conn, a: &ConnArgs, is_real_connect: bool, in_cto
             format!("Too many open links ({nlinks})").as_bytes(),
         );
         set_connect_error(0, None);
-        return false;
+        return None;
+    }
+    if persistent {
+        let max = to_long(&Zval::Str(ZStr::from_slice(&ini_bytes(
+            vm,
+            b"mysqli.max_persistent",
+        ))));
+        let n = STATE.with(|s| {
+            let s = s.borrow();
+            s.num_active_persistent + s.num_inactive_persistent
+        });
+        if max != -1 && n >= max {
+            vm.docref_warning(
+                if in_ctor {
+                    "mysqli::__construct"
+                } else {
+                    "mysqli_connect"
+                },
+                format!("Too many open persistent links ({n})").as_bytes(),
+            );
+            set_connect_error(0, None);
+            return None;
+        }
+    }
+
+    // Reuse a pooled handle: `mysqli_change_user_silent()` switches it to this
+    // link's credentials; a failure closes it and falls through to a new one.
+    if let Some(key) = &hash_key {
+        let pooled = PERSISTENT.with(|p| p.borrow_mut().entry(key.clone()).or_default().pop());
+        if let Some(pooled) = pooled {
+            STATE.with(|s| s.borrow_mut().num_inactive_persistent -= 1);
+            // "If we have an initialized (but unconnected) mysql resource,
+            // close it before we reuse an existing persistent resource."
+            let h = c.handle.replace(std::ptr::null_mut());
+            if !h.is_null() {
+                unsafe { ffi::mysql_close(h) };
+            }
+            if change_user_silent(&pooled, &user, &passwd, &db) {
+                // the wrapper is discarded, not closed (php only `efree`s it),
+                // so take it out of the pool's bookkeeping before it is dropped
+                c.persistent.set(false);
+                *c.hash_key.borrow_mut() = None;
+                pooled.status.set(Status::Valid);
+                pooled.persistent.set(true);
+                *pooled.hash_key.borrow_mut() = Some(key.clone());
+                *pooled.host_info_override.borrow_mut() = c.host_info_override.borrow().clone();
+                pooled.clear_err();
+                pooled.last_insert_id.set(0);
+                *pooled.last_message.borrow_mut() = None;
+                pooled.multi_query.set(false);
+                pooled.async_pending.set(false);
+                STATE.with(|s| s.borrow_mut().num_active_persistent += 1);
+                // the `goto end` path counts a `real_connect` a second time
+                if is_real_connect {
+                    STATE.with(|s| s.borrow_mut().num_active_persistent += 1);
+                }
+                STATE.with(|s| s.borrow_mut().num_links += 1);
+                set_connect_error(0, None);
+                return Some(pooled);
+            }
+            let h = pooled.handle.replace(std::ptr::null_mut());
+            if !h.is_null() {
+                unsafe { ffi::mysql_close(h) };
+            }
+        }
     }
 
     let mut flags: c_ulong = a.flags as c_ulong;
@@ -2002,13 +2204,15 @@ fn do_connect(vm: &mut Vm, c: &Conn, a: &ConnArgs, is_real_connect: bool, in_cto
 
     // `php_mysqli_init` already allocated the handle (`mysqlnd_init`), so
     // `mysqli_init(); mysqli_real_connect($l, ...)` reuses it, options and all
+    let mut new_connection = false;
     let h = if c.h().is_null() {
         let h = unsafe { ffi::mysql_init(std::ptr::null_mut()) };
         if h.is_null() {
             set_connect_error(0, None);
-            return false;
+            return None;
         }
         c.handle.set(h);
+        new_connection = true;
         h
     } else {
         c.h()
@@ -2176,7 +2380,7 @@ fn do_connect(vm: &mut Vm, c: &Conn, a: &ConnArgs, is_real_connect: bool, in_cto
             let (code, state, msg) = c.err_tuple();
             report_error(vm, &state, code as i64, &msg);
             // a failed init command leaves the link connected but unusable
-            return false;
+            return None;
         }
         loop {
             let res = unsafe { ffi::mysql_store_result(h) };
@@ -2189,8 +2393,11 @@ fn do_connect(vm: &mut Vm, c: &Conn, a: &ConnArgs, is_real_connect: bool, in_cto
         }
         c.clear_err();
     }
+    if persistent && (new_connection || is_real_connect) {
+        STATE.with(|s| s.borrow_mut().num_active_persistent += 1);
+    }
     STATE.with(|s| s.borrow_mut().num_links += 1);
-    true
+    Some(c.clone())
 }
 
 /// `php_mysqli_init`: allocate the connection state (no network).
@@ -2354,20 +2561,24 @@ fn mysqli_connect_impl(vm: &mut Vm, args: &mut [Zval], in_ctor: bool) -> Zval {
         // failed constructor leaves the link without one
         let a = parse_conn_args(vm, args, 0, false);
         let _ = ce;
-        do_connect(vm, &c, &a, false, true);
+        if let Some(got) = do_connect(vm, &c, &a, false, true)
+            && !Rc::ptr_eq(&got, &c)
+        {
+            // a persistent connection came from the pool
+            *o.extra.borrow_mut() = Extra::Native(Box::new(ObjState::Link(got)));
+        }
         return Zval::Null;
     }
     // mysqli_connect(): a fresh object, no $this
     let a = parse_conn_args(vm, args, 0, false);
     let c = Conn::new();
     c.status.set(Status::Initialized);
-    if do_connect(vm, &c, &a, false, false) {
-        match new_link_obj(vm, c) {
+    match do_connect(vm, &c, &a, false, false) {
+        Some(got) => match new_link_obj(vm, got) {
             Some(o) => Zval::Obj(o),
             None => Zval::Bool(false),
-        }
-    } else {
-        Zval::Bool(false)
+        },
+        None => Zval::Bool(false),
     }
 }
 
@@ -2378,7 +2589,7 @@ fn mysqli_connect(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         let Some(o) = this_obj(vm) else {
             return Zval::Null;
         };
-        let c = match link_of(&o) {
+        let mut c = match link_of(&o) {
             Some(c) => c,
             None => {
                 let c = Conn::new();
@@ -2390,16 +2601,17 @@ fn mysqli_connect(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         // the new attempt fails, and `php_mysqli_close` drops it from the
         // link count
         if c.status.get() > Status::Initialized {
-            STATE.with(|s| s.borrow_mut().num_links -= 1);
-            discard_pending_result(&c);
-            if !c.h().is_null() {
-                unsafe { ffi::mysql_close(c.h()) };
-                c.handle.set(std::ptr::null_mut());
-            }
+            c = close_link(&o, &c, c.status.get());
             c.status.set(Status::Initialized);
         }
         let a = parse_conn_args(vm, args, 0, false);
-        return bool_z(do_connect(vm, &c, &a, false, true));
+        let Some(got) = do_connect(vm, &c, &a, false, true) else {
+            return Zval::Bool(false);
+        };
+        if !Rc::ptr_eq(&got, &c) {
+            *o.extra.borrow_mut() = Extra::Native(Box::new(ObjState::Link(got)));
+        }
+        return Zval::Bool(true);
     }
     mysqli_connect_impl(vm, args, false)
 }
@@ -2409,21 +2621,23 @@ fn mysqli_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn mysqli_real_connect(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some((_o, c, begin)) = conn_this(vm, args, Status::Initialized) else {
+    let Some((o, mut c, begin)) = conn_this(vm, args, Status::Initialized) else {
         return Zval::Null;
     };
     // a live connection is closed first: the link is "not connected anymore,
     // even if the new connection fails"
     if c.status.get() > Status::Initialized {
-        STATE.with(|s| s.borrow_mut().num_links -= 1);
-        if !c.h().is_null() {
-            unsafe { ffi::mysql_close(c.h()) };
-            c.handle.set(std::ptr::null_mut());
-        }
+        c = close_link(&o, &c, c.status.get());
         c.status.set(Status::Initialized);
     }
     let a = parse_conn_args(vm, args, begin, true);
-    bool_z(do_connect(vm, &c, &a, true, false))
+    let Some(got) = do_connect(vm, &c, &a, true, false) else {
+        return Zval::Bool(false);
+    };
+    if !Rc::ptr_eq(&got, &c) {
+        *o.extra.borrow_mut() = Extra::Native(Box::new(ObjState::Link(got)));
+    }
+    Zval::Bool(true)
 }
 
 fn mysqli_init_fn(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
@@ -2449,21 +2663,9 @@ fn mysqli_close(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some((o, c)) = conn_arg(vm, args, Status::Initialized) else {
         return Zval::Null;
     };
-    let was_valid = c.status.get() >= Status::Valid;
-    discard_pending_result(&c);
-    let h = c.h();
-    if !h.is_null() {
-        unsafe { ffi::mysql_close(h) };
-        c.handle.set(std::ptr::null_mut());
-    }
-    if was_valid {
-        STATE.with(|s| s.borrow_mut().num_links -= 1);
-    }
-    // the object keeps its connection state so later calls report "already
-    // closed" (`MYSQLI_STATUS_UNKNOWN` with a cleared `ptr`)
-    c.status.set(Status::Unknown);
-    c.clear_err();
-    let _ = o;
+    // a persistent link is returned to the pool and the object is left
+    // reporting "already closed" (`MYSQLI_STATUS_UNKNOWN` with a cleared ptr)
+    close_link(&o, &c, c.status.get());
     Zval::Bool(true)
 }
 

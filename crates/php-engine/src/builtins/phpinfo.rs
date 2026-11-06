@@ -528,6 +528,7 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
     );
     // PHP_MINFO_FUNCTION(mysqli): the sections interleave, mysqli before
     // mysqlnd, matching `module_registry` order
+    let (mlinks, mactive, minactive) = super::mysqli::links_stats();
     section!(
         "mysqli",
         [
@@ -536,9 +537,9 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
                 "Client API library version",
                 format!("mysqlnd {PHP_VERSION}")
             ],
-            ["Active Persistent Links", "0"],
-            ["Inactive Persistent Links", "0"],
-            ["Active Links", "0"]
+            ["Active Persistent Links", mactive.to_string()],
+            ["Inactive Persistent Links", minactive.to_string()],
+            ["Active Links", mlinks.to_string()]
         ]
     );
     section!(
