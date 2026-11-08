@@ -1014,6 +1014,9 @@ impl Vm {
         }
         COLLECTING.with(|a| a.set(true));
         STATS.with(|s| s.borrow_mut().runs += 1);
+        // Zend's GC uses its own allocator arena, not request memory: these
+        // Rust maps must not count against memory_limit or trip a second OOM.
+        let _gc_pause = crate::mem::pause();
         let mut c = Collector {
             nodes: HashMap::new(),
             wm: HashMap::new(),

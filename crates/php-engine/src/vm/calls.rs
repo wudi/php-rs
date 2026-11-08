@@ -1373,6 +1373,21 @@ impl Vm {
             return;
         };
         let unused = op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
+        // A userland call enters through `ZEND_VM_ENTER_EX`: its interrupt
+        // check fires before the callee's body, with the call frame on the VM
+        // stack. An internal call checks after its handler instead, so its
+        // output (e.g. a trigger_error warning) is still produced.
+        if self.delayed_oom.is_some() && matches!(call.func.body, FuncBody::User(_)) {
+            let mut f = Frame::new(call.func.clone(), None);
+            f.args = call.args.clone();
+            f.num_args = f.args.len() as u32;
+            f.this = call.this.clone();
+            f.call_line = self.frames[fi].line();
+            self.frames.push(f);
+            self.handle_delayed_oom();
+            self.frames.pop();
+            return;
+        }
         self.do_call(fi, call, op.result, unused, false);
     }
 
@@ -1587,10 +1602,18 @@ impl Vm {
                 }
                 let args_ptr: *mut [Zval] = &mut self.frames[idx].args[..];
                 let r = h(self, unsafe { &mut *args_ptr });
+                // `ZEND_VM_FCALL_INTERRUPT_CHECK` runs after the internal
+                // call, with its frame still on the stack for the trace. An
+                // earlier queued OOM is reported here, not before the call.
+                if self.delayed_oom.is_some() {
+                    self.handle_delayed_oom();
+                    return None;
+                }
                 // Zend's bailout aborts inside the builtin, so its frame is
                 // still there for the fatal error's trace
                 if crate::mem::overflow_pending() {
                     self.memory_overflow();
+                    self.report_oom_now();
                     return None;
                 }
                 // `ZEND_VM_FCALL_INTERRUPT_CHECK`: the check runs before the
@@ -2398,6 +2421,15 @@ impl Vm {
 
     /// Run a prepared call with positional/named arguments.
     pub fn invoke_call_named(&mut self, mut call: Call, args: &ZArray) -> Option<Zval> {
+        // zend_call_function refuses a call while an OOM is pending, even
+        // before the allocating opcode has published its delayed error.
+        if crate::mem::overflow_pending() {
+            return None;
+        }
+        self.handle_delayed_oom();
+        if self.bailout {
+            return None;
+        }
         for (k, v) in args.iter() {
             match k {
                 Key::Int(_) => {
@@ -2494,6 +2526,16 @@ impl Vm {
 
     /// Invoke a prepared call with positional args, running to completion.
     pub fn invoke_call(&mut self, mut call: Call, args: Vec<Zval>) -> Option<Zval> {
+        // zend_call_function refuses a call while an OOM is pending, even
+        // before the allocating opcode has published its delayed error, and
+        // does not enter another PHP call once one has been handled.
+        if crate::mem::overflow_pending() || self.bailout {
+            return None;
+        }
+        self.handle_delayed_oom();
+        if self.bailout {
+            return None;
+        }
         for (i, v) in args.into_iter().enumerate() {
             let by_ref = call.magic_name.is_none() && call.func.arg_by_ref(i);
             // a @prefer-ref parameter takes a plain value without a warning

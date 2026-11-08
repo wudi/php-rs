@@ -359,6 +359,12 @@ pub struct Vm {
     pub exit_status: i32,
     /// fatal error raised: stop executing
     pub bailout: bool,
+    /// `EG(delayed_oom)`: the soft memory limit was crossed, but Zend keeps
+    /// running until the main script or a PHP call reaches its interrupt.
+    pub delayed_oom: Option<crate::mem::DelayedOom>,
+    /// `php -r` uses zend_eval_string: it has no zend_execute_script hook at
+    /// its end, so an OOM left pending by the eval body is not reported
+    pub direct_mode: bool,
     /// a delayed OOM is being raised: Zend unwinds the userland stack first,
     /// so the fatal's trace keeps only the allocating call
     pub oom_unwind: bool,
@@ -656,6 +662,8 @@ impl Vm {
             exiting: false,
             exit_status: 0,
             bailout: false,
+            delayed_oom: None,
+            direct_mode: false,
             oom_unwind: false,
             ob: Vec::new(),
             ob_running: false,
@@ -1339,6 +1347,7 @@ impl Vm {
     pub fn run_direct(&mut self, code: &str) -> i32 {
         let mut src = b"<?php ".to_vec();
         src.extend_from_slice(code.as_bytes());
+        self.direct_mode = true;
         self.execute_source(&src, "Command line code", false, true);
         self.shutdown();
         self.exit_status
@@ -1520,6 +1529,11 @@ impl Vm {
                 }
                 if self.exception.is_none() && !self.bailout && !self.exiting {
                     self.execute(0);
+                    // zend_execute_script (files) reports an OOM left pending
+                    // by the script; zend_eval_string (`php -r`) does not
+                    if !self.direct_mode {
+                        self.handle_delayed_oom();
+                    }
                     // zend_execute has returned: EG(current_execute_data) is
                     // NULL, so post-main calls have no caller script frame
                     self.main_finished = true;
@@ -2030,6 +2044,10 @@ impl Vm {
         let fatal = self.bailout;
         self.bailout = false;
         self.exiting = false;
+        // php_request_shutdown: EG(delayed_oom).state = NONE, so shutdown
+        // callbacks start with a clean OOM state
+        self.delayed_oom = None;
+        let _ = crate::mem::take_overflow();
         // main.c:1967 clears EG(current_execute_data) before shutdown, so the
         // script is no longer a caller in a shutdown-time backtrace
         self.main_finished = true;
@@ -2115,6 +2133,11 @@ impl Vm {
             let (call, args) = self.shutdown_functions[i].clone();
             self.exiting = false;
             let _ = self.invoke_call(call, args);
+            // zend_call_function's tail interrupt check reports an OOM the
+            // shutdown function queued, and bails out of the whole list
+            if self.delayed_oom.is_some() && !self.bailout {
+                self.handle_delayed_oom();
+            }
             if self.exception.is_some() && !self.exiting {
                 self.uncaught_exception();
                 // E_ERROR bails out of `zend_hash_apply`, so the remaining

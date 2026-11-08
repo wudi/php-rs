@@ -191,7 +191,26 @@ impl Vm {
         loop {
             let ip = self.frames[fi].ip as usize;
             let op = &ops[ip];
+            // zend_get_executed_lineno() reads EX(opline) before the handler
+            // advances it, so a delayed OOM records the preceding op's line.
+            // Cold handlers that call SAVE_OPLINE() before allocating record
+            // their own opline instead.
+            let before = if matches!(
+                op.code,
+                Opcode::AssignDim
+                    | Opcode::AssignDimOp
+                    | Opcode::Clone
+                    | Opcode::DoFcall
+                    | Opcode::New
+                    | Opcode::AssignOp
+            ) {
+                (oa.filename.clone(), op.line)
+            } else {
+                self.current_location()
+            };
             self.frames[fi].ip = ip as u32 + 1;
+            // `ZEND_VM_FCALL_INTERRUPT_CHECK` / `ZEND_VM_ENTER_EX`: a PHP
+            // call is the next safepoint for an OOM queued by an earlier op
             self.dispatch(fi, op, ip);
             // the cli-server can run a second script in the same request, so
             // the main frame is not necessarily frame 0
@@ -241,9 +260,20 @@ impl Vm {
                     return;
                 }
             }
-            // a tripped memory_limit aborts at the allocating opcode
             if crate::mem::overflow_pending() {
                 self.memory_overflow();
+                // Zend's hybrid VM has no interrupt check between ordinary
+                // opcodes: a VM allocation's OOM stays pending until a PHP
+                // call, a taken jump or the end of the main script.
+                self.queue_delayed_oom_at(before);
+            }
+            // `ZEND_VM_SET_OPCODE`: every taken jump checks the interrupt,
+            // so a queued OOM is reported before the jump's target runs. A
+            // `JMP` to the very next opcode still goes through SET_OPCODE.
+            let jumped = self.frames[fi].ip != ip as u32 + 1
+                || matches!(op.code, Opcode::Jmp | Opcode::FastCall);
+            if jumped && self.delayed_oom.is_some() {
+                self.handle_delayed_oom();
                 return;
             }
             // a fired deadline is reported here, at the op about to run
