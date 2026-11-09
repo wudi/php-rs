@@ -259,8 +259,11 @@ fn attach_filters(
     vm: &mut Vm,
     s: &mut Stream,
     filters: &[(String, super::filters::Chain)],
-    fname: &str,
+    _fname: &str,
 ) {
+    // php_error_docref names the active function, not the wrapper: an
+    // include() reports "main()" (object_init_failure_2)
+    let fname = vm.current_function_name();
     for (name, chain) in filters {
         let Some(factory) = super::filters::match_factory(name, &vm.ext.registered_filters) else {
             vm.warn(format!("{fname}(): Unable to locate filter \"{name}\""));
@@ -403,16 +406,29 @@ impl Opened {
 
 /// `php_stream_open_wrapper_ex` as `file_get_contents` and friends use it.
 pub fn open_for_read(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Vec<u8>> {
-    read_all(vm, path, fname, false)
+    read_all(vm, path, fname, false, false)
+}
+
+/// `sha1_file`/`md5_file` fail when the read stops before EOF (a wrapper's
+/// `stream_read` returning "" with `stream_eof` false), which the copy
+/// helpers below do not care about.
+pub(crate) fn open_for_hash(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Vec<u8>> {
+    read_all(vm, path, fname, false, true)
 }
 
 /// The same open with `STREAM_OPEN_FOR_INCLUDE` set, which is what makes a
 /// URL wrapper need allow_url_include (streams.c:2161).
 pub(crate) fn open_for_read_include(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Vec<u8>> {
-    read_all(vm, path, fname, true)
+    read_all(vm, path, fname, true, false)
 }
 
-fn read_all(vm: &mut Vm, path: &[u8], fname: &str, for_include: bool) -> Option<Vec<u8>> {
+fn read_all(
+    vm: &mut Vm,
+    path: &[u8],
+    fname: &str,
+    for_include: bool,
+    require_eof: bool,
+) -> Option<Vec<u8>> {
     let o = open_wrapper_ex(
         vm,
         path,
@@ -469,7 +485,13 @@ fn read_all(vm: &mut Vm, path: &[u8], fname: &str, for_include: bool) -> Option<
             let mut s = stream_of_resource(vm, &resource)?;
             loop {
                 match s.read_exact_up_to(8192, vm) {
-                    Some(b) if b.is_empty() => break,
+                    Some(b) if b.is_empty() => {
+                        // sha1_file(): `n < 0 || !php_stream_eof(stream)`
+                        if require_eof && !s.eof(vm) {
+                            ok = false;
+                        }
+                        break;
+                    }
                     Some(b) => out.extend_from_slice(&b),
                     None => {
                         ok = false;
@@ -495,7 +517,12 @@ fn read_all(vm: &mut Vm, path: &[u8], fname: &str, for_include: bool) -> Option<
     let mut out = Vec::new();
     loop {
         match s.read_exact_up_to(8192, vm) {
-            Some(b) if b.is_empty() => break,
+            Some(b) if b.is_empty() => {
+                if require_eof && !s.eof(vm) {
+                    return None;
+                }
+                break;
+            }
             Some(b) => out.extend_from_slice(&b),
             None => return None,
         }
@@ -562,6 +589,42 @@ pub(crate) fn open_read(
     let s = o.into_stream(vm, path, true, false, fname);
     burn_stream_id(vm, &s);
     Some(s)
+}
+
+/// `open_read`, but a user filter needs `$this->stream`: Zend's stream carries
+/// `stream->res` from allocation, so even an internal read hands the filter a
+/// live resource. The caller owns it and closes it like `php_stream_close`.
+pub(crate) enum OpenedRead {
+    Plain(Stream),
+    WithResource(std::rc::Rc<crate::resource::Resource>),
+}
+
+pub(crate) fn open_read_wrapped(
+    vm: &mut Vm,
+    path: &[u8],
+    fname: &str,
+    ctx: &Option<Zval>,
+) -> Option<OpenedRead> {
+    let o = open_wrapper_as(vm, path, b"rb", true, false, fname, ctx)?;
+    let s = o.into_stream(vm, path, true, false, fname);
+    let user_filter = s
+        .read_filters
+        .iter()
+        .chain(&s.write_filters)
+        .any(|f| matches!(f.borrow().kind, super::filters::Kind::User { .. }));
+    if !user_filter {
+        burn_stream_id(vm, &s);
+        return Some(OpenedRead::Plain(s));
+    }
+    let Zval::Resource(r) = make_resource(vm, ResourceKind::Stream(s)) else {
+        unreachable!()
+    };
+    if let ResourceKind::Stream(s) = &*r.kind.borrow() {
+        for filter in s.read_filters.iter().chain(&s.write_filters) {
+            filter.borrow_mut().stream = Some(Rc::downgrade(&r));
+        }
+    }
+    Some(OpenedRead::WithResource(r))
 }
 
 /// The same, opened for writing.
@@ -924,6 +987,46 @@ pub(crate) fn open_wrapper_ex(
                 }
                 // join the logged errors, or "operation failed" when the
                 // wrapper logged none
+                let msg = if errors.is_empty() {
+                    "operation failed".to_string()
+                } else {
+                    errors.join("\n")
+                };
+                log(
+                    vm,
+                    format!(
+                        "{fname}({}): Failed to open stream: {msg}",
+                        strip_url_passwd(&shown)
+                    ),
+                );
+                None
+            }
+        };
+    }
+    // the ftp:// and ftps:// wrappers (ext/standard/ftp_fopen_wrapper.c);
+    // they read only, so the write modes carry no branch
+    if lower.starts_with(b"ftp://") || lower.starts_with(b"ftps://") {
+        if readable && !vm.ini_on(b"allow_url_fopen") {
+            log(
+                vm,
+                format!(
+                    "{fname}(): {}:// wrapper is disabled in the server configuration by allow_url_fopen=0",
+                    String::from_utf8_lossy(
+                        &lower[..lower.iter().position(|&c| c == b':').unwrap_or(0)]
+                    )
+                ),
+            );
+            log(
+                vm,
+                format!(
+                    "{fname}({shown}): Failed to open stream: no suitable wrapper could be found"
+                ),
+            );
+            return None;
+        }
+        return match super::ftp_wrapper::open(vm, path, mode, ctx) {
+            Ok(o) => Some(o),
+            Err(errors) => {
                 let msg = if errors.is_empty() {
                     "operation failed".to_string()
                 } else {
@@ -1685,6 +1788,12 @@ pub(crate) fn fread(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_value_error(2, "must be greater than 0");
         return Zval::Bool(false);
     }
+    // php_stream_read_to_str fallocs the whole requested length up front
+    // (streams.c:840), but only the huge mapping path checks the limit: a
+    // large run's own allocation reports its page run later.
+    if len as usize > 2 * 1024 * 1024 - 4096 && crate::mem::demand_raw(len as usize + 32) {
+        return Zval::Bool(false);
+    }
     // `fread` never checks the mode itself: an unreadable stream fails inside
     // the read op, which logs the 8192-byte chunk it asked for
     // (plain_wrapper.c:475) and returns -1.
@@ -2160,6 +2269,13 @@ fn ftruncate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     ) {
         drop(s);
         vm.warn("ftruncate(): Can't truncate this stream!");
+        return Zval::Bool(false);
+    }
+    // memory.c:256: a growing php://temp is one fallible zend_string_frealloc
+    // of the whole new string, checked before Rust's Vec tries to allocate it.
+    if matches!(s.data, StreamData::Memory { spill: None, .. })
+        && crate::mem::demand((size as usize).saturating_add(32))
+    {
         return Zval::Bool(false);
     }
     Zval::Bool(s.truncate(size as u64))
@@ -2758,7 +2874,29 @@ pub fn stream_get_contents(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             return Zval::Bool(false);
         }
     }
-    let mut out = Vec::new();
+    // `_php_stream_copy_to_mem`: a stat-able stream gets one falloc of
+    // (size - position + CHUNK_SIZE), then grows by CHUNK_SIZE. Zend charges
+    // the whole request to the allocator before reading a byte.
+    let buflen = if max < 0 {
+        let size = super::fs::stream_stat(&s)
+            .map(|st| (st.size - s.position).max(0) as usize)
+            .unwrap_or(0);
+        size.saturating_add(8192).max(8192)
+    } else {
+        // streams.c:1616: a bounded read shorter than 4 * CHUNK_SIZE fallocs
+        // maxlen up front; longer ones take the size-based path below
+        if max as usize + 25 < 8192 * 4 {
+            max as usize + 25
+        } else {
+            8192
+        }
+    };
+    if crate::mem::demand_raw(buflen.max(1)) {
+        return Zval::Bool(false);
+    }
+    // the fallible falloc is a raw allocation, not a zend_string
+    crate::mem::raw_next();
+    let mut out = Vec::with_capacity(buflen);
     loop {
         if max >= 0 && out.len() >= max as usize {
             break;
@@ -2773,6 +2911,12 @@ pub fn stream_get_contents(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             Some(b) => out.extend_from_slice(&b),
             None => break, // copy_to_mem treats a failed read as end of data
         }
+        if out.capacity() - out.len() < 2048
+            && crate::mem::demand_raw(out.len().saturating_add(8192 + 25))
+        {
+            return Zval::Bool(false);
+        }
+        out.reserve(8192);
     }
     Zval::Str(ZStr::new(out))
 }

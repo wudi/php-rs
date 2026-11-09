@@ -267,6 +267,24 @@ impl Vm {
             // re-derives it from the length, and dispatch never leaves it
             // dangling (a frame it pops is only noticed after it returns).
             let op = unsafe { &*ops.add(ip) };
+            let op_ip = ip;
+            // zend_get_executed_lineno() reads EX(opline) before the handler
+            // advances it, so a delayed OOM records the preceding op's line.
+            // Cold handlers that call SAVE_OPLINE() before allocating record
+            // their own opline instead.
+            let before = if matches!(
+                op.code,
+                Opcode::AssignDim
+                    | Opcode::AssignDimOp
+                    | Opcode::Clone
+                    | Opcode::DoFcall
+                    | Opcode::New
+                    | Opcode::AssignOp
+            ) {
+                (oa.filename.clone(), op.line)
+            } else {
+                self.current_location()
+            };
             unsafe { (*fp).ip = ip as u32 + 1 };
             timeout_countdown -= 1;
             // The handlers that can jump return their target, so the next op
@@ -276,19 +294,24 @@ impl Vm {
             // request or touch the frame stack, so the checks below (Zend
             // runs them per handler, not per op) are only owed to an op that
             // reported nothing -- plus the destructor queue it may have fed.
-            let next = self.dispatch(fi, fp, &oa, op, ip);
+            let next = self.dispatch(fi, fp, &oa, op, op_ip);
+            let jumped;
             if let Some(n) = next {
+                jumped = n != op_ip as u32 + 1 || matches!(op.code, Opcode::Jmp | Opcode::FastCall);
                 ip = n as usize;
                 // branchless: all four are one predictable load each
                 let slow = crate::object::dtors_pending()
                     | crate::mem::overflow_pending()
                     | crate::builtins::pcntl::interrupt_pending()
-                    | (timeout_countdown == 0);
+                    | (timeout_countdown == 0)
+                    | (jumped && self.delayed_oom.is_some());
                 if !slow {
                     continue;
                 }
             } else {
                 ip = unsafe { (*fp).ip as usize };
+                jumped =
+                    ip != op_ip as usize + 1 || matches!(op.code, Opcode::Jmp | Opcode::FastCall);
             }
             // the cli-server can run a second script in the same request, so
             // the main frame is not necessarily frame 0
@@ -363,10 +386,21 @@ impl Vm {
                     return;
                 }
             }
-            // a tripped memory_limit aborts at the allocating opcode
             if crate::mem::overflow_pending() {
                 self.memory_overflow();
-                return;
+                // Zend's hybrid VM has no interrupt check between ordinary
+                // opcodes: a VM allocation's OOM stays pending until a PHP
+                // call, a taken jump or the end of the main script.
+                self.queue_delayed_oom_at(before);
+            }
+            // `ZEND_VM_SET_OPCODE`: every taken jump checks the interrupt,
+            // so a queued OOM is reported before the jump's target runs. A
+            // `JMP` to the very next opcode still goes through SET_OPCODE.
+            if jumped {
+                if self.delayed_oom.is_some() {
+                    self.handle_delayed_oom();
+                    return;
+                }
             }
             // a fired deadline is reported here, at the op about to run
             if !self.poll_timeout(&mut timeout_countdown) {

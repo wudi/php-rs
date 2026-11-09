@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use super::{E, Vm, fflags};
+use super::{E, Frame, Vm, fflags};
 use crate::builtins::{mb_tables, mbstring};
 use crate::func::{Func, FuncBody};
 use crate::opcode::{Op, OpArray};
@@ -1141,6 +1141,17 @@ impl Vm {
         let v = self.rd(fi, op.op1);
         let Some(arg) = self.to_zstr(&v) else { return };
         let kind = op.ext;
+        // `ZEND_VM_ENTER` for an eval checks the OOM interrupt before the
+        // eval'd code runs, with its call frame on the stack for the trace
+        if kind == 5 && self.delayed_oom.is_some() {
+            let mut f = Box::new(Frame::new(self.dummy_func(), None));
+            f.flags = fflags::NESTED | fflags::EVAL;
+            f.call_line = self.frames[fi].line();
+            self.frames.push(f);
+            self.handle_delayed_oom();
+            self.pop_frame_silent();
+            return;
+        }
         let (src, fname, is_eval): (std::rc::Rc<[u8]>, ZStr, bool) = if kind == 5 {
             let (file, _) = self.current_location();
             let line = self.frames[fi].line();

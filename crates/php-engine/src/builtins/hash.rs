@@ -76,7 +76,7 @@ fn file_hash(vm: &mut Vm, args: &mut [Zval], sha: bool) -> Zval {
     }
     // through the stream wrappers, as php_stream_open_wrapper_ex: a directory
     // opens and hashes as empty (it is a dir stream, not a plain file)
-    let data = match crate::builtins::streams::open_for_read(
+    let data = match crate::builtins::streams::open_for_hash(
         vm,
         &name,
         if sha { "sha1_file" } else { "md5_file" },

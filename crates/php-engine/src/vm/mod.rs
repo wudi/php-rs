@@ -453,6 +453,12 @@ pub struct Vm {
     pub exit_status: i32,
     /// fatal error raised: stop executing
     pub bailout: bool,
+    /// `EG(delayed_oom)`: the soft memory limit was crossed, but Zend keeps
+    /// running until the main script or a PHP call reaches its interrupt.
+    pub delayed_oom: Option<crate::mem::DelayedOom>,
+    /// `php -r` uses zend_eval_string: it has no zend_execute_script hook at
+    /// its end, so an OOM left pending by the eval body is not reported
+    pub direct_mode: bool,
     /// a delayed OOM is being raised: Zend unwinds the userland stack first,
     /// so the fatal's trace keeps only the allocating call
     pub oom_unwind: bool,
@@ -731,8 +737,10 @@ impl Vm {
         crate::vm::gc::reset();
         let mut vm = Vm {
             frames: Vec::new(),
-            frame_pool: Vec::new(),
-            arg_pool: Vec::new(),
+            // pooled call buffers are engine state, not PHP heap data: reserve
+            // their caps before `mem::calibrate()` so growing them is free
+            frame_pool: Vec::with_capacity(256),
+            arg_pool: Vec::with_capacity(64),
             functions: HashMap::new(),
             user_function_order: Vec::new(),
             classes: HashMap::new(),
@@ -752,6 +760,8 @@ impl Vm {
             exiting: false,
             exit_status: 0,
             bailout: false,
+            delayed_oom: None,
+            direct_mode: false,
             oom_unwind: false,
             ob: Vec::new(),
             ob_running: false,
@@ -884,6 +894,9 @@ impl Vm {
             return Some(f.clone());
         }
         let handler = *self.builtin_fns.get(key)?;
+        // An internal function entry lives in Zend's persistent heap, so its
+        // first call does not show up in memory_get_usage()
+        let _persistent = crate::mem::pause();
         let f = crate::builtins::stubs::make_builtin_func(self, key, handler);
         self.functions.insert(ZStr::new(key.to_vec()), f.clone());
         Some(f)
@@ -1434,6 +1447,7 @@ impl Vm {
     pub fn run_direct(&mut self, code: &str) -> i32 {
         let mut src = b"<?php ".to_vec();
         src.extend_from_slice(code.as_bytes());
+        self.direct_mode = true;
         self.execute_source(&src, "Command line code", false, true);
         self.shutdown();
         self.exit_status
@@ -1621,6 +1635,11 @@ impl Vm {
                     // when it cannot run the whole script
                     if !crate::jit::run_main(self, &main, &oa) {
                         self.execute(0);
+                    }
+                    // zend_execute_script (files) reports an OOM left pending
+                    // by the script; zend_eval_string (`php -r`) does not
+                    if !self.direct_mode {
+                        self.handle_delayed_oom();
                     }
                     // zend_execute has returned: EG(current_execute_data) is
                     // NULL, so post-main calls have no caller script frame
@@ -2132,6 +2151,10 @@ impl Vm {
         let fatal = self.bailout;
         self.bailout = false;
         self.exiting = false;
+        // php_request_shutdown: EG(delayed_oom).state = NONE, so shutdown
+        // callbacks start with a clean OOM state
+        self.delayed_oom = None;
+        let _ = crate::mem::take_overflow();
         // main.c:1967 clears EG(current_execute_data) before shutdown, so the
         // script is no longer a caller in a shutdown-time backtrace
         self.main_finished = true;
@@ -2166,12 +2189,19 @@ impl Vm {
     /// `stream_close()` that bails does not stop it: Zend catches the bailout
     /// and retries the list, so the remaining streams still close.
     fn close_resources(&mut self) {
-        let list: Vec<_> = std::mem::take(&mut self.resources);
         let had = self.bailout;
         let had_exiting = self.exiting;
         let mut bailed = false;
         let mut exited = false;
-        for w in list.into_iter().rev() {
+        // zend_close_rsrc_list walks the list newest first and restarts from
+        // the top when a destructor registers a resource (an include inside a
+        // user wrapper's stream_close), so STDERR outlives those callbacks
+        loop {
+            // streams freed during the last op never reached a safepoint
+            while self.drain_stream_dtors() {}
+            let Some(w) = self.resources.pop() else {
+                break;
+            };
             let Some(r) = w.upgrade() else { continue };
             if r.is_closed() {
                 continue;
@@ -2210,6 +2240,11 @@ impl Vm {
             let (call, args) = self.shutdown_functions[i].clone();
             self.exiting = false;
             let _ = self.invoke_call(call, args);
+            // zend_call_function's tail interrupt check reports an OOM the
+            // shutdown function queued, and bails out of the whole list
+            if self.delayed_oom.is_some() && !self.bailout {
+                self.handle_delayed_oom();
+            }
             if self.exception.is_some() && !self.exiting {
                 self.uncaught_exception();
                 // E_ERROR bails out of `zend_hash_apply`, so the remaining
@@ -2390,18 +2425,44 @@ impl Vm {
         }
     }
 
+    /// Close streams whose last reference was dropped without `fclose()`:
+    /// Zend's resource destructor still runs the write chain's closing flush
+    /// and the wrapper's `stream_close`. True when it closed at least one.
+    fn drain_stream_dtors(&mut self) -> bool {
+        let streams = crate::resource::take_stream_dtors();
+        let had = !streams.is_empty();
+        for (id, kind) in streams {
+            let r = std::rc::Rc::new(crate::resource::Resource {
+                id,
+                kind: std::cell::RefCell::new(kind),
+                nested_eof: std::cell::Cell::new(false),
+                pending_close: std::cell::Cell::new(false),
+                no_fclose: std::cell::Cell::new(false),
+            });
+            crate::builtins::streams::close_stream(self, &r, true);
+        }
+        had
+    }
+
     /// Run queued destructors (objects whose last reference went away).
     pub fn run_dtors(&mut self) {
         self.gc_safepoint();
-        while crate::object::dtors_pending() {
+        loop {
             let q = crate::object::take_dtor_queue();
-            for rc in q {
-                let o = ZObj::from_rc(rc);
-                if o.flags() & crate::object::oflags::NATIVE_DTOR != 0 {
-                    self.native_dtor(&o);
-                } else if let Some(d) = o.ce().magic.dtor.clone() {
-                    self.call_destructor(&o, &d);
+            if !q.is_empty() {
+                for rc in q {
+                    let o = ZObj::from_rc(rc);
+                    if o.flags() & crate::object::oflags::NATIVE_DTOR != 0 {
+                        self.native_dtor(&o);
+                    } else if let Some(d) = o.ce().magic.dtor.clone() {
+                        self.call_destructor(&o, &d);
+                    }
                 }
+                continue;
+            }
+            // streams whose last reference went away unclosed
+            if !self.drain_stream_dtors() {
+                break;
             }
         }
         crate::object::flush_deferred_handles();

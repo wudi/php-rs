@@ -1605,6 +1605,22 @@ fn stream_copy_to_stream(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if stream_of(vm, &to).is_none() {
         return Zval::Bool(false);
     }
+    // streams.c:1801: an mmap-able source takes the mapped-copy path, whose
+    // destination write is one fallible zend_string_frealloc for the whole
+    // file. The 4 MB limit trips there, not in 8 KB chunks.
+    let mmap = maxlen < 0
+        && stream_of(vm, &from).is_some_and(|s| {
+            s.read_filters.is_empty() && matches!(s.data, crate::resource::StreamData::File(_))
+        });
+    if mmap {
+        let size = stream_of(vm, &from)
+            .and_then(|s| super::fs::stream_stat(&s))
+            .map(|st| (st.size - pos.max(0)).max(0) as usize)
+            .unwrap_or(0);
+        if crate::mem::demand_raw(size.saturating_add(32)) {
+            return Zval::Bool(false);
+        }
+    }
     let mut copied = 0i64;
     loop {
         let want = if maxlen < 0 {

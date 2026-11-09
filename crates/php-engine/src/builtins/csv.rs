@@ -102,8 +102,8 @@ fn fgetcsv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
     } else {
         // file.c:1824 emalloc(len + 1): an impossible request trips the
-        // memory limit before anything is read
-        if crate::mem::demand(len as usize + 1) {
+        // memory limit before anything is read. This emalloc is not fallible.
+        if crate::mem::demand_infallible(len as usize + 1) {
             return Zval::Bool(false);
         }
         match s.get_line(len as usize + 1, vm) {

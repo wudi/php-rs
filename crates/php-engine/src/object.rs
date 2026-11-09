@@ -405,6 +405,11 @@ pub fn set_no_dtors(v: bool) {
     NO_DTORS.with(|n| n.set(v));
 }
 
+/// True during shutdown's final free, where nothing is queued any more.
+pub fn no_dtors() -> bool {
+    NO_DTORS.try_with(|n| n.get()).unwrap_or(true)
+}
+
 /// Request teardown: a fresh `Vm` on a reused thread must number its first
 /// object 1 (`spl_object_id`, `var_dump` handles), so both the handle table
 /// and any queued destructors are dropped. Call once the old `Vm` is gone.
