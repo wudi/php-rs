@@ -757,7 +757,8 @@ fn array_walk_impl(vm: &mut Vm, args: &mut [Zval], recursive: bool) -> Zval {
     let Some(call) = prepare_cb(vm, &arg(args, 1)) else {
         return Zval::Null;
     };
-    walk(vm, &r, &call, &extra, recursive, &mut Vec::new());
+    let mut stack = vec![Rc::as_ptr(&r.0) as usize];
+    walk(vm, &r, &call, &extra, recursive, &mut stack);
     Zval::Bool(true)
 }
 
@@ -849,12 +850,9 @@ fn walk(
     }
     // array.c:1610: `pos` is a hash iterator slot, so a callback that
     // replaces or shrinks the table resumes from the same slot
-    let depth = match &*r.borrow() {
-        Zval::Arr(a) => Some(Rc::as_ptr(a) as usize),
-        Zval::Obj(_) => None,
-        _ => return,
-    };
-    stack.extend(depth);
+    if !matches!(&*r.borrow(), Zval::Arr(_) | Zval::Obj(_)) {
+        return;
+    }
     let mut pos = 0usize;
     // the table the iterator position belongs to; a replaced table gets a
     // fresh iterator positioned at its internal pointer
@@ -872,13 +870,19 @@ fn walk(
             table = Rc::as_ptr(a) as usize;
         }
         if recursive {
-            if let Zval::Arr(a) = er.get() {
-                // the nested table may be one of our ancestors (array.c:1567)
-                if stack.contains(&(Rc::as_ptr(&a) as usize)) {
+            if matches!(&*er.borrow(), Zval::Arr(_)) {
+                // Zend protects the reference chain (array.c:1567), not the
+                // table pointer: by-ref self-references can have a separated
+                // table after copy-on-write. Only ancestors count; siblings
+                // may share the same table and must not look like recursion.
+                let id = Rc::as_ptr(&er.0) as usize;
+                if stack.contains(&id) {
                     vm.throw_error("Error", "Recursion detected");
                     break;
                 }
+                stack.push(id);
                 walk(vm, &er, call, extra, true, stack);
+                stack.pop();
                 if vm.exception.is_some() {
                     break;
                 }
@@ -898,7 +902,6 @@ fn walk(
                 let p = Rc::as_ptr(a) as usize;
                 if p != table {
                     table = p;
-                    stack.push(p);
                     // a fresh table hands the iterator its internal pointer
                     // (zend_hash_iterator_pos_ex, zend_hash.c:626)
                     pos = a.ip();

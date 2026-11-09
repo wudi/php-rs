@@ -15,6 +15,7 @@ pub mod objects;
 pub mod ops;
 pub mod output;
 pub mod paths;
+pub mod script_cache;
 pub mod typecheck;
 
 use std::cell::RefCell;
@@ -1060,7 +1061,9 @@ impl Vm {
 
     /// The constant table entry for `name`, without triggering a lazy
     /// registration (compile-time substitution only sees defined constants).
-    fn find_constant_entry(&self, name: &[u8]) -> Option<&Constant> {
+    /// A pure read: the JIT uses it to learn a constant's static tag without
+    /// emitting the deprecation that `lookup_constant` would.
+    pub fn find_constant_entry(&self, name: &[u8]) -> Option<&Constant> {
         let name = name.strip_prefix(b"\\").unwrap_or(name);
         if let Some(c) = self.constants.get(name) {
             return Some(c);
@@ -1577,6 +1580,7 @@ impl Vm {
                     trait_scope: None,
                     hook: None,
                     statics: Default::default(),
+                    zpp_cache: Default::default(),
                 });
                 let mut f = Frame::new(main.clone(), Some(oa.clone()));
                 f.flags = fflags::MAIN | fflags::NESTED;

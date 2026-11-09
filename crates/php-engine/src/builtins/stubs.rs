@@ -136,73 +136,81 @@ pub fn make_builtin_func(vm: &mut Vm, lcname: &[u8], handler: BuiltinFn) -> Rc<F
             trait_scope: None,
             hook: None,
             statics: Default::default(),
+            zpp_cache: Default::default(),
         });
     }
     if let Some(src) = func_stub(lcname) {
         let mut code = b"<?php ".to_vec();
         code.extend_from_slice(src.as_bytes());
         let debug = std::env::var("PHPRS_DEBUG").is_ok();
-        match php_parser::parse(&code) {
-            Ok(prog) => {
-                let env = crate::vm::StubEnv;
-                let _ = &vm;
-                match crate::compile::compile(&env, &prog, b"", &code, false, true) {
-                    Ok((cf, _)) => {
-                        let f = cf
-                            .functions
-                            .into_iter()
-                            .next()
-                            .or_else(|| cf.main.funcs.first().cloned());
-                        if let Some(f) = f {
-                            let mut f = (*f).clone();
-                            f.body = FuncBody::Builtin(handler);
-                            for p in &mut f.params {
-                                if let Some(t) = &mut p.ty {
-                                    expand_stub_type(t);
-                                }
-                            }
-                            if let Some(t) = &mut f.ret_type {
-                                expand_stub_type(t);
-                            }
-                            // ZEND_SEND_PREFER_REF: Zend does not warn about a
-                            // literal here (`array_multisort`/`extract` parse
-                            // their by-ref args that way, and mysqli's
-                            // bind_param/bind_result use `*`/`+` packing).
-                            if matches!(lcname, b"array_multisort" | b"extract") {
-                                for p in &mut f.params {
-                                    p.prefer_ref = true;
-                                }
-                            }
-                            // a variadic by-reference parameter is always ZPP's
-                            // `*`/`+` packing, which does not warn on a literal
-                            for p in &mut f.params {
-                                if p.variadic && p.by_ref {
-                                    p.prefer_ref = true;
-                                }
-                            }
-                            return Rc::new(f);
-                        }
-                        if debug {
-                            eprintln!(
-                                "stub for {} declared no function",
-                                String::from_utf8_lossy(lcname)
-                            );
-                        }
+        let compiled = crate::vm::script_cache::compile_stub(&code, || {
+            let prog = php_parser::parse(&code)
+                .map_err(|e| {
+                    if debug {
+                        eprintln!(
+                            "stub parse error for {}: {}",
+                            String::from_utf8_lossy(lcname),
+                            e.message
+                        );
                     }
-                    Err(e) if debug => eprintln!(
-                        "stub compile error for {}: {}",
-                        String::from_utf8_lossy(lcname),
-                        e.msg
-                    ),
-                    Err(_) => {}
+                })
+                .ok()?;
+            let env = crate::vm::StubEnv;
+            let _ = &vm;
+            let (cf, _) = crate::compile::compile(&env, &prog, b"", &code, false, true)
+                .map_err(|e| {
+                    if debug {
+                        eprintln!(
+                            "stub compile error for {}: {}",
+                            String::from_utf8_lossy(lcname),
+                            e.msg
+                        );
+                    }
+                })
+                .ok()?;
+            Some(cf)
+        });
+        if let Some(cf) = compiled {
+            let f = cf
+                .functions
+                .first()
+                .or_else(|| cf.main.funcs.first())
+                .cloned();
+            if let Some(f) = f {
+                let mut f = (*f).clone();
+                f.body = FuncBody::Builtin(handler);
+                for p in &mut f.params {
+                    if let Some(t) = &mut p.ty {
+                        expand_stub_type(t);
+                    }
                 }
+                if let Some(t) = &mut f.ret_type {
+                    expand_stub_type(t);
+                }
+                // ZEND_SEND_PREFER_REF: Zend does not warn about a
+                // literal here (`array_multisort`/`extract` parse
+                // their by-ref args that way, and mysqli's
+                // bind_param/bind_result use `*`/`+` packing).
+                if matches!(lcname, b"array_multisort" | b"extract") {
+                    for p in &mut f.params {
+                        p.prefer_ref = true;
+                    }
+                }
+                // a variadic by-reference parameter is always ZPP's
+                // `*`/`+` packing, which does not warn on a literal
+                for p in &mut f.params {
+                    if p.variadic && p.by_ref {
+                        p.prefer_ref = true;
+                    }
+                }
+                return Rc::new(f);
             }
-            Err(e) if debug => eprintln!(
-                "stub parse error for {}: {}",
-                String::from_utf8_lossy(lcname),
-                e.message
-            ),
-            Err(_) => {}
+            if debug {
+                eprintln!(
+                    "stub for {} declared no function",
+                    String::from_utf8_lossy(lcname)
+                );
+            }
         }
     }
     // no stub: accept anything
@@ -224,5 +232,6 @@ pub fn make_builtin_func(vm: &mut Vm, lcname: &[u8], handler: BuiltinFn) -> Rc<F
         trait_scope: None,
         hook: None,
         statics: Default::default(),
+        zpp_cache: Default::default(),
     })
 }

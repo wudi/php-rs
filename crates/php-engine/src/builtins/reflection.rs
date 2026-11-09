@@ -208,6 +208,7 @@ fn empty_closure_invoke(ce: &Rc<ClassEntry>) -> Rc<Func> {
         trait_scope: None,
         hook: None,
         statics: Default::default(),
+        zpp_cache: Default::default(),
     })
 }
 /// `ce->get_method()`, including the closure `__invoke` trampoline.

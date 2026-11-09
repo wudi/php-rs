@@ -337,41 +337,40 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
     let src = stubs::class_stub(lc)?;
     let mut code = b"<?php ".to_vec();
     code.extend_from_slice(src.as_bytes());
-    let prog = match php_parser::parse(&code) {
-        Ok(p) => p,
-        Err(e) => {
-            if std::env::var("PHPRS_DEBUG").is_ok() {
-                eprintln!(
-                    "stub parse error for {}: {} line {}",
-                    String::from_utf8_lossy(lc),
-                    e.message,
-                    e.line
-                );
-            }
-            return None;
-        }
-    };
     let env = crate::vm::StubEnv;
     let _ = &vm;
-    let (cf, _) = match crate::compile::compile(&env, &prog, b"", &code, false, true) {
-        Ok(x) => x,
-        Err(e) => {
-            if std::env::var("PHPRS_DEBUG").is_ok() {
-                eprintln!(
-                    "stub compile error for {}: {} line {}",
-                    String::from_utf8_lossy(lc),
-                    e.msg,
-                    e.line
-                );
-            }
-            return None;
-        }
-    };
+    let cf = crate::vm::script_cache::compile_stub(&code, || {
+        let prog = php_parser::parse(&code)
+            .map_err(|e| {
+                if std::env::var("PHPRS_DEBUG").is_ok() {
+                    eprintln!(
+                        "stub parse error for {}: {} line {}",
+                        String::from_utf8_lossy(lc),
+                        e.message,
+                        e.line
+                    );
+                }
+            })
+            .ok()?;
+        let (cf, _) = crate::compile::compile(&env, &prog, b"", &code, false, true)
+            .map_err(|e| {
+                if std::env::var("PHPRS_DEBUG").is_ok() {
+                    eprintln!(
+                        "stub compile error for {}: {} line {}",
+                        String::from_utf8_lossy(lc),
+                        e.msg,
+                        e.line
+                    );
+                }
+            })
+            .ok()?;
+        Some(cf)
+    })?;
     let decl = cf
         .classes
-        .into_iter()
-        .next()
-        .or_else(|| cf.main.classes.first().cloned())?;
+        .first()
+        .or_else(|| cf.main.classes.first())?
+        .clone();
     let mut d = (*decl).clone();
     d.flags |= cflags::INTERNAL;
     resolve_cvalues(&mut d);

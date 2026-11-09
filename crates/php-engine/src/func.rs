@@ -109,6 +109,53 @@ impl ParamInfo {
 /// the current (internal) frame. Errors are raised through the VM.
 pub type BuiltinFn = fn(&mut Vm, &mut [Zval]) -> Zval;
 
+/// Cached answer to "does this Func have any ZPP path/override special arg?".
+/// `Clone` deliberately discards the answer: a trait/inherited method copy can
+/// get a new name or scope, which some `zpp_arg_override` arms key on, so the
+/// clone must recompute rather than inherit a possibly stale result.
+#[derive(Debug, Default)]
+pub struct ZppCache(std::cell::Cell<Option<bool>>);
+
+impl Clone for ZppCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl ZppCache {
+    /// `prepare_builtin_args` used to run `zpp_path_arg` and `zpp_arg_override`
+    /// (two large name/scope dispatch chains) per argument per call. Both are
+    /// pure function-of-Func lookups, so cache once whether this Func has NO
+    /// special argument and let the hot loop skip both. The highest special
+    /// argno in either helper is 6 (`fputcsv`), so probing 1..=6 decides it:
+    /// `plain == true` means no special exists at ANY argno, including a
+    /// variadic argument past 6. `zpp_arg_override`'s `is_some()` is
+    /// independent of `nargs` (strtr's arg #2 is special in both forms), so a
+    /// single probe per position is exact; the loop re-reads the actual
+    /// TypeDecl at call time for the few non-plain Funcs.
+    #[inline]
+    pub fn plain(&self, f: &Func) -> bool {
+        if let Some(p) = self.0.get() {
+            return p;
+        }
+        // shortcut: if a special is ever added at argno > 6, extend this bound
+        // (the two helpers are the single source of truth for special argnos)
+        const MAX_ZPP_SPECIAL_ARGNO: usize = 6;
+        let nargs = f.params.len();
+        let mut plain = true;
+        for argno in 1..=MAX_ZPP_SPECIAL_ARGNO {
+            if crate::builtins::zpp_path_arg(f, argno)
+                || crate::builtins::zpp_arg_override(f, argno, nargs).is_some()
+            {
+                plain = false;
+                break;
+            }
+        }
+        self.0.set(Some(plain));
+        plain
+    }
+}
+
 pub enum FuncBody {
     User(Rc<OpArray>),
     Builtin(BuiltinFn),
@@ -157,6 +204,8 @@ pub struct Func {
     pub hook: Option<(ZStr, bool)>,
     /// static variable storage (shared by inherited copies, fresh for trait copies)
     pub statics: Rc<std::cell::RefCell<Vec<Zval>>>,
+    /// cached `prepare_builtin_args` shape (see `ZppCache`)
+    pub zpp_cache: ZppCache,
 }
 
 impl Func {

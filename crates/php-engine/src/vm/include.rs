@@ -122,8 +122,28 @@ fn detect_utf_encoding(src: &[u8]) -> &'static mb_tables::Info {
 /// `zend_handle_encoding_declaration` runs per declaration in the grammar
 /// action, so each one reports its own warning before the compile stage runs.
 fn encoding_decls(src: &[u8], precision: i32, short_tags: bool) -> Vec<EncodingDecl> {
-    // the second parse is only worth it when a directive is present at all
-    if !src.windows(7).any(|w| w.eq_ignore_ascii_case(b"declare")) {
+    // Byte scan first: a `declare(strict_types=1)` needs no tokenize at all.
+    // Only when both words occur do we tokenize to reject comments/strings.
+    let has_declare = src.windows(7).any(|w| w.eq_ignore_ascii_case(b"declare"));
+    let has_encoding = src.windows(8).any(|w| w.eq_ignore_ascii_case(b"encoding"));
+    if !has_declare || !has_encoding {
+        return Vec::new();
+    }
+    let toks: Vec<_> = php_lexer::tokenize_with(src, short_tags)
+        .into_iter()
+        .filter(|t| !t.is_trivia())
+        .collect();
+    let real = toks.iter().enumerate().any(|(i, t)| {
+        t.kind == php_lexer::TokenKind::Declare
+            && toks
+                .get(i + 1)
+                .is_some_and(|u| u.kind == php_lexer::TokenKind::Char(b'('))
+            && toks[i + 2..]
+                .iter()
+                .take_while(|u| u.kind != php_lexer::TokenKind::Char(b')'))
+                .any(|u| u.text(src).eq_ignore_ascii_case(b"encoding"))
+    });
+    if !real {
         return Vec::new();
     }
     let Ok(prog) = php_parser::parse_with(src, true) else {
@@ -895,31 +915,66 @@ impl Vm {
             Err(e) => return Err(e),
         };
         let lex_src = mb.as_ref().map_or(src.as_ref(), |(s, _, _)| s.as_slice());
+        let cache = super::script_cache::stamp(filename, short_tags).filter(|_| {
+            !is_eval
+                && mb.is_none()
+                && self.ini_on(b"opcache.enable")
+                && (self.sapi_name != "cli" || self.ini_on(b"opcache.enable_cli"))
+        });
+        let cached = cache.and_then(|s| super::script_cache::get(filename, s));
         // Zend frees each statement's AST as it compiles, so the tree never
         // reaches `memory_limit`; this engine keeps the whole tree until the
         // op array is built, so those bytes are not charged (see `mem::pause`).
         let parse = crate::mem::pause();
-        let prog = match php_parser::parse_with(lex_src, short_tags) {
-            Ok(p) => p,
-            Err(e) => {
-                return Err(CompileFail::Parse(
-                    crate::builtins::parse_error::zend_message(&e, lex_src),
-                    e.line,
-                ));
+        let mut parsed: Option<Rc<php_ast::Program>> = None;
+        if cached.is_none() {
+            match php_parser::parse_with(lex_src, short_tags) {
+                Ok(p) => {
+                    parsed = Some(Rc::new(p));
+                }
+                Err(e) => {
+                    return Err(CompileFail::Parse(
+                        crate::builtins::parse_error::zend_message(&e, lex_src),
+                        e.line,
+                    ));
+                }
             }
-        };
-        let prog = match &mb {
-            Some((_, from, to)) => filter_program(&prog, from, to),
-            None => prog,
-        };
+        }
         drop(parse);
+        let cached_prog = cached.as_ref().map(|e| e.prog.as_ref());
+        let parsed_prog = parsed.as_ref().map(|p| p.as_ref());
+        let prog = cached_prog.or(parsed_prog).unwrap();
+        let filtered = match &mb {
+            Some((_, from, to)) => Some(filter_program(prog, from, to)),
+            None => None,
+        };
+        let prog = filtered.as_ref().unwrap_or(prog);
         let env = super::Env { vm: self };
-        let r = crate::compile::compile(&env, &prog, filename, lex_src, is_eval, short_tags);
+        let r = match &cached {
+            Some(e) => Ok((e.file.clone(), e.warnings.clone())),
+            None => crate::compile::compile(&env, prog, filename, lex_src, is_eval, short_tags)
+                .map(|(cf, warnings)| {
+                    let cf = Rc::new(cf);
+                    if let (Some(s), Some(p)) = (cache, parsed) {
+                        super::script_cache::put(
+                            filename,
+                            s,
+                            super::script_cache::Compiled {
+                                prog: p,
+                                file: cf.clone(),
+                                warnings: warnings.clone(),
+                                src: Rc::from(lex_src),
+                            },
+                        );
+                    }
+                    (cf, warnings)
+                }),
+        };
         // an auto_globals_jit superglobal first named here is created now
         if !self.frames.is_empty() {
             self.create_jit_globals();
         }
-        match r {
+        let (cf, warnings) = match r {
             Err(e) => {
                 if e.parse {
                     return Err(CompileFail::Parse(e.msg, e.line));
@@ -948,36 +1003,35 @@ impl Vm {
                     return Err(CompileFail::Thrown);
                 }
                 self.error_at(E::COMPILE_ERROR, &e.msg, fname, e.line);
-                Err(CompileFail::Fatal)
+                return Err(CompileFail::Fatal);
             }
-            Ok((cf, warnings)) => {
-                let fname = ZStr::from_slice(filename);
-                for (level, msg, line) in warnings {
-                    self.error_at(level, &msg, fname.clone(), line);
-                    if self.bailout {
-                        return Err(CompileFail::Fatal);
-                    }
-                }
-                for f in cf.functions {
-                    self.declare_function(f);
-                    if self.bailout {
-                        return Err(CompileFail::Fatal);
-                    }
-                }
-                for c in cf.classes {
-                    self.declare_class(&c, true);
-                    if self.bailout || self.exception.is_some() {
-                        return Err(CompileFail::Fatal);
-                    }
-                }
-                if let Some(off) = cf.main.halt_offset {
-                    let delta = src.len() as isize - raw_len as isize;
-                    let off = (off as isize - delta) as usize;
-                    self.halt_offsets.insert(fname, off);
-                }
-                Ok(cf.main)
+            Ok(v) => v,
+        };
+        let fname = ZStr::from_slice(filename);
+        for (level, msg, line) in warnings {
+            self.error_at(level, &msg, fname.clone(), line);
+            if self.bailout {
+                return Err(CompileFail::Fatal);
             }
         }
+        for f in &cf.functions {
+            self.declare_function(f.clone());
+            if self.bailout {
+                return Err(CompileFail::Fatal);
+            }
+        }
+        for c in &cf.classes {
+            self.declare_class(c, true);
+            if self.bailout || self.exception.is_some() {
+                return Err(CompileFail::Fatal);
+            }
+        }
+        if let Some(off) = cf.main.halt_offset {
+            let delta = src.len() as isize - raw_len as isize;
+            let off = (off as isize - delta) as usize;
+            self.halt_offsets.insert(fname, off);
+        }
+        Ok(cf.main.clone())
     }
 
     /// `php_resolve_path`: include_path entries are probed with
@@ -1087,13 +1141,13 @@ impl Vm {
         let v = self.rd(fi, op.op1);
         let Some(arg) = self.to_zstr(&v) else { return };
         let kind = op.ext;
-        let (src, fname, is_eval) = if kind == 5 {
+        let (src, fname, is_eval): (std::rc::Rc<[u8]>, ZStr, bool) = if kind == 5 {
             let (file, _) = self.current_location();
             let line = self.frames[fi].line();
             let name = format!("{}({}) : eval()'d code", file.to_string_lossy(), line);
             let mut s = b"<?php ".to_vec();
             s.extend_from_slice(&arg);
-            (s, ZStr::from(name), true)
+            (Rc::from(s), ZStr::from(name), true)
         } else {
             let fname_str = match kind {
                 1 => "include",
@@ -1184,17 +1238,35 @@ impl Vm {
                 self.set(fi, op.result, Zval::Bool(true));
                 return;
             }
-            let src = match if is_url {
+            // A cached script keeps its source, so a plain include need not
+            // read the file again. The stream id is still spent, as Zend's
+            // open-and-drop would spend it.
+            let short_tags = self.ini.get(b"short_open_tag".as_slice()).is_none_or(|v| {
+                !matches!(v.as_bytes(), b"" | b"0") && !v.as_bytes().eq_ignore_ascii_case(b"off")
+            });
+            let cached_src = if is_url {
+                None
+            } else {
+                super::script_cache::source(canon.as_os_str().as_bytes(), short_tags)
+            };
+            let src = match if cached_src.is_some() {
+                crate::resource::burn_resource_id(self);
+                cached_src
+            } else if is_url {
                 // through the wrapper: phar:// hands back the entry. The
                 // include flags reach the wrapper, so a URL user wrapper
                 // needs allow_url_include (streams.c:2161)
                 crate::builtins::streams::open_for_read_include(self, path_bytes, fname_str)
+                    .map(Rc::from)
             } else {
-                std::fs::read(&path).ok().inspect(|_| {
-                    // zend_stream_open registers a stream the include then
-                    // drops: its id stays spent (zend_list.c:36)
-                    crate::resource::burn_resource_id(self);
-                })
+                std::fs::read(&path)
+                    .ok()
+                    .inspect(|_| {
+                        // zend_stream_open registers a stream the include then
+                        // drops: its id stays spent (zend_list.c:36)
+                        crate::resource::burn_resource_id(self);
+                    })
+                    .map(Rc::from)
             } {
                 Some(s) => s,
                 None => {
@@ -1276,6 +1348,7 @@ impl Vm {
             trait_scope: None,
             hook: None,
             statics: Default::default(),
+            zpp_cache: Default::default(),
         });
         let mut f = self.new_frame(main, Some(oa.clone()));
         f.scope = self.frames[fi].scope.clone();
@@ -1401,6 +1474,7 @@ impl Vm {
             trait_scope: None,
             hook: None,
             statics: Default::default(),
+            zpp_cache: Default::default(),
         });
         let mut f = self.new_frame(main, Some(oa));
         f.flags = fflags::MAIN | fflags::NESTED | fflags::SHELL;
@@ -1447,6 +1521,7 @@ impl Vm {
             trait_scope: None,
             hook: None,
             statics: Default::default(),
+            zpp_cache: Default::default(),
         });
         let mut f = self.new_frame(main, Some(oa.clone()));
         f.flags = fflags::NESTED | fflags::EVAL | fflags::ATTACHED;

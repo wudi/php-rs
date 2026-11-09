@@ -1389,6 +1389,7 @@ impl<'e> Compiler<'e> {
                 trait_scope: None,
                 hook: None,
                 statics: Default::default(),
+                zpp_cache: Default::default(),
             })
         })();
         let ctx = self.fns.pop().unwrap();

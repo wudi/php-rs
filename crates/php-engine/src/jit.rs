@@ -65,6 +65,8 @@ pub(crate) const ST_NULL: u32 = 2;
 pub(crate) const ST_BOOL: u32 = 3;
 pub(crate) const ST_FLOAT: u32 = 4;
 pub(crate) const ST_STR: u32 = 5;
+/// a `*const Rc<ZArray>` in `out`, cloned before the arena is dropped
+pub(crate) const ST_ARR: u32 = 6;
 
 /// A call site whose result the body discards accepts any return tag.
 const RET_ANY: u16 = u16::MAX;
@@ -177,7 +179,8 @@ fn null_ok(inst: &Inst) -> bool {
         | Inst::Echo { .. }
         | Inst::RopeInit { .. }
         | Inst::RopeAdd { .. }
-        | Inst::CallRt { .. }
+        | Inst::IssetEmpty { .. }
+        | Inst::IssetDim { .. }
         | Inst::Send { .. } => true,
         // arithmetic, concat and `<=>` use null as 0 / the empty string;
         // every other binary op and every unary op deopts to the interpreter
@@ -256,9 +259,6 @@ type JitFn = unsafe extern "C" fn(
 /// a runaway arena deoptimises and the interpreter replays the call, keeping
 /// the program's memory use - and PHP's memory-limit behaviour - the same.
 const ARENA_BUDGET: usize = 8 << 20;
-
-/// The largest string one runtime helper allocates; past it the call deopts.
-const MAX_ALLOC: usize = 64 << 20;
 
 /// The interpreter's post-opcode safepoint, polled from compiled loop back
 /// edges every [`crate::timer::POLL_INTERVAL`] iterations. A queued signal or
@@ -474,96 +474,126 @@ unsafe extern "C" fn rt_arr_next(
     }
 }
 
-/// `strlen()`, on a string the subset already holds.
-unsafe extern "C" fn rt_strlen(p: *const ZStr) -> i64 {
-    unsafe { &*p }.len() as i64
-}
-
-/// `count()`, on a live array.
-unsafe extern "C" fn rt_count(p: *const Rc<ZArray>) -> i64 {
-    unsafe { &*p }.len() as i64
-}
-
-/// `array_sum()` of an int array. `0` writes the sum; an element that is not
-/// an int, or a sum that overflows into PHP's float result, returns `1`.
-unsafe extern "C" fn rt_array_sum(p: *const Rc<ZArray>, out: *mut i64) -> i32 {
-    let mut s = 0i64;
-    for v in unsafe { &*p }.values() {
-        let Zval::Long(x) = v else { return 1 };
-        match s.checked_add(*x) {
-            Some(t) => s = t,
-            None => return 1,
-        }
-    }
-    unsafe { *out = s };
-    0
-}
-
-/// `str_repeat()`. A negative count, an overflowing result or one past the
-/// arena's budget returns null and deoptimises: the interpreter raises the
-/// ValueError or PHP's memory error instead.
-unsafe extern "C" fn rt_str_repeat(arena: *mut Arena, p: *const ZStr, n: i64) -> *const ZStr {
-    let s = unsafe { &*p };
-    if n < 0 {
-        return std::ptr::null();
-    }
-    let Some(total) = s.len().checked_mul(n as usize) else {
-        return std::ptr::null();
-    };
-    // shortcut: one allocation larger than this runs interpreted, which is
-    // where PHP's own memory limit would fail anyway
-    if total > MAX_ALLOC {
-        return std::ptr::null();
-    }
-    let mut v = Vec::with_capacity(total);
-    for _ in 0..n {
-        v.extend_from_slice(s);
-    }
-    let s = if s.is_valid_utf8() {
-        ZStr::new_valid_utf8(v)
-    } else {
-        ZStr::new(v)
-    };
-    unsafe { &mut *arena }.alloc(s)
-}
-
-/// `strtolower()` / `strtoupper()`: ASCII case mapping, as PHP 8 does.
-unsafe extern "C" fn rt_str_case(arena: *mut Arena, p: *const ZStr, upper: i32) -> *const ZStr {
-    let s = unsafe { &*p };
-    let mut v = s.as_bytes().to_vec();
-    if upper != 0 {
-        v.make_ascii_uppercase();
-    } else {
-        v.make_ascii_lowercase();
-    }
-    let s = if s.is_valid_utf8() {
-        ZStr::new_valid_utf8(v)
-    } else {
-        ZStr::new(v)
-    };
-    unsafe { &mut *arena }.alloc(s)
-}
-
-/// `intdiv()`. A zero divisor and the one overflowing quotient (which PHP
-/// raises for) return `1` and deoptimise.
-unsafe extern "C" fn rt_intdiv(a: i64, b: i64, out: *mut i64) -> i32 {
-    if b == 0 || (a == i64::MIN && b == -1) {
+/// `FETCH_CONSTANT`: read the VM's *current* value of a scalar constant. A
+/// compiled variant outlives one request, so the value cannot be baked into the
+/// code; `0` writes the word to `out`, `1` deopts when the constant is gone or
+/// its type changed (the interpreter then replays the lookup with the exact
+/// warning/error for that state). Strings live in the arena so their pointer
+/// stays valid for the whole compiled call.
+unsafe extern "C" fn rt_fetch_const(
+    vm: *const crate::vm::Vm,
+    arena: *mut Arena,
+    name: *const ZStr,
+    tag: i32,
+    out: *mut i64,
+) -> i32 {
+    let vm = unsafe { &*vm };
+    let name = unsafe { &*name };
+    let Some(c) = vm.find_constant_entry(name.as_bytes()) else {
         return 1;
-    }
-    unsafe { *out = a / b };
+    };
+    let word = match (&c.value, tag as u16) {
+        (Zval::Long(x), M_INT) => *x,
+        (Zval::Bool(b), M_BOOL) => *b as i64,
+        (Zval::Double(f), M_FLOAT) => f.to_bits() as i64,
+        (Zval::Str(s), M_STR) => {
+            // an independent copy: the arena owns it for the call's lifetime
+            let arena = unsafe { &mut *arena };
+            arena.alloc(s.clone()) as i64
+        }
+        (Zval::Null, M_NULL) => 0,
+        _ => return 1,
+    };
+    unsafe { *out = word };
     0
 }
 
-/// `round($x)` with no precision: PHP's own implementation, so the half-way
-/// cases round the way PHP's epsilon-corrected arithmetic does.
-unsafe extern "C" fn rt_round(f: f64) -> f64 {
-    crate::builtins::math::php_round(f, 0, 1)
+/// `global $name` bound into a compiled CV. The JIT slot holds a copy of the
+/// value, not the `ZRef` alias the interpreter creates, so this is only sound
+/// for a body that neither writes that CV nor calls anything that could change
+/// the global; `build()` enforces both. Like `rt_fetch_const`, the value is
+/// re-read from the VM's current globals on every call (variants persist
+/// across requests) and a tag mismatch deopts so the interpreter replays with
+/// the exact current state.
+unsafe extern "C" fn rt_bind_global(
+    vm: *const crate::vm::Vm,
+    arena: *mut Arena,
+    name: *const ZStr,
+    tag: i32,
+    out: *mut i64,
+) -> i32 {
+    let vm = unsafe { &*vm };
+    let name = unsafe { &*name };
+    let Some(v) = vm.var_get(0, name.as_bytes()) else {
+        return 1;
+    };
+    let v = v.deref();
+    let word = match (&v, tag as u16) {
+        (Zval::Long(x), M_INT) => *x,
+        (Zval::Bool(b), M_BOOL) => *b as i64,
+        (Zval::Double(f), M_FLOAT) => f.to_bits() as i64,
+        (Zval::Str(s), M_STR) => {
+            let arena = unsafe { &mut *arena };
+            arena.alloc(s.clone()) as i64
+        }
+        (Zval::Null, M_NULL) => 0,
+        (Zval::Arr(a), t) if t == M_ARR || t == M_ARR_STR || t == M_ARR_ANY => {
+            // the compiled body assumes this element kind (DimGet reads it as
+            // an int or a string word), so a later request whose global holds
+            // a different shape must deopt too, not just a different tag
+            let now = if a.is_empty() {
+                M_ARR_ANY
+            } else if a.values().all(|x| matches!(x, Zval::Long(_))) {
+                M_ARR
+            } else if a.values().all(|x| matches!(x, Zval::Str(_))) {
+                M_ARR_STR
+            } else {
+                return 1;
+            };
+            if now != t {
+                return 1;
+            }
+            let arena = unsafe { &mut *arena };
+            arena.alloc_arr(a.clone()) as i64
+        }
+        _ => return 1,
+    };
+    unsafe { *out = word };
+    0
 }
 
-/// `fmod($a, $b)`; a zero divisor is routed back to the interpreter for its
-/// warning.
-unsafe extern "C" fn rt_fmod(a: f64, b: f64) -> f64 {
-    a % b
+/// `isset($arr[$k])` / `empty($arr[$k])` for an int/string key. A missing key
+/// is a normal result (false / true), not a deopt: unlike a plain read there
+/// is no warning to replay. Returns the boolean in `out`, `0` on success;
+/// `1` deopts on a key the JIT cannot represent.
+unsafe extern "C" fn rt_isset_dim(
+    p: *const Rc<ZArray>,
+    key: i64,
+    ktag: i32,
+    empty: i32,
+    out: *mut i64,
+) -> i32 {
+    let a = unsafe { &*p };
+    let k = match ktag as u16 {
+        M_STR => Key::from_zstr(unsafe { &*(key as *const ZStr) }),
+        // bool's word is already 0/1; null/float/resource keys carry
+        // deprecations or warnings, so they deopt to the interpreter
+        M_INT | M_BOOL => Key::Int(key),
+        _ => return 1,
+    };
+    let yes = match a.get(&k) {
+        None => empty != 0,
+        Some(v) => {
+            let v = v.deref();
+            if empty != 0 {
+                !crate::vm::ops::truthy(&v)
+            } else {
+                !v.is_null()
+            }
+        }
+    };
+    unsafe { *out = yes as i64 };
+    0
 }
 
 /// `(int) $f` for a float inside the int range, where the conversion is the
@@ -662,53 +692,6 @@ unsafe extern "C" fn rt_argv(arena: *mut Arena, i: i64, out: *mut i64) -> i32 {
         }
         _ => 1,
     }
-}
-
-/// One slot word as the `Zval` its tag names.
-unsafe fn arg_zval(v: i64, tag: i32) -> Option<Zval> {
-    match tag as u16 {
-        M_INT => Some(Zval::Long(v)),
-        M_BOOL => Some(Zval::Bool(v != 0)),
-        M_STR => Some(Zval::Str(unsafe { (*(v as *const ZStr)).clone() })),
-        M_NULL => Some(Zval::Null),
-        _ => None,
-    }
-}
-
-/// `printf`: the reference formatter, its text going to the arena's buffered
-/// output. `build` only admits `%d`/`%s` with matching arguments, so no
-/// conversion can warn; `1` means the format took the interpreter's path.
-unsafe extern "C" fn rt_printf(
-    vm: *mut crate::vm::Vm,
-    arena: *mut Arena,
-    fmt: *const ZStr,
-    n: i32,
-    w0: i64,
-    t0: i32,
-    w1: i64,
-    t1: i32,
-    w2: i64,
-    t2: i32,
-) -> i64 {
-    let mut args = Vec::with_capacity(n as usize);
-    for (w, t) in [(w0, t0), (w1, t1), (w2, t2)]
-        .into_iter()
-        .take(n.max(0) as usize)
-    {
-        let Some(v) = (unsafe { arg_zval(w, t) }) else {
-            return -1;
-        };
-        args.push(v);
-    }
-    let vm = unsafe { &mut *vm };
-    let Some(s) = crate::builtins::string::php_sprintf(vm, unsafe { &*fmt }.as_bytes(), &args, 1)
-    else {
-        return -1;
-    };
-    let arena = unsafe { &mut *arena };
-    arena.bytes += s.len();
-    arena.out.extend_from_slice(&s);
-    s.len() as i64
 }
 
 /// `ROPE_INIT`: the operand's text, for the rope the following `ROPE_ADD`s
@@ -815,19 +798,13 @@ struct Rt {
     arr_get: cranelift::codegen::ir::FuncRef,
     str_get: cranelift::codegen::ir::FuncRef,
     arr_next: cranelift::codegen::ir::FuncRef,
-    strlen: cranelift::codegen::ir::FuncRef,
-    count: cranelift::codegen::ir::FuncRef,
-    array_sum: cranelift::codegen::ir::FuncRef,
-    str_repeat: cranelift::codegen::ir::FuncRef,
-    str_case: cranelift::codegen::ir::FuncRef,
-    intdiv: cranelift::codegen::ir::FuncRef,
+    fetch_const: cranelift::codegen::ir::FuncRef,
+    bind_global: cranelift::codegen::ir::FuncRef,
+    isset_dim: cranelift::codegen::ir::FuncRef,
     dtoi: cranelift::codegen::ir::FuncRef,
-    round: cranelift::codegen::ir::FuncRef,
-    fmod: cranelift::codegen::ir::FuncRef,
     obj_new: cranelift::codegen::ir::FuncRef,
     argc: cranelift::codegen::ir::FuncRef,
     argv: cranelift::codegen::ir::FuncRef,
-    printf: cranelift::codegen::ir::FuncRef,
     vm: Value,
     arena: Value,
 }
@@ -862,6 +839,10 @@ pub(crate) fn sig_of(tags: &[u16]) -> u64 {
             M_FLOAT => 2,
             M_STR => 3,
             M_OBJ => 4,
+            M_NULL => 5,
+            M_ARR => 6,
+            M_ARR_STR => 7,
+            M_ARR_ANY => 8,
             _ => 0,
         };
         s |= code << (4 * i);
@@ -871,8 +852,11 @@ pub(crate) fn sig_of(tags: &[u16]) -> u64 {
 
 /// The parameter signature of a call, when every argument is a scalar the
 /// compiled body can hold in a slot. Arrays and objects are heap references
-/// whose operations are not lowered, and null has no slot tag.
+/// whose operations are not lowered; null has its own static tag (`M_NULL`).
 pub(crate) fn sig_for(args: &[Zval]) -> Option<u64> {
+    if args.len() > MAX_ARGS {
+        return None;
+    }
     let mut tags = [M_INT; MAX_ARGS];
     for (t, a) in tags.iter_mut().zip(args) {
         *t = match a {
@@ -880,10 +864,60 @@ pub(crate) fn sig_for(args: &[Zval]) -> Option<u64> {
             Zval::Bool(_) => M_BOOL,
             Zval::Double(_) => M_FLOAT,
             Zval::Str(_) => M_STR,
+            Zval::Null => M_NULL,
+            // the compiled subset can hold an array whose elements are all
+            // longs or all strings; any other shape would read a word with
+            // the wrong tag, so it stays in the interpreter
+            // the compiled subset can hold an array whose elements are all
+            // longs or all strings; any other shape would read a word with
+            // the wrong tag, so it stays in the interpreter
+            Zval::Arr(a) => {
+                if a.is_empty() {
+                    M_ARR_ANY
+                } else if a.values().all(|v| matches!(v, Zval::Long(_))) {
+                    M_ARR
+                } else if a.values().all(|v| matches!(v, Zval::Str(_))) {
+                    M_ARR_STR
+                } else {
+                    return None;
+                }
+            }
             _ => return None,
         };
     }
     Some(sig_of(&tags[..args.len()]))
+}
+
+/// The argument list a compiled call needs: one word per declared parameter.
+/// An exact-arity call borrows its args unchanged; a call that omitted trailing
+/// optional parameters gets their literal defaults appended. Only scalar
+/// literal defaults are supported; a default needing runtime evaluation (a
+/// constant lookup, a class constant, an array expression) or a non-scalar
+/// value declines, so `RecvInit` evaluates it in the interpreter instead.
+pub(crate) fn full_args<'a>(func: &Func, args: &'a [Zval]) -> Option<std::borrow::Cow<'a, [Zval]>> {
+    use std::borrow::Cow;
+    if args.len() == func.params.len() {
+        return Some(Cow::Borrowed(args));
+    }
+    if args.len() < func.required as usize || args.len() > func.params.len() {
+        return None;
+    }
+    let mut full = Vec::with_capacity(func.params.len());
+    full.extend_from_slice(args);
+    for p in &func.params[args.len()..] {
+        match &p.default {
+            Some(crate::constexpr::CExpr::Lit(v))
+                if matches!(
+                    v,
+                    Zval::Long(_) | Zval::Bool(_) | Zval::Double(_) | Zval::Str(_) | Zval::Null
+                ) =>
+            {
+                full.push(v.clone());
+            }
+            _ => return None,
+        }
+    }
+    Some(Cow::Owned(full))
 }
 
 /// Whether a value with this static tag already satisfies a declared type, so
@@ -900,13 +934,14 @@ fn type_takes(ty: &crate::types::TypeDecl, tag: u16) -> bool {
         M_FLOAT => ty.mask & mask::DOUBLE != 0,
         M_STR => ty.mask & mask::STRING != 0,
         M_NULL => ty.allows_null(),
+        M_ARR | M_ARR_STR | M_ARR_ANY => ty.mask & mask::ARRAY != 0,
         _ => false,
     }
 }
 
 /// Whether every declared parameter type takes the signature's tags as they
-/// are; a coercion or a widening would make the compiled body see another
-/// value than the interpreter frame would.
+/// are (no coercion or widening that would make the compiled body see another
+/// value than the interpreter frame would).
 pub(crate) fn sig_ok(func: &Func, sig: u64) -> bool {
     let tags = tags_of(sig);
     func.params
@@ -931,7 +966,11 @@ pub(crate) fn arg_word(arena: &mut Arena, v: &Zval) -> i64 {
             };
             arena.alloc(s) as i64
         }
-        // sig_for rejects everything else before this is reached
+        // an array parameter keeps the caller's `Rc`: a write in the compiled
+        // body separates it, as PHP's copy-on-write does
+        Zval::Arr(a) => arena.alloc_arr(a.clone()) as i64,
+        // null's word is 0; sig_for rejects every other tag before this point
+        Zval::Null => 0,
         _ => 0,
     }
 }
@@ -943,6 +982,10 @@ fn tags_of(sig: u64) -> Vec<u16> {
             2 => M_FLOAT,
             3 => M_STR,
             4 => M_OBJ,
+            5 => M_NULL,
+            6 => M_ARR,
+            7 => M_ARR_STR,
+            8 => M_ARR_ANY,
             _ => M_INT,
         })
         .collect()
@@ -1052,13 +1095,53 @@ impl OpArray {
     }
 }
 
+/// Prepended to a compiled literal `Foo::bar()` call's internal callee name
+/// (compiled code has no calling scope, `$this`, LSB scope or `__callStatic`
+/// fallback). Every name reaching `lookup_callable` is a source identifier or
+/// `class::method`, so a leading control byte is unambiguous: only this arm
+/// constructs it. It lets `lookup_callable` confirm Zend would resolve the
+/// call directly to a plain public static method instead of through
+/// visibility/magic dispatch.
+const STATIC_CALL_MARK: u8 = 1;
+
 /// The function or method a call site names. A method site's name is
 /// "class::method" (both lowercased): the whole program has one class, so the
 /// method is the one that class declares.
 fn lookup_callable(vm: &mut crate::vm::Vm, name: &[u8]) -> Option<Rc<Func>> {
+    let (static_call, name) = match name.split_first() {
+        Some((&STATIC_CALL_MARK, rest)) => (true, rest),
+        _ => (false, name),
+    };
     if let Some(i) = name.windows(2).position(|w| w == b"::") {
         let ce = vm.find_class_noload(&name[..i])?;
-        return ce.find_method(&name[i + 2..]).cloned();
+        let f = ce.find_method(&name[i + 2..]).cloned()?;
+        if static_call {
+            use crate::func::acc;
+            // `zend_std_get_static_method` routes an inaccessible, non-static,
+            // abstract or missing method through a visibility check, `$this`
+            // forwarding, `__callStatic` or an error, and call-time attribute
+            // diagnostics are emitted in the frame setup a compiled call
+            // skips. Only a plain public static user method resolves to the
+            // same Func without any of that context; everything else leaves
+            // the site unresolved so the call deopts to the interpreter.
+            let ok = !ce.is_trait()
+                && !ce.is_interface()
+                && !ce.is_enum()
+                && !ce
+                    .attrs
+                    .iter()
+                    .any(|a| a.name.eq_ignore_ascii_case(b"Deprecated"))
+                && f.is_static()
+                && !f.is_abstract()
+                && f.visibility() == acc::PUBLIC
+                && f.flags & (acc::DEPRECATED | acc::NODISCARD) == 0
+                && !f.name.as_bytes().eq_ignore_ascii_case(b"__construct")
+                && f.op_array().is_some();
+            if !ok {
+                return None;
+            }
+        }
+        return Some(f);
     }
     vm.find_function(name)
 }
@@ -1102,8 +1185,9 @@ fn resolve_callee(
 }
 
 /// Run a compiled function. `args` holds one already-validated `Long` per
-/// parameter and `out` receives the result when the status is `ST_INT`,
-/// `ST_BOOL` or `ST_NULL`.
+/// parameter and `out` receives the result when the status is a value status
+/// (`ST_INT`, `ST_BOOL`, `ST_NULL`, `ST_FLOAT`, `ST_STR`, `ST_ARR`); the
+/// pointer statuses must be cloned before the arena is dropped.
 #[inline]
 pub(crate) unsafe fn invoke(
     entry: usize,
@@ -1130,112 +1214,6 @@ impl Src {
         match self {
             Src::Slot(k) => Some(k),
             Src::Const(..) => None,
-        }
-    }
-}
-
-/// The builtins with a native lowering. `INIT_FCALL_BY_NAME` only carries a
-/// global, unqualified name, so a match is the builtin: a user function of that
-/// name is a redeclaration error, and a namespaced call compiles to
-/// `INIT_NS_FCALL_BY_NAME` instead.
-///
-/// shortcut: only core functions every PHP build has are listed, so the call
-/// cannot be undefined; a `disable_functions` entry would still be ignored,
-/// which needs a check against the VM's function table to upgrade.
-#[derive(Clone, Copy)]
-enum Builtin {
-    Strlen,
-    Count,
-    ArraySum,
-    Abs,
-    Intval,
-    IsInt,
-    IsString,
-    IsArray,
-    IsFloat,
-    IsBool,
-    Min,
-    Max,
-    Sqrt,
-    Floor,
-    Ceil,
-    Round,
-    Fmod,
-    StrRepeat,
-    StrLower,
-    StrUpper,
-    IntDiv,
-    /// Whole-program mode only: the format string is a literal this lowering
-    /// checks, and the text joins the arena's buffered output.
-    Printf,
-}
-
-/// The most arguments one lowered builtin call can carry (`printf`'s format
-/// plus three conversions).
-const MAX_RT_ARGS: usize = 4;
-
-fn builtin_id(name: &[u8]) -> Option<Builtin> {
-    if name.contains(&b'\\') {
-        return None;
-    }
-    Some(match name.to_ascii_lowercase().as_slice() {
-        b"strlen" => Builtin::Strlen,
-        b"count" | b"sizeof" => Builtin::Count,
-        b"array_sum" => Builtin::ArraySum,
-        b"abs" => Builtin::Abs,
-        b"intval" => Builtin::Intval,
-        b"is_int" | b"is_integer" | b"is_long" => Builtin::IsInt,
-        b"is_string" => Builtin::IsString,
-        b"is_array" => Builtin::IsArray,
-        b"is_float" | b"is_double" => Builtin::IsFloat,
-        b"is_bool" => Builtin::IsBool,
-        b"min" => Builtin::Min,
-        b"max" => Builtin::Max,
-        b"sqrt" => Builtin::Sqrt,
-        b"floor" => Builtin::Floor,
-        b"ceil" => Builtin::Ceil,
-        b"round" => Builtin::Round,
-        b"fmod" => Builtin::Fmod,
-        b"str_repeat" => Builtin::StrRepeat,
-        b"strtolower" => Builtin::StrLower,
-        b"strtoupper" => Builtin::StrUpper,
-        b"intdiv" => Builtin::IntDiv,
-        b"printf" => Builtin::Printf,
-        _ => return None,
-    })
-}
-
-impl Builtin {
-    fn arity(self) -> usize {
-        match self {
-            Builtin::Printf => MAX_RT_ARGS,
-            Builtin::Min | Builtin::Max | Builtin::StrRepeat | Builtin::IntDiv | Builtin::Fmod => 2,
-            _ => 1,
-        }
-    }
-    fn tag(self) -> u16 {
-        match self {
-            Builtin::IsInt
-            | Builtin::IsString
-            | Builtin::IsArray
-            | Builtin::IsFloat
-            | Builtin::IsBool => M_BOOL,
-            Builtin::Sqrt | Builtin::Floor | Builtin::Ceil | Builtin::Round | Builtin::Fmod => {
-                M_FLOAT
-            }
-            Builtin::StrRepeat | Builtin::StrLower | Builtin::StrUpper => M_STR,
-            _ => M_INT,
-        }
-    }
-    /// `is_*` answers from the operand's static tag alone.
-    fn is_of(self, tag: u16) -> bool {
-        match self {
-            Builtin::IsInt => tag == M_INT,
-            Builtin::IsString => tag == M_STR,
-            Builtin::IsArray => tag == M_ARR,
-            Builtin::IsFloat => tag == M_FLOAT,
-            Builtin::IsBool => tag == M_BOOL,
-            _ => false,
         }
     }
 }
@@ -1349,6 +1327,39 @@ enum Inst {
         key: Src,
         dst: u32,
     },
+    /// `ISSET_ISEMPTY_CV`: `ext & 1` asks `empty()`, otherwise `isset()`.
+    /// Codegen folds the answer from the slot's static tag.
+    IssetEmpty {
+        empty: bool,
+        a: Src,
+        dst: Option<u32>,
+    },
+    /// `FETCH_CONSTANT`: a runtime constant whose compile-time value is a
+    /// scalar. The compiled variant persists across requests, so the value is
+    /// not baked into the code: a runtime helper reads the VM's current table
+    /// and deopts if the tag no longer matches this snapshot. Deprecated,
+    /// undefined and array constants stay in the interpreter for exact
+    /// diagnostics.
+    FetchConst {
+        name: i64,
+        tag: u16,
+        dst: u32,
+    },
+    /// `BIND_GLOBAL` for a read-only global (see `build`'s gate). The runtime
+    /// helper re-reads the VM's current global table on every call and deopts
+    /// on a tag mismatch, so a variant works across FPM requests.
+    BindGlobal {
+        name: i64,
+        tag: u16,
+        dst: u32,
+    },
+    /// `ISSET_ISEMPTY_DIM_OBJ` on an array: `isset($arr[$k])` / `empty(...)`.
+    IssetDim {
+        empty: bool,
+        arr: u32,
+        key: Src,
+        dst: Option<u32>,
+    },
     /// `ECHO`: the value's text joins the invocation's buffered output
     Echo {
         src: Src,
@@ -1396,13 +1407,6 @@ enum Inst {
         /// index into the callee table; `None` is a self-call
         callee: Option<u32>,
         buf: u32,
-    },
-    /// A builtin lowered to native code: its arguments and result tag are
-    /// static, so no table entry or type check is needed.
-    CallRt {
-        which: Builtin,
-        args: [Option<Src>; MAX_RT_ARGS],
-        dst: Option<u32>,
     },
     /// `NEW` of the program's node class: a zeroed run of `nprops` words in
     /// the arena. No constructor, no handle, no destructor.
@@ -1457,6 +1461,98 @@ fn lit_long(oa: &OpArray, i: u32) -> Option<i64> {
         Some(Zval::Long(v)) => Some(*v),
         _ => None,
     }
+}
+
+/// A `FETCH_CONSTANT` op whose runtime value is a plain scalar constant. The
+/// compiler already folds the constants it can, so the ones left here are
+/// `define()`d at runtime (WordPress defines most of its constants this way).
+/// Their value may change between requests while a JIT variant stays cached, so
+/// only the name and the static tag are baked in: a runtime helper re-reads the
+/// table on every call and deopts if the value no longer has that tag.
+/// Deprecated, undefined and non-scalar constants are left to the interpreter
+/// so their warnings, errors and array semantics stay exact.
+fn const_fetch(
+    oa: &OpArray,
+    op: &crate::opcode::Op,
+    vm: Option<&crate::vm::Vm>,
+) -> Option<(i64, u16)> {
+    let vm = vm?;
+    // a namespaced fallback (`Foo::BAR` resolving in the current namespace)
+    // needs the full lookup, including its undefined-constant error text
+    if op.op2 != Operand::Unused {
+        return None;
+    }
+    let Operand::Const(c) = op.op1 else {
+        return None;
+    };
+    let Some(Zval::Str(name)) = oa.literals.get(c as usize) else {
+        return None;
+    };
+    let bytes = name.as_bytes();
+    if crate::builtins::stubs::deprecated_const(bytes).is_some() {
+        return None;
+    }
+    let entry = vm.find_constant_entry(bytes)?;
+    if entry
+        .attrs
+        .iter()
+        .any(|a| a.name.eq_ignore_ascii_case(b"Deprecated"))
+    {
+        return None;
+    }
+    let tag = match &entry.value {
+        Zval::Long(_) => M_INT,
+        Zval::Bool(_) => M_BOOL,
+        Zval::Double(_) => M_FLOAT,
+        Zval::Str(_) => M_STR,
+        Zval::Null => M_NULL,
+        _ => return None,
+    };
+    // The name must outlive the op array (which eval/re-include can drop while
+    // the code lives as long as the process), so leak a private copy.
+    let p = Box::into_raw(Box::new(name.clone())) as i64;
+    Some((p, tag))
+}
+
+/// A `BIND_GLOBAL` op whose current value is a scalar or a homogeneous array.
+/// Like `const_fetch`, only the name and static tag are baked in: the runtime
+/// helper re-reads the VM's globals on every call (a JIT variant outlives one
+/// request) and deopts on a tag change, so diagnostics stay exact.
+fn global_fetch(
+    oa: &OpArray,
+    op: &crate::opcode::Op,
+    vm: Option<&crate::vm::Vm>,
+) -> Option<(i64, u16)> {
+    let vm = vm?;
+    let Operand::Const(c) = op.op2 else {
+        return None;
+    };
+    let Some(Zval::Str(name)) = oa.literals.get(c as usize) else {
+        return None;
+    };
+    let v = vm.var_get(0, name.as_bytes())?.deref();
+    let tag = match &v {
+        Zval::Long(_) => M_INT,
+        Zval::Bool(_) => M_BOOL,
+        Zval::Double(_) => M_FLOAT,
+        Zval::Str(_) => M_STR,
+        Zval::Null => M_NULL,
+        Zval::Arr(a) => {
+            if a.is_empty() {
+                M_ARR_ANY
+            } else if a.values().all(|x| matches!(x, Zval::Long(_))) {
+                M_ARR
+            } else if a.values().all(|x| matches!(x, Zval::Str(_))) {
+                M_ARR_STR
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    // see const_fetch: the leaked name outlives the op array
+    let p = Box::into_raw(Box::new(name.clone())) as i64;
+    Some((p, tag))
 }
 
 fn slot(oa: &OpArray, o: Operand) -> Option<u32> {
@@ -1831,7 +1927,8 @@ fn infer_props(
         for &bi in order.iter().chain(std::iter::once(&0)) {
             let (f, body) = all[bi];
             let tags = [M_INT; MAX_ARGS];
-            let Some((insts, callees, extra, _, _, this_slot)) = build(f, body, &tags, Some(&prog))
+            let Some((insts, callees, extra, _, _, this_slot)) =
+                build(f, body, &tags, Some(&prog), None)
             else {
                 continue;
             };
@@ -2015,6 +2112,7 @@ pub(crate) fn run_main(vm: &mut crate::vm::Vm, func: &Func, oa: &OpArray) -> boo
         ST_FLOAT => Zval::Double(f64::from_bits(out as u64)),
         // the arena is still alive: this is a refcount bump, not a copy
         ST_STR => Zval::Str(unsafe { (*(out as *const ZStr)).clone() }),
+        ST_ARR => Zval::Arr(unsafe { (*(out as *const Rc<ZArray>)).clone() }),
         _ => Zval::Long(out),
     };
     drop(arena);
@@ -2027,20 +2125,64 @@ pub(crate) fn run_main(vm: &mut crate::vm::Vm, func: &Func, oa: &OpArray) -> boo
 
 /// Cheap checks done before the body scan.
 fn eligible(func: &Func, oa: &OpArray) -> bool {
+    // whole-program variants carry a receiver slot and lower object ops via
+    // the detected node class, so the class-context scan below does not apply
+    let whole_program = PROG.with(|p| p.borrow().is_some());
     !func.is_closure()
         && !func.returns_ref()
         && !func.is_variadic()
         && func.params.len() <= MAX_ARGS
-        && func.required as usize == func.params.len()
         && func
             .params
             .iter()
-            .all(|p| !p.by_ref && !p.prefer_ref && !p.variadic && p.default.is_none())
+            .all(|p| {
+                !p.by_ref
+                    && !p.prefer_ref
+                    && !p.variadic
+                    // a default that would be evaluated at runtime, or a
+                    // non-scalar literal, stays in the interpreter:
+                    // fill_defaults only supplies scalar literals
+                    && p.default.as_ref().is_none_or(|d| {
+                        matches!(
+                            d,
+                            crate::constexpr::CExpr::Lit(
+                                Zval::Long(_)
+                                    | Zval::Bool(_)
+                                    | Zval::Double(_)
+                                    | Zval::Str(_)
+                                    | Zval::Null
+                            )
+                        )
+                    })
+            })
         // a superglobal read would see the interpreter's global table, which a
         // compiled body does not have
         && oa.auto_globals.is_empty()
         && oa.try_catch.is_empty()
         && !oa.is_generator
+        // A compiled method receives only its arguments: no `$this`, no late
+        // static binding scope, no static properties. Reject every op that
+        // would read that context explicitly, so relaxing the `call.this`
+        // gate cannot compile a body that needs the interpreter's frame.
+        && (whole_program
+            || !oa.ops.iter().any(|o| {
+            matches!(
+                o.code,
+                Opcode::FetchThis
+                    | Opcode::IssetIsEmptyThis
+                    | Opcode::FetchObjR
+                    | Opcode::FetchObjIs
+                    | Opcode::FetchObjFuncArg
+                    | Opcode::PathObj
+                    | Opcode::FetchStaticPropR
+                    | Opcode::FetchStaticPropIs
+                    | Opcode::FetchStaticPropFuncArg
+                    | Opcode::FetchClassConstant
+                    | Opcode::FetchClassName
+                    | Opcode::FetchClass
+                    | Opcode::GetCalledClass
+            )
+        }))
         && !oa.ops.is_empty()
 }
 
@@ -2049,7 +2191,6 @@ fn eligible(func: &Func, oa: &OpArray) -> bool {
 /// outermost is first and a `DO_FCALL` closes the innermost.
 struct OpenCall {
     open: Open,
-    sent: Vec<(u32, Src)>,
     seen: u64,
     init: usize,
     /// nesting depth, which picks the call's argument buffer
@@ -2065,7 +2206,6 @@ enum Open {
     /// a call to this same method: the receiver is sent, but the call goes
     /// straight to this function's own entry point
     MethodSelf(u8),
-    Builtin(Builtin),
 }
 
 fn build(
@@ -2073,6 +2213,7 @@ fn build(
     oa: &OpArray,
     tags: &[u16],
     prog: Option<&Prog>,
+    vm: Option<&crate::vm::Vm>,
 ) -> Option<(
     Vec<Inst>,
     Vec<JitSite>,
@@ -2084,6 +2225,46 @@ fn build(
     let ops = &oa.ops;
     let n = ops.len();
     let nparams = func.params.len();
+    // `BindGlobal` is lowered as a value copy, not the interpreter's ZRef
+    // alias. That is only sound when the body neither writes the bound CV nor
+    // calls anything that could mutate the global during the native call.
+    let bound: Vec<u32> = ops
+        .iter()
+        .filter(|o| o.code == Opcode::BindGlobal)
+        .filter_map(|o| match o.op1 {
+            Operand::Cv(c) => Some(c),
+            _ => None,
+        })
+        .collect();
+    let globals_ok = bound.is_empty()
+        || (!ops.iter().any(|o| {
+            // any call could change the global through $GLOBALS or a hook
+            matches!(
+                o.code,
+                Opcode::DoFcall
+                    | Opcode::InitMethodCall
+                    | Opcode::InitStaticMethodCall
+                    | Opcode::InitUserCall
+                    | Opcode::New
+                    | Opcode::IncludeOrEval
+            )
+        }) && !ops.iter().any(|o| {
+            // a write to a CV that `global` bound would be lost: the JIT slot
+            // is a copy, so the interpreter's alias semantics would diverge
+            matches!(
+                o.code,
+                Opcode::Assign
+                    | Opcode::AssignRef
+                    | Opcode::AssignDim
+                    | Opcode::AssignDimOp
+                    | Opcode::AssignOp
+                    | Opcode::PreInc
+                    | Opcode::PreDec
+                    | Opcode::PostInc
+                    | Opcode::PostDec
+                    | Opcode::UnsetCv
+            ) && matches!(o.op1, Operand::Cv(c) if bound.contains(&c))
+        }));
     let mut middle = vec![false; n];
     let mut insts = Vec::with_capacity(n);
     let mut callees: Vec<JitSite> = Vec::new();
@@ -2228,7 +2409,10 @@ fn build(
                     dst: opt_slot(oa, op.result)?,
                 },
             },
-            Opcode::Recv => {
+            // RecvInit's literal default is supplied by fill_defaults at the
+            // call site, so the compiled body always finds every parameter's
+            // word in the argument buffer and both RECV forms are one copy.
+            Opcode::Recv | Opcode::RecvInit => {
                 let arg = match op.op1 {
                     Operand::Const(c) => lit_long(oa, c)?,
                     _ => return None,
@@ -2365,6 +2549,33 @@ fn build(
                 a: src(oa, op.op1)?,
                 dst: opt_slot(oa, op.result)?,
             },
+            Opcode::IssetIsEmptyCv if op.op2 == Operand::Unused => Inst::IssetEmpty {
+                empty: op.ext & 1 != 0,
+                a: src(oa, op.op1)?,
+                dst: opt_slot(oa, op.result)?,
+            },
+            Opcode::FetchConstant => {
+                let (name, tag) = const_fetch(oa, op, vm)?;
+                Inst::FetchConst {
+                    name,
+                    tag,
+                    dst: slot(oa, op.result)?,
+                }
+            }
+            Opcode::BindGlobal if globals_ok && vm.is_some() => {
+                let (name, tag) = global_fetch(oa, op, vm)?;
+                Inst::BindGlobal {
+                    name,
+                    tag,
+                    dst: slot(oa, op.op1)?,
+                }
+            }
+            Opcode::IssetIsEmptyDimObj => Inst::IssetDim {
+                empty: op.ext & 1 != 0,
+                arr: slot(oa, op.op1)?,
+                key: src(oa, op.op2)?,
+                dst: opt_slot(oa, op.result)?,
+            },
             Opcode::PreInc | Opcode::PreDec | Opcode::PostInc | Opcode::PostDec => Inst::Inc {
                 dec: matches!(op.code, Opcode::PreDec | Opcode::PostDec),
                 post: matches!(op.code, Opcode::PostInc | Opcode::PostDec),
@@ -2437,7 +2648,6 @@ fn build(
                 {
                     opens.push(OpenCall {
                         open: Open::MethodSelf(nparams),
-                        sent: Vec::new(),
                         seen: 1 << (MAX_ARGS - 1),
                         init: i,
                         depth,
@@ -2447,7 +2657,6 @@ fn build(
                     site_args.push([None; MAX_ARGS]);
                     opens.push(OpenCall {
                         open: Open::Method(callees.len() as u32 - 1, nparams),
-                        sent: Vec::new(),
                         seen: 1 << (MAX_ARGS - 1),
                         init: i,
                         depth,
@@ -2470,8 +2679,6 @@ fn build(
                 };
                 let open = if name.as_bytes().eq_ignore_ascii_case(func.name.as_bytes()) {
                     Open::SelfCall
-                } else if let Some(b) = builtin_id(name.as_bytes()) {
-                    Open::Builtin(b)
                 } else {
                     callees.push((name.as_bytes().to_vec().into_boxed_slice(), 0, 0, 0));
                     site_args.push([None; MAX_ARGS]);
@@ -2479,7 +2686,47 @@ fn build(
                 };
                 opens.push(OpenCall {
                     open,
-                    sent: Vec::new(),
+                    seen: 0,
+                    init: i,
+                    depth: opens.len() as u32,
+                });
+                Inst::Nop
+            }
+            // `Foo::bar()` with a literal class and method name: no receiver is
+            // sent, so it is the same compiled call as a free function. The
+            // callee is resolved by `lookup_callable` through a marked
+            // "class::method" name, which confirms Zend would dispatch
+            // directly to a plain public static method. self::/parent::/
+            // static:: (and dynamic class operands) depend on the caller's
+            // late-static-binding scope, which a compiled body does not carry,
+            // so they stay in the interpreter.
+            Opcode::InitStaticMethodCall => {
+                if op.result != Operand::Unused
+                    || op.ext & crate::opcode::PARENT_HOOK != 0
+                    || op.ext & 0xff != crate::opcode::fetch_class::DEFAULT
+                {
+                    return None;
+                }
+                let Operand::Const(cc) = op.op1 else {
+                    return None;
+                };
+                let Operand::Const(mc) = op.op2 else {
+                    return None;
+                };
+                let Some(Zval::Str(class)) = oa.literals.get(cc as usize) else {
+                    return None;
+                };
+                let Some(Zval::Str(method)) = oa.literals.get(mc as usize) else {
+                    return None;
+                };
+                let mut full = vec![STATIC_CALL_MARK];
+                full.extend_from_slice(&class.as_bytes().to_ascii_lowercase());
+                full.extend_from_slice(b"::");
+                full.extend_from_slice(&method.as_bytes().to_ascii_lowercase());
+                callees.push((full.into_boxed_slice(), 0, 0, 0));
+                site_args.push([None; MAX_ARGS]);
+                opens.push(OpenCall {
+                    open: Open::User(callees.len() as u32 - 1),
                     seen: 0,
                     init: i,
                     depth: opens.len() as u32,
@@ -2502,12 +2749,6 @@ fn build(
                     o => src(oa, o)?,
                 };
                 match call.open {
-                    // a builtin takes its arguments inline; its parameters are
-                    // by value, so a SEND_VAR_EX sent for a variable is too
-                    Open::Builtin(_) => {
-                        call.sent.push((argno, s));
-                        Inst::Nop
-                    }
                     Open::User(k) => {
                         if let Some(at) = site_args[k as usize].get_mut(argno as usize - 1) {
                             *at = Some(s);
@@ -2579,27 +2820,6 @@ fn build(
                             buf: call.depth,
                         }
                     }
-                    Open::Builtin(which) => {
-                        let n = which.arity();
-                        let mut args = [None; MAX_RT_ARGS];
-                        for (argno, s) in call.sent {
-                            let at = argno as usize;
-                            if at == 0 || at > n || args[at - 1].is_some() {
-                                return None;
-                            }
-                            args[at - 1] = Some(s);
-                        }
-                        // `printf` takes a format plus as many conversions as
-                        // it names (always a prefix of the buffer)
-                        if matches!(which, Builtin::Printf) {
-                            if args[0].is_none() {
-                                return None;
-                            }
-                        } else if args.iter().take(n).any(|a| a.is_none()) {
-                            return None;
-                        }
-                        Inst::CallRt { which, args, dst }
-                    }
                 }
             }
             Opcode::Echo => Inst::Echo {
@@ -2656,9 +2876,7 @@ fn build(
                     dst,
                 }
             }
-            _ => {
-                return None;
-            }
+            _ => return None,
         };
         insts.push(inst);
     }
@@ -2755,7 +2973,6 @@ fn nullish_ok(inst: &Inst) -> bool {
         Inst::Copy { .. } | Inst::Assign { .. } => true,
         // an int builtin reads the null word as 0; `printf` checks its own
         // conversions (`%s` rejects it)
-        Inst::CallRt { .. } => true,
         Inst::Bin { op, .. } => op != Opcode::Concat,
         Inst::Un { .. } => true,
         Inst::Cast { kind, .. } => kind != 4,
@@ -2841,6 +3058,14 @@ fn write_tags(
 ) {
     match *inst {
         Inst::Recv { dst, tag, .. } => out[dst as usize] = tag,
+        Inst::IssetEmpty { dst, .. } | Inst::IssetDim { dst, .. } => {
+            if let Some(d) = dst {
+                out[d as usize] = M_BOOL;
+            }
+        }
+        Inst::FetchConst { tag, dst, .. } | Inst::BindGlobal { tag, dst, .. } => {
+            out[dst as usize] = tag
+        }
         Inst::Copy { src, dst } => {
             if let Some(d) = dst {
                 out[d as usize] = tag_flow(m, src);
@@ -2915,17 +3140,6 @@ fn write_tags(
                 out[d as usize] = match callee {
                     None => call_tag,
                     Some(k) => site_rets.get(k as usize).copied().unwrap_or(M_INT),
-                };
-            }
-        }
-        Inst::CallRt {
-            dst, which, args, ..
-        } => {
-            if let Some(d) = dst {
-                // abs() answers with its argument's own tag
-                out[d as usize] = match which {
-                    Builtin::Abs => args[0].map_or(M_INT, |a| tag_def(m, a)),
-                    _ => which.tag(),
                 };
             }
         }
@@ -3006,6 +3220,7 @@ fn srcs(inst: &Inst) -> Vec<Src> {
         Inst::AssignOp { rhs, .. } => v.push(rhs),
         Inst::Bin { a, b, .. } => v.extend([a, b]),
         Inst::Un { a, .. }
+        | Inst::IssetEmpty { a, .. }
         | Inst::Cast { a, .. }
         | Inst::JmpIf { a, .. }
         | Inst::JmpEx { a, .. }
@@ -3022,12 +3237,11 @@ fn srcs(inst: &Inst) -> Vec<Src> {
             v.push(val);
         }
         Inst::ArrSetOp { key, val, .. } => v.extend([key, val]),
-        Inst::DimGet { key, .. } => v.push(key),
+        Inst::DimGet { key, .. } | Inst::IssetDim { key, .. } => v.push(key),
         Inst::FeReset { arr, .. } => v.push(arr),
         Inst::FeFetch { arr, .. } => v.push(arr),
         Inst::Return { src } => v.extend(src),
         Inst::Send { src, .. } | Inst::SendThis { src, .. } => v.push(src),
-        Inst::CallRt { args, .. } => v.extend(args.iter().flatten().copied()),
         Inst::Echo { src } => v.push(src),
         Inst::ObjGet { obj, .. } => v.push(obj),
         Inst::ObjSet { obj, val, .. } => v.extend([obj, val]),
@@ -3049,6 +3263,7 @@ fn reads(inst: &Inst) -> Vec<u32> {
             v.extend(b.slot());
         }
         Inst::Un { a, .. }
+        | Inst::IssetEmpty { a, .. }
         | Inst::Cast { a, .. }
         | Inst::JmpIf { a, .. }
         | Inst::JmpEx { a, .. }
@@ -3078,6 +3293,10 @@ fn reads(inst: &Inst) -> Vec<u32> {
             v.push(arr);
             v.extend(key.slot());
         }
+        Inst::IssetDim { arr, key, .. } => {
+            v.push(arr);
+            v.extend(key.slot());
+        }
         Inst::FeReset { arr, .. } => v.extend(arr.slot()),
         Inst::FeFetch { arr, it, .. } => {
             v.extend(arr.slot());
@@ -3085,7 +3304,6 @@ fn reads(inst: &Inst) -> Vec<u32> {
         }
         Inst::Return { src: Some(s) } => v.extend(s.slot()),
         Inst::Send { src, .. } | Inst::SendThis { src, .. } => v.extend(src.slot()),
-        Inst::CallRt { args, .. } => v.extend(args.iter().flatten().filter_map(|a| a.slot())),
         Inst::ObjGet { obj, .. } => v.extend(obj.slot()),
         Inst::ObjSet { obj, val, .. } => {
             v.extend(obj.slot());
@@ -3107,11 +3325,15 @@ fn write_slots(inst: &Inst) -> Vec<u32> {
         | Inst::FeReset { it: dst, .. }
         | Inst::ObjNew { dst }
         | Inst::ObjGet { dst, .. }
+        | Inst::FetchConst { dst, .. }
+        | Inst::BindGlobal { dst, .. }
         | Inst::ArgvN { dst, .. } => v.push(dst),
         Inst::Unset { slot } => v.push(slot),
         Inst::Copy { dst, .. }
         | Inst::Bin { dst, .. }
         | Inst::Un { dst, .. }
+        | Inst::IssetEmpty { dst, .. }
+        | Inst::IssetDim { dst, .. }
         | Inst::Cast { dst, .. }
         | Inst::Call { dst, .. } => v.extend(dst),
         Inst::RopeInit { dst, .. } | Inst::RopeAdd { dst, .. } => v.push(dst),
@@ -3131,58 +3353,11 @@ fn write_slots(inst: &Inst) -> Vec<u32> {
         Inst::ArrPush { arr, .. } => v.push(arr),
         Inst::JmpEx { res, .. }
         | Inst::JmpSet { res, .. }
-        | Inst::CallRt { dst: res, .. }
         | Inst::Coalesce { res, .. }
         | Inst::ObjSet { res, .. } => v.extend(res),
         _ => {}
     }
     v
-}
-
-/// Whether `printf`'s literal format is one the arena helper reproduces
-/// exactly (`%%`, `%d`, `%s`, no other conversion) and each conversion's
-/// argument carries a tag that helper accepts.
-fn printf_ok(m: &[u16], args: &[Option<Src>; MAX_RT_ARGS]) -> bool {
-    let Some(Src::Const(p, M_STR)) = args[0] else {
-        return false;
-    };
-    // `src` leaked this box so the code could read it; the code outlives it
-    let fmt = unsafe { &*(p as *const ZStr) }.as_bytes();
-    let (mut n, mut i) = (0usize, 0usize);
-    while i < fmt.len() {
-        if fmt[i] != b'%' {
-            i += 1;
-            continue;
-        }
-        i += 1;
-        let spec = match fmt.get(i) {
-            Some(b'%') => {
-                i += 1;
-                continue;
-            }
-            Some(&c @ (b'd' | b's')) => c,
-            _ => return false,
-        };
-        n += 1;
-        let Some(a) = args.get(n).copied().flatten() else {
-            return false;
-        };
-        let ok = match spec {
-            // `%d` prints the null word as 0, which is what PHP prints
-            b'd' => matches!(tag_single(m, a), Some(M_INT | M_BOOL)),
-            // `%s` prints null as nothing but an int 0 as "0"
-            _ => {
-                matches!(tag_single(m, a), Some(M_INT | M_BOOL | M_STR))
-                    && tag_of(m, a) & M_NULLISH == 0
-            }
-        };
-        if !ok {
-            return false;
-        }
-        i += 1;
-    }
-    // exactly the arguments the format names
-    n + 1 == args.iter().take_while(|a| a.is_some()).count()
 }
 
 /// Propagate slot tags to a fixed point. The result is `None` when a read
@@ -3247,14 +3422,15 @@ fn run(
         let array_op = matches!(
             inst,
             Inst::DimGet { .. }
+                | Inst::IssetDim { .. }
                 | Inst::ArrPush { .. }
                 | Inst::ArrSet { .. }
                 | Inst::ArrSetOp { .. }
                 | Inst::FeReset { .. }
                 | Inst::FeFetch { .. }
-                | Inst::CallRt { .. }
                 | Inst::Copy { .. }
                 | Inst::Assign { .. }
+                | Inst::Return { .. }
         );
         // a node pointer only reaches the ops that carry one opaquely
         let obj_op = matches!(
@@ -3303,12 +3479,12 @@ fn run(
         match *inst {
             Inst::Return { src: Some(s) } => {
                 let t = tag_single(m, s)?;
-                if is_array(t) {
-                    return None;
-                }
                 match ret {
                     None => ret = Some(t),
                     Some(p) if p == t => {}
+                    // every array tag leaves the same kind of pointer in `out`,
+                    // so `[]` and `[1, 2]` can share one return variant
+                    Some(p) if is_array(p) && is_array(t) => ret = Some(M_ARR_ANY),
                     _ => return None,
                 }
             }
@@ -3391,51 +3567,14 @@ fn run(
                     _ => return None,
                 }
             }
-            // each builtin accepts one tag per argument and produces its own
-            Inst::CallRt { which, args, .. } => {
-                let ok = match which {
-                    Builtin::Strlen => matches!(tag_single(m, args[0]?), Some(M_STR)),
-                    // array_sum of a string array would add strings
-                    Builtin::Count => {
-                        matches!(tag_single(m, args[0]?), Some(M_ARR | M_ARR_STR | M_ARR_ANY))
-                    }
-                    Builtin::ArraySum => matches!(tag_single(m, args[0]?), Some(M_ARR)),
-                    Builtin::Abs => matches!(tag_single(m, args[0]?), Some(M_INT | M_FLOAT)),
-                    Builtin::Intval => matches!(tag_single(m, args[0]?), Some(M_INT | M_FLOAT)),
-                    Builtin::Min | Builtin::Max | Builtin::IntDiv => {
-                        matches!(tag_single(m, args[0]?), Some(M_INT))
-                            && matches!(tag_single(m, args[1]?), Some(M_INT))
-                    }
-                    Builtin::Sqrt | Builtin::Floor | Builtin::Ceil | Builtin::Round => {
-                        matches!(tag_single(m, args[0]?), Some(M_INT | M_FLOAT))
-                    }
-                    Builtin::Fmod => {
-                        matches!(tag_single(m, args[0]?), Some(M_INT | M_FLOAT))
-                            && matches!(tag_single(m, args[1]?), Some(M_INT | M_FLOAT))
-                    }
-                    Builtin::StrRepeat => {
-                        matches!(tag_single(m, args[0]?), Some(M_STR))
-                            && matches!(tag_single(m, args[1]?), Some(M_INT))
-                    }
-                    Builtin::StrLower | Builtin::StrUpper => {
-                        matches!(tag_single(m, args[0]?), Some(M_STR))
-                    }
-                    Builtin::Printf => printf_ok(m, &args),
-                    // the answer is a constant for a statically known tag;
-                    // in whole-program mode `$argv` was turned into ints, so a
-                    // type predicate would answer for the wrong type
-                    Builtin::IsInt
-                    | Builtin::IsString
-                    | Builtin::IsArray
-                    | Builtin::IsFloat
-                    | Builtin::IsBool
-                        if prog =>
-                    {
-                        return None;
-                    }
-                    _ => args[0].is_some() && tag_single(m, args[0]?).is_some(),
-                };
-                if !ok {
+            Inst::IssetDim { arr, key, .. } => {
+                // rt_isset_dim only addresses arrays with an int/bool/string
+                // key; string offsets, floats and null deopt to the interpreter
+                if !matches!(
+                    tag_single(m, Src::Slot(arr))?,
+                    M_ARR | M_ARR_STR | M_ARR_ANY
+                ) || !matches!(tag_single(m, key)?, M_INT | M_BOOL | M_STR)
+                {
                     return None;
                 }
             }
@@ -3549,7 +3688,7 @@ fn analyze(func: &Func, oa: &OpArray, sig: u64, vm: &mut crate::vm::Vm) -> Optio
     }
     let bit = if prog_on { PROG_BIT } else { 0 };
     let tags = tags_of(sig);
-    let built = build(func, oa, &tags, prog.as_ref());
+    let built = build(func, oa, &tags, prog.as_ref(), Some(vm));
     let (insts, mut callees, extra, site_args, bufs, this_slot) = built?;
     let n = insts.len();
     let nslots = oa.num_slots as usize + extra;
@@ -3793,19 +3932,13 @@ fn make_module() -> Option<JITModule> {
     builder.symbol("php_jit_arr_get", rt_arr_get as *const u8);
     builder.symbol("php_jit_str_get", rt_str_get as *const u8);
     builder.symbol("php_jit_arr_next", rt_arr_next as *const u8);
-    builder.symbol("php_jit_strlen", rt_strlen as *const u8);
-    builder.symbol("php_jit_count", rt_count as *const u8);
-    builder.symbol("php_jit_array_sum", rt_array_sum as *const u8);
-    builder.symbol("php_jit_str_repeat", rt_str_repeat as *const u8);
-    builder.symbol("php_jit_str_case", rt_str_case as *const u8);
-    builder.symbol("php_jit_intdiv", rt_intdiv as *const u8);
+    builder.symbol("php_jit_fetch_const", rt_fetch_const as *const u8);
+    builder.symbol("php_jit_bind_global", rt_bind_global as *const u8);
+    builder.symbol("php_jit_isset_dim", rt_isset_dim as *const u8);
     builder.symbol("php_jit_dtoi", rt_dtoi as *const u8);
-    builder.symbol("php_jit_round", rt_round as *const u8);
-    builder.symbol("php_jit_fmod", rt_fmod as *const u8);
     builder.symbol("php_jit_obj_new", rt_obj_new as *const u8);
     builder.symbol("php_jit_argc", rt_argc as *const u8);
     builder.symbol("php_jit_argv", rt_argv as *const u8);
-    builder.symbol("php_jit_printf", rt_printf as *const u8);
     Some(JITModule::new(builder))
 }
 
@@ -4016,51 +4149,27 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
     let qfid = module
         .declare_function("php_jit_arr_next", Linkage::Import, &jsig)
         .ok()?;
-    // php_jit_strlen(s) / php_jit_count(a) -> i64
-    let mut lsig = module.make_signature();
-    lsig.params.push(AbiParam::new(ptr_ty));
-    lsig.returns.push(AbiParam::new(types::I64));
-    let lfid = module
-        .declare_function("php_jit_strlen", Linkage::Import, &lsig)
-        .ok()?;
-    let cfid = module
-        .declare_function("php_jit_count", Linkage::Import, &lsig)
-        .ok()?;
-    // php_jit_array_sum(a, out) -> i32
-    let mut ssig = module.make_signature();
-    for t in [ptr_ty, ptr_ty] {
-        ssig.params.push(AbiParam::new(t));
+    // php_jit_fetch_const(vm, arena, name, tag, out) -> i32
+    let mut fcsig = module.make_signature();
+    for t in [ptr_ty, ptr_ty, ptr_ty, types::I32, ptr_ty] {
+        fcsig.params.push(AbiParam::new(t));
     }
-    ssig.returns.push(AbiParam::new(types::I32));
-    let sfid2 = module
-        .declare_function("php_jit_array_sum", Linkage::Import, &ssig)
+    fcsig.returns.push(AbiParam::new(types::I32));
+    let fcfid = module
+        .declare_function("php_jit_fetch_const", Linkage::Import, &fcsig)
         .ok()?;
-    // php_jit_str_repeat(arena, s, n) -> *const ZStr
-    let mut rsig = module.make_signature();
-    for t in [ptr_ty, ptr_ty, types::I64] {
-        rsig.params.push(AbiParam::new(t));
-    }
-    rsig.returns.push(AbiParam::new(ptr_ty));
-    let rfid = module
-        .declare_function("php_jit_str_repeat", Linkage::Import, &rsig)
+    // same signature as fetch_const
+    let bgfid = module
+        .declare_function("php_jit_bind_global", Linkage::Import, &fcsig)
         .ok()?;
-    // php_jit_str_case(arena, s, upper) -> *const ZStr
-    let mut csig = module.make_signature();
-    for t in [ptr_ty, ptr_ty, types::I32] {
-        csig.params.push(AbiParam::new(t));
+    // php_jit_isset_dim(a, key, ktag, empty, out) -> i32
+    let mut idsig = module.make_signature();
+    for t in [ptr_ty, types::I64, types::I32, types::I32, ptr_ty] {
+        idsig.params.push(AbiParam::new(t));
     }
-    csig.returns.push(AbiParam::new(ptr_ty));
-    let kfid2 = module
-        .declare_function("php_jit_str_case", Linkage::Import, &csig)
-        .ok()?;
-    // php_jit_intdiv(a, b, out) -> i32
-    let mut isig = module.make_signature();
-    for t in [types::I64, types::I64, ptr_ty] {
-        isig.params.push(AbiParam::new(t));
-    }
-    isig.returns.push(AbiParam::new(types::I32));
-    let ifid2 = module
-        .declare_function("php_jit_intdiv", Linkage::Import, &isig)
+    idsig.returns.push(AbiParam::new(types::I32));
+    let idfid = module
+        .declare_function("php_jit_isset_dim", Linkage::Import, &idsig)
         .ok()?;
     // php_jit_dtoi(f, out) -> i32
     let mut dsig = module.make_signature();
@@ -4070,21 +4179,6 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
     dsig.returns.push(AbiParam::new(types::I32));
     let dfid = module
         .declare_function("php_jit_dtoi", Linkage::Import, &dsig)
-        .ok()?;
-    // php_jit_round(f) -> f64
-    let mut rnd_sig = module.make_signature();
-    rnd_sig.params.push(AbiParam::new(types::F64));
-    rnd_sig.returns.push(AbiParam::new(types::F64));
-    let rnd_fid = module
-        .declare_function("php_jit_round", Linkage::Import, &rnd_sig)
-        .ok()?;
-    // php_jit_fmod(f64, f64) -> f64
-    let mut fsig = module.make_signature();
-    fsig.params.push(AbiParam::new(types::F64));
-    fsig.params.push(AbiParam::new(types::F64));
-    fsig.returns.push(AbiParam::new(types::F64));
-    let fmod_fid = module
-        .declare_function("php_jit_fmod", Linkage::Import, &fsig)
         .ok()?;
     // php_jit_obj_new(arena) -> *mut i64
     let mut onsig = module.make_signature();
@@ -4108,20 +4202,6 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
     avsig.returns.push(AbiParam::new(types::I32));
     let avfid = module
         .declare_function("php_jit_argv", Linkage::Import, &avsig)
-        .ok()?;
-    // php_jit_printf(vm, arena, fmt, n, w0, t0, w1, t1, w2, t2) -> i64
-    let mut prsig = module.make_signature();
-    prsig.params.push(AbiParam::new(ptr_ty));
-    prsig.params.push(AbiParam::new(ptr_ty));
-    prsig.params.push(AbiParam::new(ptr_ty));
-    prsig.params.push(AbiParam::new(types::I32));
-    for _ in 0..3 {
-        prsig.params.push(AbiParam::new(types::I64));
-        prsig.params.push(AbiParam::new(types::I32));
-    }
-    prsig.returns.push(AbiParam::new(types::I64));
-    let prfid = module
-        .declare_function("php_jit_printf", Linkage::Import, &prsig)
         .ok()?;
     ctx.func.name = UserFuncName::user(0, fid.as_u32());
 
@@ -4174,19 +4254,13 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
             arr_get: module.declare_func_in_func(gfid, &mut bcx.func),
             str_get: module.declare_func_in_func(sgfid, &mut bcx.func),
             arr_next: module.declare_func_in_func(qfid, &mut bcx.func),
-            strlen: module.declare_func_in_func(lfid, &mut bcx.func),
-            count: module.declare_func_in_func(cfid, &mut bcx.func),
-            array_sum: module.declare_func_in_func(sfid2, &mut bcx.func),
-            str_repeat: module.declare_func_in_func(rfid, &mut bcx.func),
-            str_case: module.declare_func_in_func(kfid2, &mut bcx.func),
-            intdiv: module.declare_func_in_func(ifid2, &mut bcx.func),
+            fetch_const: module.declare_func_in_func(fcfid, &mut bcx.func),
+            bind_global: module.declare_func_in_func(bgfid, &mut bcx.func),
+            isset_dim: module.declare_func_in_func(idfid, &mut bcx.func),
             dtoi: module.declare_func_in_func(dfid, &mut bcx.func),
-            round: module.declare_func_in_func(rnd_fid, &mut bcx.func),
-            fmod: module.declare_func_in_func(fmod_fid, &mut bcx.func),
             obj_new: module.declare_func_in_func(onfid, &mut bcx.func),
             argc: module.declare_func_in_func(acfid, &mut bcx.func),
             argv: module.declare_func_in_func(avfid, &mut bcx.func),
-            printf: module.declare_func_in_func(prfid, &mut bcx.func),
             vm: vm_ptr,
             arena,
         };
@@ -4310,6 +4384,25 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                         let v = read(&mut bcx, src);
                         let v = copy_val(&mut bcx, &rt, v, tag_at(i, src));
                         bcx.def_var(vars[d as usize], v);
+                    }
+                }
+                Inst::IssetEmpty { empty, a, dst } => {
+                    let t = tag_at(i, a);
+                    // The interpreter's `isset()` is "not null", `empty()` is
+                    // "not truthy". Both fold from the slot's static tag; a
+                    // string's truthiness needs its bytes, so the runtime
+                    // helper decides that one. `M_UNDEF` reads deopt above, so
+                    // the interpreter still raises the undefined warning.
+                    let yes = if empty {
+                        let v = read(&mut bcx, a);
+                        let truthy = truthy(&mut bcx, deopt, &rt, v, t);
+                        let is_empty = bcx.ins().icmp_imm_s(IntCC::Equal, truthy, 0);
+                        bcx.ins().uextend(types::I64, is_empty)
+                    } else {
+                        bcx.ins().iconst(types::I64, (t != M_NULL) as i64)
+                    };
+                    if let Some(d) = dst {
+                        bcx.def_var(vars[d as usize], yes);
                     }
                 }
                 Inst::Assign { src, dst, res } => {
@@ -4534,6 +4627,54 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     let v = bcx.ins().stack_load(ptr_ty, types::I64, out_slot, 0);
                     bcx.def_var(vars[dst as usize], v);
                 }
+                Inst::FetchConst { name, tag, dst } => {
+                    let o = bcx.ins().stack_addr(ptr_ty, out_slot, 0);
+                    let p = bcx.ins().iconst(ptr_ty, name);
+                    let t = bcx.ins().iconst(types::I32, tag as i64);
+                    let call = bcx.ins().call(rt.fetch_const, &[rt.vm, rt.arena, p, t, o]);
+                    let status = bcx.inst_results(call)[0];
+                    let bad = bcx.ins().icmp_imm_s(IntCC::NotEqual, status, 0);
+                    let ok = bcx.create_block();
+                    bcx.ins().brif(bad, deopt, &[], ok, &[]);
+                    bcx.switch_to_block(ok);
+                    let v = bcx.ins().stack_load(ptr_ty, types::I64, out_slot, 0);
+                    bcx.def_var(vars[dst as usize], v);
+                }
+                Inst::BindGlobal { name, tag, dst } => {
+                    let o = bcx.ins().stack_addr(ptr_ty, out_slot, 0);
+                    let p = bcx.ins().iconst(ptr_ty, name);
+                    let t = bcx.ins().iconst(types::I32, tag as i64);
+                    let call = bcx.ins().call(rt.bind_global, &[rt.vm, rt.arena, p, t, o]);
+                    let status = bcx.inst_results(call)[0];
+                    let bad = bcx.ins().icmp_imm_s(IntCC::NotEqual, status, 0);
+                    let ok = bcx.create_block();
+                    bcx.ins().brif(bad, deopt, &[], ok, &[]);
+                    bcx.switch_to_block(ok);
+                    let v = bcx.ins().stack_load(ptr_ty, types::I64, out_slot, 0);
+                    bcx.def_var(vars[dst as usize], v);
+                }
+                Inst::IssetDim {
+                    empty,
+                    arr,
+                    key,
+                    dst,
+                } => {
+                    let a = bcx.use_var(vars[arr as usize]);
+                    let k = read(&mut bcx, key);
+                    let kt = bcx.ins().iconst(types::I32, tag_at(i, key) as i64);
+                    let e = bcx.ins().iconst(types::I32, empty as i64);
+                    let o = bcx.ins().stack_addr(ptr_ty, out_slot, 0);
+                    let call = bcx.ins().call(rt.isset_dim, &[a, k, kt, e, o]);
+                    let status = bcx.inst_results(call)[0];
+                    let bad = bcx.ins().icmp_imm_s(IntCC::NotEqual, status, 0);
+                    let ok = bcx.create_block();
+                    bcx.ins().brif(bad, deopt, &[], ok, &[]);
+                    bcx.switch_to_block(ok);
+                    let v = bcx.ins().stack_load(ptr_ty, types::I64, out_slot, 0);
+                    if let Some(d) = dst {
+                        bcx.def_var(vars[d as usize], v);
+                    }
+                }
                 // zero makes any later read of the slot deopt
                 Inst::Unset { slot } => {
                     let zero = bcx.ins().iconst(types::I64, 0);
@@ -4735,6 +4876,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                                 M_FLOAT => ST_FLOAT,
                                 M_STR => ST_STR,
                                 M_NULL => ST_NULL,
+                                M_ARR | M_ARR_STR | M_ARR_ANY => ST_ARR,
                                 _ => ST_INT,
                             };
                             (status, Some(s))
@@ -4804,174 +4946,6 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     bcx.switch_to_block(cont);
                     if let Some(d) = dst {
                         let v = bcx.ins().stack_load(ptr_ty, types::I64, out_slot, 0);
-                        bcx.def_var(vars[d as usize], v);
-                    }
-                }
-                Inst::CallRt { which, args, dst } => {
-                    let v = match which {
-                        Builtin::Strlen | Builtin::Count => {
-                            let p = read(&mut bcx, args[0].unwrap());
-                            let f = match which {
-                                Builtin::Strlen => rt.strlen,
-                                _ => rt.count,
-                            };
-                            let call = bcx.ins().call(f, &[p]);
-                            bcx.inst_results(call)[0]
-                        }
-                        Builtin::ArraySum => {
-                            let p = read(&mut bcx, args[0].unwrap());
-                            let out = bcx.create_sized_stack_slot(StackSlotData::new(
-                                StackSlotKind::ExplicitSlot,
-                                8,
-                                3,
-                            ));
-                            let o = bcx.ins().stack_addr(ptr_ty, out, 0);
-                            let call = bcx.ins().call(rt.array_sum, &[p, o]);
-                            let bad = bcx.inst_results(call)[0];
-                            let bad = bcx.ins().icmp_imm_s(IntCC::Equal, bad, 0);
-                            let ok = bcx.create_block();
-                            let fail = bcx.create_block();
-                            bcx.ins().brif(bad, ok, &[], fail, &[]);
-                            bcx.switch_to_block(fail);
-                            bcx.ins().jump(deopt, &[]);
-                            bcx.switch_to_block(ok);
-                            bcx.ins().stack_load(ptr_ty, types::I64, out, 0)
-                        }
-                        Builtin::Abs if tag_at(i, args[0].unwrap()) == M_FLOAT => {
-                            let x = read(&mut bcx, args[0].unwrap());
-                            let f = bcx.ins().bitcast(types::F64, flags, x);
-                            let f = bcx.ins().fabs(f);
-                            bcx.ins().bitcast(types::I64, flags, f)
-                        }
-                        Builtin::Abs => {
-                            let x = read(&mut bcx, args[0].unwrap());
-                            // abs(PHP_INT_MIN) is a float, so hand that back
-                            let min = bcx.ins().iconst(types::I64, i64::MIN);
-                            let is_min = bcx.ins().icmp(IntCC::Equal, x, min);
-                            let ok = bcx.create_block();
-                            bcx.ins().brif(is_min, deopt, &[], ok, &[]);
-                            bcx.switch_to_block(ok);
-                            let neg = bcx.ins().ineg(x);
-                            let lt = bcx.ins().icmp_imm_s(IntCC::SignedLessThan, x, 0);
-                            bcx.ins().select(lt, neg, x)
-                        }
-                        Builtin::Intval => {
-                            let a0 = args[0].unwrap();
-                            let x = read(&mut bcx, a0);
-                            if tag_at(i, a0) == M_FLOAT {
-                                let f = bcx.ins().bitcast(types::F64, flags, x);
-                                float_to_int(&mut bcx, deopt, &rt, ptr_ty, f)
-                            } else {
-                                x
-                            }
-                        }
-                        Builtin::Min | Builtin::Max => {
-                            let a = read(&mut bcx, args[0].unwrap());
-                            let b = read(&mut bcx, args[1].unwrap());
-                            // equal operands pick the first, as PHP does
-                            let cc = match which {
-                                Builtin::Min => IntCC::SignedLessThanOrEqual,
-                                _ => IntCC::SignedGreaterThanOrEqual,
-                            };
-                            let c = bcx.ins().icmp(cc, a, b);
-                            bcx.ins().select(c, a, b)
-                        }
-                        Builtin::Sqrt
-                        | Builtin::Floor
-                        | Builtin::Ceil
-                        | Builtin::Round
-                        | Builtin::Fmod => {
-                            let a0 = args[0].unwrap();
-                            let v = read(&mut bcx, a0);
-                            let f = to_f64(&mut bcx, v, tag_at(i, a0));
-                            let f = match which {
-                                Builtin::Sqrt => bcx.ins().sqrt(f),
-                                Builtin::Floor => bcx.ins().floor(f),
-                                Builtin::Ceil => bcx.ins().ceil(f),
-                                Builtin::Round => {
-                                    let call = bcx.ins().call(rt.round, &[f]);
-                                    bcx.inst_results(call)[0]
-                                }
-                                _ => {
-                                    let a1 = args[1].unwrap();
-                                    let w = read(&mut bcx, a1);
-                                    let g = to_f64(&mut bcx, w, tag_at(i, a1));
-                                    // fmod(x, 0) warns, so let the interpreter see it
-                                    let zero = bcx.ins().f64const(0.0);
-                                    let is_zero = bcx.ins().fcmp(FloatCC::Equal, g, zero);
-                                    let ok = bcx.create_block();
-                                    bcx.ins().brif(is_zero, deopt, &[], ok, &[]);
-                                    bcx.switch_to_block(ok);
-                                    let call = bcx.ins().call(rt.fmod, &[f, g]);
-                                    bcx.inst_results(call)[0]
-                                }
-                            };
-                            from_f64(&mut bcx, f)
-                        }
-                        Builtin::StrRepeat => {
-                            let p = read(&mut bcx, args[0].unwrap());
-                            let n = read(&mut bcx, args[1].unwrap());
-                            let call = bcx.ins().call(rt.str_repeat, &[rt.arena, p, n]);
-                            let v = bcx.inst_results(call)[0];
-                            // a negative or oversized result is the interpreter's
-                            let bad = bcx.ins().icmp_imm_s(IntCC::Equal, v, 0);
-                            let ok = bcx.create_block();
-                            bcx.ins().brif(bad, deopt, &[], ok, &[]);
-                            bcx.switch_to_block(ok);
-                            v
-                        }
-                        Builtin::StrLower | Builtin::StrUpper => {
-                            let p = read(&mut bcx, args[0].unwrap());
-                            let upper = bcx
-                                .ins()
-                                .iconst(types::I32, matches!(which, Builtin::StrUpper) as i64);
-                            let call = bcx.ins().call(rt.str_case, &[rt.arena, p, upper]);
-                            bcx.inst_results(call)[0]
-                        }
-                        Builtin::IntDiv => {
-                            let a = read(&mut bcx, args[0].unwrap());
-                            let b = read(&mut bcx, args[1].unwrap());
-                            let out = bcx.create_sized_stack_slot(StackSlotData::new(
-                                StackSlotKind::ExplicitSlot,
-                                8,
-                                3,
-                            ));
-                            let o = bcx.ins().stack_addr(ptr_ty, out, 0);
-                            let call = bcx.ins().call(rt.intdiv, &[a, b, o]);
-                            let bad = bcx.inst_results(call)[0];
-                            let bad = bcx.ins().icmp_imm_s(IntCC::NotEqual, bad, 0);
-                            let ok = bcx.create_block();
-                            bcx.ins().brif(bad, deopt, &[], ok, &[]);
-                            bcx.switch_to_block(ok);
-                            bcx.ins().stack_load(ptr_ty, types::I64, out, 0)
-                        }
-                        Builtin::Printf => {
-                            let fmt = read(&mut bcx, args[0].unwrap());
-                            let n = args.iter().skip(1).take_while(|a| a.is_some()).count() as i64;
-                            let nv = bcx.ins().iconst(types::I32, n);
-                            let mut ops = vec![rt.vm, rt.arena, fmt, nv];
-                            for k in 1..MAX_RT_ARGS {
-                                let (w, t) = match args[k] {
-                                    Some(s) => (read(&mut bcx, s), tag_at(i, s) as i64),
-                                    None => (bcx.ins().iconst(types::I64, 0), -1),
-                                };
-                                let tv = bcx.ins().iconst(types::I32, t);
-                                ops.extend([w, tv]);
-                            }
-                            let call = bcx.ins().call(rt.printf, &ops);
-                            let v = bcx.inst_results(call)[0];
-                            let bad = bcx.ins().icmp_imm_s(IntCC::SignedLessThan, v, 0);
-                            let ok = bcx.create_block();
-                            bcx.ins().brif(bad, deopt, &[], ok, &[]);
-                            bcx.switch_to_block(ok);
-                            v
-                        }
-                        _ => {
-                            let t = tag_at(i, args[0].unwrap());
-                            bcx.ins().iconst(types::I64, which.is_of(t) as i64)
-                        }
-                    };
-                    if let Some(d) = dst {
                         bcx.def_var(vars[d as usize], v);
                     }
                 }

@@ -41,6 +41,7 @@ pub fn trampoline_func(scope: crate::class::ClassId, prop: &ZStr, is_set: bool) 
         trait_scope: None,
         hook: None,
         statics: Default::default(),
+        zpp_cache: Default::default(),
     })
 }
 

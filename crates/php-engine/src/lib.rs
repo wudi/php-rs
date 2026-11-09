@@ -40,5 +40,6 @@ pub fn reset_thread_state() {
     builtins::pcre::reset();
     builtins::fs::reset_dirs();
     compile::reset_rtd_key();
+    vm::script_cache::reset_request_state();
     Vm::reset_stderr();
 }

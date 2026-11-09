@@ -584,6 +584,13 @@ pub fn serve_connection(pool: &Pool, st: &mut WorkerState, conn: &mut Conn) -> b
 /// One request: request startup, the script, request shutdown, `END_REQUEST`.
 fn handle(pool: &Pool, st: &mut WorkerState, conn: &mut Conn, req: FpmRequest) {
     php_engine::reset_thread_state();
+    // A php-fpm child serves one request with one executor, then the next
+    // request starts from a fresh one.
+    st.vm = crate::worker::build_vm(&crate::worker::Job {
+        path: String::new(),
+        argv: Vec::new(),
+        ini: st.ini.clone(),
+    });
     let started = super::now();
     pool.counters.accepted.fetch_add(1, Ordering::Relaxed);
 
@@ -844,21 +851,13 @@ fn request_info(pool: &Pool, req: &FpmRequest) -> ServerRequest {
         push_server(&mut server, k, v);
     }
     // `sapi_cgi_register_variables` (fpm_main.c:559): PHP_SELF is
-    // request_uri + PATH_INFO, and request_uri is the SCRIPT_NAME
-    // `init_request_info` settled on (the stripped one when PATH_INFO was
-    // split off), not the param the client sent
-    let request_uri = fixed
+    // SG(request_info).request_uri + PATH_INFO. The URI is a settled
+    // SCRIPT_NAME, not the REQUEST_URI param the client sent.
+    let settled_uri = fixed
         .iter()
         .rev()
-        .find(|(k, _)| k == b"REQUEST_URI")
+        .find(|(k, _)| k == b"SCRIPT_NAME")
         .map(|(_, v)| v.clone())
-        .or_else(|| {
-            fixed
-                .iter()
-                .rev()
-                .find(|(k, _)| k == b"SCRIPT_NAME")
-                .map(|(_, v)| v.clone())
-        })
         .or_else(|| req.param(b"SCRIPT_NAME").map(<[u8]>::to_vec))
         .unwrap_or_default();
     let path_info = server
@@ -871,7 +870,7 @@ fn request_info(pool: &Pool, req: &FpmRequest) -> ServerRequest {
     // `sapi_cgi_register_variables`: with fix_pathinfo PHP_SELF is request_uri
     // + PATH_INFO, otherwise request_uri alone (which is PATH_INFO's value in
     // that mode, so PHP_SELF is the path info the server sent)
-    let mut php_self = request_uri;
+    let mut php_self = settled_uri;
     if cfg_fix_pathinfo(pool) {
         php_self.extend_from_slice(&path_info);
     }
@@ -967,16 +966,6 @@ fn init_request_info(pool: &Pool, req: &FpmRequest) -> Vec<(Vec<u8>, Vec<u8>)> {
                 .unwrap_or_default();
             t.extend_from_slice(pi);
             set(b"PATH_TRANSLATED", &t);
-        }
-        // `SG(request_info).request_uri` is PATH_INFO, or SCRIPT_NAME when
-        // the server sent none; PHP_SELF is that value alone
-        match req.param(b"PATH_INFO") {
-            Some(pi) => set(b"REQUEST_URI", pi),
-            None => {
-                if let Some(sn) = req.param(b"SCRIPT_NAME") {
-                    set(b"REQUEST_URI", sn);
-                }
-            }
         }
         return out;
     }
@@ -1095,20 +1084,6 @@ fn init_request_info(pool: &Pool, req: &FpmRequest) -> Vec<(Vec<u8>, Vec<u8>)> {
             );
         }
         set(b"PATH_TRANSLATED", &t);
-    }
-    // request_uri is the env_script_name the walk settled on: the path with
-    // PATH_INFO stripped when it was split off, otherwise the one the client
-    // sent (the redirect_url case is not modelled)
-    if !out.iter().any(|(k, _)| k == b"REQUEST_URI") {
-        let sn = out
-            .iter()
-            .rev()
-            .find(|(k, _)| k == b"SCRIPT_NAME")
-            .map(|(_, v)| v.clone())
-            .or_else(|| req.param(b"SCRIPT_NAME").map(<[u8]>::to_vec));
-        if let Some(sn) = sn {
-            out.push((b"REQUEST_URI".to_vec(), sn));
-        }
     }
     out
 }

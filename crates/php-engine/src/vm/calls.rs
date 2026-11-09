@@ -45,6 +45,7 @@ fn pass_func() -> Rc<Func> {
         trait_scope: None,
         hook: None,
         statics: Rc::new(std::cell::RefCell::new(Vec::new())),
+        zpp_cache: Default::default(),
     })
 }
 
@@ -1490,22 +1491,28 @@ impl Vm {
                     return None;
                 }
                 // a pure scalar function can run as native code; anything it
-                // cannot take deoptimises to the frame path below
+                // cannot take deoptimises to the frame path below. A call that
+                // omitted trailing optional parameters is compiled with their
+                // literal defaults supplied here, so Recv sees one word per
+                // parameter; a default needing runtime evaluation declines.
                 if !nested
                     && !call.is_ctor
                     && !self.exc_handler_call
                     && !self.error_handler_call
                     && call.named.is_none()
-                    && call.this.is_none()
                     && call.closure.is_none()
-                    && call.args.len() == func.params.len()
-                    && let Some(sig) = crate::jit::sig_for(&call.args)
+                    // A method may carry `this`/`called_scope`, but `eligible()`
+                    // rejects every op that reads that context, so a compiled
+                    // body only ever sees its arguments. Whole-program variants
+                    // keep their own receiver handling and never reach here.
+                    && let Some(full) = crate::jit::full_args(&func, &call.args)
+                    && let Some(sig) = crate::jit::sig_for(full.as_ref())
                     && crate::jit::sig_ok(&func, sig)
                     && let Some(entry) = oa.jit_entry(&func, self, sig)
                 {
                     let mut arena = crate::jit::Arena::default();
                     let mut args = [0i64; crate::jit::MAX_ARGS];
-                    for (slot, a) in args.iter_mut().zip(&call.args) {
+                    for (slot, a) in args.iter_mut().zip(full.as_ref()) {
                         *slot = crate::jit::arg_word(&mut arena, a);
                     }
                     let mut out = 0;
@@ -1535,6 +1542,11 @@ impl Vm {
                             // bump of the returned string, not a copy
                             crate::jit::ST_STR => {
                                 Zval::Str(unsafe { (*(out as *const crate::zval::ZStr)).clone() })
+                            }
+                            // likewise for an array: cloning the arena's Rc
+                            // keeps it alive after the arena is dropped
+                            crate::jit::ST_ARR => {
+                                Zval::Arr(unsafe { (*(out as *const Rc<ZArray>)).clone() })
                             }
                             _ => Zval::Long(out),
                         };
@@ -2116,6 +2128,11 @@ impl Vm {
             }
         }
         // coercion
+        // `zpp_path_arg`/`zpp_arg_override` are pure name/scope lookups. Most
+        // builtins have no special argument at any position, so cache that
+        // answer once per Func and skip both dispatch chains entirely for them;
+        // a Func with any special keeps the exact original per-argument checks.
+        let zpp_plain = func.zpp_cache.plain(func);
         for i in 0..n {
             let p = if i < nparams {
                 &func.params[i]
@@ -2131,7 +2148,7 @@ impl Vm {
                 continue;
             }
             // ZPP's NUL check runs after the coercion, before the native body
-            if crate::builtins::zpp_path_arg(func, i + 1) {
+            if !zpp_plain && crate::builtins::zpp_path_arg(func, i + 1) {
                 if let Zval::Str(s) = self.frames[idx].args[i].deref() {
                     if s.as_bytes().contains(&0) {
                         self.arg_value_error(i + 1, "must not contain any null bytes");
@@ -2141,7 +2158,11 @@ impl Vm {
             }
             // per-arg ZPP overrides (strtr's frameless forms, the raw-"zz"
             // hash_equals): the native side declares them, vm only applies
-            let over = crate::builtins::zpp_arg_override(func, i + 1, n);
+            let over = if zpp_plain {
+                None
+            } else {
+                crate::builtins::zpp_arg_override(func, i + 1, n)
+            };
             let t = match (&over, &p.ty) {
                 (Some(o), _) => o,
                 (None, Some(d)) => d,

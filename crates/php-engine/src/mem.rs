@@ -452,21 +452,33 @@ impl crate::vm::Vm {
 }
 
 thread_local! {
-    /// Depth of the `pause` guards on this thread.
-    static PAUSED: Cell<u32> = const { Cell::new(0) };
-    /// The next allocation is a raw `emalloc` block.
-    static RAW_NEXT: Cell<bool> = const { Cell::new(false) };
+    /// Bit 0: the next allocation is a raw `emalloc` block. Upper bits:
+    /// depth of the `pause` guards on this thread.
+    static ALLOC_FLAGS: Cell<u32> = const { Cell::new(0) };
 }
+
+const RAW_BIT: u32 = 1;
+const PAUSE_STEP: u32 = 2;
 
 /// Charge the next allocation on this thread as a raw `emalloc` block (an
 /// output buffer), which carries no `zend_string` header.
 pub fn raw_next() {
-    RAW_NEXT.with(|f| f.set(true));
+    ALLOC_FLAGS.with(|f| f.set(f.get() | RAW_BIT));
 }
 
+/// Consume the raw flag and report whether counting is paused, in one TLS
+/// read. Like the old short-circuit, a paused allocation leaves the raw flag
+/// set for the first allocation after the pause guard is dropped.
 #[inline]
-fn take_raw() -> bool {
-    RAW_NEXT.with(|f| f.replace(false))
+fn alloc_flags() -> (bool, bool) {
+    ALLOC_FLAGS.with(|f| {
+        let old = f.get();
+        let paused = old >= PAUSE_STEP;
+        if !paused && old & RAW_BIT != 0 {
+            f.set(old & !RAW_BIT);
+        }
+        (old & RAW_BIT != 0 && !paused, paused)
+    })
 }
 
 /// What the word before the payload records: how to charge the block.
@@ -480,7 +492,7 @@ const TAG_RAW: usize = 2;
 /// goes, so a file's parse tree never reaches `memory_limit`; this engine
 /// keeps the whole tree alive at once, so its bytes are left out of the model.
 pub fn pause() -> Pause {
-    PAUSED.with(|p| p.set(p.get() + 1));
+    ALLOC_FLAGS.with(|f| f.set(f.get() + PAUSE_STEP));
     Pause
 }
 
@@ -488,13 +500,8 @@ pub struct Pause;
 
 impl Drop for Pause {
     fn drop(&mut self) {
-        PAUSED.with(|p| p.set(p.get() - 1));
+        ALLOC_FLAGS.with(|f| f.set(f.get() - PAUSE_STEP));
     }
-}
-
-#[inline]
-fn paused() -> bool {
-    PAUSED.with(|p| p.get() != 0)
 }
 
 /// Offset from an allocation's base to the pointer handed out: the tracked
@@ -515,9 +522,10 @@ unsafe impl GlobalAlloc for Counting {
         if p.is_null() {
             return p;
         }
-        let tag = if paused() {
+        let (raw, paused) = alloc_flags();
+        let tag = if paused {
             TAG_NONE
-        } else if take_raw() {
+        } else if raw {
             TAG_RAW
         } else {
             TAG_STRING
@@ -536,9 +544,10 @@ unsafe impl GlobalAlloc for Counting {
         if p.is_null() {
             return p;
         }
-        let tag = if paused() {
+        let (raw, paused) = alloc_flags();
+        let tag = if paused {
             TAG_NONE
-        } else if take_raw() {
+        } else if raw {
             TAG_RAW
         } else {
             TAG_STRING

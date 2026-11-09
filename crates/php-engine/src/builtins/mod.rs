@@ -694,6 +694,11 @@ pub fn zpp_arg_override(
 /// ext/gmp's `GMP_Z_PARAM_INTO_MPZ_PTR` parses `GMP|string|int` itself
 /// (gmp.c:163), including the null-to-int deprecation it produces.
 fn gmp_mpz_arg(name: &[u8], argno: usize) -> bool {
+    // this runs for every argument of every builtin call; all gmp functions
+    // share the prefix, so skip the whole match for anything else
+    if !name.starts_with(b"gmp_") {
+        return false;
+    }
     let (lo, hi) = match name {
         b"gmp_add" | b"gmp_sub" | b"gmp_mul" | b"gmp_div_qr" | b"gmp_div_q" | b"gmp_div_r"
         | b"gmp_div" | b"gmp_mod" | b"gmp_divexact" | b"gmp_gcd" | b"gmp_gcdext" | b"gmp_lcm"

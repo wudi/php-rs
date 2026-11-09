@@ -1677,6 +1677,7 @@ impl Vm {
             trait_scope: None,
             hook: None,
             statics: Default::default(),
+            zpp_cache: Default::default(),
         })
     }
 
