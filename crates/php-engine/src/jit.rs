@@ -1160,6 +1160,11 @@ fn resolve_callee(
     let crate::func::FuncBody::User(oa) = &f.body else {
         return Some(JitDesc::EMPTY);
     };
+    // `#[\Deprecated]`/`#[\NoDiscard]` report at every call in `do_call`; a
+    // compiled call skips that frame path, so the site must deopt instead.
+    if f.flags & (crate::func::acc::DEPRECATED | crate::func::acc::NODISCARD) != 0 {
+        return Some(JitDesc::EMPTY);
+    }
     // the compiled call stores each argument at its parameter slot, so the
     // site has to pass exactly one value per parameter
     if f.params.len() > MAX_ARGS || mask != (1u64 << f.params.len()) - 1 {
@@ -2128,6 +2133,12 @@ fn eligible(func: &Func, oa: &OpArray) -> bool {
     // whole-program variants carry a receiver slot and lower object ops via
     // the detected node class, so the class-context scan below does not apply
     let whole_program = PROG.with(|p| p.borrow().is_some());
+    // `#[\Deprecated]`/`#[\NoDiscard]` report on every call in `do_call`;
+    // compiling the body itself would skip that frame path (including a
+    // recursive self-call, which needs no callee table entry).
+    if func.flags & (crate::func::acc::DEPRECATED | crate::func::acc::NODISCARD) != 0 {
+        return false;
+    }
     !func.is_closure()
         && !func.returns_ref()
         && !func.is_variadic()
@@ -2398,17 +2409,11 @@ fn build(
                 }
             }
             Opcode::Nop | Opcode::Free => Inst::Nop,
-            // the analysis only accepts return tags the declared type already
-            // takes, so the check and any coercion cannot fire: the op is
-            // just the copy of the value into its result slot. The implicit
-            // null return verifies no value, and its `RETURN` tells the story.
-            Opcode::VerifyReturnType => match op.op1 {
-                Operand::Unused => Inst::Nop,
-                o => Inst::Copy {
-                    src: src(oa, o)?,
-                    dst: opt_slot(oa, op.result)?,
-                },
-            },
+            // `VERIFY_RETURN_TYPE` can throw a TypeError even when it verifies
+            // no value: `function f(): mixed {}` has an implicit null return
+            // that `mixed` rejects. A compiled body has no path to raise it,
+            // so any function carrying this op stays in the interpreter.
+            Opcode::VerifyReturnType => return None,
             // RecvInit's literal default is supplied by fill_defaults at the
             // call site, so the compiled body always finds every parameter's
             // word in the argument buffer and both RECV forms are one copy.
