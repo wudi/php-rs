@@ -941,6 +941,11 @@ impl Vm {
                     }
                     None => {
                         let a = self.rd_fr(fr, oa, fi, op.op1);
+                        // an undefined CV warns here; a user error handler can
+                        // throw, so the slow path must see the exception
+                        if self.exception.is_some() {
+                            return None;
+                        }
                         let taken = self.is_true(&a) == nz;
                         let fr = unsafe { &mut *fp };
                         if taken {
