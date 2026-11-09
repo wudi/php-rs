@@ -121,6 +121,18 @@ Acceptance is "our output == reference output", so a test whose `--EXPECT--`
 does not match what the reference prints is **not our bug** — `scripts/phpt.py`
 reports those as `stale`, not `failed`. Known cases:
 
+- **OPcache-only failures are out of scope — do not work them.** php-rs has no
+  opcode cache; the target is `php -n` parity, and `scripts/phpt.py` skips every
+  `--EXTENSIONS-- opcache` test (the reference reports the module as
+  `Zend OPcache`, which the harness does not remap), so these never become
+  differential failures. `Zend/tests/inheritance/gh16508.phpt` is the example:
+  php-src's `run-tests.php` adds `opcache.enable_cli=1` and
+  `opcache.file_update_protection=0`, and OPcache's delayed early binding links
+  top-level classes whose parent is declared later in the same file *before*
+  the main script runs, so Zend reports the abstract-method fatal on line 5.
+  With `php -n` the reference itself prints `Class "Test2" not found` on line 3,
+  byte-identical to php-rs. A failure in `/tmp/test-results.log` that disappears
+  with `php -n` is an OPcache behavior, not a php-rs bug.
 - `gh23106.phpt` — the reference returns uninitialized memory; the values vary
   run to run. Untouchable, always skipped.
 - `iso8859_encodings.phpt` — takes ~25 s; a 5 s per-test timeout reports it as a

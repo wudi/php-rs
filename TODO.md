@@ -687,7 +687,8 @@ Open clusters, largest first:
   mapping layer plus the `T_*` constants, not a new lexer.
 - `opcache` (21 failing, 678 skipped): the skip count is the whole opcode-cache
   surface, which does not exist. Low value while the interpreter is 20× off Zend's
-  speed and nothing is compiled.
+  speed and nothing is compiled. OPcache-only PHPT failures (e.g. `gh16508`,
+  delayed early binding) are out of scope — see AGENTS.md.
 - `sysv*`, `shmop`, `odbc`: one C dylib each; see the list above.
 - Sub-extensions of `intl` and `pdo_mysql`/`pdo_pgsql`/`pdo_dblib`/`PDO_ODBC` follow
   their parents (`intl` itself is effectively done at 446/2).
