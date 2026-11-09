@@ -18,6 +18,8 @@ cargo test -p php-lexer <name>        # one lexer test
 cargo test -p php-parser <name>       # one parser test
 cargo fmt --check                     # required formatting check
 cargo fmt                             # apply rustfmt.toml formatting
+cargo build --profile dist            # thin-LTO build, for benchmarks only
+scripts/check_linkage.sh              # php-rs dylibs vs the reference php's (otool -L)
 
 target/release/php-rs --run f.php     # execute
 target/release/php-rs f.php args...   # default execution form; remaining args become $argv
@@ -52,6 +54,11 @@ a case when the reference PHP lacks that extension. To check one differential
 case, compare `target/release/php-rs --run x.php` with `php -n x.php` directly. Formatting uses
 `rustfmt.toml` (edition 2024).
 
+`[profile.release]` sets `incremental = false` on purpose: rustc 1.97.1 miscompiles php-engine
+incrementally (emptying every `-d` value). Do not re-enable it. CI (`.github/workflows/php-ls.yml`)
+only builds and tests `php-ls` on Linux with `-Dwarnings`. The engine links macOS-only native
+libraries, so the workspace build, `cargo test` and the differential suites run only locally.
+
 **Scratch files are per-agent.** Never use a fixed path like `/tmp/t.php` or `/tmp/p1.php` —
 parallel agents overwrite each other's probes and report invented results (seen: openssl and
 sqlite3 agents clobbering `/tmp/p1.php`). Use a directory unique to you:
@@ -74,13 +81,18 @@ crate under `crates/`:
   tree and builds `php_ast` nodes, keyed by rule name. Grammar changes go in `zend.y`; AST
   construction goes in `tree.rs`. Literal decoding is in `lit.rs`.
 - **php-ast**: `Expr`/`Stmt` types, each carrying a source line.
-- **php-engine**: the sole runtime. `compile/` turns AST into Zend-like op arrays (`opcode.rs`),
+- **php-engine**: the sole runtime. `compile/` turns AST into Zend-like op arrays (`src/opcode.rs`),
   `vm/` executes zvals, call frames, errors, includes/eval, generators, fibers and GC, and
   `builtins/` implements extension functions/classes. Builtin signatures are compiled from the
   php-src stubs in `stubs/`; native behavior is registered in `builtins/mod.rs` and native class
-  behavior in `builtins/classes.rs`.
+  behavior in `builtins/classes.rs`. Its `build.rs` slices the stubs into per-declaration
+  snippets (parsed lazily on first use) and compiles vendored php-src C with `cc`
+  (`third_party/`: timelib, lexbor, uriparser, dom, xml, xsl, `pdo_mysql/mysql_shim.c`; plus
+  `shim/intl_shim.cpp`). It also links the same system/Homebrew dylibs the reference `php` does.
 - **php-cli**: the `php-rs` binary. `--run` and the default file invocation execute through
   `php_engine::Vm`; buffered output is owned by the VM.
+- **php-ls**: an LSP 3.17 language server (`target/release/php-ls`) built only on the
+  lexer/parser/AST front end, not the engine. See `docs/php-ls.md`.
 
 Cross-cutting details:
 - include/eval compile at runtime. Included code shares the caller's variables because its CV
