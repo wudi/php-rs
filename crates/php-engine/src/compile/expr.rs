@@ -26,6 +26,8 @@ pub const SEND_VAL_EX: u32 = 1 << 25;
 pub const SEND_USER: u32 = 1 << 26;
 /// FUNC_ARG fetch whose dimension starts from a temporary expression.
 pub const SEND_TEMP_WRITE: u32 = 1 << 27;
+/// SendVarEx flag: operand is FETCH_THIS (Zend's SEND_VAR_EX, no Notice).
+pub const SEND_THIS: u32 = 1 << 28;
 /// The argument number mask in a SEND_* `ext`.
 pub const SEND_ARGS: u32 = 0xff_ffff;
 /// BindLexical flags
@@ -3361,6 +3363,21 @@ impl<'e> Compiler<'e> {
                 let val = self.compile_expr(v)?;
                 self.emit_ext(Opcode::SendVarEx, val, name_op, Operand::Unused, argno);
             } else if Self::is_variable(v) && !Self::contains_nullsafe(v) {
+                // zend_compile.c:3852: $this is FETCH_THIS + SEND_VAR_EX, not a
+                // FUNC_ARG write target ("Cannot re-assign $this"). SEND_VAR_EX
+                // wraps the IS_VAR in a reference for a by-ref parameter, with
+                // no Notice, which is what WP_Upgrader::init() relies on.
+                if Self::is_this(v) {
+                    let val = self.emit_tmp(Opcode::FetchThis, Operand::Unused, Operand::Unused);
+                    self.emit_ext(
+                        Opcode::SendVarEx,
+                        val,
+                        name_op,
+                        Operand::Unused,
+                        argno | SEND_THIS,
+                    );
+                    continue;
+                }
                 match &v.kind {
                     ExprKind::Var(n) if n != b"this" && n != b"GLOBALS" && n != b"_SESSION" => {
                         let cv = self.var_read(n, line);
