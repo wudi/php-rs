@@ -1777,6 +1777,13 @@ impl Vm {
     pub(crate) fn create_jit_globals(&mut self) {
         let pending: Vec<Vec<u8>> = std::mem::take(&mut *self.jit_globals.borrow_mut());
         for name in pending {
+            // zend_is_auto_global only calls the create hook for an inactive
+            // auto-global. A script that already assigned $_REQUEST (WordPress's
+            // wp_magic_quotes) must keep its value when a later include first
+            // names the superglobal (phpinfo.rs:1517 depends on the same rule).
+            if self.var_get(0, &name).is_some() {
+                continue;
+            }
             let value = match name.as_slice() {
                 b"_ENV" => {
                     let has = self
