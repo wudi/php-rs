@@ -583,6 +583,12 @@ pub fn serve_connection(pool: &Pool, st: &mut WorkerState, conn: &mut Conn) -> b
 
 /// One request: request startup, the script, request shutdown, `END_REQUEST`.
 fn handle(pool: &Pool, st: &mut WorkerState, conn: &mut Conn, req: FpmRequest) {
+    // php_request_startup swaps in a fresh heap: the global allocator counters
+    // are per request, so one request's live bytes must not count against the
+    // next one's memory_limit. Reset before build_vm applies the ini, since
+    // lowering the limit compares it against the live figure (cli-server does
+    // the same in server.rs).
+    php_engine::mem::reset_request();
     php_engine::reset_thread_state();
     // A php-fpm child serves one request with one executor, then the next
     // request starts from a fresh one: reset_thread_state cleared the class
