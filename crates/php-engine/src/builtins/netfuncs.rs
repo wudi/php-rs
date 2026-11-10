@@ -1434,8 +1434,12 @@ fn setcookie_impl(vm: &mut Vm, args: &mut [Zval], is_raw: bool) -> Zval {
     if partitioned {
         buf.extend_from_slice(b"; Partitioned");
     }
-    // sapi_header_op(SAPI_HEADER_ADD): the CLI's header handler drops the line
-    if vm.header_op(&buf) {
+    // sapi_header_op(SAPI_HEADER_ADD): cookies stack, unlike header()'s
+    // default replace — otherwise only the last setcookie() survives.
+    let saved = std::mem::replace(&mut vm.sapi_header_replace, false);
+    let ok = vm.header_op(&buf);
+    vm.sapi_header_replace = saved;
+    if ok {
         Zval::Bool(true)
     } else {
         Zval::Bool(false)
@@ -1689,3 +1693,34 @@ pub static FUNCS: &[(&str, super::BuiltinFn)] = &[
     ("syslog", syslog_fn),
     ("net_get_interfaces", net_get_interfaces),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `setcookie()` uses SAPI_HEADER_ADD, so consecutive cookies all reach
+    /// the response; `header()` uses REPLACE and keeps only the last line.
+    #[test]
+    fn setcookie_stacks_headers() {
+        let mut vm = Vm::new();
+        vm.sapi_header_keep = true;
+        for name in ["a", "b", "c"] {
+            let mut args = vec![Zval::from(name), Zval::from("v")];
+            setcookie(&mut vm, &mut args);
+        }
+        let cookies: Vec<_> = vm
+            .headers
+            .iter()
+            .filter(|h| h.starts_with(b"Set-Cookie: "))
+            .collect();
+        assert_eq!(cookies.len(), 3);
+        assert!(cookies[0].starts_with(b"Set-Cookie: a="));
+        assert!(cookies[2].starts_with(b"Set-Cookie: c="));
+
+        // header()'s default REPLACE still collapses same-named lines.
+        vm.headers.clear();
+        vm.header_op(b"Set-Cookie: x=1");
+        vm.header_op(b"Set-Cookie: y=2");
+        assert_eq!(vm.headers.len(), 1);
+    }
+}

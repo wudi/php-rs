@@ -9,3 +9,6 @@ __pycache__/
 # agents leave a scratch-dir marker in the worktree root
 .scratch_dir
 .scratchdir
+
+# local WordPress parity rig (macOS/OrbStack only, kept out of the repo)
+/docker/wordpress/
