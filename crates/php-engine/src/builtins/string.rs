@@ -992,7 +992,17 @@ fn implode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             }
         }
     };
-    let mut out = Vec::new();
+    // php_implode measures its strings before allocating the result. For
+    // string-only input no conversions (or user callbacks) are necessary.
+    // Avoid geometric buffer growth and its transient extra allocation.
+    let capacity = arr.values().fold(
+        sep.len().checked_mul(arr.len().saturating_sub(1)),
+        |total, v| match v {
+            Zval::Str(s) => total.and_then(|n| n.checked_add(s.len())),
+            _ => None,
+        },
+    );
+    let mut out = Vec::with_capacity(capacity.unwrap_or(0));
     for (i, v) in arr.values().enumerate() {
         if i > 0 {
             out.extend_from_slice(&sep);

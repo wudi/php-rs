@@ -504,6 +504,31 @@ fn php_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
+fn wakeup(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    let Some(o) = this_fixed(vm) else {
+        return Zval::Null;
+    };
+    if with_fixed(&o, |d| !d.elems.is_empty() || d.cached.is_some()).unwrap_or(true) {
+        return Zval::Null;
+    }
+    // spl_fixedarray_init followed by ZEND_HASH_FOREACH_VAL: migrate the
+    // legacy property representation without duplicating the hash table.
+    let props = o.props.borrow();
+    let dynamic = o.dyn_props.borrow();
+    let count =
+        props.iter().filter(|v| !v.is_undef()).count() + dynamic.as_ref().map_or(0, |d| d.len());
+    let mut elems = Vec::with_capacity(count);
+    elems.extend(props.iter().filter(|v| !v.is_undef()).cloned());
+    if let Some(dynamic) = dynamic.as_ref() {
+        elems.extend(dynamic.values().cloned());
+    }
+    drop(dynamic);
+    drop(props);
+    with_fixed(&o, |d| d.elems = elems);
+    o.dyn_props.borrow_mut().take();
+    Zval::Null
+}
+
 const FIXED_METHODS: &[(&str, crate::func::BuiltinFn)] = &[
     ("__construct", construct),
     ("count", count),
@@ -519,6 +544,7 @@ const FIXED_METHODS: &[(&str, crate::func::BuiltinFn)] = &[
     ("jsonserialize", to_array),
     ("__serialize", php_serialize),
     ("__unserialize", php_unserialize),
+    ("__wakeup", wakeup),
 ];
 
 pub static SPL_FIXED_ARRAY: BuiltinClass = BuiltinClass {

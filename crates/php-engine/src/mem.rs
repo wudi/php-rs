@@ -227,6 +227,9 @@ fn raise_peaks() {
 }
 
 fn record_overflow(tried: usize) {
+    if INFALLIBLE.with(|depth| depth.get() != 0) {
+        record_hard(tried);
+    }
     // the first failing request is the one Zend reports
     if OVERFLOW.load(Relaxed) == 0 {
         OVERFLOW.store(tried, Relaxed);
@@ -454,7 +457,9 @@ fn note_grow(old_ptr: usize, old_n: usize, new_n: usize, raw: bool, new_ptr: usi
         let old_mapped = align(old_req, REAL_PAGE);
         let new_mapped = align(new_req, REAL_PAGE);
         if new_mapped <= old_mapped {
-            return false;
+            // The payload grew within the existing mapping. Falling through
+            // would charge a second complete mapping before freeing this one.
+            return true;
         }
         if new_mapped - old_mapped > free_budget() {
             record_overflow(new_mapped - old_mapped);
@@ -686,6 +691,22 @@ thread_local! {
     static PAUSED: Cell<u32> = const { Cell::new(0) };
     /// The next allocation is a raw `emalloc` block.
     static RAW_NEXT: Cell<bool> = const { Cell::new(false) };
+    static INFALLIBLE: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Compiler arenas use emalloc rather than the fallible runtime helpers.
+/// Their soft OOM is deferred, but crossing the hard limit must abort.
+pub fn infallible() -> Infallible {
+    INFALLIBLE.with(|depth| depth.set(depth.get() + 1));
+    Infallible
+}
+
+pub struct Infallible;
+
+impl Drop for Infallible {
+    fn drop(&mut self) {
+        INFALLIBLE.with(|depth| depth.set(depth.get() - 1));
+    }
 }
 
 /// Charge the next allocation on this thread as a raw `emalloc` block (an

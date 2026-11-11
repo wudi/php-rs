@@ -636,6 +636,29 @@ impl Vm {
                 }
                 let a = self.rd(fi, op.op1);
                 let b = self.rd(fi, op.op2);
+                // ZEND_FAST_CONCAT transfers an exclusive temporary's buffer
+                // into the result instead of keeping two full copies alive.
+                if op.code == Concat
+                    && matches!(op.op1, Operand::Tmp(_))
+                    && let (Zval::Str(x), Zval::Str(y)) = (&a, &b)
+                    && !x.is_interned()
+                    && x.rc_count() == 1
+                {
+                    let valid = x.is_valid_utf8() && y.is_valid_utf8();
+                    let Zval::Str(x) = a else { unreachable!() };
+                    let mut bytes = x.into_vec();
+                    // zend_string_extend requests the exact new length, not
+                    // Vec's geometric capacity (observable at memory_limit).
+                    bytes.reserve_exact(y.len());
+                    bytes.extend_from_slice(y);
+                    let value = if valid {
+                        ZStr::new_valid_utf8(bytes)
+                    } else {
+                        ZStr::new(bytes)
+                    };
+                    self.set(fi, op.result, Zval::Str(value));
+                    return;
+                }
                 let r = self.binary_op(op.code, &a, &b);
                 if self.exception.is_none() {
                     self.set(fi, op.result, r);

@@ -32,7 +32,12 @@ fn exc_construct_base(vm: &mut Vm, args: &mut [Zval], previous: Option<Zval>) ->
     if has_arg(args, 0) && !update_prop_checked(vm, &o, EX_MESSAGE, b"message", arg(args, 0)) {
         return false;
     }
-    if has_arg(args, 1) && !update_prop_checked(vm, &o, EX_CODE, b"code", arg(args, 1)) {
+    // zend_update_exception_properties leaves a subclass's default code
+    // intact when the optional argument is omitted or explicitly zero.
+    if has_arg(args, 1)
+        && !matches!(arg(args, 1), Zval::Long(0))
+        && !update_prop_checked(vm, &o, EX_CODE, b"code", arg(args, 1))
+    {
         return false;
     }
     // Exception's 3rd arg is previous; ErrorException's is severity, and its
