@@ -110,10 +110,16 @@ pub struct SqliteDb {
 
 impl Drop for SqliteDb {
     fn drop(&mut self) {
+        self.close_connection();
+    }
+}
+
+impl SqliteDb {
+    fn close_connection(&self) {
         let h = self.db.get();
         if !h.is_null() {
             // delete the registered functions/collations before closing
-            let funcs = std::mem::take(&mut *self.funcs.get_mut());
+            let funcs = std::mem::take(&mut *self.funcs.borrow_mut());
             for f in &funcs {
                 unsafe {
                     ffi::sqlite3_create_function(
@@ -129,7 +135,7 @@ impl Drop for SqliteDb {
                 }
             }
             drop(funcs);
-            let colls = std::mem::take(&mut *self.collations.get_mut());
+            let colls = std::mem::take(&mut *self.collations.borrow_mut());
             for c in &colls {
                 unsafe {
                     ffi::sqlite3_create_collation(
@@ -145,7 +151,7 @@ impl Drop for SqliteDb {
             unsafe { ffi::sqlite3_close_v2(h) };
             self.db.set(std::ptr::null_mut());
         }
-        self.authorizer.get_mut().take();
+        self.authorizer.borrow_mut().take();
     }
 }
 
@@ -347,6 +353,10 @@ pub struct SqliteDriver {
 impl PdoDriver for SqliteDriver {
     fn driver_name(&self) -> &'static str {
         "sqlite"
+    }
+
+    fn close_connection(&self) {
+        self.sh.close_connection();
     }
 
     fn prepare(&self, vm: &mut Vm, sql: &[u8], st: &Stmt) -> bool {

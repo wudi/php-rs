@@ -213,7 +213,13 @@ pub struct PgsqlDb {
 
 impl Drop for PgsqlDb {
     fn drop(&mut self) {
-        self.notice_callback.get_mut().take();
+        self.close_connection();
+    }
+}
+
+impl PgsqlDb {
+    fn close_connection(&self) {
+        self.notice_callback.borrow_mut().take();
         let h = self.conn.get();
         if !h.is_null() {
             unsafe { PQfinish(h) };
@@ -309,6 +315,11 @@ fn finish(s: &PgsqlStmt, mode: u32) {
     if !res.is_null() {
         unsafe { PQclear(res) };
         s.result.set(std::ptr::null_mut());
+    }
+    // `PQfinish` freed the connection and its result sets already.
+    if h.is_null() {
+        s.db.running_stmt.set(std::ptr::null());
+        return;
     }
     if s.running_self() {
         if s.is_running_unbuffered.get() {
@@ -1009,6 +1020,10 @@ fn close_lob_ids(vm: &mut Vm, ids: &[i64]) {
 impl PdoDriver for PgsqlDriver {
     fn driver_name(&self) -> &'static str {
         "pgsql"
+    }
+
+    fn close_connection(&self) {
+        self.sh.close_connection();
     }
 
     fn prepare(&self, vm: &mut Vm, sql: &[u8], st: &Stmt) -> bool {

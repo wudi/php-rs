@@ -345,6 +345,12 @@ pub struct DblibDb {
 
 impl Drop for DblibDb {
     fn drop(&mut self) {
+        self.close_connection();
+    }
+}
+
+impl DblibDb {
+    fn close_connection(&self) {
         let link = self.link.get();
         if !link.is_null() {
             self.set_userdata();
@@ -359,9 +365,7 @@ impl Drop for DblibDb {
             self.login.set(std::ptr::null_mut());
         }
     }
-}
 
-impl DblibDb {
     fn set_userdata(&self) {
         let link = self.link.get();
         if !link.is_null() {
@@ -878,6 +882,10 @@ pub struct DblibDriver {
 impl PdoDriver for DblibDriver {
     fn driver_name(&self) -> &'static str {
         "dblib"
+    }
+
+    fn close_connection(&self) {
+        self.db.close_connection();
     }
 
     fn prepare(&self, _vm: &mut Vm, _sql: &[u8], st: &Stmt) -> bool {

@@ -145,7 +145,9 @@ pub trait PdoDriver {
     /// `pdo_dbh_free_storage` also closes the driver's connection. Zend frees
     /// the dbh even when a PDOStatement object is still alive from a cycle;
     /// without this, a worker thread leaks one server connection per request.
-    fn close_connection(&self) {}
+    /// Required rather than defaulted: a new driver that forgets it would
+    /// silently reintroduce the leak.
+    fn close_connection(&self);
     fn get_attribute(&self, vm: &mut Vm, attr: i64) -> Option<Zval>;
     /// false = attribute unsupported (the caller reports it).
     fn set_attribute(&self, vm: &mut Vm, attr: i64, v: &Zval) -> bool;
