@@ -425,3 +425,54 @@ orphan test processes. See [the complete comparison and hashes](benchmarks/wordp
 This is no observed regression in the tested corpus, not a claim of universal
 compatibility. Independent reviews checked argument ownership, predicate
 compilation/guards and runtime resource/reference handling.
+
+## Phase 4: dedicated array counting (2026-11-11)
+
+The phase 3 profile still contained 13,580 `count` calls per homepage. Resolved
+internal `count` and `sizeof` calls with exactly one positional argument now use
+`Count`, following Zend's compiler and VM. Arrays and references to arrays are
+borrowed for their length. Countable receivers transfer an owned handle into the
+method call; temporary/reference operands remain alive until the opcode finishes.
+This avoids a builtin argument frame and preserves Zend's callback backtrace,
+receiver refcount, destructor timing and undefined-variable exception chaining.
+`sizeof` retains its own diagnostic name. Named/unpacked calls, recursive mode,
+namespace fallback and user replacements retain the general call path. Existing
+builtin identity cache dependencies guard specialization across requests.
+
+This is a narrow implementation of an existing opcode, with no WordPress names
+or values embedded in the engine. The ordinary dynamic count builtin keeps its
+existing frame/lifetime policy. Its pre-existing extra receiver refcounts are not
+fixed here. The engine also lacks Zend's generic object `count_elements` handler;
+this change retains the existing Countable-based object model.
+
+Two reversed-order homepage comparisons measured:
+
+| Engine order | Before median | After median |
+| --- | ---: | ---: |
+| Before, then after | 282.689 ms | 278.755 ms |
+| After, then before | 286.090 ms | 278.195 ms |
+
+The observed median reduction is **1.4–2.8%**; every response was byte-identical.
+A separate native-reference run measured 282.659 ms against PHP + OPcache's
+39.447 ms: the engine remains **7.17x slower**, so the original goal is unmet.
+An alternating six-sample count-loop microbenchmark measured median
+350.698 → 36.247 ns/iteration (native PHP 3.121 ns). This includes loop and
+arithmetic costs and must not be presented as isolated call latency or an
+application-wide 9.7x improvement. Raw samples and commands are in
+[phase 4 data](benchmarks/wordpress-count-2026-11-11.json).
+
+The release build has zero warnings; formatting and diff checks pass. All 356
+Rust tests passed (two existing ignored), 805 differential cases passed, and
+83 cross-request HTTP responses matched PHP byte for byte. The added case checks
+array/reference inputs, aliases, namespace shadowing, named/unpacked/recursive
+fallbacks, Countable callback refcounts/backtraces, temporary destruction,
+returned references, error names and undefined-variable exception chains. It was
+also compared directly with `php -n`; a separate disabled-function replacement
+probe matched. Independent source review found no definite introduced regression.
+
+The exact requested Zend command completed in 201.898 seconds with 5,432 tests:
+5,305 PASS, 7 FAIL, 119 SKIP and 1 XFAIL. Every test status matches `ecfbb9bb`,
+and all seven existing failure outputs are byte-identical. This establishes no
+observed regression in this corpus, not universal compatibility. The command,
+comparison and output hashes are in
+[the phase 4 regression record](benchmarks/wordpress-count-zend-regression-2026-11-11.json).
