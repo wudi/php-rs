@@ -3555,17 +3555,25 @@ fn new_variable_chain(ctx: &Ctx, n: &PNode) -> Expr {
     //             | new_variable '::' simple_variable
     let c = children(n);
     let line = ctx.line_of(n);
-    if ctx.is_kw(&c[0], "static")
+    // Only the bare T_STATIC token is a class-name keyword here: a nested
+    // new_variable whose first token happens to be `static` (e.g. the base of
+    // `static::$m[static::class]`) must take the chain path instead.
+    if (ridx_if(&c[0]).is_none() && ctx.is_kw(&c[0], "static"))
         || ridx_if(&c[0]) == Some(zend_y::R_CLASS_NAME) && c.len() == 3 && ctx.is_kw(&c[1], "::")
     {
         // the synthetic `static` class name spans the keyword
         let kw_span = ctx.span(&c[0]);
+        // `static` in a class-name position is the late-static-binding keyword,
+        // not a constant: compile_class_ref resolves self/parent/static by name.
         let class = if ridx(&c[0]) == zend_y::R_CLASS_NAME {
-            let name = name_from_class_name(ctx, &c[0]);
-            expr(ExprKind::Name(name), line, kw_span)
+            expr(
+                ExprKind::Name(name_from_class_name(ctx, &c[0])),
+                line,
+                kw_span,
+            )
         } else {
             expr(
-                ExprKind::Const(Name {
+                ExprKind::Name(Name {
                     kind: NameKind::Unqualified,
                     text: b"static".to_vec(),
                     span: kw_span,
