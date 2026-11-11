@@ -1173,7 +1173,12 @@ impl Vm {
             InitMethodCall => self.op_init_method_call(fi, op),
             InitStaticMethodCall => self.op_init_static_method_call(fi, op),
             New => self.op_new(fi, op, ip),
-            SendVal | SendVar | SendRef | SendVarEx => self.op_send(fi, op),
+            SendVal | SendVarEx => {
+                if !self.try_send_value(fi, op) {
+                    self.op_send(fi, op);
+                }
+            }
+            SendVar | SendRef => self.op_send(fi, op),
             CheckFuncArg => {}
             SendUnpack => self.op_send_unpack(fi, op),
             SendArray => self.op_send_array(fi, op),
@@ -1354,7 +1359,41 @@ impl Vm {
                     ));
                 }
             }
-            GetClass | GetCalledClass | GetType | Count | Strlen | TypeCheck | Defined => {}
+            TypeCheck => {
+                // Borrow a defined CV/literal: Zend does not incref/decref it
+                // merely to inspect its tag (notably, do not add GC roots).
+                let result = match op.op1 {
+                    Operand::Cv(i)
+                        if {
+                            let frame = &self.frames[fi];
+                            let value = &frame.slots[i as usize];
+                            !value.is_undef()
+                                && !(frame.flags & fflags::ATTACHED != 0
+                                    && matches!(value, Zval::Ref(r) if r.borrow().is_undef()))
+                        } =>
+                    {
+                        type_check(&self.frames[fi].slots[i as usize], op.ext)
+                    }
+                    Operand::Const(i) => type_check(
+                        &self.frames[fi].oa.as_ref().unwrap().literals[i as usize],
+                        op.ext,
+                    ),
+                    Operand::Tmp(_) => {
+                        // FREE_OP1 releases the reference container, if any,
+                        // rather than cloning and dropping its referenced value.
+                        let value = self.rd_raw(fi, op.op1);
+                        type_check(&value, op.ext)
+                    }
+                    _ => {
+                        let value = self.rd(fi, op.op1);
+                        type_check(&value, op.ext)
+                    }
+                };
+                if self.exception.is_none() {
+                    self.set(fi, op.result, Zval::Bool(result));
+                }
+            }
+            GetClass | GetCalledClass | GetType | Count | Strlen | Defined => {}
             FuncNumArgs => {
                 let n = self.frames[fi].num_args as i64;
                 self.set(fi, op.result, Zval::Long(n));
@@ -2325,3 +2364,17 @@ fn match_value_text(vm: &Vm, s: &mut Vec<u8>, v: &Zval, max_len: usize) -> bool 
 }
 
 impl super::ops::NumInfo {}
+
+/// ZEND_TYPE_CHECK rejects closed resources for the resource-only predicate.
+/// Our Tmp represents both Zend TMP and VAR; reference-producing operations
+/// (e.g. a by-reference return) retain their VAR semantics in that slot.
+fn type_check(value: &Zval, mask: u32) -> bool {
+    match value {
+        Zval::Ref(r) => type_check(&r.borrow(), mask),
+        Zval::Resource(r) => {
+            mask & crate::types::mask::RESOURCE != 0
+                && (mask != crate::types::mask::RESOURCE || !r.is_closed())
+        }
+        value => crate::types::TypeDecl::simple(mask).accepts_scalar(value.ty()),
+    }
+}

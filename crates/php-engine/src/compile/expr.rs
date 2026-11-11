@@ -3019,6 +3019,33 @@ impl<'e> Compiler<'e> {
 
     fn compile_call(&mut self, callee: &Expr, args: Option<&[Arg]>, line: u32) -> CResult<Operand> {
         if let ExprKind::Name(n) = &callee.kind {
+            // zend_compile_func_typecheck: only a statically resolved internal
+            // function, with one positional argument, can bypass INIT/SEND/CALL.
+            // Resolve aliases first; namespace fallback calls remain dynamic.
+            if let Some([arg]) = args {
+                if arg.name.is_none() && !arg.unpack {
+                    let (primary, fallback) = self.resolve_function_name(n);
+                    if fallback.is_none() {
+                        let target = primary.to_ascii_lowercase();
+                        if let Some(mask) = Self::typecheck_mask(&target) {
+                            if self.env.function_is_builtin(&target) {
+                                let value = self.compile_expr(&arg.value)?;
+                                // Keep the operand's line, as Zend does: an
+                                // undefined CV in a multiline call warns there.
+                                let result = self.new_tmp();
+                                self.emit_ext(
+                                    Opcode::TypeCheck,
+                                    value,
+                                    Operand::Unused,
+                                    result,
+                                    mask,
+                                );
+                                return Ok(result);
+                            }
+                        }
+                    }
+                }
+            }
             let lc = n.text.to_ascii_lowercase();
             let plain = n.kind != NameKind::Relative && !n.text.contains(&b'\\');
             let in_global_ns = self.ns.is_none() || n.kind == NameKind::FullyQualified;
@@ -3047,6 +3074,22 @@ impl<'e> Compiler<'e> {
                 Ok(self.emit_tmp(Opcode::DoFcall, Operand::Unused, Operand::Unused))
             }
         }
+    }
+
+    fn typecheck_mask(name: &[u8]) -> Option<u32> {
+        use crate::types::mask;
+        Some(match name {
+            b"is_null" => mask::NULL,
+            b"is_bool" => mask::BOOL,
+            b"is_int" | b"is_integer" | b"is_long" => mask::LONG,
+            b"is_float" | b"is_double" => mask::DOUBLE,
+            b"is_string" => mask::STRING,
+            b"is_array" => mask::ARRAY,
+            b"is_object" => mask::OBJECT,
+            b"is_resource" => mask::RESOURCE,
+            b"is_scalar" => mask::BOOL | mask::LONG | mask::DOUBLE | mask::STRING,
+            _ => return None,
+        })
     }
 
     /// Calls Zend compiles to dedicated opcodes / with compile-time checks.

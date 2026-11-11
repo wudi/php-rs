@@ -53,6 +53,7 @@ impl Scalar {
 enum Read {
     Class(Vec<u8>, bool),
     Function(Vec<u8>, bool),
+    BuiltinFunction(Vec<u8>, bool),
     FunctionLocation(Vec<u8>, Option<(Vec<u8>, u32)>),
     Constant(Vec<u8>, Option<Scalar>),
     Stub(bool),
@@ -64,6 +65,7 @@ impl Read {
         match self {
             Self::Class(n, v) => env.class_exists(n) == *v,
             Self::Function(n, v) => env.function_exists(n) == *v,
+            Self::BuiltinFunction(n, v) => env.function_is_builtin(n) == *v,
             Self::FunctionLocation(n, v) => match (v, env.function_location(n)) {
                 (None, None) => true,
                 (Some((f, l)), Some((file, line))) => f.as_slice() == file.as_bytes() && *l == line,
@@ -104,6 +106,11 @@ impl CompileEnv for Recorder<'_> {
     fn function_exists(&self, n: &[u8]) -> bool {
         let v = self.env.function_exists(n);
         self.record(|| Read::Function(n.to_vec(), v));
+        v
+    }
+    fn function_is_builtin(&self, n: &[u8]) -> bool {
+        let v = self.env.function_is_builtin(n);
+        self.record(|| Read::BuiltinFunction(n.to_vec(), v));
         v
     }
     fn function_location(&self, n: &[u8]) -> Option<(ZStr, u32)> {
@@ -341,6 +348,7 @@ mod tests {
         value: Cell<i64>,
         globals: Cell<usize>,
         exists: Cell<bool>,
+        builtin: Cell<bool>,
     }
     impl CompileEnv for Env {
         fn class_exists(&self, _: &[u8]) -> bool {
@@ -348,6 +356,9 @@ mod tests {
         }
         fn function_exists(&self, _: &[u8]) -> bool {
             self.exists.get()
+        }
+        fn function_is_builtin(&self, _: &[u8]) -> bool {
+            self.builtin.get()
         }
         fn ct_eval_const(&self, n: &[u8]) -> Option<Zval> {
             (n == b"CACHE_VALUE").then(|| Zval::Long(self.value.get()))
@@ -379,6 +390,42 @@ mod tests {
         env.exists.set(true);
         assert!(run(&env, name, src, true).is_err());
     }
+    #[test]
+    fn internal_function_identity_is_a_compile_dependency() {
+        let env = Env::default();
+        env.exists.set(true);
+        let name = b"cache-internal-function-test.php";
+        let src = b"<?php is_array($a);";
+        let (normal, _) = run(&env, name, src, true).unwrap();
+        let old = lookup(name, src, true).unwrap();
+        assert!(
+            !normal
+                .main
+                .ops
+                .iter()
+                .any(|op| op.code == crate::opcode::Opcode::TypeCheck)
+        );
+        env.builtin.set(true);
+        let (special, _) = run(&env, name, src, true).unwrap();
+        assert!(
+            special
+                .main
+                .ops
+                .iter()
+                .any(|op| op.code == crate::opcode::Opcode::TypeCheck)
+        );
+        assert!(!Arc::ptr_eq(&old, &lookup(name, src, true).unwrap()));
+        env.builtin.set(false);
+        let (normal, _) = run(&env, name, src, true).unwrap();
+        assert!(
+            !normal
+                .main
+                .ops
+                .iter()
+                .any(|op| op.code == crate::opcode::Opcode::TypeCheck)
+        );
+    }
+
     #[test]
     fn source_mode_and_auto_global_activation() {
         let env = Env::default();

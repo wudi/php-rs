@@ -868,6 +868,34 @@ impl Vm {
             .position(|p| !p.variadic && p.name.as_bytes() == name)
     }
 
+    /// Common positional, by-value sends need neither name resolution nor a
+    /// retained callee handle: cloning an initialized CV/literal cannot reenter
+    /// PHP. References, undefined CVs and temporary/path operands use op_send.
+    #[inline(always)]
+    pub(crate) fn try_send_value(&mut self, fi: usize, op: &Op) -> bool {
+        if op.op2 != Operand::Unused || op.ext & SEND_FROM_CALL != 0 || self.exception.is_some() {
+            return false;
+        }
+        let frame = &mut self.frames[fi];
+        let Some(call) = frame.calls.last_mut() else {
+            return false;
+        };
+        let argno = (op.ext & SEND_ARGS) as usize;
+        if call.magic_name.is_some() || call.func.arg_by_ref(argno - 1) {
+            return false;
+        }
+        let value = match op.op1 {
+            Operand::Cv(i) => match &frame.slots[i as usize] {
+                Zval::Undef | Zval::Ref(_) => return false,
+                v => v.clone(),
+            },
+            Operand::Const(i) => frame.oa.as_ref().unwrap().literals[i as usize].clone(),
+            _ => return false,
+        };
+        call.args.push(value);
+        true
+    }
+
     pub(crate) fn op_send(&mut self, fi: usize, op: &Op) {
         let argno = (op.ext & SEND_ARGS) as usize;
         let named: Option<ZStr> = match op.op2 {
@@ -1477,20 +1505,33 @@ impl Vm {
                     return None;
                 }
                 let oa = oa.clone();
-                let mut f = Frame::new(func.clone(), Some(oa.clone()));
-                for &i in &oa.auto_globals {
-                    let r = self.var_ref(0, oa.vars[i as usize].as_bytes());
-                    f.slots[i as usize] = Zval::Ref(r);
-                }
                 let nparams = func.num_params();
                 let n = call.args.len();
-                let mut args = std::mem::take(&mut call.args).into_iter();
-                for i in 0..n.min(nparams) {
-                    f.slots[i] = args.next().unwrap();
-                }
-                for v in args {
-                    f.args.push(v);
-                }
+                // Positional/named parameter slots already have the compiler's
+                // CV order. Move their exclusively owned buffer into the frame
+                // instead of allocating a second vector and moving each zval.
+                // Extra arguments and auto-global binding keep the general path.
+                let mut f = if n <= nparams && oa.auto_globals.is_empty() {
+                    let mut slots = std::mem::take(&mut call.args);
+                    let count = oa.num_slots as usize;
+                    slots.reserve_exact(count.saturating_sub(slots.len()));
+                    slots.resize_with(count, || Zval::Undef);
+                    Frame::with_slots(func.clone(), Some(oa.clone()), slots)
+                } else {
+                    let mut f = Frame::new(func.clone(), Some(oa.clone()));
+                    for &i in &oa.auto_globals {
+                        let r = self.var_ref(0, oa.vars[i as usize].as_bytes());
+                        f.slots[i as usize] = Zval::Ref(r);
+                    }
+                    let mut args = std::mem::take(&mut call.args).into_iter();
+                    for i in 0..n.min(nparams) {
+                        f.slots[i] = args.next().unwrap();
+                    }
+                    for v in args {
+                        f.args.push(v);
+                    }
+                    f
+                };
                 f.num_args = n as u32;
                 f.named_extra = call.named.take();
                 f.this = call.this.take();

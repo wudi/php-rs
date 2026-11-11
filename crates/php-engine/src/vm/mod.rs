@@ -201,12 +201,18 @@ pub struct Frame {
 impl Frame {
     pub fn new(func: Rc<Func>, oa: Option<Rc<OpArray>>) -> Frame {
         let n = oa.as_ref().map(|o| o.num_slots as usize).unwrap_or(0);
+        Self::with_slots(func, oa, vec![Zval::Undef; n])
+    }
+
+    /// Construct a frame around already initialized, exclusively owned slots.
+    pub(crate) fn with_slots(func: Rc<Func>, oa: Option<Rc<OpArray>>, slots: Vec<Zval>) -> Frame {
+        debug_assert_eq!(slots.len(), oa.as_ref().map_or(0, |o| o.num_slots as usize));
         let scope = func.scope.map(crate::class::class_by_id);
         Frame {
             func,
             oa,
             ip: 0,
-            slots: vec![Zval::Undef; n],
+            slots,
             this: None,
             scope,
             called_scope: None,
@@ -542,6 +548,12 @@ impl crate::compile::CompileEnv for Env<'_> {
     }
     fn function_exists(&self, lcname: &[u8]) -> bool {
         self.vm.functions.contains_key(lcname) || self.vm.builtin_fns.contains_key(lcname)
+    }
+    fn function_is_builtin(&self, lcname: &[u8]) -> bool {
+        match self.vm.functions.get(lcname) {
+            Some(f) => matches!(f.body, crate::func::FuncBody::Builtin(_)),
+            None => self.vm.builtin_fns.contains_key(lcname),
+        }
     }
     fn function_location(&self, lcname: &[u8]) -> Option<(ZStr, u32)> {
         let o = self.vm.functions.get(lcname)?.op_array()?;

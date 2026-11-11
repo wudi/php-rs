@@ -48,6 +48,11 @@ pub trait CompileEnv {
     fn class_exists(&self, lcname: &[u8]) -> bool;
     /// Is a function with this lowercased name already declared?
     fn function_exists(&self, lcname: &[u8]) -> bool;
+    /// Only internal functions may use dedicated VM builtin opcodes. A disabled
+    /// builtin can be replaced by user code with entirely different behavior.
+    fn function_is_builtin(&self, _lcname: &[u8]) -> bool {
+        false
+    }
     /// Where an existing user function was declared, for
     /// `do_bind_function_error`. Built-ins have no location.
     fn function_location(&self, _lcname: &[u8]) -> Option<(ZStr, u32)> {
