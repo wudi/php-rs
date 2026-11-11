@@ -19,6 +19,13 @@ pub fn prefix_nul(b: &[u8]) -> &[u8] {
 }
 
 impl ZStr {
+    /// Rebuild an immutable compiler-template string with its original flags.
+    /// The caller owns a fresh request-local buffer, shared only within that
+    /// instantiation's string pool.
+    pub(crate) fn from_template(bytes: Rc<Vec<u8>>, valid_utf8: bool, interned: bool) -> Self {
+        Self(bytes, valid_utf8, interned)
+    }
+
     pub fn new(v: Vec<u8>) -> ZStr {
         // the interned empty string carries IS_STR_VALID_UTF8
         let valid = v.is_empty();

@@ -929,7 +929,11 @@ impl Vm {
         drop(parse);
         let env = super::Env { vm: self };
         let allocations = crate::mem::infallible();
-        let r = crate::compile::compile(&env, &prog, filename, lex_src, is_eval, short_tags);
+        let r = if self.cache_source && !is_eval && mb.is_none() {
+            crate::compiled_cache::compile(&env, &prog, filename, lex_src, short_tags)
+        } else {
+            crate::compile::compile(&env, &prog, filename, lex_src, is_eval, short_tags)
+        };
         drop(allocations);
         self.memory_overflow();
         // an auto_globals_jit superglobal first named here is created now

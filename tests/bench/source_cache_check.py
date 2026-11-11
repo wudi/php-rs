@@ -27,17 +27,50 @@ LIBRARY = b'''<?php
 function counter() { static $n = 0; return ++$n + REQUEST_VALUE; }
 class Demo { public static function value() { return REQUEST_VALUE + 10; } }
 function factory() { return fn() => REQUEST_VALUE; }
+trait SharedCounter { public function next() { static $n = 0; return ++$n; } }
+class ParentClass { use SharedCounter; public array $items = ['k' => [1, 2]]; }
+class ChildClass extends ParentClass { public int $twice { get => REQUEST_VALUE * 2; } }
+enum Choice: string { case One = 'one'; }
+#[Attribute] class Mark { public function __construct(public array $a = [1]) {} }
+#[Mark([2, 3])] function decorated(array $a = ['x' => [1]]) { $a['x'][] = 2; return $a; }
+function closureCounter() { return static function () { static $a = [0]; return ++$a[0]; }; }
+$x = new ChildClass;
+$y = new ChildClass;
+$x->items['k'][] = 3;
+$c = closureCounter();
+$callable = decorated(...);
+echo json_encode([$x->next(), $y->next(), $x->twice, $y->items,
+    $c(), $c(), closureCounter()(), $callable(), $callable(), Choice::One->value,
+    (new ReflectionFunction('decorated'))->getAttributes()[0]->newInstance()->a]), "\\n";
+
 echo __FILE__, "\\n";
 '''
 
 
+CORPUS = (
+    'oop/traits.php', 'oop/inheritance.php', 'oop/trait_abstract_satisfied.php',
+    'oop/closure_binding.php', 'closures/bind.php', 'functions/closures.php',
+    'functions/default_params.php', 'functions/generators.php',
+    'functions/generator_manual.php', 'arrays/destructuring.php',
+    'arrays/multisort.php', 'arrays/in_place.php',
+    'arrays/merge_recursive_and_map_refs.php', 'reflection/property_defaults.php',
+    'reflection/default_value_format.php', 'reflection/trait_aliases.php',
+    'reflection/interface_order.php', 'closures/fcc_constexpr.php',
+)
+
+
 def run(binary, root, port):
     (root / 'index.php').write_bytes(MAIN)
+    (root / 'string.php').write_bytes(b"<?php define('DYNAMIC_STRING', str_repeat('abc', 3)); require __DIR__ . '/string-lib.php';")
+    (root / 'string-lib.php').write_bytes(b"<?php echo DYNAMIC_STRING; debug_zval_dump(constant('DYNAMIC_STRING'));")
     library = root / 'library.php'
     library.write_bytes(LIBRARY)
     (root / 'other.php').write_bytes(LIBRARY)
     stamp = library.stat()
     replies = []
+    cases = Path(__file__).resolve().parents[1] / 'cases'
+    for i, case in enumerate(CORPUS):
+        (root / f'case{i}.php').write_bytes((cases / case).read_bytes())
     with (root / 'server.log').open('wb') as log:
         proc = subprocess.Popen([str(binary), '-n', '-S', f'127.0.0.1:{port}', '-t', str(root)],
                                 stdout=log, stderr=subprocess.STDOUT)
@@ -53,11 +86,13 @@ def run(binary, root, port):
             else:
                 raise RuntimeError('server did not start')
             for v, file, source in [
-                (1, 'library.php', LIBRARY), (2, 'library.php', LIBRARY),
+                (1, 'library.php', LIBRARY), (1, 'library.php', LIBRARY),
+                (2, 'library.php', LIBRARY), (2, 'library.php', LIBRARY),
                 (3, 'other.php', LIBRARY),
                 (4, 'library.php', LIBRARY.replace(b'+ 10', b'+ 20')),
                 (5, 'library.php', b'<?php echo ;'),
-                (6, 'library.php', LIBRARY), (1, 'library.php', LIBRARY),
+                (6, 'library.php', LIBRARY), (6, 'library.php', LIBRARY),
+                (1, 'library.php', LIBRARY), (1, 'library.php', LIBRARY),
             ]:
                 library.write_bytes(source)
                 os.utime(library, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
@@ -68,6 +103,25 @@ def run(binary, root, port):
                     replies.append((response.status, response.read()))
                 finally:
                     conn.close()
+            for _ in range(3):
+                conn = http.client.HTTPConnection('127.0.0.1', port, timeout=30)
+                try:
+                    conn.request('GET', '/string.php')
+                    response = conn.getresponse()
+                    replies.append((response.status, response.read()))
+                finally:
+                    conn.close()
+            # Three requests exercise both cold compilation and repeated hits;
+            # each request has a fresh VM, but the process cache survives.
+            for i, case in enumerate(CORPUS):
+                for _ in range(3):
+                    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=30)
+                    try:
+                        conn.request('GET', f'/case{i}.php')
+                        response = conn.getresponse()
+                        replies.append((response.status, response.read()))
+                    finally:
+                        conn.close()
         finally:
             proc.terminate()
             try:

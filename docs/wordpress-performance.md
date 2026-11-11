@@ -41,7 +41,7 @@ copy the supplied tree, configure its database and matching site URL, then use
 WordPress's `wp_install()` from `wp-admin/includes/upgrade.php`. The benchmark
 requires a free port and shuts down only the servers it starts.
 
-## Final results
+## Phase 1 results
 
 A fresh run of the same harness after the shared-cache change produced:
 
@@ -113,7 +113,7 @@ The final empty-loop microbenchmark fell from 22.09 to 16.30 ns/iteration
 (release), while function calls fell from 208.72 to 185.33 ns/iteration. Those
 local gains are not substituted for the end-to-end WordPress measurements.
 
-## Cache design and alternatives
+## Phase 1 syntax cache design and alternatives
 
 The cache stores `Arc<Program>` keyed by **exact scanned bytes and short-tag
 mode**. It does not cache output, filesystem permissions, include resolution,
@@ -205,3 +205,66 @@ existing failures are recorded with output hashes in
 Candidate artifacts were snapshotted before starting the baseline to prevent
 the upstream runner from overwriting comparison evidence. Complete logs and
 per-test verdict inventories are retained under `/tmp/php-rs-wordpress-perf/`.
+
+
+## Phase 2: guarded compiled templates
+
+The long-lived host now also caches successful, warning-free compiled files.
+`compiled_cache.rs` records the compiler's `CompileEnv` reads (constant values,
+class/function existence and function declaration locations, stub/multibyte
+settings). A hit requires exact filename, scanned bytes, short-tag mode and
+matching recorded values. Deferred auto-global activation is replayed before
+normal request binding. Source reads, encoding diagnostics and linking remain
+in their original paths. Eval, converted multibyte sources, anonymous-class RTD
+allocation, string/array constant dependencies and compiler warnings use the original
+compiler. No WordPress-specific names or rules participate.
+
+Two designs were considered: retaining request-local `CompiledFile` graphs or
+storing a separate immutable template. Shallow runtime clones would share static
+variables, resolved callable caches and request-local class IDs; making those
+objects thread-safe would spread changes throughout the VM. The chosen
+`compile/template.rs` representation contains only immutable plain data and
+integer graph IDs. Instantiation reconstructs fresh strings, arrays, functions,
+classes, opcode arrays and mutable cache cells while preserving sharing within
+each graph. Normal class binding assigns scopes. Literal arrays regain their
+immutable GC registration. Templates reject runtime objects, resources,
+references, linked functions, used function caches and arrays with mutation
+history. This costs conversion code and request allocations but keeps runtime
+ownership and the PHP reference-counting model unchanged. Exhaustive enum
+matches and explicit runtime struct initializers expose future representation
+changes at build time.
+
+Compiled templates have a separate 128 MiB measured-retention budget and 2,048
+entry limit with LRU eviction. Combined AST/template budgets are 256 MiB, plus
+hash-table bookkeeping, transient conversion allocations and any evicted entries
+still held by active requests. This is not an RSS cap. Freeze/thaw trades cold
+request work and resident memory for lower repeated compilation cost. Lookup
+holds the mutex only while finding an entry; environment validation, compilation
+and instantiation run outside it. Concurrent misses can duplicate compilation
+and the last valid entry wins. No unsafe Send/Sync implementation is used.
+
+The HTTP regression now runs 68 responses, including three requests each for
+18 existing deterministic language cases. It covers actual repeated cache hits,
+changing request constants, static state, closure captures, first-class callables,
+arrays/COW, traits, inheritance, property hooks, enums, reflection, generators,
+source edits and recovery. Unit tests verify retained-entry identity on hits,
+fresh runtime storage, declaration/constant dependency invalidation, auto-global
+replay, source/mode keys and conservative warning/anonymous-class fallback.
+
+String constant dependencies deliberately bypass templates, even when their
+bytes match. A manual `define('S', str_repeat(...)); include ...` probe exposed
+that copying a folded string loses its alias to the live constant and changes
+`debug_zval_dump(constant('S'))` from refcount 3 to 2 on a warm request. The
+HTTP regression includes this case. Supporting these dependencies later requires
+explicit external buffer bindings and alias guards, not just value equality.
+
+The conservative template checkpoint measured 357.525 ms median / 361.855 ms p95
+versus a same-session pre-template binary at 407.978 / 410.549 ms (12.4% less
+median latency). Its PHP OPcache baseline was 38.051 ms. All HTTP bodies matched.
+The initial prototype's 293.742 ms result is **not an accepted result**: it
+preceded the string-alias fix. Raw accepted samples are in
+[the phase 2 data](benchmarks/wordpress-compiled-template-2026-11-11.json).
+The Rust suite passed 354 tests (two ignored); CLI differential remained 802/0.
+The initial template full Zend run again returned 5305 PASS / 7 FAIL / 119 SKIP /
+1 XFAIL, with all 5432 statuses identical to the original baseline. The latest
+host-only string dependency guard is additionally covered by HTTP differential.

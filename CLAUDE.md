@@ -231,3 +231,22 @@ Key routing rules:
 - Save progress → invoke /context-save
 - Resume context → invoke /context-restore
 - Author a backlog-ready spec/issue → invoke /spec
+
+
+## Long-lived compilation caches
+
+The HTTP server and FPM opt into `Vm::cache_source`; ordinary CLI/eval does not.
+`source_cache.rs` shares immutable ASTs by exact scanned bytes/short-tag mode.
+`compiled_cache.rs` additionally memoizes warning-free compiler results by
+filename/source/mode and recorded `CompileEnv` dependencies. Its Send+Sync
+`compile/template.rs` data has no runtime Rc, RefCell or ClassId. Each hit
+instantiates a fresh declaration graph, preserving internal aliases and resetting
+runtime static/call caches, before the ordinary linker runs. Never replace this
+with a shallow `CompiledFile` clone. New compiler environment dependencies must
+be recorded and checked; new runtime declaration fields must be reflected in
+freeze/thaw. Anonymous-class RTD allocation, eval, converted multibyte sources,
+string/array constant dependencies and warnings bypass compiled caching. Each cache retains at
+most 128 MiB measured payload/2,048 entries (not total RSS). Validate changes with
+`python3 tests/bench/source_cache_check.py` as well as CLI suites, since CLI suites
+do not exercise warm cache hits. See `docs/wordpress-performance.md` for design,
+benchmarks and exact Zend baseline comparisons.

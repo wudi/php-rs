@@ -10,6 +10,7 @@ mod class;
 pub mod export;
 pub mod expr;
 pub mod stmt;
+pub(crate) mod template;
 pub(crate) mod walk;
 
 use std::collections::HashMap;
@@ -414,6 +415,10 @@ pub(crate) fn next_rtd_key() -> u32 {
         k.set(v + 1);
         v
     })
+}
+
+pub(crate) fn rtd_key() -> u32 {
+    RTD_KEY.with(|k| k.get())
 }
 
 /// `CG(rtd_key_counter)` is compile globals: it restarts with each request.

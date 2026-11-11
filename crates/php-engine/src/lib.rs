@@ -8,6 +8,7 @@ pub mod array;
 pub mod builtins;
 pub mod class;
 pub mod compile;
+mod compiled_cache;
 pub mod constexpr;
 pub mod func;
 pub mod mem;
