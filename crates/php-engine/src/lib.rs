@@ -33,6 +33,7 @@ pub use vm::{ServerRequest, Vm};
 /// (`mem::reset_request()` handles those at the request boundary) and the
 /// tokio runtime.
 pub fn reset_thread_state() {
+    builtins::pdo::close_request_connections();
     object::reset_store();
     resource::reset_stream_dtors();
     class::reset_classes();

@@ -540,6 +540,24 @@ fn extra_children(o: &ZObject, mut out: &mut Vec<Key>) {
             if let Some(d) = b.downcast_ref::<crate::builtins::intl::resourcebundle::RbIterData>() {
                 d.for_each_zval(&mut |v| zval_key(v, &mut out));
             }
+            // PDO/PDOStatement keep each other alive in native state: the dbh
+            // owns `query_stmt` and the statement owns the dbh object.
+            if let Some(d) = b.downcast_ref::<crate::builtins::pdo::DbObj>() {
+                d.d.for_each_zval(&mut |v| zval_key(v, &mut out));
+            }
+            if let Some(d) = b.downcast_ref::<Option<crate::builtins::pdo::StmtObj>>()
+                && let Some(d) = d
+            {
+                d.s.for_each_zval(&mut |v| zval_key(v, &mut out));
+            }
+            if let Some(d) = b.downcast_ref::<crate::builtins::pdo::RowObj>() {
+                d.for_each_zval(&mut |v| zval_key(v, &mut out));
+            }
+            if let Some((d, _)) =
+                b.downcast_ref::<(crate::builtins::pdo::PdoIterData, crate::object::IterHandle)>()
+            {
+                d.for_each_zval(&mut |v| zval_key(v, &mut out));
+            }
         }
         _ => {}
     }

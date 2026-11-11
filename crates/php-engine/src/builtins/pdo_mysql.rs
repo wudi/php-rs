@@ -471,15 +471,22 @@ pub struct MysqlDb {
 
 impl Drop for MysqlDb {
     fn drop(&mut self) {
-        let h = self.server.get();
-        if !h.is_null() {
-            unsafe { ffi::mysql_close(h) };
-            self.server.set(std::ptr::null_mut());
-        }
+        self.close_connection();
     }
 }
 
 impl MysqlDb {
+    fn close_connection(&self) {
+        let h = self.server.get();
+        if !h.is_null() {
+            // libmysql frees the connection's statement handles here. A
+            // PDOStatement outliving the dbh must not touch them again.
+            unsafe { ffi::mysql_close(h) };
+            self.server.set(std::ptr::null_mut());
+            self.deferred.borrow_mut().clear();
+        }
+    }
+
     /// mysqlnd closes one statement without disturbing the rows another
     /// statement is still reading; libmysql's `mysql_stmt_close` cancels them
     /// with error 2050, so the close waits for an idle connection.
@@ -1741,6 +1748,10 @@ impl PdoDriver for MysqlDriver {
         "mysql"
     }
 
+    fn close_connection(&self) {
+        self.sh.close_connection();
+    }
+
     /// `pdo_mysql_check_liveness`: `mysql_ping` reports a connection the
     /// server closed. PHP-enabled builds would set `MYSQL_OPT_RECONNECT` (and
     /// then `mysql_ping` silently reconnects, which is why the mysqlnd-only
@@ -2091,6 +2102,10 @@ impl Drop for MysqlStmtState {
     fn drop(&mut self) {
         let s = self.stmt.get();
         let c = self.sh.server.get();
+        // `mysql_close` already freed this connection's statement handles.
+        if c.is_null() {
+            return;
+        }
         // libmysql's `mysql_stmt_close` cancels the rows *another* statement
         // is still reading (mysqlnd does not), so a busy connection queues it
         if !s.is_null() && !c.is_null() && unsafe { ffi::pdo_mysql_shim_conn_ready(c) } == 0 {

@@ -142,6 +142,10 @@ pub trait PdoDriver {
     /// being destroyed rolls back an open transaction. There is no VM here to
     /// report a failed rollback to, and php ignores it too.
     fn rollback_on_close(&self) {}
+    /// `pdo_dbh_free_storage` also closes the driver's connection. Zend frees
+    /// the dbh even when a PDOStatement object is still alive from a cycle;
+    /// without this, a worker thread leaks one server connection per request.
+    fn close_connection(&self) {}
     fn get_attribute(&self, vm: &mut Vm, attr: i64) -> Option<Zval>;
     /// false = attribute unsupported (the caller reports it).
     fn set_attribute(&self, vm: &mut Vm, attr: i64, v: &Zval) -> bool;
@@ -336,6 +340,17 @@ impl Db {
     }
 }
 
+impl Drop for Db {
+    fn drop(&mut self) {
+        // A PDOStatement can keep `Rc<Db>` alive in a reference cycle that the
+        // collector has not run yet. Zend's `pdo_dbh_free_storage` closes the
+        // connection when the dbh is freed, not when the driver object is.
+        if let Some(d) = self.driver.borrow().as_ref() {
+            d.close_connection();
+        }
+    }
+}
+
 /// `php_pdo_dbh_fetch_object`.
 pub struct DbObj {
     pub d: Rc<Db>,
@@ -492,6 +507,25 @@ fn stmt_of(o: &ZObj) -> Option<Rc<Stmt>> {
 thread_local! {
     static PERSISTENT: RefCell<std::collections::HashMap<Vec<u8>, Rc<Db>>> =
         RefCell::new(std::collections::HashMap::new());
+    /// Non-persistent dbh handles created by this request. A PDOStatement can
+    /// keep `Rc<Db>` in a cycle the collector has not run, so request teardown
+    /// closes these explicitly instead of waiting for `Db::drop`.
+    static REQUEST_DBS: RefCell<Vec<std::rc::Weak<Db>>> = RefCell::new(Vec::new());
+}
+
+/// `php_request_shutdown`: Zend frees the dbh (and its connection) even when
+/// userland still references the PDO object from a static property or a cycle.
+pub fn close_request_connections() {
+    let dbs = REQUEST_DBS.with(|d| std::mem::take(&mut *d.borrow_mut()));
+    for w in dbs {
+        let Some(db) = w.upgrade() else { continue };
+        if db.is_persistent.get() {
+            continue;
+        }
+        if let Some(d) = db.driver.borrow().as_ref() {
+            d.close_connection();
+        }
+    }
 }
 
 // ---- error reporting (ext/pdo/pdo_dbh.c) --------------------------------------
@@ -1049,6 +1083,9 @@ fn construct_driver(vm: &mut Vm, args: &[Zval], creating: bool) -> Option<ZObj> 
         db.error_mode.set(old_mode);
         if !ok {
             return None;
+        }
+        if key.is_none() {
+            REQUEST_DBS.with(|d| d.borrow_mut().push(std::rc::Rc::downgrade(&db)));
         }
         if let Some(k) = key {
             PERSISTENT.with(|p| p.borrow_mut().insert(k, db.clone()));
@@ -4155,15 +4192,19 @@ impl RowObj {
     }
 }
 
-pub fn iter_for_each(o: &ZObj, f: &mut dyn FnMut(&Zval)) {
-    let _ = o.native::<(PdoIterData, crate::object::IterHandle), _>(|(d, _)| {
-        if let Some(s) = &d.stmt {
+impl PdoIterData {
+    pub fn for_each_zval(&self, f: &mut dyn FnMut(&Zval)) {
+        if let Some(s) = &self.stmt {
             f(&Zval::Obj(s.clone()));
         }
-        if let Some(v) = &d.ahead {
+        if let Some(v) = &self.ahead {
             f(v);
         }
-    });
+    }
+}
+
+pub fn iter_for_each(o: &ZObj, f: &mut dyn FnMut(&Zval)) {
+    let _ = o.native::<(PdoIterData, crate::object::IterHandle), _>(|(d, _)| d.for_each_zval(f));
 }
 
 // ---- deprecated PDO::sqlite* aliases -----------------------------------------
@@ -4440,5 +4481,73 @@ mod tests {
         assert_eq!(names("a / :b"), [":b"]);
         // an unterminated block comment is two specials, so the bind survives
         assert_eq!(names("/* :x"), [":x"]);
+    }
+
+    struct CountingDriver(Rc<std::cell::Cell<usize>>);
+
+    impl PdoDriver for CountingDriver {
+        fn driver_name(&self) -> &'static str {
+            "test"
+        }
+        fn prepare(&self, _: &mut Vm, _: &[u8], _: &Stmt) -> bool {
+            unimplemented!()
+        }
+        fn do_query(&self, _: &mut Vm, _: &[u8]) -> Option<i64> {
+            unimplemented!()
+        }
+        fn last_insert_id(&self, _: Option<&[u8]>) -> Option<Vec<u8>> {
+            unimplemented!()
+        }
+        fn quote(&self, _: &mut Vm, _: &[u8], _: i64) -> Option<Vec<u8>> {
+            unimplemented!()
+        }
+        fn begin(&self, _: &mut Vm) -> bool {
+            unimplemented!()
+        }
+        fn commit(&self, _: &mut Vm) -> bool {
+            unimplemented!()
+        }
+        fn rollback(&self, _: &mut Vm) -> bool {
+            unimplemented!()
+        }
+        fn in_transaction(&self) -> bool {
+            false
+        }
+        fn get_attribute(&self, _: &mut Vm, _: i64) -> Option<Zval> {
+            unimplemented!()
+        }
+        fn set_attribute(&self, _: &mut Vm, _: i64, _: &Zval) -> bool {
+            unimplemented!()
+        }
+        fn fetch_err(&self) -> Option<(i64, Vec<u8>)> {
+            None
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn close_connection(&self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    /// Request teardown closes a non-persistent dbh even when a PDOStatement
+    /// cycle still holds `Rc<Db>`; persistent handles stay open.
+    #[test]
+    fn request_teardown_closes_non_persistent_connections() {
+        let closes = Rc::new(std::cell::Cell::new(0));
+        let plain = Db::new();
+        plain
+            .driver
+            .replace(Some(Rc::new(CountingDriver(closes.clone()))));
+        let persistent = Db::new();
+        persistent.is_persistent.set(true);
+        persistent
+            .driver
+            .replace(Some(Rc::new(CountingDriver(closes.clone()))));
+        REQUEST_DBS
+            .with(|d| *d.borrow_mut() = vec![Rc::downgrade(&plain), Rc::downgrade(&persistent)]);
+        close_request_connections();
+        assert_eq!(closes.get(), 1);
+        assert!(REQUEST_DBS.with(|d| d.borrow().is_empty()));
     }
 }
