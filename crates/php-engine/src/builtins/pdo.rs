@@ -122,7 +122,7 @@ pub struct BoundParam {
 
 /// `pdo_dbh_methods`: one connection. Errors are reported through the shared
 /// `Db` (sqlstate) and `fetch_err`.
-pub trait PdoDriver {
+pub trait PdoDriver: crate::object::NativeData {
     fn driver_name(&self) -> &'static str;
     fn prepare(&self, vm: &mut Vm, sql: &[u8], st: &Stmt) -> bool;
     /// `doer`: rows affected, or None on error (already reported).
@@ -148,6 +148,9 @@ pub trait PdoDriver {
     /// Required rather than defaulted: a new driver that forgets it would
     /// silently reintroduce the leak.
     fn close_connection(&self);
+    /// Release request-owned callbacks on a cached connection without closing
+    /// the persistent native handle. Required for every driver.
+    fn request_shutdown(&self);
     fn get_attribute(&self, vm: &mut Vm, attr: i64) -> Option<Zval>;
     /// false = attribute unsupported (the caller reports it).
     fn set_attribute(&self, vm: &mut Vm, attr: i64, v: &Zval) -> bool;
@@ -188,7 +191,7 @@ pub mod placeholder {
 }
 
 /// `pdo_stmt_methods`: one prepared statement.
-pub trait PdoStmt {
+pub trait PdoStmt: crate::object::NativeData {
     fn execute(&self, vm: &mut Vm, st: &Stmt) -> bool;
     /// `fetcher` + `get_col`: the whole row, materialized.
     fn fetch(&self, vm: &mut Vm, st: &Stmt) -> Option<Vec<Zval>>;
@@ -521,12 +524,27 @@ pub fn close_request_connections() {
     let dbs = REQUEST_DBS.with(|d| std::mem::take(&mut *d.borrow_mut()));
     for w in dbs {
         let Some(db) = w.upgrade() else { continue };
-        if db.is_persistent.get() {
-            continue;
+        if let Some(d) = db.driver() {
+            if !db.is_persistent.get() {
+                d.close_connection();
+            }
         }
-        if let Some(d) = db.driver.borrow().as_ref() {
-            d.close_connection();
+    }
+    // A persistent connection may survive, never its request's PHP objects,
+    // callbacks, statement class or transaction. Do not hold the pool borrow
+    // while dropping values (their destructors may re-enter PDO).
+    let cached: Vec<_> = PERSISTENT.with(|p| p.borrow().values().cloned().collect());
+    for db in cached {
+        db.query_stmt.borrow_mut().take();
+        db.def_stmt_ctor_args.borrow_mut().take();
+        db.def_stmt.borrow_mut().take();
+        if let Some(driver) = db.driver() {
+            driver.request_shutdown();
+            if driver.in_transaction() {
+                driver.rollback_on_close();
+            }
         }
+        db.in_txn.set(false);
     }
 }
 
@@ -4145,6 +4163,9 @@ pub fn not_comparable(o: &ZObj) -> bool {
 
 impl Db {
     pub fn for_each_zval(&self, f: &mut dyn FnMut(&Zval)) {
+        if let Some(driver) = self.driver.borrow().as_ref() {
+            driver.trace(f);
+        }
         if let Some(v) = self.def_stmt_ctor_args.borrow().as_ref() {
             f(v);
         }
@@ -4156,6 +4177,9 @@ impl Db {
 
 impl Stmt {
     pub fn for_each_zval(&self, f: &mut dyn FnMut(&Zval)) {
+        if let Some(driver) = self.driver.borrow().as_ref() {
+            driver.trace(f);
+        }
         if let Some(v) = self.db_obj.borrow().as_ref() {
             f(&Zval::Obj(v.clone()));
         }
@@ -4487,7 +4511,12 @@ mod tests {
 
     struct CountingDriver(Rc<std::cell::Cell<usize>>);
 
+    impl crate::object::NativeData for CountingDriver {
+        fn trace(&self, _: &mut dyn FnMut(&Zval)) {}
+    }
+
     impl PdoDriver for CountingDriver {
+        fn request_shutdown(&self) {}
         fn driver_name(&self) -> &'static str {
             "test"
         }
@@ -4551,5 +4580,29 @@ mod tests {
         close_request_connections();
         assert_eq!(closes.get(), 1);
         assert!(REQUEST_DBS.with(|d| d.borrow().is_empty()));
+    }
+}
+
+impl crate::object::NativeData for RowObj {
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        self.for_each_zval(visit);
+    }
+}
+
+impl crate::object::NativeData for PdoIterData {
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        self.for_each_zval(visit);
+    }
+}
+
+impl crate::object::NativeData for DbObj {
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        self.d.for_each_zval(visit);
+    }
+}
+
+impl crate::object::NativeData for StmtObj {
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        self.s.for_each_zval(visit);
     }
 }

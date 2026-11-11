@@ -516,6 +516,7 @@ impl Server {
     }
 
     fn dispatch(&self, req: &Request, addr: &str) -> Vec<u8> {
+        let _request = php_engine::RequestGuard::begin();
         // php_http_parser maps an unknown method to PHP_HTTP_NOT_IMPLEMENTED
         if !KNOWN_METHODS.contains(&req.method.as_str()) {
             return error_page(req, 501, None);

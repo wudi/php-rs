@@ -308,3 +308,9 @@ pub fn from_enumeration(vm: &mut Vm, e: *mut super::icu::UEnumeration) -> Zval {
         None => Zval::Bool(false),
     }
 }
+
+impl crate::object::NativeData for IterData {
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        self.for_each_zval(visit);
+    }
+}

@@ -704,3 +704,9 @@ pub static SPL_STACK: BuiltinClass = BuiltinClass {
     on_inherit: None,
     ctor_error: None,
 };
+
+impl crate::object::NativeData for DllData {
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        self.for_each_zval(visit);
+    }
+}

@@ -2892,3 +2892,6 @@ mod tests {
         assert_eq!(probab_prime_p(&composite, 25), 0);
     }
 }
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(GmpData, GmpData { num: _ });

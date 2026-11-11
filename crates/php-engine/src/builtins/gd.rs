@@ -3555,3 +3555,9 @@ pub const FUNCS: &[(&str, BuiltinFn)] = &[
     ("imageftbbox", gd_fn!(imageftbbox)),
     ("gd_info", gd_fn!(gd_info)),
 ];
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(GdImageData, GdImageData { ptr: _ });
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(GdFontData, GdFontData { ptr: _, custom: _ });

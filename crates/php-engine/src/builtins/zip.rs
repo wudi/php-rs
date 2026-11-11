@@ -3126,3 +3126,21 @@ pub const FUNCS: &[(&str, BuiltinFn)] = &[
 
 /// `phpversion("zip")` / `ReflectionExtension::getVersion()`.
 pub const VERSION: &str = "1.22.8";
+
+impl crate::object::NativeData for ZipObj {
+    // ext/zip/php_zip.c: php_zip_get_gc exposes properties only.
+    fn gc_trace(&self, _: &mut dyn FnMut(&crate::zval::Zval)) {}
+
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        if let Some(a) = &self.archive {
+            // Streams can independently keep the archive and its callbacks
+            // alive. Do not subtract their references as this object's edges.
+            if Rc::strong_count(a) == 1 {
+                let a = a.borrow();
+                for v in [&a.cb.progress, &a.cb.cancel].into_iter().flatten() {
+                    visit(v);
+                }
+            }
+        }
+    }
+}

@@ -704,3 +704,13 @@ pub fn clone_data(o: &ZObj) -> Option<Extra> {
     };
     Some(Extra::Native(Box::new(data)))
 }
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(
+    ConvData,
+    ConvData {
+        src: _,
+        dest: _,
+        error: _
+    }
+);

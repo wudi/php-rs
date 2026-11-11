@@ -907,3 +907,14 @@ pub fn unsplice_frames(vm: &mut Vm, lens: Vec<usize>) {
     }
     vm.frames.extend(rest);
 }
+
+impl crate::object::NativeData for FiberData {
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        gc_values(self, &mut |v, o| {
+            if let Some(o) = o {
+                visit(&Zval::Obj(o.clone()));
+            }
+            visit(v);
+        });
+    }
+}

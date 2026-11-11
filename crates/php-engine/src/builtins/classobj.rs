@@ -1988,3 +1988,24 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
 fn _u() -> BuiltinFn {
     get_object_vars_dummy
 }
+
+impl crate::object::NativeData for WeakRefData {
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        let _ = visit; // The referent is weak.
+    }
+}
+
+impl crate::object::NativeData for WeakMapData {
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        let _ = visit; // Ephemerons are handled by gc::{key_edges,map_edges}.
+    }
+}
+
+impl crate::object::NativeData for WeakMapIterData {
+    // Zend/zend_weakrefs.c: weakmap iterator get_gc is NULL.
+    fn gc_trace(&self, _: &mut dyn FnMut(&crate::zval::Zval)) {}
+
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        visit(&Zval::Obj(self.map.clone()));
+    }
+}

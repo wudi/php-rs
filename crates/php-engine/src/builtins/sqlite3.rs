@@ -168,6 +168,7 @@ impl Drop for StmtShared {
 pub struct ResultShared {
     db: Rc<DbShared>,
     stmt: Rc<StmtShared>,
+    stmt_obj: Option<ZObj>,
     is_prepared_statement: bool,
     /// `result_obj->column_names`, filled by the first ASSOC fetch
     column_names: RefCell<Option<Vec<ZStr>>>,
@@ -1376,6 +1377,7 @@ fn query(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let r = Rc::new(ResultShared {
         db: db.clone(),
         stmt: st,
+        stmt_obj: None,
         is_prepared_statement: false,
         column_names: RefCell::new(None),
         column_count: Cell::new(-1),
@@ -1947,6 +1949,7 @@ fn stmt_execute(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
             let r = Rc::new(ResultShared {
                 db: st.db.clone(),
                 stmt: st,
+                stmt_obj: Some(o.clone()),
                 is_prepared_statement: true,
                 column_names: RefCell::new(None),
                 column_count: Cell::new(-1),
@@ -2363,3 +2366,53 @@ pub static SQLITE3_RESULT: BuiltinClass = BuiltinClass {
     on_inherit: None,
     ctor_error: None,
 };
+
+impl crate::object::NativeData for DbObj {
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        let d = &self.shared;
+        if let Some(v) = d.authorizer.borrow().as_ref() {
+            visit(v);
+        }
+        for cb in d.funcs.borrow().iter() {
+            for v in [&cb.func, &cb.fini].into_iter().flatten() {
+                visit(v);
+            }
+        }
+        for cb in d.collations.borrow().iter() {
+            visit(&cb.cmp);
+        }
+    }
+}
+
+impl crate::object::NativeData for StmtObj {
+    // ext/sqlite3/sqlite3.c: statement uses zend_std_get_gc.
+    fn gc_trace(&self, _: &mut dyn FnMut(&crate::zval::Zval)) {}
+
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        self.shared.trace(visit);
+    }
+}
+
+impl crate::object::NativeData for StmtShared {
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        if let Some(o) = self.db_obj.borrow().as_ref() {
+            visit(&Zval::Obj(o.clone()));
+        }
+        for p in self.bound.borrow().iter() {
+            visit(&p.value);
+        }
+    }
+}
+
+impl crate::object::NativeData for ResultObj {
+    // ext/sqlite3/sqlite3.c: result uses zend_std_get_gc.
+    fn gc_trace(&self, _: &mut dyn FnMut(&crate::zval::Zval)) {}
+
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        if let Some(o) = &self.shared.stmt_obj {
+            visit(&Zval::Obj(o.clone()));
+        } else {
+            self.shared.stmt.trace(visit);
+        }
+    }
+}

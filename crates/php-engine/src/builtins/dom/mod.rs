@@ -954,3 +954,13 @@ fn import_simplexml_common(vm: &mut crate::vm::Vm, a: &mut [Zval], modern: bool)
     }
     node::create_object_in(vm, node, doc)
 }
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(
+    NodeData,
+    NodeData {
+        node: _,
+        doc: _,
+        kind: _
+    }
+);

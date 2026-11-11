@@ -1744,6 +1744,9 @@ impl MysqlDb {
 }
 
 impl PdoDriver for MysqlDriver {
+    fn request_shutdown(&self) { // No request-owned PHP callbacks.
+    }
+
     fn driver_name(&self) -> &'static str {
         "mysql"
     }
@@ -2852,3 +2855,17 @@ pub static PDO_MYSQL: BuiltinClass = BuiltinClass {
     on_inherit: None,
     ctor_error: None,
 };
+
+impl crate::object::NativeData for MysqlStmtState {
+    fn trace(&self, visit: &mut dyn FnMut(&Zval)) {
+        for v in self.row.borrow().iter() {
+            visit(v);
+        }
+    }
+}
+
+impl crate::object::NativeData for MysqlDriver {
+    fn trace(&self, visit: &mut dyn FnMut(&Zval)) {
+        let _ = visit; // Native handles only; shared DB callbacks belong to the DB object.
+    }
+}

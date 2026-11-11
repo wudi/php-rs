@@ -275,6 +275,35 @@ pub fn reset() {
     ACTIVATED_AT.with(|a| a.set(hrtime()));
 }
 
+/// Break reference/array-only cycles at request teardown, including when GC
+/// was disabled. Objects are dismantled separately by the object store. Take
+/// strong holds before releasing any values: their drops mutate ROOTS.
+pub(crate) fn release_request_references() {
+    let refs: Vec<Rc<Reference>> = ROOTS.with(|roots| {
+        roots
+            .borrow()
+            .iter()
+            .filter_map(|root| match root {
+                Root::Ref(p) => {
+                    // SAFETY: a registered root is live until its owner's Drop
+                    // removes it. No values are released while ROOTS is borrowed.
+                    unsafe {
+                        Rc::increment_strong_count(*p);
+                        Some(Rc::from_raw(*p))
+                    }
+                }
+                Root::Obj(_) => None,
+            })
+            .collect()
+    });
+    suppress_roots(|| {
+        for r in &refs {
+            drop(r.val.replace(Zval::Null));
+        }
+        drop(refs);
+    });
+}
+
 pub fn set_enabled(on: bool) {
     ENABLED.with(|e| e.set(on));
 }
@@ -490,75 +519,7 @@ fn extra_children(o: &ZObject, mut out: &mut Vec<Key>) {
                 None => {}
             }
         }
-        Extra::Native(b) => {
-            // a suspended fiber's values live on its own stack
-            if let Some(fd) = b.downcast_ref::<crate::builtins::fiber::FiberData>() {
-                crate::builtins::fiber::gc_values(fd, &mut |v, o| {
-                    if let Some(o) = o {
-                        out.push(Key::Obj(o.as_ptr()));
-                    }
-                    zval_key(v, &mut out);
-                });
-            }
-            // native object state that holds zvals
-            if let Some(d) = b.downcast_ref::<crate::builtins::xml::XmlData>() {
-                d.for_each_zval(&mut |v| zval_key(v, &mut out));
-            }
-            if let Some(d) = b.downcast_ref::<crate::builtins::spl_storage::StorageData>() {
-                d.for_each_zval(&mut |v| zval_key(v, &mut out));
-            }
-            if let Some(d) = b.downcast_ref::<crate::builtins::spl_multiple::MiData>() {
-                d.for_each_zval(&mut |v| zval_key(v, &mut out));
-            }
-            if let Some(d) = b.downcast_ref::<crate::builtins::spl_heap::HeapData>() {
-                for e in &d.elems {
-                    e.for_each_zval(&mut |v| zval_key(v, &mut out));
-                }
-            }
-            if let Some(d) =
-                b.downcast_ref::<std::cell::RefCell<crate::builtins::spl_dllist::DllData>>()
-            {
-                d.borrow().for_each_zval(&mut |v| zval_key(v, &mut out));
-            }
-            if let Some(d) = b.downcast_ref::<crate::builtins::spl_array::SplArrayData>() {
-                d.for_each_zval(&mut |v| zval_key(v, &mut out));
-            }
-            if let Some(d) = b.downcast_ref::<crate::builtins::spl_fixed::FixedData>() {
-                d.for_each_zval(&mut |v| zval_key(v, &mut out));
-            }
-            if let Some(d) = b.downcast_ref::<crate::builtins::spl_iterators::DitData>() {
-                d.for_each_zval(&mut |v| zval_key(v, &mut out));
-            }
-            if let Some(d) = b.downcast_ref::<crate::builtins::spl_iterators::RiiData>() {
-                d.for_each_zval(&mut |v| zval_key(v, &mut out));
-            }
-            // IntlIterator holds its own object (zoi_with_current)
-            if let Some(d) = b.downcast_ref::<crate::builtins::intl::iterator::IterData>() {
-                d.for_each_zval(&mut |v| zval_key(v, &mut out));
-            }
-            // ResourceBundle's InternalIterator holds the bundle
-            if let Some(d) = b.downcast_ref::<crate::builtins::intl::resourcebundle::RbIterData>() {
-                d.for_each_zval(&mut |v| zval_key(v, &mut out));
-            }
-            // PDO/PDOStatement keep each other alive in native state: the dbh
-            // owns `query_stmt` and the statement owns the dbh object.
-            if let Some(d) = b.downcast_ref::<crate::builtins::pdo::DbObj>() {
-                d.d.for_each_zval(&mut |v| zval_key(v, &mut out));
-            }
-            if let Some(d) = b.downcast_ref::<Option<crate::builtins::pdo::StmtObj>>()
-                && let Some(d) = d
-            {
-                d.s.for_each_zval(&mut |v| zval_key(v, &mut out));
-            }
-            if let Some(d) = b.downcast_ref::<crate::builtins::pdo::RowObj>() {
-                d.for_each_zval(&mut |v| zval_key(v, &mut out));
-            }
-            if let Some((d, _)) =
-                b.downcast_ref::<(crate::builtins::pdo::PdoIterData, crate::object::IterHandle)>()
-            {
-                d.for_each_zval(&mut |v| zval_key(v, &mut out));
-            }
-        }
+        Extra::Native(b) => b.trace(&mut |v| zval_key(v, &mut out)),
         _ => {}
     }
 }

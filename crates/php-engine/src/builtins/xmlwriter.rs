@@ -1150,3 +1150,13 @@ pub fn register(vm: &mut Vm) {
         vm.builtin_fns.insert(name.as_bytes(), *f);
     }
 }
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(
+    WriterData,
+    WriterData {
+        ptr: _,
+        out: _,
+        memory: _
+    }
+);

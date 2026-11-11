@@ -1099,3 +1099,17 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("hash_update_stream", hash_update_stream),
     ("hash_update_file", hash_update_file),
 ];
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(
+    HashCtx,
+    HashCtx {
+        algo: _,
+        block: _,
+        key: _,
+        opts: _,
+        buf: _,
+        finalized: _,
+        initialized: _
+    }
+);

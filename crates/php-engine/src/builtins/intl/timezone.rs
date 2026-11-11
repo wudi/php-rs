@@ -1064,3 +1064,13 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("intltz_get_windows_id", get_windows_id),
     ("intltz_get_id_for_windows_id", get_id_for_windows_id),
 ];
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(
+    TzData,
+    TzData {
+        cal: _,
+        id: _,
+        error: _
+    }
+);

@@ -2026,3 +2026,6 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("bcceil", bcceil),
     ("bcround", bcround),
 ];
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(NumData, NumData { num: _, scale: _ });

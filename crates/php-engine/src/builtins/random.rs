@@ -1775,3 +1775,12 @@ mod tests {
         );
     }
 }
+
+impl crate::object::NativeData for EngineState {
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        let _ = visit;
+        match self {
+            Self::Mt(_) | Self::Pcg(_) | Self::Xo(_) | Self::Secure => {}
+        }
+    }
+}

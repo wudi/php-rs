@@ -4309,3 +4309,30 @@ pub const FUNCS: &[(&str, BuiltinFn)] = &[
     ("ldap_exop_whoami", ldap_exop_whoami),
     ("ldap_parse_exop", ldap_parse_exop),
 ];
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(ResultData, ResultData { result: _ });
+
+impl crate::object::NativeData for LinkData {
+    // ext/ldap/ldap.c: LDAP objects use zend_std_get_gc.
+    fn gc_trace(&self, _: &mut dyn FnMut(&crate::zval::Zval)) {}
+
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        let callback = self.rebind.take();
+        if let Some(v) = &callback {
+            visit(v);
+        }
+        self.rebind.set(callback);
+    }
+}
+
+impl crate::object::NativeData for EntryData {
+    // ext/ldap/ldap.c: LDAP objects use zend_std_get_gc.
+    fn gc_trace(&self, _: &mut dyn FnMut(&crate::zval::Zval)) {}
+
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        if let Some(v) = &self.res {
+            visit(v);
+        }
+    }
+}

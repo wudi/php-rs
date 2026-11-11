@@ -277,3 +277,18 @@ const METHODS: &[(&str, BuiltinFn)] = &[
     ("setsecurityprefs", methods::set_security_prefs),
     ("getsecurityprefs", methods::get_security_prefs),
 ];
+
+impl crate::object::NativeData for XslData {
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        let callbacks = self.callbacks.borrow();
+        for ns in callbacks
+            .php_ns
+            .iter()
+            .chain(callbacks.namespaces.iter().map(|(_, ns)| ns))
+        {
+            for (_, v) in &ns.funcs {
+                visit(v);
+            }
+        }
+    }
+}

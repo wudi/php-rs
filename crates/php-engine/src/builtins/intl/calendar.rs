@@ -1907,3 +1907,6 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("intlgregcal_get_gregorian_change", get_gregorian_change),
     ("intlgregcal_is_leap_year", is_leap_year),
 ];
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(CalData, CalData { cal: _, error: _ });

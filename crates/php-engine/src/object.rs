@@ -52,12 +52,99 @@ pub const SLOT_REINIT: u8 = 4;
 /// Slot flag: lazy property not yet initialized (IS_PROP_LAZY).
 pub const SLOT_LAZY: u8 = 8;
 
+/// GC contract for opaque builtin state. There is deliberately no default or
+/// blanket implementation: adding a native payload must account for its strong
+/// PHP references, even when the correct answer is that it owns none.
+/// Report each owned reference once. Weak references and class metadata are not
+/// edges. Shared native storage must have a single PHP owner (or expose its own
+/// ownership node), never be traversed once per alias.
+///
+/// ```compile_fail
+/// use php_engine::object::Extra;
+/// struct Untraced;
+/// let _ = Extra::Native(Box::new(Untraced));
+/// ```
+pub trait NativeData: Any {
+    fn trace(&self, visit: &mut dyn FnMut(&Zval));
+
+    /// Zend's visible collection policy. A few upstream handlers deliberately
+    /// expose fewer edges than they own. Such compatibility exceptions must be
+    /// explicit at the type, with a source reference; request teardown still
+    /// dismantles the payload unconditionally, even with GC disabled.
+    fn gc_trace(&self, visit: &mut dyn FnMut(&Zval)) {
+        self.trace(visit);
+    }
+}
+
+impl dyn NativeData {
+    pub fn downcast<T: Any>(self: Box<Self>) -> Result<Box<T>, Box<Self>> {
+        if self.is::<T>() {
+            Ok((self as Box<dyn Any>).downcast().ok().unwrap())
+        } else {
+            Err(self)
+        }
+    }
+    pub fn downcast_ref<T: Any>(&self) -> Option<&T> {
+        (self as &dyn Any).downcast_ref()
+    }
+    pub fn downcast_mut<T: Any>(&mut self) -> Option<&mut T> {
+        (self as &mut dyn Any).downcast_mut()
+    }
+    pub fn is<T: Any>(&self) -> bool {
+        (self as &dyn Any).is::<T>()
+    }
+}
+
+impl<T: NativeData> NativeData for Option<T> {
+    fn trace(&self, visit: &mut dyn FnMut(&Zval)) {
+        if let Some(value) = self {
+            value.trace(visit);
+        }
+    }
+    fn gc_trace(&self, visit: &mut dyn FnMut(&Zval)) {
+        if let Some(value) = self {
+            value.gc_trace(visit);
+        }
+    }
+}
+
+impl<T: NativeData> NativeData for RefCell<T> {
+    fn trace(&self, visit: &mut dyn FnMut(&Zval)) {
+        self.borrow().trace(visit);
+    }
+    fn gc_trace(&self, visit: &mut dyn FnMut(&Zval)) {
+        self.borrow().gc_trace(visit);
+    }
+}
+
+impl<T: NativeData> NativeData for (T, IterHandle) {
+    fn trace(&self, visit: &mut dyn FnMut(&Zval)) {
+        self.0.trace(visit);
+    }
+    fn gc_trace(&self, visit: &mut dyn FnMut(&Zval)) {
+        self.0.gc_trace(visit);
+    }
+}
+
+/// Explicit leaf declaration, kept next to the type. An exhaustive pattern
+/// makes adding a field require revisiting the GC decision.
+#[macro_export]
+macro_rules! native_leaf {
+    ($ty:ty, $pattern:pat) => {
+        impl $crate::object::NativeData for $ty {
+            fn trace(&self, _: &mut dyn FnMut(&$crate::zval::Zval)) {
+                let $pattern = self;
+            }
+        }
+    };
+}
+
 /// Builtin per-object state.
 pub enum Extra {
     None,
     Closure(Box<crate::vm::closure::ClosureData>),
     Generator(Box<crate::vm::generator::GeneratorData>),
-    Native(Box<dyn Any>),
+    Native(Box<dyn NativeData>),
 }
 
 pub struct ZObject {
@@ -181,6 +268,24 @@ impl Drop for ZObj {
 
 impl Drop for ZObject {
     fn drop(&mut self) {
+        let registered = STORE
+            .try_with(|s| {
+                s.try_borrow()
+                    .ok()
+                    .map(|s| {
+                        s.objects
+                            .get(self.handle as usize)
+                            .and_then(Option::as_ref)
+                            .is_some_and(|w| std::ptr::eq(w.as_ptr(), self))
+                    })
+                    .unwrap_or(true)
+            })
+            .unwrap_or(true);
+        if !registered {
+            // reset_store already dismantled this object. Its handle and GC
+            // index now belong to another request (including lazy/weak state).
+            return;
+        }
         // `zend_object_std_dtor` first calls zend_weakrefs_notify: the entry a
         // WeakMap holds for this object dies here, releasing its value (whose
         // destructor therefore runs now, not at the next map operation)
@@ -244,6 +349,11 @@ impl Drop for ZObject {
                     // handle is gone, so it must not re-enter the free list.
                     return;
                 };
+                // A host may still hold an inert object from a finished
+                // request. It must not erase a new object reusing its handle.
+                if !slot.as_ref().is_some_and(|w| w.as_ptr() == self_ptr) {
+                    return;
+                }
                 *slot = None;
                 if defer_handle {
                     let _ = DEFERRED_HANDLES.try_with(|d| d.borrow_mut().push(h));
@@ -433,6 +543,27 @@ pub fn no_dtors() -> bool {
 /// object 1 (`spl_object_id`, `var_dump` handles), so both the handle table
 /// and any queued destructors are dropped. Call once the old `Vm` is gone.
 pub fn reset_store() {
+    // The store is weak: clearing it alone abandons every reference cycle.
+    // At this point the request's Vm is gone and user destructors have run.
+    // Hold all objects while dismantling them, then drop native state outside
+    // every RefCell borrow (native destructors can release other objects).
+    set_no_dtors(true);
+    set_no_reuse(true);
+    crate::vm::gc::release_request_references();
+    let objects = live_objects();
+    let mut extras = Vec::with_capacity(objects.len());
+    crate::vm::gc::suppress_roots(|| {
+        for o in &objects {
+            o.set_flag(oflags::DESTRUCTOR_CALLED | oflags::FREE_CALLED);
+            crate::builtins::lazy::del_handle(o.handle());
+            drop(std::mem::take(&mut *o.props.borrow_mut()));
+            drop(o.dyn_props.borrow_mut().take());
+            extras.push(o.extra.replace(Extra::None));
+        }
+        drop(extras);
+        drop(objects);
+        DTOR_QUEUE.with(|q| q.borrow_mut().clear());
+    });
     STORE.with(|s| {
         let mut s = s.borrow_mut();
         s.objects.clear();
@@ -441,6 +572,7 @@ pub fn reset_store() {
     DTOR_QUEUE.with(|q| q.borrow_mut().clear());
     DEFERRED_HANDLES.with(|d| d.borrow_mut().clear());
     NO_DTORS.with(|n| n.set(false));
+    NO_REUSE.with(|n| n.set(false));
     DTOR_PENDING.with(|p| p.set(false));
 }
 
@@ -531,5 +663,71 @@ mod tests {
         assert_eq!(s.pop_free(), Some(1));
         assert_eq!(s.pop_free(), Some(2));
         assert_eq!(s.pop_free(), None);
+    }
+
+    struct NativeCycle {
+        object: ZObj,
+        drops: Rc<Cell<usize>>,
+    }
+
+    impl NativeData for NativeCycle {
+        fn trace(&self, visit: &mut dyn FnMut(&Zval)) {
+            visit(&Zval::Obj(self.object.clone()));
+        }
+    }
+
+    impl Drop for NativeCycle {
+        fn drop(&mut self) {
+            self.drops.set(self.drops.get() + 1);
+        }
+    }
+
+    fn bare_object() -> ZObj {
+        ZObj::new(
+            crate::class::class_by_id(crate::class::reserve_class_id(&ZStr::from("test"))),
+            Vec::new(),
+            Extra::None,
+        )
+    }
+
+    #[test]
+    fn request_boundary_releases_cycles_with_gc_disabled() {
+        let drops = Rc::new(Cell::new(0));
+        for i in 1..=32 {
+            let request = crate::RequestGuard::begin();
+            crate::vm::gc::set_enabled(false);
+            let o = bare_object();
+            let weak = o.downgrade();
+            o.extra.replace(Extra::Native(Box::new(NativeCycle {
+                object: o.clone(),
+                drops: drops.clone(),
+            })));
+            drop(o);
+            assert!(weak.upgrade().is_some());
+            // Also cover cycles containing only references/arrays.
+            let r = ZRef::new(Zval::Null);
+            let weak_ref = Rc::downgrade(&r.0);
+            r.set(Zval::Ref(r.clone()));
+            drop(r);
+            drop(request);
+            assert!(weak.upgrade().is_none());
+            assert!(weak_ref.upgrade().is_none());
+            assert_eq!(drops.get(), i);
+            assert!(live_objects().is_empty());
+        }
+    }
+
+    #[test]
+    fn old_request_object_cannot_erase_a_reused_handle() {
+        let request = crate::RequestGuard::begin();
+        let old = bare_object();
+        drop(request);
+        let request = crate::RequestGuard::begin();
+        let new = bare_object();
+        assert_eq!(old.handle(), new.handle());
+        drop(old);
+        assert!(ZObj::ptr_eq(&object_by_handle(new.handle()).unwrap(), &new));
+        drop(new);
+        drop(request);
     }
 }

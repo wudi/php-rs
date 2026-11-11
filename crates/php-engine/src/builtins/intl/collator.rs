@@ -960,3 +960,6 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
 fn _keep(_: &Zval) {
     let _ = U_ILLEGAL_ARGUMENT_ERROR;
 }
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(CollData, CollData { ucoll: _, error: _ });

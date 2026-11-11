@@ -1151,3 +1151,13 @@ pub static XML_READER: BuiltinClass = BuiltinClass {
 pub const FUNCS: &[(&str, BuiltinFn)] = &[];
 
 pub fn register(_vm: &mut Vm) {}
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(
+    ReaderData,
+    ReaderData {
+        ptr: _,
+        input: _,
+        schema: _
+    }
+);

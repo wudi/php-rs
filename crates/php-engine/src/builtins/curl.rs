@@ -3216,3 +3216,56 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("curl_multi_setopt", curl_multi_setopt),
     ("curl_multi_get_handles", curl_multi_get_handles),
 ];
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(
+    ShareData,
+    ShareData {
+        share: _,
+        errno: _,
+        persistent: _
+    }
+);
+
+impl crate::object::NativeData for Easy2<CurlData> {
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        let d = self.get_ref();
+        if let WriteMode::Callback(v) = &d.write {
+            visit(v);
+        }
+        if let HeaderMode::Callback(v) = &d.header {
+            visit(v);
+        }
+        if let ReadMode::Callback(v) = &d.read {
+            visit(v);
+        }
+        for v in [
+            &d.private,
+            &d.postfields,
+            &d.header_str,
+            &d.progress,
+            &d.xferinfo,
+            &d.debug,
+            &d.fnmatch,
+            &d.prereq,
+            &d.ssh_hostkey,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            visit(v);
+        }
+        if let Some(o) = &d.handle {
+            visit(&Zval::Obj(o.clone()));
+        }
+    }
+}
+
+impl crate::object::NativeData for MultiData {
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        for o in &self.handles {
+            visit(&Zval::Obj(o.clone()));
+        }
+        visit(&self.push);
+    }
+}

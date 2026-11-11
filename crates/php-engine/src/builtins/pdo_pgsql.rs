@@ -1018,6 +1018,10 @@ fn close_lob_ids(vm: &mut Vm, ids: &[i64]) {
 }
 
 impl PdoDriver for PgsqlDriver {
+    fn request_shutdown(&self) {
+        self.sh.notice_callback.borrow_mut().take();
+    }
+
     fn driver_name(&self) -> &'static str {
         "pgsql"
     }
@@ -2928,3 +2932,20 @@ pub static PDO_PGSQL: crate::builtins::BuiltinClass = crate::builtins::BuiltinCl
     on_inherit: None,
     ctor_error: None,
 };
+
+impl crate::object::NativeData for PgsqlDriver {
+    // ext/pdo_pgsql/pgsql_driver.c: pgsql_methods.get_gc is NULL.
+    fn gc_trace(&self, _: &mut dyn FnMut(&Zval)) {}
+
+    fn trace(&self, visit: &mut dyn FnMut(&Zval)) {
+        if let Some(v) = self.sh.notice_callback.borrow().as_ref() {
+            visit(v);
+        }
+    }
+}
+
+impl crate::object::NativeData for PgsqlStmt {
+    fn trace(&self, visit: &mut dyn FnMut(&Zval)) {
+        let _ = visit; // Native handles only; shared DB callbacks belong to the DB object.
+    }
+}

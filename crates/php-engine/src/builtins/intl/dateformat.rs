@@ -1778,3 +1778,16 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("datefmt_get_error_code", get_error_code),
     ("datefmt_get_error_message", get_error_message),
 ];
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(
+    DateFmtData,
+    DateFmtData {
+        udat: _,
+        error: _,
+        date_type: _,
+        time_type: _,
+        calendar: _,
+        requested_locale: _
+    }
+);

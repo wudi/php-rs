@@ -848,3 +848,6 @@ fn mime_content_type_func(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
     }
 }
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(FinfoObj, FinfoObj { magic: _ });

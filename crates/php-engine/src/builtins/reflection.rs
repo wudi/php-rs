@@ -7451,3 +7451,16 @@ pub static REFLECTION_ENUM_BACKED_CASE: BuiltinClass = BuiltinClass {
     on_inherit: None,
     ctor_error: None,
 };
+
+impl crate::object::NativeData for Data {
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        if let Some(o) = &self.obj {
+            visit(&Zval::Obj(o.clone()));
+        }
+        if let Some(r) = &self.ref_ {
+            visit(&Zval::Ref(r.clone()));
+        }
+        // Declaration metadata is shared with the class/function registry;
+        // literals there are immutable, not owned instance GC edges.
+    }
+}

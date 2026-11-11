@@ -1097,3 +1097,6 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("numfmt_get_error_code", get_error_code),
     ("numfmt_get_error_message", get_error_message),
 ];
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(FmtData, FmtData { unum: _, error: _ });

@@ -134,16 +134,11 @@ impl Drop for Pool {
 /// A worker thread: run jobs until `Stop`, resetting the thread-local engine
 /// state before each one.
 fn worker_loop(jobs: Arc<std::sync::Mutex<Receiver<Msg>>>, results: Sender<(usize, Outcome)>) {
-    let mut first = true;
     loop {
         let (i, job) = match jobs.lock().unwrap().recv() {
             Ok(Msg::Run(i, j)) => (i, j),
             Ok(Msg::Stop) | Err(_) => break,
         };
-        if !first {
-            php_engine::reset_thread_state();
-        }
-        first = false;
         let outcome = run_job(&job);
         let _ = results.send((i, outcome));
     }
@@ -151,6 +146,7 @@ fn worker_loop(jobs: Arc<std::sync::Mutex<Receiver<Msg>>>, results: Sender<(usiz
 
 /// Request startup + run + shutdown, all on the calling thread.
 pub fn run_job(job: &Job) -> Outcome {
+    let _request = php_engine::RequestGuard::begin();
     let mut vm = build_vm(job);
     let status = vm.run_main(&job.path);
     let output = vm.take_output();

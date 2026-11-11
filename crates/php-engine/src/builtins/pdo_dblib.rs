@@ -880,6 +880,9 @@ pub struct DblibDriver {
 }
 
 impl PdoDriver for DblibDriver {
+    fn request_shutdown(&self) { // No request-owned PHP callbacks.
+    }
+
     fn driver_name(&self) -> &'static str {
         "dblib"
     }
@@ -1500,3 +1503,15 @@ pub static PDO_DBLIB: crate::builtins::BuiltinClass = crate::builtins::BuiltinCl
     on_inherit: None,
     ctor_error: None,
 };
+
+impl crate::object::NativeData for DblibDriver {
+    fn trace(&self, visit: &mut dyn FnMut(&Zval)) {
+        let _ = visit; // Native handles only; shared DB callbacks belong to the DB object.
+    }
+}
+
+impl crate::object::NativeData for DblibStmt {
+    fn trace(&self, visit: &mut dyn FnMut(&Zval)) {
+        let _ = visit; // Native handles only; shared DB callbacks belong to the DB object.
+    }
+}

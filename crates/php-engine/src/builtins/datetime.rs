@@ -5560,3 +5560,46 @@ pub const FUNCS: &[(&str, BuiltinFn)] = &[
         date_interval_create_from_date_string_fn,
     ),
 ];
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(DateData, DateData { time: _ });
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(TzData, TzData { zone: _ });
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(
+    IntervalData,
+    IntervalData {
+        diff: _,
+        from_string: _,
+        date_string: _,
+        wall: _
+    }
+);
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(
+    PeriodData,
+    PeriodData {
+        start: _,
+        current: _,
+        end: _,
+        interval: _,
+        recurrences: _,
+        include_start_date: _,
+        include_end_date: _,
+        start_ce: _
+    }
+);
+
+impl crate::object::NativeData for PeriodIterData {
+    // ext/date/php_date.c: date_period_it_funcs has no get_gc.
+    fn gc_trace(&self, _: &mut dyn FnMut(&crate::zval::Zval)) {}
+
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        if let Some(o) = &self.period {
+            visit(&Zval::Obj(o.clone()));
+        }
+    }
+}

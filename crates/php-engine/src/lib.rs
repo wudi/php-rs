@@ -23,6 +23,25 @@ pub mod zval;
 
 pub use vm::{ServerRequest, Vm};
 
+/// Scope a request on a reusable thread. Declare this before the request's Vm
+/// so Rust drops the executor before dismantling its remaining reference cycles.
+/// Cleanup happens even on an early return or unwind, and before an idle worker
+/// waits for another request. The guard cannot move to another thread.
+pub struct RequestGuard(std::marker::PhantomData<std::rc::Rc<()>>);
+
+impl RequestGuard {
+    pub fn begin() -> Self {
+        reset_thread_state();
+        Self(std::marker::PhantomData)
+    }
+}
+
+impl Drop for RequestGuard {
+    fn drop(&mut self) {
+        reset_thread_state();
+    }
+}
+
 /// Request teardown for a thread that reuses its thread-local engine state
 /// for the next request (the worker pool). Call *after* dropping the previous
 /// `Vm`, before building the next one: object handles, the class id table,
@@ -33,8 +52,8 @@ pub use vm::{ServerRequest, Vm};
 /// (`mem::reset_request()` handles those at the request boundary) and the
 /// tokio runtime.
 pub fn reset_thread_state() {
-    builtins::pdo::close_request_connections();
     object::reset_store();
+    builtins::pdo::close_request_connections();
     resource::reset_stream_dtors();
     class::reset_classes();
     vm::gc::reset();

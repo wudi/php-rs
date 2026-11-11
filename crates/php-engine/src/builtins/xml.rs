@@ -1608,3 +1608,9 @@ pub static XML_PARSER: BuiltinClass = BuiltinClass {
         "Cannot directly construct XMLParser, use xml_parser_create() or xml_parser_create_ns() instead",
     ),
 };
+
+impl crate::object::NativeData for XmlData {
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        self.for_each_zval(visit);
+    }
+}

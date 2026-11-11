@@ -2840,3 +2840,15 @@ pub static RECURSIVE_TREE_ITERATOR: BuiltinClass = BuiltinClass {
     on_inherit: None,
     ctor_error: None,
 };
+
+impl crate::object::NativeData for DitData {
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        self.for_each_zval(visit);
+    }
+}
+
+impl crate::object::NativeData for RiiData {
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        self.for_each_zval(visit);
+    }
+}

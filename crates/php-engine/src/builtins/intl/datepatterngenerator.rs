@@ -346,3 +346,6 @@ pub static DATE_PATTERN_GENERATOR: BuiltinClass = BuiltinClass {
     on_inherit: None,
     ctor_error: None,
 };
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(DtpgData, DtpgData { dtpg: _, error: _ });

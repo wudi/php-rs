@@ -708,3 +708,11 @@ pub static SPL_MIN_HEAP: BuiltinClass = builtin("splminheap", MIN_HEAP_METHODS);
 pub static SPL_MAX_HEAP: BuiltinClass = builtin("splmaxheap", MAX_HEAP_METHODS);
 
 pub static SPL_PRIORITY_QUEUE: BuiltinClass = builtin("splpriorityqueue", PQUEUE_METHODS);
+
+impl crate::object::NativeData for HeapData {
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        for e in &self.elems {
+            e.for_each_zval(visit);
+        }
+    }
+}

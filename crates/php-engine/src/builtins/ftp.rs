@@ -2650,3 +2650,12 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("ftp_set_option", ftp_set_option),
     ("ftp_get_option", ftp_get_option),
 ];
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(
+    FtpObj,
+    FtpObj {
+        state: _,
+        closed: _
+    }
+);

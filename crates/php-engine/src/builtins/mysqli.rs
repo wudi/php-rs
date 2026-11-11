@@ -6225,3 +6225,36 @@ pub static FUNCS: &[(&str, crate::func::BuiltinFn)] = &[
     ("mysqli_warning_count", mysqli_warning_count),
     ("mysqli_refresh", mysqli_refresh),
 ];
+
+impl crate::object::NativeData for ObjState {
+    // ext/mysqli/mysqli.c: mysqli objects use zend_std_get_gc.
+    fn gc_trace(&self, _: &mut dyn FnMut(&crate::zval::Zval)) {}
+
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        if let Self::Stmt(s) = self {
+            for p in s.params.borrow().iter().flatten() {
+                visit(&p.value);
+            }
+            for v in s.bind_result.borrow().iter().flatten() {
+                visit(v);
+            }
+            for v in s.current.borrow().iter() {
+                visit(v);
+            }
+        }
+    }
+}
+
+impl crate::object::NativeData for ResultIterData {
+    // ext/mysqli/mysqli_result_iterator.c: iterator get_gc is NULL.
+    fn gc_trace(&self, _: &mut dyn FnMut(&crate::zval::Zval)) {}
+
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        if let Some(o) = &self.result {
+            visit(&Zval::Obj(o.clone()));
+        }
+        if let Some(v) = &self.row {
+            visit(v);
+        }
+    }
+}

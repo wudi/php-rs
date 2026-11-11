@@ -983,3 +983,17 @@ pub static CODE_POINT: BuiltinClass = BuiltinClass {
     on_inherit: None,
     ctor_error: None,
 };
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(
+    BiData,
+    BiData {
+        kind: _,
+        bi: _,
+        error: _,
+        text: _,
+        compiled: _,
+        cp: _,
+        last_cp: _
+    }
+);

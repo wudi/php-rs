@@ -1095,3 +1095,13 @@ pub const FUNCS: &[(&str, BuiltinFn)] = &[
     ("gzrewind", super::streams::rewind),
     ("gzclose", super::streams::fclose),
 ];
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(
+    Ctx,
+    Ctx {
+        st: _,
+        status: _,
+        pending_dict: _
+    }
+);

@@ -591,3 +591,12 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("transliterator_get_error_code", get_error_code),
     ("transliterator_get_error_message", get_error_message),
 ];
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(
+    TransData,
+    TransData {
+        utrans: _,
+        error: _
+    }
+);

@@ -1661,3 +1661,6 @@ pub static VALIDATION_ERROR_CLASS: BuiltinClass = BuiltinClass {
     on_inherit: None,
     ctor_error: None,
 };
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(UriObj, UriObj { rfc: _, inner: _ });

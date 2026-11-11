@@ -709,3 +709,25 @@ pub fn html_title(vm: &mut Vm, owner: &ZObj, doc_node: *mut ffi::xmlNode) -> Zva
         title,
     )))
 }
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(
+    ListData,
+    ListData {
+        base: _,
+        doc: _,
+        kind: _,
+        cached_length: _
+    }
+);
+
+impl crate::object::NativeData for ListIterData {
+    // ext/dom/dom_iterators.c: iterator get_gc is NULL.
+    fn gc_trace(&self, _: &mut dyn FnMut(&crate::zval::Zval)) {}
+
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        if let Some(o) = &self.list {
+            visit(&Zval::Obj(o.clone()));
+        }
+    }
+}

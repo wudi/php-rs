@@ -400,3 +400,16 @@ pub fn create_document(vm: &mut Vm, uri: Option<&[u8]>, qname: &[u8]) -> Zval {
 }
 
 pub fn _unused(_c: &Rc<ClassEntry>) {}
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(
+    XPathData,
+    XPathData {
+        doc: _,
+        docref: _,
+        ctx: _,
+        register_node_ns: _,
+        namespaces: _,
+        php_functions: _
+    }
+);

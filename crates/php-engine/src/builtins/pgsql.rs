@@ -5392,3 +5392,12 @@ pub static FUNCS: &[(&str, crate::func::BuiltinFn)] = &[
     ("pg_delete", pg_delete),
     ("pg_select", pg_select),
 ];
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(LinkObj, LinkObj { shared: _ });
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(ResultObj, ResultObj { shared: _ });
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(LobObj, LobObj { conn: _, lofd: _ });

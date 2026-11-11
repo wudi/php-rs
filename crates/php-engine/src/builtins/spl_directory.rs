@@ -2798,3 +2798,15 @@ pub static GLOB_ITERATOR: BuiltinClass = fs_class!("globiterator", GLOB_METHODS,
 pub static SPL_FILE_OBJECT: BuiltinClass = fs_class!("splfileobject", FILE_METHODS, create_file);
 pub static SPL_TEMP_FILE_OBJECT: BuiltinClass =
     fs_class!("spltempfileobject", TEMP_METHODS, create_file);
+
+impl crate::object::NativeData for FsData {
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        for v in [&self.stream, &self.dir_stream, &self.current_zval]
+            .into_iter()
+            .flatten()
+        {
+            visit(v);
+        }
+        // Phar metadata is serialized bytes, not an object graph.
+    }
+}

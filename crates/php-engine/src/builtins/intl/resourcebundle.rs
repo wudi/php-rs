@@ -812,3 +812,19 @@ pub static FUNCS: &[(&str, crate::func::BuiltinFn)] = &[
     ("resourcebundle_get_error_code", get_error_code),
     ("resourcebundle_get_error_message", get_error_message),
 ];
+
+impl crate::object::NativeData for RbIterData {
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        self.for_each_zval(visit);
+    }
+}
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(
+    RbData,
+    RbData {
+        me: _,
+        child: _,
+        error: _
+    }
+);

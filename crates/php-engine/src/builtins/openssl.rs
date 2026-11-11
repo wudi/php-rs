@@ -6865,3 +6865,18 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
 ];
 
 pub fn register(_vm: &mut Vm) {}
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(
+    PkeyData,
+    PkeyData {
+        key: _,
+        is_private: _
+    }
+);
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(CertData, CertData { x509: _ });
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(CsrData, CsrData { req: _ });

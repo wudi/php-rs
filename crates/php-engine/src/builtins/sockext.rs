@@ -3660,3 +3660,24 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("socket_addrinfo_bind", socket_addrinfo_bind),
     ("socket_addrinfo_explain", socket_addrinfo_explain),
 ];
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(
+    AddrState,
+    AddrState {
+        family: _,
+        socktype: _,
+        protocol: _,
+        flags: _,
+        canonname: _,
+        addr: _
+    }
+);
+
+impl crate::object::NativeData for SockState {
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        if let Some(v) = &self.zstream {
+            visit(v);
+        }
+    }
+}

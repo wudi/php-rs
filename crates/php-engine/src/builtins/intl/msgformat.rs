@@ -1097,3 +1097,15 @@ pub static FUNCS: &[(&str, crate::func::BuiltinFn)] = &[
     ("msgfmt_get_error_code", get_error_code),
     ("msgfmt_get_error_message", get_error_message),
 ];
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(
+    MsgFmtData,
+    MsgFmtData {
+        mf: _,
+        error: _,
+        orig_format: _,
+        types: _,
+        tz_set: _
+    }
+);

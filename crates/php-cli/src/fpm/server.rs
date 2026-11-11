@@ -497,7 +497,7 @@ fn write_fd(fd: libc::c_int, mut b: &[u8]) {
 
 /// Per-worker request state; the dispatcher builds one per worker thread.
 pub struct WorkerState {
-    pub vm: php_engine::Vm,
+    pub pipe: Option<php_engine::vm::FpmPipe>,
     pub reader: fcgi::Reader,
     pub buf: Vec<u8>,
     pub requests: u64,
@@ -508,11 +508,7 @@ pub struct WorkerState {
 impl WorkerState {
     pub fn new(ini: Vec<(String, String)>) -> WorkerState {
         WorkerState {
-            vm: crate::worker::build_vm(&crate::worker::Job {
-                path: String::new(),
-                argv: Vec::new(),
-                ini: ini.clone(),
-            }),
+            pipe: None,
             reader: fcgi::Reader::default(),
             buf: vec![0u8; 65536],
             requests: 0,
@@ -586,12 +582,12 @@ fn handle(pool: &Pool, st: &mut WorkerState, conn: &mut Conn, req: FpmRequest) {
     // Heap counters are thread-local (mem.rs), so this resets only this
     // worker's request. Must run before build_vm applies the ini, since
     // lowering memory_limit compares it against the live figure.
+    let _request = php_engine::RequestGuard::begin();
     php_engine::mem::reset_request();
-    php_engine::reset_thread_state();
     // A php-fpm child serves one request with one executor, then the next
     // request starts from a fresh one: reset_thread_state cleared the class
     // table, so a reused Vm would resolve stale ClassIds into an empty vec.
-    st.vm = crate::worker::build_vm(&crate::worker::Job {
+    let mut executor = crate::worker::build_vm(&crate::worker::Job {
         path: String::new(),
         argv: Vec::new(),
         ini: st.ini.clone(),
@@ -599,7 +595,7 @@ fn handle(pool: &Pool, st: &mut WorkerState, conn: &mut Conn, req: FpmRequest) {
     let started = super::now();
     pool.counters.accepted.fetch_add(1, Ordering::Relaxed);
 
-    let vm = &mut st.vm;
+    let vm = &mut executor;
     let cfg = pool.cfg();
     // request startup installs the worker's stdout/stderr pipe (the master
     // reads it and logs what the child wrote)
@@ -764,6 +760,9 @@ fn handle(pool: &Pool, st: &mut WorkerState, conn: &mut Conn, req: FpmRequest) {
     let took = super::now() - started;
     write_access_log(pool, &cfg, &req, vm.response_code, took);
     finish_request(pool, &cfg, &req, vm.response_code, started);
+    st.pipe = vm.fpm_pipe.take();
+    drop(executor);
+    drop(_request);
     end_request(conn, &req, status);
 }
 
@@ -1302,8 +1301,8 @@ fn resolve_script(pool: &Pool, cfg: &PoolConfig, req: &FpmRequest) -> Script {
 /// closes its stderr pipe and leaves the master's reader to finish the line
 /// with ", pipe is closed". The bytes the Vm had not handed over yet are read
 /// out here so nothing is lost.
-pub fn close_worker_pipe(pool: &Pool, vm: &php_engine::Vm) {
-    let Some(pipe) = &vm.fpm_pipe else {
+pub fn close_worker_pipe(pool: &Pool, pipe: Option<&php_engine::vm::FpmPipe>) {
+    let Some(pipe) = pipe else {
         return;
     };
     let mut data = std::mem::take(&mut *pipe.stderr.borrow_mut());

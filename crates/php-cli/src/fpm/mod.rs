@@ -805,12 +805,12 @@ fn worker_loop(pool: Arc<Pool>, stop: Arc<AtomicBool>) {
         // a fresh one. A thread cannot exit its Vm, so the Vm is rebuilt here
         // and the pipe is closed (the log line still gets ", pipe is closed")
         if pool.cfg().pm_max_requests > 0 && st.requests >= pool.cfg().pm_max_requests as u64 {
-            server::close_worker_pipe(&pool, &st.vm);
+            server::close_worker_pipe(&pool, st.pipe.as_ref());
             let ini = st.ini.clone();
             st = WorkerState::new(ini);
         }
     }
-    server::close_worker_pipe(&pool, &st.vm);
+    server::close_worker_pipe(&pool, st.pipe.as_ref());
     pool.counters.idle.fetch_sub(1, Ordering::Relaxed);
 }
 

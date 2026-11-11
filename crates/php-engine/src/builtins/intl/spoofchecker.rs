@@ -407,3 +407,13 @@ pub fn clone_data(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
         error: Default::default(),
     })))
 }
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(
+    SpoofData,
+    SpoofData {
+        sc: _,
+        res: _,
+        error: _
+    }
+);

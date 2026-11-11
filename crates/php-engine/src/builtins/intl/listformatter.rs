@@ -370,3 +370,6 @@ pub static LIST_FORMATTER: BuiltinClass = BuiltinClass {
     on_inherit: None,
     ctor_error: None,
 };
+
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(ListFmtData, ListFmtData { lf: _, error: _ });

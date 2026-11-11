@@ -116,6 +116,14 @@ impl Drop for SqliteDb {
 
 impl SqliteDb {
     fn close_connection(&self) {
+        self.clear_callbacks();
+        let h = self.db.replace(std::ptr::null_mut());
+        if !h.is_null() {
+            unsafe { ffi::sqlite3_close_v2(h) };
+        }
+    }
+
+    fn clear_callbacks(&self) {
         let h = self.db.get();
         if !h.is_null() {
             // delete the registered functions/collations before closing
@@ -148,8 +156,7 @@ impl SqliteDb {
                 }
             }
             drop(colls);
-            unsafe { ffi::sqlite3_close_v2(h) };
-            self.db.set(std::ptr::null_mut());
+            unsafe { ffi::sqlite3_set_authorizer(h, None, std::ptr::null_mut()) };
         }
         self.authorizer.borrow_mut().take();
     }
@@ -351,6 +358,10 @@ pub struct SqliteDriver {
 }
 
 impl PdoDriver for SqliteDriver {
+    fn request_shutdown(&self) {
+        self.sh.clear_callbacks();
+    }
+
     fn driver_name(&self) -> &'static str {
         "sqlite"
     }
@@ -1540,3 +1551,26 @@ pub static PDO_SQLITE: crate::builtins::BuiltinClass = crate::builtins::BuiltinC
     on_inherit: None,
     ctor_error: None,
 };
+
+impl crate::object::NativeData for SqliteDriver {
+    fn trace(&self, visit: &mut dyn FnMut(&Zval)) {
+        let d = &self.sh;
+        if let Some(v) = d.authorizer.borrow().as_ref() {
+            visit(v);
+        }
+        for cb in d.funcs.borrow().iter() {
+            for v in [&cb.func, &cb.step, &cb.fini].into_iter().flatten() {
+                visit(v);
+            }
+        }
+        for cb in d.collations.borrow().iter() {
+            visit(&cb.cmp);
+        }
+    }
+}
+
+impl crate::object::NativeData for SqliteStmt {
+    fn trace(&self, visit: &mut dyn FnMut(&Zval)) {
+        let _ = visit; // Native handles only; shared DB callbacks belong to the DB object.
+    }
+}
