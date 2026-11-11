@@ -252,3 +252,21 @@ most 128 MiB measured payload/2,048 entries (not total RSS). Validate changes wi
 `python3 tests/bench/source_cache_check.py` as well as CLI suites, since CLI suites
 do not exercise warm cache hits. See `docs/wordpress-performance.md` for design,
 benchmarks and exact Zend baseline comparisons.
+
+
+## Dedicated type predicates and call storage
+
+Statically resolved internal `is_*` type predicates with one positional argument
+compile to `Opcode::TypeCheck`. Named/unpacked, dynamic/namespace-fallback and
+user-replaced functions must retain normal calls. The builtin identity query is
+part of `CompileEnv` and compiled-cache invalidation. TypeCheck borrows defined
+CVs/literals, consumes temporary containers, rejects closed resources for the
+resource-only mask and preserves undefined-operand warning lines. Engine Tmp
+slots represent both Zend TMP and VAR, including by-reference call returns.
+
+Simple user calls may transfer their owned argument Vec into Frame slots;
+extra positional arguments and auto-globals use the general constructor. Do not
+introduce frame pooling or change slot destruction/argument order implicitly.
+Focused differential cases: `functions/argument_storage.php` and
+`functions/type_predicate_opcodes.php`; both also run through the warm HTTP
+cache regression. See phase 3 in `docs/wordpress-performance.md` for measurements.

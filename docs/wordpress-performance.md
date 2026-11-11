@@ -330,3 +330,98 @@ for the pre-template binary; these single cold observations are not a reliable
 cold-latency distribution. All command lines and per-request samples remain in
 the phase 2 benchmark JSON. No JIT, output cache, workload-specific special case
 or claim of outperforming native PHP was introduced.
+
+
+## Phase 3: argument storage and dedicated type predicates
+
+Code commit: `b29f32c3`, compared with the saved `e26c4c1f` release binary.
+Temporary opcode/builtin counters (removed from production sources and binaries)
+measured about 4.16 million opcodes per homepage, including 327,209 DO_FCALLs.
+Of 230,241 builtin calls, 63,342 were `is_array` and 35,523 were `is_string`.
+These counters identified a stronger target than speculative array/hash changes;
+instrumented timing is not used as performance evidence.
+
+Three generic changes were tested:
+
+* User calls without extra positional arguments or auto-global binding move the
+  owned argument vector into frame slots. Exact reserve/resize initializes the
+  remaining slots to Undef. Named holes, closure capture, generator suspension,
+  extra arguments and reference behavior keep their existing paths. Frames are
+  neither pooled nor omitted; normal slot destruction remains unchanged.
+* Positional by-value SEND_VAL/SEND_VAR_EX with an initialized CV or literal
+  avoid general name/reference preparation and a temporary callee Rc clone.
+  References, undefined variables, paths, temporaries, named arguments, magic
+  calls and by-ref parameters use the original handler. All per-op safepoints
+  remain in place.
+* Statically resolved standard type predicates now emit the already-declared
+  `TypeCheck` opcode, following `zend_compile_func_typecheck` and
+  `ZEND_TYPE_CHECK`. One positional argument is required; wrong arity, unpack,
+  named calls, namespace fallback and first-class callables remain normal calls.
+  `CompileEnv::function_is_builtin` distinguishes internal functions from disabled
+  or user-replaced functions and is a recorded compiled-cache dependency. Alias
+  resolution precedes specialization. CV/literal values are borrowed, reference
+  containers are preserved, temporary operands are released, and closed resources
+  fail `is_resource`. Multiline undefined-variable diagnostics retain the operand
+  line. No WordPress-specific function, filename or value is recognized.
+
+The alternative was to optimize every call at runtime or broadly cache/reuse
+frames. The narrow SEND fast path yields small application gains; the compiler
+intrinsic removes INIT/SEND/CALL machinery entirely for semantics already
+specified by Zend. Frame pooling was not introduced because it needs explicit
+memory-accounting and destructor-lifetime design. Buffer reuse retains ownership
+and can reduce actual live allocation; the exact regression below checks the
+existing OOM corpus as well as ordinary call behavior.
+
+### Measurements
+
+The argument-only experiments did not establish a large homepage win: a first
+reuse run was 304.204 ms against an earlier 297.670 ms baseline. Reversed-order
+pairs with both argument changes measured 310.745 → 307.039 ms and
+309.834 → 305.320 ms (roughly 1.2–1.5%). These small gains are not substituted
+for the final end-to-end measurements.
+
+With dedicated predicates included, the same-window AB/BA pairs measured:
+
+| Engine order | Before median / p95 | After median / p95 |
+| --- | ---: | ---: |
+| Before, then after | 306.268 / 312.330 ms | 289.450 / 291.866 ms |
+| After, then before | 308.890 / 311.446 ms | 288.669 / 293.615 ms |
+
+That is **5.5–6.5% less median homepage latency**. All bodies matched exactly.
+A separate final native-reference run measured:
+
+| Workload | Engine median / p95 | PHP + OPcache median / p95 |
+| --- | ---: | ---: |
+| Homepage | 281.654 / 288.649 ms | 38.955 / 41.759 ms |
+| Single post | 316.497 / 336.228 ms | 45.130 / 54.339 ms |
+| Search | 293.989 / 299.288 ms | 36.644 / 40.469 ms |
+
+The native-reference run is a separate observation, not another before/after
+pair. The engine remains about 7.23x slower on its homepage. The original goal
+is still not achieved. Per-request samples, commands, counters and manual probe
+results are in [phase 3 data](benchmarks/wordpress-vm-2026-11-11.json).
+
+Five alternating microbenchmark samples per version had median ns/iteration:
+`func_call` 179.009 → 145.591, `method_call` 220.930 → 216.527,
+`builtin_call` 139.852 → 130.658. These workloads include loop/other opcode costs;
+they are not isolated call latency and do not establish application speedups.
+
+### Verification
+
+Final release build: zero warnings. Formatting and diff checks clean. All 356
+Rust tests passed (two existing ignored), 804 differential cases passed, and
+80 HTTP cross-request responses matched PHP byte for byte. Added cases exercise
+parameter slots, named gaps, variadics, refs, closures, generators, auto-globals,
+argument destruction, predicate aliases/namespaces, closed resources, temporary
+objects and warning/exception lines. Both new cases were also compared directly
+against `php -n`. A separate `disable_functions=is_array` probe verified a user
+replacement and imported alias; a unit test checks cache invalidation when the
+callee changes between internal and user-defined.
+
+The exact requested full Zend command was rerun on the final source:
+5,432 total, 5,305 PASS, 7 FAIL, 119 SKIP, 1 XFAIL. Every verdict matches
+`e26c4c1f`, and all seven failure outputs are byte-identical. There were no
+orphan test processes. See [the complete comparison and hashes](benchmarks/wordpress-vm-zend-regression-2026-11-11.json).
+This is no observed regression in the tested corpus, not a claim of universal
+compatibility. Independent reviews checked argument ownership, predicate
+compilation/guards and runtime resource/reference handling.
