@@ -178,3 +178,30 @@ and cross-worker sharing.
 Raw development logs, profiler samples and the installed fixture are under
 `/tmp/php-rs-wordpress-perf`. Stop its database when no longer needed with
 `docker stop php-rs-wordpress-perf-db`; it is separate from existing containers.
+
+## Final full Zend regression (requested runner)
+
+Both the optimized engine (`207c6368`) and a freshly rebuilt isolated baseline
+(`e7cbf629`) ran the exact requested command, without substituting `phpt.py`,
+adding `-n`, changing timeouts, or limiting the selected corpus:
+
+```sh
+target/release/php-rs $HOME/workspace/php-src/run-tests.php -P $HOME/workspace/php-src/Zend/tests
+```
+
+| Result | Baseline | Optimized |
+| --- | ---: | ---: |
+| Total | 5,432 | 5,432 |
+| PASS | 5,305 | 5,305 |
+| FAIL | 7 | 7 |
+| SKIP | 119 | 119 |
+| XFAIL | 1 | 1 |
+
+All 5,432 per-test verdicts match, not just the totals. The actual `.out` files
+for all seven failures are byte-identical between versions. Thus this run found
+no regression; it does not claim that all upstream tests pass. The seven
+existing failures are recorded with output hashes in
+[the regression comparison](benchmarks/wordpress-zend-regression-2026-11-11.json).
+Candidate artifacts were snapshotted before starting the baseline to prevent
+the upstream runner from overwriting comparison evidence. Complete logs and
+per-test verdict inventories are retained under `/tmp/php-rs-wordpress-perf/`.
