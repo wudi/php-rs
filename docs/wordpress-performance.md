@@ -4,6 +4,10 @@ Worktree: `codex/wordpress-performance`, based on `e7cbf629`.
 The goal is faster execution than native PHP, with compatible observable behavior.
 That goal is **not yet achieved** by these changes.
 
+Measurements below are historical per-phase snapshots. Since phase 5, release
+uses ThinLTO and one codegen unit; earlier release/dist comparisons used distinct
+settings. See phase 5 for the current production build measurements.
+
 ## Fixture and measurement
 
 Measured on an Apple M4 Pro (arm64), macOS 26.6.2, Rust 1.95.0,
@@ -476,3 +480,93 @@ and all seven existing failure outputs are byte-identical. This establishes no
 observed regression in this corpus, not universal compatibility. The command,
 comparison and output hashes are in
 [the phase 4 regression record](benchmarks/wordpress-count-zend-regression-2026-11-11.json).
+
+## Phase 5: production cross-crate optimization (2026-11-11)
+
+The release profile now uses ThinLTO and one codegen unit, matching the previous
+`dist` profile. `dist` remains available and inherits release, preventing a
+separate benchmark-only optimization level. Incremental compilation remains
+explicitly disabled because of the previously documented compiler issue. The release configuration adds no application-specific behavior. A Fiber state
+fix was also required by the stronger optimizer, described below.
+An independent configuration review found no in-repository profile override or
+new linkage setting; the effective dist profile is unchanged.
+
+The initial full Zend regression exposed 41 new Fiber-related failures. Simply
+making stack sampling non-inline did not help. Saving only the stack bound in
+FiberData reduced that to two failures, but still leaked error-reporting state
+and crashed during recursive Fiber OOM. That partial workaround was rejected.
+The same state issue reproduced with one codegen unit and no cross-crate LTO.
+
+The final implementation carries the shared VM pointer explicitly in both
+directions of the coroutine transfer. After resume/suspend, the active context
+reacquires the VM from the returned transfer before reading or updating its
+state. Previously the pointer was hidden in the coroutine closure, allowing
+optimized callers to retain stale fields across a native-stack switch. This
+preserves the ordinary saving/restoring of stack bounds and error_reporting,
+rather than special-casing one stale field. Normal, nested, exception and GC
+destructor fibers use the same transfer contract. The VM must still outlive its
+fibers and only the running context may access it, as before.
+
+The added differential case exercises resume/throw calls, nested returns,
+main-context restoration, error suppression across suspension, changes to the
+size of future stacks and rejection of runtime reserved-size changes. It also
+runs through the warm HTTP corpus. Independent review checked transfer lifetime
+and all resume/suspend paths. Both single-codegen-unit and ThinLTO builds passed all 120 Fiber
+PHPTs after this refactor; earlier failing LTO/partial-fix results remain recorded
+as rejected experiments, never as passing validation.
+
+Two smaller code experiments were rejected before this change: direct iterator
+collection into array buckets and borrowed CV/literal truth tests both passed
+compatibility checks but slightly worsened homepage medians in both run orders.
+Neither ships. Their raw measurements remain in the phase 5 data so they are not
+mistaken for successful optimizations.
+
+| Workload/order | Previous release median | ThinLTO release median |
+| --- | ---: | ---: |
+| Homepage: before, then after | 265.169 ms | 255.247 ms |
+| Homepage: after, then before | 265.473 ms | 257.386 ms |
+| Single post: before, then after | 296.393 ms | 285.405 ms |
+| Search: before, then after | 276.798 ms | 266.404 ms |
+
+Homepage latency fell **3.0–3.7%**, single-post latency **3.7%**, and search
+latency **3.8%** in these measurements. Only homepage order was reversed; all
+HTTP bodies were byte-identical. The first build after switching profiles,
+including rebuilt dependencies, took 122.66 seconds. This is not a matched
+incremental-build comparison. The binary shrank from 34,926,528 to 31,795,632
+bytes. Stronger optimization trades compilation cost for runtime performance.
+
+Separate native-reference runs measured:
+
+| Workload | Engine median | PHP + OPcache median |
+| --- | ---: | ---: |
+| Homepage | 263.755 ms | 37.923 ms |
+| Single post | 286.972 ms | 38.772 ms |
+| Search | 268.064 ms | 40.348 ms |
+
+The engine is still **6.95x slower** on this homepage comparison. Native timings
+also vary between rounds, so changes in that ratio must not replace matched
+before/after measurements. The objective of beating native PHP remains unmet.
+
+Final alternating five-sample microbenchmarks were **mixed**, so this is not a
+universal opcode-speed improvement. Median ns/iteration: empty loop
+16.543 → 16.217, string concatenation 144.485 → 138.924, method call
+222.779 → 218.579 and property access 74.452 → 72.766 improved. Array access
+75.925 → 79.639 (4.9% slower), arithmetic 29.764 → 31.190 (4.8% slower),
+foreach 56.828 → 58.336 (2.7% slower) and count 36.671 → 39.138 (6.7% slower)
+regressed in these samples; arithmetic/count ranges overlap. Function calls
+were nearly flat, 151.515 → 151.908. These workloads include loop and other
+opcode costs. The retained configuration favors the measured WordPress workload;
+the microbenchmark tradeoffs are recorded rather than called noise or hidden.
+Full commands, samples and rejected-experiment records are in
+[phase 5 data](benchmarks/wordpress-lto-2026-11-11.json).
+
+Release builds reported zero warnings. Formatting and diff checks passed. All
+356 Rust tests passed (two existing ignored), all 806 differential cases passed,
+and all 86 HTTP cross-request responses matched PHP byte for byte.
+
+The final exact requested Zend command completed in 186.479 seconds:
+5,432 total, 5,305 PASS, 7 FAIL, 119 SKIP and 1 XFAIL. Every verdict matches
+`86f8c2c0`; all seven pre-existing failure outputs are byte-identical. There is
+no observed **functional** regression in the required corpus. This does not
+claim that every workload became faster; the microbenchmark tradeoffs above
+remain. See [the full comparison and output hashes](benchmarks/wordpress-lto-zend-regression-2026-11-11.json).
