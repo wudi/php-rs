@@ -22,6 +22,7 @@ enum Scalar {
     Bool(bool),
     Long(i64),
     Double(u64),
+    Str(Vec<u8>),
 }
 
 impl Scalar {
@@ -32,10 +33,7 @@ impl Scalar {
             Zval::Bool(v) => Self::Bool(*v),
             Zval::Long(v) => Self::Long(*v),
             Zval::Double(v) => Self::Double(v.to_bits()),
-            // String constants can share storage with live request values.
-            // Copying bytes would change observable debug_zval_dump refcounts.
-            // Until templates support external buffer bindings, compile them.
-            Zval::Str(_) => return None,
+            Zval::Str(v) => Self::Str(v.to_vec()),
             _ => return None,
         })
     }
@@ -45,6 +43,7 @@ impl Scalar {
             (Self::Bool(a), Zval::Bool(b)) => a == b,
             (Self::Long(a), Zval::Long(b)) => a == b,
             (Self::Double(a), Zval::Double(b)) => *a == b.to_bits(),
+            (Self::Str(a), Zval::Str(b)) => a.as_slice() == b.as_bytes(),
             _ => false,
         }
     }
@@ -82,6 +81,7 @@ impl Read {
 }
 
 struct Recorder<'a> {
+    strings: RefCell<Vec<(Vec<u8>, ZStr)>>,
     env: &'a dyn CompileEnv,
     reads: RefCell<Vec<Read>>,
     globals: RefCell<Vec<Vec<u8>>>,
@@ -133,6 +133,12 @@ impl CompileEnv for Recorder<'_> {
     fn ct_eval_const(&self, n: &[u8]) -> Option<Zval> {
         let v = self.env.ct_eval_const(n);
         let _arena = crate::mem::pause();
+        if let Some(Zval::Str(s)) = &v {
+            let mut strings = self.strings.borrow_mut();
+            if !strings.iter().any(|(name, _)| name == n) {
+                strings.push((n.to_vec(), s.clone()));
+            }
+        }
         let scalar = match &v {
             None => None,
             Some(v) => match Scalar::capture(v) {
@@ -150,7 +156,38 @@ impl CompileEnv for Recorder<'_> {
     }
 }
 
+// Bytes are guarded by Read::Constant. Flags and buffer aliasing also affect
+// observable refcounts, so bind the original request buffers only after checking
+// those invariants. `alias` names the first binding with the same Rc buffer.
+struct StringBinding {
+    name: Vec<u8>,
+    utf8: bool,
+    interned: bool,
+    alias: usize,
+}
+
+fn bind_strings(entry: &Entry, env: &dyn CompileEnv) -> Option<Vec<ZStr>> {
+    let mut aliases = HashMap::new();
+    entry
+        .bindings
+        .iter()
+        .enumerate()
+        .map(|(i, binding)| {
+            let Zval::Str(s) = env.ct_eval_const(&binding.name)? else {
+                return None;
+            };
+            let ptr = std::rc::Rc::as_ptr(&s.rc()) as usize;
+            let alias = *aliases.entry(ptr).or_insert(i);
+            (s.is_valid_utf8() == binding.utf8
+                && s.is_interned() == binding.interned
+                && alias == binding.alias)
+                .then_some(s)
+        })
+        .collect()
+}
+
 struct Entry {
+    bindings: Vec<StringBinding>,
     source: Vec<u8>,
     short_tags: bool,
     template: Template,
@@ -225,13 +262,16 @@ pub(crate) fn compile(
     if let Some(entry) = lookup(filename, src, short_tags) {
         // No lock is held while querying the request or allocating its code.
         if entry.reads.iter().all(|read| read.matches(env)) {
-            for name in &entry.globals {
-                env.auto_global(name);
+            if let Some(bindings) = bind_strings(&entry, env) {
+                for name in &entry.globals {
+                    env.auto_global(name);
+                }
+                return Ok((entry.template.instantiate(&bindings), Vec::new()));
             }
-            return Ok((entry.template.instantiate(), Vec::new()));
         }
     }
     let recorder = Recorder {
+        strings: RefCell::new(Vec::new()),
         env,
         reads: RefCell::new(Vec::new()),
         globals: RefCell::new(Vec::new()),
@@ -242,7 +282,23 @@ pub(crate) fn compile(
     if let Ok((file, warnings)) = &result {
         if warnings.is_empty() && recorder.supported.get() && rtd == crate::compile::rtd_key() {
             let (entry, bytes) = crate::mem::measure_untracked(|| {
-                let template = Template::freeze(file)?;
+                let strings = recorder.strings.borrow();
+                let buffers: Vec<_> = strings.iter().map(|(_, s)| s.clone()).collect();
+                let template = Template::freeze(file, &buffers)?;
+                let mut aliases = HashMap::new();
+                let bindings = strings
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (name, s))| {
+                        let ptr = std::rc::Rc::as_ptr(&s.rc()) as usize;
+                        StringBinding {
+                            name: name.clone(),
+                            utf8: s.is_valid_utf8(),
+                            interned: s.is_interned(),
+                            alias: *aliases.entry(ptr).or_insert(i),
+                        }
+                    })
+                    .collect();
                 let mut seen = HashSet::new();
                 let reads = recorder
                     .reads
@@ -260,6 +316,7 @@ pub(crate) fn compile(
                     .cloned()
                     .collect();
                 Some(Arc::new(Entry {
+                    bindings,
                     source: src.to_vec(),
                     short_tags,
                     template,
@@ -299,7 +356,7 @@ mod tests {
             self.globals.set(self.globals.get() + 1);
         }
     }
-    fn run(env: &Env, name: &[u8], src: &[u8], short: bool) -> Output {
+    fn run(env: &dyn CompileEnv, name: &[u8], src: &[u8], short: bool) -> Output {
         let ast = php_parser::parse_with(src, short).unwrap();
         compile(env, &ast, name, src, short)
     }
@@ -346,5 +403,44 @@ mod tests {
             run(&env, name, src, true).unwrap();
             assert!(lookup(name, src, true).is_none());
         }
+    }
+    #[test]
+    fn string_bindings_preserve_request_aliases_and_invalidate_alias_changes() {
+        struct Strings(RefCell<(ZStr, ZStr)>);
+        impl CompileEnv for Strings {
+            fn class_exists(&self, _: &[u8]) -> bool {
+                false
+            }
+            fn function_exists(&self, _: &[u8]) -> bool {
+                false
+            }
+            fn ct_eval_const(&self, name: &[u8]) -> Option<Zval> {
+                let pair = self.0.borrow();
+                match name {
+                    b"LEFT" => Some(Zval::Str(pair.0.clone())),
+                    b"RIGHT" => Some(Zval::Str(pair.1.clone())),
+                    _ => None,
+                }
+            }
+        }
+        let value = ZStr::from_slice(b"shared buffer");
+        let env = Strings(RefCell::new((value.clone(), value.clone())));
+        let name = b"cache-string-bindings-test.php";
+        let src = b"<?php echo LEFT, RIGHT;";
+        let (first, _) = run(&env, name, src, true).unwrap();
+        let entry = lookup(name, src, true).unwrap();
+        let refs = std::rc::Rc::strong_count(&value.rc());
+        drop(first);
+        let (second, _) = run(&env, name, src, true).unwrap();
+        assert!(Arc::ptr_eq(&entry, &lookup(name, src, true).unwrap()));
+        assert_eq!(refs, std::rc::Rc::strong_count(&value.rc()));
+        assert!(second.main.literals.iter().any(|v| match v {
+            Zval::Str(s) => std::rc::Rc::ptr_eq(&s.rc(), &value.rc()),
+            _ => false,
+        }));
+        drop(second);
+        env.0.borrow_mut().1 = ZStr::from_slice(b"shared buffer");
+        run(&env, name, src, true).unwrap();
+        assert!(!Arc::ptr_eq(&entry, &lookup(name, src, true).unwrap()));
     }
 }

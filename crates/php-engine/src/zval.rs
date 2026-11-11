@@ -20,8 +20,8 @@ pub fn prefix_nul(b: &[u8]) -> &[u8] {
 
 impl ZStr {
     /// Rebuild an immutable compiler-template string with its original flags.
-    /// The caller owns a fresh request-local buffer, shared only within that
-    /// instantiation's string pool.
+    /// The caller supplies a request-local buffer, either freshly instantiated
+    /// or explicitly bound to a validated current-request constant.
     pub(crate) fn from_template(bytes: Rc<Vec<u8>>, valid_utf8: bool, interned: bool) -> Self {
         Self(bytes, valid_utf8, interned)
     }

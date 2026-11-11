@@ -25,6 +25,12 @@ struct Str {
     interned: bool,
 }
 
+enum StringBuffer {
+    Owned(Vec<u8>),
+    // Index into validated request-owned constant buffers supplied at thaw.
+    Bound(usize),
+}
+
 enum Value {
     Undef,
     Null,
@@ -201,7 +207,7 @@ struct Class {
 pub(crate) struct Template {
     static_storage_count: usize,
     callable_cache_count: usize,
-    strings: Vec<Vec<u8>>,
+    strings: Vec<StringBuffer>,
     arrays: Vec<Array>,
     code: Vec<Code>,
     functions: Vec<Function>,
@@ -213,6 +219,7 @@ pub(crate) struct Template {
 
 #[derive(Default)]
 struct Freeze {
+    bindings: HashMap<usize, usize>,
     static_storage: HashMap<usize, Id>,
     callable_caches: HashMap<usize, Id>,
     template: Template,
@@ -245,8 +252,11 @@ macro_rules! finish_node {
 }
 
 impl Template {
-    pub(crate) fn freeze(file: &CompiledFile) -> Option<Self> {
+    pub(crate) fn freeze(file: &CompiledFile, bindings: &[ZStr]) -> Option<Self> {
         let mut f = Freeze::default();
+        for (i, s) in bindings.iter().enumerate() {
+            f.bindings.entry(Rc::as_ptr(&s.rc()) as usize).or_insert(i);
+        }
         f.template.main = f.code(&file.main)?;
         f.template.hoisted_functions = file
             .functions
@@ -261,8 +271,9 @@ impl Template {
         Some(f.template)
     }
 
-    pub(crate) fn instantiate(&self) -> CompiledFile {
+    pub(crate) fn instantiate(&self, bindings: &[ZStr]) -> CompiledFile {
         let mut t = Thaw {
+            bindings,
             template: self,
             static_storage: (0..self.static_storage_count)
                 .map(|_| Default::default())
@@ -293,7 +304,10 @@ impl Freeze {
         let ptr = Rc::as_ptr(&s.rc()) as usize;
         let buffer = *self.strings.entry(ptr).or_insert_with(|| {
             let id = self.template.strings.len();
-            self.template.strings.push(s.to_vec());
+            self.template.strings.push(match self.bindings.get(&ptr) {
+                Some(&i) => StringBuffer::Bound(i),
+                None => StringBuffer::Owned(s.to_vec()),
+            });
             id
         });
         Str {
@@ -697,6 +711,7 @@ impl Freeze {
 }
 
 struct Thaw<'a> {
+    bindings: &'a [ZStr],
     static_storage: Vec<Rc<std::cell::RefCell<Vec<Zval>>>>,
     callable_caches: Vec<Rc<std::cell::RefCell<Option<Rc<Func>>>>>,
     template: &'a Template,
@@ -710,7 +725,10 @@ struct Thaw<'a> {
 impl Thaw<'_> {
     fn string(&mut self, s: Str) -> ZStr {
         let bytes = self.strings[s.buffer]
-            .get_or_insert_with(|| Rc::new(self.template.strings[s.buffer].clone()))
+            .get_or_insert_with(|| match &self.template.strings[s.buffer] {
+                StringBuffer::Owned(bytes) => Rc::new(bytes.clone()),
+                StringBuffer::Bound(i) => self.bindings[*i].rc(),
+            })
             .clone();
         ZStr::from_template(bytes, s.utf8, s.interned)
     }
@@ -1071,9 +1089,9 @@ mod tests {
             .unwrap()
             .funcs
             .push(original.functions[0].clone());
-        let template = Template::freeze(&original).unwrap();
-        let a = template.instantiate();
-        let b = template.instantiate();
+        let template = Template::freeze(&original, &[]).unwrap();
+        let a = template.instantiate(&[]);
+        let b = template.instantiate(&[]);
         assert!(Rc::ptr_eq(&a.functions[0], a.main.funcs.last().unwrap()));
         assert!(!Rc::ptr_eq(&a.functions[0], &b.functions[0]));
         assert!(!Rc::ptr_eq(&a.main.filename.rc(), &b.main.filename.rc()));
@@ -1100,6 +1118,6 @@ mod tests {
             format!("{:?}", original.main.ops),
             format!("{:?}", b.main.ops)
         );
-        assert!(Template::freeze(&a).is_none()); // resolved runtime cache is rejected
+        assert!(Template::freeze(&a, &[]).is_none()); // resolved runtime cache is rejected
     }
 }

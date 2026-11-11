@@ -63,6 +63,8 @@ def run(binary, root, port):
     (root / 'index.php').write_bytes(MAIN)
     (root / 'string.php').write_bytes(b"<?php define('DYNAMIC_STRING', str_repeat('abc', 3)); require __DIR__ . '/string-lib.php';")
     (root / 'string-lib.php').write_bytes(b"<?php echo DYNAMIC_STRING; debug_zval_dump(constant('DYNAMIC_STRING'));")
+    (root / 'aliases.php').write_bytes(b"<?php $a = str_repeat('abc', 3); define('LEFT', $a); define('RIGHT', $_GET['same'] ? $a : str_repeat('abc', 3)); require __DIR__ . '/aliases-lib.php';")
+    (root / 'aliases-lib.php').write_bytes(b"<?php function left_value() { return LEFT; } function right_value() { return RIGHT; } echo left_value(), right_value(); debug_zval_dump(constant('LEFT')); debug_zval_dump(constant('RIGHT'));")
     library = root / 'library.php'
     library.write_bytes(LIBRARY)
     (root / 'other.php').write_bytes(LIBRARY)
@@ -103,10 +105,10 @@ def run(binary, root, port):
                     replies.append((response.status, response.read()))
                 finally:
                     conn.close()
-            for _ in range(3):
+            for path in ['/string.php'] * 3 + ['/aliases.php?same=' + str(v) for v in (1, 1, 0, 0, 1, 1)]:
                 conn = http.client.HTTPConnection('127.0.0.1', port, timeout=30)
                 try:
-                    conn.request('GET', '/string.php')
+                    conn.request('GET', path)
                     response = conn.getresponse()
                     replies.append((response.status, response.read()))
                 finally:
