@@ -11,13 +11,13 @@ license = "MIT"
 # php-engine incrementally (ini_eval's word match collapses every arm into the
 # `false` arm, emptying every `-d` value), while the same source built without
 # incremental is correct.
+# Cross-crate optimization reduces VM/helper overhead in production workloads.
+# Keep the same optimized code generation for tests and performance measurements.
 [profile.release]
-incremental = false
-codegen-units = 16
-
-# fully optimized build for benchmarking: cargo build --profile dist
-[profile.dist]
-inherits = "release"
 incremental = false
 lto = "thin"
 codegen-units = 1
+
+# Retain the historical benchmark profile name with the production settings.
+[profile.dist]
+inherits = "release"

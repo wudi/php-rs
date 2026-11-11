@@ -46,7 +46,21 @@ pub struct Transfer {
     error: bool,
 }
 
-type Co = Coroutine<Transfer, Transfer, Transfer, DefaultStack>;
+/// Carry the shared VM explicitly across both sides of a native-stack switch.
+/// Keeping it only in the coroutine's captured raw pointer hides the mutation
+/// from optimized callers that otherwise retain VM fields across resume/suspend.
+struct ContextTransfer {
+    vm: *mut Vm,
+    transfer: Transfer,
+}
+
+impl Transfer {
+    fn with_vm(self, vm: *mut Vm) -> ContextTransfer {
+        ContextTransfer { vm, transfer: self }
+    }
+}
+
+type Co = Coroutine<ContextTransfer, ContextTransfer, ContextTransfer, DefaultStack>;
 
 pub struct FiberData {
     status: Status,
@@ -55,7 +69,7 @@ pub struct FiberData {
     callable: Zval,
     constructed: bool,
     co: Option<Co>,
-    yielder: *const Yielder<Transfer, Transfer>,
+    yielder: *const Yielder<ContextTransfer, ContextTransfer>,
     /// this fiber's frames (above main) while it is suspended
     saved_frames: Vec<Frame>,
     /// the resumer's frames (above main) while this fiber runs
@@ -236,7 +250,13 @@ fn switch_into_ex(vm: &mut Vm, o: &ZObj, input: Transfer, linked: bool) -> Zval 
             vm.stack_limit = lim;
         }
     }
-    let r = co.resume(input);
+    let r = co.resume(input.with_vm(vm));
+    let context = match &r {
+        CoroutineResult::Yield(t) | CoroutineResult::Return(t) => t.vm,
+    };
+    // SAFETY: every transfer returns the same live VM supplied to resume.
+    // Reacquire it after the other context has finished mutating its state.
+    let vm = unsafe { &mut *context };
     let fiber_limit = vm.stack_limit;
     vm.stack_limit = saved_limit;
     with_fiber(o, |f| f.stack_limit = fiber_limit);
@@ -255,13 +275,13 @@ fn switch_into_ex(vm: &mut Vm, o: &ZObj, input: Transfer, linked: bool) -> Zval 
                 f.status = Status::Suspended;
                 f.co = Some(co);
             });
-            t
+            t.transfer
         }
         CoroutineResult::Return(t) => {
             drop(mine);
             with_fiber(o, |f| f.status = Status::Dead);
             drop(co);
-            t
+            t.transfer
         }
     };
     if t.error {
@@ -330,16 +350,15 @@ fn start_with(vm: &mut Vm, o: &ZObj, call: Call, args: Vec<Zval>, gc_dtor: bool)
             return Zval::Null;
         }
     };
-    let vm_ptr: *mut Vm = vm;
     let weak = o.downgrade();
     // `Fiber::start()`'s call site: the fiber's bottom frame links to it
     let start_line = vm.frames.last().map(|f| f.line()).unwrap_or(0);
     let co = Co::with_stack(
         stack,
-        move |yielder: &Yielder<Transfer, Transfer>, _input: Transfer| {
+        move |yielder: &Yielder<ContextTransfer, ContextTransfer>, input: ContextTransfer| {
             // SAFETY: the VM outlives every fiber and is only used by the
             // context currently running (switches are synchronous).
-            let vm = unsafe { &mut *vm_ptr };
+            let vm = unsafe { &mut *input.vm };
             // only a weak handle here: a suspended fiber must stay collectable
             let fiber = || weak.upgrade().map(ZObj::from_rc);
             // EG(stack_limit) counts from this stack now (zend_fibers.c:604);
@@ -388,10 +407,12 @@ fn start_with(vm: &mut Vm, o: &ZObj, call: Call, args: Vec<Zval>, gc_dtor: bool)
                 value: Zval::Null,
                 error: false,
             };
-            let Some(me) = fiber() else { return out };
+            let Some(me) = fiber() else {
+                return out.with_vm(vm);
+            };
             if vm.bailout || vm.exiting {
                 with_fiber(&me, |f| f.bailout = vm.bailout);
-                return out;
+                return out.with_vm(vm);
             }
             if let Some(ex) = vm.exception.take() {
                 let destroyed = with_fiber(&me, |f| f.destroyed).unwrap_or(false);
@@ -406,7 +427,7 @@ fn start_with(vm: &mut Vm, o: &ZObj, call: Call, args: Vec<Zval>, gc_dtor: bool)
                 with_fiber(&me, |f| f.result = v);
             }
             drop(me);
-            out
+            out.with_vm(vm)
         },
     );
     with_fiber(&o, |f| f.co = Some(co));
@@ -446,7 +467,7 @@ fn gc_dtor_pop() -> Option<ZObj> {
 
 /// `gc_destructor_fiber`: call the collector's destructors, then suspend until
 /// the next collection resumes the fiber (zend_gc.c:2333).
-fn gc_dtor_run(vm: &mut Vm, yielder: &Yielder<Transfer, Transfer>) {
+fn gc_dtor_run(mut vm: &mut Vm, yielder: &Yielder<ContextTransfer, ContextTransfer>) {
     loop {
         GC_DTOR_RUNNING.with(|r| r.set(true));
         while let Some(o) = gc_dtor_pop() {
@@ -470,10 +491,15 @@ fn gc_dtor_run(vm: &mut Vm, yielder: &Yielder<Transfer, Transfer>) {
         // `zend_fiber_suspend(fiber, NULL, NULL)`: the collector resumes us at
         // the next collection. If a destructor suspended us instead, the flag
         // is still set and the caller starts a fresh fiber for the rest.
-        yielder.suspend(Transfer {
-            value: Zval::Null,
-            error: false,
-        });
+        let transfer = yielder.suspend(
+            Transfer {
+                value: Zval::Null,
+                error: false,
+            }
+            .with_vm(vm),
+        );
+        // SAFETY: the resumer returns this collector fiber's original VM.
+        vm = unsafe { &mut *transfer.vm };
         // `fiber->flags & ZEND_FIBER_FLAG_DESTROYED`: shutdown is unwinding
         // the collector's fiber; forget it and return
         if let Some(me) = GC_DTOR_FIBER.with(|f| f.borrow().clone()) {
@@ -502,10 +528,16 @@ fn suspend(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let value = arg(args, 0);
     drop(o);
     // SAFETY: the yielder lives on this fiber's stack, which is running.
-    let t = unsafe { &*y }.suspend(Transfer {
-        value,
-        error: false,
-    });
+    let transfer = unsafe { &*y }.suspend(
+        Transfer {
+            value,
+            error: false,
+        }
+        .with_vm(vm),
+    );
+    // SAFETY: resume/throw transfers the same VM back to this fiber.
+    let vm = unsafe { &mut *transfer.vm };
+    let t = transfer.transfer;
     if t.error {
         if let Zval::Obj(ex) = t.value {
             vm.exception = Some(ex);

@@ -18,7 +18,7 @@ cargo test -p php-lexer <name>        # one lexer test
 cargo test -p php-parser <name>       # one parser test
 cargo fmt --check                     # required formatting check
 cargo fmt                             # apply rustfmt.toml formatting
-cargo build --profile dist            # thin-LTO build, for benchmarks only
+cargo build --profile dist            # historical alias of optimized release settings
 scripts/check_linkage.sh              # php-rs dylibs vs the reference php's (otool -L)
 
 target/release/php-rs --run f.php     # execute
@@ -55,7 +55,9 @@ case, compare `target/release/php-rs --run x.php` with `php -n x.php` directly. 
 `rustfmt.toml` (edition 2024).
 
 `[profile.release]` sets `incremental = false` on purpose: rustc 1.97.1 miscompiles php-engine
-incrementally (emptying every `-d` value). Do not re-enable it. CI (`.github/workflows/php-ls.yml`)
+incrementally (emptying every `-d` value). Do not re-enable it. Release uses ThinLTO
+and one codegen unit; `dist` inherits the same settings. This keeps the tested production binary and benchmark code generation
+aligned (phase 5 measurements in `docs/wordpress-performance.md`). CI (`.github/workflows/php-ls.yml`)
 only builds and tests `php-ls` on Linux with `-Dwarnings`. The engine links macOS-only native
 libraries, so the workspace build, `cargo test` and the differential suites run only locally.
 
@@ -270,3 +272,15 @@ introduce frame pooling or change slot destruction/argument order implicitly.
 Focused differential cases: `functions/argument_storage.php` and
 `functions/type_predicate_opcodes.php`; both also run through the warm HTTP
 cache regression. See phase 3 in `docs/wordpress-performance.md` for measurements.
+
+## Native-stack Fiber context transfers
+
+Fibers pass the VM pointer explicitly in `ContextTransfer` on resume and suspend,
+and reacquire the active VM from the returned transfer before accessing its
+state. Do not replace this with a hidden captured pointer or retain shared VM
+field values across a context switch: stronger optimization exposed stale stack
+limits and error-reporting state, including an OOM crash. Normal and GC destructor
+fibers must use the same transfer contract. The VM must outlive every fiber and
+only the running context may access it. Validate optimizer/profile changes with
+the optimized release binary, `Zend/tests/fibers`, and the full Zend regression;
+`php_src_lang/fiber_resume_state.php` also runs in the differential/HTTP suites.
