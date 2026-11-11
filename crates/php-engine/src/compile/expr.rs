@@ -3019,7 +3019,7 @@ impl<'e> Compiler<'e> {
 
     fn compile_call(&mut self, callee: &Expr, args: Option<&[Arg]>, line: u32) -> CResult<Operand> {
         if let ExprKind::Name(n) = &callee.kind {
-            // zend_compile_func_typecheck: only a statically resolved internal
+            // Zend dedicated builtins require a statically resolved internal
             // function, with one positional argument, can bypass INIT/SEND/CALL.
             // Resolve aliases first; namespace fallback calls remain dynamic.
             if let Some([arg]) = args {
@@ -3027,19 +3027,18 @@ impl<'e> Compiler<'e> {
                     let (primary, fallback) = self.resolve_function_name(n);
                     if fallback.is_none() {
                         let target = primary.to_ascii_lowercase();
-                        if let Some(mask) = Self::typecheck_mask(&target) {
+                        let intrinsic = match target.as_bytes() {
+                            b"count" => Some((Opcode::Count, 0)),
+                            b"sizeof" => Some((Opcode::Count, 1)),
+                            _ => Self::typecheck_mask(&target).map(|m| (Opcode::TypeCheck, m)),
+                        };
+                        if let Some((opcode, extra)) = intrinsic {
                             if self.env.function_is_builtin(&target) {
                                 let value = self.compile_expr(&arg.value)?;
                                 // Keep the operand's line, as Zend does: an
                                 // undefined CV in a multiline call warns there.
                                 let result = self.new_tmp();
-                                self.emit_ext(
-                                    Opcode::TypeCheck,
-                                    value,
-                                    Operand::Unused,
-                                    result,
-                                    mask,
-                                );
+                                self.emit_ext(opcode, value, Operand::Unused, result, extra);
                                 return Ok(result);
                             }
                         }

@@ -1393,7 +1393,33 @@ impl Vm {
                     self.set(fi, op.result, Zval::Bool(result));
                 }
             }
-            GetClass | GetCalledClass | GetType | Count | Strlen | Defined => {}
+            Count => {
+                // Arrays (including references to arrays) need no clone or call
+                // frame. Object counting may reenter PHP, so transfer an owned
+                // receiver handle while retaining TMP/VAR operands until FREE_OP1.
+                let size = match op.op1 {
+                    Operand::Cv(i) => array_count(&self.frames[fi].slots[i as usize]),
+                    Operand::Const(i) => {
+                        array_count(&self.frames[fi].oa.as_ref().unwrap().literals[i as usize])
+                    }
+                    _ => None,
+                };
+                if let Some(size) = size {
+                    self.set(fi, op.result, Zval::Long(size));
+                } else {
+                    let temporary =
+                        matches!(op.op1, Operand::Tmp(_)).then(|| self.rd_raw(fi, op.op1));
+                    let value = match &temporary {
+                        Some(v) => v.deref(),
+                        None => self.rd(fi, op.op1),
+                    };
+                    let name = if op.ext == 0 { "count" } else { "sizeof" };
+                    let size = count_value(self, value, name).unwrap_or(0);
+                    self.set(fi, op.result, Zval::Long(size));
+                    drop(temporary);
+                }
+            }
+            GetClass | GetCalledClass | GetType | Strlen | Defined => {}
             FuncNumArgs => {
                 let n = self.frames[fi].num_args as i64;
                 self.set(fi, op.result, Zval::Long(n));
@@ -2376,5 +2402,37 @@ fn type_check(value: &Zval, mask: u32) -> bool {
                 && (mask != crate::types::mask::RESOURCE || !r.is_closed())
         }
         value => crate::types::TypeDecl::simple(mask).accepts_scalar(value.ty()),
+    }
+}
+
+fn array_count(value: &Zval) -> Option<i64> {
+    match value {
+        Zval::Arr(a) => Some(a.len() as i64),
+        Zval::Ref(r) => array_count(&r.borrow()),
+        _ => None,
+    }
+}
+
+/// ZEND_COUNT has no internal-function argument frame. Transfer the receiver
+/// handle to Countable::count(); the opcode retains any TMP/VAR separately.
+/// The normal count() builtin keeps its own argument/frame lifetime policy.
+fn count_value(vm: &mut Vm, value: Zval, name: &str) -> Option<i64> {
+    match value {
+        Zval::Arr(a) => Some(a.len() as i64),
+        Zval::Obj(o) if o.ce().is_subclass_of_name(b"countable") => {
+            let method = o.ce().methods.get(b"count".as_slice()).cloned();
+            let result = match method {
+                Some(f) => vm.call_method_func(o, f, Vec::new()),
+                None => vm.call_method_by_name(&Zval::Obj(o), b"count", Vec::new()),
+            };
+            result.map(|r| vm.to_long_cast(&r))
+        }
+        other => {
+            vm.type_error(format!(
+                "{name}(): Argument #1 ($value) must be of type Countable|array, {} given",
+                other.value_name()
+            ));
+            None
+        }
     }
 }
