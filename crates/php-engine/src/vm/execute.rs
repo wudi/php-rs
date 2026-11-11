@@ -99,6 +99,21 @@ impl Vm {
         }
     }
 
+    /// Borrow a plain integer operand without warnings, reference following or
+    /// temporary ownership. Other types retain the ordinary operand read path.
+    #[inline(always)]
+    fn int_operand(&self, fi: usize, operand: Operand) -> Option<i64> {
+        let value = match operand {
+            Operand::Cv(_) | Operand::Tmp(_) => self.slot(fi, operand),
+            Operand::Const(i) => &self.frames[fi].oa.as_ref().unwrap().literals[i as usize],
+            _ => return None,
+        };
+        match value {
+            Zval::Long(n) => Some(*n),
+            _ => None,
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn set(&mut self, fi: usize, o: Operand, v: Zval) {
         match o {
@@ -627,26 +642,25 @@ impl Vm {
             Add | Sub | Mul | Div | Mod | Sl | Sr | Concat | BwOr | BwAnd | BwXor | Pow
             | BoolXor | IsIdentical | IsNotIdentical | IsEqual | IsNotEqual | IsSmaller
             | IsSmallerOrEqual | Spaceship => {
-                // Zend's SPEC_CV/SPEC_TMP handlers: two initialized int slots
-                // need none of `rd`'s warning, reference or unref machinery.
-                if let (Operand::Cv(_) | Operand::Tmp(_), Operand::Cv(_) | Operand::Tmp(_)) =
-                    (op.op1, op.op2)
+                // Zend's integer-specialized handlers need no conversion or
+                // refcount work, including when an operand is a literal.
+                if let (Some(x), Some(y)) =
+                    (self.int_operand(fi, op.op1), self.int_operand(fi, op.op2))
                 {
-                    if let (Zval::Long(x), Zval::Long(y)) =
-                        (&self.slot(fi, op.op1), &self.slot(fi, op.op2))
-                    {
-                        let r = match op.code {
-                            Add => x.checked_add(*y).map(Zval::Long),
-                            Sub => x.checked_sub(*y).map(Zval::Long),
-                            Mul => x.checked_mul(*y).map(Zval::Long),
-                            IsSmaller => Some(Zval::Bool(x < y)),
-                            IsSmallerOrEqual => Some(Zval::Bool(x <= y)),
-                            _ => None,
-                        };
-                        if let Some(r) = r {
-                            self.set(fi, op.result, r);
-                            return;
-                        }
+                    let r = match op.code {
+                        Add => x.checked_add(y).map(Zval::Long),
+                        Sub => x.checked_sub(y).map(Zval::Long),
+                        Mul => x.checked_mul(y).map(Zval::Long),
+                        BwAnd => Some(Zval::Long(x & y)),
+                        BwOr => Some(Zval::Long(x | y)),
+                        BwXor => Some(Zval::Long(x ^ y)),
+                        IsSmaller => Some(Zval::Bool(x < y)),
+                        IsSmallerOrEqual => Some(Zval::Bool(x <= y)),
+                        _ => None,
+                    };
+                    if let Some(r) = r {
+                        self.set(fi, op.result, r);
+                        return;
                     }
                 }
                 let a = self.rd(fi, op.op1);
@@ -2073,6 +2087,11 @@ impl Vm {
         d: &Zval,
         ctx: DimCtx,
     ) -> Option<crate::array::Key> {
+        // Integer offsets cannot invoke a conversion diagnostic or destroy
+        // the container through an error handler.
+        if let Zval::Long(index) = d {
+            return Some(crate::array::Key::Int(*index));
+        }
         let guards = !crate::vm::gc::is_immutable(a)
             && matches!(
                 d.deref(),
