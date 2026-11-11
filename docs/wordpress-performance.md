@@ -570,3 +570,65 @@ The final exact requested Zend command completed in 186.479 seconds:
 no observed **functional** regression in the required corpus. This does not
 claim that every workload became faster; the microbenchmark tradeoffs above
 remain. See [the full comparison and output hashes](benchmarks/wordpress-lto-zend-regression-2026-11-11.json).
+
+## Phase 6: integer operand and array-key paths (2026-11-11)
+
+The array-access microbenchmark computes `$i & 7` before each lookup. This was
+missing both optimizations: the existing dispatch integer path excluded literal
+operands and did not implement integer bitwise operators, while integer keys
+still queried the array's immutable status and conversion-time refcount guard.
+
+The dispatch path now borrows plain integers from CV, TMP or literal operands.
+It handles the existing checked add/subtract/multiply and comparisons, plus
+integer AND/OR/XOR. Overflow falls back to the existing floating-point promotion
+path. References and other types retain ordinary operand reads and conversion.
+The integer array-key path returns `Key::Int` directly: an integer cannot invoke
+a conversion warning or an error handler that destroys the container. All
+warning-capable types retain the existing guard. This follows Zend's specialized
+integer handlers and changes no application names, compiler cache dependencies,
+call frames or safepoints. Independent source review found no introduced semantic
+regression; integer TMP handling follows the existing non-refcounted fast path.
+
+Five alternating microbenchmark samples measured median **76.629 → 52.171
+ns/iteration** for `array_access`, a **31.9% reduction**. This includes the mask,
+lookup, addition and loop; it is not isolated array lookup latency. Arithmetic
+was nearly flat (30.322 → 30.399), count unchanged (37.337 → 37.337), and string
+concatenation slightly higher (131.634 → 132.720). The other measured medians
+improved modestly. These measurements compare the same ThinLTO release profile.
+
+| Workload/order | Before median / p95 | After median / p95 |
+| --- | ---: | ---: |
+| Homepage: before, then after | 262.072 / 266.659 ms | 260.385 / 264.157 ms |
+| Homepage: after, then before | 261.447 / 263.873 ms | 258.029 / 260.780 ms |
+| Single post: before, then after | 285.376 / 294.287 ms | 283.850 / 299.027 ms |
+| Search: before, then after | 266.854 / 270.136 ms | 264.890 / 270.972 ms |
+
+Observed homepage median reduction is **0.6–1.3%**. Post/search median reductions
+are only 0.5%/0.7%, and their p95 values did not improve. These small application
+changes should not be presented as a large or statistically established gain.
+Every response was byte-identical. Separate native-reference runs measured:
+
+| Workload | Engine median | PHP + OPcache median |
+| --- | ---: | ---: |
+| Homepage | 257.433 ms | 40.312 ms |
+| Single post | 287.257 ms | 46.885 ms |
+| Search | 266.340 ms | 43.313 ms |
+
+The homepage remains **6.39x slower** than PHP + OPcache in this run. Native
+latency varies between rounds, so that ratio is not a before/after speedup.
+The original objective remains unmet. Full commands and samples are in
+[phase 6 data](benchmarks/wordpress-integers-2026-11-11.json).
+
+The focused differential case covers integer extrema/overflow, literal operands
+on either side, temporaries, reference and numeric-string fallback, string
+bitwise behavior, float fallback, negative/max integer array keys, COW writes,
+isset and deletion. It matches `php -n` directly and is included in the warm HTTP
+corpus. Release build: zero warnings; formatting and diff checks clean. All 356
+Rust tests passed (two existing ignored), 807 differential cases passed and
+89 HTTP cross-request responses matched PHP byte for byte.
+
+The exact requested full Zend command completed in 188.375 seconds:
+5,432 total, 5,305 PASS, 7 FAIL, 119 SKIP and 1 XFAIL. Every verdict matches
+`0d4d5cb1`, and all seven pre-existing failure outputs are byte-identical. No
+functional regression was observed in the required corpus. See
+[the complete comparison and output hashes](benchmarks/wordpress-integers-zend-regression-2026-11-11.json).
