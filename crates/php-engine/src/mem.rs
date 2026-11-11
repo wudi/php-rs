@@ -9,7 +9,75 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{Ordering, Ordering::Relaxed};
+
+/// Zend's heap is per process; php-rs's FPM uses threads, so each worker needs
+/// its own set of counters. A `static Counter` keeps the existing call syntax
+/// while reading a thread-local slot, so a request never sees another worker's
+/// live bytes. The global allocator still runs on every thread; its `pause()`
+/// flag is already thread-local.
+#[derive(Clone, Copy)]
+struct Counter(usize);
+
+thread_local! {
+    static COUNTERS: Cell<[usize; N]> = const {
+        let mut v = [0usize; N];
+        v[LIMIT_I] = usize::MAX;
+        v[BASE_I] = REF_BASE;
+        v[BASE_REAL_I] = CHUNK;
+        Cell::new(v)
+    };
+}
+
+impl Counter {
+    #[inline]
+    fn load(&self, _: Ordering) -> usize {
+        COUNTERS.with(|c| c.get()[self.0])
+    }
+    #[inline]
+    fn store(&self, n: usize, _: Ordering) {
+        COUNTERS.with(|c| {
+            let mut v = c.get();
+            v[self.0] = n;
+            c.set(v);
+        })
+    }
+    #[inline]
+    fn fetch_add(&self, n: usize, _: Ordering) -> usize {
+        COUNTERS.with(|c| {
+            let mut v = c.get();
+            let old = v[self.0];
+            v[self.0] = old.wrapping_add(n);
+            c.set(v);
+            old
+        })
+    }
+    #[inline]
+    fn swap(&self, n: usize, _: Ordering) -> usize {
+        COUNTERS.with(|c| {
+            let mut v = c.get();
+            let old = std::mem::replace(&mut v[self.0], n);
+            c.set(v);
+            old
+        })
+    }
+}
+
+const SMALL_BYTES_I: usize = 0;
+const LARGE_PAGES_I: usize = 1;
+const HUGE_BYTES_I: usize = 2;
+const CHUNKS_I: usize = 3;
+const FREE_PAGES_I: usize = 4;
+const TAIL_FREE_I: usize = 5;
+const TAIL_PTR_I: usize = 6;
+const PEAK_I: usize = 7;
+const REAL_PEAK_I: usize = 8;
+const LIMIT_I: usize = 9;
+const OVERFLOW_I: usize = 10;
+const HARD_TRIED_I: usize = 11;
+const BASE_I: usize = 12;
+const BASE_REAL_I: usize = 13;
+const N: usize = 14;
 
 const PAGE: usize = 4096;
 const CHUNK: usize = 2 * 1024 * 1024;
@@ -32,29 +100,29 @@ const ZEND_OVERHEAD: usize = 25;
 const SMALL_SCALE: usize = 2;
 
 /// Live bytes in bin-sized allocations (`heap->size` terms).
-static SMALL_BYTES: AtomicUsize = AtomicUsize::new(0);
+static SMALL_BYTES: Counter = Counter(SMALL_BYTES_I);
 /// Live pages handed out for large runs.
-static LARGE_PAGES: AtomicUsize = AtomicUsize::new(0);
+static LARGE_PAGES: Counter = Counter(LARGE_PAGES_I);
 /// Live huge mappings, already page-aligned.
-static HUGE_BYTES: AtomicUsize = AtomicUsize::new(0);
+static HUGE_BYTES: Counter = Counter(HUGE_BYTES_I);
 /// Chunks mapped so far (`real_size / ZEND_MM_CHUNK_SIZE`).
-static CHUNKS: AtomicUsize = AtomicUsize::new(0);
+static CHUNKS: Counter = Counter(CHUNKS_I);
 /// Free pages in the newest chunk.
-static FREE_PAGES: AtomicUsize = AtomicUsize::new(0);
+static FREE_PAGES: Counter = Counter(FREE_PAGES_I);
 /// Pages free right after the tail block (Zend extends a large run into them
 /// instead of moving it: `zend_mm_realloc_heap`).
-static TAIL_FREE: AtomicUsize = AtomicUsize::new(0);
+static TAIL_FREE: Counter = Counter(TAIL_FREE_I);
 /// The allocation currently at the tail of the newest chunk, if any.
-static TAIL_PTR: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-static REAL_PEAK: AtomicUsize = AtomicUsize::new(0);
+static TAIL_PTR: Counter = Counter(TAIL_PTR_I);
+static PEAK: Counter = Counter(PEAK_I);
+static REAL_PEAK: Counter = Counter(REAL_PEAK_I);
 /// The configured limit; `usize::MAX` is `memory_limit = -1`.
-static LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
+static LIMIT: Counter = Counter(LIMIT_I);
 /// The size of the first request that exceeded the limit, 0 if none
 /// (`zend_mm_safe_error` reports it, then bails out).
-static OVERFLOW: AtomicUsize = AtomicUsize::new(0);
+static OVERFLOW: Counter = Counter(OVERFLOW_I);
 /// The first non-fallible request past the hard limit: Zend aborts at once.
-static HARD_TRIED: AtomicUsize = AtomicUsize::new(0);
+static HARD_TRIED: Counter = Counter(HARD_TRIED_I);
 
 #[inline]
 fn align(x: usize, a: usize) -> usize {
@@ -110,8 +178,8 @@ const REF_BASE_PAGES: usize = 164;
 /// The interpreter holds far more live memory than a started PHP process; the
 /// counters are rebased on this at startup so the reported figures and the
 /// limit share the reference's units. See `calibrate`.
-static BASE: AtomicUsize = AtomicUsize::new(REF_BASE);
-static BASE_REAL: AtomicUsize = AtomicUsize::new(CHUNK);
+static BASE: Counter = Counter(BASE_I);
+static BASE_REAL: Counter = Counter(BASE_REAL_I);
 
 #[inline]
 fn usage_raw() -> usize {
@@ -203,10 +271,9 @@ fn take_pages(pages: usize) {
     }
 }
 
-/// Saturating `sub` on a counter: frees never wrap it negative. The VM is
-/// single-threaded, so the load/store needs no CAS (a racing free would only
-/// skew a usage figure by a few bytes).
-fn sub(counter: &AtomicUsize, bytes: usize) {
+/// Saturating `sub` on a counter: frees never wrap it negative. Counters are
+/// thread-local, so no CAS is needed.
+fn sub(counter: &Counter, bytes: usize) {
     counter.store(counter.load(Relaxed).saturating_sub(bytes), Relaxed);
 }
 
@@ -780,5 +847,26 @@ mod tests {
     #[test]
     fn real_size_counts_whole_chunks() {
         assert_eq!(real_usage(), CHUNK);
+    }
+
+    /// FPM workers are threads: one worker's live bytes and limit must not be
+    /// visible to another, or a concurrent request trips a false memory_limit.
+    /// Only LIMIT is asserted here — the allocator keeps changing SMALL_BYTES
+    /// on the test thread while the test itself allocates.
+    #[test]
+    fn counters_are_thread_local() {
+        LIMIT.store(1024, Relaxed);
+        let other = std::thread::spawn(|| {
+            let limit = LIMIT.load(Relaxed);
+            LIMIT.store(2048, Relaxed);
+            limit
+        })
+        .join()
+        .unwrap();
+        assert_eq!(other, usize::MAX);
+        assert_eq!(LIMIT.load(Relaxed), 1024);
+        // The allocator runs on this very thread: leave the limit as we found
+        // it so a reused test thread can't inherit a 1 KiB budget.
+        LIMIT.store(usize::MAX, Relaxed);
     }
 }

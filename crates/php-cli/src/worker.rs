@@ -12,17 +12,13 @@
 //! object store, class table and GC roots in thread-locals. The thread is
 //! reused; nothing else is.
 //!
-//! What is process-wide, as in php-fpm: the allocator counters
-//! (`php_engine::mem`, diagnostic only) and the tokio runtime (`Send + Sync`).
-//! Output and the error log are per request: [`build_vm`] redirects both into
-//! buffers the request owns, so two workers' `error_log()` and
+//! One request's output and error log are per request: [`build_vm`] redirects
+//! both into buffers the request owns, so two workers' `error_log()` and
 //! "Could not open input file" land in their own `Outcome`, never in each
 //! other's and never in the process's stderr.
 //!
-//! `shortcut: memory_limit is process-wide (mem::LIMIT), so every worker
-//! shares one limit and one usage counter — fine while php-fpm's real shape
-//! is one request per worker at a time; upgrade when workers need per-request
-//! accounting.`
+//! Each worker has its own thread-local heap counters (`mem.rs`), so
+//! `memory_limit` applies per request even when FPM workers run concurrently.
 
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};

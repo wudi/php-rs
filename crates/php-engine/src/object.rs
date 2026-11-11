@@ -105,6 +105,20 @@ struct Store {
     free: Vec<u32>,
 }
 
+impl Store {
+    /// A previous request's Vm can drop objects after `reset_store()` cleared
+    /// `objects`, leaving their handles in `free`. Discard those instead of
+    /// indexing an empty vec (object.rs:249).
+    fn pop_free(&mut self) -> Option<u32> {
+        while let Some(h) = self.free.pop() {
+            if (h as usize) < self.objects.len() {
+                return Some(h);
+            }
+        }
+        None
+    }
+}
+
 thread_local! {
     static STORE: RefCell<Store> = const { RefCell::new(Store { objects: Vec::new(), free: Vec::new() }) };
     static DTOR_QUEUE: RefCell<Vec<Rc<ZObject>>> = const { RefCell::new(Vec::new()) };
@@ -225,9 +239,12 @@ impl Drop for ZObject {
         let h = self.handle;
         let _ = STORE.try_with(|s| {
             if let Ok(mut s) = s.try_borrow_mut() {
-                if let Some(slot) = s.objects.get_mut(h as usize) {
-                    *slot = None;
-                }
+                let Some(slot) = s.objects.get_mut(h as usize) else {
+                    // reset_store() already cleared this request's store: the
+                    // handle is gone, so it must not re-enter the free list.
+                    return;
+                };
+                *slot = None;
                 if defer_handle {
                     let _ = DEFERRED_HANDLES.try_with(|d| d.borrow_mut().push(h));
                 } else if !no_reuse() {
@@ -244,7 +261,7 @@ impl ZObj {
         let obj = Rc::new_cyclic(|weak: &Weak<ZObject>| {
             let handle = STORE.with(|s| {
                 let mut s = s.borrow_mut();
-                match s.free.pop() {
+                match s.pop_free() {
                     Some(h) => {
                         s.objects[h as usize] = Some(weak.clone());
                         h
@@ -395,7 +412,9 @@ pub fn flush_deferred_handles() {
     let _ = STORE.try_with(|s| {
         if let Ok(mut s) = s.try_borrow_mut() {
             for h in hs {
-                s.free.push(h);
+                if (h as usize) < s.objects.len() {
+                    s.free.push(h);
+                }
             }
         }
     });
@@ -434,7 +453,7 @@ impl IterHandle {
     pub fn take() -> IterHandle {
         IterHandle(STORE.with(|s| {
             let mut s = s.borrow_mut();
-            match s.free.pop() {
+            match s.pop_free() {
                 Some(h) => h,
                 None => {
                     if s.objects.is_empty() {
@@ -466,7 +485,9 @@ impl Drop for IterHandle {
         }
         let _ = STORE.try_with(|s| {
             if let Ok(mut s) = s.try_borrow_mut() {
-                s.free.push(h);
+                if (h as usize) < s.objects.len() {
+                    s.free.push(h);
+                }
             }
         });
     }
@@ -493,4 +514,22 @@ pub fn object_by_handle(h: u32) -> Option<ZObj> {
             .and_then(|w| w.upgrade())
             .map(ZObj)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A previous request can push handles into `free` after `reset_store()`
+    /// cleared `objects`; reusing one indexed past the vec (object.rs:249).
+    #[test]
+    fn pop_free_skips_stale_handles() {
+        let mut s = Store {
+            objects: vec![None, None, None],
+            free: vec![2, 467, 1],
+        };
+        assert_eq!(s.pop_free(), Some(1));
+        assert_eq!(s.pop_free(), Some(2));
+        assert_eq!(s.pop_free(), None);
+    }
 }

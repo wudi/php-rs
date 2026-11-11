@@ -29,9 +29,9 @@ pub use vm::{ServerRequest, Vm};
 /// the cycle collector and pointer-keyed caches all restart per request, as
 /// they do in a fresh php process.
 ///
-/// What is deliberately *not* reset: `mem::LIMIT` (a `-d memory_limit`),
-/// the process-global allocator counters (they are shared by every thread and
-/// only feed `memory_get_usage`), and the tokio runtime.
+/// What is deliberately *not* reset: the thread-local allocator counters
+/// (`mem::reset_request()` handles those at the request boundary) and the
+/// tokio runtime.
 pub fn reset_thread_state() {
     object::reset_store();
     resource::reset_stream_dtors();
