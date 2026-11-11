@@ -1956,7 +1956,9 @@ fn interval_arg(vm: &mut Vm, args: &mut [Zval], idx: usize) -> Option<RelBox> {
     let Zval::Obj(o) = v else {
         return None;
     };
-    if o.ce().lcname.as_bytes() != b"dateinterval" {
+    // `Z_PARAM_OBJECT_OF_CLASS`: any DateInterval subclass (CarbonInterval,
+    // ...) is valid, not just the exact internal class.
+    if !o.ce().is_subclass_of_name(b"dateinterval") {
         return None;
     }
     if !o

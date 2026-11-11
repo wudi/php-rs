@@ -2827,8 +2827,8 @@ impl Vm {
             // prototype when that is abstract (or from an interface); with a
             // non-abstract prototype of its own the visibility and signature
             // checks are skipped, so a child may narrow a plain constructor
-            let proto = crate::builtins::reflection::prototype_class(parent);
-            if proto.is_none_or(|p| !p.is_abstract()) {
+            let proto = crate::builtins::reflection::prototype_method(parent);
+            if proto.is_none_or(|m| !m.is_abstract()) {
                 return true;
             }
         }
@@ -2841,9 +2841,8 @@ impl Vm {
             // declaration), not against the concrete parent it overrides
             let mut vis = (parent.flags, parent.scope);
             if parent.flags & acc::CTOR != 0
-                && let Some(p) = crate::builtins::reflection::prototype_class(parent)
-                && p.is_abstract()
-                && let Some(pm) = p.methods.get(&parent.name.to_ascii_lowercase())
+                && let Some(pm) = crate::builtins::reflection::prototype_method(parent)
+                && pm.is_abstract()
             {
                 vis = (pm.flags, pm.scope);
             }
@@ -2869,9 +2868,8 @@ impl Vm {
             }
         }
         let (signature_parent, signature_parent_scope) = if parent.flags & acc::CTOR != 0
-            && let Some(proto) = crate::builtins::reflection::prototype_class(parent)
-            && proto.is_abstract()
-            && let Some(method) = proto.methods.get(&parent.name.to_ascii_lowercase())
+            && let Some(method) = crate::builtins::reflection::prototype_method(parent)
+            && method.is_abstract()
         {
             (method.clone(), method.scope)
         } else {

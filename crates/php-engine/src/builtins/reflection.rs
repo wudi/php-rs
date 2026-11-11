@@ -4477,6 +4477,14 @@ pub(crate) fn prototype_class(f: &Func) -> Option<Rc<ClassEntry>> {
     let ce = crate::class::class_by_id(f.scope?);
     prototype_in(&ce, &f.name.to_ascii_lowercase(), 0)
 }
+/// `do_inheritance_check_on_method`'s `proto`, resolved to the method itself.
+/// Zend tests `proto->common.fn_flags & ZEND_ACC_ABSTRACT`, i.e. the *method*,
+/// not whether its declaring class is abstract: an abstract class may declare
+/// a concrete constructor, which is still skipped by the constructor checks.
+pub(crate) fn prototype_method(f: &Func) -> Option<Rc<Func>> {
+    let ce = prototype_class(f)?;
+    method(&ce, f.name.to_ascii_lowercase().as_bytes())
+}
 fn prototype_in(ce: &Rc<ClassEntry>, lc: &ZStr, depth: u32) -> Option<Rc<ClassEntry>> {
     if depth > 32 {
         return None;
