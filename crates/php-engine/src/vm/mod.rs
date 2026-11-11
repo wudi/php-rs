@@ -409,6 +409,8 @@ pub struct Vm {
     pub request_method: Vec<u8>,
     /// `sapi_module.name`: "cli", or "cli-server" under `php -S`
     pub sapi_name: &'static str,
+    /// Host opt-in to bounded, process-wide, request-independent AST reuse.
+    pub cache_source: bool,
     /// the SAPI keeps `header()` lines (cli-server) instead of dropping them
     pub sapi_header_keep: bool,
     /// `header()` used `SAPI_HEADER_REPLACE` (the default) rather than `$replace = false`
@@ -685,6 +687,7 @@ impl Vm {
             proto_num: 1000,
             request_method: Vec::new(),
             sapi_name: sapi,
+            cache_source: false,
             sapi_header_keep: false,
             sapi_header_replace: true,
             server_request: None,

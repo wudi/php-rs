@@ -126,6 +126,15 @@ fn encoding_decls(src: &[u8], precision: i32, short_tags: bool) -> Vec<EncodingD
     if !src.windows(7).any(|w| w.eq_ignore_ascii_case(b"declare")) {
         return Vec::new();
     }
+    // Documentation mentioning "declared" is common in large libraries.
+    // Only a real declare token can carry an encoding directive; avoid a
+    // second full parse for words in comments, strings, or inline HTML.
+    if !php_lexer::tokenize_with(src, true)
+        .iter()
+        .any(|t| t.kind == php_lexer::TokenKind::Declare)
+    {
+        return Vec::new();
+    }
     let Ok(prog) = php_parser::parse_with(src, true) else {
         // the source may be flex-incompatible (Shift_JIS with a `0x5c`
         // trail byte); the directive itself is still tokenizable
@@ -899,7 +908,12 @@ impl Vm {
         // reaches `memory_limit`; this engine keeps the whole tree until the
         // op array is built, so those bytes are not charged (see `mem::pause`).
         let parse = crate::mem::pause();
-        let prog = match php_parser::parse_with(lex_src, short_tags) {
+        let parsed = if self.cache_source && !is_eval {
+            crate::source_cache::parse(lex_src, short_tags)
+        } else {
+            php_parser::parse_with(lex_src, short_tags).map(std::sync::Arc::new)
+        };
+        let prog = match parsed {
             Ok(p) => p,
             Err(e) => {
                 return Err(CompileFail::Parse(
@@ -909,7 +923,7 @@ impl Vm {
             }
         };
         let prog = match &mb {
-            Some((_, from, to)) => filter_program(&prog, from, to),
+            Some((_, from, to)) => std::sync::Arc::new(filter_program(&prog, from, to)),
             None => prog,
         };
         drop(parse);

@@ -690,6 +690,7 @@ thread_local! {
     /// Depth of the `pause` guards on this thread.
     static PAUSED: Cell<u32> = const { Cell::new(0) };
     /// The next allocation is a raw `emalloc` block.
+    static UNTRACKED_MEASURE: Cell<Option<isize>> = const { Cell::new(None) };
     static RAW_NEXT: Cell<bool> = const { Cell::new(false) };
     static INFALLIBLE: Cell<u32> = const { Cell::new(0) };
 }
@@ -748,6 +749,33 @@ fn paused() -> bool {
     PAUSED.with(|p| p.get() != 0)
 }
 
+/// Measure a newly built, self-contained allocation tree outside the PHP
+/// heap. The closure must not free allocations owned before it was called.
+/// Temporary parser allocations cancel out, leaving the retained AST size.
+/// This is used only on a source-cache miss, never during VM execution.
+pub(crate) fn measure_untracked<T>(build: impl FnOnce() -> T) -> (T, usize) {
+    struct Restore(Option<isize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            UNTRACKED_MEASURE.with(|m| m.set(self.0));
+        }
+    }
+    let _pause = pause();
+    let _restore = Restore(UNTRACKED_MEASURE.with(|m| m.replace(Some(0))));
+    let result = build();
+    let bytes = UNTRACKED_MEASURE.with(|m| m.get().unwrap_or(0).max(0) as usize);
+    (result, bytes)
+}
+
+#[inline]
+fn measure_untracked_delta(delta: isize) {
+    UNTRACKED_MEASURE.with(|m| {
+        if let Some(bytes) = m.get() {
+            m.set(Some(bytes.saturating_add(delta)));
+        }
+    });
+}
+
 /// Offset from an allocation's base to the pointer handed out: the tracked
 /// flag lives in the first word. One alignment unit keeps `l.align()`.
 #[inline]
@@ -776,6 +804,8 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { (p as *mut usize).write(tag) };
         if tag != TAG_NONE {
             note_alloc_kind(l.size(), tag == TAG_RAW, p as usize + h);
+        } else {
+            measure_untracked_delta(layout.size() as isize);
         }
         unsafe { p.add(h) }
     }
@@ -797,6 +827,8 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { (p as *mut usize).write(tag) };
         if tag != TAG_NONE {
             note_alloc_kind(l.size(), tag == TAG_RAW, p as usize + h);
+        } else {
+            measure_untracked_delta(layout.size() as isize);
         }
         unsafe { p.add(h) }
     }
@@ -809,6 +841,8 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.dealloc(base, layout) };
         if tag != TAG_NONE {
             note_free_kind(l.size(), tag == TAG_RAW, p as usize);
+        } else {
+            measure_untracked_delta(-(layout.size() as isize));
         }
     }
 
@@ -844,6 +878,9 @@ unsafe impl GlobalAlloc for Counting {
                 note_alloc_kind(new_size, raw, q as usize + h);
             }
         }
+        if tag == TAG_NONE {
+            measure_untracked_delta(layout.size() as isize - old.size() as isize);
+        }
         unsafe { (q as *mut usize).write(tag) };
         unsafe { q.add(h) }
     }
@@ -855,6 +892,21 @@ static ALLOC: Counting = Counting;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn untracked_measure_counts_retained_allocations_not_temporaries() {
+        let (retained, bytes) = measure_untracked(|| {
+            let mut temporary = vec![0u8; 8192];
+            temporary.resize(16384, 1);
+            std::hint::black_box(&temporary);
+            let retained = vec![1u8; 64];
+            drop(temporary);
+            retained
+        });
+        assert_eq!(bytes, retained.capacity() + header(1));
+        assert!(UNTRACKED_MEASURE.with(|m| m.get().is_none()));
+        drop(retained);
+    }
 
     #[test]
     fn request_sizes_match_zend() {

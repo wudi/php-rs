@@ -16,6 +16,7 @@ pub mod object;
 pub mod opcode;
 pub mod ps_title;
 pub mod resource;
+mod source_cache;
 pub mod timer;
 pub mod types;
 pub mod vm;

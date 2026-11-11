@@ -191,22 +191,16 @@ impl Vm {
         loop {
             let ip = self.frames[fi].ip as usize;
             let op = &ops[ip];
-            // zend_get_executed_lineno() reads EX(opline) before the handler
-            // advances it, so a delayed OOM records the preceding op's line.
-            // Cold handlers that call SAVE_OPLINE() before allocating record
-            // their own opline instead.
-            let before = if matches!(
-                op.code,
-                Opcode::AssignDim
-                    | Opcode::AssignDimOp
-                    | Opcode::Clone
-                    | Opcode::DoFcall
-                    | Opcode::New
-                    | Opcode::AssignOp
-            ) {
-                (oa.filename.clone(), op.line)
+            // Usually the current location is just this op array and the
+            // previous ip. Save only exceptional overrides before dispatch;
+            // materialize the filename/line on the rare OOM path. Walking the
+            // frame stack and cloning a filename on every opcode is needless.
+            let location_override = if self.const_expr_loc.is_some()
+                || (self.main_finished && self.frames[fi].flags & fflags::MAIN != 0)
+            {
+                Some(self.current_location())
             } else {
-                self.current_location()
+                None
             };
             self.frames[fi].ip = ip as u32 + 1;
             // `ZEND_VM_FCALL_INTERRUPT_CHECK` / `ZEND_VM_ENTER_EX`: a PHP
@@ -265,6 +259,27 @@ impl Vm {
                 // Zend's hybrid VM has no interrupt check between ordinary
                 // opcodes: a VM allocation's OOM stays pending until a PHP
                 // call, a taken jump or the end of the main script.
+                // SAVE_OPLINE handlers report their own line. Ordinary ops
+                // preserve the pre-dispatch EX(opline), including overrides.
+                let before = if matches!(
+                    op.code,
+                    Opcode::AssignDim
+                        | Opcode::AssignDimOp
+                        | Opcode::Clone
+                        | Opcode::DoFcall
+                        | Opcode::New
+                        | Opcode::AssignOp
+                ) {
+                    (oa.filename.clone(), op.line)
+                } else {
+                    location_override.unwrap_or_else(|| {
+                        let line = oa
+                            .ops
+                            .get(ip.saturating_sub(1))
+                            .map_or(oa.line_start, |previous| previous.line);
+                        (oa.filename.clone(), line)
+                    })
+                };
                 self.queue_delayed_oom_at(before);
             }
             // `ZEND_VM_SET_OPCODE`: every taken jump checks the interrupt,

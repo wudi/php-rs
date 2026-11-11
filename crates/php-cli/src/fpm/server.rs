@@ -596,6 +596,7 @@ fn handle(pool: &Pool, st: &mut WorkerState, conn: &mut Conn, req: FpmRequest) {
     pool.counters.accepted.fetch_add(1, Ordering::Relaxed);
 
     let vm = &mut executor;
+    vm.cache_source = true;
     let cfg = pool.cfg();
     // request startup installs the worker's stdout/stderr pipe (the master
     // reads it and logs what the child wrote)

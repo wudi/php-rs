@@ -24,6 +24,26 @@ pub struct Ctx<'a> {
     /// Significant tokens (trivia dropped, doc comments kept), for
     /// `backup_doc_comment` lookup.
     tokens: Vec<php_lexer::Token>,
+    doc_scopes: Vec<DocScope>,
+    attribute_groups: Vec<(usize, usize)>,
+}
+
+/// Token visibility for backup_doc_comment. An attribute group saves the
+/// outer pending comment; declarations inside it see only that group's tokens.
+struct DocScope {
+    tokens: Vec<php_lexer::Token>,
+    comments: Vec<usize>,
+}
+
+impl DocScope {
+    fn new(tokens: Vec<php_lexer::Token>) -> Self {
+        let comments = tokens
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| (t.kind == php_lexer::TokenKind::DocComment).then_some(i))
+            .collect();
+        Self { tokens, comments }
+    }
 }
 
 fn boxed(e: Expr) -> Box<Expr> {
@@ -73,7 +93,7 @@ impl<'a> Ctx<'a> {
                 line_starts.push(i + 1);
             }
         }
-        let tokens = php_lexer::tokenize_with(src, true)
+        let tokens: Vec<_> = php_lexer::tokenize_with(src, true)
             .into_iter()
             .filter(|t| {
                 !matches!(
@@ -84,28 +104,12 @@ impl<'a> Ctx<'a> {
                 )
             })
             .collect();
-        Ctx {
-            src,
-            line_starts,
-            tokens,
-        }
-    }
-
-    /// `backup_doc_comment`: Zend keeps the last `T_DOC_COMMENT` in a scanner
-    /// slot (`CG(doc_comment)`) that the next declaration consumes, and `}` or
-    /// `namespace` resets. Ordinary statements in between do not clear it, so
-    /// `/** d */ $x = 1; function f() {}` still gives `f` the comment, while
-    /// `/** d */ const A = 1; function f() {}` gives it to `A`.
-    fn doc_before(&self, at: usize, in_class: bool) -> Option<Bytes> {
-        // `attribute: T_ATTRIBUTE backup_doc_comment attribute_group ... ']'
-        // { CG(doc_comment) = $2; }`: `#[` saves the pending comment and clears
-        // it, so a declaration after the group sees the comment before `#[`
-        // while a closure inside the group sees only the group's own. A group
-        // is opaque: its braces and commas do not separate a declaration.
+        // Build the visibility index once, rather than scan/allocate a full
+        // file-sized token vector for every declaration (quadratic on classes).
         let mut groups = Vec::new();
         let mut depth = 0usize;
         let mut gstart = 0usize;
-        for t in &self.tokens {
+        for t in &tokens {
             match t.kind {
                 php_lexer::TokenKind::Attribute if depth == 0 => {
                     depth = 1;
@@ -121,21 +125,55 @@ impl<'a> Ctx<'a> {
                 _ => {}
             }
         }
-        let enclosing = groups.iter().rev().find(|&&(s, e)| s < at && at < e);
-        let vis: Vec<&php_lexer::Token> = self
-            .tokens
-            .iter()
-            .filter(|t| match enclosing {
-                Some(&(s, e)) => t.start >= s && t.end <= e,
-                None => !groups.iter().any(|&(s, e)| t.start >= s && t.end <= e),
-            })
-            .collect();
+        let mut scoped = vec![Vec::new(); groups.len() + 1];
+        let mut group = 0;
+        for token in &tokens {
+            while group < groups.len() && token.start >= groups[group].1 {
+                group += 1;
+            }
+            let scope = if group < groups.len()
+                && token.start >= groups[group].0
+                && token.end <= groups[group].1
+            {
+                group + 1
+            } else {
+                0
+            };
+            scoped[scope].push(*token);
+        }
+        let doc_scopes = scoped.into_iter().map(DocScope::new).collect();
+        Ctx {
+            src,
+            line_starts,
+            tokens,
+            doc_scopes,
+            attribute_groups: groups,
+        }
+    }
+
+    /// `backup_doc_comment`: Zend keeps the last `T_DOC_COMMENT` in a scanner
+    /// slot (`CG(doc_comment)`) that the next declaration consumes, and `}` or
+    /// `namespace` resets. Ordinary statements in between do not clear it, so
+    /// `/** d */ $x = 1; function f() {}` still gives `f` the comment, while
+    /// `/** d */ const A = 1; function f() {}` gives it to `A`.
+    fn doc_before(&self, at: usize, in_class: bool) -> Option<Bytes> {
+        // `attribute: T_ATTRIBUTE backup_doc_comment attribute_group ... ']'
+        // { CG(doc_comment) = $2; }`: `#[` saves the pending comment and clears
+        // it, so a declaration after the group sees the comment before `#[`
+        // while a closure inside the group sees only the group's own. A group
+        // is opaque: its braces and commas do not separate a declaration.
+        let group = self.attribute_groups.partition_point(|&(s, _)| s < at);
+        let scope = if group > 0 && at < self.attribute_groups[group - 1].1 {
+            &self.doc_scopes[group]
+        } else {
+            &self.doc_scopes[0]
+        };
+        let vis = &scope.tokens;
         let seen = vis.partition_point(|t| t.start < at);
-        let pos = vis[..seen]
-            .iter()
-            .rposition(|t| t.kind == php_lexer::TokenKind::DocComment)?;
-        let start = vis[pos];
-        let sep = |t: &&php_lexer::Token| {
+        let comment = scope.comments.partition_point(|&i| i < seen);
+        let pos = *scope.comments.get(comment.checked_sub(1)?)?;
+        let start = &vis[pos];
+        let sep = |t: &php_lexer::Token| {
             matches!(
                 t.kind,
                 php_lexer::TokenKind::Char(b';' | b'{' | b'}' | b',')

@@ -1,0 +1,2313 @@
+{
+  "baseline-repeated": {
+    "platform": "macOS-26.6.2-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "root": "/private/tmp/php-rs-wordpress-perf/site",
+    "path": "/",
+    "warmup": 3,
+    "requests": 20,
+    "reference_version": "PHP 8.5.12 (cli) (built: Oct 19 2026 17:02:46) (NTS)\nCopyright (c) The PHP Group\nBuilt by Homebrew\nZend Engine v4.5.12, Copyright (c) Zend Technologies\n    with Zend OPcache v8.5.12, Copyright (c), by Zend Technologies\n",
+    "reference": {
+      "command": [
+        "/opt/homebrew/bin/php",
+        "-n",
+        "-S",
+        "127.0.0.1:18081",
+        "-t",
+        "/private/tmp/php-rs-wordpress-perf/site"
+      ],
+      "samples": [
+        {
+          "ms": 266.477875,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": true
+        },
+        {
+          "ms": 33.56025,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": true
+        },
+        {
+          "ms": 35.591583,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": true
+        },
+        {
+          "ms": 35.598792,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 34.892459,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 32.955792,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 34.328333,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 33.986,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 33.905916,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 33.621042,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 34.488458,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 37.525125,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 36.316417,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 35.581042,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 37.011584,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 36.939708,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 36.659542,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 36.111333,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 37.565083,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 36.660125,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 35.054167,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 35.467708,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 37.0425,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        }
+      ],
+      "median_ms": 35.589917,
+      "min_ms": 32.955792,
+      "p95_ms": 37.525125,
+      "first_request_ms": 266.477875
+    },
+    "candidate": {
+      "command": [
+        "/tmp/php-rs-wordpress-perf/php-rs-baseline",
+        "-n",
+        "-S",
+        "127.0.0.1:18081",
+        "-t",
+        "/private/tmp/php-rs-wordpress-perf/site"
+      ],
+      "samples": [
+        {
+          "ms": 1194.830917,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": true
+        },
+        {
+          "ms": 1185.867625,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": true
+        },
+        {
+          "ms": 1188.451291,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": true
+        },
+        {
+          "ms": 1183.472292,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 1174.308208,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 1173.751334,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 1180.307834,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 1180.859375,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 1183.893083,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 1180.097667,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 1186.46925,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 1186.864125,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 1186.031916,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 1190.320333,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 1190.66925,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 1181.022542,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 1184.910125,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 1186.375709,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 1188.953208,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 1189.085208,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 1191.498208,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 1191.614,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 1194.104375,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        }
+      ],
+      "median_ms": 1186.2038125,
+      "min_ms": 1173.751334,
+      "p95_ms": 1191.614,
+      "first_request_ms": 1194.830917
+    },
+    "candidate_over_reference": 33.32977181430347
+  },
+  "release-final": {
+    "platform": "macOS-26.6.2-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "root": "/private/tmp/php-rs-wordpress-perf/site",
+    "path": "/",
+    "warmup": 3,
+    "requests": 20,
+    "reference_version": "PHP 8.5.12 (cli) (built: Oct 19 2026 17:02:46) (NTS)\nCopyright (c) The PHP Group\nBuilt by Homebrew\nZend Engine v4.5.12, Copyright (c) Zend Technologies\n    with Zend OPcache v8.5.12, Copyright (c), by Zend Technologies\n",
+    "reference": {
+      "command": [
+        "/opt/homebrew/bin/php",
+        "-n",
+        "-S",
+        "127.0.0.1:18081",
+        "-t",
+        "/private/tmp/php-rs-wordpress-perf/site"
+      ],
+      "samples": [
+        {
+          "ms": 210.359375,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": true
+        },
+        {
+          "ms": 34.120542,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": true
+        },
+        {
+          "ms": 28.844875,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": true
+        },
+        {
+          "ms": 35.190542,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 35.678417,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 34.346458,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 33.726625,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 31.285958,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 34.573666,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 34.491375,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 35.409792,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 34.797792,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 36.969666,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 35.632417,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 35.441833,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 36.716916,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 36.905041,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 37.417041,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 35.688834,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 39.9235,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 37.947833,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 34.904625,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 37.421833,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        }
+      ],
+      "median_ms": 35.537125,
+      "min_ms": 31.285958,
+      "p95_ms": 37.947833,
+      "first_request_ms": 210.359375
+    },
+    "candidate": {
+      "command": [
+        "/Users/eagle/workspace/php-rs-wordpress-performance/target/release/php-rs",
+        "-n",
+        "-S",
+        "127.0.0.1:18081",
+        "-t",
+        "/private/tmp/php-rs-wordpress-perf/site"
+      ],
+      "samples": [
+        {
+          "ms": 876.47825,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": true
+        },
+        {
+          "ms": 380.719375,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": true
+        },
+        {
+          "ms": 377.340292,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": true
+        },
+        {
+          "ms": 379.546083,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 379.39575,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 380.88325,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 379.037292,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 376.735291,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 383.981458,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 381.269334,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 381.515292,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 380.505584,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 383.759958,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 382.599375,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 379.615834,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 382.758459,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 383.550042,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 387.361917,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 383.622334,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 383.978666,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 383.336791,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 388.470375,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 381.764417,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        }
+      ],
+      "median_ms": 382.181896,
+      "min_ms": 376.735291,
+      "p95_ms": 387.361917,
+      "first_request_ms": 876.47825
+    },
+    "candidate_over_reference": 10.754440490050897
+  },
+  "dist-final": {
+    "platform": "macOS-26.6.2-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "root": "/private/tmp/php-rs-wordpress-perf/site",
+    "path": "/",
+    "warmup": 3,
+    "requests": 20,
+    "reference_version": "PHP 8.5.12 (cli) (built: Oct 19 2026 17:02:46) (NTS)\nCopyright (c) The PHP Group\nBuilt by Homebrew\nZend Engine v4.5.12, Copyright (c) Zend Technologies\n    with Zend OPcache v8.5.12, Copyright (c), by Zend Technologies\n",
+    "reference": {
+      "command": [
+        "/opt/homebrew/bin/php",
+        "-n",
+        "-S",
+        "127.0.0.1:18081",
+        "-t",
+        "/private/tmp/php-rs-wordpress-perf/site"
+      ],
+      "samples": [
+        {
+          "ms": 209.843709,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": true
+        },
+        {
+          "ms": 32.872042,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": true
+        },
+        {
+          "ms": 31.71475,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": true
+        },
+        {
+          "ms": 30.710833,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 33.675958,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 33.630083,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 33.096791,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 34.017542,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 34.286041,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 31.501625,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 36.426083,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 36.5795,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 37.468625,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 35.274,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 37.209084,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 38.461708,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 36.053917,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 35.204334,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 36.636667,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 35.199708,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 35.8085,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 36.272334,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 35.098834,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        }
+      ],
+      "median_ms": 35.239167,
+      "min_ms": 30.710833,
+      "p95_ms": 37.468625,
+      "first_request_ms": 209.843709
+    },
+    "candidate": {
+      "command": [
+        "target/dist/php-rs",
+        "-n",
+        "-S",
+        "127.0.0.1:18081",
+        "-t",
+        "/private/tmp/php-rs-wordpress-perf/site"
+      ],
+      "samples": [
+        {
+          "ms": 853.49125,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": true
+        },
+        {
+          "ms": 367.979958,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": true
+        },
+        {
+          "ms": 385.733125,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": true
+        },
+        {
+          "ms": 369.016416,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 368.246416,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 373.80625,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 373.495459,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 408.30225,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 382.676625,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 378.82525,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 375.054291,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 377.571375,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 377.058083,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 369.810417,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 369.969417,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 368.303583,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 372.825125,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 369.151209,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 370.581,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 374.140083,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 371.953625,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 372.471042,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 375.3875,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        }
+      ],
+      "median_ms": 373.160292,
+      "min_ms": 368.246416,
+      "p95_ms": 382.676625,
+      "first_request_ms": 853.49125
+    },
+    "candidate_over_reference": 10.589361888151329
+  },
+  "dist-uncached-ref": {
+    "platform": "macOS-26.6.2-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "root": "/private/tmp/php-rs-wordpress-perf/site",
+    "path": "/",
+    "warmup": 3,
+    "requests": 20,
+    "reference_version": "PHP 8.5.12 (cli) (built: Oct 19 2026 17:02:46) (NTS)\nCopyright (c) The PHP Group\nBuilt by Homebrew\nZend Engine v4.5.12, Copyright (c) Zend Technologies\n    with Zend OPcache v8.5.12, Copyright (c), by Zend Technologies\n",
+    "reference": {
+      "command": [
+        "/opt/homebrew/bin/php",
+        "-n",
+        "-dopcache.enable=0",
+        "-S",
+        "127.0.0.1:18081",
+        "-t",
+        "/private/tmp/php-rs-wordpress-perf/site"
+      ],
+      "samples": [
+        {
+          "ms": 113.265208,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": true
+        },
+        {
+          "ms": 103.274,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": true
+        },
+        {
+          "ms": 105.49975,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": true
+        },
+        {
+          "ms": 103.213042,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 103.887208,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 103.187416,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 102.79025,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 103.432,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 102.869792,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 103.099667,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 102.855083,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 103.168458,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 105.2545,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 101.7135,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 101.02425,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 102.997291,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 106.409333,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 106.668084,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 104.131125,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 103.740292,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 102.705416,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 120.046583,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 103.178667,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        }
+      ],
+      "median_ms": 103.1830415,
+      "min_ms": 101.02425,
+      "p95_ms": 106.668084,
+      "first_request_ms": 113.265208
+    },
+    "candidate": {
+      "command": [
+        "target/dist/php-rs",
+        "-n",
+        "-S",
+        "127.0.0.1:18081",
+        "-t",
+        "/private/tmp/php-rs-wordpress-perf/site"
+      ],
+      "samples": [
+        {
+          "ms": 836.509791,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": true
+        },
+        {
+          "ms": 368.249167,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": true
+        },
+        {
+          "ms": 366.04025,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": true
+        },
+        {
+          "ms": 371.0975,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 368.707291,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 374.191834,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 381.378584,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 379.907417,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 379.051417,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 377.591875,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 375.157375,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 369.685416,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 371.546334,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 374.174042,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 367.514792,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 367.729375,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 369.486916,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 368.387958,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 368.025,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 370.396667,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 370.266875,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 376.667334,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        },
+        {
+          "ms": 369.633292,
+          "status": 200,
+          "bytes": 69285,
+          "sha256": "657e311f4d3b30b8d80eaf45ada9f6c44f3a029058efac9c21e554e5f59219dd",
+          "warmup": false
+        }
+      ],
+      "median_ms": 370.74708350000003,
+      "min_ms": 367.514792,
+      "p95_ms": 379.907417,
+      "first_request_ms": 836.509791
+    },
+    "candidate_over_reference": 3.5931009409138226
+  },
+  "dist-post": {
+    "platform": "macOS-26.6.2-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "root": "/private/tmp/php-rs-wordpress-perf/site",
+    "path": "/?p=1",
+    "warmup": 3,
+    "requests": 20,
+    "reference_version": "PHP 8.5.12 (cli) (built: Oct 19 2026 17:02:46) (NTS)\nCopyright (c) The PHP Group\nBuilt by Homebrew\nZend Engine v4.5.12, Copyright (c) Zend Technologies\n    with Zend OPcache v8.5.12, Copyright (c), by Zend Technologies\n",
+    "reference": {
+      "command": [
+        "/opt/homebrew/bin/php",
+        "-n",
+        "-S",
+        "127.0.0.1:18081",
+        "-t",
+        "/private/tmp/php-rs-wordpress-perf/site"
+      ],
+      "samples": [
+        {
+          "ms": 232.737208,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": true
+        },
+        {
+          "ms": 33.9335,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": true
+        },
+        {
+          "ms": 27.043875,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": true
+        },
+        {
+          "ms": 28.913292,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 30.986334,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 35.282416,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 37.57075,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 36.505583,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 37.73825,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 40.042542,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 38.957042,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 41.731875,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 41.999083,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 42.185875,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 43.947583,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 43.257875,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 43.811834,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 44.15125,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 43.712625,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 42.995666,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 42.4615,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 42.387708,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 43.595375,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        }
+      ],
+      "median_ms": 42.092479,
+      "min_ms": 28.913292,
+      "p95_ms": 43.947583,
+      "first_request_ms": 232.737208
+    },
+    "candidate": {
+      "command": [
+        "target/dist/php-rs",
+        "-n",
+        "-S",
+        "127.0.0.1:18081",
+        "-t",
+        "/private/tmp/php-rs-wordpress-perf/site"
+      ],
+      "samples": [
+        {
+          "ms": 873.723125,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": true
+        },
+        {
+          "ms": 399.164667,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": true
+        },
+        {
+          "ms": 410.690958,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": true
+        },
+        {
+          "ms": 399.407375,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 405.232125,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 400.82,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 403.804541,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 402.075667,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 411.130541,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 411.461041,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 403.821917,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 401.987917,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 409.5365,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 403.920291,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 401.901125,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 401.480833,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 400.51425,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 401.498084,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 406.553792,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 404.270417,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 401.6625,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 408.11475,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        },
+        {
+          "ms": 402.993333,
+          "status": 200,
+          "bytes": 71582,
+          "sha256": "fab35c427d3f85968e746ba18bff620200d8a254bba44b93fda297bdd4e46abf",
+          "warmup": false
+        }
+      ],
+      "median_ms": 403.398937,
+      "min_ms": 399.407375,
+      "p95_ms": 411.130541,
+      "first_request_ms": 873.723125
+    },
+    "candidate_over_reference": 9.58363457281763
+  },
+  "dist-search": {
+    "platform": "macOS-26.6.2-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "root": "/private/tmp/php-rs-wordpress-perf/site",
+    "path": "/?s=hello",
+    "warmup": 3,
+    "requests": 20,
+    "reference_version": "PHP 8.5.12 (cli) (built: Oct 19 2026 17:02:46) (NTS)\nCopyright (c) The PHP Group\nBuilt by Homebrew\nZend Engine v4.5.12, Copyright (c) Zend Technologies\n    with Zend OPcache v8.5.12, Copyright (c), by Zend Technologies\n",
+    "reference": {
+      "command": [
+        "/opt/homebrew/bin/php",
+        "-n",
+        "-S",
+        "127.0.0.1:18081",
+        "-t",
+        "/private/tmp/php-rs-wordpress-perf/site"
+      ],
+      "samples": [
+        {
+          "ms": 210.746125,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": true
+        },
+        {
+          "ms": 35.94775,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": true
+        },
+        {
+          "ms": 33.369,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": true
+        },
+        {
+          "ms": 29.701,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 35.269541,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 34.980667,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 35.170708,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 37.344542,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 38.04225,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 37.424292,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 38.475166,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 37.773625,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 39.163458,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 39.551042,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 34.668916,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 36.428292,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 39.428375,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 38.098875,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 39.876334,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 39.25575,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 38.366458,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 38.93225,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 40.266666,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        }
+      ],
+      "median_ms": 38.0705625,
+      "min_ms": 29.701,
+      "p95_ms": 39.876334,
+      "first_request_ms": 210.746125
+    },
+    "candidate": {
+      "command": [
+        "target/dist/php-rs",
+        "-n",
+        "-S",
+        "127.0.0.1:18081",
+        "-t",
+        "/private/tmp/php-rs-wordpress-perf/site"
+      ],
+      "samples": [
+        {
+          "ms": 851.647542,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": true
+        },
+        {
+          "ms": 381.521583,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": true
+        },
+        {
+          "ms": 378.484709,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": true
+        },
+        {
+          "ms": 376.765875,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 379.2875,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 386.780041,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 382.349417,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 383.51975,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 378.797458,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 384.401375,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 380.820333,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 383.204,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 380.003708,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 385.554375,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 385.736834,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 383.95175,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 387.18125,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 381.831958,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 382.512583,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 380.959417,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 381.230958,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 380.833708,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        },
+        {
+          "ms": 382.061292,
+          "status": 200,
+          "bytes": 75120,
+          "sha256": "bc88b8c85e726fc6f16c8e3a9d82ed6cb02a7d4feef6d163816c9c446ccd6348",
+          "warmup": false
+        }
+      ],
+      "median_ms": 382.2053545,
+      "min_ms": 376.765875,
+      "p95_ms": 386.780041,
+      "first_request_ms": 851.647542
+    },
+    "candidate_over_reference": 10.039393415844591
+  },
+  "microbenchmarks_ns_per_iteration": {
+    "empty_loop": {
+      "baseline": [
+        22.092,
+        21.905,
+        22.25,
+        22.1085,
+        21.8045
+      ],
+      "release": [
+        16.519,
+        16.6915,
+        16.237,
+        16.2465,
+        16.304
+      ],
+      "dist": [
+        16.418,
+        16.569,
+        16.2465,
+        15.755,
+        16.29
+      ],
+      "php": [
+        1.7206875,
+        1.7659795,
+        1.7651875,
+        1.7522085,
+        1.276833
+      ]
+    },
+    "func_call": {
+      "baseline": [
+        207.052,
+        208.716,
+        209.618,
+        209.897,
+        207.149
+      ],
+      "release": [
+        183.623,
+        188.222,
+        185.776,
+        183.873,
+        185.333
+      ],
+      "dist": [
+        179.576,
+        180.772,
+        180.835,
+        180.435,
+        180.992
+      ],
+      "php": [
+        11.389917,
+        11.357167,
+        11.617666,
+        11.556209,
+        11.367916
+      ]
+    },
+    "array_access": {
+      "baseline": [
+        89.1,
+        88.031,
+        88.37,
+        88.669,
+        88.645
+      ],
+      "release": [
+        77.252,
+        76.298,
+        76.129,
+        75.875,
+        75.872
+      ],
+      "dist": [
+        75.948,
+        76.644,
+        73.925,
+        75.58,
+        75.842
+      ],
+      "php": [
+        4.649541,
+        4.646583,
+        4.618209,
+        4.641917,
+        4.65575
+      ]
+    },
+    "builtin_call": {
+      "baseline": [
+        156.502,
+        159.062,
+        158.14,
+        160.219,
+        155.737
+      ],
+      "release": [
+        136.781,
+        142.931,
+        139.593,
+        139.518,
+        137.348
+      ],
+      "dist": [
+        130.198,
+        132.847,
+        137.922,
+        134.422,
+        136.444
+      ],
+      "php": [
+        2.52675,
+        2.524916,
+        2.526666,
+        2.520583,
+        2.512916
+      ]
+    }
+  },
+  "mysql": {
+    "version": "26.10.0",
+    "image": "sha256:3819b2b23835c4a73c8b022fafc33c8095c0f81c929a8b7a84613d2fba6c52f5"
+  }
+}
