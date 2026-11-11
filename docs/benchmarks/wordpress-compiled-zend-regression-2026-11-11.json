@@ -1,0 +1,62 @@
+{
+  "baseline_commit": "e7cbf629",
+  "command": "target/release/php-rs $HOME/workspace/php-src/run-tests.php -P $HOME/workspace/php-src/Zend/tests",
+  "total": 5432,
+  "baseline_counts": {
+    "PASS": 5305,
+    "FAIL": 7,
+    "SKIP": 119,
+    "XFAIL": 1
+  },
+  "php_src_commit": "50207d1f5ad6c3e291ac413c86315190f30d8541",
+  "runner_sha256": "c1f4d3ebcdcc734daa7ef29bb191642a905700da4431c4e095ca9e17c0127161",
+  "baseline_seconds": 223.403,
+  "baseline_log": "/tmp/php-rs-wordpress-perf/zend-baseline.log",
+  "candidate_commit": "e26c4c1f",
+  "candidate_counts": {
+    "PASS": 5305,
+    "FAIL": 7,
+    "SKIP": 119,
+    "XFAIL": 1
+  },
+  "changed_verdicts": {},
+  "failed_outputs": {
+    "Zend/tests/assert/ast_export_dynamic_class_const.phpt": {
+      "byte_identical": true,
+      "baseline_sha256": "90ec1f13086907d0ebf8fd647fa3768740499761370a4bb6b6da2b752f695d85",
+      "candidate_sha256": "90ec1f13086907d0ebf8fd647fa3768740499761370a4bb6b6da2b752f695d85"
+    },
+    "Zend/tests/assert/expect_interface_extends.phpt": {
+      "byte_identical": true,
+      "baseline_sha256": "5d3f8102a258e803ee820b4e54ca71e63775afc9dee335d103a00a720d5d0e52",
+      "candidate_sha256": "5d3f8102a258e803ee820b4e54ca71e63775afc9dee335d103a00a720d5d0e52"
+    },
+    "Zend/tests/gh25299.phpt": {
+      "byte_identical": true,
+      "baseline_sha256": "579d6ed2573af50de1fabead9f8f27f8e9a0d96bffcd67842e9b0db9e18530a3",
+      "candidate_sha256": "579d6ed2573af50de1fabead9f8f27f8e9a0d96bffcd67842e9b0db9e18530a3"
+    },
+    "Zend/tests/inheritance/gh16508.phpt": {
+      "byte_identical": true,
+      "baseline_sha256": "9f3b283e86869bd771a2d6faa7cb38961963cccecea16b35b8c016562262dfae",
+      "candidate_sha256": "9f3b283e86869bd771a2d6faa7cb38961963cccecea16b35b8c016562262dfae"
+    },
+    "Zend/tests/multibyte/multibyte_encoding_006.phpt": {
+      "byte_identical": true,
+      "baseline_sha256": "fdefa71821779e3c45756dff3948f838c4c569188352947e6ce1d540b5732dd1",
+      "candidate_sha256": "fdefa71821779e3c45756dff3948f838c4c569188352947e6ce1d540b5732dd1"
+    },
+    "Zend/tests/oom_SplFixedArray___unserialize.phpt": {
+      "byte_identical": true,
+      "baseline_sha256": "d49a98ac1864bb12fb1d18c22eeca8c26994f8884ea1aa9b233cb086b8486ecc",
+      "candidate_sha256": "d49a98ac1864bb12fb1d18c22eeca8c26994f8884ea1aa9b233cb086b8486ecc"
+    },
+    "Zend/tests/oom_SplFixedArray___wakeup.phpt": {
+      "byte_identical": true,
+      "baseline_sha256": "507721590323c01571c865edce423b78e73b32b041ef0740d6713c15daa10ff6",
+      "candidate_sha256": "507721590323c01571c865edce423b78e73b32b041ef0740d6713c15daa10ff6"
+    }
+  },
+  "candidate_log": "/tmp/php-rs-wordpress-perf/zend-bindings.log",
+  "candidate_seconds": 204.175
+}

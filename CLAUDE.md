@@ -245,7 +245,9 @@ runtime static/call caches, before the ordinary linker runs. Never replace this
 with a shallow `CompiledFile` clone. New compiler environment dependencies must
 be recorded and checked; new runtime declaration fields must be reflected in
 freeze/thaw. Anonymous-class RTD allocation, eval, converted multibyte sources,
-string/array constant dependencies and warnings bypass compiled caching. Each cache retains at
+array constant dependencies and warnings bypass compiled caching. String constant
+buffers are explicitly rebound to current-request constants after validating
+bytes, flags and alias groups; copying their bytes breaks observable refcounts. Each cache retains at
 most 128 MiB measured payload/2,048 entries (not total RSS). Validate changes with
 `python3 tests/bench/source_cache_check.py` as well as CLI suites, since CLI suites
 do not exercise warm cache hits. See `docs/wordpress-performance.md` for design,

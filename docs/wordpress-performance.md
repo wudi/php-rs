@@ -216,7 +216,7 @@ settings). A hit requires exact filename, scanned bytes, short-tag mode and
 matching recorded values. Deferred auto-global activation is replayed before
 normal request binding. Source reads, encoding diagnostics and linking remain
 in their original paths. Eval, converted multibyte sources, anonymous-class RTD
-allocation, string/array constant dependencies and compiler warnings use the original
+allocation, array constant dependencies and compiler warnings use the original
 compiler. No WordPress-specific names or rules participate.
 
 Two designs were considered: retaining request-local `CompiledFile` graphs or
@@ -243,7 +243,7 @@ holds the mutex only while finding an entry; environment validation, compilation
 and instantiation run outside it. Concurrent misses can duplicate compilation
 and the last valid entry wins. No unsafe Send/Sync implementation is used.
 
-The HTTP regression now runs 68 responses, including three requests each for
+The HTTP regression now runs 74 responses, including three requests each for
 18 existing deterministic language cases. It covers actual repeated cache hits,
 changing request constants, static state, closure captures, first-class callables,
 arrays/COW, traits, inheritance, property hooks, enums, reflection, generators,
@@ -251,14 +251,20 @@ source edits and recovery. Unit tests verify retained-entry identity on hits,
 fresh runtime storage, declaration/constant dependency invalidation, auto-global
 replay, source/mode keys and conservative warning/anonymous-class fallback.
 
-String constant dependencies deliberately bypass templates, even when their
-bytes match. A manual `define('S', str_repeat(...)); include ...` probe exposed
+The conservative checkpoint bypassed string constant dependencies, even when
+their bytes matched. A manual `define('S', str_repeat(...)); include ...` probe exposed
 that copying a folded string loses its alias to the live constant and changes
 `debug_zval_dump(constant('S'))` from refcount 3 to 2 on a warm request. The
-HTTP regression includes this case. Supporting these dependencies later requires
-explicit external buffer bindings and alias guards, not just value equality.
+HTTP regression includes this case. The subsequent binding implementation
+records plain metadata for each string constant and maps template string nodes
+to external binding indices. A hit checks the constant bytes, UTF-8/interned
+flags and the equality partition of their Rc buffer identities. It then uses
+the current request's buffers when instantiating those nodes. Templates retain
+no runtime strings or pointers. Changing equal-valued constants from shared to
+separate buffers (or back) invalidates the entry. Temporary validation handles
+are dropped before executing the code. Array constants remain uncached.
 
-The conservative template checkpoint measured 357.525 ms median / 361.855 ms p95
+The committed conservative checkpoint (`f6bd7d1b`) measured 357.525 ms median / 361.855 ms p95
 versus a same-session pre-template binary at 407.978 / 410.549 ms (12.4% less
 median latency). Its PHP OPcache baseline was 38.051 ms. All HTTP bodies matched.
 The initial prototype's 293.742 ms result is **not an accepted result**: it
@@ -268,3 +274,59 @@ The Rust suite passed 354 tests (two ignored); CLI differential remained 802/0.
 The initial template full Zend run again returned 5305 PASS / 7 FAIL / 119 SKIP /
 1 XFAIL, with all 5432 statuses identical to the original baseline. The latest
 host-only string dependency guard is additionally covered by HTTP differential.
+
+### Phase 2 bound-template results
+
+With the external string binding fix, the same homepage workload measured
+**303.701 ms median / 308.858 ms p95**, versus the pre-template binary's
+407.978 / 410.549 ms in this session: 25.6% less median latency. PHP with OPcache
+measured 38.966 / 41.258 ms. The engine remains 7.79x slower in this run; the
+original goal is not achieved. All warmup and measured HTML bodies matched.
+This accepted result includes the refcount/alias checks missing in the initial
+prototype. It is recorded separately from that invalid prototype measurement.
+
+A fresh five-second native sample observed 3,729 main-thread samples and a
+327.3 MiB footprint. The `run_ops` top-of-stack count was 474; array lookup,
+zval destruction and allocation/free bookkeeping remained prominent. Template
+thaw leaf counts were small (`Thaw::code` 11, `value` 6, `string` 5). Inclusive
+nested include/execute stacks overlap and must not be summed into percentages.
+This sample supports investigating execution, arrays and allocation overhead
+next; it does not establish throughput or total time saved by any individual
+function. Raw sample: `/tmp/php-rs-wordpress-perf/phase2/bindings-active.sample.txt`.
+
+An additional alias probe found a pre-existing discrepancy when two same-byte
+constants are folded into the same opcode array: php-rs deduplicates their
+literals and reports refcount 5 where PHP reports 6. It reproduces with the
+saved pre-template binary. The cache does not fix or claim to fix it. The
+accepted HTTP alias regression uses separate functions (distinct opcode arrays)
+and matches PHP on both the pre-template binary and the bound-template version.
+
+### Final validation of bound templates (`e26c4c1f`)
+
+The exact requested Zend command was rerun after the final release build:
+5,432 total, 5,305 PASS, 7 FAIL, 119 SKIP, 1 XFAIL. Every per-test status matches
+`e7cbf629`, and all seven failure `.out` files are byte-identical. See
+[the final per-test comparison and hashes](benchmarks/wordpress-compiled-zend-regression-2026-11-11.json).
+No orphan test processes remained. This establishes no observed regression in
+that run, not universal PHP compatibility. Ordinary CLI does not use the cache;
+the 74-request HTTP regression specifically covers warm cached execution.
+
+Final verification: release build without warnings, `cargo fmt --all --check`,
+355 Rust tests passed (two existing ignored), 802 differential cases passed,
+and 74 cross-request HTTP responses byte-identical. Independent reviews covered
+the snapshot representation, compiler dependency surface and string binding.
+
+Additional final workloads (all response bodies byte-identical):
+
+| Workload | Engine median / p95 | PHP median / p95 |
+| --- | ---: | ---: |
+| Single post, OPcache reference | 346.800 / 351.978 ms | 46.470 / 51.903 ms |
+| Search, OPcache reference | 322.240 / 329.859 ms | 40.373 / 43.818 ms |
+| Homepage, explicitly uncached PHP reference | 314.219 / 323.070 ms | 114.179 / 118.870 ms |
+
+The engine is still slower even than uncached PHP (2.75x on that homepage run).
+The cold homepage in the bound-template run was 911.756 ms versus 916.468 ms
+for the pre-template binary; these single cold observations are not a reliable
+cold-latency distribution. All command lines and per-request samples remain in
+the phase 2 benchmark JSON. No JIT, output cache, workload-specific special case
+or claim of outperforming native PHP was introduced.
