@@ -249,8 +249,9 @@ struct CurlData {
     /// `CURLOPT_STDERR`: verbose output goes to this PHP stream
     stderr: Option<Rc<crate::resource::Resource>>,
     /// the stream's descriptor as a stdio FILE (`php_stream_cast` AS_STDIO);
-    /// null when the stream has none and verbose output is replayed instead
+    /// null when verbose output uses the default stderr
     stderr_fp: *mut libc::FILE,
+    share: Option<Rc<SharedCurl>>,
 }
 
 impl Drop for CurlData {
@@ -280,8 +281,8 @@ impl CurlData {
 
 /// Point libcurl's verbose output at `res` (or back at stderr when None).
 fn set_stderr(e: &mut Easy2<CurlData>, res: Option<Rc<crate::resource::Resource>>) {
-    let fd = res.as_ref().and_then(|r| match &*r.kind.borrow() {
-        ResourceKind::Stream(s) => s.as_raw_fd(),
+    let fd = res.as_ref().and_then(|r| match &mut *r.kind.borrow_mut() {
+        ResourceKind::Stream(s) => s.stdio_fd(),
         _ => None,
     });
     let fp = match fd {
@@ -290,7 +291,11 @@ fn set_stderr(e: &mut Easy2<CurlData>, res: Option<Rc<crate::resource::Resource>
             if d < 0 {
                 std::ptr::null_mut()
             } else {
-                libc::fdopen(d, c"a".as_ptr())
+                let fp = libc::fdopen(d, c"w".as_ptr());
+                if fp.is_null() {
+                    libc::close(d);
+                }
+                fp
             }
         },
         None => std::ptr::null_mut(),
@@ -353,7 +358,7 @@ impl CurlData {
                 buf.borrow_mut().extend_from_slice(data);
                 data.len()
             }
-            WriteMode::Callback(cb) => self.write_callback(&cb.clone(), data),
+            WriteMode::Callback(cb) => self.write_callback(cb.clone(), data),
             WriteMode::Stream => {
                 let res = self.write_file_stream.clone();
                 if res.is_some() {
@@ -368,7 +373,7 @@ impl CurlData {
 
     fn deliver_header(&mut self, data: &[u8]) -> usize {
         match &self.header {
-            HeaderMode::Callback(cb) => self.write_callback(&cb.clone(), data),
+            HeaderMode::Callback(cb) => self.write_callback(cb.clone(), data),
             _ => data.len(),
         }
     }
@@ -386,7 +391,7 @@ impl CurlData {
         }
     }
 
-    fn write_callback(&mut self, cb: &Zval, data: &[u8]) -> usize {
+    fn write_callback(&mut self, cb: Zval, data: &[u8]) -> usize {
         // the callback may re-enter curl_setopt on this same handle, which
         // borrows the detached `Easy2` again: hold only a `CurlData` pointer
         let d = self as *mut CurlData;
@@ -395,7 +400,9 @@ impl CurlData {
         // `php_curl_call_callback`: in_callback is set around the call, so
         // curl_reset/curl_close refuse even from a destructor it runs
         unsafe { (*d).in_callback = true };
-        let ret = vm.call_value(cb, vec![handle, Zval::from(data.to_vec())]);
+        let ret = vm.call_value(&cb, vec![handle, Zval::from(data.to_vec())]);
+        drop(cb);
+        vm.run_dtors();
         unsafe { (*d).in_callback = was };
         if vm.exception.is_some() {
             unsafe { (*d).failed = true };
@@ -514,6 +521,7 @@ fn create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
         ssh_hostkey: None,
         stderr: None,
         stderr_fp: std::ptr::null_mut(),
+        share: None,
     })))
 }
 
@@ -1145,26 +1153,21 @@ fn option_name(o: i64) -> String {
         .unwrap_or_else(|| o.to_string())
 }
 
-/// A share handle set on a CurlHandle keeps the share object alive.
+/// Keep the share alive for as long as libcurl references it.
 fn set_option_share(e: &mut Easy2<CurlData>, value: &Zval) -> curl_sys::CURLcode {
     let Zval::Obj(o) = value else {
         return 0;
     };
-    let raw = match &*o.extra.borrow() {
-        Extra::Native(b) => b
-            .downcast_ref::<ShareData>()
-            .map(|d| d.share)
-            .unwrap_or(std::ptr::null_mut()),
-        _ => std::ptr::null_mut(),
-    };
-    if raw.is_null() {
+    let Some(share) = with_share(o, |d| d.share.clone()) else {
         return 0;
+    };
+    let code = unsafe { curl_sys::curl_easy_setopt(e.raw(), curl_sys::CURLOPT_SHARE, share.0) };
+    if code == curl_sys::CURLE_OK {
+        e.get_mut().share = Some(share);
     }
-    unsafe { curl_sys::curl_easy_setopt(e.raw(), curl_sys::CURLOPT_SHARE, raw) }
+    code
 }
 
-/// Build a multipart body from a `CURLOPT_POSTFIELDS` array
-/// (`build_mime_structure_from_hash`).
 fn build_mime(e: &mut Easy2<CurlData>, vm: &mut Vm, value: &Zval, arr: &Rc<ZArray>) -> bool {
     let _ = value;
     let mime = unsafe { curl_mime_init(e.raw()) };
@@ -1556,6 +1559,10 @@ fn copy_into(vm: &mut Vm, src: &ZObj, dst: &ZObj) {
         return;
     };
     *dst.extra.borrow_mut() = Extra::Native(Box::new(adopt_dup(easy, dup)));
+    copy_handlers(vm, src, dst);
+}
+
+fn copy_handlers(vm: &mut Vm, src: &ZObj, dst: &ZObj) {
     // `curl_easy_duphandle` shares the HTTPHEADER slist with the source, which
     // frees it; give the copy its own list from the recorded lines
     let lines = with_easy(src, |e| e.get_ref().header_lines.clone()).unwrap_or_default();
@@ -1572,6 +1579,10 @@ fn copy_into(vm: &mut Vm, src: &ZObj, dst: &ZObj) {
             setopt_ptr(e, curl_sys::CURLOPT_HTTPHEADER, raw as *const c_void);
         });
     }
+    let stderr = with_easy(src, |e| e.get_ref().stderr.clone()).flatten();
+    with_easy(dst, |e| {
+        set_stderr(e, stderr);
+    });
     // `_php_setup_easy_copy_handlers`: the PHP-side handlers and callbacks
     let state = with_easy(src, |e| {
         let d = e.get_ref();
@@ -2312,6 +2323,8 @@ fn curl_reset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     with_easy(&o, |e| {
         e.reset();
+        set_stderr(e, None);
+        e.get_mut().share = None;
         // reset() reinstalls the curl crate's own error buffer
         install_callbacks(e);
         let d = e.get_mut();
@@ -2503,6 +2516,7 @@ struct MultiData {
     errno: i32,
     /// `CURLMOPT_PUSHFUNCTION`
     push: Zval,
+    performing: bool,
 }
 
 impl Drop for MultiData {
@@ -2517,6 +2531,7 @@ fn create_multi(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
         handles: Vec::new(),
         errno: 0,
         push: Zval::Null,
+        performing: false,
     }))
 }
 
@@ -2558,7 +2573,11 @@ fn curl_multi_add_handle(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let (Some(m), Some(h)) = (multi_arg(vm, args, 1), handle_arg(vm, args, 2)) else {
         return Zval::Long(0);
     };
-    let raw = with_easy(&h, |e| e.get_ref().raw).unwrap_or(std::ptr::null_mut());
+    let raw = with_easy(&h, |e| {
+        verify_handlers(vm, e, true);
+        e.get_ref().raw
+    })
+    .unwrap_or(std::ptr::null_mut());
     let code = with_multi(&m, |d| {
         let code = unsafe { curl_sys::curl_multi_add_handle(d.multi, raw) };
         d.errno = code as i32;
@@ -2588,10 +2607,87 @@ fn curl_multi_remove_handle(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(code)
 }
 
+struct PushContext {
+    vm: *mut Vm,
+    multi: ZObj,
+    // Boxes keep the detached addresses stable as new pushes are accepted.
+    accepted: Vec<(ZObj, Box<Easy2<CurlData>>)>,
+}
+
+unsafe extern "C" {
+    fn curl_pushheader_bynum(headers: *mut c_void, index: usize) -> *mut c_char;
+}
+
+extern "C" fn server_push(
+    parent: *mut curl_sys::CURL,
+    pushed: *mut curl_sys::CURL,
+    count: usize,
+    headers: *mut c_void,
+    user: *mut c_void,
+) -> c_int {
+    const DENY: c_int = 1;
+    if user.is_null() {
+        return DENY;
+    }
+    let ctx = unsafe { &mut *user.cast::<PushContext>() };
+    let vm = unsafe { &mut *ctx.vm };
+    let Some((callback, parent)) = with_multi(&ctx.multi, |d| {
+        let parent = d
+            .handles
+            .iter()
+            .find(|h| with_easy(h, |e| e.raw()) == Some(parent));
+        parent.map(|h| (d.push.clone(), h.clone()))
+    })
+    .flatten() else {
+        return DENY;
+    };
+    let Some(obj) = new_handle(vm) else {
+        return DENY;
+    };
+    let Some(fresh) = detach_easy(&obj) else {
+        return DENY;
+    };
+    let mut easy = Box::new(adopt_dup(Box::new(fresh), pushed));
+    register_detached(&obj, &mut easy);
+    copy_handlers(vm, &parent, &obj);
+    let mut values = ZArray::new();
+    for index in 0..count {
+        let header = unsafe { curl_pushheader_bynum(headers, index) };
+        if !header.is_null() {
+            values.push(Zval::from(
+                unsafe { CStr::from_ptr(header) }.to_bytes().to_vec(),
+            ));
+        }
+    }
+    let result = vm.call_value(
+        &callback,
+        vec![Zval::Obj(parent), Zval::Obj(obj.clone()), Zval::arr(values)],
+    );
+    if vm.exception.is_some() || result.is_none_or(|v| vm.to_long_cast(&v) == i64::from(DENY)) {
+        // libcurl owns the refused handle and will clean it up.
+        unsafe { (*inner_ptr(&mut easy)).handle = std::ptr::null_mut() };
+        DETACHED.with(|d| d.borrow_mut().remove(&(obj.as_ptr() as usize)));
+        return DENY;
+    }
+    easy.get_mut().vm = ctx.vm;
+    easy.get_mut().handle = Some(obj.clone());
+    install_transfer_callbacks(&mut easy);
+    with_multi(&ctx.multi, |d| d.handles.push(obj.clone()));
+    ctx.accepted.push((obj, easy));
+    0
+}
+
 fn curl_multi_exec(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(m) = multi_arg(vm, args, 1) else {
         return Zval::Long(0);
     };
+    let Some((multi, active)) = with_multi(&m, |d| (d.multi, d.performing)) else {
+        return Zval::Long(0);
+    };
+    if active {
+        // CURLM_RECURSIVE_API_CALL
+        return Zval::Long(8);
+    }
     // `_php_curl_verify_handlers` for every attached handle first
     let handles = with_multi(&m, |d| d.handles.clone()).unwrap_or_default();
     for h in &handles {
@@ -2611,7 +2707,6 @@ fn curl_multi_exec(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             d.vm = vm as *mut Vm;
             d.handle = Some(h.clone());
             d.failed = false;
-            install_transfer_callbacks(&mut easy);
             detached.push((h.clone(), easy));
         }
     }
@@ -2619,14 +2714,36 @@ fn curl_multi_exec(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     // addresses now (a push into a grown vector would not be)
     for (h, easy) in detached.iter_mut() {
         register_detached(h, easy);
+        install_transfer_callbacks(easy);
     }
-    let code = with_multi(&m, |d| {
-        let code = unsafe { curl_sys::curl_multi_perform(d.multi, &mut running) };
-        d.errno = code as i32;
+    let mut ctx = PushContext {
+        vm,
+        multi: m.clone(),
+        accepted: Vec::new(),
+    };
+    with_multi(&m, |d| d.performing = true);
+    let code = unsafe {
+        curl_sys::curl_multi_setopt(
+            multi,
+            curl_sys::CURLMOPT_PUSHDATA,
+            &mut ctx as *mut PushContext,
+        );
+        let code = curl_sys::curl_multi_perform(multi, &mut running);
+        curl_sys::curl_multi_setopt(
+            multi,
+            curl_sys::CURLMOPT_PUSHDATA,
+            std::ptr::null_mut::<c_void>(),
+        );
         code as i64
-    })
-    .unwrap_or(0);
-    for (h, mut easy) in detached {
+    };
+    with_multi(&m, |d| {
+        d.performing = false;
+        d.errno = code as i32;
+    });
+    for (h, mut easy) in detached
+        .into_iter()
+        .chain(ctx.accepted.into_iter().map(|(obj, easy)| (obj, *easy)))
+    {
         let d = easy.get_mut();
         d.vm = std::ptr::null_mut();
         d.handle = None;
@@ -2772,11 +2889,24 @@ fn curl_multi_setopt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             );
             return Zval::Bool(false);
         }
-        with_multi(&m, |d| {
-            d.push = value.clone();
-            d.errno = 0;
-        });
-        return Zval::Bool(true);
+        return Zval::Bool(
+            with_multi(&m, |d| {
+                let cb = if value.is_null() {
+                    std::ptr::null()
+                } else {
+                    server_push as *const c_void
+                };
+                let code = unsafe {
+                    curl_sys::curl_multi_setopt(d.multi, curl_sys::CURLMOPT_PUSHFUNCTION, cb)
+                };
+                d.errno = code as i32;
+                if code == curl_sys::CURLM_OK {
+                    d.push = value;
+                }
+                code == curl_sys::CURLM_OK
+            })
+            .unwrap_or(false),
+        );
     }
     let l = vm.to_long_cast(&value);
     let code = with_multi(&m, |d| unsafe {
@@ -2817,22 +2947,27 @@ fn curl_multi_close(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 /// A `CurlShareHandle` / `CurlSharePersistentHandle`.
 struct ShareData {
-    share: *mut curl_sys::CURLSH,
+    share: Rc<SharedCurl>,
     errno: i32,
     persistent: bool,
 }
 
-impl Drop for ShareData {
+struct SharedCurl(*mut curl_sys::CURLSH);
+
+impl Drop for SharedCurl {
     fn drop(&mut self) {
-        if !self.share.is_null() && !self.persistent {
-            unsafe { curl_sys::curl_share_cleanup(self.share) };
-        }
+        unsafe { curl_sys::curl_share_cleanup(self.0) };
     }
+}
+
+thread_local! {
+    static PERSISTENT_SHARES: RefCell<std::collections::HashMap<Vec<i64>, Rc<SharedCurl>>> =
+        RefCell::new(std::collections::HashMap::new());
 }
 
 fn create_share(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
     Extra::Native(Box::new(ShareData {
-        share: unsafe { curl_sys::curl_share_init() },
+        share: Rc::new(SharedCurl(unsafe { curl_sys::curl_share_init() })),
         errno: 0,
         persistent: false,
     }))
@@ -2895,7 +3030,7 @@ fn curl_share_setopt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     }
     let code = with_share(&sh, |d| unsafe {
-        curl_sys::curl_share_setopt(d.share, option as curl_sys::CURLSHoption, value as c_long)
+        curl_sys::curl_share_setopt(d.share.0, option as curl_sys::CURLSHoption, value as c_long)
     })
     .unwrap_or(curl_sys::CURLSHE_BAD_OPTION);
     with_share(&sh, |d| d.errno = code as i32);
@@ -2976,11 +3111,24 @@ fn curl_share_init_persistent(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     set_slot("options", Zval::arr(prop));
     with_share(&o, |d| {
-        for l in &opts {
-            let _ = unsafe {
-                curl_sys::curl_share_setopt(d.share, curl_sys::CURLSHOPT_SHARE, *l as c_long)
-            };
-        }
+        d.share = PERSISTENT_SHARES.with(|cache| {
+            cache
+                .borrow_mut()
+                .entry(opts)
+                .or_insert_with_key(|opts| {
+                    for &option in opts {
+                        unsafe {
+                            curl_sys::curl_share_setopt(
+                                d.share.0,
+                                curl_sys::CURLSHOPT_SHARE,
+                                option as c_long,
+                            );
+                        }
+                    }
+                    d.share.clone()
+                })
+                .clone()
+        });
         d.persistent = true;
     });
     Zval::Obj(o)

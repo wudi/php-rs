@@ -1447,6 +1447,14 @@ impl Stream {
         }
     }
 
+    /// A stdio cast spills php://temp, but php://memory has no FILE backing.
+    pub(crate) fn stdio_fd(&mut self) -> Option<std::os::fd::RawFd> {
+        match &self.data {
+            StreamData::Memory { smax, .. } if *smax == usize::MAX => None,
+            _ => self.spill_for_select(),
+        }
+    }
+
     /// `php_stream_temp_cast(PHP_STREAM_AS_FD_FOR_SELECT)`: a temp stream
     /// turns its memory backing into a tmpfile so it has a descriptor
     /// (memory.c:460).  php://memory's own cast always fails.
