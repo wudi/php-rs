@@ -109,12 +109,14 @@ fn create(_vm: &mut Vm, ce: &Rc<ClassEntry>) -> Extra {
             node: Cell::new(std::ptr::null_mut()),
             doc: DocRef::new(std::ptr::null_mut(), kind.is_modern()),
             kind,
+            class_list: None,
+            namespace_owner: None,
         }));
     }
     if is_list_class(&lc) || lc == b"dom\\tokenlist" {
         return super::nodelist::list_create_extra();
     }
-    if lc == b"dom\\xpath" || lc == b"domxpath" {
+    if lc == b"dom\\xpath" || ce.is_subclass_of_name(b"domxpath") {
         return super::xpath::create_extra();
     }
     Extra::None
@@ -130,6 +132,7 @@ pub fn read_property(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<Zval> {
     if super::nodelist::is_list(o) {
         return match name.as_bytes() {
             b"length" => Some(Zval::Long(super::nodelist::list_length(vm, o))),
+            b"value" if super::nodelist::is_token_list(o) => Some(super::nodelist::token_value(o)),
             _ => None,
         };
     }
@@ -138,12 +141,51 @@ pub fn read_property(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<Zval> {
 
 /// `dom_write_property`: routes the value into `write_dom_property`.
 pub fn write_property(vm: &mut Vm, o: &ZObj, name: &ZStr, v: &Zval) -> Option<Option<Zval>> {
+    if let Some(result) = super::xpath::write_property(vm, o, name, v) {
+        return Some(result);
+    }
+    if super::nodelist::is_token_list(o) && name.as_bytes() == b"value" {
+        return Some(coerce_string_property(vm, o, name, v).and_then(|value| {
+            if value.as_bytes().contains(&0) {
+                vm.value_error("Value must not contain any null bytes");
+                return None;
+            }
+            let elem = super::nodelist::list_data(o, |d| d.base.get())?;
+            if !elem.is_null() {
+                super::nodelist::set_token_value(o, elem, value.as_bytes());
+            }
+            Some(Zval::Str(value))
+        }));
+    }
     if !is_dom_node(o) {
         return None;
     }
     let kind = kind_of(o);
     let h = node::prop_handler(kind, name.as_bytes())?;
-    if !node::prop_writable(h) {
+    use node::Handler::*;
+    let readonly_content = match (kind, h) {
+        (NodeKind::Legacy(LegacyKind::NamespaceNode), NodeValue) => true,
+        (NodeKind::Modern(kind), NodeValue) => !matches!(
+            kind,
+            ModernKind::Attr
+                | ModernKind::Text
+                | ModernKind::Cdata
+                | ModernKind::Comment
+                | ModernKind::PI
+        ),
+        (NodeKind::Modern(kind), TextContent) => !matches!(
+            kind,
+            ModernKind::Attr
+                | ModernKind::Text
+                | ModernKind::Cdata
+                | ModernKind::Comment
+                | ModernKind::PI
+                | ModernKind::Element
+                | ModernKind::DocumentFragment
+        ),
+        _ => false,
+    };
+    if !node::prop_writable(h) || readonly_content {
         vm.plain_error(format!(
             "Cannot modify readonly property {}::${}",
             o.class_name().to_string_lossy(),
@@ -151,8 +193,28 @@ pub fn write_property(vm: &mut Vm, o: &ZObj, name: &ZStr, v: &Zval) -> Option<Op
         ));
         return Some(None);
     }
+    if matches!(
+        h,
+        ClassName | Id | NodeValue | TextContent | Data | Value | Version
+    ) && let Some(info) = o.ce().props.get(name)
+        && let Some(ty) = &info.ty
+    {
+        return Some(vm.coerce_prop_value(info, ty, v.clone()).map(|value| {
+            super::write_dom_property(vm, o, h, &value);
+            value
+        }));
+    }
     super::write_dom_property(vm, o, h, v);
     Some(Some(v.clone()))
+}
+
+fn coerce_string_property(vm: &mut Vm, o: &ZObj, name: &ZStr, v: &Zval) -> Option<ZStr> {
+    let info = o.ce().props.get(name)?;
+    let value = vm.coerce_prop_value(info, info.ty.as_ref()?, v.clone())?;
+    match value {
+        Zval::Str(value) => Some(value),
+        _ => None,
+    }
 }
 
 /// `dom_property_exists`.
@@ -161,7 +223,9 @@ pub fn property_exists(o: &ZObj, name: &ZStr) -> Option<bool> {
         return node::prop_handler(kind_of(o), name.as_bytes()).map(|_| true);
     }
     if super::nodelist::is_list(o) {
-        return matches!(name.as_bytes(), b"length").then_some(true);
+        return (name.as_bytes() == b"length"
+            || (name.as_bytes() == b"value" && super::nodelist::is_token_list(o)))
+        .then_some(true);
     }
     None
 }
@@ -207,6 +271,27 @@ pub fn debug_props(
     vm: &mut Vm,
     o: &ZObj,
 ) -> Option<Vec<(crate::array::Key, Zval, Option<String>)>> {
+    if super::xpath::is_xpath(o) {
+        let mut props = Vec::new();
+        if matches!(
+            super::xpath::read_property(vm, o, b"document"),
+            Some(Zval::Obj(_))
+        ) {
+            props.push((
+                crate::array::Key::from("document"),
+                Zval::Str(ZStr::from("(object value omitted)")),
+                None,
+            ));
+        }
+        if let Some(value) = super::xpath::read_property(vm, o, b"registerNodeNamespaces") {
+            props.push((
+                crate::array::Key::from("registerNodeNamespaces"),
+                value,
+                None,
+            ));
+        }
+        return Some(props);
+    }
     if is_dom_node(o) {
         let kind = kind_of(o);
         if kind.is_unset() {
@@ -229,11 +314,19 @@ pub fn debug_props(
     }
     if super::nodelist::is_list(o) {
         let len = super::nodelist::list_length(vm, o);
-        return Some(vec![(
+        let mut props = vec![(
             crate::array::Key::Str(ZStr::from("length")),
             Zval::Long(len),
             None,
-        )]);
+        )];
+        if super::nodelist::is_token_list(o) {
+            props.push((
+                crate::array::Key::Str(ZStr::from("value")),
+                super::nodelist::token_value(o),
+                None,
+            ));
+        }
+        return Some(props);
     }
     None
 }
@@ -266,6 +359,8 @@ pub fn clone_data(o: &ZObj) -> Option<Extra> {
         node: Cell::new(cloned),
         doc: newdoc,
         kind,
+        class_list: None,
+        namespace_owner: None,
     })))
 }
 
@@ -647,12 +742,15 @@ pub static DOM_NODELIST: BuiltinClass = BuiltinClass {
 /// The modern list classes: same behaviour, different base names.
 macro_rules! list_class {
     ($name:literal, $methods:expr) => {
+        list_class!($name, $methods, false)
+    };
+    ($name:literal, $methods:expr, $no_clone:expr) => {
         BuiltinClass {
             name: $name,
             methods: $methods,
             create: Some(list_create_hook),
             no_new: false,
-            no_clone: false,
+            no_clone: $no_clone,
             inherit_to_implementors: false,
             on_inherit: None,
             ctor_error: None,
@@ -713,7 +811,8 @@ pub static DOM_TOKEN_LIST: BuiltinClass = list_class!(
         ("supports", methods::token_list_supports),
         ("count", methods::list_count),
         ("getiterator", methods::list_get_iterator),
-    ]
+    ],
+    true
 );
 
 pub static DOM_NAMESPACE_INFO: BuiltinClass = BuiltinClass {
@@ -747,7 +846,7 @@ pub static DOM_XPATH_MODERN: BuiltinClass = BuiltinClass {
     methods: DOM_XPATH.methods,
     create: Some(create),
     no_new: false,
-    no_clone: false,
+    no_clone: true,
     inherit_to_implementors: false,
     on_inherit: None,
     ctor_error: None,
@@ -811,7 +910,7 @@ pub static DOM_XPATH: BuiltinClass = BuiltinClass {
     ],
     create: Some(create),
     no_new: false,
-    no_clone: false,
+    no_clone: true,
     inherit_to_implementors: false,
     on_inherit: None,
     ctor_error: None,

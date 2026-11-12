@@ -178,6 +178,10 @@ pub const XML_SAVE_WSNONSIG: c_int = 1 << 7;
 pub const XML_C14N_1_0: c_int = 0;
 pub const XML_C14N_EXCLUSIVE_1_0: c_int = 1;
 pub const XML_C14N_1_1: c_int = 2;
+pub const XML_WITH_HTML: c_int = 12;
+pub const XML_WITH_XPATH: c_int = 16;
+pub const XML_WITH_XPTR: c_int = 17;
+pub const XML_WITH_SCHEMAS: c_int = 25;
 
 /// `xmlEntityType`
 pub const XML_INTERNAL_GENERAL_ENTITY: c_int = 1;
@@ -289,6 +293,7 @@ unsafe extern "C" {
         in_line: c_int,
     ) -> *mut xmlChar;
     pub fn xmlNodeSetContent(cur: xmlNodePtr, content: *const xmlChar);
+    pub fn xmlNodeSetContentLen(cur: xmlNodePtr, content: *const xmlChar, len: c_int);
     pub fn xmlNodeSetName(cur: xmlNodePtr, name: *const xmlChar);
     pub fn xmlNodeGetLang(cur: *const xmlNode) -> *mut xmlChar;
     pub fn xmlNodeSetLang(cur: xmlNodePtr, lang: *const xmlChar);
@@ -323,6 +328,7 @@ unsafe extern "C" {
     pub fn xmlValidateDocument(ctxt: *mut c_void, doc: xmlDocPtr) -> c_int;
     pub fn xmlValidateDtd(vctxt: *mut c_void, doc: xmlDocPtr, dtd: xmlDtdPtr) -> c_int;
     pub fn xmlHashSize(ht: xmlHashTablePtr) -> c_int;
+    pub fn xmlHasFeature(feature: c_int) -> c_int;
     pub fn xmlC14NDocDumpMemory(
         doc: xmlDocPtr,
         nodes: *mut xmlNodeSet,
@@ -642,6 +648,12 @@ unsafe extern "C" {
         prefix: *const xmlChar,
         ns_uri: *const xmlChar,
     ) -> c_int;
+    pub fn xmlXPathRegisterFuncNS(
+        ctxt: xmlXPathContextPtr,
+        name: *const xmlChar,
+        namespace: *const xmlChar,
+        function: unsafe extern "C" fn(*mut c_void, c_int),
+    ) -> c_int;
     pub fn xmlXPathCastToString(val: xmlXPathObjectPtr) -> *mut xmlChar;
     pub fn xmlXPathCompiledEval(comp: *mut c_void, ctx: xmlXPathContextPtr) -> xmlXPathObjectPtr;
 
@@ -650,6 +662,8 @@ unsafe extern "C" {
     pub fn php_dom_shim_node_type(n: *const xmlNode) -> c_int;
     pub fn php_dom_shim_node_name(n: *const xmlNode) -> *const xmlChar;
     pub fn php_dom_shim_node_children(n: *const xmlNode) -> xmlNodePtr;
+    pub fn php_dom_shim_clear_node_children(n: xmlNodePtr);
+    pub fn php_dom_shim_retain_node_namespaces(n: xmlNodePtr);
     pub fn php_dom_shim_node_last(n: *const xmlNode) -> xmlNodePtr;
     pub fn php_dom_shim_node_parent(n: *const xmlNode) -> xmlNodePtr;
     pub fn php_dom_shim_node_next(n: *const xmlNode) -> xmlNodePtr;
@@ -693,6 +707,7 @@ unsafe extern "C" {
     pub fn php_dom_shim_ns_context(ns: *const xmlNs) -> xmlDocPtr;
     pub fn php_dom_shim_fake_ns_decl(orig: xmlNsPtr) -> xmlNodePtr;
     pub fn php_dom_shim_fake_ns_decl_owner(orig: xmlNsPtr, owner: xmlNodePtr) -> xmlNodePtr;
+    pub fn php_dom_shim_free_fake_ns_decl(node: xmlNodePtr);
     pub fn php_dom_shim_ns_decl_node(ns: xmlNsPtr) -> xmlNodePtr;
 
     pub fn php_dom_shim_attr_next(a: *const xmlAttr) -> xmlAttrPtr;
@@ -812,9 +827,19 @@ unsafe extern "C" {
         encoding: *const c_char,
         out_len: *mut usize,
     ) -> *mut c_char;
+    pub fn php_dom_shim_c14n(
+        doc: xmlDocPtr,
+        subtree: xmlNodePtr,
+        nodes: *mut xmlNodeSet,
+        mode: c_int,
+        prefixes: *mut *mut xmlChar,
+        comments: c_int,
+        out_len: *mut usize,
+    ) -> *mut c_char;
     pub fn php_dom_shim_dump_doc(
         doc: xmlDocPtr,
         options: c_int,
+        modern: c_int,
         encoding: *const c_char,
         out_len: *mut usize,
     ) -> *mut c_char;
@@ -856,22 +881,19 @@ unsafe extern "C" {
         parent: xmlNodePtr,
         node: xmlNodePtr,
         insertion_point: xmlNodePtr,
+        modern: c_int,
     );
     pub fn php_dom_shim_free_temp_fragment(node: xmlNodePtr);
     pub fn php_dom_shim_get_nsdecl(node: xmlNodePtr, local_name: *const xmlChar) -> xmlNsPtr;
     pub fn php_dom_shim_doc_is_html(doc: xmlDocPtr) -> c_int;
     pub fn php_dom_shim_find_existing_attr(elem: xmlNodePtr, attr: xmlNodePtr) -> xmlAttrPtr;
-    pub fn php_dom_shim_get_attribute_node(
-        elem: xmlNodePtr,
-        name: *const xmlChar,
-        html: c_int,
-    ) -> xmlAttrPtr;
     pub fn php_dom_shim_set_attribute_ns_legacy(
         elem: xmlNodePtr,
         uri: *const xmlChar,
         prefix: *const xmlChar,
         local_name: *const xmlChar,
         value: *const xmlChar,
+        preserve_children: unsafe extern "C" fn(xmlAttrPtr),
     ) -> c_int;
     pub fn php_dom_shim_schema_validate(
         doc: xmlDocPtr,
@@ -906,6 +928,12 @@ unsafe extern "C" {
         ns: *mut xmlNsPtr,
         nr: c_int,
     );
+    pub fn php_dom_shim_xpath_set_errors(
+        ctx: xmlXPathContextPtr,
+        user: *mut c_void,
+        callback: unsafe extern "C" fn(*mut c_void, *const c_void),
+    );
+    pub fn php_dom_shim_xpath_error_message(error: *const c_void) -> *const xmlChar;
     pub fn php_dom_shim_hash_iter(ht: *mut c_void, index: c_int) -> xmlNodePtr;
     pub fn php_dom_shim_create_notation(
         name: *const xmlChar,

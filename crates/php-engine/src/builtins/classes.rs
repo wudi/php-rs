@@ -524,6 +524,15 @@ pub(crate) fn property_location_hook(
     if let Some(l) = super::simplexml::properties::property_location(vm, o, name, mode) {
         return Some(l);
     }
+    // Reading classList through a reference fetch returns the cached object
+    // in a temporary. It cannot bind a reference to the readonly property.
+    if mode == crate::vm::paths::FetchMode::Ref
+        && name.as_bytes() == b"classList"
+        && super::dom::node::prop_handler(super::dom::kind_of(o), name.as_bytes())
+            == Some(super::dom::node::Handler::ClassList)
+    {
+        return super::dom::registry::read_property(vm, o, name).map(crate::vm::paths::Loc::Temp);
+    }
     super::xsl::property_location(vm, o, name, mode)
 }
 
@@ -1098,6 +1107,13 @@ pub fn dim_read_hook(vm: &mut Vm, o: &ZObj, d: &Zval, is: bool) -> Option<Zval> 
     if let Some(v) = super::simplexml::properties::dim_read(vm, o, d, is) {
         return Some(v);
     }
+    if super::dom::nodelist::is_token_list(o) {
+        return Some(
+            super::dom::nodelist::token_offset(vm, o, d, is).map_or(Zval::Null, |index| {
+                super::dom::nodelist::list_item(vm, o, index)
+            }),
+        );
+    }
     // dom_nodelist / dom_namednodemap read_dimension: `$list[0]`
     if super::dom::nodelist::is_list(o) {
         // `dom_nodelist_read_dimension` turns a non-numeric string into a
@@ -1186,6 +1202,17 @@ pub fn dim_write_fetch_hook(
     // sxe_dimension_read in a write context
     if let Some(v) = super::simplexml::properties::dim_write_fetch(vm, o, d, mode) {
         return Some(v);
+    }
+    if super::dom::nodelist::is_token_list(o) {
+        let Some(d) = d else {
+            vm.plain_error("Cannot append to Dom\\TokenList");
+            return Some(Zval::Undef);
+        };
+        return Some(
+            super::dom::nodelist::token_offset(vm, o, d, false).map_or(Zval::Null, |index| {
+                super::dom::nodelist::list_item(vm, o, index)
+            }),
+        );
     }
     // `$list[0]->textContent = ...`: a write fetch must not reach the
     // "Cannot use object of type DOMNodeList as array" error
@@ -1317,6 +1344,17 @@ pub fn dim_isset_hook(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> Option<bo
             return None;
         };
         return Some(super::spl_storage::has_dim(vm, o, &key, empty));
+    }
+    if super::dom::nodelist::is_token_list(o) {
+        let Some(index) = super::dom::nodelist::token_offset(vm, o, d, true) else {
+            return Some(false);
+        };
+        let item = super::dom::nodelist::list_item(vm, o, index);
+        return Some(if empty {
+            !crate::vm::ops::truthy(&item)
+        } else {
+            !item.is_null()
+        });
     }
     // `dom_nodelist_has_dimension` / `dom_html_collection_has_dimension`
     if super::dom::nodelist::is_list(o) {

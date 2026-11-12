@@ -455,6 +455,26 @@ are ICU-build/platform gates (e.g. "for ICU < 64.0") |
 
 ### `dom` — what is left (2026-10-31)
 
+The serial upstream `run-tests.php -P` audit against php-src `50207d1f5ad`
+now reports **478 passed / 413 failed / 19 skipped**. This is 106 more passes
+than the run after the entity-reference traversal and attribute namespace
+fixes, with every previous pass retained. All 30 `modern/token_list`
+tests pass. The new passes include reflected class-name coercion, modern
+XML document output, and XInclude invalidation. Normalization also
+preserves live wrappers for the text nodes it unlinks. Canonicalization now
+handles documents, subtrees, and XPath node sets, and the 100,000-node
+serialization test completes within the bounded run.
+Attribute replacement and removal now detach live children before libxml
+frees the old value. All three GH-23331 cases pass against the reference.
+The latest run gained 13 passes from DOM property writes and serialization
+hooks. Replacing text content preserves live descendant and attribute wrappers
+and keeps their namespace declarations valid. The DOM rows in
+`phpinfo(INFO_MODULES)` match the reference.
+The initial run crossed the 1 GiB process-group memory threshold at
+`DOMElement_hasAttributes_basic.phpt`. The fixed test and its differential
+regression now pass. The audit used offline mode, skipped slow and
+resource-heavy tests, and allowed 30 seconds per test.
+
 `ext/dom` measures **326 passed / 528 failed / 39 skipped / 14 stale** on master
 `19d654af` (103 of the failures are under `tests/modern/html/`). Merged:
 document load/save (XML and HTML),
@@ -486,8 +506,59 @@ Fixed in the last two rounds (each with its root cause):
   `getElementsByClassName`/`children` are `Dom\HTMLCollection` (they have
   `namedItem`, named dimension reads, and the HTML-namespace rules).
 - **Modern `Dom\XMLDocument`** property order/`baseURI`/`documentURI`.
+- **XPath registered PHP functions.** DOMXPath and Dom\XPath use the same
+  callback conversion as XSL. DOM evaluations have independent libxml
+  contexts for callback reentry. Registrations participate in cycle
+  collection, and XPath node lists retain their PHP node wrappers, including
+  nodes and namespace-axis results from foreign documents. The focused
+  32-test XPath run passes under the bounded upstream harness.
 
-Open clusters, largest first:
+The target is a native Rust DOM with the same observable results as the pinned
+PHP reference. Evaluate [xmloxide](https://github.com/jonwiggins/xmloxide)
+first for XML, XPath, validation and HTML. Include
+[exml](https://docs.rs/crate/exml/latest) in XML compatibility probes and
+[html5ever](https://github.com/servo/html5ever) in HTML5 document and fragment
+probes. Keep library node handles behind the parser and query boundaries.
+PHP wrappers need stable identities across detach, adoption, document
+reload and imports. An XPath namespace-axis result also needs a PHP node
+identity, which xmloxide's current namespace-axis representation does not
+provide.
+
+An isolated `xmloxide 0.5.0` build with default features disabled parsed an
+HTML document with implicit head/body and SVG foreign content and retained an
+XML entity-reference node. Its HTML root had no namespace URI and its HTML
+serializer added a newline after the doctype. The PHP reference exposes the
+XHTML namespace by default and emits no such newline. Its legacy XPath also
+exposes `namespace::p` as a `DOMNameSpaceNode`, while xmloxide returned an
+element handle. Use these as adapter acceptance cases. Modern attribute
+lookup now runs in Rust and folds ASCII case only on XHTML elements in HTML
+documents. The complete bounded DOM suite retained all 910 verdicts.
+
+Migration order:
+
+1. Move DOM policies out of the C shim. Model document, attribute, text,
+   fragment, entity reference, DTD and namespace nodes with stable Rust
+   handles. Use the same storage for legacy DOM and modern DOM, with each
+   API retaining its own mutation and serialization semantics. Verify live
+   lists, wrapper identity and destruction across documents.
+2. Parse modern HTML documents and fragments directly into the Rust tree.
+   Cover template contents, foreign content, encoding, parser errors and
+   fragment context. Add CSS queries and matching against the live tree.
+3. Connect XML and legacy HTML parsing, then Rust serialization. Verify
+   encodings, DTD/entity and loader policies, namespace fixups, recover
+   flags, error codes, paths, and exact output. Use iterative traversal and
+   enforce the reference's depth and expansion limits.
+4. Connect XPath with PHP callbacks and namespace nodes. Verify callback
+   reentry, cross-document results and retained nodes. Add canonicalization,
+   XInclude, DTD, XSD and Relax NG. Gate each library operation on focused
+   differential tests before routing the extension through it.
+5. Migrate the shared tree boundary for SimpleXML imports and XSL callbacks.
+   Move XMLReader, XMLWriter and libxml error and stream plumbing off
+   DOM-owned FFI before deleting it. Run each affected extension serially
+   before removing the old DOM backend, and verify the Rust path does not
+   load libxml2 for DOM operations.
+
+Existing compatibility gaps:
 
 1. **`Dom\HTMLDocument` is libxml2's HTML parser, not the reference's
    parse5-style builder (~105 tests; 103 of the 528 failures are under
@@ -495,34 +566,35 @@ Open clusters, largest first:
    namespace on `<html>`/`<body>`, implies `<head>`, and normalises the tree;
    libxml2's `htmlReadMemory` does none of that, so `Dom\HTMLElement`
    classification, `$body`/`$head`, the DOM-4 placement rules and the HTML
-   serializer differ. `ext/dom/html5_parser.c` is the reference port.
+   serializer differ. Use `ext/dom/html5_parser.c` as the PHP behavior
+   reference for the Rust parser adapter.
    **`modern/html/gh23887.phpt` hangs under the reference too** (exit 124;
    re-confirmed today at `-t 60`) — upstream's bug, not ours; treat its timeout
    as expected.
 2. **`querySelector`/`querySelectorAll`/`matches`/`closest` (~40 tests).**
-   Needs lexbor's CSS selector engine. **lexbor cannot be linked as a system
-   library**: `otool -L /opt/homebrew/bin/php` shows libxml2/libxslt/libexslt
-   as dylibs but no lexbor, and there is no `liblexbor*` in Homebrew — the
-   reference statically links its own vendored copy (`ext/lexbor/lexbor`).
-   Porting therefore means vendoring `lexbor/css/{parser,selectors,syntax}`
-   (~31 sources from `ext/lexbor/config.m4`) plus `ext/dom/lexbor/
-   selectors-adapted/selectors.c`, which includes `Zend/*`, `php.h` and
-   `php_dom.h` and needs those calls re-pointed at our shim layer. The adapted
-   file is only 57 KB and its php-src dependencies are few
-   (`php_dom_ns_is_html_and_document_is_html`, `php_dom_throw_error_with_
-   message`, `php_libxml_attr_value`, `dom_compare_value`), but the CSS subtree
-   does not exist in this tree yet. Not attempted.
-3. **XPath registered PHP functions (~14 tests).** `registerPhpFunctions` /
-   `registerPhpFunctionNS` record the restriction but `php:function()` is not
-   wired into libxml2's `xmlXPathRegisterFuncNS`; a callback needs to re-enter
-   the VM from a libxml2 evaluation.
-4. **Modern `Dom\` serialisation** uses libxml2's dumper rather than
-   `xml_serializer.c`'s spec algorithm (namespace fixup, comment placement).
-   `simplexml_import_new_dom` is the visible one (a trailing newline).
-5. **No `dom` phpinfo section** — the extension is registered (it is in
-   `get_loaded_extensions()`), but `phpinfo(INFO_MODULES)` has no `dom` block,
-   which also fails `xsl-phpinfo` and `gettext_phpinfo`.
-6. **The rest are per-behaviour diffs** (document order in
+   Compare the Rust selector engine with PHP's selector tests for namespace
+   handling, document-dependent case folding, scoping, result order and
+   parser exceptions. Use `ext/dom/lexbor/selectors-adapted/selectors.c` to
+   identify PHP's selector matching rules.
+3. **Modern `Dom\` serialisation.** The document writer now emits the
+   declaration and serializes each top-level child in order. Port
+   `xml_serializer.c`'s remaining per-node behavior onto that writer, including
+   namespace-prefix generation, attribute and text escaping, well-formedness
+   checks, and formatting. `saveXML` and `innerHTML` check the VM stack before
+   handing the tree to libxml. `modern/xml/gh22570.phpt` passes because
+   insertion skips the namespace walk for detached unqualified roots without
+   declarations. Moved and namespace-bearing roots still need the insertion
+   fixup until the serializer handles namespace scope. Once it does, remove
+   that fixup from modern insertion as in php-src's `parentnode/tree.c`.
+4. **Cross-document adoption.** Transfer the document reference on every
+   live wrapper in the adopted subtree, including attributes and their value
+   nodes. Hold the source document until libxml names and content backed by
+   its dictionary have been copied, and detach entity references from the
+   source document's entity table. Reconcile namespaces against the target
+   document and invalidate cached collections in both documents. Verify with
+   both GH-23352 variants, the sibling-subtree test, and the legacy and modern
+   adoption suites.
+5. **The rest are per-behaviour diffs** (document order in
    `compareDocumentPosition`, `.phpt` files that compare `time()`/`uniqid()`
    across the two interpreters, `getElementById` needing `xml:id`, serializer
    details) — each a few tests, none sharing a root cause.
@@ -634,6 +706,25 @@ Open clusters, largest first:
 
 ## P2 — heavy or niche, do after P1 or on demand
 
+- `ext/com_dotnet` is Windows-only in php-src. The upstream harness on macOS
+  skipped all 39 tests because php-rs does not register the module.
+  1. Build php-rs and the pinned PHP reference on Windows. Inventory the COM
+     and CLR fixtures required by the upstream tests and add a serial Windows
+     test job with those dependencies.
+  2. Add Windows-only module registration from `com_extension.stub.php` and
+     `com_persist.stub.php`, including INI settings and constants. Use Windows
+     OLE Automation bindings to manage COM apartments, reference counts,
+     VARIANT and BSTR conversions, SAFEARRAY indexing and iteration, and
+     HRESULT-to-`com_exception` conversion.
+  3. Port COM activation, dispatch and by-reference parameters, type libraries,
+     event sinks and message pumping, persistence, and CLR hosting for
+     `DOTNET`. Match PHP object handlers for properties, casts, comparison,
+     and destruction.
+  4. Verify the public surface by reflection and run the upstream suite on
+     Windows against the pinned reference, including activation failures,
+     callbacks and cleanup. Keep the module absent on platforms where php-src
+     does not build it.
+
 - `sapi/fpm` — **now in scope** (it used to be "out of scope by construction").
   Design decision: it is a **multi-threaded server**, one process with N worker
   threads and **one `Vm` per thread, no fork**
@@ -671,6 +762,34 @@ Open clusters, largest first:
   document the rule at the function until every caller does.
 - `soap` (615 tests, 584 failing): needs the libxml2 tree layer (now merged) +
   WSDL; large, but no longer blocked on P0.5.
+- `ext/dba` needs a runtime implementation. The upstream harness reported
+  5 failures and 56 borks because functions such as `dba_handlers()` are absent.
+  The pinned local reference provides `ndbm`, `cdb`, `cdb_make`, `inifile`,
+  and `flatfile`.
+  1. Implement the `dba.stub.php` surface and native `Dba\\Connection` state.
+     Port handler selection, open mode and flag validation, path resolution,
+     locking, persistent handle reuse, resource ownership, and failure cleanup
+     from `dba.c`. Wire module registration, INI, and phpinfo to the actual
+     compiled-in handlers.
+  2. Implement NDBM through the platform library and port or wrap php-src's
+     bundled CDB, INI, and flat-file handlers so on-disk files remain compatible.
+     Match iteration, duplicate keys, binary keys and values, sync and optimize
+     through the common handler interface.
+  3. Add build-gated backends for the remaining php-src configurations (LMDB,
+     Berkeley DB, GDBM, DBM, QDBM, and Tokyo Cabinet) where their native
+     libraries are available. Verify each against a reference with the same
+     handler enabled.
+  4. Run the redirected tests and direct PHPTs serially. Verify round trips
+     using files created by both interpreters, lock contention, invalid opens,
+     and persistent cleanup.
+- `ext/dl_test` is a shared-module fixture for the native `dl()` lifecycle.
+  All three upstream tests skipped on the audit host. The non-OPcache test
+  needs a Linux CGI build, `setarch -R`, and the shared fixture. First define
+  the Zend module ABI and CGI prerequisites, then support module startup,
+  per-request function registration, removal before unloading, and shutdown.
+  Build the pinned fixture and validate repeat load and unload with its
+  upstream CGI test and a sanitizer build on Linux. The other two PHPTs
+  exercise OPcache and follow the project's OPcache scope.
 - `tidy`, `snmp`, `ldap`, `dba`, `odbc`, `ffi`, `ftp`, `shmop`, `sysvmsg`,
   `sysvsem`, `sysvshm`, `readline`: each small-to-medium; all dylibs are present
   in `otool -L /opt/homebrew/bin/php`. Measured today: `ffi` 1/86, `ldap` 0/57,
@@ -726,6 +845,13 @@ spellings. Before committing, check `git status --short` for `_t/`, `_b/`,
 directory in it.
 
 ## Stale or flaky classes confirmed this week
+
+- `ext/curl/tests/curl_postfields_array.phpt` binds `0.0.0.0:29999`
+  and sends a request to `127.0.0.1:29999`. On the audit host both the
+  pinned PHP reference and php-rs time out connecting to a wildcard
+  listener. With an ephemeral listener bound to loopback, both send the
+  expected multipart request, including the repeated `multi` field.
+  Recheck the original PHPT on a host that permits this wildcard connection.
 
 - `ext/dom/tests/ParentNode_append_fragment_text_coalesce.phpt` **crashed**
   (exit 133/134) from the libxml2 text-node merge freeing a node a PHP wrapper

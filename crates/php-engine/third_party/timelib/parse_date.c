@@ -370,8 +370,14 @@ static timelib_error_message *alloc_error_message(timelib_error_message **messag
 	return *messages + (*count)++;
 }
 
+#define TIMELIB_MAX_ERRORS     1000
+
 static void add_warning(Scanner *s, int error_code, const char *error)
 {
+	if (s->errors->warning_count >= TIMELIB_MAX_ERRORS) {
+		return;
+	}
+
 	timelib_error_message *message = alloc_error_message(&s->errors->warning_messages, &s->errors->warning_count);
 
 	message->error_code = error_code;
@@ -382,6 +388,10 @@ static void add_warning(Scanner *s, int error_code, const char *error)
 
 static void add_error(Scanner *s, int error_code, const char *error)
 {
+	if (s->errors->error_count >= TIMELIB_MAX_ERRORS) {
+		return;
+	}
+
 	timelib_error_message *message = alloc_error_message(&s->errors->error_messages, &s->errors->error_count);
 
 	message->error_code = error_code;
@@ -392,6 +402,10 @@ static void add_error(Scanner *s, int error_code, const char *error)
 
 static void add_pbf_warning(Scanner *s, int error_code, const char *error, const char *sptr, const char *cptr)
 {
+	if (s->errors->warning_count >= TIMELIB_MAX_ERRORS) {
+		return;
+	}
+
 	timelib_error_message *message = alloc_error_message(&s->errors->warning_messages, &s->errors->warning_count);
 
 	message->error_code = error_code;
@@ -402,6 +416,10 @@ static void add_pbf_warning(Scanner *s, int error_code, const char *error, const
 
 static void add_pbf_error(Scanner *s, int error_code, const char *error, const char *sptr, const char *cptr)
 {
+	if (s->errors->error_count >= TIMELIB_MAX_ERRORS) {
+		return;
+	}
+
 	timelib_error_message *message = alloc_error_message(&s->errors->error_messages, &s->errors->error_count);
 
 	message->error_code = error_code;

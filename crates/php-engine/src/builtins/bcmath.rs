@@ -151,7 +151,15 @@ fn num2str(n: &Bc, scale: usize) -> Vec<u8> {
     out
 }
 
-fn zstr(n: &Bc, scale: usize) -> Zval {
+fn zstr(vm: &mut Vm, n: &Bc, scale: usize) -> Zval {
+    let sign = n.neg && !n.is_zero_for_scale(n.scale.min(scale));
+    let len = n.n_len() + usize::from(sign) + usize::from(scale > 0) + scale;
+    // Zend allocates the full result (24-byte string header and trailing NUL)
+    // before writing its digits. Check that request before growing a buffer.
+    if crate::mem::demand_infallible((len + 25).next_multiple_of(8)) {
+        vm.memory_overflow();
+        return Zval::Null;
+    }
     Zval::from(num2str(n, scale))
 }
 
@@ -791,7 +799,7 @@ fn simple_binop(
         return Zval::Null;
     };
     match f(&a, &b, scale) {
-        Some(r) => zstr(&r, scale),
+        Some(r) => zstr(vm, &r, scale),
         None => {
             vm.throw_error("DivisionByZeroError", "Division by zero");
             Zval::Null
@@ -824,7 +832,7 @@ fn bcmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     match bc_mod(&a, &b, scale) {
-        Some(r) => zstr(&r, scale),
+        Some(r) => zstr(vm, &r, scale),
         None => {
             // bcmod throws "Modulo by zero" (bcmath.c:452)
             vm.throw_error("DivisionByZeroError", "Modulo by zero");
@@ -847,8 +855,8 @@ fn bcdivmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     match bc_divmod(&a, &b, scale) {
         Some((q, r)) => {
             let mut arr = ZArray::new();
-            arr.set(Key::Int(0), zstr(&q, 0));
-            arr.set(Key::Int(1), zstr(&r, scale));
+            arr.set(Key::Int(0), zstr(vm, &q, 0));
+            arr.set(Key::Int(1), zstr(vm, &r, scale));
             Zval::arr(arr)
         }
         None => {
@@ -892,7 +900,7 @@ fn bcpow(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     match bc_raise(&a, exponent, scale) {
-        Ok(r) => zstr(&r, scale),
+        Ok(r) => zstr(vm, &r, scale),
         Err(RaiseStatus::DivZero) => {
             vm.throw_error("DivisionByZeroError", "Negative power of zero");
             Zval::Null
@@ -921,7 +929,7 @@ fn bcpowmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     match bc_raisemod(&a, &e, &m, scale) {
-        Ok(r) => zstr(&r, scale),
+        Ok(r) => zstr(vm, &r, scale),
         Err(RaiseModStatus::BaseFrac) => {
             vm.arg_value_error(1, "cannot have a fractional part");
             Zval::Null
@@ -954,7 +962,7 @@ fn bcsqrt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     match bc_sqrt(&a, scale) {
-        Some(r) => zstr(&r, scale),
+        Some(r) => zstr(vm, &r, scale),
         None => {
             vm.arg_value_error(1, "must be greater than or equal to 0");
             Zval::Null
@@ -988,7 +996,7 @@ fn floor_ceil(vm: &mut Vm, args: &mut [Zval], is_floor: bool) -> Zval {
         vm.arg_value_error(1, "is not well-formed");
         return Zval::Null;
     };
-    zstr(&bc_floor_ceil(&a, is_floor), 0)
+    zstr(vm, &bc_floor_ceil(&a, is_floor), 0)
 }
 
 fn bcround(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -1014,7 +1022,7 @@ fn bcround(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let (r, rs) = bc_round(&a, precision, mode);
-    zstr(&r, rs)
+    zstr(vm, &r, rs)
 }
 
 fn bcscale(vm: &mut Vm, args: &mut [Zval]) -> Zval {

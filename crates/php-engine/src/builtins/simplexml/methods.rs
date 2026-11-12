@@ -225,7 +225,7 @@ fn as_xml(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         };
     }
     let out = if is_root {
-        dom::serialize::dump_doc(doc, 0, encoding.as_deref())
+        dom::serialize::dump_doc(doc, 0, false, encoding.as_deref())
     } else {
         dom::serialize::dump_node(doc, node, false, encoding.as_deref())
     };

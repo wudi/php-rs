@@ -455,7 +455,7 @@ pub fn save_xml_call(vm: &mut Vm, o: &ZObj) -> Zval {
         return Zval::Bool(false);
     }
     let props = doc.props.borrow().clone();
-    match super::serialize::save_xml(docp, &props, None, 0) {
+    match super::serialize::save_xml(vm, docp, &props, None, 0, doc.modern.get()) {
         Some(b) => Zval::Str(ZStr::from_slice(&b)),
         None => {
             if vm.exception.is_none() {

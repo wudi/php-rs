@@ -341,6 +341,26 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
         module: "date",
         tables: vec![Table::Rows(date_rows(vm))],
     });
+    let mut dom_rows = vec![
+        row(&["DOM/XML", "enabled"]),
+        row(&["DOM/XML API Version", "20031129"]),
+        row(&["libxml Version", &constant_str(vm, "LIBXML_DOTTED_VERSION")]),
+    ];
+    for (feature, label) in [
+        (super::dom::ffi::XML_WITH_HTML, "HTML Support"),
+        (super::dom::ffi::XML_WITH_XPATH, "XPath Support"),
+        (super::dom::ffi::XML_WITH_XPTR, "XPointer Support"),
+        (super::dom::ffi::XML_WITH_SCHEMAS, "Schema Support"),
+        (super::dom::ffi::XML_WITH_SCHEMAS, "RelaxNG Support"),
+    ] {
+        if unsafe { super::dom::ffi::xmlHasFeature(feature) } != 0 {
+            dom_rows.push(row(&[label, "enabled"]));
+        }
+    }
+    v.push(Section {
+        module: "dom",
+        tables: vec![Table::Rows(dom_rows)],
+    });
     section!(
         "exif",
         [

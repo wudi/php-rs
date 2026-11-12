@@ -173,10 +173,15 @@ fn timeout_arg(secs: f64) -> Option<std::time::Duration> {
         .then(|| std::time::Duration::from_secs_f64(secs))
 }
 
-fn timeout_or_default(args: &[Zval], i: usize) -> f64 {
-    match args.get(i) {
-        Some(Zval::Null) | None => net::DEFAULT_SOCKET_TIMEOUT as f64,
-        Some(v) => crate::vm::ops::to_double(&v.deref()),
+fn timeout_or_default(vm: &Vm, args: &[Zval], i: usize) -> f64 {
+    match args.get(i).map(Zval::deref) {
+        Some(Zval::Null) | None => vm
+            .ini
+            .get(b"default_socket_timeout".as_slice())
+            .map_or(net::DEFAULT_SOCKET_TIMEOUT as f64, |v| {
+                super::errfuncs::parse_quantity(v.as_bytes()).0 as f64
+            }),
+        Some(v) => crate::vm::ops::to_double(&v),
     }
 }
 
@@ -555,7 +560,7 @@ fn nodelay(ctx: &Option<Zval>) -> bool {
 
 fn stream_socket_client(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let addr = vm.zval_to_bytes_silent(&arg(args, 0));
-    let timeout = timeout_or_default(args, 3);
+    let timeout = timeout_or_default(vm, args, 3);
     if !timeout.is_finite() {
         vm.arg_value_error(4, "must be a finite value");
         return Zval::Bool(false);
@@ -763,7 +768,7 @@ fn stream_socket_server(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 /// (`xp_socket.c`'s ACCEPT copies the netstream data, then fills the client's).
 fn stream_socket_accept(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
-    let timeout = timeout_or_default(args, 1);
+    let timeout = timeout_or_default(vm, args, 1);
     if !timeout.is_finite() {
         vm.arg_value_error(2, "must be a finite value");
         return Zval::Bool(false);
@@ -994,7 +999,7 @@ fn fsockopen_impl(vm: &mut Vm, args: &mut [Zval], persistent: bool) -> Zval {
     } else {
         -1
     };
-    let timeout = timeout_or_default(args, 4);
+    let timeout = timeout_or_default(vm, args, 4);
     let fname = if persistent {
         "pfsockopen"
     } else {

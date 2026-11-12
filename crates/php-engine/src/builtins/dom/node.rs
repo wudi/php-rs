@@ -101,6 +101,12 @@ pub fn throw_err_msg(vm: &mut Vm, o: &ZObj, err: DomErr, msg: &str) {
 /// The `class` for a node type, matching `php_dom_create_object`'s switch.
 pub fn class_for_node(n: *mut ffi::xmlNode, modern: bool) -> (NodeKind, &'static str) {
     let t = node_type(n);
+    if t == XML_NAMESPACE_DECL {
+        return (
+            NodeKind::Legacy(LegacyKind::NamespaceNode),
+            "DOMNameSpaceNode",
+        );
+    }
     if modern {
         let (k, c) = match t {
             XML_DOCUMENT_NODE => (ModernKind::XMLDocument, "Dom\\XMLDocument"),
@@ -144,7 +150,6 @@ pub fn class_for_node(n: *mut ffi::xmlNode, modern: bool) -> (NodeKind, &'static
             XML_CDATA_SECTION_NODE => (LegacyKind::Cdata, "DOMCdataSection"),
             XML_DOCUMENT_FRAG_NODE => (LegacyKind::DocumentFragment, "DOMDocumentFragment"),
             XML_NOTATION_NODE => (LegacyKind::Notation, "DOMNotation"),
-            XML_NAMESPACE_DECL => (LegacyKind::NamespaceNode, "DOMNameSpaceNode"),
             _ => (LegacyKind::Node, "DOMNode"),
         };
         (NodeKind::Legacy(k), c)
@@ -208,6 +213,21 @@ pub fn create_object_in(vm: &mut Vm, node: *mut ffi::xmlNode, doc: Rc<DocRef>) -
         Some(o) => Zval::Obj(o),
         None => Zval::Null,
     }
+}
+
+pub fn create_xpath_namespace(
+    vm: &mut Vm,
+    declaration: ffi::xmlNsPtr,
+    owner: ffi::xmlNodePtr,
+    doc: Rc<DocRef>,
+) -> Zval {
+    let owner_object = create_object_in(vm, owner, doc.clone());
+    let node = unsafe { ffi::php_dom_shim_fake_ns_decl_owner(declaration, owner) };
+    let result = create_object_in(vm, node, doc);
+    if let Zval::Obj(object) = &result {
+        object.native(|data: &mut NodeData| data.namespace_owner = Some(owner_object));
+    }
+    result
 }
 
 /// The wrapper for any node reachable from `owner`'s document.
@@ -875,22 +895,28 @@ pub fn node_content_bytes(n: *mut ffi::xmlNode) -> Vec<u8> {
 }
 
 /// `dom_node_text_content_read`.
-fn text_content(vm: &mut Vm, o: &ZObj, nodep: *mut ffi::xmlNode) -> Zval {
-    let _ = vm;
-    let t = node_type(nodep);
-    if t == XML_DOCUMENT_NODE || t == XML_HTML_DOCUMENT_NODE || t == XML_DOCUMENT_FRAG_NODE {
+fn text_content(_vm: &mut Vm, o: &ZObj, nodep: *mut ffi::xmlNode) -> Zval {
+    let kind = node_type(nodep);
+    if matches!(
+        kind,
+        XML_TEXT_NODE | XML_CDATA_SECTION_NODE | XML_COMMENT_NODE | XML_PI_NODE
+    ) {
+        return bstr(&node_content_bytes(nodep));
+    }
+    if follows_spec(o)
+        && !matches!(
+            kind,
+            XML_DOCUMENT_FRAG_NODE | XML_ELEMENT_NODE | XML_ATTRIBUTE_NODE
+        )
+    {
         return Zval::Null;
     }
-    if t == XML_ATTRIBUTE_NODE || t == XML_ELEMENT_NODE || t == XML_ENTITY_REF_NODE {
-        let _ = o;
-        let p = unsafe { ffi::xmlNodeGetContent(nodep) };
-        let bytes = xmlbytes(p as *const ffi::xmlChar).unwrap_or_default();
-        if !p.is_null() {
-            unsafe { ffi::php_dom_shim_xml_free(p as *mut _) };
-        }
-        return bstr(&bytes);
+    let content = unsafe { ffi::xmlNodeGetContent(nodep) };
+    let bytes = xmlbytes(content).unwrap_or_default();
+    if !content.is_null() {
+        unsafe { ffi::php_dom_shim_xml_free(content.cast()) };
     }
-    bstr(&node_content_bytes(nodep))
+    bstr(&bytes)
 }
 
 fn owner_document(vm: &mut Vm, o: &ZObj, nodep: *mut ffi::xmlNode, kind: NodeKind) -> Zval {

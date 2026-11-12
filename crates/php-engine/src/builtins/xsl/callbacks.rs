@@ -18,14 +18,14 @@ use super::ffi;
 
 /// `php_dom_xpath_callbacks`: the `http://php.net/xsl` table plus one per
 /// namespace registered through `registerPHPFunctionNS()`.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Callbacks {
     pub php_ns: Option<Ns>,
     pub namespaces: Vec<(Vec<u8>, Ns)>,
 }
 
 /// `php_dom_xpath_callback_ns`
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Ns {
     /// `PHP_DOM_REG_FUNC_MODE_*`: 0 none, 1 all, 2 set
     pub mode: u8,
@@ -66,6 +66,7 @@ pub struct Transform {
     /// values stay alive until the transform ends (their document may be
     /// owned only by the wrapper the callback returned)
     pub keep: RefCell<Vec<Zval>>,
+    xpath_vm: *mut Vm,
 }
 
 thread_local! {
@@ -81,11 +82,20 @@ impl Drop for TransformGuard {
 }
 
 pub fn enter_transform(callbacks: Rc<RefCell<Callbacks>>, doc: Rc<DocRef>) -> TransformGuard {
+    enter_evaluation(callbacks, doc, std::ptr::null_mut())
+}
+
+pub fn enter_evaluation(
+    callbacks: Rc<RefCell<Callbacks>>,
+    doc: Rc<DocRef>,
+    xpath_vm: *mut Vm,
+) -> TransformGuard {
     STACK.with(|s| {
         s.borrow_mut().push(Rc::new(Transform {
             callbacks,
             doc,
             keep: RefCell::new(Vec::new()),
+            xpath_vm,
         }))
     });
     TransformGuard
@@ -238,6 +248,29 @@ pub unsafe extern "C" fn trampoline(ctxt: *mut c_void, nargs: c_int, mode: c_int
     }
 }
 
+pub unsafe extern "C" fn xpath_string(ctxt: *mut c_void, nargs: c_int) {
+    xpath_trampoline(ctxt, nargs, 0);
+}
+
+pub unsafe extern "C" fn xpath_object(ctxt: *mut c_void, nargs: c_int) {
+    xpath_trampoline(ctxt, nargs, 1);
+}
+
+pub unsafe extern "C" fn xpath_custom(ctxt: *mut c_void, nargs: c_int) {
+    xpath_trampoline(ctxt, nargs, 2);
+}
+
+fn xpath_trampoline(ctxt: *mut c_void, nargs: c_int, mode: c_int) {
+    let Some(t) = current() else { return };
+    if let Some(vm) = unsafe { t.xpath_vm.as_mut() } {
+        if mode == 2 {
+            call_custom(vm, &t, ctxt, nargs, false);
+        } else {
+            call(vm, &t, ctxt, nargs, mode == 0);
+        }
+    }
+}
+
 fn call(vm: &mut Vm, t: &Transform, ctxt: *mut c_void, nargs: c_int, to_string: bool) {
     if nargs == 0 {
         vm.plain_error("Function name must be passed as the first argument");
@@ -247,6 +280,11 @@ fn call(vm: &mut Vm, t: &Transform, ctxt: *mut c_void, nargs: c_int, to_string: 
     let params = fetch_args(vm, t, ctxt, nargs - 1, to_string);
 
     let name_obj = unsafe { ffi::php_xsl_shim_value_pop(ctxt) };
+    if vm.exception.is_some() {
+        unsafe { domffi::xmlXPathFreeObject(name_obj) };
+        push_str(ctxt, b"");
+        return;
+    }
     let name = unsafe { ffi::php_xsl_shim_xpath_string(name_obj) };
     if name.is_null() {
         vm.type_error("Handler name must be a string");
@@ -273,6 +311,10 @@ fn call_custom(vm: &mut Vm, t: &Transform, ctxt: *mut c_void, nargs: c_int, to_s
         .to_bytes()
         .to_vec();
     let params = fetch_args(vm, t, ctxt, nargs, to_string);
+    if vm.exception.is_some() {
+        push_str(ctxt, b"");
+        return;
+    }
     let name = unsafe { ffi::php_xsl_shim_context_function(ctxt) };
     let name = if name.is_null() {
         Vec::new()
@@ -319,12 +361,6 @@ fn call_custom(vm: &mut Vm, t: &Transform, ctxt: *mut c_void, nargs: c_int, to_s
 
 /// `php_dom_xpath_callback_dispatch` against the `http://php.net/xsl` table.
 fn dispatch(vm: &mut Vm, t: &Transform, ctxt: *mut c_void, name: &[u8], params: Vec<Zval>) {
-    // the C keeps object/array arguments alive until the transform ends
-    for p in &params {
-        if matches!(p.deref(), Zval::Obj(_) | Zval::Arr(_)) {
-            t.keep.borrow_mut().push(p.clone());
-        }
-    }
     let (mode, cb) = {
         let cbs = t.callbacks.borrow();
         match &cbs.php_ns {
@@ -384,7 +420,15 @@ fn finish(vm: &mut Vm, t: &Transform, ctxt: *mut c_void, ret: Option<Zval>) {
         return;
     };
     match ret.deref() {
-        Zval::Obj(o) if dom::is_dom_node(&o) => {
+        Zval::Obj(o)
+            if dom::is_dom_node(&o)
+                && (t.xpath_vm.is_null()
+                    || o.ce().is_subclass_of_name(if t.doc.modern.get() {
+                        b"dom\\node"
+                    } else {
+                        b"domnode"
+                    })) =>
+        {
             let node = dom::node_of(&o).unwrap_or(std::ptr::null_mut());
             // the wrapper keeps its document alive until the transform ends
             t.keep.borrow_mut().push(ret.clone());
@@ -397,6 +441,7 @@ fn finish(vm: &mut Vm, t: &Transform, ctxt: *mut c_void, ret: Option<Zval>) {
             vm.type_error(
                 "Only objects that are instances of DOM nodes can be converted to an XPath expression",
             );
+            push_str(ctxt, b"");
         }
         other => {
             let other = other.clone();
@@ -468,7 +513,9 @@ fn fetch_args(
                     let node = unsafe { ffi::php_xsl_shim_xpath_nodeset_node(obj, i) };
                     a.push(node_object(vm, t, node));
                 }
-                Zval::Arr(Rc::new(a))
+                let value = Zval::Arr(Rc::new(a));
+                t.keep.borrow_mut().push(value.clone());
+                value
             }
             _ => {
                 let s = unsafe { domffi::xmlXPathCastToString(obj) };
@@ -496,6 +543,9 @@ fn node_object(vm: &mut Vm, t: &Transform, node: *mut domffi::xmlNode) -> Zval {
     if node.is_null() {
         return Zval::Null;
     }
+    if !t.xpath_vm.is_null() {
+        return xpath_node(vm, t, node);
+    }
     if dom::node_type(node) == dom::XML_NAMESPACE_DECL {
         let parent = unsafe { ffi::php_xsl_shim_ns_private(node) };
         let fake =
@@ -507,4 +557,59 @@ fn node_object(vm: &mut Vm, t: &Transform, node: *mut domffi::xmlNode) -> Zval {
         node = unsafe { domffi::xmlDocCopyNode(node, t.doc.ptr(), 1) };
     }
     dom::node::create_object_in(vm, node, t.doc.clone())
+}
+
+pub fn wrap_xpath_result(vm: &mut Vm, node: *mut domffi::xmlNode) -> Zval {
+    let Some(t) = current() else {
+        return Zval::Null;
+    };
+    if t.doc.modern.get() && dom::node_type(node) == dom::XML_NAMESPACE_DECL {
+        dom::node::throw_dom_err_msg(
+            vm,
+            dom::node::DomErr::NotSupported,
+            "The namespace axis is not well-defined in the living DOM specification. Use Dom\\Element::getInScopeNamespaces() or Dom\\Element::getDescendantNamespaces() instead.",
+            true,
+        );
+        return Zval::Null;
+    }
+    xpath_node(vm, &t, node)
+}
+
+fn xpath_node(vm: &mut Vm, t: &Transform, node: *mut domffi::xmlNode) -> Zval {
+    let namespace = dom::node_type(node) == dom::XML_NAMESPACE_DECL;
+    let owner = if namespace {
+        // XPath copies put the owning element in xmlNs::next, which
+        // occupies the same slot as xmlNode::_private.
+        unsafe { domffi::php_dom_shim_ns_next(node.cast()).cast() }
+    } else {
+        node
+    };
+    if owner.is_null() {
+        return Zval::Null;
+    }
+    let ptr = unsafe { domffi::php_dom_shim_node_doc(owner) };
+    let doc = if ptr == t.doc.ptr() {
+        t.doc.clone()
+    } else {
+        t.keep
+            .borrow()
+            .iter()
+            .find_map(|value| callback_document(value, ptr))
+            .unwrap_or_else(|| t.doc.clone())
+    };
+    if namespace {
+        dom::node::create_xpath_namespace(vm, node.cast(), owner, doc)
+    } else {
+        dom::node::create_object_in(vm, node, doc)
+    }
+}
+
+fn callback_document(value: &Zval, ptr: *mut domffi::xmlDoc) -> Option<Rc<DocRef>> {
+    match value {
+        Zval::Obj(object) => dom::docref_of(object).filter(|doc| doc.ptr() == ptr),
+        Zval::Arr(nodes) => nodes
+            .iter()
+            .find_map(|(_, node)| callback_document(node, ptr)),
+        _ => None,
+    }
 }

@@ -164,19 +164,32 @@ pub struct NodeData {
     pub doc: Rc<DocRef>,
     /// which `dom_prop_handlers` table the object answers from
     pub kind: NodeKind,
+    class_list: Option<Zval>,
+    pub(super) namespace_owner: Option<Zval>,
+}
+
+impl NodeData {
+    fn set_doc(&mut self, doc: Rc<DocRef>) {
+        if let Some(Zval::Obj(list)) = &self.class_list {
+            nodelist::list_data(list, |data| data.doc = doc.clone());
+        }
+        self.doc = doc;
+    }
 }
 
 impl Drop for NodeData {
     fn drop(&mut self) {
         let n = self.node.get();
+        if !n.is_null() && node_type(n) == XML_NAMESPACE_DECL {
+            forget_object(n);
+            unsafe { ffi::php_dom_shim_free_fake_ns_decl(n) };
+            return;
+        }
         // A document owns its tree (`DocRef::drop`), and a document node's
         // `doc` is itself, so both shapes must be left alone here. Only a
         // document-less copy (XMLReader::expand() without a base node) is
         // owned by its wrapper.
-        if n.is_null()
-            || unsafe { ffi::php_dom_shim_node_type(n) } == XML_NAMESPACE_DECL
-            || !unsafe { ffi::php_dom_shim_node_doc(n) }.is_null()
-        {
+        if n.is_null() || !unsafe { ffi::php_dom_shim_node_doc(n) }.is_null() {
             return;
         }
         unsafe {
@@ -357,6 +370,34 @@ pub fn forget_object(node: *mut ffi::xmlNode) {
     OBJECT_CACHE.with(|c| c.borrow_mut().remove(&(node as usize)));
 }
 
+fn invalidate_node_wrapper(node: *mut ffi::xmlNode) {
+    if let Some(o) = cached_object(node) {
+        o.native(|d: &mut NodeData| {
+            d.node.set(std::ptr::null_mut());
+            if let Some(Zval::Obj(list)) = &d.class_list {
+                nodelist::list_data(list, |data| data.base.set(std::ptr::null_mut()));
+            }
+        });
+        forget_object(node);
+    }
+}
+
+/// Keep the PHP-visible children alive before libxml replaces or frees an
+/// attribute value. Entity reference children belong to the shared DTD.
+unsafe extern "C" fn preserve_attribute_children(attr: ffi::xmlAttrPtr) {
+    if attr.is_null() || node_type(attr.cast()) != XML_ATTRIBUTE_NODE {
+        return;
+    }
+    let mut child = node_children(attr.cast());
+    while !child.is_null() {
+        let next = node_next(child);
+        if cached_object(child).is_some() {
+            unsafe { ffi::xmlUnlinkNode(child) };
+        }
+        child = next;
+    }
+}
+
 /// `xmlDeregisterNodeDefault`: the node is about to be freed, so nothing may
 /// answer for its address afterwards. libxml2 clears `_private` itself, but
 /// the map entry must go now — before the allocator hands the block out again.
@@ -517,7 +558,7 @@ pub fn adopt_docref(node: *mut ffi::xmlNode, doc: &Rc<DocRef>) {
         // only a wrapper that had no document adopts one
         && docref_of(&o).is_some_and(|cur| cur.ptr().is_null())
     {
-        o.native(|d: &mut NodeData| d.doc = doc.clone());
+        o.native(|d: &mut NodeData| d.set_doc(doc.clone()));
     }
     let mut c = node_children(node);
     while !c.is_null() {
@@ -624,37 +665,44 @@ pub fn write_dom_property(vm: &mut Vm, o: &ZObj, h: node::Handler, v: &Zval) {
     };
     use node::Handler::*;
     match h {
-        NodeValue => {
+        NodeValue | Value => {
             let bytes = zstr_bytes(vm, v);
             match node_type(nodep) {
-                XML_ATTRIBUTE_NODE
-                | XML_TEXT_NODE
-                | XML_CDATA_SECTION_NODE
-                | XML_COMMENT_NODE
-                | XML_PI_NODE => {
-                    let c = cstr(&bytes);
-                    unsafe { ffi::xmlNodeSetContent(nodep, c.as_ptr()) };
+                XML_ATTRIBUTE_NODE if follows_spec(o) => replace_node_children(nodep, &bytes),
+                XML_ATTRIBUTE_NODE | XML_ELEMENT_NODE => {
+                    clear_node_children(nodep);
+                    set_node_content_len(nodep, &bytes);
                 }
-                XML_ELEMENT_NODE if !follows_spec(o) => {
+                XML_TEXT_NODE | XML_CDATA_SECTION_NODE | XML_COMMENT_NODE | XML_PI_NODE => {
+                    set_node_content_len(nodep, &bytes);
+                }
+                _ => {}
+            }
+            if let Some(doc) = docref_of(o) {
+                doc.bump();
+            }
+        }
+        Data => {
+            set_node_content_len(nodep, &zstr_bytes(vm, v));
+            if let Some(doc) = docref_of(o) {
+                doc.bump();
+            }
+        }
+        TextContent => {
+            let bytes = zstr_bytes(vm, v);
+            match node_type(nodep) {
+                XML_DOCUMENT_FRAG_NODE | XML_ELEMENT_NODE | XML_ATTRIBUTE_NODE => {
+                    replace_node_children(nodep, &bytes);
+                }
+                XML_TEXT_NODE | XML_CDATA_SECTION_NODE | XML_COMMENT_NODE | XML_PI_NODE => {
                     let c = cstr(&bytes);
                     unsafe { ffi::xmlNodeSetContent(nodep, c.as_ptr()) };
                 }
                 _ => {}
             }
-        }
-        Data => {
-            let bytes = zstr_bytes(vm, v);
-            let c = cstr(&bytes);
-            unsafe { ffi::xmlNodeSetContent(nodep, c.as_ptr()) };
-        }
-        Value => {
-            let bytes = zstr_bytes(vm, v);
-            let c = cstr(&bytes);
-            unsafe { ffi::xmlNodeSetContent(nodep, c.as_ptr()) };
-        }
-        TextContent => {
-            let bytes = zstr_bytes(vm, v);
-            set_text_content(nodep, &bytes);
+            if let Some(doc) = docref_of(o) {
+                doc.bump();
+            }
         }
         Prefix => {
             // a prefix needs a namespace in scope; assigning one re-points the
@@ -862,16 +910,88 @@ pub fn write_dom_property(vm: &mut Vm, o: &ZObj, h: node::Handler, v: &Zval) {
             };
             let an = cstr(&attr);
             let av = cstr(&bytes);
-            unsafe { ffi::xmlSetProp(nodep, an.as_ptr(), av.as_ptr()) };
+            unsafe {
+                preserve_attribute_children(ffi::xmlHasNsProp(
+                    nodep,
+                    an.as_ptr(),
+                    std::ptr::null(),
+                ));
+                ffi::xmlSetNsProp(nodep, std::ptr::null_mut(), an.as_ptr(), av.as_ptr());
+            }
+            if let Some(doc) = docref_of(o) {
+                doc.bump();
+            }
         }
         _ => {}
     }
 }
 
-fn set_text_content(nodep: *mut ffi::xmlNode, bytes: &[u8]) {
-    // `xmlNodeSetContent` replaces the children with escaped text
-    let c = cstr(bytes);
-    unsafe { ffi::xmlNodeSetContent(nodep, c.as_ptr()) };
+/// Detach wrapped descendants before libxml frees the remaining child list.
+fn clear_node_children(node: *mut ffi::xmlNode) {
+    let mut pending = Vec::new();
+    let mut child = node_children(node);
+    loop {
+        if child.is_null() {
+            let Some(next) = pending.pop() else { break };
+            child = next;
+            continue;
+        }
+        let next = node_next(child);
+        let kind = node_type(child);
+        if cached_object(child).is_some() {
+            unsafe { ffi::xmlUnlinkNode(child) };
+            if kind == XML_ELEMENT_NODE && unsafe { ffi::php_dom_shim_node_doc(child) }.is_null() {
+                unsafe { ffi::php_dom_shim_reconcile_docless(child) };
+            }
+        } else {
+            if matches!(
+                kind,
+                XML_ELEMENT_NODE | XML_ATTRIBUTE_NODE | XML_DOCUMENT_FRAG_NODE
+            ) {
+                let descendant = node_children(child);
+                let attributes = if kind == XML_ELEMENT_NODE {
+                    unsafe { ffi::php_dom_shim_retain_node_namespaces(child) };
+                    unsafe { ffi::php_dom_shim_node_properties(child) }
+                } else {
+                    std::ptr::null_mut()
+                };
+                if !descendant.is_null() || !attributes.is_null() {
+                    if !next.is_null() {
+                        pending.push(next);
+                    }
+                    if !attributes.is_null() {
+                        pending.push(attributes);
+                    }
+                    child = descendant;
+                    continue;
+                }
+            }
+        }
+        child = next;
+    }
+    unsafe { ffi::php_dom_shim_clear_node_children(node) };
+}
+
+fn set_node_content_len(node: *mut ffi::xmlNode, bytes: &[u8]) {
+    if let Ok(len) = i32::try_from(bytes.len()) {
+        let mut content = bytes.to_vec();
+        content.push(0);
+        unsafe { ffi::xmlNodeSetContentLen(node, content.as_ptr(), len) };
+    }
+}
+
+fn replace_node_children(node: *mut ffi::xmlNode, bytes: &[u8]) {
+    let Ok(len) = i32::try_from(bytes.len()) else {
+        return;
+    };
+    let mut content = bytes.to_vec();
+    content.push(0);
+    let doc = unsafe { ffi::php_dom_shim_node_doc(node) };
+    let text = unsafe { ffi::xmlNewDocTextLen(doc, content.as_ptr(), len) };
+    if !text.is_null() {
+        clear_node_children(node);
+        unsafe { ffi::xmlAddChild(node, text) };
+    }
 }
 
 /// The `Rc<DocRef>` behind a `DOMXPath` object's document.
@@ -955,12 +1075,13 @@ fn import_simplexml_common(vm: &mut crate::vm::Vm, a: &mut [Zval], modern: bool)
     node::create_object_in(vm, node, doc)
 }
 
-// Owns native handles/scalars only; no collectable PHP references.
-crate::native_leaf!(
-    NodeData,
-    NodeData {
-        node: _,
-        doc: _,
-        kind: _
+impl crate::object::NativeData for NodeData {
+    fn trace(&self, visit: &mut dyn FnMut(&Zval)) {
+        if let Some(list) = &self.class_list {
+            visit(list);
+        }
+        if let Some(owner) = &self.namespace_owner {
+            visit(owner);
+        }
     }
-);
+}

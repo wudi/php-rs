@@ -388,14 +388,35 @@ fn encode_array(
             )
         }
         Zval::Obj(o) => {
-            if is_protected(vm, o.as_ptr() as usize) {
+            let object_id = o.as_ptr() as usize;
+            let separate_properties = super::datetime::interval_rebuilds_properties(o)
+                && !super::classes::hooked_props(o);
+            if !separate_properties && is_protected(vm, object_id) {
                 enc.error_code = ERROR_RECURSION;
                 buf.extend_from_slice(b"null");
                 return false;
             }
+            // An interval cycle can keep producing new tables even when the
+            // configured native stack check is off. Bound that walk as well.
+            if separate_properties && vm.stack_limit == 0 && enc.depth >= 512 {
+                enc.error_code = ERROR_DEPTH;
+                if options & PARTIAL_OUTPUT_ON_ERROR != 0 {
+                    buf.extend_from_slice(b"null");
+                }
+                return false;
+            }
             encode_as_object = true;
             match object_entries(vm, o) {
-                Some(e) => (e, o.as_ptr() as usize),
+                Some(e) => {
+                    // Zend's interval handler separates its property table
+                    // whenever an outer JSON frame still holds that table.
+                    let id = if separate_properties {
+                        e.as_ptr() as usize
+                    } else {
+                        object_id
+                    };
+                    (e, id)
+                }
                 None => return false,
             }
         }

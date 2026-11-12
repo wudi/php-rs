@@ -928,6 +928,10 @@ fn is_interval(o: &ZObj) -> bool {
     o.ce().is_subclass_of_name(b"dateinterval")
 }
 
+pub(super) fn interval_rebuilds_properties(o: &ZObj) -> bool {
+    is_interval(o) && o.native(|d: &mut IntervalData| d.diff.is_some()) == Some(true)
+}
+
 fn is_period(o: &ZObj) -> bool {
     o.ce().is_subclass_of_name(b"dateperiod")
 }

@@ -121,10 +121,13 @@ pub fn m_is_equal_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 pub fn m_normalize(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    let Some((_o, n)) = this_node_unset_err(vm) else {
+    let Some((o, n)) = this_node_unset_err(vm) else {
         return Zval::Null;
     };
-    normalize_node(n);
+    normalize_node(vm, n, follows_spec(&o));
+    if let Some(doc) = docref_of(&o) {
+        doc.bump();
+    }
     Zval::Null
 }
 
@@ -328,11 +331,22 @@ pub fn m_is_default_namespace(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 pub fn m_sleep(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    vm.throw_error("Error", "Serialization of 'DOMNode' is not allowed");
+    if let Some(o) = this_obj(vm) {
+        vm.throw_error("Exception", format!(
+            "Serialization of '{}' is not allowed, unless serialization methods are implemented in a subclass",
+            o.class_name().c_str()
+        ));
+    }
     Zval::Null
 }
 
-pub fn m_wakeup(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+pub fn m_wakeup(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+    if let Some(o) = this_obj(vm) {
+        vm.throw_error("Exception", format!(
+            "Unserialization of '{}' is not allowed, unless unserialization methods are implemented in a subclass",
+            o.class_name().c_str()
+        ));
+    }
     Zval::Null
 }
 
@@ -657,7 +671,16 @@ fn pre_insert(
             adopt_docref(node, &d);
         }
     }
-    unsafe { ffi::php_dom_shim_pre_insert(parent, node, ref_) };
+    splice_node(o, parent, node, ref_);
+}
+
+fn splice_node(
+    owner: &ZObj,
+    parent: *mut ffi::xmlNode,
+    node: *mut ffi::xmlNode,
+    before: *mut ffi::xmlNode,
+) {
+    unsafe { ffi::php_dom_shim_pre_insert(parent, node, before, i32::from(follows_spec(owner))) };
 }
 
 pub fn m_append_child(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -801,7 +824,7 @@ pub fn m_replace_child(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if nt == XML_DOCUMENT_FRAG_NODE {
         let next = node_next(old);
         unsafe { ffi::xmlUnlinkNode(old) };
-        unsafe { ffi::php_dom_shim_pre_insert(n, new, next) };
+        splice_node(&o, n, new, next);
     } else if old != new {
         unsafe { ffi::xmlReplaceNode(old, new) };
         if !dp.is_null() {
@@ -891,89 +914,198 @@ fn attrs_equal(a: *mut ffi::xmlNode, b: *mut ffi::xmlNode) -> bool {
     true
 }
 
-fn normalize_node(base: *mut ffi::xmlNode) {
+fn unlink_normalized_text(node: *mut ffi::xmlNode) {
+    let has_wrapper = cached_object(node).is_some();
+    unsafe {
+        ffi::xmlUnlinkNode(node);
+        if !has_wrapper {
+            ffi::xmlFreeNode(node);
+        }
+    }
+}
+
+fn normalize_node(vm: &mut Vm, base: *mut ffi::xmlNode, modern: bool) {
+    if vm.stack_overflowed() {
+        vm.plain_error("Maximum call stack size reached. Infinite recursion?");
+        return;
+    }
     let mut cur = node_children(base);
-    while !cur.is_null() {
-        let next = node_next(cur);
-        if node_type(cur) == XML_TEXT_NODE {
-            if node_content_bytes(cur).is_empty() {
-                unsafe { ffi::xmlUnlinkNode(cur) };
-            } else {
-                let mut nb = node_next(cur);
-                while !nb.is_null() && node_type(nb) == XML_TEXT_NODE {
-                    let after = node_next(nb);
-                    unsafe { ffi::xmlTextMerge(cur, nb) };
-                    nb = after;
+    while !cur.is_null() && vm.exception.is_none() {
+        match node_type(cur) {
+            XML_TEXT_NODE => {
+                if !modern || !node_content_bytes(cur).is_empty() {
+                    let mut adjacent = node_next(cur);
+                    while !adjacent.is_null() && node_type(adjacent) == XML_TEXT_NODE {
+                        let next = node_next(adjacent);
+                        let content = unsafe { ffi::php_dom_shim_node_content(adjacent) };
+                        if !content.is_null() {
+                            unsafe { ffi::xmlNodeAddContent(cur, content) };
+                        }
+                        unlink_normalized_text(adjacent);
+                        adjacent = next;
+                    }
+                }
+                let next = node_next(cur);
+                if node_content_bytes(cur).is_empty() {
+                    unlink_normalized_text(cur);
+                }
+                cur = next;
+                continue;
+            }
+            XML_ELEMENT_NODE => {
+                normalize_node(vm, cur, modern);
+                if !modern {
+                    let mut attr = unsafe { ffi::php_dom_shim_node_properties(cur) };
+                    while !attr.is_null() && vm.exception.is_none() {
+                        normalize_node(vm, attr, false);
+                        attr = node_next(attr);
+                    }
                 }
             }
-        } else if !node_children(cur).is_null() {
-            normalize_node(cur);
+            _ => {}
         }
-        cur = next;
+        cur = node_next(cur);
     }
 }
 
 // ---- C14N ------------------------------------------------------------------------------------
 
-fn c14n_prefixes(vm: &mut Vm, a: &[Zval], idx: usize) -> Option<Vec<Vec<u8>>> {
-    match arg(a, idx) {
-        Zval::Arr(arr) => {
-            let mut p = Vec::new();
-            for (_k, v) in arr.iter() {
-                p.push(zstr_bytes(vm, v));
-            }
-            Some(p)
+fn c14n_query(
+    vm: &mut Vm,
+    doc: *mut ffi::xmlDoc,
+    node: *mut ffi::xmlNode,
+    options: &crate::array::ZArray,
+    argno: usize,
+) -> Option<ffi::xmlXPathObjectPtr> {
+    let query = match options.get_str(b"query").map(Zval::deref) {
+        Some(Zval::Str(query)) => cstr(query.as_bytes()),
+        Some(value) => {
+            vm.arg_type_error(
+                argno,
+                &format!(
+                    "\"query\" option must be a string, {} given",
+                    value.value_name()
+                ),
+            );
+            return None;
         }
-        _ => None,
+        None => {
+            vm.arg_value_error(argno, "must have a \"query\" key");
+            return None;
+        }
+    };
+    let ctx = unsafe { ffi::xmlXPathNewContext(doc) };
+    if ctx.is_null() {
+        return None;
     }
+    unsafe { (*ctx).node = node };
+    if let Some(Zval::Arr(namespaces)) = options.get_str(b"namespaces").map(Zval::deref) {
+        for (key, value) in namespaces.iter() {
+            if let (crate::array::Key::Str(prefix), Zval::Str(uri)) = (key, value.deref()) {
+                let prefix = cstr(prefix.as_bytes());
+                let uri = cstr(uri.as_bytes());
+                unsafe { ffi::xmlXPathRegisterNs(ctx, prefix.as_ptr(), uri.as_ptr()) };
+            }
+        }
+    }
+    let result = unsafe { ffi::xmlXPathEvalExpression(query.as_ptr(), ctx) };
+    unsafe { ffi::xmlXPathFreeContext(ctx) };
+    if result.is_null() || unsafe { (*result).type_ } != ffi::XPATH_NODESET {
+        unsafe { ffi::xmlXPathFreeObject(result) };
+        vm.plain_error("XPath query did not return a nodeset");
+        return None;
+    }
+    Some(result)
 }
 
-fn c14n_root(n: *mut ffi::xmlNode) -> *mut ffi::xmlNode {
-    if node_type(n) == XML_DOCUMENT_NODE || node_type(n) == XML_HTML_DOCUMENT_NODE {
-        return n;
+fn canonicalize(vm: &mut Vm, a: &mut [Zval], file: bool) -> Zval {
+    let offset = usize::from(file);
+    let filename = file.then(|| arg_bytes(vm, a, 0));
+    if filename.as_ref().is_some_and(|name| name.contains(&0)) {
+        vm.arg_value_error(1, "must not contain any null bytes");
+        return Zval::Null;
     }
-    let mut r = n;
-    while !node_parent(r).is_null() {
-        r = node_parent(r);
+    let Some((o, node)) = this_node_unset_err(vm) else {
+        return Zval::Bool(false);
+    };
+    let doc = unsafe { ffi::php_dom_shim_node_doc(node) };
+    let is_document = |n| matches!(node_type(n), XML_DOCUMENT_NODE | XML_HTML_DOCUMENT_NODE);
+    if follows_spec(&o) {
+        let mut root = node;
+        while !node_parent(root).is_null() {
+            root = node_parent(root);
+        }
+        if !is_document(root) {
+            throw_dom_err_msg(
+                vm,
+                DomErr::HierarchyRequest,
+                "Canonicalization can only happen on nodes attached to a document.",
+                true,
+            );
+            return Zval::Null;
+        }
+    } else if doc.is_null() {
+        vm.plain_error("Node must be associated with a document");
+        return Zval::Null;
     }
-    r
+    let exclusive = crate::vm::ops::truthy(&arg(a, offset));
+    let comments = crate::vm::ops::truthy(&arg(a, offset + 1));
+    let query = arg(a, offset + 2);
+    let xpath = if let Zval::Arr(options) = query {
+        let Some(result) = c14n_query(vm, doc, node, &options, offset + 3) else {
+            return Zval::Bool(false);
+        };
+        result
+    } else {
+        std::ptr::null_mut()
+    };
+    let mut prefixes = Vec::new();
+    if let Zval::Arr(values) = arg(a, offset + 3) {
+        if exclusive {
+            prefixes.extend(values.iter().filter_map(|(_, value)| {
+                let Zval::Str(value) = value.deref() else {
+                    return None;
+                };
+                Some(cstr(value.as_bytes()))
+            }));
+        } else {
+            let name = vm.current_function_name();
+            vm.docref_message(
+                crate::vm::E::NOTICE,
+                &name,
+                b"Inclusive namespace prefixes only allowed in exclusive mode.",
+            );
+        }
+    }
+    let nodes = if xpath.is_null() {
+        std::ptr::null_mut()
+    } else {
+        unsafe { (*xpath).nodesetval }
+    };
+    let subtree = if xpath.is_null() && !is_document(node) {
+        node
+    } else {
+        std::ptr::null_mut()
+    };
+    let result = if vm.exception.is_none() {
+        super::serialize::c14n(doc, subtree, nodes, exclusive, comments, &prefixes)
+    } else {
+        None
+    };
+    unsafe { ffi::xmlXPathFreeObject(xpath) };
+    match (result, filename) {
+        (Some(bytes), Some(filename)) => write_file(vm, &filename, &bytes),
+        (Some(bytes), None) => bstr(&bytes),
+        (None, _) => Zval::Bool(false),
+    }
 }
 
 pub fn m_c14n(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let Some((o, n)) = this_node_unset_err(vm) else {
-        return Zval::Bool(false);
-    };
-    let exclusive = crate::vm::ops::truthy(&arg(a, 0));
-    let with_comments = crate::vm::ops::truthy(&arg(a, 1));
-    let prefixes = c14n_prefixes(vm, a, 3);
-    let docp = doc_of(&o);
-    let root = c14n_root(n);
-    match super::serialize::c14n(docp, n, root, exclusive, with_comments, prefixes.as_deref()) {
-        Some(b) => Zval::Str(ZStr::from_slice(&b)),
-        None => Zval::Bool(false),
-    }
+    canonicalize(vm, a, false)
 }
 
 pub fn m_c14n_file(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let Some((o, n)) = this_node_unset_err(vm) else {
-        return Zval::Bool(false);
-    };
-    let uri = arg_bytes(vm, a, 0);
-    let exclusive = crate::vm::ops::truthy(&arg(a, 1));
-    let with_comments = crate::vm::ops::truthy(&arg(a, 2));
-    let prefixes = c14n_prefixes(vm, a, 4);
-    let docp = doc_of(&o);
-    let root = c14n_root(n);
-    let Some(bytes) =
-        super::serialize::c14n(docp, n, root, exclusive, with_comments, prefixes.as_deref())
-    else {
-        return Zval::Bool(false);
-    };
-    let path = String::from_utf8_lossy(&uri).into_owned();
-    match std::fs::write(&path, &bytes) {
-        Ok(()) => Zval::Long(bytes.len() as i64),
-        Err(_) => Zval::Bool(false),
-    }
+    canonicalize(vm, a, true)
 }
 
 // ---- DOMDocument -----------------------------------------------------------------------------
@@ -1126,7 +1258,7 @@ pub fn doc_save_xml(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let props = docref_of(&o)
         .map(|d| d.props.borrow().clone())
         .unwrap_or_default();
-    match super::serialize::save_xml(docp, &props, node, options) {
+    match super::serialize::save_xml(vm, docp, &props, node, options, follows_spec(&o)) {
         Some(b) => Zval::Str(ZStr::from_slice(&b)),
         None => {
             if vm.exception.is_none() {
@@ -1185,7 +1317,8 @@ pub fn doc_save(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let props = docref_of(&o)
         .map(|d| d.props.borrow().clone())
         .unwrap_or_default();
-    let Some(bytes) = super::serialize::save_xml(docp, &props, None, options) else {
+    let Some(bytes) = super::serialize::save_xml(vm, docp, &props, None, options, follows_spec(&o))
+    else {
         return Zval::Bool(false);
     };
     write_file(vm, &filename, &bytes)
@@ -1572,7 +1705,7 @@ pub fn doc_adopt_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             return Zval::Bool(false);
         }
     }
-    src.native(|nd: &mut NodeData| nd.doc = d);
+    src.native(|nd: &mut NodeData| nd.set_doc(d));
     Zval::Obj(src)
 }
 
@@ -1648,21 +1781,72 @@ pub fn doc_validate(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 }
 
 pub fn doc_xinclude(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let Some((_o, docp)) = this_doc(vm) else {
+    let Some((o, docp)) = this_doc(vm) else {
         return Zval::Bool(false);
     };
-    let options = arg_long(a, 0) as c_int;
+    let modern = follows_spec(&o);
+    let Ok(options) = c_int::try_from(arg_long(a, 0)) else {
+        if modern {
+            vm.arg_value_error(1, "is too large");
+        } else {
+            vm.docref_warning("DOMDocument::xinclude", b"Invalid flags");
+        }
+        return Zval::Bool(false);
+    };
+    strip_xinclude_wrappers(docp.cast());
     let flags = options | ffi::XML_PARSE_NOXINCNODE;
     let r = unsafe { ffi::xmlXIncludeProcessFlags(docp, flags) };
-    Zval::Long(r as i64)
+    if let Some(doc) = docref_of(&o) {
+        doc.bump();
+    }
+    if modern && r < 0 {
+        throw_dom_err(vm, DomErr::InvalidModification, true);
+        Zval::Null
+    } else if !modern && r == 0 {
+        Zval::Bool(false)
+    } else {
+        Zval::Long(r as i64)
+    }
+}
+
+/// libxml clones the replacement content and frees the original include.
+fn strip_xinclude_wrappers(doc: *mut ffi::xmlNode) {
+    let mut node = node_children(doc);
+    while !node.is_null() {
+        if node_type(node) == XML_ELEMENT_NODE
+            && node_name_bytes(node) == b"include"
+            && matches!(
+                node_ns_href(node).as_deref(),
+                Some(b"http://www.w3.org/2001/XInclude" | b"http://www.w3.org/2003/XInclude")
+            )
+        {
+            let mut current = node;
+            loop {
+                invalidate_node_wrapper(current);
+                if node_type(current) == XML_ELEMENT_NODE {
+                    let mut attr = unsafe { ffi::php_dom_shim_node_properties(current) };
+                    while !attr.is_null() {
+                        invalidate_node_wrapper(attr);
+                        let mut child = node_children(attr);
+                        while !child.is_null() {
+                            invalidate_node_wrapper(child);
+                            child = node_next(child);
+                        }
+                        attr = node_next(attr);
+                    }
+                }
+                current = unsafe { ffi::php_dom_shim_next_in_tree_order(current, node) };
+                if current.is_null() {
+                    break;
+                }
+            }
+        }
+        node = unsafe { ffi::php_dom_shim_next_in_tree_order(node, doc) };
+    }
 }
 
 pub fn doc_normalize_document(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    let Some((_o, n)) = this_node_unset_err(vm) else {
-        return Zval::Null;
-    };
-    normalize_node(n);
-    Zval::Null
+    m_normalize(vm, _a)
 }
 
 /// `DOMDocument::schemaValidate(string $filename, int $flags = 0)` /
@@ -1868,14 +2052,14 @@ fn convert_nodes(
                     unsafe { ffi::php_dom_shim_free_temp_fragment(frag) };
                     return (std::ptr::null_mut(), false);
                 }
-                unsafe { ffi::php_dom_shim_pre_insert(frag, n, std::ptr::null_mut()) };
+                splice_node(o, frag, n, std::ptr::null_mut());
             }
             other => {
                 let s = zstr_bytes(vm, &other);
                 let c = cstr(&s);
                 let t = unsafe { ffi::xmlNewDocText(docnode, c.as_ptr()) };
                 if !t.is_null() {
-                    unsafe { ffi::php_dom_shim_pre_insert(frag, t, std::ptr::null_mut()) };
+                    splice_node(o, frag, t, std::ptr::null_mut());
                 }
             }
         }
@@ -1912,16 +2096,16 @@ pub fn parent_node_op(vm: &mut Vm, a: &mut [Zval], op: ParentOp) -> Zval {
                 unsafe { ffi::xmlUnlinkNode(c) };
                 c = next;
             }
-            unsafe { ffi::php_dom_shim_pre_insert(parent, single, std::ptr::null_mut()) };
+            splice_node(&o, parent, single, std::ptr::null_mut());
         }
         ParentOp::Prepend if node_children(parent).is_null() => {
-            unsafe { ffi::php_dom_shim_pre_insert(parent, single, std::ptr::null_mut()) };
+            splice_node(&o, parent, single, std::ptr::null_mut());
         }
         ParentOp::Prepend => {
-            unsafe { ffi::php_dom_shim_pre_insert(parent, single, node_children(parent)) };
+            splice_node(&o, parent, single, node_children(parent));
         }
         ParentOp::Append => {
-            unsafe { ffi::php_dom_shim_pre_insert(parent, single, std::ptr::null_mut()) };
+            splice_node(&o, parent, single, std::ptr::null_mut());
         }
     }
     if temp {
@@ -2006,7 +2190,7 @@ fn child_node_insert(vm: &mut Vm, a: &mut [Zval], before: bool) -> Zval {
         }
         return Zval::Null;
     }
-    unsafe { ffi::php_dom_shim_pre_insert(parent, frag, insertion_point) };
+    splice_node(&o, parent, frag, insertion_point);
     if temp {
         unsafe { ffi::php_dom_shim_free_temp_fragment(frag) };
     }
@@ -2043,7 +2227,7 @@ pub fn child_node_replace_with(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Null;
     }
     unsafe { ffi::xmlUnlinkNode(n) };
-    unsafe { ffi::php_dom_shim_pre_insert(parent, frag, viable_next) };
+    splice_node(&o, parent, frag, viable_next);
     if temp {
         unsafe { ffi::php_dom_shim_free_temp_fragment(frag) };
     }
@@ -2100,21 +2284,20 @@ fn install_standalone_node(_vm: &mut Vm, o: &ZObj, node: *mut ffi::xmlNode) {
 /// the element's namespace declaration, which libxml2 does not expose as an
 /// attribute. Returns the `xmlNsPtr` when the name is a declaration.
 pub(crate) fn ns_decl_for(elem: *mut ffi::xmlNode, name: &[u8]) -> *mut ffi::xmlNs {
-    let mut ns = unsafe { ffi::php_dom_shim_node_ns_def(elem) };
-    if name == b"xmlns" {
-        while !ns.is_null() {
-            if ns_prefix(ns).is_none() {
-                return ns;
-            }
-            ns = unsafe { ffi::php_dom_shim_ns_next(ns) };
-        }
-        return std::ptr::null_mut();
-    }
-    let Some(rest) = name.strip_prefix(b"xmlns:") else {
+    let prefix = if name == b"xmlns" {
+        None
+    } else if let Some(prefix) = name.strip_prefix(b"xmlns:") {
+        Some(prefix)
+    } else {
         return std::ptr::null_mut();
     };
+    ns_decl_by_prefix(elem, prefix)
+}
+
+fn ns_decl_by_prefix(elem: *mut ffi::xmlNode, prefix: Option<&[u8]>) -> *mut ffi::xmlNs {
+    let mut ns = unsafe { ffi::php_dom_shim_node_ns_def(elem) };
     while !ns.is_null() {
-        if ns_prefix(ns).as_deref() == Some(rest) {
+        if ns_prefix(ns).as_deref() == prefix {
             return ns;
         }
         ns = unsafe { ffi::php_dom_shim_ns_next(ns) };
@@ -2128,16 +2311,7 @@ pub fn element_get_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     };
     let name = arg_bytes(vm, a, 0);
     if follows_spec(&o) {
-        // `php_dom_get_attribute_node`: match the qualified name as the spec
-        // defines it (the local name plus the declared prefix), lowercased
-        // first on an HTML element
-        let attr = unsafe {
-            ffi::php_dom_shim_get_attribute_node(
-                n,
-                cstr(&name).as_ptr(),
-                matches!(ffi::php_dom_shim_ns_is_html(n), 1) as c_int,
-            )
-        };
+        let attr = find_modern_attribute(n, &name);
         if attr.is_null() {
             return Zval::Null;
         }
@@ -2167,6 +2341,77 @@ pub fn element_get_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
+fn find_modern_attribute(element: ffi::xmlNodePtr, name: &[u8]) -> ffi::xmlAttrPtr {
+    let name = name.split(|&byte| byte == 0).next().unwrap_or_default();
+    let html = unsafe {
+        ffi::php_dom_shim_ns_is_html(element) != 0
+            && ffi::php_dom_shim_doc_is_html(ffi::php_dom_shim_node_doc(element)) != 0
+    };
+    let name = if html {
+        std::borrow::Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(name)
+    };
+    let mut attr = unsafe { ffi::php_dom_shim_node_properties(element) }.cast::<ffi::xmlAttr>();
+    while !attr.is_null() {
+        let node = attr.cast::<ffi::xmlNode>();
+        let local = unsafe { CStr::from_ptr(ffi::php_dom_shim_node_name(node).cast()) };
+        let ns = node_ns(node);
+        let prefix = unsafe { ffi::php_dom_shim_ns_prefix(ns) };
+        let candidate = if prefix.is_null() {
+            Some(name.as_ref())
+        } else {
+            let prefix = unsafe { CStr::from_ptr(prefix.cast()) }.to_bytes();
+            name.strip_prefix(prefix)
+                .and_then(|rest| rest.strip_prefix(b":"))
+        };
+        if candidate == Some(local.to_bytes()) {
+            return attr;
+        }
+        attr = unsafe { ffi::php_dom_shim_attr_next(attr) };
+    }
+    std::ptr::null_mut()
+}
+
+fn find_attribute(o: &ZObj, n: *mut ffi::xmlNode, name: &[u8]) -> ffi::xmlAttrPtr {
+    let cname = cstr(name);
+    if follows_spec(o) {
+        find_modern_attribute(n, name)
+    } else if let Some(split) = name.iter().position(|&byte| byte == b':')
+        && split != 0
+        && split + 1 < name.len()
+    {
+        let prefix = cstr(&name[..split]);
+        let local = cstr(&name[split + 1..]);
+        let ns = unsafe { ffi::xmlSearchNs(doc_of(o), n, prefix.as_ptr()) };
+        if ns.is_null() {
+            unsafe { ffi::xmlHasNsProp(n, cname.as_ptr(), std::ptr::null()) }
+        } else {
+            let uri = unsafe { ffi::php_dom_shim_ns_href(ns) };
+            unsafe { ffi::xmlHasNsProp(n, local.as_ptr(), uri) }
+        }
+    } else {
+        unsafe { ffi::xmlHasNsProp(n, cname.as_ptr(), std::ptr::null()) }
+    }
+}
+
+fn remove_attribute_node(attr: ffi::xmlAttrPtr) -> bool {
+    if attr.is_null() || node_type(attr.cast()) != XML_ATTRIBUTE_NODE {
+        return false;
+    }
+    let live = cached_object(attr.cast()).is_some();
+    unsafe {
+        if !live {
+            preserve_attribute_children(attr);
+        }
+        ffi::xmlUnlinkNode(attr.cast());
+        if !live {
+            ffi::xmlFreeProp(attr);
+        }
+    }
+    true
+}
+
 pub fn element_set_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Some((o, n)) = this_element(vm) else {
         return Zval::Null;
@@ -2177,11 +2422,35 @@ pub fn element_set_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         throw_err(vm, &o, DomErr::InvalidCharacter);
         return Zval::Null;
     }
-    let cname = cstr(&name);
+    let modern = follows_spec(&o);
+    let existing = find_attribute(&o, n, &name);
     let cval = cstr(&value);
-    let attr = unsafe { ffi::xmlSetProp(n, cname.as_ptr(), cval.as_ptr()) };
+    let attr = unsafe {
+        preserve_attribute_children(existing);
+        if modern && !existing.is_null() {
+            ffi::xmlSetNsProp(
+                n,
+                ffi::php_dom_shim_attr_ns(existing),
+                ffi::php_dom_shim_attr_name(existing),
+                cval.as_ptr(),
+            )
+        } else if modern {
+            let mut name = name;
+            if ffi::php_dom_shim_ns_is_html(n) == 1
+                && ffi::php_dom_shim_is_html_doc(doc_of(&o)) != 0
+            {
+                name.make_ascii_lowercase();
+            }
+            ffi::xmlSetNsProp(n, std::ptr::null_mut(), cstr(&name).as_ptr(), cval.as_ptr())
+        } else {
+            ffi::xmlSetProp(n, cstr(&name).as_ptr(), cval.as_ptr())
+        }
+    };
     if let Some(d) = docref_of(&o) {
         d.bump();
+    }
+    if modern {
+        return Zval::Null;
     }
     // `DOM_RET_OBJ(attr, intern)`: setAttribute hands back the attribute node
     if attr.is_null() {
@@ -2195,12 +2464,15 @@ pub fn element_remove_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let name = arg_bytes(vm, a, 0);
-    let cname = cstr(&name);
-    unsafe { ffi::xmlUnsetProp(n, cname.as_ptr()) };
-    if let Some(d) = docref_of(&o) {
-        d.bump();
+    let removed = remove_attribute_node(find_attribute(&o, n, &name));
+    if removed && let Some(doc) = docref_of(&o) {
+        doc.bump();
     }
-    Zval::Null
+    if follows_spec(&o) {
+        Zval::Null
+    } else {
+        Zval::Bool(removed)
+    }
 }
 
 pub fn element_has_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -2209,15 +2481,7 @@ pub fn element_has_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     };
     let name = arg_bytes(vm, a, 0);
     if follows_spec(&o) {
-        // `dom_get_attribute_or_nsdecl`'s spec branch
-        let attr = unsafe {
-            ffi::php_dom_shim_get_attribute_node(
-                n,
-                cstr(&name).as_ptr(),
-                matches!(ffi::php_dom_shim_ns_is_html(n), 1) as c_int,
-            )
-        };
-        return Zval::Bool(!attr.is_null());
+        return Zval::Bool(!find_modern_attribute(n, &name).is_null());
     }
     if !ns_decl_for(n, &name).is_null() {
         return Zval::Bool(true);
@@ -2227,32 +2491,37 @@ pub fn element_has_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 pub fn element_get_attribute_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let Some((_o, n)) = this_element(vm) else {
+    let Some((o, n)) = this_element(vm) else {
         return Zval::Str(ZStr::empty());
     };
     let ns = arg_opt_bytes(vm, a, 0);
     let name = arg_bytes(vm, a, 1);
-    let cname = cstr(&name);
-    let href = cstr(ns.as_deref().unwrap_or(b""));
-    let p = unsafe {
-        ffi::xmlGetNsProp(
-            n,
-            cname.as_ptr(),
-            if ns.is_some() {
-                href.as_ptr()
-            } else {
-                std::ptr::null()
-            },
-        )
-    };
+    let modern = follows_spec(&o);
+    match attribute_ns_value(n, ns.as_deref(), &name, modern) {
+        Some(value) => bstr(&value),
+        None if modern => Zval::Null,
+        None => bstr(b""),
+    }
+}
+
+fn attribute_ns_value(
+    n: *mut ffi::xmlNode,
+    ns: Option<&[u8]>,
+    name: &[u8],
+    modern: bool,
+) -> Option<Vec<u8>> {
+    let cname = cstr(name);
+    let href = ns.filter(|uri| !modern || !uri.is_empty()).map(cstr);
+    let href_ptr = href.as_ref().map_or(std::ptr::null(), |uri| uri.as_ptr());
+    let p = unsafe { ffi::xmlGetNsProp(n, cname.as_ptr(), href_ptr) };
     let v = xmlbytes(p);
     if !p.is_null() {
         unsafe { ffi::php_dom_shim_xml_free(p as *mut _) };
     }
-    match v {
-        Some(b) => Zval::Str(ZStr::from_slice(&b)),
-        None => Zval::Str(ZStr::empty()),
+    if v.is_none() && !modern && ns == Some(b"http://www.w3.org/2000/xmlns/") {
+        return ns_href(unsafe { ffi::php_dom_shim_get_nsdecl(n, cname.as_ptr()) });
     }
+    v
 }
 
 pub fn element_set_attribute_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -2282,6 +2551,7 @@ pub fn element_set_attribute_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                     cprefix.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
                     lname.as_ptr(),
                     cval.as_ptr(),
+                    preserve_attribute_children,
                 )
             };
             if r != 0 {
@@ -2289,9 +2559,10 @@ pub fn element_set_attribute_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 return Zval::Null;
             }
         }
-        None => {
-            unsafe { ffi::xmlSetProp(n, lname.as_ptr(), cval.as_ptr()) };
-        }
+        None => unsafe {
+            preserve_attribute_children(ffi::xmlHasNsProp(n, lname.as_ptr(), std::ptr::null()));
+            ffi::xmlSetProp(n, lname.as_ptr(), cval.as_ptr());
+        },
     }
     if let Some(d) = docref_of(&o) {
         d.bump();
@@ -2304,42 +2575,28 @@ pub fn element_remove_attribute_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let uri = arg_opt_bytes(vm, a, 0);
-    let name = arg_bytes(vm, a, 1);
-    let cname = cstr(&name);
-    match &uri {
-        Some(uri) => {
-            let href = cstr(uri);
-            let ns = unsafe { ffi::xmlSearchNsByHref(doc_of(&o), n, href.as_ptr()) };
-            if ns.is_null() {
-                throw_err(vm, &o, DomErr::Namespace);
-                return Zval::Null;
-            }
-            unsafe { ffi::xmlUnsetNsProp(n, ns, cname.as_ptr()) };
-        }
-        None => {
-            unsafe { ffi::xmlUnsetProp(n, cname.as_ptr()) };
-        }
-    }
-    if let Some(d) = docref_of(&o) {
-        d.bump();
+    let name = cstr(&arg_bytes(vm, a, 1));
+    let href = uri
+        .as_deref()
+        .filter(|uri| !follows_spec(&o) || !uri.is_empty())
+        .map(cstr);
+    let href = href.as_ref().map_or(std::ptr::null(), |uri| uri.as_ptr());
+    let attr = unsafe { ffi::xmlHasNsProp(n, name.as_ptr(), href) };
+    if remove_attribute_node(attr)
+        && let Some(doc) = docref_of(&o)
+    {
+        doc.bump();
     }
     Zval::Null
 }
 
 pub fn element_has_attribute_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let Some((_o, n)) = this_element(vm) else {
+    let Some((o, n)) = this_element(vm) else {
         return Zval::Bool(false);
     };
     let uri = arg_opt_bytes(vm, a, 0);
     let name = arg_bytes(vm, a, 1);
-    let cname = cstr(&name);
-    match &uri {
-        Some(u) => {
-            let href = cstr(u);
-            Zval::Bool(!unsafe { ffi::xmlHasNsProp(n, cname.as_ptr(), href.as_ptr()) }.is_null())
-        }
-        None => Zval::Bool(!unsafe { ffi::xmlHasProp(n, cname.as_ptr()) }.is_null()),
-    }
+    Zval::Bool(attribute_ns_value(n, uri.as_deref(), &name, follows_spec(&o)).is_some())
 }
 
 pub fn element_get_attribute_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -2347,8 +2604,9 @@ pub fn element_get_attribute_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let name = arg_bytes(vm, a, 0);
+    let modern = follows_spec(&o);
     // a `xmlns*` name yields a DOMNameSpaceNode (`php_dom_create_fake_namespace_decl`)
-    if !follows_spec(&o) {
+    if !modern {
         let ns = ns_decl_for(n, &name);
         if !ns.is_null() {
             let Some(d) = docref_of(&o) else {
@@ -2360,10 +2618,13 @@ pub fn element_get_attribute_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             }
         }
     }
-    let cname = cstr(&name);
-    let attr = unsafe { ffi::xmlHasProp(n, cname.as_ptr()) };
+    let attr = find_attribute(&o, n, &name);
     if attr.is_null() {
-        return Zval::Null;
+        return if modern {
+            Zval::Null
+        } else {
+            Zval::Bool(false)
+        };
     }
     let Some(d) = docref_of(&o) else {
         return Zval::Null;
@@ -2487,14 +2748,25 @@ pub fn element_remove_attribute_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 pub fn element_get_attribute_names(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    let Some((_o, n)) = this_element(vm) else {
+    let Some((o, n)) = this_element(vm) else {
         return Zval::arr(crate::array::ZArray::new());
     };
     let mut a = unsafe { ffi::php_dom_shim_node_properties(n) } as *mut ffi::xmlAttr;
     let mut out = crate::array::ZArray::new();
+    if !follows_spec(&o) {
+        let mut ns = unsafe { ffi::php_dom_shim_node_ns_def(n) };
+        while !ns.is_null() {
+            let mut name = b"xmlns".to_vec();
+            if let Some(prefix) = ns_prefix(ns) {
+                name.push(b':');
+                name.extend_from_slice(&prefix);
+            }
+            out.push(bstr(&name));
+            ns = unsafe { ffi::php_dom_shim_ns_next(ns) };
+        }
+    }
     while !a.is_null() {
-        let name = unsafe { xmlbytes(ffi::php_dom_shim_attr_name(a)) }.unwrap_or_default();
-        out.push(Zval::Str(ZStr::from_slice(&name)));
+        out.push(bstr(&qualified_name(a.cast(), false)));
         a = unsafe { ffi::php_dom_shim_attr_next(a) };
     }
     Zval::arr(out)
@@ -2530,17 +2802,25 @@ pub fn element_toggle_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         Zval::Null => None,
         v => Some(crate::vm::ops::truthy(&v)),
     };
-    let cname = cstr(&name);
-    let exists = !unsafe { ffi::xmlHasProp(n, cname.as_ptr()) }.is_null();
-    let want = force.unwrap_or(!exists);
-    if want {
-        let empty = cstr(b"");
-        unsafe { ffi::xmlSetProp(n, cname.as_ptr(), empty.as_ptr()) };
-    } else {
-        unsafe { ffi::xmlUnsetProp(n, cname.as_ptr()) };
+    if !valid_name(&name) {
+        throw_err(vm, &o, DomErr::InvalidCharacter);
+        return Zval::Null;
     }
-    if let Some(d) = docref_of(&o) {
-        d.bump();
+    let attr = find_attribute(&o, n, &name);
+    let exists = !attr.is_null();
+    let want = force.unwrap_or(!exists);
+    if want != exists {
+        if want {
+            let cname = cstr(&name);
+            unsafe {
+                ffi::xmlSetNsProp(n, std::ptr::null_mut(), cname.as_ptr(), c"".as_ptr().cast())
+            };
+        } else {
+            remove_attribute_node(attr);
+        }
+        if let Some(d) = docref_of(&o) {
+            d.bump();
+        }
     }
     Zval::Bool(want)
 }
@@ -2648,20 +2928,20 @@ fn element_insert_adjacent(vm: &mut Vm, a: &mut [Zval], is_text: bool) -> Zval {
                 throw_err(vm, &o, DomErr::NotFound);
                 return Zval::Null;
             }
-            unsafe { ffi::php_dom_shim_pre_insert(parent, node, n) };
+            splice_node(&o, parent, node, n);
         }
         b"afterbegin" => {
-            unsafe { ffi::php_dom_shim_pre_insert(n, node, node_children(n)) };
+            splice_node(&o, n, node, node_children(n));
         }
         b"beforeend" => {
-            unsafe { ffi::php_dom_shim_pre_insert(n, node, std::ptr::null_mut()) };
+            splice_node(&o, n, node, std::ptr::null_mut());
         }
         b"afterend" => {
             if parent.is_null() {
                 throw_err(vm, &o, DomErr::NotFound);
                 return Zval::Null;
             }
-            unsafe { ffi::php_dom_shim_pre_insert(parent, node, node_next(n)) };
+            splice_node(&o, parent, node, node_next(n));
         }
         _ => {
             throw_err(vm, &o, DomErr::Syntax);
@@ -3072,15 +3352,15 @@ pub fn xpath_construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Zval::Obj(docobj) = arg(a, 0) else {
         return Zval::Null;
     };
-    let Some(docp) = node_of(&docobj) else {
+    if node_of(&docobj).is_none() {
         return Zval::Null;
-    };
+    }
     let docref = docref_of(&docobj);
     let register_ns = match arg(a, 1) {
         Zval::Null => true,
         v => crate::vm::ops::truthy(&v),
     };
-    super::xpath::init_state(&o, docp as *mut ffi::xmlDoc, docref, register_ns);
+    super::xpath::init_state(vm, &o, docref, register_ns);
     Zval::Null
 }
 
@@ -3105,8 +3385,21 @@ pub fn xpath_register_php_function_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 pub fn xpath_quote(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let s = arg_bytes(vm, a, 0);
-    Zval::Str(ZStr::from_slice(&super::xpath::quote(&s)))
+    let input = arg(a, 0);
+    let Some(input) = vm.to_zstr(&input) else {
+        return Zval::Null;
+    };
+    let bytes = input.as_bytes();
+    if bytes.contains(&0) {
+        vm.arg_value_error(1, "must not contain any null bytes");
+        return Zval::Null;
+    }
+    if (!bytes.contains(&b'\'') || !bytes.contains(&b'"'))
+        && crate::mem::demand_string(bytes.len().saturating_add(2))
+    {
+        return Zval::Null;
+    }
+    Zval::from(super::xpath::quote(bytes))
 }
 
 // ---- DOMImplementation ------------------------------------------------------------------------
@@ -3426,148 +3719,183 @@ fn named_item_value(vm: &mut Vm, o: &ZObj, key: &[u8]) -> Zval {
     Zval::Null
 }
 
-fn token_elem(vm: &mut Vm) -> Option<(ZObj, *mut ffi::xmlNode)> {
-    let o = this_obj(vm)?;
-    let elem = nodelist::list_data(&o, |d| d.base.get())?;
-    if elem.is_null() {
+fn validate_token(vm: &mut Vm, token: &[u8]) -> bool {
+    if token.is_empty() {
+        throw_dom_err_msg(
+            vm,
+            DomErr::Syntax,
+            "The empty string is not a valid token",
+            true,
+        );
+        return false;
+    }
+    if token.iter().copied().any(nodelist::is_class_whitespace) {
+        throw_dom_err_msg(
+            vm,
+            DomErr::InvalidCharacter,
+            "The token must not contain any ASCII whitespace",
+            true,
+        );
+        return false;
+    }
+    true
+}
+
+fn token_arg(vm: &mut Vm, args: &[Zval], index: usize) -> Option<ZStr> {
+    let token = vm.to_zstr(&arg(args, index))?;
+    if token.as_bytes().contains(&0) {
+        vm.arg_value_error(index + 1, "must not contain any null bytes");
         return None;
     }
-    Some((o, elem))
+    Some(token)
 }
 
-fn token_list(vm: &mut Vm, elem: *mut ffi::xmlNode) -> Vec<Vec<u8>> {
-    let _ = vm;
-    nodelist::class_tokens(elem)
-}
-
-fn write_tokens(elem: *mut ffi::xmlNode, tokens: &[Vec<u8>]) {
-    let joined = tokens.join(&b" "[..]);
-    let name = cstr(b"class");
-    if tokens.is_empty() {
-        unsafe { ffi::xmlUnsetProp(elem, name.as_ptr()) };
-        return;
+fn validated_tokens(vm: &mut Vm, args: &[Zval]) -> Option<Vec<ZStr>> {
+    let mut tokens = Vec::with_capacity(args.len());
+    for (index, value) in args.iter().map(Zval::deref).enumerate() {
+        let argno = index + 1;
+        let Zval::Str(token) = value else {
+            let function = vm.current_function_name();
+            vm.throw_error(
+                "TypeError",
+                format!(
+                    "{function}(): Argument #{argno} must be of type string, {} given",
+                    value.value_name()
+                ),
+            );
+            return None;
+        };
+        if token.as_bytes().contains(&0) {
+            let function = vm.current_function_name();
+            vm.value_error(format!(
+                "{function}(): Argument #{argno} must not contain any null bytes"
+            ));
+            return None;
+        }
+        if !validate_token(vm, token.as_bytes()) {
+            return None;
+        }
+        tokens.push(token);
     }
-    let value = cstr(&joined);
-    unsafe { ffi::xmlSetProp(elem, name.as_ptr(), value.as_ptr()) };
+    Some(tokens)
 }
 
 /// `Dom\TokenList::item(int $index)`.
 pub fn token_list_item(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let Some((_, elem)) = token_elem(vm) else {
+    let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    let index = arg_long(a, 0);
-    let tokens = token_list(vm, elem);
-    match tokens.get(index.max(0) as usize) {
-        Some(t) => Zval::Str(ZStr::from_slice(t)),
-        None => Zval::Null,
-    }
+    nodelist::list_item(vm, &o, arg_long(a, 0))
 }
 
 pub fn token_list_contains(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let Some((_, elem)) = token_elem(vm) else {
+    let Some(o) = this_obj(vm) else {
         return Zval::Bool(false);
     };
-    let tok = arg_bytes(vm, a, 0);
-    Zval::Bool(token_list(vm, elem).iter().any(|t| *t == tok))
+    let Some(token) = token_arg(vm, a, 0) else {
+        return Zval::Null;
+    };
+    Zval::Bool(
+        nodelist::with_tokens(&o, |tokens| tokens.position(token.as_bytes()).is_some())
+            .unwrap_or(false),
+    )
 }
 
-fn each_token(vm: &mut Vm, a: &mut [Zval]) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
-    for v in a.iter() {
-        out.push(zstr_bytes(vm, &v.deref()));
-    }
-    out
-}
-
-/// `Dom\TokenList::add(string ...$tokens)`.
 pub fn token_list_add(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let Some((_, elem)) = token_elem(vm) else {
+    let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    let want = each_token(vm, a);
-    let mut tokens = token_list(vm, elem);
-    for t in want {
-        if t.is_empty() {
-            let msg = format!(
-                "{}(): Argument #1 ($tokens) must not contain an empty string",
-                vm.current_function_name()
-            );
-            vm.value_error(msg);
-            return Zval::Null;
+    let Some(want) = validated_tokens(vm, a) else {
+        return Zval::Null;
+    };
+    nodelist::update_tokens(&o, |tokens| {
+        for token in want {
+            tokens.append(token);
         }
-        if !tokens.iter().any(|x| *x == t) {
-            tokens.push(t);
-        }
-    }
-    write_tokens(elem, &tokens);
+        ((), true)
+    });
     Zval::Null
 }
 
-/// `Dom\TokenList::remove(string ...$tokens)`.
 pub fn token_list_remove(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let Some((_, elem)) = token_elem(vm) else {
+    let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    let want = each_token(vm, a);
-    let mut tokens = token_list(vm, elem);
-    for t in want {
-        tokens.retain(|x| *x != t);
-    }
-    write_tokens(elem, &tokens);
+    let Some(want) = validated_tokens(vm, a) else {
+        return Zval::Null;
+    };
+    nodelist::update_tokens(&o, |tokens| {
+        for token in want {
+            if let Some(position) = tokens.position(token.as_bytes()) {
+                tokens.remove_at(position);
+            }
+        }
+        ((), true)
+    });
     Zval::Null
 }
 
-/// `Dom\TokenList::toggle(string $token, ?bool $force = null)`.
 pub fn token_list_toggle(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let Some((_, elem)) = token_elem(vm) else {
+    let Some(o) = this_obj(vm) else {
         return Zval::Bool(false);
     };
-    let tok = arg_bytes(vm, a, 0);
+    let Some(token) = token_arg(vm, a, 0) else {
+        return Zval::Null;
+    };
+    if !validate_token(vm, token.as_bytes()) {
+        return Zval::Null;
+    }
     let force = match arg(a, 1) {
         Zval::Null => None,
-        v => Some(crate::vm::ops::truthy(&v)),
+        value => Some(crate::vm::ops::truthy(&value)),
     };
-    let mut tokens = token_list(vm, elem);
-    let has = tokens.iter().any(|t| *t == tok);
-    let want = force.unwrap_or(!has);
-    if want {
-        if !has {
-            tokens.push(tok);
+    let result = nodelist::update_tokens(&o, |tokens| {
+        let position = tokens.position(token.as_bytes());
+        let present = position.is_some();
+        let want = force.unwrap_or(!present);
+        if present != want {
+            if let Some(index) = position {
+                tokens.remove_at(index);
+            } else {
+                tokens.append(token);
+            }
         }
-    } else {
-        tokens.retain(|t| *t != tok);
-    }
-    write_tokens(elem, &tokens);
-    Zval::Bool(want)
+        (want, present != want)
+    });
+    Zval::Bool(result.unwrap_or(false))
 }
 
-/// `Dom\TokenList::replace(string $token, string $newToken)`.
 pub fn token_list_replace(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let Some((_, elem)) = token_elem(vm) else {
+    let Some(o) = this_obj(vm) else {
         return Zval::Bool(false);
     };
-    let old = arg_bytes(vm, a, 0);
-    let new = arg_bytes(vm, a, 1);
-    let mut tokens = token_list(vm, elem);
-    let Some(pos) = tokens.iter().position(|t| *t == old) else {
-        return Zval::Bool(false);
+    let Some(old) = token_arg(vm, a, 0) else {
+        return Zval::Null;
     };
-    if new.is_empty() {
-        tokens.remove(pos);
-    } else if !tokens.iter().any(|t| *t == new) {
-        tokens[pos] = new;
-    } else {
-        tokens.remove(pos);
+    let Some(new) = token_arg(vm, a, 1) else {
+        return Zval::Null;
+    };
+    if !validate_token(vm, old.as_bytes()) || !validate_token(vm, new.as_bytes()) {
+        return Zval::Null;
     }
-    write_tokens(elem, &tokens);
-    Zval::Bool(true)
+    let result = nodelist::update_tokens(&o, |tokens| {
+        let Some(position) = tokens.position(old.as_bytes()) else {
+            return (false, false);
+        };
+        tokens.replace_at(position, new);
+        (true, true)
+    });
+    Zval::Bool(result.unwrap_or(false))
 }
 
-/// `Dom\TokenList::supports(string $token)`.
 pub fn token_list_supports(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let _ = (vm, a);
-    Zval::Bool(false)
+    if token_arg(vm, a, 0).is_some() {
+        vm.throw_error(
+            "TypeError",
+            "Attribute \"class\" does not define any supported tokens",
+        );
+    }
+    Zval::Null
 }
 
 /// `Dom\Implementation::createHTMLDocument(?string $title = null)`.

@@ -34,9 +34,9 @@ pub enum ListKind {
     DtdEntities,
     DtdNotations,
     /// an explicit node list (an XPath result)
-    Nodes(Vec<*mut ffi::xmlNode>),
+    Nodes(Vec<Zval>),
     /// `Dom\TokenList`: the element's class attribute split on whitespace
-    ClassTokens,
+    ClassTokens(Rc<RefCell<TokenSet>>),
 }
 
 pub struct ListData {
@@ -130,16 +130,12 @@ impl ListData {
                     }
                 }
             }
-            ListKind::ClassTokens => {
-                for t in class_tokens(base) {
-                    out.push(Zval::Str(crate::zval::ZStr::from_slice(&t)));
-                }
+            ListKind::ClassTokens(tokens) => {
+                let mut tokens = tokens.borrow_mut();
+                tokens.refresh(base);
+                out.extend(tokens.slots.iter().flatten().cloned().map(Zval::Str));
             }
-            ListKind::Nodes(nodes) => {
-                for n in nodes {
-                    out.push(create_object_in(vm, *n, self.doc.clone()));
-                }
-            }
+            ListKind::Nodes(nodes) => out.extend(nodes.iter().cloned()),
         }
         out
     }
@@ -203,16 +199,115 @@ pub fn element_string_attr(n: *mut ffi::xmlNode, name: &[u8]) -> crate::zval::Zv
     }
 }
 
-/// The element's class attribute, split on ASCII whitespace.
-pub fn class_tokens(n: *mut ffi::xmlNode) -> Vec<Vec<u8>> {
-    match element_attribute(n, b"class") {
-        Some(v) => split_classes(&v),
-        None => Vec::new(),
+/// The token set keeps bucket positions across mutations for live iterators.
+#[derive(Default)]
+pub struct TokenSet {
+    value: Option<Vec<u8>>,
+    slots: Vec<Option<crate::zval::ZStr>>,
+}
+
+impl TokenSet {
+    fn refresh(&mut self, elem: *mut ffi::xmlNode) {
+        let value = (!elem.is_null())
+            .then(|| element_attribute_no_ns(elem, b"class"))
+            .flatten();
+        if self.value == value {
+            return;
+        }
+        self.slots.clear();
+        if let Some(value) = &value {
+            let mut seen = std::collections::HashSet::new();
+            for token in value
+                .split(|&c| is_class_whitespace(c))
+                .filter(|s| !s.is_empty())
+            {
+                if seen.insert(token) {
+                    self.slots.push(Some(crate::zval::ZStr::from_slice(token)));
+                }
+            }
+        }
+        self.value = value;
+    }
+
+    pub(super) fn position(&self, token: &[u8]) -> Option<usize> {
+        self.slots
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|s| s.as_bytes() == token))
+    }
+
+    pub(super) fn append(&mut self, token: crate::zval::ZStr) {
+        if self.position(token.as_bytes()).is_none() {
+            self.slots.push(Some(token));
+        }
+    }
+
+    pub(super) fn remove_at(&mut self, position: usize) {
+        self.slots[position] = None;
+        while self.slots.last().is_some_and(Option::is_none) {
+            self.slots.pop();
+        }
+    }
+
+    pub(super) fn replace_at(&mut self, position: usize, token: crate::zval::ZStr) {
+        match self.position(token.as_bytes()) {
+            Some(existing) if existing != position => self.remove_at(position),
+            _ => self.slots[position] = Some(token),
+        }
+    }
+
+    fn valid_position(&self, position: usize) -> usize {
+        self.slots
+            .iter()
+            .enumerate()
+            .skip(position)
+            .find(|(_, slot)| slot.is_some())
+            .map_or(self.slots.len(), |(index, _)| index)
     }
 }
 
+pub(super) fn with_tokens<R>(o: &ZObj, f: impl FnOnce(&TokenSet) -> R) -> Option<R> {
+    list_data(o, |data| {
+        let ListKind::ClassTokens(tokens) = &data.kind else {
+            return None;
+        };
+        let mut tokens = tokens.borrow_mut();
+        tokens.refresh(data.base.get());
+        Some(f(&tokens))
+    })
+    .flatten()
+}
+
+pub(super) fn update_tokens<R>(o: &ZObj, f: impl FnOnce(&mut TokenSet) -> (R, bool)) -> Option<R> {
+    let (elem, tokens) = list_data(o, |data| {
+        let ListKind::ClassTokens(tokens) = &data.kind else {
+            return None;
+        };
+        Some((data.base.get(), tokens.clone()))
+    })
+    .flatten()?;
+    let mut tokens = tokens.borrow_mut();
+    tokens.refresh(elem);
+    let (result, update) = f(&mut tokens);
+    if update && (!tokens.slots.is_empty() || tokens.value.is_some()) {
+        let value = tokens
+            .slots
+            .iter()
+            .flatten()
+            .map(|token| token.as_bytes())
+            .collect::<Vec<_>>()
+            .join(&b" "[..]);
+        set_token_value(o, elem, &value);
+        tokens.value = Some(value);
+    }
+    Some(result)
+}
+
+pub(super) fn is_class_whitespace(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c')
+}
+
 fn split_classes(v: &[u8]) -> Vec<Vec<u8>> {
-    v.split(|&c| c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == b'\x0c')
+    v.split(|&c| is_class_whitespace(c))
         .filter(|s| !s.is_empty())
         .map(|s| s.to_vec())
         .collect()
@@ -380,21 +475,17 @@ pub fn new_dtd_map(vm: &mut Vm, owner: &ZObj, base: *mut ffi::xmlNode, entities:
 }
 
 /// A list over an explicit node set (XPath results).
-pub fn new_nodeset_list(vm: &mut Vm, owner: &ZObj, nodes: Vec<*mut ffi::xmlNode>) -> Zval {
-    let class = if follows_spec(owner) {
+pub fn new_nodeset_list(vm: &mut Vm, doc: &Rc<DocRef>, nodes: Vec<Zval>) -> Zval {
+    let class = if doc.modern.get() {
         b"Dom\\NodeList".as_slice()
     } else {
         b"DOMNodeList".as_slice()
-    };
-    let Some(doc) = docref_of(owner).or_else(|| super::xpath_docref(owner)) else {
-        return Zval::Null;
     };
     let Some(ce) = vm.find_class(class) else {
         return Zval::Null;
     };
     let o = vm.instantiate_raw(&ce);
     o.native(|d: &mut ListData| {
-        d.base.set(std::ptr::null_mut());
         d.doc = doc.clone();
         d.kind = ListKind::Nodes(nodes);
     });
@@ -441,6 +532,69 @@ pub fn list_data<R>(o: &ZObj, f: impl FnOnce(&mut ListData) -> R) -> Option<R> {
 
 pub fn is_list(o: &ZObj) -> bool {
     list_data(o, |_| ()).is_some()
+}
+
+pub(crate) fn is_token_list(o: &ZObj) -> bool {
+    o.ce().lcname.as_bytes() == b"dom\\tokenlist"
+}
+
+pub(crate) fn token_offset(vm: &mut Vm, o: &ZObj, offset: &Zval, quiet: bool) -> Option<i64> {
+    let offset = offset.deref();
+    match &offset {
+        Zval::Long(value) => return Some(*value),
+        Zval::Bool(value) => return Some(i64::from(*value)),
+        Zval::Double(value) => return Some(vm.dval_to_lval_safe(*value)),
+        Zval::Resource(resource) => {
+            let id = resource.id;
+            vm.warn(format!(
+                "Resource ID#{id} used as offset, casting to integer ({id})"
+            ));
+            return Some(id);
+        }
+        Zval::Str(value) => {
+            if let crate::array::Key::Int(index) = crate::array::Key::from_zstr(value) {
+                return Some(index);
+            }
+        }
+        _ => {}
+    }
+    let ty = match &offset {
+        Zval::Obj(object) => object.class_name().c_str(),
+        _ => offset.type_name().to_owned(),
+    };
+    let context = if quiet {
+        "in isset or empty".to_owned()
+    } else {
+        format!("on {}", o.class_name().c_str())
+    };
+    vm.throw_error(
+        "TypeError",
+        format!("Cannot access offset of type {ty} {context}"),
+    );
+    None
+}
+
+pub(super) fn token_value(o: &ZObj) -> Zval {
+    let elem = list_data(o, |d| d.base.get()).unwrap_or(std::ptr::null_mut());
+    let value = if elem.is_null() {
+        Vec::new()
+    } else {
+        element_attribute_no_ns(elem, b"class").unwrap_or_default()
+    };
+    bstr(&value)
+}
+
+pub(super) fn set_token_value(o: &ZObj, elem: *mut ffi::xmlNode, value: &[u8]) {
+    if elem.is_null() {
+        return;
+    }
+    let name = cstr(b"class");
+    let value = cstr(value);
+    unsafe {
+        preserve_attribute_children(ffi::xmlHasNsProp(elem, name.as_ptr(), std::ptr::null()));
+        ffi::xmlSetNsProp(elem, std::ptr::null_mut(), name.as_ptr(), value.as_ptr());
+    }
+    list_data(o, |d| d.doc.bump());
 }
 
 /// `Dom\HTMLCollection`, whose dimension read also accepts a name.
@@ -567,20 +721,60 @@ pub fn iter_rewind(_vm: &mut Vm, o: &ZObj) -> bool {
     o.native(|d: &mut ListIterData| d.index = 0).is_some()
 }
 
+fn token_iterator<R>(o: &ZObj, f: impl FnOnce(&TokenSet, &mut i64) -> R) -> Option<R> {
+    o.native(|d: &mut ListIterData| {
+        let list = d.list.as_ref()?;
+        with_tokens(list, |tokens| f(tokens, &mut d.index))
+    })
+    .flatten()
+}
+
 pub fn iter_valid(vm: &mut Vm, o: &ZObj) -> bool {
+    if let Some(valid) = token_iterator(o, |tokens, index| {
+        *index = tokens.valid_position(*index as usize) as i64;
+        (*index as usize) < tokens.slots.len()
+    }) {
+        return valid;
+    }
     let index = o.native(|d: &mut ListIterData| d.index).unwrap_or(0);
     index < item_count(vm, o)
 }
 
 pub fn iter_next(_vm: &mut Vm, o: &ZObj) {
-    o.native(|d: &mut ListIterData| d.index += 1);
+    if token_iterator(o, |tokens, index| {
+        let current = *index as usize;
+        let valid = tokens.valid_position(current);
+        *index = if valid == current {
+            tokens.valid_position(current.saturating_add(1)) as i64
+        } else {
+            valid as i64
+        };
+    })
+    .is_none()
+    {
+        o.native(|d: &mut ListIterData| d.index += 1);
+    }
 }
 
 pub fn iter_key(o: &ZObj) -> Zval {
+    if let Some(key) = token_iterator(o, |tokens, index| {
+        tokens.slots.iter().take(*index as usize).flatten().count() as i64
+    }) {
+        return Zval::Long(key);
+    }
     Zval::Long(o.native(|d: &mut ListIterData| d.index).unwrap_or(0))
 }
 
 pub fn iter_current(vm: &mut Vm, o: &ZObj) -> Zval {
+    if let Some(item) = token_iterator(o, |tokens, index| {
+        tokens
+            .slots
+            .get(tokens.valid_position(*index as usize))
+            .and_then(Option::as_ref)
+            .cloned()
+    }) {
+        return item.map_or(Zval::Null, Zval::Str);
+    }
     if !iter_valid(vm, o) {
         return Zval::Null;
     }
@@ -595,23 +789,27 @@ pub fn debug_length(vm: &mut Vm, o: &ZObj) -> i64 {
 
 /// `Dom\Element::$classList`: a live `Dom\TokenList` over the class attribute.
 pub fn new_token_list(vm: &mut Vm, owner: &ZObj, elem: *mut ffi::xmlNode) -> Zval {
+    if let Some(value) = owner
+        .native(|d: &mut NodeData| d.class_list.clone())
+        .flatten()
+    {
+        return value;
+    }
     let Some(doc) = docref_of(owner) else {
         return Zval::Null;
     };
     let Some(ce) = vm.find_class(b"Dom\\TokenList") else {
         return Zval::Null;
     };
-    // the token list is cached per element ([[SameObject]]); the cache would
-    // need a slot on the wrapper, so a fresh list is returned each read
-    // (shortcut: `$el->classList === $el->classList` is false; upgrade if a
-    // test asserts the identity)
     let o = vm.instantiate_raw(&ce);
     o.native(|d: &mut ListData| {
         d.base.set(elem);
         d.doc = doc.clone();
-        d.kind = ListKind::ClassTokens;
+        d.kind = ListKind::ClassTokens(Rc::default());
     });
-    Zval::Obj(o)
+    let value = Zval::Obj(o);
+    owner.native(|d: &mut NodeData| d.class_list = Some(value.clone()));
+    value
 }
 
 /// `Dom\Element::$innerHTML`: the serialised children.
@@ -623,12 +821,14 @@ pub fn inner_html(vm: &mut Vm, owner: &ZObj, elem: *mut ffi::xmlNode) -> Zval {
     let mut out = Vec::new();
     let mut c = node_children(elem);
     while !c.is_null() {
+        if !super::serialize::check_xml_stack(vm, c) {
+            return Zval::Null;
+        }
         if let Some(b) = super::serialize::dump_node(docp, c, false, None) {
             out.extend_from_slice(&b);
         }
         c = node_next(c);
     }
-    let _ = vm;
     Zval::Str(crate::zval::ZStr::from_slice(&out))
 }
 
@@ -641,7 +841,9 @@ pub fn outer_html(vm: &mut Vm, owner: &ZObj, elem: *mut ffi::xmlNode) -> Zval {
     if docp.is_null() {
         return Zval::Str(crate::zval::ZStr::empty());
     }
-    let _ = vm;
+    if !super::serialize::check_xml_stack(vm, elem) {
+        return Zval::Null;
+    }
     match super::serialize::dump_node(docp, elem, false, None) {
         Some(b) => Zval::Str(crate::zval::ZStr::from_slice(&b)),
         None => Zval::Null,
@@ -710,16 +912,15 @@ pub fn html_title(vm: &mut Vm, owner: &ZObj, doc_node: *mut ffi::xmlNode) -> Zva
     )))
 }
 
-// Owns native handles/scalars only; no collectable PHP references.
-crate::native_leaf!(
-    ListData,
-    ListData {
-        base: _,
-        doc: _,
-        kind: _,
-        cached_length: _
+impl crate::object::NativeData for ListData {
+    fn trace(&self, visit: &mut dyn FnMut(&Zval)) {
+        if let ListKind::Nodes(nodes) = &self.kind {
+            for node in nodes {
+                visit(node);
+            }
+        }
     }
-);
+}
 
 impl crate::object::NativeData for ListIterData {
     // ext/dom/dom_iterators.c: iterator get_gc is NULL.

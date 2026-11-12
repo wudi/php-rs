@@ -556,6 +556,14 @@ pub fn zpp_arg_override(
         2 | 3 if eq(b"strtr") => mask::STRING,
         // only its own strict check may report the type
         1 | 2 if eq(b"hash_equals") => mask::MIXED,
+        // TokenList checks each raw variadic argument before changing the set.
+        _ if (eq(b"add") || eq(b"remove"))
+            && func.scope.is_some_and(|s| {
+                crate::class::class_by_id(s).lcname.as_bytes() == b"dom\\tokenlist"
+            }) =>
+        {
+            mask::MIXED
+        }
         // Z_PARAM_OBJ_OR_STR_OR_NULL takes any object and casts it to string
         // afterwards; the stub's IntlTimeZone|DateTimeZone|string|null would
         // reject a plain object with a TypeError instead

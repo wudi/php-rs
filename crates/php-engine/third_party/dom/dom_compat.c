@@ -20,9 +20,9 @@
 #include <string.h>
 #include <unistd.h>
 #include <strings.h>
-#include <ctype.h>
 #include <sys/param.h>
 
+#include <libxml/c14n.h>
 #include <libxml/parser.h>
 #include <libxml/parserInternals.h>
 #include <libxml/tree.h>
@@ -43,6 +43,32 @@ int php_dom_shim_node_type(const xmlNode *n) { return n ? (int) n->type : 0; }
 void php_dom_shim_set_node_type(xmlNodePtr n, int t) { if (n) n->type = (xmlElementType) t; }
 const xmlChar *php_dom_shim_node_name(const xmlNode *n) { return n ? n->name : NULL; }
 xmlNodePtr php_dom_shim_node_children(const xmlNode *n) { return n ? n->children : NULL; }
+void php_dom_shim_clear_node_children(xmlNodePtr n)
+{
+	xmlFreeNodeList(n->children);
+	n->children = n->last = NULL;
+}
+void php_dom_shim_retain_node_namespaces(xmlNodePtr n)
+{
+	xmlDocPtr doc = n->doc;
+	if (doc == NULL || n->nsDef == NULL) {
+		return;
+	}
+	if (doc->oldNs == NULL) {
+		/* Keep libxml's predefined xml declaration at the head. */
+		xmlSearchNs(doc, n, BAD_CAST "xml");
+		if (doc->oldNs == NULL) {
+			return;
+		}
+	}
+	xmlNsPtr tail = n->nsDef;
+	while (tail->next != NULL) {
+		tail = tail->next;
+	}
+	tail->next = doc->oldNs->next;
+	doc->oldNs->next = n->nsDef;
+	n->nsDef = NULL;
+}
 xmlNodePtr php_dom_shim_node_last(const xmlNode *n) { return n ? n->last : NULL; }
 xmlNodePtr php_dom_shim_node_parent(const xmlNode *n) { return n ? n->parent : NULL; }
 xmlNodePtr php_dom_shim_node_next(const xmlNode *n) { return n ? n->next : NULL; }
@@ -69,7 +95,8 @@ xmlNodePtr php_dom_shim_next_in_tree_order(xmlNodePtr current, const xmlNode *ba
 	if (current == NULL) {
 		return NULL;
 	}
-	if (current->children != NULL) {
+	/* Entity references point at shared DTD declarations, outside this subtree. */
+	if (current->type == XML_ELEMENT_NODE && current->children != NULL) {
 		return current->children;
 	}
 	while (current != NULL && current != base) {
@@ -123,17 +150,41 @@ xmlNodePtr php_dom_shim_fake_ns_decl_owner(xmlNsPtr orig, xmlNodePtr owner)
 		return NULL;
 	}
 	xmlNsPtr ns = xmlNewNs(NULL, orig->href, orig->prefix);
+	if (ns == NULL && xmlStrEqual(orig->prefix, BAD_CAST "xml")) {
+		/* libxml refuses to create an explicit declaration for its
+		 * predefined prefix, but PHP still exposes it on the XPath axis. */
+		ns = xmlMalloc(sizeof(*ns));
+		if (ns != NULL) {
+			memset(ns, 0, sizeof(*ns));
+			ns->type = XML_LOCAL_NAMESPACE;
+			ns->href = xmlStrdup(orig->href);
+			ns->prefix = xmlStrdup(orig->prefix);
+			if (ns->href == NULL || ns->prefix == NULL) {
+				xmlFreeNs(ns);
+				ns = NULL;
+			}
+		}
+	}
 	if (ns == NULL) {
 		xmlFreeNode(node);
 		return NULL;
 	}
 	node->type = XML_NAMESPACE_DECL;
 	node->ns = ns;
-	node->doc = orig->context;
+	node->doc = owner != NULL ? owner->doc : orig->context;
 	/* the declaration stands in for a child of the element that owns it, so
 	 * `parentNode` and `isConnected` answer from that element */
 	node->parent = owner;
 	return node;
+}
+
+void php_dom_shim_free_fake_ns_decl(xmlNodePtr node)
+{
+	xmlFreeNs(node->ns);
+	node->ns = NULL;
+	node->parent = NULL;
+	node->type = XML_ELEMENT_NODE;
+	xmlFreeNode(node);
 }
 
 xmlNodePtr php_dom_shim_ns_decl_node(xmlNsPtr ns)
@@ -1068,7 +1119,7 @@ char *php_dom_shim_dump_node(xmlDocPtr doc, xmlNodePtr node, int format, const c
 }
 
 /* `php_libxml_default_dump_doc_to_str`. */
-char *php_dom_shim_dump_doc(xmlDocPtr doc, int options, const char *encoding, size_t *out_len)
+char *php_dom_shim_dump_doc(xmlDocPtr doc, int options, int modern, const char *encoding, size_t *out_len)
 {
 	php_dom_shim_buf b = {NULL, 0, 0};
 	xmlSaveCtxtPtr ctxt = xmlSaveToIO(php_dom_shim_write, NULL, &b, encoding, options);
@@ -1077,7 +1128,23 @@ char *php_dom_shim_dump_doc(xmlDocPtr doc, int options, const char *encoding, si
 	if (ctxt == NULL) {
 		return NULL;
 	}
-	status = xmlSaveDoc(ctxt, doc);
+	if (modern) {
+		/* The modern serializer writes the declaration, then each child
+		 * without the separators that xmlSaveDoc adds around the children. */
+		xmlDoc declaration = *doc;
+		declaration.children = declaration.last = NULL;
+		status = xmlSaveDoc(ctxt, &declaration);
+		for (xmlNodePtr child = doc->children; status >= 0 && child; child = child->next) {
+			status = xmlSaveTree(ctxt, child);
+			if (status >= 0 && child->type == XML_DTD_NODE) {
+				xmlNodePtr newline = xmlNewText(BAD_CAST "\n");
+				status = newline == NULL ? -1 : xmlSaveTree(ctxt, newline);
+				xmlFreeNode(newline);
+			}
+		}
+	} else {
+		status = xmlSaveDoc(ctxt, doc);
+	}
 	status |= xmlSaveClose(ctxt);
 	if (status < 0) {
 		free(b.data);
@@ -1092,6 +1159,40 @@ char *php_dom_shim_dump_doc(xmlDocPtr doc, int options, const char *encoding, si
 	}
 	*out_len = b.len;
 	return b.data;
+}
+
+/* libxml supplies the owning element as parent for namespace nodes. */
+static int php_dom_shim_c14n_visible(void *context, xmlNodePtr node, xmlNodePtr parent)
+{
+	if (node == context) {
+		return 1;
+	}
+	for (node = parent; node != NULL; node = node->parent) {
+		if (node == context) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+char *php_dom_shim_c14n(xmlDocPtr doc, xmlNodePtr subtree, xmlNodeSetPtr nodes,
+	int mode, xmlChar **prefixes, int comments, size_t *out_len)
+{
+	php_dom_shim_buf buffer = {NULL, 0, 0};
+	xmlOutputBufferPtr output = xmlOutputBufferCreateIO(php_dom_shim_write, NULL, &buffer, NULL);
+	if (output == NULL) {
+		return NULL;
+	}
+	int result = subtree
+		? xmlC14NExecute(doc, php_dom_shim_c14n_visible, subtree, mode, prefixes, comments, output)
+		: xmlC14NDocSaveTo(doc, nodes, mode, prefixes, comments, output);
+	int closed = xmlOutputBufferClose(output);
+	if (result < 0 || closed < 0) {
+		free(buffer.data);
+		return NULL;
+	}
+	*out_len = buffer.len;
+	return buffer.data ? buffer.data : calloc(1, 1);
 }
 
 /* `xmlSaveNoEmptyTags` is a global the DOM methods flip around a save. */
@@ -1659,9 +1760,15 @@ static void php_dom_shim_splice(xmlNodePtr insertion_point, xmlNodePtr parent,
  * adjacent text nodes and free the absorbed one, which leaves a live PHP
  * wrapper pointing at freed storage, so the links are made by hand here.
  * The caller has already run the validity checks. */
-void php_dom_shim_pre_insert(xmlNodePtr parent, xmlNodePtr node, xmlNodePtr insertion_point)
+void php_dom_shim_pre_insert(xmlNodePtr parent, xmlNodePtr node, xmlNodePtr insertion_point, int modern)
 {
-	bool reconcile = parent->doc != NULL;
+	bool has_doc = parent->doc != NULL;
+	/* The modern serializer still relies on libxml's namespace fixup for
+	 * moved nodes and namespace-bearing roots. A detached unqualified root
+	 * with no local declarations needs no reconciliation at this boundary. */
+	bool reconcile = has_doc && (!modern || node->parent != NULL
+		|| node->type == XML_DOCUMENT_FRAG_NODE
+		|| (node->type == XML_ELEMENT_NODE && (node->ns != NULL || node->nsDef != NULL)));
 
 	if (node->type == XML_DOCUMENT_FRAG_NODE) {
 		xmlNodePtr newchild = node->children;
@@ -1680,7 +1787,7 @@ void php_dom_shim_pre_insert(xmlNodePtr parent, xmlNodePtr node, xmlNodePtr inse
 			if (reconcile) {
 				php_dom_shim_reconcile_ns_list(parent->doc, newchild, last);
 			}
-			if (reconcile && newchild->type == XML_DTD_NODE) {
+			if (has_doc && newchild->type == XML_DTD_NODE) {
 				parent->doc->intSubset = (xmlDtdPtr) newchild;
 				newchild->parent = (xmlNodePtr) parent->doc;
 			}
@@ -1695,7 +1802,7 @@ void php_dom_shim_pre_insert(xmlNodePtr parent, xmlNodePtr node, xmlNodePtr inse
 		xmlUnlinkNode(node);
 		php_dom_shim_splice(insertion_point, parent, node, node);
 		node->parent = parent;
-		if (reconcile && node->type == XML_DTD_NODE) {
+		if (has_doc && node->type == XML_DTD_NODE) {
 			parent->doc->intSubset = (xmlDtdPtr) node;
 			node->parent = (xmlNodePtr) parent->doc;
 		} else if (reconcile) {
@@ -1723,26 +1830,6 @@ void php_dom_shim_free_temp_fragment(xmlNodePtr node)
 	xmlFreeNode(node);
 }
 
-/* `dom_match_qualified_name_according_to_spec` (php_dom.c): the node's local
- * name matches `qname`, with the prefix when the node carries one. */
-static bool php_dom_shim_match_qname(const xmlChar *qname, const xmlNode *nodep)
-{
-	const xmlChar *node_local = nodep->name;
-
-	if (nodep->ns != NULL && nodep->ns->prefix != NULL) {
-		const char *prefix = (const char *) nodep->ns->prefix;
-		size_t prefix_len = strlen(prefix);
-		if (strncmp((const char *) qname, prefix, prefix_len) != 0) {
-			return false;
-		}
-		if (qname[prefix_len] != ':') {
-			return false;
-		}
-		return xmlStrEqual(qname + prefix_len + 1, node_local);
-	}
-	return xmlStrEqual(node_local, qname);
-}
-
 int php_dom_shim_doc_is_html(xmlDocPtr doc) { return doc ? doc->type == XML_HTML_DOCUMENT_NODE : 0; }
 
 /* The existing property `setAttributeNode` replaces: same local name, and
@@ -1755,39 +1842,6 @@ xmlAttrPtr php_dom_shim_find_existing_attr(xmlNodePtr elem, xmlNodePtr attr)
 		return xmlHasNsProp(elem, a->name, a->ns->href);
 	}
 	return xmlHasProp(elem, a->name);
-}
-
-/* `php_dom_get_attribute_node` (php_dom.c): the attribute whose qualified
- * name matches, lowercasing the name first on an HTML element. */
-int php_dom_shim_ns_is_html(const xmlNode *n);
-xmlAttrPtr php_dom_shim_get_attribute_node(xmlNodePtr elem, const xmlChar *name, int html)
-{
-	xmlAttrPtr ret = NULL;
-	xmlChar *processed = NULL;
-	const xmlChar *use = name;
-	xmlAttrPtr attr;
-
-	if (html && php_dom_shim_ns_is_html(elem) != 0) {
-		size_t i, n = strlen((const char *) name);
-		processed = xmlStrdup(name);
-		for (i = 0; processed != NULL && i < n; i++) {
-			processed[i] = (xmlChar) tolower(processed[i]);
-		}
-		if (processed != NULL) {
-			use = processed;
-		}
-	}
-
-	for (attr = elem->properties; attr != NULL; attr = attr->next) {
-		if (php_dom_shim_match_qname(use, (const xmlNode *) attr)) {
-			ret = attr;
-			break;
-		}
-	}
-	if (processed != NULL) {
-		xmlFree(processed);
-	}
-	return ret;
 }
 
 /* `dom_get_nsdecl` (php_dom.c): the element's `xmlns` declaration with this
@@ -1815,7 +1869,7 @@ xmlNsPtr php_dom_shim_get_nsdecl(xmlNodePtr node, const xmlChar *local_name)
  * success, NAMESPACE_ERR (14) when the declaration cannot be made. */
 int php_dom_shim_set_attribute_ns_legacy(
 	xmlNodePtr elem, const xmlChar *uri, const xmlChar *prefix,
-	const xmlChar *local_name, const xmlChar *value)
+	const xmlChar *local_name, const xmlChar *value, void (*preserve_children)(xmlAttrPtr))
 {
 	int is_xmlns = 0;
 	xmlNsPtr nsptr;
@@ -1847,6 +1901,7 @@ int php_dom_shim_set_attribute_ns_legacy(
 	if (nsptr == NULL) {
 		return 14;
 	}
+	preserve_children(xmlHasNsProp(elem, local_name, nsptr->href));
 	if (xmlSetNsProp(elem, nsptr, local_name, value) == NULL) {
 		return 14;
 	}
@@ -1938,6 +1993,35 @@ void php_dom_shim_xpath_set_namespaces(xmlXPathContextPtr ctxt, xmlNsPtr *ns, in
 	}
 	ctxt->namespaces = ns;
 	ctxt->nsNr = nr;
+}
+
+void php_dom_shim_xpath_set_errors(xmlXPathContextPtr ctxt, void *user, xmlStructuredErrorFunc callback)
+{
+	ctxt->userData = user;
+	ctxt->error = callback;
+}
+
+const xmlChar *php_dom_shim_xpath_error_message(const xmlError *error)
+{
+	if (error == NULL || error->message != NULL) {
+		return error ? BAD_CAST error->message : NULL;
+	}
+	/* Some libxml versions report the code only to a context handler. */
+	static const char *const xpath_errors[] = {
+		"Ok", "Number encoding", "Unfinished literal", "Start of literal",
+		"Expected $ for variable reference", "Undefined variable",
+		"Invalid predicate", "Invalid expression", "Unclosed curly brace",
+		"Unregistered function", "Invalid operand", "Invalid type",
+		"Invalid number of arguments", "Invalid context size",
+		"Invalid context position", "Memory allocation error", "Syntax error",
+		"Resource error", "Sub resource error", "Undefined namespace prefix",
+		"Encoding error", "Char out of XML range",
+	};
+	int index = error->code - XML_XPATH_EXPRESSION_OK;
+	if (index >= 0 && (size_t) index < sizeof(xpath_errors) / sizeof(*xpath_errors)) {
+		return BAD_CAST xpath_errors[index];
+	}
+	return NULL;
 }
 
 /* `php_libxml_default_dump_doc_to_file`: the whole document to a file, with

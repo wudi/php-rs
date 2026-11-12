@@ -18,6 +18,31 @@ use crate::zval::Zval;
 pub const LIBXML_NOEMPTYTAG: i64 = 1 << 1;
 pub const LIBXML_NOXMLDECL: i64 = 1 << 0;
 
+/// Check the modern serializer's stack budget before passing the tree to
+/// libxml, whose dumper has no PHP stack-limit callback.
+pub(super) fn check_xml_stack(vm: &mut crate::vm::Vm, node: *mut ffi::xmlNode) -> bool {
+    if vm.stack_limit == 0 {
+        return true;
+    }
+    if vm.stack_overflowed() {
+        vm.plain_error("Maximum call stack size reached. Infinite recursion?");
+        return false;
+    }
+    if matches!(
+        node_type(node),
+        XML_ELEMENT_NODE | XML_DOCUMENT_NODE | XML_HTML_DOCUMENT_NODE | XML_DOCUMENT_FRAG_NODE
+    ) {
+        let mut child = node_children(node);
+        while !child.is_null() {
+            if !check_xml_stack(vm, child) {
+                return false;
+            }
+            child = node_next(child);
+        }
+    }
+    true
+}
+
 fn take_buf(p: *mut c_char, len: usize) -> Option<Vec<u8>> {
     if p.is_null() {
         return None;
@@ -51,13 +76,19 @@ pub fn dump_node(
 }
 
 /// `php_libxml_default_dump_doc_to_str`.
-pub fn dump_doc(doc: *mut ffi::xmlDoc, options: i32, encoding: Option<&[u8]>) -> Option<Vec<u8>> {
+pub fn dump_doc(
+    doc: *mut ffi::xmlDoc,
+    options: i32,
+    modern: bool,
+    encoding: Option<&[u8]>,
+) -> Option<Vec<u8>> {
     let enc = encoding.map(cstr);
     let mut len = 0usize;
     let p = unsafe {
         ffi::php_dom_shim_dump_doc(
             doc,
             options,
+            i32::from(modern),
             enc.as_ref().map_or(std::ptr::null(), |c| {
                 c.as_ptr() as *const std::os::raw::c_char
             }),
@@ -78,11 +109,16 @@ pub fn with_no_empty_tags<T>(no_empty: bool, f: impl FnOnce() -> T) -> T {
 
 /// `dom_document_save_xml`: `saveXML(?DOMNode $node, int $options)`.
 pub fn save_xml(
+    vm: &mut crate::vm::Vm,
     doc: *mut ffi::xmlDoc,
     props: &DocProps,
     node: Option<*mut ffi::xmlNode>,
     options: i64,
+    modern: bool,
 ) -> Option<Vec<u8>> {
+    if modern && !check_xml_stack(vm, node.unwrap_or(doc.cast())) {
+        return None;
+    }
     let encoding = unsafe { xmlbytes(ffi::php_dom_shim_doc_encoding(doc)) };
     let no_empty = options & LIBXML_NOEMPTYTAG != 0;
     with_no_empty_tags(no_empty, || match node {
@@ -98,7 +134,7 @@ pub fn save_xml(
             if props.formatoutput {
                 converted |= ffi::XML_SAVE_FORMAT;
             }
-            dump_doc(doc, converted, encoding.as_deref())
+            dump_doc(doc, converted, modern, encoding.as_deref())
         }
     })
 }
@@ -129,58 +165,38 @@ pub fn internal_subset(doc: *mut ffi::xmlDoc, dtd: *mut ffi::xmlNode) -> Option<
     take_buf(p, len)
 }
 
-/// `DOMNode::C14N()`.
+/// Canonicalize the document, a subtree, or an XPath-selected node set.
 pub fn c14n(
     doc: *mut ffi::xmlDoc,
-    node: *mut ffi::xmlNode,
-    root: *mut ffi::xmlNode,
+    subtree: *mut ffi::xmlNode,
+    nodes: *mut ffi::xmlNodeSet,
     exclusive: bool,
     with_comments: bool,
-    ns_prefixes: Option<&[Vec<u8>]>,
+    ns_prefixes: &[CStr8],
 ) -> Option<Vec<u8>> {
     let mode = if exclusive {
         ffi::XML_C14N_EXCLUSIVE_1_0
     } else {
         ffi::XML_C14N_1_0
     };
-    // C14N over a node set: the node's own subtree, expressed as the [node]
-    // list libxml2 filters the whole document down to
-    let mut tab = [node];
-    let mut set = ffi::xmlNodeSet {
-        nodeNr: 1,
-        nodeMax: 1,
-        nodeTab: tab.as_mut_ptr(),
-    };
-    let _ = root;
-    let prefixes: Vec<CStr8> = ns_prefixes
-        .map(|v| v.iter().map(|p| cstr(p)).collect())
-        .unwrap_or_default();
-    let mut prefix_ptrs: Vec<*mut ffi::xmlChar> = prefixes
+    let mut prefixes: Vec<_> = ns_prefixes
         .iter()
         .map(|p| p.as_ptr() as *mut ffi::xmlChar)
         .collect();
-    prefix_ptrs.push(std::ptr::null_mut());
-    let mut out: *mut ffi::xmlChar = std::ptr::null_mut();
-    let r = unsafe {
-        ffi::xmlC14NDocDumpMemory(
+    prefixes.push(std::ptr::null_mut());
+    let mut len = 0;
+    let result = unsafe {
+        ffi::php_dom_shim_c14n(
             doc,
-            &mut set,
+            subtree,
+            nodes,
             mode,
-            if prefix_ptrs.len() > 1 {
-                prefix_ptrs.as_mut_ptr()
-            } else {
-                std::ptr::null_mut()
-            },
-            with_comments as i32,
-            &mut out,
+            prefixes.as_mut_ptr(),
+            i32::from(with_comments),
+            &mut len,
         )
     };
-    if r < 0 || out.is_null() {
-        return None;
-    }
-    let bytes = xmlbytes(out).unwrap_or_default();
-    unsafe { ffi::php_dom_shim_xml_free(out as *mut _) };
-    Some(bytes)
+    take_buf(result, len)
 }
 
 /// `saveXML()`'s `RETURN_NEW_STR` / `RETURN_FALSE` tail.
