@@ -129,33 +129,15 @@ fn bcrypt_cost(hash: &[u8]) -> Option<i64> {
     if !(hash.len() == 60 && hash.starts_with(b"$2y")) {
         return None;
     }
-    // sscanf's %d: optional whitespace and sign, then digits
-    let rest = &hash[4..];
-    let mut i = 0;
-    while rest.get(i).is_some_and(|c| c.is_ascii_whitespace()) {
-        i += 1;
+    // Match the reference's libc integer conversion, including overflow and
+    // the default retained when there is no conversion. Both arguments have
+    // the exact C ABI types required by this fixed format.
+    let hash = std::ffi::CString::new(crate::zval::prefix_nul(hash)).ok()?;
+    let mut cost: libc::c_int = BCRYPT_COST as libc::c_int;
+    unsafe {
+        libc::sscanf(hash.as_ptr(), c"$2y$%d$".as_ptr(), &mut cost);
     }
-    let neg = match rest.get(i) {
-        Some(b'-') => {
-            i += 1;
-            true
-        }
-        Some(b'+') => {
-            i += 1;
-            false
-        }
-        _ => false,
-    };
-    let start = i;
-    while rest.get(i).is_some_and(|c| c.is_ascii_digit()) {
-        i += 1;
-    }
-    if i == start {
-        // no conversion: the default stays
-        return Some(BCRYPT_COST);
-    }
-    let v: i64 = std::str::from_utf8(&rest[start..i]).ok()?.parse().ok()?;
-    Some(if neg { -v } else { v })
+    Some(cost as i64)
 }
 
 /// `php_password_make_salt`: OS bytes, base64 with `+` -> `.`.

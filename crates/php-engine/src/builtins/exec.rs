@@ -511,7 +511,7 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                     Some(x) => x,
                     None => {
                         vm.warn(format!(
-                            "proc_open({path}): failed to open stream: `{mode}' is not a valid mode",
+                            "proc_open({path}): Failed to open stream: `{mode}' is not a valid mode for fopen",
                             path = String::from_utf8_lossy(&path),
                             mode = String::from_utf8_lossy(&mode)
                         ));
@@ -1014,18 +1014,13 @@ fn proc_close(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Long(-1);
     };
     let prev = std::mem::replace(&mut *r.kind.borrow_mut(), ResourceKind::Closed);
-    let ResourceKind::Process(mut p) = prev else {
+    let ResourceKind::Process(p) = prev else {
         return Zval::Long(-1);
     };
-    // proc_open.c waitpid_cached stores the status only for a clean exit.
-    // A signaled status seen by proc_get_status is not cached, so the waitpid
-    // here gets ECHILD and pclose_ret is -1.
-    if p.cached {
-        return Zval::Long(p.exitcode);
-    }
-    if p.signaled {
-        return Zval::Long(-1);
-    }
+    close_process(vm, p)
+}
+
+pub(crate) fn close_process(vm: &mut Vm, mut p: crate::resource::ProcessData) -> Zval {
     // close our child-side pipe ends to avoid deadlock, then reap
     drop(p.child.stdin.take());
     drop(p.child.stdout.take());
@@ -1034,6 +1029,15 @@ fn proc_close(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         if !r.is_closed() {
             crate::builtins::streams::close_stream(vm, &r, false);
         }
+    }
+    // proc_open.c waitpid_cached stores the status only for a clean exit.
+    // A signaled status seen by proc_get_status is not cached, so the waitpid
+    // here gets ECHILD and pclose_ret is -1.
+    if p.cached {
+        return Zval::Long(p.exitcode);
+    }
+    if p.signaled {
+        return Zval::Long(-1);
     }
     match p.child.wait() {
         Ok(st) => {
@@ -1138,6 +1142,14 @@ fn popen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn pclose(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let v = arg(args, 0);
+    // A filter callback still borrows the stream. Reject closing before
+    // fetching it, as fclose does, rather than panicking or freeing it in use.
+    if let Zval::Resource(r) = &v
+        && r.no_fclose.get()
+    {
+        vm.warn("pclose(): cannot close the provided stream, as it must not be manually closed");
+        return Zval::Long(-1);
+    }
     // PHP_Z_PARAM_STREAM: non-resources, closed resources and process
     // resources all fail with the same TypeError.
     if stream_of(vm, &v).is_none() {

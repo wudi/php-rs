@@ -416,7 +416,10 @@ impl Vm {
                 let mut c = Call::new(f.clone());
                 // XMLReader::open()/XML() get a non-static override
                 // (`xmlreader_get_method`), so `$reader->open()` reloads in place
-                if !f.is_static() || crate::builtins::xmlreader::wants_this(&f) {
+                if !f.is_static()
+                    || crate::builtins::xmlreader::wants_this(&f)
+                    || crate::builtins::ffi::wants_this(&f)
+                {
                     c.this = Some(o.clone());
                 }
                 c.called_scope = Some(ce);
@@ -2627,7 +2630,7 @@ impl Vm {
     pub fn call_method_func(&mut self, o: ZObj, f: Rc<Func>, args: Vec<Zval>) -> Option<Zval> {
         let mut call = Call::new(f.clone());
         call.called_scope = Some(o.ce().clone());
-        if !f.is_static() {
+        if !f.is_static() || crate::builtins::ffi::wants_this(&f) {
             call.this = Some(o);
         }
         self.invoke_call(call, args)
@@ -2637,7 +2640,7 @@ impl Vm {
     pub fn call_method_func_named(&mut self, o: ZObj, f: Rc<Func>, args: &ZArray) -> Option<Zval> {
         let mut call = Call::new(f.clone());
         call.called_scope = Some(o.ce().clone());
-        if !f.is_static() {
+        if !f.is_static() || crate::builtins::ffi::wants_this(&f) {
             call.this = Some(o);
         }
         self.invoke_call_named(call, args)

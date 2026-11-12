@@ -1442,7 +1442,7 @@ fn tok_name(t: &Tok) -> String {
 
 /// `zend_parse_ini_string`/`zend_parse_ini_file`: `None` when the input does
 /// not parse (the warning has already been reported).
-fn parse(
+pub fn parse(
     vm: &mut Vm,
     src: &[u8],
     sections: bool,
@@ -1528,6 +1528,18 @@ fn parse_ini_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 pub static FUNCS: &[(&str, BuiltinFn)] = &[
+    ("php_ini_loaded_file", |vm, _| {
+        vm.ini_loaded_file
+            .clone()
+            .map(Zval::Str)
+            .unwrap_or(Zval::Bool(false))
+    }),
+    ("php_ini_scanned_files", |vm, _| {
+        vm.ini_scanned_files
+            .clone()
+            .map(Zval::Str)
+            .unwrap_or(Zval::Bool(false))
+    }),
     ("parse_ini_string", parse_ini_string),
     ("parse_ini_file", parse_ini_file),
 ];

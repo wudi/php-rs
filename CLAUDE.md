@@ -284,3 +284,29 @@ fibers must use the same transfer contract. The VM must outlive every fiber and
 only the running context may access it. Validate optimizer/profile changes with
 the optimized release binary, `Zend/tests/fibers`, and the full Zend regression;
 `php_src_lang/fiber_resume_state.php` also runs in the differential/HTTP suites.
+
+
+## Standard-library compatibility additions
+
+The CLI accepts source on stdin and loads explicit `-c`/`PHPRC` configuration,
+then `PHP_INI_SCAN_DIR` files, then `-d` overrides. `-n` suppresses both file
+sources. `php_ini_loaded_file()` and `php_ini_scanned_files()` use VM metadata;
+differential runners pass `-n` to both interpreters. No system default ini
+search path is inferred from the reference installation.
+
+`builtins/browscap.rs` reuses the raw INI scanner, caches its database per VM,
+and implements wildcard selection and ordered parent inheritance. Its reported
+regex follows `browscap_convert_pattern`, including PHP's exact escaping.
+
+`builtins/ffi.rs` is a deliberately limited CData subset: empty `FFI::cdef()`,
+`FFI::new()` for `int`/`signed int`/`int32_t` scalars and one-dimensional arrays,
+integer indexing, and array/pointer addition and subtraction by an integer.
+Shared Rust storage keeps pointer views alive and bounds-checks access. Native
+library calls, C declarations, CType operations, persistent/unowned allocation
+semantics and the remaining FFI surface are not implemented. This is not a full
+FFI extension or a native-call ABI implementation. The standard-library FFI
+regressions and `standard_ffi_integer_views.php` exercise the implemented subset.
+
+The GC root buffer is persistent bookkeeping (`zend_gc.c` uses
+`pemalloc(..., 1)`), so its allocation is excluded from the request heap counter.
+This avoids reporting its first capacity growth as an unserialize leak.

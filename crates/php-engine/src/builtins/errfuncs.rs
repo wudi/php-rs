@@ -1178,7 +1178,11 @@ pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
     } else {
         String::from_utf8_lossy(&ini_eval(vm, value.as_bytes())).into_owned()
     };
-    let value: &str = &value;
+    startup_ini_parsed(vm, name, &value);
+}
+
+/// Apply a value already evaluated by the INI scanner (configuration files).
+pub fn startup_ini_parsed(vm: &mut Vm, name: &str, value: &str) {
     // `php_ini_parser_cb` stores every directive in the configuration hash;
     // `name[offset]=value` (ZEND_INI_PARSER_POP_ENTRY) builds an array under
     // the bare name instead, and `ini_get` never sees it

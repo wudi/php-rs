@@ -100,6 +100,9 @@ fn buffer_full() -> bool {
 
 /// Append `r` and return its 1-based index (`0` means "not buffered").
 fn push_root(r: Root) -> u32 {
+    // Zend allocates the persistent root buffer with pemalloc(..., 1),
+    // outside the request heap reported by memory_get_usage().
+    let _untracked = crate::mem::pause();
     ROOTS.with(|v| {
         let mut v = v.borrow_mut();
         v.push(r);

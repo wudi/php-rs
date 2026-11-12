@@ -741,6 +741,9 @@ impl Stream {
             return false;
         }
         if !self.eof {
+            if let StreamData::Net(socket) = &mut self.data {
+                self.eof = socket.check_eof();
+            }
             if let StreamData::User(us) = &mut self.data {
                 if us.check_eof(vm) {
                     self.eof = true;
@@ -970,7 +973,7 @@ impl Stream {
                     break;
                 }
             }
-            return Some(data.len());
+            return Some(filters[0].borrow().consumed);
         }
         // streams.c:1204: a user-space stream writes one chunk_size piece at
         // a time (each one a separate stream_write call)
@@ -1702,6 +1705,7 @@ impl Drop for Resource {
                         matches!(f.borrow().kind, crate::builtins::filters::Kind::User { .. })
                     })
             }
+            ResourceKind::Process(_) => true,
             _ => false,
         };
         if !needs || crate::object::no_dtors() {

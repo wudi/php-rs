@@ -28,6 +28,7 @@ fn main() -> ExitCode {
     php_engine::ps_title::save_ps_args();
     let (cli, matches) = cli::parse();
     let seq = cli::sequence(&matches);
+    php_cli::configure_ini(&seq);
 
     // php_cli.c's main() pre-scans for `-i`/`-v`/`-m` and exits at the first
     // one it meets: no script runs, and later options are never applied
@@ -135,10 +136,14 @@ fn main() -> ExitCode {
             None => match cli.args.split_first() {
                 Some((path, rest)) => run_file(path, rest, &scan.ini),
                 None => {
-                    // php reads a script from stdin here; php-rs has none, so
-                    // show the options (clap's help, exit 1 as the old usage)
-                    let _ = cli::Cli::command().print_help();
-                    ExitCode::from(1)
+                    use std::io::Read;
+                    let mut source = Vec::new();
+                    if std::io::stdin().read_to_end(&mut source).is_err() {
+                        return ExitCode::from(1);
+                    }
+                    let mut vm = php_cli::build_vm(&scan.ini);
+                    vm.argv = vec![php_engine::zval::ZStr::from("Standard input code")];
+                    ExitCode::from(vm.run_stdin_source(&source) as u8)
                 }
             },
         },
@@ -342,5 +347,3 @@ fn serve(
     server.run();
     ExitCode::SUCCESS
 }
-
-use clap::CommandFactory;

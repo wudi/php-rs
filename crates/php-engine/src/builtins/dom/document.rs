@@ -288,7 +288,28 @@ pub fn parse_file(
     if resolved.is_null() {
         return (None, errors);
     }
-    let ctxt = unsafe { ffi::xmlCreateFileParserCtxt(resolved) };
+    // libxml's own HTTP loader does not use PHP stream contexts or transports.
+    // Keep a filename on the memory input so relative entities and diagnostics
+    // resolve against the requested URL, just as on the file-parser path.
+    let network = source.starts_with(b"http://") || source.starts_with(b"https://");
+    let bytes = if network {
+        super::super::streams::open_for_read(vm, source, "DOMDocument::load")
+    } else {
+        None
+    };
+    let ctxt = if network {
+        bytes
+            .as_ref()
+            .map(|b| unsafe { ffi::xmlCreateMemoryParserCtxt(b.as_ptr().cast(), b.len() as c_int) })
+            .unwrap_or(std::ptr::null_mut())
+    } else {
+        unsafe { ffi::xmlCreateFileParserCtxt(resolved) }
+    };
+    if network && !ctxt.is_null() {
+        unsafe {
+            ffi::php_dom_shim_ctxt_set_filename(ctxt, resolved);
+        }
+    }
     unsafe { libc::free(resolved as *mut _) };
     if ctxt.is_null() {
         return (None, errors);

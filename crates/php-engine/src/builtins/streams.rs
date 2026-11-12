@@ -228,7 +228,13 @@ fn fopen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             (r, w)
         }
     };
-    match open_wrapper(vm, &path, &mode, readable, writable, &ctx) {
+    let resolved = if has_arg(args, 2) && crate::vm::ops::truthy(&arg(args, 2)) {
+        resolve_include_path(vm, &path)
+    } else {
+        None
+    };
+    let open_path = resolved.as_deref().unwrap_or(&path);
+    match open_wrapper(vm, open_path, &mode, readable, writable, &ctx) {
         Some(o) => {
             let s = o.into_stream(vm, &path, readable, writable, "fopen");
             let temp = matches!(s.stream_type, "TEMP" | "RFC2397");
@@ -805,7 +811,7 @@ fn resolve_include_path(vm: &mut Vm, path: &[u8]) -> Option<Vec<u8>> {
     // a path with a protocol is only resolved by the plain-files wrapper
     if super::fs::is_stream_path(path) {
         let lower = path.to_ascii_lowercase();
-        if lower.starts_with(b"file://") {
+        if lower.starts_with(b"file:///") {
             return realpath(vm, &path[7..]);
         }
         return None;

@@ -1033,8 +1033,8 @@ fn php_serialize_decode(vm: &mut Vm, data: &[u8]) -> bool {
     let ok = v.is_some();
     u.finish(vm);
     let v = match v {
-        Some(Zval::Arr(_)) => v.unwrap(),
-        _ => Zval::new_arr(),
+        None | Some(Zval::Null) => Zval::new_arr(),
+        Some(v) => v,
     };
     if let Some(r) = vm.ext.session.http_session_vars.clone() {
         r.set(v);

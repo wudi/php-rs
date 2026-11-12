@@ -2661,10 +2661,16 @@ fn linkinfo(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 fn tempnam(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let dir = path_bytes(vm, &arg(args, 0));
+    let prefix = path_bytes(vm, &arg(args, 1));
+    for (i, value) in [&dir, &prefix].iter().enumerate() {
+        if value.contains(&0) {
+            vm.arg_value_error(i + 1, "must not contain any null bytes");
+            return Zval::Null;
+        }
+    }
     if !dir.is_empty() && check_open_basedir(vm, &dir) {
         return Zval::Bool(false);
     }
-    let prefix = path_bytes(vm, &arg(args, 1));
     // tempnam() uses the basename of the prefix, truncated to 63 bytes
     let pfx = php_basename(&prefix, b"");
     let pfx = &pfx[..pfx.len().min(63)];

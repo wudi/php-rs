@@ -2,11 +2,12 @@
 
 /** @generate-class-entries */
 
-// The reference build registers these from ext/ffi; php-rs only carries the
-// classes (the extension is not implemented).
+// The implemented subset supports owned integer data; native calls are pending.
 namespace {
     final class FFI
     {
+        public static function cdef(string $code = "", ?string $lib = null): FFI {}
+        public static function new(FFI\CType|string $type, bool $owned = true, bool $persistent = false): FFI\CData {}
     }
 }
 

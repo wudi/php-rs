@@ -1,0 +1,20 @@
+<?php
+$dir = __DIR__ . '/standard_ini_fixture';
+mkdir($dir);
+file_put_contents($dir . '/loaded.ini', "date.timezone=UTC\n");
+file_put_contents($dir . '/0.ini', "date.timezone=Antarctica/McMurdo\n");
+$php = escapeshellarg(PHP_BINARY);
+$ini = escapeshellarg($dir . '/loaded.ini');
+$code = escapeshellarg('var_dump(basename(php_ini_loaded_file()), basename(trim(php_ini_scanned_files())), ini_get("date.timezone"));');
+putenv('PHP_INI_SCAN_DIR=' . $dir);
+passthru("$php -c $ini -r $code");
+passthru("$php -n -r " . escapeshellarg('var_dump(php_ini_loaded_file(), php_ini_scanned_files());'));
+$process = proc_open("$php -n", [0 => ['pipe', 'r'], 1 => ['pipe', 'w']], $pipes);
+fwrite($pipes[0], '<?php echo "stdin works\n";');
+fclose($pipes[0]);
+echo stream_get_contents($pipes[1]);
+fclose($pipes[1]);
+var_dump(proc_close($process));
+unlink($dir . '/loaded.ini');
+unlink($dir . '/0.ini');
+rmdir($dir);

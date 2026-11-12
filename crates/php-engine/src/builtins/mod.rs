@@ -3,6 +3,7 @@
 
 pub mod array;
 pub mod bcmath;
+mod browscap;
 pub mod bz2;
 pub mod calendar;
 pub mod class_registry;
@@ -21,6 +22,7 @@ pub mod errfuncs;
 pub mod exceptions;
 pub mod exec;
 pub mod exif;
+pub mod ffi;
 pub mod fiber;
 pub mod fileinfo;
 pub mod filter;
@@ -256,6 +258,7 @@ pub struct ExtState {
     /// `BG(user_filter_map)`: the filter names stream_filter_register() added,
     /// in registration order (`stream_get_filters()` lists them last)
     pub registered_filters: Vec<ZStr>,
+    pub browscap: Option<Rc<browscap::Database>>,
     /// the same entries with the class each name instantiates
     pub filter_classes: Vec<(ZStr, ZStr)>,
     /// ZLIBG(compression_coding): the encoding ob_gzhandler picked, 0 = none
@@ -364,6 +367,7 @@ impl Default for ExtState {
             have_called_openlog: false,
             last_http_headers: None,
             registered_filters: Vec::new(),
+            browscap: None,
             filter_classes: Vec::new(),
             compression_coding: 0,
             output_compression: 0,
@@ -445,6 +449,7 @@ pub fn register(vm: &mut Vm) {
         errfuncs::FUNCS,
         phpinfo::FUNCS,
         ini::FUNCS,
+        browscap::FUNCS,
         constants::FUNCS,
         json::FUNCS,
         pcre::FUNCS,

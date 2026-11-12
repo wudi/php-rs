@@ -632,16 +632,30 @@ pub fn connect_opt(
             else {
                 return Err((0, resolve_error(host)));
             };
-            let bind: SocketAddr = if addr.is_ipv4() {
-                "0.0.0.0:0".parse().unwrap()
+            // PHP lets connect select the local address. Explicit wildcard
+            // binding before connect can make Darwin reject loopback sends.
+            use std::os::fd::FromRawFd;
+            let domain = if addr.is_ipv4() {
+                libc::AF_INET
             } else {
-                "[::]:0".parse().unwrap()
+                libc::AF_INET6
             };
-            let s = std::net::UdpSocket::bind(bind).map_err(|e| {
+            let fd = unsafe { libc::socket(domain, libc::SOCK_DGRAM, libc::IPPROTO_UDP) };
+            if fd < 0 {
+                let c = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                return Err((c, err_text(c)));
+            }
+            // Ownership transfers immediately so all subsequent error paths close fd.
+            let s = unsafe { std::net::UdpSocket::from_raw_fd(fd) };
+            // socket() does not set close-on-exec on Darwin, unlike std's bind.
+            if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+                let c = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                return Err((c, err_text(c)));
+            }
+            s.set_nonblocking(true).map_err(|e| {
                 let c = e.raw_os_error().unwrap_or(0);
                 (c, err_text(c))
             })?;
-            s.set_nonblocking(true).ok();
             s.connect(addr).map_err(|e| {
                 let c = e.raw_os_error().unwrap_or(0);
                 (c, err_text(c))
@@ -1484,6 +1498,30 @@ pub struct NetSocket {
 }
 
 impl NetSocket {
+    /// CHECK_LIVENESS must not consume data or block, even for blocking streams.
+    pub fn check_eof(&mut self) -> bool {
+        if matches!(self.sock, Sock::Tcp(_) | Sock::Unix(_)) {
+            let mut byte = 0u8;
+            // The fd remains owned by self.sock; recv only writes one byte.
+            let n = unsafe {
+                libc::recv(
+                    self.sock.fd(),
+                    (&mut byte as *mut u8).cast(),
+                    1,
+                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                )
+            };
+            if n == 0 {
+                self.eof = true;
+            } else if n < 0 {
+                let error = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if error != libc::EWOULDBLOCK && error != libc::EAGAIN && error != libc::EMSGSIZE {
+                    self.eof = true;
+                }
+            }
+        }
+        self.eof
+    }
     pub fn new(sock: Sock) -> NetSocket {
         NetSocket {
             sock,

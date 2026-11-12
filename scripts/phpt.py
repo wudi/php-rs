@@ -283,6 +283,8 @@ def env_for(secs, cwd, interpreter_from=None):
     env = dict(os.environ)
     if interpreter_from:
         env["TEST_PHP_EXECUTABLE"] = interpreter_from
+        env["TEST_PHP_EXECUTABLE_ESCAPED"] = shlex.quote(interpreter_from)
+        env["TEST_PHP_EXTRA_ARGS"] = ""
     txt = secs.get(b"ENV", b"").decode("utf-8", "surrogateescape")
     for line in txt.replace("{PWD}", cwd).replace("\r\n", "\n").split("\n"):
         name, sep, value = line.partition("=")
@@ -291,13 +293,21 @@ def env_for(secs, cwd, interpreter_from=None):
     return env
 
 
+class RunOutput(bytes):
+    """Merged output with its exit status; remains bytes for existing callers."""
+    def __new__(cls, output, returncode):
+        value = super().__new__(cls, output)
+        value.returncode = returncode
+        return value
+
+
 def run(cmd, cwd, timeout, env=None):
     """Run one command, merged stdout+stderr, no stdin; None on timeout."""
     try:
         p = subprocess.run(cmd, cwd=cwd, stdin=subprocess.DEVNULL,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            timeout=timeout, env=env)
-        return p.stdout
+        return RunOutput(p.stdout, p.returncode)
     except subprocess.TimeoutExpired:
         return None
 
@@ -408,7 +418,7 @@ def _check_locked(secs, path, d, timeout, verbose):
                 _write(skip_file, skip)
                 run([REF, "-n"] + _DEFAULT_INI + [skip_file], d, timeout, bin_env)
                 os.unlink(skip_file)
-        got = run([BIN] + _DEFAULT_INI + ini + ["--run", test_file] + args, d, timeout, bin_env)
+        got = run([BIN, "-n"] + _DEFAULT_INI + ini + ["--run", test_file] + args, d, timeout, bin_env)
         if clean is not None:
             run([REF, "-n"] + _DEFAULT_INI + [clean_file], d, timeout, env)
     finally:
@@ -422,9 +432,12 @@ def _check_locked(secs, path, d, timeout, verbose):
         return ("fail", path, "php-rs timed out")
     if ref is None:
         return ("fail", path, "reference timed out (raise -t)")
-    if ref == got:
+    same_exit = ref.returncode == got.returncode
+    if ref == got and same_exit:
         return ("pass", path, "")
     detail = _first_diff(ref, got) if verbose else ""
+    if verbose and not same_exit:
+        detail += "\n      exit status: ref %d, got %d" % (ref.returncode, got.returncode)
     if not matches(secs, ref):
         return ("stale", path, detail)
     return ("fail", path, detail)
@@ -558,6 +571,10 @@ def self_test():
     env = env_for({b"ENV": b"A=1\nB={PWD}/d\n"}, "/x")
     eq((env["A"], env["B"], env["PHPT_SELFTEST_VAR"]), ("1", "/x/d", "keep"),
        "--ENV-- adds to the inherited environment")
+    env = env_for({}, "/x", "/path with spaces/php")
+    eq(shlex.split(env["TEST_PHP_EXECUTABLE_ESCAPED"]), [env["TEST_PHP_EXECUTABLE"]],
+       "subprocess tests use the selected interpreter with shell quoting")
+    eq(env["TEST_PHP_EXTRA_ARGS"], "", "subprocess tests do not inherit unrelated CLI flags")
 
     with tempfile.TemporaryDirectory() as td:
         p = os.path.join(td, "t.phpt")
@@ -588,6 +605,10 @@ def self_test():
         with open(slow, "w") as f:
             f.write("#!/bin/sh\nsleep 5\n")
         os.chmod(slow, 0o755)
+        different_exit = os.path.join(td, "exit2.sh")
+        with open(different_exit, "w") as f:
+            f.write("#!/bin/sh\ncat got.out\nexit 2\n")
+        os.chmod(different_exit, 0o755)
         t = os.path.join(td, "case.phpt")
         with open(t, "wb") as f:
             f.write(b"--TEST--\nx\n--FILE--\n<?php ?>\n--EXPECT--\nok\n")
@@ -602,6 +623,8 @@ def self_test():
 
         try:
             verdict("ok\n", "ok\n", "pass", "identical output passes")
+            verdict("ok\n", "ok\n", "fail", "equal output with different exit status fails",
+                    bin_stub=different_exit)
             verdict("ok\n", "bad\n", "fail", "mismatch that matches EXPECT fails")
             verdict("bad\n", "worse\n", "stale", "mismatch the reference also fails is stale")
             verdict("ok\n", "ok\n", "fail", "hung php-rs is a failure, not a pass",

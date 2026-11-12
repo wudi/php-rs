@@ -122,6 +122,7 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::zlib::DEFLATE_CONTEXT,
     &super::bcmath::NUMBER,
     &super::gmp::GMP,
+    &super::ffi::FFI,
     &super::session::SESSION_HANDLER,
     &super::zip::ZIP_ARCHIVE,
     &super::ftp::CONNECTION,
@@ -783,6 +784,9 @@ pub fn object_do_operation(
     a: &Zval,
     b: &Zval,
 ) -> Option<Zval> {
+    if let Some(v) = super::ffi::operation(vm, code, a, b) {
+        return Some(v);
+    }
     if let Some(v) = super::gmp::do_operation(vm, code, a, b) {
         return Some(v);
     }
@@ -1087,6 +1091,9 @@ pub fn dim_ref_slot(vm: &mut Vm, o: &ZObj, d: Option<&Zval>) -> Option<*mut Zval
 }
 
 pub fn dim_read_hook(vm: &mut Vm, o: &ZObj, d: &Zval, is: bool) -> Option<Zval> {
+    if let Some(v) = super::ffi::dim_read(vm, o, d) {
+        return Some(v);
+    }
     // sxe_dimension_read
     if let Some(v) = super::simplexml::properties::dim_read(vm, o, d, is) {
         return Some(v);
@@ -1224,6 +1231,9 @@ pub fn dim_write_fetch_hook(
 }
 
 pub fn dim_write_hook(vm: &mut Vm, o: &ZObj, d: Option<&Zval>, v: &Zval) -> bool {
+    if super::ffi::dim_write(vm, o, d, v) {
+        return true;
+    }
     // sxe_dimension_write
     if super::simplexml::properties::dim_write(vm, o, d, v) {
         return true;

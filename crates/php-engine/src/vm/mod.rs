@@ -446,6 +446,10 @@ pub struct Vm {
     /// `-d` and the ini file defined, which `get_cfg_var` reads. Runtime
     /// `ini_set` does not touch it.
     pub cfg: HashMap<ZStr, Zval>,
+    pub ini_loaded_file: Option<ZStr>,
+    /// Original SAPI User-Agent, before userland $_SERVER copy-on-write.
+    pub request_user_agent: Option<ZStr>,
+    pub ini_scanned_files: Option<ZStr>,
     pub precision: i32,
     pub serialize_precision: i32,
     /// `EG(timeout_seconds)`/`EG(hard_timeout)` and the running deadline
@@ -715,6 +719,9 @@ impl Vm {
             included_order: Vec::new(),
             ini: HashMap::new(),
             cfg: HashMap::new(),
+            ini_loaded_file: None,
+            request_user_agent: None,
+            ini_scanned_files: None,
             precision: 14,
             serialize_precision: -1,
             timer: Default::default(),
@@ -1368,6 +1375,13 @@ impl Vm {
         self.exit_status
     }
 
+    pub fn run_stdin_source(&mut self, source: &[u8]) -> i32 {
+        self.script_filename = Some(ZStr::empty());
+        self.execute_source(source, "Standard input code", false, true);
+        self.shutdown();
+        self.exit_status
+    }
+
     /// The cli-server's router script: a returned `false` declines the request
     /// (`php_cli_server_dispatch_router`). The request stays open: the caller
     /// runs the target script next and calls `shutdown` once at the end.
@@ -1766,6 +1780,14 @@ impl Vm {
             self.init_request_superglobals(has(b'S'), has(b'G'), has(b'P'), has(b'C'), req);
             return;
         }
+        self.request_user_agent = if has(b'S') {
+            server.get_str(b"HTTP_USER_AGENT").and_then(|v| match v {
+                Zval::Str(s) => Some(s.clone()),
+                _ => None,
+            })
+        } else {
+            None
+        };
         *self.var_slot(0, b"_SERVER") = if has(b'S') {
             Zval::arr(server)
         } else {
@@ -2013,6 +2035,14 @@ impl Vm {
         *self.var_slot(0, b"_FILES") = Zval::arr(files);
         *self.var_slot(0, b"_COOKIE") = Zval::arr(cookie);
         *self.var_slot(0, b"_REQUEST") = Zval::arr(request);
+        self.request_user_agent = if s {
+            server.get_str(b"HTTP_USER_AGENT").and_then(|v| match v {
+                Zval::Str(s) => Some(s.clone()),
+                _ => None,
+            })
+        } else {
+            None
+        };
         *self.var_slot(0, b"_SERVER") = if s {
             Zval::arr(server)
         } else {
@@ -2347,6 +2377,10 @@ impl Vm {
         let streams = crate::resource::take_stream_dtors();
         let had = !streams.is_empty();
         for (id, kind) in streams {
+            if let crate::resource::ResourceKind::Process(p) = kind {
+                crate::builtins::exec::close_process(self, p);
+                continue;
+            }
             let r = std::rc::Rc::new(crate::resource::Resource {
                 id,
                 kind: std::cell::RefCell::new(kind),

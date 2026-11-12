@@ -48,6 +48,8 @@ impl Brigade {
 
 /// `php_stream_filter` (main/streams/php_stream_filter_api.h:42).
 pub struct Filter {
+    /// Bytes accepted by the first filter in the last write invocation.
+    pub consumed: usize,
     pub kind: Kind,
     /// the filter name as requested, for the "Stream filter (%s)" warnings
     pub name: String,
@@ -240,6 +242,7 @@ pub fn create(
         }
     };
     Some(Filter {
+        consumed: 0,
         kind,
         name: name.to_string(),
         chain,
@@ -280,6 +283,7 @@ pub fn run_chain_status(
         brig.push(Rc::new(RefCell::new(Bucket { buf: data })));
     }
     for f in chain {
+        f.borrow_mut().consumed = brig.buckets.iter().map(|b| b.borrow().buf.len()).sum();
         let (status, out) = run_one(vm, f, brig, flags);
         match status {
             PSFS_PASS_ON => brig = out,
@@ -594,6 +598,7 @@ fn run_user(
         Zval::Bool(flags & PSFS_FLAG_FLUSH_CLOSE != 0),
     ];
     let ret = vm.call_method_func(obj.clone(), method, args);
+    f.borrow_mut().consumed = crate::vm::ops::to_long(&consumed.get()).max(0) as usize;
     // user_filters.c:230: the hook is nulled again once the callback returns
     if let (Some(r), Some(s)) = (&held, saved_nofclose) {
         r.no_fclose.set(s);

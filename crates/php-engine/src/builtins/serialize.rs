@@ -643,7 +643,11 @@ impl SeqUnser {
             st: self.st.clone(),
         };
         let root = parser.new_cell(Zval::Null);
+        let orig_len = self.st.borrow().entries.len();
         if !parser.unser(vm, &mut self.p, &root) {
+            // php_var_unserialize invalidates slots from a failed nested
+            // decode, including session decoders sharing this var_hash.
+            self.st.borrow_mut().entries[orig_len..].fill(None);
             return None;
         }
         Some(Zval::Ref(root))

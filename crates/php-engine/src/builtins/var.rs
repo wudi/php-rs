@@ -28,6 +28,9 @@ pub(crate) fn debug_props(
     vm: &mut Vm,
     o: &ZObj,
 ) -> (Vec<(Key, Zval, Option<String>)>, Option<usize>) {
+    if let Some(props) = super::ffi::debug_props(o) {
+        return (props, None);
+    }
     if let Some(f) = o.ce().magic.debug_info.clone() {
         let r = vm.call_method_func(o.clone(), f, vec![]);
         // `zend_std_get_debug_info` unwraps a returned reference before the
@@ -267,7 +270,11 @@ fn var_dump_into(
             let prefix = super::lazy::var_dump_prefix(o);
             out.extend_from_slice(prefix.as_bytes());
             out.extend_from_slice(b"object(");
-            out.extend_from_slice(display_class_name(o));
+            if let Some(name) = super::ffi::debug_name(o) {
+                out.extend_from_slice(name.as_bytes());
+            } else {
+                out.extend_from_slice(display_class_name(o));
+            }
             out.extend_from_slice(format!(")#{} ({}) {{\n", o.handle(), count).as_bytes());
             for (k, val, uninit) in props {
                 // var.c:66 `php_object_property_dump`, same shape as the array
@@ -796,7 +803,11 @@ fn debug_zval_dump_into(
             // php_var_dump_object_prefix: debug_zval_dump shows it too
             out.extend_from_slice(super::lazy::var_dump_prefix(o).as_bytes());
             out.extend_from_slice(b"object(");
-            out.extend_from_slice(display_class_name(o));
+            if let Some(name) = super::ffi::debug_name(o) {
+                out.extend_from_slice(name.as_bytes());
+            } else {
+                out.extend_from_slice(display_class_name(o));
+            }
             out.extend_from_slice(
                 format!(
                     ")#{} ({}) refcount({}){{\n",
