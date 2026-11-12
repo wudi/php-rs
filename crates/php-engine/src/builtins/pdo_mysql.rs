@@ -2673,7 +2673,7 @@ impl PdoStmt for MysqlStmtState {
     /// `PDO::PARAM_LOB`: a stream becomes its whole contents, in place.
     fn exec_pre(&self, vm: &mut Vm, st: &Stmt) -> bool {
         let params = st.params.borrow().clone();
-        for p in params.iter() {
+        for (index, p) in params.iter().enumerate() {
             if !p.is_param {
                 continue;
             }
@@ -2706,6 +2706,8 @@ impl PdoStmt for MysqlStmtState {
             }
             if let Zval::Ref(r) = &p.value {
                 r.set(Zval::Str(ZStr::new(data)));
+            } else {
+                st.params.borrow_mut()[index].value = Zval::Str(ZStr::new(data));
             }
         }
         true

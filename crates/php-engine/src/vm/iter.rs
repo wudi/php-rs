@@ -89,6 +89,14 @@ pub enum FeIter {
         first: bool,
         h: IterHandle,
     },
+    /// PDO's C iterator: no user-visible InternalIterator wrapper.
+    Pdo {
+        obj: ZObj,
+        ahead: Option<Zval>,
+        pos: i64,
+        first: bool,
+        h: IterHandle,
+    },
     /// Iterator object
     Iter {
         obj: ZObj,
@@ -277,6 +285,29 @@ impl Vm {
                             pos: 0,
                             first: true,
                             h: IterHandle::take(),
+                        },
+                    );
+                    return;
+                }
+                if crate::builtins::pdo::uses_native_iterator(o.ce()) {
+                    if by_ref {
+                        self.plain_error("An iterator cannot be used with foreach by reference");
+                        return;
+                    }
+                    let h = IterHandle::take();
+                    let ahead = crate::builtins::pdo::iter_fetch(self, &o);
+                    if self.exception.is_some() {
+                        return;
+                    }
+                    self.set_iter(
+                        fi,
+                        slot,
+                        FeIter::Pdo {
+                            obj: o,
+                            ahead,
+                            pos: 0,
+                            first: true,
+                            h,
                         },
                     );
                     return;
@@ -1057,6 +1088,21 @@ impl Vm {
                 }
                 *first = false;
                 crate::builtins::spl_fixed::iter_at(obj, *pos)
+            }
+            FeIter::Pdo {
+                obj,
+                ahead,
+                pos,
+                first,
+                h: _,
+            } => {
+                if !*first {
+                    drop(ahead.take());
+                    *ahead = crate::builtins::pdo::iter_fetch(self, obj);
+                    *pos += 1;
+                }
+                *first = false;
+                ahead.clone().map(|v| (Zval::Long(*pos), v))
             }
             FeIter::Iter { obj, first, h: _ } => {
                 // a RecursiveIteratorIterator subclass with a C-level iterator

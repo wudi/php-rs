@@ -1167,6 +1167,17 @@ pub fn dim_write_fetch_hook(
     d: Option<&Zval>,
     mode: crate::vm::paths::FetchMode,
 ) -> Option<Zval> {
+    if o.ce().lcname.as_bytes() == b"pdorow" {
+        let Some(d) = d else {
+            vm.plain_error("Cannot append to PDORow offset");
+            return Some(Zval::Undef);
+        };
+        let value = super::pdo::dim_read(vm, o, d, false).unwrap_or(Zval::Null);
+        if vm.exception.is_none() && !matches!(value, Zval::Obj(_)) {
+            vm.notice("Indirect modification of overloaded element of PDORow has no effect");
+        }
+        return Some(value);
+    }
     if d.is_none() {
         if let Some(v) = super::intl::resourcebundle::dim_write_none(vm, o) {
             return Some(v);

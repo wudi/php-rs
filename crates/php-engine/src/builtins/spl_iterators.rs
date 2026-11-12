@@ -493,7 +493,7 @@ fn dit_construct(vm: &mut Vm, args: &mut [Zval], dit_type: i32) {
     }
     let mut target = inner.clone();
     if !inner.ce().is_subclass_of_name(b"iterator") {
-        let agg_ce = inner.ce().clone();
+        let agg_ce = inner_ce.clone().unwrap_or_else(|| inner.ce().clone());
         if agg_ce.is_subclass_of_name(b"iteratoraggregate") {
             match iterator_from_aggregate(vm, &inner, &agg_ce) {
                 Some(it) => target = it,

@@ -427,6 +427,12 @@ fn frame_children(f: &crate::vm::Frame, out: &mut Vec<Key>) {
         match it {
             crate::vm::iter::FeIter::Arr { arr, .. } => arr_key(arr, out),
             crate::vm::iter::FeIter::ArrRef { r, .. } => out.push(Key::Ref(Rc::as_ptr(&r.0))),
+            crate::vm::iter::FeIter::Pdo { obj, ahead, .. } => {
+                out.push(Key::Obj(obj.as_ptr()));
+                if let Some(v) = ahead {
+                    zval_key(v, out);
+                }
+            }
             crate::vm::iter::FeIter::Props { obj, .. }
             | crate::vm::iter::FeIter::Dll { obj, .. }
             | crate::vm::iter::FeIter::SplArr { obj, .. }
