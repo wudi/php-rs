@@ -432,6 +432,13 @@ fn build_pdo_mysql() {
 }
 
 fn main() {
+    println!("cargo:rerun-if-changed=third_party/php_glob");
+    cc::Build::new()
+        .include("third_party/php_glob/compat")
+        .include("third_party/php_glob")
+        .file("third_party/php_glob/php_glob.c")
+        .file("third_party/php_glob/shim.c")
+        .compile("php_glob");
     build_timelib();
     build_lexbor();
     build_uriparser();

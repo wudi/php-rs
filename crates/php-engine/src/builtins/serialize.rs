@@ -1765,7 +1765,7 @@ impl<'a> Parser<'a> {
     ) -> bool {
         if has_unserialize {
             let mut arr = ZArray::new();
-            if !self.nested_array(vm, p, &mut arr, elements) {
+            if !self.nested_array(vm, p, &mut arr, elements) || !self.finish_nested(p) {
                 o.set_flag(oflags::DESTRUCTOR_CALLED);
                 self.st.borrow_mut().garbage.push(Zval::arr(arr));
                 return false;
@@ -1774,11 +1774,11 @@ impl<'a> Parser<'a> {
                 .borrow_mut()
                 .delayed
                 .push(Delayed::Unserialize(o.clone(), Zval::arr(arr)));
-            return self.finish_nested(p);
+            return true;
         }
         let ce = o.ce().clone();
         let has_wakeup = !is_incomplete(&ce) && ce.methods.contains_key(b"__wakeup".as_slice());
-        if !self.nested_object(vm, p, o, elements) {
+        if !self.nested_object(vm, p, o, elements) || !self.finish_nested(p) {
             if has_wakeup {
                 o.set_flag(oflags::DESTRUCTOR_CALLED);
             }
@@ -1790,7 +1790,7 @@ impl<'a> Parser<'a> {
                 .delayed
                 .push(Delayed::Wakeup(o.clone()));
         }
-        self.finish_nested(p)
+        true
     }
 
     /// `zend_verify_prop_assignable_by_ref` (strict) for a just parsed slot.

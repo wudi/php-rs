@@ -1,3 +1,6 @@
+> Historical PHP 8.5.12 baseline. The active target was subsequently upgraded to
+> PHP 8.5.14-dev; see [the upgrade report](php-8.5.14-upgrade.md).
+
 # Standard test failure triage (2026-11-11)
 
 Reference: `/opt/homebrew/bin/php -n`, PHP 8.5.12. Scope: the 52 PHPT files
@@ -49,6 +52,54 @@ production performance claim or benchmark result attached.
 The small safe CData subset is sufficient for these regressions; a complete C
 parser/libffi/native ABI integration would be a separate project. Configuration
 and browscap reuse the existing INI parser rather than adding another parser.
+
+## Follow-up: 20 EXPECT failures and one BORK
+
+The supplied source tree is **PHP 8.5.14-dev**, commit `50207d1f5ad`; the
+configured Homebrew reference is **PHP 8.5.12**. New EXPECT behavior must not be
+treated as the pinned reference's behavior without changing the compatibility
+target explicitly.
+
+Two failures were fixture/work-directory issues. `run-tests.php` was launched
+from `php-rs`, so `open_basedir=.` excluded its sibling `php-src` tree. Running
+from `php-src` makes both `bug41518` and `bug70362` pass. `bug41518` also had an
+empty fixture directory left behind: its SKIPIF and CLEAN call `unlink()` on a
+directory. Only that empty directory was removed; the upstream test was not
+edited. Subsequent runs leave no fixture behind.
+
+Using reference PHP to host `run-tests.php`, both reference and php-rs report
+**3 passed / 18 failed / 0 borked** for these 21 selected tests. This is an
+EXPECT-based result, not evidence that the two interpreters match on all 21.
+
+`parse_ini_basic` exposed a real runner-hosting discrepancy: PHP's
+`php_array_to_envp` skips values whose string conversion is empty, while php-rs
+passed an empty value to the child. The missing-versus-empty distinction changes
+INI fallback expansion. `proc_open` now omits those entries after conversion;
+`"0"` remains present, explicit environments still replace inheritance, and the
+parent environment is unchanged. The direct regression covers both shell and
+argv commands, empty string/null/false values, and nonempty values. The Python
+PHPT runner now applies the same empty-value omission; its self-test has 69
+checks. This adds one empty-string check per environment entry and no new ABI,
+dependency, or native allocation path.
+
+After the fix, php-rs itself hosts `run-tests.php` and the three tests above
+all pass. The 21-test self-hosted rerun reports **3 passed / 18 failed / 0
+borked**, with exactly the same failing test names as the reference-hosted,
+reference-interpreter run. The differential runner reports **12 passed / 0
+failed / 9 stale**; `parse_ini_basic` now also matches its EXPECT section.
+The new direct environment regression is byte-identical with exit status 0 on
+both interpreters (before the fix, eight absent-variable results differed).
+Final follow-up validation: `tests/run.sh` 818 passed / 1 existing GC failure /
+0 skipped; `cargo test` 356 passed / 0 failed / 2 ignored; release build has
+zero warnings; formatting, whitespace checks, and the 69 harness self-tests pass.
+
+To run the upstream harness with the correct working directory:
+
+```sh
+cd /Users/eagle/workspace/php-src
+/Users/eagle/workspace/php-rs/target/release/php-rs -n run-tests.php -q \
+  -p /Users/eagle/workspace/php-rs/target/release/php-rs ext/standard/tests/
+```
 
 ## Validation
 

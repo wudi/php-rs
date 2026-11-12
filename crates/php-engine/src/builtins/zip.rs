@@ -1474,26 +1474,20 @@ fn zip_glob(vm: &mut Vm, pattern: &[u8], flags: i64, out: &mut ZArray) -> i64 {
         return -1;
     }
     let c = cstr(pattern);
-    let mut gl = unsafe { std::mem::zeroed::<libc::glob_t>() };
-    let rc = unsafe { libc::glob(c.as_ptr(), (flags & !ONLYDIR) as i32, None, &mut gl) };
-    if rc != 0 {
-        unsafe { libc::globfree(&mut gl) };
+    let Ok(paths) = crate::glob::expand(&c, flags as i32) else {
         return 0;
-    }
-    if gl.gl_pathc == 0 || gl.gl_pathv.is_null() {
-        unsafe { libc::globfree(&mut gl) };
+    };
+    let Some(first) = paths.first() else {
         return 0;
-    }
+    };
     // php_zip.c:702: the dirname of the first match decides; -1 makes the
     // caller return false
-    let first = unsafe { CStr::from_ptr(*gl.gl_pathv) }.to_bytes();
     if crate::builtins::fs::check_open_basedir(vm, first) {
-        unsafe { libc::globfree(&mut gl) };
         return -1;
     }
     let mut n = 0i64;
-    for i in 0..gl.gl_pathc {
-        let p = unsafe { CStr::from_ptr(*gl.gl_pathv.add(i)) }.to_bytes();
+    for path in &paths {
+        let p = path.as_slice();
         if flags & ONLYDIR != 0 {
             match std::fs::metadata(crate::builtins::fs::os_path(p)) {
                 Ok(m) if m.is_dir() => {}
@@ -1503,7 +1497,6 @@ fn zip_glob(vm: &mut Vm, pattern: &[u8], flags: i64, out: &mut ZArray) -> i64 {
         out.push(Zval::Str(ZStr::from_slice(p)));
         n += 1;
     }
-    unsafe { libc::globfree(&mut gl) };
     n
 }
 

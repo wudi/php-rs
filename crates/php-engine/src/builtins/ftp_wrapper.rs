@@ -3,10 +3,8 @@
 //! recursive `mkdir`; write modes, `unlink`/`rename`/`rmdir` are not
 //! implemented here (the ftp_* extension functions are separate).
 //!
-//! The protocol parsing keeps the C's 512-byte `tmp_line` buffers, including
-//! their leak between calls: `stat()`'s MDTM scan walks past the terminating
-//! NUL into the previous (longer) SIZE reply, which is what the reference
-//! does and what `ftp_url_stat_mdtm_no_digits.phpt` pins.
+//! Protocol parsing uses the C's 512-byte `tmp_line` buffers. MDTM parsing
+//! stops at the current reply's NUL rather than reading a previous reply's tail.
 
 use crate::builtins::fs::StatBuf;
 use crate::builtins::streams::Opened;
@@ -602,15 +600,15 @@ pub(crate) fn url_stat(vm: &mut Vm, path: &[u8], ctx: &Option<Zval>) -> Option<S
     write_cmd(&mut c, b"MDTM", &u.path);
     let result = get_result(&mut c, &mut tmp);
     let mtime = if result == 213 {
-        // the C's scan runs past the NUL into the previous reply's tail
+        // PHP 8.5.14 bounds the digit search by the reply's terminating NUL.
         let mut p = 4;
-        while p < TMP_SIZE && !tmp.buf[p].is_ascii_digit() {
+        while p < tmp.len && tmp.buf[p] != 0 && !tmp.buf[p].is_ascii_digit() {
             p += 1;
         }
-        if p == TMP_SIZE {
+        if p >= tmp.len || tmp.buf[p] == 0 {
             -1
         } else {
-            mdtm_stamp(&tmp.buf[p..]).unwrap_or(-1)
+            mdtm_stamp(crate::zval::prefix_nul(&tmp.buf[p..tmp.len])).unwrap_or(-1)
         }
     } else {
         -1

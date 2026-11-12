@@ -30,7 +30,7 @@ CLI:
   phpt.py --self-test
 
 env:
-  REF_PHP       reference interpreter (default /opt/homebrew/bin/php)
+  REF_PHP       reference interpreter (default target/php-reference-8.5.14-dev/sapi/cli/php)
   PHP_RS        interpreter under test (default target/release/php-rs)
   PHPT_TIMEOUT  default per-test timeout, overridden by -t
 
@@ -63,7 +63,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.environ.get("PHP_RS", os.path.join(ROOT, "target/release/php-rs"))
-REF = os.environ.get("REF_PHP", "/opt/homebrew/bin/php")
+REF = os.environ.get("REF_PHP", os.path.join(ROOT, "target/php-reference-8.5.14-dev/sapi/cli/php"))
 DEFAULT_TIMEOUT = float(os.environ.get("PHPT_TIMEOUT", 60))
 # `-p PHP_RS_PATH`: TEST_PHP_EXECUTABLE that support files see under php-rs
 # (see env_for); None means "do not set it", the historical behaviour.
@@ -290,7 +290,9 @@ def env_for(secs, cwd, interpreter_from=None):
         name, sep, value = line.partition("=")
         if sep and name.strip():
             env[name.strip()] = value.strip()
-    return env
+    # run-tests.php passes this map through proc_open's php_array_to_envp,
+    # which omits empty values (including explicit --ENV-- overrides).
+    return {name: value for name, value in env.items() if value != ""}
 
 
 class RunOutput(bytes):
@@ -574,7 +576,11 @@ def self_test():
     env = env_for({}, "/x", "/path with spaces/php")
     eq(shlex.split(env["TEST_PHP_EXECUTABLE_ESCAPED"]), [env["TEST_PHP_EXECUTABLE"]],
        "subprocess tests use the selected interpreter with shell quoting")
-    eq(env["TEST_PHP_EXTRA_ARGS"], "", "subprocess tests do not inherit unrelated CLI flags")
+    eq("TEST_PHP_EXTRA_ARGS" in env, False,
+       "subprocess tests do not inherit unrelated CLI flags")
+    env = env_for({b"ENV": b"PHPT_SELFTEST_VAR=\nZERO=0\n"}, "/x")
+    eq("PHPT_SELFTEST_VAR" in env, False, "empty --ENV-- replaces inheritance with absence")
+    eq(env["ZERO"], "0", "zero is a nonempty environment value")
 
     with tempfile.TemporaryDirectory() as td:
         p = os.path.join(td, "t.phpt")

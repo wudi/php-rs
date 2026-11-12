@@ -2057,6 +2057,7 @@ pub(crate) fn close_stream(
             ResourceKind::Stream(s) => s.write_filters.clone(),
             _ => return,
         };
+        let _guard = super::filters::lock_chain(&filters);
         let out =
             super::filters::flush_chain(vm, &filters, super::filters::PSFS_FLAG_FLUSH_CLOSE, false);
         if let Some(out) = out {
@@ -3079,9 +3080,14 @@ fn stream_filter_remove(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             }
         }
     };
+    if super::filters::removal_locked(&filter) {
+        vm.warn("stream_filter_remove(): Cannot remove filter while it is being applied");
+        return Zval::Bool(false);
+    }
     // streamsfuncs.c:1316 flushes with finish=1 (PSFS_FLAG_FLUSH_CLOSE); the
     // bytes it emits go to the read buffer or the stream
     let rest = super::filters::downstream(&filter);
+    let guard = super::filters::lock_chain(&rest);
     let Some(out) =
         super::filters::flush_chain(vm, &rest, super::filters::PSFS_FLAG_FLUSH_CLOSE, true)
     else {
@@ -3098,6 +3104,7 @@ fn stream_filter_remove(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             s.absorb_flush(chain, &out, vm);
         }
     }
+    drop(guard);
     super::filters::unlink(&filter);
     *r.kind.borrow_mut() = ResourceKind::Closed;
     super::filters::close_user(vm, &filter);

@@ -536,13 +536,9 @@ pub(crate) fn fs_construct_on(
 /// Expand a glob pattern to the entry list `php_glob_stream` would produce.
 fn glob_entries(vm: &mut Vm, pattern: &[u8]) -> Option<Vec<Vec<u8>>> {
     let c = std::ffi::CString::new(pattern.to_vec()).ok()?;
-    let mut gl = unsafe { std::mem::zeroed::<libc::glob_t>() };
-    let rc = unsafe { libc::glob(c.as_ptr(), 0, None, &mut gl) };
     let mut out = Vec::new();
-    if rc == 0 {
-        for i in 0..gl.gl_pathc {
-            let p = unsafe { std::ffi::CStr::from_ptr(*gl.gl_pathv.add(i)) };
-            let b = p.to_bytes().to_vec();
+    if let Ok(paths) = crate::glob::expand(&c, 0) {
+        for b in paths {
             // glob_wrapper.c:253: paths outside open_basedir are filtered
             // out silently (warn = 0)
             if fs::check_open_basedir_ex(vm, &b, false) {
@@ -551,7 +547,6 @@ fn glob_entries(vm: &mut Vm, pattern: &[u8]) -> Option<Vec<Vec<u8>>> {
             out.push(b);
         }
     }
-    unsafe { libc::globfree(&mut gl) };
     Some(out)
 }
 

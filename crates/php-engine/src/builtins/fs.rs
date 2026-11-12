@@ -2823,6 +2823,7 @@ pub(crate) fn dir_entries(vm: &mut Vm, path: &[u8]) -> Result<Vec<Vec<u8>>, std:
         // the wrapper filters the matches through open_basedir itself
         // (glob_wrapper.c:265), so restricted paths simply drop out
         return Ok(glob_expand(vm, &path[7..], 0)
+            .unwrap_or_default()
             .into_iter()
             .filter(|p| !check_open_basedir_ex(vm, p, false))
             .map(|p| match p.iter().rposition(|&c| c == b'/') {
@@ -3364,11 +3365,27 @@ fn glob_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         0
     };
+    if pattern.len() >= libc::PATH_MAX as usize {
+        vm.warn(format!(
+            "glob(): Pattern exceeds the maximum allowed length of {} characters",
+            libc::PATH_MAX
+        ));
+        return Zval::Bool(false);
+    }
+    if flags & crate::glob::AVAILABLE != flags {
+        vm.warn(
+            "glob(): At least one of the passed flags is invalid or not supported on this platform",
+        );
+        return Zval::Bool(false);
+    }
+    let Ok(names) = glob_expand(vm, &pattern, flags) else {
+        return Zval::Bool(false);
+    };
     let mut a = ZArray::new();
     // each match is checked silently; a fully filtered result is false
     // (dir.c:483-518)
     let mut basedir_limit = false;
-    for n in glob_expand(vm, &pattern, flags) {
+    for n in names {
         if check_open_basedir_ex(vm, &n, false) {
             basedir_limit = true;
             continue;
@@ -3383,22 +3400,13 @@ fn glob_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 /// `php_glob` over a pattern, reporting paths the way `glob()` does: relative
 /// to the cwd when the pattern was relative.
-fn glob_expand(vm: &mut Vm, pattern: &[u8], flags: i64) -> Vec<Vec<u8>> {
+fn glob_expand(vm: &mut Vm, pattern: &[u8], flags: i64) -> Result<Vec<Vec<u8>>, i32> {
     let full = abs_path(vm, pattern);
     let c = cstring(&full);
-    let mut gl = unsafe { std::mem::zeroed::<libc::glob_t>() };
-    // PHP_GLOB_* are the system's GLOB_* (main/php_glob.h), so pass the flags
-    // through; ONLYDIR is PHP's own bit, masked off and filtered below.
     const ONLYDIR: i64 = 1 << 30;
-    let rc = unsafe { libc::glob(c.as_ptr(), (flags & !ONLYDIR) as i32, None, &mut gl) };
-    if rc != 0 {
-        unsafe { libc::globfree(&mut gl) };
-        return Vec::new();
-    }
     let mut names = Vec::new();
-    for i in 0..gl.gl_pathc {
-        let p = unsafe { std::ffi::CStr::from_ptr(*gl.gl_pathv.add(i)) };
-        let b = p.to_bytes();
+    for path in crate::glob::expand(&c, flags as i32)? {
+        let b = path.as_slice();
         // report paths relative to the cwd when the pattern was relative
         let shown = if pattern.starts_with(b"/") {
             b.to_vec()
@@ -3416,8 +3424,7 @@ fn glob_expand(vm: &mut Vm, pattern: &[u8], flags: i64) -> Vec<Vec<u8>> {
         }
         names.push(shown);
     }
-    unsafe { libc::globfree(&mut gl) };
-    names
+    Ok(names)
 }
 
 fn fnmatch_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {

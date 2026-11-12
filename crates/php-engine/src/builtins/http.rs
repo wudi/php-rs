@@ -509,10 +509,12 @@ fn wrap(
     if have & H_AUTH == 0
         && let Some(user) = &u.user
     {
-        let mut scratch = super::string::url_decode(user, false);
+        // PHP decodes into fresh storage: URI components may be interned or
+        // shared. php_url_decode_ex also converts '+' into a space.
+        let mut scratch = super::string::url_decode(user, true);
         scratch.push(b':');
         if let Some(p) = &u.pass {
-            scratch.extend_from_slice(&super::string::url_decode(p, false));
+            scratch.extend_from_slice(&super::string::url_decode(p, true));
         }
         req.extend_from_slice(b"Authorization: Basic ");
         req.extend_from_slice(&b64(&scratch));

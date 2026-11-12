@@ -686,6 +686,11 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             let Some(val) = vm.to_zstr(&v.deref()) else {
                 return Zval::Bool(false);
             };
+            // php_array_to_envp omits values that stringify to an empty string;
+            // they are absent in the child, rather than present with value "".
+            if val.is_empty() {
+                continue;
+            }
             c.env(
                 std::ffi::OsStr::from_bytes(&key),
                 std::ffi::OsStr::from_bytes(val.as_bytes()),

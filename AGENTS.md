@@ -6,7 +6,7 @@ time. Read this before starting a task.
 
 ## Ground rules
 
-- **Success = byte-identical output to `/opt/homebrew/bin/php -n`**, merged
+- **Success = byte-identical output to `target/php-reference-8.5.14-dev/sapi/cli/php -n`**, merged
   stdout+stderr, including exit code. Not "close enough", not "the test's
   `--EXPECT--`".
 - The reference is authoritative over the test file. Many php-src tests carry
@@ -16,12 +16,17 @@ time. Read this before starting a task.
 - `cargo fmt --all --check` must stay clean; `git rebase master` before you
   start, and again before you report.
 
+The active compatibility target is PHP **8.5.14-dev**, php-src commit
+`50207d1f5ad`. Build it with `python3 scripts/build_reference_php.py /path/to/php-src`.
+Both primary runners use this binary by default; `REF_PHP` explicitly overrides it.
+Older measurements below used Homebrew PHP 8.5.12 and are historical, not the new baseline.
+
 ## Scripts that exist — use them, don't rewrite them
 
 | script | what it does |
 |---|---|
-| `tests/run.sh` | every `tests/cases/**/*.php` through php-rs and `$REF_PHP -n`; merged output must match. `REF_PHP=/opt/homebrew/bin/php tests/run.sh` |
-| `scripts/phpt.py` | **the PHPT runner.** After the reference's CLEAN it reruns `--SKIPIF--` so a fixture SKIPIF created (a DB user, a table) exists for php-rs's run too; `-j N`, `-t SECONDS`, `-v`, `-o failures.txt`, `--self-test`. Parses every section, honors `--EXTENSIONS--`/`--SKIPIF--`/`--ENV--`/`--INI--`/`--CLEAN--`, translates `--EXPECTF--` exactly as `run-tests.php` does. Prints `passed N, failed M, skipped K, stale S`. `REF_PHP=/opt/homebrew/bin/php python3 -I scripts/phpt.py -j 16 DIR...` |
+| `tests/run.sh` | every `tests/cases/**/*.php` through php-rs and `$REF_PHP -n`; merged output must match. `tests/run.sh` |
+| `scripts/phpt.py` | **the PHPT runner.** After the reference's CLEAN it reruns `--SKIPIF--` so a fixture SKIPIF created (a DB user, a table) exists for php-rs's run too; `-j N`, `-t SECONDS`, `-v`, `-o failures.txt`, `--self-test`. Parses every section, honors `--EXTENSIONS--`/`--SKIPIF--`/`--ENV--`/`--INI--`/`--CLEAN--`, translates `--EXPECTF--` exactly as `run-tests.php` does. Prints `passed N, failed M, skipped K, stale S`. `python3 -I scripts/phpt.py -j 16 DIR...` |
 | `scripts/phpt_suites.py` | same `check()` over a whole corpus, but records **every** verdict to a TSV and aggregates a per-suite table (`--table`). Use it to refresh TODO.md's baseline; `-o` on `phpt.py` only keeps failures. |
 | `tests/run_phpt.sh` | older PHPT shell runner; no `--EXTENSIONS--`, no stale verdict, fixed `/tmp` paths. Superseded by `scripts/phpt.py`. |
 | `scripts/diff_phpt.py` | older Python PHPT runner. Still correct for a single test (`-v path/to/x.phpt`), but it skips every `--EXTENSIONS--` test and has no stale verdict. Prefer `phpt.py`. |

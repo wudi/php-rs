@@ -266,6 +266,28 @@ impl Stream {
     /// the notice with the byte count the C layer would have printed.
     fn ops_read(&mut self, n: usize, vm: &mut Vm) -> std::io::Result<usize> {
         let n = n.max(1);
+        if let StreamData::Net(sock) = &mut self.data {
+            // Nonblocking sockets can return no bytes without reaching EOF.
+            // Feed user filters through the common path, including HTTP's
+            // dechunk stage, without treating EAGAIN as a closing flush.
+            loop {
+                sock.buffered = self.buffered;
+                let raw = sock
+                    .read(n)
+                    .map_err(|_| std::io::Error::from_raw_os_error(libc::EAGAIN))?;
+                self.eof |= sock.eof;
+                let empty = raw.is_empty();
+                let out = match &mut self.dechunk {
+                    Some(f) => f.feed(&raw),
+                    None => raw,
+                };
+                if !out.is_empty() || empty || self.eof {
+                    let k = out.len();
+                    self.pending_read = Some(out);
+                    return Ok(k);
+                }
+            }
+        }
         let mut buf = vec![0u8; n];
         let mut plain = false;
         let got = match &mut self.data {
@@ -278,17 +300,7 @@ impl Stream {
             StreamData::PipeRead(p) => p.read(&mut buf),
             StreamData::Duplex(f) => f.read(&mut buf),
             StreamData::Popen { file, .. } => file.read(&mut buf),
-            StreamData::Net(sock) => match sock.read(n) {
-                Ok(b) => {
-                    let k = b.len();
-                    buf[..k].copy_from_slice(&b);
-                    Ok(k)
-                }
-                // -1: the error is not an errno here (a timeout is reported
-                // through stream_get_meta_data, not a notice), so report a
-                // code the notice path suppresses
-                Err(_) => Err(std::io::Error::from_raw_os_error(libc::EAGAIN)),
-            },
+            StreamData::Net(_) => unreachable!(),
             StreamData::Memory {
                 buf: m, pos, spill, ..
             } => {
@@ -517,7 +529,9 @@ impl Stream {
     fn fill_read_buffer(&mut self, size: usize, vm: &mut Vm) -> std::io::Result<usize> {
         // streams.c:747: a read that turns `eof` on reports STREAM_NOTIFY_COMPLETED
         let old_eof = self.eof;
-        if let StreamData::Net(s) = &mut self.data {
+        if let StreamData::Net(s) = &mut self.data
+            && self.read_filters.is_empty()
+        {
             if self.writepos > self.readpos {
                 self.rbuf.drain(..self.readpos);
                 self.writepos -= self.readpos;
@@ -964,6 +978,7 @@ impl Stream {
         // chain, whose output the underlying ops then writes
         if !self.write_filters.is_empty() {
             let filters = self.write_filters.clone();
+            let _guard = crate::builtins::filters::lock_chain(&filters);
             // streams.c:1322: PSFS_ERR_FATAL sets consumed to -1, which
             // fwrite() reports as false
             let out = crate::builtins::filters::run_chain_status(vm, &filters, data.to_vec(), 0)?;
@@ -1193,6 +1208,7 @@ impl Stream {
         // data the filters hold lands at the old position
         if !self.write_filters.is_empty() {
             let f = self.write_filters.clone();
+            let _guard = crate::builtins::filters::lock_chain(&f);
             if let Some(out) = crate::builtins::filters::flush_chain(
                 vm,
                 &f,
@@ -1456,6 +1472,7 @@ impl Stream {
         // the chain; the bytes the last filter emits go to the stream
         if !self.write_filters.is_empty() {
             let f = self.write_filters.clone();
+            let _guard = crate::builtins::filters::lock_chain(&f);
             let Some(out) = crate::builtins::filters::flush_chain(
                 vm,
                 &f,
@@ -1653,6 +1670,8 @@ pub struct Resource {
     /// (userspace.c:569) or while an SPL object owns the stream: closing it
     /// only warns
     pub no_fclose: std::cell::Cell<bool>,
+    /// PHP_STREAM_FLAG_NO_{READ,WRITE}_FILTER_REMOVE (bits 0 and 1).
+    pub no_filter_remove: std::cell::Cell<u8>,
 }
 
 impl Resource {
@@ -1750,6 +1769,7 @@ pub fn make_resource(vm: &mut Vm, kind: ResourceKind) -> Zval {
         nested_eof: std::cell::Cell::new(false),
         pending_close: std::cell::Cell::new(false),
         no_fclose: std::cell::Cell::new(false),
+        no_filter_remove: std::cell::Cell::new(0),
     });
     vm.resources.push(Rc::downgrade(&r));
     Zval::Resource(r)

@@ -1199,7 +1199,7 @@ fn print_general(p: &mut Printer) {
 /// `zend_extensions` appends. The reference build's Zend version and OPcache
 /// extension are compile-time constants; php-rs reports the same strings so
 /// the box is byte-identical (its own `zend_version()` is unchanged).
-const ZEND_CORE_VERSION_INFO: &str = "Zend Engine v4.5.12, Copyright (c) Zend Technologies\n    with Zend OPcache v8.5.12, Copyright (c), by Zend Technologies\n";
+const ZEND_CORE_VERSION_INFO: &str = "Zend Engine v4.5.14-dev, Copyright (c) Zend Technologies\n    with Zend OPcache v8.5.14-dev, Copyright (c), by Zend Technologies\n";
 
 /// `zend_html_puts` (Zend/zend_highlight.c:50): only `<`, `>`, `&` and a tab
 /// are escaped; runs of spaces are kept.

@@ -542,6 +542,9 @@ fn export_str(buf: &mut Vec<u8>, s: &[u8]) {
 }
 
 fn var_export_into(vm: &mut Vm, d: &mut Dumper, buf: &mut Vec<u8>, v: &Zval, level: usize) -> bool {
+    if vm.stack_overflow() {
+        return false;
+    }
     match v {
         Zval::Undef | Zval::Null => buf.extend_from_slice(b"NULL"),
         Zval::Bool(b) => buf.extend_from_slice(if *b { b"true" } else { b"false" }),

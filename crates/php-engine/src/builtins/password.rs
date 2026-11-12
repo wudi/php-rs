@@ -112,7 +112,7 @@ fn identify_ex(hash: &[u8], default: Option<Algo>) -> Option<Algo> {
     };
     match find_algo_by_name(ident) {
         None => default,
-        Some(Algo::Bcrypt) if !(hash.len() == 60 && hash.starts_with(b"$2y")) => default,
+        Some(Algo::Bcrypt) if bcrypt_cost(hash).is_none() => default,
         Some(a) => Some(a),
     }
 }
@@ -122,22 +122,19 @@ fn identify(hash: &[u8]) -> Option<Algo> {
     identify_ex(hash, None)
 }
 
-/// `php_password_bcrypt_get_cost`: the `sscanf("$2y$%d$")` of the reference
-/// build this port targets — it accepts any integer cost, including the ones
-/// `crypt()` itself refuses.
+/// `php_password_bcrypt_get_cost`: PHP 8.5.14 validates two decimal cost
+/// digits and both delimiters before identifying a bcrypt hash.
 fn bcrypt_cost(hash: &[u8]) -> Option<i64> {
-    if !(hash.len() == 60 && hash.starts_with(b"$2y")) {
+    if hash.len() != 60
+        || !hash.starts_with(b"$2y$")
+        || !hash[4].is_ascii_digit()
+        || !hash[5].is_ascii_digit()
+        || hash[6] != b'$'
+    {
         return None;
     }
-    // Match the reference's libc integer conversion, including overflow and
-    // the default retained when there is no conversion. Both arguments have
-    // the exact C ABI types required by this fixed format.
-    let hash = std::ffi::CString::new(crate::zval::prefix_nul(hash)).ok()?;
-    let mut cost: libc::c_int = BCRYPT_COST as libc::c_int;
-    unsafe {
-        libc::sscanf(hash.as_ptr(), c"$2y$%d$".as_ptr(), &mut cost);
-    }
-    Some(cost as i64)
+    let cost = ((hash[4] - b'0') * 10 + hash[5] - b'0') as i64;
+    (4..=31).contains(&cost).then_some(cost)
 }
 
 /// `php_password_make_salt`: OS bytes, base64 with `+` -> `.`.

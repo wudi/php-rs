@@ -749,7 +749,7 @@ impl Vm {
             argv: Vec::new(),
             // PG(include_path)'s default is PHP_INCLUDE_PATH, the same value
             // ini_get("include_path") reports until a php.ini overrides it
-            include_path: ZStr::from(".:/opt/homebrew/Cellar/php/8.5.12_1/share/php/pear"),
+            include_path: ZStr::from(".:"),
             depth: 0,
             stack_limit: 0,
             assertions: 1,
@@ -2185,6 +2185,14 @@ impl Vm {
             let (call, args) = self.shutdown_functions[i].clone();
             self.exiting = false;
             let _ = self.invoke_call(call, args);
+            // Cloning a callback/its arguments can trip the allocator before
+            // invoke_call enters PHP. That call refuses a pending raw OOM,
+            // so the request-shutdown boundary must report it itself rather
+            // than silently skipping the rest of the callback list.
+            if crate::mem::overflow_pending() && self.delayed_oom.is_none() && !self.bailout {
+                self.memory_overflow();
+                self.report_oom_now();
+            }
             // zend_call_function's tail interrupt check reports an OOM the
             // shutdown function queued, and bails out of the whole list
             if self.delayed_oom.is_some() && !self.bailout {
@@ -2387,6 +2395,7 @@ impl Vm {
                 nested_eof: std::cell::Cell::new(false),
                 pending_close: std::cell::Cell::new(false),
                 no_fclose: std::cell::Cell::new(false),
+                no_filter_remove: std::cell::Cell::new(0),
             });
             crate::builtins::streams::close_stream(self, &r, true);
         }

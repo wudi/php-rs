@@ -9,6 +9,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Zend does it (`zend_language_scanner.l`, `zend_language_parser.y`, `zend_compile.c`,
 `zend_vm_def.h`) and match it, including warning text and evaluation order.
 
+The compatibility target is PHP **8.5.14-dev**, pinned to php-src `50207d1f5ad`.
+Build the reference CLI using `python3 scripts/build_reference_php.py /path/to/php-src`.
+The primary runners default to `target/php-reference-8.5.14-dev/sapi/cli/php`;
+`REF_PHP` is an explicit override. The build uses an isolated worktree and does not
+replace the installed PHP. See `docs/php-8.5.14-upgrade.md` for validation and limitations.
+
 ## Commands
 
 ```bash
@@ -35,7 +41,7 @@ target/release/php-rs --parse-all *.php
 
 # Differential suite: every tests/cases/**/*.php is run through php-rs and `$REF_PHP -n`;
 # merged stdout+stderr must match. No expected-output files are stored.
-REF_PHP=/opt/homebrew/bin/php tests/run.sh
+tests/run.sh
 python3 -I scripts/phpt.py -j 16 DIR_OR_FILE...  # PHPT differential runner; --self-test
 python3 -I scripts/phpt.py -v -o failures.txt /Users/eagle/Sourcecode/php-src/tests/lang
 python3 -I scripts/diff_lexer.py  [php-src dir] [ref php]   # lexer vs PhpToken::tokenize
@@ -89,12 +95,18 @@ crate under `crates/`:
   php-src stubs in `stubs/`; native behavior is registered in `builtins/mod.rs` and native class
   behavior in `builtins/classes.rs`. Its `build.rs` slices the stubs into per-declaration
   snippets (parsed lazily on first use) and compiles vendored php-src C with `cc`
-  (`third_party/`: timelib, lexbor, uriparser, dom, xml, xsl, `pdo_mysql/mysql_shim.c`; plus
+  (`third_party/`: timelib, lexbor, uriparser, dom, xml, xsl, php_glob, `pdo_mysql/mysql_shim.c`; plus
   `shim/intl_shim.cpp`). It also links the same system/Homebrew dylibs the reference `php` does.
 - **php-cli**: the `php-rs` binary. `--run` and the default file invocation execute through
   `php_engine::Vm`; buffered output is owned by the VM.
 - **php-ls**: an LSP 3.17 language server (`target/release/php-ls`) built only on the
   lexer/parser/AST front end, not the engine. See `docs/php-ls.md`.
+
+`third_party/php_glob` vendors the pinned reference's glob implementation unchanged.
+An opaque C handle owns `php_glob_t`; Rust copies returned paths before freeing the
+handle. This avoids both Darwin libc glob semantic differences and cross-language
+struct layout assumptions. `glob()`, `glob://`, SPL glob iteration, and ZipArchive
+glob expansion share this implementation. See its README for provenance.
 
 Cross-cutting details:
 - include/eval compile at runtime. Included code shares the caller's variables because its CV
@@ -144,7 +156,7 @@ a subagent — must fix any warning it introduces before the work is reported do
   is never read` → `_` prefix or drop, but check for a real lost-write first; unused
   import/static/variant → delete, or allow+comment if part of a generated/cross-crate enum.
 - Mechanical fixes first: `cargo fix --lib --release --allow-dirty` then `cargo fmt --all`.
-- Prove no behavior change: `cargo test` and `REF_PHP=/opt/homebrew/bin/php tests/run.sh`
+- Prove no behavior change: `cargo test` and `tests/run.sh`
   must not regress (record the counts before your change; after, counts may only improve).
 
 ## Generated tables (`mb_tables.rs`)

@@ -211,10 +211,23 @@ pub fn parse_host_port(s: &[u8], get_err: bool) -> Result<(Vec<u8>, u16), String
     if s.contains(&0) {
         return Err("The hostname must not contain null bytes".into());
     }
+    let port = |bytes: &[u8]| {
+        let n = crate::builtins::math::strtol_base(bytes, 10);
+        u16::try_from(n).map_err(|_| {
+            if get_err {
+                format!(
+                    "Failed to parse port of address \"{}\"",
+                    String::from_utf8_lossy(s)
+                )
+            } else {
+                String::new()
+            }
+        })
+    };
     if s.first() == Some(&b'[') && s.len() > 1 {
         match s[1..].iter().position(|&c| c == b']').map(|i| i + 1) {
             Some(p) if s.get(p + 1) == Some(&b':') => {
-                return Ok((s[1..p].to_vec(), atoi(&s[p + 2..])));
+                return Ok((s[1..p].to_vec(), port(&s[p + 2..])?));
             }
             _ if get_err => {
                 return Err(format!(
@@ -233,7 +246,7 @@ pub fn parse_host_port(s: &[u8], get_err: bool) -> Result<(Vec<u8>, u16), String
         });
     }
     match s[..s.len() - 1].iter().position(|&c| c == b':') {
-        Some(c) => Ok((s[..c].to_vec(), atoi(&s[c + 1..]))),
+        Some(c) => Ok((s[..c].to_vec(), port(&s[c + 1..])?)),
         None if get_err => Err(format!(
             "Failed to parse address \"{}\"",
             String::from_utf8_lossy(s)

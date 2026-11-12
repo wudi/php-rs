@@ -614,11 +614,8 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
     ("max_execution_time", "0"),
     ("hard_timeout", "2"),
     ("default_charset", "UTF-8"),
-    // DEFAULT_INCLUDE_PATH of the reference build (--with-pear)
-    (
-        "include_path",
-        ".:/opt/homebrew/Cellar/php/8.5.12_1/share/php/pear",
-    ),
+    // DEFAULT_INCLUDE_PATH of the pinned reference (--without-pear).
+    ("include_path", ".:"),
     // the reference build's extension_dir (PHP_EXTENSION_DIR)
     (
         "extension_dir",
@@ -2427,8 +2424,8 @@ fn phpversion(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 fn zend_version(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    // ZEND_VERSION of the reference build (PHP 8.5.12)
-    Zval::from("4.5.11")
+    // ZEND_VERSION of the pinned PHP 8.5.14-dev reference.
+    Zval::from("4.5.14-dev")
 }
 
 fn php_uname(_vm: &mut Vm, a: &mut [Zval]) -> Zval {

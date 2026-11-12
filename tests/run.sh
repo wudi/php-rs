@@ -3,7 +3,9 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="$ROOT/target/release/php-rs"
-REF="${REF_PHP:-/opt/homebrew/bin/php}"
+REF="${REF_PHP:-$ROOT/target/php-reference-8.5.14-dev/sapi/cli/php}"
+[ -x "$REF" ] || { echo "Reference PHP missing: $REF (see scripts/build_reference_php.py)" >&2; exit 1; }
+[ -x "$BIN" ] || { echo "Build php-rs with cargo build --release first" >&2; exit 1; }
 # -n skips php.ini, so load the shared extensions php-rs implements when the
 # reference build has them as shared objects.
 EXT_DIR="$("$REF" -n -r 'echo ini_get("extension_dir");')"

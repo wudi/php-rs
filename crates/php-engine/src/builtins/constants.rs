@@ -9,7 +9,8 @@ use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
-pub const PHP_VERSION: &str = "8.5.12";
+pub const PHP_VERSION: &str = "8.5.14-dev";
+pub const PHP_VERSION_ID: i64 = 80514;
 
 /// `PHP_OS` / `PHP_OS_FAMILY` (uname -s, as PHP_OS is built from it).
 const OS_NAME: &str = if cfg!(target_os = "macos") {
@@ -52,8 +53,8 @@ pub fn register(vm: &mut Vm) {
     let ints: &[(&str, i64)] = &[
         ("PHP_MAJOR_VERSION", 8),
         ("PHP_MINOR_VERSION", 5),
-        ("PHP_RELEASE_VERSION", 12),
-        ("PHP_VERSION_ID", 80512),
+        ("PHP_RELEASE_VERSION", 14),
+        ("PHP_VERSION_ID", PHP_VERSION_ID),
         ("PHP_INT_MAX", i64::MAX),
         ("PHP_INT_MIN", i64::MIN),
         ("PHP_INT_SIZE", 8),
@@ -365,7 +366,7 @@ pub fn register(vm: &mut Vm) {
     }
     let strs: &[(&str, &str)] = &[
         ("PHP_VERSION", PHP_VERSION),
-        ("PHP_EXTRA_VERSION", ""),
+        ("PHP_EXTRA_VERSION", "-dev"),
         ("PHP_OS", OS_NAME),
         ("PHP_OS_FAMILY", OS_FAMILY),
         ("PHP_EOL", "\n"),
@@ -376,10 +377,7 @@ pub fn register(vm: &mut Vm) {
         ("PHP_BINARY", php_binary()),
         // the install paths of the reference build; phpinfo's CONFIGURE_COMMAND
         // records the same --prefix/--localstatedir/--sysconfdir/--with-pear
-        (
-            "DEFAULT_INCLUDE_PATH",
-            ".:/opt/homebrew/Cellar/php/8.5.12_1/share/php/pear",
-        ),
+        ("DEFAULT_INCLUDE_PATH", ".:"),
         (
             "PEAR_INSTALL_DIR",
             "/opt/homebrew/Cellar/php/8.5.12_1/share/php/pear",

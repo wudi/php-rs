@@ -121,6 +121,8 @@ macro_rules! icu_v {
     };
 }
 
+// Keep the compact C ABI declaration table stable across rustfmt versions.
+#[rustfmt::skip]
 unsafe extern "C" {
     // ---- uchar (uchar.h) ----
     icu!(u_errorName(code: UErrorCode) -> *const c_char);
@@ -466,6 +468,8 @@ unsafe extern "C" {
 
 // `shim/intl_shim.cpp`: the C++-only TimeZone entry points, called through
 // our own C trampolines (their symbols carry no ICU version suffix).
+// Keep the compact C ABI declaration table stable across rustfmt versions.
+#[rustfmt::skip]
 unsafe extern "C" {
     pub fn phprs_tz_region(
         id: *const UChar,

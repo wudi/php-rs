@@ -50,6 +50,9 @@ impl Brigade {
 pub struct Filter {
     /// Bytes accepted by the first filter in the last write invocation.
     pub consumed: usize,
+    /// Input retained by this user filter after PSFS_FEED_ME. It must not
+    /// travel through upstream filters again.
+    pub pending: Brigade,
     pub kind: Kind,
     /// the filter name as requested, for the "Stream filter (%s)" warnings
     pub name: String,
@@ -70,6 +73,55 @@ pub struct Filter {
 pub enum Chain {
     Read,
     Write,
+}
+
+/// Direction-specific stream lock, independent of the stream's RefCell borrow.
+/// Nested applications preserve the outer lock on every return path.
+pub struct ChainGuard {
+    stream: Option<Rc<crate::resource::Resource>>,
+    mask: u8,
+    saved: u8,
+}
+
+impl Drop for ChainGuard {
+    fn drop(&mut self) {
+        if let Some(r) = &self.stream {
+            r.no_filter_remove
+                .set((r.no_filter_remove.get() & !self.mask) | self.saved);
+        }
+    }
+}
+
+pub fn lock_chain(chain: &[Rc<RefCell<Filter>>]) -> ChainGuard {
+    let (stream, mask) = match chain.first() {
+        Some(f) => {
+            let f = f.borrow();
+            (
+                f.stream.as_ref().and_then(|r| r.upgrade()),
+                if f.chain == Chain::Read { 1 } else { 2 },
+            )
+        }
+        None => (None, 0),
+    };
+    let saved = stream.as_ref().map_or(0, |r| {
+        let old = r.no_filter_remove.get();
+        r.no_filter_remove.set(old | mask);
+        old & mask
+    });
+    ChainGuard {
+        stream,
+        mask,
+        saved,
+    }
+}
+
+pub fn removal_locked(f: &Rc<RefCell<Filter>>) -> bool {
+    let f = f.borrow();
+    let mask = if f.chain == Chain::Read { 1 } else { 2 };
+    f.stream
+        .as_ref()
+        .and_then(|r| r.upgrade())
+        .is_some_and(|r| r.no_filter_remove.get() & mask != 0)
 }
 
 /// The filter bodies this engine implements.
@@ -243,6 +295,7 @@ pub fn create(
     };
     Some(Filter {
         consumed: 0,
+        pending: Brigade::default(),
         kind,
         name: name.to_string(),
         chain,
@@ -276,6 +329,7 @@ pub fn run_chain_status(
     data: Vec<u8>,
     flags: i64,
 ) -> Option<Vec<u8>> {
+    let _guard = lock_chain(chain);
     let mut brig = Brigade::default();
     // streams.c:591: no bucket is made for an empty read, so a flushing
     // round hands the chain an empty brigade
@@ -310,6 +364,7 @@ pub fn flush_chain(
     flags: i64,
     reset_after_first: bool,
 ) -> Option<Vec<u8>> {
+    let _guard = lock_chain(chain);
     let mut brig = Brigade::default();
     let mut flags = flags;
     for f in chain {
@@ -585,7 +640,9 @@ fn run_user(
             return (PSFS_ERR_FATAL, Brigade::default());
         }
     }
-    let brig_in = Rc::new(RefCell::new(input));
+    let mut pending = std::mem::take(&mut f.borrow_mut().pending);
+    pending.buckets.extend(input.buckets);
+    let brig_in = Rc::new(RefCell::new(pending));
     let brig_out = Rc::new(RefCell::new(Brigade::default()));
     let consumed = ZRef::new(Zval::Long(0));
     let args = vec![
@@ -599,22 +656,9 @@ fn run_user(
     ];
     let ret = vm.call_method_func(obj.clone(), method, args);
     f.borrow_mut().consumed = crate::vm::ops::to_long(&consumed.get()).max(0) as usize;
-    // user_filters.c:230: the hook is nulled again once the callback returns
-    if let (Some(r), Some(s)) = (&held, saved_nofclose) {
-        r.no_fclose.set(s);
-    }
-    if vm.exception.is_some() {
-        return (PSFS_ERR_FATAL, Brigade::default());
-    }
-    // "Unprocessed filter buckets remaining on input brigade" (user_filters.c:246)
-    if !brig_in.borrow().buckets.is_empty() {
-        vm.warn(format!(
-            "{}(): Unprocessed filter buckets remaining on input brigade",
-            docref_name(vm)
-        ));
-    }
     let status = match ret {
         Some(v) => crate::vm::ops::to_long(&v),
+        None if vm.exception.is_some() => PSFS_ERR_FATAL,
         None => {
             vm.warn(format!(
                 "{}(): Failed to call filter function",
@@ -623,13 +667,45 @@ fn run_user(
             PSFS_ERR_FATAL
         }
     };
+    if status == PSFS_FEED_ME && flags & PSFS_FLAG_FLUSH_CLOSE == 0 {
+        let buckets = std::mem::take(&mut brig_in.borrow_mut().buckets);
+        f.borrow_mut().pending.buckets = buckets
+            .into_iter()
+            .map(|b| {
+                // php_stream_bucket_make_writeable detaches shared buckets before
+                // retaining them beyond this callback.
+                if Rc::strong_count(&b) > 1 {
+                    Rc::new(RefCell::new(Bucket {
+                        buf: b.borrow().buf.clone(),
+                    }))
+                } else {
+                    b
+                }
+            })
+            .collect();
+    } else if !brig_in.borrow().buckets.is_empty() {
+        vm.warn(format!(
+            "{}(): Unprocessed filter buckets remaining on input brigade",
+            docref_name(vm)
+        ));
+        // The warning handler may have appended more buckets to the input.
+        brig_in.borrow_mut().buckets.clear();
+    }
     // user_filters.c:224: the hook is nulled again, so onClose() sees null
     if has_stream {
         let scope = obj.ce().clone();
         vm.write_property_scoped(&obj, &name, Zval::Null, Some(&scope), false);
     }
     let _ = class;
-    let out = std::mem::take(&mut brig_out.borrow_mut().buckets);
+    if let (Some(r), Some(s)) = (&held, saved_nofclose) {
+        r.no_fclose.set(s);
+    }
+    let out = if status == PSFS_PASS_ON {
+        std::mem::take(&mut brig_out.borrow_mut().buckets)
+    } else {
+        brig_out.borrow_mut().buckets.clear();
+        Vec::new()
+    };
     (status, Brigade { buckets: out })
 }
 

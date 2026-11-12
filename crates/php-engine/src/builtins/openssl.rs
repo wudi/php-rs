@@ -6786,7 +6786,7 @@ fn openssl_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     out
 }
 
-pub const VERSION: &str = "8.5.12";
+pub const VERSION: &str = super::constants::PHP_VERSION;
 
 pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("openssl_encrypt", openssl_encrypt),
