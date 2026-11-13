@@ -473,7 +473,7 @@ struct magic_set {
 	uint16_t magwarn;		/* current number of warnings */
 
 	/* data for searches */
-	struct {
+	struct magic_search {
 		const char *s;		/* start of search in original source */
 		size_t s_len;		/* length of search region */
 		size_t offset;		/* starting offset in source: XXX - should this be off_t? */
@@ -551,25 +551,21 @@ file_protected int file_trycdf(struct magic_set *, const struct buffer *);
 file_protected int file_zmagic(struct magic_set *, const struct buffer *,
     const char *);
 #endif
-file_protected int file_ascmagic(struct magic_set *, const struct buffer *,
-    int);
-file_protected int file_ascmagic_with_encoding(struct magic_set *,
-    const struct buffer *, file_unichar_t *, size_t, const char *, const char *, int);
-file_protected int file_encoding(struct magic_set *, const struct buffer *,
-    file_unichar_t **, size_t *, const char **, const char **, const char **);
-file_protected int file_is_json(struct magic_set *, const struct buffer *);
-file_protected int file_is_csv(struct magic_set *, const struct buffer *, int,
-    const char *);
-file_protected int file_is_simh(struct magic_set *, const struct buffer *);
-file_protected int file_is_tar(struct magic_set *, const struct buffer *);
+extern int php_rs_fileinfo_classify(const unsigned char *, size_t,
+    const char **, const char **);
+extern int php_rs_fileinfo_probe(struct magic_set *, const struct buffer *,
+    const unsigned char *, size_t, int, const char *, int *, int *);
+extern int php_rs_fileinfo_rule_probe(struct magic_set *,
+    const struct buffer *, const unsigned char *, size_t, size_t,
+    int, const char *, int *, int *);
+extern int php_rs_fileinfo_default(struct magic_set *, size_t);
+extern int php_rs_fileinfo_append_charset(struct magic_set *, const char *, int);
 file_protected int file_softmagic(struct magic_set *, const struct buffer *,
     uint16_t *, uint16_t *, int, int);
 file_protected int file_apprentice(struct magic_set *, const char *, int);
 file_protected size_t file_magic_strength(const struct magic *, size_t);
 file_protected int buffer_apprentice(struct magic_set *, struct magic **,
     size_t *, size_t);
-file_protected int file_magicfind(struct magic_set *, const char *,
-    struct mlist *);
 file_protected uint64_t file_signextend(struct magic_set *, struct magic *,
     uint64_t);
 
@@ -590,14 +586,10 @@ file_protected size_t file_mbswidth(struct magic_set *, const char *);
 file_protected const char *file_getbuffer(struct magic_set *);
 file_protected ssize_t sread(int, void *, size_t, int);
 file_protected int file_check_mem(struct magic_set *, unsigned int);
-file_protected int file_looks_utf8(const unsigned char *, size_t,
-    file_unichar_t *, size_t *);
+extern int php_rs_fileinfo_utf8_kind(const unsigned char *, size_t);
 file_protected size_t file_pstring_length_size(struct magic_set *,
     const struct magic *);
 extern size_t php_rs_magic_pstring_length_size(uint32_t);
-extern int php_rs_magic_unpack_pstring(unsigned char *, size_t, uint32_t, int);
-extern void php_rs_magic_copy_string16(const unsigned char *, size_t,
-    unsigned char *, size_t, int);
 file_protected char * file_printable(struct magic_set *, char *, size_t,
     const char *, size_t);
 #ifdef __EMX__

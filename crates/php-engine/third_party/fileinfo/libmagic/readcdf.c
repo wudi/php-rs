@@ -224,8 +224,8 @@ cdf_file_property_info(struct magic_set *ms, const cdf_property_info_t *info,
 						return -1;
 				} else {
 					char *c, *ec;
-					cdf_timestamp_to_timespec(&ts, tp);
-					c = cdf_ctime(&ts.tv_sec, tbuf);
+					ts.tv_sec = php_rs_cdf_timestamp_seconds(tp);
+					c = php_rs_cdf_ctime(&ts.tv_sec, tbuf);
 					if (c != NULL &&
 					    (ec = strchr(c, '\n')) != NULL)
 						*ec = '\0';

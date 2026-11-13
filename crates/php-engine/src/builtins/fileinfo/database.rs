@@ -123,19 +123,8 @@ pub(super) extern "C" fn php_rs_magic_pstring_length_size(length_flag: u32) -> u
     }
 }
 
-/// # Safety
-/// The input must point to `len` writable bytes in the rule value buffer.
-#[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn php_rs_magic_unpack_pstring(
-    input: *mut u8,
-    len: usize,
-    length_flag: u32,
-    includes_prefix: c_int,
-) -> c_int {
-    if input.is_null() || len < 4 {
-        return 0;
-    }
-    let bytes = unsafe { std::slice::from_raw_parts_mut(input, len) };
+fn unpack_pstring(bytes: &mut [u8; 128], length_flag: u32, includes_prefix: bool) -> c_int {
+    let len = bytes.len();
     let width = php_rs_magic_pstring_length_size(length_flag);
     let length = match &bytes[..width] {
         [byte] => usize::from(*byte),
@@ -145,7 +134,7 @@ pub(super) unsafe extern "C" fn php_rs_magic_unpack_pstring(
         [a, b, c, d] => u32::from_le_bytes([*a, *b, *c, *d]) as usize,
         _ => return 0,
     };
-    let length = if includes_prefix != 0 {
+    let length = if includes_prefix {
         length.wrapping_sub(width)
     } else {
         length
@@ -159,21 +148,8 @@ pub(super) unsafe extern "C" fn php_rs_magic_unpack_pstring(
     1
 }
 
-/// # Safety
-/// The input and output must point to readable and writable buffers of their
-/// respective lengths. The buffers must not overlap, and the output must have
-/// at least one byte.
-#[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn php_rs_magic_copy_string16(
-    input: *const u8,
-    input_len: usize,
-    output: *mut u8,
-    output_len: usize,
-    big_endian: c_int,
-) {
-    let input = unsafe { std::slice::from_raw_parts(input, input_len) };
-    let output = unsafe { std::slice::from_raw_parts_mut(output, output_len) };
-    let low_byte_index = usize::from(big_endian != 0);
+pub(super) fn copy_string16(input: &[u8], output: &mut [u8; 128], big_endian: bool) {
+    let low_byte_index = usize::from(big_endian);
     let high_byte_index = 1 - low_byte_index;
     let capacity = output.len() - 1;
     let mut copied = 0;
@@ -191,23 +167,7 @@ pub(super) unsafe extern "C" fn php_rs_magic_copy_string16(
     output[capacity] = 0;
 }
 
-/// # Safety
-/// `value` must point to one initialized and writable integer.
-#[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn php_rs_magic_integer_mask(
-    value: *mut u64,
-    mask: u64,
-    op: u32,
-    bits: u32,
-) -> c_int {
-    let width_mask = match bits {
-        8 => u64::from(u8::MAX),
-        16 => u64::from(u16::MAX),
-        32 => u64::from(u32::MAX),
-        64 => u64::MAX,
-        _ => return -1,
-    };
-    let mut result = unsafe { value.read() };
+fn integer_mask(mut result: u64, mask: u64, op: u8, width_mask: u64) -> Option<u64> {
     if mask != 0 {
         let operand = mask & width_mask;
         result = match op & 7 {
@@ -219,20 +179,18 @@ pub(super) unsafe extern "C" fn php_rs_magic_integer_mask(
             5 => result.wrapping_mul(operand),
             6 if operand != 0 => result / operand,
             7 if operand != 0 => result % operand,
-            _ => return -1,
+            _ => return None,
         };
     }
     if op & 0x40 != 0 {
         result = !result;
     }
-    unsafe { value.write(result & width_mask) };
-    0
+    Some(result & width_mask)
 }
 
 macro_rules! float_mask {
     ($name:ident, $float:ty) => {
-        #[unsafe(no_mangle)]
-        pub(super) extern "C" fn $name(value: $float, mask: u64, op: u32) -> $float {
+        fn $name(value: $float, mask: u64, op: u8) -> $float {
             if mask == 0 {
                 return value;
             }
@@ -248,5 +206,111 @@ macro_rules! float_mask {
     };
 }
 
-float_mask!(php_rs_magic_float_mask, f32);
-float_mask!(php_rs_magic_double_mask, f64);
+float_mask!(mask_float, f32);
+float_mask!(mask_double, f64);
+
+#[unsafe(no_mangle)]
+pub(super) extern "C" fn php_rs_magic_flip_type(kind: u8, flip: c_int) -> u8 {
+    if flip == 0 {
+        return kind;
+    }
+    match kind {
+        7 => 10,
+        10 => 7,
+        8 | 9 => kind + 3,
+        11 | 12 => kind - 3,
+        15 | 25 | 28 | 31 | 34 | 37 | 43 => kind + 1,
+        16 | 26 | 29 | 32 | 35 | 38 | 44 => kind - 1,
+        _ => kind,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Endian {
+    Native,
+    Little,
+    Big,
+    Middle,
+}
+
+fn read_operand(bytes: &[u8; 128], width: usize, endian: Endian) -> u64 {
+    let bytes = &bytes[..width];
+    match endian {
+        Endian::Native if cfg!(target_endian = "little") => {
+            read_ordered(bytes.iter().rev().copied())
+        }
+        Endian::Little => read_ordered(bytes.iter().rev().copied()),
+        Endian::Native | Endian::Big => read_ordered(bytes.iter().copied()),
+        Endian::Middle => read_ordered([bytes[1], bytes[0], bytes[3], bytes[2]]),
+    }
+}
+
+fn read_ordered(bytes: impl IntoIterator<Item = u8>) -> u64 {
+    bytes
+        .into_iter()
+        .fold(0, |number, byte| (number << 8) | u64::from(byte))
+}
+
+/// # Safety
+/// Value must point to an initialized, writable 128-byte operand.
+#[unsafe(no_mangle)]
+pub(super) unsafe extern "C" fn php_rs_magic_convert(
+    value: *mut [u8; 128],
+    kind: u8,
+    mask: u64,
+    flags: u32,
+    op: u8,
+    flip: c_int,
+) -> c_int {
+    let value = unsafe { &mut *value };
+    let kind = php_rs_magic_flip_type(kind, flip);
+    use Endian::{Big, Little, Middle, Native};
+    let (width, endian) = match kind {
+        1 => (1, Native),
+        // The DOS variants use the host-order operand in PHP's evaluator.
+        2 | 53..=58 => (2, Native),
+        7 => (2, Big),
+        10 => (2, Little),
+        4 | 6 | 14 | 33 => (4, Native),
+        8 | 9 | 15 | 34 => (4, Big),
+        11 | 12 | 16 | 35 => (4, Little),
+        21..=23 => (4, Middle),
+        24 | 27 | 30 | 36 | 42 | 50 => (8, Native),
+        26 | 29 | 32 | 37 | 44 => (8, Big),
+        25 | 28 | 31 | 38 | 43 => (8, Little),
+        5 | 18 | 19 | 59 => {
+            value[127] = 0;
+            return 1;
+        }
+        13 => {
+            let length_flag = flags & 0xf80;
+            if php_rs_magic_pstring_length_size(length_flag) == 0 {
+                return -2;
+            }
+            return unpack_pstring(value, length_flag, flags & 0x1000 != 0);
+        }
+        3 | 17 | 20 | 45..=49 => return 1,
+        _ => return -3,
+    };
+
+    let raw = read_operand(value, width, endian);
+    let converted = match kind {
+        33..=35 => u64::from(mask_float(f32::from_bits(raw as u32), mask, op).to_bits()),
+        36..=38 => mask_double(f64::from_bits(raw), mask, op).to_bits(),
+        _ => {
+            let width_mask = u64::MAX >> (64 - width * 8);
+            let Some(result) = integer_mask(raw, mask, op, width_mask) else {
+                return -1;
+            };
+            result
+        }
+    };
+    let native = converted.to_ne_bytes();
+    let start = if cfg!(target_endian = "little") {
+        0
+    } else {
+        8 - width
+    };
+    value[..width].copy_from_slice(&native[start..start + width]);
+    1
+}

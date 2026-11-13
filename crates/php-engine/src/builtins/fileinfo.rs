@@ -2,10 +2,21 @@
 
 #![allow(unsafe_op_in_unsafe_fn)]
 
+mod buffer;
 mod cdf;
+mod cdf_time;
 mod database;
+mod der;
+mod detectors;
+mod encoding;
+mod evaluator;
+mod format;
+mod groups;
 mod json;
+mod matching;
+mod offset;
 mod simh;
+mod text;
 
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
@@ -20,109 +31,6 @@ use crate::resource::ResourceKind;
 use crate::vm::Vm;
 use crate::vm::ops::to_long;
 use crate::zval::Zval;
-
-/// CSV recognition for the libmagic dispatch and the future Rust backend.
-/// The original BSD-licensed detector and its output bridge are credited in
-/// third_party/fileinfo/libmagic/is_csv.c.
-///
-/// # Safety
-/// A non-empty buffer must point to `len` readable bytes for this call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn php_rs_fileinfo_is_csv(data: *const u8, len: usize) -> c_int {
-    if data.is_null() || len == 0 {
-        return 0;
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
-    is_csv(bytes).into()
-}
-
-fn is_csv(bytes: &[u8]) -> bool {
-    let mut bytes = bytes.iter().copied().peekable();
-    let mut fields = 0;
-    let mut expected = 0;
-    let mut lines = 0;
-    while let Some(byte) = bytes.next() {
-        match byte {
-            b'"' => {
-                while let Some(byte) = bytes.next() {
-                    if byte == b'"' && bytes.next_if_eq(&b'"').is_none() {
-                        break;
-                    }
-                }
-            }
-            b',' => fields += 1,
-            b'\n' => {
-                lines += 1;
-                if lines == 10 {
-                    return expected > 1 && fields == expected;
-                }
-                if fields == 0 || (expected != 0 && fields != expected) {
-                    return false;
-                }
-                expected = fields;
-                fields = 0;
-            }
-            _ => {}
-        }
-    }
-    // A partial last row is ignored, and one comma alone is insufficient.
-    expected > 1 && lines >= 2
-}
-
-/// Recognize tar headers at libmagic's tar detection stage.
-///
-/// The original BSD-licensed detector and its output bridge are credited in
-/// third_party/fileinfo/libmagic/is_tar.c.
-///
-/// # Safety
-/// If non-null and at least 512 bytes long, the buffer must have 512 readable bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn php_rs_fileinfo_tar_type(data: *const u8, len: usize) -> c_int {
-    if data.is_null() || len < 512 {
-        return 0;
-    }
-    let header = unsafe { std::slice::from_raw_parts(data, 512) };
-    let name = &header[..100];
-    if let Some(end) = name.iter().position(|&byte| byte == 0)
-        && end >= 8
-        && name[..end].ends_with(b"/gpkg-1")
-    {
-        return 0;
-    }
-
-    let checksum = &header[148..156];
-    let is_space = |byte: u8| matches!(byte, b' ' | b'\t'..=b'\r');
-    let mut field = checksum
-        .iter()
-        .copied()
-        .skip_while(|&byte| is_space(byte))
-        .peekable();
-    let mut recorded = 0;
-    while let Some(&byte @ b'0'..=b'7') = field.peek() {
-        recorded = recorded * 8 + u32::from(byte - b'0');
-        field.next();
-    }
-    if field
-        .peek()
-        .is_some_and(|&byte| byte != 0 && !is_space(byte))
-    {
-        return 0;
-    }
-    let sum = header[..148]
-        .iter()
-        .chain(&header[156..])
-        .map(|&byte| u32::from(byte))
-        .sum::<u32>()
-        + 8 * u32::from(b' ');
-    if recorded != sum {
-        return 0;
-    }
-    match &header[257..265] {
-        b"ustar  \0" => 3,
-        field if field.starts_with(b"ustar\0") => 2,
-        _ => 1,
-    }
-}
 
 // ---- libmagic FFI bindings --------------------------------------------------
 
@@ -501,7 +409,7 @@ fn finfo_buffer_impl(
     if ret.is_null() {
         let err = unsafe { magic_error(magic) };
         let errno = unsafe { magic_errno(magic) };
-        if errno != 0 && !err.is_null() {
+        if !err.is_null() {
             let err_str = unsafe { CStr::from_ptr(err).to_string_lossy() };
             vm.warn(format!("{fname}(): Failed identify data {errno}:{err_str}"));
         }
@@ -681,7 +589,7 @@ fn finfo_file_impl(
                         if ret.is_null() {
                             let err = unsafe { magic_error(magic) };
                             let errno = unsafe { magic_errno(magic) };
-                            if errno != 0 && !err.is_null() {
+                            if !err.is_null() {
                                 let err_str = unsafe { CStr::from_ptr(err).to_string_lossy() };
                                 vm.warn(format!(
                                     "{fname}(): Failed identify data {errno}:{err_str}"
@@ -866,7 +774,7 @@ fn mime_content_type_func(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                             if ret.is_null() {
                                 let err = unsafe { magic_error(magic) };
                                 let errno = unsafe { magic_errno(magic) };
-                                if errno != 0 && !err.is_null() {
+                                if !err.is_null() {
                                     let err_str = unsafe { CStr::from_ptr(err).to_string_lossy() };
                                     vm.warn(format!("mime_content_type(): Failed identify data {errno}:{err_str}"));
                                 }

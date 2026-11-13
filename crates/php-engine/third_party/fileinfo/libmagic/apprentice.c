@@ -1190,8 +1190,7 @@ set_test_type(struct magic *mstart, struct magic *m)
 			break;
 
 		/* binary test if pattern is not text */
-		if (file_looks_utf8(m->value.us, CAST(size_t, m->vallen), NULL,
-		    NULL) <= 0)
+		if (php_rs_fileinfo_utf8_kind(m->value.us, CAST(size_t, m->vallen)) <= 0)
 			mstart->flag |= BINTEST;
 		else
 			mstart->flag |= TEXTTEST;
@@ -1560,88 +1559,15 @@ out:
 /*
  * extend the sign bit if the comparison is to be signed
  */
+extern int php_rs_magic_signextend(uint8_t, uint64_t *);
+
 file_protected uint64_t
 file_signextend(struct magic_set *ms, struct magic *m, uint64_t v)
 {
-	if (!(m->flag & UNSIGNED)) {
-		switch(m->type) {
-		/*
-		 * Do not remove the casts below.  They are
-		 * vital.  When later compared with the data,
-		 * the sign extension must have happened.
-		 */
-		case FILE_BYTE:
-			v = CAST(signed char,  v);
-			break;
-		case FILE_SHORT:
-		case FILE_BESHORT:
-		case FILE_LESHORT:
-			v = CAST(short, v);
-			break;
-		case FILE_DATE:
-		case FILE_BEDATE:
-		case FILE_LEDATE:
-		case FILE_MEDATE:
-		case FILE_LDATE:
-		case FILE_BELDATE:
-		case FILE_LELDATE:
-		case FILE_MELDATE:
-		case FILE_LONG:
-		case FILE_BELONG:
-		case FILE_LELONG:
-		case FILE_MELONG:
-		case FILE_FLOAT:
-		case FILE_BEFLOAT:
-		case FILE_LEFLOAT:
-		case FILE_MSDOSDATE:
-		case FILE_BEMSDOSDATE:
-		case FILE_LEMSDOSDATE:
-		case FILE_MSDOSTIME:
-		case FILE_BEMSDOSTIME:
-		case FILE_LEMSDOSTIME:
-			v = CAST(int32_t, v);
-			break;
-		case FILE_QUAD:
-		case FILE_BEQUAD:
-		case FILE_LEQUAD:
-		case FILE_QDATE:
-		case FILE_QLDATE:
-		case FILE_QWDATE:
-		case FILE_BEQDATE:
-		case FILE_BEQLDATE:
-		case FILE_BEQWDATE:
-		case FILE_LEQDATE:
-		case FILE_LEQLDATE:
-		case FILE_LEQWDATE:
-		case FILE_DOUBLE:
-		case FILE_BEDOUBLE:
-		case FILE_LEDOUBLE:
-		case FILE_OFFSET:
-		case FILE_BEVARINT:
-		case FILE_LEVARINT:
-			v = CAST(int64_t, v);
-			break;
-		case FILE_STRING:
-		case FILE_PSTRING:
-		case FILE_BESTRING16:
-		case FILE_LESTRING16:
-		case FILE_REGEX:
-		case FILE_SEARCH:
-		case FILE_DEFAULT:
-		case FILE_INDIRECT:
-		case FILE_NAME:
-		case FILE_USE:
-		case FILE_CLEAR:
-		case FILE_DER:
-		case FILE_GUID:
-		case FILE_OCTAL:
-			break;
-		default:
-			if (ms->flags & MAGIC_CHECK)
-			    file_magwarn(ms, "cannot happen: m->type=%d\n",
-				    m->type);
-			return FILE_BADSIZE;
-		}
+	if (!(m->flag & UNSIGNED) && !php_rs_magic_signextend(m->type, &v)) {
+		if (ms->flags & MAGIC_CHECK)
+			file_magwarn(ms, "cannot happen: m->type=%d\n", m->type);
+		return FILE_BADSIZE;
 	}
 	return v;
 }
@@ -3434,29 +3360,4 @@ file_pstring_length_size(struct magic_set *ms, const struct magic *m)
 		return FILE_BADSIZE;
 	}
 	return width;
-}
-file_protected int
-file_magicfind(struct magic_set *ms, const char *name, struct mlist *v)
-{
-	uint32_t i, j;
-	struct mlist *mlist, *ml;
-
-	mlist = ms->mlist[1];
-
-	for (ml = mlist->next; ml != mlist; ml = ml->next) {
-		struct magic *ma = ml->magic;
-		for (i = 0; i < ml->nmagic; i++) {
-			if (ma[i].type != FILE_NAME)
-				continue;
-			if (strcmp(ma[i].value.s, name) == 0) {
-				v->magic = &ma[i];
-				for (j = i + 1; j < ml->nmagic; j++)
-				    if (ma[j].cont_level == 0)
-					    break;
-				v->nmagic = j - i;
-				return 0;
-			}
-		}
-	}
-	return -1;
 }

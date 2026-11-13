@@ -254,6 +254,12 @@ file_separator(struct magic_set *ms)
 	return file_printf(ms, FILE_SEPARATOR);
 }
 
+void
+file_probe_debug(const char *name, int status)
+{
+	(void)fprintf(stderr, "[try %s %d]\n", name, status);
+}
+
 static void
 trim_separator(struct magic_set *ms)
 {
@@ -273,39 +279,6 @@ trim_separator(struct magic_set *ms)
 	ms->o.buf[l] = '\0';
 }
 
-static int
-checkdone(struct magic_set *ms, int *rv)
-{
-	if ((ms->flags & MAGIC_CONTINUE) == 0)
-		return 1;
-	if (file_separator(ms) == -1)
-		*rv = -1;
-	return 0;
-}
-
-file_protected int
-file_default(struct magic_set *ms, size_t nb)
-{
-	if (ms->flags & MAGIC_MIME) {
-		if ((ms->flags & MAGIC_MIME_TYPE) &&
-		    file_printf(ms, "application/%s",
-			nb ? "octet-stream" : "x-empty") == -1)
-			return -1;
-		return 1;
-	}
-	if (ms->flags & MAGIC_APPLE) {
-		if (file_printf(ms, "UNKNUNKN") == -1)
-			return -1;
-		return 1;
-	}
-	if (ms->flags & MAGIC_EXTENSION) {
-		if (file_printf(ms, "???") == -1)
-			return -1;
-		return 1;
-	}
-	return 0;
-}
-
 /*
  * The magic detection functions return:
  *	 1: found
@@ -321,8 +294,6 @@ file_buffer(struct magic_set *ms, php_stream *stream, zend_stat_t *st,
 	int m = 0, rv = 0, looks_text = 0;
 	const char *code = NULL;
 	const char *code_mime = "binary";
-	const char *def = "data";
-	const char *ftype = NULL;
 	char *rbuf = NULL;
 	struct buffer b;
 	int fd = -1;
@@ -342,17 +313,12 @@ file_buffer(struct magic_set *ms, php_stream *stream, zend_stat_t *st,
 	buffer_init(&b, fd, st, buf, nb);
 	ms->mode = b.st.st_mode;
 
-	if (nb == 0) {
-		def = "empty";
+	if (nb <= 1)
 		goto simple;
-	} else if (nb == 1) {
-		def = "very short file (no magic)";
-		goto simple;
-	}
 
 	if ((ms->flags & MAGIC_NO_CHECK_ENCODING) == 0) {
-		looks_text = file_encoding(ms, &b, NULL, 0,
-		    &code, &code_mime, &ftype);
+		looks_text = php_rs_fileinfo_classify(b.fbuf,
+		    MIN(b.flen, ms->encoding_max), &code, &code_mime);
 	}
 
 #ifdef __EMX__
@@ -382,60 +348,10 @@ file_buffer(struct magic_set *ms, php_stream *stream, zend_stat_t *st,
 		}
 	}
 #endif
-	/* Check if we have a tar file */
-	if ((ms->flags & MAGIC_NO_CHECK_TAR) == 0) {
-		m = file_is_tar(ms, &b);
-		if ((ms->flags & MAGIC_DEBUG) != 0)
-			(void)fprintf(stderr, "[try tar %d]\n", m);
-		if (m) {
-			if (checkdone(ms, &rv))
-				goto done;
-		}
-	}
+	if (php_rs_fileinfo_probe(ms, &b, b.fbuf, b.flen, looks_text,
+	    code, &m, &rv))
+		goto done;
 
-	/* Check if we have a JSON file */
-	if ((ms->flags & MAGIC_NO_CHECK_JSON) == 0) {
-		m = file_is_json(ms, &b);
-		if ((ms->flags & MAGIC_DEBUG) != 0)
-			(void)fprintf(stderr, "[try json %d]\n", m);
-		if (m) {
-			if (checkdone(ms, &rv))
-				goto done;
-		}
-	}
-
-	/* Check if we have a CSV file */
-	if ((ms->flags & MAGIC_NO_CHECK_CSV) == 0) {
-		m = file_is_csv(ms, &b, looks_text, code);
-		if ((ms->flags & MAGIC_DEBUG) != 0)
-			(void)fprintf(stderr, "[try csv %d]\n", m);
-		if (m) {
-			if (checkdone(ms, &rv))
-				goto done;
-		}
-	}
-
-	/* Check if we have a SIMH tape file */
-	if ((ms->flags & MAGIC_NO_CHECK_SIMH) == 0) {
-		m = file_is_simh(ms, &b);
-		if ((ms->flags & MAGIC_DEBUG) != 0)
-			(void)fprintf(stderr, "[try simh %d]\n", m);
-		if (m) {
-			if (checkdone(ms, &rv))
-				goto done;
-		}
-	}
-
-	/* Check if we have a CDF file */
-	if ((ms->flags & MAGIC_NO_CHECK_CDF) == 0) {
-		m = file_trycdf(ms, &b);
-		if ((ms->flags & MAGIC_DEBUG) != 0)
-			(void)fprintf(stderr, "[try cdf %d]\n", m);
-		if (m) {
-			if (checkdone(ms, &rv))
-				goto done;
-		}
-	}
 #ifdef BUILTIN_ELF
 	if ((ms->flags & MAGIC_NO_CHECK_ELF) == 0 && nb > 5 && fd != -1) {
 		file_pushbuf_t *pb;
@@ -463,50 +379,18 @@ file_buffer(struct magic_set *ms, php_stream *stream, zend_stat_t *st,
 	}
 #endif
 
-	/* try soft magic tests */
-	if ((ms->flags & MAGIC_NO_CHECK_SOFT) == 0) {
-		m = file_softmagic(ms, &b, NULL, NULL, BINTEST, looks_text);
-		if ((ms->flags & MAGIC_DEBUG) != 0)
-			(void)fprintf(stderr, "[try softmagic %d]\n", m);
-		if (m == 1 && rbuf) {
-			if (file_printf(ms, "%s", rbuf) == -1)
-				goto done;
-		}
-		if (m) {
-			if (checkdone(ms, &rv))
-				goto done;
-		}
-	}
-
-	/* try text properties */
-	if ((ms->flags & MAGIC_NO_CHECK_TEXT) == 0) {
-
-		m = file_ascmagic(ms, &b, looks_text);
-		if ((ms->flags & MAGIC_DEBUG) != 0)
-			(void)fprintf(stderr, "[try ascmagic %d]\n", m);
-		if (m) {
-			goto done;
-		}
-	}
+	if (php_rs_fileinfo_rule_probe(ms, &b, b.fbuf, b.flen,
+	    ms->encoding_max, looks_text, rbuf, &m, &rv))
+		goto done;
 
 simple:
-	/* give up */
 	if (m == 0) {
 		m = 1;
-		rv = file_default(ms, nb);
-		if (rv == 0)
-			if (file_printf(ms, "%s", def) == -1)
-				rv = -1;
+		rv = php_rs_fileinfo_default(ms, nb);
 	}
  done:
 	trim_separator(ms);
-	if ((ms->flags & MAGIC_MIME_ENCODING) != 0) {
-		if (ms->flags & MAGIC_MIME_TYPE)
-			if (file_printf(ms, "; charset=") == -1)
-				rv = -1;
-		if (file_printf(ms, "%s", code_mime) == -1)
-			rv = -1;
-	}
+	rv = php_rs_fileinfo_append_charset(ms, code_mime, rv);
 #ifdef PHP_FILEINFO_UNCOMPRESS
  done_encoding:
 #endif
@@ -729,33 +613,6 @@ file_pop_buffer(struct magic_set *ms, file_pushbuf_t *pb)
 
 	efree(pb);
 	return rbuf;
-}
-
-/*
- * convert string to ascii printable format.
- */
-file_protected char *
-file_printable(struct magic_set *ms, char *buf, size_t bufsiz,
-    const char *str, size_t slen)
-{
-	char *ptr, *eptr = buf + bufsiz - 1;
-	const unsigned char *s = RCAST(const unsigned char *, str);
-	const unsigned char *es = s + slen;
-
-	for (ptr = buf;  ptr < eptr && s < es && *s; s++) {
-		if ((ms->flags & MAGIC_RAW) != 0 || isprint(*s)) {
-			*ptr++ = *s;
-			continue;
-		}
-		if (ptr >= eptr - 3)
-			break;
-		*ptr++ = '\\';
-		*ptr++ = ((CAST(unsigned int, *s) >> 6) & 7) + '0';
-		*ptr++ = ((CAST(unsigned int, *s) >> 3) & 7) + '0';
-		*ptr++ = ((CAST(unsigned int, *s) >> 0) & 7) + '0';
-	}
-	*ptr = '\0';
-	return buf;
 }
 
 struct guid {

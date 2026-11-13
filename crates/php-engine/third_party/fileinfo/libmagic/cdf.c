@@ -1396,11 +1396,11 @@ cdf_dump_dir(const cdf_info_t *info, const cdf_header_t *h,
 		(void)fprintf(stderr, "Left child: %d\n", d->d_left_child);
 		(void)fprintf(stderr, "Right child: %d\n", d->d_right_child);
 		(void)fprintf(stderr, "Flags: %#x\n", d->d_flags);
-		cdf_timestamp_to_timespec(&ts, d->d_created);
-		(void)fprintf(stderr, "Created %s", cdf_ctime(&ts.tv_sec, buf));
-		cdf_timestamp_to_timespec(&ts, d->d_modified);
+		ts.tv_sec = php_rs_cdf_timestamp_seconds(d->d_created);
+		(void)fprintf(stderr, "Created %s", php_rs_cdf_ctime(&ts.tv_sec, buf));
+		ts.tv_sec = php_rs_cdf_timestamp_seconds(d->d_modified);
 		(void)fprintf(stderr, "Modified %s",
-		    cdf_ctime(&ts.tv_sec, buf));
+		    php_rs_cdf_ctime(&ts.tv_sec, buf));
 		(void)fprintf(stderr, "Stream %d\n", d->d_stream_first_sector);
 		(void)fprintf(stderr, "Size %d\n", d->d_size);
 		switch (d->d_type) {
@@ -1479,9 +1479,9 @@ cdf_dump_property_info(const cdf_property_info_t *info, size_t count)
 				(void)fprintf(stderr, "timestamp %s\n", buf);
 			} else {
 				char tbuf[26];
-				cdf_timestamp_to_timespec(&ts, tp);
+				ts.tv_sec = php_rs_cdf_timestamp_seconds(tp);
 				(void)fprintf(stderr, "timestamp %s",
-				    cdf_ctime(&ts.tv_sec, tbuf));
+				    php_rs_cdf_ctime(&ts.tv_sec, tbuf));
 			}
 			break;
 		case CDF_CLIPBOARD:
@@ -1531,10 +1531,10 @@ cdf_dump_catalog(const cdf_header_t *h, const cdf_stream_t *sst)
 
 	printf("Catalog:\n");
 	for (i = 0; i < cat->cat_num; i++) {
-		cdf_timestamp_to_timespec(&ts, ce[i].ce_timestamp);
+		ts.tv_sec = php_rs_cdf_timestamp_seconds(ce[i].ce_timestamp);
 		printf("\t%d %s %s", ce[i].ce_num,
 		    cdf_u16tos8(sbuf, ce[i].ce_namlen, ce[i].ce_name),
-		    cdf_ctime(&ts.tv_sec, tbuf));
+		    php_rs_cdf_ctime(&ts.tv_sec, tbuf));
 	}
 	efree(cat);
 }
