@@ -28,7 +28,7 @@
 
 //! Rule and continuation traversal for the v19 magic database.
 
-use std::ffi::c_int;
+use std::ffi::{c_char, c_int, c_void};
 use std::mem::MaybeUninit;
 
 use super::{
@@ -36,6 +36,9 @@ use super::{
     detectors::{APPLE, CONTINUE, EXTENSION, MIME_ENCODING, MIME_TYPE, file_printf},
     magic_set,
 };
+
+const DEBUG: c_int = 1;
+const NO_DESCRIPTION: c_int = APPLE | EXTENSION | MIME_TYPE | MIME_ENCODING;
 
 const NAME: u8 = 45;
 const INDIRECT: u8 = 41;
@@ -49,17 +52,17 @@ const STRING_BINARY: u8 = 0x40;
 pub(super) struct Rule {
     level: u16,
     pub(super) flags: u8,
-    factor: u8,
+    pub(super) factor: u8,
     pub(super) relation: u8,
     pub(super) value_len: u8,
     pub(super) kind: u8,
-    indirect_kind: u8,
-    indirect_op: u8,
-    mask_op: u8,
+    pub(super) indirect_kind: u8,
+    pub(super) indirect_op: u8,
+    pub(super) mask_op: u8,
     conditional: u8,
-    factor_op: u8,
+    pub(super) factor_op: u8,
     pub(super) offset: i32,
-    indirect_offset: i32,
+    pub(super) indirect_offset: i32,
     line: u32,
     pub(super) operands: [u8; 136],
     pub(super) description: [u8; 64],
@@ -90,24 +93,27 @@ unsafe extern "C" {
         offset: i32,
         level: u32,
     );
-    fn php_rs_magic_read_rule(
+    fn php_rs_magic_rule_limits(
         ms: *mut magic_set,
-        rule: *mut Rule,
-        buffer: *const Buffer,
-        view: *const Buffer,
-        offset: usize,
-        level: u32,
-        mode: c_int,
-        text: c_int,
-        flip: c_int,
         indirect: *mut u16,
         named: *mut u16,
-        printed: *mut c_int,
-        separator: *mut c_int,
-        first_line: *mut c_int,
-        result: *mut c_int,
-        found: *mut c_int,
-    ) -> c_int;
+        regex: *mut usize,
+    );
+    fn php_rs_magic_read_debug(
+        ms: *mut magic_set,
+        rule: *const Rule,
+        offset: u32,
+        base: usize,
+        len: usize,
+        indirect: u16,
+        named: u16,
+    );
+    fn php_rs_magic_read_dump(ms: *mut magic_set, rule: *const Rule, offset: u32);
+    fn php_rs_magic_has_error(ms: *mut magic_set) -> c_int;
+    fn php_rs_magic_conversion_error(ms: *mut magic_set, rule: *mut Rule, status: c_int);
+    fn file_error(ms: *mut magic_set, error: c_int, format: *const c_char, ...);
+    fn file_push_buffer(ms: *mut magic_set) -> *mut c_void;
+    fn file_pop_buffer(ms: *mut magic_set, saved: *mut c_void) -> *mut c_char;
     fn php_rs_magic_level(ms: *mut magic_set, level: u32) -> *mut Level;
     fn php_rs_magic_rule_end(
         ms: *mut magic_set,
@@ -154,6 +160,227 @@ impl Rule {
         }
         true
     }
+}
+
+unsafe fn rule_limits(ms: *mut magic_set) -> (u16, u16, usize) {
+    let (mut indirect, mut named, mut regex) = (0, 0, 0);
+    unsafe { php_rs_magic_rule_limits(ms, &mut indirect, &mut named, &mut regex) };
+    (indirect, named, regex)
+}
+
+unsafe fn read_rule(
+    ms: *mut magic_set,
+    rule: *mut Rule,
+    buffer: *const Buffer,
+    view: *const Buffer,
+    base: usize,
+    level: u32,
+    mode: c_int,
+    text: c_int,
+    flip: c_int,
+    indirect: *mut u16,
+    named: *mut u16,
+    printed: *mut c_int,
+    separator: *mut c_int,
+    first_line: *mut c_int,
+    result: *mut c_int,
+    found: *mut c_int,
+    flags: c_int,
+) -> c_int {
+    use super::database::{php_rs_magic_convert, php_rs_magic_flip_type};
+    use super::offset::php_rs_magic_copy_input;
+
+    let m = unsafe { &*rule };
+    let (indir_max, name_max, regex_max) = unsafe { rule_limits(ms) };
+    if unsafe { *indirect } >= indir_max {
+        unsafe {
+            file_error(
+                ms,
+                0,
+                c"indirect count (%hu) exceeded".as_ptr(),
+                c_int::from(*indirect),
+            )
+        };
+        return -1;
+    }
+    if unsafe { *named } >= name_max {
+        unsafe {
+            file_error(
+                ms,
+                0,
+                c"name use count (%hu) exceeded".as_ptr(),
+                c_int::from(*named),
+            )
+        };
+        return -1;
+    }
+    let mut value = std::ptr::null_mut();
+    let mut search = std::ptr::null_mut();
+    let mut current = std::ptr::null_mut();
+    let mut end = std::ptr::null_mut();
+    unsafe {
+        super::matching::php_rs_magic_check_fields(ms, &mut value, &mut search);
+        php_rs_magic_offset_fields(ms, &mut current, &mut end);
+    }
+    let (_, input, len) = unsafe { (*view).input_parts() };
+    let mut offset = unsafe { *current };
+    let range = u32::from_ne_bytes(m.operands[..4].try_into().unwrap());
+    let string_flags = u32::from_ne_bytes(m.operands[4..8].try_into().unwrap());
+    let copy = |indirect, len, offset| unsafe {
+        php_rs_magic_copy_input(
+            search,
+            value,
+            m.kind,
+            indirect,
+            input,
+            len,
+            offset,
+            range,
+            string_flags,
+            regex_max,
+        )
+    };
+    let indirect_flag = m.flags & 1;
+    copy(
+        c_int::from(indirect_flag),
+        len as u32 as usize,
+        offset.wrapping_add(base as u32),
+    );
+    if flags & DEBUG != 0 {
+        unsafe { php_rs_magic_read_debug(ms, rule, offset, base, len, *indirect, *named) };
+    }
+
+    if indirect_flag != 0 {
+        let kind = php_rs_magic_flip_type(m.indirect_kind, flip);
+        let data = if len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(input, len) }
+        };
+        let Some(resolved) = super::offset::indirect_offset(
+            data,
+            unsafe { &*value },
+            offset,
+            kind,
+            m.indirect_op,
+            m.indirect_offset,
+            m.value_len,
+        ) else {
+            if flags & DEBUG != 0 {
+                eprintln!("invalid indirect offset (type={kind})");
+            }
+            return 0;
+        };
+        offset = resolved;
+        if m.flags & INDIRECT_RELATIVE != 0 {
+            if level == 0 {
+                if flags & DEBUG != 0 {
+                    eprintln!("indirect *zero* cont_level");
+                }
+                return 0;
+            }
+            offset =
+                offset.wrapping_add(unsafe { (*php_rs_magic_level(ms, level - 1)).offset } as u32);
+            if offset == 0 {
+                if flags & DEBUG != 0 {
+                    eprintln!("indirect *zero* offset");
+                }
+                return 0;
+            }
+            if flags & DEBUG != 0 {
+                eprintln!("indirect +offs={offset}");
+            }
+        }
+        copy(0, len, offset);
+        unsafe { *current = offset };
+        if flags & DEBUG != 0 {
+            unsafe { php_rs_magic_read_dump(ms, rule, offset) };
+        }
+    }
+
+    if m.kind == INDIRECT {
+        if string_flags & 1 != 0 {
+            offset = offset.wrapping_add(base as u32);
+        }
+        if offset == 0 || offset as usize > len {
+            return 0;
+        }
+        let saved = unsafe { file_push_buffer(ms) };
+        if saved.is_null() {
+            return -1;
+        }
+        let data = unsafe {
+            std::slice::from_raw_parts(input.add(offset as usize), len - offset as usize)
+        };
+        let mut sub = unsafe { Buffer::with_contents(buffer, data) };
+        unsafe { *indirect += 1 };
+        let status = unsafe {
+            super::groups::php_rs_magic_match_indirect(
+                ms, &sub, text, indirect, named, printed, separator, first_line,
+            )
+        };
+        unsafe { super::buffer::buffer_fini(&mut sub) };
+        if flags & DEBUG != 0 {
+            eprintln!("indirect @offs={offset}[{status}]");
+        }
+        let output = unsafe { file_pop_buffer(ms, saved) };
+        if output.is_null() && unsafe { php_rs_magic_has_error(ms) } != 0 {
+            return -1;
+        }
+        let mut outcome = status;
+        if status == 1 {
+            let description = m.description.as_ptr().cast::<c_char>();
+            if (flags & NO_DESCRIPTION == 0 && unsafe { file_printf(ms, description, offset) } < 0)
+                || unsafe { file_printf(ms, c"%s".as_ptr(), output) } < 0
+            {
+                outcome = -1;
+            }
+        }
+        unsafe { libc::free(output.cast()) };
+        return outcome;
+    }
+    if m.kind == NAME {
+        if flags & NO_DESCRIPTION == 0
+            && unsafe { file_printf(ms, c"%s".as_ptr(), m.description.as_ptr().cast::<c_char>()) }
+                < 0
+        {
+            return -1;
+        }
+        return 1;
+    }
+
+    let width = match m.kind {
+        1 => Some(1),
+        2 | 7 | 10 => Some(2),
+        4 | 6 | 8 | 9 | 11 | 12 | 14..=16 | 21..=23 | 33..=35 => Some(4),
+        36..=38 => Some(8),
+        49 => Some(16),
+        5 | 13 | 20 | 59 => Some(usize::from(m.value_len)),
+        17 | 46 => Some(0),
+        _ => None,
+    };
+    if width.is_some_and(|width| {
+        len.checked_sub(offset as usize)
+            .is_none_or(|remaining| remaining < width)
+    }) {
+        return 0;
+    }
+    if m.kind == 46 {
+        return unsafe {
+            super::groups::php_rs_magic_match_named(
+                ms, rule, buffer, offset, base, mode, text, flip, indirect, named, printed,
+                separator, first_line, result, found,
+            )
+        };
+    }
+    let mask = u64::from_ne_bytes(m.operands[..8].try_into().unwrap());
+    let converted =
+        unsafe { php_rs_magic_convert(value, m.kind, mask, string_flags, m.mask_op, flip) };
+    if converted < 0 {
+        unsafe { php_rs_magic_conversion_error(ms, rule, converted) };
+        return 0;
+    }
+    converted
 }
 
 const RELATIVE: u8 = 0x02;
@@ -288,9 +515,9 @@ pub(super) unsafe extern "C" fn php_rs_magic_match_group(
             }
 
             let read = unsafe {
-                php_rs_magic_read_rule(
+                read_rule(
                     ms, rule, buffer, view, offset, level, mode, text, flip, indirect, named,
-                    printed, separator, first_line, result, found,
+                    printed, separator, first_line, result, found, flags,
                 )
             };
             let matched = match read {

@@ -12,18 +12,7 @@ use super::{
 const CONTINUE: c_int = 0x20;
 const BINARY_RULE: c_int = 0x20;
 
-// libmagic/file.h. The C loader still owns the list and its rule arrays.
-#[repr(C)]
-struct RuleGroup {
-    rules: *mut Rule,
-    count: usize,
-    map: *mut c_void,
-    next: *mut Self,
-    previous: *mut Self,
-}
-
 unsafe extern "C" {
-    fn php_rs_magic_groups(ms: *mut magic_set, named: c_int) -> *mut RuleGroup;
     fn php_rs_magic_enter_named(
         ms: *mut magic_set,
         saved: *mut Continuations,
@@ -56,15 +45,13 @@ unsafe fn match_groups(
     keep_going: bool,
     no_match: c_int,
 ) -> c_int {
-    let head = unsafe { php_rs_magic_groups(ms, 0) };
-    let mut group = unsafe { (*head).next };
     let mut result = no_match;
-    while group != head {
+    for (rules, count) in unsafe { super::database::rule_groups(ms, 0) } {
         let status = unsafe {
             php_rs_magic_match_group(
                 ms,
-                (*group).rules,
-                (*group).count,
+                rules,
+                count,
                 buffer,
                 0,
                 mode,
@@ -87,7 +74,6 @@ unsafe fn match_groups(
         } else if !keep_going {
             result = 0;
         }
-        group = unsafe { (*group).next };
     }
     result
 }
@@ -161,11 +147,7 @@ struct Continuations {
 }
 
 unsafe fn find_named(ms: *mut magic_set, name: &[u8]) -> Option<(*mut Rule, usize)> {
-    let head = unsafe { php_rs_magic_groups(ms, 1) };
-    let mut group = unsafe { (*head).next };
-    while group != head {
-        let rules = unsafe { (*group).rules };
-        let count = unsafe { (*group).count };
+    for (rules, count) in unsafe { super::database::rule_groups(ms, 1) } {
         for index in 0..count {
             let rule = unsafe { rules.add(index) };
             if unsafe { (*rule).defines_name(name) } {
@@ -175,7 +157,6 @@ unsafe fn find_named(ms: *mut magic_set, name: &[u8]) -> Option<(*mut Rule, usiz
                 return Some((rule, continuations + 1));
             }
         }
-        group = unsafe { (*group).next };
     }
     None
 }

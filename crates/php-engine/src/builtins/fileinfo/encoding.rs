@@ -28,7 +28,7 @@
 
 //! Fileinfo text recognition and decoding.
 
-use std::ffi::{CStr, c_char, c_int, c_ulong};
+use std::ffi::{CStr, c_int, c_ulong};
 
 // EBCDIC to extended ASCII mapping from the POSIX dd rationale.
 const EBCDIC: [u8; 256] = [
@@ -250,34 +250,14 @@ pub(super) fn decode(input: &[u8], output: &mut [c_ulong]) -> Option<(&'static C
     Some((name, decoded.len))
 }
 
-/// # Safety
-/// Nonempty input must contain `len` readable bytes. Both output pointers
-/// must point to writable storage disjoint from the input and each other.
-#[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn php_rs_fileinfo_classify(
-    input: *const u8,
-    len: usize,
-    code: *mut *const c_char,
-    mime: *mut *const c_char,
-) -> c_int {
-    let input = if len == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(input, len) }
-    };
-    let mut decoded = Decoded {
-        output: None,
-        len: 0,
-    };
-    let (is_text, name, charset) = match classify(input, &mut decoded) {
-        Some((name, charset)) => (1, name, charset),
-        None => (0, c"unknown", c"binary"),
-    };
-    unsafe {
-        code.write(name.as_ptr());
-        mime.write(charset.as_ptr());
-    }
-    is_text
+pub(super) fn identify(input: &[u8]) -> Option<(&'static CStr, &'static CStr)> {
+    classify(
+        input,
+        &mut Decoded {
+            output: None,
+            len: 0,
+        },
+    )
 }
 
 /// # Safety

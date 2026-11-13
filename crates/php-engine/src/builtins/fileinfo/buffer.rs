@@ -46,6 +46,14 @@ pub(super) struct Buffer {
 }
 
 impl Buffer {
+    pub(super) fn mode(&self) -> libc::mode_t {
+        self.stat.st_mode
+    }
+
+    pub(super) fn input_parts(&self) -> (c_int, *const u8, usize) {
+        (self.fd, self.front.cast(), self.front_len)
+    }
+
     /// # Safety
     /// Source must point to a live buffer. The returned buffer borrows the
     /// source descriptor and the bytes, which must outlive its use.

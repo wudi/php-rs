@@ -55,9 +55,13 @@
 
 //! Format detection and output for the early fileinfo probes.
 
-use std::ffi::{CStr, c_char, c_int};
+use std::ffi::{CStr, c_char, c_int, c_void};
+use std::mem::MaybeUninit;
+use std::ptr;
 
 use super::{buffer::Buffer, groups::file_softmagic, magic_set};
+
+const NO_CHECK_ENCODING: c_int = 0x200000;
 
 const DEBUG: c_int = 0x1;
 pub(super) const MIME_TYPE: c_int = 0x10;
@@ -76,8 +80,9 @@ pub(super) const EXTENSION: c_int = 0x1000000;
 
 unsafe extern "C" {
     pub(super) fn file_printf(ms: *mut magic_set, format: *const c_char, ...) -> c_int;
-    fn file_trycdf(ms: *mut magic_set, buffer: *const Buffer) -> c_int;
     pub(super) fn file_separator(ms: *mut magic_set) -> c_int;
+    fn php_rs_magic_prepare_probe(ms: *mut magic_set, mode: libc::mode_t) -> usize;
+    fn php_rs_magic_trim_separator(ms: *mut magic_set);
     fn file_probe_debug(name: *const c_char, status: c_int);
 }
 
@@ -118,28 +123,86 @@ impl Detector {
     }
 }
 
-/// # Safety
-/// The magic set must be valid and exclusively accessible. Buffer must
-/// point to the live C libmagic buffer for this probe. Nonempty input must
-/// point to `len` readable bytes, and non-null code must be a C string.
-/// Both result pointers must point to disjoint writable integers.
-#[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn php_rs_fileinfo_probe(
+/// The input and optional stat must remain readable throughout detection.
+pub(super) unsafe fn file_buffer(
     ms: *mut magic_set,
-    buffer: *const Buffer,
-    input: *const u8,
+    fd: c_int,
+    stat: *const libc::stat,
+    data: *const c_void,
     len: usize,
-    looks_text: c_int,
-    code: *const c_char,
-    matched: *mut c_int,
-    result: *mut c_int,
 ) -> c_int {
     let flags = unsafe { super::magic_getflags(ms) };
-    let input = if len == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(input, len) }
-    };
+    let mut buffer = MaybeUninit::uninit();
+    unsafe { super::buffer::buffer_init(buffer.as_mut_ptr(), fd, stat, data, len) };
+    let mut buffer = unsafe { buffer.assume_init() };
+    let encoding_max = unsafe { php_rs_magic_prepare_probe(ms, buffer.mode()) };
+
+    let mut matched = 0;
+    let mut result = 0;
+    let mut charset = c"binary";
+    if len > 1 {
+        let input = unsafe { std::slice::from_raw_parts(data.cast(), len) };
+        let mut code = None;
+        let mut looks_text = 0;
+        if flags & NO_CHECK_ENCODING == 0 {
+            if let Some((name, encoding)) =
+                super::encoding::identify(&input[..len.min(encoding_max)])
+            {
+                looks_text = 1;
+                code = Some(name);
+                charset = encoding;
+            } else {
+                code = Some(c"unknown");
+            }
+        }
+        if !unsafe {
+            probe(
+                ms,
+                &buffer,
+                input,
+                flags,
+                looks_text,
+                code,
+                &mut matched,
+                &mut result,
+            )
+        } {
+            unsafe {
+                rule_probe(
+                    ms,
+                    &buffer,
+                    input,
+                    flags,
+                    encoding_max,
+                    looks_text,
+                    &mut matched,
+                    &mut result,
+                )
+            };
+        }
+    }
+    if matched == 0 {
+        matched = 1;
+        result = unsafe { default_output(ms, flags, len) };
+    }
+    unsafe {
+        php_rs_magic_trim_separator(ms);
+        result = append_charset(ms, flags, charset, result);
+        super::buffer::buffer_fini(&mut buffer);
+    }
+    if result != 0 { result } else { matched }
+}
+
+unsafe fn probe(
+    ms: *mut magic_set,
+    buffer: &Buffer,
+    input: &[u8],
+    flags: c_int,
+    looks_text: c_int,
+    code: Option<&CStr>,
+    matched: &mut c_int,
+    result: &mut c_int,
+) -> bool {
     for (detector, skip, name) in [
         (Detector::Tar, NO_CHECK_TAR, c"tar"),
         (Detector::Json, NO_CHECK_JSON, c"json"),
@@ -151,15 +214,15 @@ pub(super) unsafe extern "C" fn php_rs_fileinfo_probe(
             continue;
         }
         let status = if matches!(detector, Detector::Cdf) {
-            unsafe { file_trycdf(ms, buffer) }
+            unsafe { super::cdf::detect(ms, buffer, flags) }
         } else if let Some((description, mime)) = detector.detect(flags, input, looks_text != 0) {
             let written = unsafe {
                 if flags & MIME_TYPE != 0 {
                     file_printf(ms, c"%s".as_ptr(), mime.as_ptr())
                 } else if flags & MIME_ENCODING != 0 {
                     0
-                } else if matches!(detector, Detector::Csv) && !code.is_null() {
-                    file_printf(ms, c"CSV %s text".as_ptr(), code)
+                } else if let (Detector::Csv, Some(code)) = (&detector, code) {
+                    file_printf(ms, c"CSV %s text".as_ptr(), code.as_ptr())
                 } else {
                     file_printf(ms, c"%s".as_ptr(), description.as_ptr())
                 }
@@ -171,85 +234,64 @@ pub(super) unsafe extern "C" fn php_rs_fileinfo_probe(
         if flags & DEBUG != 0 {
             unsafe { file_probe_debug(name.as_ptr(), status) };
         }
-        unsafe { matched.write(status) };
+        *matched = status;
         if status != 0 && unsafe { stop_after_match(ms, flags, result) } {
-            return 1;
+            return true;
         }
-    }
-    0
-}
-
-unsafe fn stop_after_match(ms: *mut magic_set, flags: c_int, result: *mut c_int) -> bool {
-    if flags & CONTINUE == 0 {
-        return true;
-    }
-    if unsafe { file_separator(ms) } == -1 {
-        unsafe { result.write(-1) };
     }
     false
 }
 
-/// # Safety
-/// The magic set must be valid and exclusively accessible. Buffer must
-/// point to the live libmagic buffer. If non-null, extra must point to a
-/// C string. Input must point to `len` readable bytes. Both result pointers
-/// must point to disjoint writable integers.
-#[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn php_rs_fileinfo_rule_probe(
+unsafe fn stop_after_match(ms: *mut magic_set, flags: c_int, result: &mut c_int) -> bool {
+    if flags & CONTINUE == 0 {
+        return true;
+    }
+    if unsafe { file_separator(ms) } == -1 {
+        *result = -1;
+    }
+    false
+}
+
+unsafe fn rule_probe(
     ms: *mut magic_set,
-    buffer: *const Buffer,
-    input: *const u8,
-    len: usize,
+    buffer: &Buffer,
+    input: &[u8],
+    flags: c_int,
     encoding_max: usize,
     looks_text: c_int,
-    extra: *const c_char,
-    matched: *mut c_int,
-    result: *mut c_int,
-) -> c_int {
-    let flags = unsafe { super::magic_getflags(ms) };
+    matched: &mut c_int,
+    result: &mut c_int,
+) {
     if flags & NO_CHECK_SOFT == 0 {
         let status = unsafe {
             file_softmagic(
                 ms,
                 buffer,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
                 BINARY_RULE,
                 looks_text,
             )
         };
-        unsafe { matched.write(status) };
+        *matched = status;
         if flags & DEBUG != 0 {
             unsafe { file_probe_debug(c"softmagic".as_ptr(), status) };
         }
-        if status == 1
-            && !extra.is_null()
-            && unsafe { file_printf(ms, c"%s".as_ptr(), extra) } == -1
-        {
-            return 1;
-        }
         if status != 0 && unsafe { stop_after_match(ms, flags, result) } {
-            return 1;
+            return;
         }
     }
     if flags & NO_CHECK_TEXT == 0 {
-        let input = unsafe { std::slice::from_raw_parts(input, len) };
         let status =
             unsafe { super::text::probe(ms, buffer, input, encoding_max, looks_text, flags) };
-        unsafe { matched.write(status) };
+        *matched = status;
         if flags & DEBUG != 0 {
             unsafe { file_probe_debug(c"ascmagic".as_ptr(), status) };
         }
-        return c_int::from(status != 0);
     }
-    0
 }
 
-/// # Safety
-/// The magic set must be valid and exclusively accessible.
-#[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn php_rs_fileinfo_default(ms: *mut magic_set, len: usize) -> c_int {
-    let flags = unsafe { super::magic_getflags(ms) };
+unsafe fn default_output(ms: *mut magic_set, flags: c_int, len: usize) -> c_int {
     let description = if flags & MIME_TYPE != 0 {
         if len == 0 {
             c"application/x-empty"
@@ -283,21 +325,17 @@ pub(super) unsafe extern "C" fn php_rs_fileinfo_default(ms: *mut magic_set, len:
     }
 }
 
-/// # Safety
-/// The magic set must be valid and exclusively accessible. Charset must be
-/// a valid C string.
-#[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn php_rs_fileinfo_append_charset(
+unsafe fn append_charset(
     ms: *mut magic_set,
-    charset: *const c_char,
+    flags: c_int,
+    charset: &CStr,
     mut result: c_int,
 ) -> c_int {
-    let flags = unsafe { super::magic_getflags(ms) };
     if flags & MIME_ENCODING != 0 {
         if flags & MIME_TYPE != 0 && unsafe { file_printf(ms, c"; charset=".as_ptr()) } == -1 {
             result = -1;
         }
-        if unsafe { file_printf(ms, c"%s".as_ptr(), charset) } == -1 {
+        if unsafe { file_printf(ms, c"%s".as_ptr(), charset.as_ptr()) } == -1 {
             result = -1;
         }
     }

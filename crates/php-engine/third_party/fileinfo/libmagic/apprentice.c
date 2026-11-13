@@ -114,99 +114,25 @@ file_private const size_t file_nformats = FILE_NAMES_SIZE;
 file_protected const char *file_names[FILE_NAMES_SIZE];
 file_protected const size_t file_nnames = FILE_NAMES_SIZE;
 
-file_private int getvalue(struct magic_set *ms, struct magic *, const char **, int);
-file_private int hextoint(int);
-file_private const char *getstr(struct magic_set *, struct magic *, const char *,
-    int);
+extern const char *php_rs_magic_parse_value(struct magic_set *, struct magic *,
+    const char *, const char *);
+extern const char *php_rs_magic_parse_modifiers(struct magic_set *, struct magic *,
+    const char *, int);
 file_private int parse(struct magic_set *, struct magic_entry *, const char *,
     const char *, size_t, int);
-file_private void eatsize(const char **);
-file_private int apprentice_1(struct magic_set *, const char *, int);
 file_private ssize_t apprentice_magic_strength_1(const struct magic *);
 file_private int apprentice_sort(const void *, const void *);
-file_private void apprentice_list(struct mlist *, int );
 file_private struct magic_map *apprentice_load(struct magic_set *,
     const char *, int);
-file_private struct mlist *mlist_alloc(void);
-file_private void mlist_free_all(struct magic_set *);
-file_private void mlist_free(struct mlist *);
-extern void php_rs_magic_swap_records(void *, uint32_t);
-
-
-file_private char *mkdbname(struct magic_set *, const char *, int);
-extern int php_rs_magic_database_header(const unsigned char *, size_t,
-    uint32_t *, uint32_t *, int);
-
-file_private struct magic_map *apprentice_map(struct magic_set *, const char *);
-file_private void apprentice_unmap(struct magic_map *);
-file_private int apprentice_compile(struct magic_set *, struct magic_map *,
-    const char *);
+extern void php_rs_magic_free_text_map(struct magic_map *);
+extern void php_rs_magic_clear_database(struct magic_set *);
 file_private int check_format_type(const char *, int, const char **);
 file_private int check_format(struct magic_set *, struct magic *);
-file_private int get_op(char);
-file_private int parse_mime(struct magic_set *, struct magic_entry *, const char *,
-    size_t);
-file_private int parse_strength(struct magic_set *, struct magic_entry *,
-    const char *, size_t);
-file_private int parse_apple(struct magic_set *, struct magic_entry *, const char *,
-    size_t);
-file_private int parse_ext(struct magic_set *, struct magic_entry *, const char *,
-    size_t);
-
-
-file_private size_t magicsize = sizeof(struct magic);
-
+extern const char *php_rs_magic_parse_offset(struct magic_set *, struct magic *,
+    const char *, char **);
 file_private const char usg_hdr[] = "cont\toffset\ttype\topcode\tmask\tvalue\tdesc";
 
-file_private struct {
-	const char *name;
-	size_t len;
-	int (*fun)(struct magic_set *, struct magic_entry *, const char *,
-	    size_t);
-} bang[] = {
-#define	DECLARE_FIELD(name) { # name, sizeof(# name) - 1, parse_ ## name }
-	DECLARE_FIELD(mime),
-	DECLARE_FIELD(apple),
-	DECLARE_FIELD(ext),
-	DECLARE_FIELD(strength),
-#undef	DECLARE_FIELD
-	{ NULL, 0, NULL }
-};
-
 #include "../data_file.c"
-
-#ifdef COMPILE_ONLY
-
-int main(int, char *[]);
-
-int
-main(int argc, char *argv[])
-{
-	int ret;
-	struct magic_set *ms;
-	char *progname;
-
-	if ((progname = strrchr(argv[0], '/')) != NULL)
-		progname++;
-	else
-		progname = argv[0];
-
-	if (argc != 2) {
-		(void)fprintf(stderr, "Usage: %s file\n", progname);
-		return 1;
-	}
-
-	if ((ms = magic_open(MAGIC_CHECK)) == NULL) {
-		(void)fprintf(stderr, "%s: %s\n", progname, strerror(errno));
-		return 1;
-	}
-	ret = magic_compile(ms, argv[1]) == -1 ? 1 : 0;
-	if (ret == 1)
-		(void)fprintf(stderr, "%s: %s\n", progname, magic_error(ms));
-	magic_close(ms);
-	return ret;
-}
-#endif /* COMPILE_ONLY */
 
 struct type_tbl_s {
 	const char name[16];
@@ -317,15 +243,6 @@ get_type(const struct type_tbl_s *tbl, const char *l, const char **t)
 	return p->type;
 }
 
-file_private off_t
-maxoff_t(void) {
-	if (/*CONSTCOND*/sizeof(off_t) == sizeof(int))
-		return CAST(off_t, INT_MAX);
-	if (/*CONSTCOND*/sizeof(off_t) == sizeof(long))
-		return CAST(off_t, LONG_MAX);
-	return 0x7fffffff;
-}
-
 file_private int
 get_standard_integer_type(const char *l, const char **t)
 {
@@ -433,96 +350,39 @@ init_file_tables(void)
 	assert(p - type_tbl == FILE_NAMES_SIZE);
 }
 
-file_private int
-add_mlist(struct mlist *mlp, struct magic_map *map, size_t idx)
+struct magic_map *
+php_rs_magic_load_text(struct magic_set *ms, const char *path)
 {
-	struct mlist *ml;
-
-	mlp->map = NULL;
-	if ((ml = CAST(struct mlist *, emalloc(sizeof(*ml)))) == NULL)
-		return -1;
-
-	ml->map = idx == 0 ? map : NULL;
-	ml->magic = map->magic[idx];
-	ml->nmagic = map->nmagic[idx];
-
-	mlp->prev->next = ml;
-	ml->prev = mlp->prev;
-	ml->next = mlp;
-	mlp->prev = ml;
-	return 0;
+	if (ms->flags & MAGIC_CHECK)
+		file_magwarn(ms, "using regular magic file `%s'", path);
+	return apprentice_load(ms, path, FILE_LOAD);
 }
 
-/*
- * Handle one file or directory.
- */
-file_private int
-apprentice_1(struct magic_set *ms, const char *fn, int action)
+const unsigned char *
+php_rs_magic_embedded_database(size_t *len)
 {
-	struct magic_map *map;
-#ifndef COMPILE_ONLY
-	size_t i;
-#endif
+	*len = sizeof(php_magic_database);
+	return &php_magic_database[0][0];
+}
 
-	if (magicsize != FILE_MAGICSIZE) {
-		file_error(ms, 0, "magic element size %lu != %lu",
-		    CAST(unsigned long, sizeof(*map->magic[0])),
-		    CAST(unsigned long, FILE_MAGICSIZE));
-		return -1;
-	}
+void **
+php_rs_magic_database_slot(struct magic_set *ms)
+{
+	return &ms->database;
+}
 
-	if (action == FILE_COMPILE) {
-		map = apprentice_load(ms, fn, action);
-		if (map == NULL)
-			return -1;
-		return apprentice_compile(ms, map, fn);
-	}
-
-#ifndef COMPILE_ONLY
-	map = apprentice_map(ms, fn);
-	if (map == NULL) {
-		if (ms->flags & MAGIC_CHECK)
-			file_magwarn(ms, "using regular magic file `%s'", fn);
-		map = apprentice_load(ms, fn, action);
-		if (map == NULL)
-			return -1;
-	}
-
-	for (i = 0; i < MAGIC_SETS; i++) {
-		if (add_mlist(ms->mlist[i], map, i) == -1) {
-			/* failed to add to any list, free explicitly */
-			if (i == 0)
-				apprentice_unmap(map);
-			else
-				mlist_free_all(ms);
-			file_oomem(ms, sizeof(*ms->mlist[0]));
-			return -1;
-		}
-	}
-
-	if (action == FILE_LIST) {
-		for (i = 0; i < MAGIC_SETS; i++) {
-			printf("Set %" SIZE_T_FORMAT "u:\nBinary patterns:\n",
-			    i);
-			apprentice_list(ms->mlist[i], BINTEST);
-			printf("Text patterns:\n");
-			apprentice_list(ms->mlist[i], TEXTTEST);
-		}
-	}
-	return 0;
-#else
-	return 0;
-#endif /* COMPILE_ONLY */
+void
+php_rs_magic_database_mime_only(struct magic_set *ms)
+{
+	ms->flags &= MAGIC_MIME_TYPE;
 }
 
 file_protected void
 file_ms_free(struct magic_set *ms)
 {
-	size_t i;
 	if (ms == NULL)
 		return;
-	for (i = 0; i < MAGIC_SETS; i++)
-		mlist_free(ms->mlist[i]);
+	php_rs_magic_clear_database(ms);
 	efree(ms->o.pbuf);
 	efree(ms->o.buf);
 	efree(ms->c.li);
@@ -536,7 +396,7 @@ file_protected struct magic_set *
 file_ms_alloc(int flags)
 {
 	struct magic_set *ms;
-	size_t i, len;
+	size_t len;
 
 	if ((ms = CAST(struct magic_set *, ecalloc(CAST(size_t, 1u),
 	    sizeof(*ms)))) == NULL)
@@ -556,8 +416,6 @@ file_ms_alloc(int flags)
 
 	ms->event_flags = 0;
 	ms->error = -1;
-	for (i = 0; i < MAGIC_SETS; i++)
-		ms->mlist[i] = NULL;
 	ms->file = "unknown";
 	ms->line = 0;
 	ms->magwarn = 0;
@@ -581,146 +439,12 @@ free:
 	return NULL;
 }
 
-file_private void
-apprentice_unmap(struct magic_map *map)
+void
+php_rs_magic_reset_database(struct magic_set *ms)
 {
-	if (map == NULL)
-		return;
-	if (map->p != php_magic_database) {
-		if (map->p == NULL) {
-			int j;
-			for (j = 0; j < MAGIC_SETS; j++) {
-				if (map->magic[j]) {
-					efree(map->magic[j]);
-				}
-			}
-		} else {
-			efree(map->p);
-		}
-	}
-	efree(map);
-}
-
-file_private struct mlist *
-mlist_alloc(void)
-{
-	struct mlist *mlist = CAST(struct mlist *, ecalloc(1, sizeof(*mlist)));
-	mlist->next = mlist->prev = mlist;
-	return mlist;
-}
-
-file_private void
-mlist_free_all(struct magic_set *ms)
-{
-	size_t i;
-
-	for (i = 0; i < MAGIC_SETS; i++) {
-		mlist_free(ms->mlist[i]);
-		ms->mlist[i] = NULL;
-	}
-}
-
-file_private void
-mlist_free_one(struct mlist *ml)
-{
-	if (ml->map)
-		apprentice_unmap(CAST(struct magic_map *, ml->map));
-	efree(ml);
-}
-
-file_private void
-mlist_free(struct mlist *mlist)
-{
-	struct mlist *ml, *next;
-
-	if (mlist == NULL)
-		return;
-
-	for (ml = mlist->next; ml != mlist;) {
-		next = ml->next;
-		mlist_free_one(ml);
-		ml = next;
-	}
-	mlist_free_one(mlist);
-}
-
-/* const char *fn: list of magic files and directories */
-file_protected int
-file_apprentice(struct magic_set *ms, const char *fn, int action)
-{
-	char *p;
-	int fileerr, errs = -1;
-	size_t i;
-
 	(void)file_reset(ms, 0);
-
-	/* XXX disabling default magic loading so the compiled in data is used */
-#if 0
-	if ((fn = magic_getpath(fn, action)) == NULL)
-		return -1;
-#endif
-
 	init_file_tables();
-
-	for (i = 0; i < MAGIC_SETS; i++) {
-		mlist_free(ms->mlist[i]);
-		ms->mlist[i] = mlist_alloc();
-	}
-
-	if (fn == NULL)
-		fn = getenv("MAGIC");
-	if (fn == NULL) {
-		return apprentice_1(ms, fn, action);
-	}
-
-	char *mfn = estrdup(fn); /* modified in loop */
-	fn = mfn;
-
-	while (fn) {
-		p = CCAST(char *, strchr(fn, PATHSEP));
-		if (p)
-			*p++ = '\0';
-		if (*fn == '\0')
-			break;
-		fileerr = apprentice_1(ms, fn, action);
-		errs = MAX(errs, fileerr);
-		fn = p;
-	}
-
-	efree(mfn);
-
-	if (errs == -1) {
-		for (i = 0; i < MAGIC_SETS; i++) {
-			mlist_free(ms->mlist[i]);
-			ms->mlist[i] = NULL;
-		}
-		file_error(ms, 0, "could not find any valid magic files!");
-		return -1;
-	}
-
-#if 0
-	/*
-	 * Always leave the database loaded
-	 */
-	if (action == FILE_LOAD)
-		return 0;
-
-	for (i = 0; i < MAGIC_SETS; i++) {
-		mlist_free(ms->mlist[i]);
-		ms->mlist[i] = NULL;
-	}
-#endif
-
-	switch (action) {
-	case FILE_LOAD:
-	case FILE_COMPILE:
-	case FILE_CHECK:
-	case FILE_LIST:
-		return 0;
-	default:
-		file_error(ms, 0, "Invalid action %d", action);
-		return -1;
-	}
+	php_rs_magic_clear_database(ms);
 }
 
 /*
@@ -773,8 +497,8 @@ nonmagic(const char *str)
 }
 
 
-file_private size_t
-typesize(int type)
+size_t
+php_rs_magic_numeric_width(int type)
 {
 	switch (type) {
 	case FILE_BYTE:
@@ -904,7 +628,7 @@ apprentice_magic_strength_1(const struct magic *m)
 	case FILE_MSDOSTIME:
 	case FILE_BEMSDOSTIME:
 	case FILE_LEMSDOSTIME:
-		ts = typesize(m->type);
+		ts = php_rs_magic_numeric_width(m->type);
 		if (ts == FILE_BADSIZE) {
 			(void)fprintf(stderr, "Bad size for type %d\n",
 			    m->type);
@@ -1071,51 +795,6 @@ apprentice_sort(const void *a, const void *b)
 	return sa > sb ? -1 : 1;
 }
 
-/*
- * Shows sorted patterns list in the order which is used for the matching
- */
-file_private void
-apprentice_list(struct mlist *mlist, int mode)
-{
-	uint32_t magindex, descindex, mimeindex, lineindex;
-	struct mlist *ml;
-	for (ml = mlist->next; ml != mlist; ml = ml->next) {
-		for (magindex = 0; magindex < ml->nmagic; magindex++) {
-			struct magic *m = &ml->magic[magindex];
-			if ((m->flag & mode) != mode) {
-				/* Skip sub-tests */
-				while (magindex + 1 < ml->nmagic &&
-				       ml->magic[magindex + 1].cont_level != 0)
-					++magindex;
-				continue; /* Skip to next top-level test*/
-			}
-
-			/*
-			 * Try to iterate over the tree until we find item with
-			 * description/mimetype.
-			 */
-			lineindex = descindex = mimeindex = magindex;
-			for (; magindex + 1 < ml->nmagic &&
-			   ml->magic[magindex + 1].cont_level != 0;
-			   magindex++) {
-				uint32_t mi = magindex + 1;
-				if (*ml->magic[descindex].desc == '\0'
-				    && *ml->magic[mi].desc)
-					descindex = mi;
-				if (*ml->magic[mimeindex].mimetype == '\0'
-				    && *ml->magic[mi].mimetype)
-					mimeindex = mi;
-			}
-
-			printf("Strength = %3" SIZE_T_FORMAT "u@%u: %s [%s]\n",
-			    file_magic_strength(m, ml->nmagic - magindex),
-			    ml->magic[lineindex].lineno,
-			    ml->magic[descindex].desc,
-			    ml->magic[mimeindex].mimetype);
-		}
-	}
-}
-
 file_private void
 set_test_type(struct magic *mstart, struct magic *m)
 {
@@ -1232,111 +911,29 @@ addentry(struct magic_set *ms, struct magic_entry *me,
 	return 0;
 }
 
-/*
- * Load and parse one file.
- */
-file_private void
-load_1(struct magic_set *ms, int action, const char *fn, int *errs,
-   struct magic_entry_set *mset)
+extern void php_rs_magic_visit_text_files(struct magic_set *, int,
+    const char *, int *, void *, size_t, size_t);
+
+int
+php_rs_magic_text_location(struct magic_set *ms, const char *path, uint32_t line)
 {
-	char buffer[BUFSIZ + 1];
-	char *line = NULL;
-	size_t len;
-	size_t lineno = 0;
-	struct magic_entry me;
-
-	php_stream *stream;
-
-
-	ms->file = fn;
-	stream = php_stream_open_wrapper((char *)fn, "rb", REPORT_ERRORS, NULL);
-
-	if (stream == NULL) {
-		if (errno != ENOENT)
-			file_error(ms, errno, "cannot read magic file `%s'",
-				   fn);
-		(*errs)++;
-		return;
-	}
-
-	memset(&me, 0, sizeof(me));
-	/* read and parse this file */
-	for (ms->line = 1; (line = php_stream_get_line(stream, buffer , BUFSIZ, &len)) != NULL;
-		ms->line++) {
-		if (ms->magwarn >= ms->magwarn_max)
-			break;
-		if (len == 0) /* null line, garbage, etc */
-			continue;
-		if (line[len - 1] == '\n') {
-			lineno++;
-			line[len - 1] = '\0'; /* delete newline */
-		}
-		switch (line[0]) {
-		case '\0':	/* empty, do not parse */
-		case '#':	/* comment, do not parse */
-			continue;
-		case '!':
-			if (line[1] == ':') {
-				size_t i;
-
-				for (i = 0; bang[i].name != NULL; i++) {
-					if (CAST(size_t, len - 2) > bang[i].len &&
-					    memcmp(bang[i].name, line + 2,
-					    bang[i].len) == 0)
-						break;
-				}
-				if (bang[i].name == NULL) {
-					file_error(ms, 0,
-					    "Unknown !: entry `%s'", line);
-					(*errs)++;
-					continue;
-				}
-				if (me.mp == NULL) {
-					file_error(ms, 0,
-					    "No current entry for :!%s type",
-						bang[i].name);
-					(*errs)++;
-					continue;
-				}
-				if ((*bang[i].fun)(ms, &me,
-				    line + bang[i].len + 2, 
-				    len - bang[i].len - 2) != 0) {
-					(*errs)++;
-					continue;
-				}
-				continue;
-			}
-			/*FALLTHROUGH*/
-		default:
-		again:
-			switch (parse(ms, &me, fn, line, lineno, action)) {
-			case 0:
-				continue;
-			case 1:
-				(void)addentry(ms, &me, mset);
-				goto again;
-			default:
-				(*errs)++;
-				break;
-			}
-		}
-	}
-	if (me.mp)
-		(void)addentry(ms, &me, mset);
-	efree(line);
-	php_stream_close(stream);
+	ms->file = path;
+	ms->line = line;
+	return ms->magwarn < ms->magwarn_max;
 }
 
-/*
- * parse a file or directory of files
- * const char *fn: name of magic file or directory
- */
-file_private int
-cmpstrp(const void *p1, const void *p2)
+int
+php_rs_magic_add_entry(struct magic_set *ms, struct magic_entry *entry, void *sets)
 {
-        return strcmp(*RCAST(char *const *, p1), *RCAST(char *const *, p2));
+	return addentry(ms, entry, sets);
 }
 
+int
+php_rs_magic_parse_rule(struct magic_set *ms, struct magic_entry *entry,
+    const char *path, const char *line, size_t lineno, int action)
+{
+	return parse(ms, entry, path, line, lineno, action);
+}
 
 file_private uint32_t
 set_text_binary(struct magic_set *ms, struct magic_entry *me, uint32_t nme,
@@ -1440,13 +1037,8 @@ apprentice_load(struct magic_set *ms, const char *fn, int action)
 {
 	int errs = 0;
 	uint32_t i, j;
-	size_t files = 0, maxfiles = 0;
-	char **filearr = NULL;
-	zend_stat_t st = {0};
 	struct magic_map *map;
 	struct magic_entry_set mset[MAGIC_SETS];
-	php_stream *dir;
-	php_stream_dirent d;
 
 
 	memset(mset, 0, sizeof(mset));
@@ -1464,54 +1056,8 @@ apprentice_load(struct magic_set *ms, const char *fn, int action)
 	if (action == FILE_CHECK)
 		(void)fprintf(stderr, "%s\n", usg_hdr);
 
-	/* load directory or file */
-	/* FIXME: Read file names and sort them to prevent
-	   non-determinism. See Debian bug #488562. */
-	if (php_sys_stat(fn, &st) == 0 && S_ISDIR(st.st_mode)) {
-		int mflen;
-		char mfn[MAXPATHLEN];
-
-		dir = php_stream_opendir((char *)fn, REPORT_ERRORS, NULL);
-		if (!dir) {
-			errs++;
-			goto out;
-		}
-		while (php_stream_readdir(dir, &d)) {
-			if ((mflen = snprintf(mfn, sizeof(mfn), "%s/%s", fn, d.d_name)) < 0) {
-				file_oomem(ms,
-				strlen(fn) + strlen(d.d_name) + 2);
-				errs++;
-				php_stream_closedir(dir);
-				goto out;
-			}
-			if (zend_stat(mfn, &st) == -1 || !S_ISREG(st.st_mode)) {
-				continue;
-			}
-			if (files >= maxfiles) {
-				size_t mlen;
-				maxfiles = (maxfiles + 1) * 2;
-				mlen = maxfiles * sizeof(*filearr);
-				if ((filearr = CAST(char **,
-				    erealloc(filearr, mlen))) == NULL) {
-					file_oomem(ms, mlen);
-					php_stream_closedir(dir);
-					errs++;
-					goto out;
-				}
-			}
-			filearr[files++] = estrndup(mfn, (mflen > sizeof(mfn) - 1)? sizeof(mfn) - 1: mflen);
-		}
-		php_stream_closedir(dir);
-		if (filearr) {
-			qsort(filearr, files, sizeof(*filearr), cmpstrp);
-			for (i = 0; i < files; i++) {
-				load_1(ms, action, filearr[i], &errs, mset);
-				efree(filearr[i]);
-			}
-			efree(filearr);
-		}
-	} else
-		load_1(ms, action, fn, &errs, mset);
+	php_rs_magic_visit_text_files(ms, action, fn, &errs, mset, MAXPATHLEN, BUFSIZ);
+	ms->file = fn;
 	if (errs)
 		goto out;
 
@@ -1550,7 +1096,7 @@ out:
 		magic_entry_free(mset[j].me, mset[j].count);
 
 	if (errs) {
-		apprentice_unmap(map);
+		php_rs_magic_free_text_map(map);
 		return NULL;
 	}
 	return map;
@@ -1570,90 +1116,6 @@ file_signextend(struct magic_set *ms, struct magic *m, uint64_t v)
 		return FILE_BADSIZE;
 	}
 	return v;
-}
-
-file_private int
-string_modifier_check(struct magic_set *ms, struct magic *m)
-{
-	if ((ms->flags & MAGIC_CHECK) == 0)
-		return 0;
-
-	if ((m->type != FILE_REGEX || (m->str_flags & REGEX_LINE_COUNT) == 0) &&
-	    (m->type != FILE_PSTRING && (m->str_flags & PSTRING_LEN) != 0)) {
-		file_magwarn(ms,
-		    "'/BHhLl' modifiers are only allowed for pascal strings\n");
-		return -1;
-	}
-	switch (m->type) {
-	case FILE_BESTRING16:
-	case FILE_LESTRING16:
-		if (m->str_flags != 0) {
-			file_magwarn(ms,
-			    "no modifiers allowed for 16-bit strings\n");
-			return -1;
-		}
-		break;
-	case FILE_STRING:
-	case FILE_PSTRING:
-		if ((m->str_flags & REGEX_OFFSET_START) != 0) {
-			file_magwarn(ms,
-			    "'/%c' only allowed on regex and search\n",
-			    CHAR_REGEX_OFFSET_START);
-			return -1;
-		}
-		break;
-	case FILE_SEARCH:
-		if (m->str_range == 0) {
-			file_magwarn(ms,
-			    "missing range; defaulting to %d\n",
-                            STRING_DEFAULT_RANGE);
-			m->str_range = STRING_DEFAULT_RANGE;
-			return -1;
-		}
-		break;
-	case FILE_REGEX:
-		if ((m->str_flags & STRING_COMPACT_WHITESPACE) != 0) {
-			file_magwarn(ms, "'/%c' not allowed on regex\n",
-			    CHAR_COMPACT_WHITESPACE);
-			return -1;
-		}
-		if ((m->str_flags & STRING_COMPACT_OPTIONAL_WHITESPACE) != 0) {
-			file_magwarn(ms, "'/%c' not allowed on regex\n",
-			    CHAR_COMPACT_OPTIONAL_WHITESPACE);
-			return -1;
-		}
-		break;
-	default:
-		file_magwarn(ms, "coding error: m->type=%d\n",
-		    m->type);
-		return -1;
-	}
-	return 0;
-}
-
-file_private int
-get_op(char c)
-{
-	switch (c) {
-	case '&':
-		return FILE_OPAND;
-	case '|':
-		return FILE_OPOR;
-	case '^':
-		return FILE_OPXOR;
-	case '+':
-		return FILE_OPADD;
-	case '-':
-		return FILE_OPMINUS;
-	case '*':
-		return FILE_OPMULTIPLY;
-	case '/':
-		return FILE_OPDIVIDE;
-	case '%':
-		return FILE_OPMODULO;
-	default:
-		return -1;
-	}
 }
 
 #ifdef ENABLE_CONDITIONALS
@@ -1727,148 +1189,6 @@ check_cond(struct magic_set *ms, int cond, uint32_t cont_level)
 }
 #endif /* ENABLE_CONDITIONALS */
 
-file_private int
-parse_indirect_modifier(struct magic_set *ms, struct magic *m, const char **lp)
-{
-	const char *l = *lp;
-
-	while (!isspace(CAST(unsigned char, *++l)))
-		switch (*l) {
-		case CHAR_INDIRECT_RELATIVE:
-			m->str_flags |= INDIRECT_RELATIVE;
-			break;
-		default:
-			if (ms->flags & MAGIC_CHECK)
-				file_magwarn(ms, "indirect modifier `%c' "
-					"invalid", *l);
-			*lp = l;
-			return -1;
-		}
-	*lp = l;
-	return 0;
-}
-
-file_private void
-parse_op_modifier(struct magic_set *ms, struct magic *m, const char **lp,
-    int op)
-{
-	const char *l = *lp;
-	char *t;
-	uint64_t val;
-
-	++l;
-	m->mask_op |= op;
-	val = CAST(uint64_t, strtoull(l, &t, 0));
-	l = t;
-	m->num_mask = file_signextend(ms, m, val);
-	eatsize(&l);
-	*lp = l;
-}
-
-file_private int
-parse_string_modifier(struct magic_set *ms, struct magic *m, const char **lp)
-{
-	const char *l = *lp;
-	char *t;
-	int have_range = 0;
-
-	while (!isspace(CAST(unsigned char, *++l))) {
-		switch (*l) {
-		case '0':  case '1':  case '2':
-		case '3':  case '4':  case '5':
-		case '6':  case '7':  case '8':
-		case '9':
-			if (have_range && (ms->flags & MAGIC_CHECK))
-				file_magwarn(ms, "multiple ranges");
-			have_range = 1;
-			m->str_range = CAST(uint32_t, strtoul(l, &t, 0));
-			if (m->str_range == 0)
-				file_magwarn(ms, "zero range");
-			l = t - 1;
-			break;
-		case CHAR_COMPACT_WHITESPACE:
-			m->str_flags |= STRING_COMPACT_WHITESPACE;
-			break;
-		case CHAR_COMPACT_OPTIONAL_WHITESPACE:
-			m->str_flags |= STRING_COMPACT_OPTIONAL_WHITESPACE;
-			break;
-		case CHAR_IGNORE_LOWERCASE:
-			m->str_flags |= STRING_IGNORE_LOWERCASE;
-			break;
-		case CHAR_IGNORE_UPPERCASE:
-			m->str_flags |= STRING_IGNORE_UPPERCASE;
-			break;
-		case CHAR_REGEX_OFFSET_START:
-			m->str_flags |= REGEX_OFFSET_START;
-			break;
-		case CHAR_BINTEST:
-			m->str_flags |= STRING_BINTEST;
-			break;
-		case CHAR_TEXTTEST:
-			m->str_flags |= STRING_TEXTTEST;
-			break;
-		case CHAR_TRIM:
-			m->str_flags |= STRING_TRIM;
-			break;
-		case CHAR_FULL_WORD:
-			m->str_flags |= STRING_FULL_WORD;
-			break;
-		case CHAR_PSTRING_1_LE:
-#define SET_LENGTH(a) m->str_flags = (m->str_flags & ~PSTRING_LEN) | (a)
-			if (m->type != FILE_PSTRING)
-				goto bad;
-			SET_LENGTH(PSTRING_1_LE);
-			break;
-		case CHAR_PSTRING_2_BE:
-			if (m->type != FILE_PSTRING)
-				goto bad;
-			SET_LENGTH(PSTRING_2_BE);
-			break;
-		case CHAR_PSTRING_2_LE:
-			if (m->type != FILE_PSTRING)
-				goto bad;
-			SET_LENGTH(PSTRING_2_LE);
-			break;
-		case CHAR_PSTRING_4_BE:
-			if (m->type != FILE_PSTRING)
-				goto bad;
-			SET_LENGTH(PSTRING_4_BE);
-			break;
-		case CHAR_PSTRING_4_LE:
-			switch (m->type) {
-			case FILE_PSTRING:
-			case FILE_REGEX:
-				break;
-			default:
-				goto bad;
-			}
-			SET_LENGTH(PSTRING_4_LE);
-			break;
-		case CHAR_PSTRING_LENGTH_INCLUDES_ITSELF:
-			if (m->type != FILE_PSTRING)
-				goto bad;
-			m->str_flags |= PSTRING_LENGTH_INCLUDES_ITSELF;
-			break;
-		default:
-		bad:
-			if (ms->flags & MAGIC_CHECK)
-				file_magwarn(ms, "string modifier `%c' "
-					"invalid", *l);
-			goto out;
-		}
-		/* allow multiple '/' for readability */
-		if (l[1] == '/' && !isspace(CAST(unsigned char, l[2])))
-			l++;
-	}
-	if (string_modifier_check(ms, m) == -1)
-		goto out;
-	*lp = l;
-	return 0;
-out:
-	*lp = l;
-	return -1;
-}
-
 /*
  * parse one line from magic file, put into magic[index++] if valid
  */
@@ -1883,7 +1203,6 @@ parse(struct magic_set *ms, struct magic_entry *me, const char *file,
 	struct magic *m;
 	const char *l = line;
 	char *t;
-	int op;
 	uint32_t cont_level;
 	int32_t diff;
 
@@ -1948,142 +1267,9 @@ parse(struct magic_set *ms, struct magic_entry *me, const char *file,
 	}
 	m->lineno = CAST(uint32_t, lineno);
 
-	if (*l == '&') {  /* m->cont_level == 0 checked below. */
-                ++l;            /* step over */
-                m->flag |= OFFADD;
-        }
-	if (*l == '(') {
-		++l;		/* step over */
-		m->flag |= INDIR;
-		if (m->flag & OFFADD)
-			m->flag = (m->flag & ~OFFADD) | INDIROFFADD;
-
-		if (*l == '&') {  /* m->cont_level == 0 checked below */
-			++l;            /* step over */
-			m->flag |= OFFADD;
-		}
-	}
-	/* Indirect offsets are not valid at level 0. */
-	if (m->cont_level == 0 && (m->flag & (OFFADD | INDIROFFADD))) {
-		if (ms->flags & MAGIC_CHECK)
-			file_magwarn(ms, "relative offset at level 0");
+	l = php_rs_magic_parse_offset(ms, m, l, &t);
+	if (l == NULL)
 		return -1;
-	}
-
-	/* get offset, then skip over it */
-	if (*l == '-') {
-		++l;            /* step over */
-		m->flag |= OFFNEGATIVE;
-	}
-	m->offset = CAST(int32_t, strtol(l, &t, 0));
-        if (l == t) {
-		if (ms->flags & MAGIC_CHECK)
-			file_magwarn(ms, "offset `%s' invalid", l);
-		return -1;
-	}
-
-        l = t;
-
-	if (m->flag & INDIR) {
-		m->in_type = FILE_LONG;
-		m->in_offset = 0;
-		m->in_op = 0;
-		/*
-		 * read [.,lbs][+-]nnnnn)
-		 */
-		if (*l == '.' || *l == ',') {
-			if (*l == ',')
-				m->in_op |= FILE_OPSIGNED;
-			l++;
-			switch (*l) {
-			case 'l':
-				m->in_type = FILE_LELONG;
-				break;
-			case 'L':
-				m->in_type = FILE_BELONG;
-				break;
-			case 'm':
-				m->in_type = FILE_MELONG;
-				break;
-			case 'h':
-			case 's':
-				m->in_type = FILE_LESHORT;
-				break;
-			case 'H':
-			case 'S':
-				m->in_type = FILE_BESHORT;
-				break;
-			case 'c':
-			case 'b':
-			case 'C':
-			case 'B':
-				m->in_type = FILE_BYTE;
-				break;
-			case 'e':
-			case 'f':
-			case 'g':
-				m->in_type = FILE_LEDOUBLE;
-				break;
-			case 'E':
-			case 'F':
-			case 'G':
-				m->in_type = FILE_BEDOUBLE;
-				break;
-			case 'i':
-				m->in_type = FILE_LEID3;
-				break;
-			case 'I':
-				m->in_type = FILE_BEID3;
-				break;
-			case 'o':
-				m->in_type = FILE_OCTAL;
-				break;
-			case 'q':
-				m->in_type = FILE_LEQUAD;
-				break;
-			case 'Q':
-				m->in_type = FILE_BEQUAD;
-				break;
-			default:
-				if (ms->flags & MAGIC_CHECK)
-					file_magwarn(ms,
-					    "indirect offset type `%c' invalid",
-					    *l);
-				return -1;
-			}
-			l++;
-		}
-
-		if (*l == '~') {
-			m->in_op |= FILE_OPINVERSE;
-			l++;
-		}
-		if ((op = get_op(*l)) != -1) {
-			m->in_op |= op;
-			l++;
-		}
-		if (*l == '(') {
-			m->in_op |= FILE_OPINDIRECT;
-			l++;
-		}
-		if (isdigit(CAST(unsigned char, *l)) || *l == '-') {
-			m->in_offset = CAST(int32_t, strtol(l, &t, 0));
-			if (l == t) {
-				if (ms->flags & MAGIC_CHECK)
-					file_magwarn(ms,
-					    "in_offset `%s' invalid", l);
-				return -1;
-			}
-			l = t;
-		}
-		if (*l++ != ')' ||
-		    ((m->in_op & FILE_OPINDIRECT) && *l++ != ')')) {
-			if (ms->flags & MAGIC_CHECK)
-				file_magwarn(ms,
-				    "missing ')' in indirect offset");
-			return -1;
-		}
-	}
 	EATAB;
 
 #ifdef ENABLE_CONDITIONALS
@@ -2159,37 +1345,9 @@ parse(struct magic_set *ms, struct magic_entry *me, const char *file,
 	/* New-style anding: "0 byte&0x80 =0x80 dynamically linked" */
 	/* New and improved: ~ & | ^ + - * / % -- exciting, isn't it? */
 
-	m->mask_op = 0;
-	if (*l == '~') {
-		if (!IS_LIBMAGIC_STRING(m->type))
-			m->mask_op |= FILE_OPINVERSE;
-		else if (ms->flags & MAGIC_CHECK)
-			file_magwarn(ms, "'~' invalid for string types");
-		++l;
-	}
-	m->str_range = 0;
-	m->str_flags = m->type == FILE_PSTRING ? PSTRING_1_LE : 0;
-	if ((op = get_op(*l)) != -1) {
-		if (IS_LIBMAGIC_STRING(m->type)) {
-			int r;
-
-			if (op != FILE_OPDIVIDE) {
-				if (ms->flags & MAGIC_CHECK)
-					file_magwarn(ms,
-					    "invalid string/indirect op: "
-					    "`%c'", *t);
-				return -1;
-			}
-
-			if (m->type == FILE_INDIRECT)
-				r = parse_indirect_modifier(ms, m, &l);
-			else
-				r = parse_string_modifier(ms, m, &l);
-			if (r == -1)
-				return -1;
-		} else
-			parse_op_modifier(ms, m, &l, op);
-	}
+	l = php_rs_magic_parse_modifiers(ms, m, l, *t);
+	if (l == NULL)
+		return -1;
 
 	/*
 	 * We used to set mask to all 1's here, instead let's just not do
@@ -2239,8 +1397,11 @@ parse(struct magic_set *ms, struct magic_entry *me, const char *file,
 	/*
 	 * Grab the value part, except for an 'x' reln.
 	 */
-	if (m->reln != 'x' && getvalue(ms, m, &l, action))
-		return -1;
+	if (m->reln != 'x') {
+		l = php_rs_magic_parse_value(ms, m, l, type_tbl[m->type].name);
+		if (l == NULL)
+			return -1;
+	}
 
 	/*
 	 * TODO finish this macro and start using it!
@@ -2287,168 +1448,6 @@ parse(struct magic_set *ms, struct magic_entry *me, const char *file,
 #endif
 	m->mimetype[0] = '\0';		/* initialise MIME type to none */
 	return 0;
-}
-
-/*
- * parse a STRENGTH annotation line from magic file, put into magic[index - 1]
- * if valid
- */
-/*ARGSUSED*/
-file_private int
-parse_strength(struct magic_set *ms, struct magic_entry *me, const char *line,
-    size_t len __attribute__((__unused__)))
-{
-	const char *l = line;
-	char *el;
-	unsigned long factor;
-	char sbuf[512];
-	struct magic *m = &me->mp[0];
-
-	if (m->factor_op != FILE_FACTOR_OP_NONE) {
-		file_magwarn(ms,
-		    "Current entry already has a strength type: %c %d",
-		    m->factor_op, m->factor);
-		return -1;
-	}
-	if (m->type == FILE_NAME) {
-		file_magwarn(ms, "%s: Strength setting is not supported in "
-		    "\"name\" magic entries",
-		    file_printable(ms, sbuf, sizeof(sbuf), m->value.s,
-		    sizeof(m->value.s)));
-		return -1;
-	}
-	EATAB;
-	switch (*l) {
-	case FILE_FACTOR_OP_NONE:
-		break;
-	case FILE_FACTOR_OP_PLUS:
-	case FILE_FACTOR_OP_MINUS:
-	case FILE_FACTOR_OP_TIMES:
-	case FILE_FACTOR_OP_DIV:
-		m->factor_op = *l++;
-		break;
-	default:
-		file_magwarn(ms, "Unknown factor op `%c'", *l);
-		return -1;
-	}
-	EATAB;
-	factor = strtoul(l, &el, 0);
-	if (factor > 255) {
-		file_magwarn(ms, "Too large factor `%lu'", factor);
-		goto out;
-	}
-	if (*el && !isspace(CAST(unsigned char, *el))) {
-		file_magwarn(ms, "Bad factor `%s'", l);
-		goto out;
-	}
-	m->factor = CAST(uint8_t, factor);
-	if (m->factor == 0 && m->factor_op == FILE_FACTOR_OP_DIV) {
-		file_magwarn(ms, "Cannot have factor op `%c' and factor %u",
-		    m->factor_op, m->factor);
-		goto out;
-	}
-	return 0;
-out:
-	m->factor_op = FILE_FACTOR_OP_NONE;
-	m->factor = 0;
-	return -1;
-}
-
-file_private int
-goodchar(unsigned char x, const char *extra)
-{
-	return (isascii(x) && isalnum(x)) || strchr(extra, x);
-}
-
-file_private int
-parse_extra(struct magic_set *ms, struct magic_entry *me, const char *line,
-    size_t llen, zend_off_t off, size_t len, const char *name, const char *extra,
-    int nt)
-{
-	size_t i;
-	const char *l = line;
-	struct magic *m = &me->mp[me->cont_count == 0 ? 0 : me->cont_count - 1];
-	char *buf = CAST(char *, CAST(void *, m)) + off;
-
-	if (buf[0] != '\0') {
-		len = nt ? strlen(buf) : len;
-		file_magwarn(ms, "Current entry already has a %s type "
-		    "`%.*s', new type `%s'", name, CAST(int, len), buf, l);
-		return -1;
-	}
-
-	if (*m->desc == '\0') {
-		file_magwarn(ms, "Current entry does not yet have a "
-		    "description for adding a %s type", name);
-		return -1;
-	}
-
-	EATAB;
-	for (i = 0; *l && i < llen && i < len && goodchar(*l, extra);
-	    buf[i++] = *l++)
-		continue;
-
-	if (i == len && *l) {
-		if (nt)
-			buf[len - 1] = '\0';
-		if (ms->flags & MAGIC_CHECK)
-			file_magwarn(ms, "%s type `%s' truncated %"
-			    SIZE_T_FORMAT "u", name, line, i);
-	} else {
-		if (!isspace(CAST(unsigned char, *l)) && !goodchar(*l, extra))
-			file_magwarn(ms, "%s type `%s' has bad char '%c'",
-			    name, line, *l);
-		if (nt)
-			buf[i] = '\0';
-	}
-
-	if (i > 0)
-		return 0;
-
-	file_magerror(ms, "Bad magic entry '%s'", line);
-	return -1;
-}
-
-/*
- * Parse an Apple CREATOR/TYPE annotation from magic file and put it into
- * magic[index - 1]
- */
-file_private int
-parse_apple(struct magic_set *ms, struct magic_entry *me, const char *line,
-    size_t len)
-{
-	return parse_extra(ms, me, line, len,
-	    CAST(off_t, offsetof(struct magic, apple)),
-	    sizeof(me->mp[me->cont_count - 1].apple), "APPLE", "!+-./?", 0);
-}
-
-/*
- * Parse a comma-separated list of extensions
- */
-file_private int
-parse_ext(struct magic_set *ms, struct magic_entry *me, const char *line,
-    size_t len)
-{
-	return parse_extra(ms, me, line, len,
-	    CAST(off_t, offsetof(struct magic, ext)),
-	    sizeof(me->mp[me->cont_count - 1].ext), "EXTENSION", ",!+-/@?_$&~",
-	    0);
-	    /* & for b&w */
-	    /* ~ for journal~ */
-}
-
-/*
- * parse a MIME annotation line from magic file, put into magic[index - 1]
- * if valid
- */
-file_private int
-parse_mime(struct magic_set *ms, struct magic_entry *me, const char *line,
-    size_t len)
-{
-	return parse_extra(ms, me, line, len,
-	    CAST(off_t, offsetof(struct magic, mimetype)),
-	    sizeof(me->mp[me->cont_count - 1].mimetype), "MIME", "+-/.$?:{};=",
-	    1);
 }
 
 file_private int
@@ -2697,341 +1696,6 @@ check_format(struct magic_set *ms, struct magic *m)
 }
 
 /*
- * Read a numeric value from a pointer, into the value union of a magic
- * pointer, according to the magic type.  Update the string pointer to point
- * just after the number read.  Return 0 for success, non-zero for failure.
- */
-file_private int
-getvalue(struct magic_set *ms, struct magic *m, const char **p, int action)
-{
-	char *ep;
-	uint64_t ull;
-	int y;
-
-	switch (m->type) {
-	case FILE_BESTRING16:
-	case FILE_LESTRING16:
-	case FILE_STRING:
-	case FILE_PSTRING:
-	case FILE_REGEX:
-	case FILE_SEARCH:
-	case FILE_NAME:
-	case FILE_USE:
-	case FILE_DER:
-	case FILE_OCTAL:
-		*p = getstr(ms, m, *p, action == FILE_COMPILE);
-		if (*p == NULL) {
-			if (ms->flags & MAGIC_CHECK)
-				file_magwarn(ms, "cannot get string from `%s'",
-				    m->value.s);
-			return -1;
-		}
-		if (m->type == FILE_REGEX) {
-			zend_string *pattern;
-			int options = 0;
-			pcre_cache_entry *pce;
-
-			pattern = convert_libmagic_pattern(m->value.s, strlen(m->value.s), options);
-
-			if ((pce = pcre_get_compiled_regex_cache(pattern)) == NULL) {
-				zend_string_release(pattern);
-				return -1;
-			}
-			zend_string_release(pattern);
-
-			return 0;
-		}
-		return 0;
-	default:
-		if (m->reln == 'x')
-			return 0;
-		break;
-	}
-
-	switch (m->type) {
-	case FILE_FLOAT:
-	case FILE_BEFLOAT:
-	case FILE_LEFLOAT:
-		errno = 0;
-#ifdef HAVE_STRTOF
-		m->value.f = strtof(*p, &ep);
-#else
-		m->value.f = (float)strtod(*p, &ep);
-#endif
-		if (errno == 0)
-			*p = ep;
-		return 0;
-	case FILE_DOUBLE:
-	case FILE_BEDOUBLE:
-	case FILE_LEDOUBLE:
-		errno = 0;
-		m->value.d = strtod(*p, &ep);
-		if (errno == 0)
-			*p = ep;
-		return 0;
-	case FILE_GUID:
-		if (file_parse_guid(*p, m->value.guid) == -1)
-			return -1;
-		*p += FILE_GUID_SIZE - 1;
-		return 0;
-	default:
-		errno = 0;
-		ull = CAST(uint64_t, strtoull(*p, &ep, 0));
-		m->value.q = file_signextend(ms, m, ull);
-		if (*p == ep) {
-			file_magwarn(ms, "Unparsable number `%s'", *p);
-			return -1;
-		} else {
-			size_t ts = typesize(m->type);
-			uint64_t x;
-			const char *q;
-
-			if (ts == FILE_BADSIZE) {
-				file_magwarn(ms,
-				    "Expected numeric type got `%s'",
-				    type_tbl[m->type].name);
-				return -1;
-			}
-			for (q = *p; isspace(CAST(unsigned char, *q)); q++)
-				continue;
-			if (*q == '-' && ull != UINT64_MAX)
-				ull = -CAST(int64_t, ull);
-			switch (ts) {
-			case 1:
-				x = CAST(uint64_t, ull & ~0xffULL);
-				y = (x & ~0xffULL) != ~0xffULL;
-				break;
-			case 2:
-				x = CAST(uint64_t, ull & ~0xffffULL);
-				y = (x & ~0xffffULL) != ~0xffffULL;
-				break;
-			case 4:
-				x = CAST(uint64_t, ull & ~0xffffffffULL);
-				y = (x & ~0xffffffffULL) != ~0xffffffffULL;
-				break;
-			case 8:
-				x = 0;
-				y = 0;
-				break;
-			default:
-				fprintf(stderr, "Bad width %zu", ts);
-				abort();
-			}
-			if (x && y) {
-				file_magwarn(ms, "Overflow for numeric"
-				    " type `%s' value %#" PRIx64,
-				    type_tbl[m->type].name, ull);
-				return -1;
-			}
-		}
-		if (errno == 0) {
-			*p = ep;
-			eatsize(p);
-		}
-		return 0;
-	}
-}
-
-/*
- * Convert a string containing C character escapes.  Stop at an unescaped
- * space or tab.
- * Copy the converted version to "m->value.s", and the length in m->vallen.
- * Return updated scan pointer as function result. Warn if set.
- */
-file_private const char *
-getstr(struct magic_set *ms, struct magic *m, const char *s, int warn)
-{
-	const char *origs = s;
-	char	*p = m->value.s;
-	size_t  plen = sizeof(m->value.s);
-	char 	*origp = p;
-	char	*pmax = p + plen - 1;
-	int	c;
-	int	val;
-	size_t	bracket_nesting = 0;
-
-	while ((c = *s++) != '\0') {
-		if (isspace(CAST(unsigned char, c)))
-			break;
-		if (p >= pmax) {
-			file_error(ms, 0, "string too long: `%s'", origs);
-			return NULL;
-		}
-		if (c != '\\') {
-		    if (c == '[') {
-			    bracket_nesting++;
-		    }
-		    if (c == ']' && bracket_nesting > 0) {
-			    bracket_nesting--;
-		    }
-		    *p++ = CAST(char, c);
-		    continue;
-		}
-		switch(c = *s++) {
-
-		case '\0':
-			if (warn)
-				file_magwarn(ms, "incomplete escape");
-			s--;
-			goto out;
-		case '.':
-			if (m->type == FILE_REGEX &&
-			    bracket_nesting == 0 && warn) {
-				file_magwarn(ms, "escaped dot ('.') found, "
-				    "use \\\\. instead");
-			}
-			warn = 0; /* already did */
-			/*FALLTHROUGH*/
-		case '\t':
-			if (warn) {
-				file_magwarn(ms,
-				    "escaped tab found, use \\\\t instead");
-				warn = 0;	/* already did */
-			}
-			/*FALLTHROUGH*/
-		default:
-			if (warn) {
-				if (isprint(CAST(unsigned char, c))) {
-					/* Allow escaping of
-					 * ``relations'' */
-					if (strchr("<>&^=!", c) == NULL
-					    && (m->type != FILE_REGEX ||
-					    strchr("[]().*?^$|{}", c)
-					    == NULL)) {
-						file_magwarn(ms, "no "
-						    "need to escape "
-						    "`%c'", c);
-					}
-				} else {
-					file_magwarn(ms,
-					    "unknown escape sequence: "
-					    "\\%03o", c);
-				}
-			}
-			/*FALLTHROUGH*/
-		/* space, perhaps force people to use \040? */
-		case ' ':
-#if 0
-		/*
-		 * Other things people escape, but shouldn't need to,
-		 * so we disallow them
-		 */
-		case '\'':
-		case '"':
-		case '?':
-#endif
-		/* Relations */
-		case '>':
-		case '<':
-		case '&':
-		case '^':
-		case '=':
-		case '!':
-		/* and backslash itself */
-		case '\\':
-			*p++ = CAST(char, c);
-			break;
-
-		case 'a':
-			*p++ = '\a';
-			break;
-
-		case 'b':
-			*p++ = '\b';
-			break;
-
-		case 'f':
-			*p++ = '\f';
-			break;
-
-		case 'n':
-			*p++ = '\n';
-			break;
-
-		case 'r':
-			*p++ = '\r';
-			break;
-
-		case 't':
-			*p++ = '\t';
-			break;
-
-		case 'v':
-			*p++ = '\v';
-			break;
-
-		/* \ and up to 3 octal digits */
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-			val = c - '0';
-			c = *s++;  /* try for 2 */
-			if (c >= '0' && c <= '7') {
-				val = (val << 3) | (c - '0');
-				c = *s++;  /* try for 3 */
-				if (c >= '0' && c <= '7')
-					val = (val << 3) | (c-'0');
-				else
-					--s;
-			}
-			else
-				--s;
-			*p++ = CAST(char, val);
-			break;
-
-		/* \x and up to 2 hex digits */
-		case 'x':
-			val = 'x';	/* Default if no digits */
-			c = hextoint(*s++);	/* Get next char */
-			if (c >= 0) {
-				val = c;
-				c = hextoint(*s++);
-				if (c >= 0)
-					val = (val << 4) + c;
-				else
-					--s;
-			} else
-				--s;
-			*p++ = CAST(char, val);
-			break;
-		}
-	}
-	--s;
-out:
-	*p = '\0';
-	m->vallen = CAST(unsigned char, (p - origp));
-	if (m->type == FILE_PSTRING) {
-		size_t l =  file_pstring_length_size(ms, m);
-		if (l == FILE_BADSIZE)
-			return NULL;
-		m->vallen += CAST(unsigned char, l);
-	}
-	return s;
-}
-
-
-/* Single hex char to int; -1 if not a hex char. */
-file_private int
-hextoint(int c)
-{
-	if (!isascii(CAST(unsigned char, c)))
-		return -1;
-	if (isdigit(CAST(unsigned char, c)))
-		return c - '0';
-	if ((c >= 'a') && (c <= 'f'))
-		return c + 10 - 'a';
-	if (( c>= 'A') && (c <= 'F'))
-		return c + 10 - 'A';
-	return -1;
-}
-
-
-/*
  * Print a string containing C character escapes.
  */
 file_protected void
@@ -3090,264 +1754,6 @@ file_showstr(FILE *fp, const char *s, size_t len)
 		}
 	}
 }
-
-/*
- * eatsize(): Eat the size spec from a number [eg. 10UL]
- */
-file_private void
-eatsize(const char **p)
-{
-	const char *l = *p;
-
-	if (LOWCASE(*l) == 'u')
-		l++;
-
-	switch (LOWCASE(*l)) {
-	case 'l':    /* long */
-	case 's':    /* short */
-	case 'h':    /* short */
-	case 'b':    /* char/byte */
-	case 'c':    /* char/byte */
-		l++;
-		/*FALLTHROUGH*/
-	default:
-		break;
-	}
-
-	*p = l;
-}
-
-/*
- * handle a compiled file.
- */
-
-file_private struct magic_map *
-apprentice_map(struct magic_set *ms, const char *fn)
-{
-	uint32_t counts[MAGIC_SETS];
-	uint32_t version;
-	int needsbyteswap;
-	char *dbname = NULL;
-	struct magic_map *map;
-	size_t i;
-	php_stream *stream = NULL;
-	php_stream_statbuf st;
-
-	map = CAST(struct magic_map *, ecalloc(1, sizeof(*map)));
-
-	if (fn == NULL) {
-		map->p = (void *)&php_magic_database;
-		goto internal_loaded;
-	}
-
-#ifdef PHP_WIN32
-	/* Don't bother on windows with php_stream_open_wrapper,
-	return to give apprentice_load() a chance. */
-	if (php_stream_stat_path_ex((char *)fn, 0, &st, NULL) == SUCCESS) {
-               if (st.sb.st_mode & S_IFDIR) {
-                       goto error;
-               }
-       }
-#endif
-
-	dbname = mkdbname(ms, fn, 0);
-	if (dbname == NULL)
-		goto error;
-
-	stream = php_stream_open_wrapper((char *)fn, "rb", REPORT_ERRORS, NULL);
-
-	if (!stream) {
-		goto error;
-	}
-
-#ifndef PHP_WIN32
-	if (php_stream_stat(stream, &st) < 0) {
-		file_error(ms, errno, "cannot stat `%s'", dbname);
-		goto error;
-	}
-#endif
-	if (st.sb.st_size < 8 || st.sb.st_size > maxoff_t()) {
-		file_error(ms, 0, "file `%s' is too %s", dbname,
-		    st.sb.st_size < 8 ? "small" : "large");
-		goto error;
-	}
-
-	map->type = MAP_TYPE_MALLOC;
-	map->len = CAST(size_t, st.sb.st_size);
-	map->p = CAST(void *, emalloc(map->len));
-
-	if (php_stream_read(stream, map->p, (size_t)st.sb.st_size) != (size_t)st.sb.st_size) {
-		file_badread(ms);
-		goto error;
-	}
-
-	php_stream_close(stream);
-	stream = NULL;
-
-internal_loaded:
-	needsbyteswap = php_rs_magic_database_header(map->p,
-	    fn == NULL ? sizeof(php_magic_database) : map->len, &version, counts,
-	    fn == NULL);
-	switch (needsbyteswap) {
-	case -1:
-		file_error(ms, 0, "bad magic in `%s'", dbname);
-		goto error;
-	case -2:
-		file_error(ms, 0, "File %d supports only version %d magic "
-		    "files. `%s' is version %d", MAGIC_VERSION,
-		    VERSIONNO, dbname, version);
-		goto error;
-	case -3:
-		file_error(ms, 0, "Size of `%s' %llu is not a multiple of %zu",
-		    dbname, (unsigned long long)map->len, sizeof(struct magic));
-		goto error;
-	case -4:
-		file_error(ms, 0, "Inconsistent entries in `%s' %u != %llu",
-		    dbname, (unsigned)(map->len / sizeof(struct magic)),
-		    (unsigned long long)counts[0] + counts[1] + 1);
-		goto error;
-	}
-
-	/* php_magic_database is a const, performing writes will segfault. This is for big-endian
-	machines only, PPC and Sparc specifically. Consider static variable or MINIT in
-	future. */
-	if (needsbyteswap && fn == NULL) {
-		map->p = emalloc(sizeof(php_magic_database));
-		map->p = memcpy(map->p, php_magic_database, sizeof(php_magic_database));
-	}
-
-	map->magic[0] = CAST(struct magic *, map->p) + 1;
-	for (i = 0; i < MAGIC_SETS; i++) {
-		map->nmagic[i] = counts[i];
-		if (i != MAGIC_SETS - 1)
-			map->magic[i + 1] = map->magic[i] + map->nmagic[i];
-	}
-	if (needsbyteswap)
-		for (i = 0; i < MAGIC_SETS; i++)
-			php_rs_magic_swap_records(map->magic[i], map->nmagic[i]);
-
-	if (dbname) {
-		efree(dbname);
-	}
-	return map;
-
-error:
-	if (stream) {
-		php_stream_close(stream);
-	}
-	apprentice_unmap(map);
-	if (dbname) {
-		efree(dbname);
-	}
-	return NULL;
-}
-
-/*
- * handle an mmaped file.
- */
-file_private int
-apprentice_compile(struct magic_set *ms, struct magic_map *map, const char *fn)
-{
-	static const size_t nm = sizeof(*map->nmagic) * MAGIC_SETS;
-	static const size_t m = sizeof(**map->magic);
-	php_stream *stream;
-	size_t len;
-	char *dbname;
-	int rv = -1;
-	uint32_t i;
-	union {
-		struct magic m;
-		uint32_t h[2 + MAGIC_SETS];
-	} hdr;
-
-	dbname = mkdbname(ms, fn, 1);
-
-	if (dbname == NULL)
-		goto out;
-
-	/* wb+ == O_WRONLY|O_CREAT|O_TRUNC|O_BINARY */
-	stream = php_stream_open_wrapper((char *)fn, "wb+", REPORT_ERRORS, NULL);
-
-	if (!stream) {
-		file_error(ms, errno, "cannot open `%s'", dbname);
-		goto out;
-	}
-	memset(&hdr, 0, sizeof(hdr));
-	hdr.h[0] = MAGICNO;
-	hdr.h[1] = VERSIONNO;
-	memcpy(hdr.h + 2, map->nmagic, nm);
-
-	if (php_stream_write(stream,(const char *)&hdr, sizeof(hdr)) != (ssize_t)sizeof(hdr)) {
-		file_error(ms, errno, "error writing `%s'", dbname);
-		goto out;
-	}
-
-	for (i = 0; i < MAGIC_SETS; i++) {
-		len = m * map->nmagic[i];
-		if (php_stream_write(stream, (const char *)map->magic[i], len) != (ssize_t)len) {
-			file_error(ms, errno, "error writing `%s'", dbname);
-			goto out;
-		}
-	}
-
-	rv = 0;
-	if (stream) {
-		php_stream_close(stream);
-	}
-out:
-	efree(dbname);
-	return rv;
-}
-
-file_private const char ext[] = ".mgc";
-/*
- * make a dbname
- */
-file_private char *
-mkdbname(struct magic_set *ms, const char *fn, int strip)
-{
-	const char *p, *q;
-	char *buf;
-
-	if (strip) {
-		if ((p = strrchr(fn, '/')) != NULL)
-			fn = ++p;
-	}
-
-	for (q = fn; *q; q++)
-		continue;
-	/* Look for .mgc */
-	for (p = ext + sizeof(ext) - 1; p >= ext && q >= fn; p--, q--)
-		if (*p != *q)
-			break;
-
-	/* Did not find .mgc, restore q */
-	if (p >= ext)
-		for (q = fn; *q; q++)
-			continue;
-
-	q++;
-	/* Compatibility with old code that looked in .mime */
-	if (ms->flags & MAGIC_MIME) {
-		spprintf(&buf, MAXPATHLEN, "%.*s.mime%s", CAST(int, q - fn), fn, ext);
-#ifdef PHP_WIN32
-		if (VCWD_ACCESS(buf, R_OK) == 0) {
-#else
-		if (VCWD_ACCESS(buf, R_OK) != -1) {
-#endif
-			ms->flags &= MAGIC_MIME_TYPE;
-			return buf;
-		}
-		efree(buf);
-	}
-	spprintf(&buf, MAXPATHLEN, "%.*s%s", CAST(int, q - fn), fn, ext);
-
-	/* Compatibility with old code that looked in .mime */
-	if (strstr(fn, ".mime") != NULL)
-		ms->flags &= MAGIC_MIME_TYPE;
-	return buf;
-}
-
 
 file_protected size_t
 file_pstring_length_size(struct magic_set *ms, const struct magic *m)

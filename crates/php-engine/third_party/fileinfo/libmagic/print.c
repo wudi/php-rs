@@ -43,7 +43,6 @@ FILE_RCSID("@(#)$File: print.c,v 1.106 2024/09/01 13:50:01 christos Exp $")
 #endif
 #include <time.h>
 
-#include "cdf.h"
 
 #ifndef COMPILE_ONLY
 file_protected void

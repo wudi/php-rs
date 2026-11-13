@@ -102,7 +102,7 @@ fn calculate(lhs: i64, operand: i64, op: u8) -> Option<u32> {
     (value < i64::from(u32::MAX)).then_some(value as u32)
 }
 
-fn indirect_offset(
+pub(super) fn indirect_offset(
     data: &[u8],
     snapshot: &[u8; 128],
     offset: u32,
@@ -140,36 +140,6 @@ fn indirect_offset(
         read_number(snapshot, kind, signed, true)?
     };
     calculate(lhs, operand, op)
-}
-
-/// # Safety
-/// Nonempty input must contain `len` readable bytes. Snapshot must point
-/// to the initialized 128-byte rule value. Result must be writable and
-/// disjoint from both buffers.
-#[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn php_rs_magic_indirect_offset(
-    data: *const u8,
-    len: usize,
-    snapshot: *const [u8; 128],
-    offset: u32,
-    kind: u8,
-    op: u8,
-    operand: i32,
-    pattern_len: u8,
-    result: *mut u32,
-) -> c_int {
-    let data = if len == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(data, len) }
-    };
-    let snapshot = unsafe { &*snapshot };
-    let Some(offset) = indirect_offset(data, snapshot, offset, kind, op, operand, pattern_len)
-    else {
-        return 0;
-    };
-    unsafe { result.write(offset) };
-    1
 }
 
 /// # Safety

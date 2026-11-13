@@ -18,7 +18,6 @@
 #define PHP_LIBMAGIC_H
 
 #include "main/php_network.h"
-#include "ext/pcre/php_pcre.h"
 
 #ifdef PHP_WIN32
 #include "win32/param.h"
@@ -65,6 +64,5 @@
 
 #define abort()	zend_error_noreturn(E_ERROR, "fatal libmagic error")
 
-zend_string* convert_libmagic_pattern(const char *val, size_t len, uint32_t options);
 
 #endif	/* PHP_LIBMAGIC_H */

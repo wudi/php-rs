@@ -478,13 +478,16 @@ crate dependencies.
 
 ### `fileinfo` — native Rust migration
 
-Rust now handles the v19 header and byte swapping, numeric masks and
+Rust now loads compiled v19 databases, including the embedded database,
+and handles header validation, byte swapping, numeric masks and
 comparisons, Pascal and 16-bit string conversion, string and search rule
-matching, indirect offsets, DER rule matching, CDF sector-chain traversal and timestamps,
-text encoding and description details, and the CSV, JSON, SIMH and tar
-detectors. The four detectors now format their results in Rust, and their
-C source files have been removed from the build. Rust dispatches the
-probes, including the remaining CDF and magic rule engines, and handles default
+matching, indirect offsets, DER rule matching, text encoding and description
+details, and the CSV, JSON, SIMH and tar detectors. CDF header decoding,
+allocation tables, directory decoding, stream lookup, long and short stream
+assembly, summary properties, and document classification also run in Rust.
+Local file opening and reads also run in Rust. The build no longer
+compiles `cdf.c`, `readcdf.c`, or `fsmagic.c`. The probe dispatcher
+and buffer entry point run in Rust. Rust invokes the magic rule engine and handles default
 results and MIME charset suffixes. The text path now owns decoding, rule
 input preparation, and description assembly in Rust. The release build
 no longer compiles libmagic's `ascmagic.c` or `encoding.c`.
@@ -496,29 +499,44 @@ the host libc.
 Rust traverses the loaded rule groups for both regular and indirect
 lookups, including continuation levels, conditionals and default rules.
 Rust also resolves named rules across databases and manages nested
-`use` evaluation. Rust prepares initial, relative and end-of-file offsets
+`use` evaluation. Rust reads rule operands, checks the recursion limits,
+and dispatches indirect and named rules. It prepares initial, relative and end-of-file offsets
 and calculates continuation offsets for numeric, string, search, regex
 and DER rules. Rust prepares operand bytes and search regions and converts
 operands to host order. Rust checks rule operands and tracks match
-positions. Rust selects annotations and expands executable-mode
-expressions in MIME types and descriptions. Regex execution still uses
-the PCRE compatibility shim, and the remaining C evaluator formats
-description operands.
+positions. Rust selects annotations, expands executable-mode expressions,
+and formats description operands. Rule regex validation and matching call
+PCRE2 through Rust's existing bindings. Fileinfo no longer compiles its
+C PCRE bridge. Formatted output still calls the C printf helper.
 CDF allocation requests are checked
-against the request's PHP memory limit before libmagic allocates. The upstream
+against the request's PHP memory limit. The upstream
 and differential suites each report 64 passes and one locale skip,
 including a pass for the CDF memory-limit regression.
+PHP's CDF classification returns after successful summary handling in
+every flag combination, so the standalone catalog parser has no caller
+in the detection path.
+Local paths are opened as streams before classification, including
+`/dev/null` and Unix socket paths. File-backed rules retain access to
+the descriptor for reads beyond the initial buffer.
+The release configuration had no compression probe enabled. Removing
+`compress.c` drops that build input. Compression detection still needs
+implementation if PHP exposes it in the target configuration.
 
-Decode PHP's v19 compiled magic database, preserving rule order, byte
-order, named rules and continuation levels. Translate the records to the
-Rust rule evaluator and retain custom text and compiled database loading.
+Rust selects database paths, including `MAGIC` lists and the built-in
+database, owns the loaded rule maps, and reads custom text database files
+and directories in sorted order. Rust dispatches each rule line, parses
+MIME, Apple, extension and strength annotations, decodes string and numeric
+operands and their modifiers, parses direct and indirect offsets,
+and tracks source locations.
+Port the remaining custom text grammar from
+`apprentice.c`. Preserve custom text and compiled
+database loading, including fallback and diagnostics.
 Keep PHP's stream handling and flags in the existing extension adapter.
-Port the remaining detection stages outside the rule evaluator, including
-CDF metadata and other format-specific metadata. Check exact
+Port the remaining format-specific detection stages outside the rule evaluator. Check exact
 description and MIME output against the same fixture corpus, including
 date formatting, unsigned values, and nested compression. Verify custom
 database diagnostics and the full bounded suite before removing the C
-library and its regex shim.
+library.
 
 ### `intl` — native Rust migration
 

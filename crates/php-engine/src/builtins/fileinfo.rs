@@ -10,11 +10,13 @@ mod der;
 mod detectors;
 mod encoding;
 mod evaluator;
+mod filesystem;
 mod format;
 mod groups;
 mod json;
 mod matching;
 mod offset;
+mod regex;
 mod simh;
 mod text;
 
@@ -42,14 +44,23 @@ type PhpErrorCb = unsafe extern "C" fn(c_int, *const c_char);
 unsafe extern "C" {
     fn magic_open(flags: c_int) -> *mut magic_set;
     fn magic_close(ms: *mut magic_set);
-    fn magic_load(ms: *mut magic_set, magicfiles: *const c_char) -> c_int;
     fn magic_setflags(ms: *mut magic_set, flags: c_int) -> c_int;
     fn magic_getflags(ms: *mut magic_set) -> c_int;
-    fn magic_file(ms: *mut magic_set, inname: *const c_char) -> *const c_char;
-    fn magic_buffer(ms: *mut magic_set, buf: *const c_void, nb: usize) -> *const c_char;
+    fn file_reset(ms: *mut magic_set, check_loaded: c_int) -> c_int;
+    fn file_getbuffer(ms: *mut magic_set) -> *const c_char;
     fn magic_error(ms: *mut magic_set) -> *const c_char;
     fn magic_errno(ms: *mut magic_set) -> c_int;
     fn php_compat_set_error_cb(cb: Option<PhpErrorCb>);
+}
+
+unsafe fn magic_buffer(ms: *mut magic_set, buf: *const c_void, len: usize) -> *const c_char {
+    if ms.is_null()
+        || unsafe { file_reset(ms, 1) } < 0
+        || unsafe { detectors::file_buffer(ms, -1, std::ptr::null(), buf, len) } < 0
+    {
+        return std::ptr::null();
+    }
+    unsafe { file_getbuffer(ms) }
 }
 
 thread_local! {
@@ -222,7 +233,7 @@ fn open_magic(
         None => std::ptr::null(),
     };
 
-    let rc = with_error_capture(vm, fname, || unsafe { magic_load(magic, file_ptr) });
+    let rc = with_error_capture(vm, fname, || unsafe { database::load(magic, file_ptr) });
     if rc == -1 {
         if is_ctor {
             vm.throw_error("Exception", "Constructor failed");
@@ -561,55 +572,7 @@ fn finfo_file_impl(
             None => Zval::Bool(false),
         }
     } else {
-        // Local file
-        if crate::builtins::fs::check_open_basedir(vm, path) {
-            Zval::Bool(false)
-        } else {
-            let abs = crate::builtins::fs::abs_path(vm, path);
-            let shown = String::from_utf8_lossy(path);
-            let path_str = match std::str::from_utf8(&abs) {
-                Ok(s) => s,
-                Err(_) => {
-                    vm.warn(format!(
-                        "{fname}({shown}): Failed to open stream: No such file or directory"
-                    ));
-                    return Zval::Bool(false);
-                }
-            };
-            let p = std::path::Path::new(path_str);
-            match std::fs::symlink_metadata(p) {
-                Ok(meta) => {
-                    if meta.is_dir() {
-                        Zval::from("directory")
-                    } else {
-                        let c_path = CString::new(abs.clone()).unwrap();
-                        let ret = with_error_capture(vm, fname, || unsafe {
-                            magic_file(magic, c_path.as_ptr())
-                        });
-                        if ret.is_null() {
-                            let err = unsafe { magic_error(magic) };
-                            let errno = unsafe { magic_errno(magic) };
-                            if !err.is_null() {
-                                let err_str = unsafe { CStr::from_ptr(err).to_string_lossy() };
-                                vm.warn(format!(
-                                    "{fname}(): Failed identify data {errno}:{err_str}"
-                                ));
-                            }
-                            Zval::Bool(false)
-                        } else {
-                            let s = unsafe { CStr::from_ptr(ret).to_bytes() };
-                            Zval::from(s)
-                        }
-                    }
-                }
-                Err(_) => {
-                    vm.warn(format!(
-                        "{fname}({shown}): Failed to open stream: No such file or directory"
-                    ));
-                    Zval::Bool(false)
-                }
-            }
-        }
+        filesystem::classify(vm, magic, path, fname)
     };
 
     if options != 0 {
@@ -692,7 +655,7 @@ fn mime_content_type_func(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 vm.warn("mime_content_type(): Failed to load magic database");
                 return Zval::Bool(false);
             }
-            if unsafe { magic_load(magic, std::ptr::null()) } == -1 {
+            if unsafe { database::load(magic, std::ptr::null()) } == -1 {
                 let err = unsafe { magic_error(magic) };
                 let errno = unsafe { magic_errno(magic) };
                 let err_str = if !err.is_null() {
@@ -747,49 +710,7 @@ fn mime_content_type_func(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                     None => Zval::Bool(false),
                 }
             } else {
-                if crate::builtins::fs::check_open_basedir(vm, path) {
-                    unsafe { magic_close(magic) };
-                    return Zval::Bool(false);
-                }
-                let abs = crate::builtins::fs::abs_path(vm, path);
-                let shown = String::from_utf8_lossy(path);
-                let path_str = match std::str::from_utf8(&abs) {
-                    Ok(s) => s,
-                    Err(_) => {
-                        vm.warn(format!("mime_content_type({shown}): Failed to open stream: No such file or directory"));
-                        unsafe { magic_close(magic) };
-                        return Zval::Bool(false);
-                    }
-                };
-                let p = std::path::Path::new(path_str);
-                match std::fs::symlink_metadata(p) {
-                    Ok(meta) => {
-                        if meta.is_dir() {
-                            Zval::from("directory")
-                        } else {
-                            let c_path = CString::new(abs.clone()).unwrap();
-                            let ret = with_error_capture(vm, "mime_content_type", || unsafe {
-                                magic_file(magic, c_path.as_ptr())
-                            });
-                            if ret.is_null() {
-                                let err = unsafe { magic_error(magic) };
-                                let errno = unsafe { magic_errno(magic) };
-                                if !err.is_null() {
-                                    let err_str = unsafe { CStr::from_ptr(err).to_string_lossy() };
-                                    vm.warn(format!("mime_content_type(): Failed identify data {errno}:{err_str}"));
-                                }
-                                Zval::Bool(false)
-                            } else {
-                                let s = unsafe { CStr::from_ptr(ret).to_bytes() };
-                                Zval::from(s)
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        vm.warn(format!("mime_content_type({shown}): Failed to open stream: No such file or directory"));
-                        Zval::Bool(false)
-                    }
-                }
+                filesystem::classify(vm, magic, path, "mime_content_type")
             };
 
             unsafe { magic_close(magic) };
@@ -801,7 +722,7 @@ fn mime_content_type_func(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 vm.warn("mime_content_type(): Failed to load magic database");
                 return Zval::Bool(false);
             }
-            if unsafe { magic_load(magic, std::ptr::null()) } == -1 {
+            if unsafe { database::load(magic, std::ptr::null()) } == -1 {
                 unsafe { magic_close(magic) };
                 return Zval::Bool(false);
             }

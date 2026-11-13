@@ -419,12 +419,6 @@ struct magic {
 #define	CHAR_INDIRECT_RELATIVE			'r'
 
 /* list of magic entries */
-struct mlist {
-	struct magic *magic;		/* array of magic entries */
-	size_t nmagic;			/* number of entries in array */
-	void *map;			/* internal resources used by entry */
-	struct mlist *next, *prev;
-};
 
 #ifdef __cplusplus
 #define CAST(T, b)	static_cast<T>(b)
@@ -453,7 +447,7 @@ struct cont {
 #define MAGIC_SETS	2
 
 struct magic_set {
-	struct mlist *mlist[MAGIC_SETS];	/* list of regular entries */
+	void *database;		/* owned Rust rule maps */
 	struct cont c;
 	struct out {
 		char *buf;		/* Accumulation buffer */
@@ -528,11 +522,6 @@ file_protected const char *file_fmtvarint(char *, size_t, const unsigned char *,
 file_protected const char *file_fmtnum(char *, size_t, const char *, int);
 file_protected struct magic_set *file_ms_alloc(int);
 file_protected void file_ms_free(struct magic_set *);
-file_protected int file_buffer(struct magic_set *, php_stream *, zend_stat_t *, const char *, const void *,
-    size_t);
-file_protected int file_fsmagic(struct magic_set *, const char *, zend_stat_t *);
-file_protected int file_pipe2file(struct magic_set *, int, const void *,
-    size_t);
 file_protected int file_vprintf(struct magic_set *, const char *, va_list)
     __attribute__((__format__(__printf__, 2, 0)));
 file_protected int file_separator(struct magic_set *);
@@ -541,28 +530,12 @@ file_protected int file_checkfmt(char *, size_t, const char *);
 file_protected size_t file_printedlen(const struct magic_set *);
 file_protected int file_print_guid(char *, size_t, const uint64_t *);
 file_protected int file_parse_guid(const char *, uint64_t *);
-file_protected int file_replace(struct magic_set *, const char *, const char *);
 file_protected int file_printf(struct magic_set *, const char *, ...)
     __attribute__((__format__(__printf__, 2, 3)));
 file_protected int file_reset(struct magic_set *, int);
 file_protected int file_tryelf(struct magic_set *, const struct buffer *);
-file_protected int file_trycdf(struct magic_set *, const struct buffer *);
-#ifdef PHP_FILEINFO_UNCOMPRESS
-file_protected int file_zmagic(struct magic_set *, const struct buffer *,
-    const char *);
-#endif
-extern int php_rs_fileinfo_classify(const unsigned char *, size_t,
-    const char **, const char **);
-extern int php_rs_fileinfo_probe(struct magic_set *, const struct buffer *,
-    const unsigned char *, size_t, int, const char *, int *, int *);
-extern int php_rs_fileinfo_rule_probe(struct magic_set *,
-    const struct buffer *, const unsigned char *, size_t, size_t,
-    int, const char *, int *, int *);
-extern int php_rs_fileinfo_default(struct magic_set *, size_t);
-extern int php_rs_fileinfo_append_charset(struct magic_set *, const char *, int);
 file_protected int file_softmagic(struct magic_set *, const struct buffer *,
     uint16_t *, uint16_t *, int, int);
-file_protected int file_apprentice(struct magic_set *, const char *, int);
 file_protected size_t file_magic_strength(const struct magic *, size_t);
 file_protected int buffer_apprentice(struct magic_set *, struct magic **,
     size_t *, size_t);
@@ -584,7 +557,6 @@ file_protected void file_mdump(struct magic *);
 file_protected void file_showstr(FILE *, const char *, size_t);
 file_protected size_t file_mbswidth(struct magic_set *, const char *);
 file_protected const char *file_getbuffer(struct magic_set *);
-file_protected ssize_t sread(int, void *, size_t, int);
 file_protected int file_check_mem(struct magic_set *, unsigned int);
 extern int php_rs_fileinfo_utf8_kind(const unsigned char *, size_t);
 file_protected size_t file_pstring_length_size(struct magic_set *,

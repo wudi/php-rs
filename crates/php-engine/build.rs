@@ -289,13 +289,9 @@ fn build_fileinfo() {
     let sources = [
         "apprentice.c",
         "apptype.c",
-        "cdf.c",
-        "compress.c",
-        "fsmagic.c",
         "funcs.c",
         "magic.c",
         "print.c",
-        "readcdf.c",
         "softmagic.c",
         "strcasestr.c",
     ];
@@ -304,17 +300,6 @@ fn build_fileinfo() {
     b.include(&dir);
     b.include(&libmagic);
     b.include(&compat);
-
-    for p in [
-        "/opt/homebrew/include",
-        "/usr/local/include",
-        "/usr/include",
-    ] {
-        if Path::new(p).join("pcre2.h").exists() {
-            b.include(p);
-            break;
-        }
-    }
 
     b.warnings(false)
         .flag_if_supported("-Wno-unused-parameter")
@@ -327,11 +312,6 @@ fn build_fileinfo() {
         b.file(libmagic.join(s));
         println!("cargo:rerun-if-changed={}", libmagic.join(s).display());
     }
-    b.file(dir.join("php_libmagic.c"));
-    println!(
-        "cargo:rerun-if-changed={}",
-        dir.join("php_libmagic.c").display()
-    );
     b.file(compat.join("php_compat.c"));
     println!(
         "cargo:rerun-if-changed={}",

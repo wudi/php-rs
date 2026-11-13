@@ -260,8 +260,8 @@ file_probe_debug(const char *name, int status)
 	(void)fprintf(stderr, "[try %s %d]\n", name, status);
 }
 
-static void
-trim_separator(struct magic_set *ms)
+void
+php_rs_magic_trim_separator(struct magic_set *ms)
 {
 	size_t l;
 
@@ -279,134 +279,18 @@ trim_separator(struct magic_set *ms)
 	ms->o.buf[l] = '\0';
 }
 
-/*
- * The magic detection functions return:
- *	 1: found
- *	 0: not found
- *	-1: error
- */
-/*ARGSUSED*/
-file_protected int
-file_buffer(struct magic_set *ms, php_stream *stream, zend_stat_t *st,
-    const char *inname __attribute__ ((__unused__)),
-    const void *buf, size_t nb)
+size_t
+php_rs_magic_prepare_probe(struct magic_set *ms, mode_t mode)
 {
-	int m = 0, rv = 0, looks_text = 0;
-	const char *code = NULL;
-	const char *code_mime = "binary";
-	char *rbuf = NULL;
-	struct buffer b;
-	int fd = -1;
-
-	if (stream) {
-#ifdef _WIN64
-		php_socket_t _fd = fd;
-#else
-		int _fd;
-#endif
-		int _ret = php_stream_cast(stream, PHP_STREAM_AS_FD, (void **)&_fd, 0);
-		if (SUCCESS == _ret) {
-			fd = (int)_fd;
-		}
-	}
-
-	buffer_init(&b, fd, st, buf, nb);
-	ms->mode = b.st.st_mode;
-
-	if (nb <= 1)
-		goto simple;
-
-	if ((ms->flags & MAGIC_NO_CHECK_ENCODING) == 0) {
-		looks_text = php_rs_fileinfo_classify(b.fbuf,
-		    MIN(b.flen, ms->encoding_max), &code, &code_mime);
-	}
-
-#ifdef __EMX__
-	if ((ms->flags & MAGIC_NO_CHECK_APPTYPE) == 0 && inname) {
-		m = file_os2_apptype(ms, inname, &b);
-		if ((ms->flags & MAGIC_DEBUG) != 0)
-			(void)fprintf(stderr, "[try os2_apptype %d]\n", m);
-		switch (m) {
-		case -1:
-			return -1;
-		case 0:
-			break;
-		default:
-			return 1;
-		}
-	}
-#endif
-
-#ifdef PHP_FILEINFO_UNCOMPRESS
-	/* try compression stuff */
-	if ((ms->flags & MAGIC_NO_CHECK_COMPRESS) == 0) {
-		m = file_zmagic(ms, &b, inname);
-		if ((ms->flags & MAGIC_DEBUG) != 0)
-			(void)fprintf(stderr, "[try zmagic %d]\n", m);
-		if (m) {
-			goto done_encoding;
-		}
-	}
-#endif
-	if (php_rs_fileinfo_probe(ms, &b, b.fbuf, b.flen, looks_text,
-	    code, &m, &rv))
-		goto done;
-
-#ifdef BUILTIN_ELF
-	if ((ms->flags & MAGIC_NO_CHECK_ELF) == 0 && nb > 5 && fd != -1) {
-		file_pushbuf_t *pb;
-		/*
-		 * We matched something in the file, so this
-		 * *might* be an ELF file, and the file is at
-		 * least 5 bytes long, so if it's an ELF file
-		 * it has at least one byte past the ELF magic
-		 * number - try extracting information from the
-		 * ELF headers that cannot easily be  extracted
-		 * with rules in the magic file. We we don't
-		 * print the information yet.
-		 */
-		if ((pb = file_push_buffer(ms)) == NULL)
-			return -1;
-
-		rv = file_tryelf(ms, &b);
-		rbuf = file_pop_buffer(ms, pb);
-		if (rv == -1) {
-			efree(rbuf);
-			rbuf = NULL;
-		}
-		if ((ms->flags & MAGIC_DEBUG) != 0)
-			(void)fprintf(stderr, "[try elf %d]\n", m);
-	}
-#endif
-
-	if (php_rs_fileinfo_rule_probe(ms, &b, b.fbuf, b.flen,
-	    ms->encoding_max, looks_text, rbuf, &m, &rv))
-		goto done;
-
-simple:
-	if (m == 0) {
-		m = 1;
-		rv = php_rs_fileinfo_default(ms, nb);
-	}
- done:
-	trim_separator(ms);
-	rv = php_rs_fileinfo_append_charset(ms, code_mime, rv);
-#ifdef PHP_FILEINFO_UNCOMPRESS
- done_encoding:
-#endif
-	efree(rbuf);
-	buffer_fini(&b);
-	if (rv)
-		return rv;
-
-	return m;
+	ms->mode = mode;
+	return ms->encoding_max;
 }
 #endif
 
 file_protected int
 file_reset(struct magic_set *ms, int checkloaded)
 {
-	if (checkloaded && ms->mlist[0] == NULL) {
+	if (checkloaded && ms->database == NULL) {
 		file_error(ms, 0, "no magic files loaded");
 		return -1;
 	}
@@ -535,41 +419,10 @@ file_printedlen(const struct magic_set *ms)
 	return ms->o.blen;
 }
 
-file_protected int
-file_replace(struct magic_set *ms, const char *pat, const char *rep)
+char *
+php_rs_magic_output(struct magic_set *ms)
 {
-	zend_string *pattern;
-	uint32_t opts = 0;
-	pcre_cache_entry *pce;
-	zend_string *res;
-	zend_string *repl;
-	size_t rep_cnt = 0;
-
-	opts |= PCRE2_MULTILINE;
-	pattern = convert_libmagic_pattern(pat, strlen(pat), opts);
-	pce = pcre_get_compiled_regex_cache_ex(pattern, 0);
-	zend_string_release_ex(pattern, 0);
-	if (pce == NULL) {
-		rep_cnt = -1;
-		goto out;
-	}
-
-	repl = zend_string_init(rep, strlen(rep), 0);
-	res = php_pcre_replace_impl(pce, NULL, ms->o.buf, strlen(ms->o.buf), repl, -1, &rep_cnt);
-
-	zend_string_release_ex(repl, 0);
-	if (NULL == res) {
-		rep_cnt = -1;
-		goto out;
-	}
-
-	memcpy(ms->o.buf, ZSTR_VAL(res), ZSTR_LEN(res));
-	ms->o.buf[ZSTR_LEN(res)] = '\0';
-
-	zend_string_release_ex(res, 0);
-
-out:
-	return rep_cnt;
+	return ms->o.buf;
 }
 
 file_protected file_pushbuf_t *

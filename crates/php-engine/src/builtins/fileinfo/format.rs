@@ -44,7 +44,11 @@ unsafe extern "C" {
 }
 
 // Output buffers follow snprintf's truncation and NUL termination.
-unsafe fn write_bytes(buffer: *mut c_char, capacity: usize, bytes: &[u8]) -> *mut c_char {
+pub(super) unsafe fn write_bytes(
+    buffer: *mut c_char,
+    capacity: usize,
+    bytes: &[u8],
+) -> *mut c_char {
     if capacity != 0 {
         let len = bytes.len().min(capacity - 1);
         unsafe {
@@ -209,6 +213,16 @@ pub(super) unsafe extern "C" fn file_printable(
     buffer
 }
 
+// libmagic uses %[-0-9.]*s to select a string operand for numeric rules.
+fn string_format(format: &[u8]) -> bool {
+    format.split(|&byte| byte == b'%').skip(1).any(|part| {
+        part.iter()
+            .copied()
+            .find(|byte| !byte.is_ascii_digit() && !matches!(byte, b'-' | b'.'))
+            == Some(b's')
+    })
+}
+
 fn before_nul(bytes: &[u8]) -> &[u8] {
     bytes.split(|&byte| byte == 0).next().unwrap_or_default()
 }
@@ -285,7 +299,6 @@ pub(super) unsafe fn annotation(
 use super::{detectors::file_printf, evaluator::Rule, matching::php_rs_magic_check_fields};
 
 unsafe extern "C" {
-    fn php_rs_magic_check_format(format: *const c_char) -> c_int;
     fn php_rs_magic_description_error(ms: *mut magic_set, kind: u8);
     fn file_fmtnum(
         buffer: *mut c_char,
@@ -365,9 +378,8 @@ pub(super) unsafe fn description(ms: *mut magic_set, rule: *mut Rule) -> c_int {
             _ => i64::from_ne_bytes(bytes[..8].try_into().unwrap()),
         };
         return unsafe {
-            match php_rs_magic_check_format(format) {
-                -1 => -1,
-                1 => {
+            match string_format(std::ffi::CStr::from_ptr(format).to_bytes()) {
+                true => {
                     let mut buffer = [0u8; 21];
                     let mut writer = buffer.as_mut_slice();
                     if unsigned {
@@ -436,13 +448,12 @@ pub(super) unsafe fn description(ms: *mut magic_set, rule: *mut Rule) -> c_int {
                 f64::from_ne_bytes(bytes[..8].try_into().unwrap())
             };
             return unsafe {
-                match php_rs_magic_check_format(format) {
-                    -1 => -1,
-                    1 => {
+                match string_format(std::ffi::CStr::from_ptr(format).to_bytes()) {
+                    true => {
                         libc::snprintf(output, 128, c"%g".as_ptr(), number);
                         file_printf(ms, format, output)
                     }
-                    _ => file_printf(ms, format, number),
+                    false => file_printf(ms, format, number),
                 }
             };
         }

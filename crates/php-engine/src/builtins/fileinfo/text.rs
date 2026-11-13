@@ -45,12 +45,46 @@ use super::{buffer::Buffer, groups::file_softmagic, magic_set};
 
 unsafe extern "C" {
     fn file_printedlen(ms: *const magic_set) -> usize;
-    fn file_replace(
-        ms: *mut magic_set,
-        pattern: *const c_char,
-        replacement: *const c_char,
-    ) -> c_int;
+    fn php_rs_magic_output(ms: *mut magic_set) -> *mut c_char;
     fn file_oomem(ms: *mut magic_set, len: usize);
+}
+
+// PCRE2's multiline end anchor also matches just before each LF.
+unsafe fn replace_text_suffix(ms: *mut magic_set, suffix: &[u8]) -> c_int {
+    let buffer = unsafe { php_rs_magic_output(ms) };
+    if buffer.is_null() {
+        return -1;
+    }
+    let len = unsafe { libc::strlen(buffer) };
+    let bytes = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<u8>(), len + 1) };
+    let mut read = 0;
+    let mut written = 0;
+    let mut count = 0;
+    while read < len {
+        let end = bytes[read..len]
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(len, |relative| read + relative);
+        let line = &bytes[read..end];
+        if line.ends_with(suffix) {
+            let text_end = end - suffix.len();
+            bytes.copy_within(read..text_end, written);
+            written += text_end - read;
+            bytes[written..written + 2].copy_from_slice(b", ");
+            written += 2;
+            count += 1;
+        } else {
+            bytes.copy_within(read..end, written);
+            written += end - read;
+        }
+        if end < len {
+            bytes[written] = b'\n';
+            written += 1;
+        }
+        read = end + 1;
+    }
+    bytes[written] = 0;
+    count
 }
 
 fn encode_text(input: &[c_ulong], output: &mut Vec<u8>) -> Option<()> {
@@ -232,8 +266,8 @@ pub(super) unsafe fn probe(
 
     let mut executable = false;
     if printed {
-        match unsafe { file_replace(ms, c" text$".as_ptr(), c", ".as_ptr()) } {
-            0 => match unsafe { file_replace(ms, c" text executable$".as_ptr(), c", ".as_ptr()) } {
+        match unsafe { replace_text_suffix(ms, b" text") } {
+            0 => match unsafe { replace_text_suffix(ms, b" text executable") } {
                 0 => {
                     if unsafe { file_printf(ms, c", ".as_ptr()) } == -1 {
                         return rule_result;

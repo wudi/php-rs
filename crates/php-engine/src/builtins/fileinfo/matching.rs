@@ -247,12 +247,6 @@ unsafe extern "C" {
         value: *mut *mut [u8; 128],
         search: *mut *mut Search,
     );
-    fn php_rs_magic_regex_check(
-        ms: *mut magic_set,
-        rule: *mut Rule,
-        start: *mut usize,
-        length: *mut usize,
-    ) -> c_int;
     fn php_rs_magic_check_error(ms: *mut magic_set, rule: *mut Rule, reason: c_int);
     fn php_rs_magic_check_debug(
         ms: *mut magic_set,
@@ -359,19 +353,25 @@ pub(super) unsafe fn check_rule(ms: *mut magic_set, rule: *mut Rule, flags: c_in
             (difference, 0)
         }
         17 => {
-            let (mut index, mut length) = (0, 0);
-            let status =
-                unsafe { php_rs_magic_regex_check(ms, rule, &raw mut index, &raw mut length) };
-            if status < 0 {
+            let search = unsafe { &mut *search };
+            let input = if search.len == 0 || search.start.is_null() {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(search.start, search.len) }
+            };
+            let Some(pattern) = operand.get(..pattern_len) else {
                 return -1;
+            };
+            match super::regex::find(pattern, input, mask_flags & 0x0c != 0) {
+                Ok(Some((index, length))) => {
+                    search.start = search.start.wrapping_add(index);
+                    search.offset = search.offset.wrapping_add(index);
+                    search.match_len = length;
+                    (0, 0)
+                }
+                Ok(None) => (1, 0),
+                Err(()) => return -1,
             }
-            if status == 0 {
-                let search = unsafe { &mut *search };
-                search.start = search.start.wrapping_add(index);
-                search.offset = search.offset.wrapping_add(index);
-                search.match_len = length;
-            }
-            (status as u64, 0)
         }
         46 => return c_int::from(native_u64(unsafe { &*value }) != 0),
         41 | 45 => return 1,
