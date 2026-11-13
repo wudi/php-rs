@@ -1163,7 +1163,7 @@ fn parse_into(
             document::parse_file(vm, &props, source, options)
         }
     } else {
-        document::parse(vm, &props, mode, source, options, d.modern.get(), as_html)
+        document::parse(vm, &props, mode, source, options, as_html)
     };
     document::emit_parse_errors(vm, &func, &errors);
     let Some(newdoc) = parsed else {
@@ -1344,6 +1344,12 @@ pub fn doc_create_element(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         throw_err(vm, &o, DomErr::InvalidCharacter);
         return Zval::Bool(false);
     }
+    let html = follows_spec(&o) && node_type(docp.cast()) == XML_HTML_DOCUMENT_NODE;
+    let name = if html {
+        name.to_ascii_lowercase()
+    } else {
+        name
+    };
     let n = cstr(&name);
     let v = cstr(&value);
     let node = unsafe {
@@ -1358,6 +1364,21 @@ pub fn doc_create_element(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             },
         )
     };
+    if html && !node.is_null() {
+        let ns = unsafe {
+            ffi::xmlNewNs(
+                node,
+                cstr(b"http://www.w3.org/1999/xhtml").as_ptr(),
+                std::ptr::null(),
+            )
+        };
+        if ns.is_null() {
+            unsafe { ffi::xmlFreeNode(node) };
+            throw_err(vm, &o, DomErr::InvalidState);
+            return Zval::Null;
+        }
+        unsafe { ffi::xmlSetNs(node, ns) };
+    }
     ret_obj(vm, &o, node)
 }
 
@@ -1379,6 +1400,10 @@ pub fn doc_create_element_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             return Zval::Bool(false);
         }
     };
+    if !follows_spec(&o) && !valid_name(&local) {
+        throw_err(vm, &o, DomErr::InvalidCharacter);
+        return Zval::Bool(false);
+    }
     let ln = cstr(&local);
     let node =
         unsafe { ffi::xmlNewDocNode(docp, std::ptr::null_mut(), ln.as_ptr(), std::ptr::null()) };
@@ -1578,24 +1603,6 @@ pub fn doc_get_element_by_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     };
     let id = arg_bytes(vm, a, 0);
     let c = cstr(&id);
-    // The libxml2 ID cache is only trustworthy until the tree is edited: from
-    // then on a removed element stays cached, so walk the tree instead
-    // (`dom_is_document_cache_modified_since_parsing`).
-    let modified = docref_of(&o).is_some_and(|d| {
-        let min = if d.modern.get() { 1 } else { 2 };
-        d.modification_nr.get() > min
-    });
-    if !modified {
-        let attr = unsafe { ffi::xmlGetID(docp, c.as_ptr()) };
-        if attr.is_null() {
-            return Zval::Null;
-        }
-        let owner = unsafe { ffi::php_dom_shim_attr_parent(attr) };
-        if owner.is_null() {
-            return Zval::Null;
-        }
-        return create_related_opt(vm, owner, &o);
-    }
     let base = docp as *const ffi::xmlNode;
     let mut node = unsafe { ffi::php_dom_shim_node_children(base) };
     while !node.is_null() {
@@ -1611,7 +1618,7 @@ pub fn doc_get_element_by_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 attr = unsafe { ffi::php_dom_shim_attr_next(attr) };
             }
         }
-        node = unsafe { ffi::php_dom_shim_next_in_tree_order(node, base) };
+        node = next_in_tree_order(node, base);
     }
     Zval::Null
 }
@@ -1841,13 +1848,13 @@ fn strip_xinclude_wrappers(doc: *mut ffi::xmlNode) {
                         attr = node_next(attr);
                     }
                 }
-                current = unsafe { ffi::php_dom_shim_next_in_tree_order(current, node) };
+                current = next_in_tree_order(current, node);
                 if current.is_null() {
                     break;
                 }
             }
         }
-        node = unsafe { ffi::php_dom_shim_next_in_tree_order(node, doc) };
+        node = next_in_tree_order(node, doc);
     }
 }
 
@@ -2452,6 +2459,7 @@ pub fn element_set_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             ffi::xmlSetProp(n, cstr(&name).as_ptr(), cval.as_ptr())
         }
     };
+    mark_html_id(&o, attr);
     if let Some(d) = docref_of(&o) {
         d.bump();
     }
@@ -2534,7 +2542,7 @@ pub fn element_set_attribute_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Some((o, n)) = this_element(vm) else {
         return Zval::Null;
     };
-    let uri = arg_opt_bytes(vm, a, 0);
+    let uri = arg_opt_bytes(vm, a, 0).filter(|uri| !follows_spec(&o) || !uri.is_empty());
     let qname = arg_bytes(vm, a, 1);
     let value = arg_bytes(vm, a, 2);
     let (prefix, local) = match document::check_qname(&qname, uri.as_deref()) {
@@ -2547,6 +2555,20 @@ pub fn element_set_attribute_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let lname = cstr(&local);
     let cval = cstr(&value);
     match &uri {
+        Some(uri) if follows_spec(&o) && node_type(doc_of(&o).cast()) == XML_HTML_DOCUMENT_NODE => {
+            let uri_text = String::from_utf8_lossy(uri);
+            let prefix_text = prefix.as_deref().map(String::from_utf8_lossy);
+            let ns = html5::document_namespace(doc_of(&o), &uri_text, prefix_text.as_deref());
+            let href = cstr(uri);
+            if ns.is_null() {
+                throw_err(vm, &o, DomErr::Namespace);
+                return Zval::Null;
+            }
+            unsafe {
+                preserve_attribute_children(ffi::xmlHasNsProp(n, lname.as_ptr(), href.as_ptr()));
+                ffi::xmlSetNsProp(n, ns, lname.as_ptr(), cval.as_ptr());
+            }
+        }
         Some(uri) => {
             let curi = cstr(uri);
             let cprefix = prefix.as_ref().map(|p| cstr(p));
@@ -2565,10 +2587,13 @@ pub fn element_set_attribute_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 return Zval::Null;
             }
         }
-        None => unsafe {
-            preserve_attribute_children(ffi::xmlHasNsProp(n, lname.as_ptr(), std::ptr::null()));
-            ffi::xmlSetProp(n, lname.as_ptr(), cval.as_ptr());
-        },
+        None => {
+            let attr = unsafe {
+                preserve_attribute_children(ffi::xmlHasNsProp(n, lname.as_ptr(), std::ptr::null()));
+                ffi::xmlSetNsProp(n, std::ptr::null_mut(), lname.as_ptr(), cval.as_ptr())
+            };
+            mark_html_id(&o, attr);
+        }
     }
     if let Some(d) = docref_of(&o) {
         d.bump();
@@ -2716,7 +2741,8 @@ pub fn element_set_attribute_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             adopt_docref(attr, &d);
         }
     }
-    unsafe { ffi::xmlAddChild(n, attr) };
+    let attached = unsafe { ffi::xmlAddChild(n, attr) };
+    mark_html_id(&o, attached.cast());
     if let Some(d) = docref_of(&o) {
         d.bump();
     }
@@ -2831,7 +2857,33 @@ pub fn element_toggle_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(want)
 }
 
-fn set_id_impl(vm: &mut Vm, attr_name: &[u8], ns: Option<&[u8]>) -> Zval {
+fn mark_html_id(owner: &ZObj, attr: ffi::xmlAttrPtr) {
+    if !attr.is_null()
+        && follows_spec(owner)
+        && node_type(doc_of(owner).cast()) == XML_HTML_DOCUMENT_NODE
+        && node_ns(attr.cast()).is_null()
+        && node_name_bytes(attr.cast()) == b"id"
+    {
+        unsafe { ffi::php_dom_shim_attr_set_atype(attr, 2) };
+    }
+}
+
+pub(super) fn mark_attribute_id(owner: &ZObj, attr: ffi::xmlAttrPtr, enabled: bool) {
+    let is_id = unsafe { ffi::php_dom_shim_attr_atype(attr) == 2 };
+    if enabled != is_id {
+        unsafe {
+            if !enabled {
+                ffi::xmlRemoveID(doc_of(owner), attr);
+            }
+            ffi::php_dom_shim_attr_set_atype(attr, if enabled { 2 } else { 0 });
+        }
+    }
+    if let Some(doc) = docref_of(owner) {
+        doc.bump();
+    }
+}
+
+fn set_id_impl(vm: &mut Vm, attr_name: &[u8], ns: Option<&[u8]>, enabled: bool) -> Zval {
     let Some((o, n)) = this_element(vm) else {
         return Zval::Null;
     };
@@ -2841,34 +2893,30 @@ fn set_id_impl(vm: &mut Vm, attr_name: &[u8], ns: Option<&[u8]>) -> Zval {
             let href = cstr(u);
             unsafe { ffi::xmlHasNsProp(n, cname.as_ptr(), href.as_ptr()) }
         }
-        None => unsafe { ffi::xmlHasProp(n, cname.as_ptr()) },
+        None => unsafe { ffi::xmlHasNsProp(n, cname.as_ptr(), std::ptr::null()) },
     };
-    if attr.is_null() {
+    if attr.is_null() || node_type(attr.cast()) == XML_ATTRIBUTE_DECL {
         throw_err(vm, &o, DomErr::NotFound);
         return Zval::Null;
     }
-    // mark it as an ID: `xmlAddID`
-    let mut free = 0;
-    let v = unsafe { ffi::php_dom_shim_attr_value(attr, &mut free) };
-    let value = xmlbytes(v as *const ffi::xmlChar).unwrap_or_default();
-    if free != 0 {
-        unsafe { ffi::php_dom_shim_xml_free(v as *mut _) };
-    }
-    let docp = doc_of(&o);
-    let cval = cstr(&value);
-    unsafe { ffi::xmlAddID(std::ptr::null_mut(), docp, cval.as_ptr(), attr) };
+    mark_attribute_id(&o, attr, enabled);
     Zval::Null
 }
 
 pub fn element_set_id_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let name = arg_bytes(vm, a, 0);
-    set_id_impl(vm, &name, None)
+    set_id_impl(vm, &name, None, crate::vm::ops::truthy(&arg(a, 1)))
 }
 
 pub fn element_set_id_attribute_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let uri = arg_opt_bytes(vm, a, 0);
     let name = arg_bytes(vm, a, 1);
-    set_id_impl(vm, &name, uri.as_deref())
+    set_id_impl(
+        vm,
+        &name,
+        uri.as_deref(),
+        crate::vm::ops::truthy(&arg(a, 2)),
+    )
 }
 
 pub fn element_set_id_attribute_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -2881,23 +2929,11 @@ pub fn element_set_id_attribute_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Some(attr) = node_of(&attr_obj) else {
         return Zval::Null;
     };
-    let mut free = 0;
-    let v = unsafe { ffi::php_dom_shim_attr_value(attr as *mut ffi::xmlAttr, &mut free) };
-    let value = xmlbytes(v as *const ffi::xmlChar).unwrap_or_default();
-    if free != 0 {
-        unsafe { ffi::php_dom_shim_xml_free(v as *mut _) };
+    if node_parent(attr) != n {
+        throw_err(vm, &o, DomErr::NotFound);
+        return Zval::Null;
     }
-    let docp = doc_of(&o);
-    let cval = cstr(&value);
-    unsafe {
-        ffi::xmlAddID(
-            std::ptr::null_mut(),
-            docp,
-            cval.as_ptr(),
-            attr as *mut ffi::xmlAttr,
-        )
-    };
-    let _ = n;
+    mark_attribute_id(&o, attr.cast(), crate::vm::ops::truthy(&arg(a, 1)));
     Zval::Null
 }
 
@@ -2907,6 +2943,79 @@ pub fn element_insert_adjacent_element(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 pub fn element_insert_adjacent_text(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     element_insert_adjacent(vm, a, true)
+}
+
+pub fn element_insert_adjacent_html(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let Some((owner, node)) = this_element(vm) else {
+        return Zval::Null;
+    };
+    let Zval::Obj(position) = arg(a, 0) else {
+        return Zval::Null;
+    };
+    let parent = node_parent(node);
+    let (target, before) = match crate::builtins::enums::case_name(&position).as_bytes() {
+        b"BeforeBegin" => (parent, node),
+        b"AfterEnd" => (parent, node_next(node)),
+        b"AfterBegin" => (node, node_children(node)),
+        b"BeforeEnd" => (node, std::ptr::null_mut()),
+        _ => return Zval::Null,
+    };
+    if target.is_null()
+        || matches!(
+            node_type(target),
+            XML_DOCUMENT_NODE | XML_HTML_DOCUMENT_NODE
+        )
+    {
+        throw_err(vm, &owner, DomErr::NoModificationAllowed);
+        return Zval::Null;
+    }
+    let bytes = arg_bytes(vm, a, 1);
+    let doc = doc_of(&owner);
+    if node_type(doc.cast()) == XML_HTML_DOCUMENT_NODE {
+        let context = if node_name_bytes(target) == b"html"
+            && node_ns_href(target).as_deref() == Some(b"http://www.w3.org/1999/xhtml")
+        {
+            std::ptr::null_mut()
+        } else {
+            target
+        };
+        let Some(fragment) = html5::parse_fragment(doc, context, &bytes) else {
+            throw_err(vm, &owner, DomErr::InvalidState);
+            return Zval::Null;
+        };
+        splice_node(&owner, target, fragment, before);
+        unsafe { ffi::xmlFreeNode(fragment) };
+    } else if !bytes.is_empty() {
+        let mut list = std::ptr::null_mut();
+        let result = i32::try_from(bytes.len()).map_or(-1, |len| unsafe {
+            ffi::xmlParseInNodeContext(
+                target,
+                bytes.as_ptr().cast(),
+                len,
+                ffi::XML_PARSE_NOERROR | ffi::XML_PARSE_NOWARNING,
+                &mut list,
+            )
+        });
+        if result != 0 {
+            unsafe { ffi::xmlFreeNodeList(list) };
+            throw_err_msg(
+                vm,
+                &owner,
+                DomErr::Syntax,
+                "XML fragment is not well-formed",
+            );
+            return Zval::Null;
+        }
+        while !list.is_null() {
+            let next = node_next(list);
+            splice_node(&owner, target, list, before);
+            list = next;
+        }
+    }
+    if let Some(doc) = docref_of(&owner) {
+        doc.bump();
+    }
+    Zval::Null
 }
 
 fn element_insert_adjacent(vm: &mut Vm, a: &mut [Zval], is_text: bool) -> Zval {
@@ -2981,15 +3090,10 @@ pub fn attr_construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 pub fn attr_is_id(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    let Some((o, n)) = this_node_unset_err(vm) else {
+    let Some((_, node)) = this_node_unset_err(vm) else {
         return Zval::Bool(false);
     };
-    let docp = doc_of(&o);
-    let parent = unsafe { ffi::php_dom_shim_attr_parent(n as *mut ffi::xmlAttr) };
-    if docp.is_null() || parent.is_null() {
-        return Zval::Bool(false);
-    }
-    Zval::Bool(unsafe { ffi::xmlIsID(docp, parent, n as *mut ffi::xmlAttr) } == 1)
+    Zval::Bool(unsafe { ffi::php_dom_shim_attr_atype(node.cast()) } == 2)
 }
 
 // ---- character data / text / comment ----------------------------------------------------------
@@ -3185,7 +3289,6 @@ pub fn fragment_append_xml(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         LoadMode::String,
         &wrapped,
         0,
-        false,
         false,
     );
     let func = vm.current_function_name();
@@ -3490,23 +3593,26 @@ pub fn html_document_create_from_file(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 fn create_modern_document(vm: &mut Vm, version: &[u8], encoding: &[u8], html: bool) -> Zval {
-    let v = cstr(version);
-    let docp = unsafe { ffi::xmlNewDoc(v.as_ptr()) };
-    if docp.is_null() {
-        return Zval::Null;
-    }
-    if !encoding.is_empty() {
-        let e = cstr(encoding);
-        unsafe {
-            ffi::php_dom_shim_doc_set_encoding(
-                docp,
-                ffi::php_dom_shim_xml_strdup(e.as_ptr() as *const _),
-            )
+    let docp = if html {
+        let Some(doc) = html5::new_document(encoding) else {
+            return Zval::Null;
         };
-    }
-    if html {
-        unsafe { ffi::php_dom_shim_doc_set_type(docp, XML_HTML_DOCUMENT_NODE) };
-    }
+        doc
+    } else {
+        let doc = unsafe { ffi::xmlNewDoc(cstr(version).as_ptr()) };
+        if doc.is_null() {
+            return Zval::Null;
+        }
+        if !encoding.is_empty() {
+            unsafe {
+                ffi::php_dom_shim_doc_set_encoding(
+                    doc,
+                    ffi::php_dom_shim_xml_strdup(cstr(encoding).as_ptr()),
+                );
+            }
+        }
+        doc
+    };
     let docref = DocRef::new(docp, true);
     let class = if html {
         b"Dom\\HTMLDocument".as_slice()
@@ -3553,7 +3659,7 @@ fn file_uri(path: &[u8]) -> Vec<u8> {
 
 fn modern_parse(vm: &mut Vm, a: &mut [Zval], mode: LoadMode, html: bool) -> Zval {
     let source = arg_bytes(vm, a, 0);
-    if source.is_empty() {
+    if source.is_empty() && (!html || mode == LoadMode::File) {
         vm.arg_value_error(1, "must not be empty");
         return Zval::Null;
     }
@@ -3576,15 +3682,11 @@ fn modern_parse(vm: &mut Vm, a: &mut [Zval], mode: LoadMode, html: bool) -> Zval
     } else {
         None
     };
-    let parse_html = |vm: &mut Vm, props: &DocProps, bytes: &[u8]| {
-        if options & html5::NO_IMPLIED != 0 {
-            document::parse(vm, props, LoadMode::String, bytes, options, true, true)
-        } else {
-            (
-                html5::parse(bytes, options, encoding),
-                document::ParseErrors::default(),
-            )
-        }
+    let parse_html = |bytes: &[u8]| {
+        (
+            html5::parse(bytes, options, encoding),
+            document::ParseErrors::default(),
+        )
     };
     let props = DocProps::default();
     let func = vm.current_function_name();
@@ -3596,7 +3698,7 @@ fn modern_parse(vm: &mut Vm, a: &mut [Zval], mode: LoadMode, html: bool) -> Zval
         // html_document.c:1053)
         match super::super::streams::open_for_read(vm, &source, "createFromFile") {
             Some(bytes) => {
-                let r = parse_html(vm, &props, &bytes);
+                let r = parse_html(&bytes);
                 // `mode == DOM_LOAD_FILE && lxml_doc->URL != NULL`: the
                 // document's URL becomes the file URI (document.c:199)
                 if let Some(docp) = r.0 {
@@ -3616,9 +3718,9 @@ fn modern_parse(vm: &mut Vm, a: &mut [Zval], mode: LoadMode, html: bool) -> Zval
     } else if mode == LoadMode::File {
         document::parse_file(vm, &props, &source, options)
     } else if html {
-        parse_html(vm, &props, &source)
+        parse_html(&source)
     } else {
-        document::parse(vm, &props, mode, &source, options, true, false)
+        document::parse(vm, &props, mode, &source, options, false)
     };
     document::emit_parse_errors(vm, &func, &errors);
     let Some(docp) = parsed else {
@@ -3939,20 +4041,37 @@ pub fn impl_create_html_document(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         Zval::Null => None,
         v => Some(zstr_bytes(vm, &v)),
     };
-    let mut html = b"<html><head>".to_vec();
-    if let Some(t) = &title {
-        html.extend_from_slice(b"<title>");
-        html.extend_from_slice(&crate::builtins::html::escape_html_compat(vm, t));
-        html.extend_from_slice(b"</title>");
+    if title.as_ref().is_some_and(|title| title.contains(&0)) {
+        vm.arg_value_error(1, "must not contain any null bytes");
+        return Zval::Null;
     }
-    html.extend_from_slice(b"</head><body></body></html>");
-    let props = DocProps::default();
-    let (parsed, errors) = document::parse(vm, &props, LoadMode::String, &html, 0, true, true);
-    document::emit_parse_errors(vm, "Dom\\Implementation::createHTMLDocument", &errors);
-    let Some(docp) = parsed else {
+    let source = if title.is_some() {
+        b"<!DOCTYPE html><html><head><title></title></head><body></body></html>".as_slice()
+    } else {
+        b"<!DOCTYPE html><html><head></head><body></body></html>".as_slice()
+    };
+    let Some(docp) = html5::parse(source, 0, Some(encoding_rs::UTF_8)) else {
         throw_dom_err(vm, DomErr::InvalidState, true);
         return Zval::Null;
     };
+    if let Some(title) = title.filter(|title| !title.is_empty()) {
+        let root = unsafe { ffi::xmlDocGetRootElement(docp) };
+        let head = nodelist::find_child_element(root, b"head");
+        let element = nodelist::find_child_element(head, b"title");
+        let text = i32::try_from(title.len())
+            .ok()
+            .map_or(std::ptr::null_mut(), |len| unsafe {
+                ffi::xmlNewDocTextLen(docp, title.as_ptr(), len)
+            });
+        if text.is_null() || unsafe { ffi::xmlAddChild(element, text) }.is_null() {
+            if !text.is_null() {
+                unsafe { ffi::xmlFreeNode(text) };
+            }
+            unsafe { ffi::xmlFreeDoc(docp) };
+            throw_dom_err(vm, DomErr::InvalidState, true);
+            return Zval::Null;
+        }
+    }
     let docref = DocRef::new(docp, true);
     let Some(ce) = vm.find_class(b"Dom\\HTMLDocument") else {
         return Zval::Null;

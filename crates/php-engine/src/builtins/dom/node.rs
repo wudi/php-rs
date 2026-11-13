@@ -1189,7 +1189,7 @@ pub fn descendants(base: *mut ffi::xmlNode) -> Vec<*mut ffi::xmlNode> {
         if node_type(cur) == XML_ELEMENT_NODE {
             out.push(cur);
         }
-        cur = unsafe { ffi::php_dom_shim_next_in_tree_order(cur, base) };
+        cur = next_in_tree_order(cur, base);
     }
     out
 }

@@ -9,6 +9,10 @@ use xmloxide::{Document, tree::NodeKind};
 
 use super::{XML_HTML_DOCUMENT_NODE, cstr, ffi};
 
+mod prescan;
+pub(super) mod serialize;
+pub(super) mod xml;
+
 pub const NO_IMPLIED: i64 = 1 << 13;
 pub const NO_DEFAULT_NS: i64 = 1 << 31;
 pub const VALID_OPTIONS: i64 =
@@ -24,7 +28,7 @@ pub fn parse(
     let (encoding, source) = match (encoding, Encoding::for_bom(source)) {
         (None, Some((detected, skip))) => (detected, &source[skip..]),
         (Some(encoding), _) => (encoding, source),
-        (None, None) => (UTF_8, source),
+        (None, None) => (prescan::encoding(source).unwrap_or(UTF_8), source),
     };
     let (source, _) = encoding.decode_without_bom_handling(source);
     let parse_options = xmloxide::html5::Html5ParseOptions {
@@ -33,20 +37,146 @@ pub fn parse(
     };
     let parsed = xmloxide::html5::parse_html5_with_options(&source, &parse_options).ok()?;
 
+    let doc = new_document(encoding.name().as_bytes())?;
+    if materialize(
+        doc,
+        doc.cast(),
+        &parsed,
+        parsed.root(),
+        options & NO_DEFAULT_NS == 0,
+    )
+    .is_none()
+    {
+        unsafe { ffi::xmlFreeDoc(doc) };
+        return None;
+    }
+    if options & NO_IMPLIED != 0 {
+        let explicit = explicit_wrappers(&source);
+        let root = unsafe { ffi::xmlDocGetRootElement(doc) };
+        if !root.is_null() {
+            if !explicit[1] {
+                hoist(root, b"head");
+            }
+            if !explicit[2] {
+                hoist(root, b"body");
+            }
+            if !explicit[0] {
+                hoist(doc.cast(), b"html");
+            }
+        }
+    }
+    Some(doc)
+}
+
+/// Allocate the backing tree with the metadata PHP gives modern HTML documents.
+pub(super) fn new_document(encoding: &[u8]) -> Option<ffi::xmlDocPtr> {
     let doc = unsafe { ffi::xmlNewDoc(cstr(b"1.0").as_ptr()) };
     if doc.is_null() {
         return None;
     }
-    let encoding = cstr(encoding.name().as_bytes());
-    unsafe {
-        ffi::php_dom_shim_doc_set_type(doc, XML_HTML_DOCUMENT_NODE);
-        ffi::php_dom_shim_doc_set_encoding(doc, ffi::php_dom_shim_xml_strdup(encoding.as_ptr()));
-    }
-    if materialize(doc, &parsed, options & NO_DEFAULT_NS == 0).is_none() {
+    let encoding = unsafe { ffi::php_dom_shim_xml_strdup(cstr(encoding).as_ptr()) };
+    if encoding.is_null() {
         unsafe { ffi::xmlFreeDoc(doc) };
         return None;
     }
+    unsafe {
+        ffi::php_dom_shim_doc_set_type(doc, XML_HTML_DOCUMENT_NODE);
+        ffi::php_dom_shim_doc_set_standalone(doc, 1);
+        ffi::php_dom_shim_doc_set_encoding(doc, encoding);
+    }
     Some(doc)
+}
+
+/// Observe only wrapper tags that can create nodes in the initial insertion
+/// modes. Later duplicate tags may merge attributes but do not create wrappers.
+fn explicit_wrappers(source: &str) -> [bool; 3] {
+    use xmloxide::html5::tokenizer::{State, Token, Tokenizer};
+
+    let mut tokenizer = Tokenizer::new(source);
+    let mut explicit = [false; 3];
+    let mut phase = 0;
+    while phase < 3 {
+        match tokenizer.next_token() {
+            Token::Eof => break,
+            Token::Comment(_) | Token::Doctype { .. } => {}
+            Token::Character(ch) if matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0c') => {}
+            Token::StartTag { name, .. } => match name.as_str() {
+                "html" if phase == 0 => {
+                    explicit[0] = true;
+                    phase = 1;
+                }
+                "html" => {}
+                "head" if phase <= 1 => {
+                    explicit[1] = true;
+                    phase = 2;
+                }
+                "body" => {
+                    explicit[2] = true;
+                    break;
+                }
+                "base" | "basefont" | "bgsound" | "link" | "meta" | "noscript" => phase = 2,
+                "title" | "style" | "script" | "noframes" => {
+                    phase = 2;
+                    tokenizer.set_last_start_tag(&name);
+                    tokenizer.set_state(match name.as_str() {
+                        "title" => State::RcData,
+                        "script" => State::ScriptData,
+                        _ => State::RawText,
+                    });
+                    while !matches!(tokenizer.next_token(), Token::EndTag { .. } | Token::Eof) {}
+                }
+                _ => break,
+            },
+            Token::EndTag { name } if name == "head" => phase = 2,
+            Token::EndTag { name } if !matches!(name.as_str(), "body" | "html" | "br") => {}
+            _ => break,
+        }
+    }
+    explicit
+}
+
+fn hoist(parent: ffi::xmlNodePtr, name: &[u8]) {
+    let mut wrapper = super::node_children(parent);
+    while !wrapper.is_null() {
+        if super::node_type(wrapper) == super::XML_ELEMENT_NODE
+            && super::node_name_bytes(wrapper) == name
+        {
+            unsafe {
+                ffi::xmlUnlinkNode(wrapper);
+                while !super::node_children(wrapper).is_null() {
+                    let child = super::node_children(wrapper);
+                    ffi::xmlUnlinkNode(child);
+                    if ffi::xmlAddChild(parent, child).is_null() {
+                        ffi::xmlFreeNode(child);
+                    }
+                }
+                ffi::xmlFreeNode(wrapper);
+            }
+            break;
+        }
+        wrapper = super::node_next(wrapper);
+    }
+}
+
+pub(super) fn document_namespace(
+    doc: ffi::xmlDocPtr,
+    uri: &str,
+    prefix: Option<&str>,
+) -> ffi::xmlNsPtr {
+    let xml = unsafe { ffi::xmlSearchNs(doc, doc.cast(), cstr(b"xml").as_ptr()) };
+    if xml.is_null() {
+        return xml;
+    }
+    let mut ns = unsafe { ffi::php_dom_shim_ns_next(xml) };
+    while !ns.is_null() {
+        if super::ns_prefix(ns).as_deref() == prefix.map(str::as_bytes)
+            && super::ns_href(ns).as_deref() == Some(uri.as_bytes())
+        {
+            return ns;
+        }
+        ns = unsafe { ffi::php_dom_shim_ns_next(ns) };
+    }
+    namespace(xml, &mut HashMap::new(), uri, prefix)
 }
 
 fn namespace<'a>(
@@ -74,13 +204,55 @@ fn namespace<'a>(
     })
 }
 
-fn materialize(doc: ffi::xmlDocPtr, parsed: &Document, default_namespace: bool) -> Option<()> {
+pub(super) fn parse_fragment(
+    doc: ffi::xmlDocPtr,
+    context: ffi::xmlNodePtr,
+    bytes: &[u8],
+) -> Option<ffi::xmlNodePtr> {
+    let uri = super::node_ns_href(context);
+    let name = if context.is_null() {
+        Vec::new()
+    } else {
+        super::node_name_bytes(context)
+    };
+    let name = String::from_utf8_lossy(&name);
+    let context = match uri.as_deref() {
+        Some(b"http://www.w3.org/2000/svg") => format!("svg {name}"),
+        Some(b"http://www.w3.org/1998/Math/MathML") => format!("math {name}"),
+        Some(b"http://www.w3.org/1999/xhtml") => name.into_owned(),
+        _ => "body".to_owned(),
+    };
+    let source = String::from_utf8_lossy(bytes);
+    let options = xmloxide::html5::Html5ParseOptions {
+        scripting: false,
+        fragment_context: Some(context),
+    };
+    let parsed = xmloxide::html5::parse_html5_with_options(&source, &options).ok()?;
+    let root = parsed.children(parsed.root()).next()?;
+    let fragment = unsafe { ffi::xmlNewDocFragment(doc) };
+    if fragment.is_null() {
+        return None;
+    }
+    if materialize(doc, fragment, &parsed, root, true).is_none() {
+        unsafe { ffi::xmlFreeNode(fragment) };
+        return None;
+    }
+    Some(fragment)
+}
+
+fn materialize(
+    doc: ffi::xmlDocPtr,
+    target: ffi::xmlNodePtr,
+    parsed: &Document,
+    root: xmloxide::tree::NodeId,
+    default_namespace: bool,
+) -> Option<()> {
     let xml_namespace = unsafe { ffi::xmlSearchNs(doc, doc.cast(), cstr(b"xml").as_ptr()) };
     if xml_namespace.is_null() {
         return None;
     }
     let mut namespaces = HashMap::new();
-    let mut stack = vec![(doc.cast(), parsed.children(parsed.root()))];
+    let mut stack = vec![(target, parsed.children(root))];
     while let Some((parent, children)) = stack.last_mut() {
         let Some(id) = children.next() else {
             stack.pop();

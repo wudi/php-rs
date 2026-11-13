@@ -137,26 +137,6 @@ void php_dom_shim_node_set_content(xmlNodePtr n, xmlChar *content) { if (n) n->c
 void *php_dom_shim_node_private(const xmlNode *n) { return n ? n->_private : NULL; }
 void php_dom_shim_node_set_private(xmlNodePtr n, void *p) { if (n) n->_private = p; }
 
-/* `php_dom_next_in_tree_order`: the next node in document order, staying
- * inside `base`'s subtree. */
-xmlNodePtr php_dom_shim_next_in_tree_order(xmlNodePtr current, const xmlNode *base)
-{
-	if (current == NULL) {
-		return NULL;
-	}
-	/* Entity references point at shared DTD declarations, outside this subtree. */
-	if (current->type == XML_ELEMENT_NODE && current->children != NULL) {
-		return current->children;
-	}
-	while (current != NULL && current != base) {
-		if (current->next != NULL) {
-			return current->next;
-		}
-		current = current->parent;
-	}
-	return NULL;
-}
-
 /* ---- document --------------------------------------------------------------------------- */
 
 const xmlChar *php_dom_shim_doc_version(const xmlDoc *d) { return d ? d->version : NULL; }
@@ -251,6 +231,7 @@ xmlNodePtr php_dom_shim_attr_children(const xmlAttr *a) { return a ? a->children
 xmlNsPtr php_dom_shim_attr_ns(const xmlAttr *a) { return a ? a->ns : NULL; }
 xmlNodePtr php_dom_shim_attr_parent(const xmlAttr *a) { return a ? a->parent : NULL; }
 int php_dom_shim_attr_atype(const xmlAttr *a) { return a ? (int) a->atype : 0; }
+void php_dom_shim_attr_set_atype(xmlAttrPtr a, int value) { a->atype = (xmlAttributeType) value; }
 
 /* `dom_compare_value` (ext/dom/attr.c): the attribute's value equals `value`. */
 xmlChar *php_dom_shim_attr_value(const xmlAttr *attr, int *should_free);

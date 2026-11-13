@@ -297,7 +297,6 @@ unsafe extern "C" {
     icu!(ucal_getDSTSavings(zoneID: *const UChar, ec: *mut UErrorCode) -> i32);
     icu!(ucal_getTZDataVersion(status: *mut UErrorCode) -> *const c_char);
     icu!(ucal_getCanonicalTimeZoneID(id: *const UChar, len: i32, result: *mut UChar, resultCapacity: i32, isSystemID: *mut UBool, status: *mut UErrorCode) -> i32);
-    icu!(ucal_getWindowsTimeZoneID(id: *const UChar, len: i32, winid: *mut UChar, winidCapacity: i32, status: *mut UErrorCode) -> i32);
     icu!(ucal_getTimeZoneDisplayName(cal: *const UCalendar, type_: i32, locale: *const c_char, result: *mut UChar, resultLength: i32, status: *mut UErrorCode) -> i32);
     icu_v!(ucal_getTimeZoneOffsetFromLocal(cal: *const UCalendar, nonExistingTimeOpt: i32, duplicatedTimeOpt: i32, rawOffset: *mut i32, dstOffset: *mut i32, status: *mut UErrorCode));
     icu!(ucal_openTimeZoneIDEnumeration(zoneType: i32, region: *const c_char, rawOffset: *const i32, ec: *mut UErrorCode) -> *mut UEnumeration);

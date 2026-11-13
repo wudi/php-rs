@@ -573,7 +573,9 @@ resource access still use ICU4C.
 
 Windows-to-IANA time zone lookup uses Rust and the ICU 79.1 mapping
 table. All 1,218 lookup cases matched the pinned PHP reference. The reverse
-lookup still uses ICU4C. Date parsing now writes back the UTF-8 offset on
+lookup uses a generated Rust table for system IDs and aliases. Embedded
+NULs can still use ICU4C to consult its canonical ID cache. Date parsing
+now writes back the UTF-8 offset on
 failure. The bounded serial intl suite has 452 passes, 5 failures, 50 skips
 and 1 expected failure.
 
@@ -585,6 +587,40 @@ Inventory message formatting, transliteration rules, resource bundles,
 spoof checks and converter callbacks individually, and implement missing
 operations in Rust. Verify the complete serial `ext/intl` suite and remove
 the ICU4C links and C++ shim after their last consumers migrate.
+
+DOM, XMLWriter and XSL callback registration share Rust XML name
+validation generated from the pinned libxml 2.9.13 reference. The DOM
+probe matched 253,808 checks. A further 4,530 malformed and mixed byte
+inputs matched through both legacy element factory paths. The three libxml
+name validator imports are gone. Invalid XML scalar diagnostics now
+come from Rust and appear in the shared PHP error APIs.
+
+The xmloxide HTML parser path now prescans the first 1024 bytes for
+meta encoding declarations after checking the override and BOM. It matched
+228 reference charset probes. The HTML encoding suite still has 16
+failures, including serialization differences after decoding succeeds.
+
+Modern HTML saveHTML/saveHTMLFile now serialize the existing DOM tree in
+Rust, including HTML escaping and output encoding. Bounded DOM results
+improved from 506 passes / 385 failures to 542 passes / 349 failures,
+with 19 skips and no newly failing tests. The serializer still reads
+libxml-backed nodes. Modern HTML innerHTML and outerHTML getters now
+share the Rust serializer and return UTF-8 independent of document charset.
+The bounded modern HTML suite has 54 passes, 58 failures and one skip.
+Modern HTML property setters now parse fragments with xmloxide, then
+splice them into the libxml-backed tree. XML fragment parsing and
+serialization have separate paths.
+
+Modern HTML document factories also use xmloxide for LIBXML_HTML_NOIMPLIED.
+The Rust tokenizer tracks explicit wrappers and hoists children of implied
+ones. The bounded modern HTML suite improved to 59 passes, 53 failures and
+one skip. Wrapper detection approximates the initial tree builder modes;
+the XML serializer still differs on the NOIMPLIED namespace fixture.
+
+Dom\Implementation::createHTMLDocument uses the xmloxide document path
+and inserts the supplied title as text. The legacy DOM parser no longer
+has a modern HTML mode. The bounded DOM suite has 550 passes, 341 failures
+and 19 skips.
 
 ### `dom` — what is left (2026-10-31)
 

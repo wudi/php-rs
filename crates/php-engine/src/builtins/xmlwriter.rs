@@ -170,7 +170,7 @@ fn writer_ref(vm: &mut Vm, o: &ZObj) -> Option<WriterRef> {
 
 /// `XMLW_NAME_CHK`.
 fn name_chk(vm: &mut Vm, argno: usize, subject: &str, name: &[u8]) -> bool {
-    if unsafe { ffi::xmlValidateName(cbuf(name).as_ptr() as *const ffi::xmlChar, 0) } == 0 {
+    if super::xml_names::name(name) {
         return true;
     }
     vm.arg_value_error(

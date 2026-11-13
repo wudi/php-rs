@@ -107,6 +107,8 @@ pub mod userstream;
 pub mod uuencode;
 pub mod var;
 pub mod xml;
+mod xml_name_ranges;
+mod xml_names;
 pub mod xmlreader;
 pub mod xmlrw;
 pub mod xmlwriter;

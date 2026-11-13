@@ -591,6 +591,7 @@ pub static DOM_ELEMENT_MODERN: BuiltinClass = BuiltinClass {
             methods::element_insert_adjacent_element,
         ),
         ("insertadjacenttext", methods::element_insert_adjacent_text),
+        ("insertadjacenthtml", methods::element_insert_adjacent_html),
     ],
     create: Some(create),
     no_new: false,

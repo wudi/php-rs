@@ -465,6 +465,25 @@ pub fn node_next(n: *const ffi::xmlNode) -> *mut ffi::xmlNode {
     unsafe { ffi::php_dom_shim_node_next(n) }
 }
 
+/// Advance in document order without leaving the subtree or following entity
+/// references into the shared DTD.
+fn next_in_tree_order(mut current: ffi::xmlNodePtr, base: *const ffi::xmlNode) -> ffi::xmlNodePtr {
+    if node_type(current) == XML_ELEMENT_NODE {
+        let child = node_children(current);
+        if !child.is_null() {
+            return child;
+        }
+    }
+    while !current.is_null() && current.cast_const() != base {
+        let sibling = node_next(current);
+        if !sibling.is_null() {
+            return sibling;
+        }
+        current = node_parent(current);
+    }
+    std::ptr::null_mut()
+}
+
 pub fn node_prev(n: *const ffi::xmlNode) -> *mut ffi::xmlNode {
     unsafe { ffi::php_dom_shim_node_prev(n) }
 }
@@ -686,6 +705,9 @@ pub fn save_html_value(vm: &mut Vm, o: &ZObj, node: Option<*mut ffi::xmlNode>) -
     if docp.is_null() {
         return Zval::Bool(false);
     }
+    if doc.modern.get() {
+        return Zval::from(html5::serialize::save(docp, node.unwrap_or(docp.cast())));
+    }
     let props = doc.props.borrow().clone();
     let _ = vm;
     match serialize::save_html(docp, &props, node) {
@@ -834,6 +856,11 @@ pub fn write_dom_property(vm: &mut Vm, o: &ZObj, h: node::Handler, v: &Zval) {
             }
         }
         InnerHtml => {
+            let doc = doc_of(o);
+            if node_type(doc.cast()) == XML_HTML_DOCUMENT_NODE {
+                replace_html_fragment(vm, o, doc, nodep, v, false);
+                return;
+            }
             // `dom_element_inner_html_write`: replace the children with the
             // parsed fragment (a simple reparse of the wrapper element)
             let bytes = zstr_bytes(vm, v);
@@ -846,7 +873,6 @@ pub fn write_dom_property(vm: &mut Vm, o: &ZObj, h: node::Handler, v: &Zval) {
                 document::LoadMode::String,
                 &wrapped,
                 0,
-                false,
                 false,
             );
             document::emit_parse_errors(vm, "", &errors);
@@ -871,6 +897,11 @@ pub fn write_dom_property(vm: &mut Vm, o: &ZObj, h: node::Handler, v: &Zval) {
             }
         }
         OuterHtml => {
+            let doc = doc_of(o);
+            if node_type(doc.cast()) == XML_HTML_DOCUMENT_NODE {
+                replace_html_fragment(vm, o, doc, nodep, v, true);
+                return;
+            }
             // `dom_element_outer_html_write`: parse and replace the element
             let bytes = zstr_bytes(vm, v);
             let mut wrapped = b"<php-rs-outer>".to_vec();
@@ -882,7 +913,6 @@ pub fn write_dom_property(vm: &mut Vm, o: &ZObj, h: node::Handler, v: &Zval) {
                 document::LoadMode::String,
                 &wrapped,
                 0,
-                false,
                 false,
             );
             document::emit_parse_errors(vm, "", &errors);
@@ -946,19 +976,66 @@ pub fn write_dom_property(vm: &mut Vm, o: &ZObj, h: node::Handler, v: &Zval) {
             };
             let an = cstr(&attr);
             let av = cstr(&bytes);
-            unsafe {
+            let attribute = unsafe {
                 preserve_attribute_children(ffi::xmlHasNsProp(
                     nodep,
                     an.as_ptr(),
                     std::ptr::null(),
                 ));
-                ffi::xmlSetNsProp(nodep, std::ptr::null_mut(), an.as_ptr(), av.as_ptr());
-            }
-            if let Some(doc) = docref_of(o) {
+                ffi::xmlSetNsProp(nodep, std::ptr::null_mut(), an.as_ptr(), av.as_ptr())
+            };
+            if matches!(h, Id) && !attribute.is_null() {
+                methods::mark_attribute_id(o, attribute, true);
+            } else if let Some(doc) = docref_of(o) {
                 doc.bump();
             }
         }
         _ => {}
+    }
+}
+
+fn replace_html_fragment(
+    vm: &mut Vm,
+    owner: &ZObj,
+    doc: ffi::xmlDocPtr,
+    node: ffi::xmlNodePtr,
+    value: &Zval,
+    outer: bool,
+) {
+    let parent = if outer { node_parent(node) } else { node };
+    if parent.is_null() {
+        return;
+    }
+    if outer
+        && matches!(
+            node_type(parent),
+            XML_DOCUMENT_NODE | XML_HTML_DOCUMENT_NODE
+        )
+    {
+        node::throw_err(vm, owner, node::DomErr::InvalidModification);
+        return;
+    }
+    let bytes = zstr_bytes(vm, value);
+    let Some(fragment) = html5::parse_fragment(doc, parent, &bytes) else {
+        node::throw_err(vm, owner, node::DomErr::InvalidState);
+        return;
+    };
+    let before = if outer {
+        node_next(node)
+    } else {
+        std::ptr::null_mut()
+    };
+    if outer {
+        unsafe { ffi::xmlUnlinkNode(node) };
+    } else {
+        clear_node_children(node);
+    }
+    unsafe {
+        ffi::php_dom_shim_pre_insert(parent, fragment, before, 1);
+        ffi::xmlFreeNode(fragment);
+    }
+    if let Some(doc) = docref_of(owner) {
+        doc.bump();
     }
 }
 

@@ -818,6 +818,9 @@ pub fn inner_html(vm: &mut Vm, owner: &ZObj, elem: *mut ffi::xmlNode) -> Zval {
     if docp.is_null() {
         return Zval::Str(crate::zval::ZStr::empty());
     }
+    if node_type(docp.cast()) == XML_HTML_DOCUMENT_NODE {
+        return Zval::from(super::html5::serialize::fragment(elem, true));
+    }
     let mut out = Vec::new();
     let mut c = node_children(elem);
     while !c.is_null() {
@@ -840,6 +843,9 @@ pub fn outer_html(vm: &mut Vm, owner: &ZObj, elem: *mut ffi::xmlNode) -> Zval {
     let docp = doc_of(owner);
     if docp.is_null() {
         return Zval::Str(crate::zval::ZStr::empty());
+    }
+    if node_type(docp.cast()) == XML_HTML_DOCUMENT_NODE {
+        return Zval::from(super::html5::serialize::fragment(elem, false));
     }
     if !super::serialize::check_xml_stack(vm, elem) {
         return Zval::Null;

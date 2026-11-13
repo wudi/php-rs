@@ -263,6 +263,21 @@ python3 scripts/gen_intl_windows_zones.py /path/to/windowsZones.txt \
   > crates/php-engine/src/builtins/intl/windows_zones.txt
 ```
 
+Generate the reverse IANA-to-Windows map, including ICU aliases, from
+the pinned PHP build.
+
+```sh
+python3 scripts/gen_intl_iana_windows_zones.py target/php-reference-8.5.14-dev/sapi/cli/php \
+  > crates/php-engine/src/builtins/intl/iana_windows_zones.txt
+```
+
+Generate the legacy XML name character ranges from the pinned PHP build.
+
+```sh
+python3 scripts/gen_xml_name_ranges.py target/php-reference-8.5.14-dev/sapi/cli/php \
+  > crates/php-engine/src/builtins/xml_name_ranges.rs
+```
+
 ## Generated tables (`stub_consts.rs`)
 
 `crates/php-engine/src/builtins/stub_consts.rs` is generated. **Do not hand-edit it**; edit

@@ -747,40 +747,67 @@ fn get_error_message(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     })
 }
 
+const IANA_WINDOWS_ZONES: &str = include_str!("iana_windows_zones.txt");
+
+// ICU caches canonical IDs process-wide. Its cache treats an embedded NUL
+// as the end of the key even though an uncached lookup receives the full ID.
+static WINDOWS_CANONICAL_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<&'static str>>,
+> = std::sync::LazyLock::new(Default::default);
+
 fn get_windows_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    error_reset(vm);
+    set_error_code(vm, U_ZERO_ERROR);
     let id = vm.zval_to_bytes_silent(&arg(a, 0));
-    let Some(u) = id_arg(vm, &id) else {
+    let Some(units) = id_arg(vm, &id) else {
         return Zval::Bool(false);
     };
-    let mut status: i32 = U_ZERO_ERROR;
-    let mut buf = vec![0u16; 128];
-    let n = unsafe {
-        icu::ucal_getWindowsTimeZoneID(
-            u.as_ptr(),
-            u.len() as i32,
-            buf.as_mut_ptr(),
-            buf.len() as i32,
-            &mut status,
-        )
-    };
-    if !super::check_status(vm, status, "Unable to get timezone from windows ID") {
-        return Zval::Bool(false);
+
+    let prefix = icu::cstr_bytes(&id);
+    for row in IANA_WINDOWS_ZONES.lines().skip(2) {
+        let Some((zone, windows)) = row.split_once('\t') else {
+            continue;
+        };
+        if zone.as_bytes() != prefix {
+            continue;
+        }
+        let mut cache = WINDOWS_CANONICAL_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if prefix == id {
+            cache.insert(zone);
+            return Zval::from(windows);
+        }
+        if units.len() <= 128 && cache.contains(zone) {
+            return Zval::from(windows);
+        }
+        drop(cache);
+        // Other intl methods can also populate ICU's canonical ID cache.
+        let mut status = U_ZERO_ERROR;
+        let mut system = 0;
+        let mut buffer = [0; 129];
+        unsafe {
+            icu::ucal_getCanonicalTimeZoneID(
+                units.as_ptr(),
+                units.len() as i32,
+                buffer.as_mut_ptr(),
+                buffer.len() as i32,
+                &mut system,
+                &mut status,
+            )
+        };
+        if !icu::u_failure(status) && system != 0 {
+            return Zval::from(windows);
+        }
+        break;
     }
-    if n <= 0 {
-        super::error_set(vm, U_ILLEGAL_ARGUMENT_ERROR, "unknown system timezone");
-        return Zval::Bool(false);
-    }
-    match utf8_of(&buf[..n.max(0) as usize]) {
-        Some(v) => Zval::Str(ZStr::new(v)),
-        None => Zval::Bool(false),
-    }
+    super::error_set(vm, U_ILLEGAL_ARGUMENT_ERROR, "unknown system timezone");
+    Zval::Bool(false)
 }
 
 const WINDOWS_ZONES: &str = include_str!("windows_zones.txt");
 
 fn get_id_for_windows_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    error_reset(vm);
+    set_error_code(vm, U_ZERO_ERROR);
     let id = vm.zval_to_bytes_silent(&arg(a, 0));
     if id_arg(vm, &id).is_none() {
         return Zval::Bool(false);

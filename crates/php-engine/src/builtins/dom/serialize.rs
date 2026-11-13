@@ -15,8 +15,8 @@ use super::CStr8;
 use super::*;
 use crate::zval::Zval;
 
-pub const LIBXML_NOEMPTYTAG: i64 = 1 << 1;
-pub const LIBXML_NOXMLDECL: i64 = 1 << 0;
+pub const LIBXML_NOEMPTYTAG: i64 = 1 << 2;
+pub const LIBXML_NOXMLDECL: i64 = 1 << 1;
 
 /// Check the modern serializer's stack budget before passing the tree to
 /// libxml, whose dumper has no PHP stack-limit callback.
@@ -118,6 +118,9 @@ pub fn save_xml(
 ) -> Option<Vec<u8>> {
     if modern && !check_xml_stack(vm, node.unwrap_or(doc.cast())) {
         return None;
+    }
+    if modern && let Some(output) = html5::xml::save(doc, node, options, props.formatoutput) {
+        return Some(output);
     }
     let encoding = unsafe { xmlbytes(ffi::php_dom_shim_doc_encoding(doc)) };
     let no_empty = options & LIBXML_NOEMPTYTAG != 0;

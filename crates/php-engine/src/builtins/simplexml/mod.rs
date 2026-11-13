@@ -310,7 +310,6 @@ pub fn load_and_wrap(
             src,
             options,
             false,
-            false,
             true,
         );
         (d, e)

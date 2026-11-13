@@ -280,6 +280,13 @@ unsafe extern "C" {
     ) -> c_int;
     pub fn xmlFreeNode(cur: xmlNodePtr);
     pub fn xmlFreeProp(cur: xmlAttrPtr);
+    pub fn xmlParseInNodeContext(
+        node: xmlNodePtr,
+        data: *const c_char,
+        len: c_int,
+        options: c_int,
+        list: *mut xmlNodePtr,
+    ) -> c_int;
     pub fn xmlFreeNodeList(cur: xmlNodePtr);
     pub fn xmlReplaceNode(old: xmlNodePtr, cur: xmlNodePtr) -> xmlNodePtr;
     pub fn xmlDocSetRootElement(doc: xmlDocPtr, root: xmlNodePtr) -> xmlNodePtr;
@@ -346,21 +353,11 @@ unsafe extern "C" {
         buf: *mut c_void,
     ) -> c_int;
     pub fn xmlXPathOrderDocElems(doc: xmlDocPtr) -> c_long;
-    pub fn xmlValidateNCName(value: *const xmlChar, space: c_int) -> c_int;
-    pub fn xmlValidateName(value: *const xmlChar, space: c_int) -> c_int;
-    pub fn xmlValidateQName(value: *const xmlChar, space: c_int) -> c_int;
     pub fn xmlValidateNMToken(value: *const xmlChar, space: c_int) -> c_int;
     pub fn xmlNewDocProp(doc: xmlDocPtr, name: *const xmlChar, value: *const xmlChar)
     -> xmlAttrPtr;
-    pub fn xmlIsID(doc: xmlDocPtr, elem: xmlNodePtr, attr: xmlAttrPtr) -> c_int;
-    pub fn xmlGetID(doc: xmlDocPtr, id: *const xmlChar) -> xmlAttrPtr;
     pub fn xmlNodeGetBase(doc: xmlDocPtr, cur: xmlNodePtr) -> *mut xmlChar;
-    pub fn xmlAddID(
-        vctxt: *mut c_void,
-        doc: xmlDocPtr,
-        value: *const xmlChar,
-        attr: xmlAttrPtr,
-    ) -> xmlAttrPtr;
+    pub fn xmlRemoveID(doc: xmlDocPtr, attr: xmlAttrPtr) -> c_int;
     pub fn xmlCreateIntSubset(
         doc: xmlDocPtr,
         name: *const xmlChar,
@@ -385,7 +382,6 @@ unsafe extern "C" {
     pub fn xmlParseDocument(ctxt: xmlParserCtxtPtr);
     pub fn xmlFreeParserCtxt(ctxt: xmlParserCtxtPtr);
     pub fn xmlCtxtUseOptions(ctxt: xmlParserCtxtPtr, options: c_int) -> c_int;
-    pub fn xmlSwitchToEncoding(ctxt: xmlParserCtxtPtr, handler: *mut c_void) -> c_int;
     pub fn xmlFindCharEncodingHandler(name: *const c_char) -> *mut c_void;
     pub fn xmlCharEncCloseFunc(handler: *mut c_void) -> c_int;
     pub fn xmlCanonicPath(path: *const xmlChar) -> *mut xmlChar;
@@ -688,8 +684,6 @@ unsafe extern "C" {
     pub fn php_dom_shim_node_set_content(n: xmlNodePtr, content: *mut xmlChar);
     pub fn php_dom_shim_node_private(n: *const xmlNode) -> *mut c_void;
     pub fn php_dom_shim_node_set_private(n: xmlNodePtr, p: *mut c_void);
-    pub fn php_dom_shim_next_in_tree_order(current: xmlNodePtr, base: *const xmlNode)
-    -> xmlNodePtr;
 
     pub fn php_dom_shim_doc_version(d: *const xmlDoc) -> *const xmlChar;
     pub fn php_dom_shim_doc_set_version(d: xmlDocPtr, v: *mut xmlChar);
@@ -724,6 +718,7 @@ unsafe extern "C" {
     pub fn php_dom_shim_attr_parent(a: *const xmlAttr) -> xmlNodePtr;
     pub fn php_dom_shim_attr_value_eq(a: *const xmlAttr, value: *const xmlChar) -> c_int;
     pub fn php_dom_shim_attr_atype(a: *const xmlAttr) -> c_int;
+    pub fn php_dom_shim_attr_set_atype(a: xmlAttrPtr, value: c_int);
     pub fn php_dom_shim_xml_free(p: *mut c_void);
     pub fn php_dom_shim_xml_strdup(s: *const xmlChar) -> *mut xmlChar;
     pub fn php_dom_shim_attr_value(a: *const xmlAttr, should_free: *mut c_int) -> *mut xmlChar;

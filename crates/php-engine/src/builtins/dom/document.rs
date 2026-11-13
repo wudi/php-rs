@@ -119,10 +119,9 @@ pub fn parse(
     mode: LoadMode,
     source: &[u8],
     options: i64,
-    modern: bool,
     as_html: bool,
 ) -> (Option<*mut ffi::xmlDoc>, ParseErrors) {
-    parse_ex(vm, props, mode, source, options, modern, as_html, false)
+    parse_ex(vm, props, mode, source, options, as_html, false)
 }
 
 /// `parse` with the error-callback shape selected. `bare` mirrors a NULL
@@ -134,11 +133,9 @@ pub fn parse_ex(
     mode: LoadMode,
     source: &[u8],
     options: i64,
-    modern: bool,
     as_html: bool,
     bare: bool,
 ) -> (Option<*mut ffi::xmlDoc>, ParseErrors) {
-    let _ = modern;
     let mut errors = ParseErrors::default();
     let validate = props.validateonparse;
     let resolve_externals = props.resolveexternals;
@@ -177,14 +174,6 @@ pub fn parse_ex(
         };
         if ctxt.is_null() {
             return (None, errors);
-        }
-        if modern {
-            // Dom\HTMLDocument (lexbor) decodes UTF-8 by default; the legacy
-            // libxml2 HTML parser would guess Latin-1
-            unsafe {
-                let h = ffi::xmlFindCharEncodingHandler(c"UTF-8".as_ptr());
-                ffi::xmlSwitchToEncoding(ctxt, h);
-            }
         }
         unsafe {
             ffi::php_dom_shim_push_errors_ex(
@@ -497,11 +486,7 @@ pub fn ret_obj(vm: &mut Vm, o: &ZObj, node: *mut ffi::xmlNode) -> Zval {
 /// colons — that is what `createElement`/`setAttribute` check, so `foo:bar` is
 /// accepted and resolved later through the namespace logic.
 pub fn valid_name(name: &[u8]) -> bool {
-    if name.is_empty() {
-        return false;
-    }
-    let c = cstr(name);
-    unsafe { ffi::xmlValidateName(c.as_ptr(), 0) == 0 }
+    crate::builtins::xml_names::name(name)
 }
 
 /// `dom_check_qname` (php_dom.c): split the qualified name and reject the two
@@ -512,7 +497,8 @@ pub fn check_qname(qname: &[u8], uri: Option<&[u8]>) -> Result<(Option<Vec<u8>>,
     if qname.is_empty() {
         return Err(DomErr::Namespace);
     }
-    let colon = qname.iter().position(|&b| b == b':');
+    let qname = crate::zval::prefix_nul(qname);
+    let colon = qname.iter().position(|&b| b == b':').filter(|&i| i != 0);
     let (prefix, local) = match colon {
         Some(i) => (Some(qname[..i].to_vec()), qname[i + 1..].to_vec()),
         None => (None, qname.to_vec()),
@@ -521,8 +507,7 @@ pub fn check_qname(qname: &[u8], uri: Option<&[u8]>) -> Result<(Option<Vec<u8>>,
     if colon.is_none() && prefix.is_none() && uri_len == 0 {
         return Ok((prefix, local));
     }
-    let q = cstr(qname);
-    if unsafe { ffi::xmlValidateQName(q.as_ptr(), 0) } != 0 {
+    if !crate::builtins::xml_names::qname(qname) {
         return Err(DomErr::Namespace);
     }
     // a prefix without a namespace

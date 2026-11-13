@@ -126,7 +126,6 @@ fn construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             &data,
             options,
             false,
-            false,
             true,
         )
     };

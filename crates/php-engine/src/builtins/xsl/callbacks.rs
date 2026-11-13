@@ -51,8 +51,7 @@ impl Validate {
         if name.is_empty() || name.contains(&0) {
             return false;
         }
-        self != Validate::NcName
-            || unsafe { dom::ffi::xmlValidateNCName(dom::cstr(name).as_ptr(), 0) } == 0
+        self != Validate::NcName || crate::builtins::xml_names::ncname(name)
     }
 }
 

@@ -33,6 +33,7 @@ pub struct LibxmlState {
     /// the structured error handler is installed
     pub internal: bool,
     pub errors: Vec<XmlError>,
+    last_rust_error: Option<XmlError>,
     /// `LIBXML(entity_loader_callback)`
     pub entity_loader: Option<Zval>,
     /// `LIBXML(entity_loader_disabled)`
@@ -93,6 +94,30 @@ pub fn issue_generic_error(vm: &mut Vm, msg: &[u8]) -> bool {
         line: 0,
     });
     true
+}
+
+/// Report an invalid scalar encountered by the Rust XML name validator.
+pub(in crate::builtins) fn report_invalid_name_scalar(code: u32) {
+    let Some(vm) = crate::builtins::xmlrw::cb_vm() else {
+        return;
+    };
+    let vm = unsafe { &mut *vm };
+    let message = format!("Char 0x{code:X} out of allowed range");
+    let error = XmlError {
+        level: 3,
+        code: 9,
+        message: format!("{message}\n").into_bytes(),
+        ..XmlError::default()
+    };
+    // A later native error takes precedence over this Rust error.
+    unsafe { ffi::xmlResetLastError() };
+    vm.ext.libxml.last_rust_error = Some(error.clone());
+    if vm.ext.libxml.internal {
+        vm.ext.libxml.errors.push(error);
+    } else if !vm.bailout && !vm.exiting && vm.exception.is_none() {
+        let function = vm.current_function_name();
+        vm.docref_warning(&function, message.as_bytes());
+    }
 }
 
 /// The `LibXMLError` object `php_libxml_create_error_object` builds.
@@ -187,7 +212,7 @@ pub fn get_last_error(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     let error = if vm.ext.libxml.internal {
         vm.ext.libxml.errors.last().cloned()
     } else {
-        libxml_last_error()
+        libxml_last_error().or_else(|| vm.ext.libxml.last_rust_error.clone())
     };
     match error {
         Some(e) => error_object(vm, &e),
@@ -210,6 +235,7 @@ pub fn get_errors(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 
 pub fn clear_errors(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     unsafe { ffi::xmlResetLastError() };
+    vm.ext.libxml.last_rust_error = None;
     if vm.ext.libxml.internal {
         vm.ext.libxml.errors.clear();
     }
