@@ -604,51 +604,22 @@ pub(super) fn locale_from_icu_id(
     id: &std::ffi::CStr,
     strict: bool,
 ) -> Option<icu_locale_core::Locale> {
-    let mut status = U_ZERO_ERROR;
-    let mut tag = [0u8; 512];
-    let len = unsafe {
-        icu::uloc_toLanguageTag(
-            id.as_ptr(),
-            tag.as_mut_ptr().cast(),
-            tag.len() as i32,
-            i8::from(strict),
-            &mut status,
-        )
-    };
-    if icu::u_failure(status) {
+    let bytes = id.to_bytes();
+    let normalized = normalize_locale_id(bytes, true)?;
+    let language = language_subtag(&normalized)?;
+    let (_, remaining) = split_language(&normalized)?;
+    let (script, remaining) = split_script(remaining);
+    let (region, remaining) = split_region(remaining);
+    let (variants, _) = split_variant(remaining, !region.is_empty());
+    let keywords = keyword_pairs(&normalized).unwrap_or_default();
+    let tag = super::locale_tag::id_to_language_tag(
+        &language, script, region, &variants, keywords, strict,
+    )?;
+    // The prior fixed-size ICU buffer held at most 512 bytes.
+    if tag.len() > 512 {
         return None;
     }
-    std::str::from_utf8(tag.get(..usize::try_from(len).ok()?)?)
-        .ok()?
-        .parse()
-        .ok()
-}
-
-fn language_tag_to_id(tag: &[u8]) -> Option<Vec<u8>> {
-    let id = icu::cstring(tag);
-    let mut result = vec![0u8; 512];
-    loop {
-        let mut status = U_ZERO_ERROR;
-        let len = unsafe {
-            icu::uloc_forLanguageTag(
-                id.as_ptr(),
-                result.as_mut_ptr().cast(),
-                result.len() as i32,
-                std::ptr::null_mut(),
-                &mut status,
-            )
-        };
-        let len = usize::try_from(len).ok()?;
-        if status == super::U_BUFFER_OVERFLOW_ERROR {
-            result.resize(len.checked_add(1)?, 0);
-            continue;
-        }
-        if icu::u_failure(status) {
-            return None;
-        }
-        result.truncate(len);
-        return Some(result);
-    }
+    tag.parse().ok()
 }
 
 pub(super) fn normalize_locale_id(locale: &[u8], canonical: bool) -> Option<Vec<u8>> {
@@ -662,7 +633,7 @@ pub(super) fn normalize_locale_id(locale: &[u8], canonical: bool) -> Option<Vec<
                 }
             }
         }
-        let converted = language_tag_to_id(&tag)?;
+        let converted = super::locale_tag::language_tag_to_id(&tag);
         if !converted.is_empty() {
             tag = converted;
         }
@@ -862,9 +833,7 @@ fn get_keywords(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         loc = super::default_locale(&vm.ext.intl).into_bytes();
     }
     if has_language_tag_extension(&loc) {
-        let Some(converted) = language_tag_to_id(&loc) else {
-            return Zval::Null;
-        };
+        let converted = super::locale_tag::language_tag_to_id(&loc);
         if !converted.is_empty() {
             loc = converted;
         }
@@ -1407,9 +1376,11 @@ pub(super) fn transform_likely_subtags(locale: &[u8], maximize: bool) -> Option<
     let (script, remainder) = split_script(remainder);
     let (region, remainder) = split_region(remainder);
     let (variant, trailing) = split_variant(remainder, !region.is_empty());
-    if variant
-        .split(|&b| is_separator(b))
-        .any(|part| part.len() > 8)
+    // ICU bounds the legacy variant field before expanding or minimizing.
+    if variant.len() > 179
+        || variant
+            .split(|&b| is_separator(b))
+            .any(|part| part.len() > 8)
         || (maximize && (lang.len() > 8 || (lang.len() == 4 && !script.is_empty())))
     {
         return None;

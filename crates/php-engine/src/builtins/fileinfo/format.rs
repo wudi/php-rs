@@ -28,6 +28,7 @@
 
 //! Formatting for libmagic's rule operands.
 
+use super::output::{RuleArgument, file_magerror, file_oomem, file_printf, print_rule};
 use std::ffi::{CStr, c_char, c_int};
 use std::io::Write;
 use std::ptr;
@@ -62,8 +63,7 @@ pub(super) unsafe fn write_bytes(
 /// # Safety
 /// Buffer must point to capacity writable bytes. Input must point to the
 /// rule's initialized 128-byte value, disjoint from the output.
-#[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn file_fmtvarint(
+unsafe fn file_fmtvarint(
     buffer: *mut c_char,
     capacity: usize,
     input: *const u8,
@@ -86,8 +86,7 @@ pub(super) unsafe extern "C" fn file_fmtvarint(
 
 /// # Safety
 /// Buffer must point to capacity writable bytes.
-#[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn file_fmtdatetime(
+unsafe fn file_fmtdatetime(
     buffer: *mut c_char,
     capacity: usize,
     value: u64,
@@ -139,12 +138,7 @@ unsafe fn format_calendar(
 
 /// # Safety
 /// Buffer must point to capacity writable bytes.
-#[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn file_fmtdate(
-    buffer: *mut c_char,
-    capacity: usize,
-    value: u16,
-) -> *mut c_char {
+unsafe fn file_fmtdate(buffer: *mut c_char, capacity: usize, value: u16) -> *mut c_char {
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     tm.tm_mday = i32::from(value & 31);
     tm.tm_mon = i32::from((value >> 5) & 15) - 1;
@@ -154,12 +148,7 @@ pub(super) unsafe extern "C" fn file_fmtdate(
 
 /// # Safety
 /// Buffer must point to capacity writable bytes.
-#[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn file_fmttime(
-    buffer: *mut c_char,
-    capacity: usize,
-    value: u16,
-) -> *mut c_char {
+unsafe fn file_fmttime(buffer: *mut c_char, capacity: usize, value: u16) -> *mut c_char {
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     tm.tm_sec = i32::from(value & 31) * 2;
     tm.tm_min = i32::from((value >> 5) & 63);
@@ -248,15 +237,11 @@ fn expand(mut input: &[u8], executable: bool, output: &mut [u8]) -> Option<()> {
     output.write_all(input).ok()
 }
 
-unsafe extern "C" {
-    fn php_rs_magic_is_executable(ms: *const magic_set) -> c_int;
-}
-
 pub(super) unsafe fn print_separator(ms: *mut magic_set, first_line: c_int) -> c_int {
     if first_line != 0 {
         0
     } else {
-        unsafe { super::detectors::file_separator(ms) }
+        unsafe { super::output::file_separator(ms) }
     }
 }
 
@@ -266,7 +251,7 @@ pub(super) unsafe fn annotation(
     flags: c_int,
     first_line: c_int,
 ) -> c_int {
-    use super::detectors::{APPLE, EXTENSION, MIME_TYPE, file_printf};
+    use super::detectors::{APPLE, EXTENSION, MIME_TYPE};
 
     let mut formatted = [0u8; 128];
     let text = if flags & APPLE != 0 && rule.apple[0] != 0 {
@@ -275,7 +260,7 @@ pub(super) unsafe fn annotation(
         before_nul(&rule.extension)
     } else if flags & MIME_TYPE != 0 && rule.mime[0] != 0 {
         let mime = before_nul(&rule.mime);
-        let executable = unsafe { php_rs_magic_is_executable(ms) } != 0;
+        let executable = unsafe { (*ms).mode & 0o111 != 0 };
         if expand(mime, executable, &mut formatted).is_none() {
             mime
         } else {
@@ -288,7 +273,7 @@ pub(super) unsafe fn annotation(
     let mut text_buffer = [0u8; 129];
     text_buffer[..text.len()].copy_from_slice(text);
     if unsafe { print_separator(ms, first_line) } == -1
-        || unsafe { file_printf(ms, c"%s".as_ptr(), text_buffer.as_ptr().cast::<c_char>()) } == -1
+        || unsafe { file_printf!(ms, c"%s".as_ptr(), text_buffer.as_ptr().cast::<c_char>()) } == -1
     {
         -1
     } else {
@@ -296,19 +281,210 @@ pub(super) unsafe fn annotation(
     }
 }
 
-use super::{detectors::file_printf, evaluator::Rule, matching::php_rs_magic_check_fields};
+use super::evaluator::Rule;
 
-unsafe extern "C" {
-    fn php_rs_magic_description_error(ms: *mut magic_set, kind: u8);
-    fn file_fmtnum(
-        buffer: *mut c_char,
-        capacity: usize,
-        input: *const c_char,
-        base: c_int,
-    ) -> *const c_char;
-    fn file_pstring_length_size(ms: *mut magic_set, rule: *const Rule) -> usize;
-    fn file_print_guid(buffer: *mut c_char, capacity: usize, guid: *const u64) -> c_int;
-    fn file_oomem(ms: *mut magic_set, len: usize);
+fn write_escaped(mut output: impl Write, bytes: &[u8]) -> std::io::Result<()> {
+    for &byte in bytes {
+        match byte {
+            b' '..=b'~' => output.write_all(&[byte])?,
+            7 => output.write_all(b"\\a")?,
+            8 => output.write_all(b"\\b")?,
+            12 => output.write_all(b"\\f")?,
+            b'\n' => output.write_all(b"\\n")?,
+            b'\r' => output.write_all(b"\\r")?,
+            b'\t' => output.write_all(b"\\t")?,
+            11 => output.write_all(b"\\v")?,
+            _ => write!(output, "\\{byte:03o}")?,
+        }
+    }
+    Ok(())
+}
+
+unsafe fn dump_rule(mut output: impl Write, rule: &Rule) -> std::io::Result<()> {
+    const OPS: &[u8; 8] = b"&|^+-*/%";
+    let description = before_nul(&rule.description);
+    output.write_all(if description.is_empty() {
+        before_nul(&rule.description[1..])
+    } else {
+        b"*unknown*"
+    })?;
+    write!(
+        output,
+        ", {}: {} {}",
+        rule.line,
+        &">>>>>>>>"[..usize::from(rule.level() & 7) + 1],
+        rule.offset
+    )?;
+    if rule.flags & 1 != 0 {
+        let name = super::database::rule_type_name(rule.indirect_kind).unwrap_or("*bad in_type*");
+        let inverse = if rule.indirect_op & 0x40 != 0 {
+            "~"
+        } else {
+            ""
+        };
+        let op = char::from(OPS[usize::from(rule.indirect_op & 7)]);
+        write!(output, "({name},{inverse}{op}{}),", rule.indirect_offset)?;
+    }
+    let name = super::database::rule_type_name(rule.kind).unwrap_or("*bad type");
+    let unsigned = if rule.flags & 8 != 0 { "u" } else { "" };
+    write!(output, " {unsigned}{name}")?;
+    if rule.mask_op & 0x40 != 0 {
+        output.write_all(b"~")?;
+    }
+    if matches!(rule.kind, 5 | 13 | 17..=20 | 41 | 45 | 46 | 59) {
+        let range = u32::from_ne_bytes(rule.operands[..4].try_into().unwrap());
+        let flags = u32::from_ne_bytes(rule.operands[4..8].try_into().unwrap());
+        if flags != 0 {
+            output.write_all(b"/")?;
+            for (bit, &modifier) in b"WwcCstbBHhLlJ".iter().enumerate() {
+                if flags & (1 << bit) != 0 {
+                    output.write_all(&[modifier])?;
+                }
+            }
+        }
+        if range != 0 {
+            write!(output, "/{range}")?;
+        }
+    } else {
+        let op = OPS[usize::from(rule.mask_op & 7)];
+        output.write_all(&[op])?;
+        let mask = u64::from_ne_bytes(rule.operands[..8].try_into().unwrap());
+        if mask != 0 {
+            write!(output, "{mask:08x}")?;
+        }
+    }
+    output.write_all(&[b',', rule.relation])?;
+    if rule.relation != b'x' {
+        unsafe { dump_operand(&mut output, rule) }?;
+    }
+    output.write_all(b",\"")?;
+    output.write_all(description)?;
+    output.write_all(b"\"]\n")
+}
+
+unsafe fn dump_operand(mut output: impl Write, rule: &Rule) -> std::io::Result<()> {
+    let value = &rule.operands[8..];
+    let word = u32::from_ne_bytes(value[..4].try_into().unwrap());
+    let quad = u64::from_ne_bytes(value[..8].try_into().unwrap());
+    let short = u16::from_ne_bytes(value[..2].try_into().unwrap());
+    let mut text = [0; 256];
+    let buffer = text.as_mut_ptr();
+    let capacity = text.len();
+    let comma = match rule.kind {
+        1 | 2 | 4 | 7 | 8 | 10 | 11 | 23 | 41 => return write!(output, "{}", word as i32),
+        24..=26 | 50 => return write!(output, "{}", quad as i64),
+        5 | 13 | 17..=20 => {
+            return write_escaped(
+                output,
+                &value[..usize::from(rule.value_len).min(value.len())],
+            );
+        }
+        6 | 9 | 12 | 14..=16 | 21 | 22 | 27..=32 | 42..=44 => {
+            let (time, flags) = match rule.kind {
+                6 | 9 | 12 | 21 => (u64::from(word), 0),
+                14..=16 | 22 => (u64::from(word), LOCAL),
+                27..=29 => (quad, 0),
+                30..=32 => (quad, LOCAL),
+                _ => (quad, WINDOWS),
+            };
+            unsafe { file_fmtdatetime(buffer, capacity, time, flags) };
+            true
+        }
+        33..=38 => {
+            let float = if rule.kind <= 35 {
+                f64::from(f32::from_bits(word))
+            } else {
+                f64::from_bits(quad)
+            };
+            unsafe { libc::snprintf(buffer, capacity, c"%G".as_ptr(), float) };
+            false
+        }
+        51 | 52 => {
+            unsafe { file_fmtvarint(buffer, capacity, value.as_ptr(), c_int::from(rule.kind)) };
+            false
+        }
+        53..=55 => {
+            unsafe { file_fmtdate(buffer, capacity, short) };
+            true
+        }
+        56..=58 => {
+            unsafe { file_fmttime(buffer, capacity, short) };
+            true
+        }
+        59 => {
+            let number = terminated::<129>(before_nul(value));
+            unsafe { file_fmtnum(buffer, capacity, number.as_ptr().cast(), 8) };
+            false
+        }
+        3 => return Ok(()),
+        45 | 46 | 48 => {
+            output.write_all(b"'")?;
+            output.write_all(before_nul(value))?;
+            return output.write_all(b"'");
+        }
+        49 => {
+            let guid = [quad, u64::from_ne_bytes(value[8..16].try_into().unwrap())];
+            unsafe { file_print_guid(buffer, capacity, guid.as_ptr()) };
+            false
+        }
+        kind => return write!(output, "*bad type {kind}*"),
+    };
+    output.write_all(unsafe { CStr::from_ptr(buffer) }.to_bytes())?;
+    if comma {
+        output.write_all(b",")?;
+    }
+    Ok(())
+}
+
+pub(super) unsafe fn debug_rule(ms: *mut magic_set, rule: *const Rule, offset: u32) {
+    let value = unsafe { &*(&raw const (*ms).value).cast::<[u8; 128]>() };
+    let mut stderr = std::io::stderr().lock();
+    let _ = write!(stderr, "mget/{} @{}: ", value.len(), offset as i32);
+    let _ = write_escaped(&mut stderr, value);
+    let _ = stderr.write_all(b"\n\n");
+    let _ = unsafe { dump_rule(&mut stderr, &*rule) };
+}
+
+unsafe fn file_print_guid(buffer: *mut c_char, capacity: usize, input: *const u64) -> c_int {
+    let bytes = unsafe { &*input.cast::<[u8; 16]>() };
+    let first = u32::from_ne_bytes(bytes[..4].try_into().unwrap());
+    let second = u16::from_ne_bytes(bytes[4..6].try_into().unwrap());
+    let third = u16::from_ne_bytes(bytes[6..8].try_into().unwrap());
+    let mut text = [0u8; 36];
+    let mut output = text.as_mut_slice();
+    let _ = write!(output, "{first:08X}-{second:04X}-{third:04X}-");
+    for (index, byte) in bytes[8..].iter().enumerate() {
+        if index == 2 {
+            let _ = output.write_all(b"-");
+        }
+        let _ = write!(output, "{byte:02X}");
+    }
+    unsafe { write_bytes(buffer, capacity, &text) };
+    text.len() as c_int
+}
+
+unsafe fn file_fmtnum(
+    buffer: *mut c_char,
+    capacity: usize,
+    input: *const c_char,
+    base: c_int,
+) -> *mut c_char {
+    #[cfg(target_os = "macos")]
+    let errno = unsafe { libc::__error() };
+    #[cfg(target_os = "linux")]
+    let errno = unsafe { libc::__errno_location() };
+
+    let mut end = ptr::null_mut();
+    unsafe { errno.write(0) };
+    let value = unsafe { libc::strtoull(input, &mut end, base) };
+    if unsafe { *end != 0 || *errno != 0 } {
+        return unsafe { write_bytes(buffer, capacity, b"*Invalid number*") };
+    }
+    let mut text = [0u8; 20];
+    let mut output = text.as_mut_slice();
+    let _ = write!(output, "{value}");
+    let written = 20 - output.len();
+    unsafe { write_bytes(buffer, capacity, &text[..written]) }
 }
 
 fn terminated<const N: usize>(bytes: &[u8]) -> [u8; N] {
@@ -337,22 +513,21 @@ pub(super) unsafe fn description(ms: *mut magic_set, rule: *mut Rule) -> c_int {
     let entry = unsafe { &*rule };
     let original = terminated::<65>(before_nul(&entry.description));
     if matches!(entry.kind, 3 | 47) {
-        return unsafe { file_printf(ms, c"%s".as_ptr(), original.as_ptr().cast::<c_char>()) };
+        return unsafe { file_printf!(ms, c"%s".as_ptr(), original.as_ptr().cast::<c_char>()) };
     }
     if matches!(entry.kind, 41 | 45 | 46) {
         return 0;
     }
 
     let mut expanded = [0; 65];
-    let executable = unsafe { php_rs_magic_is_executable(ms) } != 0;
+    let executable = unsafe { (*ms).mode & 0o111 != 0 };
     let format = if expand(before_nul(&original), executable, &mut expanded).is_some() {
         expanded.as_ptr().cast::<c_char>()
     } else {
         original.as_ptr().cast::<c_char>()
     };
-    let mut value = ptr::null_mut();
-    let mut search = ptr::null_mut();
-    unsafe { php_rs_magic_check_fields(ms, &raw mut value, &raw mut search) };
+    let value = unsafe { (&raw mut (*ms).value).cast::<[u8; 128]>() };
+    let search = unsafe { &raw mut (*ms).search };
     let bytes = unsafe { &mut *value };
     let modifiers = u32::from_ne_bytes(entry.operands[4..8].try_into().unwrap());
     let operand = &entry.operands[8..];
@@ -387,12 +562,16 @@ pub(super) unsafe fn description(ms: *mut magic_set, rule: *mut Rule) -> c_int {
                     } else {
                         let _ = write!(writer, "{integer}");
                     }
-                    file_printf(ms, format, buffer.as_ptr().cast::<c_char>())
+                    print_rule(
+                        ms,
+                        format,
+                        RuleArgument::Text(buffer.as_ptr().cast::<c_char>()),
+                    )
                 }
-                _ if integer_width == 8 && unsigned => file_printf(ms, format, integer as u64),
-                _ if integer_width == 8 => file_printf(ms, format, integer),
-                _ if unsigned => file_printf(ms, format, integer as u32),
-                _ => file_printf(ms, format, integer as c_int),
+                _ if integer_width == 8 => {
+                    print_rule(ms, format, RuleArgument::Quad(integer as u64))
+                }
+                _ => print_rule(ms, format, RuleArgument::Word(integer as u32)),
             }
         };
     }
@@ -451,9 +630,9 @@ pub(super) unsafe fn description(ms: *mut magic_set, rule: *mut Rule) -> c_int {
                 match string_format(std::ffi::CStr::from_ptr(format).to_bytes()) {
                     true => {
                         libc::snprintf(output, 128, c"%g".as_ptr(), number);
-                        file_printf(ms, format, output)
+                        print_rule(ms, format, RuleArgument::Text(output))
                     }
-                    false => file_printf(ms, format, number),
+                    false => print_rule(ms, format, RuleArgument::Float(number)),
                 }
             };
         }
@@ -493,15 +672,21 @@ pub(super) unsafe fn description(ms: *mut magic_set, rule: *mut Rule) -> c_int {
             unsafe { file_fmtnum(output, 128, number.as_ptr().cast(), 8) };
         }
         _ => {
-            unsafe { php_rs_magic_description_error(ms, entry.kind) };
+            unsafe {
+                file_magerror!(
+                    ms,
+                    c"invalid m->type (%d) in mprint()".as_ptr(),
+                    c_int::from(entry.kind),
+                )
+            };
             return -1;
         }
     }
-    let result = unsafe { file_printf(ms, format, output) };
+    let result = unsafe { print_rule(ms, format, RuleArgument::Text(output)) };
     if result != -1
         && entry.kind == 13
         && !matches!(entry.relation, b'=' | b'!')
-        && unsafe { file_pstring_length_size(ms, rule) } == libc::c_ulong::MAX as usize
+        && unsafe { super::database::checked_pstring_width(ms, modifiers) } == 0
     {
         return -1;
     }

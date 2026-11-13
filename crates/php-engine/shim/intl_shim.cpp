@@ -103,11 +103,6 @@ int32_t phprs_tz_display_name(const UChar *id, int32_t len, int32_t daylight,
     return copy_u(result, out, cap);
 }
 
-int32_t phprs_tz_use_daylight_time(const UChar *id, int32_t len) {
-    std::unique_ptr<TimeZone> tz(TimeZone::createTimeZone(UnicodeString(id, len)));
-    return tz->useDaylightTime() ? 1 : 0;
-}
-
 // udat.h has no setter for the time zone; php-src calls
 // DateFormat::adoptTimeZone() directly.
 void phprs_udat_set_time_zone(UDateFormat *fmt, const UChar *id, int32_t len) {

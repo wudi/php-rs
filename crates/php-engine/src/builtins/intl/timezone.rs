@@ -178,14 +178,6 @@ fn id_arg(vm: &mut Vm, b: &[u8]) -> Option<Vec<u16>> {
     Some(u)
 }
 
-fn cstr_at(p: *const std::os::raw::c_char) -> Vec<u8> {
-    if p.is_null() {
-        Vec::new()
-    } else {
-        unsafe { std::ffi::CStr::from_ptr(p) }.to_bytes().to_vec()
-    }
-}
-
 // ---- globals --------------------------------------------------------------------------
 
 fn construct(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
@@ -294,11 +286,13 @@ struct ZoneEntry {
     rules_group: usize,
 }
 
+const ZONE_DATA: &str = include_str!("timezone_regions.txt");
+
 fn zone_entries() -> impl Iterator<Item = &'static ZoneEntry> {
     static ENTRIES: std::sync::LazyLock<Vec<ZoneEntry>> = std::sync::LazyLock::new(|| {
-        include_str!("timezone_regions.txt")
+        ZONE_DATA
             .lines()
-            .skip(2)
+            .skip(3)
             .map(|row| {
                 let mut fields = row.split('\t');
                 ZoneEntry {
@@ -536,12 +530,12 @@ fn get_region(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 fn get_tz_data_version(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     error_reset(vm);
-    let mut status: i32 = U_ZERO_ERROR;
-    let p = unsafe { icu::ucal_getTZDataVersion(&mut status) };
-    if !super::check_status(vm, status, "error obtaining time zone data version") {
-        return Zval::Bool(false);
-    }
-    Zval::Str(ZStr::new(cstr_at(p)))
+    let version = ZONE_DATA
+        .lines()
+        .nth(2)
+        .and_then(|line| line.strip_prefix("# tzdata="))
+        .expect("generated timezone table includes its tzdata version");
+    Zval::from(version)
 }
 
 fn get_equivalent_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -614,17 +608,41 @@ fn fixed_raw_offset(id: &str) -> Option<i32> {
     Some(if sign == '-' { -millis } else { millis })
 }
 
+fn observes_daylight_in_year(id: &str, year: i32) -> bool {
+    include_str!("timezone_daylight.txt")
+        .lines()
+        .skip(3)
+        .find_map(|row| {
+            let (zone, rest) = row.split_once('\t')?;
+            (zone == id).then_some(rest)
+        })
+        .and_then(|row| row.split_once('\t'))
+        .is_some_and(|(recurring, historical)| {
+            recurring.parse::<i32>().is_ok_and(|first| year >= first)
+                || historical.split(',').any(|range| {
+                    let Some((first, last)) = range.split_once(':') else {
+                        return false;
+                    };
+                    first.parse::<i32>().is_ok_and(|first| year >= first)
+                        && last.parse::<i32>().is_ok_and(|last| year <= last)
+                })
+        })
+}
+
 fn use_daylight_time(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
-    // `TimeZone::useDaylightTime`, not "is DST in effect now"
-    let id = zone_id(&o).unwrap_or_default();
-    if fixed_raw_offset(&id).is_some() {
+    // ICU bases this query on the current UTC year, independent of the
+    // calendar's stored time or PHP's configured timezone.
+    let seconds = (super::calendar::now_millis() / 1000.0).floor() as libc::time_t;
+    let mut date = std::mem::MaybeUninit::uninit();
+    if unsafe { libc::gmtime_r(&seconds, date.as_mut_ptr()) }.is_null() {
         return Zval::Bool(false);
     }
-    let u = utf16_of(id.as_bytes());
-    Zval::Bool(unsafe { icu::phprs_tz_use_daylight_time(u.as_ptr(), u.len() as i32) } != 0)
+    let year = unsafe { date.assume_init() }.tm_year + 1900;
+    let id = zone_id(&o).unwrap_or_default();
+    Zval::Bool(observes_daylight_in_year(&id, year))
 }
 
 fn get_offset(vm: &mut Vm, a: &mut [Zval]) -> Zval {

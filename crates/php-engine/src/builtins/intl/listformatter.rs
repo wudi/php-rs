@@ -125,6 +125,18 @@ fn fetch(vm: &mut Vm, a: &[Zval]) -> Option<ZObj> {
     Some(o)
 }
 
+fn list_data_locale(id: &[u8]) -> Locale {
+    // ICU selects list patterns from the resource bundle's base locale.
+    // Keywords can affect locale parsing, but do not select list patterns.
+    let Some(normalized) = super::locale::normalize_locale_id(id, true) else {
+        return Locale::UNKNOWN;
+    };
+    let base = icu::cstr_bytes(&normalized);
+    let base = base.split(|&byte| byte == b'@').next().unwrap_or_default();
+    let base = icu::cstring(base);
+    super::locale::locale_from_icu_id(base.as_c_str(), false).unwrap_or(Locale::UNKNOWN)
+}
+
 fn construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Some(o) = vm.this() else {
         return Zval::Null;
@@ -159,7 +171,6 @@ fn construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         );
         return Zval::Null;
     }
-    let c = icu::cstring(&locale);
     if !super::locale::has_iso3_language(&locale) {
         vm.arg_value_error(
             1,
@@ -184,14 +195,19 @@ fn construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         );
         return Zval::Null;
     }
-    let mut locale =
-        super::locale::locale_from_icu_id(c.as_c_str(), false).unwrap_or(Locale::UNKNOWN);
+    let language = locale
+        .split(|&byte| matches!(byte, b'_' | b'-' | b'@' | b'.' | 0))
+        .next()
+        .unwrap_or_default();
+    // ICU's resource bundles retain the legacy Hebrew and Indonesian
+    // aliases. Yiddish's legacy spelling instead uses the process locale.
+    let mut locale = if language.eq_ignore_ascii_case(b"ji") {
+        list_data_locale(super::process_default_locale().as_bytes())
+    } else {
+        list_data_locale(&locale)
+    };
     match locale.id.language.as_str() {
-        "la" | "tlh" => {
-            let default = icu::cstring(super::process_default_locale().as_bytes());
-            locale = super::locale::locale_from_icu_id(default.as_c_str(), false)
-                .unwrap_or(Locale::UNKNOWN);
-        }
+        "la" | "tlh" => locale = list_data_locale(super::process_default_locale().as_bytes()),
         "tl" => locale = icu_locale_core::locale!("fil"),
         _ => {}
     }

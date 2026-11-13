@@ -179,24 +179,17 @@ pub(super) unsafe extern "C" fn php_rs_magic_search(
     }
 }
 
-/// # Safety
-/// Value must point to one initialized and writable rule value.
-#[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn php_rs_magic_signextend(kind: u8, value: *mut u64) -> i32 {
-    let input = unsafe { value.read() };
-    // The v19 type tags are shared with libmagic/file.h. DOS date/time
-    // operands use 32-bit sign extension even though the data reads 16 bits.
-    let extended = match kind {
+pub(super) fn sign_extend(kind: u8, input: u64) -> Option<u64> {
+    // DOS date/time operands sign-extend as 32 bits but read 16 bits.
+    Some(match kind {
         1 => input as i8 as i64 as u64,
         2 | 7 | 10 => input as i16 as i64 as u64,
         4 | 6 | 8 | 9 | 11 | 12 | 14..=16 | 21..=23 | 33..=35 | 53..=58 => {
             input as i32 as i64 as u64
         }
-        3 | 5 | 13 | 17..=20 | 24..=32 | 36..=38 | 41..=52 | 59 => return 1,
-        _ => return 0,
-    };
-    unsafe { value.write(extended) };
-    1
+        3 | 5 | 13 | 17..=20 | 24..=32 | 36..=38 | 41..=52 | 59 => input,
+        _ => return None,
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -236,26 +229,38 @@ pub(super) extern "C" fn php_rs_magic_compare_float(
     })
 }
 
+use super::output::file_magerror;
 use std::ffi::c_int;
-use std::ptr;
 
-use super::{evaluator::Rule, magic_set, offset::Search};
+use super::{evaluator::Rule, magic_set};
 
-unsafe extern "C" {
-    pub(super) fn php_rs_magic_check_fields(
-        ms: *mut magic_set,
-        value: *mut *mut [u8; 128],
-        search: *mut *mut Search,
-    );
-    fn php_rs_magic_check_error(ms: *mut magic_set, rule: *mut Rule, reason: c_int);
-    fn php_rs_magic_check_debug(
-        ms: *mut magic_set,
-        rule: *mut Rule,
-        actual: u64,
-        expected: u64,
-        matched: c_int,
-    );
-    fn php_rs_magic_der_debug();
+fn debug_comparison(rule: &Rule, actual: u64, expected: u64, matched: c_int) {
+    use std::io::Write;
+    let mut stderr = std::io::stderr().lock();
+    let relation = char::from(rule.relation);
+    let _ = match rule.relation {
+        b'x' => write!(stderr, "{actual} == *any* = 1"),
+        b'!' => write!(stderr, "{actual} != {expected} = {matched}"),
+        b'=' => write!(stderr, "{actual} == {expected} = {matched}"),
+        b'>' | b'<' if rule.flags & 8 == 0 => {
+            write!(
+                stderr,
+                "{} {relation} {} = {matched}",
+                actual as i64, expected as i64
+            )
+        }
+        b'>' | b'<' => write!(stderr, "{actual} {relation} {expected} = {matched}"),
+        b'&' => write!(
+            stderr,
+            "(({actual:x} & {expected:x}) == {expected:x}) = {matched}"
+        ),
+        b'^' => write!(
+            stderr,
+            "(({actual:x} & {expected:x}) != {expected:x}) = {matched}"
+        ),
+        _ => Ok(()),
+    };
+    let _ = writeln!(stderr, " strength={}", super::database::rule_strength(rule));
 }
 
 fn native_u16(bytes: &[u8]) -> u16 {
@@ -272,9 +277,8 @@ fn native_u64(bytes: &[u8]) -> u64 {
 
 /// The rule and magic state must be valid and exclusively accessible.
 pub(super) unsafe fn check_rule(ms: *mut magic_set, rule: *mut Rule, flags: c_int) -> c_int {
-    let mut value = ptr::null_mut();
-    let mut search = ptr::null_mut();
-    unsafe { php_rs_magic_check_fields(ms, &raw mut value, &raw mut search) };
+    let value = unsafe { (&raw mut (*ms).value).cast::<[u8; 128]>() };
+    let search = unsafe { &raw mut (*ms).search };
     let kind = unsafe { (*rule).kind };
     let relation = unsafe { (*rule).relation };
     let unsigned = unsafe { (*rule).flags } & 0x08 != 0;
@@ -291,22 +295,22 @@ pub(super) unsafe fn check_rule(ms: *mut magic_set, rule: *mut Rule, flags: c_in
         }
         24..=32 | 42..=44 | 50 => (native_u64(unsafe { &*value }), expected),
         33..=38 => {
-            let (actual, expected, reason) = if kind <= 35 {
+            let (actual, expected, diagnostic) = if kind <= 35 {
                 (
                     f64::from(f32::from_bits(native_u32(unsafe { &*value }))),
                     f64::from(f32::from_bits(native_u32(operand))),
-                    1,
+                    c"cannot happen with float: invalid relation `%c'",
                 )
             } else {
                 (
                     f64::from_bits(native_u64(unsafe { &*value })),
                     f64::from_bits(expected),
-                    2,
+                    c"cannot happen with double: invalid relation `%c'",
                 )
             };
             let matched = php_rs_magic_compare_float(actual, expected, relation);
             if matched < 0 {
-                unsafe { php_rs_magic_check_error(ms, rule, reason) };
+                unsafe { file_magerror!(ms, diagnostic.as_ptr(), c_int::from(relation)) };
             }
             return matched;
         }
@@ -386,7 +390,7 @@ pub(super) unsafe fn check_rule(ms: *mut magic_set, rule: *mut Rule, flags: c_in
                 )
             };
             if status < 0 && flags & 1 != 0 {
-                unsafe { php_rs_magic_der_debug() };
+                eprintln!("EOF comparing DER entries");
             }
             return status.max(0);
         }
@@ -395,19 +399,31 @@ pub(super) unsafe fn check_rule(ms: *mut magic_set, rule: *mut Rule, flags: c_in
             (difference as u64, 0)
         }
         _ => {
-            unsafe { php_rs_magic_check_error(ms, rule, 0) };
+            unsafe {
+                file_magerror!(
+                    ms,
+                    c"invalid type %d in magiccheck()".as_ptr(),
+                    c_int::from(kind),
+                )
+            };
             return -1;
         }
     };
     if !unsigned {
         // Every tag reaching this comparison is supported by sign extension.
-        unsafe { php_rs_magic_signextend(kind, &raw mut actual) };
+        actual = sign_extend(kind, actual).unwrap_or(actual);
     }
     let matched = php_rs_magic_compare_integer(actual, expected, relation, c_int::from(unsigned));
     if matched < 0 {
-        unsafe { php_rs_magic_check_error(ms, rule, 3) };
+        unsafe {
+            file_magerror!(
+                ms,
+                c"cannot happen: invalid relation `%c'".as_ptr(),
+                c_int::from(relation),
+            )
+        };
     } else if flags & 1 != 0 {
-        unsafe { php_rs_magic_check_debug(ms, rule, actual, expected, matched) };
+        debug_comparison(unsafe { &*rule }, actual, expected, matched);
     }
     matched
 }

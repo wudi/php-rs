@@ -34,24 +34,16 @@
 
 //! Text details and the encoding used by fileinfo's soft magic rules.
 
+use super::output::{file_oomem, file_printf, file_separator};
 use std::ffi::{c_char, c_int, c_ulong};
 use std::io::{self, Write};
 
-use super::detectors::{
-    APPLE, CONTINUE, EXTENSION, MIME_ENCODING, MIME_TYPE, NO_CHECK_SOFT, file_printf,
-    file_separator,
-};
+use super::detectors::{APPLE, CONTINUE, EXTENSION, MIME_ENCODING, MIME_TYPE, NO_CHECK_SOFT};
 use super::{buffer::Buffer, groups::file_softmagic, magic_set};
-
-unsafe extern "C" {
-    fn file_printedlen(ms: *const magic_set) -> usize;
-    fn php_rs_magic_output(ms: *mut magic_set) -> *mut c_char;
-    fn file_oomem(ms: *mut magic_set, len: usize);
-}
 
 // PCRE2's multiline end anchor also matches just before each LF.
 unsafe fn replace_text_suffix(ms: *mut magic_set, suffix: &[u8]) -> c_int {
-    let buffer = unsafe { php_rs_magic_output(ms) };
+    let buffer = unsafe { super::state::output(ms) };
     if buffer.is_null() {
         return -1;
     }
@@ -246,7 +238,7 @@ pub(super) unsafe fn probe(
         return 0;
     }
 
-    let printed = unsafe { file_printedlen(ms) } != 0;
+    let printed = unsafe { super::state::printed_len(ms) } != 0;
     if flags & (MIME_TYPE | MIME_ENCODING) != 0 {
         if flags & MIME_TYPE != 0 {
             if printed {
@@ -257,7 +249,7 @@ pub(super) unsafe fn probe(
                     return rule_result;
                 }
             }
-            if unsafe { file_printf(ms, c"text/plain".as_ptr()) } == -1 {
+            if unsafe { file_printf!(ms, c"text/plain".as_ptr()) } == -1 {
                 return rule_result;
             }
         }
@@ -269,7 +261,7 @@ pub(super) unsafe fn probe(
         match unsafe { replace_text_suffix(ms, b" text") } {
             0 => match unsafe { replace_text_suffix(ms, b" text executable") } {
                 0 => {
-                    if unsafe { file_printf(ms, c", ".as_ptr()) } == -1 {
+                    if unsafe { file_printf!(ms, c", ".as_ptr()) } == -1 {
                         return rule_result;
                     }
                 }
@@ -280,9 +272,9 @@ pub(super) unsafe fn probe(
             _ => {}
         }
     }
-    if unsafe { file_printf(ms, c"%s".as_ptr(), code.as_ptr()) } == -1
-        || unsafe { file_printf(ms, c" text".as_ptr()) } == -1
-        || (executable && unsafe { file_printf(ms, c" executable".as_ptr()) } == -1)
+    if unsafe { file_printf!(ms, c"%s".as_ptr(), code.as_ptr()) } == -1
+        || unsafe { file_printf!(ms, c" text".as_ptr()) } == -1
+        || (executable && unsafe { file_printf!(ms, c" executable".as_ptr()) } == -1)
     {
         return rule_result;
     }
@@ -292,7 +284,7 @@ pub(super) unsafe fn probe(
         return rule_result;
     }
     if details[0] != 0
-        && unsafe { file_printf(ms, c"%s".as_ptr(), details.as_ptr().cast::<c_char>()) } == -1
+        && unsafe { file_printf!(ms, c"%s".as_ptr(), details.as_ptr().cast::<c_char>()) } == -1
     {
         return rule_result;
     }

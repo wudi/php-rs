@@ -1,24 +1,16 @@
 //! Local path handling for Fileinfo.
 
-use std::ffi::{c_char, c_int};
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use super::{magic_errno, magic_error, magic_set, with_error_capture};
+use super::{file_getbuffer, file_reset, magic_errno, magic_error, magic_set, with_error_capture};
 use crate::{Vm, zval::Zval};
 
-const BYTES_MAX: c_int = 6;
 // NUL plus one union VALUETYPE for magic rules that read near the end.
 const READ_PADDING: usize = 129;
-
-unsafe extern "C" {
-    fn magic_getparam(ms: *mut magic_set, param: c_int, value: *mut usize) -> c_int;
-    fn file_reset(ms: *mut magic_set, check_loaded: c_int) -> c_int;
-    fn file_getbuffer(ms: *mut magic_set) -> *const c_char;
-}
 
 pub(super) fn classify(vm: &mut Vm, magic: *mut magic_set, path: &[u8], fname: &str) -> Zval {
     if crate::builtins::fs::check_open_basedir(vm, path) {
@@ -47,10 +39,7 @@ pub(super) fn classify(vm: &mut Vm, magic: *mut magic_set, path: &[u8], fname: &
         return Zval::from("directory");
     }
 
-    let mut max = 0;
-    if unsafe { magic_getparam(magic, BYTES_MAX, &mut max) } != 0 {
-        return Zval::Bool(false);
-    }
+    let max = unsafe { (*magic).bytes_max };
     let Some(capacity) = max.checked_add(READ_PADDING) else {
         return Zval::Bool(false);
     };

@@ -55,7 +55,8 @@
 
 //! Format detection and output for the early fileinfo probes.
 
-use std::ffi::{CStr, c_char, c_int, c_void};
+use super::output::{file_printf, file_separator};
+use std::ffi::{CStr, c_int, c_void};
 use std::mem::MaybeUninit;
 use std::ptr;
 
@@ -77,14 +78,6 @@ const NO_CHECK_CSV: c_int = 0x80000;
 const NO_CHECK_JSON: c_int = 0x400000;
 const NO_CHECK_SIMH: c_int = 0x800000;
 pub(super) const EXTENSION: c_int = 0x1000000;
-
-unsafe extern "C" {
-    pub(super) fn file_printf(ms: *mut magic_set, format: *const c_char, ...) -> c_int;
-    pub(super) fn file_separator(ms: *mut magic_set) -> c_int;
-    fn php_rs_magic_prepare_probe(ms: *mut magic_set, mode: libc::mode_t) -> usize;
-    fn php_rs_magic_trim_separator(ms: *mut magic_set);
-    fn file_probe_debug(name: *const c_char, status: c_int);
-}
 
 enum Detector {
     Tar,
@@ -135,7 +128,10 @@ pub(super) unsafe fn file_buffer(
     let mut buffer = MaybeUninit::uninit();
     unsafe { super::buffer::buffer_init(buffer.as_mut_ptr(), fd, stat, data, len) };
     let mut buffer = unsafe { buffer.assume_init() };
-    let encoding_max = unsafe { php_rs_magic_prepare_probe(ms, buffer.mode()) };
+    let encoding_max = unsafe {
+        (*ms).mode = buffer.mode();
+        (*ms).encoding_max
+    };
 
     let mut matched = 0;
     let mut result = 0;
@@ -186,7 +182,7 @@ pub(super) unsafe fn file_buffer(
         result = unsafe { default_output(ms, flags, len) };
     }
     unsafe {
-        php_rs_magic_trim_separator(ms);
+        super::state::trim_separator(ms);
         result = append_charset(ms, flags, charset, result);
         super::buffer::buffer_fini(&mut buffer);
     }
@@ -218,13 +214,13 @@ unsafe fn probe(
         } else if let Some((description, mime)) = detector.detect(flags, input, looks_text != 0) {
             let written = unsafe {
                 if flags & MIME_TYPE != 0 {
-                    file_printf(ms, c"%s".as_ptr(), mime.as_ptr())
+                    file_printf!(ms, c"%s".as_ptr(), mime.as_ptr())
                 } else if flags & MIME_ENCODING != 0 {
                     0
                 } else if let (Detector::Csv, Some(code)) = (&detector, code) {
-                    file_printf(ms, c"CSV %s text".as_ptr(), code.as_ptr())
+                    file_printf!(ms, c"CSV %s text".as_ptr(), code.as_ptr())
                 } else {
-                    file_printf(ms, c"%s".as_ptr(), description.as_ptr())
+                    file_printf!(ms, c"%s".as_ptr(), description.as_ptr())
                 }
             };
             if written == -1 { -1 } else { 1 }
@@ -232,7 +228,7 @@ unsafe fn probe(
             0
         };
         if flags & DEBUG != 0 {
-            unsafe { file_probe_debug(name.as_ptr(), status) };
+            eprintln!("[try {} {status}]", name.to_string_lossy());
         }
         *matched = status;
         if status != 0 && unsafe { stop_after_match(ms, flags, result) } {
@@ -275,7 +271,7 @@ unsafe fn rule_probe(
         };
         *matched = status;
         if flags & DEBUG != 0 {
-            unsafe { file_probe_debug(c"softmagic".as_ptr(), status) };
+            eprintln!("[try softmagic {status}]");
         }
         if status != 0 && unsafe { stop_after_match(ms, flags, result) } {
             return;
@@ -286,7 +282,7 @@ unsafe fn rule_probe(
             unsafe { super::text::probe(ms, buffer, input, encoding_max, looks_text, flags) };
         *matched = status;
         if flags & DEBUG != 0 {
-            unsafe { file_probe_debug(c"ascmagic".as_ptr(), status) };
+            eprintln!("[try ascmagic {status}]");
         }
     }
 }
@@ -306,7 +302,7 @@ unsafe fn default_output(ms: *mut magic_set, flags: c_int, len: usize) -> c_int 
         c"???"
     } else {
         return unsafe {
-            file_printf(
+            file_printf!(
                 ms,
                 c"%s".as_ptr(),
                 match len {
@@ -318,7 +314,7 @@ unsafe fn default_output(ms: *mut magic_set, flags: c_int, len: usize) -> c_int 
             )
         };
     };
-    if unsafe { file_printf(ms, c"%s".as_ptr(), description.as_ptr()) } == -1 {
+    if unsafe { file_printf!(ms, c"%s".as_ptr(), description.as_ptr()) } == -1 {
         -1
     } else {
         1
@@ -332,10 +328,10 @@ unsafe fn append_charset(
     mut result: c_int,
 ) -> c_int {
     if flags & MIME_ENCODING != 0 {
-        if flags & MIME_TYPE != 0 && unsafe { file_printf(ms, c"; charset=".as_ptr()) } == -1 {
+        if flags & MIME_TYPE != 0 && unsafe { file_printf!(ms, c"; charset=".as_ptr()) } == -1 {
             result = -1;
         }
-        if unsafe { file_printf(ms, c"%s".as_ptr(), charset.as_ptr()) } == -1 {
+        if unsafe { file_printf!(ms, c"%s".as_ptr(), charset.as_ptr()) } == -1 {
             result = -1;
         }
     }

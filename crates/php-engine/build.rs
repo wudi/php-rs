@@ -278,53 +278,6 @@ fn xml_include_dir() -> String {
     "/usr/include/libxml2".into()
 }
 
-/// Vendored libmagic (php-src `ext/fileinfo/libmagic` + `data_file.c`),
-/// compiled as a C static library so mime detection matches the reference
-/// byte for byte.
-fn build_fileinfo() {
-    let dir = Path::new("third_party/fileinfo");
-    let libmagic = dir.join("libmagic");
-    let compat = dir.join("compat");
-
-    let sources = [
-        "apprentice.c",
-        "apptype.c",
-        "funcs.c",
-        "magic.c",
-        "print.c",
-        "softmagic.c",
-        "strcasestr.c",
-    ];
-
-    let mut b = cc::Build::new();
-    b.include(&dir);
-    b.include(&libmagic);
-    b.include(&compat);
-
-    b.warnings(false)
-        .flag_if_supported("-Wno-unused-parameter")
-        .flag_if_supported("-Wno-deprecated-declarations")
-        .flag_if_supported("-Wno-sign-compare")
-        .flag_if_supported("-Wno-pointer-sign")
-        .flag_if_supported("-Wno-implicit-fallthrough");
-
-    for s in sources {
-        b.file(libmagic.join(s));
-        println!("cargo:rerun-if-changed={}", libmagic.join(s).display());
-    }
-    b.file(compat.join("php_compat.c"));
-    println!(
-        "cargo:rerun-if-changed={}",
-        compat.join("php_compat.c").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        dir.join("data_file.c").display()
-    );
-
-    b.opt_level(2).compile("magic");
-}
-
 /// ext/pdo_mysql's client library. The reference PHP statically links mysqlnd
 /// instead, so `third_party/pdo_mysql/mysql_shim.c` reproduces the mysqlnd
 /// behaviour libmysql cannot express (binary-protocol rows as native zvals,
@@ -358,7 +311,6 @@ fn main() {
     build_xml();
     build_dom();
     build_xsl();
-    build_fileinfo();
     build_pdo_mysql();
     // dns_get_record/dns_get_mx use libresolv's res_search, like dns.c
     if cfg!(target_os = "macos") || cfg!(target_os = "linux") {

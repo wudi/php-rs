@@ -26,6 +26,7 @@
 
 //! Parsing and classification of Composite Document Files.
 
+use super::output::file_printf;
 use std::ffi::{CStr, c_char, c_int};
 use std::io::Write;
 use std::mem::MaybeUninit;
@@ -34,7 +35,7 @@ use std::ptr::{self, NonNull};
 use super::{
     buffer::Buffer,
     cdf_time::{php_rs_cdf_ctime, php_rs_cdf_timestamp_seconds},
-    detectors::{APPLE, EXTENSION, MIME_ENCODING, MIME_TYPE, file_printf},
+    detectors::{APPLE, EXTENSION, MIME_ENCODING, MIME_TYPE},
     magic_set,
 };
 
@@ -915,9 +916,9 @@ impl Output {
     fn classify(&self, description: &CStr, mime: &CStr) -> c_int {
         let result = unsafe {
             if self.description() {
-                file_printf(self.ms, c"%s".as_ptr(), description.as_ptr())
+                file_printf!(self.ms, c"%s".as_ptr(), description.as_ptr())
             } else if self.flags & MIME_TYPE != 0 {
-                file_printf(self.ms, c"%s".as_ptr(), mime.as_ptr())
+                file_printf!(self.ms, c"%s".as_ptr(), mime.as_ptr())
             } else {
                 0
             }
@@ -929,7 +930,7 @@ impl Output {
         let status = self.classify(DOCUMENT, c"application/x-ole-storage");
         if status > 0
             && self.description()
-            && unsafe { file_printf(self.ms, c", %s".as_ptr(), reason.as_ptr()) } < 0
+            && unsafe { file_printf!(self.ms, c", %s".as_ptr(), reason.as_ptr()) } < 0
         {
             return -1;
         }
@@ -947,17 +948,19 @@ impl Output {
             1 | 0x47 => 0,
             2 | 3 | 4 | 5 | 0x13 if !self.description() => 0,
             2 => unsafe {
-                file_printf(
+                file_printf!(
                     ms,
                     c", %s: %hd".as_ptr(),
                     name,
                     property.value.short as i16 as c_int,
                 )
             },
-            3 => unsafe { file_printf(ms, c", %s: %d".as_ptr(), name, property.value.word as i32) },
-            0x13 => unsafe { file_printf(ms, c", %s: %u".as_ptr(), name, property.value.word) },
+            3 => unsafe {
+                file_printf!(ms, c", %s: %d".as_ptr(), name, property.value.word as i32)
+            },
+            0x13 => unsafe { file_printf!(ms, c", %s: %u".as_ptr(), name, property.value.word) },
             4 => unsafe {
-                file_printf(
+                file_printf!(
                     ms,
                     c", %s: %g".as_ptr(),
                     name,
@@ -965,7 +968,7 @@ impl Output {
                 )
             },
             5 => unsafe {
-                file_printf(
+                file_printf!(
                     ms,
                     c", %s: %g".as_ptr(),
                     name,
@@ -998,7 +1001,7 @@ impl Output {
                 }
                 if self.description() && len != 0 {
                     return unsafe {
-                        file_printf(
+                        file_printf!(
                             ms,
                             c", %s: %s".as_ptr(),
                             name,
@@ -1029,7 +1032,7 @@ impl Output {
                             *newline = 0;
                         }
                     }
-                    file_printf(ms, c", %s: %s".as_ptr(), name, time.as_ptr())
+                    file_printf!(ms, c", %s: %s".as_ptr(), name, time.as_ptr())
                 }
             }
             _ => -1,
@@ -1054,7 +1057,7 @@ impl Output {
             let high = c_int::from(summary.os_version >> 8);
             let ms = self.ms;
             if unsafe {
-                file_printf(
+                file_printf!(
                     ms,
                     c"%s, %s Endian".as_ptr(),
                     DOCUMENT.as_ptr(),
@@ -1066,9 +1069,9 @@ impl Output {
             }
             let status = unsafe {
                 match summary.os {
-                    2 => file_printf(ms, c", Os: Windows, Version %d.%d".as_ptr(), low, high),
-                    1 => file_printf(ms, c", Os: MacOS, Version %d.%d".as_ptr(), high, low),
-                    os => file_printf(
+                    2 => file_printf!(ms, c", Os: Windows, Version %d.%d".as_ptr(), low, high),
+                    1 => file_printf!(ms, c", Os: MacOS, Version %d.%d".as_ptr(), high, low),
+                    os => file_printf!(
                         ms,
                         c", Os %d, Version: %d.%d".as_ptr(),
                         c_int::from(os),
@@ -1077,7 +1080,7 @@ impl Output {
                     ),
                 }
             };
-            if status < 0 || (msi && unsafe { file_printf(ms, c", MSI Installer".as_ptr()) } < 0) {
+            if status < 0 || (msi && unsafe { file_printf!(ms, c", MSI Installer".as_ptr()) } < 0) {
                 return -2;
             }
         }
@@ -1096,7 +1099,7 @@ impl Output {
                     })
                 })
                 .unwrap_or(c"vnd.ms-office");
-            if unsafe { file_printf(self.ms, c"application/%s".as_ptr(), mime.as_ptr()) } < 0 {
+            if unsafe { file_printf!(self.ms, c"application/%s".as_ptr(), mime.as_ptr()) } < 0 {
                 return -2;
             }
         }

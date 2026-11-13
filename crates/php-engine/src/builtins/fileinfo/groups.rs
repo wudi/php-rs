@@ -1,32 +1,18 @@
 //! Traversal of the loaded magic rule groups.
 
-use std::ffi::{c_int, c_void};
-use std::{mem::MaybeUninit, ptr};
+use super::output::file_error;
+use std::ffi::{c_char, c_int};
+use std::ptr;
 
 use super::{
     buffer::Buffer,
     evaluator::{Rule, php_rs_magic_match_group},
     magic_set,
+    state::{enter_named, leave_named},
 };
 
 const CONTINUE: c_int = 0x20;
 const BINARY_RULE: c_int = 0x20;
-
-unsafe extern "C" {
-    fn php_rs_magic_enter_named(
-        ms: *mut magic_set,
-        saved: *mut Continuations,
-        end_offset: *mut u32,
-    ) -> c_int;
-    fn php_rs_magic_leave_named(
-        ms: *mut magic_set,
-        saved: *const Continuations,
-        offset: u32,
-        end_offset: u32,
-        matched: c_int,
-    );
-    fn php_rs_magic_missing_name(ms: *mut magic_set, name: *const u8, length: c_int);
-}
 
 struct MatchState {
     indirect_count: *mut u16,
@@ -138,14 +124,6 @@ pub(super) unsafe extern "C" fn php_rs_magic_match_indirect(
     unsafe { match_groups(ms, buffer, BINARY_RULE, text, state, false, -1) }
 }
 
-// The continuation storage remains owned by the C evaluator until its
-// offset and value readers move to Rust.
-#[repr(C)]
-struct Continuations {
-    len: usize,
-    levels: *mut c_void,
-}
-
 unsafe fn find_named(ms: *mut magic_set, name: &[u8]) -> Option<(*mut Rule, usize)> {
     for (rules, count) in unsafe { super::database::rule_groups(ms, 1) } {
         for index in 0..count {
@@ -191,16 +169,23 @@ pub(super) unsafe extern "C" fn php_rs_magic_match_named(
             flip = c_int::from(flip == 0);
         }
         let Some((rules, count)) = (unsafe { find_named(ms, name) }) else {
-            unsafe { php_rs_magic_missing_name(ms, name.as_ptr(), name.len() as c_int) };
+            let mut terminated = [0u8; 129];
+            terminated[..name.len()].copy_from_slice(name);
+            unsafe {
+                file_error!(
+                    ms,
+                    0,
+                    c"cannot find entry `%s'".as_ptr(),
+                    terminated.as_ptr().cast::<c_char>(),
+                );
+            }
             return -1;
         };
         (rules, count, flip)
     };
-    let mut saved = MaybeUninit::<Continuations>::uninit();
-    let mut end_offset = 0;
-    if unsafe { php_rs_magic_enter_named(ms, saved.as_mut_ptr(), &raw mut end_offset) } == -1 {
+    let Some((saved, end_offset)) = (unsafe { enter_named(ms) }) else {
         return -1;
-    }
+    };
     let old_separator = unsafe { *separator };
     if unsafe { (*caller).suppresses_space() } {
         unsafe { *separator = 0 };
@@ -229,7 +214,7 @@ pub(super) unsafe extern "C" fn php_rs_magic_match_named(
     unsafe {
         *named -= 1;
         *found |= named_match;
-        php_rs_magic_leave_named(ms, saved.as_ptr(), offset, end_offset, named_match);
+        leave_named(ms, saved, offset, end_offset, named_match);
         if status != 1 {
             *separator = old_separator;
         }

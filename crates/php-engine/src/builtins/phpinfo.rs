@@ -764,7 +764,7 @@ fn libpq_version() -> String {
 /// `magic_version()`, formatted the way `PHP_MINFO_FUNCTION(fileinfo)` does
 /// (`"%d.%d"`).
 fn magic_version() -> String {
-    let raw = unsafe { magic_version_c() };
+    let raw = 546;
     format!("{}.{}", raw / 100, raw % 100)
 }
 
@@ -2109,12 +2109,9 @@ unsafe extern "C" {
     fn sodium_version_string() -> *const c_char;
 }
 
-// `X509_get_default_cert_area`, which `openssl-sys` does not declare, and
-// libmagic's exported `magic_version`, whose own name would collide here.
+// The openssl-sys bindings omit X509_get_default_cert_area.
 unsafe extern "C" {
     fn X509_get_default_cert_area() -> *const c_char;
-    #[link_name = "magic_version"]
-    fn magic_version_c() -> c_int;
 }
 
 fn openssl_default_cert_area() -> *const c_char {

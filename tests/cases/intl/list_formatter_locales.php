@@ -8,3 +8,12 @@ foreach (["he", "iw", "es", "tl", "gsw", "jgo", "dz", "ccp"] as $locale) {
         }
     }
 }
+
+foreach (["ji", "JI_IL", "th_TH@d0=fullwidth", "th-TH-u-d0-fwidth"] as $locale) {
+    foreach ([0, 1, 2] as $type) {
+        foreach ([0, 1, 2] as $width) {
+            $formatter = new IntlListFormatter($locale, $type, $width);
+            var_dump($formatter->format(["a", "iglesia", "z"]));
+        }
+    }
+}

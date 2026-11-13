@@ -10,6 +10,7 @@ PROBE = r"""
 if (INTL_ICU_VERSION !== '79.1') {
     exit(2);
 }
+printf("# tzdata=%s\n", IntlTimeZone::getTZDataVersion());
 $zones = iterator_to_array(IntlTimeZone::createEnumeration(), false);
 $canonical = array_flip(iterator_to_array(IntlTimeZone::createTimeZoneIDEnumeration(IntlTimeZone::TYPE_CANONICAL), false));
 $locations = array_flip(iterator_to_array(IntlTimeZone::createTimeZoneIDEnumeration(IntlTimeZone::TYPE_CANONICAL_LOCATION), false));

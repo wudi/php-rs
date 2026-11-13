@@ -28,7 +28,7 @@
 
 //! Fileinfo text recognition and decoding.
 
-use std::ffi::{CStr, c_int, c_ulong};
+use std::ffi::{CStr, c_ulong};
 
 // EBCDIC to extended ASCII mapping from the POSIX dd rationale.
 const EBCDIC: [u8; 256] = [
@@ -260,13 +260,6 @@ pub(super) fn identify(input: &[u8]) -> Option<(&'static CStr, &'static CStr)> {
     )
 }
 
-/// # Safety
-/// Nonempty input must contain `len` readable bytes.
-#[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn php_rs_fileinfo_utf8_kind(input: *const u8, len: usize) -> c_int {
-    if len == 0 {
-        return Utf8Kind::Ascii as c_int;
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(input, len) };
-    utf8_prefix(bytes).0 as c_int
+pub(super) fn is_utf8_text(input: &[u8]) -> bool {
+    matches!(utf8_prefix(input).0, Utf8Kind::Ascii | Utf8Kind::Unicode)
 }

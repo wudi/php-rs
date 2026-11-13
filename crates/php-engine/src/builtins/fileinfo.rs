@@ -16,8 +16,10 @@ mod groups;
 mod json;
 mod matching;
 mod offset;
+mod output;
 mod regex;
 mod simh;
+mod state;
 mod text;
 
 use std::cell::RefCell;
@@ -34,24 +36,12 @@ use crate::vm::Vm;
 use crate::vm::ops::to_long;
 use crate::zval::Zval;
 
-// ---- libmagic FFI bindings --------------------------------------------------
+// ---- Fileinfo state ---------------------------------------------------------
 
-#[allow(non_camel_case_types)]
-pub enum magic_set {}
-
-type PhpErrorCb = unsafe extern "C" fn(c_int, *const c_char);
-
-unsafe extern "C" {
-    fn magic_open(flags: c_int) -> *mut magic_set;
-    fn magic_close(ms: *mut magic_set);
-    fn magic_setflags(ms: *mut magic_set, flags: c_int) -> c_int;
-    fn magic_getflags(ms: *mut magic_set) -> c_int;
-    fn file_reset(ms: *mut magic_set, check_loaded: c_int) -> c_int;
-    fn file_getbuffer(ms: *mut magic_set) -> *const c_char;
-    fn magic_error(ms: *mut magic_set) -> *const c_char;
-    fn magic_errno(ms: *mut magic_set) -> c_int;
-    fn php_compat_set_error_cb(cb: Option<PhpErrorCb>);
-}
+use state::{
+    file_getbuffer, file_reset, magic_close, magic_errno, magic_error, magic_getflags, magic_open,
+    magic_set, magic_setflags,
+};
 
 unsafe fn magic_buffer(ms: *mut magic_set, buf: *const c_void, len: usize) -> *const c_char {
     if ms.is_null()
@@ -67,20 +57,16 @@ thread_local! {
     static CAPTURED_ERRORS: RefCell<Vec<(i32, String)>> = const { RefCell::new(Vec::new()) };
 }
 
-unsafe extern "C" fn error_trampoline(err_type: c_int, msg: *const c_char) {
-    if !msg.is_null() {
-        let s = unsafe { CStr::from_ptr(msg).to_string_lossy().to_string() };
-        CAPTURED_ERRORS.with(|cell| {
-            cell.borrow_mut().push((err_type as i32, s));
-        });
-    }
+fn capture_diagnostic(err_type: i32, bytes: &[u8]) {
+    let bytes = bytes.split(|&byte| byte == 0).next().unwrap_or_default();
+    let message = String::from_utf8_lossy(bytes);
+    let message = message.trim_end_matches(['\n', '\r']).to_owned();
+    CAPTURED_ERRORS.with(|cell| cell.borrow_mut().push((err_type, message)));
 }
 
 fn with_error_capture<R>(vm: &mut Vm, fname: &str, f: impl FnOnce() -> R) -> R {
     CAPTURED_ERRORS.with(|cell| cell.borrow_mut().clear());
-    unsafe { php_compat_set_error_cb(Some(error_trampoline)) };
     let result = f();
-    unsafe { php_compat_set_error_cb(None) };
     let errors = CAPTURED_ERRORS.with(|cell| cell.borrow_mut().split_off(0));
     for (err_type, msg) in errors {
         if err_type == 8 {
@@ -95,7 +81,7 @@ fn with_error_capture<R>(vm: &mut Vm, fname: &str, f: impl FnOnce() -> R) -> R {
 // ---- Finfo object state -----------------------------------------------------
 
 pub struct FinfoObj {
-    pub magic: *mut magic_set,
+    magic: *mut magic_set,
 }
 
 impl Drop for FinfoObj {
@@ -218,7 +204,7 @@ fn open_magic(
         }
     }
 
-    let magic = unsafe { magic_open(flags as c_int) };
+    let magic = magic_open(flags as c_int);
     if magic.is_null() {
         if is_ctor {
             vm.throw_error("Exception", "Constructor failed");
@@ -650,7 +636,7 @@ fn mime_content_type_func(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 return Zval::Null;
             }
 
-            let magic = unsafe { magic_open(16) }; // MAGIC_MIME_TYPE = 16
+            let magic = magic_open(16); // MAGIC_MIME_TYPE = 16
             if magic.is_null() {
                 vm.warn("mime_content_type(): Failed to load magic database");
                 return Zval::Bool(false);
@@ -717,7 +703,7 @@ fn mime_content_type_func(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             res
         }
         Zval::Resource(r) => {
-            let magic = unsafe { magic_open(16) };
+            let magic = magic_open(16);
             if magic.is_null() {
                 vm.warn("mime_content_type(): Failed to load magic database");
                 return Zval::Bool(false);

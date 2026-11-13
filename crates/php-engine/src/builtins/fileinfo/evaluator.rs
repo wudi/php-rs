@@ -28,12 +28,13 @@
 
 //! Rule and continuation traversal for the v19 magic database.
 
-use std::ffi::{c_char, c_int, c_void};
+use super::output::{RuleArgument, file_error, file_magerror, file_printf, print_rule};
+use std::ffi::{c_char, c_int};
 use std::mem::MaybeUninit;
 
 use super::{
     buffer::Buffer,
-    detectors::{APPLE, CONTINUE, EXTENSION, MIME_ENCODING, MIME_TYPE, file_printf},
+    detectors::{APPLE, CONTINUE, EXTENSION, MIME_ENCODING, MIME_TYPE},
     magic_set,
 };
 
@@ -50,7 +51,7 @@ const STRING_BINARY: u8 = 0x40;
 
 #[repr(C, align(8))]
 pub(super) struct Rule {
-    level: u16,
+    pub(super) level: u16,
     pub(super) flags: u8,
     pub(super) factor: u8,
     pub(super) relation: u8,
@@ -59,11 +60,11 @@ pub(super) struct Rule {
     pub(super) indirect_kind: u8,
     pub(super) indirect_op: u8,
     pub(super) mask_op: u8,
-    conditional: u8,
+    pub(super) conditional: u8,
     pub(super) factor_op: u8,
     pub(super) offset: i32,
     pub(super) indirect_offset: i32,
-    line: u32,
+    pub(super) line: u32,
     pub(super) operands: [u8; 136],
     pub(super) description: [u8; 64],
     pub(super) mime: [u8; 80],
@@ -72,57 +73,6 @@ pub(super) struct Rule {
 }
 
 const _: () = assert!(size_of::<Rule>() == 432);
-
-#[repr(C)]
-struct Level {
-    offset: i32,
-    matched: c_int,
-    last_match: c_int,
-    last_condition: c_int,
-}
-
-unsafe extern "C" {
-    fn file_check_mem(ms: *mut magic_set, level: u32) -> c_int;
-    fn php_rs_magic_rule_line(ms: *mut magic_set, rule: *const Rule);
-    fn php_rs_magic_offset_fields(ms: *mut magic_set, current: *mut *mut u32, end: *mut *mut u32);
-    fn php_rs_magic_offset_error(ms: *mut magic_set, base: usize, level: u32);
-    fn php_rs_magic_offset_debug(
-        ms: *mut magic_set,
-        view: *const Buffer,
-        source: *const Buffer,
-        offset: i32,
-        level: u32,
-    );
-    fn php_rs_magic_rule_limits(
-        ms: *mut magic_set,
-        indirect: *mut u16,
-        named: *mut u16,
-        regex: *mut usize,
-    );
-    fn php_rs_magic_read_debug(
-        ms: *mut magic_set,
-        rule: *const Rule,
-        offset: u32,
-        base: usize,
-        len: usize,
-        indirect: u16,
-        named: u16,
-    );
-    fn php_rs_magic_read_dump(ms: *mut magic_set, rule: *const Rule, offset: u32);
-    fn php_rs_magic_has_error(ms: *mut magic_set) -> c_int;
-    fn php_rs_magic_conversion_error(ms: *mut magic_set, rule: *mut Rule, status: c_int);
-    fn file_error(ms: *mut magic_set, error: c_int, format: *const c_char, ...);
-    fn file_push_buffer(ms: *mut magic_set) -> *mut c_void;
-    fn file_pop_buffer(ms: *mut magic_set, saved: *mut c_void) -> *mut c_char;
-    fn php_rs_magic_level(ms: *mut magic_set, level: u32) -> *mut Level;
-    fn php_rs_magic_rule_end(
-        ms: *mut magic_set,
-        rule: *mut Rule,
-        view: *const Buffer,
-        offset: usize,
-        level: u32,
-    ) -> c_int;
-}
 
 impl Rule {
     pub(super) fn level(&self) -> u16 {
@@ -162,10 +112,22 @@ impl Rule {
     }
 }
 
+fn debug_hex(value: u32) -> String {
+    if value == 0 {
+        "0".to_owned()
+    } else {
+        format!("{value:#x}")
+    }
+}
+
 unsafe fn rule_limits(ms: *mut magic_set) -> (u16, u16, usize) {
-    let (mut indirect, mut named, mut regex) = (0, 0, 0);
-    unsafe { php_rs_magic_rule_limits(ms, &mut indirect, &mut named, &mut regex) };
-    (indirect, named, regex)
+    unsafe {
+        (
+            (*ms).indirect_max,
+            (*ms).name_max,
+            usize::from((*ms).regex_max),
+        )
+    }
 }
 
 unsafe fn read_rule(
@@ -194,7 +156,7 @@ unsafe fn read_rule(
     let (indir_max, name_max, regex_max) = unsafe { rule_limits(ms) };
     if unsafe { *indirect } >= indir_max {
         unsafe {
-            file_error(
+            file_error!(
                 ms,
                 0,
                 c"indirect count (%hu) exceeded".as_ptr(),
@@ -205,7 +167,7 @@ unsafe fn read_rule(
     }
     if unsafe { *named } >= name_max {
         unsafe {
-            file_error(
+            file_error!(
                 ms,
                 0,
                 c"name use count (%hu) exceeded".as_ptr(),
@@ -214,14 +176,9 @@ unsafe fn read_rule(
         };
         return -1;
     }
-    let mut value = std::ptr::null_mut();
-    let mut search = std::ptr::null_mut();
-    let mut current = std::ptr::null_mut();
-    let mut end = std::ptr::null_mut();
-    unsafe {
-        super::matching::php_rs_magic_check_fields(ms, &mut value, &mut search);
-        php_rs_magic_offset_fields(ms, &mut current, &mut end);
-    }
+    let value = unsafe { (&raw mut (*ms).value).cast::<[u8; 128]>() };
+    let search = unsafe { &raw mut (*ms).search };
+    let current = unsafe { &raw mut (*ms).offset };
     let (_, input, len) = unsafe { (*view).input_parts() };
     let mut offset = unsafe { *current };
     let range = u32::from_ne_bytes(m.operands[..4].try_into().unwrap());
@@ -247,7 +204,14 @@ unsafe fn read_rule(
         offset.wrapping_add(base as u32),
     );
     if flags & DEBUG != 0 {
-        unsafe { php_rs_magic_read_debug(ms, rule, offset, base, len, *indirect, *named) };
+        eprintln!(
+            "mget(type={}, flag={}, offset={offset}, o={base}, nbytes={len}, il={}, nc={})",
+            m.kind,
+            debug_hex(u32::from(m.flags)),
+            unsafe { *indirect },
+            unsafe { *named },
+        );
+        unsafe { super::format::debug_rule(ms, rule, offset) };
     }
 
     if indirect_flag != 0 {
@@ -280,7 +244,7 @@ unsafe fn read_rule(
                 return 0;
             }
             offset =
-                offset.wrapping_add(unsafe { (*php_rs_magic_level(ms, level - 1)).offset } as u32);
+                offset.wrapping_add(unsafe { (*super::state::level(ms, level - 1)).offset } as u32);
             if offset == 0 {
                 if flags & DEBUG != 0 {
                     eprintln!("indirect *zero* offset");
@@ -294,7 +258,7 @@ unsafe fn read_rule(
         copy(0, len, offset);
         unsafe { *current = offset };
         if flags & DEBUG != 0 {
-            unsafe { php_rs_magic_read_dump(ms, rule, offset) };
+            unsafe { super::format::debug_rule(ms, rule, offset) };
         }
     }
 
@@ -305,10 +269,9 @@ unsafe fn read_rule(
         if offset == 0 || offset as usize > len {
             return 0;
         }
-        let saved = unsafe { file_push_buffer(ms) };
-        if saved.is_null() {
+        let Some(saved) = (unsafe { super::state::push_buffer(ms) }) else {
             return -1;
-        }
+        };
         let data = unsafe {
             std::slice::from_raw_parts(input.add(offset as usize), len - offset as usize)
         };
@@ -323,15 +286,26 @@ unsafe fn read_rule(
         if flags & DEBUG != 0 {
             eprintln!("indirect @offs={offset}[{status}]");
         }
-        let output = unsafe { file_pop_buffer(ms, saved) };
-        if output.is_null() && unsafe { php_rs_magic_has_error(ms) } != 0 {
+        let output = unsafe { super::state::pop_buffer(ms, saved) };
+        if output.is_null() && unsafe { super::state::has_error(ms) } {
             return -1;
         }
         let mut outcome = status;
         if status == 1 {
             let description = m.description.as_ptr().cast::<c_char>();
-            if (flags & NO_DESCRIPTION == 0 && unsafe { file_printf(ms, description, offset) } < 0)
-                || unsafe { file_printf(ms, c"%s".as_ptr(), output) } < 0
+            if (flags & NO_DESCRIPTION == 0
+                && unsafe { print_rule(ms, description, RuleArgument::Word(offset)) } < 0)
+                || unsafe {
+                    file_printf!(
+                        ms,
+                        c"%s".as_ptr(),
+                        if output.is_null() {
+                            c"(null)".as_ptr()
+                        } else {
+                            output
+                        }
+                    )
+                } < 0
             {
                 outcome = -1;
             }
@@ -341,7 +315,7 @@ unsafe fn read_rule(
     }
     if m.kind == NAME {
         if flags & NO_DESCRIPTION == 0
-            && unsafe { file_printf(ms, c"%s".as_ptr(), m.description.as_ptr().cast::<c_char>()) }
+            && unsafe { file_printf!(ms, c"%s".as_ptr(), m.description.as_ptr().cast::<c_char>()) }
                 < 0
         {
             return -1;
@@ -377,7 +351,20 @@ unsafe fn read_rule(
     let converted =
         unsafe { php_rs_magic_convert(value, m.kind, mask, string_flags, m.mask_op, flip) };
     if converted < 0 {
-        unsafe { php_rs_magic_conversion_error(ms, rule, converted) };
+        unsafe {
+            match converted {
+                -1 => file_magerror!(ms, c"zerodivide in mconvert()".as_ptr()),
+                -2 => {
+                    super::database::checked_pstring_width(ms, string_flags);
+                }
+                -3 => file_magerror!(
+                    ms,
+                    c"invalid type %d in mconvert()".as_ptr(),
+                    c_int::from(m.kind),
+                ),
+                _ => {}
+            }
+        }
         return 0;
     }
     converted
@@ -396,9 +383,8 @@ unsafe fn prepare_rule(
     level: u32,
     flags: c_int,
 ) -> bool {
-    let mut current = std::ptr::null_mut();
-    let mut end = std::ptr::null_mut();
-    unsafe { php_rs_magic_offset_fields(ms, &raw mut current, &raw mut end) };
+    let current = unsafe { &raw mut (*ms).offset };
+    let end = unsafe { &raw mut (*ms).end_offset };
     let relative = rule.flags & (RELATIVE | INDIRECT_RELATIVE) != 0;
     let from_end = rule.flags & FROM_END != 0;
     let offset = if from_end {
@@ -411,7 +397,7 @@ unsafe fn prepare_rule(
             return false;
         }
         if base != 0 {
-            unsafe { php_rs_magic_offset_error(ms, base, level) };
+            unsafe { file_magerror!(ms, c"non zero offset %zu at level %u".as_ptr(), base, level) };
             return false;
         }
         let Some((view_buffer, start)) =
@@ -434,13 +420,50 @@ unsafe fn prepare_rule(
         unsafe { current.write((*end).wrapping_add(offset as u32)) };
     }
     if flags & 1 != 0 {
-        unsafe { php_rs_magic_offset_debug(ms, view, source, offset, level) };
+        let (front, len, tail) = unsafe { (*view).debug_parts() };
+        let (source_front, source_len, source_tail) = unsafe { (*source).debug_parts() };
+        eprintln!(
+            "bb=[{front:p},{len},{tail}], {} [b={source_front:p},{source_len},{source_tail}], [o={}, c={level}]",
+            unsafe { (*ms).offset } as i32,
+            debug_hex(offset as u32)
+        );
     }
     if level != 0 && rule.flags & RELATIVE != 0 {
-        let parent = unsafe { (*php_rs_magic_level(ms, level - 1)).offset };
+        let parent = unsafe { (*super::state::level(ms, level - 1)).offset };
         unsafe { *current = (*current).wrapping_add(parent as u32) };
     }
     true
+}
+
+unsafe fn finish_rule(
+    ms: *mut magic_set,
+    rule: *const Rule,
+    view: *const Buffer,
+    offset: usize,
+    level: u32,
+) -> c_int {
+    unsafe {
+        let previous = if (*rule).level == 0 {
+            std::ptr::null_mut()
+        } else {
+            &raw mut (*super::state::level(ms, u32::from((*rule).level) - 1)).offset
+        };
+        let search = &(*ms).search;
+        let (_, _, len) = (*view).input_parts();
+        super::offset::continuation_offset(
+            rule,
+            len,
+            offset,
+            (*ms).offset,
+            (&raw mut (*ms).value).cast(),
+            search.start,
+            search.len,
+            search.offset,
+            search.match_len,
+            previous,
+            &raw mut (*super::state::level(ms, level)).offset,
+        )
+    }
 }
 
 /// # Safety
@@ -474,7 +497,7 @@ pub(super) unsafe extern "C" fn php_rs_magic_match_group(
     }
     let flags = unsafe { super::magic_getflags(ms) };
     let print = flags & (MIME_TYPE | MIME_ENCODING | APPLE | EXTENSION) == 0;
-    if unsafe { file_check_mem(ms, 0) } == -1 {
+    if unsafe { super::state::file_check_mem(ms, 0) } == -1 {
         return -1;
     }
 
@@ -496,7 +519,7 @@ pub(super) unsafe extern "C" fn php_rs_magic_match_group(
                     continue 'groups;
                 }
             } else {
-                unsafe { php_rs_magic_rule_line(ms, rule) };
+                unsafe { (*ms).line = (*rule).line as usize };
                 let rule_level = u32::from(unsafe { (*rule).level });
                 if level < rule_level {
                     continue;
@@ -507,9 +530,9 @@ pub(super) unsafe extern "C" fn php_rs_magic_match_group(
                 continue 'groups;
             }
             if top {
-                unsafe { php_rs_magic_rule_line(ms, rule) };
+                unsafe { (*ms).line = (*rule).line as usize };
             } else if matches!(unsafe { (*rule).conditional }, 2 | 3)
-                && unsafe { (*php_rs_magic_level(ms, level)).last_match } == 1
+                && unsafe { (*super::state::level(ms, level)).last_match } == 1
             {
                 continue;
             }
@@ -546,11 +569,11 @@ pub(super) unsafe extern "C" fn php_rs_magic_match_group(
                 if top {
                     continue 'groups;
                 }
-                unsafe { (*php_rs_magic_level(ms, level)).last_match = 0 };
+                unsafe { (*super::state::level(ms, level)).last_match = 0 };
                 continue;
             }
             if !top {
-                let state = unsafe { &mut *php_rs_magic_level(ms, level) };
+                let state = unsafe { &mut *super::state::level(ms, level) };
                 state.last_match = 1;
                 match unsafe { (*rule).kind } {
                     CLEAR => state.matched = 0,
@@ -584,7 +607,7 @@ pub(super) unsafe extern "C" fn php_rs_magic_match_group(
                     }
                     if !top
                         && unsafe { *separator != 0 && (*rule).flags & NO_SPACE == 0 }
-                        && unsafe { file_printf(ms, c" ".as_ptr()) } == -1
+                        && unsafe { file_printf!(ms, c" ".as_ptr()) } == -1
                     {
                         return -1;
                     }
@@ -595,14 +618,14 @@ pub(super) unsafe extern "C" fn php_rs_magic_match_group(
                 }
             }
 
-            if unsafe { php_rs_magic_rule_end(ms, rule, view, offset, level) } <= 0 {
+            if unsafe { finish_rule(ms, rule, view, offset, level) } <= 0 {
                 if top {
                     continue 'groups;
                 }
             } else {
                 level += 1;
             }
-            if unsafe { file_check_mem(ms, level) } == -1 {
+            if unsafe { super::state::file_check_mem(ms, level) } == -1 {
                 return -1;
             }
         }

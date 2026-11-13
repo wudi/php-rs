@@ -54,6 +54,10 @@ impl Buffer {
         (self.fd, self.front.cast(), self.front_len)
     }
 
+    pub(super) fn debug_parts(&self) -> (*const c_void, usize, usize) {
+        (self.front, self.front_len, self.end_len)
+    }
+
     /// # Safety
     /// Source must point to a live buffer. The returned buffer borrows the
     /// source descriptor and the bytes, which must outlive its use.

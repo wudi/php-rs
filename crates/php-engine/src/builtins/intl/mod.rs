@@ -273,6 +273,7 @@ pub mod listformatter;
 pub mod locale;
 mod locale_languages;
 mod locale_likely_aliases;
+mod locale_tag;
 pub mod msgformat;
 mod native_collation;
 pub mod normalizer;

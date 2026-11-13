@@ -424,7 +424,7 @@ token stream over it to reach the state bison would have reported from.
 
 Known remaining divergences, all traced to the grammar rather than the new code:
 mid-rule actions (`$@1`) that php-src's grammar has and ours does not, so the two
-automata really do differ around `namespace <name> {`. `namespace A\` reports
+automata really do differ around `namespace <name> {`. `namespace A` reports
 `expecting ";" or "{"` where Zend says `expecting "{"` (`Zend/tests/namespaces/
 namespace_name_namespace_start.phpt`), and one interpolation-in-heredoc case differs
 for the same reason. Restoring the `$@` markers in `zend.y` would remove the
@@ -441,7 +441,7 @@ run.
 |---|---|---|---|---|
 | 1 | `pdo_sqlite` + PDO core | 89 + 135 pdo | 81/0 + 7/0 | merged; four drivers on one boundary — see P0.4, and the one missing driver (`odbc`). Server-backed counts were not measurable today |
 | 2 | `calendar` | 54 | 48/0 | merged; 6 skipped are 32-bit only |
-| 3 | `fileinfo` | 65 | 63/0 | merged; vendored libmagic + embedded data_file.c (static archive, linkage OK) |
+| 3 | `fileinfo` | 65 | 63/0 | native rule engine and embedded v19 database |
 | 4 | `sodium` | 31 | 28/3 | merged; links Homebrew libsodium 26/31.0.0; the 3 are `random_bytes`/`password_hash` in the tests |
 | 5 | `phar` | 575 | 203/199 | merged; remaining work in "`phar` — what is left" below |
 | 6 | `pgsql` + `pdo_pgsql` | 102 + 77 | 3/0 + 3/0 | both merged over `libpq.5`. The counts are server-gated: 99 + 74 skip without the fixtures |
@@ -527,10 +527,20 @@ database, owns the loaded rule maps, and reads custom text database files
 and directories in sorted order. Rust dispatches each rule line, parses
 MIME, Apple, extension and strength annotations, decodes string and numeric
 operands and their modifiers, parses direct and indirect offsets,
-and tracks source locations.
-Port the remaining custom text grammar from
-`apprentice.c`. Preserve custom text and compiled
-database loading, including fallback and diagnostics.
+selects rule types and relations, and copies descriptions with PHP
+spacing and truncation rules. Rust also allocates continuation records
+and tracks conditional branches at each level during parsing. The rule
+type table and description format validation are also in Rust. Text
+database loading now classifies rule groups, computes strength, and
+orders groups with PHP's bytewise tie-breaker. It uses the host sort
+for the ordering of duplicate roots with different continuations.
+Rust coalesces the sorted groups into the same records used for compiled
+databases. Rust owns the runtime handle, continuation snapshots, output
+buffer reset, and printable output. Rule diagnostics and debug dumps
+run in Rust. Rust validates dynamic rule formats before dispatching to
+the platform formatter. It embeds the byte-identical v19 magic database.
+The release build compiles no Fileinfo C sources or libmagic archive.
+Fileinfo regex matching still uses the project's PCRE2 bindings.
 Keep PHP's stream handling and flags in the existing extension adapter.
 Port the remaining format-specific detection stages outside the rule evaluator. Check exact
 description and MIME output against the same fixture corpus, including
@@ -596,15 +606,28 @@ The same probe matched 19,273 structured inputs through parseLocale.
 Locale variant extraction now uses Rust and matched 3,613 IDs through
 getAllVariants and parseLocale, including legacy separators and POSIX
 extensions. Locale keyword enumeration and value validation also use Rust
-and matched 1,611 locale IDs. Locale direction now uses Rust for explicit
+and matched 1,611 locale IDs. Calendar keyword values now use the pinned
+preference table with Rust region resolution, including rg and sd. The
+release binary no longer imports ucal_getKeywordValuesForLocale. All
+5,446 probe cases and 69 calendar and iterator PHPTs matched PHP.
+Locale direction now uses Rust for explicit
 scripts and common-language defaults, with ICU4X likely-script inference
 for the remaining cases. The direction probe matched 19,452 locale IDs.
 Likely-subtag expansion and minimization use ICU4X CLDR 49 with the pinned
 ICU alias tables and PHP compatibility rules. The probe matched 26,074 IDs.
 Process-default selection and normalization now use Rust. Locale
 canonicalization and the number/date formatter callers also use the Rust
-normalizer, which matched 1,275 IDs. BCP 47 tag translation still uses
-ICU4C.
+normalizer, which matched 1,275 IDs. BCP 47 to ICU locale ID conversion
+now uses Rust and generated ICU 79.1 alias and keyword data. The direct
+probe matched 5,532 tags, and the release binary no longer imports
+uloc_forLanguageTag. The reverse conversion also uses Rust and matched
+6,080 strict and permissive cases against ICU 79.1. The release binary
+no longer imports uloc_toLanguageTag. The locale, list formatter and
+grapheme edit-distance run reported 37 passes and seven ICU-version
+skips. List formatter lookup now uses the base locale for pattern data
+and follows ICU process-default fallback for the legacy Yiddish ID.
+The list formatter matched 8,271 cases plus 1,404 checks across three
+process locales.
 Locale::setDefault updates request INI state without changing the process
 locale. The probe matched 65 environment and runtime cases. Malformed
 environment IDs that crash the reference use en_US_POSIX.
@@ -620,6 +643,11 @@ Built-in resource bundle locale enumeration uses Rust tables generated
 from the pinned ICU 79.1 reference. External bundle enumeration and
 resource access still use ICU4C.
 
+IntlTimeZone::getTZDataVersion uses the pinned Rust timezone metadata
+(2026e). The release binary no longer imports ucal_getTZDataVersion.
+IntlTimeZone::useDaylightTime uses the same pinned zoneinfo data to
+check the current UTC year, including historical transitions and
+recurring rules. Its ICU4C shim entry point was removed.
 Windows-to-IANA time zone lookup uses Rust and the ICU 79.1 mapping
 table. All 1,218 lookup cases matched the pinned PHP reference. The reverse
 lookup uses a generated Rust table for system IDs and aliases. Embedded
@@ -713,7 +741,7 @@ Fixed in the last two rounds (each with its root cause):
   `php_dom_shim_pre_insert` now splices by hand (no merging), and the Zend-side
   `pre_insert_valid`/`dom_hierarchy`/empty-fragment warning were ported. Verified
   today: `ParentNode_append_fragment_text_coalesce.phpt` passes.
-- **The modern `Dom\` node classes had no native registration**, so a
+- **The modern `Dom` node classes had no native registration**, so a
   `Dom\Attr`/`Dom\Text`/`Dom\Node` wrapper carried no node at all and every
   property read raised "must not be accessed before initialization".
 - **Attribute names**: `valid_name` checked `xmlValidateNCName`, so `foo:bar`
@@ -795,7 +823,7 @@ Existing compatibility gaps:
    handling, document-dependent case folding, scoping, result order and
    parser exceptions. Use `ext/dom/lexbor/selectors-adapted/selectors.c` to
    identify PHP's selector matching rules.
-3. **Modern `Dom\` serialisation.** The document writer now emits the
+3. **Modern `Dom` serialisation.** The document writer now emits the
    declaration and serializes each top-level child in order. Port
    `xml_serializer.c`'s remaining per-node behavior onto that writer, including
    namespace-prefix generation, attribute and text escaping, well-formedness

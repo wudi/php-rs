@@ -468,11 +468,6 @@ fn get_available_locales(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn is_calendar_locale_variant(part: &[u8]) -> bool {
-    ((5..=8).contains(&part.len()) || (part.len() == 4 && part[0].is_ascii_digit()))
-        && part.iter().all(u8::is_ascii_alphanumeric)
-}
-
 /// An explicit region wins for locale IDs without extensions.
 fn calendar_region_locale(locale: &[u8]) -> Option<Vec<u8>> {
     let mut parts = locale.split(|&b| matches!(b, b'-' | b'_'));
@@ -491,10 +486,6 @@ fn calendar_region_locale(locale: &[u8]) -> Option<Vec<u8>> {
     {
         return None;
     }
-    // A singleton starts an extension, which may override the region.
-    if !parts.all(is_calendar_locale_variant) {
-        return None;
-    }
     let region = region.to_ascii_uppercase();
     let aliases = super::locale_languages::REGION_ALIASES;
     let region = if region.len() == 3 && region[0].is_ascii_alphabetic() {
@@ -509,37 +500,61 @@ fn calendar_region_locale(locale: &[u8]) -> Option<Vec<u8>> {
     Some(id)
 }
 
-fn calendar_region_override(locale: &[u8]) -> Option<Vec<u8>> {
-    use icu_locale_core::extensions::unicode::key;
+fn calendar_region_keyword(locale: &[u8], keyword: &[u8]) -> Result<Option<Vec<u8>>, ()> {
+    let Some(pairs) = super::locale::keyword_pairs(locale) else {
+        return Ok(None);
+    };
+    let Some((_, value)) = pairs.into_iter().find(|(name, _)| *name == keyword) else {
+        return Ok(None);
+    };
+    if !value
+        .iter()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'+' | b'/'))
+    {
+        return Err(());
+    }
+    Ok(calendar_override_region_key(value))
+}
 
-    if locale.contains(&b'@') {
-        let pairs = super::locale::keyword_pairs(locale)?;
-        let (_, region) = pairs.into_iter().find(|(name, _)| {
-            name.iter()
-                .filter(|&&b| b != b' ')
-                .map(u8::to_ascii_lowercase)
-                .eq(b"rg".iter().copied())
-        })?;
-        return calendar_override_region_key(region);
+fn calendar_preference_region(locale: &[u8]) -> Result<Option<Vec<u8>>, ()> {
+    let Some(normalized) = super::locale::normalize_locale_id(locale, false) else {
+        return Ok(None);
+    };
+    let base = normalized
+        .split(|&b| matches!(b, b'@' | b'.'))
+        .next()
+        .unwrap_or_default();
+    if let Some(region) =
+        calendar_region_keyword(&normalized, b"rg")?.or_else(|| calendar_region_locale(base))
+    {
+        return Ok(Some(region));
     }
-    let normalized = std::str::from_utf8(locale).ok()?.replace('_', "-");
-    let locale: icu_locale_core::Locale = normalized.parse().ok()?;
-    let value = locale.extensions.unicode.keywords.get(&key!("rg"))?;
-    let first = value.get_subtag(0)?.as_str().as_bytes();
-    if value.get_subtag(1).is_some() {
-        return None;
+    if let Some(region) = calendar_region_keyword(&normalized, b"sd")? {
+        return Ok(Some(region));
     }
-    calendar_override_region_key(first)
+    if base.is_empty() {
+        return Ok(None);
+    }
+    Ok(super::locale::transform_likely_subtags(base, true)
+        .as_deref()
+        .and_then(calendar_region_locale))
 }
 
 fn calendar_override_region_key(value: &[u8]) -> Option<Vec<u8>> {
-    // ICU accepts a 3–6 byte value and reads its leading country code.
-    if !(3..=6).contains(&value.len())
-        || !value[..2].iter().all(u8::is_ascii_alphabetic)
-        || !value
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/' | b'+'))
-    {
+    // ICU 79.1 RegionValidateMap indexes two ASCII letters in base 26.
+    const VALID_REGIONS: [u32; 22] = [
+        0xeedf597c, 0xdeddbdef, 0x15943f3f, 0x0e00d580, 0xb0095c00, 0x0015fb9f, 0x781c068d,
+        0x0340400f, 0xf42b1d00, 0xfd4f8141, 0x25d7fffc, 0x0100084b, 0x538f3c40, 0x40000001,
+        0xfdf15100, 0x9fbb7ae7, 0x0410419a, 0x00408557, 0x00004002, 0x00100001, 0x00400408,
+        0x00000001,
+    ];
+    if !(3..=6).contains(&value.len()) || !value[..2].iter().all(u8::is_ascii_alphabetic) {
+        return None;
+    }
+    let first = usize::from(value[0].to_ascii_uppercase() - b'A');
+    let second = usize::from(value[1].to_ascii_uppercase() - b'A');
+    let index = first * 26 + second;
+    if VALID_REGIONS[index / 32] & (1 << (index % 32)) == 0 {
         return None;
     }
     let mut id = b"und_".to_vec();
@@ -548,10 +563,8 @@ fn calendar_override_region_key(value: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn get_keyword_values_for_locale(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    use icu_locale_core::extensions::unicode::key;
-
     error_reset(vm);
-    let key = vm.zval_to_bytes_silent(&arg(a, 0));
+    // ICU ignores the keyword name and always returns calendar preferences.
     let locale = vm.zval_to_bytes_silent(&arg(a, 1));
     let common = crate::vm::ops::truthy(&arg(a, 2));
     let locale_bytes = icu::cstr_bytes(&locale);
@@ -564,83 +577,13 @@ fn get_keyword_values_for_locale(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         );
         return Zval::Bool(false);
     }
-    let region_locale = if let Some(at) = keyword_start
-        && locale_bytes[at + 1..]
-            .split(|&b| b == b';')
-            .next()
-            .is_some_and(|field| field.contains(&b'='))
-        && super::locale::keyword_pairs(locale_bytes).is_none()
-    {
-        // ICU 79 falls back to the world preferences when an assignment
-        // list is malformed. Legacy modifiers without assignments differ.
-        Some(b"und_001".to_vec())
-    } else {
-        calendar_region_override(locale_bytes).or_else(|| {
-            let parsed_base;
-            let base = if let Some(at) = keyword_start {
-                // Calendar selection keywords do not change the preference
-                // list. An rg value still needs its own validation.
-                let pairs = super::locale::keyword_pairs(locale_bytes)?;
-                if pairs.is_empty()
-                    || pairs.iter().any(|(name, _)| {
-                        name.iter()
-                            .filter(|&&b| b != b' ')
-                            .map(u8::to_ascii_lowercase)
-                            .eq(b"rg".iter().copied())
-                    })
-                {
-                    return None;
-                }
-                &locale_bytes[..at]
-            } else if locale_bytes
-                .split(|&b| matches!(b, b'-' | b'_'))
-                .skip(1)
-                .any(|part| part.len() == 1 && part[0].is_ascii_alphanumeric())
-            {
-                let normalized = std::str::from_utf8(locale_bytes).ok()?.replace('_', "-");
-                let locale: icu_locale_core::Locale = normalized.parse().ok()?;
-                if locale
-                    .extensions
-                    .unicode
-                    .keywords
-                    .get(&key!("rg"))
-                    .is_some()
-                {
-                    return None;
-                }
-                parsed_base = locale.id.to_string();
-                parsed_base.as_bytes()
-            } else {
-                locale_bytes
-            };
-            if base.is_empty() || base.eq_ignore_ascii_case(b"root") {
-                return Some(b"und_001".to_vec());
-            }
-            calendar_region_locale(base).or_else(|| {
-                let mut parts = base.split(|&b| matches!(b, b'-' | b'_')).peekable();
-                let language = parts.next()?;
-                if !(2..=3).contains(&language.len())
-                    || !language.iter().all(u8::is_ascii_alphabetic)
-                {
-                    return None;
-                }
-                let mut likely_id = language.to_vec();
-                if parts.peek().is_some_and(|script| {
-                    script.len() == 4 && script.iter().all(u8::is_ascii_alphabetic)
-                }) {
-                    likely_id.push(b'_');
-                    likely_id.extend_from_slice(parts.next()?);
-                }
-                if parts.peek().is_some_and(|part| part.is_empty()) {
-                    parts.next();
-                }
-                if !parts.all(is_calendar_locale_variant) {
-                    return None;
-                }
-                let expanded = super::locale::transform_likely_subtags(&likely_id, true)?;
-                calendar_region_locale(&expanded)
-            })
-        })
+    let Ok(region_locale) = calendar_preference_region(locale_bytes) else {
+        super::error_set(
+            vm,
+            U_ILLEGAL_ARGUMENT_ERROR,
+            "error calling underlying method",
+        );
+        return Zval::Bool(false);
     };
     let rows = include_str!("calendar_preferences.txt").lines().skip(2);
     let lookup = |locale: &[u8]| {
@@ -652,34 +595,18 @@ fn get_keyword_values_for_locale(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 .then_some(calendars)
         })
     };
-    if let Some(calendars) =
-        lookup(locale_bytes).or_else(|| region_locale.as_deref().and_then(lookup))
-    {
-        let (preferred, all) = calendars
-            .split_once('\t')
-            .expect("generated calendar lists");
-        let items = if common { preferred } else { all }
-            .split_ascii_whitespace()
-            .map(Zval::from)
-            .collect();
-        return super::iterator::make(vm, items).unwrap_or(Zval::Bool(false));
-    }
-    let key = icu::cstring(&key);
-    let locale = icu::cstring(locale_bytes);
-    let mut status: i32 = U_ZERO_ERROR;
-    let e = unsafe {
-        icu::ucal_getKeywordValuesForLocale(
-            key.as_ptr(),
-            locale.as_ptr(),
-            common as i8,
-            &mut status,
-        )
-    };
-    if e.is_null() {
-        super::error_set(vm, status, "error calling underlying method");
-        return Zval::Bool(false);
-    }
-    super::iterator::from_enumeration(vm, e)
+    let calendars = lookup(locale_bytes)
+        .or_else(|| region_locale.as_deref().and_then(lookup))
+        .or_else(|| lookup(b"und_001"))
+        .expect("generated calendar preferences include the world region");
+    let (preferred, all) = calendars
+        .split_once('\t')
+        .expect("generated calendar lists");
+    let items = if common { preferred } else { all }
+        .split_ascii_whitespace()
+        .map(Zval::from)
+        .collect();
+    super::iterator::make(vm, items).unwrap_or(Zval::Bool(false))
 }
 
 /// `intlcal_from_date_time`.

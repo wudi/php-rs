@@ -140,8 +140,6 @@ unsafe extern "C" {
     icu!(uloc_getDisplayVariant(locale: *const c_char, displayLocale: *const c_char, variant: *mut UChar, capacity: i32, status: *mut UErrorCode) -> i32);
     icu!(uloc_getDisplayName(localeID: *const c_char, inLocaleID: *const c_char, result: *mut UChar, maxResultSize: i32, err: *mut UErrorCode) -> i32);
     icu!(uloc_acceptLanguageFromHTTP(result: *mut c_char, resultAvailable: i32, outResult: *mut c_int, httpAcceptLanguage: *const c_char, availableLocales: *mut UEnumeration, status: *mut UErrorCode) -> i32);
-    icu!(uloc_forLanguageTag(langtag: *const c_char, localeID: *mut c_char, localeIDCapacity: i32, parsedLength: *mut i32, err: *mut UErrorCode) -> i32);
-    icu!(uloc_toLanguageTag(localeID: *const c_char, langtag: *mut c_char, langtagCapacity: i32, strict: UBool, err: *mut UErrorCode) -> i32);
 
     // ---- ures (ures.h) ----
     icu!(ures_open(packageName: *const c_char, locale: *const c_char, status: *mut UErrorCode) -> *mut UResourceBundle);
@@ -293,7 +291,6 @@ unsafe extern "C" {
     icu!(ucal_getDayOfWeekType(cal: *const UCalendar, dayOfWeek: i32, status: *mut UErrorCode) -> i32);
     icu!(ucal_getWeekendTransition(cal: *const UCalendar, dayOfWeek: i32, status: *mut UErrorCode) -> i32);
     icu_v!(ucal_setMillis(cal: *mut UCalendar, dateTime: f64, status: *mut UErrorCode));
-    icu!(ucal_getTZDataVersion(status: *mut UErrorCode) -> *const c_char);
     icu!(ucal_getCanonicalTimeZoneID(id: *const UChar, len: i32, result: *mut UChar, resultCapacity: i32, isSystemID: *mut UBool, status: *mut UErrorCode) -> i32);
     icu!(ucal_getTimeZoneDisplayName(cal: *const UCalendar, type_: i32, locale: *const c_char, result: *mut UChar, resultLength: i32, status: *mut UErrorCode) -> i32);
     icu_v!(ucal_getTimeZoneOffsetFromLocal(cal: *const UCalendar, nonExistingTimeOpt: i32, duplicatedTimeOpt: i32, rawOffset: *mut i32, dstOffset: *mut i32, status: *mut UErrorCode));
@@ -304,7 +301,6 @@ unsafe extern "C" {
     icu!(ucal_isWeekend(cal: *const UCalendar, date: f64, status: *mut UErrorCode) -> UBool);
     icu!(ucal_getGregorianChange(cal: *const UCalendar, status: *mut UErrorCode) -> f64);
     icu_v!(ucal_setGregorianChange(cal: *mut UCalendar, date: f64, status: *mut UErrorCode));
-    icu!(ucal_getKeywordValuesForLocale(key: *const c_char, locale: *const c_char, commonlyUsed: UBool, status: *mut UErrorCode) -> *mut UEnumeration);
 
     // ---- uspoof (uspoof.h) + uset ----
     icu!(uspoof_open(status: *mut UErrorCode) -> *mut USpoofChecker);
@@ -377,7 +373,6 @@ unsafe extern "C" {
         out: *mut UChar,
         cap: i32,
     ) -> i32;
-    pub fn phprs_tz_use_daylight_time(id: *const UChar, len: i32) -> i32;
     pub fn phprs_udat_set_time_zone(fmt: *mut UDateFormat, id: *const UChar, len: i32);
     pub fn phprs_tz_iana_id(
         id: *const UChar,

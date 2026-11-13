@@ -146,8 +146,7 @@ pub(super) fn indirect_offset(
 /// The rule and value must point to live storage. Nonempty DER search data
 /// must be readable, and the offset pointers must be writable and disjoint
 /// from the rule, value and search data. Previous may be null.
-#[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn php_rs_magic_continuation_offset(
+pub(super) unsafe fn continuation_offset(
     rule: *const super::evaluator::Rule,
     len: usize,
     base: usize,
@@ -186,8 +185,7 @@ pub(super) unsafe extern "C" fn php_rs_magic_continuation_offset(
                     length = index;
                 }
                 if rule.kind == 13 {
-                    let width =
-                        super::database::php_rs_magic_pstring_length_size(string_flags & 0xf80);
+                    let width = super::database::pstring_width(string_flags & 0xf80);
                     if width == 0 {
                         return -1;
                     }
