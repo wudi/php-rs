@@ -3426,21 +3426,14 @@ mkdbname(struct magic_set *ms, const char *fn, int strip)
 file_protected size_t
 file_pstring_length_size(struct magic_set *ms, const struct magic *m)
 {
-	switch (m->str_flags & PSTRING_LEN) {
-	case PSTRING_1_LE:
-		return 1;
-	case PSTRING_2_LE:
-	case PSTRING_2_BE:
-		return 2;
-	case PSTRING_4_LE:
-	case PSTRING_4_BE:
-		return 4;
-	default:
+	uint32_t length_flag = m->str_flags & PSTRING_LEN;
+	size_t width = php_rs_magic_pstring_length_size(length_flag);
+	if (width == 0) {
 		file_error(ms, 0, "corrupt magic file "
-		    "(bad pascal string length %d)",
-		    m->str_flags & PSTRING_LEN);
+		    "(bad pascal string length %d)", CAST(int, length_flag));
 		return FILE_BADSIZE;
 	}
+	return width;
 }
 file_protected int
 file_magicfind(struct magic_set *ms, const char *name, struct mlist *v)

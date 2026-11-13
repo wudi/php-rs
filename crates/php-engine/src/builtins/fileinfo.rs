@@ -2,6 +2,7 @@
 
 #![allow(unsafe_op_in_unsafe_fn)]
 
+mod cdf;
 mod database;
 mod json;
 mod simh;

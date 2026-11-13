@@ -93,9 +93,12 @@ file_private union {
 			    CDF_TOLE8(CAST(uint64_t, x))))
 #define CDF_GETUINT32(x, y)	cdf_getuint32(x, y)
 
-#define CDF_MALLOC(n) emalloc(n)
-#define CDF_REALLOC(p, n) erealloc(p, n)
-#define CDF_CALLOC(n, u) ecalloc(n, u)
+extern int php_rs_cdf_allocation_allowed(size_t, size_t);
+extern size_t php_rs_cdf_count_chain(const cdf_secid_t *, size_t, cdf_secid_t);
+
+#define CDF_MALLOC(n) (php_rs_cdf_allocation_allowed(1, (n)) ? emalloc(n) : NULL)
+#define CDF_REALLOC(p, n) (php_rs_cdf_allocation_allowed(1, (n)) ? erealloc(p, n) : NULL)
+#define CDF_CALLOC(n, u) (php_rs_cdf_allocation_allowed((n), (u)) ? ecalloc(n, u) : NULL)
 
 #if defined(HAVE_BYTESWAP_H)
 # define _cdf_tole2(x)	bswap_16(x)
@@ -530,39 +533,11 @@ out1:
 size_t
 cdf_count_chain(const cdf_sat_t *sat, cdf_secid_t sid, size_t size)
 {
-	size_t i, j;
-	cdf_secid_t maxsector = CAST(cdf_secid_t, (sat->sat_len * size)
-	    / sizeof(maxsector));
-
-	DPRINTF(("Chain:"));
-	if (sid == CDF_SECID_END_OF_CHAIN) {
-		/* 0-length chain. */
-		DPRINTF((" empty\n"));
-		return 0;
-	}
-
-	for (j = i = 0; sid >= 0; i++, j++) {
-		DPRINTF((" %d", sid));
-		if (j >= CDF_LOOP_LIMIT) {
-			DPRINTF(("Counting chain loop limit"));
-			goto out;
-		}
-		if (sid >= maxsector) {
-			DPRINTF(("Sector %d >= %d\n", sid, maxsector));
-			goto out;
-		}
-		sid = CDF_TOLE4(CAST(uint32_t, sat->sat_tab[sid]));
-	}
-	if (i == 0) {
-		DPRINTF((" none, sid: %d\n", sid));
-		goto out;
-
-	}
-	DPRINTF(("\n"));
-	return i;
-out:
-	errno = EFTYPE;
-	return CAST(size_t, -1);
+	size_t len = sat->sat_len * size / sizeof(cdf_secid_t);
+	size_t count = php_rs_cdf_count_chain(sat->sat_tab, len, sid);
+	if (count == CAST(size_t, -1))
+		errno = EFTYPE;
+	return count;
 }
 
 file_protected int

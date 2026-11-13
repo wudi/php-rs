@@ -478,12 +478,19 @@ crate dependencies.
 
 ### `fileinfo` — native Rust migration
 
+Rust now handles the v19 header and byte swapping, numeric masks, Pascal
+and 16-bit string conversion, CDF sector-chain traversal, and the CSV,
+JSON, SIMH and tar detectors. CDF allocation requests are checked against
+the request's PHP memory limit before libmagic allocates. The upstream
+and differential suites each report 64 passes and one locale skip,
+including a pass for the CDF memory-limit regression.
+
 Decode PHP's v19 compiled magic database, preserving rule order, byte
 order, named rules and continuation levels. Translate the records to the
 Rust rule evaluator and retain custom text and compiled database loading.
 Keep PHP's stream handling and flags in the existing extension adapter.
-Port the detection stages outside the rule evaluator, including character
-encoding, JSON, tar, CDF, and format-specific metadata. Check exact
+Port the remaining detection stages outside the rule evaluator, including
+character encoding, CDF metadata and other format-specific metadata. Check exact
 description and MIME output against the same fixture corpus, including
 date formatting, unsigned values, and nested compression. Verify custom
 database diagnostics and the full bounded suite before removing the C

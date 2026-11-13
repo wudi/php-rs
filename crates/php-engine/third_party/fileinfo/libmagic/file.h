@@ -594,7 +594,10 @@ file_protected int file_looks_utf8(const unsigned char *, size_t,
     file_unichar_t *, size_t *);
 file_protected size_t file_pstring_length_size(struct magic_set *,
     const struct magic *);
+extern size_t php_rs_magic_pstring_length_size(uint32_t);
 extern int php_rs_magic_unpack_pstring(unsigned char *, size_t, uint32_t, int);
+extern void php_rs_magic_copy_string16(const unsigned char *, size_t,
+    unsigned char *, size_t, int);
 file_protected char * file_printable(struct magic_set *, char *, size_t,
     const char *, size_t);
 #ifdef __EMX__

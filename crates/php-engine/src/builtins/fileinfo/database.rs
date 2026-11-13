@@ -1,4 +1,4 @@
-//! Header decoding for PHP's compiled magic databases.
+//! Compiled magic database decoding and rule value conversion.
 
 use std::ffi::c_int;
 
@@ -113,6 +113,16 @@ pub(super) unsafe extern "C" fn php_rs_magic_decode_varint(
     }
 }
 
+#[unsafe(no_mangle)]
+pub(super) extern "C" fn php_rs_magic_pstring_length_size(length_flag: u32) -> usize {
+    match length_flag {
+        0x080 => 1,
+        0x100 | 0x200 => 2,
+        0x400 | 0x800 => 4,
+        _ => 0,
+    }
+}
+
 /// # Safety
 /// The input must point to `len` writable bytes in the rule value buffer.
 #[unsafe(no_mangle)]
@@ -126,18 +136,13 @@ pub(super) unsafe extern "C" fn php_rs_magic_unpack_pstring(
         return 0;
     }
     let bytes = unsafe { std::slice::from_raw_parts_mut(input, len) };
-    let (width, length) = match length_flag {
-        0x080 => (1, usize::from(bytes[0])),
-        0x100 => (2, usize::from(u16::from_be_bytes([bytes[0], bytes[1]]))),
-        0x200 => (2, usize::from(u16::from_le_bytes([bytes[0], bytes[1]]))),
-        0x400 => (
-            4,
-            u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize,
-        ),
-        0x800 => (
-            4,
-            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize,
-        ),
+    let width = php_rs_magic_pstring_length_size(length_flag);
+    let length = match &bytes[..width] {
+        [byte] => usize::from(*byte),
+        [a, b] if length_flag == 0x100 => usize::from(u16::from_be_bytes([*a, *b])),
+        [a, b] => usize::from(u16::from_le_bytes([*a, *b])),
+        [a, b, c, d] if length_flag == 0x400 => u32::from_be_bytes([*a, *b, *c, *d]) as usize,
+        [a, b, c, d] => u32::from_le_bytes([*a, *b, *c, *d]) as usize,
         _ => return 0,
     };
     let length = if includes_prefix != 0 {
@@ -152,6 +157,38 @@ pub(super) unsafe extern "C" fn php_rs_magic_unpack_pstring(
     bytes.copy_within(width..width + copied, 0);
     bytes[copied] = 0;
     1
+}
+
+/// # Safety
+/// The input and output must point to readable and writable buffers of their
+/// respective lengths. The buffers must not overlap, and the output must have
+/// at least one byte.
+#[unsafe(no_mangle)]
+pub(super) unsafe extern "C" fn php_rs_magic_copy_string16(
+    input: *const u8,
+    input_len: usize,
+    output: *mut u8,
+    output_len: usize,
+    big_endian: c_int,
+) {
+    let input = unsafe { std::slice::from_raw_parts(input, input_len) };
+    let output = unsafe { std::slice::from_raw_parts_mut(output, output_len) };
+    let low_byte_index = usize::from(big_endian != 0);
+    let high_byte_index = 1 - low_byte_index;
+    let capacity = output.len() - 1;
+    let mut copied = 0;
+    // Magic string16 compares the low byte of each code unit. A nonzero
+    // high byte prevents a zero low byte from terminating the string.
+    for pair in input.chunks(2).take(capacity) {
+        let Some(&low) = pair.get(low_byte_index) else {
+            break;
+        };
+        let high = pair.get(high_byte_index).copied().unwrap_or_default();
+        output[copied] = if low == 0 && high != 0 { b' ' } else { low };
+        copied += 1;
+    }
+    output[copied] = 0;
+    output[capacity] = 0;
 }
 
 /// # Safety

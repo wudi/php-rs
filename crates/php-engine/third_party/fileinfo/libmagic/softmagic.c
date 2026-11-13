@@ -1339,35 +1339,12 @@ mcopy(struct magic_set *ms, union VALUETYPE *p, int type, int indir,
 			return 0;
 		}
 		case FILE_BESTRING16:
-		case FILE_LESTRING16: {
-			const unsigned char *src = s + offset;
-			const unsigned char *esrc = s + nbytes;
-			char *dst = p->s;
-			char *edst = &p->s[sizeof(p->s) - 1];
-
-			if (type == FILE_BESTRING16)
-				src++;
-
-			/* check that offset is within range */
+		case FILE_LESTRING16:
 			if (offset >= nbytes)
 				break;
-			for (/*EMPTY*/; src < esrc; src += 2, dst++) {
-				if (dst < edst)
-					*dst = *src;
-				else
-					break;
-				if (*dst == '\0') {
-					if (type == FILE_BESTRING16 ?
-					    *(src - 1) != '\0' :
-					    ((src + 1 < esrc) &&
-					    *(src + 1) != '\0'))
-						*dst = ' ';
-				}
-			}
-			*edst = '\0';
-			*dst = '\0';
+			php_rs_magic_copy_string16(s + offset, nbytes - offset,
+			    p->us, sizeof(p->us), type == FILE_BESTRING16);
 			return 0;
-		}
 		case FILE_STRING:	/* XXX - these two should not need */
 		case FILE_PSTRING:	/* to copy anything, but do anyway. */
 			if (m->str_range != 0 && m->str_range < sizeof(*p))
