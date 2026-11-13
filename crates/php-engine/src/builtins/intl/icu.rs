@@ -293,7 +293,6 @@ unsafe extern "C" {
     icu_v!(ucal_setMillis(cal: *mut UCalendar, dateTime: f64, status: *mut UErrorCode));
     icu!(ucal_getCanonicalTimeZoneID(id: *const UChar, len: i32, result: *mut UChar, resultCapacity: i32, isSystemID: *mut UBool, status: *mut UErrorCode) -> i32);
     icu!(ucal_getTimeZoneDisplayName(cal: *const UCalendar, type_: i32, locale: *const c_char, result: *mut UChar, resultLength: i32, status: *mut UErrorCode) -> i32);
-    icu_v!(ucal_getTimeZoneOffsetFromLocal(cal: *const UCalendar, nonExistingTimeOpt: i32, duplicatedTimeOpt: i32, rawOffset: *mut i32, dstOffset: *mut i32, status: *mut UErrorCode));
     icu!(ucal_getTimeZoneTransitionDate(cal: *const UCalendar, type_: i32, transition: *mut f64, status: *mut UErrorCode) -> UBool);
     icu_v!(ucal_clearField(cal: *mut UCalendar, field: i32));
     icu!(ucal_getFieldDifference(cal: *mut UCalendar, target: f64, field: i32, status: *mut UErrorCode) -> i32);

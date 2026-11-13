@@ -466,7 +466,7 @@ also require a symbol or build-input check.
 | libxml2 | [xmloxide](https://github.com/jonwiggins/xmloxide) | Modern HTML parsing has started. Replace the shared tree, XML parser, serialization, XPath, validation and stream adapters. Verify DOM, SimpleXML, libxml, XMLReader, XMLWriter and XSL before removing the link. |
 | libxslt / libexslt | [Xee](https://github.com/Paligo/xee) | Verify the XSLT 1.0 surface, EXSLT, PHP callbacks, stream loading, parameters and security preferences. Reuse the native DOM interchange and remove both links after XSL passes. |
 | ICU4C | [ICU4X](https://github.com/unicode-org/icu4x) | See the intl migration below. |
-| libmagic | [magic-rs](https://github.com/qjerome/magic-rs) | CSV recognition has moved to Rust. The standalone `pure-magic 0.5.0` probe with `magic-db 0.7.0` matched 44/54 MIME results and 37/54 descriptions. Custom text rules loaded, while PHP's compiled v19 database failed as invalid UTF-8. See the fileinfo migration below. |
+| libmagic | Native Rust evaluator | Removed the C build. Rust reads PHP's compiled v19 database and runs the detectors and custom rules. See the fileinfo migration below. |
 | PCRE2 | Native Rust engine or port | [rust-pcre2](https://github.com/BurntSushi/rust-pcre2) still links PCRE2. Inventory PCRE-specific syntax, byte and Unicode matching, captures, limits and errors before selecting or porting an engine. Verify the preg callers and removal of `pcre2-sys`. |
 | timelib | Rust date/time implementation using `std::time` for clocks | Preserve PHP's signed timestamps, calendar and relative arithmetic, time zone transitions, date parsing and diagnostic offsets. Verify DateTime, date and intl callers before dropping the vendored build. |
 | bundled POSIX glob | [glob](https://github.com/rust-lang/glob) and PHP compatibility code | Removed the vendored C build and verified that the release binary has no bundled glob symbols. The affected standard, SPL, ZIP and open_basedir tests pass on macOS, with 5 platform or build skips. A 5,031-case pattern and flag matrix matched PHP. Malformed POSIX class syntax that can crash the reference returns safely in Rust. |
@@ -648,13 +648,28 @@ IntlTimeZone::getTZDataVersion uses the pinned Rust timezone metadata
 IntlTimeZone::useDaylightTime uses the same pinned zoneinfo data to
 check the current UTC year, including historical transitions and
 recurring rules. Its ICU4C shim entry point was removed.
+IntlTimeZone::getOffset and timezone debug output use Rust with the pinned
+zoneinfo history and recurring rules. The differential probe covered all 639
+named IDs, historical transition boundaries, and sub-second and non-finite
+timestamps. The timezone PHPTs reported 45 passes and six skips.
 Windows-to-IANA time zone lookup uses Rust and the ICU 79.1 mapping
 table. All 1,218 lookup cases matched the pinned PHP reference. The reverse
 lookup uses a generated Rust table for system IDs and aliases. Embedded
 NULs can still use ICU4C to consult its canonical ID cache. Date parsing
-now writes back the UTF-8 offset on
-failure. The bounded serial intl suite has 452 passes, 5 failures, 50 skips
-and 1 expected failure.
+now writes back the UTF-8 offset on failure. The bounded serial upstream
+intl suite has 459 passes, five failures, 50 skips and one expected failure.
+
+Two `dateformat_formatObject_*_variant_icu79-1` tests need the pinned ICU
+localized GMT format data. Apply the locale's GMT pattern to the offset field
+during date formatting and verify the same behavior in explicit patterns and
+style-based formatting, including short, long, zero and negative offsets.
+
+The three `uconverter_*callback*` failures need the subclass callback protocol
+at conversion, clone and close. Preserve both conversion passes and their
+reset events. Resolve callbacks on the receiving object, pass the status by
+reference, and check target capacity for each returned byte or UTF-16 unit.
+Validate error propagation and converter ownership when a callback reenters
+conversion or replaces an encoding.
 
 Migrate the remaining character properties, break iteration and locale
 operations. Compare collation and localized formatting against the PHP

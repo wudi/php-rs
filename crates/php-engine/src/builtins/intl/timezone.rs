@@ -18,9 +18,6 @@ use super::super::{BuiltinClass, arg, has_arg};
 /// `UCAL_ZONE_TYPE_*` (ucal.h).
 const ZONE_TYPE_ANY: i64 = 0;
 const ZONE_TYPE_CANONICAL_LOCATION: i64 = 2;
-/// `UCAL_TZ_LOCAL_FORMER` / `UCAL_TZ_LOCAL_LATTER`.
-const TZ_LOCAL_FORMER: i32 = 0x04;
-const TZ_LOCAL_LATTER: i32 = 0x0C;
 
 /// The `TimeZone_object`: an ICU `UCalendar` whose zone stands for the object
 /// (ICU's C API only exposes time zones through a calendar).
@@ -660,44 +657,23 @@ fn get_offset(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
-    // Leave dates outside the range of ordinary calendar arithmetic to ICU.
-    let fixed = (date.abs() <= 8.64e15)
-        .then(|| zone_id(&o).and_then(|id| fixed_raw_offset(&id)))
-        .flatten();
-    let (raw, dst) = if let Some(raw) = fixed {
-        (raw, 0)
+    let id = zone_id(&o).unwrap_or_default();
+    let simple = o
+        .native(|data: &mut TzData| {
+            data.fixed_singleton || data.uses_simple_timezone_default_savings
+        })
+        .unwrap_or(false);
+    let offsets = if simple {
+        super::timezone_offsets::fixed(date, local, fixed_raw_offset(&id).unwrap_or(0))
     } else {
-        let cal = cal_of(&o).unwrap_or(std::ptr::null_mut());
-        let mut status: i32 = U_ZERO_ERROR;
-        let mut raw = 0i32;
-        let mut dst = 0i32;
-        unsafe {
-            icu::ucal_setMillis(cal, date, &mut status);
-            if !icu::u_failure(status) {
-                if local {
-                    icu::ucal_getTimeZoneOffsetFromLocal(
-                        cal,
-                        TZ_LOCAL_FORMER,
-                        TZ_LOCAL_LATTER,
-                        &mut raw,
-                        &mut dst,
-                        &mut status,
-                    );
-                } else {
-                    // derive from the calendar's field difference to UTC
-                    let mut s2: i32 = U_ZERO_ERROR;
-                    let zoff = icu::ucal_get(cal, 15, &mut s2);
-                    let doff = icu::ucal_get(cal, 16, &mut s2);
-                    raw = zoff;
-                    dst = doff;
-                }
-            }
-        }
-        set_obj(&o, status, None);
-        if !check(vm, &o, "error obtaining offset") {
-            return Zval::Bool(false);
-        }
-        (raw, dst)
+        super::timezone_offsets::named(&id, date, local).unwrap_or_else(|| {
+            super::timezone_offsets::fixed(date, local, fixed_raw_offset(&id).unwrap_or(0))
+        })
+    };
+    let Some((raw, dst)) = offsets else {
+        set_obj(&o, U_ILLEGAL_ARGUMENT_ERROR, None);
+        check(vm, &o, "error obtaining offset");
+        return Zval::Bool(false);
     };
     if let Some(r) = &raw_ref {
         vm.assign_to_typed_ref(r, Zval::Long(raw as i64));
@@ -713,31 +689,12 @@ fn get_raw_offset(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let id = zone_id(&o).unwrap_or_default();
-    if let Some(entry) = zone_entries().find(|entry| entry.id == id) {
-        return Zval::Long(i64::from(entry.raw_offset));
-    }
-    if let Some(offset) = fixed_raw_offset(&id) {
-        return Zval::Long(i64::from(offset));
-    }
-    let cal = cal_of(&o).unwrap_or(std::ptr::null_mut());
-    let mut status: i32 = U_ZERO_ERROR;
-    let mut raw = 0i32;
-    let mut dst = 0i32;
-    unsafe {
-        icu::ucal_getTimeZoneOffsetFromLocal(
-            cal,
-            TZ_LOCAL_FORMER,
-            TZ_LOCAL_LATTER,
-            &mut raw,
-            &mut dst,
-            &mut status,
-        )
-    };
-    set_obj(&o, status, None);
-    if !check(vm, &o, "error obtaining raw offset") {
-        return Zval::Bool(false);
-    }
-    Zval::Long(raw as i64)
+    let offset = zone_entries()
+        .find(|entry| entry.id == id)
+        .map(|entry| entry.raw_offset)
+        .or_else(|| fixed_raw_offset(&id))
+        .unwrap_or(0);
+    Zval::Long(i64::from(offset))
 }
 
 fn has_same_rules(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -1104,7 +1061,7 @@ pub fn debug_info(o: &ZObj) -> ZArray {
         return out;
     }
     let id = zone_id(o).unwrap_or_default();
-    debug_with_id(cal, id.as_bytes())
+    debug_with_id(id.as_bytes())
 }
 
 /// The `intlcal_get_debug_info` time zone sub-array (calendar_class.cpp:341
@@ -1126,34 +1083,18 @@ pub fn debug_of(cal: *mut icu::UCalendar) -> ZArray {
     } else {
         utf8_of(&buf[..n as usize]).unwrap_or_default()
     };
-    debug_with_id(cal, &id)
+    debug_with_id(&id)
 }
 
-fn debug_with_id(cal: *mut icu::UCalendar, id: &[u8]) -> ZArray {
+fn debug_with_id(id: &[u8]) -> ZArray {
     let mut out = ZArray::new();
     out.set(Key::from("valid"), Zval::Bool(true));
     out.set(Key::from("id"), Zval::Str(ZStr::new(id.to_vec())));
-    if let Some(offset) = std::str::from_utf8(id).ok().and_then(fixed_raw_offset) {
-        out.set(Key::from("rawOffset"), Zval::Long(i64::from(offset)));
-        out.set(Key::from("currentOffset"), Zval::Long(i64::from(offset)));
-        return out;
-    }
-    // getOffset(now, false, ...) on a clone so the object's calendar keeps its state
-    let mut status: i32 = U_ZERO_ERROR;
-    let mut raw = 0i32;
-    let mut dst = 0i32;
-    unsafe {
-        let c = icu::ucal_clone(cal, &mut status);
-        if !c.is_null() {
-            icu::ucal_setMillis(c, super::calendar::now_millis(), &mut status);
-            if !icu::u_failure(status) {
-                raw = icu::ucal_get(c, 15, &mut status);
-                dst = icu::ucal_get(c, 16, &mut status);
-            }
-            icu::ucal_close(c);
-        }
-    }
-    if !icu::u_failure(status) {
+    let id = std::str::from_utf8(id).unwrap_or_default();
+    let now = super::calendar::now_millis();
+    if let Some((raw, dst)) = super::timezone_offsets::named(id, now, false)
+        .unwrap_or_else(|| fixed_raw_offset(id).map(|raw| (raw, 0)))
+    {
         out.set(Key::from("rawOffset"), Zval::Long(raw as i64));
         out.set(Key::from("currentOffset"), Zval::Long((raw + dst) as i64));
     }

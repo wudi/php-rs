@@ -285,11 +285,14 @@ python3 scripts/gen_intl_timezone_regions.py target/php-reference-8.5.14-dev/sap
   > crates/php-engine/src/builtins/intl/timezone_regions.txt
 ```
 
-Generate historical daylight-saving years and recurring-rule start years from the pinned PHP ICU zoneinfo bundle.
+Generate daylight-saving years, historical timezone offsets, and recurring
+offset rules from the pinned PHP ICU zoneinfo bundle.
 
 ```sh
 python3 scripts/gen_intl_timezone_daylight.py target/php-reference-8.5.14-dev/sapi/cli/php \
   > crates/php-engine/src/builtins/intl/timezone_daylight.txt
+python3 scripts/gen_intl_timezone_daylight.py --offsets target/php-reference-8.5.14-dev/sapi/cli/php \
+  > crates/php-engine/src/builtins/intl/timezone_offsets.txt
 ```
 
 Generate calendar preferences for ICU's installed locales from the pinned PHP build.

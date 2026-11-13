@@ -67,7 +67,7 @@ const DAYS_PER_5_MONTHS: i64 = 153;
 const DAYS_PER_4_YEARS: i64 = 1461;
 const DAYS_PER_400_YEARS: i64 = 146097;
 
-fn sdn_to_gregorian(sdn: i64) -> (i32, i32, i32) {
+pub(super) fn sdn_to_gregorian(sdn: i64) -> (i32, i32, i32) {
     if sdn <= 0 || sdn > (i64::MAX - 4 * GREGOR_SDN_OFFSET) / 4 {
         return (0, 0, 0);
     }
@@ -98,7 +98,7 @@ fn sdn_to_gregorian(sdn: i64) -> (i32, i32, i32) {
     (year, month, day as i32)
 }
 
-fn gregorian_to_sdn(year: i32, month: i32, day: i32) -> i64 {
+pub(super) fn gregorian_to_sdn(year: i32, month: i32, day: i32) -> i64 {
     if year == 0
         || year < -4714
         || year > i32::MAX - 4800
