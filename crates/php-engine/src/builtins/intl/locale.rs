@@ -788,7 +788,7 @@ fn trim_keyword_spaces(bytes: &[u8]) -> &[u8] {
     &bytes[start..=end]
 }
 
-fn keyword_pairs(locale: &[u8]) -> Option<Vec<(&[u8], &[u8])>> {
+pub(super) fn keyword_pairs(locale: &[u8]) -> Option<Vec<(&[u8], &[u8])>> {
     split_language(locale)?;
     let start = locale.iter().position(|&byte| byte == b'@')? + 1;
     parse_keyword_pairs(&locale[start..])
@@ -1401,7 +1401,7 @@ fn lookup_alias<'a>(aliases: &[(&str, &'static str)], value: &'a str) -> &'a str
         .map_or(value, |index| aliases[index].1)
 }
 
-fn transform_likely_subtags(locale: &[u8], maximize: bool) -> Option<Vec<u8>> {
+pub(super) fn transform_likely_subtags(locale: &[u8], maximize: bool) -> Option<Vec<u8>> {
     let normalized = normalize_locale_id(locale, true)?;
     let (lang, remainder) = split_language(&normalized)?;
     let (script, remainder) = split_script(remainder);

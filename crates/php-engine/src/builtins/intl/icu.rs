@@ -285,7 +285,6 @@ unsafe extern "C" {
     icu_v!(ucal_setAttribute(cal: *mut UCalendar, attr: i32, newValue: i32));
     icu!(ucal_getLocaleByType(cal: *const UCalendar, type_: i32, status: *mut UErrorCode) -> *const c_char);
     icu!(ucal_getType(cal: *const UCalendar, status: *mut UErrorCode) -> *const c_char);
-    icu!(ucal_getNow() -> f64);
     icu!(ucal_isSet(cal: *const UCalendar, field: i32) -> UBool);
     icu_v!(ucal_set(cal: *mut UCalendar, field: i32, value: i32));
     icu_v!(ucal_add(cal: *mut UCalendar, field: i32, amount: i32, status: *mut UErrorCode));
@@ -294,14 +293,10 @@ unsafe extern "C" {
     icu!(ucal_getDayOfWeekType(cal: *const UCalendar, dayOfWeek: i32, status: *mut UErrorCode) -> i32);
     icu!(ucal_getWeekendTransition(cal: *const UCalendar, dayOfWeek: i32, status: *mut UErrorCode) -> i32);
     icu_v!(ucal_setMillis(cal: *mut UCalendar, dateTime: f64, status: *mut UErrorCode));
-    icu!(ucal_getDSTSavings(zoneID: *const UChar, ec: *mut UErrorCode) -> i32);
     icu!(ucal_getTZDataVersion(status: *mut UErrorCode) -> *const c_char);
     icu!(ucal_getCanonicalTimeZoneID(id: *const UChar, len: i32, result: *mut UChar, resultCapacity: i32, isSystemID: *mut UBool, status: *mut UErrorCode) -> i32);
     icu!(ucal_getTimeZoneDisplayName(cal: *const UCalendar, type_: i32, locale: *const c_char, result: *mut UChar, resultLength: i32, status: *mut UErrorCode) -> i32);
     icu_v!(ucal_getTimeZoneOffsetFromLocal(cal: *const UCalendar, nonExistingTimeOpt: i32, duplicatedTimeOpt: i32, rawOffset: *mut i32, dstOffset: *mut i32, status: *mut UErrorCode));
-    icu!(ucal_openTimeZoneIDEnumeration(zoneType: i32, region: *const c_char, rawOffset: *const i32, ec: *mut UErrorCode) -> *mut UEnumeration);
-    icu!(ucal_openTimeZones(ec: *mut UErrorCode) -> *mut UEnumeration);
-    icu!(ucal_openCountryTimeZones(country: *const c_char, ec: *mut UErrorCode) -> *mut UEnumeration);
     icu!(ucal_getTimeZoneTransitionDate(cal: *const UCalendar, type_: i32, transition: *mut f64, status: *mut UErrorCode) -> UBool);
     icu_v!(ucal_clearField(cal: *mut UCalendar, field: i32));
     icu!(ucal_getFieldDifference(cal: *mut UCalendar, target: f64, field: i32, status: *mut UErrorCode) -> i32);
@@ -309,8 +304,6 @@ unsafe extern "C" {
     icu!(ucal_isWeekend(cal: *const UCalendar, date: f64, status: *mut UErrorCode) -> UBool);
     icu!(ucal_getGregorianChange(cal: *const UCalendar, status: *mut UErrorCode) -> f64);
     icu_v!(ucal_setGregorianChange(cal: *mut UCalendar, date: f64, status: *mut UErrorCode));
-    icu!(ucal_getAvailable(localeIndex: i32) -> *const c_char);
-    icu!(ucal_countAvailable() -> i32);
     icu!(ucal_getKeywordValuesForLocale(key: *const c_char, locale: *const c_char, commonlyUsed: UBool, status: *mut UErrorCode) -> *mut UEnumeration);
 
     // ---- uspoof (uspoof.h) + uset ----
@@ -375,21 +368,6 @@ unsafe extern "C" {
 // Keep the compact C ABI declaration table stable across rustfmt versions.
 #[rustfmt::skip]
 unsafe extern "C" {
-    pub fn phprs_tz_region(
-        id: *const UChar,
-        len: i32,
-        out: *mut c_char,
-        cap: i32,
-        status: *mut UErrorCode,
-    ) -> i32;
-    pub fn phprs_tz_count_equivalent_ids(id: *const UChar, len: i32) -> i32;
-    pub fn phprs_tz_equivalent_id(
-        id: *const UChar,
-        len: i32,
-        index: i32,
-        out: *mut UChar,
-        cap: i32,
-    ) -> i32;
     pub fn phprs_tz_display_name(
         id: *const UChar,
         len: i32,
@@ -400,8 +378,6 @@ unsafe extern "C" {
         cap: i32,
     ) -> i32;
     pub fn phprs_tz_use_daylight_time(id: *const UChar, len: i32) -> i32;
-    pub fn phprs_tz_has_same_rules(a: *const UChar, alen: i32, b: *const UChar, blen: i32) -> i32;
-    pub fn phprs_tz_equals(a: *const UChar, alen: i32, b: *const UChar, blen: i32) -> i32;
     pub fn phprs_udat_set_time_zone(fmt: *mut UDateFormat, id: *const UChar, len: i32);
     pub fn phprs_tz_iana_id(
         id: *const UChar,

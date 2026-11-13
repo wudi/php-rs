@@ -343,7 +343,7 @@ pub fn element_attribute_no_ns(n: *mut ffi::xmlNode, name: &[u8]) -> Option<Vec<
     attr_value(attr)
 }
 
-fn attr_value(attr: *mut ffi::xmlAttr) -> Option<Vec<u8>> {
+pub(super) fn attr_value(attr: *mut ffi::xmlAttr) -> Option<Vec<u8>> {
     let mut free = 0;
     let p = unsafe { ffi::php_dom_shim_attr_value(attr, &mut free) };
     let v = xmlbytes(p as *const ffi::xmlChar);
@@ -824,12 +824,10 @@ pub fn inner_html(vm: &mut Vm, owner: &ZObj, elem: *mut ffi::xmlNode) -> Zval {
     let mut out = Vec::new();
     let mut c = node_children(elem);
     while !c.is_null() {
-        if !super::serialize::check_xml_stack(vm, c) {
+        let Some(bytes) = xml_fragment_node(vm, docp, c) else {
             return Zval::Null;
-        }
-        if let Some(b) = super::serialize::dump_node(docp, c, false, None) {
-            out.extend_from_slice(&b);
-        }
+        };
+        out.extend_from_slice(&bytes);
         c = node_next(c);
     }
     Zval::Str(crate::zval::ZStr::from_slice(&out))
@@ -847,13 +845,27 @@ pub fn outer_html(vm: &mut Vm, owner: &ZObj, elem: *mut ffi::xmlNode) -> Zval {
     if node_type(docp.cast()) == XML_HTML_DOCUMENT_NODE {
         return Zval::from(super::html5::serialize::fragment(elem, false));
     }
-    if !super::serialize::check_xml_stack(vm, elem) {
-        return Zval::Null;
-    }
-    match super::serialize::dump_node(docp, elem, false, None) {
+    match xml_fragment_node(vm, docp, elem) {
         Some(b) => Zval::Str(crate::zval::ZStr::from_slice(&b)),
         None => Zval::Null,
     }
+}
+
+fn xml_fragment_node(vm: &mut Vm, doc: ffi::xmlDocPtr, root: ffi::xmlNodePtr) -> Option<Vec<u8>> {
+    if !super::serialize::check_xml_stack(vm, root) {
+        return None;
+    }
+    if !super::html5::xml::fragment_is_well_formed(root) {
+        node::throw_dom_err_msg(
+            vm,
+            node::DomErr::Syntax,
+            "The resulting XML serialization is not well-formed",
+            true,
+        );
+        return None;
+    }
+    super::html5::xml::fragment(doc, root)
+        .or_else(|| super::serialize::dump_node(doc, root, false, None))
 }
 
 pub fn find_child_element(n: *mut ffi::xmlNode, name: &[u8]) -> *mut ffi::xmlNode {

@@ -281,11 +281,13 @@ file_magwarn(struct magic_set *ms, const char *f, ...)
 	va_end(va);
 }
 
+extern uint64_t php_rs_magic_decode_varint(const unsigned char *, size_t, int);
+
 file_protected const char *
 file_fmtvarint(char *buf, size_t blen, const unsigned char *us, int t)
 {
 	snprintf(buf, blen, "%jd", CAST(intmax_t,
-	    file_varint2uintmax_t(us, t, NULL)));
+	    php_rs_magic_decode_varint(us, MAXstring, t == FILE_LEVARINT)));
 	return buf;
 }
 

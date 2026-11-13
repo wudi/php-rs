@@ -17,3 +17,14 @@ try {
 } catch (DOMException $e) {
     var_dump($e->getCode(), $e->getMessage());
 }
+
+$xml = Dom\XMLDocument::createEmpty();
+$root = $xml->appendChild($xml->createElement('root'));
+$root->setAttributeNS('http://www.w3.org/2000/xmlns/', 'xmlns:p', 'urn:p');
+$root->insertAdjacentHTML(Dom\AdjacentPosition::AfterBegin, '<p:child/>');
+echo $xml->saveXML(), "\n";
+
+$fragment = $xml->createDocumentFragment();
+$anchor = $fragment->appendChild($xml->createElement('anchor'));
+$anchor->insertAdjacentHTML(Dom\AdjacentPosition::BeforeBegin, '<sibling/>');
+echo $xml->saveXML($fragment), "\n";

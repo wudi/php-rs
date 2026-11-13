@@ -130,24 +130,13 @@ file_private struct magic_map *apprentice_load(struct magic_set *,
 file_private struct mlist *mlist_alloc(void);
 file_private void mlist_free_all(struct magic_set *);
 file_private void mlist_free(struct mlist *);
-file_private void byteswap(struct magic *, uint32_t);
-file_private void bs1(struct magic *);
+extern void php_rs_magic_swap_records(void *, uint32_t);
 
-#if defined(HAVE_BYTESWAP_H)
-#define swap2(x)	bswap_16(x)
-#define swap4(x)	bswap_32(x)
-#define swap8(x)	bswap_64(x)
-#elif defined(HAVE_SYS_BSWAP_H)
-#define swap2(x)	bswap16(x)
-#define swap4(x)	bswap32(x)
-#define swap8(x)	bswap64(x)
-#else
-file_private uint16_t swap2(uint16_t);
-file_private uint32_t swap4(uint32_t);
-file_private uint64_t swap8(uint64_t);
-#endif
 
 file_private char *mkdbname(struct magic_set *, const char *, int);
+extern int php_rs_magic_database_header(const unsigned char *, size_t,
+    uint32_t *, uint32_t *, int);
+
 file_private struct magic_map *apprentice_map(struct magic_set *, const char *);
 file_private void apprentice_unmap(struct magic_map *);
 file_private int apprentice_compile(struct magic_set *, struct magic_map *,
@@ -3209,8 +3198,8 @@ eatsize(const char **p)
 file_private struct magic_map *
 apprentice_map(struct magic_set *ms, const char *fn)
 {
-	uint32_t *ptr;
-	uint32_t version, entries = 0, nentries;
+	uint32_t counts[MAGIC_SETS];
+	uint32_t version;
 	int needsbyteswap;
 	char *dbname = NULL;
 	struct magic_map *map;
@@ -3270,23 +3259,26 @@ apprentice_map(struct magic_set *ms, const char *fn)
 	stream = NULL;
 
 internal_loaded:
-	ptr = (uint32_t *)(void *)map->p;
-	if (*ptr != MAGICNO) {
-		if (swap4(*ptr) != MAGICNO) {
-			file_error(ms, 0, "bad magic in `%s'", dbname);
-			goto error;
-		}
-		needsbyteswap = 1;
-	} else
-		needsbyteswap = 0;
-	if (needsbyteswap)
-		version = swap4(ptr[1]);
-	else
-		version = ptr[1];
-	if (version != VERSIONNO) {
+	needsbyteswap = php_rs_magic_database_header(map->p,
+	    fn == NULL ? sizeof(php_magic_database) : map->len, &version, counts,
+	    fn == NULL);
+	switch (needsbyteswap) {
+	case -1:
+		file_error(ms, 0, "bad magic in `%s'", dbname);
+		goto error;
+	case -2:
 		file_error(ms, 0, "File %d supports only version %d magic "
 		    "files. `%s' is version %d", MAGIC_VERSION,
 		    VERSIONNO, dbname, version);
+		goto error;
+	case -3:
+		file_error(ms, 0, "Size of `%s' %llu is not a multiple of %zu",
+		    dbname, (unsigned long long)map->len, sizeof(struct magic));
+		goto error;
+	case -4:
+		file_error(ms, 0, "Inconsistent entries in `%s' %u != %llu",
+		    dbname, (unsigned)(map->len / sizeof(struct magic)),
+		    (unsigned long long)counts[0] + counts[1] + 1);
 		goto error;
 	}
 
@@ -3298,35 +3290,15 @@ internal_loaded:
 		map->p = memcpy(map->p, php_magic_database, sizeof(php_magic_database));
 	}
 
-	if (NULL != fn) {
-		nentries = (uint32_t)(st.sb.st_size / sizeof(struct magic));
-		entries = (uint32_t)(st.sb.st_size / sizeof(struct magic));
-		if ((zend_off_t)(entries * sizeof(struct magic)) != st.sb.st_size) {
-			file_error(ms, 0, "Size of `%s' %llu is not a multiple of %zu",
-				dbname, (unsigned long long)st.sb.st_size,
-				sizeof(struct magic));
-			goto error;
-		}
-	}
 	map->magic[0] = CAST(struct magic *, map->p) + 1;
-	nentries = 0;
 	for (i = 0; i < MAGIC_SETS; i++) {
-		if (needsbyteswap)
-			map->nmagic[i] = swap4(ptr[i + 2]);
-		else
-			map->nmagic[i] = ptr[i + 2];
+		map->nmagic[i] = counts[i];
 		if (i != MAGIC_SETS - 1)
 			map->magic[i + 1] = map->magic[i] + map->nmagic[i];
-		nentries += map->nmagic[i];
-	}
-	if (NULL != fn && entries != nentries + 1) {
-		file_error(ms, 0, "Inconsistent entries in `%s' %u != %u",
-		    dbname, entries, nentries + 1);
-		goto error;
 	}
 	if (needsbyteswap)
 		for (i = 0; i < MAGIC_SETS; i++)
-			byteswap(map->magic[i], map->nmagic[i]);
+			php_rs_magic_swap_records(map->magic[i], map->nmagic[i]);
 
 	if (dbname) {
 		efree(dbname);
@@ -3450,129 +3422,6 @@ mkdbname(struct magic_set *ms, const char *fn, int strip)
 	return buf;
 }
 
-/*
- * Byteswap an mmap'ed file if needed
- */
-file_private void
-byteswap(struct magic *magic, uint32_t nmagic)
-{
-	uint32_t i;
-	for (i = 0; i < nmagic; i++)
-		bs1(&magic[i]);
-}
-
-#if !defined(HAVE_BYTESWAP_H) && !defined(HAVE_SYS_BSWAP_H)
-/*
- * swap a short
- */
-file_private uint16_t
-swap2(uint16_t sv)
-{
-	uint16_t rv;
-	uint8_t *s = RCAST(uint8_t *, RCAST(void *, &sv));
-	uint8_t *d = RCAST(uint8_t *, RCAST(void *, &rv));
-	d[0] = s[1];
-	d[1] = s[0];
-	return rv;
-}
-
-/*
- * swap an int
- */
-file_private uint32_t
-swap4(uint32_t sv)
-{
-	uint32_t rv;
-	uint8_t *s = RCAST(uint8_t *, RCAST(void *, &sv));
-	uint8_t *d = RCAST(uint8_t *, RCAST(void *, &rv));
-	d[0] = s[3];
-	d[1] = s[2];
-	d[2] = s[1];
-	d[3] = s[0];
-	return rv;
-}
-
-/*
- * swap a quad
- */
-file_private uint64_t
-swap8(uint64_t sv)
-{
-	uint64_t rv;
-	uint8_t *s = RCAST(uint8_t *, RCAST(void *, &sv));
-	uint8_t *d = RCAST(uint8_t *, RCAST(void *, &rv));
-# if 0
-	d[0] = s[3];
-	d[1] = s[2];
-	d[2] = s[1];
-	d[3] = s[0];
-	d[4] = s[7];
-	d[5] = s[6];
-	d[6] = s[5];
-	d[7] = s[4];
-# else
-	d[0] = s[7];
-	d[1] = s[6];
-	d[2] = s[5];
-	d[3] = s[4];
-	d[4] = s[3];
-	d[5] = s[2];
-	d[6] = s[1];
-	d[7] = s[0];
-# endif
-	return rv;
-}
-#endif
-
-file_protected uintmax_t 
-file_varint2uintmax_t(const unsigned char *us, int t, size_t *l)
-{
-        uintmax_t x = 0;
-        const unsigned char *c;
-        if (t == FILE_LEVARINT) {
-                for (c = us; *c; c++) {
-                        if ((*c & 0x80) == 0)
-                                break;
-                }
-		if (l)
-			*l = c - us + 1;
-                for (; c >= us; c--) {
-                        x |= *c & 0x7f;
-                        x <<= 7;
-                }
-        } else {
-                for (c = us; *c; c++) {
-			x |= *c & 0x7f;
-			if ((*c & 0x80) == 0)
-				break;
-			x <<= 7;
-                }
-		if (l)
-			*l = c - us + 1;
-        }
-	return x;
-}
-
-
-/*
- * byteswap a single magic entry
- */
-file_private void
-bs1(struct magic *m)
-{
-	m->cont_level = swap2(m->cont_level);
-	m->offset = swap4(CAST(uint32_t, m->offset));
-	m->in_offset = swap4(CAST(uint32_t, m->in_offset));
-	m->lineno = swap4(CAST(uint32_t, m->lineno));
-	if (IS_LIBMAGIC_STRING(m->type)) {
-		m->str_range = swap4(m->str_range);
-		m->str_flags = swap4(m->str_flags);
-	}
-	else {
-		m->value.q = swap8(m->value.q);
-		m->num_mask = swap8(m->num_mask);
-	}
-}
 
 file_protected size_t
 file_pstring_length_size(struct magic_set *ms, const struct magic *m)
@@ -3593,59 +3442,6 @@ file_pstring_length_size(struct magic_set *ms, const struct magic *m)
 		return FILE_BADSIZE;
 	}
 }
-file_protected size_t
-file_pstring_get_length(struct magic_set *ms, const struct magic *m,
-    const char *ss)
-{
-	size_t len = 0;
-	const unsigned char *s = RCAST(const unsigned char *, ss);
-	unsigned int s3, s2, s1, s0;
-
-	switch (m->str_flags & PSTRING_LEN) {
-	case PSTRING_1_LE:
-		len = *s;
-		break;
-	case PSTRING_2_LE:
-		s0 = s[0];
-		s1 = s[1];
-		len = (s1 << 8) | s0;
-		break;
-	case PSTRING_2_BE:
-		s0 = s[0];
-		s1 = s[1];
-		len = (s0 << 8) | s1;
-		break;
-	case PSTRING_4_LE:
-		s0 = s[0];
-		s1 = s[1];
-		s2 = s[2];
-		s3 = s[3];
-		len = (s3 << 24) | (s2 << 16) | (s1 << 8) | s0;
-		break;
-	case PSTRING_4_BE:
-		s0 = s[0];
-		s1 = s[1];
-		s2 = s[2];
-		s3 = s[3];
-		len = (s0 << 24) | (s1 << 16) | (s2 << 8) | s3;
-		break;
-	default:
-		file_error(ms, 0, "corrupt magic file "
-		    "(bad pascal string length %d)",
-		    m->str_flags & PSTRING_LEN);
-		return FILE_BADSIZE;
-	}
-
-	if (m->str_flags & PSTRING_LENGTH_INCLUDES_ITSELF) {
-		size_t l = file_pstring_length_size(ms, m);
-		if (l == FILE_BADSIZE)
-			return l;
-		len -= l;
-	}
-
-	return len;
-}
-
 file_protected int
 file_magicfind(struct magic_set *ms, const char *name, struct mlist *v)
 {

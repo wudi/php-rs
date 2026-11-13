@@ -4,7 +4,7 @@ use super::super::*;
 use indexmap::IndexMap;
 use std::collections::BTreeMap;
 
-fn escape(out: &mut Vec<u8>, bytes: &[u8], attr: bool) {
+pub(in crate::builtins::dom) fn escape(out: &mut Vec<u8>, bytes: &[u8], attr: bool) {
     for &byte in bytes {
         match byte {
             b'&' => out.extend_from_slice(b"&amp;"),
@@ -79,6 +79,10 @@ fn bind(out: &mut Vec<u8>, bindings: &mut Bindings, prefix: &[u8], uri: &[u8]) {
     out.extend_from_slice(b"=\"");
     escape(out, uri, true);
     out.push(b'"');
+    record_binding(bindings, prefix, uri);
+}
+
+fn record_binding(bindings: &mut Bindings, prefix: &[u8], uri: &[u8]) {
     let bindings = Rc::make_mut(bindings);
     bindings.shift_remove(prefix);
     bindings.insert(prefix.to_vec(), uri.to_vec());
@@ -165,14 +169,126 @@ pub(in crate::builtins::dom) fn save(
             _ => return None,
         }
     };
-    let root = selected.unwrap_or(doc.cast());
+    let out = serialize(
+        doc,
+        selected.unwrap_or(doc.cast()),
+        options,
+        format,
+        &encoding,
+    )?;
+    if output_encoding == encoding_rs::UTF_8 {
+        return Some(out);
+    }
+    if output_encoding == encoding_rs::UTF_16LE || output_encoding == encoding_rs::UTF_16BE {
+        return Some(super::serialize::encode(out, output_encoding));
+    }
+
+    let text = std::str::from_utf8(&out).ok()?;
+    // The legacy backend can differ on undefined Windows bytes and on the
+    // numeric references it emits when a character cannot be represented.
+    if text.chars().any(|ch| matches!(ch, '\u{80}'..='\u{9f}')) {
+        return None;
+    }
+    let (encoded, _, had_errors) = output_encoding.encode(text);
+    (!had_errors).then(|| encoded.into_owned())
+}
+
+pub(in crate::builtins::dom) fn fragment(
+    doc: ffi::xmlDocPtr,
+    node: ffi::xmlNodePtr,
+) -> Option<Vec<u8>> {
+    serialize(doc, node, serialize::LIBXML_NOXMLDECL, false, b"UTF-8")
+}
+
+fn xml_chars(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).is_ok_and(|text| {
+        text.chars().all(|ch| {
+            matches!(ch as u32, 9 | 10 | 13 | 0x20..=0xd7ff | 0xe000..=0xfffd | 0x10000..=0x10ffff)
+        })
+    })
+}
+
+pub(in crate::builtins::dom) fn fragment_is_well_formed(root: ffi::xmlNodePtr) -> bool {
+    use crate::builtins::xml_names::ncname;
+    use std::collections::BTreeSet;
+
+    let mut pending = vec![(root, false)];
+    while let Some((node, siblings)) = pending.pop() {
+        if node.is_null() {
+            continue;
+        }
+        if siblings {
+            pending.push((node_next(node), true));
+        }
+        let valid = match node_type(node) {
+            XML_ELEMENT_NODE => {
+                if !ncname(&node_name_bytes(node)) || node_prefix(node).as_deref() == Some(b"xmlns")
+                {
+                    return false;
+                }
+                let mut names = BTreeSet::new();
+                let mut attr = unsafe { ffi::php_dom_shim_node_properties(node) };
+                while !attr.is_null() {
+                    let name = node_name_bytes(attr);
+                    let ns = node_ns_href(attr);
+                    if !ncname(&name)
+                        || (name == b"xmlns" && ns.is_none())
+                        || !names.insert((ns.clone(), name))
+                    {
+                        return false;
+                    }
+                    if ns.as_deref() == Some(XMLNS) {
+                        let value =
+                            super::super::nodelist::attr_value(attr.cast()).unwrap_or_default();
+                        if value == XMLNS || (value.is_empty() && node_prefix(attr).is_some()) {
+                            return false;
+                        }
+                    }
+                    attr = node_next(attr);
+                }
+                pending.push((node_children(node), true));
+                true
+            }
+            XML_DOCUMENT_FRAG_NODE => {
+                pending.push((node_children(node), true));
+                true
+            }
+            XML_TEXT_NODE => xml_chars(&node::node_content_bytes(node)),
+            XML_COMMENT_NODE => {
+                let data = node::node_content_bytes(node);
+                xml_chars(&data) && !data.ends_with(b"-") && !data.windows(2).any(|s| s == b"--")
+            }
+            XML_PI_NODE => {
+                let name = node_name_bytes(node);
+                let data = node::node_content_bytes(node);
+                !name.contains(&b':')
+                    && !name.eq_ignore_ascii_case(b"xml")
+                    && xml_chars(&data)
+                    && !data.windows(2).any(|s| s == b"?>")
+            }
+            _ => true,
+        };
+        if !valid {
+            return false;
+        }
+    }
+    true
+}
+
+fn serialize(
+    doc: ffi::xmlDocPtr,
+    root: ffi::xmlNodePtr,
+    options: i64,
+    format: bool,
+    encoding: &[u8],
+) -> Option<Vec<u8>> {
     let document = matches!(node_type(root), XML_HTML_DOCUMENT_NODE | XML_DOCUMENT_NODE);
     let mut out = Vec::new();
     if document && options & serialize::LIBXML_NOXMLDECL == 0 {
         out.extend_from_slice(b"<?xml version=\"");
         out.extend_from_slice(&unsafe { xmlbytes(ffi::php_dom_shim_doc_version(doc)) }?);
         out.extend_from_slice(b"\" encoding=\"");
-        out.extend_from_slice(&encoding);
+        out.extend_from_slice(encoding);
         out.push(b'"');
         match unsafe { ffi::php_dom_shim_doc_standalone(doc) } {
             1 => out.extend_from_slice(b" standalone=\"yes\""),
@@ -233,6 +349,8 @@ pub(in crate::builtins::dom) fn save(
                 ));
             }
             XML_ELEMENT_NODE => {
+                let inherited_bindings = bindings.clone();
+
                 let original_prefix = node_prefix(node).unwrap_or_default();
                 let mut prefix = original_prefix.clone();
                 let namespace = node_ns_href(node).unwrap_or_default();
@@ -241,16 +359,66 @@ pub(in crate::builtins::dom) fn save(
                 if local.contains(&b':') || (namespace.is_empty() && !prefix.is_empty()) {
                     return None;
                 }
-                // For a prefixed element PHP can reuse an in-scope prefix for
-                // the namespace even when the node requests a different one.
-                if !prefix.is_empty()
-                    && bindings.get(&prefix) != Some(&namespace)
-                    && let Some((candidate, _)) = bindings
+                let first_attr = unsafe { ffi::php_dom_shim_node_properties(node) };
+                let mut attr = first_attr;
+                let mut default_declaration = None;
+                let mut explicit_element_binding = false;
+                while !attr.is_null() {
+                    if node_ns_href(attr).as_deref() == Some(XMLNS) {
+                        let attr_prefix = node_prefix(attr);
+                        let attr_name = node_name_bytes(attr);
+                        let child = node_children(attr);
+                        if attr_prefix.is_none() && attr_name == b"xmlns" {
+                            if !prefix.is_empty()
+                                || default_declaration.is_some()
+                                || node_type(child) != XML_TEXT_NODE
+                                || !node_next(child).is_null()
+                            {
+                                return None;
+                            }
+                            let uri = node::node_content_bytes(child);
+                            default_declaration = Some(uri == namespace && uri != XML);
+                        } else if attr_prefix.as_deref() == Some(b"xmlns")
+                            && attr_name == prefix
+                            && node::node_content_bytes(child) == namespace
+                        {
+                            explicit_element_binding = true;
+                        }
+                    }
+                    attr = node_next(attr);
+                }
+                // Local declarations are available when choosing the element prefix.
+                let mut ns = unsafe { ffi::php_dom_shim_node_ns_def(node) };
+                let mut local_candidate = None;
+                while !ns.is_null() {
+                    let declared = ns_prefix(ns).unwrap_or_default();
+                    if !declared.is_empty() && ns_href(ns).as_ref() == Some(&namespace) {
+                        if declared == original_prefix {
+                            local_candidate = Some(declared);
+                            break;
+                        }
+                        local_candidate = Some(declared);
+                    }
+                    ns = unsafe { ffi::php_dom_shim_ns_next(ns) };
+                }
+                if default_declaration != Some(true)
+                    && !explicit_element_binding
+                    && bindings
+                        .get(prefix.as_slice())
+                        .map(Vec::as_slice)
+                        .unwrap_or_default()
+                        != namespace
+                {
+                    if let Some(candidate) = bindings
                         .iter()
                         .rev()
-                        .find(|(prefix, bound)| !prefix.is_empty() && **bound == namespace)
-                {
-                    prefix = candidate.clone();
+                        .find_map(|(prefix, bound)| {
+                            (!prefix.is_empty() && *bound == namespace).then(|| prefix.clone())
+                        })
+                        .or(local_candidate)
+                    {
+                        prefix = candidate;
+                    }
                 }
                 let mut name = prefix.clone();
                 if !name.is_empty() {
@@ -264,9 +432,10 @@ pub(in crate::builtins::dom) fn save(
                 while !ns.is_null() {
                     let declared_prefix = ns_prefix(ns).unwrap_or_default();
                     let uri = ns_href(ns).unwrap_or_default();
-                    if prefix != original_prefix
-                        && declared_prefix == original_prefix
-                        && uri == namespace
+                    if (default_declaration.is_some() && declared_prefix.is_empty())
+                        || (prefix != original_prefix
+                            && declared_prefix == original_prefix
+                            && uri == namespace)
                     {
                         ns = unsafe { ffi::php_dom_shim_ns_next(ns) };
                         continue;
@@ -278,16 +447,30 @@ pub(in crate::builtins::dom) fn save(
                     {
                         return None;
                     }
-                    bind(&mut out, &mut bindings, &declared_prefix, &uri);
+                    if declared_prefix.is_empty()
+                        && uri.is_empty()
+                        && bindings.get(&declared_prefix).is_none_or(Vec::is_empty)
+                    {
+                        out.extend_from_slice(b" xmlns=\"\"");
+                    } else {
+                        bind(&mut out, &mut bindings, &declared_prefix, &uri);
+                    }
                     ns = unsafe { ffi::php_dom_shim_ns_next(ns) };
                 }
-                bind(&mut out, &mut bindings, &prefix, &namespace);
+                if default_declaration == Some(true) || explicit_element_binding {
+                    record_binding(&mut bindings, &prefix, &namespace);
+                } else {
+                    bind(&mut out, &mut bindings, &prefix, &namespace);
+                }
                 local_bindings.insert(prefix, namespace);
-                let first_attr = unsafe { ffi::php_dom_shim_node_properties(node) };
                 let mut attr = first_attr;
                 while !attr.is_null() {
                     if node_ns_href(attr).as_deref() == Some(XMLNS) {
                         let declared = node_name_bytes(attr);
+                        if declared == b"xmlns" && node_prefix(attr).is_none() {
+                            attr = node_next(attr);
+                            continue;
+                        }
                         if node_prefix(attr).as_deref() != Some(b"xmlns") || declared == b"xmlns" {
                             return None;
                         }
@@ -308,19 +491,25 @@ pub(in crate::builtins::dom) fn save(
                         {
                             return None;
                         }
-                        local_bindings.insert(declared.clone(), uri.clone());
-                        let scope = Rc::make_mut(&mut bindings);
-                        scope.shift_remove(&declared);
-                        scope.insert(declared, uri);
+                        record_binding(&mut bindings, &declared, &uri);
+                        local_bindings.insert(declared, uri);
                     }
                     attr = node_next(attr);
                 }
                 attr = first_attr;
                 while !attr.is_null() {
                     if node_ns_href(attr).as_deref() == Some(XMLNS) {
-                        if node::node_content_bytes(node_children(attr)) != XML {
+                        let prefix = node_prefix(attr).unwrap_or_default();
+                        let name = node_name_bytes(attr);
+                        let emit = if prefix.is_empty() {
+                            default_declaration == Some(true)
+                        } else {
+                            let uri = node::node_content_bytes(node_children(attr));
+                            uri != XML && inherited_bindings.get(&name) != Some(&uri)
+                        };
+                        if emit {
                             out.push(b' ');
-                            attribute(&mut out, attr, &node_name_bytes(attr), b"xmlns");
+                            attribute(&mut out, attr, &name, &prefix);
                         }
                         attr = node_next(attr);
                         continue;
@@ -418,19 +607,5 @@ pub(in crate::builtins::dom) fn save(
             _ => return None,
         }
     }
-    if output_encoding == encoding_rs::UTF_8 {
-        return Some(out);
-    }
-    if output_encoding == encoding_rs::UTF_16LE || output_encoding == encoding_rs::UTF_16BE {
-        return Some(super::serialize::encode(out, output_encoding));
-    }
-
-    let text = std::str::from_utf8(&out).ok()?;
-    // The legacy backend can differ on undefined Windows bytes and on the
-    // numeric references it emits when a character cannot be represented.
-    if text.chars().any(|ch| matches!(ch, '\u{80}'..='\u{9f}')) {
-        return None;
-    }
-    let (encoded, _, had_errors) = output_encoding.encode(text);
-    (!had_errors).then(|| encoded.into_owned())
+    Some(out)
 }

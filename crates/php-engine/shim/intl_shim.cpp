@@ -93,20 +93,6 @@ typedef struct {
 
 extern "C" {
 
-int32_t phprs_tz_region(const UChar *id, int32_t len, char *out, int32_t cap,
-                        UErrorCode *status) {
-    return TimeZone::getRegion(UnicodeString(id, len), out, cap, *status);
-}
-
-int32_t phprs_tz_count_equivalent_ids(const UChar *id, int32_t len) {
-    return TimeZone::countEquivalentIDs(UnicodeString(id, len));
-}
-
-int32_t phprs_tz_equivalent_id(const UChar *id, int32_t len, int32_t index,
-                               UChar *out, int32_t cap) {
-    return copy_u(TimeZone::getEquivalentID(UnicodeString(id, len), index), out, cap);
-}
-
 int32_t phprs_tz_display_name(const UChar *id, int32_t len, int32_t daylight,
                               int32_t type, const char *locale, UChar *out,
                               int32_t cap) {
@@ -120,19 +106,6 @@ int32_t phprs_tz_display_name(const UChar *id, int32_t len, int32_t daylight,
 int32_t phprs_tz_use_daylight_time(const UChar *id, int32_t len) {
     std::unique_ptr<TimeZone> tz(TimeZone::createTimeZone(UnicodeString(id, len)));
     return tz->useDaylightTime() ? 1 : 0;
-}
-
-int32_t phprs_tz_has_same_rules(const UChar *a, int32_t alen, const UChar *b,
-                                int32_t blen) {
-    std::unique_ptr<TimeZone> ta(TimeZone::createTimeZone(UnicodeString(a, alen)));
-    std::unique_ptr<TimeZone> tb(TimeZone::createTimeZone(UnicodeString(b, blen)));
-    return ta->hasSameRules(*tb) ? 1 : 0;
-}
-
-int32_t phprs_tz_equals(const UChar *a, int32_t alen, const UChar *b, int32_t blen) {
-    std::unique_ptr<TimeZone> ta(TimeZone::createTimeZone(UnicodeString(a, alen)));
-    std::unique_ptr<TimeZone> tb(TimeZone::createTimeZone(UnicodeString(b, blen)));
-    return (*ta == *tb) ? 1 : 0;
 }
 
 // udat.h has no setter for the time zone; php-src calls

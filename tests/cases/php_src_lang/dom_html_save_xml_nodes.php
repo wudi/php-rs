@@ -81,3 +81,13 @@ $node->setAttributeNS('urn:p', 'p:early', '2');
 $node->setAttributeNS('http://www.w3.org/2000/xmlns/', 'xmlns:p', 'urn:p');
 $node->setAttributeNS('urn:p', 'p:late', '3');
 echo $doc->saveXML(), "\n";
+
+foreach (['http://www.w3.org/1999/xhtml', 'urn:conflict', ''] as $uri) {
+    $doc = Dom\HTMLDocument::createEmpty();
+    $node = $doc->appendChild($doc->createElement('x'));
+    $node->setAttribute('before', '1');
+    $node->setAttributeNS('http://www.w3.org/2000/xmlns/', 'xmlns', $uri);
+    $node->setAttribute('after', '2');
+    $node->append($doc->createElement('y'));
+    echo $doc->saveXML(), "\n";
+}

@@ -2,6 +2,10 @@
 
 #![allow(unsafe_op_in_unsafe_fn)]
 
+mod database;
+mod json;
+mod simh;
+
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
@@ -62,6 +66,61 @@ fn is_csv(bytes: &[u8]) -> bool {
     }
     // A partial last row is ignored, and one comma alone is insufficient.
     expected > 1 && lines >= 2
+}
+
+/// Recognize tar headers at libmagic's tar detection stage.
+///
+/// The original BSD-licensed detector and its output bridge are credited in
+/// third_party/fileinfo/libmagic/is_tar.c.
+///
+/// # Safety
+/// If non-null and at least 512 bytes long, the buffer must have 512 readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn php_rs_fileinfo_tar_type(data: *const u8, len: usize) -> c_int {
+    if data.is_null() || len < 512 {
+        return 0;
+    }
+    let header = unsafe { std::slice::from_raw_parts(data, 512) };
+    let name = &header[..100];
+    if let Some(end) = name.iter().position(|&byte| byte == 0)
+        && end >= 8
+        && name[..end].ends_with(b"/gpkg-1")
+    {
+        return 0;
+    }
+
+    let checksum = &header[148..156];
+    let is_space = |byte: u8| matches!(byte, b' ' | b'\t'..=b'\r');
+    let mut field = checksum
+        .iter()
+        .copied()
+        .skip_while(|&byte| is_space(byte))
+        .peekable();
+    let mut recorded = 0;
+    while let Some(&byte @ b'0'..=b'7') = field.peek() {
+        recorded = recorded * 8 + u32::from(byte - b'0');
+        field.next();
+    }
+    if field
+        .peek()
+        .is_some_and(|&byte| byte != 0 && !is_space(byte))
+    {
+        return 0;
+    }
+    let sum = header[..148]
+        .iter()
+        .chain(&header[156..])
+        .map(|&byte| u32::from(byte))
+        .sum::<u32>()
+        + 8 * u32::from(b' ');
+    if recorded != sum {
+        return 0;
+    }
+    match &header[257..265] {
+        b"ustar  \0" => 3,
+        field if field.starts_with(b"ustar\0") => 2,
+        _ => 1,
+    }
 }
 
 // ---- libmagic FFI bindings --------------------------------------------------

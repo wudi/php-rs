@@ -676,6 +676,8 @@ pub fn clone_node_value(vm: &mut Vm, o: &ZObj, n: *mut ffi::xmlNode, deep: bool)
             let empty = cstr(b"1.0");
             unsafe { ffi::xmlNewDoc(empty.as_ptr()) as *mut ffi::xmlNode }
         }
+    } else if doc.modern.get() && !doc.ptr().is_null() {
+        copy_modern_node(n, doc.ptr(), deep)
     } else {
         unsafe { ffi::xmlDocCopyNode(n, doc.ptr(), deep as i32) }
     };
@@ -693,6 +695,92 @@ pub fn clone_node_value(vm: &mut Vm, o: &ZObj, n: *mut ffi::xmlNode, deep: bool)
     match node::wrap_node(vm, cloned, newdoc, kind, &ce) {
         Some(c) => Zval::Obj(c),
         None => Zval::Bool(false),
+    }
+}
+
+/// Copy the tree without letting libxml reconcile conflicting prefixes.
+fn copy_modern_node(source: ffi::xmlNodePtr, doc: ffi::xmlDocPtr, deep: bool) -> ffi::xmlNodePtr {
+    let root = copy_modern_node_shallow(source, doc);
+    if root.is_null() || !deep {
+        return root;
+    }
+    let mut pending = vec![(source, root)];
+    while let Some((source, target)) = pending.pop() {
+        if !matches!(node_type(source), XML_ELEMENT_NODE | XML_DOCUMENT_FRAG_NODE) {
+            continue;
+        }
+        let mut child = node_children(source);
+        while !child.is_null() {
+            let copy = copy_modern_node_shallow(child, doc);
+            if copy.is_null() {
+                unsafe { ffi::xmlFreeNode(root) };
+                return copy;
+            }
+            unsafe { ffi::php_dom_shim_pre_insert(target, copy, std::ptr::null_mut(), 1) };
+            pending.push((child, copy));
+            child = node_next(child);
+        }
+    }
+    root
+}
+
+fn copy_modern_node_shallow(source: ffi::xmlNodePtr, doc: ffi::xmlDocPtr) -> ffi::xmlNodePtr {
+    let kind = node_type(source);
+    let container = matches!(kind, XML_ELEMENT_NODE | XML_DOCUMENT_FRAG_NODE);
+    let copy = unsafe { ffi::xmlDocCopyNode(source, doc, i32::from(!container)) };
+    if copy.is_null() {
+        return copy;
+    }
+    if matches!(kind, XML_ELEMENT_NODE | XML_ATTRIBUTE_NODE) {
+        copy_modern_namespace(source, copy, doc);
+    }
+    if kind != XML_ELEMENT_NODE {
+        return copy;
+    }
+    let mut ns = unsafe { ffi::php_dom_shim_node_ns_def(source) };
+    while !ns.is_null() {
+        if unsafe { ffi::php_dom_shim_ns_is_implicit(ns) } != 0 {
+            ns = unsafe { ffi::php_dom_shim_ns_next(ns) };
+            continue;
+        }
+        let prefix = ns_prefix(ns);
+        let (local, prefix) = match prefix.as_deref() {
+            Some(local) => (cstr(local), Some("xmlns")),
+            None => (cstr(b"xmlns"), None),
+        };
+        let xmlns = html5::document_namespace(doc, "http://www.w3.org/2000/xmlns/", prefix);
+        let value = cstr(&ns_href(ns).unwrap_or_default());
+        if xmlns.is_null()
+            || unsafe { ffi::xmlNewNsProp(copy, xmlns, local.as_ptr(), value.as_ptr()) }.is_null()
+        {
+            unsafe { ffi::xmlFreeNode(copy) };
+            return std::ptr::null_mut();
+        }
+        ns = unsafe { ffi::php_dom_shim_ns_next(ns) };
+    }
+    let mut attr = unsafe { ffi::php_dom_shim_node_properties(source) };
+    while !attr.is_null() {
+        let cloned = copy_modern_node_shallow(attr, doc);
+        if cloned.is_null() {
+            unsafe { ffi::xmlFreeNode(copy) };
+            return cloned;
+        }
+        unsafe { ffi::xmlAddChild(copy, cloned) };
+        attr = node_next(attr);
+    }
+    copy
+}
+
+fn copy_modern_namespace(source: ffi::xmlNodePtr, copy: ffi::xmlNodePtr, doc: ffi::xmlDocPtr) {
+    let ns = node_ns_href(source).map_or(std::ptr::null_mut(), |uri| {
+        let prefix = node_prefix(source);
+        let prefix = prefix.as_deref().map(String::from_utf8_lossy);
+        html5::document_namespace(doc, &String::from_utf8_lossy(&uri), prefix.as_deref())
+    });
+    if node_type(source) == XML_ATTRIBUTE_NODE {
+        unsafe { ffi::php_dom_shim_attr_set_ns(copy.cast(), ns) };
+    } else {
+        unsafe { ffi::php_dom_shim_node_set_ns(copy, ns) };
     }
 }
 
@@ -855,79 +943,13 @@ pub fn write_dom_property(vm: &mut Vm, o: &ZObj, h: node::Handler, v: &Zval) {
                 }
             }
         }
-        InnerHtml => {
+        InnerHtml | OuterHtml => {
             let doc = doc_of(o);
+            let outer = matches!(h, OuterHtml);
             if node_type(doc.cast()) == XML_HTML_DOCUMENT_NODE {
-                replace_html_fragment(vm, o, doc, nodep, v, false);
-                return;
-            }
-            // `dom_element_inner_html_write`: replace the children with the
-            // parsed fragment (a simple reparse of the wrapper element)
-            let bytes = zstr_bytes(vm, v);
-            let mut wrapped = b"<php-rs-inner>".to_vec();
-            wrapped.extend_from_slice(&bytes);
-            wrapped.extend_from_slice(b"</php-rs-inner>");
-            let (parsed, errors) = document::parse(
-                vm,
-                &DocProps::default(),
-                document::LoadMode::String,
-                &wrapped,
-                0,
-                false,
-            );
-            document::emit_parse_errors(vm, "", &errors);
-            if let Some(docp) = parsed {
-                let root = unsafe { ffi::xmlDocGetRootElement(docp) };
-                let mut c = node_children(nodep);
-                while !c.is_null() {
-                    let next = node_next(c);
-                    unsafe { ffi::xmlUnlinkNode(c) };
-                    c = next;
-                }
-                if !root.is_null() {
-                    let mut src = node_children(root);
-                    while !src.is_null() {
-                        let next = node_next(src);
-                        unsafe { ffi::xmlUnlinkNode(src) };
-                        unsafe { ffi::xmlAddChild(nodep, src) };
-                        src = next;
-                    }
-                }
-                unsafe { ffi::xmlFreeDoc(docp) };
-            }
-        }
-        OuterHtml => {
-            let doc = doc_of(o);
-            if node_type(doc.cast()) == XML_HTML_DOCUMENT_NODE {
-                replace_html_fragment(vm, o, doc, nodep, v, true);
-                return;
-            }
-            // `dom_element_outer_html_write`: parse and replace the element
-            let bytes = zstr_bytes(vm, v);
-            let mut wrapped = b"<php-rs-outer>".to_vec();
-            wrapped.extend_from_slice(&bytes);
-            wrapped.extend_from_slice(b"</php-rs-outer>");
-            let (parsed, errors) = document::parse(
-                vm,
-                &DocProps::default(),
-                document::LoadMode::String,
-                &wrapped,
-                0,
-                false,
-            );
-            document::emit_parse_errors(vm, "", &errors);
-            if let Some(docp) = parsed {
-                let root = unsafe { ffi::xmlDocGetRootElement(docp) };
-                if !root.is_null() {
-                    let first = node_children(root);
-                    if !first.is_null() {
-                        let copy = unsafe { ffi::xmlDocCopyNode(first, doc_of(o), 1) };
-                        if !copy.is_null() {
-                            unsafe { ffi::xmlReplaceNode(nodep, copy) };
-                        }
-                    }
-                }
-                unsafe { ffi::xmlFreeDoc(docp) };
+                replace_html_fragment(vm, o, doc, nodep, v, outer);
+            } else {
+                replace_xml_fragment(vm, o, doc, nodep, v, outer);
             }
         }
         Title => {
@@ -992,6 +1014,118 @@ pub fn write_dom_property(vm: &mut Vm, o: &ZObj, h: node::Handler, v: &Zval) {
         }
         _ => {}
     }
+}
+
+fn replace_xml_fragment(
+    vm: &mut Vm,
+    owner: &ZObj,
+    doc: ffi::xmlDocPtr,
+    node: ffi::xmlNodePtr,
+    value: &Zval,
+    outer: bool,
+) {
+    let parent = if outer { node_parent(node) } else { node };
+    if doc.is_null() || parent.is_null() {
+        return;
+    }
+    if node_type(parent) == XML_DOCUMENT_NODE {
+        node::throw_err(vm, owner, node::DomErr::InvalidModification);
+        return;
+    }
+    let bytes = zstr_bytes(vm, value);
+    let Some(fragment) = parse_xml_fragment(doc, parent, &bytes) else {
+        node::throw_err_msg(
+            vm,
+            owner,
+            node::DomErr::Syntax,
+            "XML fragment is not well-formed",
+        );
+        return;
+    };
+    let before = if outer { node } else { std::ptr::null_mut() };
+    if !outer {
+        clear_node_children(node);
+    }
+    unsafe {
+        ffi::php_dom_shim_pre_insert(parent, fragment, before, 1);
+        if outer {
+            ffi::xmlUnlinkNode(node);
+        }
+        ffi::xmlFreeNode(fragment);
+    }
+    if let Some(doc) = docref_of(owner) {
+        doc.bump();
+    }
+}
+
+fn parse_xml_fragment(
+    doc: ffi::xmlDocPtr,
+    context: ffi::xmlNodePtr,
+    bytes: &[u8],
+) -> Option<ffi::xmlNodePtr> {
+    let mut wrapped = b"<php-rs-fragment".to_vec();
+    for (prefix, uri) in xml_fragment_bindings(context) {
+        if prefix == b"xml" || prefix == b"xmlns" {
+            continue;
+        }
+        wrapped.extend_from_slice(b" xmlns");
+        if !prefix.is_empty() {
+            wrapped.push(b':');
+            wrapped.extend_from_slice(&prefix);
+        }
+        wrapped.extend_from_slice(b"=\"");
+        html5::xml::escape(&mut wrapped, &uri, true);
+        wrapped.push(b'"');
+    }
+    wrapped.push(b'>');
+    wrapped.extend_from_slice(bytes);
+    wrapped.extend_from_slice(b"</php-rs-fragment>");
+    let source = std::str::from_utf8(&wrapped).ok()?;
+    let parsed = xmloxide::parser::parse_str(source).ok()?;
+    let mut children = parsed.children(parsed.root());
+    let root = children.next()?;
+    if Some(root) != parsed.root_element() || children.next().is_some() {
+        return None;
+    }
+    html5::materialize_xml_fragment(doc, &parsed, root)
+}
+
+fn xml_fragment_bindings(context: ffi::xmlNodePtr) -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
+    let mut bindings = std::collections::BTreeMap::new();
+    if node_type(context) == XML_DOCUMENT_FRAG_NODE {
+        bindings.insert(Vec::new(), b"http://www.w3.org/1999/xhtml".to_vec());
+    }
+    let mut element = context;
+    while node_type(element) == XML_ELEMENT_NODE {
+        if let Some(uri) = node_ns_href(element) {
+            bindings
+                .entry(node_prefix(element).unwrap_or_default())
+                .or_insert(uri);
+        }
+        let mut attr = unsafe { ffi::php_dom_shim_node_properties(element) };
+        while !attr.is_null() {
+            if node_ns_href(attr).as_deref() == Some(b"http://www.w3.org/2000/xmlns/") {
+                let prefix = if node_prefix(attr).is_some() {
+                    node_name_bytes(attr)
+                } else {
+                    Vec::new()
+                };
+                bindings
+                    .entry(prefix)
+                    .or_insert_with(|| nodelist::attr_value(attr.cast()).unwrap_or_default());
+            }
+            attr = node_next(attr);
+        }
+        let mut ns = unsafe { ffi::php_dom_shim_node_ns_def(element) };
+        while !ns.is_null() {
+            bindings
+                .entry(ns_prefix(ns).unwrap_or_default())
+                .or_insert_with(|| ns_href(ns).unwrap_or_default());
+            ns = unsafe { ffi::php_dom_shim_ns_next(ns) };
+        }
+        element = node_parent(element);
+    }
+    bindings
 }
 
 fn replace_html_fragment(

@@ -572,8 +572,6 @@ file_protected int file_magicfind(struct magic_set *, const char *,
     struct mlist *);
 file_protected uint64_t file_signextend(struct magic_set *, struct magic *,
     uint64_t);
-file_protected uintmax_t file_varint2uintmax_t(const unsigned char *, int,
-    size_t *);
 
 file_protected void file_badread(struct magic_set *);
 file_protected void file_badseek(struct magic_set *);
@@ -596,8 +594,7 @@ file_protected int file_looks_utf8(const unsigned char *, size_t,
     file_unichar_t *, size_t *);
 file_protected size_t file_pstring_length_size(struct magic_set *,
     const struct magic *);
-file_protected size_t file_pstring_get_length(struct magic_set *,
-    const struct magic *, const char *);
+extern int php_rs_magic_unpack_pstring(unsigned char *, size_t, uint32_t, int);
 file_protected char * file_printable(struct magic_set *, char *, size_t,
     const char *, size_t);
 #ifdef __EMX__

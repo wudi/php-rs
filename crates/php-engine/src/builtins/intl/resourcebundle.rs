@@ -501,7 +501,7 @@ fn count(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 const BUILTIN_LOCALES: &str = include_str!("bundle_locales.txt");
 
-fn builtin_locales(name: &[u8]) -> Option<impl Iterator<Item = &'static str>> {
+pub(super) fn builtin_locales(name: &[u8]) -> Option<impl Iterator<Item = &'static str>> {
     let package = match (name, icu::cstr_bytes(name)) {
         (b"", _) | (_, b"ICUDATA") => b"",
         (_, name) if name.len() > b"ICUDATA-".len() => name.strip_prefix(b"ICUDATA-")?,

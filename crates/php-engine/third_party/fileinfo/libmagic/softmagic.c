@@ -1054,99 +1054,58 @@ cvt_flip(int type, int flip)
 		return type;
 	}
 }
-#define DO_CVT(fld, type) \
-	if (m->num_mask) \
-		switch (m->mask_op & FILE_OPS_MASK) { \
-		case FILE_OPAND: \
-			p->fld &= CAST(type, m->num_mask); \
-			break; \
-		case FILE_OPOR: \
-			p->fld |= CAST(type, m->num_mask); \
-			break; \
-		case FILE_OPXOR: \
-			p->fld ^= CAST(type, m->num_mask); \
-			break; \
-		case FILE_OPADD: \
-			p->fld += CAST(type, m->num_mask); \
-			break; \
-		case FILE_OPMINUS: \
-			p->fld -= CAST(type, m->num_mask); \
-			break; \
-		case FILE_OPMULTIPLY: \
-			p->fld *= CAST(type, m->num_mask); \
-			break; \
-		case FILE_OPDIVIDE: \
-			if (CAST(type, m->num_mask) == 0) \
-				return -1; \
-			p->fld /= CAST(type, m->num_mask); \
-			break; \
-		case FILE_OPMODULO: \
-			if (CAST(type, m->num_mask) == 0) \
-				return -1; \
-			p->fld %= CAST(type, m->num_mask); \
-			break; \
-		} \
-	if (m->mask_op & FILE_OPINVERSE) \
-		p->fld = ~p->fld \
+extern int php_rs_magic_integer_mask(uint64_t *, uint64_t, unsigned, unsigned);
 
 file_private int
 cvt_8(union VALUETYPE *p, const struct magic *m)
 {
-	DO_CVT(b, uint8_t);
-	return 0;
+	uint64_t value = p->b;
+	int result = php_rs_magic_integer_mask(&value, m->num_mask, m->mask_op, 8);
+	p->b = (uint8_t)value;
+	return result;
 }
 
 file_private int
 cvt_16(union VALUETYPE *p, const struct magic *m)
 {
-	DO_CVT(h, uint16_t);
-	return 0;
+	uint64_t value = p->h;
+	int result = php_rs_magic_integer_mask(&value, m->num_mask, m->mask_op, 16);
+	p->h = (uint16_t)value;
+	return result;
 }
 
 file_private int
 cvt_32(union VALUETYPE *p, const struct magic *m)
 {
-	DO_CVT(l, uint32_t);
-	return 0;
+	uint64_t value = p->l;
+	int result = php_rs_magic_integer_mask(&value, m->num_mask, m->mask_op, 32);
+	p->l = (uint32_t)value;
+	return result;
 }
 
 file_private int
 cvt_64(union VALUETYPE *p, const struct magic *m)
 {
-	DO_CVT(q, uint64_t);
-	return 0;
+	uint64_t value = p->q;
+	int result = php_rs_magic_integer_mask(&value, m->num_mask, m->mask_op, 64);
+	p->q = (uint64_t)value;
+	return result;
 }
 
-#define DO_CVT2(fld, type) \
-	if (m->num_mask) \
-		switch (m->mask_op & FILE_OPS_MASK) { \
-		case FILE_OPADD: \
-			p->fld += CAST(type, m->num_mask); \
-			break; \
-		case FILE_OPMINUS: \
-			p->fld -= CAST(type, m->num_mask); \
-			break; \
-		case FILE_OPMULTIPLY: \
-			p->fld *= CAST(type, m->num_mask); \
-			break; \
-		case FILE_OPDIVIDE: \
-			if (CAST(type, m->num_mask) == 0) \
-				return -1; \
-			p->fld /= CAST(type, m->num_mask); \
-			break; \
-		} \
+extern float php_rs_magic_float_mask(float, uint64_t, unsigned);
+extern double php_rs_magic_double_mask(double, uint64_t, unsigned);
 
 file_private int
 cvt_float(union VALUETYPE *p, const struct magic *m)
 {
-	DO_CVT2(f, float);
+	p->f = php_rs_magic_float_mask(p->f, m->num_mask, m->mask_op);
 	return 0;
 }
 
 file_private int
 cvt_double(union VALUETYPE *p, const struct magic *m)
 {
-	DO_CVT2(d, double);
+	p->d = php_rs_magic_double_mask(p->d, m->num_mask, m->mask_op);
 	return 0;
 }
 
@@ -1198,31 +1157,12 @@ mconvert(struct magic_set *ms, struct magic *m, int flip)
 		return 1;
 	}
 	case FILE_PSTRING: {
-		char *ptr1, *ptr2;
-		size_t len, sz = file_pstring_length_size(ms, m);
-		if (sz == FILE_BADSIZE)
+		size_t width = file_pstring_length_size(ms, m);
+		if (width == FILE_BADSIZE)
 			return 0;
-		ptr1 = p->s;
-		ptr2 = ptr1 + sz;
-		len = file_pstring_get_length(ms, m, ptr1);
-		if (len == FILE_BADSIZE)
-			return 0;
-		sz = sizeof(p->s) - sz; /* maximum length of string */
-		if (len >= sz) {
-			/*
-			 * The size of the pascal string length (sz)
-			 * is 1, 2, or 4. We need at least 1 byte for NUL
-			 * termination, but we've already truncated the
-			 * string by p->s, so we need to deduct sz.
-			 * Because we can use one of the bytes of the length
-			 * after we shifted as NUL termination.
-			 */
-			len = sz;
-		}
-		while (len--)
-			*ptr1++ = *ptr2++;
-		*ptr1 = '\0';
-		return 1;
+		return php_rs_magic_unpack_pstring(p->us, sizeof(p->us),
+		    m->str_flags & PSTRING_LEN,
+		    (m->str_flags & PSTRING_LENGTH_INCLUDES_ITSELF) != 0);
 	}
 	case FILE_BESHORT:
 		p->h = CAST(short, BE16(p->hs));

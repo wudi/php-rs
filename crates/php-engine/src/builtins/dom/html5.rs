@@ -43,7 +43,7 @@ pub fn parse(
         doc.cast(),
         &parsed,
         parsed.root(),
-        options & NO_DEFAULT_NS == 0,
+        Some(options & NO_DEFAULT_NS == 0),
     )
     .is_none()
     {
@@ -233,7 +233,104 @@ pub(super) fn parse_fragment(
     if fragment.is_null() {
         return None;
     }
-    if materialize(doc, fragment, &parsed, root, true).is_none() {
+    if materialize(doc, fragment, &parsed, root, Some(true)).is_none() {
+        unsafe { ffi::xmlFreeNode(fragment) };
+        return None;
+    }
+    Some(fragment)
+}
+
+/// Parse documents for which xmloxide's tree carries all required metadata.
+pub(super) fn parse_xml_document(source: &[u8], options: i64) -> Option<ffi::xmlDocPtr> {
+    use std::os::unix::ffi::OsStrExt;
+
+    // Diagnostics still go through the fallback parser. The other flags
+    // only affect storage or external resources, which this route excludes.
+    const SUPPORTED: i64 = (ffi::XML_PARSE_NOERROR
+        | ffi::XML_PARSE_NOWARNING
+        | ffi::XML_PARSE_NONET
+        | ffi::XML_PARSE_COMPACT) as i64;
+    if options & !SUPPORTED != 0 {
+        return None;
+    }
+    // The parser does not expose source lines for nodes. Leave multiline
+    // documents on the existing path until the adapter can preserve them.
+    if source.iter().any(|byte| matches!(byte, b'\n' | b'\r' | 0))
+        || source
+            .windows(b"<!DOCTYPE".len())
+            .any(|part| part == b"<!DOCTYPE")
+    {
+        return None;
+    }
+    let parsed = xmloxide::parser::parse_str(std::str::from_utf8(source).ok()?).ok()?;
+    if !parsed.diagnostics.is_empty()
+        || parsed.version.as_deref().is_some_and(|v| v != "1.0")
+        || parsed
+            .encoding
+            .as_deref()
+            .is_some_and(|e| !e.eq_ignore_ascii_case("UTF-8"))
+        || parsed
+            .children(parsed.root())
+            .any(|id| matches!(parsed.node(id).kind, NodeKind::DocumentType { .. }))
+    {
+        return None;
+    }
+    // libxml reports a diagnostic for relative or malformed default namespace
+    // URIs, even when the XML parser can build a tree.
+    if parsed.descendants(parsed.root()).any(|id| {
+        let NodeKind::Element { attributes, .. } = &parsed.node(id).kind else {
+            return false;
+        };
+        attributes.iter().any(|attr| {
+            attr.name == "xmlns"
+                && attr.prefix.is_none()
+                && !attr.value.is_empty()
+                && fluent_uri::Uri::parse(attr.value.as_str()).is_err()
+        })
+    }) {
+        return None;
+    }
+    let cwd = std::env::current_dir().ok()?;
+    let mut url = cwd.as_os_str().as_bytes().to_vec();
+    if !url.ends_with(b"/") {
+        url.push(b'/');
+    }
+    let doc = unsafe { ffi::xmlNewDoc(cstr(b"1.0").as_ptr()) };
+    if doc.is_null() {
+        return None;
+    }
+    unsafe {
+        ffi::php_dom_shim_doc_set_url(doc, ffi::php_dom_shim_xml_strdup(cstr(&url).as_ptr()));
+        ffi::php_dom_shim_doc_set_encoding(
+            doc,
+            ffi::php_dom_shim_xml_strdup(
+                cstr(parsed.encoding.as_deref().unwrap_or("UTF-8").as_bytes()).as_ptr(),
+            ),
+        );
+        ffi::php_dom_shim_doc_set_standalone(doc, parsed.standalone.map_or(-1, i32::from));
+    }
+    if materialize(doc, doc.cast(), &parsed, parsed.root(), None).is_none() {
+        unsafe { ffi::xmlFreeDoc(doc) };
+        return None;
+    }
+    let mut node = super::node_children(doc.cast());
+    while !node.is_null() {
+        unsafe { ffi::php_dom_shim_node_set_first_line(node) };
+        node = super::next_in_tree_order(node, doc.cast());
+    }
+    Some(doc)
+}
+
+pub(super) fn materialize_xml_fragment(
+    doc: ffi::xmlDocPtr,
+    parsed: &Document,
+    root: xmloxide::tree::NodeId,
+) -> Option<ffi::xmlNodePtr> {
+    let fragment = unsafe { ffi::xmlNewDocFragment(doc) };
+    if fragment.is_null() {
+        return None;
+    }
+    if materialize(doc, fragment, parsed, root, None).is_none() {
         unsafe { ffi::xmlFreeNode(fragment) };
         return None;
     }
@@ -245,7 +342,7 @@ fn materialize(
     target: ffi::xmlNodePtr,
     parsed: &Document,
     root: xmloxide::tree::NodeId,
-    default_namespace: bool,
+    html_default_namespace: Option<bool>,
 ) -> Option<()> {
     let xml_namespace = unsafe { ffi::xmlSearchNs(doc, doc.cast(), cstr(b"xml").as_ptr()) };
     if xml_namespace.is_null() {
@@ -265,7 +362,11 @@ fn materialize(
                 namespace: uri,
                 attributes,
             } => {
-                let ns = default_namespace.then(|| uri.as_deref().unwrap_or(XHTML));
+                let ns = match html_default_namespace {
+                    Some(true) => Some(uri.as_deref().unwrap_or(XHTML)),
+                    Some(false) => None,
+                    None => uri.as_deref(),
+                };
                 let ns = ns.map_or(null_mut(), |uri| {
                     namespace(xml_namespace, &mut namespaces, uri, prefix.as_deref())
                 });
@@ -276,7 +377,15 @@ fn materialize(
                 for attribute in attributes {
                     let name = cstr(attribute.name.as_bytes());
                     let value = cstr(attribute.value.as_bytes());
-                    let ns = attribute.namespace.as_deref().map_or(null_mut(), |uri| {
+                    let uri = if html_default_namespace.is_none()
+                        && (attribute.prefix.as_deref() == Some("xmlns")
+                            || (attribute.prefix.is_none() && attribute.name == "xmlns"))
+                    {
+                        Some("http://www.w3.org/2000/xmlns/")
+                    } else {
+                        attribute.namespace.as_deref()
+                    };
+                    let ns = uri.map_or(null_mut(), |uri| {
                         namespace(
                             xml_namespace,
                             &mut namespaces,
@@ -298,6 +407,20 @@ fn materialize(
             NodeKind::Comment { content } => append(*parent, unsafe {
                 ffi::xmlNewDocComment(doc, cstr(content.as_bytes()).as_ptr())
             })?,
+            NodeKind::CData { content } => append(*parent, unsafe {
+                ffi::xmlNewCDataBlock(doc, content.as_ptr(), content.len().try_into().ok()?)
+            })?,
+            NodeKind::ProcessingInstruction { target, data } => {
+                let target = cstr(target.as_bytes());
+                let data = data.as_ref().map(|data| cstr(data.as_bytes()));
+                append(*parent, unsafe {
+                    ffi::xmlNewDocPI(
+                        doc,
+                        target.as_ptr(),
+                        data.as_ref().map_or(std::ptr::null(), |data| data.as_ptr()),
+                    )
+                })?
+            }
             NodeKind::DocumentType {
                 name,
                 public_id,

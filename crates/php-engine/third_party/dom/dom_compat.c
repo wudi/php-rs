@@ -128,6 +128,7 @@ xmlNodePtr php_dom_shim_node_properties(const xmlNode *n) { return n ? (xmlNodeP
 /* `xmlGetLineNo`: with XML_PARSE_BIG_LINES the number can exceed the
  * `unsigned short line` field. */
 int php_dom_shim_node_line(const xmlNode *n) { return n ? (int) xmlGetLineNo(n) : 0; }
+void php_dom_shim_node_set_first_line(xmlNodePtr n) { n->line = 1; }
 xmlNsPtr php_dom_shim_node_ns(const xmlNode *n) { return n ? n->ns : NULL; }
 xmlNsPtr php_dom_shim_node_ns_def(const xmlNode *n) { return n ? n->nsDef : NULL; }
 void php_dom_shim_node_set_ns_def(xmlNodePtr n, xmlNsPtr ns) { if (n) n->nsDef = ns; }
@@ -161,6 +162,11 @@ const xmlChar *php_dom_shim_ns_prefix(const xmlNs *ns) { return ns ? ns->prefix 
 xmlNsPtr php_dom_shim_ns_next(const xmlNs *ns) { return ns ? ns->next : NULL; }
 void php_dom_shim_ns_set_next(xmlNsPtr ns, xmlNsPtr next) { if (ns) ns->next = next; }
 xmlDocPtr php_dom_shim_ns_context(const xmlNs *ns) { return ns ? ns->context : NULL; }
+
+/* A declaration synthesized for libxml's consumers is not a DOM attribute. */
+static char php_dom_implicit_ns_marker;
+void php_dom_shim_ns_mark_implicit(xmlNsPtr ns) { ns->_private = &php_dom_implicit_ns_marker; }
+int php_dom_shim_ns_is_implicit(const xmlNs *ns) { return ns->_private == &php_dom_implicit_ns_marker; }
 
 /* `php_dom_create_fake_namespace_decl`: a namespace declaration that libxml2
  * does not keep on the element (an `xmlns:*` created via setAttributeNS) is
@@ -1793,12 +1799,9 @@ static void php_dom_shim_splice(xmlNodePtr insertion_point, xmlNodePtr parent,
 void php_dom_shim_pre_insert(xmlNodePtr parent, xmlNodePtr node, xmlNodePtr insertion_point, int modern)
 {
 	bool has_doc = parent->doc != NULL;
-	/* The modern serializer still relies on libxml's namespace fixup for
-	 * moved nodes and namespace-bearing roots. A detached unqualified root
-	 * with no local declarations needs no reconciliation at this boundary. */
-	bool reconcile = has_doc && (!modern || node->parent != NULL
-		|| node->type == XML_DOCUMENT_FRAG_NODE
-		|| (node->type == XML_ELEMENT_NODE && (node->ns != NULL || node->nsDef != NULL)));
+	/* Modern DOM preserves the node's prefix and resolves conflicts during
+	 * serialization. Legacy DOM reconciles namespaces on insertion. */
+	bool reconcile = has_doc && !modern;
 
 	if (node->type == XML_DOCUMENT_FRAG_NODE) {
 		xmlNodePtr newchild = node->children;

@@ -345,7 +345,7 @@ fn char_type(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(category(cp as u32) as i64)
 }
 
-fn decimal_digit(cp: u32) -> Option<u32> {
+pub(super) fn decimal_digit(cp: u32) -> Option<u32> {
     let index = DECIMAL_ZEROS.partition_point(|&start| start <= cp);
     let start = DECIMAL_ZEROS.get(index.checked_sub(1)?)?;
     let value = cp - start;

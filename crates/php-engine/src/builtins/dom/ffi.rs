@@ -280,13 +280,6 @@ unsafe extern "C" {
     ) -> c_int;
     pub fn xmlFreeNode(cur: xmlNodePtr);
     pub fn xmlFreeProp(cur: xmlAttrPtr);
-    pub fn xmlParseInNodeContext(
-        node: xmlNodePtr,
-        data: *const c_char,
-        len: c_int,
-        options: c_int,
-        list: *mut xmlNodePtr,
-    ) -> c_int;
     pub fn xmlFreeNodeList(cur: xmlNodePtr);
     pub fn xmlReplaceNode(old: xmlNodePtr, cur: xmlNodePtr) -> xmlNodePtr;
     pub fn xmlDocSetRootElement(doc: xmlDocPtr, root: xmlNodePtr) -> xmlNodePtr;
@@ -675,6 +668,7 @@ unsafe extern "C" {
     pub fn php_dom_shim_node_content(n: *const xmlNode) -> *mut xmlChar;
     pub fn php_dom_shim_node_properties(n: *const xmlNode) -> xmlNodePtr;
     pub fn php_dom_shim_node_line(n: *const xmlNode) -> c_int;
+    pub fn php_dom_shim_node_set_first_line(n: xmlNodePtr);
     pub fn php_dom_shim_node_ns(n: *const xmlNode) -> xmlNsPtr;
     pub fn php_dom_shim_node_ns_def(n: *const xmlNode) -> xmlNsPtr;
     pub fn php_dom_shim_node_set_ns_def(n: xmlNodePtr, ns: xmlNsPtr);
@@ -703,6 +697,8 @@ unsafe extern "C" {
     pub fn php_dom_shim_ns_href(ns: *const xmlNs) -> *const xmlChar;
     pub fn php_dom_shim_ns_prefix(ns: *const xmlNs) -> *const xmlChar;
     pub fn php_dom_shim_ns_next(ns: *const xmlNs) -> xmlNsPtr;
+    pub fn php_dom_shim_ns_mark_implicit(ns: xmlNsPtr);
+    pub fn php_dom_shim_ns_is_implicit(ns: *const xmlNs) -> c_int;
     pub fn php_dom_shim_ns_set_next(ns: xmlNsPtr, next: xmlNsPtr);
     pub fn php_dom_shim_ns_context(ns: *const xmlNs) -> xmlDocPtr;
     pub fn php_dom_shim_fake_ns_decl(orig: xmlNsPtr) -> xmlNodePtr;

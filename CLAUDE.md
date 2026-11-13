@@ -271,6 +271,27 @@ python3 scripts/gen_intl_iana_windows_zones.py target/php-reference-8.5.14-dev/s
   > crates/php-engine/src/builtins/intl/iana_windows_zones.txt
 ```
 
+Generate the ordered ICU timezone equivalence groups from the pinned PHP build.
+
+```sh
+python3 scripts/gen_intl_equivalent_zones.py target/php-reference-8.5.14-dev/sapi/cli/php \
+  > crates/php-engine/src/builtins/intl/equivalent_zones.txt
+```
+
+Generate ICU timezone enumeration metadata and region status codes from the pinned PHP build.
+
+```sh
+python3 scripts/gen_intl_timezone_regions.py target/php-reference-8.5.14-dev/sapi/cli/php \
+  > crates/php-engine/src/builtins/intl/timezone_regions.txt
+```
+
+Generate calendar preferences for ICU's installed locales from the pinned PHP build.
+
+```sh
+python3 scripts/gen_intl_calendar_preferences.py target/php-reference-8.5.14-dev/sapi/cli/php \
+  > crates/php-engine/src/builtins/intl/calendar_preferences.txt
+```
+
 Generate the legacy XML name character ranges from the pinned PHP build.
 
 ```sh
