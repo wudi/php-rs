@@ -4,6 +4,7 @@
 //! (`IntlTimeZone::createEnumeration`) and the timezone id round-trips.
 
 use super::icu::{self, U_ZERO_ERROR};
+pub(crate) use super::utf::{utf8_or_none as utf8_of, utf16_or_empty as utf16_of};
 use super::{U_ILLEGAL_ARGUMENT_ERROR, error_reset, set_custom_msg, set_error_code};
 use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
@@ -150,85 +151,11 @@ fn errors_set(vm: &mut Vm, o: Option<&ZObj>, code: i32, msg: &str) {
     super::error_set(vm, code, msg);
 }
 
-pub(crate) fn utf16_status(b: &[u8]) -> (Vec<u16>, i32) {
-    let mut status: i32 = U_ZERO_ERROR;
-    let mut len = 0i32;
-    unsafe {
-        icu::u_strFromUTF8(
-            std::ptr::null_mut(),
-            0,
-            &mut len,
-            b.as_ptr() as *const _,
-            b.len() as i32,
-            &mut status,
-        );
+pub(crate) fn utf16_status(bytes: &[u8]) -> (Vec<u16>, i32) {
+    match super::utf::utf16(bytes) {
+        Ok(units) => (units, U_ZERO_ERROR),
+        Err(code) => (Vec::new(), code),
     }
-    if status != super::U_BUFFER_OVERFLOW_ERROR && status != super::U_STRING_NOT_TERMINATED_WARNING
-    {
-        return (Vec::new(), status);
-    }
-    let mut out = vec![0u16; len as usize + 1];
-    status = U_ZERO_ERROR;
-    let mut got = 0i32;
-    unsafe {
-        icu::u_strFromUTF8(
-            out.as_mut_ptr(),
-            out.len() as i32,
-            &mut got,
-            b.as_ptr() as *const _,
-            b.len() as i32,
-            &mut status,
-        );
-    }
-    if icu::u_failure(status) {
-        return (Vec::new(), status);
-    }
-    out.truncate(got.max(0) as usize);
-    (out, U_ZERO_ERROR)
-}
-
-pub(crate) fn utf16_of(b: &[u8]) -> Vec<u16> {
-    utf16_status(b).0
-}
-
-pub(crate) fn utf8_of(s: &[u16]) -> Option<Vec<u8>> {
-    let mut status: i32 = U_ZERO_ERROR;
-    let mut len = 0i32;
-    unsafe {
-        icu::u_strToUTF8(
-            std::ptr::null_mut(),
-            0,
-            &mut len,
-            s.as_ptr(),
-            s.len() as i32,
-            &mut status,
-        );
-    }
-    if status != super::U_BUFFER_OVERFLOW_ERROR && status != super::U_STRING_NOT_TERMINATED_WARNING
-    {
-        if !icu::u_failure(status) && len == 0 {
-            return Some(Vec::new());
-        }
-        return None;
-    }
-    let mut out = vec![0u8; len as usize + 1];
-    status = U_ZERO_ERROR;
-    let mut got = 0i32;
-    unsafe {
-        icu::u_strToUTF8(
-            out.as_mut_ptr() as *mut _,
-            len + 1,
-            &mut got,
-            s.as_ptr(),
-            s.len() as i32,
-            &mut status,
-        );
-    }
-    if icu::u_failure(status) {
-        return None;
-    }
-    out.truncate(got.max(0) as usize);
-    Some(out)
 }
 
 /// `intl_stringFromChar`: a bad UTF-8 id fails with the conversion status.
@@ -850,40 +777,40 @@ fn get_windows_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
+const WINDOWS_ZONES: &str = include_str!("windows_zones.txt");
+
 fn get_id_for_windows_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     error_reset(vm);
     let id = vm.zval_to_bytes_silent(&arg(a, 0));
-    let Some(u) = id_arg(vm, &id) else {
-        return Zval::Bool(false);
-    };
-    let region = if has_arg(a, 1) && !arg(a, 1).is_null() {
-        Some(icu::cstring(&vm.zval_to_bytes_silent(&arg(a, 1))))
-    } else {
-        None
-    };
-    let mut status: i32 = U_ZERO_ERROR;
-    let mut buf = vec![0u16; 128];
-    let n = unsafe {
-        icu::ucal_getTimeZoneIDForWindowsID(
-            u.as_ptr(),
-            u.len() as i32,
-            region.as_ref().map_or(std::ptr::null(), |r| r.as_ptr()),
-            buf.as_mut_ptr(),
-            buf.len() as i32,
-            &mut status,
-        )
-    };
-    if !super::check_status(vm, status, "unable to get windows ID for timezone") {
+    if id_arg(vm, &id).is_none() {
         return Zval::Bool(false);
     }
-    if n <= 0 {
-        super::error_set(vm, U_ILLEGAL_ARGUMENT_ERROR, "unknown windows timezone");
-        return Zval::Bool(false);
+    let id = icu::cstr_bytes(&id);
+    let region = vm.zval_to_bytes_silent(&arg(a, 1));
+    let region = icu::cstr_bytes(&region);
+    let mut fallback = None;
+    for row in WINDOWS_ZONES.lines().skip(2) {
+        let Some((name, mapping)) = row.split_once('\t') else {
+            continue;
+        };
+        if name.as_bytes() != id {
+            continue;
+        }
+        let Some((territory, zone)) = mapping.split_once('\t') else {
+            continue;
+        };
+        if territory.as_bytes() == region {
+            return Zval::from(zone);
+        }
+        if territory == "001" {
+            fallback = Some(zone);
+        }
     }
-    match utf8_of(&buf[..n.max(0) as usize]) {
-        Some(v) => Zval::Str(ZStr::new(v)),
-        None => Zval::Bool(false),
+    if let Some(zone) = fallback {
+        return Zval::from(zone);
     }
+    super::error_set(vm, U_ILLEGAL_ARGUMENT_ERROR, "unknown windows timezone");
+    Zval::Bool(false)
 }
 
 /// `TimeZone_clone_obj`: clone the ICU zone; an unconstructed object throws.

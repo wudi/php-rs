@@ -1,17 +1,13 @@
 //! ext/uri: `Uri\Rfc3986\Uri` (RFC 3986) and `Uri\WhatWg\Url` (WHATWG).
 //!
-//! Both parsers are php-src's own vendored C libraries rather than
-//! reimplementations: uriparser handles RFC 3986 and lexbor handles the WHATWG
-//! URL standard (including IDNA and punycode). PHP's `ext/uri` is a thin
-//! wrapper over them (`php_uri.c`, `uri_parser_{rfc3986,whatwg}.c`), so this
-//! module mirrors that wrapper call for call.
-//!
-//! The objects are immutable value objects: a `with*()` method clones the
-//! parsed C URI and mutates the clone.
+//! RFC 3986 uses fluent-uri for syntax and Rust component handling to preserve
+//! PHP's raw and normalized representations. WHATWG URLs use lexbor.
 
 use std::cell::Cell;
 use std::ffi::{CStr, c_void};
-use std::os::raw::{c_char, c_int, c_uint};
+use std::os::raw::{c_char, c_uint};
+
+use fluent_uri::UriRef;
 use std::rc::Rc;
 
 use super::uri_ffi as ffi;
@@ -73,15 +69,15 @@ pub struct UriObj {
 }
 
 enum Handle {
-    /// uriparser's `UriUriA`, plus the lazily normalized copy (`get_normalized_uri`).
+    /// Owned RFC 3986 components with lazy normalization.
     Rfc(Box<RfcUri>),
     /// A lexbor URL, allocated in the shared request state below.
     Wg(*mut ffi::LxbUrl),
 }
 
 struct RfcUri {
-    raw: ffi::UriUriA,
-    normalized: Option<ffi::UriUriA>,
+    raw: RfcParts,
+    normalized: Option<RfcParts>,
 }
 
 impl Drop for UriObj {
@@ -94,38 +90,19 @@ impl Drop for UriObj {
     }
 }
 
-impl Drop for RfcUri {
-    fn drop(&mut self) {
-        unsafe {
-            ffi::uri_free_uri_members_a(&mut self.raw);
-            if let Some(mut n) = self.normalized.take() {
-                ffi::uri_free_uri_members_a(&mut n);
-            }
-        }
-    }
-}
-
 impl RfcUri {
-    fn copy(&self) -> RfcUri {
-        let mut raw: ffi::UriUriA = unsafe { std::mem::zeroed() };
-        unsafe { ffi::uri_copy_uri_a(&mut raw, &self.raw) };
-        RfcUri {
-            raw,
+    fn copy(&self) -> Self {
+        Self {
+            raw: self.raw.clone(),
             normalized: None,
         }
     }
 
-    /// `get_normalized_uri`: normalize every component on first use.
-    fn normalized(&mut self) -> &ffi::UriUriA {
-        if self.normalized.is_none() {
-            let mut n: ffi::UriUriA = unsafe { std::mem::zeroed() };
-            unsafe {
-                ffi::uri_copy_uri_a(&mut n, &self.raw);
-                ffi::uri_normalize_syntax_ex_a(&mut n, ffi::URI_NORMALIZE_ALL);
-            }
-            self.normalized = Some(n);
+    fn parts(&mut self, mode: Mode) -> &RfcParts {
+        match mode {
+            Mode::Raw => &self.raw,
+            _ => self.normalized.get_or_insert_with(|| self.raw.normalized()),
         }
-        self.normalized.as_ref().unwrap()
     }
 }
 
@@ -344,325 +321,439 @@ fn ro_prop_name(o: &ZObj, name: &[u8]) -> Option<String> {
     }
 }
 
-// ---- RFC 3986 (uriparser) ---------------------------------------------------------------
+// ---- RFC 3986 ----------------------------------------------------------------------------
 
-fn text<'a>(range: &'a ffi::UriTextRangeA) -> Option<&'a [u8]> {
-    if range.first.is_null() || range.after_last.is_null() {
-        return None;
-    }
-    let len = (range.after_last as usize).wrapping_sub(range.first as usize);
-    Some(unsafe { std::slice::from_raw_parts(range.first as *const u8, len) })
+#[derive(Clone)]
+struct RfcParts {
+    scheme: Option<String>,
+    userinfo: Option<String>,
+    host: Option<String>,
+    port: Option<String>,
+    path: String,
+    query: Option<String>,
+    fragment: Option<String>,
 }
 
-/// `port_str_to_zend_long_checked`: `strtoul` then a `ZEND_LONG_MAX` check.
-fn port_to_long(b: &[u8]) -> i64 {
-    if b.len() > 20 {
-        return -1;
-    }
-    let mut v: u64 = 0;
-    for &c in b {
-        if !c.is_ascii_digit() {
-            break;
+impl RfcParts {
+    fn from_parsed(uri: &UriRef<&str>) -> Self {
+        let authority = uri.authority();
+        Self {
+            scheme: uri.scheme().map(|s| s.as_str().to_owned()),
+            userinfo: authority
+                .and_then(|a| a.userinfo())
+                .map(|s| s.as_str().to_owned()),
+            host: authority.map(|a| a.host().to_owned()),
+            port: authority
+                .and_then(|a| a.port())
+                .map(|s| s.as_str().to_owned()),
+            path: uri.path().as_str().to_owned(),
+            query: uri.query().map(|s| s.as_str().to_owned()),
+            fragment: uri.fragment().map(|s| s.as_str().to_owned()),
         }
-        v = v.saturating_mul(10).saturating_add(u64::from(c - b'0'));
     }
-    if v > i64::MAX as u64 { -1 } else { v as i64 }
-}
 
-fn rfc_read(u: &mut RfcUri, comp: Comp, mode: Mode) -> Zval {
-    // `get_uri_for_reading`: everything but RAW reads the normalized copy.
-    let p: *const ffi::UriUriA = match mode {
-        Mode::Raw => &u.raw,
-        _ => u.normalized(),
-    };
-    unsafe { rfc_read_from(p, comp) }
-}
+    fn parse(input: &str) -> Option<Self> {
+        let uri = UriRef::parse(input).ok()?;
+        Some(Self::from_parsed(&uri))
+    }
 
-unsafe fn rfc_read_from(p: *const ffi::UriUriA, comp: Comp) -> Zval {
-    let u = unsafe { &*p };
-    match comp {
-        Comp::Scheme => text(&u.scheme).map_or(Zval::Null, str_zval),
-        Comp::UserInfo => text(&u.user_info).map_or(Zval::Null, str_zval),
-        Comp::Username => match text(&u.user_info) {
-            None => Zval::Null,
-            Some(b) => match b.iter().position(|&c| c == b':') {
-                Some(i) if i > 0 => str_zval(&b[..i]),
-                Some(_) => Zval::Str(ZStr::empty()),
-                None if !b.is_empty() => str_zval(b),
-                None => Zval::Str(ZStr::empty()),
-            },
-        },
-        Comp::Password => match text(&u.user_info) {
-            None => Zval::Null,
-            Some(b) => match b.iter().position(|&c| c == b':') {
-                Some(i) if b.len() - i - 1 > 0 => str_zval(&b[i + 1..]),
-                _ => Zval::Str(ZStr::empty()),
-            },
-        },
-        Comp::Host => match text(&u.host_text) {
-            None => Zval::Null,
-            Some(b) if !u.host_data.ip6.is_null() || !u.host_data.ip_future.first.is_null() => {
-                let mut s = Vec::with_capacity(b.len() + 2);
-                s.push(b'[');
-                s.extend_from_slice(b);
-                s.push(b']');
-                Zval::Str(ZStr::new(s))
+    fn render(&self, exclude_fragment: bool, expand_ip: bool) -> String {
+        use std::fmt::Write;
+        let mut output = String::new();
+        if let Some(scheme) = &self.scheme {
+            output.push_str(scheme);
+            output.push(':');
+        }
+        if let Some(host) = &self.host {
+            output.push_str("//");
+            if let Some(userinfo) = &self.userinfo {
+                output.push_str(userinfo);
+                output.push('@');
             }
-            Some(b) => str_zval(b),
-        },
-        Comp::Port => match text(&u.port_text) {
-            Some(b) if !b.is_empty() => Zval::Long(port_to_long(b)),
-            _ => Zval::Null,
-        },
-        Comp::Path => {
-            let head = u.path_head;
-            if !head.is_null() {
-                let mut s = Vec::new();
-                if u.absolute_path != 0 || ffi::uri_has_host_a(p) != 0 {
-                    s.push(b'/');
-                }
-                let mut p = head;
-                while !p.is_null() {
-                    let seg = unsafe { &(*p).text };
-                    if let Some(b) = text(seg) {
-                        s.extend_from_slice(b);
+            let ip = expand_ip
+                .then(|| {
+                    host.strip_prefix('[')?
+                        .strip_suffix(']')?
+                        .parse::<std::net::Ipv6Addr>()
+                        .ok()
+                })
+                .flatten();
+            if let Some(ip) = ip {
+                output.push('[');
+                for (i, segment) in ip.segments().into_iter().enumerate() {
+                    if i != 0 {
+                        output.push(':');
                     }
-                    p = unsafe { (*p).next };
-                    if !p.is_null() {
-                        s.push(b'/');
-                    }
+                    let _ = write!(output, "{segment:04x}");
                 }
-                Zval::Str(ZStr::new(s))
-            } else if u.absolute_path != 0 {
-                str_zval(b"/")
+                output.push(']');
             } else {
-                Zval::Str(ZStr::empty())
+                output.push_str(host);
+            }
+            if let Some(port) = &self.port {
+                output.push(':');
+                output.push_str(port);
             }
         }
-        Comp::Query => text(&u.query).map_or(Zval::Null, str_zval),
-        Comp::Fragment => text(&u.fragment).map_or(Zval::Null, str_zval),
+        output.push_str(&self.path);
+        if let Some(query) = &self.query {
+            output.push('?');
+            output.push_str(query);
+        }
+        if !exclude_fragment && let Some(fragment) = &self.fragment {
+            output.push('#');
+            output.push_str(fragment);
+        }
+        output
     }
+
+    fn normalized(&self) -> Self {
+        let mut normalized = self.clone();
+        if let Some(scheme) = &mut normalized.scheme {
+            scheme.make_ascii_lowercase();
+        }
+        if let Some(host) = &mut normalized.host {
+            *host = normalize_percent(host, true);
+        }
+        if let Some(port) = &mut normalized.port
+            && !port.is_empty()
+        {
+            let trimmed = port.trim_start_matches('0');
+            *port = if trimmed.is_empty() { "0" } else { trimmed }.to_owned();
+        }
+        for component in [
+            &mut normalized.userinfo,
+            &mut normalized.query,
+            &mut normalized.fragment,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *component = normalize_percent(component, false);
+        }
+        let path = normalize_percent(&self.path, false);
+        normalized.path = clean_path(&path, self.host.is_some(), self.scheme.is_none());
+        normalized
+    }
+
+    fn resolve(mut self, base: &Self) -> Self {
+        if self.scheme.is_none() {
+            self.scheme.clone_from(&base.scheme);
+            if self.host.is_none() {
+                self.host.clone_from(&base.host);
+                self.userinfo.clone_from(&base.userinfo);
+                self.port.clone_from(&base.port);
+                if self.path.is_empty() {
+                    self.path.clone_from(&base.path);
+                    if self.query.is_none() {
+                        self.query.clone_from(&base.query);
+                    }
+                    return self;
+                }
+                if !self.path.starts_with('/') {
+                    let prefix = base
+                        .path
+                        .rfind('/')
+                        .map(|i| &base.path[..=i])
+                        .unwrap_or(if base.host.is_some() { "/" } else { "" });
+                    self.path.insert_str(0, prefix);
+                }
+            }
+        }
+        self.path = clean_path(&self.path, self.host.is_some(), false);
+        if self.host.is_none() && self.path.starts_with("//") {
+            self.path.insert_str(0, "/.");
+        }
+        self
+    }
+}
+
+fn normalize_percent(input: &str, lowercase: bool) -> String {
+    let mut normalized = String::with_capacity(input.len());
+    let mut input = input.bytes();
+    while let Some(byte) = input.next() {
+        if byte == b'%' {
+            // Components have already passed fluent-uri validation.
+            let high = input.next().unwrap();
+            let low = input.next().unwrap();
+            let decoded = ((high as char).to_digit(16).unwrap() * 16
+                + (low as char).to_digit(16).unwrap()) as u8;
+            if !decoded.is_ascii_alphanumeric() && !b"-._~".contains(&decoded) {
+                normalized.extend([
+                    '%',
+                    high.to_ascii_uppercase() as char,
+                    low.to_ascii_uppercase() as char,
+                ]);
+                continue;
+            }
+            normalized.push(if lowercase {
+                decoded.to_ascii_lowercase()
+            } else {
+                decoded
+            } as char);
+        } else {
+            normalized.push(if lowercase {
+                byte.to_ascii_lowercase()
+            } else {
+                byte
+            } as char);
+        }
+    }
+    normalized
+}
+
+fn clean_path(path: &str, authority: bool, relative: bool) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
+    let (absolute, inner) = match path.strip_prefix('/') {
+        Some(inner) => (true, inner),
+        None => (false, path),
+    };
+    let mut segments = inner.split('/').peekable();
+    let mut result = Vec::new();
+    while let Some(segment) = segments.next() {
+        match segment {
+            "." if result.is_empty()
+                && segments.peek().is_some_and(|s| {
+                    (!authority && s.is_empty())
+                        || (relative && (!absolute || authority) && s.contains(':'))
+                }) =>
+            {
+                result.push(segment)
+            }
+            "." => {
+                if segments.peek().is_none() && (!result.is_empty() || authority) {
+                    result.push("");
+                }
+            }
+            ".." if relative
+                && (!absolute || authority)
+                && (result.is_empty() || result.last() == Some(&"..")) =>
+            {
+                result.push(segment)
+            }
+            ".." => {
+                result.pop();
+                if segments.peek().is_none() && (!result.is_empty() || authority) {
+                    result.push("");
+                }
+            }
+            _ => result.push(segment),
+        }
+    }
+    let mut path = result.join("/");
+    if absolute {
+        path.insert(0, '/');
+    }
+    path
+}
+
+/// `port_str_to_zend_long_checked`.
+fn port_to_long(port: &str) -> i64 {
+    let significant = port.trim_start_matches('0');
+    if significant.is_empty() {
+        0
+    } else {
+        significant.parse().unwrap_or(-1)
+    }
+}
+
+fn rfc_read(uri: &mut RfcUri, comp: Comp, mode: Mode) -> Zval {
+    let parts = uri.parts(mode);
+    let value = match comp {
+        Comp::Scheme => parts.scheme.as_deref(),
+        Comp::UserInfo => parts.userinfo.as_deref(),
+        Comp::Username => parts
+            .userinfo
+            .as_deref()
+            .map(|s| s.split_once(':').map_or(s, |(user, _)| user)),
+        Comp::Password => parts
+            .userinfo
+            .as_deref()
+            .map(|s| s.split_once(':').map_or("", |(_, password)| password)),
+        Comp::Host => parts.host.as_deref(),
+        Comp::Port => {
+            return parts
+                .port
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map_or(Zval::Null, |s| Zval::Long(port_to_long(s)));
+        }
+        Comp::Path => Some(parts.path.as_str()),
+        Comp::Query => parts.query.as_deref(),
+        Comp::Fragment => parts.fragment.as_deref(),
+    };
+    value.map_or(Zval::Null, |s| str_zval(s.as_bytes()))
 }
 
 /// What a failed component write raised.
 enum WriteErr {
-    /// Class name and message.
     Fixed(&'static str, String),
-    /// WHATWG: `throw_invalid_url_exception_during_write` with this component name.
     WhatWg(&'static str),
 }
 
-type Setter = unsafe extern "C" fn(*mut ffi::UriUriA, *const c_char, *const c_char) -> c_int;
-
-fn rfc_set(setter: Setter, uri: *mut ffi::UriUriA, buf: &[u8], is_null: bool) -> c_int {
-    unsafe {
-        if is_null {
-            setter(uri, std::ptr::null(), std::ptr::null())
-        } else {
-            let first = buf.as_ptr() as *const c_char;
-            // buf carries its own trailing NUL; the range excludes it
-            setter(uri, first, first.add(buf.len() - 1))
-        }
-    }
+fn invalid_component(message: &str) -> WriteErr {
+    WriteErr::Fixed(INVALID_URI_EXCEPTION, message.to_owned())
 }
 
-fn rfc_write(u: &mut RfcUri, comp: Comp, v: &Zval) -> Result<(), WriteErr> {
-    let uri: *mut ffi::UriUriA = &mut u.raw;
-    let is_null = v.is_null();
-    let mut buf = match comp {
-        Comp::Port => match v {
-            Zval::Long(l) => l.to_string().into_bytes(),
-            _ => Vec::new(),
-        },
-        _ => bytes_of(v),
+fn rfc_write(uri: &mut RfcUri, comp: Comp, value: &Zval) -> Result<(), WriteErr> {
+    let bytes = bytes_of(value);
+    let malformed = || {
+        invalid_component(match comp {
+            Comp::Scheme => "The specified scheme is malformed",
+            Comp::UserInfo => "The specified userinfo is malformed",
+            Comp::Host => "The specified host is malformed",
+            Comp::Port => "The specified port is malformed",
+            Comp::Path => "The specified path is malformed",
+            Comp::Query => "The specified query is malformed",
+            Comp::Fragment => "The specified fragment is malformed",
+            _ => unreachable!(),
+        })
     };
-    buf.push(0);
-
-    let result = match comp {
-        Comp::Scheme => rfc_set(ffi::uri_set_scheme_a, uri, &buf, is_null),
-        Comp::UserInfo => rfc_set(ffi::uri_set_user_info_a, uri, &buf, is_null),
-        Comp::Host => rfc_set(ffi::uri_set_host_auto_a, uri, &buf, is_null),
-        Comp::Port => rfc_set(ffi::uri_set_port_text_a, uri, &buf, is_null),
-        // an empty path is passed as a null range, not as ""
-        Comp::Path => {
-            let empty = buf.len() == 1;
-            rfc_set(ffi::uri_set_path_a, uri, &buf, is_null || empty)
+    let input = if value.is_null() {
+        None
+    } else if let Zval::Long(port) = value {
+        Some(port.to_string())
+    } else {
+        Some(
+            std::str::from_utf8(&bytes)
+                .map_err(|_| malformed())?
+                .to_owned(),
+        )
+    };
+    let parts = &mut uri.raw;
+    match comp {
+        Comp::Scheme => {
+            if let Some(scheme) = &input
+                && fluent_uri::component::Scheme::new(scheme).is_none()
+            {
+                return Err(malformed());
+            }
+            parts.scheme = input;
         }
-        Comp::Query => rfc_set(ffi::uri_set_query_a, uri, &buf, is_null),
-        Comp::Fragment => rfc_set(ffi::uri_set_fragment_a, uri, &buf, is_null),
+        Comp::UserInfo => {
+            if parts.host.is_none() && input.is_some() {
+                return Err(invalid_component(
+                    "Cannot set a userinfo without having a host",
+                ));
+            }
+            parts.userinfo = input;
+        }
+        Comp::Host => {
+            if input.is_none() {
+                if parts.userinfo.is_some() {
+                    return Err(invalid_component(
+                        "Cannot remove the host from a URI that has a userinfo",
+                    ));
+                }
+                if parts.port.is_some() {
+                    return Err(invalid_component(
+                        "Cannot remove the host from a URI that has a port",
+                    ));
+                }
+            } else if parts.host.is_none() && parts.path == "/" {
+                // The slash of a hostless root lives in the absolute-path
+                // flag. Adding an authority clears that flag.
+                parts.path.clear();
+            } else if !parts.path.is_empty() && !parts.path.starts_with('/') {
+                parts.path.insert(0, '/');
+            }
+            parts.host = input;
+        }
+        Comp::Port => {
+            if parts.host.is_none() && input.is_some() {
+                return Err(invalid_component("Cannot set a port without having a host"));
+            }
+            parts.port = input;
+        }
+        Comp::Path => {
+            let path = input.unwrap_or_default();
+            if parts.host.is_some() && !path.is_empty() && !path.starts_with('/') {
+                return Err(malformed());
+            }
+            parts.path = path;
+        }
+        Comp::Query => parts.query = input,
+        Comp::Fragment => parts.fragment = input,
         Comp::Username | Comp::Password => {
+            let name = if comp == Comp::Username {
+                "username"
+            } else {
+                "password"
+            };
             return Err(WriteErr::Fixed(
                 RFC_URI,
-                format!(
-                    "Cannot modify readonly property {RFC_URI}::${}",
-                    if comp == Comp::Username {
-                        "username"
-                    } else {
-                        "password"
-                    }
-                ),
+                format!("Cannot modify readonly property {RFC_URI}::${name}"),
             ));
         }
-    };
-
-    if result == ffi::URI_SUCCESS {
-        return Ok(());
     }
-    let (class, msg) = match (comp, result) {
-        (Comp::Scheme, ffi::URI_ERROR_SYNTAX) => {
-            (INVALID_URI_EXCEPTION, "The specified scheme is malformed")
+    if parts.host.is_none() {
+        if parts.path.starts_with("//") {
+            parts.path.insert_str(0, "/.");
+        } else if parts.scheme.is_none()
+            && parts
+                .path
+                .split('/')
+                .next()
+                .is_some_and(|s| s.contains(':'))
+        {
+            parts.path.insert_str(0, "./");
         }
-        (Comp::Scheme, _) => (URI_ERROR, "Failed to update the scheme"),
-        (Comp::UserInfo, ffi::URI_ERROR_SETUSERINFO_HOST_NOT_SET) => (
-            INVALID_URI_EXCEPTION,
-            "Cannot set a userinfo without having a host",
-        ),
-        (Comp::UserInfo, ffi::URI_ERROR_SYNTAX) => {
-            (INVALID_URI_EXCEPTION, "The specified userinfo is malformed")
-        }
-        (Comp::UserInfo, _) => (URI_ERROR, "Failed to update the userinfo"),
-        (Comp::Host, ffi::URI_ERROR_SETHOST_PORT_SET) => (
-            INVALID_URI_EXCEPTION,
-            "Cannot remove the host from a URI that has a port",
-        ),
-        (Comp::Host, ffi::URI_ERROR_SETHOST_USERINFO_SET) => (
-            INVALID_URI_EXCEPTION,
-            "Cannot remove the host from a URI that has a userinfo",
-        ),
-        (Comp::Host, ffi::URI_ERROR_SYNTAX) => {
-            (INVALID_URI_EXCEPTION, "The specified host is malformed")
-        }
-        (Comp::Host, _) => (URI_ERROR, "Failed to update the host"),
-        (Comp::Port, ffi::URI_ERROR_SETPORT_HOST_NOT_SET) => (
-            INVALID_URI_EXCEPTION,
-            "Cannot set a port without having a host",
-        ),
-        (Comp::Port, ffi::URI_ERROR_SYNTAX) => {
-            (INVALID_URI_EXCEPTION, "The specified port is malformed")
-        }
-        (Comp::Port, _) => (URI_ERROR, "Failed to update the port"),
-        (Comp::Path, ffi::URI_ERROR_SYNTAX) => {
-            (INVALID_URI_EXCEPTION, "The specified path is malformed")
-        }
-        (Comp::Path, _) => (URI_ERROR, "Failed to update the path"),
-        (Comp::Query, ffi::URI_ERROR_SYNTAX) => {
-            (INVALID_URI_EXCEPTION, "The specified query is malformed")
-        }
-        (Comp::Query, _) => (URI_ERROR, "Failed to update the query"),
-        (Comp::Fragment, ffi::URI_ERROR_SYNTAX) => {
-            (INVALID_URI_EXCEPTION, "The specified fragment is malformed")
-        }
-        (Comp::Fragment, _) => (URI_ERROR, "Failed to update the fragment"),
-        _ => (URI_ERROR, "Failed to update the URI"),
-    };
-    Err(WriteErr::Fixed(class, msg.to_string()))
+    }
+
+    // Validate both the result and the component boundaries. For example, a
+    // query containing '#' would otherwise silently write a fragment.
+    let parsed = RfcParts::parse(&parts.render(false, false)).ok_or_else(malformed)?;
+    if parsed.scheme != parts.scheme
+        || parsed.userinfo != parts.userinfo
+        || parsed.host != parts.host
+        || parsed.port != parts.port
+        || parsed.path != parts.path
+        || parsed.query != parts.query
+        || parsed.fragment != parts.fragment
+    {
+        return Err(malformed());
+    }
+    uri.normalized = None;
+    Ok(())
 }
 
-fn rfc_to_string(u: &mut RfcUri, mode: Mode, exclude_fragment: bool) -> Option<Vec<u8>> {
-    let uri: *const ffi::UriUriA = match mode {
-        Mode::Raw => &u.raw,
-        _ => u.normalized(),
-    };
-    let mut required: c_int = 0;
-    if unsafe { ffi::uri_to_string_chars_required_a(uri, &mut required) } != ffi::URI_SUCCESS {
-        return None;
-    }
-    let mut buf = vec![0u8; required as usize + 1];
-    let mut written: c_int = 0;
-    let rc = unsafe {
-        ffi::uri_to_string_a(
-            buf.as_mut_ptr() as *mut c_char,
-            uri,
-            required + 1,
-            &mut written,
-        )
-    };
-    if rc != ffi::URI_SUCCESS {
-        return None;
-    }
-    // charsWritten includes the terminating NUL
-    buf.truncate((written - 1) as usize);
-    if exclude_fragment {
-        if let Some(i) = buf.iter().rposition(|&c| c == b'#') {
-            buf.truncate(i);
-        }
-    }
-    Some(buf)
+fn rfc_to_string(uri: &mut RfcUri, mode: Mode, exclude_fragment: bool) -> Option<Vec<u8>> {
+    Some(uri.parts(mode).render(exclude_fragment, true).into_bytes())
 }
 
-/// `php_uri_parser_rfc3986_parse_ex`.
-fn rfc_parse(
-    vm: &mut Vm,
-    data: &[u8],
-    base: Option<*const ffi::UriUriA>,
-    silent: bool,
-) -> Option<RfcUri> {
-    let mut buf = data.to_vec();
-    buf.push(0);
-    let first = buf.as_ptr() as *const c_char;
-    let after_last = unsafe { first.add(data.len()) };
-
-    let mut uri: ffi::UriUriA = unsafe { std::mem::zeroed() };
-    let rc = unsafe {
-        ffi::uri_parse_single_uri_ex_mm_a(
-            &mut uri,
-            first,
-            after_last,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    };
-    if rc != ffi::URI_SUCCESS {
+fn rfc_parse(vm: &mut Vm, data: &[u8], base: Option<&RfcParts>, silent: bool) -> Option<RfcUri> {
+    let Some(mut raw) = std::str::from_utf8(data).ok().and_then(RfcParts::parse) else {
         if !silent {
-            if rc == ffi::URI_ERROR_SYNTAX {
-                vm.throw_error(INVALID_URI_EXCEPTION, "The specified URI is malformed");
-            } else {
-                vm.throw_error(URI_ERROR, "Failed to parse the specified URI");
-            }
+            vm.throw_error(INVALID_URI_EXCEPTION, "The specified URI is malformed");
         }
-        unsafe { ffi::uri_free_uri_members_a(&mut uri) };
+        return None;
+    };
+    if let Some(base) = base {
+        if base.scheme.is_none() {
+            if !silent {
+                vm.throw_error(
+                    INVALID_URI_EXCEPTION,
+                    "The specified base URI must be absolute",
+                );
+            }
+            return None;
+        }
+        raw = raw.resolve(base);
+    }
+    if raw
+        .port
+        .as_deref()
+        .is_some_and(|p| !p.is_empty() && port_to_long(p) == -1)
+    {
+        if !silent {
+            vm.throw_error(INVALID_URI_EXCEPTION, "The port is out of range");
+        }
         return None;
     }
-
-    if let Some(b) = base {
-        let mut tmp: ffi::UriUriA = unsafe { std::mem::zeroed() };
-        let rc = unsafe { ffi::uri_add_base_uri_ex_a(&mut tmp, &uri, b, 0) };
-        if rc != ffi::URI_SUCCESS {
-            if !silent {
-                if rc == ffi::URI_ERROR_ADDBASE_REL_BASE {
-                    vm.throw_error(
-                        INVALID_URI_EXCEPTION,
-                        "The specified base URI must be absolute",
-                    );
-                } else {
-                    vm.throw_error(
-                        URI_ERROR,
-                        "Failed to resolve the specified URI against the base URI",
-                    );
-                }
-            }
-            unsafe { ffi::uri_free_uri_members_a(&mut uri) };
-            return None;
-        }
-        unsafe { ffi::uri_free_uri_members_a(&mut uri) };
-        uri = tmp;
-    }
-
-    // make the URI independent of `buf`
-    unsafe { ffi::uri_make_owner_a(&mut uri) };
-
-    if let Some(p) = text(&uri.port_text) {
-        if !p.is_empty() && port_to_long(p) == -1 {
-            if !silent {
-                vm.throw_error(INVALID_URI_EXCEPTION, "The port is out of range");
-            }
-            unsafe { ffi::uri_free_uri_members_a(&mut uri) };
-            return None;
-        }
-    }
-
     Some(RfcUri {
-        raw: uri,
+        raw,
         normalized: None,
     })
 }
@@ -1173,15 +1264,16 @@ fn debug_info_method(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 
 // ---- Uri\Rfc3986\Uri methods ------------------------------------------------------------
 
-fn rfc_base_ptr(z: &Zval) -> Option<*const ffi::UriUriA> {
-    let Zval::Obj(o) = z else {
+fn rfc_base(z: &Zval) -> Option<RfcParts> {
+    let Zval::Obj(object) = z else {
         return None;
     };
-    o.native(|d: &mut UriObj| match &d.inner {
-        Some(Handle::Rfc(r)) => &r.raw as *const ffi::UriUriA,
-        _ => std::ptr::null(),
-    })
-    .filter(|p| !p.is_null())
+    object
+        .native(|data: &mut UriObj| match &data.inner {
+            Some(Handle::Rfc(uri)) => Some(uri.raw.clone()),
+            _ => None,
+        })
+        .flatten()
 }
 
 fn rfc_finish(vm: &mut Vm, parsed: RfcUri) -> Zval {
@@ -1211,7 +1303,7 @@ pub(crate) fn http_parser_accepts(vm: &mut Vm, path: &[u8], parser: HttpParser) 
         HttpParser::ParseUrl => super::string::url_parse(path).is_some(),
         // an RFC 3986 parse must produce a scheme to count as an http URL
         HttpParser::Rfc3986 => {
-            rfc_parse(vm, path, None, true).is_some_and(|u| text(&u.raw.scheme).is_some())
+            rfc_parse(vm, path, None, true).is_some_and(|u| u.raw.scheme.is_some())
         }
         HttpParser::WhatWg => {
             let p = wg_parse(vm, path, None, true, false);
@@ -1228,8 +1320,8 @@ pub(crate) fn http_parser_accepts(vm: &mut Vm, path: &[u8], parser: HttpParser) 
 
 fn rfc_parse_static(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let data = bytes_of(&arg(args, 0));
-    let base = rfc_base_ptr(&arg(args, 1));
-    let Some(parsed) = rfc_parse(vm, &data, base, true) else {
+    let base = rfc_base(&arg(args, 1));
+    let Some(parsed) = rfc_parse(vm, &data, base.as_ref(), true) else {
         return Zval::Null;
     };
     rfc_finish(vm, parsed)
@@ -1247,8 +1339,8 @@ fn rfc_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     }
     let data = bytes_of(&arg(args, 0));
-    let base = rfc_base_ptr(&arg(args, 1));
-    let Some(parsed) = rfc_parse(vm, &data, base, false) else {
+    let base = rfc_base(&arg(args, 1));
+    let Some(parsed) = rfc_parse(vm, &data, base.as_ref(), false) else {
         return Zval::Null;
     };
     this.native(|d: &mut UriObj| d.inner = Some(Handle::Rfc(Box::new(parsed))));
@@ -1260,8 +1352,8 @@ fn rfc_resolve(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let data = bytes_of(&arg(args, 0));
-    let base = rfc_base_ptr(&Zval::Obj(this.clone()));
-    let Some(parsed) = rfc_parse(vm, &data, base, false) else {
+    let base = rfc_base(&Zval::Obj(this.clone()));
+    let Some(parsed) = rfc_parse(vm, &data, base.as_ref(), false) else {
         return Zval::Null;
     };
     let ce = this.ce().clone();

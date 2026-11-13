@@ -11,6 +11,18 @@ php-lexer = { path = "../php-lexer" }
 php-parser = { path = "../php-parser" }
 hashbrown = "0.17"
 libc = "0.2"
+glob = "0.3.4"
+fluent-uri = "0.4.1"
+encoding_rs = "0.8"
+icu_normalizer = "=2.4.0"
+icu_properties = "=2.4.0"
+icu_casemap = "=2.4.0"
+icu_segmenter = { version = "=2.4.0", default-features = false, features = ["compiled_data"] }
+icu_list = { version = "=2.4.0", features = ["alloc"] }
+icu_locale_core = "=2.4.0"
+icu_locale = "=2.4.0"
+icu_collator = "=2.4.0"
+xmloxide = { version = "=0.5.0", default-features = false }
 indexmap = "2"
 corosensei = "0.3"
 pcre2-sys = "0.2"

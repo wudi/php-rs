@@ -447,16 +447,154 @@ run.
 | 6 | `pgsql` + `pdo_pgsql` | 102 + 77 | 3/0 + 3/0 | both merged over `libpq.5`. The counts are server-gated: 99 + 74 skip without the fixtures |
 | 7 | `dom` + `simplexml` + `xmlreader` + `xmlwriter` | 907 + 166 + 63 + 51 | 326/528, 159/1, 61/0, 51/0 | tree layer merged. `dom` is the work: see its section below. **`simplexml`, `xmlreader`, `xmlwriter` are effectively green** |
 | 8 | `gd` | 336 | 277/0 | merged; links `libgd.3` (4.11.0). 59 skips are libgd features the Homebrew dylib is not built with (bundled-GD-only, XPM, GD <= 2.3.2) |
-| 9 | `intl` | 515 | 446/2 | ICU 78 linked. Effectively done: the 2 failures are `uconverter_oop_callback2` and `uconverter_oop_callback_return` (the UConverter subclass callback protocol); 50 skips
-are ICU-build/platform gates (e.g. "for ICU < 64.0") |
+| 9 | `intl` | 515 | 446/2 | ICU 78 linked. Effectively done: the 2 failures are `uconverter_oop_callback2` and `uconverter_oop_callback_return` (the UConverter subclass callback protocol); 50 skips are ICU-build/platform gates (e.g. "for ICU < 64.0") |
 | 10 | `xsl` | 85 | 75/4 | merged. The 4: `xslt008`/`xslt008-mb` (libxml2 input callbacks bridged to PHP streams), `gh21357_2` (modern-DOM namespace-declaration attributes), `xsl-phpinfo` (missing `dba`/`dom` sections). See its section |
 | 11 | `openssl` | 237 | 186/37 | merged; the TLS half is done. The remainder is CMS/PKCS7 plus 37 per-behaviour cases (7 `san_*`/`peer_verification`, 2 SNI, 5 `stream_*`, `spki`, `bug*`) |
 | 12 | `zlib`, `hash`, `zip`, `bz2`, `exif`, `gmp`, `bcmath`, `random`, `posix`, `pcntl`, `xml`, `uri`, `sqlite3`, `ftp`, `gettext`, `readline`, `ctype` | — | merged | keep green; these are the regression canaries. Measured: `zlib` 132/0, `hash` 73/8, `zip` 123/1, `bz2` 21/0, `exif` 100/0, `gmp` 98/0, `bcmath` 167/0, `random` 66/2, `posix` 56/3, `pcntl` 28/5, `xml` 58/0, `uri` 311/0, `sqlite3` 92/1, `ftp` 65/0, `gettext` 18/1 (`gettext_phpinfo`), `readline` 15/0, `ctype` 35/13 |
 
+### Native dependency removal
+
+Migrate one backend at a time. Build the release executable, run the
+affected php-src suites serially with the bounded harness, and compare
+stdout, stderr and exit status with the pinned PHP reference. Verify
+removal of each old backend in the build scripts, Cargo dependency tree,
+and executable symbols or linked libraries. Vendored static libraries
+also require a symbol or build-input check.
+
+| C backend | Rust replacement | Compatibility work and removal check |
+|---|---|---|
+| libxml2 | [xmloxide](https://github.com/jonwiggins/xmloxide) | Modern HTML parsing has started. Replace the shared tree, XML parser, serialization, XPath, validation and stream adapters. Verify DOM, SimpleXML, libxml, XMLReader, XMLWriter and XSL before removing the link. |
+| libxslt / libexslt | [Xee](https://github.com/Paligo/xee) | Verify the XSLT 1.0 surface, EXSLT, PHP callbacks, stream loading, parameters and security preferences. Reuse the native DOM interchange and remove both links after XSL passes. |
+| ICU4C | [ICU4X](https://github.com/unicode-org/icu4x) | See the intl migration below. |
+| libmagic | [magic-rs](https://github.com/qjerome/magic-rs) | CSV recognition has moved to Rust. The standalone `pure-magic 0.5.0` probe with `magic-db 0.7.0` matched 44/54 MIME results and 37/54 descriptions. Custom text rules loaded, while PHP's compiled v19 database failed as invalid UTF-8. See the fileinfo migration below. |
+| PCRE2 | Native Rust engine or port | [rust-pcre2](https://github.com/BurntSushi/rust-pcre2) still links PCRE2. Inventory PCRE-specific syntax, byte and Unicode matching, captures, limits and errors before selecting or porting an engine. Verify the preg callers and removal of `pcre2-sys`. |
+| timelib | Rust date/time implementation using `std::time` for clocks | Preserve PHP's signed timestamps, calendar and relative arithmetic, time zone transitions, date parsing and diagnostic offsets. Verify DateTime, date and intl callers before dropping the vendored build. |
+| bundled POSIX glob | [glob](https://github.com/rust-lang/glob) and PHP compatibility code | Removed the vendored C build and verified that the release binary has no bundled glob symbols. The affected standard, SPL, ZIP and open_basedir tests pass on macOS, with 5 platform or build skips. A 5,031-case pattern and flag matrix matched PHP. Malformed POSIX class syntax that can crash the reference returns safely in Rust. |
+| uriparser | [fluent-uri](https://github.com/yescallop/fluent-uri-rs) | Removed the vendored build and RFC 3986 FFI. Bounded functional URI suite: 317 passes and 3 Zend-test skips. The 1,715-case URI matrix matched the reference. Six RFC 3986 OOM fixtures complete within the Rust memory budget where PHP reaches its allocator limit. The remaining RFC fixture passes the upstream harness. The separate WHATWG parser still uses Lexbor, and its validation-errors OOM case reached the suite memory watchdog. |
+
+Audit remaining native libraries after these replacements, including the
+separate WHATWG URI parser and the libraries built or linked by workspace
+crate dependencies.
+
+### `fileinfo` — native Rust migration
+
+Decode PHP's v19 compiled magic database, preserving rule order, byte
+order, named rules and continuation levels. Translate the records to the
+Rust rule evaluator and retain custom text and compiled database loading.
+Keep PHP's stream handling and flags in the existing extension adapter.
+Port the detection stages outside the rule evaluator, including character
+encoding, JSON, tar, CDF, and format-specific metadata. Check exact
+description and MIME output against the same fixture corpus, including
+date formatting, unsigned values, and nested compression. Verify custom
+database diagnostics and the full bounded suite before removing the C
+library and its regex shim.
+
+### `intl` — native Rust migration
+
+Normalization now uses [ICU4X](https://docs.rs/icu_normalizer/2.4.0/icu_normalizer/)
+and generated Unicode 17 mappings for NFKC casefold and raw compatibility
+decomposition. All 55,695 form and input combinations in the differential
+probe matched PHP, and the release binary no longer imports `unorm2_*`.
+The bounded functional intl run had 450 passes, 7 failures, and 50 skips.
+Allocation-stress cases were omitted.
+
+`IntlChar` predicates, simple case mappings, bidi mirroring and paired
+brackets, combining classes, and category enumeration now use ICU4X.
+The differential probe covered 13,677 code points and the complete category
+range sequence. Numeric values, digit conversion, and block codes now use
+Rust tables generated from the pinned PHP reference. All 1,114,112 code
+points matched for numeric value, block code, decimal value and radix-36
+conversion. Character age, Unicode version, integer property bounds, digit
+formatting and FC_NFKC closures also use Rust. The age and closure sweep
+matched all code points, and property bounds matched IDs -1 through 0x8000.
+Binary and integer property queries now use packed ranges from the
+reference. A differential probe matched 151,140 property and code-point
+combinations around range boundaries. The four property alias methods now
+use generated ICU 79.1 name tables. All 2,631 aliases matched the reference
+trie, and a 31,791-case PHP probe covered name choices and loose matching.
+Forward character names and enumeration now use generated Rust data, with
+algorithmic Hangul and hexadecimal names. All four name choices matched
+the reference across the full code-point range. Reverse lookup now uses
+Rust and matched 3,726 differential cases, including loose matching, name
+choices, and synthetic extended names. IntlChar has no remaining ICU4C
+calls.
+
+Grapheme length, slicing, splitting, extraction and edit distance use
+ICU4X segmentation with the reference ICU 79 rule for Indic conjuncts.
+The Unicode 17 and 18 break corpora and 1,500 mixed valid and malformed
+UTF-8 cases matched the reference. The bounded functional suite retained
+450 passes, 7 existing failures, 50 skips and 1 expected failure.
+Character break iteration now shares the ICU4X grapheme boundaries and
+uses a Rust cursor for navigation. Its Unicode 18 and randomized navigation
+probe matched 1,089 cases. The ICU4C handle still provides locale metadata
+and compiled rules. Grapheme search now uses ICU4X boundaries for offsets,
+match filtering, and UTF-8 slicing, and matched 1,995 input combinations.
+Grapheme edit distance uses ICU4X collation for supported locale options
+and matched 1,674 reference comparisons. Search collation tailoring,
+unsupported locale options, and rejected locale tags use ICU4C for
+compatibility. Locale-tag translation and grapheme substring matching
+still use ICU4C.
+
+IntlListFormatter now uses ICU4X for list patterns and Rust compatibility
+patterns for locale data absent from the compiled provider. It preserves
+ICU 79 Hebrew punctuation and process-default fallback. All 8,343
+locale, type and width combinations and all eight list formatter PHPTs
+matched the reference. Locale primary-language extraction and ISO 639
+validation now use Rust in list, number and date formatters. All 18,276
+locale IDs in the primary-language and validation probe matched. Script
+and region extraction now also use Rust and matched 20,773 locale IDs.
+The same probe matched 19,273 structured inputs through parseLocale.
+Locale variant extraction now uses Rust and matched 3,613 IDs through
+getAllVariants and parseLocale, including legacy separators and POSIX
+extensions. Locale keyword enumeration and value validation also use Rust
+and matched 1,611 locale IDs. Locale direction now uses Rust for explicit
+scripts and common-language defaults, with ICU4X likely-script inference
+for the remaining cases. The direction probe matched 19,452 locale IDs.
+Likely-subtag expansion and minimization use ICU4X CLDR 49 with the pinned
+ICU alias tables and PHP compatibility rules. The probe matched 26,074 IDs.
+Process-default selection and normalization now use Rust. Locale
+canonicalization and the number/date formatter callers also use the Rust
+normalizer, which matched 1,275 IDs. BCP 47 tag translation still uses
+ICU4C.
+Locale::setDefault updates request INI state without changing the process
+locale. The probe matched 65 environment and runtime cases. Malformed
+environment IDs that crash the reference use en_US_POSIX.
+
+Strict UTF-8 and UTF-16 conversion and byte-to-UTF-16 offsets now use
+shared Rust helpers across intl. The executable no longer imports
+u_strFromUTF8, u_strToUTF8, or their substitution variants. Shared ICU error
+name lookup now uses a Rust table from the pinned PHP reference and
+matched 67,329 numeric codes. HTTP language
+negotiation still uses ICU's distance-based LocaleMatcher.
+
+Built-in resource bundle locale enumeration uses Rust tables generated
+from the pinned ICU 79.1 reference. External bundle enumeration and
+resource access still use ICU4C.
+
+Windows-to-IANA time zone lookup uses Rust and the ICU 79.1 mapping
+table. All 1,218 lookup cases matched the pinned PHP reference. The reverse
+lookup still uses ICU4C. Date parsing now writes back the UTF-8 offset on
+failure. The bounded serial intl suite has 452 passes, 5 failures, 50 skips
+and 1 expected failure.
+
+Migrate the remaining character properties, break iteration and locale
+operations. Compare collation and localized formatting against the PHP
+reference with pinned Unicode, CLDR and time zone data. Port the PHP-facing
+semantics for offsets, parsing, error codes, options and locale fallback.
+Inventory message formatting, transliteration rules, resource bundles,
+spoof checks and converter callbacks individually, and implement missing
+operations in Rust. Verify the complete serial `ext/intl` suite and remove
+the ICU4C links and C++ shim after their last consumers migrate.
+
 ### `dom` — what is left (2026-10-31)
 
 The serial upstream `run-tests.php -P` audit against php-src `50207d1f5ad`
-now reports **478 passed / 413 failed / 19 skipped**. This is 106 more passes
+now reports **506 passed / 385 failed / 19 skipped**. The xmloxide HTML5
+integration gained 19 passes. Adoption and insertion fixes gained another
+10 passes, including the legacy teardown crash and both GH-23352 variants.
+Modern attribute adoption passes the upstream harness and still differs
+from the reference by the trailing newline from HTML serialization.
+The preceding run reported **478 passed / 413 failed / 19 skipped**, 106 more passes
 than the run after the entity-reference traversal and attribute namespace
 fixes, with every previous pass retained. All 30 `modern/token_list`
 tests pass. The new passes include reflected class-name coercion, modern
@@ -513,12 +651,10 @@ Fixed in the last two rounds (each with its root cause):
   nodes and namespace-axis results from foreign documents. The focused
   32-test XPath run passes under the bounded upstream harness.
 
-The target is a native Rust DOM with the same observable results as the pinned
-PHP reference. Evaluate [xmloxide](https://github.com/jonwiggins/xmloxide)
-first for XML, XPath, validation and HTML. Include
-[exml](https://docs.rs/crate/exml/latest) in XML compatibility probes and
-[html5ever](https://github.com/servo/html5ever) in HTML5 document and fragment
-probes. Keep library node handles behind the parser and query boundaries.
+The target is a native Rust DOM using
+[xmloxide](https://github.com/jonwiggins/xmloxide) with the same observable
+results as the pinned PHP reference. Keep library node handles behind the
+parser and query boundaries.
 PHP wrappers need stable identities across detach, adoption, document
 reload and imports. An XPath namespace-axis result also needs a PHP node
 identity, which xmloxide's current namespace-axis representation does not
@@ -560,14 +696,12 @@ Migration order:
 
 Existing compatibility gaps:
 
-1. **`Dom\HTMLDocument` is libxml2's HTML parser, not the reference's
-   parse5-style builder (~105 tests; 103 of the 528 failures are under
-   `tests/modern/html/`).** The reference's builder puts the XHTML
-   namespace on `<html>`/`<body>`, implies `<head>`, and normalises the tree;
-   libxml2's `htmlReadMemory` does none of that, so `Dom\HTMLElement`
-   classification, `$body`/`$head`, the DOM-4 placement rules and the HTML
-   serializer differ. Use `ext/dom/html5_parser.c` as the PHP behavior
-   reference for the Rust parser adapter.
+1. **Modern HTML parity.** Document factories use xmloxide for the default
+   tree-building mode, then materialize into shared DOM storage. Port
+   `LIBXML_HTML_NOIMPLIED`, fragment parsing, template content ownership,
+   byte-accurate parser diagnostics, meta and stream charset detection, and
+   HTML serialization. Use php-src's `html_document.c` and
+   `html5_parser.c` as the reference for the adapters.
    **`modern/html/gh23887.phpt` hangs under the reference too** (exit 124;
    re-confirmed today at `-t 60`) — upstream's bug, not ours; treat its timeout
    as expected.
@@ -586,14 +720,13 @@ Existing compatibility gaps:
    declarations. Moved and namespace-bearing roots still need the insertion
    fixup until the serializer handles namespace scope. Once it does, remove
    that fixup from modern insertion as in php-src's `parentnode/tree.c`.
-4. **Cross-document adoption.** Transfer the document reference on every
-   live wrapper in the adopted subtree, including attributes and their value
-   nodes. Hold the source document until libxml names and content backed by
-   its dictionary have been copied, and detach entity references from the
-   source document's entity table. Reconcile namespaces against the target
-   document and invalidate cached collections in both documents. Verify with
-   both GH-23352 variants, the sibling-subtree test, and the legacy and modern
-   adoption suites.
+4. **Cross-document collection lifetime.** Adoption now updates live
+   node wrappers, including attributes and value nodes, and preserves their
+   names and namespace bindings. Collections with an adopted base node
+   still store the old document reference. Make their ownership follow the
+   base node while preserving collection behavior when a document wrapper
+   is reloaded. Exercise retained child lists, attribute maps and query
+   collections after the source and destination variables are released.
 5. **The rest are per-behaviour diffs** (document order in
    `compareDocumentPosition`, `.phpt` files that compare `time()`/`uniqid()`
    across the two interpreters, `getElementById` needing `xml:id`, serializer

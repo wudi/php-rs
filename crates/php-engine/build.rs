@@ -182,56 +182,6 @@ fn build_lexbor() {
     b.warnings(false).opt_level(2).compile("lexbor");
 }
 
-/// Vendored uriparser (php-src `ext/uri/uriparser`): the RFC 3986 parser behind
-/// `Uri\Rfc3986\Uri`. The source list and defines mirror ext/uri/config.m4.
-fn build_uriparser() {
-    let dir = Path::new("third_party/uriparser");
-    let sources = [
-        "UriCommon.c",
-        "UriCompare.c",
-        "UriCopy.c",
-        "UriEscape.c",
-        "UriFile.c",
-        "UriIp4.c",
-        "UriIp4Base.c",
-        "UriMemory.c",
-        "UriNormalize.c",
-        "UriNormalizeBase.c",
-        "UriParse.c",
-        "UriParseBase.c",
-        "UriQuery.c",
-        "UriRecompose.c",
-        "UriResolve.c",
-        "UriSetFragment.c",
-        "UriSetHostAuto.c",
-        "UriSetHostCommon.c",
-        "UriSetHostIp4.c",
-        "UriSetHostIp6.c",
-        "UriSetHostIpFuture.c",
-        "UriSetHostRegName.c",
-        "UriSetPath.c",
-        "UriSetPort.c",
-        "UriSetQuery.c",
-        "UriSetScheme.c",
-        "UriSetUserInfo.c",
-        "UriShorten.c",
-        "UriVersion.c",
-    ];
-    let mut b = cc::Build::new();
-    b.include(dir.join("include"))
-        .define("URI_STATIC_BUILD", None)
-        .define("URI_NO_UNICODE", None)
-        .define("URI_ENABLE_ANSI", None);
-    for s in sources {
-        b.file(dir.join("src").join(s));
-        println!(
-            "cargo:rerun-if-changed={}",
-            dir.join("src").join(s).display()
-        );
-    }
-    b.warnings(false).opt_level(2).compile("uriparser");
-}
-
 /// php-src's ext/xml/compat.c (the expat-compatible layer over libxml2),
 /// compiled verbatim against the system libxml2 the reference PHP links.
 fn build_xml() {
@@ -432,16 +382,8 @@ fn build_pdo_mysql() {
 }
 
 fn main() {
-    println!("cargo:rerun-if-changed=third_party/php_glob");
-    cc::Build::new()
-        .include("third_party/php_glob/compat")
-        .include("third_party/php_glob")
-        .file("third_party/php_glob/php_glob.c")
-        .file("third_party/php_glob/shim.c")
-        .compile("php_glob");
     build_timelib();
     build_lexbor();
-    build_uriparser();
     build_xml();
     build_dom();
     build_xsl();

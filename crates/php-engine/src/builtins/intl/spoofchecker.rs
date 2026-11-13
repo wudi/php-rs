@@ -3,6 +3,7 @@
 //! restriction levels; this is PHP's argument handling and error reporting.
 
 use super::icu::{self, U_ZERO_ERROR};
+use super::utf::utf16_or_empty as utf16_of;
 use super::{error_reset, set_custom_msg, set_error_code};
 use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
@@ -102,43 +103,6 @@ fn fetch(vm: &mut Vm, a: &[Zval]) -> Option<ZObj> {
     let o = super::common_obj(vm, a)?;
     set_obj(&o, U_ZERO_ERROR, None);
     Some(o)
-}
-
-fn utf16_of(b: &[u8]) -> Vec<u16> {
-    let mut status: i32 = U_ZERO_ERROR;
-    let mut len = 0i32;
-    unsafe {
-        icu::u_strFromUTF8(
-            std::ptr::null_mut(),
-            0,
-            &mut len,
-            b.as_ptr() as *const _,
-            b.len() as i32,
-            &mut status,
-        );
-    }
-    if status != super::U_BUFFER_OVERFLOW_ERROR && status != super::U_STRING_NOT_TERMINATED_WARNING
-    {
-        return Vec::new();
-    }
-    let mut out = vec![0u16; len as usize + 1];
-    status = U_ZERO_ERROR;
-    let mut got = 0i32;
-    unsafe {
-        icu::u_strFromUTF8(
-            out.as_mut_ptr(),
-            out.len() as i32,
-            &mut got,
-            b.as_ptr() as *const _,
-            b.len() as i32,
-            &mut status,
-        );
-    }
-    if icu::u_failure(status) {
-        return Vec::new();
-    }
-    out.truncate(got.max(0) as usize);
-    out
 }
 
 /// `php_error_docref(NULL, E_WARNING, "(%d) %s", code, u_errorName(code))`.

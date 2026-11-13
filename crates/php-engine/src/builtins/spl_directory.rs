@@ -537,7 +537,7 @@ pub(crate) fn fs_construct_on(
 fn glob_entries(vm: &mut Vm, pattern: &[u8]) -> Option<Vec<Vec<u8>>> {
     let c = std::ffi::CString::new(pattern.to_vec()).ok()?;
     let mut out = Vec::new();
-    if let Ok(paths) = crate::glob::expand(&c, 0) {
+    if let Ok(paths) = crate::glob::expand(vm.cwd.as_bytes(), &c, 0) {
         for b in paths {
             // glob_wrapper.c:253: paths outside open_basedir are filtered
             // out silently (warn = 0)

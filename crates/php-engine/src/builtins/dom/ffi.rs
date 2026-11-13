@@ -662,6 +662,12 @@ unsafe extern "C" {
     pub fn php_dom_shim_node_type(n: *const xmlNode) -> c_int;
     pub fn php_dom_shim_node_name(n: *const xmlNode) -> *const xmlChar;
     pub fn php_dom_shim_node_children(n: *const xmlNode) -> xmlNodePtr;
+    pub fn php_dom_shim_fix_adopted_node(
+        source: xmlDocPtr,
+        target: xmlDocPtr,
+        node: xmlNodePtr,
+        modern: c_int,
+    );
     pub fn php_dom_shim_clear_node_children(n: xmlNodePtr);
     pub fn php_dom_shim_retain_node_namespaces(n: xmlNodePtr);
     pub fn php_dom_shim_node_last(n: *const xmlNode) -> xmlNodePtr;

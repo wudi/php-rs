@@ -352,22 +352,6 @@ pub fn m_wakeup(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 
 // ---- tree editing ----------------------------------------------------------------------------
 
-fn check_hierarchy(parent_obj: &ZObj, parent: *mut ffi::xmlNode, child: *mut ffi::xmlNode) -> bool {
-    let mut cur = parent;
-    while !cur.is_null() {
-        if cur == child {
-            return false;
-        }
-        cur = node_parent(cur);
-    }
-    let cd = unsafe { ffi::php_dom_shim_node_doc(child) };
-    let pd = doc_of(parent_obj);
-    if !cd.is_null() && !pd.is_null() && cd != pd {
-        return false;
-    }
-    true
-}
-
 /// `dom_hierarchy`: a node cannot be inserted into its own subtree, and a
 /// document is never a child. Only same-document pairs are checked.
 fn dom_hierarchy(parent: *mut ffi::xmlNode, child: *mut ffi::xmlNode) -> bool {
@@ -631,8 +615,14 @@ fn legacy_insert_valid(
         throw_err(vm, o, DomErr::NoModificationAllowed);
         return false;
     }
-    if !check_hierarchy(o, parent, child) {
+    if !dom_hierarchy(parent, child) {
         throw_err(vm, o, DomErr::HierarchyRequest);
+        return false;
+    }
+    let child_doc = unsafe { ffi::php_dom_shim_node_doc(child) };
+    let parent_doc = doc_of(o);
+    if !child_doc.is_null() && !parent_doc.is_null() && child_doc != parent_doc {
+        throw_err(vm, o, DomErr::WrongDocument);
         return false;
     }
     if ct == XML_DOCUMENT_FRAG_NODE && node_children(child).is_null() {
@@ -1665,31 +1655,35 @@ pub fn doc_adopt_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Some(srcnode) = node_of(&src) else {
         return Zval::Bool(false);
     };
-    let t = node_type(srcnode);
-    if t == XML_DOCUMENT_NODE
-        || t == XML_HTML_DOCUMENT_NODE
-        || t == XML_DTD_NODE
-        || t == XML_ATTRIBUTE_NODE
-    {
-        throw_err(vm, &o, DomErr::NotSupported);
+    if matches!(
+        node_type(srcnode),
+        XML_DOCUMENT_NODE
+            | XML_HTML_DOCUMENT_NODE
+            | XML_DOCUMENT_TYPE_NODE
+            | XML_DTD_NODE
+            | XML_ENTITY_NODE
+            | XML_NOTATION_NODE
+            | XML_NAMESPACE_DECL
+    ) {
+        if strict(vm, &src) {
+            throw_dom_err(vm, DomErr::NotSupported, true);
+        } else {
+            let function = vm.current_function_name();
+            vm.docref_warning(&function, DomErr::NotSupported.message().as_bytes());
+        }
         return Zval::Bool(false);
     }
+    let (Some(source), Some(target)) = (docref_of(&src), docref_of(&o)) else {
+        return Zval::Bool(false);
+    };
     let cur = unsafe { ffi::php_dom_shim_node_doc(srcnode) };
     if cur == docp {
         unsafe { ffi::xmlUnlinkNode(srcnode) };
+        target.bump();
         return Zval::Obj(src);
     }
-    let Some(d) = docref_of(&o) else {
-        return Zval::Bool(false);
-    };
-    // `php_dom_adopt_node`: move the node in place and transfer the wrapper's
-    // document reference, so the original object now belongs to this document.
-    if d.modern.get() {
-        unsafe {
-            ffi::xmlUnlinkNode(srcnode);
-            ffi::xmlSetTreeDoc(srcnode, docp);
-            ffi::php_dom_shim_reconcile_ns(docp, srcnode);
-        }
+    if target.modern.get() {
+        adopt_modern_node(srcnode, &source, &target);
     } else {
         let ret = unsafe {
             ffi::xmlDOMWrapAdoptNode(
@@ -1704,9 +1698,21 @@ pub fn doc_adopt_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         if ret != 0 {
             return Zval::Bool(false);
         }
+        transfer_docref(srcnode, &source, &target);
+        source.bump();
+        target.bump();
     }
-    src.native(|nd: &mut NodeData| nd.set_doc(d));
     Zval::Obj(src)
+}
+
+fn adopt_modern_node(node: ffi::xmlNodePtr, source: &Rc<DocRef>, target: &Rc<DocRef>) {
+    unsafe {
+        ffi::xmlUnlinkNode(node);
+        ffi::xmlSetTreeDoc(node, target.ptr());
+    }
+    transfer_docref(node, source, target);
+    source.bump();
+    target.bump();
 }
 
 pub fn doc_register_node_class(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -2685,11 +2691,11 @@ pub fn element_set_attribute_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             throw_err(vm, &o, DomErr::InuseAttribute);
             return Zval::Null;
         }
-        if !adoc.is_null() && adoc != pdoc && !pdoc.is_null() {
-            unsafe { ffi::xmlSetTreeDoc(attr, pdoc) };
-            if let Some(d) = docref_of(&o) {
-                adopt_docref(attr, &d);
-            }
+        if adoc != pdoc
+            && !pdoc.is_null()
+            && let (Some(source), Some(target)) = (docref_of(&attr_obj), docref_of(&o))
+        {
+            adopt_modern_node(attr, &source, &target);
         }
     } else if !adoc.is_null() && adoc != pdoc {
         throw_err(vm, &o, DomErr::WrongDocument);
@@ -3553,6 +3559,33 @@ fn modern_parse(vm: &mut Vm, a: &mut [Zval], mode: LoadMode, html: bool) -> Zval
     }
     let options = arg_long(a, 1);
     let override_enc = arg_opt_bytes(vm, a, 2);
+    let encoding = if html {
+        if options & !html5::VALID_OPTIONS != 0 {
+            vm.arg_value_error(2, "contains invalid flags (allowed flags: LIBXML_NOERROR, LIBXML_COMPACT, LIBXML_HTML_NOIMPLIED, Dom\\HTML_NO_DEFAULT_NS)");
+            return Zval::Null;
+        }
+        if let Some(label) = &override_enc {
+            let Some(encoding) = encoding_rs::Encoding::for_label_no_replacement(label) else {
+                vm.arg_value_error(3, "must be a valid document encoding");
+                return Zval::Null;
+            };
+            Some(encoding)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let parse_html = |vm: &mut Vm, props: &DocProps, bytes: &[u8]| {
+        if options & html5::NO_IMPLIED != 0 {
+            document::parse(vm, props, LoadMode::String, bytes, options, true, true)
+        } else {
+            (
+                html5::parse(bytes, options, encoding),
+                document::ParseErrors::default(),
+            )
+        }
+    };
     let props = DocProps::default();
     let func = vm.current_function_name();
     let (parsed, errors) = if mode == LoadMode::File && html {
@@ -3563,7 +3596,7 @@ fn modern_parse(vm: &mut Vm, a: &mut [Zval], mode: LoadMode, html: bool) -> Zval
         // html_document.c:1053)
         match super::super::streams::open_for_read(vm, &source, "createFromFile") {
             Some(bytes) => {
-                let r = document::parse(vm, &props, LoadMode::String, &bytes, options, true, true);
+                let r = parse_html(vm, &props, &bytes);
                 // `mode == DOM_LOAD_FILE && lxml_doc->URL != NULL`: the
                 // document's URL becomes the file URI (document.c:199)
                 if let Some(docp) = r.0 {
@@ -3582,8 +3615,10 @@ fn modern_parse(vm: &mut Vm, a: &mut [Zval], mode: LoadMode, html: bool) -> Zval
         }
     } else if mode == LoadMode::File {
         document::parse_file(vm, &props, &source, options)
+    } else if html {
+        parse_html(vm, &props, &source)
     } else {
-        document::parse(vm, &props, mode, &source, options, true, html)
+        document::parse(vm, &props, mode, &source, options, true, false)
     };
     document::emit_parse_errors(vm, &func, &errors);
     let Some(docp) = parsed else {

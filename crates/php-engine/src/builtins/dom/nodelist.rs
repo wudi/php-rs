@@ -9,7 +9,7 @@
 //! appending to the tree *during* `foreach` is not observed; upgrade if a test
 //! depends on that (Zend re-walks when `cache_tag` changes).
 
-use super::node::create_object_in;
+use super::node::{create_object_in, create_related};
 use super::*;
 use crate::object::Extra;
 use crate::vm::Vm;
@@ -862,30 +862,33 @@ pub fn find_child_element(n: *mut ffi::xmlNode, name: &[u8]) -> *mut ffi::xmlNod
 }
 
 /// `Dom\HTMLDocument::$body` / `$head`.
-pub fn html_body_head(vm: &mut Vm, owner: &ZObj, doc_node: *mut ffi::xmlNode, body: bool) -> Zval {
+pub fn html_body_head(vm: &mut Vm, owner: &ZObj, _doc_node: *mut ffi::xmlNode, body: bool) -> Zval {
     let docp = doc_of(owner);
     if docp.is_null() {
         return Zval::Null;
     }
     let root = unsafe { ffi::xmlDocGetRootElement(docp) };
-    if root.is_null() {
+    if root.is_null()
+        || node_name_bytes(root) != b"html"
+        || unsafe { ffi::php_dom_shim_ns_is_html(root) } == 0
+    {
         return Zval::Null;
     }
-    let want: &[u8] = if body { b"body" } else { b"head" };
-    let mut found = find_child_element(root, want);
-    if found.is_null() {
-        // a document element that *is* html/body
-        let name = node_name_bytes(root);
-        if name.eq_ignore_ascii_case(want) {
-            found = root;
+    let mut child = node_children(root);
+    while !child.is_null() {
+        if node_type(child) == XML_ELEMENT_NODE
+            && unsafe { ffi::php_dom_shim_ns_is_html(child) } != 0
+        {
+            let name = node_name_bytes(child);
+            if (body && matches!(name.as_slice(), b"body" | b"frameset"))
+                || (!body && name == b"head")
+            {
+                return create_related(vm, child, owner);
+            }
         }
+        child = node_next(child);
     }
-    let _ = doc_node;
-    create_object_in(
-        vm,
-        found,
-        docref_of(owner).unwrap_or_else(|| DocRef::new(std::ptr::null_mut(), true)),
-    )
+    Zval::Null
 }
 
 /// `Dom\HTMLDocument::$title`: the text of the first `<title>` under `<head>`.

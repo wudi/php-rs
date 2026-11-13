@@ -2064,6 +2064,9 @@ fn ini_restore(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             None => return Zval::Null,
         },
     };
+    if n == b"intl.default_locale" && startup.is_empty() {
+        vm.ext.intl.default_locale = None;
+    }
     let mut args = [Zval::from(n.clone()), Zval::Str(startup.clone())];
     ini_set_impl(vm, &mut args, true);
     // restoring is a runtime-stage change, so OnUpdateTimeout re-arms the

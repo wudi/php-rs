@@ -1474,7 +1474,7 @@ fn zip_glob(vm: &mut Vm, pattern: &[u8], flags: i64, out: &mut ZArray) -> i64 {
         return -1;
     }
     let c = cstr(pattern);
-    let Ok(paths) = crate::glob::expand(&c, flags as i32) else {
+    let Ok(paths) = crate::glob::expand(vm.cwd.as_bytes(), &c, flags as i32) else {
         return 0;
     };
     let Some(first) = paths.first() else {
@@ -1489,7 +1489,9 @@ fn zip_glob(vm: &mut Vm, pattern: &[u8], flags: i64, out: &mut ZArray) -> i64 {
     for path in &paths {
         let p = path.as_slice();
         if flags & ONLYDIR != 0 {
-            match std::fs::metadata(crate::builtins::fs::os_path(p)) {
+            match std::fs::metadata(crate::builtins::fs::os_path(
+                &crate::builtins::fs::abs_path(vm, p),
+            )) {
                 Ok(m) if m.is_dir() => {}
                 _ => continue,
             }

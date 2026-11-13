@@ -95,18 +95,16 @@ crate under `crates/`:
   php-src stubs in `stubs/`; native behavior is registered in `builtins/mod.rs` and native class
   behavior in `builtins/classes.rs`. Its `build.rs` slices the stubs into per-declaration
   snippets (parsed lazily on first use) and compiles vendored php-src C with `cc`
-  (`third_party/`: timelib, lexbor, uriparser, dom, xml, xsl, php_glob, `pdo_mysql/mysql_shim.c`; plus
+  (`third_party/`: timelib, lexbor, dom, xml, xsl, `pdo_mysql/mysql_shim.c`; plus
   `shim/intl_shim.cpp`). It also links the same system/Homebrew dylibs the reference `php` does.
 - **php-cli**: the `php-rs` binary. `--run` and the default file invocation execute through
   `php_engine::Vm`; buffered output is owned by the VM.
 - **php-ls**: an LSP 3.17 language server (`target/release/php-ls`) built only on the
   lexer/parser/AST front end, not the engine. See `docs/php-ls.md`.
 
-`third_party/php_glob` vendors the pinned reference's glob implementation unchanged.
-An opaque C handle owns `php_glob_t`; Rust copies returned paths before freeing the
-handle. This avoids both Darwin libc glob semantic differences and cross-language
-struct layout assumptions. `glob()`, `glob://`, SPL glob iteration, and ZipArchive
-glob expansion share this implementation. See its README for provenance.
+`glob()`, `glob://`, SPL glob iteration and ZipArchive glob expansion share the
+Rust implementation in `crates/php-engine/src/glob.rs`. It uses the `glob` crate
+for segment matching and handles PHP's byte paths, brace expansion and flags.
 
 Cross-cutting details:
 - include/eval compile at runtime. Included code shares the caller's variables because its CV
@@ -173,6 +171,97 @@ The script parses a php-src checkout (`ext/mbstring/libmbfl/filters/*.{c,h}`,
 `mbfl/eaw_table.h`, `ext/mbstring/unicode_data.h`, `rare_cp_bitvec.h`) and carries no table
 data of its own. Output is piped through `rustfmt` so the result is `cargo fmt --check`
 clean, and regenerating from the same php-src must reproduce the file byte for byte.
+
+## Generated Unicode normalization mappings
+
+`crates/php-engine/src/builtins/intl/normalizer_tables.rs` contains the raw
+compatibility decompositions and NFKC casefold mappings used alongside ICU4X.
+Place `UnicodeData.txt` and `DerivedNormalizationProps.txt` from the Unicode
+17.0.0 UCD and the Unicode License v3 text in the input directory.
+
+```bash
+python3 scripts/gen_normalizer_tables.py /path/to/ucd17 \
+  | rustfmt --edition 2024 --emit stdout \
+  > crates/php-engine/src/builtins/intl/normalizer_tables.rs
+```
+
+## Generated IntlChar character and property data
+
+`crates/php-engine/src/builtins/intl/uchar_tables.rs` contains numeric values,
+decimal digit starts, ICU block codes, character ages, FC_NFKC closures
+and property bounds from the pinned PHP reference. The associated
+`uchar_property_values.bin` stores property range starts and values as
+little-endian 32-bit records (21 bits for the code point, 11 for the value).
+Regenerate with its ICU 79.1 (Unicode 18) build.
+
+```sh
+python3 scripts/gen_intlchar_tables.py target/php-reference-8.5.14-dev/sapi/cli/php \
+  --property-values crates/php-engine/src/builtins/intl/uchar_property_values.bin \
+  | rustfmt --edition 2024 --emit stdout \
+  > crates/php-engine/src/builtins/intl/uchar_tables.rs
+```
+
+Generate `uchar_aliases.rs` from `icu4c/source/common/propname_data.h` in
+the ICU `release-79.1` tag. The table preserves the alias order used by
+the property name choice argument.
+
+```sh
+python3 scripts/gen_intlchar_aliases.py /path/to/icu4c/source/common/propname_data.h \
+  | rustfmt --edition 2024 --emit stdout \
+  > crates/php-engine/src/builtins/intl/uchar_aliases.rs
+```
+
+Generate the forward and reverse character-name records and hexadecimal
+name ranges from the
+same pinned PHP build.
+
+```sh
+python3 scripts/gen_intlchar_names.py target/php-reference-8.5.14-dev/sapi/cli/php \
+  --names crates/php-engine/src/builtins/intl/uchar_names.bin \
+  --reverse-names crates/php-engine/src/builtins/intl/uchar_names_reverse.bin \
+  | rustfmt --edition 2024 --emit stdout \
+  > crates/php-engine/src/builtins/intl/uchar_name_ranges.rs
+```
+
+Generate locale language validation and ISO 639/3166 alias tables from
+`icu4c/source/common/uloc.cpp` in the ICU `release-79.1` tag.
+
+```sh
+python3 scripts/gen_intl_locale_languages.py /path/to/icu4c/source/common/uloc.cpp \
+  | rustfmt --edition 2024 --emit stdout \
+  > crates/php-engine/src/builtins/intl/locale_languages.rs
+```
+
+Generate the likely-subtag alias table from the pinned PHP build.
+
+```sh
+python3 scripts/gen_intl_likely_aliases.py target/php-reference-8.5.14-dev/sapi/cli/php \
+  | rustfmt --edition 2024 --emit stdout \
+  > crates/php-engine/src/builtins/intl/locale_likely_aliases.rs
+```
+
+Generate ICU error names from the pinned PHP build.
+
+```sh
+python3 scripts/gen_intl_error_names.py target/php-reference-8.5.14-dev/sapi/cli/php \
+  | rustfmt --edition 2024 --emit stdout \
+  > crates/php-engine/src/builtins/intl/icu_error_names.rs
+```
+
+Generate built-in ICU resource bundle locale lists from the pinned PHP build.
+
+```sh
+python3 scripts/gen_intl_bundle_locales.py target/php-reference-8.5.14-dev/sapi/cli/php \
+  > crates/php-engine/src/builtins/intl/bundle_locales.txt
+```
+
+Generate the Windows-to-IANA time zone map from ICU release 79.1
+(`icu4c/source/data/misc/windowsZones.txt`).
+
+```sh
+python3 scripts/gen_intl_windows_zones.py /path/to/windowsZones.txt \
+  > crates/php-engine/src/builtins/intl/windows_zones.txt
+```
 
 ## Generated tables (`stub_consts.rs`)
 

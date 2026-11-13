@@ -6,6 +6,7 @@
 //! the pattern. The shim carries that part; this module is the zval conversion
 //! and the error protocol of msgformat_format.cpp / msgformat_parse.cpp.
 
+use super::utf::{utf8 as utf8_res, utf16 as utf16_res};
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_void};
 
@@ -161,86 +162,6 @@ fn fetch(vm: &mut Vm, a: &[Zval]) -> Option<ZObj> {
 }
 
 // ---- conversions --------------------------------------------------------------------------
-
-fn utf16_res(b: &[u8]) -> Result<Vec<u16>, i32> {
-    let mut status: i32 = U_ZERO_ERROR;
-    let mut len = 0i32;
-    unsafe {
-        icu::u_strFromUTF8(
-            std::ptr::null_mut(),
-            0,
-            &mut len,
-            b.as_ptr() as *const _,
-            b.len() as i32,
-            &mut status,
-        );
-    }
-    if status != super::U_BUFFER_OVERFLOW_ERROR && status != super::U_STRING_NOT_TERMINATED_WARNING
-    {
-        if !icu::u_failure(status) && len == 0 {
-            return Ok(Vec::new());
-        }
-        return Err(status);
-    }
-    let mut out = vec![0u16; len as usize + 1];
-    status = U_ZERO_ERROR;
-    let mut got = 0i32;
-    unsafe {
-        icu::u_strFromUTF8(
-            out.as_mut_ptr(),
-            out.len() as i32,
-            &mut got,
-            b.as_ptr() as *const _,
-            b.len() as i32,
-            &mut status,
-        );
-    }
-    if icu::u_failure(status) {
-        return Err(status);
-    }
-    out.truncate(got.max(0) as usize);
-    Ok(out)
-}
-
-fn utf8_res(s: &[u16]) -> Result<Vec<u8>, i32> {
-    let mut status: i32 = U_ZERO_ERROR;
-    let mut len = 0i32;
-    unsafe {
-        icu::u_strToUTF8(
-            std::ptr::null_mut(),
-            0,
-            &mut len,
-            s.as_ptr(),
-            s.len() as i32,
-            &mut status,
-        );
-    }
-    if status != super::U_BUFFER_OVERFLOW_ERROR && status != super::U_STRING_NOT_TERMINATED_WARNING
-    {
-        if !icu::u_failure(status) && len == 0 {
-            return Ok(Vec::new());
-        }
-        return Err(status);
-    }
-    let mut out = vec![0u8; len as usize + 1];
-    status = U_ZERO_ERROR;
-    let mut got = 0i32;
-    unsafe {
-        icu::u_strToUTF8(
-            out.as_mut_ptr() as *mut _,
-            len + 1,
-            &mut got,
-            s.as_ptr(),
-            s.len() as i32,
-            &mut status,
-        );
-    }
-    if icu::u_failure(status) {
-        return Err(status);
-    }
-    out.truncate(got.max(0) as usize);
-    Ok(out)
-}
 
 /// `intl_parse_error_to_string` (intl_error.c:222); transliterator shares it.
 pub(crate) fn parse_error_string(pe: &icu::UParseError) -> String {

@@ -4,6 +4,7 @@
 //! grow-on-overflow transliteration loop.
 
 use super::icu::{self, U_ZERO_ERROR};
+use super::utf::{utf8_or_none as utf8_of, utf16 as utf16_of};
 use super::{error_reset, set_custom_msg, set_error_code};
 use crate::array::ZArray;
 use crate::func::BuiltinFn;
@@ -79,86 +80,6 @@ fn check(vm: &mut Vm, o: &ZObj, msg: &str) -> bool {
         return false;
     }
     true
-}
-
-fn utf16_of(b: &[u8]) -> Result<Vec<u16>, i32> {
-    let mut status: i32 = U_ZERO_ERROR;
-    let mut len = 0i32;
-    unsafe {
-        icu::u_strFromUTF8(
-            std::ptr::null_mut(),
-            0,
-            &mut len,
-            b.as_ptr() as *const _,
-            b.len() as i32,
-            &mut status,
-        );
-    }
-    if status != super::U_BUFFER_OVERFLOW_ERROR && status != super::U_STRING_NOT_TERMINATED_WARNING
-    {
-        if !icu::u_failure(status) && len == 0 {
-            return Ok(Vec::new());
-        }
-        return Err(status);
-    }
-    let mut out = vec![0u16; len as usize + 1];
-    status = U_ZERO_ERROR;
-    let mut got = 0i32;
-    unsafe {
-        icu::u_strFromUTF8(
-            out.as_mut_ptr(),
-            out.len() as i32,
-            &mut got,
-            b.as_ptr() as *const _,
-            b.len() as i32,
-            &mut status,
-        );
-    }
-    if icu::u_failure(status) {
-        return Err(status);
-    }
-    out.truncate(got.max(0) as usize);
-    Ok(out)
-}
-
-fn utf8_of(s: &[u16]) -> Option<Vec<u8>> {
-    let mut status: i32 = U_ZERO_ERROR;
-    let mut len = 0i32;
-    unsafe {
-        icu::u_strToUTF8(
-            std::ptr::null_mut(),
-            0,
-            &mut len,
-            s.as_ptr(),
-            s.len() as i32,
-            &mut status,
-        );
-    }
-    if status != super::U_BUFFER_OVERFLOW_ERROR && status != super::U_STRING_NOT_TERMINATED_WARNING
-    {
-        if !icu::u_failure(status) && len == 0 {
-            return Some(Vec::new());
-        }
-        return None;
-    }
-    let mut out = vec![0u8; len as usize + 1];
-    status = U_ZERO_ERROR;
-    let mut got = 0i32;
-    unsafe {
-        icu::u_strToUTF8(
-            out.as_mut_ptr() as *mut _,
-            len + 1,
-            &mut got,
-            s.as_ptr(),
-            s.len() as i32,
-            &mut status,
-        );
-    }
-    if icu::u_failure(status) {
-        return None;
-    }
-    out.truncate(got.max(0) as usize);
-    Some(out)
 }
 
 /// `transliterator_object_construct`: store the ICU handle and write the

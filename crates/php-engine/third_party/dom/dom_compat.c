@@ -23,6 +23,7 @@
 #include <sys/param.h>
 
 #include <libxml/c14n.h>
+#include <libxml/dict.h>
 #include <libxml/parser.h>
 #include <libxml/parserInternals.h>
 #include <libxml/tree.h>
@@ -68,6 +69,54 @@ void php_dom_shim_retain_node_namespaces(xmlNodePtr n)
 	tail->next = doc->oldNs->next;
 	doc->oldNs->next = n->nsDef;
 	n->nsDef = NULL;
+}
+/* Modern namespace bindings live on the destination document, including
+ * bindings inherited from an ancestor outside the adopted subtree. */
+static xmlNsPtr php_dom_adopt_namespace(xmlDocPtr target, xmlNodePtr node, xmlNsPtr source)
+{
+	if (source == NULL) {
+		return NULL;
+	}
+	xmlNsPtr head = xmlSearchNs(target, node, BAD_CAST "xml");
+	if (head == NULL) {
+		return NULL;
+	}
+	for (xmlNsPtr ns = head; ns != NULL; ns = ns->next) {
+		if (xmlStrEqual(ns->prefix, source->prefix) && xmlStrEqual(ns->href, source->href)) {
+			return ns;
+		}
+	}
+	xmlNsPtr ns = xmlNewNs(NULL, source->href, source->prefix);
+	if (ns != NULL) {
+		ns->next = head->next;
+		head->next = ns;
+	}
+	return ns;
+}
+
+void php_dom_shim_fix_adopted_node(xmlDocPtr source, xmlDocPtr target, xmlNodePtr node, int modern)
+{
+	if (modern && (node->type == XML_ELEMENT_NODE || node->type == XML_ATTRIBUTE_NODE)) {
+		node->ns = php_dom_adopt_namespace(target, node, node->ns);
+	}
+#if LIBXML_VERSION < 21300
+	if (modern && node->type == XML_ENTITY_REF_NODE) {
+		/* References borrow the declaration's children and content. */
+		node->children = node->last = NULL;
+		node->content = NULL;
+	}
+	if (source != NULL && source->dict != NULL && source->dict != target->dict) {
+		if (node->name != NULL && xmlDictOwns(source->dict, node->name) == 1) {
+			node->name = target->dict != NULL
+				? xmlDictLookup(target->dict, node->name, -1)
+				: xmlStrdup(node->name);
+		}
+		if (node->type != XML_ATTRIBUTE_NODE && node->type != XML_ENTITY_REF_NODE
+			&& node->content != NULL && xmlDictOwns(source->dict, node->content) == 1) {
+			node->content = xmlStrdup(node->content);
+		}
+	}
+#endif
 }
 xmlNodePtr php_dom_shim_node_last(const xmlNode *n) { return n ? n->last : NULL; }
 xmlNodePtr php_dom_shim_node_parent(const xmlNode *n) { return n ? n->parent : NULL; }

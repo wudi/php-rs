@@ -733,7 +733,7 @@ version 2.1.";
 /// the libmbfl php-rs reimplements.
 const MBFL_VERSION: &str = "1.3.2";
 
-/// `URI_VER_ANSI` (third_party/uriparser/include/uriparser/UriBase.h:53).
+/// Version reported by the pinned PHP reference for URI compatibility.
 const URIPARSER_VERSION: &str = "1.0.2";
 
 // ---- rows that need library calls ----------------------------------------------------------

@@ -6,6 +6,7 @@
 //! table the child is handed over to a new ResourceBundle instead (the parent
 //! then holds no child).
 
+use super::utf::utf8_or_none as from_utf16;
 use std::rc::Rc;
 
 use super::icu::{self, U_ZERO_ERROR};
@@ -113,44 +114,6 @@ fn fetch(vm: &mut Vm, a: &[Zval]) -> Option<ZObj> {
 }
 
 // ---- value conversion ------------------------------------------------------------------
-
-/// `intl_convert_utf16_to_utf8`: ICU's two-call conversion, `None` on failure.
-fn from_utf16(u: &[u16]) -> Option<Vec<u8>> {
-    let mut status: i32 = U_ZERO_ERROR;
-    let mut len = 0i32;
-    unsafe {
-        icu::u_strToUTF8(
-            std::ptr::null_mut(),
-            0,
-            &mut len,
-            u.as_ptr(),
-            u.len() as i32,
-            &mut status,
-        );
-    }
-    if status != super::U_BUFFER_OVERFLOW_ERROR && status != super::U_STRING_NOT_TERMINATED_WARNING
-    {
-        return None;
-    }
-    let mut out = vec![0u8; len as usize + 1];
-    status = U_ZERO_ERROR;
-    let mut got = 0i32;
-    unsafe {
-        icu::u_strToUTF8(
-            out.as_mut_ptr().cast(),
-            out.len() as i32,
-            &mut got,
-            u.as_ptr(),
-            u.len() as i32,
-            &mut status,
-        );
-    }
-    if icu::u_failure(status) {
-        return None;
-    }
-    out.truncate(got as usize);
-    Some(out)
-}
 
 /// `resourcebundle_extract_value`: the child bundle as a PHP value. Arrays and
 /// tables become a new ResourceBundle that takes the child over.
@@ -536,6 +499,21 @@ fn count(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(unsafe { icu::ures_getSize(me_of(&o)) } as i64)
 }
 
+const BUILTIN_LOCALES: &str = include_str!("bundle_locales.txt");
+
+fn builtin_locales(name: &[u8]) -> Option<impl Iterator<Item = &'static str>> {
+    let package = match (name, icu::cstr_bytes(name)) {
+        (b"", _) | (_, b"ICUDATA") => b"",
+        (_, name) if name.len() > b"ICUDATA-".len() => name.strip_prefix(b"ICUDATA-")?,
+        _ => return None,
+    };
+    let list = BUILTIN_LOCALES.lines().skip(2).find_map(|line| {
+        let (section, list) = line.split_once(' ')?;
+        (section.as_bytes() == package).then_some(list)
+    })?;
+    Some(list.split_ascii_whitespace())
+}
+
 /// `resourcebundle_locales` / `ResourceBundle::getLocales`.
 fn locales(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     error_reset(vm);
@@ -546,6 +524,9 @@ fn locales(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if name.len() >= MAXPATHLEN {
         vm.arg_value_error(1, "is too long");
         return Zval::Null;
+    }
+    if let Some(locales) = builtin_locales(&name) {
+        return Zval::arr(locales.map(Zval::from).collect());
     }
     let c = if name.is_empty() {
         None

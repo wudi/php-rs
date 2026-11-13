@@ -16,6 +16,54 @@ use crate::vm::Vm;
 use crate::vm::ops::to_long;
 use crate::zval::Zval;
 
+/// CSV recognition for the libmagic dispatch and the future Rust backend.
+/// The original BSD-licensed detector and its output bridge are credited in
+/// third_party/fileinfo/libmagic/is_csv.c.
+///
+/// # Safety
+/// A non-empty buffer must point to `len` readable bytes for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn php_rs_fileinfo_is_csv(data: *const u8, len: usize) -> c_int {
+    if data.is_null() || len == 0 {
+        return 0;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+    is_csv(bytes).into()
+}
+
+fn is_csv(bytes: &[u8]) -> bool {
+    let mut bytes = bytes.iter().copied().peekable();
+    let mut fields = 0;
+    let mut expected = 0;
+    let mut lines = 0;
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'"' => {
+                while let Some(byte) = bytes.next() {
+                    if byte == b'"' && bytes.next_if_eq(&b'"').is_none() {
+                        break;
+                    }
+                }
+            }
+            b',' => fields += 1,
+            b'\n' => {
+                lines += 1;
+                if lines == 10 {
+                    return expected > 1 && fields == expected;
+                }
+                if fields == 0 || (expected != 0 && fields != expected) {
+                    return false;
+                }
+                expected = fields;
+                fields = 0;
+            }
+            _ => {}
+        }
+    }
+    // A partial last row is ignored, and one comma alone is insufficient.
+    expected > 1 && lines >= 2
+}
+
 // ---- libmagic FFI bindings --------------------------------------------------
 
 #[allow(non_camel_case_types)]
@@ -474,7 +522,7 @@ fn finfo_file_impl(
 
     if path.is_empty() {
         if is_method {
-            vm.value_error("finfo::file(): Argument #2 ($flags) must not be empty");
+            vm.value_error("finfo::file(): Argument #1 ($filename) must not be empty");
         } else {
             vm.value_error("finfo_file(): Argument #2 ($filename) must not be empty");
         }

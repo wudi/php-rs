@@ -4,6 +4,9 @@
 //! scanning for `locale_parse`, and the RFC 4647 basic-filtering loop.
 
 use super::icu::{self, U_ZERO_ERROR};
+use super::locale_languages::{LANGUAGE_ALIASES, LANGUAGES, REGION_ALIASES};
+use super::locale_likely_aliases::{LIKELY_LANGUAGE_ALIASES, LIKELY_REGION_ALIASES};
+use super::utf::utf8_or_none as utf16_to_utf8;
 use super::{IntlError, U_ILLEGAL_ARGUMENT_ERROR, U_STRING_NOT_TERMINATED_WARNING};
 use super::{check_locale_len, error_reset, error_set};
 use crate::array::{Key, ZArray};
@@ -86,6 +89,169 @@ fn grandfather_tag(key: &str) -> Option<&&'static str> {
         .iter()
         .find(|(g, _)| g.eq_ignore_ascii_case(key))
         .map(|(g, _)| g)
+}
+
+fn subtag_end(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .position(|&byte| is_separator(byte) || matches!(byte, b'.' | b'@'))
+        .unwrap_or(bytes.len())
+}
+
+fn split_language(locale: &[u8]) -> Option<(&[u8], &[u8])> {
+    let locale = icu::cstr_bytes(locale);
+    if locale.eq_ignore_ascii_case(b"root") {
+        return Some((&[], &[]));
+    }
+    if locale
+        .get(..3)
+        .is_some_and(|tag| tag.eq_ignore_ascii_case(b"und"))
+        && locale
+            .get(3)
+            .is_none_or(|&byte| matches!(byte, b'-' | b'_' | b'@'))
+    {
+        return Some((&[], &locale[3..]));
+    }
+    let prefix = usize::from(is_id_prefix(locale)) * 2;
+    let len = prefix + subtag_end(&locale[prefix..]);
+    (len <= 11).then(|| locale.split_at(len))
+}
+
+fn language_subtag(locale: &[u8]) -> Option<Vec<u8>> {
+    let (language, _) = split_language(locale)?;
+    let len = language.len();
+    let has_prefix = is_id_prefix(language);
+    let mut language = language.to_ascii_lowercase();
+    if has_prefix {
+        language[1] = b'-';
+    }
+    if len == 3 {
+        if let Ok(index) =
+            LANGUAGE_ALIASES.binary_search_by_key(&language.as_slice(), |&(id, _)| id)
+        {
+            return Some(LANGUAGE_ALIASES[index].1.to_vec());
+        }
+    }
+    Some(language)
+}
+
+fn optional_subtag(remainder: &[u8]) -> &[u8] {
+    if remainder.first().is_some_and(|&byte| is_separator(byte)) {
+        let rest = &remainder[1..];
+        &rest[..subtag_end(rest)]
+    } else {
+        &[]
+    }
+}
+
+fn split_script(remainder: &[u8]) -> (&[u8], &[u8]) {
+    let candidate = optional_subtag(remainder);
+    if candidate
+        .iter()
+        .take_while(|byte| byte.is_ascii_alphabetic())
+        .count()
+        == 4
+    {
+        (&candidate[..4], &remainder[5..])
+    } else {
+        (&[], remainder)
+    }
+}
+
+fn split_region(remainder: &[u8]) -> (&[u8], &[u8]) {
+    let region = optional_subtag(remainder);
+    if (2..=3).contains(&region.len()) {
+        (region, &remainder[region.len() + 1..])
+    } else {
+        (&[], remainder)
+    }
+}
+
+fn script_or_region(locale: &[u8], script_requested: bool) -> Option<Vec<u8>> {
+    let (_, remainder) = split_language(locale)?;
+    let (script, remainder) = split_script(remainder);
+    if script_requested {
+        let mut script = script.to_ascii_lowercase();
+        if let Some(first) = script.first_mut() {
+            first.make_ascii_uppercase();
+        }
+        return Some(script);
+    }
+    let (region, _) = split_region(remainder);
+    let region = region.to_ascii_uppercase();
+    if let Ok(index) = REGION_ALIASES.binary_search_by_key(&region.as_slice(), |&(id, _)| id) {
+        return Some(REGION_ALIASES[index].1.to_vec());
+    }
+    Some(region)
+}
+
+fn bcp47_extension(remainder: &[u8]) -> bool {
+    matches!(
+        remainder,
+        [b'-', b't' | b'T' | b'u' | b'U' | b'x' | b'X', b'-', ..]
+    )
+}
+
+fn variant_subtag(locale: &[u8]) -> Option<Vec<u8>> {
+    let (_, remainder) = split_language(locale)?;
+    let (_, remainder) = split_script(remainder);
+    let (region, remainder) = split_region(remainder);
+    Some(split_variant(remainder, !region.is_empty()).0)
+}
+
+fn split_variant(mut remainder: &[u8], has_region: bool) -> (Vec<u8>, &[u8]) {
+    let original = remainder;
+    let mut variant = Vec::new();
+    let mut consumed = 0;
+    if remainder.first().is_some_and(|&byte| is_separator(byte)) && !bcp47_extension(remainder) {
+        let skip = if !has_region && remainder.get(1).is_some_and(|&byte| is_separator(byte)) {
+            2
+        } else {
+            1
+        };
+        remainder = &remainder[skip..];
+        while !remainder.is_empty() {
+            let end = subtag_end(remainder);
+            // A final separator is retained by the legacy locale parser.
+            let finished = end >= remainder.len() - 1;
+            let end = if finished { remainder.len() } else { end };
+            if consumed != 0 {
+                variant.push(b'_');
+            }
+            variant.extend(remainder[..end].iter().map(u8::to_ascii_uppercase));
+            consumed += end;
+            remainder = &remainder[end..];
+            if finished
+                || matches!(remainder.first(), Some(b'.' | b'@'))
+                || bcp47_extension(remainder)
+            {
+                break;
+            }
+            remainder = &remainder[1..];
+            consumed += 1;
+        }
+        if consumed == 0 {
+            return (variant, original);
+        }
+    }
+    if bcp47_extension(remainder) {
+        let has_variant = consumed != 0;
+        let mut fields = remainder[3..].split(|&byte| byte == b'-');
+        while let (Some(key), Some(value)) = (fields.next(), fields.next()) {
+            if key.eq_ignore_ascii_case(b"va") && value.eq_ignore_ascii_case(b"posix") {
+                if has_variant {
+                    variant.push(b'_');
+                }
+                variant.extend_from_slice(b"POSIX");
+            }
+        }
+    }
+    (variant, remainder)
+}
+
+pub(super) fn has_iso3_language(locale: &[u8]) -> bool {
+    language_subtag(locale)
+        .is_some_and(|language| LANGUAGES.binary_search(&language.as_slice()).is_ok())
 }
 
 fn is_separator(c: u8) -> bool {
@@ -181,7 +347,7 @@ fn get_icu_value(loc_name: &[u8], tag_name: &str, from_parse: bool) -> IcuValue 
             if tag_name == LOC_LANG_TAG {
                 return IcuValue::Found(loc_name.to_vec(), false);
             }
-            return IcuValue::NoValue;
+            return IcuValue::Error;
         }
         if from_parse {
             if tag_name == LOC_LANG_TAG && loc_name.len() > 1 && is_id_prefix(loc_name) {
@@ -195,47 +361,25 @@ fn get_icu_value(loc_name: &[u8], tag_name: &str, from_parse: bool) -> IcuValue 
             }
         }
     }
-    let c = icu::cstring(&mod_loc);
-    let mut status: icu::UErrorCode = U_ZERO_ERROR;
-    let mut buf = vec![0u8; 512];
-    loop {
-        let cap = buf.len() as i32;
-        let n = unsafe {
-            match tag_name {
-                t if t == LOC_SCRIPT_TAG => {
-                    icu::uloc_getScript(c.as_ptr(), buf.as_mut_ptr() as *mut _, cap, &mut status)
-                }
-                t if t == LOC_LANG_TAG => {
-                    icu::uloc_getLanguage(c.as_ptr(), buf.as_mut_ptr() as *mut _, cap, &mut status)
-                }
-                t if t == LOC_REGION_TAG => {
-                    icu::uloc_getCountry(c.as_ptr(), buf.as_mut_ptr() as *mut _, cap, &mut status)
-                }
-                t if t == LOC_VARIANT_TAG => {
-                    icu::uloc_getVariant(c.as_ptr(), buf.as_mut_ptr() as *mut _, cap, &mut status)
-                }
-                _ => {
-                    icu::uloc_canonicalize(c.as_ptr(), buf.as_mut_ptr() as *mut _, cap, &mut status)
-                }
-            }
+    if matches!(
+        tag_name,
+        LOC_LANG_TAG | LOC_SCRIPT_TAG | LOC_REGION_TAG | LOC_VARIANT_TAG
+    ) {
+        let subtag = match tag_name {
+            LOC_LANG_TAG => language_subtag(&mod_loc),
+            LOC_VARIANT_TAG => variant_subtag(&mod_loc),
+            _ => script_or_region(&mod_loc, tag_name == LOC_SCRIPT_TAG),
         };
-        if icu::u_failure(status) {
-            if status == super::U_BUFFER_OVERFLOW_ERROR {
-                status = U_ZERO_ERROR;
-                buf.resize(n as usize + 1, 0);
-                continue;
-            }
-            return IcuValue::Error;
-        }
-        if n as usize > cap as usize {
-            buf.resize(n as usize + 1, 0);
-            continue;
-        }
-        if n == 0 {
-            return IcuValue::NoValue;
-        }
-        buf.truncate(n as usize);
-        return IcuValue::Found(buf, true);
+        return match subtag {
+            None => IcuValue::Error,
+            Some(language) if language.is_empty() => IcuValue::NoValue,
+            Some(language) => IcuValue::Found(language, true),
+        };
+    }
+    match normalize_locale_id(&mod_loc, true) {
+        None => IcuValue::Error,
+        Some(id) if id.is_empty() => IcuValue::NoValue,
+        Some(id) => IcuValue::Found(id, true),
     }
 }
 
@@ -274,11 +418,10 @@ fn set_default(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     if loc.is_empty() {
-        loc = super::default_locale(&vm.ext.intl).into_bytes();
+        loc = super::process_default_locale().as_bytes().to_vec();
     }
-    if !super::common::locale_set_default(vm, &String::from_utf8_lossy(&loc)) {
-        return Zval::Bool(false);
-    }
+    let mut args = [Zval::from("intl.default_locale"), Zval::Str(ZStr::new(loc))];
+    crate::builtins::errfuncs::ini_set_impl(vm, &mut args, false);
     Zval::Bool(true)
 }
 
@@ -443,111 +586,303 @@ fn get_display_variant(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     get_disp_value(vm, a, LOC_VARIANT_TAG)
 }
 
+// ICU detects an extension by the shortest non-final subtag in the ID.
+fn has_language_tag_extension(locale: &[u8]) -> bool {
+    if locale.contains(&b'@') {
+        return false;
+    }
+    let mut parts = locale.split(|&byte| is_separator(byte)).peekable();
+    while let Some(part) = parts.next() {
+        if part.len() == 1 && parts.peek().is_some() {
+            return true;
+        }
+    }
+    locale.len() == 1
+}
+
+pub(super) fn locale_from_icu_id(
+    id: &std::ffi::CStr,
+    strict: bool,
+) -> Option<icu_locale_core::Locale> {
+    let mut status = U_ZERO_ERROR;
+    let mut tag = [0u8; 512];
+    let len = unsafe {
+        icu::uloc_toLanguageTag(
+            id.as_ptr(),
+            tag.as_mut_ptr().cast(),
+            tag.len() as i32,
+            i8::from(strict),
+            &mut status,
+        )
+    };
+    if icu::u_failure(status) {
+        return None;
+    }
+    std::str::from_utf8(tag.get(..usize::try_from(len).ok()?)?)
+        .ok()?
+        .parse()
+        .ok()
+}
+
+fn language_tag_to_id(tag: &[u8]) -> Option<Vec<u8>> {
+    let id = icu::cstring(tag);
+    let mut result = vec![0u8; 512];
+    loop {
+        let mut status = U_ZERO_ERROR;
+        let len = unsafe {
+            icu::uloc_forLanguageTag(
+                id.as_ptr(),
+                result.as_mut_ptr().cast(),
+                result.len() as i32,
+                std::ptr::null_mut(),
+                &mut status,
+            )
+        };
+        let len = usize::try_from(len).ok()?;
+        if status == super::U_BUFFER_OVERFLOW_ERROR {
+            result.resize(len.checked_add(1)?, 0);
+            continue;
+        }
+        if icu::u_failure(status) {
+            return None;
+        }
+        result.truncate(len);
+        return Some(result);
+    }
+}
+
+pub(super) fn normalize_locale_id(locale: &[u8], canonical: bool) -> Option<Vec<u8>> {
+    let locale = icu::cstr_bytes(locale);
+    let mut tag = locale.to_vec();
+    if has_language_tag_extension(locale) {
+        if !locale.get(1).is_some_and(|&byte| is_separator(byte)) {
+            for byte in &mut tag {
+                if *byte == b'_' {
+                    *byte = b'-';
+                }
+            }
+        }
+        let converted = language_tag_to_id(&tag)?;
+        if !converted.is_empty() {
+            tag = converted;
+        }
+    }
+    let (raw_language, remainder) = split_language(&tag)?;
+    let (script, remainder) = split_script(remainder);
+    let (region, remainder) = split_region(remainder);
+    let (variant, trailing) = split_variant(remainder, !region.is_empty());
+    let mut out = language_subtag(&tag)?;
+    let mut fields = 0;
+    if raw_language == b"i-default" {
+        // The process locale cannot be resolved in terms of itself.
+        if !canonical {
+            return None;
+        }
+        out = super::process_default_locale().as_bytes().to_vec();
+    } else {
+        if !script.is_empty() {
+            out.push(b'_');
+            out.push(script[0].to_ascii_uppercase());
+            out.extend(script[1..].iter().map(u8::to_ascii_lowercase));
+            fields += 1;
+        }
+        if !region.is_empty() {
+            out.push(b'_');
+            let region = region.to_ascii_uppercase();
+            let normalized = REGION_ALIASES
+                .binary_search_by_key(&region.as_slice(), |&(id, _)| id)
+                .map_or(region.as_slice(), |index| REGION_ALIASES[index].1);
+            out.extend_from_slice(normalized);
+            fields += 1;
+        }
+        if !variant.is_empty() {
+            if region.is_empty() {
+                out.push(b'_');
+            }
+            out.push(b'_');
+            out.extend_from_slice(&variant);
+            fields += 1;
+        }
+    }
+    let (charset, keywords) = trailing
+        .iter()
+        .position(|&byte| byte == b'@')
+        .map_or((trailing, None), |at| {
+            (&trailing[..at], Some(&trailing[at + 1..]))
+        });
+    if !canonical && charset.starts_with(b".") {
+        if charset.len() > 65 {
+            return None;
+        }
+        out.extend_from_slice(charset);
+    }
+    if let Some(keywords) = keywords.filter(|keywords| !keywords.contains(&b'=')) {
+        if !canonical {
+            out.push(b'@');
+            out.extend_from_slice(keywords);
+        } else {
+            if fields < 2 || (fields < 3 && !script.is_empty()) {
+                out.extend(std::iter::repeat_n(
+                    b'_',
+                    (2usize.saturating_sub(fields)).max(1),
+                ));
+            }
+            let variant_suffix = keywords.split(|&byte| matches!(byte, b'.' | b'@')).next()?;
+            if !variant_suffix.is_empty() && !variant.is_empty() {
+                out.push(b'_');
+            }
+            out.extend(variant_suffix.iter().map(|&byte| match byte {
+                b'-' | b',' => b'_',
+                _ => byte.to_ascii_uppercase(),
+            }));
+        }
+    }
+    if canonical {
+        let mapped: &[u8] = match out.as_slice() {
+            b"art__LOJBAN" => b"jbo",
+            b"hy__AREVELA" => b"hy",
+            b"hy__AREVMDA" => b"hyw",
+            b"zh__GUOYU" => b"zh",
+            b"zh__HAKKA" => b"hak",
+            b"zh__XIANG" => b"hsn",
+            b"zh_GAN" => b"gan",
+            b"zh_MIN_NAN" => b"nan",
+            b"zh_WUU" => b"wuu",
+            b"zh_YUE" => b"yue",
+            _ => &out,
+        };
+        out = mapped.to_vec();
+    }
+    if let Some(keywords) = keywords.filter(|keywords| {
+        let equal = keywords.iter().position(|&byte| byte == b'=');
+        equal.is_some_and(|equal| keywords[..equal].iter().all(|&byte| byte != b';'))
+    }) {
+        let pairs = parse_keyword_pairs(keywords)?;
+        let mut sorted = std::collections::BTreeMap::new();
+        for (key, value) in pairs {
+            let key: Vec<_> = key
+                .iter()
+                .filter(|&&byte| byte != b' ')
+                .map(u8::to_ascii_lowercase)
+                .collect();
+            sorted.entry(key).or_insert(value);
+        }
+        out.push(b'@');
+        for (index, (key, value)) in sorted.into_iter().enumerate() {
+            if index != 0 {
+                out.push(b';');
+            }
+            out.extend(key);
+            out.push(b'=');
+            out.extend_from_slice(value);
+        }
+    }
+    Some(out)
+}
+
+fn trim_keyword_spaces(bytes: &[u8]) -> &[u8] {
+    let Some(start) = bytes.iter().position(|&byte| byte != b' ') else {
+        return &[];
+    };
+    let end = bytes.iter().rposition(|&byte| byte != b' ').unwrap();
+    &bytes[start..=end]
+}
+
+fn keyword_pairs(locale: &[u8]) -> Option<Vec<(&[u8], &[u8])>> {
+    split_language(locale)?;
+    let start = locale.iter().position(|&byte| byte == b'@')? + 1;
+    parse_keyword_pairs(&locale[start..])
+}
+
+fn parse_keyword_pairs(keywords: &[u8]) -> Option<Vec<(&[u8], &[u8])>> {
+    let mut pairs = Vec::new();
+    let mut fields = keywords.split(|&byte| byte == b';').peekable();
+    let mut names = std::collections::BTreeSet::new();
+    while let Some(field) = fields.next() {
+        let field = trim_keyword_spaces(field);
+        if field.is_empty() && fields.peek().is_none() {
+            break;
+        }
+        let equal = field.iter().position(|&byte| byte == b'=')?;
+        let key = &field[..equal];
+        let value = trim_keyword_spaces(&field[equal + 1..]);
+        if !(1..25).contains(&equal) || value.is_empty() || names.len() == 25 {
+            return None;
+        }
+        let name: Vec<_> = key
+            .iter()
+            .filter(|&&byte| byte != b' ')
+            .map(u8::to_ascii_lowercase)
+            .collect();
+        names.insert(name);
+        pairs.push((trim_keyword_spaces(key), value));
+    }
+    Some(pairs)
+}
+
+fn keyword_array(pairs: Vec<(&[u8], &[u8])>) -> Option<ZArray> {
+    let mut values = std::collections::BTreeMap::new();
+    let mut malformed_key_seen = false;
+    for (key, value) in pairs {
+        let name: Vec<_> = key
+            .iter()
+            .filter(|&&byte| byte != b' ')
+            .map(u8::to_ascii_lowercase)
+            .collect();
+        malformed_key_seen |= !key.iter().all(u8::is_ascii_alphanumeric);
+        // ICU searches the original pairs for each distinct keyword.
+        if let std::collections::btree_map::Entry::Vacant(entry) = values.entry(name) {
+            if malformed_key_seen
+                || !value.iter().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'+' | b'/')
+                })
+            {
+                return None;
+            }
+            entry.insert(value);
+        }
+    }
+    let mut out = ZArray::new();
+    for (key, value) in values {
+        out.set(Key::from_bytes(&key), Zval::Str(ZStr::from_slice(value)));
+    }
+    Some(out)
+}
+
 /// `locale_get_keywords` (locale_methods.cpp:722).
 fn get_keywords(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     error_reset(vm);
     let Some(mut loc) = path_arg(vm, a, 0) else {
         return Zval::Null;
     };
-    if loc.is_empty() {
-        loc = super::default_locale(&vm.ext.intl).into_bytes();
-    }
     if !check_locale_len(vm, loc.len()) {
         return Zval::Null;
     }
-    let c = icu::cstring(&loc);
-    let mut status: icu::UErrorCode = U_ZERO_ERROR;
-    let e = unsafe { icu::uloc_openKeywords(c.as_ptr(), &mut status) };
-    let mut out = ZArray::new();
-    if !e.is_null() {
-        loop {
-            let mut klen = 0i32;
-            let key = unsafe { icu::uenum_next(e, &mut klen, &mut status) };
-            if key.is_null() {
-                break;
-            }
-            let keyb = unsafe { std::slice::from_raw_parts(key as *const u8, klen as usize) };
-            let mut vbuf = vec![0u8; 100];
-            let ck = icu::cstring(keyb);
-            let mut vlen = unsafe {
-                icu::uloc_getKeywordValue(
-                    c.as_ptr(),
-                    ck.as_ptr(),
-                    vbuf.as_mut_ptr() as *mut _,
-                    100,
-                    &mut status,
-                )
-            };
-            if status == super::U_BUFFER_OVERFLOW_ERROR {
-                status = U_ZERO_ERROR;
-                vbuf.resize(vlen as usize + 1, 0);
-                vlen = unsafe {
-                    icu::uloc_getKeywordValue(
-                        c.as_ptr(),
-                        ck.as_ptr(),
-                        vbuf.as_mut_ptr() as *mut _,
-                        vlen + 1,
-                        &mut status,
-                    )
-                };
-            }
-            if icu::u_failure(status) {
-                error_set(
-                    vm,
-                    U_ILLEGAL_ARGUMENT_ERROR,
-                    "Error encountered while getting the keyword value for the keyword",
-                );
-                unsafe { icu::uenum_close(e) };
-                return Zval::Bool(false);
-            }
-            vbuf.truncate(vlen.max(0) as usize);
-            out.set(Key::from_bytes(keyb), Zval::Str(ZStr::new(vbuf)));
+    if loc.is_empty() {
+        loc = super::default_locale(&vm.ext.intl).into_bytes();
+    }
+    if has_language_tag_extension(&loc) {
+        let Some(converted) = language_tag_to_id(&loc) else {
+            return Zval::Null;
+        };
+        if !converted.is_empty() {
+            loc = converted;
         }
-        unsafe { icu::uenum_close(e) };
     }
-    Zval::arr(out)
-}
-
-/// `uloc_getKeywordValue`-style fixed-buffer read shared by the display and
-/// compose paths.
-fn utf16_to_utf8(src: &[u16]) -> Option<Vec<u8>> {
-    let mut status: icu::UErrorCode = U_ZERO_ERROR;
-    let mut len = 0i32;
-    unsafe {
-        icu::u_strToUTF8(
-            std::ptr::null_mut(),
-            0,
-            &mut len,
-            src.as_ptr(),
-            src.len() as i32,
-            &mut status,
-        );
-    }
-    if status != super::U_BUFFER_OVERFLOW_ERROR && status != U_STRING_NOT_TERMINATED_WARNING {
-        // an empty string converts to zero length with U_ZERO_ERROR
-        if !icu::u_failure(status) && len == 0 {
-            return Some(Vec::new());
+    let Some(pairs) = keyword_pairs(&loc) else {
+        return Zval::Null;
+    };
+    match keyword_array(pairs) {
+        Some(out) => Zval::arr(out),
+        None => {
+            error_set(
+                vm,
+                U_ILLEGAL_ARGUMENT_ERROR,
+                "Error encountered while getting the keyword value for the keyword",
+            );
+            Zval::Bool(false)
         }
-        return None;
     }
-    let mut out = vec![0u8; len as usize + 1];
-    status = U_ZERO_ERROR;
-    let mut got = 0i32;
-    unsafe {
-        icu::u_strToUTF8(
-            out.as_mut_ptr() as *mut _,
-            len + 1,
-            &mut got,
-            src.as_ptr(),
-            src.len() as i32,
-            &mut status,
-        );
-    }
-    if icu::u_failure(status) {
-        return None;
-    }
-    out.truncate(got.max(0) as usize);
-    Some(out)
 }
 
 // ---- compose / parse --------------------------------------------------------------------
@@ -718,7 +1053,7 @@ fn add_array_entry(out: &mut ZArray, loc: &[u8], key: &str) {
     if key == LOC_PRIVATE_TAG || key == LOC_VARIANT_TAG {
         if let Some(v) = value {
             let mut cnt = 0;
-            for tok in v.split(|&c| c == b'_' || c == b'-') {
+            for tok in v.split(|&c| is_separator(c)).filter(|tok| !tok.is_empty()) {
                 if cnt > 0 && tok.len() <= 1 {
                     break;
                 }
@@ -785,7 +1120,11 @@ fn get_all_variants(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::arr(out);
     }
     if let IcuValue::Found(v, _) = get_icu_value(&loc, LOC_VARIANT_TAG, false) {
-        for (i, tok) in v.split(|&c| c == b'_' || c == b'-').enumerate() {
+        for (i, tok) in v
+            .split(|&c| is_separator(c))
+            .filter(|tok| !tok.is_empty())
+            .enumerate()
+        {
             if i > 0 && tok.len() <= 1 {
                 break;
             }
@@ -1048,6 +1387,170 @@ fn accept_from_http(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(out))
 }
 
+// ICU 79.1 script directions, including historical right-to-left scripts.
+const RTL_SCRIPTS: &[&[u8]] = &[
+    b"Adlm", b"Arab", b"Armi", b"Avst", b"Chrs", b"Cprt", b"Elym", b"Gara", b"Hatr", b"Hebr",
+    b"Hung", b"Khar", b"Lydi", b"Mand", b"Mani", b"Mend", b"Merc", b"Mero", b"Narb", b"Nbat",
+    b"Nkoo", b"Orkh", b"Ougr", b"Palm", b"Phli", b"Phlp", b"Phnx", b"Prti", b"Rohg", b"Samr",
+    b"Sarb", b"Sidt", b"Sogd", b"Sogo", b"Syrc", b"Thaa", b"Yezi",
+];
+
+fn lookup_alias<'a>(aliases: &[(&str, &'static str)], value: &'a str) -> &'a str {
+    aliases
+        .binary_search_by_key(&value, |&(key, _)| key)
+        .map_or(value, |index| aliases[index].1)
+}
+
+fn transform_likely_subtags(locale: &[u8], maximize: bool) -> Option<Vec<u8>> {
+    let normalized = normalize_locale_id(locale, true)?;
+    let (lang, remainder) = split_language(&normalized)?;
+    let (script, remainder) = split_script(remainder);
+    let (region, remainder) = split_region(remainder);
+    let (variant, trailing) = split_variant(remainder, !region.is_empty());
+    if variant
+        .split(|&b| is_separator(b))
+        .any(|part| part.len() > 8)
+        || (maximize && (lang.len() > 8 || (lang.len() == 4 && !script.is_empty())))
+    {
+        return None;
+    }
+
+    let lang = std::str::from_utf8(lang).ok()?;
+    let script = std::str::from_utf8(script).ok()?;
+    let region = std::str::from_utf8(region).ok()?;
+    let (lang, region) = if maximize {
+        (
+            lookup_alias(LIKELY_LANGUAGE_ALIASES, lang),
+            lookup_alias(LIKELY_REGION_ALIASES, region),
+        )
+    } else {
+        (lang, region)
+    };
+    let mut id = icu_locale_core::LanguageIdentifier::UNKNOWN;
+    let mandarin_minimize = !maximize && lang == "cmn";
+    if !lang.is_empty() {
+        let Ok(language) = (if mandarin_minimize { "zh" } else { lang }).parse() else {
+            return Some(normalized);
+        };
+        id.language = language;
+    }
+    id.script = script.parse().ok();
+    id.region = region.parse().ok();
+    let extra_region = !region.is_empty() && id.region.is_none();
+    // ICU's Mandarin entries differ from the broader Chinese entries in
+    // these regions. Maximization applies the cmn -> zh alias separately.
+    let mandarin_region_script = if mandarin_minimize {
+        match region {
+            "GB" | "PA" | "VN" => Some(icu_locale_core::subtags::script!("Hans")),
+            "PZ" | "UK" | "VD" => Some(icu_locale_core::subtags::script!("Hant")),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if id.script.is_none() || script == "Zzzz" {
+        id.script = mandarin_region_script.or(id.script);
+    }
+
+    let expander = icu_locale::LocaleExpander::new_extended();
+    if id.language.is_unknown() && id.script.is_some() && id.region.is_some() {
+        let mut regional = icu_locale_core::LanguageIdentifier::UNKNOWN;
+        regional.region = id.region;
+        expander.maximize(&mut regional);
+        if regional.script == id.script {
+            id = regional;
+        }
+    }
+    expander.maximize(&mut id);
+    if id.language.is_unknown() {
+        let default = icu_locale_core::langid!("en-Latn-US");
+        id.language = default.language;
+        id.script = id.script.or(default.script);
+        id.region = id.region.or(default.region);
+    } else if id.script.is_none() || id.region.is_none() {
+        // ICU preserves the input when no likely-subtag entry matched.
+        return Some(normalized);
+    }
+    if !maximize && !extra_region {
+        if let Some(default) = mandarin_region_script {
+            if id.script == Some(default) {
+                id.script = None;
+            }
+        } else {
+            expander.minimize(&mut id);
+        }
+    }
+    // An unrecognized legacy region survives. Minimize its script against
+    // the language default, since it cannot equal the inferred region.
+    if extra_region && !maximize {
+        let mut defaults = icu_locale_core::LanguageIdentifier::UNKNOWN;
+        defaults.language = id.language;
+        expander.maximize(&mut defaults);
+        if id.script == defaults.script {
+            id.script = None;
+        }
+    }
+    if mandarin_minimize {
+        id.language = icu_locale_core::subtags::language!("cmn");
+    }
+    let mut out = Vec::new();
+    if !id.language.is_unknown() {
+        out.extend_from_slice(id.language.as_str().as_bytes());
+    }
+    if let Some(script) = id.script {
+        out.push(b'_');
+        out.extend_from_slice(script.as_str().as_bytes());
+    }
+    if extra_region || id.region.is_some() {
+        out.push(b'_');
+        out.extend_from_slice(if extra_region {
+            region.as_bytes()
+        } else {
+            id.region.as_ref()?.as_str().as_bytes()
+        });
+    }
+    if !variant.is_empty() {
+        if !extra_region && id.region.is_none() {
+            out.push(b'_');
+        }
+        out.push(b'_');
+        out.extend_from_slice(&variant);
+    }
+    out.extend_from_slice(trailing);
+    Some(out)
+}
+
+fn likely_script(locale: &[u8]) -> Option<Vec<u8>> {
+    script_or_region(&transform_likely_subtags(locale, true)?, true)
+}
+
+fn locale_is_rtl(locale: &[u8]) -> bool {
+    let script = script_or_region(locale, true).filter(|script| !script.is_empty());
+    if let Some(script) = script {
+        return RTL_SCRIPTS.binary_search(&script.as_slice()).is_ok();
+    }
+
+    // Preserve ICU's fast path before asking for the likely script.
+    const DIRECTION: &[u8] = b"root-en-es-pt-zh-ja-ko-de-fr-it-ar+he+fa+ru-nl-pl-th-tr-";
+    let language = language_subtag(locale).filter(|language| !language.is_empty());
+    if let Some(language) = language.as_deref() {
+        if let Some(index) = DIRECTION
+            .windows(language.len())
+            .position(|tag| tag == language)
+        {
+            match DIRECTION.get(index + language.len()) {
+                Some(b'+') => return true,
+                Some(b'-') => return false,
+                _ => {}
+            }
+        }
+    }
+    let Some(script) = likely_script(locale) else {
+        return false;
+    };
+    RTL_SCRIPTS.binary_search(&script.as_slice()).is_ok()
+}
+
 fn is_right_to_left(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let mut loc = match path_arg(vm, a, 0) {
         Some(l) => l,
@@ -1056,8 +1559,7 @@ fn is_right_to_left(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if loc.is_empty() {
         loc = super::default_locale(&vm.ext.intl).into_bytes();
     }
-    let c = icu::cstring(&loc);
-    Zval::Bool(unsafe { icu::uloc_isRightToLeft(c.as_ptr()) } != 0)
+    Zval::Bool(locale_is_rtl(&loc))
 }
 
 /// The body of `locale_add_likely_subtags` / `locale_minimize_subtags`.
@@ -1069,25 +1571,37 @@ fn subtags(vm: &mut Vm, a: &mut [Zval], maximize: bool) -> Zval {
     if loc.is_empty() {
         loc = super::default_locale(&vm.ext.intl).into_bytes();
     }
-    let c = icu::cstring(&loc);
-    // ULOC_FULLNAME_CAPACITY
-    let mut out = vec![0u8; 157];
-    let mut status: icu::UErrorCode = U_ZERO_ERROR;
-    let n = unsafe {
-        if maximize {
-            icu::uloc_addLikelySubtags(c.as_ptr(), out.as_mut_ptr() as *mut _, 157, &mut status)
-        } else {
-            icu::uloc_minimizeSubtags(c.as_ptr(), out.as_mut_ptr() as *mut _, 157, &mut status)
+    match transform_likely_subtags(&loc, maximize) {
+        Some(id) if id.len() <= 157 => {
+            super::set_error_code(
+                vm,
+                if id.len() == 157 {
+                    U_STRING_NOT_TERMINATED_WARNING
+                } else {
+                    U_ZERO_ERROR
+                },
+            );
+            Zval::Str(ZStr::new(id))
         }
-    };
-    if !super::check_status(vm, status, "invalid locale") {
-        return Zval::Bool(false);
+        Some(_) => {
+            super::check_status(vm, super::U_BUFFER_OVERFLOW_ERROR, "invalid locale");
+            Zval::Bool(false)
+        }
+        None => {
+            let code = if normalize_locale_id(&loc, true).is_none()
+                && loc
+                    .iter()
+                    .position(|&byte| byte == b'@')
+                    .is_some_and(|at| loc[at + 1..].contains(&b'='))
+            {
+                3 // U_INVALID_FORMAT_ERROR
+            } else {
+                U_ILLEGAL_ARGUMENT_ERROR
+            };
+            super::check_status(vm, code, "invalid locale");
+            Zval::Bool(false)
+        }
     }
-    if n < 0 {
-        return Zval::Bool(false);
-    }
-    out.truncate(n as usize);
-    Zval::Str(ZStr::new(out))
 }
 
 fn add_likely_subtags(vm: &mut Vm, a: &mut [Zval]) -> Zval {

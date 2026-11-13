@@ -3401,28 +3401,12 @@ fn glob_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 /// `php_glob` over a pattern, reporting paths the way `glob()` does: relative
 /// to the cwd when the pattern was relative.
 fn glob_expand(vm: &mut Vm, pattern: &[u8], flags: i64) -> Result<Vec<Vec<u8>>, i32> {
-    let full = abs_path(vm, pattern);
-    let c = cstring(&full);
-    const ONLYDIR: i64 = 1 << 30;
-    let mut names = Vec::new();
-    for path in crate::glob::expand(&c, flags as i32)? {
-        let b = path.as_slice();
-        // report paths relative to the cwd when the pattern was relative
-        let shown = if pattern.starts_with(b"/") {
-            b.to_vec()
-        } else {
-            let cwd = vm.cwd.as_bytes();
-            b.strip_prefix(cwd)
-                .map(|r| r.strip_prefix(b"/").unwrap_or(r).to_vec())
-                .unwrap_or_else(|| b.to_vec())
-        };
-        if flags & ONLYDIR != 0 {
-            let md = std::fs::metadata(os_path(b));
-            if !md.map(|m| m.is_dir()).unwrap_or(false) {
-                continue;
-            }
-        }
-        names.push(shown);
+    let c = cstring(pattern);
+    let mut names = crate::glob::expand(vm.cwd.as_bytes(), &c, flags as i32)?;
+    if flags & crate::glob::ONLYDIR != 0 {
+        names.retain(|path| {
+            std::fs::metadata(os_path(&abs_path(vm, path))).is_ok_and(|m| m.is_dir())
+        });
     }
     Ok(names)
 }

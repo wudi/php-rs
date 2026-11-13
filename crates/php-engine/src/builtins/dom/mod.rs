@@ -43,6 +43,7 @@ use node::class_for_node_in_doc;
 
 pub mod document;
 pub mod ffi;
+mod html5;
 pub mod libxml;
 pub mod methods;
 pub mod node;
@@ -546,25 +547,60 @@ pub fn docref_of(o: &ZObj) -> Option<Rc<DocRef>> {
     o.native(|d: &mut NodeData| d.doc.clone())
 }
 
-/// `dom_set_document_ref_pointers`: a subtree moved in from outside a tree
-/// adopts the destination document, so the wrappers keep it alive after the
-/// wrapper they came from dies. (Attribute children are not walked: a wrapper
-/// on one only exists after it was reached through an owning element.)
-pub fn adopt_docref(node: *mut ffi::xmlNode, doc: &Rc<DocRef>) {
-    if node.is_null() {
+/// Visit owned tree nodes, including attributes and their value nodes.
+fn walk_owned_subtree(root: ffi::xmlNodePtr, mut visit: impl FnMut(ffi::xmlNodePtr)) {
+    if root.is_null() {
         return;
     }
-    if let Some(o) = cached_object(node)
-        // only a wrapper that had no document adopts one
-        && docref_of(&o).is_some_and(|cur| cur.ptr().is_null())
-    {
-        o.native(|d: &mut NodeData| d.set_doc(doc.clone()));
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        visit(node);
+        let kind = node_type(node);
+        if matches!(
+            kind,
+            XML_ELEMENT_NODE | XML_ATTRIBUTE_NODE | XML_DOCUMENT_FRAG_NODE
+        ) {
+            let mut child = node_children(node);
+            while !child.is_null() {
+                pending.push(child);
+                child = node_next(child);
+            }
+        }
+        if kind == XML_ELEMENT_NODE {
+            let mut attribute = unsafe { ffi::php_dom_shim_node_properties(node) };
+            while !attribute.is_null() {
+                pending.push(attribute);
+                attribute = node_next(attribute);
+            }
+        }
     }
-    let mut c = node_children(node);
-    while !c.is_null() {
-        adopt_docref(c, doc);
-        c = node_next(c);
-    }
+}
+
+/// Give wrappers on a previously documentless subtree a document reference.
+pub fn adopt_docref(node: ffi::xmlNodePtr, doc: &Rc<DocRef>) {
+    walk_owned_subtree(node, |node| {
+        if let Some(object) = cached_object(node)
+            && docref_of(&object).is_some_and(|current| current.ptr().is_null())
+        {
+            object.native(|data: &mut NodeData| data.set_doc(doc.clone()));
+        }
+    });
+}
+
+fn transfer_docref(root: ffi::xmlNodePtr, source: &Rc<DocRef>, target: &Rc<DocRef>) {
+    walk_owned_subtree(root, |node| {
+        unsafe {
+            ffi::php_dom_shim_fix_adopted_node(
+                source.ptr(),
+                target.ptr(),
+                node,
+                target.modern.get().into(),
+            );
+        }
+        if let Some(object) = cached_object(node) {
+            object.native(|data: &mut NodeData| data.set_doc(target.clone()));
+        }
+    });
 }
 
 pub fn kind_of(o: &ZObj) -> NodeKind {
