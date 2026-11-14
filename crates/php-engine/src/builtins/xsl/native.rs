@@ -25,6 +25,8 @@ pub(super) struct Stylesheet {
     value_of_count: usize,
     parameters: Option<RefCell<Parameters>>,
     output: Output,
+    documents: Vec<String>,
+    base: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -159,6 +161,7 @@ impl Stylesheet {
             &mut modules,
         )?;
         let mut value_of = Vec::new();
+        let mut documents = Vec::new();
         let mut declarations = HashMap::new();
         let mut references = Vec::new();
         let mut literal_text = Vec::new();
@@ -341,6 +344,25 @@ impl Stylesheet {
                                     references.push((node, parameter_name(&sheet, node, name)?));
                                 } else if simple_path(select) {
                                     value_of.push((node, format!("({select})[1]")));
+                                } else if sheet.parent(node) == current_template
+                                    && current_template.is_some_and(|template| {
+                                        sheet.attribute(template, "match") == Some("/")
+                                    })
+                                    && modules.import_count == 0
+                                    && !modules.has_includes
+                                {
+                                    let (href, path) = document_selection(select)?;
+                                    let index = documents
+                                        .iter()
+                                        .position(|name| name == href)
+                                        .unwrap_or(documents.len());
+                                    if index == documents.len() {
+                                        documents.push(href.to_owned());
+                                    }
+                                    value_of.push((
+                                        node,
+                                        format!("(doc('urn:php-rs:xsl:{index}'){path})[1]"),
+                                    ));
                                 } else {
                                     return None;
                                 }
@@ -460,11 +482,19 @@ impl Stylesheet {
                 })
             }),
             output,
+            documents,
+            base,
         })
+    }
+
+    pub(super) fn permits_document_reads(&self, restrictions: i64) -> bool {
+        self.documents.is_empty()
+            || restrictions & (super::SECPREF_READ_FILE | super::SECPREF_READ_NETWORK) == 0
     }
 
     pub(super) fn transform(
         &self,
+        vm: &mut Vm,
         input: ffi::xmlDocPtr,
         values: &[Parameter],
     ) -> Option<ResultTree> {
@@ -507,20 +537,7 @@ impl Stylesheet {
         }
         let mut tree = xot::Xot::new();
         let root = tree.parse(std::str::from_utf8(&bytes).ok()?).ok()?;
-        let mut depth = 0;
-        let mut nodes = 0usize;
-        for edge in tree.traverse(root) {
-            match edge {
-                xot::NodeEdge::Start(_) => {
-                    depth += 1;
-                    nodes += 1;
-                    if depth > MAX_DISPATCH_DEPTH {
-                        return None;
-                    }
-                }
-                xot::NodeEdge::End(_) => depth -= 1,
-            }
-        }
+        let nodes = check_tree_size(&tree, root)?;
         if self
             .value_of_count
             .saturating_mul(nodes)
@@ -531,6 +548,28 @@ impl Stylesheet {
         }
         let mut documents = Documents::new();
         documents.add_root(None, root).ok()?;
+        let mut remaining = MAX_INPUT_BYTES - bytes.len();
+        for (index, href) in self.documents.iter().enumerate() {
+            if vm.ext.libxml.entity_loader_disabled || vm.ext.libxml.entity_loader.is_some() {
+                return None;
+            }
+            let path = include_path(vm, &self.base, href)?;
+            let context = vm.ext.libxml.streams_context.clone();
+            let name = vm.current_function_name();
+            let mut stream = crate::builtins::streams::open_read(vm, &path, &name, &context)?;
+            let bytes = stream.read_exact_up_to(remaining + 1, vm)?;
+            remaining = remaining.checked_sub(bytes.len())?;
+            let text = xmloxide::encoding::decode_to_utf8(&bytes).ok()?;
+            if text.contains("<!DOCTYPE") {
+                return None;
+            }
+            let root = tree.parse(&text).ok()?;
+            check_tree_size(&tree, root)?;
+            let uri = format!("urn:php-rs:xsl:{index}");
+            documents
+                .add_root(Some(uri.as_str().try_into().ok()?), root)
+                .ok()?;
+        }
         let mut builder = program.dynamic_context_builder();
         builder.context_node(root).documents(documents);
         let context = builder.build();
@@ -545,11 +584,12 @@ impl Stylesheet {
 
     pub(super) fn transform_doc(
         &self,
+        vm: &mut Vm,
         input: ffi::xmlDocPtr,
         values: &[Parameter],
     ) -> Option<ffi::xmlDocPtr> {
         let line_attribute = self.line_attribute.as_deref()?;
-        let result = self.transform(input, values)?;
+        let result = self.transform(vm, input, values)?;
         let explicit_html = self.output.method == Some(OutputMethod::Html);
         let is_html = result.is_html(&self.output);
         let doc = unsafe { ffi::xmlNewDoc(dom::cstr(self.output.version().as_bytes()).as_ptr()) };
@@ -583,10 +623,11 @@ impl Stylesheet {
 
     pub(super) fn transform_output(
         &self,
+        vm: &mut Vm,
         input: ffi::xmlDocPtr,
         values: &[Parameter],
     ) -> Option<Vec<u8>> {
-        let mut result = self.transform(input, values)?;
+        let mut result = self.transform(vm, input, values)?;
         if result.is_html(&self.output) {
             return html::serialize(&mut result, &self.output, self.line_attribute.as_deref());
         }
@@ -693,6 +734,7 @@ fn xsl_element(sheet: &mut Document, scope: NodeId, name: &str) -> NodeId {
 struct StylesheetModules {
     import_count: usize,
     precedence: HashMap<NodeId, usize>,
+    has_includes: bool,
 }
 
 impl StylesheetModules {
@@ -735,6 +777,7 @@ fn expand_modules(
         if !import && instruction != Some("include") {
             continue;
         }
+        modules.has_includes = true;
         if depth == MAX_INCLUDE_DEPTH
             || has_instruction_content(sheet, node)
             || sheet.attributes(node).len() != 1
@@ -927,6 +970,50 @@ fn xpath_string_literal(expression: &str) -> Option<&str> {
     }
     let value = expression.strip_prefix(quote)?.strip_suffix(quote)?;
     (!value.contains(quote)).then_some(value)
+}
+
+fn document_selection(expression: &str) -> Option<(&str, &str)> {
+    use crate::builtins::xml_names::ncname;
+
+    let argument = expression.trim().strip_prefix("document")?.trim_start();
+    let argument = argument.strip_prefix('(')?.trim_start();
+    let quote = argument.chars().next()?;
+    if !matches!(quote, '\'' | '"') {
+        return None;
+    }
+    let (uri, rest) = argument[1..].split_once(quote)?;
+    let path = rest.trim_start().strip_prefix(')')?.trim();
+    if !path.is_empty()
+        && !path.strip_prefix('/')?.split('/').all(|step| {
+            let name = step.strip_prefix('@').unwrap_or(step);
+            name == "*"
+                || ncname(name.as_bytes())
+                || name.split_once(':').is_some_and(|(prefix, local)| {
+                    ncname(prefix.as_bytes()) && (local == "*" || ncname(local.as_bytes()))
+                })
+        })
+    {
+        return None;
+    }
+    Some((uri, path))
+}
+
+fn check_tree_size(tree: &xot::Xot, root: xot::Node) -> Option<usize> {
+    let mut depth = 0;
+    let mut nodes = 0;
+    for edge in tree.traverse(root) {
+        match edge {
+            xot::NodeEdge::Start(_) => {
+                depth += 1;
+                nodes += 1;
+                if depth > MAX_DISPATCH_DEPTH || nodes > MAX_TREE_NODES {
+                    return None;
+                }
+            }
+            xot::NodeEdge::End(_) => depth -= 1,
+        }
+    }
+    Some(nodes)
 }
 
 fn set_literal(sheet: &mut xmloxide::Document, node: xmloxide::NodeId, value: &str) {

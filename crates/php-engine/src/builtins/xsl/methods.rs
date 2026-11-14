@@ -479,6 +479,7 @@ fn native_transform<T>(
     input: &Zval,
     transform: impl FnOnce(
         &super::native::Stylesheet,
+        &mut Vm,
         domffi::xmlDocPtr,
         &[super::native::Parameter],
     ) -> Option<T>,
@@ -487,10 +488,11 @@ fn native_transform<T>(
         return None;
     }
     let (sheet, parameters) = with(this, |d| {
-        if d.profiling.borrow().is_some() {
+        let sheet = d.native.clone()?;
+        if d.profiling.borrow().is_some() || !sheet.permits_document_reads(d.security_prefs.get()) {
             None
         } else {
-            Some((d.native.clone()?, d.parameters.borrow().clone()))
+            Some((sheet, d.parameters.borrow().clone()))
         }
     })
     .flatten()?;
@@ -502,7 +504,7 @@ fn native_transform<T>(
     }
     let node = import_node(vm, input)?;
     let doc = unsafe { domffi::php_dom_shim_node_doc(node) };
-    transform(&sheet, doc, &parameters)
+    transform(&sheet, vm, doc, &parameters)
 }
 
 /// `xsl_prop_max_template_depth` / `_vars`: the declared slot, never a bool.
