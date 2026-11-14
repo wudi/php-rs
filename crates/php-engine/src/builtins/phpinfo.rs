@@ -562,29 +562,10 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
             ["Active Links", mlinks.to_string()]
         ]
     );
-    section!(
-        "mysqlnd",
-        [
-            ["mysqlnd", "enabled"],
-            ["Version", format!("mysqlnd {PHP_VERSION}")],
-            ["Compression", "supported"],
-            ["core SSL", "supported"],
-            ["extended SSL", "supported"],
-            ["Command buffer size", "4096"],
-            ["Read buffer size", "32768"],
-            ["Read timeout", "86400"],
-            ["Collecting statistics", "Yes"],
-            ["Collecting memory statistics", "No"],
-            ["Tracing", "n/a"],
-            [
-                "Loaded plugins",
-                "mysqlnd,debug_trace,auth_plugin_mysql_native_password,\
-auth_plugin_mysql_clear_password,auth_plugin_caching_sha2_password,\
-auth_plugin_sha256_password"
-            ],
-            ["API Extensions", "mysqli,pdo_mysql"]
-        ]
-    );
+    v.push(Section {
+        module: "mysqlnd",
+        tables: vec![Table::Rows(mysqlnd_rows())],
+    });
     // PHP_MINFO_FUNCTION(phar): the rows, then the credit box, then its INI
     // entries. The reference build has zlib, bz2 and native OpenSSL, so the
     // "disabled (install ...)" arms are not reachable here.
@@ -737,6 +718,29 @@ const MBFL_VERSION: &str = "1.3.2";
 const URIPARSER_VERSION: &str = "1.0.2";
 
 // ---- rows that need library calls ----------------------------------------------------------
+
+pub(super) fn mysqlnd_rows() -> Vec<Vec<String>> {
+    vec![
+        row(&["mysqlnd", "enabled"]),
+        row(&["Version", super::mysqli::mysqlnd_version()]),
+        row(&["Compression", "supported"]),
+        row(&["core SSL", "supported"]),
+        row(&["extended SSL", "supported"]),
+        row(&["Command buffer size", "4096"]),
+        row(&["Read buffer size", "32768"]),
+        row(&["Read timeout", "86400"]),
+        row(&["Collecting statistics", "Yes"]),
+        row(&["Collecting memory statistics", "No"]),
+        row(&["Tracing", "n/a"]),
+        row(&[
+            "Loaded plugins",
+            "mysqlnd,debug_trace,auth_plugin_mysql_native_password,\
+auth_plugin_mysql_clear_password,auth_plugin_caching_sha2_password,\
+auth_plugin_sha256_password",
+        ]),
+        row(&["API Extensions", "mysqli,pdo_mysql"]),
+    ]
+}
 
 fn bzlib_version() -> String {
     unsafe { CStr::from_ptr(BZ2_bzlibVersion()) }

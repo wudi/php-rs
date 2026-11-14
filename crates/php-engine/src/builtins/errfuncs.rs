@@ -2410,6 +2410,9 @@ fn phpversion(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
             return Zval::from("20031129");
         }
         if ext == b"core" || ext == b"standard" || listed {
+            if ext == b"mysqlnd" {
+                return Zval::from(super::mysqli::mysqlnd_version());
+            }
             if ext == b"zip" {
                 return Zval::from(super::zip::VERSION);
             }
