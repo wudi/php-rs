@@ -134,6 +134,14 @@ final class CachedZipDownloader extends ZipDownloader
         // The same stat gives us the directory type and the device needed
         // to check whether clonefile can use it.
         $cacheStat = Silencer::call('stat', $cacheRoot);
+        if (!$this->pruned && !$readOnly && $cacheStat === false) {
+            $legacy = $cacheDir . '/.php-rs-extracted-v2';
+            if (!is_link($legacy) && is_dir($legacy)) {
+                // Reuse the existing trees without copying or re-extracting.
+                Silencer::call('rename', $legacy, $cacheRoot);
+                $cacheStat = Silencer::call('stat', $cacheRoot);
+            }
+        }
         $cacheRootExists = $cacheStat !== false && ($cacheStat['mode'] & 0170000) === 0040000;
         if (!$cacheRootExists) {
             if ($readOnly || $cacheStat !== false) {

@@ -17,7 +17,9 @@ The macOS ZIP helper caches successfully extracted trees beside the dist
 cache and restores them with copy-on-write clones. The extracted directory
 uses the archive cache directory name with a `.php-rs-extracted-v2` suffix,
 so Composer’s archive size limit only counts files inside the archive cache.
-Existing nested entries can be removed with `composer clear-cache`. The key includes the
+On the first writable extraction, php-rs moves a legacy nested cache if
+the new location is absent. `composer clear-cache` removes any remaining
+nested entries. The key includes the
 archive's SHA-256, the install umask, and the extractor configuration. On a cache miss or failed restore,
 Composer extracts the ZIP using its normal extractor selection and error
 handling before the helper attempts to cache the result. The ZIP cache
