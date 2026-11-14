@@ -6,7 +6,7 @@ use icu_casemap::{
 };
 use icu_properties::{
     CodePointMapData, CodePointSetData,
-    props::{CanonicalCombiningClass as Ccc, CaseIgnorable, Cased, Script, SoftDotted},
+    props::{CanonicalCombiningClass as Ccc, CaseIgnorable, Cased, Script, SoftDotted, WordBreak},
 };
 
 use super::{Form, code_point_at, normalize_range};
@@ -145,6 +145,7 @@ pub(super) enum LocaleCase {
     Turkic(Case),
     Lithuanian(Case),
     Greek(Case),
+    DutchTitle,
 }
 
 impl LocaleCase {
@@ -156,11 +157,17 @@ impl LocaleCase {
             "LT-LOWER" => Some(Self::Lithuanian(Case::Lower)),
             "EL-UPPER" => Some(Self::Greek(Case::Upper)),
             "EL-LOWER" => Some(Self::Greek(Case::Lower)),
+            "NL-TITLE" => Some(Self::DutchTitle),
             _ => None,
         }
     }
 
     pub(super) fn apply(self, text: &mut Vec<u16>, start: usize, mut end: usize) -> usize {
+        if matches!(self, Self::DutchTitle) {
+            end = Case::Title.apply(text, start, end);
+            dutch_ij(text, start, end);
+            return end;
+        }
         // The registered ICU IDs are compound transforms. Lithuanian
         // applies its tailoring to NFD, then recomposes after root casing.
         let normalize = !matches!(self, Self::Turkic(_));
@@ -170,6 +177,7 @@ impl LocaleCase {
         }
         let case = match self {
             Self::Turkic(case) | Self::Lithuanian(case) | Self::Greek(case) => case,
+            Self::DutchTitle => unreachable!(),
         };
         if start < end {
             end = self.tailor(text, start, end);
@@ -264,6 +272,42 @@ impl LocaleCase {
         let limit = start + output.len() - (copied_end - end);
         text.splice(start..copied_end, output);
         limit
+    }
+}
+
+fn dutch_ij(text: &mut [u16], start: usize, end: usize) {
+    let word_break = CodePointMapData::<WordBreak>::new();
+    let mut cursor = start;
+    while cursor < end {
+        let point = code_point_at(text, cursor);
+        if point == u32::from(b'I') && cursor + 1 < end && text[cursor + 1] == u16::from(b'j') {
+            let mut prior = cursor;
+            if prior > start {
+                let point = code_point_at(text, prior - 1);
+                if matches!(
+                    word_break.get32(point),
+                    WordBreak::MidLetter | WordBreak::MidNumLet
+                ) {
+                    prior = prior.saturating_sub(utf16_width(point));
+                }
+            }
+            while prior > start {
+                let point = code_point_at(text, prior - 1);
+                if word_break.get32(point) != WordBreak::Extend {
+                    break;
+                }
+                prior = prior.saturating_sub(utf16_width(point));
+            }
+            // The rule's inverted set matches the start of the range.
+            if prior <= start
+                || word_break.get32(code_point_at(text, prior - 1)) != WordBreak::ALetter
+            {
+                text[cursor + 1] = u16::from(b'J');
+                cursor += 2;
+                continue;
+            }
+        }
+        cursor += utf16_width(point);
     }
 }
 

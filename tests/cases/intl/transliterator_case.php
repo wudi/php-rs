@@ -46,3 +46,11 @@ foreach (['Title', 'Any-tiTLe', 'NFD;Title', 'Title;Remove'] as $id) {
 }
 // Looking backward from sigma can decode the pair at the split start.
 var_dump(transliterator_transliterate('Title', '🄰ⁱΣ', 1, 4));
+
+foreach (['nl-Title', 'NL-tiTLE;NFD'] as $id) {
+    $t = clone Transliterator::create($id);
+    var_dump($t->id, $t->createInverse(), intl_get_error_code());
+    foreach (['ijssel ij', 'a’ij', 'a-Ĳ', '😀ij', 'ijij'] as $input) {
+        var_dump($t->transliterate($input), $t->transliterate($input, 1));
+    }
+}
