@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""Measure Composer download concurrency across two local HTTP origins."""
+
+import argparse
+from contextlib import ExitStack, contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+import shutil
+from statistics import median
+import subprocess
+import tempfile
+from threading import Lock, Thread
+import time
+import zipfile
+
+from composer_install import snapshot
+
+
+@contextmanager
+def origin(handler):
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def run_benchmark(project, urls, php, binary, phar, runs, counters, lock):
+    packages = [
+        {"name": f"fixture/package-{i:02}", "version": "1.0.0",
+         "dist": {"type": "zip", "url": f"{urls[i % len(urls)]}/{i}.zip"}}
+        for i in range(32)
+    ]
+    manifest = {
+        "name": "fixture/root",
+        "require": {pkg["name"]: "1.0.0" for pkg in packages},
+        "repositories": [{"packagist.org": False}, {"type": "package", "package": packages}],
+        "config": {"secure-http": False},
+    }
+    manifest_bytes = json.dumps(manifest).encode()
+    (project / "composer.json").write_bytes(manifest_bytes)
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(("COMPOSER", "PHP_RS_COMPOSER"))}
+    env.update(COMPOSER_ROOT_VERSION="1.0.0", PHP_RS_COMPOSER_PHAR=str(phar),
+               PHP_RS_COMPOSER_PHP=php, COMPOSER_HOME=str(project / "home"),
+               XDG_CACHE_HOME=str(project / "runtime"), NO_PROXY="127.0.0.1",
+               no_proxy="127.0.0.1")
+    official = [php, str(phar)]
+    native = [str(binary), "composer"]
+    flags = ["--no-interaction", "--no-progress", "--no-plugins", "--no-scripts", "--no-cache"]
+    subprocess.run([*official, "update", "--no-install", "--no-audit", *flags],
+                   cwd=project, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True)
+    subprocess.run([*native, "--version"], cwd=project, env=env, capture_output=True, check=True)
+    lock_path = project / "composer.lock"
+    lock_bytes = lock_path.read_bytes()
+    cases = [("official", official, None), ("php-rs", native, None), ("override", native, "4")]
+    timings = {label: [] for label, _, _ in cases}
+    expected = None
+    for run in range(runs):
+        order = cases[run % len(cases):] + cases[:run % len(cases)]
+        for label, command, parallel in order:
+            case_env = env.copy()
+            if parallel is not None:
+                case_env["COMPOSER_MAX_PARALLEL_HTTP"] = parallel
+            with lock:
+                counters.update(active=0, peak=0, requests=0)
+            start = time.perf_counter()
+            result = subprocess.run([*command, "-d", str(project), "install", *flags],
+                                    cwd=project, env=case_env, capture_output=True, timeout=60)
+            elapsed = time.perf_counter() - start
+            if result.returncode:
+                raise SystemExit((result.stdout + result.stderr).decode(errors="replace"))
+            timings[label].append(elapsed)
+            assert counters["requests"] == len(packages), (label, counters)
+            if parallel is not None:
+                assert counters["peak"] <= int(parallel), counters
+            assert lock_path.read_bytes() == lock_bytes
+            assert (project / "composer.json").read_bytes() == manifest_bytes
+            actual = snapshot(project / "vendor")
+            if expected is None:
+                expected = actual
+            assert actual == expected, label
+            shutil.rmtree(project / "vendor")
+            print(f"{run + 1} {label:8} {elapsed:.3f}s, {counters['requests']} requests, peak {counters['peak']}", flush=True)
+    for label, times in timings.items():
+        print(f"{label}: median {median(times):.3f}s")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("phar", type=Path)
+    parser.add_argument("--php", default=shutil.which("php"))
+    parser.add_argument("--php-rs", type=Path, default=Path("target/release/php-rs"))
+    parser.add_argument("--runs", type=int, default=3)
+    args = parser.parse_args()
+    if args.runs < 1:
+        parser.error("--runs must be positive")
+    buffer = BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("package/README", "Composer concurrency fixture\n")
+    body = buffer.getvalue()
+    counters = dict(active=0, peak=0, requests=0)
+    lock = Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            with lock:
+                counters["active"] += 1
+                counters["peak"] = max(counters["peak"], counters["active"])
+                counters["requests"] += 1
+            try:
+                time.sleep(0.25)
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            finally:
+                with lock:
+                    counters["active"] -= 1
+
+        def log_message(self, *_):
+            pass
+
+    with tempfile.TemporaryDirectory(prefix="composer-downloads-") as tmp, ExitStack() as stack:
+        urls = [stack.enter_context(origin(Handler)) for _ in range(2)]
+        run_benchmark(Path(tmp), urls, args.php, args.php_rs.resolve(strict=True),
+                      args.phar.resolve(strict=True), args.runs, counters, lock)
+
+
+if __name__ == "__main__":
+    main()

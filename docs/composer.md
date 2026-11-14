@@ -61,3 +61,8 @@ Pass `--with-plugins` to copy the fixture project and enable plugins allowed
 by its Composer configuration. Use this option with a trusted fixture.
 Root scripts stay disabled, so timings measure dependency installation and
 plugin hooks without building or starting the project.
+
+To measure download concurrency without public-network variability, run
+`python3 tests/bench/composer_downloads.py /path/to/composer.phar`.
+The benchmark serves 32 archives from two local HTTP origins, counts
+in-flight requests and compares the installed vendor trees.
