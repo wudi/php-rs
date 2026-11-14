@@ -4,7 +4,7 @@ use std::env;
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -68,16 +68,22 @@ fn composer_phar() -> Result<PathBuf> {
 
     let dir = runtime_dir()?;
     let path = dir.join(format!("composer-{VERSION}.phar"));
-    if path.exists() {
-        verify_phar(&path)?;
-        return Ok(path);
-    }
-
-    if env::var_os("COMPOSER_DISABLE_NETWORK").is_some_and(|value| value != "" && value != "0") {
-        return Err(format!(
-            "Composer {VERSION} is not cached. Set PHP_RS_COMPOSER_PHAR to its official PHAR."
-        )
-        .into());
+    let network_disabled =
+        env::var_os("COMPOSER_DISABLE_NETWORK").is_some_and(|value| value != "" && value != "0");
+    match verify_phar(&path) {
+        Ok(()) => return Ok(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if network_disabled {
+                return Err(format!(
+                    "Composer {VERSION} is not cached. Set PHP_RS_COMPOSER_PHAR to its official PHAR."
+                )
+                .into());
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::InvalidData && !network_disabled => {
+            // Keep the previous entry until a verified replacement is ready.
+        }
+        Err(error) => return Err(error.into()),
     }
 
     let mut temp = NamedTempFile::new_in(&dir)?;
@@ -112,7 +118,13 @@ fn runtime_dir() -> Result<PathBuf> {
     Ok(path)
 }
 
-fn verify_phar(path: &Path) -> Result<()> {
+fn verify_phar(path: &Path) -> io::Result<()> {
+    if !fs::metadata(path)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Composer PHAR must be a regular file",
+        ));
+    }
     let mut file = File::open(path)?;
     let mut digest = Sha256::new();
     let mut buffer = [0; 64 * 1024];
@@ -124,11 +136,13 @@ fn verify_phar(path: &Path) -> Result<()> {
         digest.update(&buffer[..len]);
     }
     if hex::encode(digest.finalize()) != PHAR_SHA256 {
-        return Err(format!(
-            "{} failed the Composer {VERSION} SHA-256 check",
-            path.display()
-        )
-        .into());
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} failed the Composer {VERSION} SHA-256 check",
+                path.display()
+            ),
+        ));
     }
     Ok(())
 }
