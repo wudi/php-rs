@@ -81,6 +81,11 @@ final class CachedZipDownloader extends ZipDownloader
             }
             $request = substr($request, $written);
         }
+        // The worker processes requests in order. Hashing and extraction
+        // on a miss can proceed while it scans the cache.
+        if ($mode === 'prune-async') {
+            return true;
+        }
         $result = Silencer::call('fread', $this->pipes[1], 1);
         if ($result !== '0' && $result !== '1') {
             $this->closeWorker();
@@ -147,7 +152,7 @@ final class CachedZipDownloader extends ZipDownloader
         if (!$this->pruned) {
             $this->pruned = true;
             if (!$readOnly && $cacheRootExists) {
-                $this->cacheOperation('prune', '', $cacheDir, (string) $this->config->get('cache-files-ttl'));
+                $this->cacheOperation('prune-async', '', $cacheDir, (string) $this->config->get('cache-files-ttl'));
             }
         }
         $digest = Silencer::call('hash_file', 'sha256', $file);
@@ -155,7 +160,9 @@ final class CachedZipDownloader extends ZipDownloader
             return parent::extract($package, $file, $path);
         }
         $key = sprintf('%03o-%s', umask(), hash('sha256', $this->extractorFingerprint() . $digest));
-        if ($cacheRootExists && is_dir($cacheRoot . '/' . $key)
+        $cached = $cacheRoot . '/' . $key;
+        $modified = $cacheRootExists && is_dir($cached) ? Silencer::call('filemtime', $cached) : false;
+        if ($modified !== false && ($readOnly || time() - $modified < $this->config->get('cache-files-ttl'))
             && $this->cacheOperation('restore', $path, $cacheDir, $key)) {
             return \React\Promise\resolve(null);
         }

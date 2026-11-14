@@ -21,7 +21,12 @@ pub(super) fn serve() -> Result<()> {
             }
             args.push(OsString::from_vec(field));
         }
-        output.write_all(if extract(args).is_ok() { b"1" } else { b"0" })?;
+        let reply = args[0] != "prune-async";
+        let result = extract(args);
+        if !reply {
+            continue;
+        }
+        output.write_all(if result.is_ok() { b"1" } else { b"0" })?;
         output.flush()?;
     }
 }
@@ -33,7 +38,7 @@ fn extract(args: Vec<OsString>) -> Result<()> {
     let destination = Path::new(destination);
     let root = Path::new(cache_dir).join(".php-rs-extracted-v2");
     let key = key.to_str().ok_or("invalid ZIP cache key")?;
-    if mode == "prune" {
+    if mode == "prune" || mode == "prune-async" {
         return prune(&root, Duration::from_secs(key.parse()?), false);
     }
     if !valid_key(key) {
