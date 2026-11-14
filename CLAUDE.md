@@ -262,6 +262,14 @@ python3 scripts/gen_intl_transliterator_ids.py target/php-reference-8.5.14-dev/s
   > crates/php-engine/src/builtins/intl/transliterator_ids.txt
 ```
 
+Generate the width transliteration table from ICU 79.1's
+`icu4c/source/data/translit/Fullwidth_Halfwidth.txt`.
+
+```sh
+python3 scripts/gen_intl_width_tables.py /path/to/Fullwidth_Halfwidth.txt \
+  > crates/php-engine/src/builtins/intl/transliterator/width_tables.rs
+```
+
 Generate the boundary-before ranges used when a transliterator's UTF-16
 offset falls inside a surrogate pair. The generator takes the ICU 79.1
 common shared library.

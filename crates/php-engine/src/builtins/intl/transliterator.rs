@@ -6,6 +6,7 @@
 use self::{
     case::{Case, LocaleCase},
     hex::Hex,
+    width::Width,
 };
 use super::icu::{self, U_ZERO_ERROR};
 use super::normalization_boundaries;
@@ -24,6 +25,8 @@ use super::super::{BuiltinClass, arg, has_arg};
 mod case;
 mod hex;
 mod name;
+mod width;
+mod width_tables;
 
 /// `TRANSLITERATOR_FORWARD` / `_REVERSE`.
 const FORWARD: i64 = 0;
@@ -58,6 +61,7 @@ enum Operation {
     Identity,
     Hex(Hex),
     Name { encode: bool },
+    Width(Width),
     Case(Case),
     LocaleCase(LocaleCase),
 }
@@ -68,6 +72,14 @@ impl NativeTransliterator {
         let id = id.strip_suffix(';').unwrap_or(id);
         let mut steps = Vec::new();
         for step in id.split(';').map(str::trim_ascii) {
+            if let Some((id, width)) = Width::parse(step) {
+                steps.push(Step {
+                    id,
+                    explicit_any: false,
+                    operation: Operation::Width(width),
+                });
+                continue;
+            }
             if let Some((id, encode)) = name::parse_id(step) {
                 steps.push(Step {
                     id,
@@ -121,12 +133,17 @@ impl NativeTransliterator {
                         operation: Operation::Hex(hex),
                     });
                 }
-                if let Operation::Name { encode } = step.operation {
+                let reversed = match step.operation {
+                    Operation::Name { encode } => Some(Operation::Name { encode: !encode }),
+                    Operation::Width(width) => Some(Operation::Width(width.inverse())),
+                    _ => None,
+                };
+                if let Some(operation) = reversed {
                     let (source, target) = step.id.split_once('-').unwrap_or(("Any", &step.id));
                     return Some(Step {
                         id: format!("{target}-{source}"),
                         explicit_any: false,
-                        operation: Operation::Name { encode: !encode },
+                        operation,
                     });
                 }
                 let (target, operation) = match step.operation {
@@ -140,7 +157,9 @@ impl NativeTransliterator {
                     }
                     Operation::Case(Case::Lower) => ("Upper", Operation::Case(Case::Upper)),
                     Operation::LocaleCase(_) => return None,
-                    Operation::Hex(_) | Operation::Name { .. } => unreachable!(),
+                    Operation::Hex(_) | Operation::Name { .. } | Operation::Width(_) => {
+                        unreachable!()
+                    }
                     Operation::Normalize(Form::NfkcCasefold) => {
                         unreachable!("unsupported transliterator form")
                     }
@@ -192,6 +211,9 @@ impl NativeTransliterator {
                     } else {
                         name::decode(&mut input, start, end)
                     };
+                }
+                Operation::Width(width) => {
+                    end = width.apply(&mut input, start, end);
                 }
                 Operation::Case(case) => {
                     end = case.apply(&mut input, start, end);
