@@ -103,7 +103,7 @@ final class CachedZipDownloader extends ZipDownloader
 
         // Installation hooks can change these between package operations.
         $environment = [setlocale(LC_CTYPE, '0')];
-        foreach (['UNZIP', 'UNZIPOPT', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ'] as $name) {
+        foreach (['LANG', 'LC_ALL', 'LC_CTYPE', 'TZ'] as $name) {
             $environment[] = getenv($name);
         }
         return $this->extractorFingerprint . serialize($environment);
@@ -111,6 +111,15 @@ final class CachedZipDownloader extends ZipDownloader
 
     protected function extract(\Composer\Package\PackageInterface $package, string $file, string $path): PromiseInterface
     {
+        // Injected unzip options can request diagnostics, testing, or other
+        // operations whose effects cannot be reproduced by cloning a tree.
+        foreach (['UNZIP', 'UNZIPOPT'] as $name) {
+            $options = getenv($name);
+            if ($options !== false && $options !== '') {
+                return parent::extract($package, $file, $path);
+            }
+        }
+
         $cacheDir = $this->config->get('cache-files-dir');
         $cacheRoot = $cacheDir . '/.php-rs-extracted-v2';
         $readOnly = $this->config->get('cache-read-only');
