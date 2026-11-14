@@ -556,27 +556,13 @@ subclass callback dispatch and clone handling. Compression and decompression
 use system zlib. The pre-rollback migration results are available on
 `codex/native-dependency-migration`.
 
-The rollback review is pending compatibility fixes. The serial php-src
-audit used an 8 s test timeout, a 128 MiB default PHP memory limit, and a
-384 MiB process-group RSS watchdog. The upstream Intl and XSL suites
-matched the pre-rollback results (464 and 83 passes respectively). DOM
-fell from 630 to 628 passes. The two new failures are `bug50661.phpt`
-(UTF-16 input) and `gh22219.phpt` (schema validation of a QName value
-that uses an in-scope namespace declaration).
-
-Byte-for-byte comparisons with the pinned PHP CLI also found failures
-in previously passing repository cases:
-
-- `tests/cases/dom`: `native_xml_bom`, `native_xml_doctype`,
-  `native_xml_entity_namespace_notices`, and `native_xml_files`.
-- `tests/cases/intl`: `calendar_preferences`, `dateformat_failed_parse_offsets`,
-  `grapheme_boundaries`, `intlchar_character_names`, `intlchar_properties`,
-  `locale_default_state`, `locale_keywords`, `locale_language_tags`,
-  `locale_primary_language`, `locale_script_region`, `locale_variants`,
-  `normalizer_forms`, `timezone_canonical_cache`, `timezone_construction`,
-  `timezone_fixed_display`, `timezone_host_default`, `timezone_offsets`,
-  and `windows_timezone_mapping`.
-- `tests/cases/zlib`: `gzip_reader_members` (EOF after a corrupt member).
+The rollback keeps PHP's Intl locale and timezone behavior, DOM namespace
+validation and XML stream handling, and gzip EOF reporting after a read error.
+The serial php-src audit used an 8 s test timeout, a 128 MiB default PHP memory
+limit, and a process-group watchdog set to 384 MiB. The DOM suite returned to
+630 passes with the same 265 failures as before the rollback. Intl and XSL
+retained 464 and 83 passes. The repository's DOM, Intl, and zlib cases were
+also compared byte for byte with the pinned PHP CLI, including exit status.
 
 The bounded suite comparison excluded six memory stress cases:
 `oom_deflate_add.phpt`, `oom_gzcompress.phpt`,
