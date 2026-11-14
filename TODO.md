@@ -710,6 +710,11 @@ and one expected failure. To replace ICU converter handles in subclasses,
 implement the same callback events, preflight capacity and error behavior
 in the native codecs. Verify reentrant conversion and encoding replacement.
 
+The complete serial Intl differential run against PHP 8.5.14-dev now has
+465 passes and 50 skips. BreakIterator debug output uses the pinned ICU
+version. Grapheme edit distance and normalization preserve PHP's UTF-16
+allocation checks under `memory_limit`.
+
 Migrate the remaining character properties, break iteration and locale
 operations. Compare collation and localized formatting against the PHP
 reference with pinned Unicode, CLDR and time zone data. Port the PHP-facing

@@ -827,8 +827,12 @@ fn str_split(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 // ---- levenshtein ----------------------------------------------------------------------
 
 fn levenshtein(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let mut s1 = vm.zval_to_bytes_silent(&arg(a, 0));
-    let mut s2 = vm.zval_to_bytes_silent(&arg(a, 1));
+    let Some(mut s1) = vm.to_zstr(&arg(a, 0)) else {
+        return Zval::Null;
+    };
+    let Some(mut s2) = vm.to_zstr(&arg(a, 1)) else {
+        return Zval::Null;
+    };
     let cost_ins = if has_arg(a, 2) {
         to_long(&arg(a, 2))
     } else {
@@ -861,33 +865,37 @@ fn levenshtein(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         std::mem::swap(&mut s1, &mut s2);
     }
 
-    let Ok(text1) = std::str::from_utf8(&s1) else {
+    let Ok(text1) = std::str::from_utf8(s1.as_bytes()) else {
         super::set_error_code(vm, 0);
         set_error(vm, "Error converting input string to UTF-16");
         return Zval::Bool(false);
     };
-    let u1: Vec<_> = text1.encode_utf16().collect();
+    let Some(u1) = levenshtein_utf16(text1) else {
+        return Zval::Null;
+    };
     // `ZEND_HAS_OOM()`: the conversion's allocation tripped memory_limit, and
     // the O(n^2) loop below would run to completion before the VM noticed.
     if crate::mem::overflow_pending() {
         return Zval::Null;
     }
-    let Ok(text2) = std::str::from_utf8(&s2) else {
+    let Ok(text2) = std::str::from_utf8(s2.as_bytes()) else {
         super::set_error_code(vm, 0);
         set_error(vm, "Error converting input string to UTF-16");
         return Zval::Bool(false);
     };
-    let u2: Vec<_> = text2.encode_utf16().collect();
+    let Some(u2) = levenshtein_utf16(text2) else {
+        return Zval::Null;
+    };
     if crate::mem::overflow_pending() {
         return Zval::Null;
     }
-    let offsets1 = utf16_boundaries(text1);
-    let offsets2: Vec<_> = utf16_boundaries(text2).collect();
-    let len2 = offsets2.len() - 1;
-    let mut p1: Vec<i64> = (0..=len2 as i64).map(|i| i * cost_ins).collect();
-    let mut p2 = vec![0; len2 + 1];
-    if crate::mem::overflow_pending() {
-        return Zval::Null;
+    let len1 = utf16_boundaries(text1).skip(1).count();
+    let len2 = utf16_boundaries(text2).skip(1).count();
+    if len1 == 0 {
+        return Zval::Long(len2 as i64 * cost_ins);
+    }
+    if len2 == 0 {
+        return Zval::Long(len1 as i64 * cost_del);
     }
 
     let collator = match super::native_collation::GraphemeCollator::open(&locale) {
@@ -897,20 +905,53 @@ fn levenshtein(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             return Zval::Bool(false);
         }
     };
+    let Some(mut p1) = levenshtein_row(len2 + 1) else {
+        return Zval::Null;
+    };
+    let Some(mut p2) = levenshtein_row(len2 + 1) else {
+        return Zval::Null;
+    };
+    p1.extend((0..=len2 as i64).map(|i| i * cost_ins));
+    p2.resize(len2 + 1, 0);
+
     let mut start1 = 0;
-    for end1 in offsets1.skip(1) {
+    for end1 in utf16_boundaries(text1).skip(1) {
         let cluster1 = &u1[start1..end1];
         p2[0] = p1[0] + cost_del;
-        for (i, pair) in offsets2.windows(2).enumerate() {
-            let cluster2 = &u2[pair[0]..pair[1]];
+        let mut start2 = 0;
+        for (i, end2) in utf16_boundaries(text2).skip(1).enumerate() {
+            let cluster2 = &u2[start2..end2];
             let eq = collator.equal(cluster1, cluster2);
             let replace = p1[i] + if eq { 0 } else { cost_rep };
             p2[i + 1] = replace.min(p1[i + 1] + cost_del).min(p2[i] + cost_ins);
+            start2 = end2;
         }
         start1 = end1;
         std::mem::swap(&mut p1, &mut p2);
     }
     Zval::Long(p1[len2])
+}
+
+fn levenshtein_utf16(text: &str) -> Option<Vec<u16>> {
+    let capacity = text.encode_utf16().count().checked_add(1)?;
+    let mut units = Vec::new();
+    if crate::mem::demand_raw(capacity.checked_mul(2)?) {
+        return None;
+    }
+    crate::mem::raw_next();
+    units.try_reserve_exact(capacity).ok()?;
+    units.extend(text.encode_utf16());
+    Some(units)
+}
+
+fn levenshtein_row(capacity: usize) -> Option<Vec<i64>> {
+    let mut row = Vec::new();
+    if crate::mem::demand_raw(capacity.checked_mul(size_of::<i64>())?) {
+        return None;
+    }
+    crate::mem::raw_next();
+    row.try_reserve_exact(capacity).ok()?;
+    (!crate::mem::overflow_pending()).then_some(row)
 }
 
 pub static FUNCS: &[(&str, BuiltinFn)] = &[

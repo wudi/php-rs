@@ -104,12 +104,14 @@ fn casefold_mapping(ch: char) -> Option<&'static str> {
 
 fn normalize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     super::error_reset(vm);
-    let input = vm.zval_to_bytes_silent(&arg(args, 0));
+    let Some(input) = vm.to_zstr(&arg(args, 0)) else {
+        return Zval::Null;
+    };
     let Some(form) = Form::from_arg(args) else {
         vm.arg_value_error(2, "must be a a valid normalization form");
         return Zval::Null;
     };
-    let Ok(input) = std::str::from_utf8(&input) else {
+    let Ok(input) = std::str::from_utf8(input.as_bytes()) else {
         super::error_set(
             vm,
             U_INVALID_CHAR_FOUND,
@@ -117,6 +119,12 @@ fn normalize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         );
         return Zval::Bool(false);
     };
+    // PHP preflights a NUL-terminated UTF-16 buffer before normalizing.
+    // Preserve its allocation limit even though ICU4X accepts UTF-8.
+    let units = input.encode_utf16().count();
+    if crate::mem::demand_raw((units + 1).saturating_mul(2)) {
+        return Zval::Null;
+    }
     Zval::Str(ZStr::from_slice(form.normalize(input).as_bytes()))
 }
 
