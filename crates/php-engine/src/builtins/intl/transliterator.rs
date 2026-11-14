@@ -390,31 +390,9 @@ fn create_inverse(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 fn list_ids(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     error_reset(vm);
-    let mut status: i32 = U_ZERO_ERROR;
-    let en = unsafe { icu::utrans_openIDs(&mut status) };
-    if !super::check_status(vm, status, "Failed to obtain registered transliterators") {
-        return Zval::Null;
-    }
     let mut out = ZArray::new();
-    loop {
-        let mut len = 0i32;
-        let elem = unsafe { icu::uenum_unext(en, &mut len, &mut status) };
-        if elem.is_null() {
-            break;
-        }
-        let u = unsafe { std::slice::from_raw_parts(elem, len.max(0) as usize) };
-        match utf8_of(u) {
-            Some(v) => {
-                out.push(Zval::Str(ZStr::new(v)));
-            }
-            None => break,
-        }
-    }
-    unsafe { icu::uenum_close(en) };
-    set_error_code(vm, status);
-    if icu::u_failure(status) {
-        set_custom_msg(vm, "Failed to build array of registered transliterators");
-        return Zval::Bool(false);
+    for id in include_str!("transliterator_ids.txt").lines().skip(2) {
+        out.push(Zval::from(id));
     }
     Zval::arr(out)
 }

@@ -130,7 +130,6 @@ unsafe extern "C" {
     icu_v!(uenum_close(en: *mut UEnumeration));
     icu!(uenum_count(en: *mut UEnumeration, status: *mut UErrorCode) -> i32);
     icu!(uenum_next(en: *mut UEnumeration, pLength: *mut i32, status: *mut UErrorCode) -> *const c_char);
-    icu!(uenum_unext(en: *mut UEnumeration, pLength: *mut i32, status: *mut UErrorCode) -> *const UChar);
     icu_v!(uenum_reset(en: *mut UEnumeration, status: *mut UErrorCode));
 
     // ---- uloc (uloc.h) ----
@@ -315,7 +314,6 @@ unsafe extern "C" {
     icu!(utrans_transUChars(trans: *const UTransliterator, text: *mut UChar, textLength: *mut i32, textCapacity: i32, start: i32, limit: *mut i32, status: *mut UErrorCode) -> i32);
     icu!(utrans_openInverse(trans: *const UTransliterator, status: *mut UErrorCode) -> *mut UTransliterator);
     icu!(utrans_getUnicodeID(trans: *const UTransliterator, resultLength: *mut i32) -> *const UChar);
-    icu!(utrans_openIDs(status: *mut UErrorCode) -> *mut UEnumeration);
     icu!(utrans_clone(trans: *const UTransliterator, status: *mut UErrorCode) -> *mut UTransliterator);
 
     // ---- ures extended (resource bundles) ----

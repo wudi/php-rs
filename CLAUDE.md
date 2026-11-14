@@ -255,6 +255,13 @@ python3 scripts/gen_intl_bundle_locales.py target/php-reference-8.5.14-dev/sapi/
   > crates/php-engine/src/builtins/intl/bundle_locales.txt
 ```
 
+Generate the ordered transliterator ID registry from the pinned PHP build.
+
+```sh
+python3 scripts/gen_intl_transliterator_ids.py target/php-reference-8.5.14-dev/sapi/cli/php \
+  > crates/php-engine/src/builtins/intl/transliterator_ids.txt
+```
+
 Generate the Windows-to-IANA time zone map from ICU release 79.1
 (`icu4c/source/data/misc/windowsZones.txt`).
 
