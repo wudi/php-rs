@@ -55,6 +55,18 @@ fn extract(args: Vec<OsString>) -> Result<()> {
 }
 
 fn restore(source: &Path, destination: &Path, parent: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    // Composer creates an empty extraction directory before invoking us.
+    // clonefile publishes the clone atomically. Recreate the empty directory
+    // if cloning fails so Composer can fall back to its usual extractor.
+    if fs::remove_dir(destination).is_ok() {
+        let result = clone_tree(source, destination);
+        if result.is_err() {
+            fs::create_dir(destination)?;
+        }
+        return result.map_err(Into::into);
+    }
+
     let work = Builder::new().prefix("php-rs-zip-").tempdir_in(parent)?;
     let tree = work.path().join("tree");
     clone_tree(source, &tree)?;
