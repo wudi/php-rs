@@ -979,8 +979,10 @@ path. Document transforms track source lines per literal element, including
 repeated names, multiline tags, and PHP's handling of mixed line endings.
 The same module loader handles nested `xsl:import` for supported templates
 and string parameters. It preserves import precedence ahead of the default
-match priority. `xsl:apply-imports`, imports introduced by includes, and
-conflicting output declarations still use libxslt.
+match priority. Supported `xsl:output` properties inherit independently
+by import precedence, with later declarations at the same precedence
+taking priority. `xsl:apply-imports` and imports introduced by includes
+still use libxslt.
 
 The differential runner flags `xsl-phpinfo` because it compares the complete
 `phpinfo()` output, including the interpreter build date and module list.

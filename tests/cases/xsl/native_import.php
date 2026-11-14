@@ -9,7 +9,8 @@ mkdir($dir);
 
 try {
     file_put_contents("$dir/base.xsl", $root."
-".'<xsl:param name="label" select="\'base\'"/>
+".'<xsl:output method="xml" encoding="US-ASCII" standalone="yes" omit-xml-declaration="yes" indent="no"/>
+<xsl:param name="label" select="\'base\'"/>
 <xsl:template match="/item"><base/></xsl:template>
 <xsl:template match="leaf"><leaf>base</leaf></xsl:template>
 <xsl:template match="branch"><branch>base</branch></xsl:template>'.$close);
@@ -18,13 +19,16 @@ try {
 <xsl:param name="label" select="\'middle\'"/>
 <xsl:template match="leaf"><leaf>middle</leaf></xsl:template>'.$close);
     file_put_contents("$dir/later.xsl", $root.'
-<xsl:template match="leaf"><leaf>later</leaf></xsl:template>
+<xsl:output encoding="ISO-8859-1"/>
+<xsl:template match="leaf"><leaf>été</leaf></xsl:template>
 <xsl:template match="/item"><later/></xsl:template>'.$close);
 
     $sheet = new DOMDocument();
     $sheet->loadXML($root.'
 <xsl:import href="middle.xsl"/>
 <xsl:import href="later.xsl"/>
+<xsl:output version="1.1" standalone="yes"/>
+<xsl:output standalone="no" omit-xml-declaration="no"/>
 <xsl:template match="/"><out><xsl:apply-templates select="item"/></out></xsl:template>
 <xsl:template match="item"><item label="active"><xsl:value-of select="$label"/><xsl:apply-templates/></item></xsl:template>'.$close);
     $sheet->documentURI = "$dir/main.xsl";
@@ -35,7 +39,7 @@ try {
     var_dump($processor->transformToUri($input, 'php://output'));
     $processor->setParameter('', 'label', 'override');
     $result = $processor->transformToDoc($input);
-    var_dump($result->saveXML());
+    var_dump($result->saveXML(), $result->xmlVersion, $result->xmlEncoding, $result->xmlStandalone);
     foreach ($result->getElementsByTagName('*') as $element) {
         var_dump($element->tagName, $element->getLineNo());
     }

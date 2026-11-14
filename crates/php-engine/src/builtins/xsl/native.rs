@@ -25,14 +25,14 @@ pub(super) struct Stylesheet {
     output: Output,
 }
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Default)]
 struct Output {
     method: Option<OutputMethod>,
     encoding: Option<(String, Encoding)>,
     version: Option<String>,
-    omit_declaration: bool,
+    omit_declaration: Option<bool>,
     standalone: Option<bool>,
-    suppress_final_newline: bool,
+    suppress_final_newline: Option<bool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -77,24 +77,29 @@ impl Output {
                     output.version = Some(value.to_owned())
                 }
                 "omit-xml-declaration" if matches!(value, "yes" | "no") => {
-                    output.omit_declaration = value == "yes"
+                    output.omit_declaration = Some(value == "yes")
                 }
                 "standalone" if matches!(value, "yes" | "no") => {
                     output.standalone = Some(value == "yes")
                 }
-                "indent" if value == "no" => output.suppress_final_newline = true,
+                "indent" if value == "no" => output.suppress_final_newline = Some(true),
                 _ => return None,
             }
         }
-        if output.method == Some(OutputMethod::Text)
-            && (output.encoding.is_some()
-                || output.version.is_some()
-                || output.standalone.is_some()
-                || output.omit_declaration)
-        {
-            return None;
-        }
         Some(output)
+    }
+
+    fn merge(self, higher: Self) -> Self {
+        Self {
+            method: higher.method.or(self.method),
+            encoding: higher.encoding.or(self.encoding),
+            version: higher.version.or(self.version),
+            omit_declaration: higher.omit_declaration.or(self.omit_declaration),
+            standalone: higher.standalone.or(self.standalone),
+            suppress_final_newline: higher
+                .suppress_final_newline
+                .or(self.suppress_final_newline),
+        }
     }
 
     fn version(&self) -> &str {
@@ -154,8 +159,7 @@ impl Stylesheet {
         let mut has_literal_elements = false;
         let mut has_html_element = false;
         let mut has_result_namespace = false;
-        let mut output = None;
-        let mut output_nodes = Vec::new();
+        let mut output_declarations = Vec::new();
         let mut loop_template = None;
         let mut loop_selects_children = false;
         let mut templates = HashSet::new();
@@ -207,15 +211,11 @@ impl Stylesheet {
                             if has_instruction_content(&sheet, node) {
                                 return None;
                             }
-                            let settings = Output::parse(attributes)?;
-                            if output
-                                .as_ref()
-                                .is_some_and(|previous| *previous != settings)
-                            {
-                                return None;
-                            }
-                            output = Some(settings);
-                            output_nodes.push(node);
+                            output_declarations.push((
+                                modules.precedence(node),
+                                node,
+                                Output::parse(attributes)?,
+                            ));
                         }
                         (Some(XSL), Some("param")) if sheet.parent(node) == Some(root) => {
                             let name =
@@ -362,7 +362,17 @@ impl Stylesheet {
                 _ => return None,
             }
         }
-        if templates.is_empty()
+        let has_templates = !templates.is_empty();
+        drop(templates);
+        // Within a precedence level libxslt applies later declarations
+        // last. Across levels, unset properties inherit independently.
+        output_declarations.sort_by_key(|(level, _, _)| *level);
+        let mut output = Output::default();
+        for (_, node, settings) in output_declarations {
+            output = output.merge(settings);
+            sheet.remove_node(node);
+        }
+        if !has_templates
             // With dispatch, a loop may only walk a fixed number of child
             // steps in a separate template. Each endpoint then has one
             // possible starting node, and the loop cannot repeat dispatch.
@@ -371,11 +381,15 @@ impl Stylesheet {
                     && (!loop_selects_children || dispatching_templates.contains(&template))
             })
             || has_literal_elements && has_result_namespace
-            || has_html_element && output.as_ref().is_none_or(|settings| settings.method.is_none())
+            || has_html_element && output.method.is_none()
+            || output.method == Some(OutputMethod::Text)
+                && (output.encoding.is_some()
+                    || output.version.is_some()
+                    || output.standalone.is_some()
+                    || output.omit_declaration == Some(true))
         {
             return None;
         }
-        drop(templates);
         for (node, priority) in template_priorities {
             sheet.set_attribute(node, "priority", &priority.to_string());
         }
@@ -401,9 +415,6 @@ impl Stylesheet {
         for node in parameter_nodes {
             sheet.remove_node(node);
         }
-        for node in output_nodes {
-            sheet.remove_node(node);
-        }
         for (node, name) in &references {
             let (_, default) = declarations.get(name)?;
             set_literal(&mut sheet, *node, default);
@@ -427,7 +438,7 @@ impl Stylesheet {
                     names: declarations.into_keys().collect(),
                 })
             }),
-            output: output.unwrap_or_default(),
+            output,
         })
     }
 
@@ -551,7 +562,7 @@ impl Stylesheet {
             return Some(body.into_bytes());
         }
         let mut xml = String::new();
-        if !self.output.omit_declaration {
+        if self.output.omit_declaration != Some(true) {
             use std::fmt::Write;
             let _ = write!(xml, "<?xml version=\"{}\"", self.output.version());
             if let Some((label, _)) = &self.output.encoding {
@@ -564,7 +575,7 @@ impl Stylesheet {
             xml.push_str("?>\n");
         }
         xml.push_str(&body);
-        if !self.output.suppress_final_newline {
+        if self.output.suppress_final_newline != Some(true) {
             xml.push('\n');
         }
         Some(
