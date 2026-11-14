@@ -415,6 +415,7 @@ enum DtdDeclaration<'a> {
         name: &'a str,
         model: DtdElementModel<'a>,
     },
+    Notation(NotationDecl),
     Comment(&'a str),
     ProcessingInstruction {
         target: &'a str,
@@ -422,7 +423,9 @@ enum DtdDeclaration<'a> {
     },
 }
 
-use xmloxide::validation::dtd::{ContentModel, ContentSpec, ContentSpecKind, Occurrence};
+use xmloxide::validation::dtd::{
+    ContentModel, ContentSpec, ContentSpecKind, NotationDecl, Occurrence,
+};
 
 enum DtdElementModel<'a> {
     Empty,
@@ -437,6 +440,7 @@ fn supported_dtd_declarations(source: &str) -> Option<(usize, Vec<DtdDeclaration
     let mut rest = source.trim_start_matches(whitespace);
     let mut names = std::collections::HashSet::new();
     let mut declarations = Vec::new();
+    let mut notations = std::collections::HashSet::new();
     while !rest.starts_with(']') {
         let (declaration, tail) = if let Some(comment) = rest.strip_prefix("<!--") {
             let (content, tail) = comment.split_once("-->")?;
@@ -459,6 +463,12 @@ fn supported_dtd_declarations(source: &str) -> Option<(usize, Vec<DtdDeclaration
             }
             let data = (!data.is_empty()).then(|| data.trim_start_matches(whitespace));
             (DtdDeclaration::ProcessingInstruction { target, data }, tail)
+        } else if rest.starts_with("<!NOTATION") {
+            let (notation, tail) = parse_dtd_notation(rest)?;
+            if !notations.insert(notation.name.clone()) {
+                return None;
+            }
+            (DtdDeclaration::Notation(notation), tail)
         } else {
             let (decl, tail) = rest.strip_prefix("<!ELEMENT")?.split_once('>')?;
             if !decl.starts_with(whitespace) || !xml::xml_chars(decl.as_bytes()) {
@@ -513,6 +523,41 @@ fn supported_dtd_declarations(source: &str) -> Option<(usize, Vec<DtdDeclaration
     Some((source.len() - rest.len(), declarations))
 }
 
+fn parse_dtd_notation(source: &str) -> Option<(NotationDecl, &str)> {
+    // Skip quoted identifiers so a literal '>' does not end a declaration.
+    let mut quote = None;
+    let end = source.bytes().position(|byte| {
+        match quote {
+            Some(current) if byte == current => quote = None,
+            None if matches!(byte, b'\'' | b'"') => quote = Some(byte),
+            None if byte == b'>' => return true,
+            _ => {}
+        }
+        false
+    })? + 1;
+    let declaration = &source[..end];
+    if !xml::xml_chars(declaration.as_bytes()) {
+        return None;
+    }
+    let normalized = declaration.replace("\r\n", "\n").replace('\r', "\n");
+    let parsed = xmloxide::validation::dtd::parse_dtd(&normalized).ok()?;
+    let mut declarations = parsed.declarations.into_iter();
+    let xmloxide::validation::dtd::DtdDeclaration::Notation(notation) = declarations.next()? else {
+        return None;
+    };
+    // xmloxide accepts adjacent PUBLIC and SYSTEM literals. PHP requires
+    // whitespace between them.
+    if notation.public_id.is_some() && notation.system_id.is_some() {
+        let begin = declaration.find(['\'', '"'])?;
+        let literal = &declaration[begin + 1..];
+        let close = literal.find(char::from(declaration.as_bytes()[begin]))?;
+        if !literal[close + 1..].starts_with([' ', '\t', '\r', '\n']) {
+            return None;
+        }
+    }
+    Some((notation, &source[end..]))
+}
+
 fn materialize_dtd_declarations(
     doc: ffi::xmlDocPtr,
     declarations: &[DtdDeclaration<'_>],
@@ -564,6 +609,23 @@ fn materialize_dtd_declarations(
                     }
                 };
                 if result == 0 {
+                    return None;
+                }
+            }
+            DtdDeclaration::Notation(notation) => {
+                let name = cstr(notation.name.as_bytes());
+                let public = notation.public_id.as_ref().map(|id| cstr(id.as_bytes()));
+                let system = notation.system_id.as_ref().map(|id| cstr(id.as_bytes()));
+                let node = unsafe {
+                    ffi::xmlAddNotationDecl(
+                        std::ptr::null_mut(),
+                        dtd,
+                        name.as_ptr(),
+                        public.as_ref().map_or(std::ptr::null(), |id| id.as_ptr()),
+                        system.as_ref().map_or(std::ptr::null(), |id| id.as_ptr()),
+                    )
+                };
+                if node.is_null() {
                     return None;
                 }
             }

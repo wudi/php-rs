@@ -134,6 +134,51 @@ fn literal(out: &mut Vec<u8>, bytes: &[u8]) -> Option<()> {
     Some(())
 }
 
+fn notation_table(out: &mut Vec<u8>, table: *mut std::ffi::c_void) -> Option<()> {
+    if table.is_null() {
+        return Some(());
+    }
+    // Use the DTD map's existing hash order, as PHP's serializer does.
+    unsafe extern "C" fn collect(
+        payload: *mut std::ffi::c_void,
+        data: *mut std::ffi::c_void,
+        _name: *const u8,
+    ) {
+        unsafe { &mut *data.cast::<Vec<*mut std::ffi::c_void>>() }.push(payload);
+    }
+
+    let count = unsafe { ffi::xmlHashSize(table.cast()) }.max(0) as usize;
+    let mut entries = Vec::<*mut std::ffi::c_void>::with_capacity(count);
+    unsafe {
+        ffi::xmlHashScan(
+            table.cast(),
+            collect,
+            std::ptr::from_mut(&mut entries).cast(),
+        )
+    };
+    for entry in entries {
+        out.extend_from_slice(b"<!NOTATION ");
+        out.extend_from_slice(&xmlbytes(unsafe {
+            ffi::php_dom_shim_notation_name(entry)
+        })?);
+        let public = unsafe { xmlbytes(ffi::php_dom_shim_notation_public_id(entry)) };
+        let system = unsafe { xmlbytes(ffi::php_dom_shim_notation_system_id(entry)) };
+        if let Some(public) = public {
+            out.extend_from_slice(b" PUBLIC ");
+            literal(out, &public)?;
+            if let Some(system) = system {
+                out.push(b' ');
+                literal(out, &system)?;
+            }
+        } else {
+            out.extend_from_slice(b" SYSTEM ");
+            literal(out, &system?)?;
+        }
+        out.extend_from_slice(b" >\n");
+    }
+    Some(())
+}
+
 const XMLNS: &[u8] = b"http://www.w3.org/2000/xmlns/";
 const XML: &[u8] = b"http://www.w3.org/XML/1998/namespace";
 
@@ -689,9 +734,6 @@ fn serialize(
             XML_DTD_NODE => {
                 let dtd = node.cast::<ffi::xmlDtd>();
                 let mut declaration = node_children(node);
-                if !unsafe { ffi::php_dom_shim_dtd_notations(dtd) }.is_null() {
-                    return None;
-                }
                 let public = unsafe { xmlbytes(ffi::php_dom_shim_dtd_external_id(dtd)) };
                 let system = unsafe { xmlbytes(ffi::php_dom_shim_dtd_system_id(dtd)) };
                 out.extend_from_slice(b"<!DOCTYPE ");
@@ -709,6 +751,7 @@ fn serialize(
                 // and PIs. The legacy internalSubset getter still sees them.
                 if unsafe { ffi::php_dom_shim_dtd_has_declaration_tables(dtd) } != 0 {
                     out.extend_from_slice(b" [\n");
+                    notation_table(&mut out, unsafe { ffi::php_dom_shim_dtd_notations(dtd) })?;
                     while !declaration.is_null() {
                         match node_type(declaration) {
                             XML_COMMENT_NODE => {

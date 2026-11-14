@@ -350,6 +350,18 @@ unsafe extern "C" {
     pub fn xmlGetIntSubset(doc: *const xmlDoc) -> xmlDtdPtr;
     pub fn xmlValidateDocument(ctxt: *mut c_void, doc: xmlDocPtr) -> c_int;
     pub fn xmlValidateDtd(vctxt: *mut c_void, doc: xmlDocPtr, dtd: xmlDtdPtr) -> c_int;
+    pub fn xmlAddNotationDecl(
+        context: *mut c_void,
+        dtd: xmlDtdPtr,
+        name: *const xmlChar,
+        public_id: *const xmlChar,
+        system_id: *const xmlChar,
+    ) -> *mut c_void;
+    pub fn xmlHashScan(
+        table: xmlHashTablePtr,
+        callback: unsafe extern "C" fn(*mut c_void, *mut c_void, *const xmlChar),
+        data: *mut c_void,
+    );
     pub fn xmlHashSize(ht: xmlHashTablePtr) -> c_int;
     pub fn xmlHashLookup(ht: xmlHashTablePtr, name: *const xmlChar) -> *mut c_void;
     pub fn xmlHasFeature(feature: c_int) -> c_int;

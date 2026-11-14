@@ -1058,8 +1058,8 @@ fn v_document_implementation(vm: &mut Vm, o: &ZObj) -> Zval {
 /// identifier reads as the empty string, not null.
 fn public_id_zval(n: *mut ffi::xmlNode) -> Zval {
     let t = node_type(n);
-    // entity/notation declarations answer null when they have no identifier
-    if t == XML_ENTITY_DECL || t == XML_NOTATION_NODE {
+    // Entity declarations distinguish a missing identifier from an empty one.
+    if t == XML_ENTITY_DECL {
         return opt_bstr(public_id(n));
     }
     Zval::Str(ZStr::from_slice(&public_id(n).unwrap_or_default()))
@@ -1067,7 +1067,7 @@ fn public_id_zval(n: *mut ffi::xmlNode) -> Zval {
 
 fn system_id_zval(n: *mut ffi::xmlNode) -> Zval {
     let t = node_type(n);
-    if t == XML_ENTITY_DECL || t == XML_NOTATION_NODE {
+    if t == XML_ENTITY_DECL {
         return opt_bstr(system_id(n));
     }
     Zval::Str(ZStr::from_slice(&system_id(n).unwrap_or_default()))

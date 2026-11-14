@@ -829,8 +829,12 @@ and processing instructions are visible through legacy `internalSubset`,
 while document serialization omits them. The content tree bridge bounds
 depth at 128. A 318-model comparison with the C parser and modern XML
 serializer entry points disabled matched the pinned PHP reference.
-Attribute, entity and notation declarations and external DTD loading
-still use libxml2, as do conflicting
+SYSTEM and PUBLIC notation declarations also parse through xmloxide.
+The shared notation map preserves identifiers, and modern DOM serializes
+notations in libxml hash-table order before the other declarations.
+Multiple entries can appear in a different order across requests because
+libxml seeds its hash tables per instance. Attribute and entity
+declarations and external DTD loading still use libxml2, as do conflicting
 encoding declarations and unsupported encodings.
 The modern DOM Rust serializer writes generic UTF-16 with PHP's BOM
 placement for documents and subtrees. Byte comparisons cover explicit
