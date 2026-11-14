@@ -36,8 +36,24 @@ pub type xmlNsPtr = *mut xmlNs;
 
 #[repr(C)]
 pub struct xmlElementContent {
-    _p: [u8; 0],
+    pub kind: c_int,
+    pub occurrence: c_int,
+    pub name: *const xmlChar,
+    pub left: *mut xmlElementContent,
+    pub right: *mut xmlElementContent,
+    _parent: *const xmlElementContent,
+    pub prefix: *const xmlChar,
 }
+
+pub const XML_CONTENT_PCDATA: c_int = 1;
+pub const XML_CONTENT_ELEMENT: c_int = 2;
+pub const XML_CONTENT_SEQUENCE: c_int = 3;
+pub const XML_CONTENT_CHOICE: c_int = 4;
+
+pub const XML_CONTENT_ONCE: c_int = 1;
+pub const XML_CONTENT_OPTIONAL: c_int = 2;
+pub const XML_CONTENT_MULTIPLE: c_int = 3;
+pub const XML_CONTENT_PLUS: c_int = 4;
 
 #[repr(C)]
 pub struct xmlDtd {
@@ -705,23 +721,22 @@ unsafe extern "C" {
         name: *const xmlChar,
         empty: c_int,
     ) -> c_int;
-    pub fn php_dom_shim_dtd_add_mixed_element(
+    pub fn php_dom_shim_dtd_new_particle(
+        dtd: xmlDtdPtr,
+        kind: c_int,
+        name: *const xmlChar,
+        left: *mut xmlElementContent,
+        right: *mut xmlElementContent,
+        occurrence: c_int,
+    ) -> *mut xmlElementContent;
+    pub fn php_dom_shim_dtd_free_particle(dtd: xmlDtdPtr, node: *mut xmlElementContent);
+    pub fn php_dom_shim_dtd_add_element_content(
         dtd: xmlDtdPtr,
         name: *const xmlChar,
-        names: *const *const xmlChar,
-        count: usize,
-        repeated: c_int,
+        mixed: c_int,
+        content: *mut xmlElementContent,
     ) -> c_int;
-    pub fn php_dom_shim_dtd_mixed_element_content(
-        node: *const xmlNode,
-        repeated: *mut c_int,
-    ) -> *const xmlElementContent;
-    pub fn php_dom_shim_dtd_mixed_particle(
-        cursor: *mut *const xmlElementContent,
-        name: *mut *const xmlChar,
-        prefix: *mut *const xmlChar,
-        first: c_int,
-    ) -> c_int;
+    pub fn php_dom_shim_dtd_element_content(node: *const xmlNode) -> *const xmlElementContent;
     pub fn php_dom_shim_dtd_simple_element_model(node: *const xmlNode) -> *const xmlChar;
     pub fn php_dom_shim_dtd_element_prefix(node: *const xmlNode) -> *const xmlChar;
     pub fn php_dom_shim_dtd_has_declaration_tables(dtd: *const xmlDtd) -> c_int;

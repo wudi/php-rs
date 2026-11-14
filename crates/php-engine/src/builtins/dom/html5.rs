@@ -422,10 +422,13 @@ enum DtdDeclaration<'a> {
     },
 }
 
+use xmloxide::validation::dtd::{ContentModel, ContentSpec, ContentSpecKind, Occurrence};
+
 enum DtdElementModel<'a> {
     Empty,
     Any,
     Mixed { names: Vec<&'a str>, repeated: bool },
+    Children(ContentSpec),
 }
 
 fn supported_dtd_declarations(source: &str) -> Option<(usize, Vec<DtdDeclaration<'_>>)> {
@@ -470,7 +473,11 @@ fn supported_dtd_declarations(source: &str) -> Option<(usize, Vec<DtdDeclaration
             let model = match model.trim_matches(whitespace) {
                 "EMPTY" => DtdElementModel::Empty,
                 "ANY" => DtdElementModel::Any,
-                model => {
+                model
+                    if model.strip_prefix('(').is_some_and(|inner| {
+                        inner.trim_start_matches(whitespace).starts_with("#PCDATA")
+                    }) =>
+                {
                     let repeated = model.ends_with('*');
                     let group = model.strip_suffix('*').unwrap_or(model);
                     let group = group.strip_prefix('(')?.strip_suffix(')')?;
@@ -487,6 +494,15 @@ fn supported_dtd_declarations(source: &str) -> Option<(usize, Vec<DtdDeclaration
                         return None;
                     }
                     DtdElementModel::Mixed { names, repeated }
+                }
+                _ => {
+                    let source = format!("<!ELEMENT {decl}>");
+                    let mut dtd = xmloxide::validation::dtd::parse_dtd(&source).ok()?;
+                    let ContentModel::Children(spec) = dtd.elements.remove(name)?.content_model
+                    else {
+                        return None;
+                    };
+                    DtdElementModel::Children(spec)
                 }
             };
             (DtdDeclaration::Element { name, model }, tail)
@@ -522,18 +538,29 @@ fn materialize_dtd_declarations(
                         )
                     },
                     DtdElementModel::Mixed { names, repeated } => {
-                        let names: Vec<_> =
-                            names.iter().map(|name| cstr(name.as_bytes())).collect();
-                        let pointers: Vec<_> = names.iter().map(|name| name.as_ptr()).collect();
-                        unsafe {
-                            ffi::php_dom_shim_dtd_add_mixed_element(
-                                dtd,
-                                name.as_ptr(),
-                                pointers.as_ptr(),
-                                pointers.len(),
-                                i32::from(*repeated),
-                            )
+                        let mut content = ContentSpec {
+                            kind: ContentSpecKind::Name("#PCDATA".into()),
+                            occurrence: Occurrence::Once,
+                        };
+                        if !names.is_empty() {
+                            let alternatives = std::iter::once(content)
+                                .chain(names.iter().map(|name| ContentSpec {
+                                    kind: ContentSpecKind::Name((*name).into()),
+                                    occurrence: Occurrence::Once,
+                                }))
+                                .collect();
+                            content = ContentSpec {
+                                kind: ContentSpecKind::Choice(alternatives),
+                                occurrence: Occurrence::Once,
+                            };
                         }
+                        if *repeated {
+                            content.occurrence = Occurrence::ZeroOrMore;
+                        }
+                        add_dtd_content(dtd, &name, &content, true)?
+                    }
+                    DtdElementModel::Children(content) => {
+                        add_dtd_content(dtd, &name, content, false)?
                     }
                 };
                 if result == 0 {
@@ -558,6 +585,183 @@ fn materialize_dtd_declarations(
         }
     }
     Some(())
+}
+
+fn add_dtd_content(
+    dtd: ffi::xmlDtdPtr,
+    name: &super::CStr8,
+    spec: &ContentSpec,
+    mixed: bool,
+) -> Option<i32> {
+    let particle = DtdParticle::from_spec(dtd, spec, 0)?;
+    let result = unsafe {
+        ffi::php_dom_shim_dtd_add_element_content(
+            dtd,
+            name.as_ptr(),
+            i32::from(mixed),
+            particle.node,
+        )
+    };
+    if result != 0 {
+        std::mem::forget(particle);
+    }
+    Some(result)
+}
+
+/// Owns an unattached libxml content tree until the DTD takes ownership.
+struct DtdParticle {
+    dtd: ffi::xmlDtdPtr,
+    node: *mut ffi::xmlElementContent,
+}
+
+impl Drop for DtdParticle {
+    fn drop(&mut self) {
+        unsafe { ffi::php_dom_shim_dtd_free_particle(self.dtd, self.node) };
+    }
+}
+
+impl DtdParticle {
+    fn from_spec(dtd: ffi::xmlDtdPtr, spec: &ContentSpec, depth: usize) -> Option<Self> {
+        use ffi::*;
+        if depth > 128 {
+            return None;
+        }
+        let particle = match &spec.kind {
+            ContentSpecKind::Name(name) if name == "#PCDATA" => Self::new(
+                dtd,
+                XML_CONTENT_PCDATA,
+                std::ptr::null(),
+                None,
+                None,
+                XML_CONTENT_ONCE,
+            )?,
+            ContentSpecKind::Name(name) => {
+                if !crate::builtins::xml_names::qname(name.as_bytes()) {
+                    return None;
+                }
+                Self::new(
+                    dtd,
+                    XML_CONTENT_ELEMENT,
+                    cstr(name.as_bytes()).as_ptr(),
+                    None,
+                    None,
+                    XML_CONTENT_ONCE,
+                )?
+            }
+            ContentSpecKind::Seq(items) | ContentSpecKind::Choice(items) => {
+                let kind = if matches!(spec.kind, ContentSpecKind::Choice(_)) {
+                    XML_CONTENT_CHOICE
+                } else {
+                    XML_CONTENT_SEQUENCE
+                };
+                if depth + items.len() > 128 {
+                    return None;
+                }
+                let mut reversed = items.iter().enumerate().rev();
+                let (last_index, last) = reversed.next()?;
+                let last_depth = depth + last_index.max(1);
+                let mut right = Self::from_spec(dtd, last, last_depth)?;
+                for (index, item) in reversed {
+                    let left = Self::from_spec(dtd, item, depth + index + 1)?;
+                    right = Self::new(
+                        dtd,
+                        kind,
+                        std::ptr::null(),
+                        Some(left),
+                        Some(right),
+                        XML_CONTENT_ONCE,
+                    )?;
+                }
+                right
+            }
+        };
+        let last_connector = match &spec.kind {
+            ContentSpecKind::Seq(items) | ContentSpecKind::Choice(items) => {
+                items.len().saturating_sub(2)
+            }
+            ContentSpecKind::Name(_) => 0,
+        };
+        particle.apply_occurrence(spec.occurrence, last_connector);
+        Some(particle)
+    }
+
+    fn apply_occurrence(&self, occurrence: Occurrence, last_connector: usize) {
+        use ffi::*;
+        // The tree is still privately owned. PHP's parser begins choice
+        // normalization at the root for '*' and at the last connector
+        // of the current group for '+'.
+        let root = unsafe { &mut *self.node };
+        root.occurrence = match occurrence {
+            Occurrence::Once => return,
+            Occurrence::Optional => match root.occurrence {
+                XML_CONTENT_MULTIPLE | XML_CONTENT_PLUS => XML_CONTENT_MULTIPLE,
+                _ => XML_CONTENT_OPTIONAL,
+            },
+            Occurrence::ZeroOrMore => XML_CONTENT_MULTIPLE,
+            Occurrence::OneOrMore => match root.occurrence {
+                XML_CONTENT_MULTIPLE | XML_CONTENT_OPTIONAL => XML_CONTENT_MULTIPLE,
+                _ => XML_CONTENT_PLUS,
+            },
+        };
+        if matches!(occurrence, Occurrence::ZeroOrMore | Occurrence::OneOrMore) {
+            let mut cursor = self.node;
+            if occurrence == Occurrence::OneOrMore {
+                for _ in 0..last_connector {
+                    cursor = unsafe { (*cursor).right };
+                }
+            }
+            let mut optional_branch = false;
+            while let Some(choice) =
+                unsafe { cursor.as_ref() }.filter(|node| node.kind == XML_CONTENT_CHOICE)
+            {
+                for child in [choice.left, choice.right] {
+                    let child = unsafe { &mut *child };
+                    if matches!(
+                        child.occurrence,
+                        XML_CONTENT_OPTIONAL | XML_CONTENT_MULTIPLE
+                    ) {
+                        child.occurrence = XML_CONTENT_ONCE;
+                        optional_branch = true;
+                    }
+                }
+                cursor = choice.right;
+            }
+            if optional_branch {
+                unsafe { (*self.node).occurrence = XML_CONTENT_MULTIPLE };
+            }
+        }
+    }
+
+    fn new(
+        dtd: ffi::xmlDtdPtr,
+        kind: i32,
+        name: *const u8,
+        left: Option<Self>,
+        right: Option<Self>,
+        occurrence: i32,
+    ) -> Option<Self> {
+        let pointer = |child: &Option<Self>| {
+            child
+                .as_ref()
+                .map_or(std::ptr::null_mut(), |child| child.node)
+        };
+        let node = unsafe {
+            ffi::php_dom_shim_dtd_new_particle(
+                dtd,
+                kind,
+                name,
+                pointer(&left),
+                pointer(&right),
+                occurrence,
+            )
+        };
+        if node.is_null() {
+            return None;
+        }
+        std::mem::forget(left);
+        std::mem::forget(right);
+        Some(Self { dtd, node })
+    }
 }
 
 fn decode_xml_source<'a>(

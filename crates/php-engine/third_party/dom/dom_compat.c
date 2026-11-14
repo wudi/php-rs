@@ -1365,94 +1365,52 @@ int php_dom_shim_dtd_add_simple_element(xmlDtdPtr dtd, const xmlChar *name, int 
 		empty ? XML_ELEMENT_TYPE_EMPTY : XML_ELEMENT_TYPE_ANY, NULL) != NULL;
 }
 
-int php_dom_shim_dtd_add_mixed_element(xmlDtdPtr dtd, const xmlChar *name,
-		const xmlChar *const *names, size_t count, int repeated)
+xmlElementContentPtr php_dom_shim_dtd_new_particle(xmlDtdPtr dtd, int kind,
+		const xmlChar *name, xmlElementContentPtr left, xmlElementContentPtr right, int occurrence)
 {
-	xmlDocPtr doc = dtd->doc;
-	xmlElementContentPtr content = NULL;
-	for (size_t i = count + 1; i > 0; i--) {
-		xmlElementContentPtr part = xmlNewDocElementContent(doc,
-			i == 1 ? NULL : names[i - 2],
-			i == 1 ? XML_ELEMENT_CONTENT_PCDATA : XML_ELEMENT_CONTENT_ELEMENT);
-		if (part == NULL) {
-			xmlFreeDocElementContent(doc, content);
-			return 0;
-		}
-		if (content == NULL) {
-			content = part;
-		} else {
-			xmlElementContentPtr choice = xmlNewDocElementContent(doc, NULL, XML_ELEMENT_CONTENT_OR);
-			if (choice == NULL) {
-				xmlFreeDocElementContent(doc, part);
-				xmlFreeDocElementContent(doc, content);
-				return 0;
-			}
-			choice->c1 = part;
-			choice->c2 = content;
-			part->parent = content->parent = choice;
-			content = choice;
-		}
+	xmlElementContentPtr node = xmlNewDocElementContent(dtd->doc, name, kind);
+	if (node == NULL) {
+		return NULL;
 	}
-	if (repeated) {
-		content->ocur = XML_ELEMENT_CONTENT_MULT;
+	node->ocur = occurrence;
+	node->c1 = left;
+	node->c2 = right;
+	if (left != NULL) {
+		left->parent = node;
 	}
-	/* libxml 2.9's content copier loses parent links along a choice's
-	 * right branch. Register with a leaf, then install the complete tree. */
+	if (right != NULL) {
+		right->parent = node;
+	}
+	return node;
+}
+
+void php_dom_shim_dtd_free_particle(xmlDtdPtr dtd, xmlElementContentPtr node)
+{
+	xmlFreeDocElementContent(dtd->doc, node);
+}
+
+int php_dom_shim_dtd_add_element_content(xmlDtdPtr dtd, const xmlChar *name,
+		int mixed, xmlElementContentPtr content)
+{
+	/* libxml 2.9's content copier loses parent links along the right
+	 * branch. Register with a leaf, then install the complete tree. */
 	xmlElementContent placeholder = {
 		.type = XML_ELEMENT_CONTENT_PCDATA,
 		.ocur = XML_ELEMENT_CONTENT_ONCE,
 	};
-	xmlElementPtr element = xmlAddElementDecl(NULL, dtd, name, XML_ELEMENT_TYPE_MIXED, &placeholder);
+	xmlElementPtr element = xmlAddElementDecl(NULL, dtd, name,
+		mixed ? XML_ELEMENT_TYPE_MIXED : XML_ELEMENT_TYPE_ELEMENT, &placeholder);
 	if (element == NULL) {
-		xmlFreeDocElementContent(doc, content);
 		return 0;
 	}
-	xmlFreeDocElementContent(doc, element->content);
+	xmlFreeDocElementContent(dtd->doc, element->content);
 	element->content = content;
 	return 1;
 }
 
-/* Walk a mixed model's right-hand choices. Reject shapes that require
- * different grouping or occurrence rules in the serializer. */
-const xmlElementContent *php_dom_shim_dtd_mixed_element_content(const xmlElement *element, int *repeated)
+const xmlElementContent *php_dom_shim_dtd_element_content(const xmlElement *element)
 {
-	const xmlElementContent *content = element->content;
-	if (element->etype != XML_ELEMENT_TYPE_MIXED || content == NULL ||
-		(content->ocur != XML_ELEMENT_CONTENT_ONCE && content->ocur != XML_ELEMENT_CONTENT_MULT)) {
-		return NULL;
-	}
-	*repeated = content->ocur == XML_ELEMENT_CONTENT_MULT;
-	return content;
-}
-
-int php_dom_shim_dtd_mixed_particle(const xmlElementContent **cursor,
-		const xmlChar **name, const xmlChar **prefix, int first)
-{
-	const xmlElementContent *part = *cursor;
-	if (part->type == XML_ELEMENT_CONTENT_OR) {
-		if (!first && part->ocur != XML_ELEMENT_CONTENT_ONCE) {
-			return 0;
-		}
-		*cursor = part->c2;
-		part = part->c1;
-		if (part == NULL || *cursor == NULL || part->ocur != XML_ELEMENT_CONTENT_ONCE) {
-			return 0;
-		}
-	} else {
-		*cursor = NULL;
-		if (!first && part->ocur != XML_ELEMENT_CONTENT_ONCE) {
-			return 0;
-		}
-	}
-	if (first) {
-		return part->type == XML_ELEMENT_CONTENT_PCDATA;
-	}
-	if (part->type != XML_ELEMENT_CONTENT_ELEMENT || part->name == NULL) {
-		return 0;
-	}
-	*name = part->name;
-	*prefix = part->prefix;
-	return 1;
+	return element->content;
 }
 
 const char *php_dom_shim_dtd_simple_element_model(const xmlElement *element)

@@ -11,6 +11,7 @@ foreach ([
     "<!DOCTYPE root [<!-- a ] --><?p?><?q   abc ?>\n<!ELEMENT root ANY>\n<!--z\r\n-->]>",
     "<!DOCTYPE root [<?empty   ?><?data \r\n x ?>]>",
     "<!DOCTYPE root [<!ELEMENT root ( #PCDATA | a | p:b | c )*>\n<!ELEMENT a (#PCDATA)>\n<!ELEMENT c (#PCDATA)*>]>",
+    '<!DOCTYPE root [<!ELEMENT root (p:a?,(b|c)+,d*)><!ELEMENT b (x|y?)+><!ELEMENT c (x?)+>]>',
 ] as $declaration) {
     $xml = "<!--before-->\n$declaration\n<!--after--><root/>";
     $legacy = new DOMDocument;

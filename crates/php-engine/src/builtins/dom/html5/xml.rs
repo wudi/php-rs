@@ -56,35 +56,66 @@ fn element_model(out: &mut Vec<u8>, declaration: ffi::xmlNodePtr) -> Option<()> 
         return Some(());
     }
 
-    let mut repeated = 0;
-    let mut cursor =
-        unsafe { ffi::php_dom_shim_dtd_mixed_element_content(declaration, &mut repeated) };
-    if cursor.is_null() {
-        return None;
-    }
-    let mut name = std::ptr::null();
-    let mut prefix = std::ptr::null();
-    if unsafe { ffi::php_dom_shim_dtd_mixed_particle(&mut cursor, &mut name, &mut prefix, 1) } == 0
-    {
-        return None;
-    }
-    out.extend_from_slice(b"(#PCDATA");
-    while !cursor.is_null() {
-        if unsafe { ffi::php_dom_shim_dtd_mixed_particle(&mut cursor, &mut name, &mut prefix, 0) }
-            == 0
-        {
-            return None;
-        }
-        out.extend_from_slice(b" | ");
-        if let Some(prefix) = xmlbytes(prefix) {
-            out.extend_from_slice(&prefix);
-            out.push(b':');
-        }
-        out.extend_from_slice(&xmlbytes(name)?);
-    }
+    let content = unsafe { ffi::php_dom_shim_dtd_element_content(declaration).as_ref() }?;
+    out.push(b'(');
+    element_particle(out, content, None, 0)?;
     out.push(b')');
-    if repeated != 0 {
-        out.push(b'*');
+    particle_occurrence(out, content.occurrence)
+}
+
+fn particle_occurrence(out: &mut Vec<u8>, occurrence: i32) -> Option<()> {
+    match occurrence {
+        ffi::XML_CONTENT_ONCE => {}
+        ffi::XML_CONTENT_OPTIONAL => out.push(b'?'),
+        ffi::XML_CONTENT_MULTIPLE => out.push(b'*'),
+        ffi::XML_CONTENT_PLUS => out.push(b'+'),
+        _ => return None,
+    }
+    Some(())
+}
+
+fn element_particle(
+    out: &mut Vec<u8>,
+    particle: &ffi::xmlElementContent,
+    parent: Option<i32>,
+    depth: usize,
+) -> Option<()> {
+    if depth > 128 {
+        return None;
+    }
+    match particle.kind {
+        ffi::XML_CONTENT_PCDATA => out.extend_from_slice(b"#PCDATA"),
+        ffi::XML_CONTENT_ELEMENT => {
+            if let Some(prefix) = xmlbytes(particle.prefix) {
+                out.extend_from_slice(&prefix);
+                out.push(b':');
+            }
+            out.extend_from_slice(&xmlbytes(particle.name)?);
+        }
+        ffi::XML_CONTENT_SEQUENCE | ffi::XML_CONTENT_CHOICE => {
+            let grouped = parent.is_some_and(|kind| {
+                kind != particle.kind || particle.occurrence != ffi::XML_CONTENT_ONCE
+            });
+            if grouped {
+                out.push(b'(');
+            }
+            let left = unsafe { particle.left.as_ref() }?;
+            let right = unsafe { particle.right.as_ref() }?;
+            element_particle(out, left, Some(particle.kind), depth + 1)?;
+            out.extend_from_slice(if particle.kind == ffi::XML_CONTENT_SEQUENCE {
+                b" , "
+            } else {
+                b" | "
+            });
+            element_particle(out, right, Some(particle.kind), depth + 1)?;
+            if grouped {
+                out.push(b')');
+            }
+        }
+        _ => return None,
+    }
+    if parent.is_some() {
+        particle_occurrence(out, particle.occurrence)?;
     }
     Some(())
 }
