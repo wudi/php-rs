@@ -133,7 +133,8 @@ impl Stylesheet {
         let base = dom::xmlbytes(unsafe { ffi::php_dom_shim_doc_url(doc) }).unwrap_or_default();
         let mut remaining = MAX_STYLESHEET_BYTES - bytes.len();
         let mut element_lines = literal_element_lines(doc, &sheet);
-        expand_includes(
+        let mut modules = StylesheetModules::default();
+        expand_modules(
             vm,
             &mut sheet,
             root,
@@ -141,6 +142,8 @@ impl Stylesheet {
             &mut remaining,
             0,
             &mut element_lines,
+            &mut modules,
+            true,
         )?;
         let mut value_of = Vec::new();
         let mut declarations = HashMap::new();
@@ -156,6 +159,9 @@ impl Stylesheet {
         let mut loop_template = None;
         let mut loop_selects_children = false;
         let mut templates = HashSet::new();
+        let mut template_priorities = Vec::new();
+        let mut parameter_nodes = Vec::new();
+        let mut parameter_levels = HashSet::new();
         let mut dispatching_templates = HashSet::new();
         let mut current_template = None;
         for node in std::iter::once(root).chain(sheet.descendants(root)) {
@@ -181,14 +187,19 @@ impl Stylesheet {
                         (Some(XSL), _) if node == root => {}
                         (Some(XSL), Some("template")) if sheet.parent(node) == Some(root) => {
                             let pattern = sheet.attribute(node, "match")?;
+                            let level = modules.precedence(node);
                             if ordinary != 1
                                 || !(pattern == "/"
                                     || crate::builtins::xml_names::ncname(
                                         pattern.strip_prefix('/').unwrap_or(pattern).as_bytes(),
                                     ))
-                                || !templates.insert(pattern)
+                                || !templates.insert((level, pattern))
                             {
                                 return None;
+                            }
+                            if modules.import_count != 0 {
+                                let priority = 2 * level + usize::from(pattern.starts_with('/'));
+                                template_priorities.push((node, priority));
                             }
                             current_template = Some(node);
                         }
@@ -217,12 +228,17 @@ impl Stylesheet {
                                 None if ordinary == 1 => "",
                                 None => return None,
                             };
-                            if declarations
-                                .insert(name, (node, default.to_owned()))
-                                .is_some()
-                            {
+                            let level = modules.precedence(node);
+                            if !parameter_levels.insert((level, name.clone())) {
                                 return None;
                             }
+                            let entry = declarations
+                                .entry(name)
+                                .or_insert((level, default.to_owned()));
+                            if level > entry.0 {
+                                *entry = (level, default.to_owned());
+                            }
+                            parameter_nodes.push(node);
                         }
                         (Some(XSL), Some("text")) if sheet.parent(node) != Some(root) => {
                             if ordinary != 0 {
@@ -360,6 +376,9 @@ impl Stylesheet {
             return None;
         }
         drop(templates);
+        for (node, priority) in template_priorities {
+            sheet.set_attribute(node, "priority", &priority.to_string());
+        }
         let value_of_count =
             value_of.len() + references.len() + literal_text.len() + attribute_expressions;
         for (node, name, value) in attribute_templates {
@@ -379,8 +398,8 @@ impl Stylesheet {
         for (node, select) in value_of {
             sheet.set_attribute(node, "select", &select);
         }
-        for (node, _) in declarations.values() {
-            sheet.remove_node(*node);
+        for node in parameter_nodes {
+            sheet.remove_node(node);
         }
         for node in output_nodes {
             sheet.remove_node(node);
@@ -563,7 +582,22 @@ fn namespace_declaration(attribute: &xmloxide::Attribute) -> bool {
         || attribute.prefix.is_none() && attribute.name == "xmlns"
 }
 
-fn expand_includes(
+#[derive(Default)]
+struct StylesheetModules {
+    import_count: usize,
+    precedence: HashMap<NodeId, usize>,
+}
+
+impl StylesheetModules {
+    fn precedence(&self, node: NodeId) -> usize {
+        self.precedence
+            .get(&node)
+            .copied()
+            .unwrap_or(self.import_count)
+    }
+}
+
+fn expand_modules(
     vm: &mut Vm,
     sheet: &mut xmloxide::Document,
     root: xmloxide::NodeId,
@@ -571,8 +605,11 @@ fn expand_includes(
     remaining: &mut usize,
     depth: usize,
     element_lines: &mut Option<HashMap<NodeId, u16>>,
+    modules: &mut StylesheetModules,
+    allow_imports: bool,
 ) -> Option<()> {
     let children: Vec<_> = sheet.children(root).collect();
+    let mut imports_first = true;
     for node in children {
         match &sheet.node(node).kind {
             NodeKind::Element { .. } => {}
@@ -580,7 +617,16 @@ fn expand_includes(
             NodeKind::Text { content } if content.bytes().all(xml_space) => continue,
             _ => return None,
         }
-        if sheet.node_namespace(node) != Some(XSL) || sheet.node_name(node) != Some("include") {
+        let instruction = sheet
+            .node_namespace(node)
+            .filter(|&ns| ns == XSL)
+            .and_then(|_| sheet.node_name(node));
+        let import = instruction == Some("import");
+        if import && (!imports_first || !allow_imports) {
+            return None;
+        }
+        imports_first &= import;
+        if !import && instruction != Some("include") {
             continue;
         }
         if depth == MAX_INCLUDE_DEPTH
@@ -631,7 +677,11 @@ fn expand_includes(
         let mut source_lines = element_lines
             .as_ref()
             .and_then(|_| included_element_lines(&source, &text));
-        expand_includes(
+        let mut source_modules = StylesheetModules {
+            import_count: modules.import_count,
+            ..StylesheetModules::default()
+        };
+        expand_modules(
             vm,
             &mut source,
             source_root,
@@ -639,7 +689,12 @@ fn expand_includes(
             remaining,
             depth + 1,
             &mut source_lines,
+            &mut source_modules,
+            import,
         )?;
+        if import {
+            modules.import_count = source_modules.import_count + 1;
+        }
         if source_lines.is_none() {
             *element_lines = None;
         }
@@ -648,6 +703,11 @@ fn expand_includes(
             if matches!(source.node(child).kind, NodeKind::Element { .. }) {
                 let copied = copy_stylesheet_node(sheet, &source, child, &mut lines);
                 sheet.insert_before(node, copied);
+                if import {
+                    modules
+                        .precedence
+                        .insert(copied, source_modules.precedence(child));
+                }
             }
         }
         sheet.remove_node(node);

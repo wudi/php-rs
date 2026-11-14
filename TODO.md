@@ -977,8 +977,10 @@ The Xee adapter expands bounded `xsl:include` trees for local files and
 uses PHP streams and resolves nested local includes against their stylesheet
 path. Document transforms track source lines per literal element, including
 repeated names, multiline tags, and PHP's handling of mixed line endings.
-Other include forms and `xsl:import` use the shared
-libxml input bridge and libxslt.
+The same module loader handles nested `xsl:import` for supported templates
+and string parameters. It preserves import precedence ahead of the default
+match priority. `xsl:apply-imports`, imports introduced by includes, and
+conflicting output declarations still use libxslt.
 
 The differential runner flags `xsl-phpinfo` because it compares the complete
 `phpinfo()` output, including the interpreter build date and module list.
