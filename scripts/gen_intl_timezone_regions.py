@@ -11,6 +11,7 @@ if (INTL_ICU_VERSION !== '79.1') {
     exit(2);
 }
 printf("# tzdata=%s\n", IntlTimeZone::getTZDataVersion());
+$aliases = ResourceBundle::create('keyTypeData', null, false)['typeAlias']['timezone'];
 $zones = iterator_to_array(IntlTimeZone::createEnumeration(), false);
 $canonical = array_flip(iterator_to_array(IntlTimeZone::createTimeZoneIDEnumeration(IntlTimeZone::TYPE_CANONICAL), false));
 $locations = array_flip(iterator_to_array(IntlTimeZone::createTimeZoneIDEnumeration(IntlTimeZone::TYPE_CANONICAL_LOCATION), false));
@@ -49,7 +50,7 @@ foreach ($zones as $i => $id) {
             exit(4);
         }
         $zone = $objects[$i];
-        printf("%s\t%s\t%d\t%d\t%d\t%s\t%s\t%d\t%d\n", $id, $region, $status, $type, $zone->getRawOffset(), $canonicalId, $ianaId, $zone->getDSTSavings(), $rules[$i][0]);
+        printf("%s\t%s\t%d\t%d\t%d\t%s\t%s\t%d\t%d\t%d\n", $id, $region, $status, $type, $zone->getRawOffset(), $canonicalId, $ianaId, $zone->getDSTSavings(), $rules[$i][0], is_string($aliases[str_replace('/', ':', $id)]));
     }
 }
 """

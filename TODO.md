@@ -653,16 +653,54 @@ zoneinfo history and recurring rules. The differential probe covered all 639
 named IDs, historical transition boundaries, and sub-second and non-finite
 timestamps. The timezone PHPTs reported 45 passes and six skips.
 Windows-to-IANA time zone lookup uses Rust and the ICU 79.1 mapping
-table. All 1,218 lookup cases matched the pinned PHP reference. The reverse
-lookup uses a generated Rust table for system IDs and aliases. Embedded
-NULs can still use ICU4C to consult its canonical ID cache. Date parsing
+table. All 1,218 lookup cases matched the pinned PHP reference. Canonical,
+IANA and Windows ID lookups use the generated Rust tables and track the
+cache behavior for embedded NULs. A fresh-process probe matched all 638
+system IDs. The ICU canonical ID and IANA shim calls were removed. Date parsing
 now writes back the UTF-8 offset on failure. The bounded serial upstream
-intl suite has 459 passes, five failures, 50 skips and one expected failure.
+intl suite has 461 passes, three failures, 50 skips and one expected failure.
 
-Two `dateformat_formatObject_*_variant_icu79-1` tests need the pinned ICU
-localized GMT format data. Apply the locale's GMT pattern to the offset field
-during date formatting and verify the same behavior in explicit patterns and
-style-based formatting, including short, long, zero and negative offsets.
+The explicit GMT display styles and all eight styles for custom fixed offsets
+and unknown zones use Rust and pinned locale patterns and digits. The
+fixed-offset matrix matched 6,356 rows across the installed locales and
+numbering system options, including Hebrew directional marks.
+A 5,851-row comparison covered installed locales, system IDs, and numbering
+system options. The date formatter applies the pinned Portuguese GMT wrapper
+to timezone fields. Both ICU 79.1 formatObject regression tests pass.
+IntlTimeZone now stores Rust-owned IDs and rule types. Construction, cloning,
+and GMT offset conversion to DateTimeZone no longer allocate ICU calendars.
+A 659-case comparison covered system IDs, custom offsets, and unknown IDs.
+`IntlTimeZone::createDefault()` now uses the host TZ setting, zoneinfo path, and
+system standard offset. The process default is cached across Intl calendar
+and formatter construction. Finish migrating localized names for named
+zones and preserve fixed host-zone objects when passing them to calendars
+and date formatters.
+
+UConverter's availability, alias, and standards enumeration use generated
+Rust tables. The metadata probe matched 6,207 rows, and the six ICU
+enumeration symbols were removed from the release binary.
+Base UConverter objects and transcode use Rust for pairs of UTF-8, ASCII,
+ISO-8859-1, UTF-16 and UTF-32 encodings, including explicit byte orders. The
+2,511-row and 4,896-row probes covered malformed input, byte-order marks,
+substitution, clones, reverse direction, and ICU fallback. Mixed conversions
+now run the supported side in Rust, passing UTF-16 to or from ICU for the
+other encoding. The mixed-conversion probe matched 7,448 rows, including
+isolated surrogates from CESU-8. Rust handles UTF-16 versions 1 and 2 and
+the Java UnicodeBig and UnicodeLittle aliases. Rust resolves the four
+platform-endian UTF-16 and UTF-32 aliases and handles their version and
+locale options. A 100-case comparison matched pinned PHP. A 20,102-row probe checked
+byte-order marks, error substitution, aliases, and mixed conversions.
+CESU-8 uses Rust and preserves isolated UTF-16 surrogates until the
+destination encodes or substitutes them. The CESU-8 probe compared
+136,214 input sequences against the pinned PHP reference. Subclasses
+still use ICU converter handles.
+Generated Rust maps cover 135 legacy single-byte converters, including
+Windows-1252, ISO-8859 code pages, and EBCDIC. The differential probe checked
+all 256 input bytes and every generated reverse mapping per code page.
+Ambiguous aliases retain the ICU warning. Rust also handles 54 EBCDIC
+newline-swap variants. The 195-row differential probe covers all generated
+maps and selected aliases. Stateful code pages and combinations of
+converter options still use ICU.
 
 The three `uconverter_*callback*` failures need the subclass callback protocol
 at conversion, clone and close. Preserve both conversion passes and their

@@ -228,7 +228,7 @@ fn timezone_arg(vm: &mut Vm, v: &Zval, dfo: &ZObj, argno: usize) -> Option<Strin
         return None;
     }
     if !super::calendar::zone_known(&super::timezone::utf16_of(&id)) {
-        let id = String::from_utf8_lossy(&id).into_owned();
+        let id = String::from_utf8_lossy(icu::cstr_bytes(&id));
         // `timezone_convert_datetimezone` reports ext/date's own ids
         if matches!(v.deref(), Zval::Obj(_)) {
             errors_set(
@@ -377,6 +377,7 @@ fn ctor(vm: &mut Vm, o: &ZObj, a: &[Zval]) -> bool {
     }
     let tz_utf16 = tz_id.as_deref().map(|t| utf16_of(t.as_bytes()));
     let mut status: i32 = U_ZERO_ERROR;
+    super::host_timezone::initialize();
     let udatf = unsafe {
         icu::udat_open(
             time_type as i32,
@@ -514,16 +515,10 @@ fn internal_format(vm: &mut Vm, o: &ZObj, timestamp: f64) -> Zval {
     set_obj(o, U_ZERO_ERROR, None);
     status = U_ZERO_ERROR;
     let mut buf = vec![0u16; needed.max(0) as usize];
-    unsafe {
-        icu::udat_format(
-            p,
-            timestamp,
-            buf.as_mut_ptr(),
-            buf.len() as i32,
-            std::ptr::null_mut(),
-            &mut status,
-        )
-    };
+    let locale = o
+        .native(|data: &mut DateFmtData| data.requested_locale.clone())
+        .unwrap_or_default();
+    format_fields(p, timestamp, &locale, &mut buf, &mut status);
     set_obj(o, status, None);
     if !check(vm, o, "Date formatting failed") {
         return Zval::Bool(false);
@@ -1252,7 +1247,7 @@ fn get_timezone(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     }
     let id = utf8_of(&buf[..len.max(0) as usize]).unwrap_or_default();
-    super::timezone::make(vm, &id, false).unwrap_or(Zval::Bool(false))
+    super::timezone::make(vm, &id).unwrap_or(Zval::Bool(false))
 }
 
 /// `datefmt_set_timezone` / `IntlDateFormatter::setTimeZone`.
@@ -1276,8 +1271,75 @@ fn set_time_zone(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
+/// ICU 78 places the Portuguese GMT prefix before the offset. Format with
+/// field positions so the pinned wrapper can be applied to timezone fields,
+/// including fallback names, without touching literals or other fields.
+fn format_fields(
+    formatter: *mut icu::UDateFormat,
+    millis: f64,
+    locale: &str,
+    output: &mut Vec<u16>,
+    status: &mut i32,
+) {
+    if !super::gmt::uses_suffix(locale) {
+        unsafe {
+            icu::udat_format(
+                formatter,
+                millis,
+                output.as_mut_ptr(),
+                output.len() as i32,
+                std::ptr::null_mut(),
+                status,
+            )
+        };
+        return;
+    }
+
+    let fields = unsafe { icu::ufieldpositer_open(status) };
+    if fields.is_null() {
+        return;
+    }
+    unsafe {
+        icu::udat_formatForFields(
+            formatter,
+            millis,
+            output.as_mut_ptr(),
+            output.len() as i32,
+            fields,
+            status,
+        )
+    };
+    let mut replacements = Vec::new();
+    if !icu::u_failure(*status) {
+        let (mut start, mut end) = (0, 0);
+        loop {
+            let field = unsafe { icu::ufieldpositer_next(fields, &mut start, &mut end) };
+            if field < 0 {
+                break;
+            }
+            // UDAT_TIMEZONE_{,RFC_,GENERIC_,SPECIAL_,LOCALIZED_GMT_OFFSET_}FIELD.
+            if matches!(field, 17 | 23 | 24 | 29 | 31)
+                && let Some(text) = output.get(start as usize..end as usize)
+                && let Some(offset) = text.strip_prefix(&[b'G' as u16, b'M' as u16, b'T' as u16])
+                && offset
+                    .first()
+                    .is_some_and(|&sign| sign == b'+' as u16 || sign == b'-' as u16)
+            {
+                let mut replacement = offset.to_vec();
+                replacement.extend(" GMT".encode_utf16());
+                replacements.push((start as usize..end as usize, replacement));
+            }
+        }
+    }
+    unsafe { icu::ufieldpositer_close(fields) };
+    replacements.sort_unstable_by_key(|(range, _)| range.start);
+    for (range, replacement) in replacements.into_iter().rev() {
+        output.splice(range, replacement);
+    }
+}
+
 /// `udat_format` into UTF-8 (the two-call pattern of `internal_format`).
-fn format_millis(udat: *mut icu::UDateFormat, millis: f64) -> Option<Vec<u8>> {
+fn format_millis(udat: *mut icu::UDateFormat, millis: f64, locale: &str) -> Option<Vec<u8>> {
     let mut status: i32 = U_ZERO_ERROR;
     let needed = unsafe {
         icu::udat_format(
@@ -1294,16 +1356,7 @@ fn format_millis(udat: *mut icu::UDateFormat, millis: f64) -> Option<Vec<u8>> {
     }
     let mut buf = vec![0u16; needed.max(0) as usize];
     status = U_ZERO_ERROR;
-    unsafe {
-        icu::udat_format(
-            udat,
-            millis,
-            buf.as_mut_ptr(),
-            buf.len() as i32,
-            std::ptr::null_mut(),
-            &mut status,
-        )
-    };
+    format_fields(udat, millis, locale, &mut buf, &mut status);
     if icu::u_failure(status) {
         return None;
     }
@@ -1488,6 +1541,7 @@ fn format_object(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
     let cl = icu::cstring(locale.as_bytes());
     let mut status: i32 = U_ZERO_ERROR;
+    super::host_timezone::initialize();
     let udatf = match &pattern {
         Some(p) => {
             let spattern = utf16_of(p);
@@ -1532,7 +1586,7 @@ fn format_object(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     unsafe { icu::ucal_close(cal) };
     let tzu = utf16_of(tz_id.as_bytes());
     unsafe { icu::phprs_udat_set_time_zone(udatf, tzu.as_ptr(), tzu.len() as i32) };
-    let out = format_millis(udatf, millis);
+    let out = format_millis(udatf, millis, &locale);
     unsafe { icu::udat_close(udatf) };
     match out {
         Some(v) => Zval::Str(ZStr::new(v)),

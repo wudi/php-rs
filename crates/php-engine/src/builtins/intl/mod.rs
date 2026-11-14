@@ -7,6 +7,8 @@
 //! …) are failures, and whether a custom message is prefixed with the active
 //! function name (intl_error.c:87).
 
+mod gmt;
+mod host_timezone;
 pub mod icu;
 mod icu_error_names;
 mod timezone_offsets;

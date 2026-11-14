@@ -2722,6 +2722,9 @@ impl Vm {
             None => Extra::None,
         };
         let o = ZObj::new(ce.clone(), props, extra);
+        if crate::builtins::intl::uconverter::is_callback_object(&o) {
+            o.set_flag(crate::object::oflags::NATIVE_DTOR);
+        }
         if crate::builtins::classobj::is_weakmap(&o) {
             crate::builtins::classobj::register_map(&o);
         }
@@ -2882,6 +2885,9 @@ impl Vm {
             .collect();
         let extra = crate::builtins::classes::clone_extra(self, o)?;
         let n = ZObj::new(ce.clone(), props, extra);
+        if crate::builtins::intl::uconverter::is_callback_object(&n) {
+            n.set_flag(crate::object::oflags::NATIVE_DTOR);
+        }
         if crate::builtins::classobj::is_weakmap(&n) {
             crate::builtins::classobj::register_map(&n);
         }

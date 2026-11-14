@@ -302,6 +302,25 @@ python3 scripts/gen_intl_calendar_preferences.py target/php-reference-8.5.14-dev
   > crates/php-engine/src/builtins/intl/calendar_preferences.txt
 ```
 
+Generate localized numeric GMT patterns and digits from the pinned PHP build.
+
+```sh
+python3 scripts/gen_intl_gmt_patterns.py target/php-reference-8.5.14-dev/sapi/cli/php \
+  > crates/php-engine/src/builtins/intl/gmt_patterns.txt
+```
+
+Generate converter names and aliases with the pinned reference and the ICU
+library it loads.
+
+```sh
+python3 scripts/gen_intl_converter_data.py target/php-reference-8.5.14-dev/sapi/cli/php \
+  /opt/homebrew/opt/icu4c@79/lib/libicuuc.dylib \
+  > crates/php-engine/src/builtins/intl/converter_data.txt
+python3 scripts/gen_intl_single_byte.py target/php-reference-8.5.14-dev/sapi/cli/php \
+  /opt/homebrew/opt/icu4c@79/lib/libicuuc.dylib \
+  > crates/php-engine/src/builtins/intl/converter_single_byte.txt
+```
+
 Generate the legacy XML name character ranges from the pinned PHP build.
 
 ```sh

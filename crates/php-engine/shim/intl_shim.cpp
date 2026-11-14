@@ -397,13 +397,6 @@ int32_t phprs_msgfmt_val_str(void *h, int32_t i, UChar *out, int32_t cap) {
     return copy_u(v->strs[(size_t)i], out, cap);
 }
 
-int32_t phprs_tz_iana_id(const UChar *id, int32_t len, UChar *out, int32_t cap,
-                         UErrorCode *status) {
-    UnicodeString result;
-    TimeZone::getIanaID(UnicodeString(id, len), result, *status);
-    return copy_u(result, out, cap);
-}
-
 // BreakIterator::getLocale().getName(): ubrk_getLocaleByType returns the
 // cached id, which spells the root locale "root"; getName() is "".
 int32_t phprs_biter_get_locale(const void *bi, int32_t type, char *out,

@@ -2426,13 +2426,18 @@ impl Vm {
         crate::object::flush_deferred_handles();
     }
 
-    /// dtor_obj of generators and fibers.
+    /// Destruction hooks for native objects.
     pub fn native_dtor(&mut self, o: &ZObj) {
         if crate::builtins::fiber::is_fiber(o) {
             crate::builtins::fiber::destroy(self, o);
             if self.exception.is_some() && self.frames.len() <= 1 && self.in_shutdown {
                 self.uncaught_exception();
             }
+        } else if crate::builtins::intl::uconverter::is_callback_object(o) {
+            if let Some(dtor) = o.ce().magic.dtor.clone() {
+                self.call_destructor(o, &dtor);
+            }
+            crate::builtins::intl::uconverter::close_callbacks(self, o);
         } else {
             self.generator_dtor(o);
         }

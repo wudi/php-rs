@@ -256,28 +256,7 @@ pub(crate) fn zone_known(id: &[u16]) -> bool {
     let Ok(text) = String::from_utf16(id) else {
         return false;
     };
-    if super::timezone::known_zone_id(text.as_bytes(), id.len()) {
-        return true;
-    }
-    if !id.contains(&0) {
-        return false;
-    }
-    // ICU's shared canonical ID cache can recognize an embedded-NUL key
-    // after another ICU consumer has looked up its prefix.
-    let mut status: i32 = U_ZERO_ERROR;
-    let mut buf = vec![0u16; 256];
-    let mut sys: i8 = 0;
-    unsafe {
-        icu::ucal_getCanonicalTimeZoneID(
-            id.as_ptr(),
-            id.len() as i32,
-            buf.as_mut_ptr(),
-            buf.len() as i32,
-            &mut sys,
-            &mut status,
-        )
-    };
-    !icu::u_failure(status)
+    super::timezone::known_zone_id(text.as_bytes(), id.len())
 }
 
 /// `timelib`'s `TIMELIB_ZONETYPE_OFFSET`, as `TzRef::kind` reports it.
@@ -374,7 +353,7 @@ fn process_tz(vm: &mut Vm, v: &Zval, outside: Option<&ZObj>) -> Option<Vec<u8>> 
             "IntlException",
             format!(
                 "{name}(): No such time zone: \"{}\"",
-                String::from_utf8_lossy(&id)
+                String::from_utf8_lossy(icu::cstr_bytes(&id))
             ),
         );
         return None;
@@ -417,6 +396,7 @@ fn open_cal(vm: &mut Vm, id: &[u8], locale: &[u8], kind: i32, msg: &str) -> Zval
     let u = utf16_of(id);
     let loc = icu::cstring(locale);
     let mut status: i32 = U_ZERO_ERROR;
+    super::host_timezone::initialize();
     let cal =
         unsafe { icu::ucal_open(u.as_ptr(), u.len() as i32, loc.as_ptr(), kind, &mut status) };
     if cal.is_null() || icu::u_failure(status) {
@@ -1042,7 +1022,7 @@ fn get_time_zone(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     };
     let cal = cal_of(&o).unwrap_or(std::ptr::null_mut());
     let id = tz_id(cal);
-    match super::timezone::make(vm, &id, true) {
+    match super::timezone::make(vm, &id) {
         Some(v) => v,
         None => {
             errors_set(
@@ -1587,6 +1567,7 @@ fn greg_body(vm: &mut Vm, a: &mut [Zval], o: &ZObj) -> bool {
         let u = utf16_of(&id);
         let loc = icu::cstring(&locale);
         let mut status: i32 = U_ZERO_ERROR;
+        super::host_timezone::initialize();
         let cal = unsafe {
             icu::ucal_open(
                 u.as_ptr(),
@@ -1633,6 +1614,7 @@ fn greg_body(vm: &mut Vm, a: &mut [Zval], o: &ZObj) -> bool {
         return false;
     }
     let mut status: i32 = U_ZERO_ERROR;
+    super::host_timezone::initialize();
     let cal = unsafe {
         icu::ucal_open(
             std::ptr::null(),
@@ -1719,6 +1701,7 @@ fn greg_from(vm: &mut Vm, a: &mut [Zval], nvals: usize, second: bool) -> Zval {
         None
     };
     let mut status: i32 = U_ZERO_ERROR;
+    super::host_timezone::initialize();
     let cal = unsafe {
         icu::ucal_open(
             std::ptr::null(),

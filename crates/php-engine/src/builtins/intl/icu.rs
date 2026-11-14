@@ -42,6 +42,7 @@ opaque!(
     USet,
     UText,
     UFieldPosition,
+    UFieldPositionIterator,
 );
 
 /// The `U_*` codes the ported code compares against.
@@ -156,12 +157,6 @@ unsafe extern "C" {
     icu!(ucnv_getType(converter: *const UConverter) -> i32);
     icu_v!(ucnv_setSubstChars(converter: *mut UConverter, subChars: *const c_char, len: i8, err: *mut UErrorCode));
     icu_v!(ucnv_getSubstChars(converter: *const UConverter, subChars: *mut c_char, len: *mut i8, err: *mut UErrorCode));
-    icu!(ucnv_countAvailable() -> i32);
-    icu!(ucnv_getAvailableName(n: i32) -> *const c_char);
-    icu!(ucnv_countAliases(alias: *const c_char, pErrorCode: *mut UErrorCode) -> u16);
-    icu!(ucnv_getAlias(alias: *const c_char, n: u16, pErrorCode: *mut UErrorCode) -> *const c_char);
-    icu!(ucnv_countStandards() -> u16);
-    icu!(ucnv_getStandard(n: u16, pErrorCode: *mut UErrorCode) -> *const c_char);
     icu_v!(ucnv_setToUCallBack(converter: *mut UConverter, newAction: usize, newContext: *const c_void, oldAction: *mut usize, oldContext: *mut *const c_void, err: *mut UErrorCode));
     icu_v!(ucnv_setFromUCallBack(converter: *mut UConverter, newAction: usize, newContext: *const c_void, oldAction: *mut usize, oldContext: *mut *const c_void, err: *mut UErrorCode));
 
@@ -248,6 +243,10 @@ unsafe extern "C" {
     icu_v!(udat_close(format: *mut UDateFormat));
     icu!(udat_clone(fmt: *const UDateFormat, status: *mut UErrorCode) -> *mut UDateFormat);
     icu!(udat_format(format: *const UDateFormat, dateToFormat: f64, result: *mut UChar, resultLength: i32, position: *mut UFieldPosition, status: *mut UErrorCode) -> i32);
+    icu!(udat_formatForFields(format: *const UDateFormat, date: f64, result: *mut UChar, capacity: i32, fields: *mut UFieldPositionIterator, status: *mut UErrorCode) -> i32);
+    icu!(ufieldpositer_open(status: *mut UErrorCode) -> *mut UFieldPositionIterator);
+    icu_v!(ufieldpositer_close(fields: *mut UFieldPositionIterator));
+    icu!(ufieldpositer_next(fields: *mut UFieldPositionIterator, begin: *mut i32, end: *mut i32) -> i32);
     icu!(udat_parse(format: *const UDateFormat, text: *const UChar, textLength: i32, parsePos: *mut i32, status: *mut UErrorCode) -> f64);
     icu_v!(udat_parseCalendar(format: *const UDateFormat, calendar: *mut UCalendar, text: *const UChar, textLength: i32, parsePos: *mut i32, status: *mut UErrorCode));
     icu!(udat_isLenient(fmt: *const UDateFormat) -> UBool);
@@ -273,7 +272,6 @@ unsafe extern "C" {
     icu!(ucal_get(cal: *const UCalendar, field: i32, status: *mut UErrorCode) -> i32);
     icu!(ucal_inDaylightTime(cal: *const UCalendar, status: *mut UErrorCode) -> UBool);
     icu!(ucal_getTimeZoneID(cal: *const UCalendar, result: *mut UChar, resultLength: i32, status: *mut UErrorCode) -> i32);
-    icu!(ucal_getDefaultTimeZone(result: *mut UChar, resultCapacity: i32, ec: *mut UErrorCode) -> i32);
 
     // ---- ucal extended (calendar + timezone) ----
     icu!(ucal_open(zoneID: *const UChar, len: i32, locale: *const c_char, type_: i32, status: *mut UErrorCode) -> *mut UCalendar);
@@ -291,7 +289,6 @@ unsafe extern "C" {
     icu!(ucal_getDayOfWeekType(cal: *const UCalendar, dayOfWeek: i32, status: *mut UErrorCode) -> i32);
     icu!(ucal_getWeekendTransition(cal: *const UCalendar, dayOfWeek: i32, status: *mut UErrorCode) -> i32);
     icu_v!(ucal_setMillis(cal: *mut UCalendar, dateTime: f64, status: *mut UErrorCode));
-    icu!(ucal_getCanonicalTimeZoneID(id: *const UChar, len: i32, result: *mut UChar, resultCapacity: i32, isSystemID: *mut UBool, status: *mut UErrorCode) -> i32);
     icu!(ucal_getTimeZoneDisplayName(cal: *const UCalendar, type_: i32, locale: *const c_char, result: *mut UChar, resultLength: i32, status: *mut UErrorCode) -> i32);
     icu!(ucal_getTimeZoneTransitionDate(cal: *const UCalendar, type_: i32, transition: *mut f64, status: *mut UErrorCode) -> UBool);
     icu_v!(ucal_clearField(cal: *mut UCalendar, field: i32));
@@ -373,13 +370,6 @@ unsafe extern "C" {
         cap: i32,
     ) -> i32;
     pub fn phprs_udat_set_time_zone(fmt: *mut UDateFormat, id: *const UChar, len: i32);
-    pub fn phprs_tz_iana_id(
-        id: *const UChar,
-        len: i32,
-        out: *mut UChar,
-        cap: i32,
-        status: *mut UErrorCode,
-    ) -> i32;
     // ---- RuleBasedBreakIterator (shim/intl_shim.cpp) ----
     pub fn phprs_rbbi_get_rules(bi: *const UBreakIterator, out: *mut UChar, cap: i32) -> i32;
     pub fn phprs_biter_get_locale(
