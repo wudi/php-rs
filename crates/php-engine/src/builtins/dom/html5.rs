@@ -413,13 +413,19 @@ pub(super) fn parse_xml_document(
 enum DtdDeclaration<'a> {
     Element {
         name: &'a str,
-        empty: bool,
+        model: DtdElementModel<'a>,
     },
     Comment(&'a str),
     ProcessingInstruction {
         target: &'a str,
         data: Option<&'a str>,
     },
+}
+
+enum DtdElementModel<'a> {
+    Empty,
+    Any,
+    Mixed { names: Vec<&'a str>, repeated: bool },
 }
 
 fn supported_dtd_declarations(source: &str) -> Option<(usize, Vec<DtdDeclaration<'_>>)> {
@@ -455,17 +461,35 @@ fn supported_dtd_declarations(source: &str) -> Option<(usize, Vec<DtdDeclaration
             if !decl.starts_with(whitespace) || !xml::xml_chars(decl.as_bytes()) {
                 return None;
             }
-            let mut words = decl.split(whitespace).filter(|word| !word.is_empty());
-            let name = words.next()?;
-            let empty = match words.next()? {
-                "EMPTY" => true,
-                "ANY" => false,
-                _ => return None,
-            };
-            if words.next().is_some() || !qname(name.as_bytes()) || !names.insert(name) {
+            let decl = decl.trim_matches(whitespace);
+            let split = decl.find(whitespace)?;
+            let (name, model) = decl.split_at(split);
+            if !qname(name.as_bytes()) || !names.insert(name) {
                 return None;
             }
-            (DtdDeclaration::Element { name, empty }, tail)
+            let model = match model.trim_matches(whitespace) {
+                "EMPTY" => DtdElementModel::Empty,
+                "ANY" => DtdElementModel::Any,
+                model => {
+                    let repeated = model.ends_with('*');
+                    let group = model.strip_suffix('*').unwrap_or(model);
+                    let group = group.strip_prefix('(')?.strip_suffix(')')?;
+                    let mut parts = group.split('|').map(|part| part.trim_matches(whitespace));
+                    if parts.next()? != "#PCDATA" {
+                        return None;
+                    }
+                    let names: Vec<_> = parts.take(129).collect();
+                    // The libxml bridge uses a right-branching tree.
+                    if names.len() > 128
+                        || (!names.is_empty() && !repeated)
+                        || names.iter().any(|name| !qname(name.as_bytes()))
+                    {
+                        return None;
+                    }
+                    DtdElementModel::Mixed { names, repeated }
+                }
+            };
+            (DtdDeclaration::Element { name, model }, tail)
         };
         declarations.push(declaration);
         rest = tail.trim_start_matches(whitespace);
@@ -487,15 +511,32 @@ fn materialize_dtd_declarations(
     let normalize = |text: &str| cstr(text.replace("\r\n", "\n").replace('\r', "\n").as_bytes());
     for declaration in declarations {
         match declaration {
-            DtdDeclaration::Element { name, empty } => {
-                if unsafe {
-                    ffi::php_dom_shim_dtd_add_simple_element(
-                        dtd,
-                        cstr(name.as_bytes()).as_ptr(),
-                        i32::from(*empty),
-                    )
-                } == 0
-                {
+            DtdDeclaration::Element { name, model } => {
+                let name = cstr(name.as_bytes());
+                let result = match model {
+                    DtdElementModel::Empty | DtdElementModel::Any => unsafe {
+                        ffi::php_dom_shim_dtd_add_simple_element(
+                            dtd,
+                            name.as_ptr(),
+                            i32::from(matches!(model, DtdElementModel::Empty)),
+                        )
+                    },
+                    DtdElementModel::Mixed { names, repeated } => {
+                        let names: Vec<_> =
+                            names.iter().map(|name| cstr(name.as_bytes())).collect();
+                        let pointers: Vec<_> = names.iter().map(|name| name.as_ptr()).collect();
+                        unsafe {
+                            ffi::php_dom_shim_dtd_add_mixed_element(
+                                dtd,
+                                name.as_ptr(),
+                                pointers.as_ptr(),
+                                pointers.len(),
+                                i32::from(*repeated),
+                            )
+                        }
+                    }
+                };
+                if result == 0 {
                     return None;
                 }
             }

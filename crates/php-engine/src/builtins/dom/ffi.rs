@@ -35,6 +35,11 @@ pub struct xmlNs {
 pub type xmlNsPtr = *mut xmlNs;
 
 #[repr(C)]
+pub struct xmlElementContent {
+    _p: [u8; 0],
+}
+
+#[repr(C)]
 pub struct xmlDtd {
     _p: [u8; 0],
 }
@@ -699,6 +704,23 @@ unsafe extern "C" {
         dtd: xmlDtdPtr,
         name: *const xmlChar,
         empty: c_int,
+    ) -> c_int;
+    pub fn php_dom_shim_dtd_add_mixed_element(
+        dtd: xmlDtdPtr,
+        name: *const xmlChar,
+        names: *const *const xmlChar,
+        count: usize,
+        repeated: c_int,
+    ) -> c_int;
+    pub fn php_dom_shim_dtd_mixed_element_content(
+        node: *const xmlNode,
+        repeated: *mut c_int,
+    ) -> *const xmlElementContent;
+    pub fn php_dom_shim_dtd_mixed_particle(
+        cursor: *mut *const xmlElementContent,
+        name: *mut *const xmlChar,
+        prefix: *mut *const xmlChar,
+        first: c_int,
     ) -> c_int;
     pub fn php_dom_shim_dtd_simple_element_model(node: *const xmlNode) -> *const xmlChar;
     pub fn php_dom_shim_dtd_element_prefix(node: *const xmlNode) -> *const xmlChar;

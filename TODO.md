@@ -820,12 +820,14 @@ BOMs with compatible declarations or explicit matching overrides.
 Bare, SYSTEM and PUBLIC document type declarations with absent or empty
 internal subsets use xmloxide under the supported parser flags. The adapter preserves
 their position, identifiers and line-number behavior, including in UTF-16
-documents. Internal subsets containing only unique `EMPTY` or `ANY`
-element declarations, comments and processing instructions now parse
+documents. Internal subsets containing unique `EMPTY`, `ANY`, or
+`#PCDATA` element declarations, comments and processing instructions now parse
 through xmloxide. The adapter adds them to the shared DTD tree in source
 order, and modern DOM writes them in Rust. Subsets containing only comments
 and processing instructions are visible through legacy `internalSubset`,
-while document serialization omits them. Other content models, attribute, entity and notation
+while document serialization omits them. The mixed-content bridge
+accepts up to 128 named alternatives to bound the tree depth.
+Element-only groups, attribute, entity and notation
 declarations, and external DTD loading still use libxml2, as do conflicting
 encoding declarations and unsupported encodings.
 The modern DOM Rust serializer writes generic UTF-16 with PHP's BOM

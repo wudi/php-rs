@@ -48,6 +48,47 @@ fn attribute(out: &mut Vec<u8>, node: ffi::xmlNodePtr, name: &[u8], prefix: &[u8
     out.push(b'"');
 }
 
+fn element_model(out: &mut Vec<u8>, declaration: ffi::xmlNodePtr) -> Option<()> {
+    if let Some(model) =
+        unsafe { xmlbytes(ffi::php_dom_shim_dtd_simple_element_model(declaration)) }
+    {
+        out.extend_from_slice(&model);
+        return Some(());
+    }
+
+    let mut repeated = 0;
+    let mut cursor =
+        unsafe { ffi::php_dom_shim_dtd_mixed_element_content(declaration, &mut repeated) };
+    if cursor.is_null() {
+        return None;
+    }
+    let mut name = std::ptr::null();
+    let mut prefix = std::ptr::null();
+    if unsafe { ffi::php_dom_shim_dtd_mixed_particle(&mut cursor, &mut name, &mut prefix, 1) } == 0
+    {
+        return None;
+    }
+    out.extend_from_slice(b"(#PCDATA");
+    while !cursor.is_null() {
+        if unsafe { ffi::php_dom_shim_dtd_mixed_particle(&mut cursor, &mut name, &mut prefix, 0) }
+            == 0
+        {
+            return None;
+        }
+        out.extend_from_slice(b" | ");
+        if let Some(prefix) = xmlbytes(prefix) {
+            out.extend_from_slice(&prefix);
+            out.push(b':');
+        }
+        out.extend_from_slice(&xmlbytes(name)?);
+    }
+    out.push(b')');
+    if repeated != 0 {
+        out.push(b'*');
+    }
+    Some(())
+}
+
 fn literal(out: &mut Vec<u8>, bytes: &[u8]) -> Option<()> {
     let quote = if !bytes.contains(&b'"') {
         b'"'
@@ -657,11 +698,6 @@ fn serialize(
                                 out.extend_from_slice(b"?>");
                             }
                             XML_ELEMENT_DECL => {
-                                let model = unsafe {
-                                    xmlbytes(ffi::php_dom_shim_dtd_simple_element_model(
-                                        declaration,
-                                    ))
-                                }?;
                                 out.extend_from_slice(b"<!ELEMENT ");
                                 if let Some(prefix) = unsafe {
                                     xmlbytes(ffi::php_dom_shim_dtd_element_prefix(declaration))
@@ -671,7 +707,7 @@ fn serialize(
                                 }
                                 out.extend_from_slice(&node_name_bytes(declaration));
                                 out.push(b' ');
-                                out.extend_from_slice(&model);
+                                element_model(&mut out, declaration)?;
                                 out.extend_from_slice(b">\n");
                             }
                             _ => return None,
