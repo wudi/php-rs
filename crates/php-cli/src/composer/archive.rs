@@ -1,13 +1,31 @@
 use std::ffi::OsString;
 use std::fs;
-use std::io;
+use std::io::{self, BufRead, Write};
+use std::os::unix::ffi::OsStringExt;
 use std::path::Path;
 
 use tempfile::Builder;
 
 use super::Result;
 
-pub(super) fn extract(args: Vec<OsString>) -> Result<()> {
+pub(super) fn serve() -> Result<()> {
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    loop {
+        let mut args = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let mut field = Vec::new();
+            if input.read_until(0, &mut field)? == 0 || field.pop() != Some(0) {
+                return Ok(());
+            }
+            args.push(OsString::from_vec(field));
+        }
+        output.write_all(if extract(args).is_ok() { b"1" } else { b"0" })?;
+        output.flush()?;
+    }
+}
+
+fn extract(args: Vec<OsString>) -> Result<()> {
     let [mode, destination, cache_dir, key] = args.as_slice() else {
         return Err("invalid ZIP helper arguments".into());
     };

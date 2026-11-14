@@ -15,34 +15,80 @@ use Composer\Installer\InstallerEvent;
 use Composer\Installer\InstallerEvents;
 use Composer\Util\ErrorHandler;
 use Composer\Util\Platform;
+use Composer\Util\Silencer;
 use Composer\XdebugHandler\XdebugHandler;
 use React\Promise\PromiseInterface;
 
 final class CachedZipDownloader extends ZipDownloader
 {
+    private $worker = null;
+    private array $pipes = [];
+
+    public function __destruct()
+    {
+        $this->closeWorker();
+    }
+
+    private function closeWorker(): void
+    {
+        foreach ($this->pipes as $pipe) {
+            fclose($pipe);
+        }
+        $this->pipes = [];
+        if (is_resource($this->worker)) {
+            proc_close($this->worker);
+        }
+        $this->worker = false;
+    }
+
+    private function cacheOperation(string $mode, string $path, string $cacheDir, string $key): bool
+    {
+        if ($this->worker === null && function_exists('proc_open')) {
+            $this->worker = @proc_open(
+                [getenv('PHP_RS_COMPOSER_BINARY'), '--composer-extract-zip'],
+                [['pipe', 'r'], ['pipe', 'w'], STDERR], $this->pipes);
+            if (!isset($this->pipes[0], $this->pipes[1])) {
+                $this->closeWorker();
+            }
+        }
+        if (!is_resource($this->worker)) {
+            return false;
+        }
+
+        $request = implode("\0", [$mode, $path, $cacheDir, $key]) . "\0";
+        while ($request !== '') {
+            $written = Silencer::call('fwrite', $this->pipes[0], $request);
+            if (!$written) {
+                $this->closeWorker();
+                return false;
+            }
+            $request = substr($request, $written);
+        }
+        $result = Silencer::call('fread', $this->pipes[1], 1);
+        if ($result !== '0' && $result !== '1') {
+            $this->closeWorker();
+        }
+        return $result === '1';
+    }
+
     protected function extract(\Composer\Package\PackageInterface $package, string $file, string $path): PromiseInterface
     {
         $cacheDir = $this->config->get('cache-files-dir');
-        $digest = \Composer\Util\Silencer::call('hash_file', 'sha256', $file);
+        $digest = Silencer::call('hash_file', 'sha256', $file);
         if ($digest === false) {
             return parent::extract($package, $file, $path);
         }
         $key = sprintf('%03o-%s', umask(), $digest);
-        $helper = [getenv('PHP_RS_COMPOSER_BINARY'), '--composer-extract-zip'];
-        $extract = function () use ($package, $file, $path, $cacheDir, $key, $helper) {
-            return parent::extract($package, $file, $path)->then(function () use ($path, $cacheDir, $key, $helper) {
-                if ($this->config->get('cache-read-only')) {
-                    return null;
-                }
-                return $this->process->executeAsync([...$helper, 'store', $path, $cacheDir, $key])
-                    ->then(static fn () => null);
-            });
-        };
-        if (!is_dir($cacheDir . '/.php-rs-extracted-v1/' . $key)) {
-            return $extract();
+        if (is_dir($cacheDir . '/.php-rs-extracted-v1/' . $key)
+            && $this->cacheOperation('restore', $path, $cacheDir, $key)) {
+            return \React\Promise\resolve(null);
         }
-        return $this->process->executeAsync([...$helper, 'restore', $path, $cacheDir, $key])
-            ->then(static fn ($process) => $process->isSuccessful() ? null : $extract());
+
+        return parent::extract($package, $file, $path)->then(function () use ($path, $cacheDir, $key) {
+            if (!$this->config->get('cache-read-only')) {
+                $this->cacheOperation('store', $path, $cacheDir, $key);
+            }
+        });
     }
 }
 

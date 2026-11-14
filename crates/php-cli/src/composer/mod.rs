@@ -24,7 +24,7 @@ const BRIDGE: &str = include_str!("bridge.php");
 pub(super) fn dispatch(mut args: impl Iterator<Item = OsString>) -> Option<ExitCode> {
     let result = match args.next()?.to_str()? {
         "composer" => run(args.collect()),
-        "--composer-extract-zip" => archive::extract(args.collect()).map(|()| ExitCode::SUCCESS),
+        "--composer-extract-zip" => archive::serve().map(|()| ExitCode::SUCCESS),
         _ => return None,
     };
     Some(result.unwrap_or_else(|error| {
