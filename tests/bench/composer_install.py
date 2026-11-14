@@ -4,6 +4,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -46,6 +47,8 @@ def main():
                         metavar="1-50", help="set Composer's extraction subprocess limit for all runtimes")
     parser.add_argument("--warm-projects", type=int, default=1,
                         help="number of projects to reinstall concurrently from the same warm cache")
+    parser.add_argument("--gc-before-warm", action="store_true",
+                        help="run Composer cache GC with a quota equal to the archive size before the warm run")
     parser.add_argument("--no-dev", action="store_true")
     parser.add_argument("--with-plugins", action="store_true",
                         help="copy the project and enable its configured Composer plugins")
@@ -58,6 +61,8 @@ def main():
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
+    if args.gc_before_warm and (args.with_plugins or args.with_scripts):
+        parser.error("--gc-before-warm requires the isolated project fixture")
     if args.warm_projects < 1:
         parser.error("--warm-projects must be positive")
 
@@ -118,6 +123,29 @@ def main():
                 env["COMPOSER_CACHE_DIR"] = str(cache)
                 for mode in modes:
                     env["COMPOSER_DISABLE_NETWORK"] = "0" if mode == "cold" else "1"
+                    if mode == "warm" and args.gc_before_warm:
+                        archives = cache / "files"
+                        # Size the quota for Composer's archives, excluding any
+                        # auxiliary cache that an older php-rs placed inside it.
+                        sizes = {
+                            path: path.stat().st_size
+                            for package_dir in archives.iterdir()
+                            if package_dir.is_dir() and not package_dir.name.startswith(".")
+                            for path in package_dir.rglob("*") if path.is_file()
+                        }
+                        if not sizes:
+                            raise SystemExit("The fixture did not populate the archive cache")
+                        gc_home = root / "gc-home"
+                        gc_home.mkdir(exist_ok=True)
+                        (gc_home / "config.json").write_text(json.dumps({
+                            "config": {"cache-files-maxsize": sum(sizes.values())},
+                        }))
+                        subprocess.run([*commands["official"], "clear-cache", "--gc", "--no-plugins"],
+                                       cwd=project, env=env | {"COMPOSER_HOME": str(gc_home)},
+                                       capture_output=True, check=True, timeout=60)
+                        missing = [path for path in sizes if not path.is_file()]
+                        if missing:
+                            raise SystemExit(f"{label}: archive GC removed {len(missing)} in-quota files")
                     active_projects = warm_projects if mode == "warm" else [project]
 
                     def install(directory):
