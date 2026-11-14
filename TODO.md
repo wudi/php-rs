@@ -837,7 +837,9 @@ libxml seeds its hash tables per instance. Literal internal general
 entities and unparsed external entities with `NDATA` now parse through
 xmloxide and serialize through the modern Rust serializer. The adapter
 preserves their declaration order, original literal, identifiers, and
-base URI. References to plain-text internal entities in content and
+base URI. Numeric character references in internal general entity values
+retain their original spelling in the declaration and are decoded in the
+replacement text. References to plain-text internal entities in content and
 ordinary attributes preserve their reference nodes and share the
 declaration's replacement text. Internal `ATTLIST` declarations for
 `#IMPLIED` and `#REQUIRED` use xmloxide for scalar, enumeration, and NOTATION

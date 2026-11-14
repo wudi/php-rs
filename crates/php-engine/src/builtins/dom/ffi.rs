@@ -384,6 +384,7 @@ unsafe extern "C" {
         name: *const xmlChar,
         kind: c_int,
         content: *const xmlChar,
+        original: *const xmlChar,
         public: *const xmlChar,
         system: *const xmlChar,
     ) -> c_int;

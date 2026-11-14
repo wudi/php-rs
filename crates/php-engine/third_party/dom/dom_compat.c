@@ -1379,7 +1379,7 @@ xmlNodePtr php_dom_shim_new_text_entity_reference(xmlDocPtr doc, const xmlChar *
 }
 
 int php_dom_shim_add_dtd_entity(xmlDocPtr doc, xmlDtdPtr dtd, const xmlChar *name, int kind,
-		const xmlChar *content, const xmlChar *public_id, const xmlChar *system_id)
+		const xmlChar *content, const xmlChar *original, const xmlChar *public_id, const xmlChar *system_id)
 {
 	xmlEntityPtr entity = dtd == doc->extSubset
 		? xmlAddDtdEntity(doc, name, kind, public_id, system_id, content)
@@ -1387,8 +1387,8 @@ int php_dom_shim_add_dtd_entity(xmlDocPtr doc, xmlDtdPtr dtd, const xmlChar *nam
 	if (entity == NULL) {
 		return 0;
 	}
-	if (kind == XML_INTERNAL_GENERAL_ENTITY) {
-		entity->orig = xmlStrdup(content);
+	if (original != NULL) {
+		entity->orig = xmlStrdup(original);
 		return entity->orig != NULL;
 	}
 	if (system_id != NULL) {

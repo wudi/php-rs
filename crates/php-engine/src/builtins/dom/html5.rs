@@ -573,7 +573,10 @@ use xmloxide::validation::dtd::{
 };
 
 enum DtdEntityValue {
-    Internal(String),
+    Internal {
+        original: String,
+        replacement: String,
+    },
     Parameter(xmloxide::validation::dtd::EntityKind),
     Unparsed {
         public: Option<String>,
@@ -736,7 +739,7 @@ fn supported_dtd_declarations<'a>(
                         |entity| {
                             declarations.iter().any(|declaration| {
                                 matches!(declaration, DtdDeclaration::Entity {
-                                    name, value: DtdEntityValue::Internal(value)
+                                    name, value: DtdEntityValue::Internal { replacement: value, .. }
                                 } if name == entity && is_plain_entity_replacement(value))
                             })
                         },
@@ -1116,13 +1119,12 @@ fn parse_dtd_entity(declaration: &str) -> Option<(String, DtdEntityValue)> {
         return None;
     }
     let value = match entity.kind {
-        EntityKind::Internal(value) => {
-            // Character and parameter references require a separate
-            // original spelling and replacement value.
-            if value.contains(['&', '%']) {
-                return None;
+        EntityKind::Internal(original) => {
+            let replacement = decode_entity_character_references(&original)?;
+            DtdEntityValue::Internal {
+                original,
+                replacement,
             }
-            DtdEntityValue::Internal(value)
         }
         EntityKind::External {
             system_id,
@@ -1163,6 +1165,32 @@ fn parse_dtd_entity(declaration: &str) -> Option<(String, DtdEntityValue)> {
         }
     };
     Some((entity.name, value))
+}
+
+fn decode_entity_character_references(value: &str) -> Option<String> {
+    use xmlparser::{Reference, Stream};
+
+    if value.contains('%') {
+        return None;
+    }
+    let mut remaining = value;
+    let mut replacement = String::with_capacity(value.len());
+    while let Some(amp) = remaining.find('&') {
+        replacement.push_str(&remaining[..amp]);
+        let mut stream = Stream::from(&remaining[amp..]);
+        let Reference::Char(ch) = stream.consume_reference().ok()? else {
+            return None;
+        };
+        // The predefined entities remain spelled as references in entity
+        // values. xmlparser also maps invalid numeric scalars to U+FFFD.
+        if !remaining[amp..].starts_with("&#") || ch == '\u{fffd}' {
+            return None;
+        }
+        replacement.push(ch);
+        remaining = &remaining[amp + stream.pos()..];
+    }
+    replacement.push_str(remaining);
+    Some(replacement)
 }
 
 fn parse_dtd_notation(source: &str) -> Option<(NotationDecl, &str)> {
@@ -1223,7 +1251,7 @@ fn external_declarations_are_compatible(
         DtdDeclaration::Entity { name, value } => {
             matches!(value, DtdEntityValue::Parameter(_))
                 || (!names.contains(&(1, name.as_str()))
-                    && matches!(value, DtdEntityValue::Internal(_)))
+                    && matches!(value, DtdEntityValue::Internal { .. }))
         }
         DtdDeclaration::Notation(notation) => !names.contains(&(2, notation.name.as_str())),
         DtdDeclaration::Attribute(attribute) => {
@@ -1283,10 +1311,14 @@ fn materialize_dtd_declarations(
             }
             DtdDeclaration::Entity { name, value } => {
                 let name = cstr(name.as_bytes());
-                let (kind, content, public, system) = match value {
-                    DtdEntityValue::Internal(value) => (
+                let (kind, content, original, public, system) = match value {
+                    DtdEntityValue::Internal {
+                        original,
+                        replacement,
+                    } => (
                         ffi::XML_INTERNAL_GENERAL_ENTITY,
-                        Some(cstr(value.as_bytes())),
+                        Some(cstr(replacement.as_bytes())),
+                        Some(cstr(original.as_bytes())),
                         None,
                         None,
                     ),
@@ -1295,12 +1327,14 @@ fn materialize_dtd_declarations(
                         Some(cstr(value.as_bytes())),
                         None,
                         None,
+                        None,
                     ),
                     DtdEntityValue::Parameter(EntityKind::External {
                         system_id,
                         public_id,
                     }) => (
                         ffi::XML_EXTERNAL_PARAMETER_ENTITY,
+                        None,
                         None,
                         public_id.as_ref().map(|id| cstr(id.as_bytes())),
                         Some(cstr(system_id.as_bytes())),
@@ -1312,6 +1346,7 @@ fn materialize_dtd_declarations(
                     } => (
                         ffi::XML_EXTERNAL_GENERAL_UNPARSED_ENTITY,
                         Some(cstr(notation.as_bytes())),
+                        None,
                         public.as_ref().map(|id| cstr(id.as_bytes())),
                         Some(cstr(system.as_bytes())),
                     ),
@@ -1323,6 +1358,9 @@ fn materialize_dtd_declarations(
                         name.as_ptr(),
                         kind,
                         content
+                            .as_ref()
+                            .map_or(std::ptr::null(), |value| value.as_ptr()),
+                        original
                             .as_ref()
                             .map_or(std::ptr::null(), |value| value.as_ptr()),
                         public.as_ref().map_or(std::ptr::null(), |id| id.as_ptr()),
@@ -1944,7 +1982,10 @@ fn materialize(
         .filter_map(|declaration| match declaration {
             DtdDeclaration::Entity {
                 name,
-                value: DtdEntityValue::Internal(value),
+                value:
+                    DtdEntityValue::Internal {
+                        replacement: value, ..
+                    },
             } => Some((name.as_str(), value.as_str())),
             _ => None,
         })
