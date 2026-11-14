@@ -23,7 +23,6 @@ use Composer\Util\Silencer;
 use Composer\XdebugHandler\XdebugHandler;
 use React\Promise\PromiseInterface;
 use Symfony\Component\Process\ExecutableFinder;
-use Symfony\Component\Console\Exception\ExceptionInterface;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Output\OutputInterface;
 
@@ -135,32 +134,14 @@ final class LockedInstallApplication extends Application
     private ?\Composer\Composer $configured = null;
     private bool $useInstallConcurrency = false;
 
-    public function doRun(InputInterface $input, OutputInterface $output): int
-    {
-        if (Platform::getEnv('COMPOSER_MAX_PARALLEL_HTTP') === false) {
-            // Bind a clone as Composer does. This recognizes global options
-            // before the command without consuming the real input.
-            $probe = clone $input;
-            try {
-                $probe->bind($this->getDefinition());
-            } catch (ExceptionInterface $ignored) {
-                // Command-specific options are bound by Composer later.
-            }
-            try {
-                $name = $probe->getFirstArgument();
-                if ($name !== null && $this->find($name)->getName() === 'install') {
-                    $this->useInstallConcurrency = true;
-                }
-            } catch (ExceptionInterface | \InvalidArgumentException $ignored) {
-                // Composer reports invalid arguments through its normal path.
-            }
-        }
-        return parent::doRun($input, $output);
-    }
-
     protected function doRunCommand(Command $command, InputInterface $input, OutputInterface $output)
     {
-        $status = parent::doRunCommand($command, $input, $output);
+        $this->useInstallConcurrency = $command instanceof \Composer\Command\InstallCommand;
+        try {
+            $status = parent::doRunCommand($command, $input, $output);
+        } finally {
+            $this->useInstallConcurrency = false;
+        }
         if ($status === 0 && $command instanceof ClearCacheCommand && $input->getOption('gc')
             && PHP_OS_FAMILY === 'Darwin' && function_exists('proc_open')) {
             $config = $this->getComposer(false)?->getConfig() ?? Factory::createConfig();
@@ -203,13 +184,19 @@ final class LockedInstallApplication extends Application
     public function getComposer(bool $required = true, ?bool $disablePlugins = null, ?bool $disableScripts = null): ?\Composer\Composer
     {
         $composer = parent::getComposer($required, $disablePlugins, $disableScripts);
-        if ($composer === null || $composer === $this->configured) {
+        if ($composer === null) {
+            return null;
+        }
+        if ($this->useInstallConcurrency) {
+            $this->useInstallConcurrency = false;
+            if (Platform::getEnv('COMPOSER_MAX_PARALLEL_HTTP') === false) {
+                $this->tuneInstallConcurrency($composer);
+            }
+        }
+        if ($composer === $this->configured) {
             return $composer;
         }
         $this->configured = $composer;
-        if ($this->useInstallConcurrency && Platform::getEnv('COMPOSER_MAX_PARALLEL_HTTP') === false) {
-            $this->tuneInstallConcurrency($composer);
-        }
 
         $composer->getEventDispatcher()->addListener(InstallerEvents::PRE_OPERATIONS_EXEC, static function (InstallerEvent $event): void {
             if (PHP_OS_FAMILY !== 'Darwin' || !$event->isExecutingOperations()) {
