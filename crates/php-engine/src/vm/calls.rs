@@ -413,13 +413,13 @@ impl Vm {
         let ce = o.ce().clone();
         match self.find_method(&ce, name, scope.as_ref()) {
             MethodLookup::Found(f) => {
-                let mut c = Call::new(f.clone());
                 // XMLReader::open()/XML() get a non-static override
                 // (`xmlreader_get_method`), so `$reader->open()` reloads in place
-                if !f.is_static()
+                let wants_this = !f.is_static()
                     || crate::builtins::xmlreader::wants_this(&f)
-                    || crate::builtins::ffi::wants_this(&f)
-                {
+                    || crate::builtins::ffi::wants_this(&f);
+                let mut c = Call::new(f);
+                if wants_this {
                     c.this = Some(o.clone());
                 }
                 c.called_scope = Some(ce);
