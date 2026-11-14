@@ -35,3 +35,24 @@ try {
     chdir($cwd);
     rmdir($dir);
 }
+
+$data = '<root xmlns:p="urn:test"><p:child>é</p:child></root>';
+foreach ([
+    'data://text/xml,' . rawurlencode($data),
+    'data://text/xml;base64,' . base64_encode($data),
+] as $uri) {
+    $legacy = new DOMDocument();
+    var_dump($legacy->load($uri), $legacy->documentURI === $uri);
+    $modern = Dom\XMLDocument::createFromFile($uri);
+    var_dump($modern->documentURI === $uri, $modern->documentElement->firstElementChild->namespaceURI);
+    $previous = fopen('php://memory', 'rb');
+    $sx = simplexml_load_file($uri);
+    $next = fopen('php://memory', 'rb');
+    var_dump((int) $next - (int) $previous);
+    foreach ([$sx, new SimpleXMLElement($uri, 0, true)] as $element) {
+        var_dump(dom_import_simplexml($element)->ownerDocument->documentURI === $uri);
+        var_dump((string) $element->children('p', true)->child);
+    }
+    fclose($next);
+    fclose($previous);
+}

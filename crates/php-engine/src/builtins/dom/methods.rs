@@ -3921,7 +3921,7 @@ fn modern_parse(vm: &mut Vm, a: &mut [Zval], mode: LoadMode, html: bool) -> Zval
     } else if html {
         parse_html(&source)
     } else if mode == LoadMode::File
-        && let Some(doc) = document::parse_local_xml_file(
+        && let Some(doc) = document::parse_xml_resource(
             vm,
             &source,
             options,

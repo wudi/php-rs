@@ -281,7 +281,7 @@ pub fn parse_file(
         && props.preservewhitespace
         && !props.substituteentities
         && !props.recover
-        && let Some(doc) = parse_local_xml_file(vm, source, options, None, XmlFileKind::Legacy)
+        && let Some(doc) = parse_xml_resource(vm, source, options, None, XmlFileKind::Legacy)
     {
         return (Some(doc), ParseErrors::default());
     }
@@ -293,7 +293,7 @@ pub fn parse_simplexml_file(
     source: &[u8],
     options: i64,
 ) -> (Option<*mut ffi::xmlDoc>, ParseErrors) {
-    if let Some(doc) = parse_local_xml_file(vm, source, options, None, XmlFileKind::SimpleXml) {
+    if let Some(doc) = parse_xml_resource(vm, source, options, None, XmlFileKind::SimpleXml) {
         return (Some(doc), ParseErrors::default());
     }
     parse_file_with_encoding(vm, &DocProps::default(), source, options, None)
@@ -305,7 +305,72 @@ pub(super) enum XmlFileKind {
     Modern,
 }
 
-pub(super) fn parse_local_xml_file(
+// The Rust tree and the PHP-visible tree coexist during materialization.
+const MAX_NATIVE_XML_RESOURCE_BYTES: usize = 256 * 1024;
+
+pub(super) fn parse_xml_resource(
+    vm: &mut Vm,
+    source: &[u8],
+    options: i64,
+    encoding: Option<&[u8]>,
+    kind: XmlFileKind,
+) -> Option<ffi::xmlDocPtr> {
+    if vm.ext.libxml.entity_loader_disabled || vm.ext.libxml.entity_loader.is_some() {
+        return None;
+    }
+    if source.starts_with(b"data://") {
+        return parse_data_xml(vm, source, options, encoding, kind);
+    }
+    parse_local_xml_file(vm, source, options, encoding, kind)
+}
+
+fn parse_data_xml(
+    vm: &mut Vm,
+    source: &[u8],
+    options: i64,
+    encoding: Option<&[u8]>,
+    kind: XmlFileKind,
+) -> Option<ffi::xmlDocPtr> {
+    use crate::builtins::{fs, streams};
+
+    // Bound the encoded input before the stream wrapper allocates its buffer.
+    if source.len() > MAX_NATIVE_XML_RESOURCE_BYTES
+        || !vm.ini_on(b"allow_url_fopen")
+        || !fs::wrapper_known(vm, source)
+        || streams::user_wrapper_class(vm, source).is_some()
+        || source.windows(3).any(|part| part == b"%00")
+    {
+        return None;
+    }
+    fluent_uri::Uri::parse(std::str::from_utf8(source).ok()?).ok()?;
+    let comma = source.iter().position(|&byte| byte == b',')?;
+    if source[..comma].ends_with(b";base64") {
+        crate::builtins::hash::base64_decode(&source[comma + 1..], true)?;
+    }
+    let context = vm.ext.libxml.streams_context.clone();
+    let name = vm.current_function_name();
+    let opened = streams::open_wrapper_ex(
+        vm, source, b"rb", true, false, &name, &context, false, false,
+    )?;
+    let mut stream = opened.into_stream(vm, source, true, false, &name);
+    let bytes = stream.read_exact_up_to(MAX_NATIVE_XML_RESOURCE_BYTES + 1, vm)?;
+    if bytes.len() > MAX_NATIVE_XML_RESOURCE_BYTES {
+        return None;
+    }
+    let doc = html5::parse_xml_document(
+        &bytes,
+        options,
+        encoding,
+        html5::XmlDocumentKind::File {
+            url: source,
+            modern: matches!(kind, XmlFileKind::Modern),
+        },
+    )?;
+    streams::burn_stream_id(vm, &stream);
+    Some(doc)
+}
+
+fn parse_local_xml_file(
     vm: &mut Vm,
     source: &[u8],
     options: i64,
@@ -316,14 +381,10 @@ pub(super) fn parse_local_xml_file(
     use std::io::Read;
     use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
 
-    // The Rust tree and the PHP-visible tree coexist during materialization.
-    const MAX_BYTES: usize = 256 * 1024;
     if source.is_empty()
         || source.contains(&0)
         || !fs::wrapper_known(vm, b"file:///")
         || streams::user_wrapper_class(vm, b"file:///").is_some()
-        || vm.ext.libxml.entity_loader_disabled
-        || vm.ext.libxml.entity_loader.is_some()
     {
         return None;
     }
@@ -346,14 +407,14 @@ pub(super) fn parse_local_xml_file(
         .open(&path)
         .ok()?;
     let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_BYTES as u64 {
+    if !metadata.is_file() || metadata.len() > MAX_NATIVE_XML_RESOURCE_BYTES as u64 {
         return None;
     }
     let mut bytes = Vec::new();
-    file.take((MAX_BYTES + 1) as u64)
+    file.take((MAX_NATIVE_XML_RESOURCE_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
         .ok()?;
-    if bytes.len() > MAX_BYTES {
+    if bytes.len() > MAX_NATIVE_XML_RESOURCE_BYTES {
         return None;
     }
     let (name, preserve_escapes) = match kind {

@@ -650,7 +650,7 @@ pub(crate) fn open_write(
 /// Spend the ids an internal open registers and then drops: one for the
 /// stream itself, and one more for the memory stream a TEMP or RFC2397 stream
 /// encloses (memory.c:567).
-fn burn_stream_id(vm: &mut Vm, s: &Stream) {
+pub(crate) fn burn_stream_id(vm: &mut Vm, s: &Stream) {
     crate::resource::burn_resource_id(vm);
     if matches!(s.stream_type, "TEMP" | "RFC2397") {
         crate::resource::burn_resource_id(vm);

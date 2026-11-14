@@ -810,8 +810,9 @@ the full run.
 Legacy and modern DOM and SimpleXML also parse eligible local regular files
 with xmloxide. The Rust path uses the VM working directory and preserves
 each API's document URI, including local `file://` and `file://localhost`
-URLs with percent escapes. Other stream wrappers, external loaders, and files over
-the 256 KiB native input budget still use the existing parser path.
+URLs with percent escapes. Valid `data://` streams use the PHP stream wrapper
+and xmloxide within the 256 KiB native input budget. Other stream wrappers,
+external loaders, and larger inputs still use the existing parser path.
 
 ### `dom` — what is left (2026-10-31)
 
