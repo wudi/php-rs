@@ -2162,7 +2162,9 @@ fn getinfo_all(easy: &Easy2<CurlData>) -> ZArray {
     d(&mut a, "redirect_time", curl_sys::CURLINFO_REDIRECT_TIME);
     s(&mut a, "redirect_url", curl_sys::CURLINFO_REDIRECT_URL);
     s(&mut a, "primary_ip", curl_sys::CURLINFO_PRIMARY_IP);
-    a.set(Key::from("certinfo"), Zval::new_arr());
+    if let Some(certs) = certinfo(easy) {
+        a.set(Key::from("certinfo"), certs);
+    }
     l(&mut a, "primary_port", curl_sys::CURLINFO_PRIMARY_PORT);
     s(&mut a, "local_ip", curl_sys::CURLINFO_LOCAL_IP);
     l(&mut a, "local_port", curl_sys::CURLINFO_LOCAL_PORT);
@@ -2210,6 +2212,9 @@ fn curl_getinfo(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn getinfo_one(easy: &Easy2<CurlData>, option: i64) -> Zval {
     let d = easy.get_ref();
     match option {
+        x if x == curl_sys::CURLINFO_CERTINFO as i64 => {
+            return certinfo(easy).unwrap_or(Zval::Bool(false));
+        }
         OPT_INFO_HEADER_OUT => {
             return match &d.header_str {
                 Some(Zval::Str(s)) => Zval::Str(s.clone()),
@@ -2239,6 +2244,36 @@ fn getinfo_one(easy: &Easy2<CurlData>, option: i64) -> Zval {
             .unwrap_or(Zval::Bool(false)),
         _ => Zval::Bool(false),
     }
+}
+
+// libcurl owns the certificate array and its lists until the next transfer
+// or handle cleanup. Copy the values into PHP arrays while the handle is live.
+fn certinfo(easy: &Easy2<CurlData>) -> Option<Zval> {
+    let mut info: *mut curl_sys::curl_certinfo = std::ptr::null_mut();
+    if unsafe { curl_sys::curl_easy_getinfo(easy.raw(), curl_sys::CURLINFO_CERTINFO, &mut info) }
+        != curl_sys::CURLE_OK
+    {
+        return None;
+    }
+    let mut result = ZArray::new();
+    if let Some(info) = unsafe { info.as_ref() } {
+        for index in 0..info.num_of_certs {
+            let mut cert = ZArray::new();
+            let mut field = unsafe { *info.certinfo.add(index as usize) };
+            while let Some(entry) = unsafe { field.as_ref() } {
+                let bytes = unsafe { CStr::from_ptr(entry.data) }.to_bytes();
+                if let Some(end) = bytes.iter().take(63).position(|byte| *byte == b':') {
+                    cert.set(
+                        Key::from_bytes(&bytes[..end]),
+                        Zval::from(bytes[end + 1..].to_vec()),
+                    );
+                }
+                field = entry.next;
+            }
+            result.push(Zval::arr(cert));
+        }
+    }
+    Some(Zval::arr(result))
 }
 
 /// `CURLINFO_SLIST`: COOKIELIST and SSL_ENGINES become a packed array.
