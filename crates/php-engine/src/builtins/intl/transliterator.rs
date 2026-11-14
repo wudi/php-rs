@@ -3,7 +3,10 @@
 //! PHP's id/rule conversion, the direction argument and the
 //! grow-on-overflow transliteration loop.
 
-use self::{case::Case, hex::Hex};
+use self::{
+    case::{Case, LocaleCase},
+    hex::Hex,
+};
 use super::icu::{self, U_ZERO_ERROR};
 use super::normalization_boundaries;
 use super::normalizer::Form;
@@ -27,6 +30,7 @@ const REVERSE: i64 = 1;
 /// `UTRANS_FORWARD` / `UTRANS_REVERSE` (the same values).
 const UTRANS_FORWARD: i32 = 0;
 const UTRANS_REVERSE: i32 = 1;
+const U_INVALID_ID: i32 = 65569;
 
 pub struct TransData {
     pub utrans: *mut icu::UTransliterator,
@@ -53,6 +57,7 @@ enum Operation {
     Identity,
     Hex(Hex),
     Case(Case),
+    LocaleCase(LocaleCase),
 }
 
 impl NativeTransliterator {
@@ -80,7 +85,7 @@ impl NativeTransliterator {
                 "NULL" => Operation::Identity,
                 "UPPER" => Operation::Case(Case::Upper),
                 "LOWER" => Operation::Case(Case::Lower),
-                _ => return None,
+                _ => Operation::LocaleCase(LocaleCase::parse(&upper)?),
             };
             steps.push(Step {
                 id: step.to_owned(),
@@ -91,7 +96,7 @@ impl NativeTransliterator {
         Some(Self { steps })
     }
 
-    fn inverse(&self) -> Self {
+    fn inverse(&self) -> Option<Self> {
         let steps = self
             .steps
             .iter()
@@ -99,11 +104,11 @@ impl NativeTransliterator {
             .map(|step| {
                 if let Operation::Hex(hex) = step.operation {
                     let (id, hex) = hex.inverse(&step.id);
-                    return Step {
+                    return Some(Step {
                         id,
                         explicit_any: false,
                         operation: Operation::Hex(hex),
-                    };
+                    });
                 }
                 let (target, operation) = match step.operation {
                     Operation::Normalize(Form::Nfc) => ("NFD", Operation::Normalize(Form::Nfd)),
@@ -113,6 +118,7 @@ impl NativeTransliterator {
                     Operation::Remove | Operation::Identity => ("Null", Operation::Identity),
                     Operation::Case(Case::Upper) => ("Lower", Operation::Case(Case::Lower)),
                     Operation::Case(Case::Lower) => ("Upper", Operation::Case(Case::Upper)),
+                    Operation::LocaleCase(_) => return None,
                     Operation::Hex(_) => unreachable!(),
                     Operation::Normalize(Form::NfkcCasefold) => {
                         unreachable!("unsupported transliterator form")
@@ -123,14 +129,14 @@ impl NativeTransliterator {
                 } else {
                     target.to_owned()
                 };
-                Step {
+                Some(Step {
                     id,
                     explicit_any: step.explicit_any,
                     operation,
-                }
+                })
             })
-            .collect();
-        Self { steps }
+            .collect::<Option<_>>()?;
+        Some(Self { steps })
     }
 
     fn id(&self) -> String {
@@ -159,6 +165,9 @@ impl NativeTransliterator {
                     end = hex.apply(&mut input, start, end);
                 }
                 Operation::Case(case) => {
+                    end = case.apply(&mut input, start, end);
+                }
+                Operation::LocaleCase(case) => {
                     end = case.apply(&mut input, start, end);
                 }
             }
@@ -349,14 +358,16 @@ fn make(vm: &mut Vm, id: &[u8], direction: i64) -> Option<Zval> {
         return None;
     }
     if let Some(native) = NativeTransliterator::parse(id) {
-        install_native(
-            &o,
-            if direction == REVERSE {
-                native.inverse()
-            } else {
-                native
-            },
-        );
+        let native = if direction == REVERSE {
+            let Some(inverse) = native.inverse() else {
+                report_open_error(vm, id, U_INVALID_ID);
+                return None;
+            };
+            inverse
+        } else {
+            native
+        };
+        install_native(&o, native);
         return Some(Zval::Obj(o));
     }
     let u = match utf16_of(id) {
@@ -385,21 +396,24 @@ fn make(vm: &mut Vm, id: &[u8], direction: i64) -> Option<Zval> {
         )
     };
     if icu::u_failure(status) || utrans.is_null() {
-        set_obj(&o, status, None);
-        set_error_code(vm, status);
-        set_custom_msg(
-            vm,
-            &format!(
-                "unable to open ICU transliterator with id \"{}\"",
-                String::from_utf8_lossy(id)
-            ),
-        );
+        report_open_error(vm, id, status);
         return None;
     }
     if !object_construct(vm, &o, utrans) {
         return None;
     }
     Some(Zval::Obj(o))
+}
+
+fn report_open_error(vm: &mut Vm, id: &[u8], status: i32) {
+    set_error_code(vm, status);
+    set_custom_msg(
+        vm,
+        &format!(
+            "unable to open ICU transliterator with id \"{}\"",
+            String::from_utf8_lossy(id)
+        ),
+    );
 }
 
 fn create_fn(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -500,8 +514,13 @@ fn create_inverse(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     };
     let no = vm.instantiate_raw(&ce);
     if let Some(native) = native_of(&o) {
-        install_native(&no, native.inverse());
-        return Zval::Obj(no);
+        if let Some(inverse) = native.inverse() {
+            install_native(&no, inverse);
+            return Zval::Obj(no);
+        }
+        set_obj(&no, U_INVALID_ID, None);
+        check(vm, &no, "could not create inverse ICU transliterator");
+        return Zval::Null;
     }
     let mut status: i32 = U_ZERO_ERROR;
     let n = unsafe { icu::utrans_openInverse(p, &mut status) };

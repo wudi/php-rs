@@ -19,3 +19,12 @@ foreach (['Lower', 'Upper', 'Upper;Lower', 'Upper;Remove'] as $id) {
         }
     }
 }
+
+foreach (['tr-Lower', 'TR-Upper', 'az-Lower', 'az-Upper', 'lt-Lower', 'lt-Upper', 'lt-Upper;NFD'] as $id) {
+    $t = clone Transliterator::create($id);
+    var_dump($t->id, $t->createInverse(), intl_get_error_code(), intl_get_error_message());
+    var_dump(Transliterator::create($id, Transliterator::REVERSE), intl_get_error_code());
+    foreach (["I\u{323}\u{307}", "i\u{307}\u{307}", "Į\u{301}", "Ì J\u{301}", "😀Ii", "𐐀I"] as $input) {
+        var_dump($t->transliterate($input), $t->transliterate($input, 1));
+    }
+}

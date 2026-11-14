@@ -1,12 +1,12 @@
-//! Root-locale case transliterators over ICU4X.
+//! Case transliterators over ICU4X.
 
 use icu_casemap::CaseMapper;
 use icu_properties::{
-    CodePointSetData,
-    props::{CaseIgnorable, Cased},
+    CodePointMapData, CodePointSetData,
+    props::{CanonicalCombiningClass as Ccc, CaseIgnorable, Cased, SoftDotted},
 };
 
-use super::code_point_at;
+use super::{Form, code_point_at, normalize_range};
 
 #[derive(Clone, Copy)]
 pub(super) enum Case {
@@ -102,4 +102,107 @@ fn next_non_ignorable(
         cursor += utf16_width(point);
     }
     None
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum LocaleCase {
+    Turkic(Case),
+    Lithuanian(Case),
+}
+
+impl LocaleCase {
+    pub(super) fn parse(id: &str) -> Option<Self> {
+        match id {
+            "TR-UPPER" | "AZ-UPPER" => Some(Self::Turkic(Case::Upper)),
+            "TR-LOWER" | "AZ-LOWER" => Some(Self::Turkic(Case::Lower)),
+            "LT-UPPER" => Some(Self::Lithuanian(Case::Upper)),
+            "LT-LOWER" => Some(Self::Lithuanian(Case::Lower)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn apply(self, text: &mut Vec<u16>, start: usize, mut end: usize) -> usize {
+        // The registered ICU IDs are compound transforms. Lithuanian
+        // applies its tailoring to NFD, then recomposes after root casing.
+        let lithuanian = matches!(self, Self::Lithuanian(_));
+        if lithuanian {
+            end = normalize_range(Form::Nfd, text, start, end);
+        }
+        let case = match self {
+            Self::Turkic(case) | Self::Lithuanian(case) => case,
+        };
+        if start < end {
+            end = self.tailor(text, start, end);
+        }
+        if start < end {
+            end = case.apply(text, start, end);
+        }
+        if lithuanian && start < end {
+            end = normalize_range(Form::Nfc, text, start, end);
+        }
+        end
+    }
+
+    fn tailor(self, text: &mut Vec<u16>, start: usize, end: usize) -> usize {
+        let combining_class = CodePointMapData::<Ccc>::new();
+        let soft_dotted = CodePointSetData::new::<SoftDotted>();
+        let intervening_mark =
+            |point| !matches!(combining_class.get32(point), Ccc::NotReordered | Ccc::Above);
+        let mut output = Vec::with_capacity(end - start);
+        let mut cursor = start;
+        while cursor < end {
+            let begin = cursor;
+            let point = code_point_at(text, cursor);
+            cursor += utf16_width(point);
+            match (self, point) {
+                (Self::Turkic(Case::Upper), 0x69) => output.push(0x130),
+                (Self::Turkic(Case::Lower), 0x130) => output.push(0x69),
+                (Self::Turkic(Case::Lower), 0x49) => {
+                    let mark = skip_marks(text, cursor, end, intervening_mark);
+                    if mark < end && text[mark] == 0x307 {
+                        output.push(0x69);
+                        output.extend_from_slice(&text[cursor..mark]);
+                        cursor = mark + 1;
+                    } else {
+                        output.push(0x131);
+                    }
+                }
+                (Self::Lithuanian(Case::Lower), 0x49 | 0x4a) => {
+                    let mark = skip_marks(text, cursor, end, intervening_mark);
+                    if mark < end && combining_class.get32(code_point_at(text, mark)) == Ccc::Above
+                    {
+                        output.push(point as u16 + 0x20);
+                        // The I-with-ogonek rule keeps the ogonek before the
+                        // inserted dot so that NFC can recompose the letter.
+                        if point == 0x49 && cursor < mark && text[cursor] == 0x328 {
+                            output.push(text[cursor]);
+                            cursor += 1;
+                        }
+                        output.push(0x307);
+                    } else {
+                        output.push(point as u16);
+                    }
+                }
+                (Self::Lithuanian(Case::Upper), 0x307)
+                    if previous_non_ignorable(&output, intervening_mark)
+                        .is_some_and(|point| soft_dotted.contains32(point)) => {}
+                _ => output.extend_from_slice(&text[begin..cursor.min(text.len())]),
+            }
+        }
+        let copied_end = cursor.min(text.len());
+        let limit = start + output.len() - (copied_end - end);
+        text.splice(start..copied_end, output);
+        limit
+    }
+}
+
+fn skip_marks(text: &[u16], mut cursor: usize, end: usize, matches: impl Fn(u32) -> bool) -> usize {
+    while cursor < end {
+        let point = code_point_at(text, cursor);
+        if !matches(point) {
+            break;
+        }
+        cursor += utf16_width(point);
+    }
+    cursor
 }
