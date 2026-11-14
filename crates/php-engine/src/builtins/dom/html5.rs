@@ -366,7 +366,12 @@ pub(super) fn parse_xml_document(
         let bytes = super::document::read_local_external_dtd(vm, system_id.as_str(), base)?;
         let decoded = decode_xml_source(&bytes, None, true)?;
         let declaration = xml_encoding_declaration(&decoded, true)?;
-        external_text = decoded[declaration.map_or(0, |(_, end)| end)..].to_owned();
+        let subset = &decoded[declaration.map_or(0, |(_, end)| end)..];
+        external_text = if subset.contains("<![") {
+            expand_dtd_sections(subset)?
+        } else {
+            subset.to_owned()
+        };
         // Reuse the same declaration grammar for the external subset. Keep
         // the original DOCTYPE and its source offsets for the PHP-visible tree.
         external_text.push(']');
@@ -819,6 +824,77 @@ fn supported_dtd_declarations<'a>(
         rest = tail.trim_start_matches(whitespace);
     }
     Some((source.len() - rest.len(), declarations))
+}
+
+fn expand_dtd_sections(mut source: &str) -> Option<String> {
+    const MAX_DEPTH: usize = 128;
+    let whitespace = |ch| matches!(ch, ' ' | '\t' | '\r' | '\n');
+    let mut output = String::with_capacity(source.len());
+    let mut included = 0;
+    while !source.is_empty() {
+        source = source.trim_start_matches(whitespace);
+        if source.is_empty() {
+            break;
+        }
+        if let Some(section) = source.strip_prefix("<![") {
+            let section = section.trim_start_matches(whitespace);
+            if let Some(tail) = section.strip_prefix("INCLUDE") {
+                included += 1;
+                if included > MAX_DEPTH {
+                    return None;
+                }
+                source = tail.trim_start_matches(whitespace).strip_prefix('[')?;
+            } else {
+                if included == MAX_DEPTH {
+                    return None;
+                }
+                source = section
+                    .strip_prefix("IGNORE")?
+                    .trim_start_matches(whitespace)
+                    .strip_prefix('[')?;
+                let mut ignored = 1;
+                while ignored != 0 {
+                    // In ignored content, delimiters count even inside
+                    // apparent comments, declarations, or quoted strings.
+                    let index = source
+                        .as_bytes()
+                        .windows(3)
+                        .position(|bytes| matches!(bytes, b"<![" | b"]]>"))?;
+                    if !xml::xml_chars(source[..index].as_bytes()) {
+                        return None;
+                    }
+                    if &source[index..index + 3] == "<![" {
+                        ignored += 1;
+                        if included + ignored > MAX_DEPTH {
+                            return None;
+                        }
+                    } else {
+                        ignored -= 1;
+                    }
+                    source = &source[index + 3..];
+                }
+            }
+        } else if let Some(tail) = source.strip_prefix("]]>") {
+            included = included.checked_sub(1)?;
+            source = tail;
+        } else {
+            let (markup, tail) = if source.starts_with("<!--") {
+                let end = source[4..].find("-->")? + 7;
+                source.split_at(end)
+            } else if source.starts_with("<?") {
+                let end = source[2..].find("?>")? + 4;
+                source.split_at(end)
+            } else if source.starts_with("<!") {
+                take_dtd_markup(source)?
+            } else {
+                return None;
+            };
+            output.push_str(markup);
+            output.push('\n');
+            source = tail;
+        }
+    }
+    (included == 0).then_some(output)
 }
 
 fn take_dtd_markup(source: &str) -> Option<(&str, &str)> {

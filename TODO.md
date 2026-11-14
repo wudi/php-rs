@@ -859,9 +859,10 @@ and UTF-16 BOMs and supported text declaration encodings, including
 ISO-8859-1 and Windows-1252. Relative
 system identifiers resolve against the document's directory. The adapter
 preserves internal declaration precedence and keeps the external subset
-out of document serialization. Custom loaders, nonlocal resources,
-unsupported encodings, parameter entities, and conditional sections
-still use libxml2.
+out of document serialization. Literal external `INCLUDE` and `IGNORE`
+sections are processed in Rust, with section nesting bounded to 128.
+Custom loaders, nonlocal resources, unsupported encodings, parameter
+entities, and unsupported conditional section contents still use libxml2.
 Entity references in namespace
 declarations and `xml:id`, markup replacement text, other entity forms,
 and unsupported encodings also use the libxml2 parser.
