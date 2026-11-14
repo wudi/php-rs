@@ -1,6 +1,9 @@
 //! Case transliterators over ICU4X.
 
-use icu_casemap::CaseMapper;
+use icu_casemap::{
+    CaseMapper,
+    options::{LeadingAdjustment, TitlecaseOptions},
+};
 use icu_properties::{
     CodePointMapData, CodePointSetData,
     props::{CanonicalCombiningClass as Ccc, CaseIgnorable, Cased, Script, SoftDotted},
@@ -12,6 +15,7 @@ use super::{Form, code_point_at, normalize_range};
 pub(super) enum Case {
     Upper,
     Lower,
+    Title,
 }
 
 impl Case {
@@ -23,6 +27,9 @@ impl Case {
         let mut output = Vec::with_capacity(end - start);
         let mut cursor = start;
         let mut limit = end;
+        let mut title_next = true;
+        let mut title_options = TitlecaseOptions::default();
+        title_options.leading_adjustment = Some(LeadingAdjustment::None);
         while cursor < end {
             let point = if cursor != start && matches!(text[cursor], 0xdc00..=0xdfff) {
                 let preceding = output.last().copied();
@@ -36,6 +43,15 @@ impl Case {
             };
             let begin = cursor;
             cursor += utf16_width(point);
+            let mapping = if matches!(self, Self::Title) {
+                // ICU's case-type value also sets a bit for case-ignorable
+                // characters. A nonzero value keeps the run in lower mode.
+                let mapping = if title_next { Self::Title } else { Self::Lower };
+                title_next = !cased.contains32(point) && !ignorable.contains32(point);
+                mapping
+            } else {
+                self
+            };
             let Some(ch) = char::from_u32(point) else {
                 output.push(text[begin]);
                 continue;
@@ -43,8 +59,11 @@ impl Case {
             // CaseMapTransliterator sees preceding replacements. Its context
             // ends at the requested UTF-16 limit, including when the next
             // code point straddles that limit.
-            if matches!(self, Self::Lower) && ch == 'Σ' {
-                let before = previous_non_ignorable(&output, |cp| ignorable.contains32(cp));
+            if matches!(mapping, Self::Lower) && ch == 'Σ' {
+                let prefix = start.checked_sub(1).map(|index| text[index]);
+                let before = previous_non_ignorable_with_prefix(&output, prefix, |cp| {
+                    ignorable.contains32(cp)
+                });
                 let after = next_non_ignorable(text, cursor, end, |cp| ignorable.contains32(cp));
                 let is_final = before.is_some_and(|cp| cased.contains32(cp))
                     && !after.is_some_and(|cp| cased.contains32(cp));
@@ -53,9 +72,14 @@ impl Case {
             }
             let mut buffer = [0; 4];
             let scalar: &str = ch.encode_utf8(&mut buffer);
-            let mapped = match self {
+            let mapped = match mapping {
                 Self::Upper => mapper.uppercase_to_string(scalar, &root),
                 Self::Lower => mapper.lowercase_to_string(scalar, &root),
+                Self::Title => mapper.titlecase_segment_with_only_case_data_to_string(
+                    scalar,
+                    &root,
+                    title_options,
+                ),
             };
             if mapped == scalar {
                 output.extend_from_slice(&text[begin..cursor.min(text.len())]);
@@ -77,9 +101,21 @@ fn utf16_width(point: u32) -> usize {
 }
 
 fn previous_non_ignorable(text: &[u16], ignorable: impl Fn(u32) -> bool) -> Option<u32> {
+    previous_non_ignorable_with_prefix(text, None, ignorable)
+}
+
+fn previous_non_ignorable_with_prefix(
+    text: &[u16],
+    prefix: Option<u16>,
+    ignorable: impl Fn(u32) -> bool,
+) -> Option<u32> {
     let mut cursor = text.len();
     while cursor > 0 {
-        let point = code_point_at(text, cursor - 1);
+        // ICU can decode a pair across the context start boundary.
+        let point = match (cursor, prefix) {
+            (1, Some(lead)) => code_point_at(&[lead, text[0]], 1),
+            _ => code_point_at(text, cursor - 1),
+        };
         if !ignorable(point) {
             return Some(point);
         }

@@ -85,6 +85,7 @@ impl NativeTransliterator {
                 "NULL" => Operation::Identity,
                 "UPPER" => Operation::Case(Case::Upper),
                 "LOWER" => Operation::Case(Case::Lower),
+                "TITLE" => Operation::Case(Case::Title),
                 _ => Operation::LocaleCase(LocaleCase::parse(&upper)?),
             };
             steps.push(Step {
@@ -116,7 +117,9 @@ impl NativeTransliterator {
                     Operation::Normalize(Form::Nfkc) => ("NFKD", Operation::Normalize(Form::Nfkd)),
                     Operation::Normalize(Form::Nfkd) => ("NFKC", Operation::Normalize(Form::Nfkc)),
                     Operation::Remove | Operation::Identity => ("Null", Operation::Identity),
-                    Operation::Case(Case::Upper) => ("Lower", Operation::Case(Case::Lower)),
+                    Operation::Case(Case::Upper | Case::Title) => {
+                        ("Lower", Operation::Case(Case::Lower))
+                    }
                     Operation::Case(Case::Lower) => ("Upper", Operation::Case(Case::Upper)),
                     Operation::LocaleCase(_) => return None,
                     Operation::Hex(_) => unreachable!(),

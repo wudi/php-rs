@@ -36,3 +36,13 @@ foreach (['EL-upper', 'el-Lower', 'NFC;el-Lower', 'el-Upper;NFD'] as $id) {
         var_dump($t->transliterate($input), $t->transliterate($input, 1));
     }
 }
+
+foreach (['Title', 'Any-tiTLe', 'NFD;Title', 'Title;Remove'] as $id) {
+    $t = clone Transliterator::create($id);
+    var_dump($t->id, $t->createInverse()->id);
+    foreach (["ß ǳ ﬃ 123abc", "aΣ ’a", "ÉCOLE can't", "𐐨xyz", "\u{0345}A", " ’AbC"] as $input) {
+        var_dump($t->transliterate($input), $t->transliterate($input, 1));
+    }
+}
+// Looking backward from sigma can decode the pair at the split start.
+var_dump(transliterator_transliterate('Title', '🄰ⁱΣ', 1, 4));
