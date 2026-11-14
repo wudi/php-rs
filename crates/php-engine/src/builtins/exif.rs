@@ -1593,6 +1593,9 @@ impl<'a> ImageInfo<'a> {
         let mut idx = 0i64;
         let mut unknown = 0i64;
         for d in &self.info_list[section] {
+            if crate::mem::overflow_pending() {
+                return;
+            }
             let name: Vec<u8> = if d.name.is_empty() {
                 let n = format!("{unknown}");
                 unknown += 1;
@@ -1629,6 +1632,9 @@ impl<'a> ImageInfo<'a> {
                     let l = d.length;
                     let mut arr = ZArray::new();
                     for ap in 0..l {
+                        if crate::mem::overflow_pending() {
+                            return;
+                        }
                         match (d.format, &d.val) {
                             (TAG_FMT_USHORT | TAG_FMT_ULONG, IVal::U(u)) => {
                                 let v = u[ap] as i32 as i64;
@@ -1711,6 +1717,9 @@ impl ImageInfo<'_> {
     /// `func(FileName): ` when a FileName was established and `func(): ` when
     /// it was not.
     fn err(&mut self, vm: &mut Vm, level: i64, msg: &str) {
+        if crate::mem::overflow_pending() {
+            return;
+        }
         self.num_errors += 1;
         if self.num_errors > 10 {
             if self.num_errors == 11 {
@@ -2292,6 +2301,10 @@ impl ImageInfo<'_> {
         let mut last_marker: u32 = MARKER_PSEUDO;
         let mut comment_correction: i32 = 1;
         loop {
+            // The scan retains each section until the image has been read.
+            if crate::mem::overflow_pending() {
+                return false;
+            }
             if last_marker == MARKER_COM && comment_correction != 0 {
                 comment_correction = 2;
             }
@@ -2559,7 +2572,11 @@ impl ImageInfo<'_> {
 
     /// `exif_thumbnail_build`.
     fn thumbnail_build(&mut self) {
-        if !self.read_thumbnail || self.thumbnail.offset == 0 || self.thumbnail.size == 0 {
+        if crate::mem::overflow_pending()
+            || !self.read_thumbnail
+            || self.thumbnail.offset == 0
+            || self.thumbnail.size == 0
+        {
             return;
         }
         match self.thumbnail.filetype {
@@ -2578,6 +2595,9 @@ impl ImageInfo<'_> {
         let new_move = new_size;
         let old = self.thumbnail.data.take().unwrap_or_default();
         let old_len = old.len();
+        if crate::mem::demand_raw(old_len + new_size) {
+            return;
+        }
         let mut data = vec![0u8; old_len + new_size];
         data[new_move..new_move + old_len].copy_from_slice(&old);
         self.thumbnail.size += new_size as u64;
@@ -2629,6 +2649,9 @@ impl ImageInfo<'_> {
 impl ImageInfo<'_> {
     /// `exif_process_IFD_in_TIFF`.
     fn process_ifd_in_tiff(&mut self, vm: &mut Vm, dir_offset: u64, section_index: usize) -> bool {
+        if crate::mem::overflow_pending() {
+            return false;
+        }
         self.ifd_count += 1;
         if self.ifd_count > MAX_IFD_TAGS {
             return false;
@@ -2837,22 +2860,9 @@ impl ImageInfo<'_> {
                         && self.thumbnail.offset != 0
                         && self.read_thumbnail
                         && self.thumbnail.data.is_none()
+                        && !self.read_tiff_thumbnail(vm)
                     {
-                        let offset = self.thumbnail.offset;
-                        let size = self.thumbnail.size;
-                        self.thumbnail.data = Some(vec![0u8; size as usize]);
-                        self.out().seek(offset as i64, 0, vm);
-                        let got = {
-                            let s = self.infile.as_mut().unwrap();
-                            read_looped(s, size as usize, vm)
-                        };
-                        if got.len() as u64 != size {
-                            self.err(vm, E::WARNING, ERROR_THUMBEOF);
-                            self.thumbnail.data = None;
-                        } else {
-                            self.thumbnail.data = Some(got);
-                            self.thumbnail_build();
-                        }
+                        return false;
                     }
                 }
             } else {
@@ -2875,24 +2885,36 @@ impl ImageInfo<'_> {
                 && self.thumbnail.offset != 0
                 && self.thumbnail.size != 0
                 && self.read_thumbnail
+                && !self.read_tiff_thumbnail(vm)
             {
-                let offset = self.thumbnail.offset;
-                let size = self.thumbnail.size;
-                self.out().seek(offset as i64, 0, vm);
-                let got = {
-                    let s = self.infile.as_mut().unwrap();
-                    read_looped(s, size as usize, vm)
-                };
-                if got.len() as u64 != size {
-                    self.err(vm, E::WARNING, ERROR_THUMBEOF);
-                    self.thumbnail.data = None;
-                } else {
-                    self.thumbnail.data = Some(got);
-                    self.thumbnail_build();
-                }
+                return false;
             }
         }
         true
+    }
+
+    fn read_tiff_thumbnail(&mut self, vm: &mut Vm) -> bool {
+        let offset = self.thumbnail.offset;
+        let size = self.thumbnail.size;
+        if size > self.file_size || offset > self.file_size - size {
+            self.err(vm, E::WARNING, ERROR_THUMBEOF);
+            return true;
+        }
+        if crate::mem::overflow_pending() || crate::mem::demand_raw(size as usize) {
+            return false;
+        }
+        self.out().seek(offset as i64, 0, vm);
+        let data = read_looped(self.out(), size as usize, vm);
+        if crate::mem::overflow_pending() {
+            return false;
+        }
+        if data.len() as u64 != size {
+            self.err(vm, E::WARNING, ERROR_THUMBEOF);
+        } else {
+            self.thumbnail.data = Some(data);
+            self.thumbnail_build();
+        }
+        !crate::mem::overflow_pending()
     }
 }
 
@@ -2921,6 +2943,9 @@ impl ImageInfo<'_> {
         read_next_ifd: i32,
         tag_table: &'static [(u16, &'static str)],
     ) -> bool {
+        if crate::mem::overflow_pending() {
+            return false;
+        }
         self.ifd_count += 1;
         if self.ifd_count > MAX_IFD_TAGS {
             self.err(
