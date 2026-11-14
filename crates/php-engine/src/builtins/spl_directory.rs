@@ -1381,8 +1381,7 @@ fn rdi_has_children(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let allow_links = has_arg(args, 0) && crate::vm::ops::truthy(&arg(args, 0));
     with_fs(&o, |d| {
-        let name = d.entry_name().unwrap_or(b"").to_vec();
-        if is_invalid_or_dot(&name) {
+        if is_invalid_or_dot(d.entry_name().unwrap_or(b"")) {
             return Zval::Bool(false);
         }
         let Some(full) = d.file_name() else {
