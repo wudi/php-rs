@@ -25,6 +25,7 @@ final class CachedZipDownloader extends ZipDownloader
     private $worker = null;
     private array $pipes = [];
     private ?string $extractorFingerprint = null;
+    private bool $pruned = false;
 
     public function __destruct()
     {
@@ -93,6 +94,10 @@ final class CachedZipDownloader extends ZipDownloader
     protected function extract(\Composer\Package\PackageInterface $package, string $file, string $path): PromiseInterface
     {
         $cacheDir = $this->config->get('cache-files-dir');
+        if (!$this->pruned && !$this->config->get('cache-read-only')) {
+            $this->pruned = true;
+            $this->cacheOperation('prune', '', $cacheDir, (string) $this->config->get('cache-files-ttl'));
+        }
         $digest = Silencer::call('hash_file', 'sha256', $file);
         if ($digest === false) {
             return parent::extract($package, $file, $path);

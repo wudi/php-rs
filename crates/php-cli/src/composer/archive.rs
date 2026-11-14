@@ -1,8 +1,9 @@
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, BufRead, Write};
 use std::os::unix::ffi::OsStringExt;
 use std::path::Path;
+use std::time::{Duration, SystemTime};
 
 use tempfile::Builder;
 
@@ -32,13 +33,10 @@ fn extract(args: Vec<OsString>) -> Result<()> {
     let destination = Path::new(destination);
     let root = Path::new(cache_dir).join(".php-rs-extracted-v2");
     let key = key.to_str().ok_or("invalid ZIP cache key")?;
-    let valid_key = key.split_once('-').is_some_and(|(mask, digest)| {
-        mask.len() == 3
-            && mask.bytes().all(|b| matches!(b, b'0'..=b'7'))
-            && digest.len() == 64
-            && digest.bytes().all(|b| b.is_ascii_hexdigit())
-    });
-    if !valid_key {
+    if mode == "prune" {
+        return prune(&root, Duration::from_secs(key.parse()?));
+    }
+    if !valid_key(key) {
         return Err("invalid ZIP cache key".into());
     }
     let cached = root.join(key);
@@ -52,6 +50,43 @@ fn extract(args: Vec<OsString>) -> Result<()> {
         Some("store") => store(destination, &cached, &root),
         _ => Err("invalid ZIP helper mode".into()),
     }
+}
+
+fn valid_key(key: &str) -> bool {
+    key.split_once('-').is_some_and(|(mask, digest)| {
+        mask.len() == 3
+            && mask.bytes().all(|b| matches!(b, b'0'..=b'7'))
+            && digest.len() == 64
+            && digest.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+
+fn prune(root: &Path, ttl: Duration) -> Result<()> {
+    let now = SystemTime::now();
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries.flatten() {
+        if !entry.file_name().to_str().is_some_and(valid_key) {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let expired = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= ttl);
+        if metadata.is_dir() && expired {
+            // Move the entry out of the lookup path before recursive removal.
+            let work = Builder::new().prefix("php-rs-prune-").tempdir_in(root)?;
+            let _ = fs::rename(entry.path(), work.path().join("tree"));
+        }
+    }
+    Ok(())
 }
 
 fn restore(source: &Path, destination: &Path, parent: &Path) -> Result<()> {
@@ -79,6 +114,7 @@ fn store(tree: &Path, cached: &Path, root: &Path) -> Result<()> {
     let work = Builder::new().prefix("php-rs-zip-").tempdir_in(root)?;
     let staged = work.path().join("tree");
     clone_tree(tree, &staged)?;
+    File::open(&staged)?.set_modified(SystemTime::now())?;
     fs::rename(staged, cached)?;
     Ok(())
 }

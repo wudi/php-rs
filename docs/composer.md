@@ -18,8 +18,9 @@ Composer extracts the ZIP using its normal extractor selection and error
 handling before the helper attempts to cache the result. Projects with active plugins
 or pending plugin installation use Composer's ZIP downloader. The extracted
 cache honors `--no-cache` and read-only cache settings, and can be removed
-with `composer clear-cache`. Extracted trees currently have no automatic
-size or age limit.
+with `composer clear-cache`. The first ZIP extraction in a writable install
+prunes extracted trees older than Composer’s `cache-files-ttl`, measured
+from when each tree was cached. Extracted trees have no automatic size limit.
 
 Set `PHP_RS_COMPOSER_UPSTREAM=1` to run the official entry point without the
 optimizations, using the same pinned PHAR.
