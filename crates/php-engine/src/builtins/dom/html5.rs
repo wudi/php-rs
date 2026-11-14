@@ -264,8 +264,25 @@ pub(super) fn parse_xml_document(
         return None;
     }
     let text = decode_xml_source(source, encoding)?;
-    if text.contains('\0') || text.contains("<!DOCTYPE") {
+    if text.contains('\0') {
         return None;
+    }
+    // Keep DTD declarations out of the native parser until the adapter
+    // can preserve entity, notation, element and attribute declarations.
+    if text.contains("<!DOCTYPE") {
+        for token in xmlparser::Tokenizer::from(text.as_ref()) {
+            match token.ok()? {
+                xmlparser::Token::DtdStart { .. } => return None,
+                xmlparser::Token::EmptyDtd { span, .. } => {
+                    if !xml::xml_chars(span.as_str().as_bytes()) {
+                        return None;
+                    }
+                    break;
+                }
+                xmlparser::Token::ElementStart { .. } => break,
+                _ => {}
+            }
+        }
     }
     // Normalize physical line endings before parsing so comments, CDATA,
     // and processing instructions follow XML 1.0. Keep the original text
@@ -274,12 +291,7 @@ pub(super) fn parse_xml_document(
         .contains('\r')
         .then(|| text.replace("\r\n", "\n").replace('\r', "\n"));
     let mut parsed = xmloxide::parser::parse_str(normalized.as_deref().unwrap_or(&text)).ok()?;
-    if !parsed.diagnostics.is_empty()
-        || parsed.version.as_deref().is_some_and(|v| v != "1.0")
-        || parsed
-            .children(parsed.root())
-            .any(|id| matches!(parsed.node(id).kind, NodeKind::DocumentType { .. }))
-    {
+    if !parsed.diagnostics.is_empty() || parsed.version.as_deref().is_some_and(|v| v != "1.0") {
         return None;
     }
     // XML whitespace around the document element is legal, but libxml
@@ -359,7 +371,10 @@ pub(super) fn parse_xml_document(
             unsafe { ffi::xmlFreeDoc(doc) };
             return None;
         }
-        unsafe { ffi::php_dom_shim_node_set_line(node, line) };
+        // xmlDtd shares the node header, but has no xmlNode::line field.
+        if kind != super::XML_DTD_NODE {
+            unsafe { ffi::php_dom_shim_node_set_line(node, line) };
+        }
         node = super::next_in_tree_order(node, doc.cast());
     }
     if !node.is_null() {
@@ -451,7 +466,8 @@ fn xml_declaration_encoding(text: &str) -> Option<Option<&[u8]>> {
 
 fn xml_source_lines(source: &str, parsed: &Document) -> Option<Vec<(i32, u16)>> {
     use super::{
-        XML_CDATA_SECTION_NODE, XML_COMMENT_NODE, XML_ELEMENT_NODE, XML_PI_NODE, XML_TEXT_NODE,
+        XML_CDATA_SECTION_NODE, XML_COMMENT_NODE, XML_DTD_NODE, XML_ELEMENT_NODE, XML_PI_NODE,
+        XML_TEXT_NODE,
     };
     use xmlparser::{ElementEnd, Token, Tokenizer};
 
@@ -459,6 +475,7 @@ fn xml_source_lines(source: &str, parsed: &Document) -> Option<Vec<(i32, u16)>> 
     let mut lines = Vec::new();
     let mut offset = 0;
     let mut line = 1usize;
+    let mut external_subset = false;
     for token in Tokenizer::from(source) {
         let token = token.ok()?;
         // libxml records elements, comments and PIs at the end of the
@@ -471,6 +488,17 @@ fn xml_source_lines(source: &str, parsed: &Document) -> Option<Vec<(i32, u16)>> 
             Token::Comment { span, .. } => (XML_COMMENT_NODE, span.end()),
             Token::ProcessingInstruction { span, .. } => (XML_PI_NODE, span.end()),
             Token::Cdata { span, .. } => (XML_CDATA_SECTION_NODE, span.start()),
+            Token::EmptyDtd {
+                external_id, span, ..
+            } => {
+                external_subset = external_id.is_some();
+                (XML_DTD_NODE, span.end())
+            }
+            // An external declaration changes how unresolved attribute
+            // references are handled. Keep the reference's diagnostics.
+            Token::Attribute { value, .. } if external_subset && value.as_str().contains('&') => {
+                return None;
+            }
             Token::Text { text } => {
                 // libxml assigns a merged text node the line of its first
                 // parser chunk. Entities and CR can split those chunks.
@@ -487,6 +515,10 @@ fn xml_source_lines(source: &str, parsed: &Document) -> Option<Vec<(i32, u16)>> 
             NodeKind::ProcessingInstruction { .. } => XML_PI_NODE,
             NodeKind::CData { .. } => XML_CDATA_SECTION_NODE,
             NodeKind::Text { .. } => XML_TEXT_NODE,
+            NodeKind::DocumentType {
+                internal_subset: None,
+                ..
+            } => XML_DTD_NODE,
             _ => return None,
         };
         if kind != parsed_kind

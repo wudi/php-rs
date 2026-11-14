@@ -1,0 +1,26 @@
+<?php
+// requires: dom simplexml
+
+foreach ([
+    '<!DOCTYPE root>',
+    '<!DOCTYPE root SYSTEM "missing.dtd">',
+    '<!DOCTYPE root PUBLIC "-//Example//DTD Test 1.0//EN" "missing.dtd">',
+] as $declaration) {
+    $xml = "<!--before-->\n$declaration\n<!--after--><root/>";
+    $legacy = new DOMDocument;
+    $legacy->loadXML($xml);
+    $modern = Dom\XMLDocument::createFromString($xml);
+    foreach ([$legacy, $modern] as $document) {
+        $doctype = $document->doctype;
+        var_dump($doctype->name, $doctype->publicId, $doctype->systemId);
+        var_dump($doctype->getLineNo(), $doctype->previousSibling->nodeName, $doctype->nextSibling->nodeName);
+        echo $document->saveXml(), "\n";
+    }
+    var_dump(simplexml_load_string($xml)->getName());
+}
+
+$utf16 = "\xff\xfe" . pack('v*', ...array_values(unpack('C*',
+    '<?xml version="1.0" encoding="UTF-16"?><!DOCTYPE root><root/>'
+)));
+$modern = Dom\XMLDocument::createFromString($utf16);
+var_dump($modern->doctype->name, $modern->charset, bin2hex($modern->saveXml()));

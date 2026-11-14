@@ -218,7 +218,7 @@ pub(in crate::builtins::dom) fn fragment(
     serialize(doc, node, serialize::LIBXML_NOXMLDECL, false, None)
 }
 
-fn xml_chars(bytes: &[u8]) -> bool {
+pub(super) fn xml_chars(bytes: &[u8]) -> bool {
     std::str::from_utf8(bytes).is_ok_and(|text| {
         text.chars().all(|ch| {
             matches!(ch as u32, 9 | 10 | 13 | 0x20..=0xd7ff | 0xe000..=0xfffd | 0x10000..=0x10ffff)
