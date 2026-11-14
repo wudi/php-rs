@@ -4,8 +4,9 @@
 //! grow-on-overflow transliteration loop.
 
 use super::icu::{self, U_ZERO_ERROR};
+use super::normalization_boundaries;
 use super::normalizer::Form;
-use super::utf::{utf8_or_none as utf8_of, utf16 as utf16_of};
+use super::utf::{utf8, utf8_or_none as utf8_of, utf16 as utf16_of};
 use super::{error_reset, set_custom_msg, set_error_code};
 use crate::array::ZArray;
 use crate::func::BuiltinFn;
@@ -113,44 +114,105 @@ impl Normalization {
             .join(";")
     }
 
-    fn apply(&self, input: &[u16], start: usize, end: usize) -> Option<Result<Vec<u8>, i32>> {
-        if start == end {
-            return Some(utf8_of(input).ok_or(icu::U_INVALID_CHAR_FOUND));
-        }
-        if let Some(first) = self
-            .steps
-            .iter()
-            .find(|step| !matches!(step.operation, Operation::Identity))
-        {
-            if matches!(first.operation, Operation::Remove) {
-                // Later operations see an empty range. Validate only the
-                // remaining UTF-16, including the seam left by removal.
-                let mut remainder = input[..start].to_vec();
-                remainder.extend_from_slice(&input[end..]);
-                return Some(utf8_of(&remainder).ok_or(icu::U_INVALID_CHAR_FOUND));
-            }
-        } else {
-            return Some(utf8_of(input).ok_or(icu::U_INVALID_CHAR_FOUND));
-        }
-        let prefix = String::from_utf16(&input[..start]).ok()?;
-        let mut text = String::from_utf16(&input[start..end]).ok()?;
-        let suffix = String::from_utf16(&input[end..]).ok()?;
+    fn apply(&self, mut input: Vec<u16>, start: usize, mut end: usize) -> Result<Vec<u8>, i32> {
         for step in &self.steps {
+            if start >= end {
+                break;
+            }
             match step.operation {
                 Operation::Normalize(form) => {
-                    if let std::borrow::Cow::Owned(normalized) = form.normalize(&text) {
-                        text = normalized;
-                    }
+                    end = normalize_range(form, &mut input, start, end);
                 }
                 Operation::Remove => {
-                    text.clear();
+                    input.drain(start..end);
                     break;
                 }
                 Operation::Identity => {}
             }
         }
-        Some(Ok((prefix + &text + &suffix).into_bytes()))
+        utf8(&input)
     }
+}
+
+fn code_point_at(text: &[u16], index: usize) -> u32 {
+    let unit = text[index];
+    let pair = match unit {
+        0xd800..=0xdbff => text.get(index + 1).map(|&low| (unit, low)),
+        0xdc00..=0xdfff if index != 0 => Some((text[index - 1], unit)),
+        _ => None,
+    };
+    if let Some((high @ 0xd800..=0xdbff, low @ 0xdc00..=0xdfff)) = pair {
+        return 0x10000 + (u32::from(high - 0xd800) << 10) + u32::from(low - 0xdc00);
+    }
+    u32::from(unit)
+}
+
+fn normalize_range(form: Form, text: &mut Vec<u16>, start: usize, end: usize) -> usize {
+    let splits_pair = |index| matches!(text.get(index), Some(0xdc00..=0xdfff));
+    if !splits_pair(start)
+        && !splits_pair(end)
+        && let Ok(segment) = String::from_utf16(&text[start..end])
+    {
+        let normalized = form.normalize(&segment);
+        if normalized == segment {
+            return end;
+        }
+        let length = normalized.encode_utf16().count();
+        text.splice(start..end, normalized.encode_utf16());
+        return start + length;
+    }
+
+    let no_boundary = match form {
+        Form::Nfc => normalization_boundaries::NFC,
+        Form::Nfd => normalization_boundaries::NFD,
+        Form::Nfkc => normalization_boundaries::NFKC,
+        Form::Nfkd => normalization_boundaries::NFKD,
+        Form::NfkcCasefold => unreachable!("unsupported transliterator form"),
+    };
+    // ICU reads the code point containing the cursor, but advances and
+    // replaces from the original UTF-16 offset. This can cross the end
+    // of the selected range when either endpoint is inside a pair.
+    let mut limit = end;
+    let mut cursor = start;
+    let mut point = code_point_at(text, cursor);
+    let mut segment = String::new();
+    while cursor < limit {
+        if char::from_u32(point).is_none() {
+            // An unpaired surrogate is inert and separates segments.
+            cursor += 1;
+            if cursor < limit {
+                point = code_point_at(text, cursor);
+            }
+            continue;
+        }
+        let segment_start = cursor;
+        segment.clear();
+        while let Some(ch) = char::from_u32(point) {
+            cursor += ch.len_utf16();
+            segment.push(ch);
+            if cursor >= limit {
+                break;
+            }
+            point = code_point_at(text, cursor);
+            let index = no_boundary.partition_point(|&(_, last)| last < point);
+            if no_boundary
+                .get(index)
+                .is_none_or(|&(first, _)| first > point)
+            {
+                break;
+            }
+        }
+        let normalized = form.normalize(&segment);
+        if normalized != segment {
+            let length = normalized.encode_utf16().count();
+            let consumed = cursor - segment_start;
+            let replace_end = cursor.min(text.len());
+            text.splice(segment_start..replace_end, normalized.encode_utf16());
+            cursor = segment_start + length;
+            limit = (limit + length).saturating_sub(consumed);
+        }
+    }
+    limit
 }
 
 impl Drop for TransData {
@@ -249,16 +311,12 @@ fn install_normalization(o: &ZObj, normalization: Normalization) {
 
 /// `create_transliterator` (transliterator_methods.c:30).
 fn make(vm: &mut Vm, id: &[u8], direction: i64) -> Option<Zval> {
-    make_inner(vm, id, direction, true)
-}
-
-fn make_inner(vm: &mut Vm, id: &[u8], direction: i64, native: bool) -> Option<Zval> {
     let ce = vm.find_class(b"Transliterator")?;
     let o = vm.instantiate_raw(&ce);
     if direction != FORWARD && direction != REVERSE {
         return None;
     }
-    if native && let Some(normalization) = Normalization::parse(id) {
+    if let Some(normalization) = Normalization::parse(id) {
         install_normalization(
             &o,
             if direction == REVERSE {
@@ -525,33 +583,22 @@ fn transliterate(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         set_custom_msg(vm, &msg);
         return Zval::Bool(false);
     }
-    let compatibility;
-    let p = if let Some(normalization) = normalization_of(&o) {
+    if let Some(normalization) = normalization_of(&o) {
         let end = if limit == -1 {
             ustr.len()
         } else {
             limit as usize
         };
-        if let Some(result) = normalization.apply(&ustr, start as usize, end) {
-            return match result {
-                Ok(text) => Zval::Str(ZStr::new(text)),
-                Err(code) => {
-                    set_obj(&o, code, None);
-                    check(vm, &o, "Error converting value to UTF-8");
-                    Zval::Bool(false)
-                }
-            };
-        }
-        // ICU's UTF-16 API can address the middle of a surrogate pair.
-        let Some(Zval::Obj(object)) = make_inner(vm, normalization.id().as_bytes(), FORWARD, false)
-        else {
-            return Zval::Bool(false);
+        return match normalization.apply(ustr, start as usize, end) {
+            Ok(text) => Zval::Str(ZStr::new(text)),
+            Err(code) => {
+                set_obj(&o, code, None);
+                check(vm, &o, "Error converting value to UTF-8");
+                Zval::Bool(false)
+            }
         };
-        compatibility = object;
-        trans_of(&compatibility).unwrap_or(std::ptr::null_mut())
-    } else {
-        trans_of(&o).unwrap_or(std::ptr::null_mut())
-    };
+    }
+    let p = trans_of(&o).unwrap_or(std::ptr::null_mut());
     let mut capacity = ustr.len() + 1;
     loop {
         // ICU writes into a scratch copy; ustr stays the source for a retry

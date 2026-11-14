@@ -279,6 +279,7 @@ mod locale_likely_aliases;
 mod locale_tag;
 pub mod msgformat;
 mod native_collation;
+mod normalization_boundaries;
 pub mod normalizer;
 mod normalizer_tables;
 pub mod resourcebundle;

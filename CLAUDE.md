@@ -262,6 +262,14 @@ python3 scripts/gen_intl_transliterator_ids.py target/php-reference-8.5.14-dev/s
   > crates/php-engine/src/builtins/intl/transliterator_ids.txt
 ```
 
+Generate the boundary-before ranges used when a transliterator's UTF-16
+offset falls inside a surrogate pair. The generator takes the ICU 79.1
+common shared library.
+
+```sh
+python3 scripts/gen_intl_normalization_boundaries.py /path/to/libicuuc.so +  > crates/php-engine/src/builtins/intl/normalization_boundaries.rs
+```
+
 Generate the Windows-to-IANA time zone map from ICU release 79.1
 (`icu4c/source/data/misc/windowsZones.txt`).
 

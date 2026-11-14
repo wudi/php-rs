@@ -24,3 +24,12 @@ var_dump(transliterator_transliterate('Null', '😀é', 1, 2));
 
 $normalizeThenRemove = Transliterator::create('NFKD;Remove');
 var_dump($normalizeThenRemove->transliterate('😀ﬁ', 1, 3), $normalizeThenRemove->getErrorCode());
+
+foreach (['NFD', 'NFKC', 'NFKD;NFC'] as $id) {
+    $transliterator = Transliterator::create($id);
+    foreach (["𝔘\u{301}", "\u{1d15e}x"] as $input) {
+        foreach ([[0, 1], [1, 2], [1, 3]] as [$start, $end]) {
+            var_dump($transliterator->transliterate($input, $start, $end), $transliterator->getErrorCode());
+        }
+    }
+}
