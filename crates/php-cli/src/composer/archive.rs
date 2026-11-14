@@ -30,7 +30,7 @@ fn extract(args: Vec<OsString>) -> Result<()> {
         return Err("invalid ZIP helper arguments".into());
     };
     let destination = Path::new(destination);
-    let root = Path::new(cache_dir).join(".php-rs-extracted-v1");
+    let root = Path::new(cache_dir).join(".php-rs-extracted-v2");
     let key = key.to_str().ok_or("invalid ZIP cache key")?;
     let valid_key = key.split_once('-').is_some_and(|(mask, digest)| {
         mask.len() == 3

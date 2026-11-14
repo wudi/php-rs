@@ -81,7 +81,7 @@ def main():
                 cache = project / "cache"
                 if args.seed_cache is not None:
                     shutil.copytree(args.seed_cache, cache,
-                                    ignore=shutil.ignore_patterns(".php-rs-extracted-v1"))
+                                    ignore=shutil.ignore_patterns(".php-rs-extracted-v*"))
                 env["COMPOSER_CACHE_DIR"] = str(cache)
                 for mode in modes:
                     env["COMPOSER_DISABLE_NETWORK"] = "0" if mode == "cold" else "1"
@@ -92,7 +92,7 @@ def main():
                     if proc.returncode:
                         raise SystemExit(proc.stdout.decode(errors="replace"))
                     if label != "official" and mode == first_mode and sys.platform == "darwin":
-                        extracted = project / "cache/files/.php-rs-extracted-v1"
+                        extracted = project / "cache/files/.php-rs-extracted-v2"
                         if not extracted.is_dir() or not any(extracted.iterdir()):
                             raise SystemExit("The fixture did not populate the extracted ZIP cache")
                     results[label][mode].append(elapsed)

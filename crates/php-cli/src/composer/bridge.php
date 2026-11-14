@@ -18,11 +18,13 @@ use Composer\Util\Platform;
 use Composer\Util\Silencer;
 use Composer\XdebugHandler\XdebugHandler;
 use React\Promise\PromiseInterface;
+use Symfony\Component\Process\ExecutableFinder;
 
 final class CachedZipDownloader extends ZipDownloader
 {
     private $worker = null;
     private array $pipes = [];
+    private ?string $extractorFingerprint = null;
 
     public function __destruct()
     {
@@ -71,6 +73,23 @@ final class CachedZipDownloader extends ZipDownloader
         return $result === '1';
     }
 
+    private function extractorFingerprint(): string
+    {
+        if ($this->extractorFingerprint === null) {
+            $finder = new ExecutableFinder();
+            $identity = [PHP_VERSION, phpversion('zip'), defined('ZipArchive::LIBZIP_VERSION') ? \ZipArchive::LIBZIP_VERSION : null];
+            foreach (['unzip', '7z', '7zz', '7za'] as $name) {
+                $path = $finder->find($name);
+                $identity[] = [$path, $path === null ? null : Silencer::call('hash_file', 'sha256', $path)];
+            }
+            foreach (['UNZIP', 'UNZIPOPT', 'LANG', 'LC_ALL', 'LC_CTYPE'] as $name) {
+                $identity[] = getenv($name);
+            }
+            $this->extractorFingerprint = hash('sha256', serialize($identity));
+        }
+        return $this->extractorFingerprint;
+    }
+
     protected function extract(\Composer\Package\PackageInterface $package, string $file, string $path): PromiseInterface
     {
         $cacheDir = $this->config->get('cache-files-dir');
@@ -78,8 +97,8 @@ final class CachedZipDownloader extends ZipDownloader
         if ($digest === false) {
             return parent::extract($package, $file, $path);
         }
-        $key = sprintf('%03o-%s', umask(), $digest);
-        if (is_dir($cacheDir . '/.php-rs-extracted-v1/' . $key)
+        $key = sprintf('%03o-%s', umask(), hash('sha256', $this->extractorFingerprint() . $digest));
+        if (is_dir($cacheDir . '/.php-rs-extracted-v2/' . $key)
             && $this->cacheOperation('restore', $path, $cacheDir, $key)) {
             return \React\Promise\resolve(null);
         }
