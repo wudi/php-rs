@@ -270,18 +270,7 @@ pub(super) fn parse_xml_document(
     {
         return None;
     }
-    let text = if let Some(encoding) = encoding {
-        let codec = if encoding.eq_ignore_ascii_case(b"UTF-8") {
-            UTF_8
-        } else if encoding.eq_ignore_ascii_case(b"Windows-1252") {
-            encoding_rs::WINDOWS_1252
-        } else {
-            return None;
-        };
-        codec.decode_without_bom_handling_and_without_replacement(source)?
-    } else {
-        std::borrow::Cow::Borrowed(std::str::from_utf8(source).ok()?)
-    };
+    let text = decode_xml_source(source, encoding)?;
     // Normalize physical line endings before parsing so comments, CDATA,
     // and processing instructions follow XML 1.0. Keep the original text
     // for line accounting and leave character references untouched.
@@ -291,10 +280,6 @@ pub(super) fn parse_xml_document(
     let mut parsed = xmloxide::parser::parse_str(normalized.as_deref().unwrap_or(&text)).ok()?;
     if !parsed.diagnostics.is_empty()
         || parsed.version.as_deref().is_some_and(|v| v != "1.0")
-        || parsed
-            .encoding
-            .as_deref()
-            .is_some_and(|e| encoding.is_none() && !e.eq_ignore_ascii_case("UTF-8"))
         || parsed
             .children(parsed.root())
             .any(|id| matches!(parsed.node(id).kind, NodeKind::DocumentType { .. }))
@@ -386,6 +371,59 @@ pub(super) fn parse_xml_document(
         return None;
     }
     Some(doc)
+}
+
+fn decode_xml_source<'a>(
+    source: &'a [u8],
+    override_encoding: Option<&[u8]>,
+) -> Option<std::borrow::Cow<'a, str>> {
+    use std::borrow::Cow;
+    use xmlparser::{Token, Tokenizer};
+
+    // Let libxml resolve the precedence of a BOM and a declared encoding.
+    if override_encoding.is_none() && source.starts_with(b"\xef\xbb\xbf") {
+        return None;
+    }
+    // The declaration uses ASCII syntax, even when the document body
+    // cannot be interpreted as UTF-8. Parse just that prefix to get its label.
+    let label = if let Some(label) = override_encoding {
+        label
+    } else if source.starts_with(b"<?xml") && source.get(5).is_some_and(u8::is_ascii_whitespace) {
+        let end = source.windows(2).position(|bytes| bytes == b"?>")? + 2;
+        let declaration = std::str::from_utf8(&source[..end]).ok()?;
+        let Token::Declaration { encoding, .. } = Tokenizer::from(declaration).next()?.ok()? else {
+            return None;
+        };
+        encoding.map_or(b"UTF-8".as_slice(), |label| label.as_str().as_bytes())
+    } else {
+        b"UTF-8"
+    };
+
+    if label.eq_ignore_ascii_case(b"UTF-8") {
+        return std::str::from_utf8(source).ok().map(Cow::Borrowed);
+    }
+    if label.eq_ignore_ascii_case(b"US-ASCII") {
+        return std::str::from_utf8(source)
+            .ok()
+            .filter(|text| text.is_ascii())
+            .map(Cow::Borrowed);
+    }
+    if label.eq_ignore_ascii_case(b"ISO-8859-1") {
+        // The WHATWG label maps to Windows-1252, while XML takes the
+        // ISO-8859-1 byte values literally.
+        return Some(Cow::Owned(source.iter().copied().map(char::from).collect()));
+    }
+    let codec = if label.eq_ignore_ascii_case(b"Windows-1251") {
+        encoding_rs::WINDOWS_1251
+    } else if label.eq_ignore_ascii_case(b"Windows-1252") {
+        encoding_rs::WINDOWS_1252
+    } else {
+        return None;
+    };
+    let decoded = codec.decode_without_bom_handling_and_without_replacement(source)?;
+    // encoding_rs maps undefined Windows bytes to C1 controls. libxml's
+    // converter can instead reject those bytes and emit diagnostics.
+    (!decoded.chars().any(|ch| matches!(ch, '\u{80}'..='\u{9f}'))).then_some(decoded)
 }
 
 fn xml_source_lines(source: &str, parsed: &Document) -> Option<Vec<(i32, u16)>> {

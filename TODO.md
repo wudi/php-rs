@@ -811,6 +811,13 @@ serial upstream harness under a 384 MiB process-group watchdog. The full
 SimpleXML suite has 164 passes and two skips. The full DOM suite has
 622 passes, 269 failures and 19 skips.
 
+The xmloxide path decodes XML declarations and explicit encoding overrides
+for UTF-8, US-ASCII, ISO-8859-1, Windows-1251 and Windows-1252. It preserves
+the original encoding label and source lines. A pinned-reference probe
+matched DOM and SimpleXML file and string loads with both libxml2 parser
+entry points disabled. BOM handling, DTDs and unsupported encodings
+still use libxml2.
+
 Legacy and modern DOM and SimpleXML also parse eligible local regular files
 with xmloxide. The Rust path uses the VM working directory and preserves
 each API's document URI, including local `file://` and `file://localhost`
