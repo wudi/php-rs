@@ -321,7 +321,53 @@ pub(super) fn parse_xml_resource(
     if source.starts_with(b"data://") {
         return parse_data_xml(vm, source, options, encoding, kind);
     }
+    if let Some(path) = source.strip_prefix(b"compress.zlib://") {
+        return parse_compressed_xml(vm, source, path, options, encoding, kind);
+    }
     parse_local_xml_file(vm, source, options, encoding, kind)
+}
+
+fn parse_compressed_xml(
+    vm: &mut Vm,
+    source: &[u8],
+    path: &[u8],
+    options: i64,
+    encoding: Option<&[u8]>,
+    kind: XmlFileKind,
+) -> Option<ffi::xmlDocPtr> {
+    use crate::builtins::{fs, streams};
+    use std::io::{BufRead, BufReader, Read};
+
+    if path.is_empty()
+        || path.iter().any(|&byte| matches!(byte, b':' | b'%' | 0))
+        || !fs::wrapper_known(vm, source)
+        || streams::user_wrapper_class(vm, source).is_some()
+    {
+        return None;
+    }
+    fluent_uri::Uri::parse(std::str::from_utf8(source).ok()?).ok()?;
+    let (file, _) = open_bounded_xml_file(vm, path)?;
+    // Bound both compressed reads and the inflated stream. Like gzread,
+    // the wrapper also accepts uncompressed files.
+    let mut reader = BufReader::new(file.take((MAX_NATIVE_XML_RESOURCE_BYTES + 1) as u64));
+    let bytes = if reader.fill_buf().ok()?.starts_with(b"\x1f\x8b") {
+        read_bounded_xml(flate2::bufread::MultiGzDecoder::new(reader))?
+    } else {
+        read_bounded_xml(reader)?
+    };
+    let doc = html5::parse_xml_document(
+        &bytes,
+        options,
+        encoding,
+        html5::XmlDocumentKind::File {
+            url: source,
+            modern: matches!(kind, XmlFileKind::Modern),
+        },
+    )?;
+    // PHP opens the underlying file and the compressed stream separately.
+    crate::resource::burn_resource_id(vm);
+    crate::resource::burn_resource_id(vm);
+    Some(doc)
 }
 
 fn parse_data_xml(
@@ -377,15 +423,9 @@ fn parse_local_xml_file(
     encoding: Option<&[u8]>,
     kind: XmlFileKind,
 ) -> Option<ffi::xmlDocPtr> {
-    use crate::builtins::{fs, streams};
-    use std::io::Read;
-    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+    use std::os::unix::ffi::OsStrExt;
 
-    if source.is_empty()
-        || source.contains(&0)
-        || !fs::wrapper_known(vm, b"file:///")
-        || streams::user_wrapper_class(vm, b"file:///").is_some()
-    {
+    if source.is_empty() || source.contains(&0) {
         return None;
     }
     let uri_path = source.strip_prefix(b"file://").and_then(|path| {
@@ -397,26 +437,8 @@ fn parse_local_xml_file(
         return None;
     }
     let decoded = crate::builtins::string::url_decode(input, false);
-    if decoded.contains(&0) || fs::check_open_basedir_ex(vm, &decoded, false) {
-        return None;
-    }
-    let path = std::fs::canonicalize(fs::os_path(&fs::abs_path(vm, &decoded))).ok()?;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(&path)
-        .ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_NATIVE_XML_RESOURCE_BYTES as u64 {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take((MAX_NATIVE_XML_RESOURCE_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() > MAX_NATIVE_XML_RESOURCE_BYTES {
-        return None;
-    }
+    let (file, path) = open_bounded_xml_file(vm, &decoded)?;
+    let bytes = read_bounded_xml(file)?;
     let (name, preserve_escapes) = match kind {
         XmlFileKind::SimpleXml => (source, uri_path.is_some()),
         // PHP can resolve the encoded URL separately from the filesystem
@@ -454,6 +476,39 @@ fn parse_local_xml_file(
             modern,
         },
     )
+}
+
+fn open_bounded_xml_file(vm: &mut Vm, input: &[u8]) -> Option<(std::fs::File, std::path::PathBuf)> {
+    use crate::builtins::{fs, streams};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if input.contains(&0)
+        || !fs::wrapper_known(vm, b"file:///")
+        || streams::user_wrapper_class(vm, b"file:///").is_some()
+        || fs::check_open_basedir_ex(vm, input, false)
+    {
+        return None;
+    }
+    let path = std::fs::canonicalize(fs::os_path(&fs::abs_path(vm, input))).ok()?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    (metadata.is_file() && metadata.len() <= MAX_NATIVE_XML_RESOURCE_BYTES as u64)
+        .then_some((file, path))
+}
+
+fn read_bounded_xml(reader: impl std::io::Read) -> Option<Vec<u8>> {
+    use std::io::Read;
+
+    let mut bytes = Vec::new();
+    reader
+        .take((MAX_NATIVE_XML_RESOURCE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() <= MAX_NATIVE_XML_RESOURCE_BYTES).then_some(bytes)
 }
 
 pub(super) fn parse_file_with_encoding(

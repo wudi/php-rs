@@ -1,5 +1,5 @@
 <?php
-// requires: dom simplexml
+// requires: dom simplexml zlib
 $dir = tempnam(sys_get_temp_dir(), 'native-xml');
 unlink($dir);
 mkdir($dir);
@@ -29,7 +29,24 @@ try {
             var_dump((string) $sx->children('p', true)->child);
         }
     }
+    file_put_contents('main.gz', gzencode('<root>') . gzencode('été</root>'));
+    foreach (['compress.zlib://main.gz', 'compress.zlib://' . realpath('main.gz')] as $uri) {
+        $stream = fopen('php://memory', 'rb');
+        var_dump($legacy->load($uri), $legacy->documentURI === $uri, $legacy->textContent);
+        $next = fopen('php://memory', 'rb');
+        var_dump((int) $next - (int) $stream);
+        fclose($next);
+        fclose($stream);
+        $modern = Dom\XMLDocument::createFromFile($uri);
+        var_dump($modern->documentURI === $uri, $modern->documentElement->textContent);
+        foreach ([simplexml_load_file($uri), new SimpleXMLElement($uri, 0, true)] as $sx) {
+            var_dump(dom_import_simplexml($sx)->ownerDocument->documentURI === $uri, (string) $sx);
+        }
+    }
+    $modern = Dom\XMLDocument::createFromFile('compress.zlib://link.xml');
+    var_dump($modern->documentURI, $modern->documentElement->firstElementChild->namespaceURI);
 } finally {
+    unlink('main.gz');
     unlink('link.xml');
     unlink('main file.xml');
     chdir($cwd);
