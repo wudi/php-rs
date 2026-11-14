@@ -14,9 +14,26 @@ use Composer\Downloader\ZipDownloader;
 use Composer\Installer\InstallerEvent;
 use Composer\Installer\InstallerEvents;
 use Composer\Util\ErrorHandler;
+use Composer\Util\Filesystem;
+use Composer\Util\Silencer;
 use Composer\Util\Platform;
 use Composer\XdebugHandler\XdebugHandler;
 use React\Promise\PromiseInterface;
+
+final class ZipFilesystem extends Filesystem
+{
+    public function removeDirectoryAsync(string $directory)
+    {
+        // After Composer moves the single archive root into place, its
+        // extraction directory is usually empty. Let rmdir check atomically.
+        if (Silencer::call('rmdir', $directory)) {
+            clearstatcache();
+            return \React\Promise\resolve(true);
+        }
+
+        return parent::removeDirectoryAsync($directory);
+    }
+}
 
 final class CachedZipDownloader extends ZipDownloader
 {
@@ -80,7 +97,7 @@ final class LockedInstallApplication extends Application
             $cache->setReadOnly($config->get('cache-read-only'));
             $manager->setDownloader('zip', new CachedZipDownloader(
                 $event->getIO(), $config, $loop->getHttpDownloader(), $composer->getEventDispatcher(),
-                $cache, null, $loop->getProcessExecutor(),
+                $cache, new ZipFilesystem($loop->getProcessExecutor()), $loop->getProcessExecutor(),
             ));
         });
 
