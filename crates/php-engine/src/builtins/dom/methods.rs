@@ -3960,7 +3960,7 @@ fn modern_parse(vm: &mut Vm, a: &mut [Zval], mode: LoadMode, html: bool) -> Zval
     } else if html {
         parse_html(&source)
     } else if mode == LoadMode::File
-        && let Some(doc) = document::parse_xml_resource(
+        && let Some((doc, errors)) = document::parse_xml_resource(
             vm,
             &source,
             options,
@@ -3968,9 +3968,9 @@ fn modern_parse(vm: &mut Vm, a: &mut [Zval], mode: LoadMode, html: bool) -> Zval
             document::XmlFileKind::Modern,
         )
     {
-        (Some(doc), document::ParseErrors::default())
+        (Some(doc), errors)
     } else if mode == LoadMode::String
-        && let Some(doc) = html5::parse_xml_document(
+        && let Some((doc, errors)) = html5::parse_xml_document(
             vm,
             &source,
             options,
@@ -3980,7 +3980,7 @@ fn modern_parse(vm: &mut Vm, a: &mut [Zval], mode: LoadMode, html: bool) -> Zval
             },
         )
     {
-        (Some(doc), document::ParseErrors::default())
+        (Some(doc), errors)
     } else {
         let handler = if let Some(encoding) = &override_enc {
             if encoding.contains(&0) {

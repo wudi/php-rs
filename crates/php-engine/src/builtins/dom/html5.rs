@@ -7,7 +7,7 @@ use std::ptr::null_mut;
 use encoding_rs::{Encoding, UTF_8};
 use xmloxide::{Document, tree::NodeKind};
 
-use super::{XML_HTML_DOCUMENT_NODE, cstr, ffi};
+use super::{XML_HTML_DOCUMENT_NODE, cstr, document::ParseErrors, ffi, libxml};
 
 mod prescan;
 pub(super) mod serialize;
@@ -46,6 +46,7 @@ pub fn parse(
         Some(options & NO_DEFAULT_NS == 0),
         false,
         &[],
+        None,
         None,
         None,
     )
@@ -247,6 +248,7 @@ pub(super) fn parse_fragment(
         &[],
         None,
         None,
+        None,
     )
     .is_none()
     {
@@ -258,9 +260,18 @@ pub(super) fn parse_fragment(
 
 /// Parse documents for which xmloxide's tree carries all required metadata.
 pub(super) enum XmlDocumentKind<'a> {
-    Modern { cwd: &'a [u8] },
-    Legacy { base: Option<&'a [u8]> },
-    File { url: &'a [u8], modern: bool },
+    Modern {
+        cwd: &'a [u8],
+    },
+    Legacy {
+        base: Option<&'a [u8]>,
+        bare: bool,
+    },
+    File {
+        url: &'a [u8],
+        modern: bool,
+        bare: bool,
+    },
 }
 
 pub(super) fn parse_xml_document(
@@ -269,7 +280,7 @@ pub(super) fn parse_xml_document(
     options: i64,
     encoding: Option<&[u8]>,
     kind: XmlDocumentKind<'_>,
-) -> Option<ffi::xmlDocPtr> {
+) -> Option<(ffi::xmlDocPtr, ParseErrors)> {
     // Unsupported flags and DTD diagnostics use the fallback parser.
     const SUPPORTED: i64 = (ffi::XML_PARSE_NOERROR
         | ffi::XML_PARSE_NOWARNING
@@ -513,7 +524,7 @@ pub(super) fn parse_xml_document(
     );
     let base = match kind {
         XmlDocumentKind::Modern { cwd } => Some(cwd),
-        XmlDocumentKind::Legacy { base } => base,
+        XmlDocumentKind::Legacy { base, .. } => base,
         XmlDocumentKind::File { .. } => None,
     };
     let encoding = encoding
@@ -542,6 +553,7 @@ pub(super) fn parse_xml_document(
         }
         ffi::php_dom_shim_doc_set_standalone(doc, parsed.standalone.map_or(-1, i32::from));
     }
+    let mut warnings = Vec::new();
     if materialize(
         doc,
         doc.cast(),
@@ -552,6 +564,7 @@ pub(super) fn parse_xml_document(
         &declarations,
         external.map(|_| external_declarations.as_slice()),
         has_defaults.then_some((&explicit_attributes, complete_attributes)),
+        Some(&mut warnings),
     )
     .is_none()
     {
@@ -577,7 +590,15 @@ pub(super) fn parse_xml_document(
     for _ in 0..external_reads {
         crate::resource::burn_resource_id(vm);
     }
-    Some(doc)
+    let bare = matches!(
+        kind,
+        XmlDocumentKind::Legacy { bare: true, .. } | XmlDocumentKind::File { bare: true, .. }
+    );
+    let mut errors = ParseErrors::default();
+    for warning in warnings {
+        warning.record(vm, &mut errors, bare, options);
+    }
+    Some((doc, errors))
 }
 
 enum DtdDeclaration<'a> {
@@ -1827,17 +1848,89 @@ fn xml_nodes_without_entity_expansion(
     })
 }
 
-fn collect_entity_explicit_attributes<'a>(
-    parsed: &Document,
+struct EntityNamespaceOverrides<'a> {
+    element: Option<EntityNamespaceWarning<'a>>,
+    attributes: Vec<&'a str>,
+}
+
+#[derive(Clone, Copy)]
+struct EntityNamespaceWarning<'a> {
+    prefix: Option<&'a str>,
+    replacement: &'a str,
+    offset: usize,
+    line: i64,
+    line_start: usize,
+}
+
+impl EntityNamespaceWarning<'_> {
+    fn record(self, vm: &mut crate::vm::Vm, errors: &mut ParseErrors, bare: bool, options: i64) {
+        use crate::zval::prefix_nul;
+
+        let message = match self.prefix {
+            Some(prefix) => format!("Namespace prefix {prefix} was not found"),
+            None => "Namespace default prefix was not found".to_owned(),
+        };
+        libxml::record_parser_error(
+            vm,
+            libxml::XmlError {
+                level: 1,
+                code: 201, // XML_NS_ERR_UNDEFINED_NAMESPACE
+                column: self.replacement[self.line_start..self.offset]
+                    .chars()
+                    .count() as i64
+                    + 1,
+                message: format!("{message}\n").into_bytes(),
+                line: self.line,
+                ..libxml::XmlError::default()
+            },
+        );
+        if vm.ext.libxml.internal || options & i64::from(ffi::XML_PARSE_NOWARNING) != 0 {
+            return;
+        }
+        if !bare {
+            errors.entries.push((
+                true,
+                format!("{message} in Entity, line: {}", self.line).into_bytes(),
+            ));
+            return;
+        }
+
+        // The generic libxml handler prints a window of up to 80 bytes
+        // around the parser cursor. The caret preserves tabs as indentation.
+        let start = self.line_start.max(self.offset.saturating_sub(80));
+        let line = &self.replacement.as_bytes()[start..];
+        let line = prefix_nul(line.split(|&byte| byte == b'\n').next().unwrap_or_default());
+        let line = &line[..line.len().min(80)];
+        let mut caret: Vec<_> = line
+            .iter()
+            .take((self.offset - start).min(79))
+            .map(|&byte| if byte == b'\t' { byte } else { b' ' })
+            .collect();
+        caret.push(b'^');
+        errors.entries.extend([
+            (false, format!("namespace warning : {message}").into_bytes()),
+            (false, line.to_vec()),
+            (false, caret),
+        ]);
+    }
+}
+
+fn collect_entity_element_metadata<'a>(
+    parsed: &'a Document,
     reference: xmloxide::tree::NodeId,
     replacement: &'a str,
-    explicit_attributes: &mut ExplicitAttributes<'a>,
+    mut explicit_attributes: Option<&mut ExplicitAttributes<'a>>,
+    namespace_overrides: &mut HashMap<xmloxide::tree::NodeId, EntityNamespaceOverrides<'a>>,
 ) -> Option<()> {
     use xmlparser::{ElementEnd, Token, Tokenizer};
 
+    // Nested references are checked when their own declarations are populated.
     let mut elements = xml_nodes_without_entity_expansion(parsed, reference)
         .filter(|&id| matches!(parsed.node(id).kind, NodeKind::Element { .. }));
     let mut names = Vec::new();
+    let mut line = 1;
+    let mut line_start = 0;
+    let mut last_offset = 0;
     for token in Tokenizer::from_fragment(replacement, 0..replacement.len()) {
         match token.ok()? {
             Token::Attribute {
@@ -1854,13 +1947,89 @@ fn collect_entity_explicit_attributes<'a>(
                 {
                     return None;
                 }
-                names.push((prefix, local));
+                if explicit_attributes.is_some() {
+                    names.push((prefix, local));
+                }
             }
             Token::ElementEnd {
                 end: ElementEnd::Open | ElementEnd::Empty,
-                ..
+                span,
             } => {
-                explicit_attributes.insert(elements.next()?, std::mem::take(&mut names));
+                let id = elements.next()?;
+                if let Some(attributes) = explicit_attributes.as_deref_mut() {
+                    attributes.insert(id, std::mem::take(&mut names));
+                }
+                let NodeKind::Element {
+                    namespace,
+                    prefix,
+                    attributes,
+                    ..
+                } = &parsed.node(id).kind
+                else {
+                    return None;
+                };
+                if attributes.iter().any(|attribute| {
+                    is_namespace_attribute_parts(attribute.prefix.as_deref(), &attribute.name)
+                        && (attribute.raw_value.is_some()
+                            || !attribute.value.is_empty()
+                                && fluent_uri::Uri::parse(attribute.value.as_str()).is_err())
+                }) {
+                    return None;
+                }
+                let binding_is_local = |prefix: Option<&str>| {
+                    if prefix == Some("xml") {
+                        return true;
+                    }
+                    let mut current = Some(id);
+                    while let Some(node) = current.filter(|&node| node != reference) {
+                        if let NodeKind::Element { attributes, .. } = &parsed.node(node).kind
+                            && attributes.iter().any(|attribute| match prefix {
+                                Some(prefix) => {
+                                    attribute.prefix.as_deref() == Some("xmlns")
+                                        && attribute.name == prefix
+                                }
+                                None => attribute.prefix.is_none() && attribute.name == "xmlns",
+                            })
+                        {
+                            return true;
+                        }
+                        current = parsed.parent(node);
+                    }
+                    false
+                };
+                let missing_element = namespace.as_deref().is_some_and(|uri| !uri.is_empty())
+                    && !binding_is_local(prefix.as_deref());
+                let missing_attributes: Vec<_> = attributes
+                    .iter()
+                    .filter_map(|attribute| {
+                        let prefix = attribute.prefix.as_deref()?;
+                        (prefix != "xmlns" && !binding_is_local(Some(prefix))).then_some(prefix)
+                    })
+                    .collect();
+                let warning = missing_element.then(|| {
+                    for (position, _) in replacement[last_offset..span.start()].match_indices('\n')
+                    {
+                        line += 1;
+                        line_start = last_offset + position + 1;
+                    }
+                    last_offset = span.start();
+                    EntityNamespaceWarning {
+                        prefix: prefix.as_deref(),
+                        replacement,
+                        offset: span.start(),
+                        line,
+                        line_start,
+                    }
+                });
+                if missing_element || !missing_attributes.is_empty() {
+                    namespace_overrides.insert(
+                        id,
+                        EntityNamespaceOverrides {
+                            element: warning,
+                            attributes: missing_attributes,
+                        },
+                    );
+                }
             }
             _ => {}
         }
@@ -2045,23 +2214,37 @@ pub(super) fn materialize_xml_fragment(
     if fragment.is_null() {
         return None;
     }
-    if materialize(doc, fragment, parsed, root, None, false, &[], None, None).is_none() {
+    if materialize(
+        doc,
+        fragment,
+        parsed,
+        root,
+        None,
+        false,
+        &[],
+        None,
+        None,
+        None,
+    )
+    .is_none()
+    {
         unsafe { ffi::xmlFreeNode(fragment) };
         return None;
     }
     Some(fragment)
 }
 
-fn materialize(
+fn materialize<'a>(
     doc: ffi::xmlDocPtr,
     target: ffi::xmlNodePtr,
-    parsed: &Document,
+    parsed: &'a Document,
     root: xmloxide::tree::NodeId,
     html_default_namespace: Option<bool>,
     legacy_xml: bool,
     declarations: &[DtdDeclaration<'_>],
     external_declarations: Option<&[DtdDeclaration<'_>]>,
     attribute_defaults: Option<(&ExplicitAttributes<'_>, bool)>,
+    mut warnings: Option<&mut Vec<EntityNamespaceWarning<'a>>>,
 ) -> Option<()> {
     let xml_namespace = if legacy_xml {
         null_mut()
@@ -2087,6 +2270,7 @@ fn materialize(
         })
         .collect();
     let mut entity_explicit_attributes = ExplicitAttributes::new();
+    let mut entity_namespace_overrides: HashMap<_, EntityNamespaceOverrides<'_>> = HashMap::new();
     let mut stack = vec![(target, parsed.children(root))];
     while let Some((parent, children)) = stack.last_mut() {
         let Some(id) = children.next() else {
@@ -2100,6 +2284,14 @@ fn materialize(
                 namespace: uri,
                 attributes,
             } => {
+                let entity_namespaces = entity_namespace_overrides.remove(&id);
+                let element_warning = entity_namespaces
+                    .as_ref()
+                    .and_then(|overrides| overrides.element);
+                if let Some(warning) = element_warning {
+                    warnings.as_deref_mut()?.push(warning);
+                }
+                let uri = uri.as_deref().filter(|_| element_warning.is_none());
                 let explicit = match attribute_defaults {
                     Some((names, _)) => Some(
                         names
@@ -2133,14 +2325,24 @@ fn materialize(
                                 ) == namespace)
                     })
                 });
-                let attributes = attributes.map(|attribute| (attribute, !is_explicit(attribute)));
+                let attributes = attributes.map(|attribute| {
+                    let uri = attribute.namespace.as_deref().filter(|_| {
+                        !entity_namespaces.as_ref().is_some_and(|overrides| {
+                            attribute
+                                .prefix
+                                .as_deref()
+                                .is_some_and(|prefix| overrides.attributes.contains(&prefix))
+                        })
+                    });
+                    (attribute, !is_explicit(attribute), uri)
+                });
                 if legacy_xml {
                     let node = materialize_legacy_element(
                         doc,
                         *parent,
                         name,
                         prefix.as_deref(),
-                        uri.as_deref(),
+                        uri,
                         attributes,
                         &entities,
                     )?;
@@ -2148,9 +2350,9 @@ fn materialize(
                     continue;
                 }
                 let ns = match html_default_namespace {
-                    Some(true) => Some(uri.as_deref().unwrap_or(XHTML)),
+                    Some(true) => Some(uri.unwrap_or(XHTML)),
                     Some(false) => None,
-                    None => uri.as_deref(),
+                    None => uri,
                 };
                 let ns = ns.map_or(null_mut(), |uri| {
                     namespace(xml_namespace, &mut namespaces, uri, prefix.as_deref())
@@ -2159,14 +2361,14 @@ fn materialize(
                     ffi::xmlNewDocNode(doc, ns, cstr(name.as_bytes()).as_ptr(), std::ptr::null())
                 };
                 let node = append(*parent, node)?;
-                for (attribute, defaulted) in attributes {
+                for (attribute, defaulted, attribute_uri) in attributes {
                     let uri = if html_default_namespace.is_none()
                         && (attribute.prefix.as_deref() == Some("xmlns")
                             || (attribute.prefix.is_none() && attribute.name == "xmlns"))
                     {
                         Some("http://www.w3.org/2000/xmlns/")
                     } else {
-                        attribute.namespace.as_deref()
+                        attribute_uri
                     };
                     let ns = uri.map_or(null_mut(), |uri| {
                         namespace(
@@ -2214,17 +2416,15 @@ fn materialize(
                     // References point to the declaration, which owns the
                     // replacement tree parsed at its first occurrence.
                     if super::node_children(declaration).is_null() {
-                        if !entity_markup_has_local_namespaces(parsed, id) {
-                            return None;
-                        }
-                        if attribute_defaults.is_some() {
-                            collect_entity_explicit_attributes(
-                                parsed,
-                                id,
-                                value,
-                                &mut entity_explicit_attributes,
-                            )?;
-                        }
+                        collect_entity_element_metadata(
+                            parsed,
+                            id,
+                            value,
+                            attribute_defaults
+                                .is_some()
+                                .then_some(&mut entity_explicit_attributes),
+                            &mut entity_namespace_overrides,
+                        )?;
                         stack.push((declaration, parsed.children(id)));
                     }
                 } else {
@@ -2295,13 +2495,13 @@ fn materialize_legacy_element<'a>(
     name: &str,
     prefix: Option<&str>,
     uri: Option<&str>,
-    attributes: impl Iterator<Item = (&'a xmloxide::Attribute, bool)> + Clone,
+    attributes: impl Iterator<Item = (&'a xmloxide::Attribute, bool, Option<&'a str>)> + Clone,
     entities: &HashMap<&str, &str>,
 ) -> Option<ffi::xmlNodePtr> {
     let node = append(parent, unsafe {
         ffi::xmlNewDocNode(doc, null_mut(), cstr(name.as_bytes()).as_ptr(), null_mut())
     })?;
-    for (attr, _) in attributes.clone() {
+    for (attr, _, _) in attributes.clone() {
         let declared_prefix = match attr.prefix.as_deref() {
             Some("xmlns") => Some(cstr(attr.name.as_bytes())),
             None if attr.name == "xmlns" => None,
@@ -2328,13 +2528,13 @@ fn materialize_legacy_element<'a>(
     };
     let ns = resolve(prefix, uri)?;
     unsafe { ffi::php_dom_shim_node_set_ns(node, ns) };
-    for (attr, defaulted) in attributes {
+    for (attr, defaulted, uri) in attributes {
         if attr.prefix.as_deref() == Some("xmlns")
             || (attr.prefix.is_none() && attr.name == "xmlns")
         {
             continue;
         }
-        let ns = resolve(attr.prefix.as_deref(), attr.namespace.as_deref())?;
+        let ns = resolve(attr.prefix.as_deref(), uri)?;
         materialize_attribute(doc, node, ns, attr, defaulted, entities)?;
     }
     Some(node)
@@ -2513,75 +2713,6 @@ fn normalize_dtd_attribute(
     } else {
         collapse_attribute_space(&output)
     })
-}
-
-fn entity_markup_has_local_namespaces(
-    parsed: &Document,
-    reference: xmloxide::tree::NodeId,
-) -> bool {
-    // Nested references have independent replacement trees and are checked
-    // when their own declarations are populated.
-    for id in xml_nodes_without_entity_expansion(parsed, reference) {
-        let NodeKind::Element {
-            namespace,
-            prefix,
-            attributes,
-            ..
-        } = &parsed.node(id).kind
-        else {
-            continue;
-        };
-        if attributes.iter().any(|attribute| {
-            if is_namespace_attribute_parts(attribute.prefix.as_deref(), &attribute.name) {
-                attribute.raw_value.is_some()
-                    || !attribute.value.is_empty()
-                        && fluent_uri::Uri::parse(attribute.value.as_str()).is_err()
-            } else {
-                attribute.prefix.as_deref() == Some("xml")
-                    && attribute.name == "space"
-                    && !matches!(attribute.value.as_str(), "default" | "preserve")
-            }
-        }) {
-            return false;
-        }
-        let binding_is_local = |prefix: Option<&str>, uri: Option<&str>| {
-            let Some(uri) = uri.filter(|uri| !uri.is_empty()) else {
-                return prefix.is_none();
-            };
-            if prefix == Some("xml") {
-                return uri == "http://www.w3.org/XML/1998/namespace";
-            }
-            let mut current = Some(id);
-            while let Some(node) = current.filter(|&node| node != reference) {
-                if let NodeKind::Element { attributes, .. } = &parsed.node(node).kind
-                    && let Some(binding) = attributes.iter().find(|attribute| match prefix {
-                        Some(prefix) => {
-                            attribute.prefix.as_deref() == Some("xmlns") && attribute.name == prefix
-                        }
-                        None => attribute.prefix.is_none() && attribute.name == "xmlns",
-                    })
-                {
-                    return binding.value == uri
-                        && fluent_uri::Uri::parse(uri).is_ok()
-                        && binding.raw_value.is_none();
-                }
-                current = parsed.parent(node);
-            }
-            false
-        };
-        if !binding_is_local(prefix.as_deref(), namespace.as_deref())
-            || attributes.iter().any(|attribute| {
-                !is_namespace_attribute_parts(attribute.prefix.as_deref(), &attribute.name)
-                    && !binding_is_local(
-                        attribute.prefix.as_deref(),
-                        attribute.namespace.as_deref(),
-                    )
-            })
-        {
-            return false;
-        }
-    }
-    true
 }
 
 fn materialize_entity_reference<'a>(

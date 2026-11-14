@@ -98,25 +98,32 @@ pub fn issue_generic_error(vm: &mut Vm, msg: &[u8]) -> bool {
 
 /// Report an invalid scalar encountered by the Rust XML name validator.
 pub(in crate::builtins) fn report_invalid_name_scalar(code: u32) {
+    let message = format!("Char 0x{code:X} out of allowed range");
     let Some(vm) = crate::builtins::xmlrw::cb_vm() else {
         return;
     };
     let vm = unsafe { &mut *vm };
-    let message = format!("Char 0x{code:X} out of allowed range");
-    let error = XmlError {
-        level: 3,
-        code: 9,
-        message: format!("{message}\n").into_bytes(),
-        ..XmlError::default()
-    };
+    record_parser_error(
+        vm,
+        XmlError {
+            level: 3,
+            code: 9,
+            message: format!("{message}\n").into_bytes(),
+            ..XmlError::default()
+        },
+    );
+    if !vm.ext.libxml.internal && !vm.bailout && !vm.exiting && vm.exception.is_none() {
+        let function = vm.current_function_name();
+        vm.docref_warning(&function, message.as_bytes());
+    }
+}
+
+pub(super) fn record_parser_error(vm: &mut Vm, error: XmlError) {
     // A later native error takes precedence over this Rust error.
     unsafe { ffi::xmlResetLastError() };
     vm.ext.libxml.last_rust_error = Some(error.clone());
     if vm.ext.libxml.internal {
         vm.ext.libxml.errors.push(error);
-    } else if !vm.bailout && !vm.exiting && vm.exception.is_none() {
-        let function = vm.current_function_name();
-        vm.docref_warning(&function, message.as_bytes());
     }
 }
 

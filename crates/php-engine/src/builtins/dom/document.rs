@@ -178,13 +178,14 @@ pub(super) fn parse_memory(
     if !as_html
         && mode == LoadMode::String
         && encoding.is_none()
-        && let Some(doc) = html5::parse_xml_document(
+        && let Some((doc, errors)) = html5::parse_xml_document(
             vm,
             source,
             i64::from(opts),
             None,
             html5::XmlDocumentKind::Legacy {
                 base: (!bare).then_some(cwd.as_bytes()),
+                bare,
             },
         )
     {
@@ -283,9 +284,10 @@ pub fn parse_file(
         && props.preservewhitespace
         && !props.substituteentities
         && !props.recover
-        && let Some(doc) = parse_xml_resource(vm, source, options, None, XmlFileKind::Legacy)
+        && let Some((doc, errors)) =
+            parse_xml_resource(vm, source, options, None, XmlFileKind::Legacy)
     {
-        return (Some(doc), ParseErrors::default());
+        return (Some(doc), errors);
     }
     parse_file_with_encoding(vm, props, source, options, None)
 }
@@ -295,8 +297,10 @@ pub fn parse_simplexml_file(
     source: &[u8],
     options: i64,
 ) -> (Option<*mut ffi::xmlDoc>, ParseErrors) {
-    if let Some(doc) = parse_xml_resource(vm, source, options, None, XmlFileKind::SimpleXml) {
-        return (Some(doc), ParseErrors::default());
+    if let Some((doc, errors)) =
+        parse_xml_resource(vm, source, options, None, XmlFileKind::SimpleXml)
+    {
+        return (Some(doc), errors);
     }
     parse_file_with_encoding(vm, &DocProps::default(), source, options, None)
 }
@@ -316,7 +320,7 @@ pub(super) fn parse_xml_resource(
     options: i64,
     encoding: Option<&[u8]>,
     kind: XmlFileKind,
-) -> Option<ffi::xmlDocPtr> {
+) -> Option<(ffi::xmlDocPtr, ParseErrors)> {
     if vm.ext.libxml.entity_loader_disabled || vm.ext.libxml.entity_loader.is_some() {
         return None;
     }
@@ -336,7 +340,7 @@ fn parse_compressed_xml(
     options: i64,
     encoding: Option<&[u8]>,
     kind: XmlFileKind,
-) -> Option<ffi::xmlDocPtr> {
+) -> Option<(ffi::xmlDocPtr, ParseErrors)> {
     use crate::builtins::{fs, streams};
     use std::io::{BufRead, BufReader, Read};
 
@@ -365,6 +369,7 @@ fn parse_compressed_xml(
         html5::XmlDocumentKind::File {
             url: source,
             modern: matches!(kind, XmlFileKind::Modern),
+            bare: matches!(kind, XmlFileKind::SimpleXml),
         },
     )?;
     // PHP opens the underlying file and the compressed stream separately.
@@ -379,7 +384,7 @@ fn parse_data_xml(
     options: i64,
     encoding: Option<&[u8]>,
     kind: XmlFileKind,
-) -> Option<ffi::xmlDocPtr> {
+) -> Option<(ffi::xmlDocPtr, ParseErrors)> {
     use crate::builtins::{fs, streams};
 
     // Bound the encoded input before the stream wrapper allocates its buffer.
@@ -414,6 +419,7 @@ fn parse_data_xml(
         html5::XmlDocumentKind::File {
             url: source,
             modern: matches!(kind, XmlFileKind::Modern),
+            bare: matches!(kind, XmlFileKind::SimpleXml),
         },
     )?;
     streams::burn_stream_id(vm, &stream);
@@ -426,7 +432,7 @@ fn parse_local_xml_file(
     options: i64,
     encoding: Option<&[u8]>,
     kind: XmlFileKind,
-) -> Option<ffi::xmlDocPtr> {
+) -> Option<(ffi::xmlDocPtr, ParseErrors)> {
     use std::os::unix::ffi::OsStrExt;
 
     if source.is_empty() || source.contains(&0) {
@@ -479,6 +485,7 @@ fn parse_local_xml_file(
         html5::XmlDocumentKind::File {
             url: &canonical,
             modern,
+            bare: matches!(kind, XmlFileKind::SimpleXml),
         },
     )
 }
