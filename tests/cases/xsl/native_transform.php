@@ -149,3 +149,24 @@ ob_start();
 $written = $processor->transformToUri($input, 'php://output');
 $contents = ob_get_clean();
 var_dump($written, bin2hex($contents), bin2hex($processor->transformToDoc($input)->saveXML()));
+
+$stylesheet->loadXML(<<<'XML'
+<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+  <xsl:param name="label" select="'default'"/>
+  <xsl:template match="/">
+    <list>
+      <item><xsl:value-of select="$label"/></item>
+      <item key="second"/>
+    </list>
+  </xsl:template>
+</xsl:stylesheet>
+XML);
+$processor = new XSLTProcessor();
+$processor->importStylesheet($stylesheet);
+$processor->setParameter('', 'label', 'override & "quote"');
+var_dump($processor->transformToXml($input));
+$result = $processor->transformToDoc($input);
+var_dump($result->saveXML());
+foreach ($result->getElementsByTagName('item') as $item) {
+    var_dump($item->getLineNo(), $item->attributes->length);
+}

@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use xee_interpreter::{context::StaticContext, interpreter::Program, xml::Documents};
 use xmloxide::tree::NodeKind;
+use xmloxide::{Document, NodeId};
 
 use crate::builtins::dom::{self, ffi};
 use crate::vm::Vm;
@@ -18,7 +19,7 @@ const MAX_EXPANDED_TEXT: usize = 16 * 1024 * 1024;
 
 pub(super) struct Stylesheet {
     program: Program,
-    element_lines: Option<HashMap<Vec<u8>, u16>>,
+    line_attribute: Option<String>,
     value_of_count: usize,
     parameters: Option<RefCell<Parameters>>,
     output: Output,
@@ -131,7 +132,7 @@ impl Stylesheet {
         }
         let base = dom::xmlbytes(unsafe { ffi::php_dom_shim_doc_url(doc) }).unwrap_or_default();
         let mut remaining = MAX_STYLESHEET_BYTES - bytes.len();
-        let mut element_lines = literal_element_lines(doc);
+        let mut element_lines = literal_element_lines(doc, &sheet);
         expand_includes(
             vm,
             &mut sheet,
@@ -360,10 +361,11 @@ impl Stylesheet {
             let (_, default) = declarations.get(name)?;
             set_literal(&mut sheet, *node, default);
         }
+        let line_attribute = element_lines.map(|lines| mark_element_lines(&mut sheet, lines));
         let program = compile_sheet(&sheet)?;
         Some(Self {
             program,
-            element_lines,
+            line_attribute,
             value_of_count,
             parameters: (!declarations.is_empty()).then(|| {
                 RefCell::new(Parameters {
@@ -467,7 +469,7 @@ impl Stylesheet {
         input: ffi::xmlDocPtr,
         values: &[Parameter],
     ) -> Option<ffi::xmlDocPtr> {
-        let lines = self.element_lines.as_ref()?;
+        let line_attribute = self.line_attribute.as_deref()?;
         let result = self.transform(input, values)?;
         let doc = unsafe { ffi::xmlNewDoc(dom::cstr(self.output.version().as_bytes()).as_ptr()) };
         if doc.is_null() {
@@ -482,7 +484,7 @@ impl Stylesheet {
             }
             unsafe { ffi::php_dom_shim_doc_set_encoding(doc, name) };
         }
-        result.append_to_doc(doc, lines)?;
+        result.append_to_doc(doc, line_attribute)?;
         owner.detach();
         Some(doc)
     }
@@ -493,9 +495,11 @@ impl Stylesheet {
         values: &[Parameter],
     ) -> Option<Vec<u8>> {
         let text_output = self.output.method == Some(OutputMethod::Text);
-        let body = self
-            .transform(input, values)?
-            .serialize(text_output, self.output.encoding.is_none())?;
+        let body = self.transform(input, values)?.serialize(
+            text_output,
+            self.output.encoding.is_none(),
+            self.line_attribute.as_deref(),
+        )?;
         if text_output || body.is_empty() {
             return Some(body.into_bytes());
         }
@@ -538,7 +542,7 @@ fn expand_includes(
     base: &[u8],
     remaining: &mut usize,
     depth: usize,
-    element_lines: &mut Option<HashMap<Vec<u8>, u16>>,
+    element_lines: &mut Option<HashMap<NodeId, u16>>,
 ) -> Option<()> {
     let children: Vec<_> = sheet.children(root).collect();
     for node in children {
@@ -596,11 +600,9 @@ fn expand_includes(
         {
             return None;
         }
-        if let Some(lines) = element_lines
-            && record_included_lines(lines, &source, &text).is_none()
-        {
-            *element_lines = None;
-        }
+        let mut source_lines = element_lines
+            .as_ref()
+            .and_then(|_| included_element_lines(&source, &text));
         expand_includes(
             vm,
             &mut source,
@@ -608,11 +610,15 @@ fn expand_includes(
             &path,
             remaining,
             depth + 1,
-            element_lines,
+            &mut source_lines,
         )?;
+        if source_lines.is_none() {
+            *element_lines = None;
+        }
+        let mut lines = source_lines.as_ref().zip(element_lines.as_mut());
         for child in source.children(source_root) {
             if matches!(source.node(child).kind, NodeKind::Element { .. }) {
-                let copied = copy_stylesheet_node(sheet, &source, child);
+                let copied = copy_stylesheet_node(sheet, &source, child, &mut lines);
                 sheet.insert_before(node, copied);
             }
         }
@@ -664,11 +670,17 @@ fn include_path(vm: &mut Vm, base: &[u8], href: &str) -> Option<Vec<u8>> {
 fn copy_stylesheet_node(
     target: &mut xmloxide::Document,
     source: &xmloxide::Document,
-    node: xmloxide::NodeId,
-) -> xmloxide::NodeId {
+    node: NodeId,
+    lines: &mut Option<(&HashMap<NodeId, u16>, &mut HashMap<NodeId, u16>)>,
+) -> NodeId {
     let copied = target.create_node(source.node(node).kind.clone());
+    if let Some((source_lines, target_lines)) = lines
+        && let Some(&line) = source_lines.get(&node)
+    {
+        target_lines.insert(copied, line);
+    }
     for child in source.children(node) {
-        let child = copy_stylesheet_node(target, source, child);
+        let child = copy_stylesheet_node(target, source, child, lines);
         target.append_child(copied, child);
     }
     copied
@@ -737,7 +749,12 @@ pub(super) struct ResultTree {
 }
 
 impl ResultTree {
-    fn serialize(&self, text_output: bool, escape_non_ascii_attributes: bool) -> Option<String> {
+    fn serialize(
+        &self,
+        text_output: bool,
+        escape_non_ascii_attributes: bool,
+        line_attribute: Option<&str>,
+    ) -> Option<String> {
         let mut xml = String::new();
         for &root in &self.roots {
             for edge in self.tree.traverse(root) {
@@ -761,6 +778,9 @@ impl ResultTree {
                             let (local, namespace) = self.tree.name_ns_str(name);
                             if !namespace.is_empty() {
                                 return None;
+                            }
+                            if Some(local) == line_attribute {
+                                continue;
                             }
                             xml.push(' ');
                             xml.push_str(local);
@@ -787,7 +807,7 @@ impl ResultTree {
         Some(xml)
     }
 
-    fn append_to_doc(&self, doc: ffi::xmlDocPtr, lines: &HashMap<Vec<u8>, u16>) -> Option<()> {
+    fn append_to_doc(&self, doc: ffi::xmlDocPtr, line_attribute: &str) -> Option<()> {
         let mut parent = doc.cast();
         for &root in &self.roots {
             for edge in self.tree.traverse(root) {
@@ -798,7 +818,17 @@ impl ResultTree {
                             if !namespace.is_empty() {
                                 return None;
                             }
-                            let line = *lines.get(name.as_bytes())?;
+                            let line = self
+                                .tree
+                                .attributes(node)
+                                .iter()
+                                .find_map(|(name, value)| {
+                                    let (local, namespace) = self.tree.name_ns_str(name);
+                                    (namespace.is_empty() && local == line_attribute)
+                                        .then_some(value)
+                                })?
+                                .parse()
+                                .ok()?;
                             let child = unsafe {
                                 ffi::xmlNewDocNode(
                                     doc,
@@ -835,6 +865,9 @@ impl ResultTree {
                         if element {
                             for (name, value) in self.tree.attributes(node).iter() {
                                 let (local, namespace) = self.tree.name_ns_str(name);
+                                if namespace.is_empty() && local == line_attribute {
+                                    continue;
+                                }
                                 if !namespace.is_empty()
                                     || unsafe {
                                         ffi::xmlNewProp(
@@ -896,39 +929,59 @@ fn encode_xml(xml: &str, max: u32) -> Vec<u8> {
     bytes
 }
 
-// Xee's result nodes do not expose their stylesheet source spans. When
-// every occurrence of a literal name has the same line, recover it by name.
-fn literal_element_lines(doc: ffi::xmlDocPtr) -> Option<HashMap<Vec<u8>, u16>> {
+// Xee can copy a literal element any number of times. Carry its line
+// through execution as a private attribute, which both output paths strip.
+fn mark_element_lines(sheet: &mut Document, lines: HashMap<NodeId, u16>) -> String {
+    let used: HashSet<_> = lines
+        .keys()
+        .flat_map(|&node| sheet.attributes(node))
+        .map(|attr| attr.name.as_str())
+        .collect();
+    let name = (0..)
+        .map(|index| format!("php-rs-source-line-{index}"))
+        .find(|name| !used.contains(name.as_str()))
+        .unwrap();
+    for (node, line) in lines {
+        sheet.set_attribute(node, &name, &line.to_string());
+    }
+    name
+}
+
+fn literal_element_lines(doc: ffi::xmlDocPtr, sheet: &Document) -> Option<HashMap<NodeId, u16>> {
     let top = doc.cast();
     let mut node = dom::node_children(top);
+    let mut elements = sheet
+        .descendants(sheet.root())
+        .filter(|&node| matches!(sheet.node(node).kind, NodeKind::Element { .. }));
     let mut lines = HashMap::new();
     while !node.is_null() {
-        if dom::node_type(node) == dom::XML_ELEMENT_NODE && dom::node_ns(node).is_null() {
-            let line = unsafe { ffi::php_dom_shim_node_line(node) }
-                .try_into()
-                .ok()?;
-            if lines
-                .insert(dom::node_name_bytes(node), line)
-                .is_some_and(|old| old != line)
+        if dom::node_type(node) == dom::XML_ELEMENT_NODE {
+            let parsed = elements.next()?;
+            if sheet.node_name(parsed)?.as_bytes() != dom::node_name_bytes(node)
+                || sheet.node_namespace(parsed).map(str::as_bytes)
+                    != dom::node_ns_href(node).as_deref()
             {
                 return None;
+            }
+            if sheet.node_namespace(parsed).is_none() {
+                let line = unsafe { ffi::php_dom_shim_node_line(node) }
+                    .try_into()
+                    .ok()?;
+                lines.insert(parsed, line);
             }
         }
         node = dom::next_in_tree_order(node, top);
     }
-    Some(lines)
+    elements.next().is_none().then_some(lines)
 }
 
-fn record_included_lines(
-    lines: &mut HashMap<Vec<u8>, u16>,
-    sheet: &xmloxide::Document,
-    text: &str,
-) -> Option<()> {
+fn included_element_lines(sheet: &Document, text: &str) -> Option<HashMap<NodeId, u16>> {
     use xmlparser::{ElementEnd, Token, Tokenizer};
 
     let mut elements = sheet
         .descendants(sheet.root())
         .filter(|&node| matches!(sheet.node(node).kind, NodeKind::Element { .. }));
+    let mut lines = HashMap::new();
     let mut line = 1u16;
     let mut offset = 0;
     // libxml records the line at the end of the opening tag, including
@@ -947,14 +1000,11 @@ fn record_included_lines(
                 .count() as u16;
             offset = span.end();
             if sheet.node_namespace(node).is_none() {
-                let name = sheet.node_name(node)?.as_bytes().to_vec();
-                if lines.insert(name, line).is_some_and(|old| old != line) {
-                    return None;
-                }
+                lines.insert(node, line);
             }
         }
     }
-    elements.next().is_none().then_some(())
+    elements.next().is_none().then_some(lines)
 }
 
 fn xml_space(byte: u8) -> bool {

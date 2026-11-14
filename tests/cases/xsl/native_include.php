@@ -12,14 +12,16 @@ $cwd = getcwd();
 
 try {
     $template = "<xsl:template match=\"/\">\r\n<out\r label=\"source\">"
-        .'<xsl:value-of select="/root"/></out></xsl:template>';
+        ."<xsl:apply-templates select=\"root/item\"/>\n"
+        ."<item php-rs-source-line-0=\"user attribute\"/></out></xsl:template>\n"
+        .'<xsl:template match="item"><item><xsl:value-of select="."/></item></xsl:template>';
     file_put_contents("$dir/nested/template.xsl", $root."\n\n".$template.$close);
     file_put_contents("$dir/nested/wrapper.xsl", $root.'<xsl:include href="template.xsl"/>'.$close);
     file_put_contents("$dir/template.xsl.gz", gzencode($root.$output."\n".$template.$close));
     chdir($dir);
 
     $input = new DOMDocument();
-    $input->loadXML('<root>été</root>');
+    $input->loadXML('<root><item>été</item><item>hiver</item></root>');
     foreach (['nested/wrapper.xsl', 'compress.zlib://template.xsl.gz'] as $href) {
         $sheet = new DOMDocument();
         $sheet->loadXML($root.$output.'<xsl:include href="'.$href.'"/>'.$close);
@@ -31,7 +33,10 @@ try {
         $contents = ob_get_clean();
         var_dump($written, bin2hex($contents));
         $result = $processor->transformToDoc($input);
-        var_dump(bin2hex($result->saveXML()), $result->documentElement->getLineNo());
+        var_dump(bin2hex($result->saveXML()));
+        foreach ($result->getElementsByTagName('*') as $element) {
+            var_dump($element->tagName, $element->getLineNo());
+        }
     }
 } finally {
     chdir($cwd);
