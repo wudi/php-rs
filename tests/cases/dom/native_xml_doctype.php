@@ -5,6 +5,8 @@ foreach ([
     '<!DOCTYPE root>',
     '<!DOCTYPE root SYSTEM "missing.dtd">',
     '<!DOCTYPE root PUBLIC "-//Example//DTD Test 1.0//EN" "missing.dtd">',
+    "<!DOCTYPE root [\r\n  ] >",
+    '<!DOCTYPE root SYSTEM "missing.dtd" []>',
 ] as $declaration) {
     $xml = "<!--before-->\n$declaration\n<!--after--><root/>";
     $legacy = new DOMDocument;
@@ -13,6 +15,9 @@ foreach ([
     foreach ([$legacy, $modern] as $document) {
         $doctype = $document->doctype;
         var_dump($doctype->name, $doctype->publicId, $doctype->systemId);
+        if ($document instanceof DOMDocument) {
+            var_dump($doctype->internalSubset);
+        }
         var_dump($doctype->getLineNo(), $doctype->previousSibling->nodeName, $doctype->nextSibling->nodeName);
         echo $document->saveXml(), "\n";
     }

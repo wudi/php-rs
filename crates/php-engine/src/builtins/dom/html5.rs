@@ -270,16 +270,26 @@ pub(super) fn parse_xml_document(
     // Keep DTD declarations out of the native parser until the adapter
     // can preserve entity, notation, element and attribute declarations.
     if text.contains("<!DOCTYPE") {
-        for token in xmlparser::Tokenizer::from(text.as_ref()) {
+        use xmlparser::Token;
+
+        let mut tokens = xmlparser::Tokenizer::from(text.as_ref());
+        while let Some(token) = tokens.next() {
             match token.ok()? {
-                xmlparser::Token::DtdStart { .. } => return None,
-                xmlparser::Token::EmptyDtd { span, .. } => {
+                Token::DtdStart { span, .. } => {
+                    if !xml::xml_chars(span.as_str().as_bytes())
+                        || !matches!(tokens.next()?.ok()?, Token::DtdEnd { .. })
+                    {
+                        return None;
+                    }
+                    break;
+                }
+                Token::EmptyDtd { span, .. } => {
                     if !xml::xml_chars(span.as_str().as_bytes()) {
                         return None;
                     }
                     break;
                 }
-                xmlparser::Token::ElementStart { .. } => break,
+                Token::ElementStart { .. } => break,
                 _ => {}
             }
         }
@@ -494,6 +504,11 @@ fn xml_source_lines(source: &str, parsed: &Document) -> Option<Vec<(i32, u16)>> 
                 external_subset = external_id.is_some();
                 (XML_DTD_NODE, span.end())
             }
+            Token::DtdStart { external_id, .. } => {
+                external_subset = external_id.is_some();
+                continue;
+            }
+            Token::DtdEnd { span } => (XML_DTD_NODE, span.end()),
             // An external declaration changes how unresolved attribute
             // references are handled. Keep the reference's diagnostics.
             Token::Attribute { value, .. } if external_subset && value.as_str().contains('&') => {

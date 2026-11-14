@@ -817,10 +817,10 @@ the original encoding label and source lines. A pinned-reference probe
 matched DOM and SimpleXML file and string loads with both libxml2 parser
 entry points disabled. The same path handles UTF-8, UTF-16LE and UTF-16BE
 BOMs with compatible declarations or explicit matching overrides.
-Bare, SYSTEM and PUBLIC document type declarations without an internal
-subset use xmloxide under the supported parser flags. The adapter preserves
+Bare, SYSTEM and PUBLIC document type declarations with absent or empty
+internal subsets use xmloxide under the supported parser flags. The adapter preserves
 their position, identifiers and line-number behavior, including in UTF-16
-documents. Internal subsets, external DTD loading, conflicting encoding
+documents. Nonempty internal subsets, external DTD loading, conflicting encoding
 declarations and unsupported encodings still use libxml2.
 The modern DOM Rust serializer writes generic UTF-16 with PHP's BOM
 placement for documents and subtrees. Byte comparisons cover explicit
