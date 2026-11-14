@@ -273,6 +273,7 @@ pub(super) fn parse_xml_document(
     // xmlparser cannot tokenize ELEMENT declarations. Blank the subset for
     // source-line tracking after verifying that the DOM bridge can build it.
     let mut line_source = None;
+    let mut parser_source = None;
     let mut declarations = Vec::new();
     if text.contains("<!DOCTYPE") {
         use xmlparser::Token;
@@ -288,8 +289,16 @@ pub(super) fn parse_xml_document(
                         return None;
                     }
                     let start = span.end();
+                    let mut namespace_defaults = Vec::new();
                     let (subset_len, parsed_declarations) =
-                        supported_dtd_declarations(&text[start..])?;
+                        supported_dtd_declarations(&text[start..], &mut namespace_defaults)?;
+                    if !namespace_defaults.is_empty() {
+                        let mut source = text.to_string();
+                        for (range, value) in namespace_defaults.into_iter().rev() {
+                            source.replace_range(start + range.start..start + range.end, &value);
+                        }
+                        parser_source = Some(source);
+                    }
                     declarations = parsed_declarations;
                     if !declarations.is_empty() {
                         let mut source = text.as_bytes().to_vec();
@@ -320,10 +329,12 @@ pub(super) fn parse_xml_document(
     // Normalize physical line endings before parsing so comments, CDATA,
     // and processing instructions follow XML 1.0. Keep the original text
     // for line accounting and leave character references untouched.
-    let normalized = text
+    let parser_source = parser_source.as_deref().unwrap_or(&text);
+    let normalized = parser_source
         .contains('\r')
-        .then(|| text.replace("\r\n", "\n").replace('\r', "\n"));
-    let mut parsed = xmloxide::parser::parse_str(normalized.as_deref().unwrap_or(&text)).ok()?;
+        .then(|| parser_source.replace("\r\n", "\n").replace('\r', "\n"));
+    let mut parsed =
+        xmloxide::parser::parse_str(normalized.as_deref().unwrap_or(parser_source)).ok()?;
     if !parsed.diagnostics.is_empty() || parsed.version.as_deref().is_some_and(|v| v != "1.0") {
         return None;
     }
@@ -360,6 +371,15 @@ pub(super) fn parse_xml_document(
             return false;
         };
         attributes.iter().any(|attr| {
+            if is_namespace_attribute_parts(attr.prefix.as_deref(), &attr.name)
+                && explicit_attributes.get(&id).is_some_and(|names| {
+                    !names.contains(&(attr.prefix.as_deref().unwrap_or(""), attr.name.as_str()))
+                })
+            {
+                // PHP binds the DTD's lexical default without running the
+                // URI checks used for an explicit namespace declaration.
+                return false;
+            }
             if attr.prefix.as_deref() == Some("xmlns") {
                 fluent_uri::UriRef::parse(attr.value.as_str()).is_err()
             } else {
@@ -480,7 +500,10 @@ enum DtdElementModel<'a> {
     Children(ContentSpec),
 }
 
-fn supported_dtd_declarations(source: &str) -> Option<(usize, Vec<DtdDeclaration<'_>>)> {
+fn supported_dtd_declarations<'a>(
+    source: &'a str,
+    namespace_defaults: &mut Vec<(std::ops::Range<usize>, String)>,
+) -> Option<(usize, Vec<DtdDeclaration<'a>>)> {
     use crate::builtins::xml_names::{name, qname};
     let whitespace = |ch| matches!(ch, ' ' | '\t' | '\r' | '\n');
     let mut rest = source.trim_start_matches(whitespace);
@@ -572,7 +595,12 @@ fn supported_dtd_declarations(source: &str) -> Option<(usize, Vec<DtdDeclaration
                 let (literal, tail) = match value.as_bytes().first().copied()? {
                     quote @ (b'\'' | b'"') => {
                         let end = value[1..].find(char::from(quote))? + 2;
-                        (Some(&value[1..end - 1]), &value[end..])
+                        let offset =
+                            source.len() - rest.len() + declaration.len() - value.len() - 1;
+                        (
+                            Some((&value[1..end - 1], offset + 1..offset + end - 1)),
+                            &value[end..],
+                        )
                     }
                     _ => {
                         let (keyword, tail) = default.split_at(token_end(default));
@@ -603,11 +631,8 @@ fn supported_dtd_declarations(source: &str) -> Option<(usize, Vec<DtdDeclaration
                 {
                     return None;
                 }
-                if let Some(default) = literal {
-                    if matches!(attribute.attribute_type, AttributeType::Id)
-                        || is_namespace_attribute(name)
-                            && (default.contains(whitespace) || default.contains('&'))
-                    {
+                if let Some((default, range)) = literal {
+                    if matches!(attribute.attribute_type, AttributeType::Id) {
                         return None;
                     }
                     let normalized = normalize_dtd_attribute(
@@ -621,6 +646,15 @@ fn supported_dtd_declarations(source: &str) -> Option<(usize, Vec<DtdDeclaration
                             })
                         },
                     )?;
+                    if is_namespace_attribute(name) && normalized != default {
+                        // xmloxide uses the quoted spelling as the binding.
+                        // Keep the DTD data separate from this parser input.
+                        // These bytes cannot be inserted as a raw literal.
+                        if normalized.contains(['\r', '<', '\'', '"']) {
+                            return None;
+                        }
+                        namespace_defaults.push((range, normalized.clone()));
+                    }
                     match &mut attribute.default {
                         AttributeDefault::Default(value) | AttributeDefault::Fixed(value) => {
                             *value = normalized;
@@ -1768,7 +1802,7 @@ fn materialize_attribute(
         cstr(stored.as_bytes())
     } else if kind > ffi::XML_ATTRIBUTE_CDATA {
         cstr(collapse_attribute_space(&normalized()).as_bytes())
-    } else if kind == ffi::XML_ATTRIBUTE_CDATA && attribute.raw_value.is_none() {
+    } else if kind == ffi::XML_ATTRIBUTE_CDATA && attribute.raw_value.is_none() && !defaulted {
         cstr(normalized().as_bytes())
     } else {
         cstr(attribute.value.as_bytes())
