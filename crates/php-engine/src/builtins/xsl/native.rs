@@ -140,7 +140,8 @@ impl Stylesheet {
         let mut has_literal_elements = false;
         let mut has_result_namespace = false;
         let mut output = None;
-        let mut loop_node = None;
+        let mut loop_template = None;
+        let mut loop_selects_children = false;
         let mut templates = HashSet::new();
         let mut dispatching_templates = HashSet::new();
         let mut current_template = None;
@@ -228,12 +229,22 @@ impl Stylesheet {
                         (Some(XSL), Some("apply-templates"))
                             if sheet.parent(node) != Some(root) =>
                         {
+                            let template = current_template?;
+                            let selects_children =
+                                sheet.attribute(node, "select").is_some_and(|path| {
+                                    let path = path.trim();
+                                    let path = if sheet.attribute(template, "match") == Some("/") {
+                                        path.strip_prefix('/').unwrap_or(path)
+                                    } else {
+                                        path
+                                    };
+                                    child_path(path)
+                                });
                             // A single downward dispatch per template visits each
                             // input node at most once, including built-in rules.
-                            if !dispatching_templates.insert(current_template?)
+                            if !dispatching_templates.insert(template)
                                 || ordinary > 1
-                                || ordinary != 0
-                                    && !sheet.attribute(node, "select").is_some_and(child_path)
+                                || ordinary != 0 && !selects_children
                                 || has_instruction_content(&sheet, node)
                             {
                                 return None;
@@ -257,9 +268,13 @@ impl Stylesheet {
                                 } else {
                                     return None;
                                 }
-                            } else if !simple_path(select) || loop_node.replace(node).is_some() {
-                                // Keep the supported path free from nested expansion.
-                                return None;
+                            } else {
+                                if !simple_path(select)
+                                    || loop_template.replace(current_template?).is_some()
+                                {
+                                    return None;
+                                }
+                                loop_selects_children = child_path(select);
                             }
                         }
                         (None, Some(name))
@@ -293,7 +308,13 @@ impl Stylesheet {
             }
         }
         if templates.is_empty()
-            || loop_node.is_some() && !dispatching_templates.is_empty()
+            // With dispatch, a loop may only walk a fixed number of child
+            // steps in a separate template. Each endpoint then has one
+            // possible starting node, and the loop cannot repeat dispatch.
+            || loop_template.is_some_and(|template| {
+                !dispatching_templates.is_empty()
+                    && (!loop_selects_children || dispatching_templates.contains(&template))
+            })
             || has_literal_elements && has_result_namespace
         {
             return None;

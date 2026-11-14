@@ -130,3 +130,22 @@ foreach ([
     $result = $processor->transformToDoc($input);
     var_dump($result->xmlEncoding, $result->xmlVersion, $result->xmlStandalone, bin2hex($result->saveXML()));
 }
+
+$stylesheet->loadXML(<<<'XML'
+<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+  <xsl:output method="xml" encoding="ISO-8859-1" indent="no"/>
+  <xsl:template match="/">
+    <list><xsl:apply-templates select="/chapter/body/row"/></list>
+  </xsl:template>
+  <xsl:template match="row">
+    <line><xsl:for-each select="entry"><xsl:value-of select="."/><xsl:text> </xsl:text></xsl:for-each></line>
+  </xsl:template>
+</xsl:stylesheet>
+XML);
+$input->loadXML('<?xml version="1.0" encoding="ISO-8859-1"?><chapter><body><row><entry>A</entry><entry>B</entry></row><row><entry>'.chr(0xe9).'</entry></row></body></chapter>');
+var_dump($processor->importStylesheet($stylesheet));
+var_dump(bin2hex($processor->transformToXml($input)));
+ob_start();
+$written = $processor->transformToUri($input, 'php://output');
+$contents = ob_get_clean();
+var_dump($written, bin2hex($contents), bin2hex($processor->transformToDoc($input)->saveXML()));
