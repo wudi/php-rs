@@ -819,8 +819,9 @@ and xmloxide within the 256 KiB native input budget. Local
 `compress.zlib://` streams use the same budget for both compressed and
 decoded bytes. This XML path and compressed SWF image probing use flate2's
 Rust `miniz_oxide` backend. PHP's zlib APIs and stream filters still use
-`libz-sys`. The bounded serial zlib suite has 140 passes and 20 skips.
-Two fixtures that deliberately allocate near 512 MiB were excluded.
+`libz-sys`. The serial zlib suite has 142 passes and 20 skips, including
+all nine memory-limit fixtures. The compression entry points reuse the
+input string and preflight the output allocation.
 Test `libz-rs-sys` with its gzip file APIs enabled, comparing compressed
 bytes, stream flush and seek behavior, error messages and allocator limits
 against the pinned PHP reference before removing the direct C zlib link.

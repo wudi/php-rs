@@ -37,6 +37,13 @@ fn s(vm: &mut Vm, args: &[Zval], i: usize) -> Vec<u8> {
     }
 }
 
+fn input_string(vm: &Vm, args: &[Zval], i: usize) -> ZStr {
+    match arg(args, i) {
+        Zval::Str(s) => s,
+        v => ZStr::new(vm.zval_to_bytes_silent(&v)),
+    }
+}
+
 fn zs(v: Vec<u8>) -> Zval {
     Zval::Str(ZStr::new(v))
 }
@@ -172,7 +179,11 @@ fn zlib_encode(input: &[u8], encoding: i64, level: i64) -> Result<Vec<u8>, &'sta
     if status != z::Z_OK {
         return Err(z_error(status));
     }
-    let mut out = vec![0u8; buffer_size_guess(input.len())];
+    let size = buffer_size_guess(input.len());
+    if crate::mem::demand(size.saturating_add(25).next_multiple_of(8)) {
+        return Err(z_error(z::Z_MEM_ERROR));
+    }
+    let mut out = vec![0u8; size];
     st.z.next_in = input.as_ptr() as *mut u8;
     st.z.avail_in = input.len() as u32;
     st.z.next_out = out.as_mut_ptr();
@@ -275,7 +286,7 @@ pub fn gzip_bytes(data: &[u8]) -> Vec<u8> {
 /// PHP_ZLIB_ENCODE_FUNC (zlib.c:703): `$data`, then either `($level,
 /// $encoding)` (default-encoding functions) or `($encoding, $level)`.
 fn encode_func(vm: &mut Vm, args: &mut [Zval], default_encoding: i64) -> Zval {
-    let data = s(vm, args, 0);
+    let data = input_string(vm, args, 0);
     let (level, encoding) = if default_encoding != 0 {
         let level = if has_arg(args, 1) {
             crate::vm::ops::to_long(&arg(args, 1))
@@ -315,8 +326,9 @@ fn encode_func(vm: &mut Vm, args: &mut [Zval], default_encoding: i64) -> Zval {
         );
         return Zval::Null;
     }
-    match zlib_encode(&data, encoding, level) {
+    match zlib_encode(data.as_bytes(), encoding, level) {
         Ok(v) => zs(v),
+        Err(_) if crate::mem::overflow_pending() => Zval::Null,
         Err(e) => {
             let fname = vm.current_function_name();
             vm.warn(format!("{fname}(): {e}"));
@@ -686,7 +698,8 @@ fn deflate_add(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = ctx_arg(vm, args, "DeflateContext") else {
         return Zval::Null;
     };
-    let input = s(vm, args, 1);
+    let data = input_string(vm, args, 1);
+    let input = data.as_bytes();
     let flush = if has_arg(args, 2) {
         crate::vm::ops::to_long(&arg(args, 2))
     } else {
@@ -700,7 +713,11 @@ fn deflate_add(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if input.is_empty() && flush != z::Z_FINISH {
         return zs(Vec::new());
     }
-    let mut out = vec![0u8; buffer_size_guess(input.len()).max(64)];
+    let size = buffer_size_guess(input.len()).max(64);
+    if crate::mem::demand(size.saturating_add(25).next_multiple_of(8)) {
+        return Zval::Null;
+    }
+    let mut out = vec![0u8; size];
     let mut used = 0usize;
     with_ctx(&o, |c| {
         c.st.z.next_in = input.as_ptr() as *mut u8;
