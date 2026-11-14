@@ -1379,6 +1379,12 @@ const xmlChar *php_dom_shim_dtd_element_prefix(const xmlElement *element)
 	return element->prefix;
 }
 
+int php_dom_shim_dtd_has_declaration_tables(const xmlDtd *dtd)
+{
+	return dtd->elements || dtd->attributes || dtd->entities ||
+		dtd->pentities || dtd->notations;
+}
+
 /* The DTD's `[ ... ]` internal subset, for
  * `DOMDocumentType::$internalSubset` (php_dom.c's
  * `dom_documenttype_internal_subset_read`). */

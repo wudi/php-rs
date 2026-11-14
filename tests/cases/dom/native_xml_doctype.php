@@ -8,6 +8,8 @@ foreach ([
     "<!DOCTYPE root [\r\n  ] >",
     '<!DOCTYPE root SYSTEM "missing.dtd" []>',
     "<!DOCTYPE root [\n<!ELEMENT root ANY>\n<!ELEMENT p:child EMPTY>\n]>",
+    "<!DOCTYPE root [<!-- a ] --><?p?><?q   abc ?>\n<!ELEMENT root ANY>\n<!--z\r\n-->]>",
+    "<!DOCTYPE root [<?empty   ?><?data \r\n x ?>]>",
 ] as $declaration) {
     $xml = "<!--before-->\n$declaration\n<!--after--><root/>";
     $legacy = new DOMDocument;

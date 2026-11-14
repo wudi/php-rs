@@ -702,6 +702,7 @@ unsafe extern "C" {
     ) -> c_int;
     pub fn php_dom_shim_dtd_simple_element_model(node: *const xmlNode) -> *const xmlChar;
     pub fn php_dom_shim_dtd_element_prefix(node: *const xmlNode) -> *const xmlChar;
+    pub fn php_dom_shim_dtd_has_declaration_tables(dtd: *const xmlDtd) -> c_int;
     pub fn php_dom_shim_doc_ext_subset(d: *const xmlDoc) -> xmlDtdPtr;
     pub fn php_dom_shim_doc_set_int_subset(d: xmlDocPtr, dtd: xmlDtdPtr);
     pub fn php_dom_shim_doc_type(d: *const xmlDoc) -> c_int;

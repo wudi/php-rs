@@ -633,26 +633,49 @@ fn serialize(
                     out.extend_from_slice(b" SYSTEM ");
                     literal(&mut out, &system)?;
                 }
-                if !declaration.is_null() {
+                // libxml's DTD dump omits subsets containing only comments
+                // and PIs. The legacy internalSubset getter still sees them.
+                if unsafe { ffi::php_dom_shim_dtd_has_declaration_tables(dtd) } != 0 {
                     out.extend_from_slice(b" [\n");
                     while !declaration.is_null() {
-                        if node_type(declaration) != XML_ELEMENT_DECL {
-                            return None;
+                        match node_type(declaration) {
+                            XML_COMMENT_NODE => {
+                                out.extend_from_slice(b"<!--");
+                                out.extend_from_slice(&node::node_content_bytes(declaration));
+                                out.extend_from_slice(b"-->");
+                            }
+                            XML_PI_NODE => {
+                                out.extend_from_slice(b"<?");
+                                out.extend_from_slice(&node_name_bytes(declaration));
+                                let content = unsafe {
+                                    xmlbytes(ffi::php_dom_shim_node_content(declaration))
+                                };
+                                if let Some(content) = content {
+                                    out.push(b' ');
+                                    out.extend_from_slice(&content);
+                                }
+                                out.extend_from_slice(b"?>");
+                            }
+                            XML_ELEMENT_DECL => {
+                                let model = unsafe {
+                                    xmlbytes(ffi::php_dom_shim_dtd_simple_element_model(
+                                        declaration,
+                                    ))
+                                }?;
+                                out.extend_from_slice(b"<!ELEMENT ");
+                                if let Some(prefix) = unsafe {
+                                    xmlbytes(ffi::php_dom_shim_dtd_element_prefix(declaration))
+                                } {
+                                    out.extend_from_slice(&prefix);
+                                    out.push(b':');
+                                }
+                                out.extend_from_slice(&node_name_bytes(declaration));
+                                out.push(b' ');
+                                out.extend_from_slice(&model);
+                                out.extend_from_slice(b">\n");
+                            }
+                            _ => return None,
                         }
-                        let model = unsafe {
-                            xmlbytes(ffi::php_dom_shim_dtd_simple_element_model(declaration))
-                        }?;
-                        out.extend_from_slice(b"<!ELEMENT ");
-                        if let Some(prefix) =
-                            unsafe { xmlbytes(ffi::php_dom_shim_dtd_element_prefix(declaration)) }
-                        {
-                            out.extend_from_slice(&prefix);
-                            out.push(b':');
-                        }
-                        out.extend_from_slice(&node_name_bytes(declaration));
-                        out.push(b' ');
-                        out.extend_from_slice(&model);
-                        out.extend_from_slice(b">\n");
                         declaration = node_next(declaration);
                     }
                     out.push(b']');

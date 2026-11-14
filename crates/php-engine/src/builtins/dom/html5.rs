@@ -270,7 +270,7 @@ pub(super) fn parse_xml_document(
     // xmlparser cannot tokenize ELEMENT declarations. Blank the subset for
     // source-line tracking after verifying that the DOM bridge can build it.
     let mut line_source = None;
-    let mut elements = Vec::new();
+    let mut declarations = Vec::new();
     if text.contains("<!DOCTYPE") {
         use xmlparser::Token;
 
@@ -281,11 +281,12 @@ pub(super) fn parse_xml_document(
                         return None;
                     }
                     let start = span.end();
-                    let (subset, _) = text[start..].split_once(']')?;
-                    elements = simple_element_declarations(subset)?;
-                    if !elements.is_empty() {
+                    let (subset_len, parsed_declarations) =
+                        supported_dtd_declarations(&text[start..])?;
+                    declarations = parsed_declarations;
+                    if !declarations.is_empty() {
                         let mut source = text.as_bytes().to_vec();
-                        for byte in &mut source[start..start + subset.len()] {
+                        for byte in &mut source[start..start + subset_len] {
                             if *byte != b'\n' {
                                 *byte = b' ';
                             }
@@ -386,20 +387,9 @@ pub(super) fn parse_xml_document(
         unsafe { ffi::xmlFreeDoc(doc) };
         return None;
     }
-    let dtd = unsafe { ffi::php_dom_shim_doc_int_subset(doc) };
-    for (name, empty) in elements {
-        if dtd.is_null()
-            || unsafe {
-                ffi::php_dom_shim_dtd_add_simple_element(
-                    dtd,
-                    cstr(name.as_bytes()).as_ptr(),
-                    i32::from(empty),
-                )
-            } == 0
-        {
-            unsafe { ffi::xmlFreeDoc(doc) };
-            return None;
-        }
+    if materialize_dtd_declarations(doc, &declarations).is_none() {
+        unsafe { ffi::xmlFreeDoc(doc) };
+        return None;
     }
     let mut node = super::node_children(doc.cast());
     for (kind, line) in lines {
@@ -420,32 +410,113 @@ pub(super) fn parse_xml_document(
     Some(doc)
 }
 
-fn simple_element_declarations(subset: &str) -> Option<Vec<(&str, bool)>> {
-    use crate::builtins::xml_names::qname;
-    let trim = |ch| matches!(ch, ' ' | '\t' | '\r' | '\n');
-    let mut rest = subset.trim_start_matches(trim);
+enum DtdDeclaration<'a> {
+    Element {
+        name: &'a str,
+        empty: bool,
+    },
+    Comment(&'a str),
+    ProcessingInstruction {
+        target: &'a str,
+        data: Option<&'a str>,
+    },
+}
+
+fn supported_dtd_declarations(source: &str) -> Option<(usize, Vec<DtdDeclaration<'_>>)> {
+    use crate::builtins::xml_names::{name, qname};
+    let whitespace = |ch| matches!(ch, ' ' | '\t' | '\r' | '\n');
+    let mut rest = source.trim_start_matches(whitespace);
     let mut names = std::collections::HashSet::new();
     let mut declarations = Vec::new();
-    while !rest.is_empty() {
-        let (decl, tail) = rest.strip_prefix("<!ELEMENT")?.split_once('>')?;
-        if !decl.starts_with(trim) {
-            return None;
-        }
-        let mut words = decl.split(trim).filter(|word| !word.is_empty());
-        let name = words.next()?;
-        let model = words.next()?;
-        if words.next().is_some() || !qname(name.as_bytes()) || !names.insert(name) {
-            return None;
-        }
-        let empty = match model {
-            "EMPTY" => true,
-            "ANY" => false,
-            _ => return None,
+    while !rest.starts_with(']') {
+        let (declaration, tail) = if let Some(comment) = rest.strip_prefix("<!--") {
+            let (content, tail) = comment.split_once("-->")?;
+            if !xml::xml_chars(content.as_bytes())
+                || content.contains("--")
+                || content.ends_with('-')
+            {
+                return None;
+            }
+            (DtdDeclaration::Comment(content), tail)
+        } else if let Some(instruction) = rest.strip_prefix("<?") {
+            let (content, tail) = instruction.split_once("?>")?;
+            if !xml::xml_chars(content.as_bytes()) {
+                return None;
+            }
+            let split = content.find(whitespace).unwrap_or(content.len());
+            let (target, data) = content.split_at(split);
+            if !name(target.as_bytes()) || target.eq_ignore_ascii_case("xml") {
+                return None;
+            }
+            let data = (!data.is_empty()).then(|| data.trim_start_matches(whitespace));
+            (DtdDeclaration::ProcessingInstruction { target, data }, tail)
+        } else {
+            let (decl, tail) = rest.strip_prefix("<!ELEMENT")?.split_once('>')?;
+            if !decl.starts_with(whitespace) || !xml::xml_chars(decl.as_bytes()) {
+                return None;
+            }
+            let mut words = decl.split(whitespace).filter(|word| !word.is_empty());
+            let name = words.next()?;
+            let empty = match words.next()? {
+                "EMPTY" => true,
+                "ANY" => false,
+                _ => return None,
+            };
+            if words.next().is_some() || !qname(name.as_bytes()) || !names.insert(name) {
+                return None;
+            }
+            (DtdDeclaration::Element { name, empty }, tail)
         };
-        declarations.push((name, empty));
-        rest = tail.trim_start_matches(trim);
+        declarations.push(declaration);
+        rest = tail.trim_start_matches(whitespace);
     }
-    Some(declarations)
+    Some((source.len() - rest.len(), declarations))
+}
+
+fn materialize_dtd_declarations(
+    doc: ffi::xmlDocPtr,
+    declarations: &[DtdDeclaration<'_>],
+) -> Option<()> {
+    if declarations.is_empty() {
+        return Some(());
+    }
+    let dtd = unsafe { ffi::php_dom_shim_doc_int_subset(doc) };
+    if dtd.is_null() {
+        return None;
+    }
+    let normalize = |text: &str| cstr(text.replace("\r\n", "\n").replace('\r', "\n").as_bytes());
+    for declaration in declarations {
+        match declaration {
+            DtdDeclaration::Element { name, empty } => {
+                if unsafe {
+                    ffi::php_dom_shim_dtd_add_simple_element(
+                        dtd,
+                        cstr(name.as_bytes()).as_ptr(),
+                        i32::from(*empty),
+                    )
+                } == 0
+                {
+                    return None;
+                }
+            }
+            DtdDeclaration::Comment(content) => {
+                append(dtd.cast(), unsafe {
+                    ffi::xmlNewDocComment(doc, normalize(content).as_ptr())
+                })?;
+            }
+            DtdDeclaration::ProcessingInstruction { target, data } => {
+                let data = data.map(normalize);
+                append(dtd.cast(), unsafe {
+                    ffi::xmlNewDocPI(
+                        doc,
+                        cstr(target.as_bytes()).as_ptr(),
+                        data.as_ref().map_or(std::ptr::null(), |data| data.as_ptr()),
+                    )
+                })?;
+            }
+        }
+    }
+    Some(())
 }
 
 fn decode_xml_source<'a>(
