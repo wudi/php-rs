@@ -22,7 +22,6 @@ use Composer\Util\Platform;
 use Composer\Util\Silencer;
 use Composer\XdebugHandler\XdebugHandler;
 use React\Promise\PromiseInterface;
-use Symfony\Component\Process\ExecutableFinder;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Output\OutputInterface;
 
@@ -92,11 +91,12 @@ final class CachedZipDownloader extends ZipDownloader
     private function extractorFingerprint(): string
     {
         if ($this->extractorFingerprint === null) {
-            $finder = new ExecutableFinder();
+            // Composer resolves extractor commands during download. Use that
+            // selection even if a plugin or script later modifies PATH.
+            $commands = (new \ReflectionProperty(ZipDownloader::class, 'unzipCommands'))->getValue() ?? [];
             $identity = [PHP_VERSION, phpversion('zip'), defined('ZipArchive::LIBZIP_VERSION') ? \ZipArchive::LIBZIP_VERSION : null];
-            foreach (['unzip', '7z', '7zz', '7za'] as $name) {
-                $path = $finder->find($name);
-                $identity[] = [$path, $path === null ? null : Silencer::call('hash_file', 'sha256', $path)];
+            foreach ($commands as $command) {
+                $identity[] = [$command, Silencer::call('hash_file', 'sha256', $command[1])];
             }
             foreach (['UNZIP', 'UNZIPOPT', 'LANG', 'LC_ALL', 'LC_CTYPE'] as $name) {
                 $identity[] = getenv($name);
