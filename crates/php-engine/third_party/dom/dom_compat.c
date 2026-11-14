@@ -1464,7 +1464,8 @@ const xmlChar *php_dom_shim_dtd_element_prefix(const xmlElement *element)
 }
 
 int php_dom_shim_dtd_add_attribute(xmlDtdPtr dtd, const xmlChar *element,
-		const xmlChar *name, const xmlChar *prefix, int kind, int required,
+		const xmlChar *name, const xmlChar *prefix, int kind, int default_kind,
+		const xmlChar *default_value,
 		const xmlChar *const *values, size_t value_count)
 {
 	xmlEnumerationPtr tree = NULL;
@@ -1479,7 +1480,7 @@ int php_dom_shim_dtd_add_attribute(xmlDtdPtr dtd, const xmlChar *element,
 		tree = entry;
 	}
 	return xmlAddAttributeDecl(NULL, dtd, element, name, prefix, kind,
-		required ? XML_ATTRIBUTE_REQUIRED : XML_ATTRIBUTE_IMPLIED, NULL, tree) != NULL;
+		default_kind, default_value, tree) != NULL;
 }
 
 const xmlEnumeration *php_dom_shim_dtd_attribute_values(const xmlAttribute *attribute)
@@ -1495,14 +1496,13 @@ const xmlEnumeration *php_dom_shim_dtd_enumeration_next(const xmlEnumeration *en
 }
 
 int php_dom_shim_dtd_attribute(const xmlAttribute *attribute,
-		const xmlChar **element, const xmlChar **prefix, int *required)
+		const xmlChar **element, const xmlChar **prefix, int *default_kind,
+		const xmlChar **default_value)
 {
-	if (attribute->def != XML_ATTRIBUTE_REQUIRED && attribute->def != XML_ATTRIBUTE_IMPLIED) {
-		return 0;
-	}
 	*element = attribute->elem;
 	*prefix = attribute->prefix;
-	*required = attribute->def == XML_ATTRIBUTE_REQUIRED;
+	*default_kind = attribute->def;
+	*default_value = attribute->defaultValue;
 	return attribute->atype;
 }
 
@@ -2167,6 +2167,10 @@ void php_dom_shim_push_errors(xmlParserCtxtPtr ctxt, php_dom_shim_error_cb cb, v
 xmlChar *php_dom_shim_attr_value(const xmlAttr *attr, int *should_free)
 {
 	*should_free = 0;
+	if (attr->type == XML_ATTRIBUTE_DECL) {
+		const xmlChar *value = ((const xmlAttribute *) attr)->defaultValue;
+		return (xmlChar *) (value != NULL ? value : BAD_CAST "");
+	}
 	if (attr->children == NULL) {
 		return BAD_CAST "";
 	}

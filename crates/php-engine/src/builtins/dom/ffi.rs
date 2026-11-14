@@ -223,6 +223,11 @@ pub const XML_ATTRIBUTE_NMTOKENS: c_int = 8;
 pub const XML_ATTRIBUTE_ENUMERATION: c_int = 9;
 pub const XML_ATTRIBUTE_NOTATION: c_int = 10;
 
+pub const XML_ATTRIBUTE_NONE: c_int = 1;
+pub const XML_ATTRIBUTE_REQUIRED: c_int = 2;
+pub const XML_ATTRIBUTE_IMPLIED: c_int = 3;
+pub const XML_ATTRIBUTE_FIXED: c_int = 4;
+
 /// `xmlEntityType`
 pub const XML_INTERNAL_GENERAL_ENTITY: c_int = 1;
 pub const XML_EXTERNAL_GENERAL_PARSED_ENTITY: c_int = 2;
@@ -765,7 +770,8 @@ unsafe extern "C" {
         name: *const xmlChar,
         prefix: *const xmlChar,
         kind: c_int,
-        required: c_int,
+        default_kind: c_int,
+        default: *const xmlChar,
         values: *const *const xmlChar,
         value_count: usize,
     ) -> c_int;
@@ -778,7 +784,8 @@ unsafe extern "C" {
         node: *const xmlNode,
         element: *mut *const xmlChar,
         prefix: *mut *const xmlChar,
-        required: *mut c_int,
+        default_kind: *mut c_int,
+        default: *mut *const xmlChar,
     ) -> c_int;
     pub fn php_dom_shim_dtd_attribute_type(
         doc: xmlDocPtr,
@@ -787,6 +794,7 @@ unsafe extern "C" {
         prefix: *const xmlChar,
     ) -> c_int;
     pub fn xmlGetID(doc: xmlDocPtr, value: *const xmlChar) -> xmlAttrPtr;
+    pub fn xmlValidateAttributeValue(kind: c_int, value: *const xmlChar) -> c_int;
     pub fn php_dom_shim_dtd_add_simple_element(
         dtd: xmlDtdPtr,
         name: *const xmlChar,

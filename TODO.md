@@ -845,11 +845,14 @@ types. The bridge normalizes tokenized values and registers IDs in the
 shared tree. The modern Rust serializer writes one declaration per attribute,
 including qualified names and ordered enumeration values. The libxml2 parser
 still supplies diagnostics for duplicate enumeration tokens and duplicate IDs.
-References in tokenized values and defaults materialized under
-`LIBXML_DTDATTR` need separate parity work. Entity references in namespace
+Literal ordinary defaults and `#FIXED` values parse through xmloxide.
+The adapter retains their DTD declarations and inserts attribute nodes
+when `LIBXML_DTDATTR` is set. Namespace defaults, references in default
+and tokenized values, and external DTD loading still use libxml2.
+Entity references in namespace
 declarations and `xml:id`, markup replacement text, other entity forms,
-and external DTD loading still use the libxml2 parser.
-Conflicting encoding declarations and unsupported encodings also use it.
+and unsupported encodings also use the libxml2 parser.
+Conflicting encoding declarations also use it.
 The modern DOM Rust serializer writes generic UTF-16 with PHP's BOM
 placement for documents and subtrees. Byte comparisons cover explicit
 document nodes, attributes, non-BMP text, file output and save flags.

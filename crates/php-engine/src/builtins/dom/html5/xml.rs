@@ -811,13 +811,15 @@ fn serialize(
                             XML_ATTRIBUTE_DECL => {
                                 let mut element = std::ptr::null();
                                 let mut prefix = std::ptr::null();
-                                let mut required = 0;
+                                let mut default_kind = 0;
+                                let mut default = std::ptr::null();
                                 let kind = unsafe {
                                     ffi::php_dom_shim_dtd_attribute(
                                         declaration,
                                         &mut element,
                                         &mut prefix,
-                                        &mut required,
+                                        &mut default_kind,
+                                        &mut default,
                                     )
                                 };
                                 let keyword: &[u8] = match kind {
@@ -865,11 +867,19 @@ fn serialize(
                                     }
                                     out.push(b')');
                                 }
-                                out.extend_from_slice(if required != 0 {
-                                    b" #REQUIRED>\n"
-                                } else {
-                                    b" #IMPLIED>\n"
-                                });
+                                let qualifier: &[u8] = match default_kind {
+                                    ffi::XML_ATTRIBUTE_NONE => b"",
+                                    ffi::XML_ATTRIBUTE_FIXED => b" #FIXED",
+                                    ffi::XML_ATTRIBUTE_REQUIRED => b" #REQUIRED",
+                                    ffi::XML_ATTRIBUTE_IMPLIED => b" #IMPLIED",
+                                    _ => return None,
+                                };
+                                out.extend_from_slice(qualifier);
+                                if let Some(default) = xmlbytes(default) {
+                                    out.push(b' ');
+                                    literal(&mut out, &default)?;
+                                }
+                                out.extend_from_slice(b">\n");
                             }
                             XML_ELEMENT_DECL => {
                                 out.extend_from_slice(b"<!ELEMENT ");
