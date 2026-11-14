@@ -34,7 +34,7 @@ fn extract(args: Vec<OsString>) -> Result<()> {
     let root = Path::new(cache_dir).join(".php-rs-extracted-v2");
     let key = key.to_str().ok_or("invalid ZIP cache key")?;
     if mode == "prune" {
-        return prune(&root, Duration::from_secs(key.parse()?));
+        return prune(&root, Duration::from_secs(key.parse()?), false);
     }
     if !valid_key(key) {
         return Err("invalid ZIP cache key".into());
@@ -68,10 +68,31 @@ pub(super) fn prune_cache(mut args: impl Iterator<Item = OsString>) -> Result<()
     prune(
         &Path::new(&directory).join(".php-rs-extracted-v2"),
         Duration::from_secs(ttl),
+        true,
     )
 }
 
-fn prune(root: &Path, ttl: Duration) -> Result<()> {
+fn prune(root: &Path, ttl: Duration, wait: bool) -> Result<()> {
+    let lock = match fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join(".prune.lock"))
+    {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if wait {
+        lock.lock()?;
+    } else {
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Ok(()),
+            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
+
     let now = SystemTime::now();
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
