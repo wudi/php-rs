@@ -1094,8 +1094,17 @@ fn xml_source_lines(
             Token::DtdEnd { span } => (XML_DTD_NODE, span.end()),
             // An external declaration changes how unresolved attribute
             // references are handled. Keep the reference's diagnostics.
-            Token::Attribute { value, .. }
-                if (external_subset || has_entities) && value.as_str().contains('&') =>
+            Token::Attribute {
+                prefix,
+                local,
+                value,
+                ..
+            } if value.as_str().contains('&')
+                && (external_subset
+                    || has_entities
+                        && (prefix.as_str() == "xmlns"
+                            || prefix.is_empty() && local.as_str() == "xmlns"
+                            || prefix.as_str() == "xml" && local.as_str() == "id")) =>
             {
                 return None;
             }
@@ -1218,6 +1227,16 @@ fn materialize(
         return None;
     }
     let mut namespaces = HashMap::new();
+    let entities: HashMap<_, _> = declarations
+        .iter()
+        .filter_map(|declaration| match declaration {
+            DtdDeclaration::Entity {
+                name,
+                value: DtdEntityValue::Internal(value),
+            } => Some((name.as_str(), value.as_str())),
+            _ => None,
+        })
+        .collect();
     let mut stack = vec![(target, parsed.children(root))];
     while let Some((parent, children)) = stack.last_mut() {
         let Some(id) = children.next() else {
@@ -1239,6 +1258,7 @@ fn materialize(
                         prefix.as_deref(),
                         uri.as_deref(),
                         attributes,
+                        &entities,
                     )?;
                     stack.push((node, parsed.children(id)));
                     continue;
@@ -1256,8 +1276,6 @@ fn materialize(
                 };
                 let node = append(*parent, node)?;
                 for attribute in attributes {
-                    let name = cstr(attribute.name.as_bytes());
-                    let value = cstr(attribute.value.as_bytes());
                     let uri = if html_default_namespace.is_none()
                         && (attribute.prefix.as_deref() == Some("xmlns")
                             || (attribute.prefix.is_none() && attribute.name == "xmlns"))
@@ -1274,11 +1292,7 @@ fn materialize(
                             attribute.prefix.as_deref(),
                         )
                     });
-                    let attr =
-                        unsafe { ffi::xmlNewNsProp(node, ns, name.as_ptr(), value.as_ptr()) };
-                    if attr.is_null() {
-                        return None;
-                    }
+                    materialize_attribute(doc, node, ns, attribute, &entities)?;
                 }
                 node
             }
@@ -1370,6 +1384,7 @@ fn materialize_legacy_element(
     prefix: Option<&str>,
     uri: Option<&str>,
     attributes: &[xmloxide::Attribute],
+    entities: &HashMap<&str, &str>,
 ) -> Option<ffi::xmlNodePtr> {
     let node = append(parent, unsafe {
         ffi::xmlNewDocNode(doc, null_mut(), cstr(name.as_bytes()).as_ptr(), null_mut())
@@ -1408,13 +1423,87 @@ fn materialize_legacy_element(
             continue;
         }
         let ns = resolve(attr.prefix.as_deref(), attr.namespace.as_deref())?;
-        let name = cstr(attr.name.as_bytes());
-        let value = cstr(attr.value.as_bytes());
-        if unsafe { ffi::xmlNewNsProp(node, ns, name.as_ptr(), value.as_ptr()) }.is_null() {
-            return None;
-        }
+        materialize_attribute(doc, node, ns, attr, entities)?;
     }
     Some(node)
+}
+
+fn materialize_attribute(
+    doc: ffi::xmlDocPtr,
+    node: ffi::xmlNodePtr,
+    ns: ffi::xmlNsPtr,
+    attribute: &xmloxide::Attribute,
+    entities: &HashMap<&str, &str>,
+) -> Option<()> {
+    use xmlparser::{Reference, Stream};
+
+    let name = cstr(attribute.name.as_bytes());
+    let value = cstr(attribute.value.as_bytes());
+    if let Some(mut raw) = attribute
+        .raw_value
+        .as_deref()
+        .filter(|_| !entities.is_empty())
+    {
+        let mut attr: ffi::xmlAttrPtr = null_mut();
+        let mut text = String::new();
+        while let Some(amp) = raw.find('&') {
+            text.extend(raw[..amp].chars().map(normalize_attribute_space));
+            let mut stream = Stream::from(&raw[amp..]);
+            match stream.consume_reference().ok()? {
+                Reference::Char(ch) => text.push(ch),
+                Reference::Entity(entity) => {
+                    let replacement = entities.get(entity)?;
+                    if !is_plain_entity_replacement(replacement) {
+                        return None;
+                    }
+                    if attr.is_null() {
+                        attr = unsafe { ffi::xmlNewNsProp(node, ns, name.as_ptr(), null_mut()) };
+                        if attr.is_null() {
+                            return None;
+                        }
+                    }
+                    append_attribute_text(doc, attr, &mut text)?;
+                    let entity = cstr(entity.as_bytes());
+                    append(attr.cast(), unsafe {
+                        ffi::php_dom_shim_new_text_entity_reference(
+                            doc,
+                            entity.as_ptr(),
+                            replacement.as_ptr(),
+                            replacement.len().try_into().ok()?,
+                        )
+                    })?;
+                }
+            }
+            raw = &raw[amp + stream.pos()..];
+        }
+        if !attr.is_null() {
+            text.extend(raw.chars().map(normalize_attribute_space));
+            return append_attribute_text(doc, attr, &mut text);
+        }
+    }
+    let attr = unsafe { ffi::xmlNewNsProp(node, ns, name.as_ptr(), value.as_ptr()) };
+    (!attr.is_null()).then_some(())
+}
+
+fn normalize_attribute_space(ch: char) -> char {
+    match ch {
+        '\t' | '\n' | '\r' => ' ',
+        _ => ch,
+    }
+}
+
+fn append_attribute_text(
+    doc: ffi::xmlDocPtr,
+    attr: ffi::xmlAttrPtr,
+    text: &mut String,
+) -> Option<()> {
+    if !text.is_empty() {
+        append(attr.cast(), unsafe {
+            ffi::xmlNewDocTextLen(doc, text.as_ptr(), text.len().try_into().ok()?)
+        })?;
+        text.clear();
+    }
+    Some(())
 }
 
 fn append(parent: ffi::xmlNodePtr, node: ffi::xmlNodePtr) -> Option<ffi::xmlNodePtr> {

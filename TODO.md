@@ -837,12 +837,12 @@ libxml seeds its hash tables per instance. Literal internal general
 entities and unparsed external entities with `NDATA` now parse through
 xmloxide and serialize through the modern Rust serializer. The adapter
 preserves their declaration order, original literal, identifiers, and
-base URI. Content references to plain-text internal entities retain their
-reference nodes and share the declaration's replacement text. Attribute
-references to general entities, markup replacement text, other entity
-forms, attribute declarations, and external DTD loading still use the
-libxml2 parser. Conflicting encoding declarations and unsupported
-encodings also use it.
+base URI. References to plain-text internal entities in content and
+ordinary attributes preserve their reference nodes and share the
+declaration's replacement text. Entity references in namespace declarations
+and `xml:id`, markup replacement text, other entity forms, attribute
+declarations, and external DTD loading still use the libxml2 parser.
+Conflicting encoding declarations and unsupported encodings also use it.
 The modern DOM Rust serializer writes generic UTF-16 with PHP's BOM
 placement for documents and subtrees. Byte comparisons cover explicit
 document nodes, attributes, non-BMP text, file output and save flags.
