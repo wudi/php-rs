@@ -100,6 +100,10 @@ fn prune(root: &Path, ttl: Duration) -> Result<()> {
 }
 
 fn restore(source: &Path, destination: &Path, parent: &Path) -> Result<()> {
+    if !fs::symlink_metadata(source)?.is_dir() {
+        return Err("cached ZIP extraction is not a directory".into());
+    }
+
     #[cfg(target_os = "macos")]
     // Composer creates an empty extraction directory before invoking us.
     // clonefile publishes the clone atomically. Recreate the empty directory
