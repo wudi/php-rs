@@ -62,12 +62,20 @@ def main():
             }
             for version in ("1.0.0", "1.1.0", "2.0.0")
         ]
+        dev_archive = root / "dev-tool.zip"
+        with zipfile.ZipFile(dev_archive, "w") as fixture:
+            fixture.writestr("dev-tool/tool.php", "<?php echo 'dev tool';")
+        dev_tool = {
+            "name": "fixture/dev-tool", "version": "1.0.0",
+            "dist": {"type": "zip", "url": dev_archive.as_uri()}, "bin": ["tool.php"],
+        }
         manifest = {
             "name": "fixture/project",
             "require": {"fixture/plugin": "1.0.0", "fixture/provider": "*"},
+            "require-dev": {"fixture/dev-tool": "1.0.0"},
             "repositories": [
                 {"packagist.org": False},
-                {"type": "package", "package": [package, *providers]},
+                {"type": "package", "package": [package, dev_tool, *providers]},
             ],
             "config": {"allow-plugins": {"fixture/plugin": True}},
             "scripts": {"post-install-cmd": "@php record.php"},
@@ -136,6 +144,26 @@ def main():
             shutil.rmtree(project / "vendor")
             print(f"{label}: explicit plugin denial respected")
 
+
+        # Establish the official production snapshot, then exercise both
+        # directions of runtime handoff on the same vendor directory.
+        def install(command, runtime, *options):
+            env["PHP_RS_COMPOSER_PHP"] = runtime
+            subprocess.run([*command, "install", "--no-scripts", *flags, *options],
+                           cwd=project, env=env, capture_output=True, check=True)
+            assert lock_path.read_bytes() == lock
+            return snapshot(project / "vendor")
+
+        production = install(official, args.php, "--no-dev")
+        assert "fixture/dev-tool/tool.php" not in production
+        assert "bin/tool.php" not in production
+        for label, command, runtime in commands[1:]:
+            assert install(command, runtime) == expected, label
+            assert install(official, args.php, "--no-dev") == production, label
+            assert install(official, args.php) == expected, label
+            assert install(command, runtime, "--no-dev") == production, label
+            print(f"{label}: bidirectional vendor handoff and dev binary removal matched")
+        shutil.rmtree(project / "vendor")
 
         manifest["require"]["fixture/provider"] = "2.0.0"
         manifest_path.write_text(json.dumps(manifest))
