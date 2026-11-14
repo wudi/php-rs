@@ -1703,7 +1703,7 @@ impl DtdParticle {
     }
 }
 
-fn decode_xml_source<'a>(
+pub(in crate::builtins) fn decode_xml_source<'a>(
     source: &'a [u8],
     override_encoding: Option<&[u8]>,
     external: bool,

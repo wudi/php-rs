@@ -44,6 +44,7 @@ use node::class_for_node_in_doc;
 pub mod document;
 pub mod ffi;
 mod html5;
+pub(super) use html5::decode_xml_source;
 pub mod libxml;
 pub mod methods;
 pub mod node;

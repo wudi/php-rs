@@ -859,6 +859,8 @@ const IMAGE_FILETYPE_JPEG: i32 = 2;
 const IMAGE_FILETYPE_TIFF_II: i32 = 7;
 const IMAGE_FILETYPE_TIFF_MM: i32 = 8;
 const IMAGE_FILETYPE_HEIF: i32 = 20;
+const IMAGE_FILETYPE_SVG: i32 = 21;
+const MAX_SVG_PROBE_BYTES: usize = 10 * 1024 * 1024;
 
 const MAX_IFD_NESTING_LEVEL: i32 = 10;
 const MAX_IFD_TAGS: i32 = 1000;
@@ -3951,6 +3953,7 @@ fn image_type_to_mime_type(t: i32) -> &'static str {
         18 => "image/webp",
         19 => "image/avif",
         20 => "image/heif",
+        IMAGE_FILETYPE_SVG => "image/svg+xml",
         _ => "application/octet-stream",
     }
 }
@@ -4530,6 +4533,117 @@ struct GfxInfo {
     channels: u32,
 }
 
+fn svg_dimensions(bytes: &[u8]) -> Option<((u32, String), (u32, String))> {
+    use xmloxide::parser::ParseOptions;
+    use xmloxide::reader::{XmlNodeType, XmlReader};
+
+    if bytes.first() != Some(&b'<') {
+        return None;
+    }
+    let bytes = &bytes[..bytes.len().min(MAX_SVG_PROBE_BYTES)];
+    let text = super::dom::decode_xml_source(bytes, None, false)?;
+    let has_dtd = text.contains("<!DOCTYPE") || text.contains("<!doctype");
+    // DTD validation walks entity dependencies recursively before the reader's
+    // expansion counter takes effect. Bound the potential recursion separately.
+    if has_dtd
+        && text
+            .bytes()
+            .filter(|&byte| matches!(byte, b'&' | b'%'))
+            .take(129)
+            .count()
+            > 128
+    {
+        return None;
+    }
+    let max_expansions = (MAX_SVG_PROBE_BYTES / text.len().max(1)).max(1) as u32;
+    let options = ParseOptions::default();
+    let max_expansions = options.max_entity_expansions.min(max_expansions);
+    let options = options.max_entity_expansions(max_expansions);
+    let mut reader = XmlReader::with_options(&text, options.clone());
+    while reader.read().ok()? {
+        if reader.node_type() != XmlNodeType::Element {
+            continue;
+        }
+        if !reader.local_name()?.eq_ignore_ascii_case("svg")
+            || reader.prefix().is_some() && reader.namespace_uri().is_none()
+        {
+            return None;
+        }
+        if reader.attribute_count() > options.max_attributes as usize {
+            return None;
+        }
+        let dimensions = reader
+            .get_attribute("width")
+            .zip(reader.get_attribute("height"))
+            .map(|(width, height)| Some((svg_dimension(width)?, svg_dimension(height)?)));
+        let mut attributes = std::collections::HashSet::new();
+        if reader.move_to_first_attribute() {
+            loop {
+                let namespace = reader.namespace_uri().or_else(|| reader.prefix());
+                if !attributes.insert((
+                    namespace.map(str::to_owned),
+                    reader.local_name()?.to_owned(),
+                )) {
+                    return None;
+                }
+                if !reader.move_to_next_attribute() {
+                    break;
+                }
+            }
+            reader.move_to_element();
+        }
+        // The reference reader checks the data it has already buffered, but
+        // can expose the root before EOF even if its closing tag is missing.
+        if bytes.len() <= 512 {
+            loop {
+                match reader.read() {
+                    Ok(true) => continue,
+                    Ok(false) => break,
+                    Err(error)
+                        if error.location.byte_offset == text.len()
+                            && !error.message.starts_with("mismatched end tag") =>
+                    {
+                        break;
+                    }
+                    Err(_) => return None,
+                }
+            }
+        }
+        return match dimensions {
+            Some(dimensions) => dimensions,
+            None if has_dtd => {
+                let document = xmloxide::parser::parse_str_with_options(&text, &options).ok()?;
+                let root = document.root_element()?;
+                let attribute = |name| {
+                    document
+                        .attributes(root)
+                        .iter()
+                        .find(|attr| attr.prefix.is_none() && attr.name == name)
+                        .map(|attr| attr.value.as_str())
+                };
+                Some((
+                    svg_dimension(attribute("width")?)?,
+                    svg_dimension(attribute("height")?)?,
+                ))
+            }
+            None => None,
+        };
+    }
+    None
+}
+
+fn svg_dimension(value: &str) -> Option<(u32, String)> {
+    let end = value.bytes().take_while(u8::is_ascii_digit).count();
+    let (digits, unit) = value.split_at(end);
+    if digits.is_empty() || !unit.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+        return None;
+    }
+    // PHP parses a signed zend_long and stores the result in an unsigned int.
+    let dimension = digits.parse::<i64>().unwrap_or(i64::MAX) as u32;
+    let unit = if unit.is_empty() { "px" } else { unit };
+    Some((dimension, unit.to_owned()))
+}
+
 fn image_type_to_mime_type_fn(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let t = crate::vm::ops::to_long(&arg(args, 0)) as i32;
     Zval::from(image_type_to_mime_type(t))
@@ -4560,6 +4674,7 @@ fn image_type_to_extension(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
         18 => ".webp",
         19 => ".avif",
         20 => ".heif",
+        21 => ".svg",
         _ => return Zval::Bool(false),
     };
     Zval::from(if inc_dot { ext } else { &ext[1..] })
@@ -5333,7 +5448,8 @@ fn emit_getimagesize(
     input: Option<&[u8]>,
     mut info: Option<&mut crate::array::ZArray>,
 ) -> Zval {
-    let itype = getimagesize_type(bytes, input, vm);
+    let mut itype = getimagesize_type(bytes, input, vm);
+    let mut svg_units = None;
     let (result, mime_override) = match itype {
         1 => (handle_gif(bytes), None),
         2 => (handle_jpeg(vm, bytes, info.take()), None),
@@ -5356,6 +5472,22 @@ fn emit_getimagesize(
         10 => (handle_jp2(vm, bytes, 12), None),
         // IMAGE_FILETYPE_HEIF runs php_handle_avif on the rewound stream
         20 => (handle_avif(bytes), None),
+        IMAGE_FILETYPE_UNKNOWN if bytes.len() >= 12 => {
+            let Some(((width, width_unit), (height, height_unit))) = svg_dimensions(bytes) else {
+                return Zval::Bool(false);
+            };
+            itype = IMAGE_FILETYPE_SVG;
+            svg_units = Some((width_unit, height_unit));
+            (
+                Some(GfxInfo {
+                    width,
+                    height,
+                    bits: 0,
+                    channels: 0,
+                }),
+                None,
+            )
+        }
         _ => (None, None),
     };
     let Some(r) = result else {
@@ -5366,10 +5498,15 @@ fn emit_getimagesize(
     arr.push(Zval::Long(r.width as i64));
     arr.push(Zval::Long(r.height as i64));
     arr.push(Zval::Long(itype as i64));
-    arr.push(Zval::from(format!(
-        "width=\"{}\" height=\"{}\"",
-        r.width, r.height
-    )));
+    let (width_unit, height_unit) = svg_units.as_ref().map_or(("px", "px"), |(width, height)| {
+        (width.as_str(), height.as_str())
+    });
+    if width_unit == "px" && height_unit == "px" {
+        arr.push(Zval::from(format!(
+            "width=\"{}\" height=\"{}\"",
+            r.width as i32, r.height as i32
+        )));
+    }
     if r.bits != 0 {
         arr.set("bits".into(), Zval::Long(r.bits as i64));
     }
@@ -5377,8 +5514,8 @@ fn emit_getimagesize(
         arr.set("channels".into(), Zval::Long(r.channels as i64));
     }
     arr.set("mime".into(), Zval::from(mime));
-    arr.set("width_unit".into(), Zval::from("px"));
-    arr.set("height_unit".into(), Zval::from("px"));
+    arr.set("width_unit".into(), Zval::from(width_unit));
+    arr.set("height_unit".into(), Zval::from(height_unit));
     Zval::arr(arr)
 }
 
@@ -5726,6 +5863,13 @@ fn get_image_type(s: &mut Stream, b: &[u8], input: &[u8], vm: &mut Vm) -> i32 {
     }
     if xbm_identify(s, vm) {
         return 16;
+    }
+    if b.first() == Some(&b'<')
+        && s.seek(0, 0, vm)
+        && let Some(bytes) = s.read_exact_up_to(MAX_SVG_PROBE_BYTES, vm)
+        && svg_dimensions(&bytes).is_some()
+    {
+        return IMAGE_FILETYPE_SVG;
     }
     IMAGE_FILETYPE_UNKNOWN
 }
