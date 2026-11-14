@@ -160,7 +160,8 @@ fn store(tree: &Path, cached: &Path, root: &Path) -> Result<()> {
     // Try the clone first so subsequent stores can reuse the existing root
     // without attempting to create it again.
     let result = match clone_tree(tree, cached) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound && !root.is_dir() => {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // Another writer may have created the root since clone_tree ran.
             fs::create_dir_all(root)?;
             clone_tree(tree, cached)
         }
