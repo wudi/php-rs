@@ -263,14 +263,10 @@ pub(super) fn parse_xml_document(
     if options & !SUPPORTED != 0 {
         return None;
     }
-    if source.contains(&0)
-        || source
-            .windows(b"<!DOCTYPE".len())
-            .any(|part| part == b"<!DOCTYPE")
-    {
+    let text = decode_xml_source(source, encoding)?;
+    if text.contains('\0') || text.contains("<!DOCTYPE") {
         return None;
     }
-    let text = decode_xml_source(source, encoding)?;
     // Normalize physical line endings before parsing so comments, CDATA,
     // and processing instructions follow XML 1.0. Keep the original text
     // for line accounting and leave character references untouched.
@@ -378,11 +374,29 @@ fn decode_xml_source<'a>(
     override_encoding: Option<&[u8]>,
 ) -> Option<std::borrow::Cow<'a, str>> {
     use std::borrow::Cow;
-    use xmlparser::{Token, Tokenizer};
 
-    // Let libxml resolve the precedence of a BOM and a declared encoding.
-    if override_encoding.is_none() && source.starts_with(b"\xef\xbb\xbf") {
-        return None;
+    if let Some((codec, length)) = Encoding::for_bom(source) {
+        if source.starts_with(b"\xff\xfe\0\0") {
+            return None; // UTF-32LE shares the UTF-16LE BOM prefix.
+        }
+        let compatible = |label: &[u8]| {
+            label.eq_ignore_ascii_case(codec.name().as_bytes())
+                || (codec != UTF_8 && label.eq_ignore_ascii_case(b"UTF-16"))
+        };
+        if let Some(label) = override_encoding
+            && !label.eq_ignore_ascii_case(codec.name().as_bytes())
+        {
+            return None;
+        }
+        let decoded =
+            codec.decode_without_bom_handling_and_without_replacement(&source[length..])?;
+        if override_encoding.is_none()
+            && let Some(label) = xml_declaration_encoding(&decoded)?
+            && !compatible(label)
+        {
+            return None;
+        }
+        return Some(decoded);
     }
     // The declaration uses ASCII syntax, even when the document body
     // cannot be interpreted as UTF-8. Parse just that prefix to get its label.
@@ -391,10 +405,7 @@ fn decode_xml_source<'a>(
     } else if source.starts_with(b"<?xml") && source.get(5).is_some_and(u8::is_ascii_whitespace) {
         let end = source.windows(2).position(|bytes| bytes == b"?>")? + 2;
         let declaration = std::str::from_utf8(&source[..end]).ok()?;
-        let Token::Declaration { encoding, .. } = Tokenizer::from(declaration).next()?.ok()? else {
-            return None;
-        };
-        encoding.map_or(b"UTF-8".as_slice(), |label| label.as_str().as_bytes())
+        xml_declaration_encoding(declaration)?.unwrap_or(b"UTF-8")
     } else {
         b"UTF-8"
     };
@@ -424,6 +435,18 @@ fn decode_xml_source<'a>(
     // encoding_rs maps undefined Windows bytes to C1 controls. libxml's
     // converter can instead reject those bytes and emit diagnostics.
     (!decoded.chars().any(|ch| matches!(ch, '\u{80}'..='\u{9f}'))).then_some(decoded)
+}
+
+fn xml_declaration_encoding(text: &str) -> Option<Option<&[u8]>> {
+    use xmlparser::{Token, Tokenizer};
+
+    if !text.starts_with("<?xml") || !text.as_bytes().get(5).is_some_and(u8::is_ascii_whitespace) {
+        return Some(None);
+    }
+    let Token::Declaration { encoding, .. } = Tokenizer::from(text).next()?.ok()? else {
+        return None;
+    };
+    Some(encoding.map(|label| label.as_str().as_bytes()))
 }
 
 fn xml_source_lines(source: &str, parsed: &Document) -> Option<Vec<(i32, u16)>> {

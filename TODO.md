@@ -815,8 +815,10 @@ The xmloxide path decodes XML declarations and explicit encoding overrides
 for UTF-8, US-ASCII, ISO-8859-1, Windows-1251 and Windows-1252. It preserves
 the original encoding label and source lines. A pinned-reference probe
 matched DOM and SimpleXML file and string loads with both libxml2 parser
-entry points disabled. BOM handling, DTDs and unsupported encodings
-still use libxml2.
+entry points disabled. The same path handles UTF-8, UTF-16LE and UTF-16BE
+BOMs with compatible declarations or explicit matching overrides.
+Conflicting declarations, DTDs and unsupported encodings still use libxml2.
+Generic UTF-16 output still differs in the BOM emitted by modern DOM.
 
 Legacy and modern DOM and SimpleXML also parse eligible local regular files
 with xmloxide. The Rust path uses the VM working directory and preserves
