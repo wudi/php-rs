@@ -678,7 +678,7 @@ pub fn clone_node_value(vm: &mut Vm, o: &ZObj, n: *mut ffi::xmlNode, deep: bool)
     let is_doc = t == XML_DOCUMENT_NODE || t == XML_HTML_DOCUMENT_NODE;
     let cloned: *mut ffi::xmlNode = if is_doc {
         if deep {
-            unsafe { ffi::xmlCopyDoc(n as *mut ffi::xmlDoc, 1) as *mut ffi::xmlNode }
+            copy_document(n.cast(), doc.modern.get()).cast()
         } else {
             let empty = cstr(b"1.0");
             unsafe { ffi::xmlNewDoc(empty.as_ptr()) as *mut ffi::xmlNode }
@@ -703,6 +703,33 @@ pub fn clone_node_value(vm: &mut Vm, o: &ZObj, n: *mut ffi::xmlNode, deep: bool)
         Some(c) => Zval::Obj(c),
         None => Zval::Bool(false),
     }
+}
+
+pub(super) fn copy_document(source: ffi::xmlDocPtr, modern: bool) -> ffi::xmlDocPtr {
+    let copy = unsafe { ffi::xmlCopyDoc(source, 1) };
+    if !modern || copy.is_null() {
+        return copy;
+    }
+    let mut original = node_children(source.cast());
+    let mut cloned = node_children(copy.cast());
+    while !original.is_null() && !cloned.is_null() {
+        if node_type(original) == XML_ELEMENT_NODE && node_type(cloned) == XML_ELEMENT_NODE {
+            // xmlCopyDoc cannot resolve the document-owned xmlns namespace
+            // of modern DOM attributes against the element's nsDef list.
+            let mut attr = unsafe { ffi::php_dom_shim_node_properties(original) };
+            let mut copied_attr = unsafe { ffi::php_dom_shim_node_properties(cloned) };
+            while !attr.is_null() && !copied_attr.is_null() {
+                if node_ns_href(attr).as_deref() == Some(b"http://www.w3.org/2000/xmlns/") {
+                    copy_modern_namespace(attr, copied_attr, copy);
+                }
+                attr = node_next(attr);
+                copied_attr = node_next(copied_attr);
+            }
+        }
+        original = next_in_tree_order(original, source.cast());
+        cloned = next_in_tree_order(cloned, copy.cast());
+    }
+    copy
 }
 
 /// Copy the tree without letting libxml reconcile conflicting prefixes.

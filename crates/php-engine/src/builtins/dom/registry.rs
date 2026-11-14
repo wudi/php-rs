@@ -346,7 +346,7 @@ pub fn clone_data(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
     }
     let is_doc = t == XML_DOCUMENT_NODE || t == XML_HTML_DOCUMENT_NODE;
     let cloned: *mut ffi::xmlNode = if is_doc {
-        unsafe { ffi::xmlCopyDoc(nodep as *mut ffi::xmlDoc, 1) as *mut ffi::xmlNode }
+        super::copy_document(nodep.cast(), doc.modern.get()).cast()
     } else if doc.modern.get() && !doc.ptr().is_null() {
         super::copy_modern_node(nodep, doc.ptr(), true)
     } else {

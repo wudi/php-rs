@@ -202,6 +202,9 @@ pub fn import_stylesheet(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Bool(true);
     }
     let _errors = super::errors_begin(vm);
+    if clone_docref.modern.get() {
+        add_namespace_definitions(newdoc);
+    }
     let sheet = parse_legacy_sheet(newdoc);
     if sheet.is_null() {
         return Zval::Bool(false);
@@ -209,6 +212,42 @@ pub fn import_stylesheet(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     clone_docref.detach();
     store_sheet(&this, sheet, clone_document || uses_xsl_key(sheet));
     Zval::Bool(true)
+}
+
+// Modern DOM stores namespace declarations as attributes. libxslt resolves
+// XPath prefixes using the element's libxml namespace definition list.
+fn add_namespace_definitions(doc: domffi::xmlDocPtr) {
+    let top = doc.cast();
+    let mut node = dom::node_children(top);
+    while !node.is_null() {
+        if dom::node_type(node) == dom::XML_ELEMENT_NODE {
+            let mut attr = unsafe { domffi::php_dom_shim_node_properties(node) };
+            while !attr.is_null() {
+                if dom::node_ns_href(attr).as_deref() == Some(b"http://www.w3.org/2000/xmlns/") {
+                    let name =
+                        dom::node_prefix(attr).map(|_| dom::cstr(&dom::node_name_bytes(attr)));
+                    let prefix = name.as_ref().map_or(std::ptr::null(), |name| name.as_ptr());
+                    unsafe {
+                        let mut free = 0;
+                        let href = domffi::php_dom_shim_attr_value(attr.cast(), &mut free);
+                        let ns = domffi::xmlNewNs(std::ptr::null_mut(), href, prefix);
+                        if free != 0 {
+                            domffi::php_dom_shim_xml_free(href.cast());
+                        }
+                        if !ns.is_null() {
+                            domffi::php_dom_shim_ns_set_next(
+                                ns,
+                                domffi::php_dom_shim_node_ns_def(node),
+                            );
+                            domffi::php_dom_shim_node_set_ns_def(node, ns);
+                        }
+                    }
+                }
+                attr = dom::node_next(attr);
+            }
+        }
+        node = dom::next_in_tree_order(node, top);
+    }
 }
 
 fn parse_legacy_sheet(doc: domffi::xmlDocPtr) -> ffi::xsltStylesheetPtr {
@@ -288,9 +327,12 @@ fn apply_stylesheet(vm: &mut Vm, this: &ZObj, docp: &Zval) -> Option<*mut domffi
     if sheet.is_null() {
         let source = fallback_doc?;
         // Retain the original snapshot if compilation fails or reports an error.
-        let copy = unsafe { domffi::xmlCopyDoc(source.ptr(), 1) };
+        let copy = dom::copy_document(source.ptr(), source.modern.get());
         if copy.is_null() {
             return None;
+        }
+        if source.modern.get() {
+            add_namespace_definitions(copy);
         }
         sheet = parse_legacy_sheet(copy);
         if sheet.is_null() {
@@ -394,6 +436,7 @@ fn apply_stylesheet(vm: &mut Vm, this: &ZObj, docp: &Zval) -> Option<*mut domffi
     }
 
     callbacks::delayed_lib_registration(ctxt, &cbs.borrow());
+    let mut callback_scope = None;
     let result = if sec_error {
         let name = vm.current_function_name();
         vm.docref_warning(
@@ -402,7 +445,7 @@ fn apply_stylesheet(vm: &mut Vm, this: &ZObj, docp: &Zval) -> Option<*mut domffi
         );
         std::ptr::null_mut()
     } else {
-        let _t = callbacks::enter_transform(cbs.clone(), docref.clone());
+        callback_scope = Some(callbacks::enter_transform(cbs.clone(), docref.clone()));
         unsafe {
             ffi::xsltApplyStylesheetUser(
                 sheet,
@@ -420,6 +463,12 @@ fn apply_stylesheet(vm: &mut Vm, this: &ZObj, docp: &Zval) -> Option<*mut domffi
         }
         ffi::xsltFreeTransformContext(ctxt);
         ffi::php_xsl_shim_close_profile(file);
+    }
+    if callback_scope.is_some() {
+        // Release the callback node list while reentrant stylesheet import
+        // is still guarded, and after libxslt is done with its node pointers.
+        drop(callback_scope);
+        vm.run_dtors_keep_exception();
     }
     if result.is_null() { None } else { Some(result) }
 }

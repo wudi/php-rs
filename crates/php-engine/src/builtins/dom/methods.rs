@@ -1254,6 +1254,10 @@ fn parse_into(
     };
     document::install_doc(o, newdoc);
     if let Some(dr) = docref_of(o) {
+        // The loading document keeps its settings and registered node classes.
+        // Wrappers that still refer to the previous tree lose those settings.
+        dr.props.replace(d.props.take());
+        dr.classmap.replace(d.classmap.take());
         dr.bump();
     }
     remember_object(newdoc as *mut ffi::xmlNode, o);

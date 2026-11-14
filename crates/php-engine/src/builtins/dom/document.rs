@@ -174,8 +174,6 @@ pub(super) fn parse_memory(
     if recover {
         opts |= ffi::XML_PARSE_RECOVER;
     }
-    let _ = vm;
-
     if as_html {
         // `dom_load_html`: htmlCreate*ParserCtxt, then the same error bridge
         let src = crate::zval::prefix_nul(source).to_vec();
@@ -228,11 +226,8 @@ pub(super) fn parse_memory(
         // the memory parser's base directory, as dom_document_parser sets it;
         // SimpleXML calls xmlReadMemory directly (bare) and leaves it NULL
         if mode == LoadMode::String && !bare {
-            let cwd = ffi::php_dom_shim_getcwd();
-            if !cwd.is_null() {
-                ffi::php_dom_shim_ctxt_set_directory(ctxt, cwd);
-                libc::free(cwd as *mut _);
-            }
+            let cwd = cstr(vm.cwd.as_bytes());
+            ffi::php_dom_shim_ctxt_set_directory(ctxt, cwd.as_ptr().cast());
         }
         ffi::php_dom_shim_sanitize_parse_ctxt(ctxt);
         if let Some(handler) = encoding {

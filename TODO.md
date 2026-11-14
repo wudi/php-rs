@@ -956,9 +956,11 @@ too): `gh12929` needs the engine's instantiate-without-constructor path for stre
 wrappers, and `oom_array_cast`/`oom_json_encode` are too slow (750k elements under
 a 64M limit; per-element Rust cost dwarfs the reference's).
 
-### `xsl` — what is left (2026-10-31)
+### `xsl` — what is left (2026-11-13)
 
-`ext/xsl` measures **75 passed / 4 failed / 2 skipped / 4 stale**. Merged:
+`ext/xsl` measures **78 passed / 3 failed / 2 skipped / 2 stale** against
+the pinned reference. `run-tests.php -P` reports 79 passed, 4 failed, and
+2 skipped. Merged:
 `XSLTProcessor` over libxslt — importStylesheet (clone, `__clone()` retention
 check, `cloneDocument`/`xsl:key` copy, modern-DOM nsDef lifting), the three
 transforms, the clark-notation parameter table, security prefs, profiling,
@@ -981,15 +983,7 @@ Open:
    revert to `xsltSaveResultToFilename` instead of the
    `file_put_contents` shortcut it uses today.
 
-2. **`gh21357_2`**: a `Dom\XMLDocument` stylesheet keeps its `xmlns`
-   declarations as *attributes* (namespace `http://www.w3.org/2000/xmlns/`),
-   and `xsl_add_ns_defs` lifts them back into `nsDef` before
-   `xsltParseStylesheetDoc`. php-rs's modern DOM does not synthesise those
-   attributes at all (`attributes->length` is 0 where the reference has 1),
-   so there is nothing to lift. Needs the modern-DOM namespace-declaration
-   attribute model in `ext/dom`, not an xsl change.
-
-3. **`xsl-phpinfo`**: the xsl rows are byte-identical to the reference, but
+2. **`xsl-phpinfo`**: the xsl rows are byte-identical to the reference, but
    the test runs `phpinfo()` and the full module list still lacks sections
    for unported modules (`dba`) and for `dom` itself.
 
