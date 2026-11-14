@@ -38,6 +38,8 @@ def main():
     parser.add_argument("--no-dev", action="store_true")
     parser.add_argument("--with-plugins", action="store_true",
                         help="copy the project and enable its configured Composer plugins")
+    parser.add_argument("--with-scripts", action="store_true",
+                        help="run the trusted project’s root scripts and enable its configured plugins")
     parser.add_argument("--seed-cache", type=Path,
                         help="start from a Composer dist cache and measure archive-cache installs offline")
     parser.add_argument("--include-vm", action="store_true",
@@ -53,8 +55,11 @@ def main():
     }
     if args.include_vm:
         commands["php-rs-vm"] = commands["php-rs"]
-    flags = ["install", "--no-scripts", "--no-progress", "--no-interaction"]
-    if not args.with_plugins:
+    with_plugins = args.with_plugins or args.with_scripts
+    flags = ["install", "--no-progress", "--no-interaction"]
+    if not args.with_scripts:
+        flags.append("--no-scripts")
+    if not with_plugins:
         flags.append("--no-plugins")
     if args.no_dev:
         flags.append("--no-dev")
@@ -79,7 +84,7 @@ def main():
             for label in labels:
                 env["PHP_RS_COMPOSER_PHP"] = commands[label][0] if label == "php-rs-vm" else args.php
                 project = root / label
-                if args.with_plugins:
+                if with_plugins:
                     shutil.copytree(args.project, project, symlinks=True,
                                     ignore=shutil.ignore_patterns(".git", "vendor"))
                 else:
@@ -95,11 +100,12 @@ def main():
                     env["COMPOSER_DISABLE_NETWORK"] = "0" if mode == "cold" else "1"
                     start = time.perf_counter()
                     proc = subprocess.run([*commands[label], *flags], cwd=project, env=env,
-                                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
                     elapsed = time.perf_counter() - start
                     if proc.returncode:
-                        raise SystemExit(proc.stdout.decode(errors="replace"))
-                    if not args.with_plugins and label != "official" and mode == first_mode and sys.platform == "darwin":
+                        raise SystemExit(f"{label} {mode} exited {proc.returncode}\n"
+                                         + proc.stdout.decode(errors="replace"))
+                    if not with_plugins and label != "official" and mode == first_mode and sys.platform == "darwin":
                         extracted = cache / "files/.php-rs-extracted-v2"
                         if not extracted.is_dir() or not any(extracted.iterdir()):
                             raise SystemExit("The fixture did not populate the extracted ZIP cache")
@@ -119,9 +125,10 @@ def main():
                     shutil.rmtree(cache)
             expected = snapshots["official", first_mode]
             for case, actual in snapshots.items():
-                if actual != expected:
-                    diff = sorted(key for key in expected.keys() | actual.keys()
-                                  if expected.get(key) != actual.get(key))
+                baseline = snapshots["official", case[1]] if args.with_scripts else expected
+                if actual != baseline:
+                    diff = sorted(key for key in baseline.keys() | actual.keys()
+                                  if baseline.get(key) != actual.get(key))
                     raise SystemExit(f"{case}: {len(diff)} vendor differences: {diff[:20]}")
             print(f"Vendor parity verified for {len(expected)} files and symlinks", flush=True)
 

@@ -74,3 +74,11 @@ To measure offline lock generation and transitive partial updates, run
 `python3 tests/bench/composer_resolve.py /path/to/composer.phar`. The fixture
 offers eight versions of each package and checks the selected versions and
 lock bytes. Add `--include-vm` to check the php-rs VM as well. Use `--packages 2 --runs 1` for a quick check of transitive version selection.
+
+
+Pass `--with-scripts` to include the project's configured plugins and root
+scripts. Each result is compared with the official vendor snapshot from
+the same install mode, since root scripts may make mode-specific changes.
+`COMPOSER_DISABLE_NETWORK` controls Composer's downloader. Child scripts can
+still access the network, so script-inclusive results can reflect network
+time even when the dependency archives are already cached.

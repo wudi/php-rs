@@ -239,17 +239,13 @@ pub fn notify_freed(o: &crate::object::ZObject) {
             with_map(&map, |d| {
                 let mut i = 0;
                 while i < d.entries.len() {
-                    let hit = d.entries[i]
-                        .0
-                        .upgrade()
-                        .is_some_and(|k| Rc::as_ptr(&k) == p);
-                    if hit {
+                    let key = &d.entries[i].0;
+                    if key.as_ptr() == p || key.strong_count() == 0 {
                         dropped.push(d.entries.remove(i).1);
                     } else {
                         i += 1;
                     }
                 }
-                purge(d);
             });
         }
         drop(dropped);
@@ -382,12 +378,11 @@ fn weakmap_offset_unset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     // a key that is not in the map is not an error
-    with_map(&map, |d| {
+    let removed = with_map(&map, |d| {
         purge(d);
-        if let Some(i) = find(d, &key) {
-            d.entries.remove(i);
-        }
+        find(d, &key).map(|i| d.entries.remove(i).1)
     });
+    drop(removed);
     Zval::Null
 }
 
@@ -413,15 +408,17 @@ pub fn set_dim(vm: &mut Vm, map: &ZObj, key: Option<Zval>, v: Zval) {
     let Some(key) = key_arg(vm, &key) else {
         return;
     };
-    with_map(map, |d| {
+    let replaced = with_map(map, |d| {
         purge(d);
         match find(d, &key) {
-            Some(i) => d.entries[i].1 = v,
+            Some(i) => Some(std::mem::replace(&mut d.entries[i].1, v)),
             None => {
                 d.entries.push((key.downgrade(), v));
+                None
             }
         }
     });
+    drop(replaced);
 }
 
 /// `zend_weakmap_read_dimension`: `None`-mode is a read; `want_ref` makes the
@@ -503,12 +500,11 @@ pub fn unset_dim(vm: &mut Vm, map: &ZObj, key: &Zval) {
     let Some(key) = key_arg(vm, key) else {
         return;
     };
-    with_map(map, |d| {
+    let removed = with_map(map, |d| {
         purge(d);
-        if let Some(i) = find(d, &key) {
-            d.entries.remove(i);
-        }
+        find(d, &key).map(|i| d.entries.remove(i).1)
     });
+    drop(removed);
 }
 
 /// One `foreach` step: `(key object, value)`. `pos` skips freed keys.
