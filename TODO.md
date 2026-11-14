@@ -472,6 +472,30 @@ also require a symbol or build-input check.
 | bundled POSIX glob | [glob](https://github.com/rust-lang/glob) and PHP compatibility code | Removed the vendored C build and verified that the release binary has no bundled glob symbols. The affected standard, SPL, ZIP and open_basedir tests pass on macOS, with 5 platform or build skips. A 5,031-case pattern and flag matrix matched PHP. Malformed POSIX class syntax that can crash the reference returns safely in Rust. |
 | uriparser | [fluent-uri](https://github.com/yescallop/fluent-uri-rs) | Removed the vendored build and RFC 3986 FFI. Bounded functional URI suite: 317 passes and 3 Zend-test skips. The 1,715-case URI matrix matched the reference. Six RFC 3986 OOM fixtures complete within the Rust memory budget where PHP reaches its allocator limit. The remaining RFC fixture passes the upstream harness. The separate WHATWG parser still uses Lexbor, and its validation-errors OOM case reached the suite memory watchdog. |
 
+Xee 0.1.6 now executes `transformToXml`, `transformToUri` and
+`transformToDoc` for a bounded subset of XSLT
+1.0 documents with root and unqualified element templates, literal elements,
+unqualified attributes and text, and simple XPath selections in
+`value-of` and `for-each`. Attribute value templates support paths and
+doubled braces. Attributes retain their order and use PHP's XML escaping
+in string and stream output.
+Downward `apply-templates` dispatch supports explicit child paths and the
+built-in rules for unmatched nodes. The adapter implements
+first-node semantics for `value-of`, literal `xsl:text`, top-level string
+parameters with namespace resolution, and text output. Xee 0.1.6 lacks
+external XSLT parameter binding, so supplied
+values are quoted as XPath string literals and compiled into a temporary
+program for that transformation. XML result output supports declaration
+omission, XML version, standalone, `indent="no"`, and UTF-8, ISO-8859-1,
+and US-ASCII encodings. Imports accepted by the Rust backend
+keep a cloned stylesheet document and compile it with libxslt only when
+a later operation needs the fallback. Document results are constructed
+from Xee's result tree when the original stylesheet line for each literal
+element can be recovered. Extend template matching and dispatch, result
+namespaces, lexical parameter keys and computed defaults,
+callbacks, serialization, limits and stream loading before removing the
+libxslt and libexslt links.
+
 Audit remaining native libraries after these replacements, including the
 separate WHATWG URI parser and the libraries built or linked by workspace
 crate dependencies.

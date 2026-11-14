@@ -467,7 +467,10 @@ pub fn node_next(n: *const ffi::xmlNode) -> *mut ffi::xmlNode {
 
 /// Advance in document order without leaving the subtree or following entity
 /// references into the shared DTD.
-fn next_in_tree_order(mut current: ffi::xmlNodePtr, base: *const ffi::xmlNode) -> ffi::xmlNodePtr {
+pub(super) fn next_in_tree_order(
+    mut current: ffi::xmlNodePtr,
+    base: *const ffi::xmlNode,
+) -> ffi::xmlNodePtr {
     if node_type(current) == XML_ELEMENT_NODE {
         let child = node_children(current);
         if !child.is_null() {

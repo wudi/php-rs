@@ -129,6 +129,7 @@ xmlNodePtr php_dom_shim_node_properties(const xmlNode *n) { return n ? (xmlNodeP
  * `unsigned short line` field. */
 int php_dom_shim_node_line(const xmlNode *n) { return n ? (int) xmlGetLineNo(n) : 0; }
 void php_dom_shim_node_set_first_line(xmlNodePtr n) { n->line = 1; }
+void php_dom_shim_node_set_line(xmlNodePtr n, unsigned short line) { n->line = line; }
 xmlNsPtr php_dom_shim_node_ns(const xmlNode *n) { return n ? n->ns : NULL; }
 xmlNsPtr php_dom_shim_node_ns_def(const xmlNode *n) { return n ? n->nsDef : NULL; }
 void php_dom_shim_node_set_ns_def(xmlNodePtr n, xmlNsPtr ns) { if (n) n->nsDef = ns; }

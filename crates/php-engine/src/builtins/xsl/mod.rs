@@ -7,6 +7,7 @@
 pub mod callbacks;
 pub(crate) mod ffi;
 mod methods;
+mod native;
 
 use std::cell::{Cell, RefCell};
 use std::os::raw::{c_char, c_void};
@@ -31,6 +32,8 @@ pub const SECPREF_DEFAULT: i64 = 44;
 /// and the callbacks registered through `registerPHPFunctions()`.
 pub struct XslData {
     ptr: Cell<ffi::xsltStylesheetPtr>,
+    native: Option<Rc<native::Stylesheet>>,
+    fallback_doc: Option<Rc<super::dom::DocRef>>,
     /// `intern->parameter`: clark-notation key -> value, in insertion order
     pub parameters: RefCell<Vec<(Vec<u8>, ZStr)>>,
     /// `intern->transform_depth`: importStylesheet() refuses while non-zero
@@ -64,11 +67,6 @@ impl Drop for XslData {
     }
 }
 
-/// `php_xsl_set_object`
-pub fn set_sheet(o: &ZObj, sheet: ffi::xsltStylesheetPtr) {
-    with(o, |d| d.ptr.set(sheet));
-}
-
 pub fn is_xsl(o: &ZObj) -> bool {
     o.native(|_: &mut XslData| ()).is_some()
 }
@@ -82,6 +80,8 @@ pub fn with<T>(o: &ZObj, f: impl FnOnce(&mut XslData) -> T) -> Option<T> {
 fn create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
     Extra::Native(Box::new(XslData {
         ptr: Cell::new(std::ptr::null_mut()),
+        native: None,
+        fallback_doc: None,
         parameters: RefCell::new(Vec::new()),
         transform_depth: Cell::new(0),
         has_keys: Cell::new(false),

@@ -126,6 +126,8 @@ fn store_sheet(o: &ZObj, sheet: ffi::xsltStylesheetPtr, has_keys: bool) {
         d.free_sheet();
         d.ptr.set(sheet);
         d.has_keys.set(has_keys);
+        d.native = None;
+        d.fallback_doc = None;
     });
 }
 
@@ -188,26 +190,35 @@ pub fn import_stylesheet(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Null;
     }
 
-    let _errors = super::errors_begin(vm);
-    let mut saved = [0 as c_int; 6];
-    let sheet = unsafe {
-        ffi::php_xsl_shim_parse_globals_begin(saved.as_mut_ptr());
-        let s = ffi::xsltParseStylesheetDoc(newdoc);
-        ffi::php_xsl_shim_parse_globals_end(saved.as_mut_ptr());
-        s
-    };
-    if sheet.is_null() {
-        // dropping the clone frees the copied document, as OBJ_RELEASE does
-        return Zval::Bool(false);
-    }
-    // libxslt now owns the document: xsltFreeStylesheet() frees it
-    clone_docref.detach();
-
     let clone_document =
         crate::vm::ops::truthy(&vm.read_property(&this, &ZStr::from("cloneDocument"), None, false));
-    let has_keys = clone_document || uses_xsl_key(sheet);
-    store_sheet(&this, sheet, has_keys);
+    if let Some(native) = super::native::Stylesheet::compile(newdoc) {
+        with(&this, |d| {
+            d.free_sheet();
+            d.native = Some(Rc::new(native));
+            d.fallback_doc = Some(clone_docref);
+            d.has_keys.set(clone_document);
+        });
+        return Zval::Bool(true);
+    }
+    let _errors = super::errors_begin(vm);
+    let sheet = parse_legacy_sheet(newdoc);
+    if sheet.is_null() {
+        return Zval::Bool(false);
+    }
+    clone_docref.detach();
+    store_sheet(&this, sheet, clone_document || uses_xsl_key(sheet));
     Zval::Bool(true)
+}
+
+fn parse_legacy_sheet(doc: domffi::xmlDocPtr) -> ffi::xsltStylesheetPtr {
+    let mut saved = [0 as c_int; 6];
+    unsafe {
+        ffi::php_xsl_shim_parse_globals_begin(saved.as_mut_ptr());
+        let s = ffi::xsltParseStylesheetDoc(doc);
+        ffi::php_xsl_shim_parse_globals_end(saved.as_mut_ptr());
+        s
+    }
 }
 
 /// The `xsl:key` scan `importStylesheet()` runs unless `cloneDocument` is set.
@@ -265,13 +276,31 @@ fn apply_stylesheet(vm: &mut Vm, this: &ZObj, docp: &Zval) -> Option<*mut domffi
         vm.arg_type_error(1, "must be a valid XML node");
         return None;
     }
-    let sheet = with(this, |d| d.sheet()).unwrap_or(std::ptr::null_mut());
-    if sheet.is_null() {
+    let (mut sheet, fallback_doc) = with(this, |d| (d.sheet(), d.fallback_doc.clone()))?;
+    if sheet.is_null() && fallback_doc.is_none() {
         let name = vm.current_function_name();
         vm.plain_error(format!(
             "{name}() can only be called after a stylesheet has been imported"
         ));
         return None;
+    }
+    let _depth = DepthGuard::enter(this);
+    if sheet.is_null() {
+        let source = fallback_doc?;
+        // Retain the original snapshot if compilation fails or reports an error.
+        let copy = unsafe { domffi::xmlCopyDoc(source.ptr(), 1) };
+        if copy.is_null() {
+            return None;
+        }
+        sheet = parse_legacy_sheet(copy);
+        if sheet.is_null() {
+            unsafe { domffi::xmlFreeDoc(copy) };
+            return None;
+        }
+        with(this, |d| {
+            d.ptr.set(sheet);
+            d.fallback_doc = None;
+        });
     }
     let (has_keys, prefs, profiling, cbs) = with(this, |d| {
         (
@@ -295,7 +324,6 @@ fn apply_stylesheet(vm: &mut Vm, this: &ZObj, docp: &Zval) -> Option<*mut domffi
         docref_of_zval(docp)?
     };
 
-    let _depth = DepthGuard::enter(this);
     let file = match &profiling {
         Some(p) => unsafe {
             ffi::php_xsl_shim_open_profile(dom::cstr(p.as_bytes()).as_ptr() as *const c_char)
@@ -396,6 +424,38 @@ fn apply_stylesheet(vm: &mut Vm, this: &ZObj, docp: &Zval) -> Option<*mut domffi
     if result.is_null() { None } else { Some(result) }
 }
 
+fn native_transform<T>(
+    vm: &mut Vm,
+    this: &ZObj,
+    input: &Zval,
+    transform: impl FnOnce(
+        &super::native::Stylesheet,
+        domffi::xmlDocPtr,
+        &[super::native::Parameter],
+    ) -> Option<T>,
+) -> Option<T> {
+    if this.ce().lcname.as_bytes() != b"xsltprocessor" {
+        return None;
+    }
+    let (sheet, parameters) = with(this, |d| {
+        if d.profiling.borrow().is_some() {
+            None
+        } else {
+            Some((d.native.clone()?, d.parameters.borrow().clone()))
+        }
+    })
+    .flatten()?;
+    if crate::vm::ops::truthy(&vm.read_property(this, &ZStr::from("doXInclude"), None, false))
+        || read_limit(vm, this, "maxTemplateDepth") != unsafe { ffi::php_xsl_shim_max_depth() }
+        || read_limit(vm, this, "maxTemplateVars") != unsafe { ffi::php_xsl_shim_max_vars() }
+    {
+        return None;
+    }
+    let node = import_node(vm, input)?;
+    let doc = unsafe { domffi::php_dom_shim_node_doc(node) };
+    transform(&sheet, doc, &parameters)
+}
+
 /// `xsl_prop_max_template_depth` / `_vars`: the declared slot, never a bool.
 fn read_limit(vm: &mut Vm, this: &ZObj, name: &str) -> std::os::raw::c_long {
     match vm.read_property(this, &ZStr::from(name), None, false) {
@@ -448,7 +508,9 @@ pub fn transform_to_doc(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         }
     };
     let _errors = super::errors_begin(vm);
-    let Some(newdoc) = apply_stylesheet(vm, &this, &docp) else {
+    let Some(newdoc) = native_transform(vm, &this, &docp, super::native::Stylesheet::transform_doc)
+        .or_else(|| apply_stylesheet(vm, &this, &docp))
+    else {
         return Zval::Bool(false);
     };
     let Some(ce) = ret_class else {
@@ -502,6 +564,14 @@ pub fn transform_to_uri(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     };
     let docp = arg(a, 0);
     let _errors = super::errors_begin(vm);
+    if let Some(xml) = native_transform(
+        vm,
+        &this,
+        &docp,
+        super::native::Stylesheet::transform_output,
+    ) {
+        return write_result(vm, &uri, &xml);
+    }
     let Some(newdoc) = apply_stylesheet(vm, &this, &docp) else {
         return Zval::Long(-1);
     };
@@ -520,9 +590,13 @@ pub fn transform_to_uri(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
     let bytes = unsafe { std::slice::from_raw_parts(txt, len as usize) }.to_vec();
     unsafe { ffi::php_xsl_shim_free(txt as *mut c_void) };
+    write_result(vm, &uri, &bytes)
+}
+
+fn write_result(vm: &mut Vm, uri: &[u8], bytes: &[u8]) -> Zval {
     let args = vec![
-        Zval::Str(ZStr::from_slice(&uri)),
-        Zval::Str(ZStr::from_slice(&bytes)),
+        Zval::Str(ZStr::from_slice(uri)),
+        Zval::Str(ZStr::from_slice(bytes)),
     ];
     match vm.call_value(&Zval::Str(ZStr::from_slice(b"file_put_contents")), args) {
         Some(Zval::Long(n)) => Zval::Long(n),
@@ -537,6 +611,18 @@ pub fn transform_to_xml(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     };
     let docp = arg(a, 0);
     let _errors = super::errors_begin(vm);
+    if let Some(xml) = native_transform(
+        vm,
+        &this,
+        &docp,
+        super::native::Stylesheet::transform_output,
+    ) {
+        return if xml.is_empty() {
+            Zval::Null
+        } else {
+            Zval::Str(ZStr::new(xml))
+        };
+    }
     let Some(newdoc) = apply_stylesheet(vm, &this, &docp) else {
         return Zval::Bool(false);
     };

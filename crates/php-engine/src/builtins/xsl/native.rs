@@ -1,0 +1,849 @@
+//! Xee execution for the supported XSLT 1.0 instructions.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use xee_interpreter::{context::StaticContext, interpreter::Program, xml::Documents};
+use xmloxide::tree::NodeKind;
+
+use crate::builtins::dom::{self, ffi};
+
+const XSL: &str = "http://www.w3.org/1999/XSL/Transform";
+const MAX_STYLESHEET_BYTES: usize = 16 * 1024;
+const MAX_INPUT_BYTES: usize = 64 * 1024;
+const MAX_TREE_NODES: usize = 512;
+const MAX_DISPATCH_DEPTH: usize = 32;
+const MAX_EXPANDED_TEXT: usize = 16 * 1024 * 1024;
+
+pub(super) struct Stylesheet {
+    program: Program,
+    element_lines: Option<HashMap<Vec<u8>, u16>>,
+    value_of_count: usize,
+    parameters: Option<RefCell<Parameters>>,
+    output: Output,
+}
+
+#[derive(Default)]
+struct Output {
+    method: Option<OutputMethod>,
+    encoding: Option<(String, Encoding)>,
+    version: Option<String>,
+    omit_declaration: bool,
+    standalone: Option<bool>,
+    suppress_final_newline: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputMethod {
+    Xml,
+    Text,
+}
+
+#[derive(Clone, Copy)]
+enum Encoding {
+    Utf8,
+    Latin1,
+    Ascii,
+}
+
+impl Output {
+    fn parse(attributes: &[xmloxide::Attribute]) -> Option<Self> {
+        let mut output = Self::default();
+        for attr in attributes
+            .iter()
+            .filter(|attr| !namespace_declaration(attr))
+        {
+            let value = attr.value.as_str();
+            match attr.name.as_str() {
+                "method" => {
+                    output.method = Some(match value {
+                        "xml" => OutputMethod::Xml,
+                        "text" => OutputMethod::Text,
+                        _ => return None,
+                    })
+                }
+                "encoding" if value.eq_ignore_ascii_case("UTF-8") => {
+                    output.encoding = Some((value.to_owned(), Encoding::Utf8));
+                }
+                "encoding" if value.eq_ignore_ascii_case("ISO-8859-1") => {
+                    output.encoding = Some((value.to_owned(), Encoding::Latin1));
+                }
+                "encoding" if value.eq_ignore_ascii_case("US-ASCII") => {
+                    output.encoding = Some((value.to_owned(), Encoding::Ascii));
+                }
+                "version" if matches!(value, "1.0" | "1.1") => {
+                    output.version = Some(value.to_owned())
+                }
+                "omit-xml-declaration" if matches!(value, "yes" | "no") => {
+                    output.omit_declaration = value == "yes"
+                }
+                "standalone" if matches!(value, "yes" | "no") => {
+                    output.standalone = Some(value == "yes")
+                }
+                "indent" if value == "no" => output.suppress_final_newline = true,
+                _ => return None,
+            }
+        }
+        if output.method == Some(OutputMethod::Text)
+            && (output.encoding.is_some()
+                || output.version.is_some()
+                || output.standalone.is_some()
+                || output.omit_declaration)
+        {
+            return None;
+        }
+        Some(output)
+    }
+
+    fn version(&self) -> &str {
+        self.version.as_deref().unwrap_or("1.0")
+    }
+}
+
+pub(super) type Parameter = (Vec<u8>, crate::zval::ZStr);
+
+struct Parameters {
+    sheet: xmloxide::Document,
+    references: Vec<(xmloxide::NodeId, String, String)>,
+    names: HashSet<String>,
+}
+
+impl Stylesheet {
+    pub(super) fn compile(doc: ffi::xmlDocPtr) -> Option<Self> {
+        let bytes = xml(doc)?;
+        if bytes.len() > MAX_STYLESHEET_BYTES {
+            return None;
+        }
+        let mut sheet = xmloxide::parser::parse_str(std::str::from_utf8(&bytes).ok()?).ok()?;
+        if !sheet.diagnostics.is_empty() {
+            return None;
+        }
+        let root = sheet.root_element()?;
+        if sheet.node_namespace(root) != Some(XSL)
+            || !matches!(sheet.node_name(root), Some("stylesheet" | "transform"))
+            || sheet.attribute(root, "version") != Some("1.0")
+        {
+            return None;
+        }
+        if sheet.children(root).any(|n| match &sheet.node(n).kind {
+            NodeKind::Element { .. } | NodeKind::Comment { .. } => false,
+            NodeKind::Text { content } => !content.bytes().all(xml_space),
+            _ => true,
+        }) {
+            return None;
+        }
+        let mut value_of = Vec::new();
+        let mut declarations = HashMap::new();
+        let mut references = Vec::new();
+        let mut literal_text = Vec::new();
+        let mut attribute_templates = Vec::new();
+        let mut attribute_expressions = 0usize;
+        let mut has_literal_elements = false;
+        let mut has_result_namespace = false;
+        let mut output = None;
+        let mut loop_node = None;
+        let mut templates = HashSet::new();
+        let mut dispatching_templates = HashSet::new();
+        let mut current_template = None;
+        for node in std::iter::once(root).chain(sheet.descendants(root)) {
+            match &sheet.node(node).kind {
+                NodeKind::Element { attributes, .. } => {
+                    let mut ordinary = 0;
+                    for attr in attributes {
+                        if namespace_declaration(attr) {
+                            has_result_namespace |= attr.value != XSL;
+                        } else {
+                            ordinary += 1;
+                        }
+                    }
+                    if attributes.iter().any(|attr| {
+                        !namespace_declaration(attr)
+                            && (attr.prefix.is_some()
+                                || sheet.node_namespace(node).is_some()
+                                    && attr.value.contains(['{', '}']))
+                    }) {
+                        return None;
+                    }
+                    match (sheet.node_namespace(node), sheet.node_name(node)) {
+                        (Some(XSL), _) if node == root => {
+                            if attributes
+                                .iter()
+                                .any(|a| a.name != "version" && !namespace_declaration(a))
+                            {
+                                return None;
+                            }
+                        }
+                        (Some(XSL), Some("template")) if sheet.parent(node) == Some(root) => {
+                            let pattern = sheet.attribute(node, "match")?;
+                            if ordinary != 1
+                                || !(pattern == "/"
+                                    || crate::builtins::xml_names::ncname(
+                                        pattern.strip_prefix('/').unwrap_or(pattern).as_bytes(),
+                                    ))
+                                || !templates.insert(pattern)
+                            {
+                                return None;
+                            }
+                            current_template = Some(node);
+                        }
+                        (Some(XSL), Some("output")) if sheet.parent(node) == Some(root) => {
+                            if output.is_some() || has_instruction_content(&sheet, node) {
+                                return None;
+                            }
+                            output = Some((node, Output::parse(attributes)?));
+                        }
+                        (Some(XSL), Some("param")) if sheet.parent(node) == Some(root) => {
+                            let name =
+                                parameter_name(&sheet, node, sheet.attribute(node, "name")?)?;
+                            if ordinary > 2 || has_instruction_content(&sheet, node) {
+                                return None;
+                            }
+                            let default = match sheet.attribute(node, "select") {
+                                Some(expr) => xpath_string_literal(expr)?,
+                                None if ordinary == 1 => "",
+                                None => return None,
+                            };
+                            if declarations
+                                .insert(name, (node, default.to_owned()))
+                                .is_some()
+                            {
+                                return None;
+                            }
+                        }
+                        (Some(XSL), Some("text")) if sheet.parent(node) != Some(root) => {
+                            if ordinary != 0 {
+                                return None;
+                            }
+                            let mut text = String::new();
+                            for child in sheet.children(node) {
+                                match &sheet.node(child).kind {
+                                    NodeKind::Text { content } | NodeKind::CData { content } => {
+                                        text.push_str(content)
+                                    }
+                                    NodeKind::Comment { .. } => {}
+                                    _ => return None,
+                                }
+                            }
+                            literal_text.push((node, text));
+                        }
+                        (Some(XSL), Some("apply-templates"))
+                            if sheet.parent(node) != Some(root) =>
+                        {
+                            // A single downward dispatch per template visits each
+                            // input node at most once, including built-in rules.
+                            if !dispatching_templates.insert(current_template?)
+                                || ordinary > 1
+                                || ordinary != 0
+                                    && !sheet.attribute(node, "select").is_some_and(child_path)
+                                || has_instruction_content(&sheet, node)
+                            {
+                                return None;
+                            }
+                        }
+                        (Some(XSL), Some("value-of" | "for-each"))
+                            if sheet.parent(node) != Some(root) =>
+                        {
+                            if ordinary != 1 {
+                                return None;
+                            }
+                            let select = sheet.attribute(node, "select")?;
+                            if sheet.node_name(node) == Some("value-of") {
+                                if has_instruction_content(&sheet, node) {
+                                    return None;
+                                }
+                                if let Some(name) = select.trim().strip_prefix('$') {
+                                    references.push((node, parameter_name(&sheet, node, name)?));
+                                } else if simple_path(select) {
+                                    value_of.push((node, format!("({select})[1]")));
+                                } else {
+                                    return None;
+                                }
+                            } else if !simple_path(select) || loop_node.replace(node).is_some() {
+                                // Keep the supported path free from nested expansion.
+                                return None;
+                            }
+                        }
+                        (None, Some(name))
+                            if sheet.parent(node) != Some(root)
+                                && !attributes.iter().any(namespace_declaration)
+                                && (!name.eq_ignore_ascii_case("html")
+                                    || output.as_ref().is_some_and(|(_, settings)| {
+                                        settings.method.is_some()
+                                    })) =>
+                        {
+                            has_literal_elements = true;
+                            for attribute in attributes {
+                                if attribute.value.contains(['{', '}']) {
+                                    let (value, expressions) =
+                                        lower_attribute_template(&attribute.value)?;
+                                    attribute_expressions += expressions;
+                                    attribute_templates.push((node, attribute.name.clone(), value));
+                                }
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                NodeKind::CData { .. }
+                    if sheet.parent(node).is_some_and(|parent| {
+                        sheet.node_namespace(parent) == Some(XSL)
+                            && sheet.node_name(parent) == Some("text")
+                    }) => {}
+                NodeKind::Text { .. } | NodeKind::Comment { .. } => {}
+                _ => return None,
+            }
+        }
+        if templates.is_empty()
+            || loop_node.is_some() && !dispatching_templates.is_empty()
+            || has_literal_elements && has_result_namespace
+        {
+            return None;
+        }
+        drop(templates);
+        let value_of_count =
+            value_of.len() + references.len() + literal_text.len() + attribute_expressions;
+        for (node, name, value) in attribute_templates {
+            sheet.set_attribute(node, &name, &value);
+        }
+        for (node, text) in literal_text {
+            let value_of = sheet.create_node(NodeKind::Element {
+                name: "value-of".to_owned(),
+                prefix: sheet.node_prefix(node).map(str::to_owned),
+                namespace: Some(XSL.to_owned()),
+                attributes: sheet.attributes(node).to_vec(),
+            });
+            set_literal(&mut sheet, value_of, &text);
+            sheet.replace_node(node, value_of);
+        }
+        // XSLT 1.0 converts a node set to the string value of its first node.
+        for (node, select) in value_of {
+            sheet.set_attribute(node, "select", &select);
+        }
+        for (node, _) in declarations.values() {
+            sheet.remove_node(*node);
+        }
+        let output = if let Some((node, output)) = output {
+            sheet.remove_node(node);
+            output
+        } else {
+            Output::default()
+        };
+        for (node, name) in &references {
+            let (_, default) = declarations.get(name)?;
+            set_literal(&mut sheet, *node, default);
+        }
+        let program = compile_sheet(&sheet)?;
+        Some(Self {
+            program,
+            element_lines: literal_element_lines(doc),
+            value_of_count,
+            parameters: (!declarations.is_empty()).then(|| {
+                RefCell::new(Parameters {
+                    sheet,
+                    references: references
+                        .into_iter()
+                        .map(|(node, name)| {
+                            let (_, default) = &declarations[&name];
+                            (node, name, default.clone())
+                        })
+                        .collect(),
+                    names: declarations.into_keys().collect(),
+                })
+            }),
+            output,
+        })
+    }
+
+    pub(super) fn transform(
+        &self,
+        input: ffi::xmlDocPtr,
+        values: &[Parameter],
+    ) -> Option<ResultTree> {
+        let bound_program = if values.is_empty() {
+            None
+        } else {
+            let mut parameters = self.parameters.as_ref()?.borrow_mut();
+            let Parameters {
+                sheet,
+                references,
+                names,
+            } = &mut *parameters;
+            let mut overrides = HashMap::with_capacity(values.len());
+            for (key, value) in values {
+                let name = std::str::from_utf8(key).ok()?;
+                if !names.contains(name) {
+                    return None;
+                }
+                let text = std::str::from_utf8(value.as_bytes()).ok()?;
+                if text.len() > MAX_STYLESHEET_BYTES || !text.chars().all(xml_char) {
+                    return None;
+                }
+                overrides.insert(name, text);
+            }
+            let mut size = 0usize;
+            for (node, name, default) in references {
+                let value = overrides.get(name.as_str()).copied().unwrap_or(default);
+                size += value.len();
+                if size > MAX_STYLESHEET_BYTES {
+                    return None;
+                }
+                set_literal(sheet, *node, value);
+            }
+            Some(compile_sheet(sheet)?)
+        };
+        let program = bound_program.as_ref().unwrap_or(&self.program);
+        let bytes = xml(input)?;
+        if bytes.len() > MAX_INPUT_BYTES {
+            return None;
+        }
+        let mut tree = xot::Xot::new();
+        let root = tree.parse(std::str::from_utf8(&bytes).ok()?).ok()?;
+        let mut depth = 0;
+        let mut nodes = 0usize;
+        for edge in tree.traverse(root) {
+            match edge {
+                xot::NodeEdge::Start(_) => {
+                    depth += 1;
+                    nodes += 1;
+                    if depth > MAX_DISPATCH_DEPTH {
+                        return None;
+                    }
+                }
+                xot::NodeEdge::End(_) => depth -= 1,
+            }
+        }
+        if self
+            .value_of_count
+            .saturating_mul(nodes)
+            .saturating_mul(bytes.len().max(MAX_STYLESHEET_BYTES))
+            > MAX_EXPANDED_TEXT
+        {
+            return None;
+        }
+        let mut documents = Documents::new();
+        documents.add_root(None, root).ok()?;
+        let mut builder = program.dynamic_context_builder();
+        builder.context_node(root).documents(documents);
+        let context = builder.build();
+        let result = program.runnable(&context).many(&mut tree).ok()?;
+        let roots = result
+            .iter()
+            .map(|item| item.to_node())
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+        Some(ResultTree { tree, roots })
+    }
+
+    pub(super) fn transform_doc(
+        &self,
+        input: ffi::xmlDocPtr,
+        values: &[Parameter],
+    ) -> Option<ffi::xmlDocPtr> {
+        let lines = self.element_lines.as_ref()?;
+        let result = self.transform(input, values)?;
+        let doc = unsafe { ffi::xmlNewDoc(dom::cstr(self.output.version().as_bytes()).as_ptr()) };
+        if doc.is_null() {
+            return None;
+        }
+        let owner = dom::DocRef::new(doc, false);
+        if let Some((label, _)) = &self.output.encoding {
+            let name =
+                unsafe { ffi::php_dom_shim_xml_strdup(dom::cstr(label.as_bytes()).as_ptr()) };
+            if name.is_null() {
+                return None;
+            }
+            unsafe { ffi::php_dom_shim_doc_set_encoding(doc, name) };
+        }
+        result.append_to_doc(doc, lines)?;
+        owner.detach();
+        Some(doc)
+    }
+
+    pub(super) fn transform_output(
+        &self,
+        input: ffi::xmlDocPtr,
+        values: &[Parameter],
+    ) -> Option<Vec<u8>> {
+        let text_output = self.output.method == Some(OutputMethod::Text);
+        let body = self
+            .transform(input, values)?
+            .serialize(text_output, self.output.encoding.is_none())?;
+        if text_output || body.is_empty() {
+            return Some(body.into_bytes());
+        }
+        let mut xml = String::new();
+        if !self.output.omit_declaration {
+            use std::fmt::Write;
+            let _ = write!(xml, "<?xml version=\"{}\"", self.output.version());
+            if let Some((label, _)) = &self.output.encoding {
+                let _ = write!(xml, " encoding=\"{label}\"");
+            }
+            if let Some(standalone) = self.output.standalone {
+                let value = if standalone { "yes" } else { "no" };
+                let _ = write!(xml, " standalone=\"{value}\"");
+            }
+            xml.push_str("?>\n");
+        }
+        xml.push_str(&body);
+        if !self.output.suppress_final_newline {
+            xml.push('\n');
+        }
+        Some(
+            match self.output.encoding.as_ref().map(|(_, encoding)| encoding) {
+                Some(Encoding::Latin1) => encode_xml(&xml, 255),
+                Some(Encoding::Ascii) => encode_xml(&xml, 127),
+                _ => xml.into_bytes(),
+            },
+        )
+    }
+}
+
+fn namespace_declaration(attribute: &xmloxide::Attribute) -> bool {
+    attribute.prefix.as_deref() == Some("xmlns")
+        || attribute.prefix.is_none() && attribute.name == "xmlns"
+}
+
+// PHP stores explicitly namespaced parameters with Clark notation. Resolve
+// stylesheet QNames at the declaration or reference, including rebinding.
+fn parameter_name(
+    sheet: &xmloxide::Document,
+    mut node: xmloxide::NodeId,
+    name: &str,
+) -> Option<String> {
+    use crate::builtins::xml_names::ncname;
+    let Some((prefix, local)) = name.split_once(':') else {
+        return ncname(name.as_bytes()).then(|| name.to_owned());
+    };
+    if !ncname(prefix.as_bytes()) || !ncname(local.as_bytes()) {
+        return None;
+    }
+    loop {
+        if let Some(declaration) = sheet
+            .attributes(node)
+            .iter()
+            .find(|attr| attr.prefix.as_deref() == Some("xmlns") && attr.name == prefix)
+        {
+            if declaration.value.is_empty() || declaration.value.contains('}') {
+                return None;
+            }
+            return Some(format!("{{{}}}{local}", declaration.value));
+        }
+        node = sheet.parent(node)?;
+    }
+}
+
+fn compile_sheet(sheet: &xmloxide::Document) -> Option<Program> {
+    let source = xmloxide::serial::serialize(sheet);
+    if source.len() > MAX_INPUT_BYTES {
+        return None;
+    }
+    xee_xslt_compiler::parse(StaticContext::default(), &source).ok()
+}
+
+fn xpath_string_literal(expression: &str) -> Option<&str> {
+    let expression = expression.trim();
+    let quote = expression.chars().next()?;
+    if !matches!(quote, '\'' | '"') {
+        return None;
+    }
+    let value = expression.strip_prefix(quote)?.strip_suffix(quote)?;
+    (!value.contains(quote)).then_some(value)
+}
+
+fn set_literal(sheet: &mut xmloxide::Document, node: xmloxide::NodeId, value: &str) {
+    // XPath 3.1 escapes its string delimiter by doubling it. The XML
+    // serializer separately protects the surrounding select attribute.
+    sheet.set_attribute(node, "select", &format!("'{}'", value.replace('\'', "''")));
+}
+
+fn xml_char(ch: char) -> bool {
+    matches!(ch as u32, 9 | 10 | 13 | 0x20..=0xd7ff | 0xe000..=0xfffd | 0x10000..=0x10ffff)
+}
+
+pub(super) struct ResultTree {
+    tree: xot::Xot,
+    roots: Vec<xot::Node>,
+}
+
+impl ResultTree {
+    fn serialize(&self, text_output: bool, escape_non_ascii_attributes: bool) -> Option<String> {
+        let mut xml = String::new();
+        for &root in &self.roots {
+            for edge in self.tree.traverse(root) {
+                let (node, opening) = match edge {
+                    xot::NodeEdge::Start(node) => (node, true),
+                    xot::NodeEdge::End(node) => (node, false),
+                };
+                if let Some(element) = self.tree.element(node) {
+                    let (name, namespace) = self.tree.name_ns_str(element.name());
+                    if !namespace.is_empty() {
+                        return None;
+                    }
+                    if text_output {
+                        continue;
+                    }
+                    let empty = self.tree.first_child(node).is_none();
+                    if opening {
+                        xml.push('<');
+                        xml.push_str(name);
+                        for (name, value) in self.tree.attributes(node).iter() {
+                            let (local, namespace) = self.tree.name_ns_str(name);
+                            if !namespace.is_empty() {
+                                return None;
+                            }
+                            xml.push(' ');
+                            xml.push_str(local);
+                            xml.push_str("=\"");
+                            escape_xml(&mut xml, value, true, escape_non_ascii_attributes);
+                            xml.push('"');
+                        }
+                        xml.push_str(if empty { "/>" } else { ">" });
+                    } else if !empty {
+                        xml.push_str("</");
+                        xml.push_str(name);
+                        xml.push('>');
+                    }
+                } else if opening {
+                    let text = self.tree.text_str(node)?;
+                    if text_output {
+                        xml.push_str(text);
+                    } else {
+                        escape_xml(&mut xml, text, false, false);
+                    }
+                }
+            }
+        }
+        Some(xml)
+    }
+
+    fn append_to_doc(&self, doc: ffi::xmlDocPtr, lines: &HashMap<Vec<u8>, u16>) -> Option<()> {
+        let mut parent = doc.cast();
+        for &root in &self.roots {
+            for edge in self.tree.traverse(root) {
+                match edge {
+                    xot::NodeEdge::Start(node) => {
+                        let (child, element) = if let Some(element) = self.tree.element(node) {
+                            let (name, namespace) = self.tree.name_ns_str(element.name());
+                            if !namespace.is_empty() {
+                                return None;
+                            }
+                            let line = *lines.get(name.as_bytes())?;
+                            let child = unsafe {
+                                ffi::xmlNewDocNode(
+                                    doc,
+                                    std::ptr::null_mut(),
+                                    dom::cstr(name.as_bytes()).as_ptr(),
+                                    std::ptr::null(),
+                                )
+                            };
+                            if !child.is_null() {
+                                unsafe { ffi::php_dom_shim_node_set_line(child, line) };
+                            }
+                            (child, true)
+                        } else {
+                            let text = self.tree.text_str(node)?;
+                            (
+                                unsafe {
+                                    ffi::xmlNewDocTextLen(
+                                        doc,
+                                        text.as_ptr(),
+                                        text.len().try_into().ok()?,
+                                    )
+                                },
+                                false,
+                            )
+                        };
+                        if child.is_null() {
+                            return None;
+                        }
+                        let inserted = unsafe { ffi::xmlAddChild(parent, child) };
+                        if inserted.is_null() {
+                            unsafe { ffi::xmlFreeNode(child) };
+                            return None;
+                        }
+                        if element {
+                            for (name, value) in self.tree.attributes(node).iter() {
+                                let (local, namespace) = self.tree.name_ns_str(name);
+                                if !namespace.is_empty()
+                                    || unsafe {
+                                        ffi::xmlNewProp(
+                                            inserted,
+                                            dom::cstr(local.as_bytes()).as_ptr(),
+                                            dom::cstr(value.as_bytes()).as_ptr(),
+                                        )
+                                    }
+                                    .is_null()
+                                {
+                                    return None;
+                                }
+                            }
+                            parent = inserted;
+                        }
+                    }
+                    xot::NodeEdge::End(node) if self.tree.element(node).is_some() => {
+                        parent = dom::node_parent(parent);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+fn escape_xml(output: &mut String, text: &str, attribute: bool, escape_non_ascii: bool) {
+    use std::fmt::Write;
+
+    for ch in text.chars() {
+        match ch {
+            '&' => output.push_str("&amp;"),
+            '<' => output.push_str("&lt;"),
+            '>' => output.push_str("&gt;"),
+            '\r' => output.push_str("&#13;"),
+            '"' if attribute => output.push_str("&quot;"),
+            '\t' if attribute => output.push_str("&#9;"),
+            '\n' if attribute => output.push_str("&#10;"),
+            ch if escape_non_ascii && !ch.is_ascii() => {
+                let _ = write!(output, "&#x{:X};", u32::from(ch));
+            }
+            _ => output.push(ch),
+        }
+    }
+}
+
+fn encode_xml(xml: &str, max: u32) -> Vec<u8> {
+    use std::io::Write;
+    let mut bytes = Vec::with_capacity(xml.len());
+    for ch in xml.chars() {
+        let codepoint = u32::from(ch);
+        if codepoint <= max {
+            bytes.push(codepoint as u8);
+        } else {
+            let _ = write!(bytes, "&#{codepoint};");
+        }
+    }
+    bytes
+}
+
+// Xee's result nodes do not expose their stylesheet source spans. When
+// every occurrence of a literal name has the same line, recover it by name.
+fn literal_element_lines(doc: ffi::xmlDocPtr) -> Option<HashMap<Vec<u8>, u16>> {
+    let top = doc.cast();
+    let mut node = dom::node_children(top);
+    let mut lines = HashMap::new();
+    while !node.is_null() {
+        if dom::node_type(node) == dom::XML_ELEMENT_NODE && dom::node_ns(node).is_null() {
+            let line = unsafe { ffi::php_dom_shim_node_line(node) }
+                .try_into()
+                .ok()?;
+            if lines
+                .insert(dom::node_name_bytes(node), line)
+                .is_some_and(|old| old != line)
+            {
+                return None;
+            }
+        }
+        node = dom::next_in_tree_order(node, top);
+    }
+    Some(lines)
+}
+
+fn xml_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+fn has_instruction_content(sheet: &xmloxide::Document, node: xmloxide::NodeId) -> bool {
+    sheet
+        .children(node)
+        .any(|child| match &sheet.node(child).kind {
+            NodeKind::Comment { .. } => false,
+            NodeKind::Text { content } => !content.bytes().all(xml_space),
+            _ => true,
+        })
+}
+
+fn child_path(path: &str) -> bool {
+    path.trim()
+        .split('/')
+        .all(|step| step == "*" || crate::builtins::xml_names::ncname(step.as_bytes()))
+}
+
+/// Keep doubled braces literal and give each path XPath 1.0's string
+/// conversion, which reads only the first node in document order.
+fn lower_attribute_template(mut input: &str) -> Option<(String, usize)> {
+    let mut output = String::new();
+    let mut expressions = 0;
+    while let Some(index) = input.find(['{', '}']) {
+        output.push_str(&input[..index]);
+        input = &input[index..];
+        if input.starts_with("{{") || input.starts_with("}}") {
+            output.push_str(&input[..2]);
+            input = &input[2..];
+            continue;
+        }
+        let (path, rest) = input.strip_prefix('{')?.split_once('}')?;
+        if !simple_path(path) {
+            return None;
+        }
+        output.push_str("{(");
+        output.push_str(path);
+        output.push_str(")[1]}");
+        expressions += 1;
+        input = rest;
+    }
+    output.push_str(input);
+    Some((output, expressions))
+}
+
+// Paths here are node selections, with XPath 1.0 and 3.1 sharing the same
+// semantics. Functions, predicates, variables and external resources use
+// the existing engine until their compatibility rules are implemented.
+fn simple_path(path: &str) -> bool {
+    let path = path.trim();
+    !path.is_empty()
+        && path.split('/').enumerate().all(|(i, step)| {
+            if step.is_empty() {
+                return i == 0;
+            }
+            let name = step.strip_prefix('@').unwrap_or(step);
+            matches!(step, "." | "..")
+                || name == "*"
+                || crate::builtins::xml_names::ncname(name.as_bytes())
+        })
+}
+
+fn xml(doc: ffi::xmlDocPtr) -> Option<Vec<u8>> {
+    if doc.is_null()
+        || dom::node_type(doc.cast()) != dom::XML_DOCUMENT_NODE
+        || !unsafe { ffi::php_dom_shim_doc_int_subset(doc) }.is_null()
+    {
+        return None;
+    }
+    let top = doc.cast();
+    let mut node = dom::node_children(top);
+    let mut nodes = 0usize;
+    let mut bytes = 0usize;
+    while !node.is_null() {
+        nodes += 1;
+        if nodes > MAX_TREE_NODES {
+            return None;
+        }
+        if matches!(
+            dom::node_type(node),
+            dom::XML_TEXT_NODE
+                | dom::XML_CDATA_SECTION_NODE
+                | dom::XML_COMMENT_NODE
+                | dom::XML_PI_NODE
+        ) {
+            let content = unsafe { ffi::php_dom_shim_node_content(node) };
+            if !content.is_null() {
+                bytes =
+                    bytes.checked_add(unsafe { libc::strnlen(content.cast(), MAX_INPUT_BYTES) })?;
+                if bytes >= MAX_INPUT_BYTES {
+                    return None;
+                }
+            }
+        }
+        node = dom::next_in_tree_order(node, top);
+    }
+    dom::serialize::dump_doc(doc, ffi::XML_SAVE_AS_XML, false, Some(b"UTF-8"))
+}
