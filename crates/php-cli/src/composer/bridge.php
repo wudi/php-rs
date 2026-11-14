@@ -198,8 +198,19 @@ final class LockedInstallApplication extends Application
         }
         $this->configured = $composer;
 
+        if (PHP_OS_FAMILY !== 'Darwin') {
+            return $composer;
+        }
+        if (($disablePlugins ?? $this->getDisablePluginsByDefault())
+            && ($disableScripts ?? $this->getDisableScriptsByDefault())) {
+            // With no extension hooks, configuring the downloader directly
+            // avoids the project autoloader setup triggered by a listener.
+            self::configureZipCache($composer, $this->getIO());
+            return $composer;
+        }
+
         $composer->getEventDispatcher()->addListener(InstallerEvents::PRE_OPERATIONS_EXEC, static function (InstallerEvent $event): void {
-            if (PHP_OS_FAMILY !== 'Darwin' || !$event->isExecutingOperations()) {
+            if (!$event->isExecutingOperations()) {
                 return;
             }
 
@@ -217,32 +228,36 @@ final class LockedInstallApplication extends Application
                 return;
             }
 
-            $composer = $event->getComposer();
-            $config = $composer->getConfig();
-            $cacheDir = $config->get('cache-files-dir');
-            if (!$composer->getLocker()->isLocked() || $config->get('cache-files-ttl') <= 0
-                || !\Composer\Cache::isUsable($cacheDir)) {
-                return;
-            }
-
-            $manager = $composer->getDownloadManager();
-
-            // Keep custom downloaders. The ZIP subclass inherits download()
-            // unchanged, including Composer's plugin download events.
-            if (get_class($manager->getDownloader('zip')) !== ZipDownloader::class) {
-                return;
-            }
-
-            $loop = $composer->getLoop();
-            $cache = new \Composer\Cache($event->getIO(), $cacheDir, 'a-z0-9_./');
-            $cache->setReadOnly($config->get('cache-read-only'));
-            $manager->setDownloader('zip', new CachedZipDownloader(
-                $event->getIO(), $config, $loop->getHttpDownloader(), $composer->getEventDispatcher(),
-                $cache, null, $loop->getProcessExecutor(),
-            ));
+            self::configureZipCache($event->getComposer(), $event->getIO());
         }, PHP_INT_MIN);
 
         return $composer;
+    }
+
+    private static function configureZipCache(\Composer\Composer $composer, \Composer\IO\IOInterface $io): void
+    {
+        $config = $composer->getConfig();
+        $cacheDir = $config->get('cache-files-dir');
+        if (!$composer->getLocker()->isLocked() || $config->get('cache-files-ttl') <= 0
+            || !\Composer\Cache::isUsable($cacheDir)) {
+            return;
+        }
+
+        $manager = $composer->getDownloadManager();
+
+        // Keep custom downloaders. The ZIP subclass inherits download()
+        // unchanged, including Composer's plugin download events.
+        if (get_class($manager->getDownloader('zip')) !== ZipDownloader::class) {
+            return;
+        }
+
+        $loop = $composer->getLoop();
+        $cache = new \Composer\Cache($io, $cacheDir, 'a-z0-9_./');
+        $cache->setReadOnly($config->get('cache-read-only'));
+        $manager->setDownloader('zip', new CachedZipDownloader(
+            $io, $config, $loop->getHttpDownloader(), $composer->getEventDispatcher(),
+            $cache, null, $loop->getProcessExecutor(),
+        ));
     }
 }
 
