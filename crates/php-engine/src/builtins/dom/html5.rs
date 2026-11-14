@@ -1164,6 +1164,19 @@ fn xml_source_lines(
                 continue;
             }
             Token::DtdEnd { span } => (XML_DTD_NODE, span.end()),
+            // libxml warns about unsupported xml:space values even without
+            // validation. References in the value also affect its diagnostic.
+            Token::Attribute {
+                prefix,
+                local,
+                value,
+                ..
+            } if prefix.as_str() == "xml"
+                && local.as_str() == "space"
+                && !matches!(value.as_str(), "default" | "preserve") =>
+            {
+                return None;
+            }
             // An external declaration changes how unresolved attribute
             // references are handled. Keep the reference's diagnostics.
             Token::Attribute {

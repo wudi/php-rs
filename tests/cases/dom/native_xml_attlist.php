@@ -30,3 +30,9 @@ foreach (libxml_get_errors() as $error) {
     var_dump($error->code);
 }
 libxml_clear_errors();
+
+$legacy->loadXML('<r xml:space="invalid"/>');
+foreach (libxml_get_errors() as $error) {
+    var_dump($error->code);
+}
+libxml_clear_errors();
