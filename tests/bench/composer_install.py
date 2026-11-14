@@ -2,6 +2,7 @@
 """Compare locked installs against official Composer, with isolated caches."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 from pathlib import Path
@@ -42,6 +43,8 @@ def main():
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--parallel-processes", type=int, choices=range(1, 51),
                         metavar="1-50", help="set Composer's extraction subprocess limit for all runtimes")
+    parser.add_argument("--warm-projects", type=int, default=1,
+                        help="number of projects to reinstall concurrently from the same warm cache")
     parser.add_argument("--no-dev", action="store_true")
     parser.add_argument("--with-plugins", action="store_true",
                         help="copy the project and enable its configured Composer plugins")
@@ -54,6 +57,8 @@ def main():
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
+    if args.warm_projects < 1:
+        parser.error("--warm-projects must be positive")
 
     phar = args.phar.resolve(strict=True)
     commands = {
@@ -100,6 +105,11 @@ def main():
                     project.mkdir()
                     for name, contents in inputs.items():
                         (project / name).write_bytes(contents)
+                warm_projects = [project]
+                for index in range(1, args.warm_projects):
+                    replica = root / f"{label}-warm-{index}"
+                    shutil.copytree(project, replica, symlinks=True)
+                    warm_projects.append(replica)
                 cache = root / f"{label}-cache"
                 if args.seed_cache is not None:
                     shutil.copytree(args.seed_cache, cache,
@@ -107,34 +117,47 @@ def main():
                 env["COMPOSER_CACHE_DIR"] = str(cache)
                 for mode in modes:
                     env["COMPOSER_DISABLE_NETWORK"] = "0" if mode == "cold" else "1"
-                    start = time.perf_counter()
-                    proc = subprocess.run([*commands[label], *flags], cwd=project, env=env,
-                                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
-                    elapsed = time.perf_counter() - start
-                    if proc.returncode:
-                        raise SystemExit(f"{label} {mode} exited {proc.returncode}\n"
-                                         + proc.stdout.decode(errors="replace"))
+                    active_projects = warm_projects if mode == "warm" else [project]
+
+                    def install(directory):
+                        proc = subprocess.run([*commands[label], *flags], cwd=directory, env=env,
+                                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
+                        if proc.returncode:
+                            raise SystemExit(f"{directory.name} {mode} exited {proc.returncode}\n"
+                                             + proc.stdout.decode(errors="replace"))
+
+                    if len(active_projects) == 1:
+                        start = time.perf_counter()
+                        install(project)
+                        elapsed = time.perf_counter() - start
+                    else:
+                        with ThreadPoolExecutor(max_workers=len(active_projects)) as pool:
+                            start = time.perf_counter()
+                            list(pool.map(install, active_projects))
+                            elapsed = time.perf_counter() - start
                     if not with_plugins and label != "official" and mode == first_mode and sys.platform == "darwin":
                         extracted = cache / "files/.php-rs-extracted-v2"
                         if not extracted.is_dir() or not any(extracted.iterdir()):
                             raise SystemExit("The fixture did not populate the extracted ZIP cache")
                     results[label][mode].append(elapsed)
                     print(f"{run + 1} {label:8} {mode:4} {elapsed:.3f}s", flush=True)
-                    for name, contents in inputs.items():
-                        assert (project / name).read_bytes() == contents, f"{label} changed {name}"
-                    subprocess.run([args.php, "-r",
-                                    'require "vendor/autoload.php";'
-                                    'if (!class_exists("Composer\\InstalledVersions")) exit(1);'],
-                                   cwd=project, check=True)
-                    snapshots[label, mode] = snapshot(project / "vendor")
+                    for index, directory in enumerate(active_projects):
+                        for name, contents in inputs.items():
+                            assert (directory / name).read_bytes() == contents, f"{label} changed {name}"
+                        subprocess.run([args.php, "-r",
+                                        'require "vendor/autoload.php";'
+                                        'if (!class_exists("Composer\\InstalledVersions")) exit(1);'],
+                                       cwd=directory, check=True)
+                        snapshots[label, mode, index] = snapshot(directory / "vendor")
                     if mode == first_mode:
                         shutil.rmtree(project / "vendor")
-                shutil.rmtree(project)
+                for directory in warm_projects:
+                    shutil.rmtree(directory)
                 if cache.exists():
                     shutil.rmtree(cache)
-            expected = snapshots["official", first_mode]
+            expected = snapshots["official", first_mode, 0]
             for case, actual in snapshots.items():
-                baseline = snapshots["official", case[1]] if args.with_scripts else expected
+                baseline = snapshots["official", case[1], case[2]] if args.with_scripts else expected
                 if actual != baseline:
                     diff = sorted(key for key in baseline.keys() | actual.keys()
                                   if baseline.get(key) != actual.get(key))

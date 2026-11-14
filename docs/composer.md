@@ -51,7 +51,8 @@ using the php-rs VM. All three paths use the same pinned PHAR and lock file.
 Each cold run starts with an empty project-specific package cache. Each
 warm run removes vendor and reinstalls in offline mode from the preceding
 cold run's cache. The unchanged run repeats that offline install with vendor
-left in place. Runtime setup, vendor comparisons and autoload probes
+left in place. Pass `--warm-projects 4` to time four independent projects
+reinstalling concurrently from the same warmed cache. Runtime setup, vendor comparisons and autoload probes
 are outside the timed interval.
 
 
