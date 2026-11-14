@@ -72,20 +72,20 @@ fn composer_phar() -> Result<PathBuf> {
     let path = dir.join(format!("composer-{VERSION}.phar"));
     let network_disabled =
         env::var_os("COMPOSER_DISABLE_NETWORK").is_some_and(|value| value != "" && value != "0");
-    match verify_phar(&path) {
-        Ok(()) => return Ok(path),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            if network_disabled {
-                return Err(format!(
-                    "Composer {VERSION} is not cached. Set PHP_RS_COMPOSER_PHAR to its official PHAR."
-                )
-                .into());
-            }
-        }
-        Err(error) if error.kind() == io::ErrorKind::InvalidData && !network_disabled => {
-            // Keep the previous entry until a verified replacement is ready.
-        }
-        Err(error) => return Err(error.into()),
+    if cached_phar_is_ready(&path, network_disabled)? {
+        return Ok(path);
+    }
+
+    // Only processes that need a download take the lock. Another process
+    // may have published a verified PHAR while we were waiting.
+    let lock = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(format!("composer-{VERSION}.lock")))?;
+    lock.lock()?;
+    if cached_phar_is_ready(&path, false)? {
+        return Ok(path);
     }
 
     let mut temp = NamedTempFile::new_in(&dir)?;
@@ -112,6 +112,26 @@ fn composer_phar() -> Result<PathBuf> {
     check_digest(&path, digest)?;
     temp.persist(&path)?;
     Ok(path)
+}
+
+fn cached_phar_is_ready(path: &Path, network_disabled: bool) -> Result<bool> {
+    match verify_phar(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound && network_disabled => Err(format!(
+            "Composer {VERSION} is not cached. Set PHP_RS_COMPOSER_PHAR to its official PHAR."
+        )
+        .into()),
+        Err(error)
+            if !network_disabled
+                && matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn runtime_dir() -> Result<PathBuf> {
