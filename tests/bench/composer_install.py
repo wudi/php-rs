@@ -36,6 +36,8 @@ def main():
     parser.add_argument("--php-rs", type=Path, default=Path("target/release/php-rs"))
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--no-dev", action="store_true")
+    parser.add_argument("--with-plugins", action="store_true",
+                        help="copy the project and enable its configured Composer plugins")
     parser.add_argument("--seed-cache", type=Path,
                         help="start from a Composer dist cache and measure archive-cache installs offline")
     parser.add_argument("--include-vm", action="store_true",
@@ -51,7 +53,9 @@ def main():
     }
     if args.include_vm:
         commands["php-rs-vm"] = commands["php-rs"]
-    flags = ["install", "--no-plugins", "--no-scripts", "--no-progress", "--no-interaction"]
+    flags = ["install", "--no-scripts", "--no-progress", "--no-interaction"]
+    if not args.with_plugins:
+        flags.append("--no-plugins")
     if args.no_dev:
         flags.append("--no-dev")
 
@@ -75,10 +79,14 @@ def main():
             for label in labels:
                 env["PHP_RS_COMPOSER_PHP"] = commands[label][0] if label == "php-rs-vm" else args.php
                 project = root / label
-                project.mkdir()
-                for name, contents in inputs.items():
-                    (project / name).write_bytes(contents)
-                cache = project / "cache"
+                if args.with_plugins:
+                    shutil.copytree(args.project, project, symlinks=True,
+                                    ignore=shutil.ignore_patterns(".git", "vendor"))
+                else:
+                    project.mkdir()
+                    for name, contents in inputs.items():
+                        (project / name).write_bytes(contents)
+                cache = root / f"{label}-cache"
                 if args.seed_cache is not None:
                     shutil.copytree(args.seed_cache, cache,
                                     ignore=shutil.ignore_patterns(".php-rs-extracted-v*"))
@@ -91,8 +99,8 @@ def main():
                     elapsed = time.perf_counter() - start
                     if proc.returncode:
                         raise SystemExit(proc.stdout.decode(errors="replace"))
-                    if label != "official" and mode == first_mode and sys.platform == "darwin":
-                        extracted = project / "cache/files/.php-rs-extracted-v2"
+                    if not args.with_plugins and label != "official" and mode == first_mode and sys.platform == "darwin":
+                        extracted = cache / "files/.php-rs-extracted-v2"
                         if not extracted.is_dir() or not any(extracted.iterdir()):
                             raise SystemExit("The fixture did not populate the extracted ZIP cache")
                     results[label][mode].append(elapsed)
@@ -107,6 +115,8 @@ def main():
                     if mode == first_mode:
                         shutil.rmtree(project / "vendor")
                 shutil.rmtree(project)
+                if cache.exists():
+                    shutil.rmtree(cache)
             expected = snapshots["official", first_mode]
             for case, actual in snapshots.items():
                 if actual != expected:

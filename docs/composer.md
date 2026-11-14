@@ -56,3 +56,8 @@ Pass `--seed-cache /path/to/composer-cache` to benchmark offline using a
 copy of a cache that already contains the locked archives. The first run
 starts with those archives and an empty extracted-tree cache. This isolates
 download variability from archive extraction and vendor generation.
+
+Pass `--with-plugins` to copy the fixture project and enable plugins allowed
+by its Composer configuration. Use this option with a trusted fixture.
+Root scripts stay disabled, so timings measure dependency installation and
+plugin hooks without building or starting the project.
