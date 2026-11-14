@@ -78,6 +78,7 @@ fn prune(root: &Path, ttl: Duration) -> Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
+    let mut work = None;
     for entry in entries.flatten() {
         if !entry.file_name().to_str().is_some_and(valid_key) {
             continue;
@@ -92,8 +93,11 @@ fn prune(root: &Path, ttl: Duration) -> Result<()> {
             .is_some_and(|age| age >= ttl);
         if metadata.is_dir() && expired {
             // Move the entry out of the lookup path before recursive removal.
-            let work = Builder::new().prefix("php-rs-prune-").tempdir_in(root)?;
-            let _ = fs::rename(entry.path(), work.path().join("tree"));
+            if work.is_none() {
+                work = Some(Builder::new().prefix("php-rs-prune-").tempdir_in(root)?);
+            }
+            let staging = work.as_ref().expect("prune staging directory exists");
+            let _ = fs::rename(entry.path(), staging.path().join(entry.file_name()));
         }
     }
     Ok(())
