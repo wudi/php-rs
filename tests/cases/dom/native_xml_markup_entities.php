@@ -51,3 +51,26 @@ foreach ([0, LIBXML_DTDATTR] as $flags) {
         echo $document->saveXML($item), "\n";
     }
 }
+
+$xml = <<<'XML'
+<!DOCTYPE root [
+<!ENTITY item '<item/>'>
+<!ENTITY wrapper '<wrapper xmlns="urn:inner">&item;</wrapper>'>
+]>
+<root>&item;<left xmlns="urn:left">&item;</left><right xmlns="urn:right">&wrapper;</right></root>
+XML;
+
+$legacy = new DOMDocument;
+$legacy->loadXML($xml);
+$modern = Dom\XMLDocument::createFromString($xml);
+foreach ([$legacy, $modern] as $document) {
+    $root = $document->documentElement;
+    $declaration = $root->firstChild->firstChild;
+    $leftRef = $root->firstElementChild->firstChild;
+    $wrapper = $root->lastElementChild->firstChild->firstChild->firstChild;
+    var_dump($declaration === $leftRef->firstChild);
+    var_dump($declaration === $wrapper->firstChild->firstChild);
+    var_dump($wrapper->namespaceURI, $declaration->firstChild->namespaceURI);
+    echo $document->saveXML($declaration->firstChild), "\n";
+    echo $document->saveXML($wrapper), "\n";
+}

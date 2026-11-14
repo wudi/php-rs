@@ -2205,9 +2205,6 @@ fn materialize(
                 value: Some(value),
             } => {
                 if value.contains('<') {
-                    if !entity_markup_has_local_namespaces(parsed, id) {
-                        return None;
-                    }
                     let name = cstr(name.as_bytes());
                     let declaration = unsafe { ffi::php_dom_shim_text_entity(doc, name.as_ptr()) };
                     if declaration.is_null() {
@@ -2215,8 +2212,11 @@ fn materialize(
                     }
                     append(*parent, unsafe { ffi::xmlNewReference(doc, name.as_ptr()) })?;
                     // References point to the declaration, which owns the
-                    // single replacement tree shared by all occurrences.
+                    // replacement tree parsed at its first occurrence.
                     if super::node_children(declaration).is_null() {
+                        if !entity_markup_has_local_namespaces(parsed, id) {
+                            return None;
+                        }
                         if attribute_defaults.is_some() {
                             collect_entity_explicit_attributes(
                                 parsed,
@@ -2519,7 +2519,9 @@ fn entity_markup_has_local_namespaces(
     parsed: &Document,
     reference: xmloxide::tree::NodeId,
 ) -> bool {
-    for id in parsed.descendants(reference) {
+    // Nested references have independent replacement trees and are checked
+    // when their own declarations are populated.
+    for id in xml_nodes_without_entity_expansion(parsed, reference) {
         let NodeKind::Element {
             namespace,
             prefix,
