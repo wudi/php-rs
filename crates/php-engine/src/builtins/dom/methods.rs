@@ -1222,6 +1222,12 @@ impl LibxmlNamespaceDeclarations {
     }
 }
 
+/// Called by the shim after parsing the schema and before validating the document.
+extern "C" fn begin_validation_namespaces(doc: ffi::xmlDocPtr, data: *mut std::ffi::c_void) {
+    let guard = unsafe { &mut *data.cast::<Option<LibxmlNamespaceDeclarations>>() };
+    *guard = Some(LibxmlNamespaceDeclarations::new(doc));
+}
+
 impl Drop for LibxmlNamespaceDeclarations {
     fn drop(&mut self) {
         for &(node, attr, previous, head) in self.0.iter().rev() {
@@ -2067,13 +2073,17 @@ fn schema_validate(vm: &mut Vm, a: &mut [Zval], is_file: bool) -> Zval {
     let flags = arg_long(a, 1) as c_int;
     let src = cstr(&source);
     let (r, errors) = document::with_validation_errors(vm, || {
-        let _namespaces = follows_spec(&o).then(|| LibxmlNamespaceDeclarations::new(docp));
+        let mut namespaces: Option<LibxmlNamespaceDeclarations> = None;
+        let begin = follows_spec(&o).then_some(begin_validation_namespaces as extern "C" fn(_, _));
+        let guard = std::ptr::from_mut(&mut namespaces).cast();
         unsafe {
             ffi::php_dom_shim_schema_validate(
                 docp,
                 src.as_ptr() as *const std::os::raw::c_char,
                 is_file as c_int,
                 flags,
+                begin,
+                guard,
             )
         }
     });
@@ -2111,18 +2121,21 @@ fn relaxng_validate(vm: &mut Vm, a: &mut [Zval], is_file: bool) -> Zval {
         vm.arg_value_error(1, "must not be empty");
         return Zval::Null;
     }
-    let _ = o;
     // a file source reaches libxml2 as a filename, so its own "failed to load
     // external entity" error (and any resolver) applies; only a source
     // string goes through the memory parser
     let src = cstr(&source);
     let (r, errors) = document::with_validation_errors(vm, || {
-        let _namespaces = follows_spec(&o).then(|| LibxmlNamespaceDeclarations::new(docp));
+        let mut namespaces: Option<LibxmlNamespaceDeclarations> = None;
+        let begin = follows_spec(&o).then_some(begin_validation_namespaces as extern "C" fn(_, _));
+        let guard = std::ptr::from_mut(&mut namespaces).cast();
         unsafe {
             ffi::php_dom_shim_relaxng_validate(
                 docp,
                 src.as_ptr() as *const std::os::raw::c_char,
                 is_file as c_int,
+                begin,
+                guard,
             )
         }
     });

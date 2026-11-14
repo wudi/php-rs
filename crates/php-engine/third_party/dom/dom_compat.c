@@ -1768,8 +1768,13 @@ static void php_dom_shim_schema_error(void *ctx, const char *msg, ...)
 	va_end(ap);
 }
 
+/* The schema parser can call a PHP entity loader. Present the declarations
+ * only during validation, after those callbacks have finished. */
+typedef void (*php_dom_shim_validation_begin)(xmlDocPtr doc, void *user);
+
 /* `DOMDocument::schemaValidate[Source]`. */
-int php_dom_shim_schema_validate(xmlDocPtr doc, const char *source, int is_file, int flags)
+int php_dom_shim_schema_validate(xmlDocPtr doc, const char *source, int is_file, int flags,
+	php_dom_shim_validation_begin begin, void *user)
 {
 	xmlSchemaParserCtxtPtr parser;
 	xmlSchemaPtr sptr;
@@ -1805,6 +1810,9 @@ int php_dom_shim_schema_validate(xmlDocPtr doc, const char *source, int is_file,
 		(xmlSchemaValidityErrorFunc) php_dom_shim_schema_error,
 		(xmlSchemaValidityWarningFunc) php_dom_shim_schema_error,
 		vptr);
+	if (begin != NULL) {
+		begin(doc, user);
+	}
 	is_valid = xmlSchemaValidateDoc(vptr, doc);
 	xmlSchemaFree(sptr);
 	xmlSchemaFreeValidCtxt(vptr);
@@ -1812,7 +1820,8 @@ int php_dom_shim_schema_validate(xmlDocPtr doc, const char *source, int is_file,
 }
 
 /* `DOMDocument::relaxNGValidate[Source]`. */
-int php_dom_shim_relaxng_validate(xmlDocPtr doc, const char *source, int is_file)
+int php_dom_shim_relaxng_validate(xmlDocPtr doc, const char *source, int is_file,
+	php_dom_shim_validation_begin begin, void *user)
 {
 	xmlRelaxNGParserCtxtPtr parser;
 	xmlRelaxNGPtr sptr;
@@ -1845,6 +1854,9 @@ int php_dom_shim_relaxng_validate(xmlDocPtr doc, const char *source, int is_file
 		(xmlRelaxNGValidityErrorFunc) php_dom_shim_schema_error,
 		(xmlRelaxNGValidityWarningFunc) php_dom_shim_schema_error,
 		vptr);
+	if (begin != NULL) {
+		begin(doc, user);
+	}
 	is_valid = xmlRelaxNGValidateDoc(vptr, doc);
 	xmlRelaxNGFree(sptr);
 	xmlRelaxNGFreeValidCtxt(vptr);

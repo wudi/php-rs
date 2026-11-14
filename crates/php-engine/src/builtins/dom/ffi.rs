@@ -1037,11 +1037,15 @@ unsafe extern "C" {
         source: *const c_char,
         is_file: c_int,
         flags: c_int,
+        begin: Option<extern "C" fn(xmlDocPtr, *mut c_void)>,
+        user: *mut c_void,
     ) -> c_int;
     pub fn php_dom_shim_relaxng_validate(
         doc: xmlDocPtr,
         source: *const c_char,
         is_file: c_int,
+        begin: Option<extern "C" fn(xmlDocPtr, *mut c_void)>,
+        user: *mut c_void,
     ) -> c_int;
     pub fn php_dom_shim_save_html(
         doc: xmlDocPtr,
