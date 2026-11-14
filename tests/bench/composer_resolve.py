@@ -36,6 +36,8 @@ def main():
     parser.add_argument("--php-rs", type=Path, default=Path("target/release/php-rs"))
     parser.add_argument("--include-vm", action="store_true",
                         help="also check the php-rs VM; resolver divergences fail the run")
+    parser.add_argument("--include-direct-vm", action="store_true",
+                        help="also run the official PHAR directly on the php-rs VM")
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--packages", type=int, default=120)
     args = parser.parse_args()
@@ -50,6 +52,8 @@ def main():
     ]
     if args.include_vm:
         commands.append(("php-rs-vm", [binary, "composer"], binary))
+    if args.include_direct_vm:
+        commands.append(("direct-vm", [binary, phar], binary))
     modes = ("full", "partial")
     names, manifest = fixture(args.packages)
     full = json.dumps(manifest).encode()

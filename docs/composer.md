@@ -75,7 +75,8 @@ to measure the per-host limit.
 To measure offline lock generation and transitive partial updates, run
 `python3 tests/bench/composer_resolve.py /path/to/composer.phar`. The fixture
 offers eight versions of each package and checks the selected versions and
-lock bytes. Add `--include-vm` to check the php-rs VM as well. Use `--packages 2 --runs 1` for a quick check of transitive version selection.
+lock bytes. Add `--include-vm` to check the php-rs VM as well. Add `--include-direct-vm` to measure the official PHAR
+on the VM directly and compare it with the bridge. Use `--packages 2 --runs 1` for a quick check of transitive version selection.
 
 
 Pass `--with-scripts` to include the project's configured plugins and root
