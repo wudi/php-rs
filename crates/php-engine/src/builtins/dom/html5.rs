@@ -415,7 +415,7 @@ pub(super) fn parse_xml_document(
         None,
         legacy,
         &declarations,
-        (!complete_attributes && has_defaults).then_some(&explicit_attributes),
+        has_defaults.then_some((&explicit_attributes, complete_attributes)),
     )
     .is_none()
     {
@@ -602,7 +602,7 @@ fn supported_dtd_declarations(source: &str) -> Option<(usize, Vec<DtdDeclaration
                 if let Some(default) = attribute_default_value(&attribute.default) {
                     if default.contains('&')
                         || matches!(attribute.attribute_type, AttributeType::Id)
-                        || is_namespace_attribute(name)
+                        || is_namespace_attribute(name) && default.contains(whitespace)
                     {
                         return None;
                     }
@@ -1448,7 +1448,7 @@ fn materialize(
     html_default_namespace: Option<bool>,
     legacy_xml: bool,
     declarations: &[DtdDeclaration<'_>],
-    explicit_attributes: Option<&ExplicitAttributes<'_>>,
+    attribute_defaults: Option<(&ExplicitAttributes<'_>, bool)>,
 ) -> Option<()> {
     let xml_namespace = if legacy_xml {
         null_mut()
@@ -1482,14 +1482,33 @@ fn materialize(
                 namespace: uri,
                 attributes,
             } => {
-                let explicit = explicit_attributes.and_then(|attributes| attributes.get(&id));
-                let attributes = attributes.iter().filter(|attribute| {
+                let explicit = match attribute_defaults {
+                    Some((names, _)) => Some(names.get(&id)?),
+                    None => None,
+                };
+                let is_explicit = |attribute: &xmloxide::Attribute| {
                     explicit.is_none_or(|names| {
-                        is_namespace_attribute_parts(attribute.prefix.as_deref(), &attribute.name)
-                            || names.contains(&(
-                                attribute.prefix.as_deref().unwrap_or(""),
-                                &attribute.name,
-                            ))
+                        names
+                            .contains(&(attribute.prefix.as_deref().unwrap_or(""), &attribute.name))
+                    })
+                };
+                // PHP puts namespaces before ordinary attributes, with
+                // explicit declarations first in each group.
+                let order: &[(bool, bool)] = match attribute_defaults {
+                    Some((_, true)) => {
+                        &[(true, true), (true, false), (false, true), (false, false)]
+                    }
+                    Some((_, false)) => &[(true, true), (true, false), (false, true)],
+                    None => &[(false, true)],
+                };
+                let attributes = order.iter().flat_map(|&(namespace, explicit_group)| {
+                    attributes.iter().filter(move |attribute| {
+                        explicit.is_none()
+                            || (is_explicit(attribute) == explicit_group
+                                && is_namespace_attribute_parts(
+                                    attribute.prefix.as_deref(),
+                                    &attribute.name,
+                                ) == namespace)
                     })
                 });
                 if legacy_xml {
