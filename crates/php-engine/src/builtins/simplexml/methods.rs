@@ -505,8 +505,17 @@ fn xpath(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         unsafe { ffi::xmlXPathFreeObject(retval) };
         return Zval::Bool(false);
     }
-    let mut out = crate::array::ZArray::new();
     let set = unsafe { (*retval).nodesetval };
+    let count = if set.is_null() {
+        0
+    } else {
+        unsafe { (*set).nodeNr.max(0) as usize }
+    };
+    if count > 0 && crate::mem::demand_raw(count.max(8).next_power_of_two().saturating_mul(16)) {
+        unsafe { ffi::xmlXPathFreeObject(retval) };
+        return Zval::Null;
+    }
+    let mut out = crate::array::ZArray::new();
     if !set.is_null() {
         let n = unsafe { (*set).nodeNr };
         for i in 0..n {
@@ -540,6 +549,10 @@ fn xpath(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 _ => continue,
             };
             out.push(v);
+            if crate::mem::overflow_pending() {
+                unsafe { ffi::xmlXPathFreeObject(retval) };
+                return Zval::Null;
+            }
         }
     }
     unsafe { ffi::xmlXPathFreeObject(retval) };

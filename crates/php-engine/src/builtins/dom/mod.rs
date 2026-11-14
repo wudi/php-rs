@@ -354,11 +354,13 @@ pub fn remember_object(node: *mut ffi::xmlNode, o: &ZObj) {
     unsafe { ffi::php_dom_shim_node_set_private(node, owner as *mut std::os::raw::c_void) };
     OBJECT_CACHE.with(|c| {
         let mut c = c.borrow_mut();
-        // bounded: dead entries are pruned rather than letting the map grow
-        if c.len() > 8192 {
+        let old_capacity = c.capacity();
+        c.insert(node as usize, o.downgrade());
+        // Scan when the table grows. A live XPath result can keep every
+        // wrapper alive, so scanning on every insertion is quadratic.
+        if c.len() >= 8192 && c.capacity() > old_capacity {
             c.retain(|_, w| w.strong_count() > 0);
         }
-        c.insert(node as usize, o.downgrade());
     });
 }
 

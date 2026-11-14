@@ -803,9 +803,13 @@ physical XML line endings. Modern DOM also parses supported multiline
 namespace declarations with xmloxide. XPath resolves the in-scope bindings,
 and C14N temporarily exposes declarations to libxml while preserving the
 original DOM attributes. Ambiguous text line metadata, DTDs, and parser
-diagnostics still use libxml2. The serial SimpleXML suite reports 163 passed and two
-skipped with `oom_xpath.phpt` excluded after the 512 MiB watchdog stopped
-the full run.
+diagnostics still use libxml2. SimpleXML stops building XPath results once
+the PHP allocator reports a pending memory-limit error. DOM prunes its
+wrapper cache when the table grows, avoiding a scan on every insertion.
+Both million-node XPath fixtures match the pinned reference and pass the
+serial upstream harness under a 384 MiB process-group watchdog. The full
+SimpleXML suite has 164 passes and two skips. The full DOM suite has
+622 passes, 269 failures and 19 skips.
 
 Legacy and modern DOM and SimpleXML also parse eligible local regular files
 with xmloxide. The Rust path uses the VM working directory and preserves
@@ -815,7 +819,12 @@ and xmloxide within the 256 KiB native input budget. Local
 `compress.zlib://` streams use the same budget for both compressed and
 decoded bytes. This XML path and compressed SWF image probing use flate2's
 Rust `miniz_oxide` backend. PHP's zlib APIs and stream filters still use
-`libz-sys`. Other stream wrappers, external loaders, and larger inputs
+`libz-sys`. The bounded serial zlib suite has 140 passes and 20 skips.
+Two fixtures that deliberately allocate near 512 MiB were excluded.
+Test `libz-rs-sys` with its gzip file APIs enabled, comparing compressed
+bytes, stream flush and seek behavior, error messages and allocator limits
+against the pinned PHP reference before removing the direct C zlib link.
+Other stream wrappers, external loaders, and larger inputs
 still use the existing parser path.
 
 ### `dom` — what is left (2026-10-31)
