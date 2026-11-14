@@ -6,7 +6,10 @@ use icu_casemap::{
 };
 use icu_properties::{
     CodePointMapData, CodePointSetData,
-    props::{CanonicalCombiningClass as Ccc, CaseIgnorable, Cased, Script, SoftDotted, WordBreak},
+    props::{
+        CanonicalCombiningClass as Ccc, CaseIgnorable, Cased, Lowercase, Script, SoftDotted,
+        WordBreak,
+    },
 };
 
 use super::{Form, code_point_at, normalize_range};
@@ -153,20 +156,23 @@ impl LocaleCase {
         match id {
             "TR-UPPER" | "AZ-UPPER" => Some(Self::Turkic(Case::Upper)),
             "TR-LOWER" | "AZ-LOWER" => Some(Self::Turkic(Case::Lower)),
+            "TR-TITLE" | "AZ-TITLE" => Some(Self::Turkic(Case::Title)),
             "LT-UPPER" => Some(Self::Lithuanian(Case::Upper)),
             "LT-LOWER" => Some(Self::Lithuanian(Case::Lower)),
+            "LT-TITLE" => Some(Self::Lithuanian(Case::Title)),
             "EL-UPPER" => Some(Self::Greek(Case::Upper)),
             "EL-LOWER" => Some(Self::Greek(Case::Lower)),
+            "EL-TITLE" => Some(Self::Greek(Case::Title)),
             "NL-TITLE" => Some(Self::DutchTitle),
             _ => None,
         }
     }
 
-    pub(super) fn apply(self, text: &mut Vec<u16>, start: usize, mut end: usize) -> usize {
+    pub(super) fn apply(self, text: &mut Vec<u16>, start: usize, mut end: usize) -> Option<usize> {
         if matches!(self, Self::DutchTitle) {
             end = Case::Title.apply(text, start, end);
             dutch_ij(text, start, end);
-            return end;
+            return Some(end);
         }
         // The registered ICU IDs are compound transforms. Lithuanian
         // applies its tailoring to NFD, then recomposes after root casing.
@@ -180,18 +186,119 @@ impl LocaleCase {
             Self::DutchTitle => unreachable!(),
         };
         if start < end {
-            end = self.tailor(text, start, end);
+            end = if matches!(case, Case::Title) {
+                // ICU's rule matcher uses both code-unit and code-point
+                // positions when a rule pass begins inside a surrogate pair.
+                if matches!(text.get(start), Some(0xdc00..=0xdfff))
+                    && start > 0
+                    && matches!(text[start - 1], 0xd800..=0xdbff)
+                {
+                    return None;
+                }
+                self.tailor_title(text, start, end)
+            } else {
+                self.tailor(text, start, end)
+            };
         }
         if compose_before_casing && start < end {
             end = normalize_range(Form::Nfc, text, start, end);
         }
-        if start < end {
+        if start < end && !matches!(case, Case::Title) {
             end = case.apply(text, start, end);
         }
         if normalize && !compose_before_casing && start < end {
             end = normalize_range(Form::Nfc, text, start, end);
         }
-        end
+        Some(end)
+    }
+
+    fn tailor_title(self, text: &mut Vec<u16>, start: usize, end: usize) -> usize {
+        let mapper = CaseMapper::new();
+        let root = icu_locale_core::langid!("und");
+        let cased = CodePointSetData::new::<Cased>();
+        let ignorable = CodePointSetData::new::<CaseIgnorable>();
+        let lowercase = CodePointSetData::new::<Lowercase>();
+        let combining_class = CodePointMapData::<Ccc>::new();
+        let soft_dotted = CodePointSetData::new::<SoftDotted>();
+        let intervening_mark =
+            |cp| !matches!(combining_class.get32(cp), Ccc::NotReordered | Ccc::Above);
+        let is_ignorable = |cp| ignorable.contains32(cp);
+        let mut title_options = TitlecaseOptions::default();
+        title_options.leading_adjustment = Some(LeadingAdjustment::None);
+        let mut output = Vec::with_capacity(end - start);
+        let mut cursor = start;
+        let mut limit = end;
+        while cursor < end {
+            let begin = cursor;
+            let point = code_point_at(text, cursor);
+            cursor += utf16_width(point);
+            let Some(ch) = char::from_u32(point) else {
+                output.push(text[begin]);
+                continue;
+            };
+            let lower = previous_non_ignorable(&output, is_ignorable)
+                .is_some_and(|cp| cased.contains32(cp));
+            let mut buffer = [0; 4];
+            let scalar: &str = ch.encode_utf8(&mut buffer);
+            let mapped = if lower {
+                match (self, ch) {
+                    (Self::Turkic(_), 'İ') => "i".into(),
+                    (Self::Turkic(_), 'I') => "ı".into(),
+                    (Self::Lithuanian(_), 'I' | 'J') => {
+                        let mark = skip_marks(text, cursor, end, intervening_mark);
+                        if mark < end
+                            && combining_class.get32(code_point_at(text, mark)) == Ccc::Above
+                        {
+                            if ch == 'I' && cursor < mark && text[cursor] == 0x328 {
+                                cursor += 1;
+                                "i\u{328}\u{307}".into()
+                            } else if ch == 'I' {
+                                "i\u{307}".into()
+                            } else {
+                                "j\u{307}".into()
+                            }
+                        } else {
+                            mapper.lowercase_to_string(scalar, &root)
+                        }
+                    }
+                    (Self::Greek(_), 'Σ') => {
+                        let after = next_non_ignorable(text, cursor, end, is_ignorable);
+                        if after.is_some_and(|cp| cased.contains32(cp)) {
+                            "σ".into()
+                        } else {
+                            "ς".into()
+                        }
+                    }
+                    _ => mapper.lowercase_to_string(scalar, &root),
+                }
+            } else {
+                match (self, ch) {
+                    (Self::Turkic(_), 'i') => "İ".into(),
+                    (Self::Lithuanian(_), '\u{307}')
+                        if previous_non_ignorable(&output, intervening_mark)
+                            .is_some_and(|cp| soft_dotted.contains32(cp)) =>
+                    {
+                        "".into()
+                    }
+                    (Self::Greek(_), _) if lowercase.contains32(point) => mapper
+                        .titlecase_segment_with_only_case_data_to_string(
+                            scalar,
+                            &root,
+                            title_options,
+                        ),
+                    _ if lowercase.contains32(point) => mapper.uppercase_to_string(scalar, &root),
+                    _ => scalar.into(),
+                }
+            };
+            if mapped == scalar {
+                output.extend_from_slice(&text[begin..cursor.min(text.len())]);
+            } else {
+                limit = limit + mapped.encode_utf16().count() - (cursor - begin);
+                output.extend(mapped.encode_utf16());
+            }
+        }
+        text.splice(start..cursor.min(text.len()), output);
+        limit
     }
 
     fn tailor(self, text: &mut Vec<u16>, start: usize, end: usize) -> usize {

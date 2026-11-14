@@ -54,3 +54,11 @@ foreach (['nl-Title', 'NL-tiTLE;NFD'] as $id) {
         var_dump($t->transliterate($input), $t->transliterate($input, 1));
     }
 }
+
+foreach (['tr-Title', 'AZ-title', 'lt-Title', 'el-Title;NFC'] as $id) {
+    $t = clone Transliterator::create($id);
+    var_dump($t->id, $t->createInverse(), intl_get_error_code());
+    foreach (["istanbul aİ aI\u{307}", "aJ\u{301}", "aI\u{328}\u{301}", "AΣ\u{345}B", "𐐨ı"] as $input) {
+        var_dump($t->transliterate($input), $t->transliterate($input, 1));
+    }
+}

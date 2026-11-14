@@ -150,7 +150,8 @@ impl NativeTransliterator {
             .join(";")
     }
 
-    fn apply(&self, mut input: Vec<u16>, start: usize, mut end: usize) -> Result<Vec<u8>, i32> {
+    fn apply(&self, input: &[u16], start: usize, mut end: usize) -> Option<Result<Vec<u8>, i32>> {
+        let mut input = input.to_vec();
         for step in &self.steps {
             if start >= end {
                 break;
@@ -171,11 +172,11 @@ impl NativeTransliterator {
                     end = case.apply(&mut input, start, end);
                 }
                 Operation::LocaleCase(case) => {
-                    end = case.apply(&mut input, start, end);
+                    end = case.apply(&mut input, start, end)?;
                 }
             }
         }
-        utf8(&input)
+        Some(utf8(&input))
     }
 }
 
@@ -355,12 +356,16 @@ fn install_native(o: &ZObj, native: NativeTransliterator) {
 
 /// `create_transliterator` (transliterator_methods.c:30).
 fn make(vm: &mut Vm, id: &[u8], direction: i64) -> Option<Zval> {
+    make_inner(vm, id, direction, true)
+}
+
+fn make_inner(vm: &mut Vm, id: &[u8], direction: i64, allow_native: bool) -> Option<Zval> {
     let ce = vm.find_class(b"Transliterator")?;
     let o = vm.instantiate_raw(&ce);
     if direction != FORWARD && direction != REVERSE {
         return None;
     }
-    if let Some(native) = NativeTransliterator::parse(id) {
+    if allow_native && let Some(native) = NativeTransliterator::parse(id) {
         let native = if direction == REVERSE {
             let Some(inverse) = native.inverse() else {
                 report_open_error(vm, id, U_INVALID_ID);
@@ -637,22 +642,31 @@ fn transliterate(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         set_custom_msg(vm, &msg);
         return Zval::Bool(false);
     }
-    if let Some(native) = native_of(&o) {
+    let compatibility;
+    let p = if let Some(native) = native_of(&o) {
         let end = if limit == -1 {
             ustr.len()
         } else {
             limit as usize
         };
-        return match native.apply(ustr, start as usize, end) {
-            Ok(text) => Zval::Str(ZStr::new(text)),
-            Err(code) => {
-                set_obj(&o, code, None);
-                check(vm, &o, "Error converting value to UTF-8");
-                Zval::Bool(false)
-            }
+        if let Some(result) = native.apply(&ustr, start as usize, end) {
+            return match result {
+                Ok(text) => Zval::Str(ZStr::new(text)),
+                Err(code) => {
+                    set_obj(&o, code, None);
+                    check(vm, &o, "Error converting value to UTF-8");
+                    Zval::Bool(false)
+                }
+            };
+        }
+        let Some(Zval::Obj(object)) = make_inner(vm, native.id().as_bytes(), FORWARD, false) else {
+            return Zval::Bool(false);
         };
-    }
-    let p = trans_of(&o).unwrap_or(std::ptr::null_mut());
+        compatibility = object;
+        trans_of(&compatibility).unwrap_or(std::ptr::null_mut())
+    } else {
+        trans_of(&o).unwrap_or(std::ptr::null_mut())
+    };
     let mut capacity = ustr.len() + 1;
     loop {
         // ICU writes into a scratch copy; ustr stays the source for a retry
