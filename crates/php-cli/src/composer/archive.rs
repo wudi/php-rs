@@ -5,13 +5,14 @@ use std::os::unix::ffi::OsStringExt;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use tempfile::Builder;
+use tempfile::{Builder, TempDir};
 
 use super::Result;
 
 pub(super) fn serve() -> Result<()> {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
+    let mut staging = None;
     loop {
         let mut args = Vec::with_capacity(4);
         for _ in 0..4 {
@@ -21,12 +22,16 @@ pub(super) fn serve() -> Result<()> {
             }
             args.push(OsString::from_vec(field));
         }
-        output.write_all(if extract(args).is_ok() { b"1" } else { b"0" })?;
+        output.write_all(if extract(args, &mut staging).is_ok() {
+            b"1"
+        } else {
+            b"0"
+        })?;
         output.flush()?;
     }
 }
 
-fn extract(args: Vec<OsString>) -> Result<()> {
+fn extract(args: Vec<OsString>, staging: &mut Option<TempDir>) -> Result<()> {
     let [mode, destination, cache_dir, key] = args.as_slice() else {
         return Err("invalid ZIP helper arguments".into());
     };
@@ -47,7 +52,7 @@ fn extract(args: Vec<OsString>) -> Result<()> {
                 .ok_or("missing ZIP destination parent")?;
             restore(&cached, destination, parent)
         }
-        Some("store") => store(destination, &cached, &root),
+        Some("store") => store(destination, &cached, &root, staging),
         _ => Err("invalid ZIP helper mode".into()),
     }
 }
@@ -109,14 +114,32 @@ fn restore(source: &Path, destination: &Path, parent: &Path) -> Result<()> {
     Ok(())
 }
 
-fn store(tree: &Path, cached: &Path, root: &Path) -> Result<()> {
-    fs::create_dir_all(root)?;
-    let work = Builder::new().prefix("php-rs-zip-").tempdir_in(root)?;
-    let staged = work.path().join("tree");
-    clone_tree(tree, &staged)?;
-    File::open(&staged)?.set_modified(SystemTime::now())?;
-    fs::rename(staged, cached)?;
-    Ok(())
+fn store(tree: &Path, cached: &Path, root: &Path, staging: &mut Option<TempDir>) -> Result<()> {
+    if cached.is_dir() {
+        return Ok(());
+    }
+    if staging
+        .as_ref()
+        .is_none_or(|work| work.path().parent() != Some(root))
+    {
+        fs::create_dir_all(root)?;
+        *staging = Some(Builder::new().prefix("php-rs-zip-").tempdir_in(root)?);
+    }
+    let staged = staging
+        .as_ref()
+        .expect("staging directory created")
+        .path()
+        .join("tree");
+    let result = clone_tree(tree, &staged)
+        .and_then(|()| File::open(&staged))
+        .and_then(|file| file.set_modified(SystemTime::now()))
+        .and_then(|()| fs::rename(&staged, cached));
+    if result.is_err() {
+        // Recreate the staging directory on the next request. This also
+        // handles a concurrent publisher winning the rename.
+        *staging = None;
+    }
+    result.map_err(Into::into)
 }
 
 #[cfg(target_os = "macos")]
