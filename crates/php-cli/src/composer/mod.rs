@@ -36,20 +36,35 @@ pub(super) fn dispatch(mut args: impl Iterator<Item = OsString>) -> Option<ExitC
 }
 
 fn run(args: Vec<OsString>) -> Result<ExitCode> {
-    let phar = composer_phar()?;
+    let upstream = env::var_os("PHP_RS_COMPOSER_UPSTREAM").is_some();
+    let override_phar = env::var_os("PHP_RS_COMPOSER_PHAR");
+    let runtime = if upstream && override_phar.is_some() {
+        None
+    } else {
+        Some(runtime_dir()?)
+    };
+    let phar = if let Some(path) = override_phar {
+        let path = fs::canonicalize(path)?;
+        verify_phar(&path)?;
+        path
+    } else {
+        composer_phar(runtime.as_deref().expect("runtime cache is required"))?
+    };
     let mut command =
         Command::new(env::var_os("PHP_RS_COMPOSER_PHP").unwrap_or_else(|| "php".into()));
     // The Zend CLI remains the compatibility runtime for the pinned Composer.
     // Keep upstream's CLI bootstrap available for troubleshooting and parity.
-    if env::var_os("PHP_RS_COMPOSER_UPSTREAM").is_some() {
+    if upstream {
         return Err(command.arg(phar).args(args).exec().into());
     }
 
-    let dir = runtime_dir()?;
+    let dir = runtime
+        .as_deref()
+        .expect("bridge runtime cache is required");
     let hash = hex::encode(Sha256::digest(BRIDGE));
     let bridge = dir.join(format!("bridge-{hash}.php"));
     if !fs::read(&bridge).is_ok_and(|file| file == BRIDGE.as_bytes()) {
-        write_atomic(&dir, &bridge, BRIDGE.as_bytes())?;
+        write_atomic(dir, &bridge, BRIDGE.as_bytes())?;
     }
 
     Err(command
@@ -61,14 +76,7 @@ fn run(args: Vec<OsString>) -> Result<ExitCode> {
         .into())
 }
 
-fn composer_phar() -> Result<PathBuf> {
-    if let Some(path) = env::var_os("PHP_RS_COMPOSER_PHAR") {
-        let path = fs::canonicalize(path)?;
-        verify_phar(&path)?;
-        return Ok(path);
-    }
-
-    let dir = runtime_dir()?;
+fn composer_phar(dir: &Path) -> Result<PathBuf> {
     let path = dir.join(format!("composer-{VERSION}.phar"));
     let network_disabled =
         env::var_os("COMPOSER_DISABLE_NETWORK").is_some_and(|value| value != "" && value != "0");
@@ -88,7 +96,7 @@ fn composer_phar() -> Result<PathBuf> {
         return Ok(path);
     }
 
-    let mut temp = NamedTempFile::new_in(&dir)?;
+    let mut temp = NamedTempFile::new_in(dir)?;
     let digest = {
         let mut request = Easy2::new(FileDownload {
             file: temp.as_file_mut(),
