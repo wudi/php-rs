@@ -1806,20 +1806,11 @@ fn xml_encoding_declaration(text: &str, external: bool) -> Option<Option<(Option
 
 type ExplicitAttributes<'a> = HashMap<xmloxide::tree::NodeId, Vec<(&'a str, &'a str)>>;
 
-fn xml_source_lines<'a>(
-    source: &'a str,
+fn xml_nodes_without_entity_expansion(
     parsed: &Document,
-    has_entities: bool,
-    mut explicit_attributes: Option<&mut ExplicitAttributes<'a>>,
-) -> Option<Vec<(i32, u16)>> {
-    use super::{
-        XML_CDATA_SECTION_NODE, XML_COMMENT_NODE, XML_DTD_NODE, XML_ELEMENT_NODE,
-        XML_ENTITY_REF_NODE, XML_PI_NODE, XML_TEXT_NODE,
-    };
-    use xmlparser::{ElementEnd, Token, Tokenizer};
-
-    let root = parsed.root();
-    let mut nodes = std::iter::successors(parsed.first_child(root), |&id| {
+    root: xmloxide::tree::NodeId,
+) -> impl Iterator<Item = xmloxide::tree::NodeId> + '_ {
+    std::iter::successors(parsed.first_child(root), move |&id| {
         if !matches!(parsed.node(id).kind, NodeKind::EntityRef { .. })
             && let Some(child) = parsed.first_child(id)
         {
@@ -1833,7 +1824,63 @@ fn xml_source_lines<'a>(
             node = parsed.parent(node)?;
         }
         None
-    });
+    })
+}
+
+fn collect_entity_explicit_attributes<'a>(
+    parsed: &Document,
+    reference: xmloxide::tree::NodeId,
+    replacement: &'a str,
+    explicit_attributes: &mut ExplicitAttributes<'a>,
+) -> Option<()> {
+    use xmlparser::{ElementEnd, Token, Tokenizer};
+
+    let mut elements = xml_nodes_without_entity_expansion(parsed, reference)
+        .filter(|&id| matches!(parsed.node(id).kind, NodeKind::Element { .. }));
+    let mut names = Vec::new();
+    for token in Tokenizer::from_fragment(replacement, 0..replacement.len()) {
+        match token.ok()? {
+            Token::Attribute {
+                prefix,
+                local,
+                value,
+                ..
+            } => {
+                let prefix = prefix.as_str();
+                let local = local.as_str();
+                let value = value.as_str();
+                if prefix == "xml" && local == "space" && !matches!(value, "default" | "preserve")
+                    || value.contains('&') && prefix == "xml" && local == "id"
+                {
+                    return None;
+                }
+                names.push((prefix, local));
+            }
+            Token::ElementEnd {
+                end: ElementEnd::Open | ElementEnd::Empty,
+                ..
+            } => {
+                explicit_attributes.insert(elements.next()?, std::mem::take(&mut names));
+            }
+            _ => {}
+        }
+    }
+    elements.next().is_none().then_some(())
+}
+
+fn xml_source_lines<'a>(
+    source: &'a str,
+    parsed: &Document,
+    has_entities: bool,
+    mut explicit_attributes: Option<&mut ExplicitAttributes<'a>>,
+) -> Option<Vec<(i32, u16)>> {
+    use super::{
+        XML_CDATA_SECTION_NODE, XML_COMMENT_NODE, XML_DTD_NODE, XML_ELEMENT_NODE,
+        XML_ENTITY_REF_NODE, XML_PI_NODE, XML_TEXT_NODE,
+    };
+    use xmlparser::{ElementEnd, Token, Tokenizer};
+
+    let mut nodes = xml_nodes_without_entity_expansion(parsed, parsed.root());
     let mut positions = Vec::new();
     let mut lines = Vec::new();
     let mut offset = 0;
@@ -2039,6 +2086,7 @@ fn materialize(
             _ => None,
         })
         .collect();
+    let mut entity_explicit_attributes = ExplicitAttributes::new();
     let mut stack = vec![(target, parsed.children(root))];
     while let Some((parent, children)) = stack.last_mut() {
         let Some(id) = children.next() else {
@@ -2053,7 +2101,11 @@ fn materialize(
                 attributes,
             } => {
                 let explicit = match attribute_defaults {
-                    Some((names, _)) => Some(names.get(&id)?),
+                    Some((names, _)) => Some(
+                        names
+                            .get(&id)
+                            .or_else(|| entity_explicit_attributes.get(&id))?,
+                    ),
                     None => None,
                 };
                 let is_explicit = |attribute: &xmloxide::Attribute| {
@@ -2153,9 +2205,7 @@ fn materialize(
                 value: Some(value),
             } => {
                 if value.contains('<') {
-                    if attribute_defaults.is_some()
-                        || !entity_markup_has_local_namespaces(parsed, id)
-                    {
+                    if !entity_markup_has_local_namespaces(parsed, id) {
                         return None;
                     }
                     let name = cstr(name.as_bytes());
@@ -2167,6 +2217,14 @@ fn materialize(
                     // References point to the declaration, which owns the
                     // single replacement tree shared by all occurrences.
                     if super::node_children(declaration).is_null() {
+                        if attribute_defaults.is_some() {
+                            collect_entity_explicit_attributes(
+                                parsed,
+                                id,
+                                value,
+                                &mut entity_explicit_attributes,
+                            )?;
+                        }
                         stack.push((declaration, parsed.children(id)));
                     }
                 } else {
