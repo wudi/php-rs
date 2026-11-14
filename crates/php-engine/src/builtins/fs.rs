@@ -1143,7 +1143,7 @@ pub(crate) fn fpassthru(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     };
     let mut total = 0i64;
-    loop {
+    while !crate::mem::overflow_pending() && vm.exception.is_none() {
         match s.read_exact_up_to(8192, vm) {
             Some(b) if b.is_empty() => break,
             Some(b) => {

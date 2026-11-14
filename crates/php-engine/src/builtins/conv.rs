@@ -841,21 +841,28 @@ impl Conv {
         } else {
             zlib_sys::Z_NO_FLUSH
         };
-        z.finished = mode != zlib_sys::Z_NO_FLUSH;
         for chunk in input.chunks(0x8000) {
-            z.st.z.next_in = chunk.as_ptr() as *mut u8;
-            z.st.z.avail_in = chunk.len() as u32;
-            let mut buf = vec![0u8; 0x8000];
-            z.st.z.next_out = buf.as_mut_ptr();
-            z.st.z.avail_out = buf.len() as u32;
-            let st = unsafe { zlib_sys::deflate(&mut z.st.z, mode) };
-            if st != zlib_sys::Z_OK {
-                return false;
+            let mut remaining = chunk;
+            while !remaining.is_empty() {
+                z.st.z.next_in = remaining.as_ptr() as *mut u8;
+                z.st.z.avail_in = remaining.len() as u32;
+                let mut buf = vec![0u8; 0x8000];
+                z.st.z.next_out = buf.as_mut_ptr();
+                z.st.z.avail_out = buf.len() as u32;
+                z.finished = mode != zlib_sys::Z_NO_FLUSH;
+                let st = unsafe { zlib_sys::deflate(&mut z.st.z, mode) };
+                let consumed = remaining.len() - z.st.z.avail_in as usize;
+                z.st.z.next_in = std::ptr::null_mut();
+                z.st.z.avail_in = 0;
+                if st != zlib_sys::Z_OK {
+                    return false;
+                }
+                let n = buf.len() - z.st.z.avail_out as usize;
+                out.extend_from_slice(&buf[..n]);
+                remaining = &remaining[consumed..];
             }
-            let n = buf.len() - z.st.z.avail_out as usize;
-            out.extend_from_slice(&buf[..n]);
         }
-        if closing || (flushing && !z.finished) || flushing {
+        if closing || (flushing && !z.finished) {
             // "Spit it out!": drain until deflate stops producing
             let mut st = zlib_sys::Z_OK;
             while st == zlib_sys::Z_OK {
@@ -895,6 +902,9 @@ impl Conv {
         for chunk in input.chunks(0x8000) {
             let mut bin = 0usize;
             while bin < chunk.len() && !z.finished {
+                if crate::mem::overflow_pending() {
+                    return false;
+                }
                 z.st.z.next_in = unsafe { chunk.as_ptr().add(bin) as *mut u8 };
                 z.st.z.avail_in = (chunk.len() - bin) as u32;
                 let mut buf = vec![0u8; 0x8000];
@@ -906,6 +916,8 @@ impl Conv {
                     out.extend_from_slice(&buf[..n]);
                 }
                 let used = (chunk.len() - bin) - z.st.z.avail_in as usize;
+                z.st.z.next_in = std::ptr::null_mut();
+                z.st.z.avail_in = 0;
                 bin += used;
                 if st == zlib_sys::Z_STREAM_END {
                     z.finished = true;
@@ -923,7 +935,7 @@ impl Conv {
         }
         if !z.finished && closing {
             let mut st = zlib_sys::Z_OK;
-            while st == zlib_sys::Z_OK {
+            while st == zlib_sys::Z_OK && !crate::mem::overflow_pending() {
                 let mut buf = vec![0u8; 0x8000];
                 z.st.z.next_out = buf.as_mut_ptr();
                 z.st.z.avail_out = buf.len() as u32;

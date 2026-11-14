@@ -960,49 +960,39 @@ fn gzopen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-/// The read half of `readgzfile`/`gzfile`: open and drain the stream.
-fn gz_read_all(vm: &mut Vm, path: &[u8], use_include_path: bool, fname: &str) -> Option<Vec<u8>> {
-    let mut s = gz_open(vm, path, b"rb", use_include_path, fname)?;
-    let mut out = Vec::new();
-    loop {
-        match s.read_some(8192, vm) {
-            Some(b) if b.is_empty() => break,
-            Some(b) => out.extend_from_slice(&b),
-            None => return None,
-        }
-    }
-    Some(out)
-}
-
 fn readgzfile(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = vm.zval_to_bytes_silent(&arg(args, 0));
     let use_include_path = has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1));
-    match gz_read_all(vm, &path, use_include_path, "readgzfile") {
-        Some(b) => {
-            let n = b.len() as i64;
-            vm.output_write(&b);
-            Zval::Long(n)
+    let Some(mut stream) = gz_open(vm, &path, b"rb", use_include_path, "readgzfile") else {
+        return Zval::Bool(false);
+    };
+    let mut total = 0i64;
+    while let Some(chunk) = stream.read_some(8192, vm) {
+        if chunk.is_empty() || crate::mem::overflow_pending() || vm.exception.is_some() {
+            break;
         }
-        None => Zval::Bool(false),
+        total += chunk.len() as i64;
+        vm.output_write(&chunk);
     }
+    Zval::Long(total)
 }
 
 fn gzfile(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = vm.zval_to_bytes_silent(&arg(args, 0));
     let use_include_path = has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1));
-    let Some(data) = gz_read_all(vm, &path, use_include_path, "gzfile") else {
+    let Some(mut stream) = gz_open(vm, &path, b"rb", use_include_path, "gzfile") else {
         return Zval::Bool(false);
     };
     let mut a = crate::array::ZArray::new();
-    let mut start = 0usize;
-    for i in 0..data.len() {
-        if data[i] == b'\n' {
-            a.push(zs(data[start..=i].to_vec()));
-            start = i + 1;
+    // PHP passes sizeof(buf) - 1 to php_stream_gets and then stores a C string.
+    while let Some(mut line) = stream.read_line(8191, vm) {
+        if crate::mem::overflow_pending() {
+            return Zval::Null;
         }
-    }
-    if start < data.len() {
-        a.push(zs(data[start..].to_vec()));
+        if let Some(nul) = line.iter().position(|&byte| byte == 0) {
+            line.truncate(nul);
+        }
+        a.push(zs(line));
     }
     Zval::arr(a)
 }

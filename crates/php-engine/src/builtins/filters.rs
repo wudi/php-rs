@@ -454,7 +454,8 @@ fn run_one(
     }
     // filters.c:1352's warning names the filter
     let filter_name = f.borrow().name.clone();
-    match &mut f.borrow_mut().kind {
+    let mut filter = f.borrow_mut();
+    match &mut filter.kind {
         Kind::Str(s) => {
             let mut out = Brigade::default();
             for b in input.buckets {
@@ -484,6 +485,7 @@ fn run_one(
                 // zlib_filter.c:86 logs "zlib: %s" as a notice, then the
                 // stream read fails
                 if let Some(msg) = c.error.take() {
+                    drop(filter);
                     // php_error_docref names the running user function (fread)
                     let fname = vm.current_function_name();
                     vm.notice(format!("{fname}(): zlib: {msg}"));
@@ -493,6 +495,7 @@ fn run_one(
                     // filters.c:1352: the warning names the filter, then the
                     // round fails (strfilter_convert_filter returns FATAL)
                     c.invalid_seq = false;
+                    drop(filter);
                     let fname = vm.current_function_name();
                     vm.warn(format!(
                         "{fname}(): Stream filter ({filter_name}): invalid byte sequence"

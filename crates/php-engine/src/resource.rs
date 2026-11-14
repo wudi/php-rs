@@ -831,6 +831,9 @@ impl Stream {
             });
         let mut out = Vec::new();
         loop {
+            if crate::mem::overflow_pending() {
+                return None;
+            }
             let avail = self.writepos - self.readpos;
             if avail > 0 {
                 let hay = &self.rbuf[self.readpos..self.writepos];
