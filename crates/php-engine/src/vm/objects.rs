@@ -2600,14 +2600,22 @@ impl Vm {
         scope: Option<&Rc<ClassEntry>>,
         late_static: bool,
     ) -> MethodLookup {
-        let lc = name.to_ascii_lowercase();
-        let Some(f) = obj_ce.methods.get(lc.as_slice()).cloned() else {
+        let mut inline = [0; 64];
+        let long_name;
+        let lc = if let Some(buffer) = inline.get_mut(..name.len()) {
+            buffer.copy_from_slice(name);
+            buffer.make_ascii_lowercase();
+            &*buffer
+        } else {
+            long_name = name.to_ascii_lowercase();
+            long_name.as_slice()
+        };
+        let Some(f) = obj_ce.methods.get(lc).cloned() else {
             if let Some(c) = obj_ce.magic.call.clone() {
                 return MethodLookup::Magic(c);
             }
             return MethodLookup::NotFound;
         };
-        let f = f;
         if f.flags & (acc::PRIVATE | acc::PROTECTED | acc::CHANGED) != 0 {
             if f.scope != scope.map(|s| s.id) {
                 if f.flags & acc::CHANGED != 0 && !late_static {
@@ -2615,7 +2623,7 @@ impl Vm {
                     // inherited prototype (`zend_get_parent_private_method`)
                     if let Some(s) = scope {
                         if obj_ce.instance_of(s) {
-                            if let Some(pf) = s.methods.get(lc.as_slice()) {
+                            if let Some(pf) = s.methods.get(lc) {
                                 if pf.flags & acc::PRIVATE != 0 && pf.scope == Some(s.id) {
                                     return self.check_abstract(pf.clone());
                                 }
@@ -2635,7 +2643,7 @@ impl Vm {
                 if f.flags & acc::PROTECTED != 0 {
                     let root = root_class(&f);
                     let ok = match &root {
-                        Some(r) => check_protected(&self.method_prototype_class(r, &lc), scope),
+                        Some(r) => check_protected(&self.method_prototype_class(r, lc), scope),
                         None => true,
                     };
                     if !ok {
