@@ -4873,21 +4873,62 @@ fn handle_swf(bytes: &[u8]) -> Option<GfxInfo> {
 
 /// `php_handle_swc`: the body after the 8-byte header is zlib-compressed.
 fn handle_swc(bytes: &[u8]) -> Option<GfxInfo> {
-    use std::io::Read;
-    // the C version tries the next 64 bytes first (they are not a valid
-    // zlib stream here), then the rest of the file from offset 8
-    let decode = |src: &[u8]| -> Option<Vec<u8>> {
-        let mut buf = Vec::new();
-        let mut d = flate2::read::ZlibDecoder::new(src);
-        d.read_to_end(&mut buf).ok()?;
-        Some(buf)
-    };
-    let decoded = decode(bytes.get(8..72).unwrap_or(&[])).or_else(|| decode(bytes.get(8..)?));
-    let buf = decoded?;
-    let a = buf.get(..32)?;
+    use flate2::{Decompress, FlushDecompress, Status};
+
+    let compressed = bytes.get(8..)?;
+    let mut decoder = Decompress::new(true);
+    let mut rect = [0; 64];
+    let first = decoder.decompress(compressed.get(..64)?, &mut rect, FlushDecompress::Finish);
+    if !matches!(first, Ok(Status::StreamEnd)) {
+        // PHP retries with output buffers from 2 to 2^15 times the input
+        // length. Check the same allocation requests while inflating once
+        // into a reusable scratch buffer. Only the RECT prefix is retained.
+        rect.fill(0);
+        decoder.reset(true);
+        let mut factor = 2usize;
+        let mut capacity = compressed.len().checked_mul(factor)?;
+        if crate::mem::demand_raw(capacity) {
+            return None;
+        }
+        let mut scratch = [0; 8192];
+        loop {
+            let consumed = decoder.total_in() as usize;
+            let produced = decoder.total_out() as usize;
+            let available = scratch.len().min(capacity - produced);
+            let status = decoder
+                .decompress(
+                    &compressed[consumed..],
+                    &mut scratch[..available],
+                    FlushDecompress::None,
+                )
+                .ok()?;
+            let written = decoder.total_out() as usize - produced;
+            if produced < rect.len() {
+                let copied = written.min(rect.len() - produced);
+                rect[produced..produced + copied].copy_from_slice(&scratch[..copied]);
+            }
+            if status == Status::StreamEnd {
+                break;
+            }
+            if decoder.total_out() as usize == capacity {
+                if factor == 1 << 15 {
+                    return None;
+                }
+                factor *= 2;
+                capacity = compressed.len().checked_mul(factor)?;
+                if crate::mem::demand_raw(capacity) {
+                    return None;
+                }
+            } else if written == 0 && decoder.total_in() as usize == consumed {
+                return None;
+            }
+        }
+    }
+    let a = &rect;
     let bits = swf_get_bits(a, 0, 5) as usize;
-    let width = (swf_get_bits(a, 5 + bits, bits) - swf_get_bits(a, 5, bits)) / 20;
-    let height = (swf_get_bits(a, 5 + 3 * bits, bits) - swf_get_bits(a, 5 + 2 * bits, bits)) / 20;
+    let coordinate = |index| i64::from(swf_get_bits(a, 5 + index * bits, bits));
+    let width = ((coordinate(1) - coordinate(0)) / 20) as u32;
+    let height = ((coordinate(3) - coordinate(2)) / 20) as u32;
     Some(GfxInfo {
         width,
         height,
