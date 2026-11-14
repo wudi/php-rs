@@ -1,7 +1,7 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, BufRead, Write};
-use std::os::unix::ffi::OsStringExt;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
@@ -13,15 +13,15 @@ use super::Result;
 pub(super) fn serve() -> Result<()> {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
+    let mut fields: [Vec<u8>; 4] = Default::default();
     loop {
-        let mut args = Vec::with_capacity(4);
-        for _ in 0..4 {
-            let mut field = Vec::new();
-            if input.read_until(0, &mut field)? == 0 || field.pop() != Some(0) {
+        for field in &mut fields {
+            field.clear();
+            if input.read_until(0, field)? == 0 || field.pop() != Some(0) {
                 return Ok(());
             }
-            args.push(OsString::from_vec(field));
         }
+        let args = fields.each_ref().map(|field| OsStr::from_bytes(field));
         let reply = args[0] != "prune-async";
         let result = extract(args);
         if !reply {
@@ -32,10 +32,7 @@ pub(super) fn serve() -> Result<()> {
     }
 }
 
-fn extract(args: Vec<OsString>) -> Result<()> {
-    let [mode, destination, cache_dir, key] = args.as_slice() else {
-        return Err("invalid ZIP helper arguments".into());
-    };
+fn extract([mode, destination, cache_dir, key]: [&OsStr; 4]) -> Result<()> {
     let destination = Path::new(destination);
     let root = Path::new(cache_dir).join(".php-rs-extracted-v2");
     let key = key.to_str().ok_or("invalid ZIP cache key")?;
