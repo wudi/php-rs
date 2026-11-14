@@ -70,6 +70,7 @@ pub struct DateFmtData {
     pub time_type: i64,
     pub calendar: i64,
     pub requested_locale: String,
+    weekend: super::calendar::Weekend,
 }
 
 impl Drop for DateFmtData {
@@ -89,6 +90,7 @@ fn create(_vm: &mut Vm, _ce: &std::rc::Rc<crate::class::ClassEntry>) -> Extra {
         time_type: UDAT_FULL,
         calendar: UCAL_GREGORIAN,
         requested_locale: String::new(),
+        weekend: Default::default(),
     }))
 }
 
@@ -455,6 +457,10 @@ fn ctor(vm: &mut Vm, o: &ZObj, a: &[Zval]) -> bool {
         d.time_type = time_type;
         d.calendar = cal_int;
         d.requested_locale = final_locale.clone();
+        d.weekend = cal_obj.as_ref().map_or_else(
+            || super::calendar::Weekend::for_locale(final_locale.as_bytes()),
+            super::calendar::Weekend::of,
+        );
     });
     true
 }
@@ -1087,7 +1093,13 @@ fn set_calendar(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
     unsafe { icu::udat_setCalendar(p, newcal) };
     unsafe { icu::ucal_close(newcal) };
-    o.native(|d: &mut DateFmtData| d.calendar = cal_type);
+    o.native(|d: &mut DateFmtData| {
+        d.calendar = cal_type;
+        d.weekend = cal_obj.as_ref().map_or_else(
+            || super::calendar::Weekend::for_locale(loc.as_bytes()),
+            super::calendar::Weekend::of,
+        );
+    });
     Zval::Bool(true)
 }
 
@@ -1102,7 +1114,10 @@ fn get_calendar_object(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if cal.is_null() {
         return Zval::Null;
     }
-    match super::calendar::from_cal(vm, cal) {
+    let weekend = o
+        .native(|d: &mut DateFmtData| d.weekend)
+        .unwrap_or_default();
+    match super::calendar::from_cal(vm, cal, weekend) {
         Some(v) => v,
         None => Zval::Bool(false),
     }
@@ -1636,16 +1651,23 @@ pub fn clone_data(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
         ));
         return Some(Extra::None);
     }
-    let (date_type, time_type, calendar, requested_locale) = o
+    let (date_type, time_type, calendar, requested_locale, weekend) = o
         .native(|d: &mut DateFmtData| {
             (
                 d.date_type,
                 d.time_type,
                 d.calendar,
                 d.requested_locale.clone(),
+                d.weekend,
             )
         })
-        .unwrap_or((UDAT_FULL, UDAT_FULL, UCAL_GREGORIAN, String::new()));
+        .unwrap_or((
+            UDAT_FULL,
+            UDAT_FULL,
+            UCAL_GREGORIAN,
+            String::new(),
+            Default::default(),
+        ));
     Some(Extra::Native(Box::new(DateFmtData {
         udat: n,
         error: Default::default(),
@@ -1653,6 +1675,7 @@ pub fn clone_data(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
         time_type,
         calendar,
         requested_locale,
+        weekend,
     })))
 }
 
@@ -1722,6 +1745,7 @@ crate::native_leaf!(
         date_type: _,
         time_type: _,
         calendar: _,
-        requested_locale: _
+        requested_locale: _,
+        weekend: _
     }
 );

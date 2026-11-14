@@ -279,15 +279,12 @@ unsafe extern "C" {
     icu_v!(ucal_add(cal: *mut UCalendar, field: i32, amount: i32, status: *mut UErrorCode));
     icu_v!(ucal_roll(cal: *mut UCalendar, field: i32, amount: i32, status: *mut UErrorCode));
     icu_v!(ucal_clear(cal: *mut UCalendar));
-    icu!(ucal_getDayOfWeekType(cal: *const UCalendar, dayOfWeek: i32, status: *mut UErrorCode) -> i32);
-    icu!(ucal_getWeekendTransition(cal: *const UCalendar, dayOfWeek: i32, status: *mut UErrorCode) -> i32);
     icu_v!(ucal_setMillis(cal: *mut UCalendar, dateTime: f64, status: *mut UErrorCode));
     icu!(ucal_getTimeZoneDisplayName(cal: *const UCalendar, type_: i32, locale: *const c_char, result: *mut UChar, resultLength: i32, status: *mut UErrorCode) -> i32);
     icu!(ucal_getTimeZoneTransitionDate(cal: *const UCalendar, type_: i32, transition: *mut f64, status: *mut UErrorCode) -> UBool);
     icu_v!(ucal_clearField(cal: *mut UCalendar, field: i32));
     icu!(ucal_getFieldDifference(cal: *mut UCalendar, target: f64, field: i32, status: *mut UErrorCode) -> i32);
     icu!(ucal_equivalentTo(cal1: *const UCalendar, cal2: *const UCalendar) -> UBool);
-    icu!(ucal_isWeekend(cal: *const UCalendar, date: f64, status: *mut UErrorCode) -> UBool);
     icu!(ucal_getGregorianChange(cal: *const UCalendar, status: *mut UErrorCode) -> f64);
     icu_v!(ucal_setGregorianChange(cal: *mut UCalendar, date: f64, status: *mut UErrorCode));
 

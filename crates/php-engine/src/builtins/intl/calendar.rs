@@ -26,6 +26,7 @@ const FIELD_COUNT: i64 = 24;
 const FIELD_YEAR: i32 = 1;
 const FIELD_MONTH: i32 = 2;
 const FIELD_DATE: i32 = 5;
+const FIELD_DAY_OF_WEEK: i32 = 7;
 const FIELD_HOUR_OF_DAY: i32 = 11;
 const FIELD_MINUTE: i32 = 12;
 const FIELD_SECOND: i32 = 13;
@@ -61,6 +62,7 @@ const UCAL_GREGORIAN: i32 = 1;
 pub struct CalData {
     pub cal: *mut icu::UCalendar,
     pub error: super::IntlError,
+    weekend: Weekend,
 }
 
 impl Drop for CalData {
@@ -75,6 +77,7 @@ impl Drop for CalData {
 fn create(_vm: &mut Vm, _ce: &std::rc::Rc<crate::class::ClassEntry>) -> Extra {
     Extra::Native(Box::new(CalData {
         cal: std::ptr::null_mut(),
+        weekend: Weekend::default(),
         error: Default::default(),
     }))
 }
@@ -174,7 +177,7 @@ fn dow_ok(vm: &mut Vm, v: i64, argno: usize) -> Option<i32> {
 
 /// `calendar_object_create`: an ICU calendar's C++ class picks the PHP class
 /// (`GregorianCalendar` unless the locale's default calendar differs).
-pub(crate) fn from_cal(vm: &mut Vm, cal: *mut icu::UCalendar) -> Option<Zval> {
+pub(super) fn from_cal(vm: &mut Vm, cal: *mut icu::UCalendar, weekend: Weekend) -> Option<Zval> {
     let mut status: i32 = U_ZERO_ERROR;
     let mut ty = Vec::new();
     if !cal.is_null() {
@@ -190,7 +193,10 @@ pub(crate) fn from_cal(vm: &mut Vm, cal: *mut icu::UCalendar) -> Option<Zval> {
     };
     let ce = vm.find_class(name)?;
     let o = vm.instantiate_raw(&ce);
-    o.native(|d: &mut CalData| d.cal = cal);
+    o.native(|d: &mut CalData| {
+        d.cal = cal;
+        d.weekend = weekend;
+    });
     Some(Zval::Obj(o))
 }
 
@@ -414,7 +420,7 @@ fn open_cal(vm: &mut Vm, id: &[u8], locale: &[u8], kind: i32, msg: &str) -> Zval
         );
         return Zval::Null;
     }
-    match from_cal(vm, cal) {
+    match from_cal(vm, cal, Weekend::for_locale(locale)) {
         Some(v) => v,
         None => {
             unsafe { icu::ucal_close(cal) };
@@ -885,6 +891,73 @@ fn field_difference(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(r as i64)
 }
 
+/// ICU 79.1 supplemental weekend data. Each region uses whole days, and
+/// each schedule spans at most two consecutive days.
+#[derive(Clone, Copy)]
+pub(super) struct Weekend {
+    start: i32,
+    end: i32,
+}
+
+impl Default for Weekend {
+    fn default() -> Self {
+        Self { start: 7, end: 1 }
+    }
+}
+
+impl Weekend {
+    pub(super) fn for_locale(locale: &[u8]) -> Self {
+        let locale = icu::cstr_bytes(locale);
+        let locale = if locale.is_empty() {
+            super::process_default_locale().as_bytes()
+        } else {
+            locale
+        };
+        let region = weekend_region(locale);
+        let (start, end) = match region.as_deref() {
+            Some(b"und_AF") => (5, 6),
+            Some(
+                b"und_BH" | b"und_DZ" | b"und_EG" | b"und_IL" | b"und_IQ" | b"und_JO" | b"und_KW"
+                | b"und_LY" | b"und_OM" | b"und_QA" | b"und_SA" | b"und_SD" | b"und_SY" | b"und_YE",
+            ) => (6, 7),
+            Some(b"und_IN" | b"und_UG") => (1, 1),
+            Some(b"und_IR") => (6, 6),
+            _ => return Self::default(),
+        };
+        Self { start, end }
+    }
+
+    pub(super) fn of(object: &ZObj) -> Self {
+        object
+            .native(|data: &mut CalData| data.weekend)
+            .unwrap_or_default()
+    }
+
+    fn contains(self, day: i32) -> bool {
+        day == self.start || day == self.end
+    }
+}
+
+fn weekend_region(locale: &[u8]) -> Option<Vec<u8>> {
+    // Supplemental week data looks up explicit regions before applying
+    // territory aliases. These deprecated IDs would otherwise acquire a
+    // different weekend through normalization.
+    let base = locale.split(|&b| matches!(b, b'@' | b'.')).next()?;
+    let mut subtags = base.split(|&b| matches!(b, b'_' | b'-')).skip(1);
+    let mut region = subtags.next().unwrap_or_default();
+    if region.len() == 4 && region.iter().all(u8::is_ascii_alphabetic) {
+        region = subtags.next().unwrap_or_default();
+    }
+    if matches!(
+        region.to_ascii_uppercase().as_slice(),
+        b"NT" | b"YD" | b"736" | b"886"
+    ) {
+        let normalized = super::locale::normalize_locale_id(locale, false)?;
+        return calendar_region_keyword(&normalized, b"rg").ok().flatten();
+    }
+    calendar_preference_region(locale).ok().flatten()
+}
+
 fn get_day_of_week_type(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let base = super::common_base(vm);
     let dow = to_long(&arg(a, base));
@@ -894,14 +967,7 @@ fn get_day_of_week_type(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
-    let cal = cal_of(&o).unwrap_or(std::ptr::null_mut());
-    let mut status: i32 = U_ZERO_ERROR;
-    let r = unsafe { icu::ucal_getDayOfWeekType(cal, dow, &mut status) };
-    set_obj(&o, status, None);
-    if !check(vm, &o, "Call to ICU method has failed") {
-        return Zval::Bool(false);
-    }
-    Zval::Long(r as i64)
+    Zval::Long(i64::from(Weekend::of(&o).contains(dow)))
 }
 
 fn get_weekend_transition(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -913,14 +979,20 @@ fn get_weekend_transition(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
-    let cal = cal_of(&o).unwrap_or(std::ptr::null_mut());
-    let mut status: i32 = U_ZERO_ERROR;
-    let r = unsafe { icu::ucal_getWeekendTransition(cal, dow, &mut status) };
-    set_obj(&o, status, None);
-    if !check(vm, &o, "Error calling ICU method") {
-        return Zval::Bool(false);
+    let weekend = Weekend::of(&o);
+    if dow == weekend.start {
+        Zval::Long(0)
+    } else if dow == weekend.end {
+        Zval::Long(86_400_000)
+    } else {
+        errors_set(
+            vm,
+            Some(&o),
+            U_ILLEGAL_ARGUMENT_ERROR,
+            "Error calling ICU method",
+        );
+        Zval::Bool(false)
     }
-    Zval::Long(r as i64)
 }
 
 fn get_first_day_of_week(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -1091,19 +1163,31 @@ fn is_weekend(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let cal = cal_of(&o).unwrap_or(std::ptr::null_mut());
-    if !has_date {
-        // `Calendar::isWeekend()`: the calendar's own time, no error path
-        let mut status: i32 = U_ZERO_ERROR;
-        let now = unsafe { icu::ucal_getMillis(cal, &mut status) };
-        return Zval::Bool(unsafe { icu::ucal_isWeekend(cal, now, &mut status) } != 0);
+    let mut status = U_ZERO_ERROR;
+    let dow = if has_date {
+        // Setting a date on a clone preserves pending fields on the caller.
+        let work = unsafe { icu::ucal_clone(cal, &mut status) };
+        if work.is_null() {
+            if !icu::u_failure(status) {
+                status = 7; // U_MEMORY_ALLOCATION_ERROR
+            }
+            0
+        } else {
+            unsafe { icu::ucal_setMillis(work, date, &mut status) };
+            let dow = unsafe { icu::ucal_get(work, FIELD_DAY_OF_WEEK, &mut status) };
+            unsafe { icu::ucal_close(work) };
+            dow
+        }
+    } else {
+        unsafe { icu::ucal_get(cal, FIELD_DAY_OF_WEEK, &mut status) }
+    };
+    if has_date {
+        set_obj(&o, status, None);
+        if !check(vm, &o, "Error calling ICU method") {
+            return Zval::Bool(false);
+        }
     }
-    let mut status: i32 = U_ZERO_ERROR;
-    let r = unsafe { icu::ucal_isWeekend(cal, date, &mut status) };
-    set_obj(&o, status, None);
-    if !check(vm, &o, "Error calling ICU method") {
-        return Zval::Bool(false);
-    }
-    Zval::Bool(r != 0)
+    Zval::Bool(!icu::u_failure(status) && Weekend::of(&o).contains(dow))
 }
 
 fn other_cal(vm: &mut Vm, a: &[Zval], base: usize) -> Option<ZObj> {
@@ -1592,7 +1676,10 @@ fn greg_body(vm: &mut Vm, a: &mut [Zval], o: &ZObj) -> bool {
             );
             return false;
         }
-        o.native(|d: &mut CalData| d.cal = cal);
+        o.native(|d: &mut CalData| {
+            d.cal = cal;
+            d.weekend = Weekend::for_locale(&locale);
+        });
         return true;
     }
     // from date/time: 3, 5 or 6 arguments, all ints
@@ -1635,7 +1722,10 @@ fn greg_body(vm: &mut Vm, a: &mut [Zval], o: &ZObj) -> bool {
         unsafe { icu::ucal_close(cal) };
         return false;
     }
-    o.native(|d: &mut CalData| d.cal = cal);
+    o.native(|d: &mut CalData| {
+        d.cal = cal;
+        d.weekend = Weekend::for_locale(b"");
+    });
     true
 }
 
@@ -1727,7 +1817,7 @@ fn greg_from(vm: &mut Vm, a: &mut [Zval], nvals: usize, second: bool) -> Zval {
         unsafe { icu::ucal_close(cal) };
         return Zval::Null;
     }
-    match from_cal(vm, cal) {
+    match from_cal(vm, cal, Weekend::for_locale(b"")) {
         Some(v) => v,
         None => {
             unsafe { icu::ucal_close(cal) };
@@ -1805,6 +1895,7 @@ pub fn clone_data(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
     }
     Some(Extra::Native(Box::new(CalData {
         cal: n,
+        weekend: Weekend::of(o),
         error: Default::default(),
     })))
 }
@@ -2031,4 +2122,11 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
 ];
 
 // Owns native handles/scalars only; no collectable PHP references.
-crate::native_leaf!(CalData, CalData { cal: _, error: _ });
+crate::native_leaf!(
+    CalData,
+    CalData {
+        cal: _,
+        error: _,
+        weekend: _
+    }
+);
