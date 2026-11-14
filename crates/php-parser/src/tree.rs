@@ -9,6 +9,7 @@ use std::borrow::Cow;
 
 use lrlex::DefaultLexeme;
 use lrpar::parser::_deprecated_moved_::Node;
+use smallvec::SmallVec;
 
 use php_ast::*;
 
@@ -62,9 +63,10 @@ fn stmt(kind: StmtKind, line: u32, span: Span) -> Stmt {
 // node inspection helpers
 // ---------------------------------------------------------------------------
 
-/// Terminal text of the first token in the subtree.
+/// Last terminal in the subtree.
 pub(crate) fn last_tok(n: &PNode) -> Option<&DefaultLexeme<u32>> {
-    let mut stack = vec![n];
+    let mut stack = SmallVec::<[&PNode; 16]>::new();
+    stack.push(n);
     while let Some(x) = stack.pop() {
         match x {
             Node::Term { lexeme } => return Some(lexeme),
@@ -75,7 +77,8 @@ pub(crate) fn last_tok(n: &PNode) -> Option<&DefaultLexeme<u32>> {
 }
 
 pub(crate) fn first_tok(n: &PNode) -> Option<&DefaultLexeme<u32>> {
-    let mut stack = vec![n];
+    let mut stack = SmallVec::<[&PNode; 16]>::new();
+    stack.push(n);
     while let Some(x) = stack.pop() {
         match x {
             Node::Term { lexeme } => return Some(lexeme),
@@ -290,7 +293,7 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// Terminal text of the first token in the subtree.
+    /// Last terminal in the subtree.
     fn text(&self, n: &PNode) -> &[u8] {
         first_tok(n).map_or(&[], |l| {
             &self.src[crate::lexeme_span(l).start()..crate::lexeme_span(l).end()]
