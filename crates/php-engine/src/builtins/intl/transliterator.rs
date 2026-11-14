@@ -8,6 +8,7 @@ use self::{
     hex::Hex,
     kana::Kana,
     keyboard::Keyboard,
+    latin_ascii::LatinAscii,
     width::Width,
 };
 use super::icu::{self, U_ZERO_ERROR};
@@ -28,6 +29,8 @@ mod case;
 mod hex;
 mod kana;
 mod keyboard;
+mod latin_ascii;
+mod latin_ascii_tables;
 mod name;
 mod width;
 mod width_tables;
@@ -67,6 +70,7 @@ enum Operation {
     Name { encode: bool },
     Width(Width),
     Kana(Kana),
+    LatinAscii(LatinAscii),
     Keyboard(Keyboard),
     Case(Case),
     LocaleCase(LocaleCase),
@@ -78,6 +82,14 @@ impl NativeTransliterator {
         let id = id.strip_suffix(';').unwrap_or(id);
         let mut steps = Vec::new();
         for step in id.split(';').map(str::trim_ascii) {
+            if let Some((id, ascii)) = LatinAscii::parse(step) {
+                steps.push(Step {
+                    id,
+                    explicit_any: false,
+                    operation: Operation::LatinAscii(ascii),
+                });
+                continue;
+            }
             if let Some((id, kana)) = Kana::parse(step) {
                 steps.push(Step {
                     id,
@@ -161,6 +173,7 @@ impl NativeTransliterator {
                     Operation::Name { encode } => Some(Operation::Name { encode: !encode }),
                     Operation::Width(width) => Some(Operation::Width(width.inverse())),
                     Operation::Kana(kana) => Some(Operation::Kana(kana.inverse())),
+                    Operation::LatinAscii(ascii) => Some(Operation::LatinAscii(ascii.inverse())),
                     Operation::Keyboard(keyboard) => Some(Operation::Keyboard(keyboard.inverse())),
                     _ => None,
                 };
@@ -189,6 +202,7 @@ impl NativeTransliterator {
                     | Operation::Name { .. }
                     | Operation::Width(_)
                     | Operation::Kana(_)
+                    | Operation::LatinAscii(_)
                     | Operation::Keyboard(_) => {
                         unreachable!()
                     }
@@ -249,6 +263,9 @@ impl NativeTransliterator {
                 }
                 Operation::Keyboard(keyboard) => {
                     end = keyboard.apply(&mut input, start, end);
+                }
+                Operation::LatinAscii(ascii) => {
+                    end = ascii.apply(&mut input, start, end);
                 }
                 Operation::Kana(kana) => {
                     end = kana.apply(&mut input, start, end);
