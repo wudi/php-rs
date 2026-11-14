@@ -18,13 +18,18 @@ def snapshot(root):
     entries = {}
     for path in root.rglob("*"):
         name = str(path.relative_to(root))
-        if path.is_symlink():
+        mode = path.lstat().st_mode
+        if stat.S_ISLNK(mode):
             entries[name] = ("link", os.readlink(path))
-        elif path.is_file():
+        elif stat.S_ISDIR(mode):
+            entries[name] = ("directory", stat.S_IMODE(mode))
+        elif stat.S_ISREG(mode):
             entries[name] = (
                 hashlib.sha256(path.read_bytes()).hexdigest(),
-                stat.S_IMODE(path.stat().st_mode),
+                stat.S_IMODE(mode),
             )
+        else:
+            raise ValueError(f"Unexpected vendor entry type: {path}")
     return entries
 
 
@@ -134,7 +139,7 @@ def main():
                     diff = sorted(key for key in baseline.keys() | actual.keys()
                                   if baseline.get(key) != actual.get(key))
                     raise SystemExit(f"{case}: {len(diff)} vendor differences: {diff[:20]}")
-            print(f"Vendor parity verified for {len(expected)} files and symlinks", flush=True)
+            print(f"Vendor parity verified for {len(expected)} files, directories, and symlinks", flush=True)
 
     for mode in modes:
         baseline = statistics.median(results["official"][mode])
