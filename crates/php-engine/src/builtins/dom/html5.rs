@@ -353,6 +353,7 @@ pub(super) fn parse_xml_document(
         }
     }
     let mut external_text;
+    let mut external_reads = 0;
     let mut external_declarations = Vec::new();
     if let Some((id, offset, empty_subset)) = external {
         use xmlparser::ExternalId;
@@ -363,14 +364,21 @@ pub(super) fn parse_xml_document(
             XmlDocumentKind::File { url, .. } => Some(url),
             _ => None,
         };
-        let bytes = super::document::read_local_external_dtd(vm, system_id.as_str(), base)?;
-        let decoded = decode_xml_source(&bytes, None, true)?;
-        let declaration = xml_encoding_declaration(&decoded, true)?;
-        let subset = &decoded[declaration.map_or(0, |(_, end)| end)..];
+        let (subset, path) = read_external_dtd(vm, system_id.as_str(), base)?;
+        external_reads = 1;
         external_text = if subset.contains("<![") || subset.contains('%') {
-            expand_external_dtd(subset)?
+            let mut expander = DtdExpansion {
+                vm,
+                parameters: HashMap::new(),
+                output: String::new(),
+                remaining_bytes: 256 * 1024,
+                reads: 0,
+            };
+            expander.expand(&subset, &path, 0)?;
+            external_reads += expander.reads;
+            expander.output
         } else {
-            subset.to_owned()
+            subset
         };
         // Reuse the same declaration grammar for the external subset. Keep
         // the original DOCTYPE and its source offsets for the PHP-visible tree.
@@ -535,7 +543,7 @@ pub(super) fn parse_xml_document(
         unsafe { ffi::xmlFreeDoc(doc) };
         return None;
     }
-    if external.is_some() {
+    for _ in 0..external_reads {
         crate::resource::burn_resource_id(vm);
     }
     Some(doc)
@@ -561,12 +569,12 @@ enum DtdDeclaration<'a> {
 
 use xmloxide::validation::dtd::{
     AttributeDecl, AttributeDefault, AttributeType, ContentModel, ContentSpec, ContentSpecKind,
-    NotationDecl, Occurrence,
+    EntityKind, NotationDecl, Occurrence,
 };
 
 enum DtdEntityValue {
     Internal(String),
-    Parameter(String),
+    Parameter(xmloxide::validation::dtd::EntityKind),
     Unparsed {
         public: Option<String>,
         system: String,
@@ -833,119 +841,141 @@ fn supported_dtd_declarations<'a>(
     Some((source.len() - rest.len(), declarations))
 }
 
-fn expand_external_dtd(source: &str) -> Option<String> {
-    let mut output = String::new();
-    let mut remaining_bytes = 256 * 1024;
-    expand_dtd_sections(
-        source,
-        &mut HashMap::new(),
-        &mut output,
-        &mut remaining_bytes,
-        0,
-    )?;
-    Some(output)
+fn read_external_dtd(
+    vm: &mut crate::vm::Vm,
+    system: &str,
+    base: Option<&[u8]>,
+) -> Option<(String, Vec<u8>)> {
+    let (bytes, path) = super::document::read_local_external_dtd(vm, system, base)?;
+    let decoded = decode_xml_source(&bytes, None, true)?;
+    let declaration = xml_encoding_declaration(&decoded, true)?;
+    Some((
+        decoded[declaration.map_or(0, |(_, end)| end)..].to_owned(),
+        path,
+    ))
 }
 
-fn expand_dtd_sections(
-    mut source: &str,
-    parameters: &mut HashMap<String, String>,
-    output: &mut String,
-    remaining_bytes: &mut usize,
-    depth: usize,
-) -> Option<()> {
-    // Charge every expansion, even if its entire result is ignored.
-    *remaining_bytes = remaining_bytes.checked_sub(source.len())?;
-    if depth == 32 {
-        return None;
-    }
-    const MAX_DEPTH: usize = 128;
-    let whitespace = |ch| matches!(ch, ' ' | '\t' | '\r' | '\n');
-    let mut included = 0;
-    while !source.is_empty() {
-        source = source.trim_start_matches(whitespace);
-        if source.is_empty() {
-            break;
+struct DtdExpansion<'a> {
+    vm: &'a mut crate::vm::Vm,
+    parameters: HashMap<String, (xmloxide::validation::dtd::EntityKind, Vec<u8>)>,
+    output: String,
+    remaining_bytes: usize,
+    reads: usize,
+}
+
+impl DtdExpansion<'_> {
+    fn expand(&mut self, mut source: &str, base: &[u8], depth: usize) -> Option<()> {
+        // Charge every expansion, even if its entire result is ignored.
+        self.remaining_bytes = self.remaining_bytes.checked_sub(source.len())?;
+        if depth == 32 {
+            return None;
         }
-        if source.starts_with('%') {
-            let (name, tail) = parameter_reference(source)?;
-            let value = parameters.get(name)?.clone();
-            expand_dtd_sections(&value, parameters, output, remaining_bytes, depth + 1)?;
-            source = tail;
-        } else if let Some(section) = source.strip_prefix("<![") {
-            let section = section.trim_start_matches(whitespace);
-            let (include, tail) = if section.starts_with('%') {
-                let (name, tail) = parameter_reference(section)?;
-                let keyword = parameters.get(name)?.trim_matches(whitespace);
-                (
-                    match keyword {
-                        "INCLUDE" => true,
-                        "IGNORE" => false,
-                        _ => return None,
-                    },
-                    tail,
-                )
-            } else if let Some(tail) = section.strip_prefix("INCLUDE") {
-                (true, tail)
-            } else {
-                (false, section.strip_prefix("IGNORE")?)
-            };
-            source = tail.trim_start_matches(whitespace).strip_prefix('[')?;
-            if include {
-                included += 1;
-                if included > MAX_DEPTH {
-                    return None;
-                }
-            } else {
-                if included == MAX_DEPTH {
-                    return None;
-                }
-                let mut ignored = 1;
-                while ignored != 0 {
-                    // In ignored content, delimiters count even inside
-                    // apparent comments, declarations, or quoted strings.
-                    let index = source
-                        .as_bytes()
-                        .windows(3)
-                        .position(|bytes| matches!(bytes, b"<![" | b"]]>"))?;
-                    if !xml::xml_chars(source[..index].as_bytes()) {
-                        return None;
-                    }
-                    if &source[index..index + 3] == "<![" {
-                        ignored += 1;
-                        if included + ignored > MAX_DEPTH {
+        const MAX_DEPTH: usize = 128;
+        let whitespace = |ch| matches!(ch, ' ' | '\t' | '\r' | '\n');
+        let mut included = 0;
+        while !source.is_empty() {
+            source = source.trim_start_matches(whitespace);
+            if source.is_empty() {
+                break;
+            }
+            if source.starts_with('%') {
+                let (name, tail) = parameter_reference(source)?;
+                let (kind, declaration_base) = self.parameters.get(name)?.clone();
+                let (value, path) = match kind {
+                    EntityKind::Internal(value) => (value, base.to_vec()),
+                    EntityKind::External { system_id, .. } => {
+                        if self.reads == 64 {
                             return None;
                         }
-                    } else {
-                        ignored -= 1;
+                        let input =
+                            read_external_dtd(self.vm, &system_id, Some(&declaration_base))?;
+                        self.reads += 1;
+                        input
                     }
-                    source = &source[index + 3..];
+                };
+                self.expand(&value, &path, depth + 1)?;
+                source = tail;
+            } else if let Some(section) = source.strip_prefix("<![") {
+                let section = section.trim_start_matches(whitespace);
+                let (include, tail) = if section.starts_with('%') {
+                    let (name, tail) = parameter_reference(section)?;
+                    let (EntityKind::Internal(keyword), _) = self.parameters.get(name)? else {
+                        return None;
+                    };
+                    let keyword = keyword.trim_matches(whitespace);
+                    (
+                        match keyword {
+                            "INCLUDE" => true,
+                            "IGNORE" => false,
+                            _ => return None,
+                        },
+                        tail,
+                    )
+                } else if let Some(tail) = section.strip_prefix("INCLUDE") {
+                    (true, tail)
+                } else {
+                    (false, section.strip_prefix("IGNORE")?)
+                };
+                source = tail.trim_start_matches(whitespace).strip_prefix('[')?;
+                if include {
+                    included += 1;
+                    if included > MAX_DEPTH {
+                        return None;
+                    }
+                } else {
+                    if included == MAX_DEPTH {
+                        return None;
+                    }
+                    let mut ignored = 1;
+                    while ignored != 0 {
+                        // In ignored content, delimiters count even inside
+                        // apparent comments, declarations, or quoted strings.
+                        let index = source
+                            .as_bytes()
+                            .windows(3)
+                            .position(|bytes| matches!(bytes, b"<![" | b"]]>"))?;
+                        if !xml::xml_chars(source[..index].as_bytes()) {
+                            return None;
+                        }
+                        if &source[index..index + 3] == "<![" {
+                            ignored += 1;
+                            if included + ignored > MAX_DEPTH {
+                                return None;
+                            }
+                        } else {
+                            ignored -= 1;
+                        }
+                        source = &source[index + 3..];
+                    }
                 }
-            }
-        } else if let Some(tail) = source.strip_prefix("]]>") {
-            included = included.checked_sub(1)?;
-            source = tail;
-        } else {
-            let (markup, tail) = if source.starts_with("<!--") {
-                let end = source[4..].find("-->")? + 7;
-                source.split_at(end)
-            } else if source.starts_with("<?") {
-                let end = source[2..].find("?>")? + 4;
-                source.split_at(end)
-            } else if source.starts_with("<!") {
-                take_dtd_markup(source)?
+            } else if let Some(tail) = source.strip_prefix("]]>") {
+                included = included.checked_sub(1)?;
+                source = tail;
             } else {
-                return None;
-            };
-            if is_parameter_declaration(markup) {
-                let (name, value) = parse_parameter_declaration(markup)?;
-                parameters.entry(name).or_insert(value);
+                let (markup, tail) = if source.starts_with("<!--") {
+                    let end = source[4..].find("-->")? + 7;
+                    source.split_at(end)
+                } else if source.starts_with("<?") {
+                    let end = source[2..].find("?>")? + 4;
+                    source.split_at(end)
+                } else if source.starts_with("<!") {
+                    take_dtd_markup(source)?
+                } else {
+                    return None;
+                };
+                if is_parameter_declaration(markup) {
+                    let (name, value) = parse_parameter_declaration(markup)?;
+                    self.parameters
+                        .entry(name)
+                        .or_insert_with(|| (value, base.to_vec()));
+                }
+                self.output.push_str(markup);
+                self.output.push('\n');
+                source = tail;
             }
-            output.push_str(markup);
-            output.push('\n');
-            source = tail;
         }
+        (included == 0).then_some(())
     }
-    (included == 0).then_some(())
 }
 
 fn parameter_reference(source: &str) -> Option<(&str, &str)> {
@@ -963,19 +993,18 @@ fn is_parameter_declaration(source: &str) -> bool {
     })
 }
 
-fn parse_parameter_declaration(source: &str) -> Option<(String, String)> {
+fn parse_parameter_declaration(source: &str) -> Option<(String, EntityKind)> {
     let source = source.replace("\r\n", "\n").replace('\r', "\n");
     let dtd = xmloxide::validation::dtd::parse_dtd(&source).ok()?;
     let (name, entity) = dtd.param_entities.into_iter().next()?;
-    let xmloxide::validation::dtd::EntityKind::Internal(value) = entity.kind else {
-        return None;
-    };
-    // Replacement text is expanded as a separate DTD input. References
-    // inside the entity declaration itself need XML's entity-value rules.
-    if value.contains(['%', '&']) || !crate::builtins::xml_names::ncname(name.as_bytes()) {
+    if !crate::builtins::xml_names::ncname(name.as_bytes()) {
         return None;
     }
-    Some((name, value))
+    // Entity-value references need a separate lexical value and replacement.
+    if matches!(&entity.kind, EntityKind::Internal(value) if value.contains(['%', '&'])) {
+        return None;
+    }
+    Some((name, entity.kind))
 }
 
 fn take_dtd_markup(source: &str) -> Option<(&str, &str)> {
@@ -1186,15 +1215,24 @@ fn materialize_dtd_declarations(
                 let (kind, content, public, system) = match value {
                     DtdEntityValue::Internal(value) => (
                         ffi::XML_INTERNAL_GENERAL_ENTITY,
-                        cstr(value.as_bytes()),
+                        Some(cstr(value.as_bytes())),
                         None,
                         None,
                     ),
-                    DtdEntityValue::Parameter(value) => (
+                    DtdEntityValue::Parameter(EntityKind::Internal(value)) => (
                         ffi::XML_INTERNAL_PARAMETER_ENTITY,
-                        cstr(value.as_bytes()),
+                        Some(cstr(value.as_bytes())),
                         None,
                         None,
+                    ),
+                    DtdEntityValue::Parameter(EntityKind::External {
+                        system_id,
+                        public_id,
+                    }) => (
+                        ffi::XML_EXTERNAL_PARAMETER_ENTITY,
+                        None,
+                        public_id.as_ref().map(|id| cstr(id.as_bytes())),
+                        Some(cstr(system_id.as_bytes())),
                     ),
                     DtdEntityValue::Unparsed {
                         public,
@@ -1202,7 +1240,7 @@ fn materialize_dtd_declarations(
                         notation,
                     } => (
                         ffi::XML_EXTERNAL_GENERAL_UNPARSED_ENTITY,
-                        cstr(notation.as_bytes()),
+                        Some(cstr(notation.as_bytes())),
                         public.as_ref().map(|id| cstr(id.as_bytes())),
                         Some(cstr(system.as_bytes())),
                     ),
@@ -1213,7 +1251,9 @@ fn materialize_dtd_declarations(
                         dtd,
                         name.as_ptr(),
                         kind,
-                        content.as_ptr(),
+                        content
+                            .as_ref()
+                            .map_or(std::ptr::null(), |value| value.as_ptr()),
                         public.as_ref().map_or(std::ptr::null(), |id| id.as_ptr()),
                         system.as_ref().map_or(std::ptr::null(), |id| id.as_ptr()),
                     )

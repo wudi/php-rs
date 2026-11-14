@@ -487,7 +487,7 @@ pub(super) fn read_local_external_dtd(
     vm: &mut Vm,
     system: &str,
     base: Option<&[u8]>,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, Vec<u8>)> {
     if vm.ext.libxml.entity_loader_disabled
         || vm.ext.libxml.entity_loader.is_some()
         || system.is_empty()
@@ -513,7 +513,10 @@ pub(super) fn read_local_external_dtd(
     }
     path.extend_from_slice(system.as_bytes());
     let (file, _) = open_bounded_xml_file(vm, &path)?;
-    read_bounded_xml(file)
+    Some((
+        read_bounded_xml(file)?,
+        crate::builtins::fs::abs_path(vm, &path),
+    ))
 }
 
 fn open_bounded_xml_file(vm: &mut Vm, input: &[u8]) -> Option<(std::fs::File, std::path::PathBuf)> {
