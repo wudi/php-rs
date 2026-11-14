@@ -160,6 +160,7 @@ impl Stylesheet {
             &mut element_lines,
             &mut modules,
         )?;
+        expand_named_templates(&mut sheet, root, &mut element_lines, &modules)?;
         let mut value_of = Vec::new();
         let mut documents = Vec::new();
         let mut declarations = HashMap::new();
@@ -923,6 +924,100 @@ fn copy_stylesheet_node(
         target.append_child(copied, child);
     }
     copied
+}
+
+fn expand_named_templates(
+    sheet: &mut Document,
+    root: NodeId,
+    lines: &mut Option<HashMap<NodeId, u16>>,
+    modules: &StylesheetModules,
+) -> Option<()> {
+    let instruction = |sheet: &Document, node, name| {
+        sheet.node_namespace(node) == Some(XSL) && sheet.node_name(node) == Some(name)
+    };
+    let mut templates = HashMap::new();
+    for node in sheet.children(root) {
+        if instruction(sheet, node, "template")
+            && let Some(name) = sheet.attribute(node, "name")
+        {
+            if sheet.attributes(node).len() != 1
+                || modules.has_includes
+                || templates
+                    .insert(parameter_name(sheet, node, name)?, node)
+                    .is_some()
+            {
+                return None;
+            }
+        }
+    }
+    if templates.is_empty() {
+        return Some(());
+    }
+
+    // All calls and bodies must see the same namespace bindings when copied.
+    // Local parameters and apply-imports depend on the template frame.
+    if sheet.descendants(root).any(|node| {
+        sheet.attributes(node).iter().any(namespace_declaration)
+            || instruction(sheet, node, "apply-imports")
+            || instruction(sheet, node, "param") && sheet.parent(node) != Some(root)
+    }) {
+        return None;
+    }
+
+    let mut copied_nodes = 0;
+    // Expand leaf templates first. A cycle leaves unresolved calls and makes
+    // the stylesheet ineligible for this path.
+    for _ in 0..MAX_DISPATCH_DEPTH {
+        let calls: Vec<_> = sheet
+            .descendants(root)
+            .filter(|&node| instruction(sheet, node, "call-template"))
+            .collect();
+        if calls.is_empty() {
+            for template in templates.values() {
+                sheet.remove_node(*template);
+            }
+            return Some(());
+        }
+        let mut changed = false;
+        for call in calls {
+            if sheet.attributes(call).len() != 1 || has_instruction_content(sheet, call) {
+                return None;
+            }
+            let name = parameter_name(sheet, call, sheet.attribute(call, "name")?)?;
+            let body = *templates.get(&name)?;
+            if sheet
+                .descendants(body)
+                .any(|node| instruction(sheet, node, "call-template"))
+            {
+                continue;
+            }
+            copied_nodes += sheet.descendants(body).count();
+            if copied_nodes > MAX_TREE_NODES {
+                return None;
+            }
+            let children: Vec<_> = sheet.children(body).collect();
+            for child in children {
+                let copy = sheet.clone_node(child, true);
+                if let Some(lines) = lines.as_mut() {
+                    for (source, target) in std::iter::once(child)
+                        .chain(sheet.descendants(child))
+                        .zip(std::iter::once(copy).chain(sheet.descendants(copy)))
+                    {
+                        if let Some(&line) = lines.get(&source) {
+                            lines.insert(target, line);
+                        }
+                    }
+                }
+                sheet.insert_before(call, copy);
+            }
+            sheet.remove_node(call);
+            changed = true;
+        }
+        if !changed || xmloxide::serial::serialize(sheet).len() > MAX_STYLESHEET_BYTES {
+            return None;
+        }
+    }
+    None
 }
 
 // PHP stores explicitly namespaced parameters with Clark notation. Resolve
