@@ -35,6 +35,8 @@ def main():
     parser.add_argument("--php", default=shutil.which("php"))
     parser.add_argument("--php-rs", type=Path, default=Path("target/release/php-rs"))
     parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--parallel-processes", type=int, choices=range(1, 51),
+                        metavar="1-50", help="set Composer's extraction subprocess limit for all runtimes")
     parser.add_argument("--no-dev", action="store_true")
     parser.add_argument("--with-plugins", action="store_true",
                         help="copy the project and enable its configured Composer plugins")
@@ -69,6 +71,8 @@ def main():
            if not key.startswith(("COMPOSER", "PHP_RS_COMPOSER"))}
     env.update(COMPOSER_ROOT_VERSION="1.0.0", PHP_RS_COMPOSER_PHAR=str(phar),
                PHP_RS_COMPOSER_PHP=args.php)
+    if args.parallel_processes is not None:
+        env["COMPOSER_MAX_PARALLEL_PROCESSES"] = str(args.parallel_processes)
     first_mode = "cold" if args.seed_cache is None else "archive-cache"
     modes = (first_mode, "warm", "unchanged")
     results = {label: {mode: [] for mode in modes} for label in commands}
