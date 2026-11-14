@@ -33,3 +33,13 @@ foreach (['NFD', 'NFKC', 'NFKD;NFC'] as $id) {
         }
     }
 }
+
+foreach (['FCD', 'Any-FcC', 'FCD;FCC'] as $id) {
+    foreach ([Transliterator::FORWARD, Transliterator::REVERSE] as $direction) {
+        $t = clone Transliterator::create($id, $direction);
+        var_dump($t->id, $t->createInverse()->id);
+        foreach (["éḋ\u{327}é", "A\u{327}\u{30A}", "é\u{334}\u{327}", "\u{344}\u{323}\u{334}\u{344}", "𝅗𝅥\u{327}😀"] as $input) {
+            var_dump($t->transliterate($input), $t->transliterate($input, 0, 1));
+        }
+    }
+}

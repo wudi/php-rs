@@ -114,6 +114,8 @@ impl NativeTransliterator {
                 "NFD" => Operation::Normalize(Form::Nfd),
                 "NFKC" => Operation::Normalize(Form::Nfkc),
                 "NFKD" => Operation::Normalize(Form::Nfkd),
+                "FCD" => Operation::Normalize(Form::Fcd),
+                "FCC" => Operation::Normalize(Form::Fcc),
                 "REMOVE" => Operation::Remove,
                 "NULL" => Operation::Identity,
                 "UPPER" => Operation::Case(Case::Upper),
@@ -163,6 +165,8 @@ impl NativeTransliterator {
                     Operation::Normalize(Form::Nfd) => ("NFC", Operation::Normalize(Form::Nfc)),
                     Operation::Normalize(Form::Nfkc) => ("NFKD", Operation::Normalize(Form::Nfkd)),
                     Operation::Normalize(Form::Nfkd) => ("NFKC", Operation::Normalize(Form::Nfkc)),
+                    Operation::Normalize(Form::Fcd) => ("FCD", Operation::Normalize(Form::Fcd)),
+                    Operation::Normalize(Form::Fcc) => ("NFD", Operation::Normalize(Form::Nfd)),
                     Operation::Remove | Operation::Identity => ("Null", Operation::Identity),
                     Operation::Case(Case::Upper | Case::Title) => {
                         ("Lower", Operation::Case(Case::Lower))
@@ -274,8 +278,8 @@ fn normalize_range(form: Form, text: &mut Vec<u16>, start: usize, end: usize) ->
     }
 
     let no_boundary = match form {
-        Form::Nfc => normalization_boundaries::NFC,
-        Form::Nfd => normalization_boundaries::NFD,
+        Form::Nfc | Form::Fcc => normalization_boundaries::NFC,
+        Form::Nfd | Form::Fcd => normalization_boundaries::NFD,
         Form::Nfkc => normalization_boundaries::NFKC,
         Form::Nfkd => normalization_boundaries::NFKD,
         Form::NfkcCasefold => unreachable!("unsupported transliterator form"),

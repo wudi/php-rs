@@ -4,8 +4,9 @@ use std::borrow::Cow;
 
 use icu_normalizer::{
     ComposingNormalizer, DecomposingNormalizer,
-    properties::{CanonicalDecomposition, Decomposed},
+    properties::{CanonicalComposition, CanonicalDecomposition, Decomposed},
 };
+use icu_properties::{CodePointMapData, props::CanonicalCombiningClass as Ccc};
 
 use super::super::{BuiltinClass, arg, has_arg};
 use super::icu::U_INVALID_CHAR_FOUND;
@@ -21,6 +22,8 @@ pub(super) enum Form {
     Nfkd,
     Nfc,
     Nfkc,
+    Fcd,
+    Fcc,
     NfkcCasefold,
 }
 
@@ -45,6 +48,8 @@ impl Form {
             Self::Nfkd => DecomposingNormalizer::new_nfkd().normalize(input),
             Self::Nfc => ComposingNormalizer::new_nfc().normalize(input),
             Self::Nfkc => ComposingNormalizer::new_nfkc().normalize(input),
+            Self::Fcd => normalize_fcd(input),
+            Self::Fcc => normalize_fcc(input),
             Self::NfkcCasefold => {
                 // Unicode toNFKC_Casefold maps each scalar through NFKC_CF
                 // and then applies NFC to the concatenation.
@@ -70,7 +75,7 @@ impl Form {
             Self::Nfkd => DecomposingNormalizer::new_nfkd().is_normalized(input),
             Self::Nfc => ComposingNormalizer::new_nfc().is_normalized(input),
             Self::Nfkc => ComposingNormalizer::new_nfkc().is_normalized(input),
-            Self::NfkcCasefold => self.normalize(input) == input,
+            Self::NfkcCasefold | Self::Fcd | Self::Fcc => self.normalize(input) == input,
         }
     }
 
@@ -93,6 +98,70 @@ impl Form {
             _ => Zval::Null,
         }
     }
+}
+
+fn normalize_fcd(input: &str) -> Cow<'_, str> {
+    let nfd = DecomposingNormalizer::new_nfd();
+    let ccc = CodePointMapData::<Ccc>::new();
+    let mut output = String::new();
+    let mut copied = 0;
+    let mut boundary = 0;
+    let mut previous_trail = Ccc::NotReordered;
+    let mut disordered = false;
+    for (offset, ch) in input.char_indices() {
+        let mut decomposition = nfd.normalize_iter(std::iter::once(ch));
+        let first = decomposition.next().unwrap_or(ch);
+        let last = decomposition.last().unwrap_or(first);
+        let lead = ccc.get(first);
+        let trail = ccc.get(last);
+        if lead == Ccc::NotReordered {
+            if disordered {
+                output.push_str(&input[copied..boundary]);
+                output.push_str(&nfd.normalize(&input[boundary..offset]));
+                copied = offset;
+                disordered = false;
+            }
+            boundary = offset;
+        } else if previous_trail > lead {
+            disordered = true;
+        }
+        previous_trail = trail;
+        // Class 1 is a safe prefix boundary while scanning ordered input.
+        // Once repair begins, include marks through the next starter.
+        if !disordered && trail <= Ccc::Overlay {
+            boundary = offset + ch.len_utf8();
+        }
+    }
+    if disordered {
+        output.push_str(&input[copied..boundary]);
+        output.push_str(&nfd.normalize(&input[boundary..]));
+        copied = input.len();
+    }
+    if copied == 0 {
+        Cow::Borrowed(input)
+    } else {
+        output.push_str(&input[copied..]);
+        Cow::Owned(output)
+    }
+}
+
+fn normalize_fcc(input: &str) -> Cow<'_, str> {
+    let nfd = DecomposingNormalizer::new_nfd();
+    let composition = CanonicalComposition::new();
+    let mut output = String::with_capacity(input.len());
+    let mut pending = None;
+    for ch in nfd.normalize_iter(input.chars()) {
+        if let Some(previous) = pending {
+            if let Some(composed) = composition.compose(previous, ch) {
+                pending = Some(composed);
+                continue;
+            }
+            output.push(previous);
+        }
+        pending = Some(ch);
+    }
+    output.extend(pending);
+    Cow::Owned(output)
 }
 
 fn casefold_mapping(ch: char) -> Option<&'static str> {
