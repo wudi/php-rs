@@ -161,8 +161,8 @@ final class CachedZipDownloader extends ZipDownloader
         }
         $key = sprintf('%03o-%s', umask(), hash('sha256', $this->extractorFingerprint() . $digest));
         $cached = $cacheRoot . '/' . $key;
-        $modified = $cacheRootExists && is_dir($cached) ? Silencer::call('filemtime', $cached) : false;
-        if ($modified !== false && ($readOnly || time() - $modified < $this->config->get('cache-files-ttl'))
+        $changed = $cacheRootExists && is_dir($cached) ? Silencer::call('filectime', $cached) : false;
+        if ($changed !== false && ($readOnly || time() - $changed < $this->config->get('cache-files-ttl'))
             && $this->cacheOperation('restore', $path, $cacheDir, $key)) {
             return \React\Promise\resolve(null);
         }

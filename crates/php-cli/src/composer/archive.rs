@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -98,7 +99,9 @@ fn prune(root: &Path, ttl: Duration, wait: bool) -> Result<()> {
         }
     }
 
-    let now = SystemTime::now();
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_secs() as i64;
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -112,11 +115,9 @@ fn prune(root: &Path, ttl: Duration, wait: bool) -> Result<()> {
         let Ok(metadata) = entry.metadata() else {
             continue;
         };
-        let expired = metadata
-            .modified()
-            .ok()
-            .and_then(|modified| now.duration_since(modified).ok())
-            .is_some_and(|age| age >= ttl);
+        // Use the new inode change time without rewriting directory metadata.
+        let age = now.saturating_sub(metadata.ctime());
+        let expired = age >= 0 && age as u64 >= ttl.as_secs();
         if metadata.is_dir() && expired {
             // Move the entry out of the lookup path before recursive removal.
             if work.is_none() {
@@ -168,9 +169,7 @@ fn store(tree: &Path, cached: &Path, root: &Path) -> Result<()> {
     };
     // A concurrent installer can publish the same entry first.
     match result {
-        Ok(()) => fs::File::open(cached)?
-            .set_modified(SystemTime::now())
-            .map_err(Into::into),
+        Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists && cached.is_dir() => Ok(()),
         Err(error) => Err(error.into()),
     }
