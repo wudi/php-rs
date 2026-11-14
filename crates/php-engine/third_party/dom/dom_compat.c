@@ -1359,6 +1359,23 @@ char *php_dom_shim_save_html(xmlDocPtr doc, xmlNodePtr node, int format, size_t 
 	return b.data;
 }
 
+int php_dom_shim_add_dtd_entity(xmlDocPtr doc, const xmlChar *name, int kind,
+		const xmlChar *content, const xmlChar *public_id, const xmlChar *system_id)
+{
+	xmlEntityPtr entity = xmlAddDocEntity(doc, name, kind, public_id, system_id, content);
+	if (entity == NULL) {
+		return 0;
+	}
+	if (kind == XML_INTERNAL_GENERAL_ENTITY) {
+		entity->orig = xmlStrdup(content);
+		return entity->orig != NULL;
+	}
+	if (system_id != NULL) {
+		entity->URI = xmlBuildURI(system_id, doc->URL);
+	}
+	return 1;
+}
+
 int php_dom_shim_dtd_add_simple_element(xmlDtdPtr dtd, const xmlChar *name, int empty)
 {
 	return xmlAddElementDecl(NULL, dtd, name,

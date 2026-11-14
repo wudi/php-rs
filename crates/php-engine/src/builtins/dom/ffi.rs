@@ -350,6 +350,14 @@ unsafe extern "C" {
     pub fn xmlGetIntSubset(doc: *const xmlDoc) -> xmlDtdPtr;
     pub fn xmlValidateDocument(ctxt: *mut c_void, doc: xmlDocPtr) -> c_int;
     pub fn xmlValidateDtd(vctxt: *mut c_void, doc: xmlDocPtr, dtd: xmlDtdPtr) -> c_int;
+    pub fn php_dom_shim_add_dtd_entity(
+        doc: xmlDocPtr,
+        name: *const xmlChar,
+        kind: c_int,
+        content: *const xmlChar,
+        public: *const xmlChar,
+        system: *const xmlChar,
+    ) -> c_int;
     pub fn xmlAddNotationDecl(
         context: *mut c_void,
         dtd: xmlDtdPtr,

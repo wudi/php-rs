@@ -134,6 +134,42 @@ fn literal(out: &mut Vec<u8>, bytes: &[u8]) -> Option<()> {
     Some(())
 }
 
+fn entity_declaration(out: &mut Vec<u8>, node: ffi::xmlNodePtr) -> Option<()> {
+    let entity = node.cast::<ffi::xmlEntity>();
+    out.extend_from_slice(b"<!ENTITY ");
+    out.extend_from_slice(&node_name_bytes(node));
+    match unsafe { ffi::php_dom_shim_entity_etype(entity) } {
+        ffi::XML_INTERNAL_GENERAL_ENTITY => {
+            out.push(b' ');
+            literal(
+                out,
+                &xmlbytes(unsafe { ffi::php_dom_shim_entity_orig(entity) })?,
+            )?;
+        }
+        ffi::XML_EXTERNAL_GENERAL_UNPARSED_ENTITY => {
+            let public = unsafe { xmlbytes(ffi::php_dom_shim_entity_external_id(entity)) };
+            if let Some(public) = public {
+                out.extend_from_slice(b" PUBLIC ");
+                literal(out, &public)?;
+                out.push(b' ');
+            } else {
+                out.extend_from_slice(b" SYSTEM ");
+            }
+            literal(
+                out,
+                &xmlbytes(unsafe { ffi::php_dom_shim_entity_system_id(entity) })?,
+            )?;
+            out.extend_from_slice(b" NDATA ");
+            out.extend_from_slice(&xmlbytes(unsafe {
+                ffi::php_dom_shim_entity_content(entity)
+            })?);
+        }
+        _ => return None,
+    }
+    out.extend_from_slice(b">\n");
+    Some(())
+}
+
 fn notation_table(out: &mut Vec<u8>, table: *mut std::ffi::c_void) -> Option<()> {
     if table.is_null() {
         return Some(());
@@ -771,6 +807,7 @@ fn serialize(
                                 }
                                 out.extend_from_slice(b"?>");
                             }
+                            XML_ENTITY_DECL => entity_declaration(&mut out, declaration)?,
                             XML_ELEMENT_DECL => {
                                 out.extend_from_slice(b"<!ELEMENT ");
                                 if let Some(prefix) = unsafe {

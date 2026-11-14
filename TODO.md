@@ -833,9 +833,14 @@ SYSTEM and PUBLIC notation declarations also parse through xmloxide.
 The shared notation map preserves identifiers, and modern DOM serializes
 notations in libxml hash-table order before the other declarations.
 Multiple entries can appear in a different order across requests because
-libxml seeds its hash tables per instance. Attribute and entity
-declarations and external DTD loading still use libxml2, as do conflicting
-encoding declarations and unsupported encodings.
+libxml seeds its hash tables per instance. Literal internal general
+entities and unparsed external entities with `NDATA` now parse through
+xmloxide and serialize through the modern Rust serializer. The adapter
+preserves their declaration order, original literal, identifiers, and
+base URI. Entity references in content or attributes, other entity forms,
+attribute declarations, and external DTD loading still use the libxml2
+parser. Conflicting encoding declarations and unsupported encodings
+also use it.
 The modern DOM Rust serializer writes generic UTF-16 with PHP's BOM
 placement for documents and subtrees. Byte comparisons cover explicit
 document nodes, attributes, non-BMP text, file output and save flags.

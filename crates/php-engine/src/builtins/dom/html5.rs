@@ -328,7 +328,14 @@ pub(super) fn parse_xml_document(
     for node in outer_whitespace {
         parsed.remove_node(node);
     }
-    let lines = xml_source_lines(line_source.as_deref().unwrap_or(&text), &parsed)?;
+    let has_entities = declarations
+        .iter()
+        .any(|decl| matches!(decl, DtdDeclaration::Entity { .. }));
+    let lines = xml_source_lines(
+        line_source.as_deref().unwrap_or(&text),
+        &parsed,
+        has_entities,
+    )?;
     // libxml reports diagnostics for malformed namespace URIs and relative
     // default namespace URIs, even when a tree can be built.
     if parsed.descendants(parsed.root()).any(|id| {
@@ -416,6 +423,10 @@ enum DtdDeclaration<'a> {
         model: DtdElementModel<'a>,
     },
     Notation(NotationDecl),
+    Entity {
+        name: String,
+        value: DtdEntityValue,
+    },
     Comment(&'a str),
     ProcessingInstruction {
         target: &'a str,
@@ -426,6 +437,15 @@ enum DtdDeclaration<'a> {
 use xmloxide::validation::dtd::{
     ContentModel, ContentSpec, ContentSpecKind, NotationDecl, Occurrence,
 };
+
+enum DtdEntityValue {
+    Internal(String),
+    Unparsed {
+        public: Option<String>,
+        system: String,
+        notation: String,
+    },
+}
 
 enum DtdElementModel<'a> {
     Empty,
@@ -441,6 +461,7 @@ fn supported_dtd_declarations(source: &str) -> Option<(usize, Vec<DtdDeclaration
     let mut names = std::collections::HashSet::new();
     let mut declarations = Vec::new();
     let mut notations = std::collections::HashSet::new();
+    let mut entities = std::collections::HashSet::new();
     while !rest.starts_with(']') {
         let (declaration, tail) = if let Some(comment) = rest.strip_prefix("<!--") {
             let (content, tail) = comment.split_once("-->")?;
@@ -463,6 +484,13 @@ fn supported_dtd_declarations(source: &str) -> Option<(usize, Vec<DtdDeclaration
             }
             let data = (!data.is_empty()).then(|| data.trim_start_matches(whitespace));
             (DtdDeclaration::ProcessingInstruction { target, data }, tail)
+        } else if rest.starts_with("<!ENTITY") {
+            let (declaration, tail) = take_dtd_markup(rest)?;
+            let (name, value) = parse_dtd_entity(declaration)?;
+            if !entities.insert(name.clone()) {
+                return None;
+            }
+            (DtdDeclaration::Entity { name, value }, tail)
         } else if rest.starts_with("<!NOTATION") {
             let (notation, tail) = parse_dtd_notation(rest)?;
             if !notations.insert(notation.name.clone()) {
@@ -523,7 +551,7 @@ fn supported_dtd_declarations(source: &str) -> Option<(usize, Vec<DtdDeclaration
     Some((source.len() - rest.len(), declarations))
 }
 
-fn parse_dtd_notation(source: &str) -> Option<(NotationDecl, &str)> {
+fn take_dtd_markup(source: &str) -> Option<(&str, &str)> {
     // Skip quoted identifiers so a literal '>' does not end a declaration.
     let mut quote = None;
     let end = source.bytes().position(|byte| {
@@ -539,6 +567,79 @@ fn parse_dtd_notation(source: &str) -> Option<(NotationDecl, &str)> {
     if !xml::xml_chars(declaration.as_bytes()) {
         return None;
     }
+    Some((declaration, &source[end..]))
+}
+
+fn parse_dtd_entity(declaration: &str) -> Option<(String, DtdEntityValue)> {
+    use xmloxide::validation::dtd::EntityKind;
+    use xmlparser::{EntityDefinition, ExternalId, Token, Tokenizer};
+
+    // Validate the XML grammar with xmloxide and recover the NDATA name,
+    // which its DTD representation drops, from the original declaration.
+    let declaration = declaration.replace("\r\n", "\n").replace('\r', "\n");
+    let dtd = xmloxide::validation::dtd::parse_dtd(&declaration).ok()?;
+    let xmloxide::validation::dtd::DtdDeclaration::Entity(entity) =
+        dtd.declarations.into_iter().next()?
+    else {
+        return None;
+    };
+    if !crate::builtins::xml_names::ncname(entity.name.as_bytes())
+        || matches!(entity.name.as_str(), "amp" | "lt" | "gt" | "apos" | "quot")
+    {
+        return None;
+    }
+    let value = match entity.kind {
+        EntityKind::Internal(value) => {
+            // Character and parameter references require a separate
+            // original spelling and replacement value.
+            if value.contains(['&', '%']) {
+                return None;
+            }
+            DtdEntityValue::Internal(value)
+        }
+        EntityKind::External {
+            system_id,
+            public_id,
+        } => {
+            let wrapped = format!("<!DOCTYPE r [{declaration}]><r/>");
+            let Token::EntityDeclaration {
+                definition: EntityDefinition::ExternalId(id),
+                ..
+            } = Tokenizer::from(wrapped.as_str()).nth(1)?.ok()?
+            else {
+                return None;
+            };
+            let system = match id {
+                ExternalId::System(system) | ExternalId::Public(_, system) => system,
+            };
+            let tail = &wrapped[system.end() + 1..];
+            let whitespace = |ch| matches!(ch, ' ' | '\t' | '\n' | '\r');
+            let notation = tail
+                .split_once('>')?
+                .0
+                .trim_matches(whitespace)
+                .strip_prefix("NDATA")?
+                .trim_start_matches(whitespace);
+            if !crate::builtins::xml_names::ncname(notation.as_bytes())
+                || fluent_uri::UriRef::parse(system_id.as_str())
+                    .ok()?
+                    .fragment()
+                    .is_some()
+            {
+                return None;
+            }
+            DtdEntityValue::Unparsed {
+                public: public_id,
+                system: system_id,
+                notation: notation.into(),
+            }
+        }
+    };
+    Some((entity.name, value))
+}
+
+fn parse_dtd_notation(source: &str) -> Option<(NotationDecl, &str)> {
+    let (declaration, tail) = take_dtd_markup(source)?;
     let normalized = declaration.replace("\r\n", "\n").replace('\r', "\n");
     let parsed = xmloxide::validation::dtd::parse_dtd(&normalized).ok()?;
     let mut declarations = parsed.declarations.into_iter();
@@ -555,7 +656,7 @@ fn parse_dtd_notation(source: &str) -> Option<(NotationDecl, &str)> {
             return None;
         }
     }
-    Some((notation, &source[end..]))
+    Some((notation, tail))
 }
 
 fn materialize_dtd_declarations(
@@ -609,6 +710,40 @@ fn materialize_dtd_declarations(
                     }
                 };
                 if result == 0 {
+                    return None;
+                }
+            }
+            DtdDeclaration::Entity { name, value } => {
+                let name = cstr(name.as_bytes());
+                let (kind, content, public, system) = match value {
+                    DtdEntityValue::Internal(value) => (
+                        ffi::XML_INTERNAL_GENERAL_ENTITY,
+                        cstr(value.as_bytes()),
+                        None,
+                        None,
+                    ),
+                    DtdEntityValue::Unparsed {
+                        public,
+                        system,
+                        notation,
+                    } => (
+                        ffi::XML_EXTERNAL_GENERAL_UNPARSED_ENTITY,
+                        cstr(notation.as_bytes()),
+                        public.as_ref().map(|id| cstr(id.as_bytes())),
+                        Some(cstr(system.as_bytes())),
+                    ),
+                };
+                if unsafe {
+                    ffi::php_dom_shim_add_dtd_entity(
+                        doc,
+                        name.as_ptr(),
+                        kind,
+                        content.as_ptr(),
+                        public.as_ref().map_or(std::ptr::null(), |id| id.as_ptr()),
+                        system.as_ref().map_or(std::ptr::null(), |id| id.as_ptr()),
+                    )
+                } == 0
+                {
                     return None;
                 }
             }
@@ -906,7 +1041,11 @@ fn xml_declaration_encoding(text: &str) -> Option<Option<&[u8]>> {
     Some(encoding.map(|label| label.as_str().as_bytes()))
 }
 
-fn xml_source_lines(source: &str, parsed: &Document) -> Option<Vec<(i32, u16)>> {
+fn xml_source_lines(
+    source: &str,
+    parsed: &Document,
+    has_entities: bool,
+) -> Option<Vec<(i32, u16)>> {
     use super::{
         XML_CDATA_SECTION_NODE, XML_COMMENT_NODE, XML_DTD_NODE, XML_ELEMENT_NODE, XML_PI_NODE,
         XML_TEXT_NODE,
@@ -943,7 +1082,9 @@ fn xml_source_lines(source: &str, parsed: &Document) -> Option<Vec<(i32, u16)>> 
             Token::DtdEnd { span } => (XML_DTD_NODE, span.end()),
             // An external declaration changes how unresolved attribute
             // references are handled. Keep the reference's diagnostics.
-            Token::Attribute { value, .. } if external_subset && value.as_str().contains('&') => {
+            Token::Attribute { value, .. }
+                if (external_subset || has_entities) && value.as_str().contains('&') =>
+            {
                 return None;
             }
             Token::Text { text } => {
