@@ -750,15 +750,10 @@ fn read_handler(vm: &mut Vm, o: &ZObj, kind: NodeKind, h: Handler, _name: &[u8])
                     .is_some_and(|d| unsafe { ffi::php_dom_shim_is_html_doc(d.ptr()) != 0 });
             bstr(&qualified_name(nodep, upper))
         }
-        Name => {
-            if node_type(nodep) == XML_NOTATION_NODE
-                || node_type(nodep) == XML_ENTITY_DECL
-                || node_type(nodep) == XML_ENTITY_REF_NODE
-            {
-                return bstr(&node_name_bytes(nodep));
-            }
-            bstr(&qualified_name(nodep, false))
-        }
+        Name => match node_type(nodep) {
+            XML_ELEMENT_NODE | XML_ATTRIBUTE_NODE => bstr(&qualified_name(nodep, false)),
+            _ => bstr(&node_name_bytes(nodep)),
+        },
         Specified => Zval::Bool(true),
         Value => {
             // an attribute's value

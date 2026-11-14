@@ -3646,6 +3646,16 @@ pub fn xml_document_create_empty(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     } else {
         b"UTF-8".to_vec()
     };
+    if encoding.contains(&0) {
+        vm.arg_value_error(2, "must not contain any null bytes");
+        return Zval::Null;
+    }
+    let handler = unsafe { ffi::xmlFindCharEncodingHandler(cstr(&encoding).as_ptr().cast()) };
+    if handler.is_null() {
+        vm.arg_value_error(2, "is not a valid document encoding");
+        return Zval::Null;
+    }
+    unsafe { ffi::xmlCharEncCloseFunc(handler) };
     create_modern_document(vm, &version, &encoding, false)
 }
 
@@ -3748,6 +3758,49 @@ fn modern_parse(vm: &mut Vm, a: &mut [Zval], mode: LoadMode, html: bool) -> Zval
     }
     let options = arg_long(a, 1);
     let override_enc = arg_opt_bytes(vm, a, 2);
+    if !html {
+        if source.len() > i32::MAX as usize {
+            vm.arg_value_error(1, "is too long");
+            return Zval::Null;
+        }
+        if mode == LoadMode::File
+            && crate::zval::prefix_nul(&source)
+                .windows(3)
+                .any(|part| part == b"%00")
+        {
+            vm.arg_value_error(1, "must not contain percent-encoded NUL bytes");
+            return Zval::Null;
+        }
+        const VALID_OPTIONS: i64 = (ffi::XML_PARSE_RECOVER
+            | ffi::XML_PARSE_NOENT
+            | ffi::XML_PARSE_DTDLOAD
+            | ffi::XML_PARSE_DTDATTR
+            | ffi::XML_PARSE_DTDVALID
+            | ffi::XML_PARSE_NOERROR
+            | ffi::XML_PARSE_NOWARNING
+            | ffi::XML_PARSE_NOBLANKS
+            | ffi::XML_PARSE_XINCLUDE
+            | ffi::XML_PARSE_NSCLEAN
+            | ffi::XML_PARSE_NOCDATA
+            | ffi::XML_PARSE_NONET
+            | ffi::XML_PARSE_PEDANTIC
+            | ffi::XML_PARSE_COMPACT
+            | ffi::XML_PARSE_HUGE
+            | ffi::XML_PARSE_BIG_LINES) as i64;
+        if options & !VALID_OPTIONS != 0 {
+            vm.arg_value_error(
+                2,
+                concat!(
+                    "contains invalid flags (allowed flags: LIBXML_RECOVER, LIBXML_NOENT, ",
+                    "LIBXML_DTDLOAD, LIBXML_DTDATTR, LIBXML_DTDVALID, LIBXML_NOERROR, ",
+                    "LIBXML_NOWARNING, LIBXML_NOBLANKS, LIBXML_XINCLUDE, LIBXML_NSCLEAN, ",
+                    "LIBXML_NOCDATA, LIBXML_NONET, LIBXML_PEDANTIC, LIBXML_COMPACT, ",
+                    "LIBXML_PARSEHUGE, LIBXML_BIGLINES)"
+                ),
+            );
+            return Zval::Null;
+        }
+    }
     let encoding = if html {
         if options & !html5::VALID_OPTIONS != 0 {
             vm.arg_value_error(2, "contains invalid flags (allowed flags: LIBXML_NOERROR, LIBXML_COMPACT, LIBXML_HTML_NOIMPLIED, Dom\\HTML_NO_DEFAULT_NS)");
@@ -3798,29 +3851,66 @@ fn modern_parse(vm: &mut Vm, a: &mut [Zval], mode: LoadMode, html: bool) -> Zval
             }
             None => (None, document::ParseErrors::default()),
         }
-    } else if mode == LoadMode::File {
-        document::parse_file(vm, &props, &source, options)
     } else if html {
         parse_html(&source)
-    } else if override_enc.is_none()
-        && let Some(doc) = html5::parse_xml_document(&source, options)
+    } else if mode == LoadMode::String
+        && let Some(doc) = html5::parse_xml_document(&source, options, override_enc.as_deref())
     {
         (Some(doc), document::ParseErrors::default())
     } else {
-        document::parse(vm, &props, mode, &source, options, false)
+        let handler = if let Some(encoding) = &override_enc {
+            if encoding.contains(&0) {
+                vm.arg_value_error(3, "must not contain any null bytes");
+                return Zval::Null;
+            }
+            let handler =
+                unsafe { ffi::xmlFindCharEncodingHandler(cstr(encoding).as_ptr().cast()) };
+            if handler.is_null() {
+                vm.arg_value_error(3, "must be a valid document encoding");
+                return Zval::Null;
+            }
+            Some(handler)
+        } else {
+            None
+        };
+        if mode == LoadMode::File {
+            if source.contains(&0) {
+                vm.arg_value_error(1, "must not contain any null bytes");
+                return Zval::Null;
+            }
+            document::parse_file_with_encoding(vm, &props, &source, options, handler)
+        } else {
+            document::parse_memory(vm, &props, mode, &source, options, false, false, handler)
+        }
     };
     document::emit_parse_errors(vm, &func, &errors);
     let Some(docp) = parsed else {
         if vm.exception.is_none() {
             if mode == LoadMode::File {
                 let msg = format!("Cannot open file '{}'", String::from_utf8_lossy(&source));
-                vm.throw_error("Error", msg);
+                vm.throw_error(if html { "Error" } else { "Exception" }, msg);
             } else {
                 throw_dom_err(vm, DomErr::InvalidState, true);
             }
         }
         return Zval::Null;
     };
+    if !html && mode == LoadMode::File {
+        unsafe {
+            let raw_url = ffi::php_dom_shim_doc_url(docp);
+            if let Some(mut url) = xmlbytes(raw_url)
+                && !url.starts_with(b"file:/")
+                && !url.windows(3).any(|part| part == b"://")
+            {
+                url.splice(..0, b"file://".iter().copied());
+                let new_url = ffi::php_dom_shim_xml_strdup(cstr(&url).as_ptr());
+                if !new_url.is_null() {
+                    ffi::php_dom_shim_doc_set_url(docp, new_url);
+                    ffi::php_dom_shim_free(raw_url.cast_mut().cast());
+                }
+            }
+        }
+    }
     // an unspecified encoding defaults to UTF-8 for the modern API
     unsafe {
         if ffi::php_dom_shim_doc_encoding(docp).is_null() {

@@ -241,7 +241,11 @@ pub(super) fn parse_fragment(
 }
 
 /// Parse documents for which xmloxide's tree carries all required metadata.
-pub(super) fn parse_xml_document(source: &[u8], options: i64) -> Option<ffi::xmlDocPtr> {
+pub(super) fn parse_xml_document(
+    source: &[u8],
+    options: i64,
+    encoding: Option<&[u8]>,
+) -> Option<ffi::xmlDocPtr> {
     use std::os::unix::ffi::OsStrExt;
 
     // Diagnostics still go through the fallback parser. The other flags
@@ -262,13 +266,25 @@ pub(super) fn parse_xml_document(source: &[u8], options: i64) -> Option<ffi::xml
     {
         return None;
     }
-    let parsed = xmloxide::parser::parse_str(std::str::from_utf8(source).ok()?).ok()?;
+    let text = if let Some(encoding) = encoding {
+        let codec = if encoding.eq_ignore_ascii_case(b"UTF-8") {
+            UTF_8
+        } else if encoding.eq_ignore_ascii_case(b"Windows-1252") {
+            encoding_rs::WINDOWS_1252
+        } else {
+            return None;
+        };
+        codec.decode_without_bom_handling_and_without_replacement(source)?
+    } else {
+        std::borrow::Cow::Borrowed(std::str::from_utf8(source).ok()?)
+    };
+    let parsed = xmloxide::parser::parse_str(&text).ok()?;
     if !parsed.diagnostics.is_empty()
         || parsed.version.as_deref().is_some_and(|v| v != "1.0")
         || parsed
             .encoding
             .as_deref()
-            .is_some_and(|e| !e.eq_ignore_ascii_case("UTF-8"))
+            .is_some_and(|e| encoding.is_none() && !e.eq_ignore_ascii_case("UTF-8"))
         || parsed
             .children(parsed.root())
             .any(|id| matches!(parsed.node(id).kind, NodeKind::DocumentType { .. }))
@@ -304,7 +320,12 @@ pub(super) fn parse_xml_document(source: &[u8], options: i64) -> Option<ffi::xml
         ffi::php_dom_shim_doc_set_encoding(
             doc,
             ffi::php_dom_shim_xml_strdup(
-                cstr(parsed.encoding.as_deref().unwrap_or("UTF-8").as_bytes()).as_ptr(),
+                cstr(
+                    encoding
+                        .or_else(|| parsed.encoding.as_deref().map(str::as_bytes))
+                        .unwrap_or(b"UTF-8"),
+                )
+                .as_ptr(),
             ),
         );
         ffi::php_dom_shim_doc_set_standalone(doc, parsed.standalone.map_or(-1, i32::from));

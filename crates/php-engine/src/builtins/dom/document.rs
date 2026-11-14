@@ -136,6 +136,20 @@ pub fn parse_ex(
     as_html: bool,
     bare: bool,
 ) -> (Option<*mut ffi::xmlDoc>, ParseErrors) {
+    parse_memory(vm, props, mode, source, options, as_html, bare, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn parse_memory(
+    vm: &mut Vm,
+    props: &DocProps,
+    mode: LoadMode,
+    source: &[u8],
+    options: i64,
+    as_html: bool,
+    bare: bool,
+    encoding: Option<*mut c_void>,
+) -> (Option<*mut ffi::xmlDoc>, ParseErrors) {
     let mut errors = ParseErrors::default();
     let validate = props.validateonparse;
     let resolve_externals = props.resolveexternals;
@@ -190,7 +204,11 @@ pub fn parse_ex(
         return (if doc.is_null() { None } else { Some(doc) }, errors);
     }
 
-    let src = crate::zval::prefix_nul(source).to_vec();
+    let src = if encoding.is_some() {
+        source
+    } else {
+        crate::zval::prefix_nul(source)
+    };
     let ctxt = unsafe {
         ffi::xmlCreateMemoryParserCtxt(
             src.as_ptr() as *const std::os::raw::c_char,
@@ -217,6 +235,10 @@ pub fn parse_ex(
             }
         }
         ffi::php_dom_shim_sanitize_parse_ctxt(ctxt);
+        if let Some(handler) = encoding {
+            ffi::xmlSwitchToEncoding(ctxt, handler);
+            opts |= ffi::XML_PARSE_IGNORE_ENC;
+        }
         ffi::xmlCtxtUseOptions(ctxt, opts);
         ffi::xmlParseDocument(ctxt);
     }
@@ -244,6 +266,16 @@ pub fn parse_file(
     props: &DocProps,
     source: &[u8],
     options: i64,
+) -> (Option<*mut ffi::xmlDoc>, ParseErrors) {
+    parse_file_with_encoding(vm, props, source, options, None)
+}
+
+pub(super) fn parse_file_with_encoding(
+    vm: &mut Vm,
+    props: &DocProps,
+    source: &[u8],
+    options: i64,
+    encoding: Option<*mut c_void>,
 ) -> (Option<*mut ffi::xmlDoc>, ParseErrors) {
     let mut errors = ParseErrors::default();
     let validate = props.validateonparse;
@@ -310,6 +342,10 @@ pub fn parse_file(
             &mut errors as *mut _ as *mut c_void,
         );
         ffi::php_dom_shim_sanitize_parse_ctxt(ctxt);
+        if let Some(handler) = encoding {
+            ffi::xmlSwitchToEncoding(ctxt, handler);
+            opts |= ffi::XML_PARSE_IGNORE_ENC;
+        }
         ffi::xmlCtxtUseOptions(ctxt, opts);
         ffi::xmlParseDocument(ctxt);
     }

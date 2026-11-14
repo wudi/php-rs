@@ -157,12 +157,14 @@ pub const XML_PARSE_NOERROR: c_int = 1 << 5;
 pub const XML_PARSE_NOWARNING: c_int = 1 << 6;
 pub const XML_PARSE_PEDANTIC: c_int = 1 << 7;
 pub const XML_PARSE_NOBLANKS: c_int = 1 << 8;
+pub const XML_PARSE_XINCLUDE: c_int = 1 << 10;
 pub const XML_PARSE_NONET: c_int = 1 << 11;
 pub const XML_PARSE_NSCLEAN: c_int = 1 << 13;
 pub const XML_PARSE_NOCDATA: c_int = 1 << 14;
 pub const XML_PARSE_NOXINCNODE: c_int = 1 << 15;
 pub const XML_PARSE_COMPACT: c_int = 1 << 16;
 pub const XML_PARSE_HUGE: c_int = 1 << 19;
+pub const XML_PARSE_IGNORE_ENC: c_int = 1 << 21;
 pub const XML_PARSE_BIG_LINES: c_int = 1 << 22;
 
 // `xmlSaveOption`
@@ -376,6 +378,7 @@ unsafe extern "C" {
     pub fn xmlFreeParserCtxt(ctxt: xmlParserCtxtPtr);
     pub fn xmlCtxtUseOptions(ctxt: xmlParserCtxtPtr, options: c_int) -> c_int;
     pub fn xmlFindCharEncodingHandler(name: *const c_char) -> *mut c_void;
+    pub fn xmlSwitchToEncoding(ctxt: *mut xmlParserCtxt, handler: *mut c_void) -> c_int;
     pub fn xmlCharEncCloseFunc(handler: *mut c_void) -> c_int;
     pub fn xmlCanonicPath(path: *const xmlChar) -> *mut xmlChar;
     pub fn htmlNewDoc(uri: *const xmlChar, external_id: *const xmlChar) -> xmlDocPtr;
