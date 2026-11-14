@@ -122,10 +122,10 @@ final class CachedZipDownloader extends ZipDownloader
 
         $cacheDir = $this->config->get('cache-files-dir');
         $cacheRoot = $cacheDir . '/.php-rs-extracted-v2';
-        $readOnly = $this->config->get('cache-read-only');
-        if ($this->worker === false || !function_exists('proc_open')) {
+        if ($this->worker === false || !function_exists('proc_open') || !$this->cache?->isEnabled()) {
             return parent::extract($package, $file, $path);
         }
+        $readOnly = $this->cache->isReadOnly();
         $cacheRootExists = is_dir($cacheRoot);
         if ($readOnly && !$cacheRootExists) {
             return parent::extract($package, $file, $path);
