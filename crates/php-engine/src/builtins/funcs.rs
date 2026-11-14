@@ -1,6 +1,7 @@
 //! Function handling (`ext/standard/basic_functions.c`, Zend builtins)
 //! plus the Closure and Generator classes.
 
+use std::borrow::Cow;
 use std::rc::Rc;
 
 use super::{BuiltinClass, arg, has_arg};
@@ -1100,7 +1101,15 @@ impl Vm {
 
 /// `php_canonicalize_version` (versioning.c:28): `[-_+]` -> `.`, and a dot
 /// between a digit and a non-digit.
-fn canonicalize_version(v: &[u8]) -> Vec<u8> {
+fn canonicalize_version(v: &[u8]) -> Cow<'_, [u8]> {
+    // Dotted numeric versions already have the separators Zend would emit.
+    if v.first().is_some_and(u8::is_ascii_digit)
+        && v.last().is_some_and(u8::is_ascii_digit)
+        && v.iter().all(|byte| byte.is_ascii_digit() || *byte == b'.')
+        && !v.windows(2).any(|pair| pair == b"..")
+    {
+        return Cow::Borrowed(v);
+    }
     let mut out = Vec::with_capacity(v.len() * 2);
     let mut lp = v.first().copied().unwrap_or(b'.');
     out.push(lp);
@@ -1130,7 +1139,7 @@ fn canonicalize_version(v: &[u8]) -> Vec<u8> {
     if out.last() == Some(&b'.') {
         out.pop();
     }
-    out
+    Cow::Owned(out)
 }
 
 /// `compare_special_version_forms` (versioning.c:89): dev < alpha/a < beta/b
@@ -1175,22 +1184,20 @@ fn version_cmp(orig1: &[u8], orig2: &[u8]) -> i32 {
     let mut n1 = false;
     let mut n2 = false;
     let mut compare = 0i32;
-    fn part(v: &[u8], p: usize) -> (bool, &[u8]) {
-        let end = v[p..]
-            .iter()
-            .position(|&c| c == b'.')
-            .map_or(v.len(), |i| p + i);
-        (p < end, &v[p..end])
+    fn part(v: &[u8]) -> (bool, &[u8]) {
+        match v.iter().position(|&c| c == b'.') {
+            Some(end) => (true, &v[..end]),
+            None => (false, v),
+        }
     }
     // while (*p1 && *p2): both must have a current part
     while p1 < ver1.len() && p2 < ver2.len() {
-        n1 = ver1[p1..].contains(&b'.');
-        n2 = ver2[p2..].contains(&b'.');
-        let (e1, c1) = part(&ver1, p1);
-        let (e2, c2) = part(&ver2, p2);
-        let d1 = c1.first().is_some_and(|c| c.is_ascii_digit());
-        let d2 = c2.first().is_some_and(|c| c.is_ascii_digit());
-        let _ = (e1, e2);
+        let c1;
+        let c2;
+        (n1, c1) = part(&ver1[p1..]);
+        (n2, c2) = part(&ver2[p2..]);
+        let d1 = c1.first().is_some_and(u8::is_ascii_digit);
+        let d2 = c2.first().is_some_and(u8::is_ascii_digit);
         if d1 && d2 {
             // strtol saturates overflowing positive components at LONG_MAX.
             // Compare at full width before returning a normalized result.
@@ -1237,11 +1244,15 @@ fn version_cmp(orig1: &[u8], orig2: &[u8]) -> i32 {
 }
 
 fn version_compare(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let v1 = vm.zval_to_bytes_silent(&arg(args, 0));
-    let v2 = vm.zval_to_bytes_silent(&arg(args, 1));
+    let bytes = |i| match args.get(i) {
+        Some(Zval::Str(value)) => Cow::Borrowed(value.as_bytes()),
+        _ => Cow::Owned(vm.zval_to_bytes_silent(&arg(args, i))),
+    };
+    let v1 = bytes(0);
+    let v2 = bytes(1);
     // ZPP "S!": omitted or null op means "return the comparison"
     let op = if has_arg(args, 2) && !arg(args, 2).is_null() {
-        Some(vm.zval_to_bytes_silent(&arg(args, 2)))
+        Some(bytes(2))
     } else {
         None
     };
@@ -1249,7 +1260,7 @@ fn version_compare(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(op) = op else {
         return Zval::Long(c as i64);
     };
-    let b = match op.as_slice() {
+    let b = match op.as_ref() {
         b"<" | b"lt" => c == -1,
         b"<=" | b"le" => c != 1,
         b">" | b"gt" => c == 1,
