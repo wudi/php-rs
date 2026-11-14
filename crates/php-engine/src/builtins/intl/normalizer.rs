@@ -16,7 +16,7 @@ use crate::vm::ops::to_long;
 use crate::zval::{ZStr, Zval};
 
 #[derive(Clone, Copy)]
-enum Form {
+pub(super) enum Form {
     Nfd,
     Nfkd,
     Nfc,
@@ -39,7 +39,7 @@ impl Form {
         }
     }
 
-    fn normalize(self, input: &str) -> Cow<'_, str> {
+    pub(super) fn normalize(self, input: &str) -> Cow<'_, str> {
         match self {
             Self::Nfd => DecomposingNormalizer::new_nfd().normalize(input),
             Self::Nfkd => DecomposingNormalizer::new_nfkd().normalize(input),

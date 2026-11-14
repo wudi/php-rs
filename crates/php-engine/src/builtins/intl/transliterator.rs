@@ -4,6 +4,7 @@
 //! grow-on-overflow transliteration loop.
 
 use super::icu::{self, U_ZERO_ERROR};
+use super::normalizer::Form;
 use super::utf::{utf8_or_none as utf8_of, utf16 as utf16_of};
 use super::{error_reset, set_custom_msg, set_error_code};
 use crate::array::ZArray;
@@ -25,6 +26,94 @@ const UTRANS_REVERSE: i32 = 1;
 pub struct TransData {
     pub utrans: *mut icu::UTransliterator,
     pub error: super::IntlError,
+    normalization: Option<Normalization>,
+}
+
+#[derive(Clone)]
+struct Normalization {
+    steps: Vec<NormalizationStep>,
+}
+
+#[derive(Clone)]
+struct NormalizationStep {
+    id: String,
+    explicit_any: bool,
+    form: Option<Form>,
+}
+
+impl Normalization {
+    fn parse(id: &[u8]) -> Option<Self> {
+        let id = std::str::from_utf8(id).ok()?.trim_ascii();
+        let id = id.strip_suffix(';').unwrap_or(id);
+        let mut steps = Vec::new();
+        for step in id.split(';').map(str::trim_ascii) {
+            let upper = step.to_ascii_uppercase();
+            let target = upper.strip_prefix("ANY-").unwrap_or(&upper);
+            let form = match target {
+                "NFC" => Some(Form::Nfc),
+                "NFD" => Some(Form::Nfd),
+                "NFKC" => Some(Form::Nfkc),
+                "NFKD" => Some(Form::Nfkd),
+                "NULL" => None,
+                _ => return None,
+            };
+            steps.push(NormalizationStep {
+                id: step.to_owned(),
+                explicit_any: target != upper,
+                form,
+            });
+        }
+        Some(Self { steps })
+    }
+
+    fn inverse(&self) -> Self {
+        let steps = self
+            .steps
+            .iter()
+            .rev()
+            .map(|step| {
+                let (target, form) = match step.form {
+                    Some(Form::Nfc) => ("NFD", Some(Form::Nfd)),
+                    Some(Form::Nfd) => ("NFC", Some(Form::Nfc)),
+                    Some(Form::Nfkc) => ("NFKD", Some(Form::Nfkd)),
+                    Some(Form::Nfkd) => ("NFKC", Some(Form::Nfkc)),
+                    None => ("Null", None),
+                    Some(Form::NfkcCasefold) => unreachable!("unsupported transliterator form"),
+                };
+                let id = if step.explicit_any {
+                    format!("Any-{target}")
+                } else {
+                    target.to_owned()
+                };
+                NormalizationStep {
+                    id,
+                    explicit_any: step.explicit_any,
+                    form,
+                }
+            })
+            .collect();
+        Self { steps }
+    }
+
+    fn id(&self) -> String {
+        self.steps
+            .iter()
+            .map(|step| step.id.as_str())
+            .collect::<Vec<_>>()
+            .join(";")
+    }
+
+    fn apply(&self, input: &[u16], start: usize, end: usize) -> Option<Zval> {
+        let prefix = String::from_utf16(&input[..start]).ok()?;
+        let mut text = String::from_utf16(&input[start..end]).ok()?;
+        let suffix = String::from_utf16(&input[end..]).ok()?;
+        for form in self.steps.iter().filter_map(|step| step.form) {
+            if let std::borrow::Cow::Owned(normalized) = form.normalize(&text) {
+                text = normalized;
+            }
+        }
+        Some(Zval::from(prefix + &text + &suffix))
+    }
 }
 
 impl Drop for TransData {
@@ -40,11 +129,17 @@ fn create(_vm: &mut Vm, _ce: &std::rc::Rc<crate::class::ClassEntry>) -> Extra {
     Extra::Native(Box::new(TransData {
         utrans: std::ptr::null_mut(),
         error: Default::default(),
+        normalization: None,
     }))
 }
 
 fn trans_of(o: &ZObj) -> Option<*mut icu::UTransliterator> {
     o.native(|d: &mut TransData| d.utrans)
+}
+
+fn normalization_of(o: &ZObj) -> Option<Normalization> {
+    o.native(|d: &mut TransData| d.normalization.clone())
+        .flatten()
 }
 
 fn obj_code(o: &ZObj) -> i32 {
@@ -63,7 +158,7 @@ fn fetch(vm: &mut Vm, a: &[Zval]) -> Option<ZObj> {
     let o = super::common_obj(vm, a)?;
     set_obj(&o, U_ZERO_ERROR, None);
     let p = trans_of(&o)?;
-    if p.is_null() {
+    if p.is_null() && normalization_of(&o).is_none() {
         vm.throw_error("Error", "Found unconstructed Transliterator");
         return None;
     }
@@ -99,20 +194,43 @@ fn object_construct(vm: &mut Vm, o: &ZObj, utrans: *mut icu::UTransliterator) ->
     };
     status = U_ZERO_ERROR;
     let _ = &mut status;
-    // the readonly `$id` slot is the class's first declared property
-    if let Some(slot) = o.props.borrow_mut().first_mut() {
-        *slot = Zval::Str(ZStr::new(s));
-    }
+    write_id(o, Zval::Str(ZStr::new(s)));
     let _ = vm;
     true
 }
 
+fn write_id(o: &ZObj, id: Zval) {
+    if let Some(slot) = o.props.borrow_mut().first_mut() {
+        *slot = id;
+    }
+}
+
+fn install_normalization(o: &ZObj, normalization: Normalization) {
+    write_id(o, Zval::from(normalization.id()));
+    o.native(|d: &mut TransData| d.normalization = Some(normalization));
+}
+
 /// `create_transliterator` (transliterator_methods.c:30).
 fn make(vm: &mut Vm, id: &[u8], direction: i64) -> Option<Zval> {
+    make_inner(vm, id, direction, true)
+}
+
+fn make_inner(vm: &mut Vm, id: &[u8], direction: i64, native: bool) -> Option<Zval> {
     let ce = vm.find_class(b"Transliterator")?;
     let o = vm.instantiate_raw(&ce);
     if direction != FORWARD && direction != REVERSE {
         return None;
+    }
+    if native && let Some(normalization) = Normalization::parse(id) {
+        install_normalization(
+            &o,
+            if direction == REVERSE {
+                normalization.inverse()
+            } else {
+                normalization
+            },
+        );
+        return Some(Zval::Obj(o));
     }
     let u = match utf16_of(id) {
         Ok(u) => u,
@@ -254,6 +372,10 @@ fn create_inverse(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let no = vm.instantiate_raw(&ce);
+    if let Some(normalization) = normalization_of(&o) {
+        install_normalization(&no, normalization.inverse());
+        return Zval::Obj(no);
+    }
     let mut status: i32 = U_ZERO_ERROR;
     let n = unsafe { icu::utrans_openInverse(p, &mut status) };
     set_obj(&no, status, None);
@@ -388,7 +510,26 @@ fn transliterate(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         set_custom_msg(vm, &msg);
         return Zval::Bool(false);
     }
-    let p = trans_of(&o).unwrap_or(std::ptr::null_mut());
+    let compatibility;
+    let p = if let Some(normalization) = normalization_of(&o) {
+        let end = if limit == -1 {
+            ustr.len()
+        } else {
+            limit as usize
+        };
+        if let Some(result) = normalization.apply(&ustr, start as usize, end) {
+            return result;
+        }
+        // ICU's UTF-16 API can address the middle of a surrogate pair.
+        let Some(Zval::Obj(object)) = make_inner(vm, normalization.id().as_bytes(), FORWARD, false)
+        else {
+            return Zval::Bool(false);
+        };
+        compatibility = object;
+        trans_of(&compatibility).unwrap_or(std::ptr::null_mut())
+    } else {
+        trans_of(&o).unwrap_or(std::ptr::null_mut())
+    };
     let mut capacity = ustr.len() + 1;
     loop {
         // ICU writes into a scratch copy; ustr stays the source for a retry
@@ -484,6 +625,13 @@ pub static TRANSLITERATOR: BuiltinClass = BuiltinClass {
 
 /// `transliterator_clone_object`: `utrans_clone` and a fresh `$id`.
 pub fn clone_data(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
+    if let Some(normalization) = normalization_of(o) {
+        return Some(Extra::Native(Box::new(TransData {
+            utrans: std::ptr::null_mut(),
+            error: Default::default(),
+            normalization: Some(normalization),
+        })));
+    }
     let p = trans_of(o)?;
     if p.is_null() {
         vm.throw_error("Error", "Cannot clone uninitialized Transliterator");
@@ -500,6 +648,7 @@ pub fn clone_data(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
     Some(Extra::Native(Box::new(TransData {
         utrans: n,
         error: Default::default(),
+        normalization: None,
     })))
 }
 
@@ -518,6 +667,7 @@ crate::native_leaf!(
     TransData,
     TransData {
         utrans: _,
-        error: _
+        error: _,
+        normalization: _
     }
 );
