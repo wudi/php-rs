@@ -150,7 +150,6 @@ final class LockedInstallApplication extends Application
                 $name = $probe->getFirstArgument();
                 if ($name !== null && $this->find($name)->getName() === 'install') {
                     $this->useInstallConcurrency = true;
-                    Platform::putEnv('COMPOSER_MAX_PARALLEL_HTTP', '20');
                 }
             } catch (ExceptionInterface | \InvalidArgumentException $ignored) {
                 // Composer reports invalid arguments through its normal path.
@@ -177,8 +176,16 @@ final class LockedInstallApplication extends Application
         return $status;
     }
 
-    private function tuneHostConnections(\Composer\Composer $composer): void
+    private function tuneInstallConcurrency(\Composer\Composer $composer): void
     {
+        $http = $composer->getLoop()->getHttpDownloader();
+        if (get_class($http) !== \Composer\Util\HttpDownloader::class) {
+            return;
+        }
+
+        // Keep the default local to the downloader so scripts, plugins and
+        // nested Composer commands inherit the caller's environment.
+        (new \ReflectionProperty($http, 'maxJobs'))->setValue($http, 20);
         if (!defined('CURLMOPT_MAX_HOST_CONNECTIONS') || !function_exists('curl_multi_setopt')
             || \Composer\Util\Http\ProxyManager::getInstance()->hasProxy()) {
             return;
@@ -186,10 +193,6 @@ final class LockedInstallApplication extends Application
 
         // Composer 2.11.2 exposes no setter for the multi handle. Tune the
         // pinned implementation while retaining its HTTP and retry logic.
-        $http = $composer->getLoop()->getHttpDownloader();
-        if (get_class($http) !== \Composer\Util\HttpDownloader::class) {
-            return;
-        }
         $curl = (new \ReflectionProperty($http, 'curl'))->getValue($http);
         if ($curl !== null && get_class($curl) === \Composer\Util\Http\CurlDownloader::class) {
             $multi = (new \ReflectionProperty($curl, 'multiHandle'))->getValue($curl);
@@ -204,8 +207,8 @@ final class LockedInstallApplication extends Application
             return $composer;
         }
         $this->configured = $composer;
-        if ($this->useInstallConcurrency) {
-            $this->tuneHostConnections($composer);
+        if ($this->useInstallConcurrency && Platform::getEnv('COMPOSER_MAX_PARALLEL_HTTP') === false) {
+            $this->tuneInstallConcurrency($composer);
         }
 
         $composer->getEventDispatcher()->addListener(InstallerEvents::PRE_OPERATIONS_EXEC, static function (InstallerEvent $event): void {

@@ -42,9 +42,15 @@ def run_benchmark(project, urls, php, binary, phar, runs, counters, lock):
         "require": {pkg["name"]: "1.0.0" for pkg in packages},
         "repositories": [{"packagist.org": False}, {"type": "package", "package": packages}],
         "config": {"secure-http": False},
+        "scripts": {"pre-install-cmd": "@php probe.php"},
     }
     manifest_bytes = json.dumps(manifest).encode()
     (project / "composer.json").write_bytes(manifest_bytes)
+    (project / "probe.php").write_text(
+        "<?php file_put_contents(__DIR__ . '/parallel.json', "
+        "json_encode(getenv('COMPOSER_MAX_PARALLEL_HTTP')));"
+    )
+    probe_output = project / "parallel.json"
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("COMPOSER", "PHP_RS_COMPOSER"))
            and not key.lower().endswith("_proxy")}
@@ -54,7 +60,7 @@ def run_benchmark(project, urls, php, binary, phar, runs, counters, lock):
                no_proxy="127.0.0.1")
     official = [php, str(phar)]
     native = [str(binary), "composer"]
-    flags = ["--no-interaction", "--no-progress", "--no-plugins", "--no-scripts", "--no-cache"]
+    flags = ["--no-interaction", "--no-progress", "--no-plugins", "--no-cache"]
     subprocess.run([*official, "update", "--no-install", "--no-audit", *flags],
                    cwd=project, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True)
     subprocess.run([*native, "--version"], cwd=project, env=env, capture_output=True, check=True)
@@ -71,6 +77,7 @@ def run_benchmark(project, urls, php, binary, phar, runs, counters, lock):
                 case_env["COMPOSER_MAX_PARALLEL_HTTP"] = parallel
             with lock:
                 counters.update(active=0, peak=0, requests=0)
+            probe_output.unlink(missing_ok=True)
             start = time.perf_counter()
             result = subprocess.run([*command, "-d", str(project), "install", *flags],
                                     cwd=project, env=case_env, capture_output=True, timeout=60)
@@ -81,6 +88,7 @@ def run_benchmark(project, urls, php, binary, phar, runs, counters, lock):
             assert counters["requests"] == len(packages), (label, counters)
             if parallel is not None:
                 assert counters["peak"] <= int(parallel), counters
+            assert json.loads(probe_output.read_bytes()) == (parallel if parallel is not None else False)
             assert lock_path.read_bytes() == lock_bytes
             assert (project / "composer.json").read_bytes() == manifest_bytes
             actual = snapshot(project / "vendor")
