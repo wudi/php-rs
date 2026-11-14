@@ -808,6 +808,35 @@ fn serialize(
                                 out.extend_from_slice(b"?>");
                             }
                             XML_ENTITY_DECL => entity_declaration(&mut out, declaration)?,
+                            XML_ATTRIBUTE_DECL => {
+                                let mut element = std::ptr::null();
+                                let mut prefix = std::ptr::null();
+                                let mut required = 0;
+                                if unsafe {
+                                    ffi::php_dom_shim_dtd_cdata_attribute(
+                                        declaration,
+                                        &mut element,
+                                        &mut prefix,
+                                        &mut required,
+                                    )
+                                } == 0
+                                {
+                                    return None;
+                                }
+                                out.extend_from_slice(b"<!ATTLIST ");
+                                out.extend_from_slice(&xmlbytes(element)?);
+                                out.push(b' ');
+                                if let Some(prefix) = xmlbytes(prefix) {
+                                    out.extend_from_slice(&prefix);
+                                    out.push(b':');
+                                }
+                                out.extend_from_slice(&node_name_bytes(declaration));
+                                out.extend_from_slice(if required != 0 {
+                                    b" CDATA #REQUIRED>\n"
+                                } else {
+                                    b" CDATA #IMPLIED>\n"
+                                });
+                            }
                             XML_ELEMENT_DECL => {
                                 out.extend_from_slice(b"<!ELEMENT ");
                                 if let Some(prefix) = unsafe {

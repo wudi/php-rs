@@ -839,9 +839,15 @@ xmloxide and serialize through the modern Rust serializer. The adapter
 preserves their declaration order, original literal, identifiers, and
 base URI. References to plain-text internal entities in content and
 ordinary attributes preserve their reference nodes and share the
-declaration's replacement text. Entity references in namespace declarations
-and `xml:id`, markup replacement text, other entity forms, attribute
-declarations, and external DTD loading still use the libxml2 parser.
+declaration's replacement text. Internal `ATTLIST` declarations for
+`CDATA #IMPLIED` and `CDATA #REQUIRED` use xmloxide, including qualified
+names and multiple attributes in one declaration. The modern Rust serializer
+writes one declaration per attribute, matching PHP. The remaining attribute
+types need value normalization and, for `ID`, the DOM ID index. Default
+values need separate verification of declared defaults and attributes
+materialized under `LIBXML_DTDATTR`. Entity references in namespace
+declarations and `xml:id`, markup replacement text, other entity forms,
+and external DTD loading still use the libxml2 parser.
 Conflicting encoding declarations and unsupported encodings also use it.
 The modern DOM Rust serializer writes generic UTF-16 with PHP's BOM
 placement for documents and subtrees. Byte comparisons cover explicit

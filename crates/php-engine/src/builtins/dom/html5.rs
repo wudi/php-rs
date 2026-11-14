@@ -430,6 +430,7 @@ enum DtdDeclaration<'a> {
         model: DtdElementModel<'a>,
     },
     Notation(NotationDecl),
+    Attribute(xmloxide::validation::dtd::AttributeDecl),
     Entity {
         name: String,
         value: DtdEntityValue,
@@ -469,6 +470,7 @@ fn supported_dtd_declarations(source: &str) -> Option<(usize, Vec<DtdDeclaration
     let mut declarations = Vec::new();
     let mut notations = std::collections::HashSet::new();
     let mut entities = std::collections::HashSet::new();
+    let mut attributes = std::collections::HashSet::new();
     while !rest.starts_with(']') {
         let (declaration, tail) = if let Some(comment) = rest.strip_prefix("<!--") {
             let (content, tail) = comment.split_once("-->")?;
@@ -498,6 +500,52 @@ fn supported_dtd_declarations(source: &str) -> Option<(usize, Vec<DtdDeclaration
                 return None;
             }
             (DtdDeclaration::Entity { name, value }, tail)
+        } else if rest.starts_with("<!ATTLIST") {
+            use xmloxide::validation::dtd::{AttributeDefault, AttributeType};
+
+            let (declaration, tail) = take_dtd_markup(rest)?;
+            let syntax = declaration.strip_prefix("<!ATTLIST")?.strip_suffix('>')?;
+            if !syntax.starts_with(whitespace) {
+                return None;
+            }
+            let mut tokens = syntax.split(whitespace).filter(|token| !token.is_empty());
+            let element = tokens.next()?;
+            if !qname(element.as_bytes()) {
+                return None;
+            }
+            let mut count = 0;
+            while let Some(attribute) = tokens.next() {
+                if !qname(attribute.as_bytes())
+                    // libxml reports a warning even without validation.
+                    || attribute == "xml:id"
+                    || tokens.next()? != "CDATA"
+                    || !matches!(tokens.next()?, "#IMPLIED" | "#REQUIRED")
+                    || !attributes.insert((element, attribute))
+                {
+                    return None;
+                }
+                count += 1;
+            }
+            let dtd = xmloxide::validation::dtd::parse_dtd(declaration).ok()?;
+            if dtd.declarations.len() != count {
+                return None;
+            }
+            for entry in dtd.declarations {
+                let xmloxide::validation::dtd::DtdDeclaration::Attlist(attribute) = entry else {
+                    return None;
+                };
+                if !matches!(attribute.attribute_type, AttributeType::CData)
+                    || !matches!(
+                        attribute.default,
+                        AttributeDefault::Implied | AttributeDefault::Required
+                    )
+                {
+                    return None;
+                }
+                declarations.push(DtdDeclaration::Attribute(attribute));
+            }
+            rest = tail.trim_start_matches(whitespace);
+            continue;
         } else if rest.starts_with("<!NOTATION") {
             let (notation, tail) = parse_dtd_notation(rest)?;
             if !notations.insert(notation.name.clone()) {
@@ -748,6 +796,30 @@ fn materialize_dtd_declarations(
                         content.as_ptr(),
                         public.as_ref().map_or(std::ptr::null(), |id| id.as_ptr()),
                         system.as_ref().map_or(std::ptr::null(), |id| id.as_ptr()),
+                    )
+                } == 0
+                {
+                    return None;
+                }
+            }
+            DtdDeclaration::Attribute(attribute) => {
+                use xmloxide::validation::dtd::AttributeDefault;
+
+                let element = cstr(attribute.element_name.as_bytes());
+                let (prefix, name) = attribute.attribute_name.split_once(':').map_or(
+                    (None, attribute.attribute_name.as_str()),
+                    |(prefix, name)| (Some(cstr(prefix.as_bytes())), name),
+                );
+                let name = cstr(name.as_bytes());
+                if unsafe {
+                    ffi::php_dom_shim_dtd_add_cdata_attribute(
+                        dtd,
+                        element.as_ptr(),
+                        name.as_ptr(),
+                        prefix
+                            .as_ref()
+                            .map_or(std::ptr::null(), |prefix| prefix.as_ptr()),
+                        i32::from(matches!(attribute.default, AttributeDefault::Required)),
                     )
                 } == 0
                 {
