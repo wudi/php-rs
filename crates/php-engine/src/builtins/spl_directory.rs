@@ -281,12 +281,13 @@ pub(crate) fn uncloneable(ce: &ClassEntry) -> bool {
 /// install a handler set that rejects every method call before the standard
 /// lookup while the object has neither a directory handle nor an orig_path.
 pub(crate) fn get_method_check(vm: &mut Vm, o: &ZObj) -> bool {
-    let check =
-        o.ce().is_subclass_of_name(b"splfileobject") || o.ce().is_subclass_of_name(b"globiterator");
-    if !check {
-        return false;
-    }
-    let unset = with_fs(o, |d| d.orig_path.is_none() && !d.initialized()).unwrap_or(false);
+    let unset = with_fs(o, |d| {
+        d.orig_path.is_none()
+            && !d.initialized()
+            && (o.ce().is_subclass_of_name(b"splfileobject")
+                || o.ce().is_subclass_of_name(b"globiterator"))
+    })
+    .unwrap_or(false);
     if unset {
         vm.plain_error("The parent constructor was not called: the object is in an invalid state");
     }
