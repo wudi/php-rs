@@ -471,6 +471,7 @@ fn supported_dtd_declarations(source: &str) -> Option<(usize, Vec<DtdDeclaration
     let mut notations = std::collections::HashSet::new();
     let mut entities = std::collections::HashSet::new();
     let mut attributes = std::collections::HashSet::new();
+    let mut id_elements = std::collections::HashSet::new();
     while !rest.starts_with(']') {
         let (declaration, tail) = if let Some(comment) = rest.strip_prefix("<!--") {
             let (content, tail) = comment.split_once("-->")?;
@@ -501,7 +502,7 @@ fn supported_dtd_declarations(source: &str) -> Option<(usize, Vec<DtdDeclaration
             }
             (DtdDeclaration::Entity { name, value }, tail)
         } else if rest.starts_with("<!ATTLIST") {
-            use xmloxide::validation::dtd::{AttributeDefault, AttributeType};
+            use xmloxide::validation::dtd::AttributeDefault;
 
             let (declaration, tail) = take_dtd_markup(rest)?;
             let syntax = declaration.strip_prefix("<!ATTLIST")?.strip_suffix('>')?;
@@ -518,7 +519,10 @@ fn supported_dtd_declarations(source: &str) -> Option<(usize, Vec<DtdDeclaration
                 if !qname(attribute.as_bytes())
                     // libxml reports a warning even without validation.
                     || attribute == "xml:id"
-                    || tokens.next()? != "CDATA"
+                    || !matches!(
+                        tokens.next()?,
+                        "CDATA" | "ID" | "IDREF" | "IDREFS" | "ENTITY" | "ENTITIES" | "NMTOKEN" | "NMTOKENS"
+                    )
                     || !matches!(tokens.next()?, "#IMPLIED" | "#REQUIRED")
                     || !attributes.insert((element, attribute))
                 {
@@ -531,14 +535,23 @@ fn supported_dtd_declarations(source: &str) -> Option<(usize, Vec<DtdDeclaration
                 return None;
             }
             for entry in dtd.declarations {
+                use xmloxide::validation::dtd::AttributeType;
+
                 let xmloxide::validation::dtd::DtdDeclaration::Attlist(attribute) = entry else {
                     return None;
                 };
-                if !matches!(attribute.attribute_type, AttributeType::CData)
+                let name = attribute.attribute_name.as_str();
+                if (!matches!(attribute.attribute_type, AttributeType::CData)
+                    && (name == "xmlns" || name.starts_with("xmlns:") || name.starts_with("xml:")))
                     || !matches!(
                         attribute.default,
                         AttributeDefault::Implied | AttributeDefault::Required
                     )
+                {
+                    return None;
+                }
+                if matches!(attribute.attribute_type, AttributeType::Id)
+                    && !id_elements.insert(element)
                 {
                     return None;
                 }
@@ -803,8 +816,19 @@ fn materialize_dtd_declarations(
                 }
             }
             DtdDeclaration::Attribute(attribute) => {
-                use xmloxide::validation::dtd::AttributeDefault;
+                use xmloxide::validation::dtd::{AttributeDefault, AttributeType};
 
+                let kind = match attribute.attribute_type {
+                    AttributeType::CData => ffi::XML_ATTRIBUTE_CDATA,
+                    AttributeType::Id => ffi::XML_ATTRIBUTE_ID,
+                    AttributeType::IdRef => ffi::XML_ATTRIBUTE_IDREF,
+                    AttributeType::IdRefs => ffi::XML_ATTRIBUTE_IDREFS,
+                    AttributeType::Entity => ffi::XML_ATTRIBUTE_ENTITY,
+                    AttributeType::Entities => ffi::XML_ATTRIBUTE_ENTITIES,
+                    AttributeType::NmToken => ffi::XML_ATTRIBUTE_NMTOKEN,
+                    AttributeType::NmTokens => ffi::XML_ATTRIBUTE_NMTOKENS,
+                    AttributeType::Notation(_) | AttributeType::Enumeration(_) => return None,
+                };
                 let element = cstr(attribute.element_name.as_bytes());
                 let (prefix, name) = attribute.attribute_name.split_once(':').map_or(
                     (None, attribute.attribute_name.as_str()),
@@ -812,13 +836,14 @@ fn materialize_dtd_declarations(
                 );
                 let name = cstr(name.as_bytes());
                 if unsafe {
-                    ffi::php_dom_shim_dtd_add_cdata_attribute(
+                    ffi::php_dom_shim_dtd_add_attribute(
                         dtd,
                         element.as_ptr(),
                         name.as_ptr(),
                         prefix
                             .as_ref()
                             .map_or(std::ptr::null(), |prefix| prefix.as_ptr()),
+                        kind,
                         i32::from(matches!(attribute.default, AttributeDefault::Required)),
                     )
                 } == 0
@@ -1523,7 +1548,47 @@ fn materialize_attribute(
     use xmlparser::{Reference, Stream};
 
     let name = cstr(attribute.name.as_bytes());
-    let value = cstr(attribute.value.as_bytes());
+    let kind = if unsafe { ffi::php_dom_shim_doc_int_subset(doc) }.is_null() {
+        0
+    } else {
+        let element = cstr(&super::qualified_name(node, false));
+        let prefix = attribute
+            .prefix
+            .as_ref()
+            .map(|prefix| cstr(prefix.as_bytes()));
+        unsafe {
+            ffi::php_dom_shim_dtd_attribute_type(
+                doc,
+                element.as_ptr(),
+                name.as_ptr(),
+                prefix
+                    .as_ref()
+                    .map_or(std::ptr::null(), |prefix| prefix.as_ptr()),
+            )
+        }
+    };
+    let value = if kind > ffi::XML_ATTRIBUTE_CDATA {
+        // libxml normalizes literal spaces before registering IDs. Entity
+        // references can change the registered value and keep their own nodes.
+        if attribute.raw_value.is_some() {
+            return None;
+        }
+        let normalized = attribute
+            .value
+            .split(' ')
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        cstr(normalized.as_bytes())
+    } else {
+        cstr(attribute.value.as_bytes())
+    };
+    let is_id = kind == ffi::XML_ATTRIBUTE_ID
+        || (attribute.prefix.as_deref() == Some("xml") && attribute.name == "id");
+    if is_id && !unsafe { ffi::xmlGetID(doc, value.as_ptr()) }.is_null() {
+        // Use the diagnostic parser for duplicate IDs.
+        return None;
+    }
     if let Some(mut raw) = attribute
         .raw_value
         .as_deref()

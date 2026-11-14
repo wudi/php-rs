@@ -1463,24 +1463,30 @@ const xmlChar *php_dom_shim_dtd_element_prefix(const xmlElement *element)
 	return element->prefix;
 }
 
-int php_dom_shim_dtd_add_cdata_attribute(xmlDtdPtr dtd, const xmlChar *element,
-		const xmlChar *name, const xmlChar *prefix, int required)
+int php_dom_shim_dtd_add_attribute(xmlDtdPtr dtd, const xmlChar *element,
+		const xmlChar *name, const xmlChar *prefix, int kind, int required)
 {
-	return xmlAddAttributeDecl(NULL, dtd, element, name, prefix, XML_ATTRIBUTE_CDATA,
+	return xmlAddAttributeDecl(NULL, dtd, element, name, prefix, kind,
 		required ? XML_ATTRIBUTE_REQUIRED : XML_ATTRIBUTE_IMPLIED, NULL, NULL) != NULL;
 }
 
-int php_dom_shim_dtd_cdata_attribute(const xmlAttribute *attribute,
+int php_dom_shim_dtd_attribute(const xmlAttribute *attribute,
 		const xmlChar **element, const xmlChar **prefix, int *required)
 {
-	if (attribute->atype != XML_ATTRIBUTE_CDATA
-			|| (attribute->def != XML_ATTRIBUTE_REQUIRED && attribute->def != XML_ATTRIBUTE_IMPLIED)) {
+	if (attribute->def != XML_ATTRIBUTE_REQUIRED && attribute->def != XML_ATTRIBUTE_IMPLIED) {
 		return 0;
 	}
 	*element = attribute->elem;
 	*prefix = attribute->prefix;
 	*required = attribute->def == XML_ATTRIBUTE_REQUIRED;
-	return 1;
+	return attribute->atype;
+}
+
+int php_dom_shim_dtd_attribute_type(xmlDocPtr doc, const xmlChar *element,
+		const xmlChar *name, const xmlChar *prefix)
+{
+	xmlAttributePtr decl = xmlGetDtdQAttrDesc(doc->intSubset, element, name, prefix);
+	return decl == NULL ? 0 : decl->atype;
 }
 
 int php_dom_shim_dtd_has_declaration_tables(const xmlDtd *dtd)

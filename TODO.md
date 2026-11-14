@@ -840,12 +840,13 @@ preserves their declaration order, original literal, identifiers, and
 base URI. References to plain-text internal entities in content and
 ordinary attributes preserve their reference nodes and share the
 declaration's replacement text. Internal `ATTLIST` declarations for
-`CDATA #IMPLIED` and `CDATA #REQUIRED` use xmloxide, including qualified
-names and multiple attributes in one declaration. The modern Rust serializer
-writes one declaration per attribute, matching PHP. The remaining attribute
-types need value normalization and, for `ID`, the DOM ID index. Default
-values need separate verification of declared defaults and attributes
-materialized under `LIBXML_DTDATTR`. Entity references in namespace
+`#IMPLIED` and `#REQUIRED` use xmloxide for CDATA, ID, IDREF(S), ENTITY/ENTITIES,
+and NMTOKEN(S). The bridge normalizes tokenized values and registers IDs in
+the shared tree. The modern Rust serializer writes one declaration per
+attribute, including qualified names. Enumeration and NOTATION attribute
+types, references in tokenized values, and duplicate ID diagnostics still
+need parity work. Default values need separate verification of declared
+defaults and attributes materialized under `LIBXML_DTDATTR`. Entity references in namespace
 declarations and `xml:id`, markup replacement text, other entity forms,
 and external DTD loading still use the libxml2 parser.
 Conflicting encoding declarations and unsupported encodings also use it.

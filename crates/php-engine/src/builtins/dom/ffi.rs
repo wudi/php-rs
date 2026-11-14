@@ -207,6 +207,16 @@ pub const XML_WITH_XPTR: c_int = 17;
 pub const XML_WITH_SCHEMAS: c_int = 25;
 
 /// `xmlEntityType`
+// xmlAttributeType
+pub const XML_ATTRIBUTE_CDATA: c_int = 1;
+pub const XML_ATTRIBUTE_ID: c_int = 2;
+pub const XML_ATTRIBUTE_IDREF: c_int = 3;
+pub const XML_ATTRIBUTE_IDREFS: c_int = 4;
+pub const XML_ATTRIBUTE_ENTITY: c_int = 5;
+pub const XML_ATTRIBUTE_ENTITIES: c_int = 6;
+pub const XML_ATTRIBUTE_NMTOKEN: c_int = 7;
+pub const XML_ATTRIBUTE_NMTOKENS: c_int = 8;
+
 pub const XML_INTERNAL_GENERAL_ENTITY: c_int = 1;
 pub const XML_EXTERNAL_GENERAL_PARSED_ENTITY: c_int = 2;
 pub const XML_EXTERNAL_GENERAL_UNPARSED_ENTITY: c_int = 3;
@@ -742,19 +752,27 @@ unsafe extern "C" {
     pub fn php_dom_shim_doc_set_url(d: xmlDocPtr, u: *mut xmlChar);
     pub fn php_dom_shim_doc_children(d: *const xmlDoc) -> xmlNodePtr;
     pub fn php_dom_shim_doc_int_subset(d: *const xmlDoc) -> xmlDtdPtr;
-    pub fn php_dom_shim_dtd_add_cdata_attribute(
+    pub fn php_dom_shim_dtd_add_attribute(
         dtd: xmlDtdPtr,
         element: *const xmlChar,
         name: *const xmlChar,
         prefix: *const xmlChar,
+        kind: c_int,
         required: c_int,
     ) -> c_int;
-    pub fn php_dom_shim_dtd_cdata_attribute(
+    pub fn php_dom_shim_dtd_attribute(
         node: *const xmlNode,
         element: *mut *const xmlChar,
         prefix: *mut *const xmlChar,
         required: *mut c_int,
     ) -> c_int;
+    pub fn php_dom_shim_dtd_attribute_type(
+        doc: xmlDocPtr,
+        element: *const xmlChar,
+        name: *const xmlChar,
+        prefix: *const xmlChar,
+    ) -> c_int;
+    pub fn xmlGetID(doc: xmlDocPtr, value: *const xmlChar) -> xmlAttrPtr;
     pub fn php_dom_shim_dtd_add_simple_element(
         dtd: xmlDtdPtr,
         name: *const xmlChar,
