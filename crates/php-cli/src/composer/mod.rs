@@ -4,7 +4,7 @@ use std::env;
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -113,7 +113,17 @@ fn runtime_dir() -> Result<PathBuf> {
 }
 
 fn verify_phar(path: &Path) -> Result<()> {
-    if hex::encode(Sha256::digest(fs::read(path)?)) != PHAR_SHA256 {
+    let mut file = File::open(path)?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let len = file.read(&mut buffer)?;
+        if len == 0 {
+            break;
+        }
+        digest.update(&buffer[..len]);
+    }
+    if hex::encode(digest.finalize()) != PHAR_SHA256 {
         return Err(format!(
             "{} failed the Composer {VERSION} SHA-256 check",
             path.display()
