@@ -102,14 +102,27 @@ final class CachedZipDownloader extends ZipDownloader
         $cacheDir = $this->config->get('cache-files-dir');
         $cacheRoot = $cacheDir . '/.php-rs-extracted-v2';
         $readOnly = $this->config->get('cache-read-only');
+        if ($this->worker === false || !function_exists('proc_open')) {
+            return parent::extract($package, $file, $path);
+        }
+        $cacheRootExists = is_dir($cacheRoot);
+        if ($readOnly && !$cacheRootExists) {
+            return parent::extract($package, $file, $path);
+        }
+
+        // clonefile requires both trees to be on the same filesystem.
+        $cacheStat = Silencer::call('stat', $cacheRootExists ? $cacheRoot : $cacheDir);
+        $destinationStat = Silencer::call('stat', $path);
+        if ($cacheStat !== false && $destinationStat !== false
+            && $cacheStat['dev'] !== $destinationStat['dev']) {
+            return parent::extract($package, $file, $path);
+        }
+
         if (!$this->pruned) {
             $this->pruned = true;
-            if (!$readOnly && is_dir($cacheRoot)) {
+            if (!$readOnly && $cacheRootExists) {
                 $this->cacheOperation('prune', '', $cacheDir, (string) $this->config->get('cache-files-ttl'));
             }
-        }
-        if ($readOnly && !is_dir($cacheRoot)) {
-            return parent::extract($package, $file, $path);
         }
         $digest = Silencer::call('hash_file', 'sha256', $file);
         if ($digest === false) {
