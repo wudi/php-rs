@@ -105,13 +105,16 @@ fn restore(source: &Path, destination: &Path, parent: &Path) -> Result<()> {
     }
 
     #[cfg(target_os = "macos")]
-    // Composer creates an empty extraction directory before invoking us.
-    // clonefile publishes the clone atomically. Recreate the empty directory
-    // if cloning fails so Composer can fall back to its usual extractor.
-    if fs::remove_dir(destination).is_ok() {
+    if let Ok(metadata) = fs::symlink_metadata(destination)
+        && metadata.is_dir()
+        && fs::remove_dir(destination).is_ok()
+    {
+        // The worker can have an older umask than Composer when a script
+        // calls umask() after the worker starts.
         let result = clone_tree(source, destination);
         if result.is_err() {
             fs::create_dir(destination)?;
+            fs::set_permissions(destination, metadata.permissions())?;
         }
         return result.map_err(Into::into);
     }
