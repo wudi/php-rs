@@ -62,7 +62,6 @@ pub(crate) struct FsData {
     file_class: Rc<str>,
     // directory state
     dir_names: Vec<Vec<u8>>,
-    dir_types: Vec<Option<std::fs::FileType>>,
     /// `intern->u.dir.index`: the key DirectoryIterator reports
     dir_index: usize,
     /// the next `dir_names` slot readdir will hand out
@@ -114,7 +113,6 @@ impl FsData {
             info_class: Rc::from("SplFileInfo"),
             file_class: Rc::from("SplFileObject"),
             dir_names: Vec::new(),
-            dir_types: Vec::new(),
             dir_index: 0,
             dir_cursor: 0,
             dir_pos: None,
@@ -315,7 +313,6 @@ pub(crate) fn clone_data(o: &ZObj) -> Option<Extra> {
         info_class: d.info_class.clone(),
         file_class: d.file_class.clone(),
         dir_names: d.dir_names.clone(),
-        dir_types: d.dir_types.clone(),
         dir_index: d.dir_index,
         dir_cursor: d.dir_cursor,
         dir_pos: d.dir_pos,
@@ -369,26 +366,11 @@ fn dir_open(vm: &mut Vm, d: &mut FsData, path: &[u8]) {
     d.ty = FsType::Dir;
     // glob:// is expanded by the glob wrapper; everything else is readdir
     let pattern = path.strip_prefix(b"glob://").unwrap_or(path);
-    d.dir_types.clear();
     let names = if d.glob {
         glob_entries(vm, pattern).ok_or(0)
     } else if path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"phar://") {
         // the phar wrapper's dir_opendir
         super::phar::stream::read_dir(vm, path).ok_or(0)
-    } else if !path
-        .get(..7)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"glob://"))
-    {
-        fs::plain_dir_entries(vm, path, |name, entry| {
-            (name, entry.and_then(|entry| entry.file_type().ok()))
-        })
-        .map(|entries| {
-            crate::resource::burn_resource_id(vm);
-            let (names, types) = entries.into_iter().unzip();
-            d.dir_types = types;
-            names
-        })
-        .map_err(|e| e.raw_os_error().unwrap_or(0))
     } else {
         fs::dir_entries_burning(vm, path).map_err(|e| e.raw_os_error().unwrap_or(0))
     };
@@ -1401,16 +1383,6 @@ fn rdi_has_children(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     with_fs(&o, |d| {
         if is_invalid_or_dot(d.entry_name().unwrap_or(b"")) {
             return Zval::Bool(false);
-        }
-        // Zend uses the directory entry type directly for regular files and
-        // directories, falling back to lstat for symlinks and unknown types.
-        if let Some(Some(kind)) = d.dir_pos.and_then(|pos| d.dir_types.get(pos)) {
-            if kind.is_dir() {
-                return Zval::Bool(true);
-            }
-            if kind.is_file() {
-                return Zval::Bool(false);
-            }
         }
         let Some(full) = d.file_name() else {
             return Zval::Bool(false);
