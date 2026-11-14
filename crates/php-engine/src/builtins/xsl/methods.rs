@@ -192,7 +192,7 @@ pub fn import_stylesheet(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
     let clone_document =
         crate::vm::ops::truthy(&vm.read_property(&this, &ZStr::from("cloneDocument"), None, false));
-    if let Some(native) = super::native::Stylesheet::compile(newdoc) {
+    if let Some(native) = super::native::Stylesheet::compile(vm, newdoc) {
         with(&this, |d| {
             d.free_sheet();
             d.native = Some(Rc::new(native));

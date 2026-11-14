@@ -6,9 +6,11 @@ use xee_interpreter::{context::StaticContext, interpreter::Program, xml::Documen
 use xmloxide::tree::NodeKind;
 
 use crate::builtins::dom::{self, ffi};
+use crate::vm::Vm;
 
 const XSL: &str = "http://www.w3.org/1999/XSL/Transform";
 const MAX_STYLESHEET_BYTES: usize = 16 * 1024;
+const MAX_INCLUDE_DEPTH: usize = 8;
 const MAX_INPUT_BYTES: usize = 64 * 1024;
 const MAX_TREE_NODES: usize = 512;
 const MAX_DISPATCH_DEPTH: usize = 32;
@@ -22,7 +24,7 @@ pub(super) struct Stylesheet {
     output: Output,
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 struct Output {
     method: Option<OutputMethod>,
     encoding: Option<(String, Encoding)>,
@@ -38,7 +40,7 @@ enum OutputMethod {
     Text,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Encoding {
     Utf8,
     Latin1,
@@ -108,7 +110,7 @@ struct Parameters {
 }
 
 impl Stylesheet {
-    pub(super) fn compile(doc: ffi::xmlDocPtr) -> Option<Self> {
+    pub(super) fn compile(vm: &mut Vm, doc: ffi::xmlDocPtr) -> Option<Self> {
         let bytes = xml(doc)?;
         if bytes.len() > MAX_STYLESHEET_BYTES {
             return None;
@@ -121,16 +123,15 @@ impl Stylesheet {
         if sheet.node_namespace(root) != Some(XSL)
             || !matches!(sheet.node_name(root), Some("stylesheet" | "transform"))
             || sheet.attribute(root, "version") != Some("1.0")
+            || sheet.attributes(root).iter().any(|attr| {
+                !namespace_declaration(attr) && (attr.name != "version" || attr.prefix.is_some())
+            })
         {
             return None;
         }
-        if sheet.children(root).any(|n| match &sheet.node(n).kind {
-            NodeKind::Element { .. } | NodeKind::Comment { .. } => false,
-            NodeKind::Text { content } => !content.bytes().all(xml_space),
-            _ => true,
-        }) {
-            return None;
-        }
+        let base = dom::xmlbytes(unsafe { ffi::php_dom_shim_doc_url(doc) }).unwrap_or_default();
+        let mut remaining = MAX_STYLESHEET_BYTES - bytes.len();
+        let included = expand_includes(vm, &mut sheet, root, &base, &mut remaining, 0)?;
         let mut value_of = Vec::new();
         let mut declarations = HashMap::new();
         let mut references = Vec::new();
@@ -138,8 +139,10 @@ impl Stylesheet {
         let mut attribute_templates = Vec::new();
         let mut attribute_expressions = 0usize;
         let mut has_literal_elements = false;
+        let mut has_html_element = false;
         let mut has_result_namespace = false;
         let mut output = None;
+        let mut output_nodes = Vec::new();
         let mut loop_template = None;
         let mut loop_selects_children = false;
         let mut templates = HashSet::new();
@@ -165,14 +168,7 @@ impl Stylesheet {
                         return None;
                     }
                     match (sheet.node_namespace(node), sheet.node_name(node)) {
-                        (Some(XSL), _) if node == root => {
-                            if attributes
-                                .iter()
-                                .any(|a| a.name != "version" && !namespace_declaration(a))
-                            {
-                                return None;
-                            }
-                        }
+                        (Some(XSL), _) if node == root => {}
                         (Some(XSL), Some("template")) if sheet.parent(node) == Some(root) => {
                             let pattern = sheet.attribute(node, "match")?;
                             if ordinary != 1
@@ -187,10 +183,18 @@ impl Stylesheet {
                             current_template = Some(node);
                         }
                         (Some(XSL), Some("output")) if sheet.parent(node) == Some(root) => {
-                            if output.is_some() || has_instruction_content(&sheet, node) {
+                            if has_instruction_content(&sheet, node) {
                                 return None;
                             }
-                            output = Some((node, Output::parse(attributes)?));
+                            let settings = Output::parse(attributes)?;
+                            if output
+                                .as_ref()
+                                .is_some_and(|previous| *previous != settings)
+                            {
+                                return None;
+                            }
+                            output = Some(settings);
+                            output_nodes.push(node);
                         }
                         (Some(XSL), Some("param")) if sheet.parent(node) == Some(root) => {
                             let name =
@@ -279,13 +283,10 @@ impl Stylesheet {
                         }
                         (None, Some(name))
                             if sheet.parent(node) != Some(root)
-                                && !attributes.iter().any(namespace_declaration)
-                                && (!name.eq_ignore_ascii_case("html")
-                                    || output.as_ref().is_some_and(|(_, settings)| {
-                                        settings.method.is_some()
-                                    })) =>
+                                && !attributes.iter().any(namespace_declaration) =>
                         {
                             has_literal_elements = true;
+                            has_html_element |= name.eq_ignore_ascii_case("html");
                             for attribute in attributes {
                                 if attribute.value.contains(['{', '}']) {
                                     let (value, expressions) =
@@ -316,6 +317,7 @@ impl Stylesheet {
                     && (!loop_selects_children || dispatching_templates.contains(&template))
             })
             || has_literal_elements && has_result_namespace
+            || has_html_element && output.as_ref().is_none_or(|settings| settings.method.is_none())
         {
             return None;
         }
@@ -342,12 +344,9 @@ impl Stylesheet {
         for (node, _) in declarations.values() {
             sheet.remove_node(*node);
         }
-        let output = if let Some((node, output)) = output {
+        for node in output_nodes {
             sheet.remove_node(node);
-            output
-        } else {
-            Output::default()
-        };
+        }
         for (node, name) in &references {
             let (_, default) = declarations.get(name)?;
             set_literal(&mut sheet, *node, default);
@@ -355,7 +354,12 @@ impl Stylesheet {
         let program = compile_sheet(&sheet)?;
         Some(Self {
             program,
-            element_lines: literal_element_lines(doc),
+            // Included source spans aren't available in the xmloxide tree.
+            element_lines: if included {
+                None
+            } else {
+                literal_element_lines(doc)
+            },
             value_of_count,
             parameters: (!declarations.is_empty()).then(|| {
                 RefCell::new(Parameters {
@@ -370,7 +374,7 @@ impl Stylesheet {
                     names: declarations.into_keys().collect(),
                 })
             }),
-            output,
+            output: output.unwrap_or_default(),
         })
     }
 
@@ -521,6 +525,137 @@ impl Stylesheet {
 fn namespace_declaration(attribute: &xmloxide::Attribute) -> bool {
     attribute.prefix.as_deref() == Some("xmlns")
         || attribute.prefix.is_none() && attribute.name == "xmlns"
+}
+
+fn expand_includes(
+    vm: &mut Vm,
+    sheet: &mut xmloxide::Document,
+    root: xmloxide::NodeId,
+    base: &[u8],
+    remaining: &mut usize,
+    depth: usize,
+) -> Option<bool> {
+    let children: Vec<_> = sheet.children(root).collect();
+    let mut expanded = false;
+    for node in children {
+        match &sheet.node(node).kind {
+            NodeKind::Element { .. } => {}
+            NodeKind::Comment { .. } => continue,
+            NodeKind::Text { content } if content.bytes().all(xml_space) => continue,
+            _ => return None,
+        }
+        if sheet.node_namespace(node) != Some(XSL) || sheet.node_name(node) != Some("include") {
+            continue;
+        }
+        if depth == MAX_INCLUDE_DEPTH
+            || has_instruction_content(sheet, node)
+            || sheet.attributes(node).len() != 1
+            || sheet.attributes(node)[0].prefix.is_some()
+            || vm.ext.libxml.entity_loader_disabled
+            || vm.ext.libxml.entity_loader.is_some()
+        {
+            return None;
+        }
+        let href = sheet.attribute(node, "href")?;
+        let path = include_path(vm, base, href)?;
+        let context = vm.ext.libxml.streams_context.clone();
+        let name = vm.current_function_name();
+        let mut stream = crate::builtins::streams::open_read(vm, &path, &name, &context)?;
+        let bytes = stream.read_exact_up_to(*remaining + 1, vm)?;
+        *remaining = remaining.checked_sub(bytes.len())?;
+        let text = xmloxide::encoding::decode_to_utf8(&bytes).ok()?;
+        if text.contains("<!DOCTYPE") {
+            return None;
+        }
+        let mut source = xmloxide::parser::parse_str(&text).ok()?;
+        if !source.diagnostics.is_empty() {
+            return None;
+        }
+        let source_root = source.root_element()?;
+        // Matching root attributes preserve the namespace context and
+        // inherited stylesheet settings when the declarations are moved.
+        let attributes = source.attributes(source_root);
+        let parent_attributes = sheet.attributes(root);
+        if source.node_namespace(source_root) != Some(XSL)
+            || !matches!(
+                source.node_name(source_root),
+                Some("stylesheet" | "transform")
+            )
+            || attributes.len() != parent_attributes.len()
+            || attributes.iter().any(|attr| {
+                !parent_attributes.iter().any(|parent| {
+                    attr.name == parent.name
+                        && attr.prefix == parent.prefix
+                        && attr.value == parent.value
+                })
+            })
+        {
+            return None;
+        }
+        expand_includes(vm, &mut source, source_root, &path, remaining, depth + 1)?;
+        for child in source.children(source_root) {
+            if matches!(source.node(child).kind, NodeKind::Element { .. }) {
+                let copied = copy_stylesheet_node(sheet, &source, child);
+                sheet.insert_before(node, copied);
+            }
+        }
+        sheet.remove_node(node);
+        expanded = true;
+    }
+    Some(expanded)
+}
+
+fn include_path(vm: &mut Vm, base: &[u8], href: &str) -> Option<Vec<u8>> {
+    use crate::builtins::{fs, streams};
+
+    if href.is_empty() || href.contains(['%', '#', '?', '\\', '\0']) {
+        return None;
+    }
+    let href = href.as_bytes();
+    let wrapper = b"compress.zlib://";
+    let compressed = href.starts_with(wrapper);
+    let file = href.strip_prefix(wrapper).unwrap_or(href);
+    if file.is_empty() || file.contains(&b':') {
+        return None;
+    }
+    let inner = if compressed {
+        // PHP opens a wrapper's relative payload against the virtual cwd.
+        fs::abs_path(vm, file)
+    } else {
+        if !base.starts_with(b"/") {
+            return None;
+        }
+        let end = base.iter().rposition(|byte| *byte == b'/')? + 1;
+        fs::abs_path_from(&base[..end], href)
+    };
+    if !fs::wrapper_known(vm, b"file:///")
+        || streams::user_wrapper_class(vm, b"file:///").is_some()
+        || fs::check_open_basedir_ex(vm, &inner, false)
+        || !std::fs::metadata(fs::os_path(&inner)).ok()?.is_file()
+    {
+        return None;
+    }
+    if compressed {
+        if !fs::wrapper_known(vm, href) || streams::user_wrapper_class(vm, href).is_some() {
+            return None;
+        }
+        Some([wrapper.as_slice(), &inner].concat())
+    } else {
+        Some(inner)
+    }
+}
+
+fn copy_stylesheet_node(
+    target: &mut xmloxide::Document,
+    source: &xmloxide::Document,
+    node: xmloxide::NodeId,
+) -> xmloxide::NodeId {
+    let copied = target.create_node(source.node(node).kind.clone());
+    for child in source.children(node) {
+        let child = copy_stylesheet_node(target, source, child);
+        target.append_child(copied, child);
+    }
+    copied
 }
 
 // PHP stores explicitly namespaced parameters with Clark notation. Resolve

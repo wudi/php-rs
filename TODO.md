@@ -970,9 +970,12 @@ registration, stubs and `XSL_*`/`LIBXSLT_*` constants. The binary links
 `/usr/lib/libxslt.1.dylib` and `/usr/lib/libexslt.0.dylib` from the SDK tbd
 stubs, not Homebrew's libxslt.
 
-The shared libxml input bridge supplies PHP streams to libxslt, including
-`compress.zlib://` for the two stylesheet include tests. Native Xee execution
-still needs a resolver and stylesheet include expansion.
+The Xee adapter expands bounded `xsl:include` trees for local files and
+`compress.zlib://` resources with matching stylesheet-root attributes. It
+uses PHP streams and resolves nested local includes against their stylesheet
+path. Included stylesheets need source-line tracking for native document
+results. Other include forms and `xsl:import` still use the shared libxml
+input bridge and libxslt.
 
 The differential runner flags `xsl-phpinfo` because it compares the complete
 `phpinfo()` output, including the interpreter build date and module list.
