@@ -486,10 +486,13 @@ unsafe extern "C" fn streams_io_read(
         Some(c) => Some(c),
         None => Some(crate::builtins::context::default_context(vm)),
     };
-    // `php_libxml_streams_IO_open_wrapper` stats read-only URLs first and gives
-    // up quietly, then opens with REPORT_ERRORS
+    // Files and user wrappers implement url_stat. Built-in wrappers without
+    // it (including compress.zlib) go straight to the open, as in PHP.
     let fname = vm.current_function_name();
-    if crate::builtins::fs::stat_path_quiet(vm, &fname, &path, &ctx).is_none() {
+    let supports_stat = crate::builtins::streams::path_scheme(&path)
+        .is_none_or(|scheme| scheme.eq_ignore_ascii_case(b"file"))
+        || crate::builtins::streams::user_wrapper_class(vm, &path).is_some();
+    if supports_stat && crate::builtins::fs::stat_path_quiet(vm, &fname, &path, &ctx).is_none() {
         return -1;
     }
     // the wrapper's own warnings carry the running function's name

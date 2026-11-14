@@ -192,6 +192,7 @@ pub fn active_vm() -> *mut Vm {
 pub struct ErrGuard {
     prev: *mut Vm,
     installed: bool,
+    _io: super::xmlrw::VmGuard,
 }
 
 impl Drop for ErrGuard {
@@ -206,6 +207,7 @@ impl Drop for ErrGuard {
 
 /// `xsl_libxslt_error_handler` reaches the VM through `user`.
 pub fn errors_begin(vm: &mut Vm) -> ErrGuard {
+    let io = super::xmlrw::VmGuard::enter(vm);
     let prev = ACTIVE_VM.with(|c| c.replace(vm as *mut Vm));
     let installed = ERROR_DEPTH.with(|d| {
         let n = d.get();
@@ -215,7 +217,11 @@ pub fn errors_begin(vm: &mut Vm) -> ErrGuard {
     if installed {
         unsafe { ffi::php_xsl_shim_install_error_handlers(Some(error_cb), std::ptr::null_mut()) };
     }
-    ErrGuard { prev, installed }
+    ErrGuard {
+        prev,
+        installed,
+        _io: io,
+    }
 }
 
 /// `xsl_libxslt_error_handler`: a warning through the standard docref path,

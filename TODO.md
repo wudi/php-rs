@@ -958,8 +958,8 @@ a 64M limit; per-element Rust cost dwarfs the reference's).
 
 ### `xsl` — what is left (2026-11-13)
 
-`ext/xsl` measures **78 passed / 3 failed / 2 skipped / 2 stale** against
-the pinned reference. `run-tests.php -P` reports 79 passed, 4 failed, and
+`ext/xsl` measures **80 passed / 1 failed / 2 skipped / 2 stale** against
+the pinned reference. `run-tests.php -P` reports 81 passed, 2 failed, and
 2 skipped. Merged:
 `XSLTProcessor` over libxslt — importStylesheet (clone, `__clone()` retention
 check, `cloneDocument`/`xsl:key` copy, modern-DOM nsDef lifting), the three
@@ -970,22 +970,13 @@ registration, stubs and `XSL_*`/`LIBXSLT_*` constants. The binary links
 `/usr/lib/libxslt.1.dylib` and `/usr/lib/libexslt.0.dylib` from the SDK tbd
 stubs, not Homebrew's libxslt.
 
-Open:
+The shared libxml input bridge supplies PHP streams to libxslt, including
+`compress.zlib://` for the two stylesheet include tests. Native Xee execution
+still needs a resolver and stylesheet include expansion.
 
-1. **`xslt008` / `xslt008-mb`**: `<xsl:include href="compress.zlib://...">`
-   needs libxml2's input callbacks bridged to PHP streams — ext/libxml
-   registers `xmlRegisterInputCallbacks` whose callbacks open the URI through
-   `php_stream_open_wrapper`. Shape: a C shim registers callbacks that call
-   `extern "C"` Rust functions; those reach the VM through the same
-   thread-local `ACTIVE_VM` the error handler uses and read the stream with
-   the existing stream layer. The output side is the same bridge
-   (`xmlRegisterOutputCallbacks`), which would also let `transformToURI`
-   revert to `xsltSaveResultToFilename` instead of the
-   `file_put_contents` shortcut it uses today.
-
-2. **`xsl-phpinfo`**: the xsl rows are byte-identical to the reference, but
-   the test runs `phpinfo()` and the full module list still lacks sections
-   for unported modules (`dba`) and for `dom` itself.
+The differential runner flags `xsl-phpinfo` because it compares the complete
+`phpinfo()` output, including the interpreter build date and module list.
+The test's own expectation passes in `run-tests.php -P`.
 
 Shortcuts, on purpose: `transformToURI` serialises and writes through
 `file_put_contents` (above); `setProfiling()` does not run the reference's
