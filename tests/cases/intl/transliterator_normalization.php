@@ -11,3 +11,16 @@ foreach (['nFc', 'Any-NFD', 'Any-NFKC; nFd;', 'Null', 'Any-NFKD'] as $id) {
     }
 }
 var_dump(transliterator_transliterate('NFKD', 'ﬁ'));
+
+foreach (['Remove', 'Any-Remove', 'Null;Any-Remove', 'Remove;NFKD'] as $id) {
+    $transliterator = Transliterator::create($id);
+    $copy = clone $transliterator;
+    $inverse = $copy->createInverse();
+    var_dump($copy->id, $copy->transliterate('😀😁', 1, 3));
+    var_dump($copy->transliterate('😀é', 1, 2), intl_get_error_code(), $copy->getErrorMessage());
+    var_dump($inverse->id, $inverse->transliterate('😀é', 0, 2));
+}
+var_dump(transliterator_transliterate('Null', '😀é', 1, 2));
+
+$normalizeThenRemove = Transliterator::create('NFKD;Remove');
+var_dump($normalizeThenRemove->transliterate('😀ﬁ', 1, 3), $normalizeThenRemove->getErrorCode());

@@ -38,7 +38,14 @@ struct Normalization {
 struct NormalizationStep {
     id: String,
     explicit_any: bool,
-    form: Option<Form>,
+    operation: Operation,
+}
+
+#[derive(Clone, Copy)]
+enum Operation {
+    Normalize(Form),
+    Remove,
+    Identity,
 }
 
 impl Normalization {
@@ -49,18 +56,19 @@ impl Normalization {
         for step in id.split(';').map(str::trim_ascii) {
             let upper = step.to_ascii_uppercase();
             let target = upper.strip_prefix("ANY-").unwrap_or(&upper);
-            let form = match target {
-                "NFC" => Some(Form::Nfc),
-                "NFD" => Some(Form::Nfd),
-                "NFKC" => Some(Form::Nfkc),
-                "NFKD" => Some(Form::Nfkd),
-                "NULL" => None,
+            let operation = match target {
+                "NFC" => Operation::Normalize(Form::Nfc),
+                "NFD" => Operation::Normalize(Form::Nfd),
+                "NFKC" => Operation::Normalize(Form::Nfkc),
+                "NFKD" => Operation::Normalize(Form::Nfkd),
+                "REMOVE" => Operation::Remove,
+                "NULL" => Operation::Identity,
                 _ => return None,
             };
             steps.push(NormalizationStep {
                 id: step.to_owned(),
                 explicit_any: target != upper,
-                form,
+                operation,
             });
         }
         Some(Self { steps })
@@ -72,13 +80,15 @@ impl Normalization {
             .iter()
             .rev()
             .map(|step| {
-                let (target, form) = match step.form {
-                    Some(Form::Nfc) => ("NFD", Some(Form::Nfd)),
-                    Some(Form::Nfd) => ("NFC", Some(Form::Nfc)),
-                    Some(Form::Nfkc) => ("NFKD", Some(Form::Nfkd)),
-                    Some(Form::Nfkd) => ("NFKC", Some(Form::Nfkc)),
-                    None => ("Null", None),
-                    Some(Form::NfkcCasefold) => unreachable!("unsupported transliterator form"),
+                let (target, operation) = match step.operation {
+                    Operation::Normalize(Form::Nfc) => ("NFD", Operation::Normalize(Form::Nfd)),
+                    Operation::Normalize(Form::Nfd) => ("NFC", Operation::Normalize(Form::Nfc)),
+                    Operation::Normalize(Form::Nfkc) => ("NFKD", Operation::Normalize(Form::Nfkd)),
+                    Operation::Normalize(Form::Nfkd) => ("NFKC", Operation::Normalize(Form::Nfkc)),
+                    Operation::Remove | Operation::Identity => ("Null", Operation::Identity),
+                    Operation::Normalize(Form::NfkcCasefold) => {
+                        unreachable!("unsupported transliterator form")
+                    }
                 };
                 let id = if step.explicit_any {
                     format!("Any-{target}")
@@ -88,7 +98,7 @@ impl Normalization {
                 NormalizationStep {
                     id,
                     explicit_any: step.explicit_any,
-                    form,
+                    operation,
                 }
             })
             .collect();
@@ -103,16 +113,43 @@ impl Normalization {
             .join(";")
     }
 
-    fn apply(&self, input: &[u16], start: usize, end: usize) -> Option<Zval> {
+    fn apply(&self, input: &[u16], start: usize, end: usize) -> Option<Result<Vec<u8>, i32>> {
+        if start == end {
+            return Some(utf8_of(input).ok_or(icu::U_INVALID_CHAR_FOUND));
+        }
+        if let Some(first) = self
+            .steps
+            .iter()
+            .find(|step| !matches!(step.operation, Operation::Identity))
+        {
+            if matches!(first.operation, Operation::Remove) {
+                // Later operations see an empty range. Validate only the
+                // remaining UTF-16, including the seam left by removal.
+                let mut remainder = input[..start].to_vec();
+                remainder.extend_from_slice(&input[end..]);
+                return Some(utf8_of(&remainder).ok_or(icu::U_INVALID_CHAR_FOUND));
+            }
+        } else {
+            return Some(utf8_of(input).ok_or(icu::U_INVALID_CHAR_FOUND));
+        }
         let prefix = String::from_utf16(&input[..start]).ok()?;
         let mut text = String::from_utf16(&input[start..end]).ok()?;
         let suffix = String::from_utf16(&input[end..]).ok()?;
-        for form in self.steps.iter().filter_map(|step| step.form) {
-            if let std::borrow::Cow::Owned(normalized) = form.normalize(&text) {
-                text = normalized;
+        for step in &self.steps {
+            match step.operation {
+                Operation::Normalize(form) => {
+                    if let std::borrow::Cow::Owned(normalized) = form.normalize(&text) {
+                        text = normalized;
+                    }
+                }
+                Operation::Remove => {
+                    text.clear();
+                    break;
+                }
+                Operation::Identity => {}
             }
         }
-        Some(Zval::from(prefix + &text + &suffix))
+        Some(Ok((prefix + &text + &suffix).into_bytes()))
     }
 }
 
@@ -496,7 +533,14 @@ fn transliterate(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             limit as usize
         };
         if let Some(result) = normalization.apply(&ustr, start as usize, end) {
-            return result;
+            return match result {
+                Ok(text) => Zval::Str(ZStr::new(text)),
+                Err(code) => {
+                    set_obj(&o, code, None);
+                    check(vm, &o, "Error converting value to UTF-8");
+                    Zval::Bool(false)
+                }
+            };
         }
         // ICU's UTF-16 API can address the middle of a surrogate pair.
         let Some(Zval::Obj(object)) = make_inner(vm, normalization.id().as_bytes(), FORWARD, false)
@@ -554,7 +598,11 @@ fn transliterate(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         }
         return match utf8_of(&cur[..len.max(0) as usize]) {
             Some(v) => Zval::Str(ZStr::new(v)),
-            None => Zval::Bool(false),
+            None => {
+                set_obj(&o, icu::U_INVALID_CHAR_FOUND, None);
+                check(vm, &o, "Error converting value to UTF-8");
+                Zval::Bool(false)
+            }
         };
     }
 }
@@ -603,7 +651,14 @@ pub static TRANSLITERATOR: BuiltinClass = BuiltinClass {
 
 /// `transliterator_clone_object`: `utrans_clone` and a fresh `$id`.
 pub fn clone_data(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
-    if let Some(normalization) = normalization_of(o) {
+    if let Some(mut normalization) = normalization_of(o) {
+        // ICU's standalone Null and Remove clones use the internal Any
+        // source when creating an inverse, while retaining the public ID.
+        if let [step] = normalization.steps.as_mut_slice()
+            && matches!(step.operation, Operation::Identity | Operation::Remove)
+        {
+            step.explicit_any = true;
+        }
         return Some(Extra::Native(Box::new(TransData {
             utrans: std::ptr::null_mut(),
             error: Default::default(),
