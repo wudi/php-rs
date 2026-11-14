@@ -4,6 +4,9 @@
 $documents = [
     '<!--before--><root id="A&amp;B"><child>é&amp;<![CDATA[<>]]></child><?data value?></root><!--after-->',
     '<?xml version="1.0" encoding="utf-8" standalone="no"?><root><child value="&#10;"/></root>',
+    "<!--before\rcomment-->\n<root\r\n id=\"multiline\">\n  "
+        ."<child>first\nsecond<![CDATA[third\r\nfourth]]></child>\n"
+        ."  <?data foo\rbar?>\n</root>\n<!--after\ncomment-->",
 ];
 foreach ($documents as $xml) {
     $doc = new DOMDocument();
@@ -18,3 +21,16 @@ foreach ($documents as $xml) {
         var_dump((string) $sx['shared'], $element->firstElementChild->getAttribute('added'));
     }
 }
+
+function dumpSourceLines(DOMNode|Dom\Node $node): void {
+    foreach ($node->childNodes as $child) {
+        var_dump($child->nodeName, $child->getLineNo());
+        dumpSourceLines($child);
+    }
+}
+
+$xml = $documents[2];
+$legacy = new DOMDocument();
+$legacy->loadXML($xml);
+dumpSourceLines($legacy);
+dumpSourceLines(Dom\XMLDocument::createFromString($xml));

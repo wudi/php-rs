@@ -262,9 +262,7 @@ pub(super) fn parse_xml_document(
     if options & !SUPPORTED != 0 {
         return None;
     }
-    // The parser does not expose source lines for nodes. Leave multiline
-    // documents on the existing path until the adapter can preserve them.
-    if source.iter().any(|byte| matches!(byte, b'\n' | b'\r' | 0))
+    if source.contains(&0)
         || source
             .windows(b"<!DOCTYPE".len())
             .any(|part| part == b"<!DOCTYPE")
@@ -283,7 +281,13 @@ pub(super) fn parse_xml_document(
     } else {
         std::borrow::Cow::Borrowed(std::str::from_utf8(source).ok()?)
     };
-    let parsed = xmloxide::parser::parse_str(&text).ok()?;
+    // Normalize physical line endings before parsing so comments, CDATA,
+    // and processing instructions follow XML 1.0. Keep the original text
+    // for line accounting and leave character references untouched.
+    let normalized = text
+        .contains('\r')
+        .then(|| text.replace("\r\n", "\n").replace('\r', "\n"));
+    let mut parsed = xmloxide::parser::parse_str(normalized.as_deref().unwrap_or(&text)).ok()?;
     if !parsed.diagnostics.is_empty()
         || parsed.version.as_deref().is_some_and(|v| v != "1.0")
         || parsed
@@ -296,6 +300,19 @@ pub(super) fn parse_xml_document(
     {
         return None;
     }
+    // XML whitespace around the document element is legal, but libxml
+    // does not expose it as document children.
+    let outer_whitespace: Vec<_> = parsed
+        .children(parsed.root())
+        .filter(|&node| {
+            matches!(&parsed.node(node).kind, NodeKind::Text { content }
+            if content.bytes().all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n')))
+        })
+        .collect();
+    for node in outer_whitespace {
+        parsed.remove_node(node);
+    }
+    let lines = xml_source_lines(&text, &parsed)?;
     // libxml reports a diagnostic for relative or malformed default namespace
     // URIs, even when the XML parser can build a tree.
     if parsed.descendants(parsed.root()).any(|id| {
@@ -319,9 +336,9 @@ pub(super) fn parse_xml_document(
     let encoding = encoding
         .or_else(|| parsed.encoding.as_deref().map(str::as_bytes))
         .or_else(|| (!legacy).then_some(b"UTF-8"));
-    // Legacy namespace declarations live in nsDef and affect XPath and
-    // SimpleXML enumeration. Use the compatibility parser for those trees.
-    if legacy
+    // Legacy namespace declarations live in nsDef. Modern multiline
+    // namespace handling still needs parity for XPath and SimpleXML interop.
+    if (legacy || text.contains(['\r', '\n']))
         && parsed.descendants(parsed.root()).any(|id| {
             parsed.node_namespace(id).is_some()
                 || parsed
@@ -357,11 +374,81 @@ pub(super) fn parse_xml_document(
         return None;
     }
     let mut node = super::node_children(doc.cast());
-    while !node.is_null() {
-        unsafe { ffi::php_dom_shim_node_set_first_line(node) };
+    for (kind, line) in lines {
+        if node.is_null() || super::node_type(node) != kind {
+            unsafe { ffi::xmlFreeDoc(doc) };
+            return None;
+        }
+        unsafe { ffi::php_dom_shim_node_set_line(node, line) };
         node = super::next_in_tree_order(node, doc.cast());
     }
+    if !node.is_null() {
+        unsafe { ffi::xmlFreeDoc(doc) };
+        return None;
+    }
     Some(doc)
+}
+
+fn xml_source_lines(source: &str, parsed: &Document) -> Option<Vec<(i32, u16)>> {
+    use super::{
+        XML_CDATA_SECTION_NODE, XML_COMMENT_NODE, XML_ELEMENT_NODE, XML_PI_NODE, XML_TEXT_NODE,
+    };
+    use xmlparser::{ElementEnd, Token, Tokenizer};
+
+    let mut nodes = parsed.descendants(parsed.root());
+    let mut lines = Vec::new();
+    let mut offset = 0;
+    let mut line = 1usize;
+    for token in Tokenizer::from(source) {
+        let token = token.ok()?;
+        // libxml records elements, comments and PIs at the end of the
+        // token, but CDATA at the start.
+        let (kind, position) = match token {
+            Token::ElementEnd {
+                end: ElementEnd::Open | ElementEnd::Empty,
+                span,
+            } => (XML_ELEMENT_NODE, span.end()),
+            Token::Comment { span, .. } => (XML_COMMENT_NODE, span.end()),
+            Token::ProcessingInstruction { span, .. } => (XML_PI_NODE, span.end()),
+            Token::Cdata { span, .. } => (XML_CDATA_SECTION_NODE, span.start()),
+            Token::Text { text } => {
+                // libxml assigns a merged text node the line of its first
+                // parser chunk. Entities and CR can split those chunks.
+                if text.as_str().contains('\n') && text.as_str().contains(['&', '\r']) {
+                    return None;
+                }
+                (XML_TEXT_NODE, text.end())
+            }
+            _ => continue,
+        };
+        let parsed_kind = match parsed.node(nodes.next()?).kind {
+            NodeKind::Element { .. } => XML_ELEMENT_NODE,
+            NodeKind::Comment { .. } => XML_COMMENT_NODE,
+            NodeKind::ProcessingInstruction { .. } => XML_PI_NODE,
+            NodeKind::CData { .. } => XML_CDATA_SECTION_NODE,
+            NodeKind::Text { .. } => XML_TEXT_NODE,
+            _ => return None,
+        };
+        if kind != parsed_kind
+            || kind == XML_CDATA_SECTION_NODE
+                && lines
+                    .last()
+                    .is_some_and(|&(previous, _)| previous == XML_CDATA_SECTION_NODE)
+        {
+            return None;
+        }
+        line += source.as_bytes()[offset..position]
+            .iter()
+            .filter(|&&byte| byte == b'\n')
+            .count();
+        offset = position;
+        // 65535 is libxml's sentinel, not an ordinary stored line.
+        if line >= u16::MAX as usize {
+            return None;
+        }
+        lines.push((kind, line as u16));
+    }
+    nodes.next().is_none().then_some(lines)
 }
 
 pub(super) fn materialize_xml_fragment(

@@ -795,11 +795,13 @@ out of 48. The serial upstream DOM run before the DTD changes yielded 610 passes
 million-node fixture before attempting another full run at the same cap.
 
 Legacy `DOMDocument::loadXML`, `simplexml_load_string`, and the string form
-of `SimpleXMLElement::__construct` now parse supported single-line,
-namespace-free XML with xmloxide. The shared tree retains legacy base URI,
-encoding, and standalone metadata. Namespace-bearing, multiline, DTD, and
-diagnostic-producing inputs still go through libxml2. The serial SimpleXML
-upstream suite reports 164 passed and two skipped.
+of `SimpleXMLElement::__construct` parse supported namespace-free XML with
+xmloxide. The same string parser handles multiline input in legacy and
+modern DOM. It preserves DOM source lines and normalizes physical XML line
+endings. The shared tree retains legacy base URI, encoding, and standalone
+metadata. Multiline namespace declarations, ambiguous text line metadata,
+DTDs, and parser diagnostics still use libxml2. The serial SimpleXML upstream
+suite reports 164 passed and two skipped.
 
 ### `dom` — what is left (2026-10-31)
 
