@@ -509,7 +509,7 @@ unsafe extern "C" fn streams_io_read(
         return -1;
     };
     let mut stream = o.into_stream(vm, &path, true, false, &fname);
-    crate::resource::burn_resource_id(vm);
+    crate::builtins::streams::burn_stream_id(vm, &stream);
     let mut bytes = Vec::new();
     loop {
         match stream.read_exact_up_to(8192, vm) {

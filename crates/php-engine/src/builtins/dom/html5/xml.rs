@@ -215,6 +215,16 @@ fn notation_table(out: &mut Vec<u8>, table: *mut std::ffi::c_void) -> Option<()>
     Some(())
 }
 
+fn within_entity_replacement(mut node: ffi::xmlNodePtr) -> bool {
+    while !node.is_null() {
+        if node_type(node) == XML_ENTITY_DECL {
+            return true;
+        }
+        node = node_parent(node);
+    }
+    false
+}
+
 const XMLNS: &[u8] = b"http://www.w3.org/2000/xmlns/";
 const XML: &[u8] = b"http://www.w3.org/XML/1998/namespace";
 
@@ -606,8 +616,14 @@ fn serialize(
                 while !ns.is_null() {
                     let declared_prefix = ns_prefix(ns).unwrap_or_default();
                     let uri = ns_href(ns).unwrap_or_default();
-                    if unsafe { ffi::php_dom_shim_ns_is_implicit(ns) } != 0
-                        && bindings.get(&declared_prefix) == Some(&uri)
+                    let inherited = bindings.get(&declared_prefix);
+                    let implicit_entity_default = declared_prefix.is_empty()
+                        && uri.is_empty()
+                        && inherited.is_none_or(Vec::is_empty)
+                        && within_entity_replacement(node);
+                    if implicit_entity_default
+                        || (unsafe { ffi::php_dom_shim_ns_is_implicit(ns) } != 0
+                            && inherited == Some(&uri))
                     {
                         ns = unsafe { ffi::php_dom_shim_ns_next(ns) };
                         continue;

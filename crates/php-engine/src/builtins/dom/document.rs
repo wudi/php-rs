@@ -257,7 +257,7 @@ pub fn parse_file(
     source: &[u8],
     options: i64,
 ) -> (Option<*mut ffi::xmlDoc>, ParseErrors) {
-    parse_file_with_encoding(vm, props, source, options, None)
+    parse_file_with_encoding(vm, props, source, options, None, false)
 }
 
 pub fn parse_simplexml_file(
@@ -265,7 +265,7 @@ pub fn parse_simplexml_file(
     source: &[u8],
     options: i64,
 ) -> (Option<*mut ffi::xmlDoc>, ParseErrors) {
-    parse_file_with_encoding(vm, &DocProps::default(), source, options, None)
+    parse_file_with_encoding(vm, &DocProps::default(), source, options, None, true)
 }
 
 pub(super) fn parse_file_with_encoding(
@@ -274,6 +274,7 @@ pub(super) fn parse_file_with_encoding(
     source: &[u8],
     options: i64,
     encoding: Option<*mut c_void>,
+    simplexml: bool,
 ) -> (Option<*mut ffi::xmlDoc>, ParseErrors) {
     let mut errors = ParseErrors::default();
     let validate = props.validateonparse;
@@ -299,14 +300,37 @@ pub(super) fn parse_file_with_encoding(
     if recover {
         opts |= ffi::XML_PARSE_RECOVER;
     }
-    let _ = vm;
-
-    // `dom_get_valid_file_path`: URI handling then a real path
-    let src = cstr(source);
-    let resolved = unsafe { ffi::php_dom_shim_valid_file_path(src.as_ptr() as *const c_char) };
+    let scheme = super::super::streams::path_scheme(source);
+    let file_uri = source.strip_prefix(b"file://").and_then(|path| {
+        let path = path.strip_prefix(b"localhost").unwrap_or(path);
+        path.starts_with(b"/").then_some(path)
+    });
+    let input = if let Some(path) = file_uri {
+        let decoded = crate::builtins::string::url_decode(path, false);
+        if decoded.contains(&0) {
+            return (None, errors);
+        }
+        decoded
+    } else if scheme.is_none() {
+        super::super::fs::abs_path_from(vm.cwd.as_bytes(), source)
+    } else {
+        source.to_vec()
+    };
+    let src = cstr(&input);
+    let resolved = unsafe { ffi::php_dom_shim_valid_file_path(src.as_ptr().cast()) };
     if resolved.is_null() {
         return (None, errors);
     }
+    let url = if simplexml {
+        let uri = unsafe { ffi::xmlCanonicPath(cstr(source).as_ptr()) };
+        let url = xmlbytes(uri);
+        unsafe { ffi::php_dom_shim_free(uri.cast()) };
+        url
+    } else if file_uri.is_some_and(|path| path != input) {
+        file_uri.map(<[u8]>::to_vec)
+    } else {
+        None
+    };
     // libxml's own HTTP loader does not use PHP stream contexts or transports.
     // Keep a filename on the memory input so relative entities and diagnostics
     // resolve against the requested URL, just as on the file-parser path.
@@ -349,6 +373,17 @@ pub(super) fn parse_file_with_encoding(
     }
     let well_formed = unsafe { ffi::php_dom_shim_ctxt_well_formed(ctxt) } != 0;
     let mydoc = unsafe { ffi::php_dom_shim_ctxt_my_doc(ctxt) };
+    if !mydoc.is_null()
+        && let Some(url) = url
+    {
+        unsafe {
+            let replacement = ffi::php_dom_shim_xml_strdup(cstr(&url).as_ptr());
+            if !replacement.is_null() {
+                ffi::php_dom_shim_free(ffi::php_dom_shim_doc_url(mydoc).cast_mut().cast());
+                ffi::php_dom_shim_doc_set_url(mydoc, replacement);
+            }
+        }
+    }
     unsafe { ffi::php_dom_shim_pop_errors(ctxt) };
     let ret = if well_formed || recover {
         Some(mydoc)

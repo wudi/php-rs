@@ -899,13 +899,15 @@ static void php_dom_shim_ctx_warning(void *ctx, const char *msg, ...)
 	php_dom_shim_error_state *st = php_dom_shim_for_ctx(ctx);
 	va_list ap;
 	if (st == NULL) {
-		st = (php_dom_shim_error_state *) php_dom_shim_global_state;
+		/* Entity expansion creates a child parser with the parent's SAX
+		 * handler and its own context, but no separate accumulator. */
+		st = php_dom_shim_top();
 	}
 	if (st == NULL) {
 		return;
 	}
 	va_start(ap, msg);
-	php_dom_shim_vreport(st, 1, st->ctxt != NULL ? php_dom_shim_ctxt_line(st->ctxt) : 0, msg, ap);
+	php_dom_shim_vreport(st, 1, ctx != NULL ? php_dom_shim_ctxt_line((xmlParserCtxtPtr) ctx) : 0, msg, ap);
 	va_end(ap);
 }
 

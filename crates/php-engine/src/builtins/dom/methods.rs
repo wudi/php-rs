@@ -1162,7 +1162,7 @@ fn canonicalize(vm: &mut Vm, a: &mut [Zval], file: bool) -> Zval {
         std::ptr::null_mut()
     };
     let result = if vm.exception.is_none() {
-        let _namespaces = modern.then(|| CanonicalNamespaces::new(doc));
+        let _namespaces = modern.then(|| LibxmlNamespaceDeclarations::new(doc));
         super::serialize::c14n(doc, subtree, nodes, exclusive, comments, &prefixes)
     } else {
         None
@@ -1175,9 +1175,9 @@ fn canonicalize(vm: &mut Vm, a: &mut [Zval], file: bool) -> Zval {
     }
 }
 
-/// Present namespace attributes as declarations to libxml's canonicalizer.
+/// Present namespace attributes as declarations for libxml operations.
 /// The original attribute nodes and their positions survive the call.
-struct CanonicalNamespaces(
+struct LibxmlNamespaceDeclarations(
     Vec<(
         ffi::xmlNodePtr,
         ffi::xmlAttrPtr,
@@ -1186,7 +1186,7 @@ struct CanonicalNamespaces(
     )>,
 );
 
-impl CanonicalNamespaces {
+impl LibxmlNamespaceDeclarations {
     fn new(doc: ffi::xmlDocPtr) -> Self {
         let mut links = Self(Vec::new());
         let top = doc.cast();
@@ -1222,7 +1222,7 @@ impl CanonicalNamespaces {
     }
 }
 
-impl Drop for CanonicalNamespaces {
+impl Drop for LibxmlNamespaceDeclarations {
     fn drop(&mut self) {
         for &(node, attr, previous, head) in self.0.iter().rev() {
             unsafe {
@@ -1967,7 +1967,7 @@ pub fn doc_register_node_class(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 // validation
 
 pub fn doc_validate(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    let Some((_o, docp)) = this_doc(vm) else {
+    let Some((o, docp)) = this_doc(vm) else {
         return Zval::Bool(false);
     };
     if docp.is_null() {
@@ -1975,8 +1975,9 @@ pub fn doc_validate(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     }
     // the validity context's errors go through the global accumulator, like
     // schema/RelaxNG validation
-    let (ok, errors) = document::with_validation_errors(vm, || unsafe {
-        ffi::php_dom_shim_validate_document(docp)
+    let (ok, errors) = document::with_validation_errors(vm, || {
+        let _namespaces = follows_spec(&o).then(|| LibxmlNamespaceDeclarations::new(docp));
+        unsafe { ffi::php_dom_shim_validate_document(docp) }
     });
     let fname = vm.current_function_name();
     document::emit_parse_errors(vm, &fname, &errors);
@@ -2065,13 +2066,16 @@ fn schema_validate(vm: &mut Vm, a: &mut [Zval], is_file: bool) -> Zval {
     }
     let flags = arg_long(a, 1) as c_int;
     let src = cstr(&source);
-    let (r, errors) = document::with_validation_errors(vm, || unsafe {
-        ffi::php_dom_shim_schema_validate(
-            docp,
-            src.as_ptr() as *const std::os::raw::c_char,
-            is_file as c_int,
-            flags,
-        )
+    let (r, errors) = document::with_validation_errors(vm, || {
+        let _namespaces = follows_spec(&o).then(|| LibxmlNamespaceDeclarations::new(docp));
+        unsafe {
+            ffi::php_dom_shim_schema_validate(
+                docp,
+                src.as_ptr() as *const std::os::raw::c_char,
+                is_file as c_int,
+                flags,
+            )
+        }
     });
     let fname = vm.current_function_name();
     document::emit_parse_errors(vm, &fname, &errors);
@@ -2112,12 +2116,15 @@ fn relaxng_validate(vm: &mut Vm, a: &mut [Zval], is_file: bool) -> Zval {
     // external entity" error (and any resolver) applies; only a source
     // string goes through the memory parser
     let src = cstr(&source);
-    let (r, errors) = document::with_validation_errors(vm, || unsafe {
-        ffi::php_dom_shim_relaxng_validate(
-            docp,
-            src.as_ptr() as *const std::os::raw::c_char,
-            is_file as c_int,
-        )
+    let (r, errors) = document::with_validation_errors(vm, || {
+        let _namespaces = follows_spec(&o).then(|| LibxmlNamespaceDeclarations::new(docp));
+        unsafe {
+            ffi::php_dom_shim_relaxng_validate(
+                docp,
+                src.as_ptr() as *const std::os::raw::c_char,
+                is_file as c_int,
+            )
+        }
     });
     let fname = vm.current_function_name();
     document::emit_parse_errors(vm, &fname, &errors);
@@ -3979,7 +3986,7 @@ fn modern_parse(vm: &mut Vm, a: &mut [Zval], mode: LoadMode, html: bool) -> Zval
                 vm.arg_value_error(1, "must not contain any null bytes");
                 return Zval::Null;
             }
-            document::parse_file_with_encoding(vm, &props, &source, options, handler)
+            document::parse_file_with_encoding(vm, &props, &source, options, handler, false)
         } else {
             document::parse_memory(vm, &props, mode, &source, options, false, false, handler)
         }
