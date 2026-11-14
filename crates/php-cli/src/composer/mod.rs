@@ -18,6 +18,7 @@ use tempfile::NamedTempFile;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const VERSION: &str = "2.11.2";
+const PHAR_SIZE: u64 = 3_815_650;
 const PHAR_SHA256: &str = "dd158c0afd41d15fac89e1b4e47b5d42911fe316c3687cd5edac98319b25d028";
 const BRIDGE: &str = include_str!("bridge.php");
 
@@ -88,8 +89,12 @@ fn composer_phar() -> Result<PathBuf> {
     }
 
     let mut temp = NamedTempFile::new_in(&dir)?;
-    {
-        let mut request = Easy2::new(FileDownload(temp.as_file_mut()));
+    let digest = {
+        let mut request = Easy2::new(FileDownload {
+            file: temp.as_file_mut(),
+            digest: Sha256::new(),
+            received: 0,
+        });
         request.url(&format!(
             "https://getcomposer.org/download/{VERSION}/composer.phar"
         ))?;
@@ -98,8 +103,13 @@ fn composer_phar() -> Result<PathBuf> {
         request.timeout(Duration::from_secs(120))?;
         request.useragent(concat!("php-rs/", env!("CARGO_PKG_VERSION")))?;
         request.perform()?;
-    }
-    verify_phar(temp.path())?;
+        let download = request.get_ref();
+        if download.received != PHAR_SIZE {
+            return Err(invalid_phar(&path).into());
+        }
+        download.digest.clone()
+    };
+    check_digest(&path, digest)?;
     temp.persist(&path)?;
     Ok(path)
 }
@@ -120,13 +130,17 @@ fn runtime_dir() -> Result<PathBuf> {
 }
 
 fn verify_phar(path: &Path) -> io::Result<()> {
-    if !fs::metadata(path)?.is_file() {
+    let metadata = fs::metadata(path)?;
+    if !metadata.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Composer PHAR must be a regular file",
         ));
     }
-    let mut file = File::open(path)?;
+    if metadata.len() != PHAR_SIZE {
+        return Err(invalid_phar(path));
+    }
+    let mut file = File::open(path)?.take(PHAR_SIZE + 1);
     let mut digest = Sha256::new();
     let mut buffer = [0; 64 * 1024];
     loop {
@@ -136,16 +150,24 @@ fn verify_phar(path: &Path) -> io::Result<()> {
         }
         digest.update(&buffer[..len]);
     }
-    if hex::encode(digest.finalize()) != PHAR_SHA256 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "{} failed the Composer {VERSION} SHA-256 check",
-                path.display()
-            ),
-        ));
+    check_digest(path, digest)
+}
+
+fn check_digest(path: &Path, digest: Sha256) -> io::Result<()> {
+    if hex::encode(digest.finalize()) == PHAR_SHA256 {
+        return Ok(());
     }
-    Ok(())
+    Err(invalid_phar(path))
+}
+
+fn invalid_phar(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "{} failed the Composer {VERSION} SHA-256 check",
+            path.display()
+        ),
+    )
 }
 
 fn write_atomic(dir: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
@@ -155,10 +177,20 @@ fn write_atomic(dir: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-struct FileDownload<'a>(&'a mut File);
+struct FileDownload<'a> {
+    file: &'a mut File,
+    digest: Sha256,
+    received: u64,
+}
 
 impl Handler for FileDownload<'_> {
     fn write(&mut self, data: &[u8]) -> std::result::Result<usize, WriteError> {
-        Ok(self.0.write_all(data).map_or(0, |()| data.len()))
+        let received = self.received + data.len() as u64;
+        if received > PHAR_SIZE || self.file.write_all(data).is_err() {
+            return Ok(0);
+        }
+        self.received = received;
+        self.digest.update(data);
+        Ok(data.len())
     }
 }
