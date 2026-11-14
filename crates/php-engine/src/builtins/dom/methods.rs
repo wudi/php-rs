@@ -1619,14 +1619,34 @@ pub fn doc_create_pi(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     };
     let target = arg_bytes(vm, a, 0);
-    let data = arg_bytes(vm, a, 1);
+    let has_data = vm.frames.last().is_some_and(|frame| frame.num_args >= 2);
+    let data = has_data.then(|| arg_bytes(vm, a, 1));
     if !valid_name(&target) {
         throw_err(vm, &o, DomErr::InvalidCharacter);
         return Zval::Bool(false);
     }
+    if follows_spec(&o)
+        && data
+            .as_ref()
+            .is_some_and(|data| data.windows(2).any(|w| w == b"?>"))
+    {
+        throw_dom_err_msg(
+            vm,
+            DomErr::InvalidCharacter,
+            "Invalid character sequence \"?>\" in processing instruction",
+            true,
+        );
+        return Zval::Null;
+    }
     let t = cstr(&target);
-    let d = cstr(&data);
-    let node = unsafe { ffi::xmlNewDocPI(docp, t.as_ptr(), d.as_ptr()) };
+    let d = data.as_deref().map(cstr);
+    let node = unsafe {
+        ffi::xmlNewDocPI(
+            docp,
+            t.as_ptr(),
+            d.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
+        )
+    };
     ret_obj(vm, &o, node)
 }
 
@@ -3467,10 +3487,20 @@ pub fn pi_construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let target = arg_bytes(vm, a, 0);
-    let data = arg_bytes(vm, a, 1);
+    let has_data = vm.frames.last().is_some_and(|frame| frame.num_args >= 2);
+    let data = has_data.then(|| arg_bytes(vm, a, 1));
+    if !valid_name(&target) {
+        throw_dom_err(vm, DomErr::InvalidCharacter, true);
+        return Zval::Null;
+    }
     let t = cstr(&target);
-    let d = cstr(&data);
-    let node = unsafe { ffi::xmlNewPI(t.as_ptr(), d.as_ptr()) };
+    let d = data.as_deref().map(cstr);
+    let node = unsafe {
+        ffi::xmlNewPI(
+            t.as_ptr(),
+            d.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
+        )
+    };
     if node.is_null() {
         throw_dom_err(vm, DomErr::InvalidState, true);
         return Zval::Null;
