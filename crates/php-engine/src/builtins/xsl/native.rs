@@ -148,7 +148,6 @@ impl Stylesheet {
             0,
             &mut element_lines,
             &mut modules,
-            true,
         )?;
         let mut value_of = Vec::new();
         let mut declarations = HashMap::new();
@@ -617,7 +616,6 @@ fn expand_modules(
     depth: usize,
     element_lines: &mut Option<HashMap<NodeId, u16>>,
     modules: &mut StylesheetModules,
-    allow_imports: bool,
 ) -> Option<()> {
     let children: Vec<_> = sheet.children(root).collect();
     let mut imports_first = true;
@@ -633,7 +631,7 @@ fn expand_modules(
             .filter(|&ns| ns == XSL)
             .and_then(|_| sheet.node_name(node));
         let import = instruction == Some("import");
-        if import && (!imports_first || !allow_imports) {
+        if import && !imports_first {
             return None;
         }
         imports_first &= import;
@@ -701,11 +699,8 @@ fn expand_modules(
             depth + 1,
             &mut source_lines,
             &mut source_modules,
-            import,
         )?;
-        if import {
-            modules.import_count = source_modules.import_count + 1;
-        }
+        modules.import_count = source_modules.import_count + usize::from(import);
         if source_lines.is_none() {
             *element_lines = None;
         }
@@ -714,10 +709,15 @@ fn expand_modules(
             if matches!(source.node(child).kind, NodeKind::Element { .. }) {
                 let copied = copy_stylesheet_node(sheet, &source, child, &mut lines);
                 sheet.insert_before(node, copied);
-                if import {
-                    modules
-                        .precedence
-                        .insert(copied, source_modules.precedence(child));
+                // An include shares its caller's precedence. Only the
+                // declarations that came through an import carry a level.
+                let level = if import {
+                    Some(source_modules.precedence(child))
+                } else {
+                    source_modules.precedence.get(&child).copied()
+                };
+                if let Some(level) = level {
+                    modules.precedence.insert(copied, level);
                 }
             }
         }

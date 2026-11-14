@@ -981,8 +981,9 @@ The same module loader handles nested `xsl:import` for supported templates
 and string parameters. It preserves import precedence ahead of the default
 match priority. Supported `xsl:output` properties inherit independently
 by import precedence, with later declarations at the same precedence
-taking priority. `xsl:apply-imports` and imports introduced by includes
-still use libxslt.
+taking priority. An included stylesheet shares its caller's precedence,
+and its imports retain their own lower precedence. `xsl:apply-imports`
+still uses libxslt.
 
 The differential runner flags `xsl-phpinfo` because it compares the complete
 `phpinfo()` output, including the interpreter build date and module list.

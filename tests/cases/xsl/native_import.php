@@ -23,6 +23,11 @@ try {
 <xsl:template match="leaf"><leaf>été</leaf></xsl:template>
 <xsl:template match="/item"><later/></xsl:template>'.$close);
 
+    file_put_contents("$dir/wrapper.xsl", $root.'
+<xsl:import href="middle.xsl"/>
+<xsl:template match="/item"><included label="active"><xsl:value-of select="$label"/><xsl:apply-templates/></included></xsl:template>'.$close);
+    file_put_contents("$dir/outer.xsl", $root.'<xsl:include href="wrapper.xsl"/>'.$close);
+
     $sheet = new DOMDocument();
     $sheet->loadXML($root.'
 <xsl:import href="middle.xsl"/>
@@ -43,7 +48,22 @@ try {
     foreach ($result->getElementsByTagName('*') as $element) {
         var_dump($element->tagName, $element->getLineNo());
     }
+    $sheet->loadXML($root.'
+<xsl:import href="later.xsl"/>
+<xsl:template match="/"><out><xsl:apply-templates select="item"/></out></xsl:template>
+<xsl:include href="outer.xsl"/>
+<xsl:template match="branch"><branch>main</branch></xsl:template>'.$close);
+    $sheet->documentURI = "$dir/main.xsl";
+    $processor = new XSLTProcessor();
+    var_dump($processor->importStylesheet($sheet), $processor->transformToXml($input));
+    $result = $processor->transformToDoc($input);
+    var_dump($result->saveXML());
+    foreach ($result->getElementsByTagName('*') as $element) {
+        var_dump($element->tagName, $element->getLineNo());
+    }
 } finally {
+    unlink("$dir/outer.xsl");
+    unlink("$dir/wrapper.xsl");
     unlink("$dir/later.xsl");
     unlink("$dir/middle.xsl");
     unlink("$dir/base.xsl");
