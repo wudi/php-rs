@@ -2966,6 +2966,7 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             | b"phar"
             | b"ftp"
             | b"ldap"
+            | b"session"
     ))
 }
 
