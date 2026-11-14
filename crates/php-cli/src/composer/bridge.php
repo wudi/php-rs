@@ -147,7 +147,8 @@ final class CachedZipDownloader extends ZipDownloader
             if ($readOnly || $cacheStat !== false) {
                 return parent::extract($package, $file, $path);
             }
-            $cacheStat = Silencer::call('stat', $cacheDir);
+            // The archive directory can itself be a mount point.
+            $cacheStat = Silencer::call('stat', dirname($cacheRoot));
         }
 
         // clonefile requires both trees to be on the same filesystem.
