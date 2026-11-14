@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import statistics
@@ -137,7 +138,11 @@ def main():
                             elapsed = time.perf_counter() - start
                     if not with_plugins and label != "official" and mode == first_mode and sys.platform == "darwin":
                         extracted = cache / "files/.php-rs-extracted-v2"
-                        if not extracted.is_dir() or not any(extracted.iterdir()):
+                        if not extracted.is_dir() or not any(
+                            re.fullmatch(r"[0-7]{3}-[0-9a-f]{64}", entry.name)
+                            and not entry.is_symlink() and entry.is_dir()
+                            for entry in extracted.iterdir()
+                        ):
                             raise SystemExit("The fixture did not populate the extracted ZIP cache")
                     results[label][mode].append(elapsed)
                     print(f"{run + 1} {label:8} {mode:4} {elapsed:.3f}s", flush=True)
