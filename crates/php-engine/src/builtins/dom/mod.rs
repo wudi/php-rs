@@ -668,6 +668,10 @@ pub fn clone_node_value(vm: &mut Vm, o: &ZObj, n: *mut ffi::xmlNode, deep: bool)
         return Zval::Bool(false);
     };
     let t = node_type(n);
+    if matches!(t, XML_ELEMENT_DECL | XML_ATTRIBUTE_DECL | XML_ENTITY_DECL) {
+        node::throw_dom_err(vm, node::DomErr::InvalidState, true);
+        return Zval::Null;
+    }
     let is_doc = t == XML_DOCUMENT_NODE || t == XML_HTML_DOCUMENT_NODE;
     let cloned: *mut ffi::xmlNode = if is_doc {
         if deep {

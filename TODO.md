@@ -758,6 +758,16 @@ and inserts the supplied title as text. The legacy DOM parser no longer
 has a modern HTML mode. The bounded DOM suite has 550 passes, 341 failures
 and 19 skips.
 
+Modern XML factories validate parser flags and file paths before entering
+the parser. Single-line documents with explicit UTF-8 or Windows-1252
+overrides can now decode in Rust and parse with xmloxide. The fallback applies
+the override through libxml2. DTD named access and declaration cloning now
+match PHP. The modern XML differential run improved from 35 to 44 passes
+out of 48. The serial upstream DOM run before the DTD changes yielded 610 passes,
+280 failures and 19 skips with `oom_xpath.phpt` excluded after it hit the
+512 MiB process-group watchdog. Match PHP's allocation limits for that
+million-node fixture before attempting another full run at the same cap.
+
 ### `dom` — what is left (2026-10-31)
 
 The serial upstream `run-tests.php -P` audit against php-src `50207d1f5ad`

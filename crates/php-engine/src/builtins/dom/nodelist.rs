@@ -389,7 +389,7 @@ fn new_list_object(
 
 /// `dom_node_child_nodes_read`.
 pub fn new_child_list(vm: &mut Vm, owner: &ZObj, base: *mut ffi::xmlNode) -> Zval {
-    if !super::node::children_valid(base) {
+    if !super::node::children_valid(base) && node_type(base) != XML_DTD_NODE {
         // an empty list, as `dom_node_child_nodes_read`'s NULL base gives
         let class = if follows_spec(owner) {
             b"Dom\\NodeList".as_slice()
@@ -602,6 +602,13 @@ pub fn is_html_collection(o: &ZObj) -> bool {
     o.ce().lcname.as_bytes() == b"dom\\htmlcollection"
 }
 
+pub fn is_modern_named_map(o: &ZObj) -> bool {
+    matches!(
+        o.ce().lcname.as_bytes(),
+        b"dom\\namednodemap" | b"dom\\dtdnamednodemap"
+    )
+}
+
 /// `php_dom_get_nodelist_length` / `php_dom_get_namednodemap_length`.
 pub fn list_length(vm: &mut Vm, o: &ZObj) -> i64 {
     let items = list_items(vm, o);
@@ -645,6 +652,42 @@ pub fn list_item(vm: &mut Vm, o: &ZObj, index: i64) -> Zval {
 
 /// `getNamedItem` / `getNamedItemNS` on an attribute map or DTD map.
 pub fn named_item(vm: &mut Vm, o: &ZObj, name: &[u8], ns: Option<&[u8]>) -> Zval {
+    if let Some((base, doc, entities)) = list_data(o, |data| {
+        let entities = match &data.kind {
+            ListKind::DtdEntities => true,
+            ListKind::DtdNotations => false,
+            _ => return None,
+        };
+        Some((
+            data.base.get().cast::<ffi::xmlDtd>(),
+            data.doc.clone(),
+            entities,
+        ))
+    })
+    .flatten()
+    {
+        if base.is_null() || name.contains(&0) {
+            return Zval::Null;
+        }
+        let node = unsafe {
+            let table = if entities {
+                ffi::php_dom_shim_dtd_entities(base)
+            } else {
+                ffi::php_dom_shim_dtd_notations(base)
+            };
+            let entry = ffi::xmlHashLookup(table.cast(), cstr(name).as_ptr());
+            if entities || entry.is_null() {
+                entry.cast()
+            } else {
+                ffi::php_dom_shim_create_notation(
+                    ffi::php_dom_shim_notation_name(entry.cast()),
+                    ffi::php_dom_shim_notation_public_id(entry.cast()),
+                    ffi::php_dom_shim_notation_system_id(entry.cast()),
+                )
+            }
+        };
+        return create_object_in(vm, node, doc);
+    }
     let items = list_items(vm, o);
     for it in &items {
         let Zval::Obj(n) = it else { continue };

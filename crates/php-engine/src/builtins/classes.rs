@@ -1133,6 +1133,9 @@ pub fn dim_read_hook(vm: &mut Vm, o: &ZObj, d: &Zval, is: bool) -> Option<Zval> 
                     if super::dom::nodelist::is_html_collection(o) {
                         return Some(super::dom::methods::collection_named_item_value(vm, o, d));
                     }
+                    if super::dom::nodelist::is_modern_named_map(o) {
+                        return Some(super::dom::nodelist::named_item(vm, o, st.as_bytes(), None));
+                    }
                     None
                 }
             },
@@ -1375,6 +1378,13 @@ pub fn dim_isset_hook(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> Option<bo
                         let found = super::dom::methods::collection_named_item_exists(vm, o, d);
                         return Some(if empty { !found } else { found });
                     }
+                    if super::dom::nodelist::is_modern_named_map(o) {
+                        let found = matches!(
+                            super::dom::nodelist::named_item(vm, o, st.as_bytes(), None),
+                            Zval::Obj(_)
+                        );
+                        return Some(if empty { !found } else { found });
+                    }
                     None
                 }
             },
@@ -1426,7 +1436,7 @@ pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
     if let Some(e) = super::simplexml::properties::clone_data(o) {
         return Some(e);
     }
-    if let Some(e) = super::dom::registry::clone_data(o) {
+    if let Some(e) = super::dom::registry::clone_data(vm, o) {
         return Some(e);
     }
     if let Some(e) = super::classobj::clone_data(o) {

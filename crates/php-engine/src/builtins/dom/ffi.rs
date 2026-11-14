@@ -330,6 +330,7 @@ unsafe extern "C" {
     pub fn xmlValidateDocument(ctxt: *mut c_void, doc: xmlDocPtr) -> c_int;
     pub fn xmlValidateDtd(vctxt: *mut c_void, doc: xmlDocPtr, dtd: xmlDtdPtr) -> c_int;
     pub fn xmlHashSize(ht: xmlHashTablePtr) -> c_int;
+    pub fn xmlHashLookup(ht: xmlHashTablePtr, name: *const xmlChar) -> *mut c_void;
     pub fn xmlHasFeature(feature: c_int) -> c_int;
     pub fn xmlC14NDocDumpMemory(
         doc: xmlDocPtr,

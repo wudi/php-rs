@@ -631,7 +631,10 @@ fn read_handler(vm: &mut Vm, o: &ZObj, kind: NodeKind, h: Handler, _name: &[u8])
     };
     match h {
         NodeName => node_name_value(vm, o, nodep, kind),
-        NodeType => Zval::Long(node_type(nodep) as i64),
+        NodeType => Zval::Long(i64::from(match node_type(nodep) {
+            XML_DTD_NODE => XML_DOCUMENT_TYPE_NODE,
+            kind => kind,
+        })),
         NodeValue => node_value(vm, o, nodep, kind),
         TextContent => text_content(vm, o, nodep),
         ParentNode => {
@@ -782,6 +785,18 @@ fn read_handler(vm: &mut Vm, o: &ZObj, kind: NodeKind, h: Handler, _name: &[u8])
         InternalSubset => internal_subset(vm, o, nodep),
         Entities => super::nodelist::new_dtd_map(vm, o, nodep, true),
         Notations => super::nodelist::new_dtd_map(vm, o, nodep, false),
+        NotationName if node_type(nodep) == XML_ENTITY_DECL => {
+            let entity = nodep.cast::<ffi::xmlEntity>();
+            unsafe {
+                if ffi::php_dom_shim_entity_etype(entity)
+                    == ffi::XML_EXTERNAL_GENERAL_UNPARSED_ENTITY
+                {
+                    bstr(&xmlbytes(ffi::php_dom_shim_entity_content(entity)).unwrap_or_default())
+                } else {
+                    Zval::Null
+                }
+            }
+        }
         NotationName => Zval::Null,
         ClassList => super::nodelist::new_token_list(vm, o, nodep),
         InnerHtml => super::nodelist::inner_html(vm, o, nodep),
@@ -842,9 +857,8 @@ fn node_name_value(vm: &mut Vm, o: &ZObj, nodep: *mut ffi::xmlNode, kind: NodeKi
                 bstr(&n)
             }
         }
-        XML_PI_NODE | XML_ENTITY_DECL | XML_ENTITY_REF_NODE | XML_NOTATION_NODE => {
-            bstr(&node_name_bytes(nodep))
-        }
+        XML_PI_NODE | XML_ENTITY_DECL | XML_ENTITY_REF_NODE | XML_NOTATION_NODE
+        | XML_ELEMENT_DECL | XML_ATTRIBUTE_DECL => bstr(&node_name_bytes(nodep)),
         XML_CDATA_SECTION_NODE => bstr(b"#cdata-section"),
         XML_TEXT_NODE => bstr(b"#text"),
         XML_COMMENT_NODE => bstr(b"#comment"),
@@ -892,6 +906,9 @@ pub fn node_content_bytes(n: *mut ffi::xmlNode) -> Vec<u8> {
 /// `dom_node_text_content_read`.
 fn text_content(_vm: &mut Vm, o: &ZObj, nodep: *mut ffi::xmlNode) -> Zval {
     let kind = node_type(nodep);
+    if kind == XML_NOTATION_NODE {
+        return Zval::Str(ZStr::empty());
+    }
     if matches!(
         kind,
         XML_TEXT_NODE | XML_CDATA_SECTION_NODE | XML_COMMENT_NODE | XML_PI_NODE
@@ -915,7 +932,10 @@ fn text_content(_vm: &mut Vm, o: &ZObj, nodep: *mut ffi::xmlNode) -> Zval {
 }
 
 fn owner_document(vm: &mut Vm, o: &ZObj, nodep: *mut ffi::xmlNode, kind: NodeKind) -> Zval {
-    if node_type(nodep) == XML_DOCUMENT_NODE || node_type(nodep) == XML_HTML_DOCUMENT_NODE {
+    if matches!(
+        node_type(nodep),
+        XML_DOCUMENT_NODE | XML_HTML_DOCUMENT_NODE | XML_NOTATION_NODE
+    ) {
         return Zval::Null;
     }
     let _ = kind;
@@ -943,6 +963,13 @@ fn node_local_name(nodep: *mut ffi::xmlNode) -> Zval {
 fn base_uri(vm: &mut Vm, o: &ZObj, nodep: *mut ffi::xmlNode) -> Zval {
     // `dom_node_base_uri_read` / `dom_modern_node_base_uri_read`
     let _ = vm;
+    if node_type(nodep) == XML_NOTATION_NODE {
+        return if follows_spec(o) {
+            bstr(b"about:blank")
+        } else {
+            Zval::Null
+        };
+    }
     let d = docref_of(o)
         .map(|d| d.ptr())
         .unwrap_or(std::ptr::null_mut());
@@ -1386,7 +1413,7 @@ pub fn handler_names(kind: NodeKind) -> Vec<&'static [u8]> {
                 b"systemId",
                 b"internalSubset",
             ],
-            M::Notation => &[b"publicId", b"systemId"],
+            M::Notation => &[],
             M::Entity => &[b"publicId", b"systemId", b"notationName"],
             M::PI => &[b"target", b"data"],
             M::Node | M::EntityRef => &[],
@@ -1434,6 +1461,9 @@ pub fn handler_names(kind: NodeKind) -> Vec<&'static [u8]> {
     };
     let mut out: Vec<&'static [u8]> = Vec::new();
     for n in spec.iter().chain(base.iter()) {
+        if *n == b"ownerDocument" && kind == NodeKind::Modern(M::Notation) {
+            continue;
+        }
         if !out.iter().any(|x| *x == *n) {
             out.push(n);
         }

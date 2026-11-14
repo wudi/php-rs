@@ -333,7 +333,7 @@ pub fn debug_props(
 
 /// `dom_objects_store_clone_obj`, as the engine's `clone_extra` hook: the
 /// clone keeps the source's class, so the node kind comes from the class.
-pub fn clone_data(o: &ZObj) -> Option<Extra> {
+pub fn clone_data(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
     if !is_dom_node(o) {
         return None;
     }
@@ -341,6 +341,9 @@ pub fn clone_data(o: &ZObj) -> Option<Extra> {
     let kind = kind_for_ce(o.ce())?;
     let doc = docref_of(o)?;
     let t = node_type(nodep);
+    if matches!(t, XML_ELEMENT_DECL | XML_ATTRIBUTE_DECL | XML_ENTITY_DECL) {
+        return Some(create(vm, o.ce()));
+    }
     let is_doc = t == XML_DOCUMENT_NODE || t == XML_HTML_DOCUMENT_NODE;
     let cloned: *mut ffi::xmlNode = if is_doc {
         unsafe { ffi::xmlCopyDoc(nodep as *mut ffi::xmlDoc, 1) as *mut ffi::xmlNode }
