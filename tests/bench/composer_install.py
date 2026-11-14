@@ -54,7 +54,8 @@ def main():
            if not key.startswith(("COMPOSER", "PHP_RS_COMPOSER"))}
     env.update(COMPOSER_ROOT_VERSION="1.0.0", PHP_RS_COMPOSER_PHAR=str(phar),
                PHP_RS_COMPOSER_PHP=args.php)
-    results = {label: {mode: [] for mode in ("cold", "warm")} for label in commands}
+    modes = ("cold", "warm", "unchanged")
+    results = {label: {mode: [] for mode in modes} for label in commands}
     with tempfile.TemporaryDirectory(prefix="php-rs-composer-bench-") as tmp:
         root = Path(tmp)
         env.update(COMPOSER_HOME=str(root / "home"), XDG_CACHE_HOME=str(root / "runtime"))
@@ -70,8 +71,8 @@ def main():
                 for name, contents in inputs.items():
                     (project / name).write_bytes(contents)
                 env["COMPOSER_CACHE_DIR"] = str(project / "cache")
-                for mode in ("cold", "warm"):
-                    env["COMPOSER_DISABLE_NETWORK"] = "1" if mode == "warm" else "0"
+                for mode in modes:
+                    env["COMPOSER_DISABLE_NETWORK"] = "0" if mode == "cold" else "1"
                     start = time.perf_counter()
                     proc = subprocess.run([*commands[label], *flags], cwd=project, env=env,
                                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -91,7 +92,8 @@ def main():
                                     'if (!class_exists("Composer\\InstalledVersions")) exit(1);'],
                                    cwd=project, check=True)
                     snapshots[label, mode] = snapshot(project / "vendor")
-                    shutil.rmtree(project / "vendor")
+                    if mode == "cold":
+                        shutil.rmtree(project / "vendor")
                 shutil.rmtree(project)
             expected = snapshots["official", "cold"]
             for case, actual in snapshots.items():
@@ -101,7 +103,7 @@ def main():
                     raise SystemExit(f"{case}: {len(diff)} vendor differences: {diff[:20]}")
             print(f"Vendor parity verified for {len(expected)} files and symlinks", flush=True)
 
-    for mode in ("cold", "warm"):
+    for mode in modes:
         baseline, native = (statistics.median(results[label][mode]) for label in commands)
         print(f"{mode}: official {baseline:.3f}s, php-rs {native:.3f}s, speedup {baseline / native:.2f}x")
 

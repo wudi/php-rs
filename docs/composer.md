@@ -38,5 +38,6 @@ python3 tests/bench/composer_install.py /path/to/project /path/to/composer.phar
 
 Each cold run starts with an empty project-specific package cache. Each
 warm run removes vendor and reinstalls in offline mode from the preceding
-cold run's cache. Runtime setup, vendor comparisons and autoload probes
+cold run's cache. The unchanged run repeats that offline install with vendor
+left in place. Runtime setup, vendor comparisons and autoload probes
 are outside the timed interval.
