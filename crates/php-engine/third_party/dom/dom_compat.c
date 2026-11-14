@@ -1359,6 +1359,25 @@ char *php_dom_shim_save_html(xmlDocPtr doc, xmlNodePtr node, int format, size_t 
 	return b.data;
 }
 
+xmlNodePtr php_dom_shim_new_text_entity_reference(xmlDocPtr doc, const xmlChar *name,
+		const xmlChar *content, int length)
+{
+	xmlEntityPtr entity = xmlGetDocEntity(doc, name);
+	if (entity == NULL || entity->etype != XML_INTERNAL_GENERAL_ENTITY) {
+		return NULL;
+	}
+	if (length > 0 && entity->children == NULL) {
+		xmlNodePtr text = xmlNewDocTextLen(doc, content, length);
+		if (text == NULL) {
+			return NULL;
+		}
+		text->parent = (xmlNodePtr) entity;
+		entity->children = entity->last = text;
+		entity->owner = 1;
+	}
+	return xmlNewReference(doc, name);
+}
+
 int php_dom_shim_add_dtd_entity(xmlDocPtr doc, const xmlChar *name, int kind,
 		const xmlChar *content, const xmlChar *public_id, const xmlChar *system_id)
 {

@@ -45,6 +45,7 @@ pub fn parse(
         parsed.root(),
         Some(options & NO_DEFAULT_NS == 0),
         false,
+        &[],
     )
     .is_none()
     {
@@ -234,7 +235,7 @@ pub(super) fn parse_fragment(
     if fragment.is_null() {
         return None;
     }
-    if materialize(doc, fragment, &parsed, root, Some(true), false).is_none() {
+    if materialize(doc, fragment, &parsed, root, Some(true), false, &[]).is_none() {
         unsafe { ffi::xmlFreeNode(fragment) };
         return None;
     }
@@ -390,11 +391,17 @@ pub(super) fn parse_xml_document(
         }
         ffi::php_dom_shim_doc_set_standalone(doc, parsed.standalone.map_or(-1, i32::from));
     }
-    if materialize(doc, doc.cast(), &parsed, parsed.root(), None, legacy).is_none() {
-        unsafe { ffi::xmlFreeDoc(doc) };
-        return None;
-    }
-    if materialize_dtd_declarations(doc, &declarations).is_none() {
+    if materialize(
+        doc,
+        doc.cast(),
+        &parsed,
+        parsed.root(),
+        None,
+        legacy,
+        &declarations,
+    )
+    .is_none()
+    {
         unsafe { ffi::xmlFreeDoc(doc) };
         return None;
     }
@@ -1047,12 +1054,17 @@ fn xml_source_lines(
     has_entities: bool,
 ) -> Option<Vec<(i32, u16)>> {
     use super::{
-        XML_CDATA_SECTION_NODE, XML_COMMENT_NODE, XML_DTD_NODE, XML_ELEMENT_NODE, XML_PI_NODE,
-        XML_TEXT_NODE,
+        XML_CDATA_SECTION_NODE, XML_COMMENT_NODE, XML_DTD_NODE, XML_ELEMENT_NODE,
+        XML_ENTITY_REF_NODE, XML_PI_NODE, XML_TEXT_NODE,
     };
     use xmlparser::{ElementEnd, Token, Tokenizer};
 
-    let mut nodes = parsed.descendants(parsed.root());
+    let mut nodes = parsed.descendants(parsed.root()).filter(|&id| {
+        !parsed
+            .parent(id)
+            .is_some_and(|parent| matches!(parsed.node(parent).kind, NodeKind::EntityRef { .. }))
+    });
+    let mut positions = Vec::new();
     let mut lines = Vec::new();
     let mut offset = 0;
     let mut line = 1usize;
@@ -1088,44 +1100,88 @@ fn xml_source_lines(
                 return None;
             }
             Token::Text { text } => {
-                // libxml assigns a merged text node the line of its first
-                // parser chunk. Entities and CR can split those chunks.
-                if text.as_str().contains('\n') && text.as_str().contains(['&', '\r']) {
+                let mut remaining = text.as_str();
+                let mut start = text.start();
+                let mut text_start = start;
+                let mut has_character_reference = false;
+                while let Some(amp) = remaining.find('&') {
+                    let reference = &remaining[amp + 1..];
+                    let end = reference.find(';')?;
+                    let name = &reference[..end];
+                    if name.starts_with('#')
+                        || matches!(name, "amp" | "lt" | "gt" | "apos" | "quot")
+                    {
+                        has_character_reference = true;
+                    } else {
+                        let position = start + amp;
+                        let chunk = &source[text_start..position];
+                        if chunk.contains('\n') && (has_character_reference || chunk.contains('\r'))
+                        {
+                            return None;
+                        }
+                        if text_start != position {
+                            positions.push((XML_TEXT_NODE, position));
+                        }
+                        text_start = position + end + 2;
+                        positions.push((XML_ENTITY_REF_NODE, text_start));
+                        has_character_reference = false;
+                    }
+                    let consumed = amp + end + 2;
+                    start += consumed;
+                    remaining = &remaining[consumed..];
+                }
+                let chunk = &source[text_start..text.end()];
+                if chunk.contains('\n') && (has_character_reference || chunk.contains('\r')) {
                     return None;
                 }
-                (XML_TEXT_NODE, text.end())
+                if !chunk.is_empty() {
+                    positions.push((XML_TEXT_NODE, text.end()));
+                }
+                (0, 0)
             }
             _ => continue,
         };
-        let parsed_kind = match parsed.node(nodes.next()?).kind {
-            NodeKind::Element { .. } => XML_ELEMENT_NODE,
-            NodeKind::Comment { .. } => XML_COMMENT_NODE,
-            NodeKind::ProcessingInstruction { .. } => XML_PI_NODE,
-            NodeKind::CData { .. } => XML_CDATA_SECTION_NODE,
-            NodeKind::Text { .. } => XML_TEXT_NODE,
-            NodeKind::DocumentType { .. } => XML_DTD_NODE,
-            _ => return None,
-        };
-        if kind != parsed_kind
-            || kind == XML_CDATA_SECTION_NODE
-                && lines
-                    .last()
-                    .is_some_and(|&(previous, _)| previous == XML_CDATA_SECTION_NODE)
-        {
-            return None;
+        if kind != 0 {
+            positions.push((kind, position));
         }
-        line += source.as_bytes()[offset..position]
-            .iter()
-            .filter(|&&byte| byte == b'\n')
-            .count();
-        offset = position;
-        // 65535 is libxml's sentinel, not an ordinary stored line.
-        if line >= u16::MAX as usize {
-            return None;
+        for (kind, position) in positions.drain(..) {
+            let parsed_kind = match &parsed.node(nodes.next()?).kind {
+                NodeKind::Element { .. } => XML_ELEMENT_NODE,
+                NodeKind::Comment { .. } => XML_COMMENT_NODE,
+                NodeKind::ProcessingInstruction { .. } => XML_PI_NODE,
+                NodeKind::CData { .. } => XML_CDATA_SECTION_NODE,
+                NodeKind::Text { .. } => XML_TEXT_NODE,
+                NodeKind::EntityRef {
+                    value: Some(value), ..
+                } if is_plain_entity_replacement(value) => XML_ENTITY_REF_NODE,
+                NodeKind::DocumentType { .. } => XML_DTD_NODE,
+                _ => return None,
+            };
+            if kind != parsed_kind
+                || kind == XML_CDATA_SECTION_NODE
+                    && lines
+                        .last()
+                        .is_some_and(|&(previous, _)| previous == XML_CDATA_SECTION_NODE)
+            {
+                return None;
+            }
+            line += source.as_bytes()[offset..position]
+                .iter()
+                .filter(|&&byte| byte == b'\n')
+                .count();
+            offset = position;
+            // 65535 is libxml's sentinel, not an ordinary stored line.
+            if line >= u16::MAX as usize {
+                return None;
+            }
+            lines.push((kind, line as u16));
         }
-        lines.push((kind, line as u16));
     }
     nodes.next().is_none().then_some(lines)
+}
+
+fn is_plain_entity_replacement(value: &str) -> bool {
+    !value.contains(['<', '&', '\r']) && !value.contains("]]>")
 }
 
 pub(super) fn materialize_xml_fragment(
@@ -1137,7 +1193,7 @@ pub(super) fn materialize_xml_fragment(
     if fragment.is_null() {
         return None;
     }
-    if materialize(doc, fragment, parsed, root, None, false).is_none() {
+    if materialize(doc, fragment, parsed, root, None, false, &[]).is_none() {
         unsafe { ffi::xmlFreeNode(fragment) };
         return None;
     }
@@ -1151,6 +1207,7 @@ fn materialize(
     root: xmloxide::tree::NodeId,
     html_default_namespace: Option<bool>,
     legacy_xml: bool,
+    declarations: &[DtdDeclaration<'_>],
 ) -> Option<()> {
     let xml_namespace = if legacy_xml {
         null_mut()
@@ -1245,6 +1302,27 @@ fn materialize(
                     )
                 })?
             }
+            NodeKind::EntityRef {
+                name,
+                value: Some(value),
+            } => {
+                // libxml shares the declaration and its replacement child
+                // across all references. Markup replacements remain on the
+                // fallback until their namespace and node ownership agree.
+                if !is_plain_entity_replacement(value) {
+                    return None;
+                }
+                let length = value.len().try_into().ok()?;
+                append(*parent, unsafe {
+                    ffi::php_dom_shim_new_text_entity_reference(
+                        doc,
+                        cstr(name.as_bytes()).as_ptr(),
+                        value.as_ptr(),
+                        length,
+                    )
+                })?;
+                continue;
+            }
             NodeKind::DocumentType {
                 name,
                 public_id,
@@ -1275,6 +1353,7 @@ fn materialize(
                     }
                     ffi::php_dom_shim_doc_set_int_subset(doc, dtd);
                 }
+                materialize_dtd_declarations(doc, declarations)?;
                 continue;
             }
             _ => return None,
