@@ -3,6 +3,7 @@
 //! PHP's id/rule conversion, the direction argument and the
 //! grow-on-overflow transliteration loop.
 
+use self::hex::Hex;
 use super::icu::{self, U_ZERO_ERROR};
 use super::normalization_boundaries;
 use super::normalizer::Form;
@@ -17,6 +18,8 @@ use crate::zval::{ZStr, Zval};
 
 use super::super::{BuiltinClass, arg, has_arg};
 
+mod hex;
+
 /// `TRANSLITERATOR_FORWARD` / `_REVERSE`.
 const FORWARD: i64 = 0;
 const REVERSE: i64 = 1;
@@ -27,16 +30,16 @@ const UTRANS_REVERSE: i32 = 1;
 pub struct TransData {
     pub utrans: *mut icu::UTransliterator,
     pub error: super::IntlError,
-    normalization: Option<Normalization>,
+    native: Option<NativeTransliterator>,
 }
 
 #[derive(Clone)]
-struct Normalization {
-    steps: Vec<NormalizationStep>,
+struct NativeTransliterator {
+    steps: Vec<Step>,
 }
 
 #[derive(Clone)]
-struct NormalizationStep {
+struct Step {
     id: String,
     explicit_any: bool,
     operation: Operation,
@@ -47,14 +50,23 @@ enum Operation {
     Normalize(Form),
     Remove,
     Identity,
+    Hex(Hex),
 }
 
-impl Normalization {
+impl NativeTransliterator {
     fn parse(id: &[u8]) -> Option<Self> {
         let id = std::str::from_utf8(id).ok()?.trim_ascii();
         let id = id.strip_suffix(';').unwrap_or(id);
         let mut steps = Vec::new();
         for step in id.split(';').map(str::trim_ascii) {
+            if let Some((id, hex)) = Hex::parse(step) {
+                steps.push(Step {
+                    id,
+                    explicit_any: false,
+                    operation: Operation::Hex(hex),
+                });
+                continue;
+            }
             let upper = step.to_ascii_uppercase();
             let target = upper.strip_prefix("ANY-").unwrap_or(&upper);
             let operation = match target {
@@ -66,7 +78,7 @@ impl Normalization {
                 "NULL" => Operation::Identity,
                 _ => return None,
             };
-            steps.push(NormalizationStep {
+            steps.push(Step {
                 id: step.to_owned(),
                 explicit_any: target != upper,
                 operation,
@@ -81,12 +93,21 @@ impl Normalization {
             .iter()
             .rev()
             .map(|step| {
+                if let Operation::Hex(hex) = step.operation {
+                    let (id, hex) = hex.inverse(&step.id);
+                    return Step {
+                        id,
+                        explicit_any: false,
+                        operation: Operation::Hex(hex),
+                    };
+                }
                 let (target, operation) = match step.operation {
                     Operation::Normalize(Form::Nfc) => ("NFD", Operation::Normalize(Form::Nfd)),
                     Operation::Normalize(Form::Nfd) => ("NFC", Operation::Normalize(Form::Nfc)),
                     Operation::Normalize(Form::Nfkc) => ("NFKD", Operation::Normalize(Form::Nfkd)),
                     Operation::Normalize(Form::Nfkd) => ("NFKC", Operation::Normalize(Form::Nfkc)),
                     Operation::Remove | Operation::Identity => ("Null", Operation::Identity),
+                    Operation::Hex(_) => unreachable!(),
                     Operation::Normalize(Form::NfkcCasefold) => {
                         unreachable!("unsupported transliterator form")
                     }
@@ -96,7 +117,7 @@ impl Normalization {
                 } else {
                     target.to_owned()
                 };
-                NormalizationStep {
+                Step {
                     id,
                     explicit_any: step.explicit_any,
                     operation,
@@ -128,6 +149,9 @@ impl Normalization {
                     break;
                 }
                 Operation::Identity => {}
+                Operation::Hex(hex) => {
+                    end = hex.apply(&mut input, start, end);
+                }
             }
         }
         utf8(&input)
@@ -178,7 +202,7 @@ fn normalize_range(form: Form, text: &mut Vec<u16>, start: usize, end: usize) ->
     let mut segment = String::new();
     while cursor < limit {
         if char::from_u32(point).is_none() {
-            // An unpaired surrogate is inert and separates segments.
+            // An unpaired surrogate is inert and separates normalization segments.
             cursor += 1;
             if cursor < limit {
                 point = code_point_at(text, cursor);
@@ -228,7 +252,7 @@ fn create(_vm: &mut Vm, _ce: &std::rc::Rc<crate::class::ClassEntry>) -> Extra {
     Extra::Native(Box::new(TransData {
         utrans: std::ptr::null_mut(),
         error: Default::default(),
-        normalization: None,
+        native: None,
     }))
 }
 
@@ -236,9 +260,8 @@ fn trans_of(o: &ZObj) -> Option<*mut icu::UTransliterator> {
     o.native(|d: &mut TransData| d.utrans)
 }
 
-fn normalization_of(o: &ZObj) -> Option<Normalization> {
-    o.native(|d: &mut TransData| d.normalization.clone())
-        .flatten()
+fn native_of(o: &ZObj) -> Option<NativeTransliterator> {
+    o.native(|d: &mut TransData| d.native.clone()).flatten()
 }
 
 fn obj_code(o: &ZObj) -> i32 {
@@ -257,7 +280,7 @@ fn fetch(vm: &mut Vm, a: &[Zval]) -> Option<ZObj> {
     let o = super::common_obj(vm, a)?;
     set_obj(&o, U_ZERO_ERROR, None);
     let p = trans_of(&o)?;
-    if p.is_null() && normalization_of(&o).is_none() {
+    if p.is_null() && native_of(&o).is_none() {
         vm.throw_error("Error", "Found unconstructed Transliterator");
         return None;
     }
@@ -304,9 +327,9 @@ fn write_id(o: &ZObj, id: Zval) {
     }
 }
 
-fn install_normalization(o: &ZObj, normalization: Normalization) {
-    write_id(o, Zval::from(normalization.id()));
-    o.native(|d: &mut TransData| d.normalization = Some(normalization));
+fn install_native(o: &ZObj, native: NativeTransliterator) {
+    write_id(o, Zval::from(native.id()));
+    o.native(|d: &mut TransData| d.native = Some(native));
 }
 
 /// `create_transliterator` (transliterator_methods.c:30).
@@ -316,13 +339,13 @@ fn make(vm: &mut Vm, id: &[u8], direction: i64) -> Option<Zval> {
     if direction != FORWARD && direction != REVERSE {
         return None;
     }
-    if let Some(normalization) = Normalization::parse(id) {
-        install_normalization(
+    if let Some(native) = NativeTransliterator::parse(id) {
+        install_native(
             &o,
             if direction == REVERSE {
-                normalization.inverse()
+                native.inverse()
             } else {
-                normalization
+                native
             },
         );
         return Some(Zval::Obj(o));
@@ -467,8 +490,8 @@ fn create_inverse(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let no = vm.instantiate_raw(&ce);
-    if let Some(normalization) = normalization_of(&o) {
-        install_normalization(&no, normalization.inverse());
+    if let Some(native) = native_of(&o) {
+        install_native(&no, native.inverse());
         return Zval::Obj(no);
     }
     let mut status: i32 = U_ZERO_ERROR;
@@ -583,13 +606,13 @@ fn transliterate(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         set_custom_msg(vm, &msg);
         return Zval::Bool(false);
     }
-    if let Some(normalization) = normalization_of(&o) {
+    if let Some(native) = native_of(&o) {
         let end = if limit == -1 {
             ustr.len()
         } else {
             limit as usize
         };
-        return match normalization.apply(ustr, start as usize, end) {
+        return match native.apply(ustr, start as usize, end) {
             Ok(text) => Zval::Str(ZStr::new(text)),
             Err(code) => {
                 set_obj(&o, code, None);
@@ -698,10 +721,10 @@ pub static TRANSLITERATOR: BuiltinClass = BuiltinClass {
 
 /// `transliterator_clone_object`: `utrans_clone` and a fresh `$id`.
 pub fn clone_data(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
-    if let Some(mut normalization) = normalization_of(o) {
+    if let Some(mut native) = native_of(o) {
         // ICU's standalone Null and Remove clones use the internal Any
         // source when creating an inverse, while retaining the public ID.
-        if let [step] = normalization.steps.as_mut_slice()
+        if let [step] = native.steps.as_mut_slice()
             && matches!(step.operation, Operation::Identity | Operation::Remove)
         {
             step.explicit_any = true;
@@ -709,7 +732,7 @@ pub fn clone_data(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
         return Some(Extra::Native(Box::new(TransData {
             utrans: std::ptr::null_mut(),
             error: Default::default(),
-            normalization: Some(normalization),
+            native: Some(native),
         })));
     }
     let p = trans_of(o)?;
@@ -728,7 +751,7 @@ pub fn clone_data(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
     Some(Extra::Native(Box::new(TransData {
         utrans: n,
         error: Default::default(),
-        normalization: None,
+        native: None,
     })))
 }
 
@@ -748,6 +771,6 @@ crate::native_leaf!(
     TransData {
         utrans: _,
         error: _,
-        normalization: _
+        native: _
     }
 );
