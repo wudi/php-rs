@@ -37,18 +37,13 @@ pub(super) fn dispatch(mut args: impl Iterator<Item = OsString>) -> Option<ExitC
 
 fn run(args: Vec<OsString>) -> Result<ExitCode> {
     let upstream = env::var_os("PHP_RS_COMPOSER_UPSTREAM").is_some();
-    let override_phar = env::var_os("PHP_RS_COMPOSER_PHAR");
-    let runtime = if upstream && override_phar.is_some() {
-        None
-    } else {
-        Some(runtime_dir()?)
-    };
-    let phar = if let Some(path) = override_phar {
+    let (phar, runtime) = if let Some(path) = env::var_os("PHP_RS_COMPOSER_PHAR") {
         let path = fs::canonicalize(path)?;
         verify_phar(&path)?;
-        path
+        (path, if upstream { None } else { Some(runtime_dir()?) })
     } else {
-        composer_phar(runtime.as_deref().expect("runtime cache is required"))?
+        let dir = runtime_dir()?;
+        (composer_phar(&dir)?, Some(dir))
     };
     let mut command =
         Command::new(env::var_os("PHP_RS_COMPOSER_PHP").unwrap_or_else(|| "php".into()));
