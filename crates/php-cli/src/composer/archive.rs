@@ -1,67 +1,39 @@
 use std::ffi::OsString;
-use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader};
+use std::fs;
+use std::io;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
-use sha2::{Digest, Sha256};
 use tempfile::Builder;
 
 use super::Result;
 
 pub(super) fn extract(args: Vec<OsString>) -> Result<()> {
-    let [file, destination, cache_dir, mode, umask] = args.as_slice() else {
+    let [mode, destination, cache_dir, key] = args.as_slice() else {
         return Err("invalid ZIP helper arguments".into());
     };
-    let file = Path::new(file);
     let destination = Path::new(destination);
-    let parent = destination
-        .parent()
-        .ok_or("missing ZIP destination parent")?;
     let root = Path::new(cache_dir).join(".php-rs-extracted-v1");
-    let mut digest = Sha256::new();
-    let mut input = BufReader::new(File::open(file)?);
-    loop {
-        let data = input.fill_buf()?;
-        if data.is_empty() {
-            break;
+    let key = key.to_str().ok_or("invalid ZIP cache key")?;
+    let valid_key = key.split_once('-').is_some_and(|(mask, digest)| {
+        mask.len() == 3
+            && mask.bytes().all(|b| matches!(b, b'0'..=b'7'))
+            && digest.len() == 64
+            && digest.bytes().all(|b| b.is_ascii_hexdigit())
+    });
+    if !valid_key {
+        return Err("invalid ZIP cache key".into());
+    }
+    let cached = root.join(key);
+    match mode.to_str() {
+        Some("restore") => {
+            let parent = destination
+                .parent()
+                .ok_or("missing ZIP destination parent")?;
+            restore(&cached, destination, parent)
         }
-        digest.update(data);
-        let len = data.len();
-        input.consume(len);
+        Some("store") => store(destination, &cached, &root),
+        _ => Err("invalid ZIP helper mode".into()),
     }
-    let umask = umask
-        .to_str()
-        .and_then(|value| value.parse::<u32>().ok())
-        .filter(|mask| *mask <= 0o777)
-        .ok_or("invalid ZIP helper umask")?;
-    let cached = root.join(format!("{:03o}-{}", umask, hex::encode(digest.finalize())));
-
-    if cached.is_dir() && restore(&cached, destination, parent).is_ok() {
-        return Ok(());
-    }
-
-    let work = Builder::new().prefix("php-rs-zip-").tempdir_in(parent)?;
-    let tree = work.path().join("tree");
-    fs::create_dir(&tree)?;
-    let status = Command::new("unzip")
-        .args(["-qq"])
-        .arg(file)
-        .arg("-d")
-        .arg(&tree)
-        .stdin(Stdio::null())
-        .output()?;
-    if !status.status.success() {
-        return Err("unzip could not extract the archive".into());
-    }
-
-    if mode == "write" {
-        // Some destinations are on a separate filesystem. Cache writes are
-        // optional, and only complete trees are published.
-        let _ = store(&tree, &cached, &root);
-    }
-    fs::rename(tree, destination)?;
-    Ok(())
 }
 
 fn restore(source: &Path, destination: &Path, parent: &Path) -> Result<()> {

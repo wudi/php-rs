@@ -22,18 +22,27 @@ final class CachedZipDownloader extends ZipDownloader
 {
     protected function extract(\Composer\Package\PackageInterface $package, string $file, string $path): PromiseInterface
     {
-        return $this->process->executeAsync([
-            getenv('PHP_RS_COMPOSER_BINARY'), '--composer-extract-zip', $file, $path, $this->config->get('cache-files-dir'),
-            $this->config->get('cache-read-only') ? 'readonly' : 'write', (string) umask(),
-        ])->then(function ($process) use ($package, $file, $path) {
-            if ($process->isSuccessful()) {
-                return null;
-            }
-
-            // Use upstream's normal extraction and error handling if the
-            // native helper cannot handle an archive or a filesystem.
+        $cacheDir = $this->config->get('cache-files-dir');
+        $digest = \Composer\Util\Silencer::call('hash_file', 'sha256', $file);
+        if ($digest === false) {
             return parent::extract($package, $file, $path);
-        });
+        }
+        $key = sprintf('%03o-%s', umask(), $digest);
+        $helper = [getenv('PHP_RS_COMPOSER_BINARY'), '--composer-extract-zip'];
+        $extract = function () use ($package, $file, $path, $cacheDir, $key, $helper) {
+            return parent::extract($package, $file, $path)->then(function () use ($path, $cacheDir, $key, $helper) {
+                if ($this->config->get('cache-read-only')) {
+                    return null;
+                }
+                return $this->process->executeAsync([...$helper, 'store', $path, $cacheDir, $key])
+                    ->then(static fn () => null);
+            });
+        };
+        if (!is_dir($cacheDir . '/.php-rs-extracted-v1/' . $key)) {
+            return $extract();
+        }
+        return $this->process->executeAsync([...$helper, 'restore', $path, $cacheDir, $key])
+            ->then(static fn ($process) => $process->isSuccessful() ? null : $extract());
     }
 }
 
@@ -56,7 +65,7 @@ final class LockedInstallApplication extends Application
             $manager = $composer->getDownloadManager();
             $cacheDir = $config->get('cache-files-dir');
 
-            if (!$composer->getLocker()->isLocked() || !$event->isExecutingOperations() || $config->get('cache-files-ttl') <= 0
+            if (PHP_OS_FAMILY !== 'Darwin' || !$composer->getLocker()->isLocked() || !$event->isExecutingOperations() || $config->get('cache-files-ttl') <= 0
                 || !\Composer\Cache::isUsable($cacheDir)) {
                 return;
             }
