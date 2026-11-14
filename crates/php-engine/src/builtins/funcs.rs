@@ -1192,15 +1192,19 @@ fn version_cmp(orig1: &[u8], orig2: &[u8]) -> i32 {
         let d2 = c2.first().is_some_and(|c| c.is_ascii_digit());
         let _ = (e1, e2);
         if d1 && d2 {
-            let l1: i64 = std::str::from_utf8(c1)
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            let l2: i64 = std::str::from_utf8(c2)
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            compare = norm((l1 - l2) as i32);
+            // strtol saturates overflowing positive components at LONG_MAX.
+            // Compare at full width before returning a normalized result.
+            let numeric_component = |digits: &[u8]| {
+                digits
+                    .iter()
+                    .take_while(|digit| digit.is_ascii_digit())
+                    .fold(0i64, |value, digit| {
+                        value
+                            .saturating_mul(10)
+                            .saturating_add(i64::from(digit - b'0'))
+                    })
+            };
+            compare = numeric_component(c1).cmp(&numeric_component(c2)) as i32;
         } else if !d1 && !d2 {
             compare = norm(special_order(c1) - special_order(c2));
         } else if d1 {
