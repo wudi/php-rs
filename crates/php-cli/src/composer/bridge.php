@@ -192,14 +192,18 @@ final class LockedInstallApplication extends Application
 {
     private ?\Composer\Composer $configured = null;
     private bool $useInstallConcurrency = false;
+    private bool $skipZipCache = false;
 
     protected function doRunCommand(Command $command, InputInterface $input, OutputInterface $output)
     {
         $this->useInstallConcurrency = $command instanceof \Composer\Command\InstallCommand;
+        $this->skipZipCache = $this->useInstallConcurrency
+            && $input->hasParameterOption(['--dry-run', '--download-only'], true);
         try {
             $status = parent::doRunCommand($command, $input, $output);
         } finally {
             $this->useInstallConcurrency = false;
+            $this->skipZipCache = false;
         }
         if ($status === 0 && $command instanceof ClearCacheCommand
             && PHP_OS_FAMILY === 'Darwin' && function_exists('proc_open')) {
@@ -257,7 +261,8 @@ final class LockedInstallApplication extends Application
         }
         $this->configured = $composer;
 
-        if (PHP_OS_FAMILY !== 'Darwin' || !\Composer\Cache::isUsable($composer->getConfig()->get('cache-files-dir'))) {
+        if ($this->skipZipCache || PHP_OS_FAMILY !== 'Darwin'
+            || !\Composer\Cache::isUsable($composer->getConfig()->get('cache-files-dir'))) {
             return $composer;
         }
         if (($disablePlugins ?? $this->getDisablePluginsByDefault())
