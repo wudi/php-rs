@@ -834,10 +834,12 @@ window size and flush boundary. The Rust inflater matched the pinned
 reference across 90 combinations of input, encoding and chunk size.
 The differential zlib suite has 141 passes, three allocator-size
 diagnostic differences reproduced by the C baseline, and 18 skips.
-The binary no longer imports C `inflate*` symbols. Gzip file handles
-still use `libz-sys`; verify gzip member boundaries, seek, corrupt-input
-diagnostics and allocation accounting when migrating their read path.
-Then rerun the full suite and a
+Gzip file reads use the same Rust backend. A pinned-reference comparison
+covered seeking across gzip members, transparent reads of uncompressed
+files, truncated trailers, checksum errors, and trailing bytes. The
+serial zlib and differential verdicts stayed the same. The binary no
+longer imports C `inflate*`, `gzread`, `gzeof`, or `gzerror`.
+Gzip file writes still use `libz-sys`. Verify them with the full suite and a
 compressed-byte differential matrix and verify the executable imports.
 `curl-sys` also depends on `libz-sys` in the Cargo graph.
 Other stream wrappers, external loaders, and larger inputs

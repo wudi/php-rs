@@ -2,9 +2,8 @@
 //! handle functions, `ob_gzhandler` and the `compress.zlib://` stream wrapper.
 //!
 //! Inflation uses zlib-rs. Compression uses the reference build's system
-//! zlib to preserve its exact compressed bytes. A gz* handle
-//! is a real `gzFile` from `gzdopen()` on a dup of the inner stream's
-//! descriptor, mirroring `php_stream_gzopen` (zlib_fopen_wrapper.c).
+//! zlib to preserve its exact compressed bytes. Gzip file readers use
+//! zlib-rs on a duplicate descriptor, as in `php_stream_gzopen`.
 
 use std::rc::Rc;
 
@@ -796,15 +795,17 @@ fn inflate_get_read_len(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 // ------------------------------------------------------------------ gz files
 
-/// `php_gz_stream_data_t`: the gzFile plus the inner stream it reads/writes
-/// through (`gzdopen` owns its own dup of the descriptor).
+enum GzipFile {
+    Reader(inflate::gzFile),
+    Writer(z::gzFile),
+}
+
+/// `php_gz_stream_data_t`: the gzip handle owns a duplicate descriptor
+/// while the inner stream supplies the PHP stream metadata.
 pub struct GzHandle {
-    gz: z::gzFile,
+    file: GzipFile,
     /// the php_stream the gzFile was opened over (zlib_fopen_wrapper.c:196)
     pub inner: crate::resource::Stream,
-    /// a read/write error happened: `gzerror` says Z_ERRNO and the notice
-    /// carries the errno (php_gziop_report_errors)
-    err: Option<(String, i32, i32)>,
     /// `PHP_STREAM_FLAG_WAS_WRITTEN`: closing such a stream flushes it first
     /// (streams.c:469), and php_gziop_flush is gzflush(Z_SYNC_FLUSH)
     pub written: bool,
@@ -812,59 +813,101 @@ pub struct GzHandle {
 
 impl Drop for GzHandle {
     fn drop(&mut self) {
-        if !self.gz.is_null() {
-            unsafe { z::gzclose(self.gz) };
-            self.gz = std::ptr::null_mut();
+        unsafe {
+            match self.file {
+                GzipFile::Reader(file) => inflate::gzclose(file),
+                GzipFile::Writer(file) => z::gzclose(file),
+            };
         }
     }
 }
 
 impl GzHandle {
-    pub fn new(gz: z::gzFile, inner: crate::resource::Stream) -> GzHandle {
-        GzHandle {
-            gz,
-            inner,
-            err: None,
-            written: false,
+    pub(super) fn open(
+        fd: std::os::fd::RawFd,
+        mode: &[u8],
+        inner: crate::resource::Stream,
+    ) -> Option<Self> {
+        let mode = std::ffi::CString::new(crate::zval::prefix_nul(mode)).unwrap_or_default();
+        let duplicate = unsafe { libc::dup(fd) };
+        if duplicate < 0 {
+            return None;
         }
+        // gzdopen uses the last direction character in the C string.
+        let reader = mode
+            .as_bytes()
+            .iter()
+            .rev()
+            .find(|&&b| matches!(b, b'r' | b'w' | b'a'))
+            == Some(&b'r');
+        let file = if reader {
+            let file = unsafe { inflate::gzdopen(duplicate, mode.as_ptr()) };
+            if file.is_null() {
+                unsafe { libc::close(duplicate) };
+                return None;
+            }
+            // Match the system zlib read-ahead used by the PHP reference.
+            unsafe { inflate::gzbuffer(file, 8192) };
+            GzipFile::Reader(file)
+        } else {
+            let file = unsafe { z::gzdopen(duplicate, mode.as_ptr()) };
+            if file.is_null() {
+                unsafe { libc::close(duplicate) };
+                return None;
+            }
+            GzipFile::Writer(file)
+        };
+        Some(Self {
+            file,
+            inner,
+            written: false,
+        })
+    }
+
+    pub(super) fn set_level(&self, level: i32) -> bool {
+        let GzipFile::Writer(file) = self.file else {
+            return false;
+        };
+        unsafe { z::gzsetparams(file, level, z::Z_DEFAULT_STRATEGY) == z::Z_OK }
     }
 
     /// php_gziop_read: loop over INT_MAX-sized `gzread` calls until the
     /// requested count is filled or the file ends.
     pub fn read(&mut self, n: usize, vm: &mut Vm) -> Option<Vec<u8>> {
+        let GzipFile::Reader(file) = self.file else {
+            return None;
+        };
         let mut buf = vec![0u8; n.max(1)];
         let mut total = 0usize;
         let mut left = n;
-        let mut eof = false;
         while left > 0 {
             let chunk = left.min(i32::MAX as usize);
             let got = unsafe {
-                z::gzread(
-                    self.gz,
+                inflate::gzread(
+                    file,
                     buf[total..].as_mut_ptr() as *mut std::ffi::c_void,
                     chunk as u32,
                 )
             };
-            if unsafe { z::gzeof(self.gz) } != 0 {
-                eof = true;
-            }
             if got < 0 {
-                self.report(vm, "Read", chunk);
+                Self::report_read_error(file, vm, chunk);
                 return None;
             }
             total += got as usize;
             left -= chunk;
-            if eof {
+            if self.eof() {
                 break;
             }
         }
-        let _ = eof;
         buf.truncate(total);
         Some(buf)
     }
 
     /// php_gziop_write: `gzwrite` the whole buffer.
     pub fn write(&mut self, data: &[u8]) -> Option<usize> {
+        let GzipFile::Writer(file) = self.file else {
+            return Some(0);
+        };
         self.written = true;
         let mut total = 0usize;
         let mut left = data.len();
@@ -872,7 +915,7 @@ impl GzHandle {
             let chunk = left.min(i32::MAX as usize);
             let n = unsafe {
                 z::gzwrite(
-                    self.gz,
+                    file,
                     data[total..].as_ptr() as *const std::ffi::c_void,
                     chunk as u32,
                 )
@@ -890,7 +933,10 @@ impl GzHandle {
     }
 
     pub fn flush(&mut self) -> bool {
-        unsafe { z::gzflush(self.gz, z::Z_SYNC_FLUSH) == z::Z_OK }
+        let GzipFile::Writer(file) = self.file else {
+            return false;
+        };
+        unsafe { z::gzflush(file, z::Z_SYNC_FLUSH) == z::Z_OK }
     }
 
     /// `php_gziop_seek`: SEEK_END warns and fails, otherwise `gzseek`.
@@ -899,35 +945,52 @@ impl GzHandle {
             vm.warn("gzseek(): SEEK_END is not supported");
             return None;
         }
-        let r = unsafe { z::gzseek(self.gz, offset as z::z_off_t, whence as i32) };
-        if r < 0 { None } else { Some(r as i64) }
+        let r = unsafe {
+            match self.file {
+                GzipFile::Reader(file) => inflate::gzseek64(file, offset, whence as i32),
+                GzipFile::Writer(file) => {
+                    z::gzseek(file, offset as z::z_off_t, whence as i32) as i64
+                }
+            }
+        };
+        if r < 0 { None } else { Some(r) }
     }
 
     pub fn tell(&self) -> i64 {
-        unsafe { z::gztell(self.gz) as i64 }
+        unsafe {
+            match self.file {
+                GzipFile::Reader(file) => inflate::gztell64(file),
+                GzipFile::Writer(file) => z::gztell(file) as i64,
+            }
+        }
     }
 
     pub fn eof(&self) -> bool {
-        unsafe { z::gzeof(self.gz) != 0 }
+        let GzipFile::Reader(file) = self.file else {
+            return false;
+        };
+        unsafe { inflate::gzeof(file) != 0 }
     }
 
     pub fn rewind(&mut self) -> bool {
-        unsafe { z::gzrewind(self.gz) == 0 }
+        let GzipFile::Reader(file) = self.file else {
+            return false;
+        };
+        unsafe { inflate::gzrewind(file) == 0 }
     }
 
     /// `gzerror` + the errno the libz call left behind.
-    fn report(&mut self, vm: &mut Vm, verb: &str, count: usize) {
+    fn report_read_error(file: inflate::gzFile, vm: &mut Vm, count: usize) {
+        let error = std::io::Error::last_os_error();
         let mut errnum = 0;
-        unsafe { z::gzerror(self.gz, &mut errnum) };
+        unsafe { inflate::gzerror(file, &mut errnum) };
         if errnum == z::Z_ERRNO {
-            let e = std::io::Error::last_os_error();
-            let code = e.raw_os_error().unwrap_or(0);
+            let code = error.raw_os_error().unwrap_or(0);
             let fname = vm.current_function_name();
             vm.notice(format!(
-                "{fname}(): {verb} of {count} bytes failed with errno={code} {}",
+                "{fname}(): Read of {count} bytes failed with errno={code} {}",
                 super::streams::os_error_text(code)
             ));
-            self.err = Some((verb.to_string(), count as i32, code));
         }
     }
 }
