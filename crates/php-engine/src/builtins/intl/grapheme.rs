@@ -209,7 +209,7 @@ fn strlen(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Long(s.len() as i64);
     }
     let Some(u) = utf16_of(&s) else {
-        super::set_error_code(vm, 0);
+        super::set_error_code(vm, icu::U_INVALID_CHAR_FOUND);
         set_error(vm, "Error converting input string to UTF-16");
         return Zval::Null;
     };
@@ -250,12 +250,12 @@ fn strpos_utf16(
         return -1;
     }
     let Some(uh) = utf16_of(haystack) else {
-        super::set_error_code(vm, 0);
+        super::set_error_code(vm, icu::U_INVALID_CHAR_FOUND);
         set_error(vm, "Error converting input string to UTF-16");
         return -1;
     };
     let Some(un) = utf16_of(needle) else {
-        super::set_error_code(vm, 0);
+        super::set_error_code(vm, icu::U_INVALID_CHAR_FOUND);
         set_error(vm, "Error converting needle string to UTF-16");
         return -1;
     };
@@ -593,7 +593,7 @@ fn substr(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         };
     }
     let Some(u) = utf16_of(&s) else {
-        super::set_error_code(vm, 0);
+        super::set_error_code(vm, icu::U_INVALID_CHAR_FOUND);
         set_error(vm, "Error converting input string to UTF-16");
         return Zval::Bool(false);
     };
@@ -827,7 +827,7 @@ fn extract(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
     let mut start = lstart as usize;
     // move to the next character boundary when the offset splits one
-    while start < s.len() && (s[start] & 0xC0) == 0x80 {
+    while start < s.len() && !matches!(s[start], 0..=0x7f | 0xc2..=0xf4) {
         start += 1;
     }
     if start >= s.len() {
@@ -1062,7 +1062,7 @@ fn levenshtein(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 
     let Some(u1) = utf16_of(&s1) else {
-        super::set_error_code(vm, 0);
+        super::set_error_code(vm, icu::U_INVALID_CHAR_FOUND);
         set_error(vm, "Error converting input string to UTF-16");
         return Zval::Bool(false);
     };
@@ -1072,7 +1072,7 @@ fn levenshtein(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Null;
     }
     let Some(u2) = utf16_of(&s2) else {
-        super::set_error_code(vm, 0);
+        super::set_error_code(vm, icu::U_INVALID_CHAR_FOUND);
         set_error(vm, "Error converting input string to UTF-16");
         return Zval::Bool(false);
     };

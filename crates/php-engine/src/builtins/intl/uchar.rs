@@ -224,9 +224,8 @@ fn to_upper(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 fn to_title(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     char_method(vm, a, |c| unsafe { icu::u_totitle(c) })
 }
-/// `getBidiPairedBracket`: ICU's alias for the mirrored character.
 fn get_bidi_paired_bracket(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    char_method(vm, a, |c| unsafe { icu::u_charMirror(c) })
+    char_method(vm, a, |c| unsafe { icu::u_getBidiPairedBracket(c) })
 }
 
 fn fold_case(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -500,9 +499,13 @@ fn enum_char_names(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     } else {
         0
     };
-    let mut err: i32 = U_ZERO_ERROR;
+    if choice >= 4 {
+        super::set_error_code(vm, super::U_ILLEGAL_ARGUMENT_ERROR);
+        return Zval::Bool(false);
+    }
     let mut cp = start;
     while cp < limit {
+        let mut err: i32 = U_ZERO_ERROR;
         let mut buf = vec![0u8; 0];
         let len =
             unsafe { icu::u_charName(cp as i32, choice as i32, std::ptr::null_mut(), 0, &mut err) };

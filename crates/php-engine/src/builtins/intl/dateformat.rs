@@ -946,7 +946,7 @@ fn parse_offset_arg(
                 set_custom_msg(vm, "String index is out of valid range.");
                 return None;
             }
-            if l >= 0 && l as usize > text_len {
+            if !(strict && l == -1) && (l < 0 || l as usize > text_len) {
                 return None;
             }
             Some((Some(r.clone()), l as i32))
@@ -1034,11 +1034,12 @@ fn localtime(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         position = utf16_offset_to_utf8(&u, position);
     }
     set_obj(&o, status, None);
-    if !check(vm, &o, "Date parsing failed") {
-        return Zval::Bool(false);
-    }
+    let parsed = check(vm, &o, "Date parsing failed");
     if let Some(r) = &off_ref {
         vm.assign_to_typed_ref(r, Zval::Long(position as i64));
+    }
+    if !parsed {
+        return Zval::Bool(false);
     }
     let mut out = ZArray::new();
     let fields: [(&str, i32); 8] = [

@@ -220,7 +220,10 @@ fn construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if iso3_empty {
         vm.arg_value_error(
             1,
-            &format!("\"{}\" is invalid", String::from_utf8_lossy(&locale)),
+            &format!(
+                "\"{}\" is invalid",
+                String::from_utf8_lossy(icu::cstr_bytes(&locale))
+            ),
         );
         return Zval::Null;
     }

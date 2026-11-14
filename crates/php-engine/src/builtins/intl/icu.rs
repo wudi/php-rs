@@ -147,6 +147,7 @@ unsafe extern "C" {
     icu!(u_charDirection(c: UChar32) -> c_int);
     icu!(u_charType(c: UChar32) -> i8);
     icu!(u_charMirror(c: UChar32) -> UChar32);
+    icu!(u_getBidiPairedBracket(c: UChar32) -> UChar32);
     icu_v!(u_charAge(c: UChar32, versionArray: *mut u8));
     icu!(u_charName(code: UChar32, nameChoice: c_int, buffer: *mut c_char, bufferLength: i32, pErrorCode: *mut UErrorCode) -> i32);
     icu!(u_charFromName(nameChoice: c_int, name: *const c_char, pErrorCode: *mut UErrorCode) -> UChar32);
@@ -471,6 +472,8 @@ unsafe extern "C" {
 // Keep the compact C ABI declaration table stable across rustfmt versions.
 #[rustfmt::skip]
 unsafe extern "C" {
+    pub fn phprs_calendar_keywords(key: *const c_char, locale: *const c_char,
+        common: i8, status: *mut UErrorCode) -> *mut UEnumeration;
     pub fn phprs_tz_region(
         id: *const UChar,
         len: i32,
@@ -486,18 +489,25 @@ unsafe extern "C" {
         out: *mut UChar,
         cap: i32,
     ) -> i32;
+    pub fn phprs_tz_open(id: *const UChar, len: i32, kind: i32) -> *mut c_void;
+    pub fn phprs_tz_close(zone: *mut c_void);
+    pub fn phprs_tz_clone(zone: *const c_void) -> *mut c_void;
+    pub fn phprs_tz_id(zone: *const c_void, out: *mut UChar, cap: i32) -> i32;
+    pub fn phprs_tz_offset(zone: *const c_void, date: f64, local: i32, raw: *mut i32,
+        dst: *mut i32, status: *mut UErrorCode);
+    pub fn phprs_tz_raw_offset(zone: *const c_void) -> i32;
+    pub fn phprs_tz_dst_savings(zone: *const c_void) -> i32;
     pub fn phprs_tz_display_name(
-        id: *const UChar,
-        len: i32,
+        zone: *const c_void,
         daylight: i32,
         type_: i32,
         locale: *const c_char,
         out: *mut UChar,
         cap: i32,
     ) -> i32;
-    pub fn phprs_tz_use_daylight_time(id: *const UChar, len: i32) -> i32;
-    pub fn phprs_tz_has_same_rules(a: *const UChar, alen: i32, b: *const UChar, blen: i32) -> i32;
-    pub fn phprs_tz_equals(a: *const UChar, alen: i32, b: *const UChar, blen: i32) -> i32;
+    pub fn phprs_tz_use_daylight_time(zone: *const c_void) -> i32;
+    pub fn phprs_tz_has_same_rules(a: *const c_void, b: *const c_void) -> i32;
+    pub fn phprs_tz_equals(a: *const c_void, b: *const c_void) -> i32;
     pub fn phprs_udat_set_time_zone(fmt: *mut UDateFormat, id: *const UChar, len: i32);
     pub fn phprs_tz_iana_id(
         id: *const UChar,

@@ -1,0 +1,1463 @@
+# ICU 79.1 BCP 47 aliases, keyword names and keyword values
+# https://github.com/unicode-org/icu/blob/release-79.1/LICENSE
+tag	art-lojban	jbo
+tag	en-gb-oed	en-gb-oxendict
+tag	i-ami	ami
+tag	i-bnn	bnn
+tag	i-hak	hak
+tag	i-klingon	tlh
+tag	i-lux	lb
+tag	i-navajo	nv
+tag	i-pwn	pwn
+tag	i-tao	tao
+tag	i-tay	tay
+tag	i-tsu	tsu
+tag	no-bok	nb
+tag	no-nyn	nn
+tag	sgn-be-fr	sfb
+tag	sgn-be-nl	vgt
+tag	sgn-ch-de	sgg
+tag	zh-guoyu	cmn
+tag	zh-hakka	hak
+tag	zh-min-nan	nan
+tag	zh-xiang	hsn
+tag	i-default	en-x-i-default
+tag	i-enochian	und-x-i-enochian
+tag	i-mingo	see-x-i-mingo
+tag	zh-min	nan-x-zh-min
+tag	sgn-br	bzs
+tag	sgn-co	csn
+tag	sgn-de	gsg
+tag	sgn-dk	dsl
+tag	sgn-es	ssp
+tag	sgn-fr	fsl
+tag	sgn-gb	bfi
+tag	sgn-gr	gss
+tag	sgn-ie	isg
+tag	sgn-it	ise
+tag	sgn-jp	jsl
+tag	sgn-mx	mfs
+tag	sgn-ni	ncs
+tag	sgn-nl	dse
+tag	sgn-no	nsl
+tag	sgn-pt	psr
+tag	sgn-se	swl
+tag	sgn-us	ase
+tag	sgn-za	sfs
+tag	zh-cmn	cmn
+tag	zh-cmn-hans	cmn-hans
+tag	zh-cmn-hant	cmn-hant
+tag	zh-gan	gan
+tag	zh-wuu	wuu
+tag	zh-yue	yue
+tag	ja-latn-hepburn-heploc	ja-latn-alalc97
+language	in	id
+language	iw	he
+language	ji	yi
+language	jw	jv
+language	mo	ro
+language	aam	aas
+language	adp	dz
+language	aue	ktz
+language	ayx	nun
+language	bgm	bcg
+language	bjd	drl
+language	ccq	rki
+language	cjr	mom
+language	cka	cmr
+language	cmk	xch
+language	coy	pij
+language	cqu	quh
+language	drh	khk
+language	drw	prs
+language	gav	dev
+language	gfx	vaj
+language	ggn	gvr
+language	gti	nyc
+language	guv	duz
+language	hrr	jal
+language	ibi	opa
+language	ilw	gal
+language	jeg	oyb
+language	kgc	tdf
+language	kgh	kml
+language	koj	kwv
+language	krm	bmf
+language	ktr	dtp
+language	kvs	gdj
+language	kwq	yam
+language	kxe	tvd
+language	kzj	dtp
+language	kzt	dtp
+language	lii	raq
+language	lmm	rmx
+language	meg	cir
+language	mst	mry
+language	mwj	vaj
+language	myt	mry
+language	nad	xny
+language	ncp	kdz
+language	nnx	ngv
+language	nts	pij
+language	oun	vaj
+language	pcr	adx
+language	pmc	huw
+language	pmu	phr
+language	ppa	bfy
+language	ppr	lcq
+language	pry	prt
+language	puz	pub
+language	sca	hle
+language	skk	oyb
+language	tdu	dtp
+language	thc	tpo
+language	thx	oyb
+language	tie	ras
+language	tkk	twm
+language	tlw	weo
+language	tmp	tyj
+language	tne	kak
+language	tnf	prs
+language	tsf	taj
+language	uok	ema
+language	xba	cax
+language	xia	acn
+language	xkh	waw
+language	xsj	suj
+language	ybd	rki
+language	yma	lrr
+language	ymt	mtm
+language	yos	zom
+language	yuu	yug
+region	BU	MM
+region	DD	DE
+region	FX	FR
+region	TP	TL
+region	YD	YE
+region	ZR	CD
+key	ca	calendar
+key	ka	colalternate
+key	kb	colbackwards
+key	kf	colcasefirst
+key	kc	colcaselevel
+key	kh	colhiraganaquaternary
+key	co	collation
+key	kk	colnormalization
+key	kn	colnumeric
+key	kr	colreorder
+key	ks	colstrength
+key	cu	currency
+key	hc	hours
+key	ms	measure
+key	nu	numbers
+key	tz	timezone
+key	vt	variabletop
+type	calendar	ethioaa	ethiopic-amete-alem
+type	calendar	gregory	gregorian
+type	calendar	islamicc	islamic-civil
+type	colalternate	noignore	non-ignorable
+type	colbackwards	false	no
+type	colbackwards	true	yes
+type	colcasefirst	false	no
+type	colcaselevel	false	no
+type	colcaselevel	true	yes
+type	colhiraganaquaternary	false	no
+type	colhiraganaquaternary	true	yes
+type	collation	dict	dictionary
+type	collation	gb2312	gb2312han
+type	collation	phonebk	phonebook
+type	collation	trad	traditional
+type	colnormalization	false	no
+type	colnormalization	true	yes
+type	colnumeric	false	no
+type	colnumeric	true	yes
+type	colstrength	identic	identical
+type	colstrength	level1	primary
+type	colstrength	level2	secondary
+type	colstrength	level3	tertiary
+type	colstrength	level4	quaternary
+type	colstrength	quarternary	quaternary
+type	d0	charname	name
+type	d0	fwidth	fullwidth
+type	d0	hwidth	halfwidth
+type	d0	npinyin	numericPinyin
+type	d0	publish	publishing
+type	m0	betamets	beta-metsehaf
+type	m0	c11	c
+type	m0	iesjes	ies-jes
+type	m0	prprname	names
+type	m0	tekieali	tekie-alibekit
+type	measure	uksystem	imperial
+type	numbers	traditio	traditional
+type	s0	npinyin	numericPinyin
+type	s0	publish	publishing
+type	timezone	adalv	Europe/Andorra
+type	timezone	aedxb	Asia/Dubai
+type	timezone	afkbl	Asia/Kabul
+type	timezone	africa:asmara	Africa/Asmera
+type	timezone	africa:timbuktu	Africa/Bamako
+type	timezone	aganu	America/Antigua
+type	timezone	aiaxa	America/Anguilla
+type	timezone	altia	Europe/Tirane
+type	timezone	america:argentina:buenos_aires	America/Buenos_Aires
+type	timezone	america:argentina:catamarca	America/Catamarca
+type	timezone	america:argentina:comodrivadavia	America/Catamarca
+type	timezone	america:argentina:cordoba	America/Cordoba
+type	timezone	america:argentina:jujuy	America/Jujuy
+type	timezone	america:argentina:mendoza	America/Mendoza
+type	timezone	america:atikokan	America/Coral_Harbour
+type	timezone	america:atka	America/Adak
+type	timezone	america:ensenada	America/Tijuana
+type	timezone	america:fort_wayne	America/Indianapolis
+type	timezone	america:indiana:indianapolis	America/Indianapolis
+type	timezone	america:kentucky:louisville	America/Louisville
+type	timezone	america:knox_in	America/Indiana/Knox
+type	timezone	america:montreal	America/Toronto
+type	timezone	america:nipigon	America/Toronto
+type	timezone	america:nuuk	America/Godthab
+type	timezone	america:pangnirtung	America/Iqaluit
+type	timezone	america:porto_acre	America/Rio_Branco
+type	timezone	america:rainy_river	America/Winnipeg
+type	timezone	america:rosario	America/Cordoba
+type	timezone	america:santa_isabel	America/Tijuana
+type	timezone	america:shiprock	America/Denver
+type	timezone	america:thunder_bay	America/Toronto
+type	timezone	america:virgin	America/St_Thomas
+type	timezone	america:yellowknife	America/Edmonton
+type	timezone	amevn	Asia/Yerevan
+type	timezone	ancur	America/Curacao
+type	timezone	antarctica:south_pole	Antarctica/McMurdo
+type	timezone	aolad	Africa/Luanda
+type	timezone	aqams	Antarctica/McMurdo
+type	timezone	aqcas	Antarctica/Casey
+type	timezone	aqdav	Antarctica/Davis
+type	timezone	aqddu	Antarctica/DumontDUrville
+type	timezone	aqmaw	Antarctica/Mawson
+type	timezone	aqmcm	Antarctica/McMurdo
+type	timezone	aqplm	Antarctica/Palmer
+type	timezone	aqrot	Antarctica/Rothera
+type	timezone	aqsyw	Antarctica/Syowa
+type	timezone	aqtrl	Antarctica/Troll
+type	timezone	aqvos	Antarctica/Vostok
+type	timezone	arbue	America/Buenos_Aires
+type	timezone	arcor	America/Cordoba
+type	timezone	arctc	America/Catamarca
+type	timezone	arirj	America/Argentina/La_Rioja
+type	timezone	arjuj	America/Jujuy
+type	timezone	arluq	America/Argentina/San_Luis
+type	timezone	armdz	America/Mendoza
+type	timezone	arrgl	America/Argentina/Rio_Gallegos
+type	timezone	arsla	America/Argentina/Salta
+type	timezone	artuc	America/Argentina/Tucuman
+type	timezone	aruaq	America/Argentina/San_Juan
+type	timezone	arush	America/Argentina/Ushuaia
+type	timezone	asia:ashkhabad	Asia/Ashgabat
+type	timezone	asia:choibalsan	Asia/Ulaanbaatar
+type	timezone	asia:chongqing	Asia/Shanghai
+type	timezone	asia:chungking	Asia/Shanghai
+type	timezone	asia:dacca	Asia/Dhaka
+type	timezone	asia:harbin	Asia/Shanghai
+type	timezone	asia:ho_chi_minh	Asia/Saigon
+type	timezone	asia:istanbul	Europe/Istanbul
+type	timezone	asia:kashgar	Asia/Urumqi
+type	timezone	asia:kathmandu	Asia/Katmandu
+type	timezone	asia:kolkata	Asia/Calcutta
+type	timezone	asia:macao	Asia/Macau
+type	timezone	asia:tel_aviv	Asia/Jerusalem
+type	timezone	asia:thimbu	Asia/Thimphu
+type	timezone	asia:ujung_pandang	Asia/Makassar
+type	timezone	asia:ulan_bator	Asia/Ulaanbaatar
+type	timezone	asia:yangon	Asia/Rangoon
+type	timezone	asppg	Pacific/Pago_Pago
+type	timezone	atlantic:faroe	Atlantic/Faeroe
+type	timezone	atlantic:jan_mayen	Arctic/Longyearbyen
+type	timezone	atvie	Europe/Vienna
+type	timezone	auadl	Australia/Adelaide
+type	timezone	aubhq	Australia/Broken_Hill
+type	timezone	aubne	Australia/Brisbane
+type	timezone	audrw	Australia/Darwin
+type	timezone	aueuc	Australia/Eucla
+type	timezone	auhba	Australia/Hobart
+type	timezone	aukns	Australia/Hobart
+type	timezone	auldc	Australia/Lindeman
+type	timezone	auldh	Australia/Lord_Howe
+type	timezone	aumel	Australia/Melbourne
+type	timezone	aumqi	Antarctica/Macquarie
+type	timezone	auper	Australia/Perth
+type	timezone	australia:act	Australia/Sydney
+type	timezone	australia:canberra	Australia/Sydney
+type	timezone	australia:currie	Australia/Hobart
+type	timezone	australia:lhi	Australia/Lord_Howe
+type	timezone	australia:north	Australia/Darwin
+type	timezone	australia:nsw	Australia/Sydney
+type	timezone	australia:queensland	Australia/Brisbane
+type	timezone	australia:south	Australia/Adelaide
+type	timezone	australia:tasmania	Australia/Hobart
+type	timezone	australia:victoria	Australia/Melbourne
+type	timezone	australia:west	Australia/Perth
+type	timezone	australia:yancowinna	Australia/Broken_Hill
+type	timezone	ausyd	Australia/Sydney
+type	timezone	awaua	America/Aruba
+type	timezone	azbak	Asia/Baku
+type	timezone	basjj	Europe/Sarajevo
+type	timezone	bbbgi	America/Barbados
+type	timezone	bddac	Asia/Dhaka
+type	timezone	bebru	Europe/Brussels
+type	timezone	bfoua	Africa/Ouagadougou
+type	timezone	bgsof	Europe/Sofia
+type	timezone	bhbah	Asia/Bahrain
+type	timezone	bibjm	Africa/Bujumbura
+type	timezone	bjptn	Africa/Porto-Novo
+type	timezone	bmbda	Atlantic/Bermuda
+type	timezone	bnbwn	Asia/Brunei
+type	timezone	bolpb	America/La_Paz
+type	timezone	bqkra	America/Kralendijk
+type	timezone	braux	America/Araguaina
+type	timezone	brazil:acre	America/Rio_Branco
+type	timezone	brazil:denoronha	America/Noronha
+type	timezone	brazil:east	America/Sao_Paulo
+type	timezone	brazil:west	America/Manaus
+type	timezone	brbel	America/Belem
+type	timezone	brbvb	America/Boa_Vista
+type	timezone	brcgb	America/Cuiaba
+type	timezone	brcgr	America/Campo_Grande
+type	timezone	brern	America/Eirunepe
+type	timezone	brfen	America/Noronha
+type	timezone	brfor	America/Fortaleza
+type	timezone	brmao	America/Manaus
+type	timezone	brmcz	America/Maceio
+type	timezone	brpvh	America/Porto_Velho
+type	timezone	brrbr	America/Rio_Branco
+type	timezone	brrec	America/Recife
+type	timezone	brsao	America/Sao_Paulo
+type	timezone	brssa	America/Bahia
+type	timezone	brstm	America/Santarem
+type	timezone	bsnas	America/Nassau
+type	timezone	btthi	Asia/Thimphu
+type	timezone	bwgbe	Africa/Gaborone
+type	timezone	bymsq	Europe/Minsk
+type	timezone	bzbze	America/Belize
+type	timezone	cacfq	America/Creston
+type	timezone	caedm	America/Edmonton
+type	timezone	caffs	America/Winnipeg
+type	timezone	cafne	America/Fort_Nelson
+type	timezone	caglb	America/Glace_Bay
+type	timezone	cagoo	America/Goose_Bay
+type	timezone	cahal	America/Halifax
+type	timezone	caiql	America/Iqaluit
+type	timezone	camon	America/Moncton
+type	timezone	camtr	America/Toronto
+type	timezone	canada:atlantic	America/Halifax
+type	timezone	canada:central	America/Winnipeg
+type	timezone	canada:east-saskatchewan	America/Regina
+type	timezone	canada:eastern	America/Toronto
+type	timezone	canada:mountain	America/Edmonton
+type	timezone	canada:newfoundland	America/St_Johns
+type	timezone	canada:pacific	America/Vancouver
+type	timezone	canada:saskatchewan	America/Regina
+type	timezone	canada:yukon	America/Whitehorse
+type	timezone	canpg	America/Toronto
+type	timezone	capnt	America/Iqaluit
+type	timezone	careb	America/Resolute
+type	timezone	careg	America/Regina
+type	timezone	casjf	America/St_Johns
+type	timezone	cathu	America/Toronto
+type	timezone	cator	America/Toronto
+type	timezone	cavan	America/Vancouver
+type	timezone	cawnp	America/Winnipeg
+type	timezone	caybx	America/Blanc-Sablon
+type	timezone	caycb	America/Cambridge_Bay
+type	timezone	cayda	America/Dawson
+type	timezone	caydq	America/Dawson_Creek
+type	timezone	cayek	America/Rankin_Inlet
+type	timezone	cayev	America/Inuvik
+type	timezone	cayxy	America/Whitehorse
+type	timezone	cayyn	America/Swift_Current
+type	timezone	cayzf	America/Edmonton
+type	timezone	cayzs	America/Coral_Harbour
+type	timezone	cccck	Indian/Cocos
+type	timezone	cdfbm	Africa/Lubumbashi
+type	timezone	cdfih	Africa/Kinshasa
+type	timezone	cet	Europe/Brussels
+type	timezone	cfbgf	Africa/Bangui
+type	timezone	cgbzv	Africa/Brazzaville
+type	timezone	chile:continental	America/Santiago
+type	timezone	chile:easterisland	Pacific/Easter
+type	timezone	chzrh	Europe/Zurich
+type	timezone	ciabj	Africa/Abidjan
+type	timezone	ckrar	Pacific/Rarotonga
+type	timezone	clcxq	America/Coyhaique
+type	timezone	clipc	Pacific/Easter
+type	timezone	clpuq	America/Punta_Arenas
+type	timezone	clscl	America/Santiago
+type	timezone	cmdla	Africa/Douala
+type	timezone	cnckg	Asia/Shanghai
+type	timezone	cnhrb	Asia/Shanghai
+type	timezone	cnkhg	Asia/Urumqi
+type	timezone	cnsha	Asia/Shanghai
+type	timezone	cnurc	Asia/Urumqi
+type	timezone	cobog	America/Bogota
+type	timezone	crsjo	America/Costa_Rica
+type	timezone	cst6cdt	CST6CDT
+type	timezone	cuba	America/Havana
+type	timezone	cuhav	America/Havana
+type	timezone	cvrai	Atlantic/Cape_Verde
+type	timezone	cxxch	Indian/Christmas
+type	timezone	cyfmg	Asia/Famagusta
+type	timezone	cynic	Asia/Nicosia
+type	timezone	czprg	Europe/Prague
+type	timezone	deber	Europe/Berlin
+type	timezone	debsngn	Europe/Busingen
+type	timezone	djjib	Africa/Djibouti
+type	timezone	dkcph	Europe/Copenhagen
+type	timezone	dmdom	America/Dominica
+type	timezone	dosdq	America/Santo_Domingo
+type	timezone	dzalg	Africa/Algiers
+type	timezone	ecgps	Pacific/Galapagos
+type	timezone	ecgye	America/Guayaquil
+type	timezone	eet	Europe/Athens
+type	timezone	eetll	Europe/Tallinn
+type	timezone	egcai	Africa/Cairo
+type	timezone	egypt	Africa/Cairo
+type	timezone	eheai	Africa/El_Aaiun
+type	timezone	eire	Europe/Dublin
+type	timezone	erasm	Africa/Asmera
+type	timezone	esceu	Africa/Ceuta
+type	timezone	eslpa	Atlantic/Canary
+type	timezone	esmad	Europe/Madrid
+type	timezone	est	America/Panama
+type	timezone	est5edt	EST5EDT
+type	timezone	etadd	Africa/Addis_Ababa
+type	timezone	etc:gmt+0	Etc/GMT
+type	timezone	etc:gmt-0	Etc/GMT
+type	timezone	etc:gmt0	Etc/GMT
+type	timezone	etc:greenwich	Etc/GMT
+type	timezone	etc:uct	Etc/UTC
+type	timezone	etc:universal	Etc/UTC
+type	timezone	etc:zulu	Etc/UTC
+type	timezone	europe:belfast	Europe/London
+type	timezone	europe:kyiv	Europe/Kiev
+type	timezone	europe:nicosia	Asia/Nicosia
+type	timezone	europe:tiraspol	Europe/Chisinau
+type	timezone	europe:uzhgorod	Europe/Kiev
+type	timezone	europe:zaporozhye	Europe/Kiev
+type	timezone	factory	Etc/Unknown
+type	timezone	fihel	Europe/Helsinki
+type	timezone	fimhq	Europe/Mariehamn
+type	timezone	fjsuv	Pacific/Fiji
+type	timezone	fkpsy	Atlantic/Stanley
+type	timezone	fmksa	Pacific/Kosrae
+type	timezone	fmpni	Pacific/Ponape
+type	timezone	fmtkk	Pacific/Truk
+type	timezone	fotho	Atlantic/Faeroe
+type	timezone	frpar	Europe/Paris
+type	timezone	galbv	Africa/Libreville
+type	timezone	gaza	Asia/Gaza
+type	timezone	gazastrp	Asia/Gaza
+type	timezone	gb	Europe/London
+type	timezone	gb-eire	Europe/London
+type	timezone	gblon	Europe/London
+type	timezone	gdgnd	America/Grenada
+type	timezone	getbs	Asia/Tbilisi
+type	timezone	gfcay	America/Cayenne
+type	timezone	gggci	Europe/Guernsey
+type	timezone	ghacc	Africa/Accra
+type	timezone	gigib	Europe/Gibraltar
+type	timezone	gldkshvn	America/Danmarkshavn
+type	timezone	glgoh	America/Godthab
+type	timezone	globy	America/Scoresbysund
+type	timezone	glthu	America/Thule
+type	timezone	gmbjl	Africa/Banjul
+type	timezone	gmt	Etc/GMT
+type	timezone	gmt-0	Etc/GMT
+type	timezone	gmt0	Etc/GMT
+type	timezone	gncky	Africa/Conakry
+type	timezone	gpbbr	America/Guadeloupe
+type	timezone	gpmsb	America/Marigot
+type	timezone	gpsbh	America/St_Barthelemy
+type	timezone	gqssg	Africa/Malabo
+type	timezone	grath	Europe/Athens
+type	timezone	greenwich	Etc/GMT
+type	timezone	gsgrv	Atlantic/South_Georgia
+type	timezone	gtgua	America/Guatemala
+type	timezone	gugum	Pacific/Guam
+type	timezone	gwoxb	Africa/Bissau
+type	timezone	gygeo	America/Guyana
+type	timezone	hebron	Asia/Hebron
+type	timezone	hkhkg	Asia/Hong_Kong
+type	timezone	hntgu	America/Tegucigalpa
+type	timezone	hongkong	Asia/Hong_Kong
+type	timezone	hrzag	Europe/Zagreb
+type	timezone	hst	Pacific/Honolulu
+type	timezone	htpap	America/Port-au-Prince
+type	timezone	hubud	Europe/Budapest
+type	timezone	iceland	Atlantic/Reykjavik
+type	timezone	iddjj	Asia/Jayapura
+type	timezone	idjkt	Asia/Jakarta
+type	timezone	idmak	Asia/Makassar
+type	timezone	idpnk	Asia/Pontianak
+type	timezone	iedub	Europe/Dublin
+type	timezone	imdgs	Europe/Isle_of_Man
+type	timezone	inccu	Asia/Calcutta
+type	timezone	iodga	Indian/Chagos
+type	timezone	iqbgw	Asia/Baghdad
+type	timezone	iran	Asia/Tehran
+type	timezone	irthr	Asia/Tehran
+type	timezone	israel	Asia/Jerusalem
+type	timezone	isrey	Atlantic/Reykjavik
+type	timezone	itrom	Europe/Rome
+type	timezone	jamaica	America/Jamaica
+type	timezone	japan	Asia/Tokyo
+type	timezone	jeruslm	Asia/Jerusalem
+type	timezone	jesth	Europe/Jersey
+type	timezone	jmkin	America/Jamaica
+type	timezone	joamm	Asia/Amman
+type	timezone	jptyo	Asia/Tokyo
+type	timezone	kenbo	Africa/Nairobi
+type	timezone	kgfru	Asia/Bishkek
+type	timezone	khpnh	Asia/Phnom_Penh
+type	timezone	kicxi	Pacific/Kiritimati
+type	timezone	kipho	Pacific/Enderbury
+type	timezone	kitrw	Pacific/Tarawa
+type	timezone	kmyva	Indian/Comoro
+type	timezone	knbas	America/St_Kitts
+type	timezone	kpfnj	Asia/Pyongyang
+type	timezone	krsel	Asia/Seoul
+type	timezone	kwajalein	Pacific/Kwajalein
+type	timezone	kwkwi	Asia/Kuwait
+type	timezone	kygec	America/Cayman
+type	timezone	kzaau	Asia/Aqtau
+type	timezone	kzakx	Asia/Aqtobe
+type	timezone	kzala	Asia/Almaty
+type	timezone	kzguw	Asia/Atyrau
+type	timezone	kzksn	Asia/Qostanay
+type	timezone	kzkzo	Asia/Qyzylorda
+type	timezone	kzura	Asia/Oral
+type	timezone	lavte	Asia/Vientiane
+type	timezone	lbbey	Asia/Beirut
+type	timezone	lccas	America/St_Lucia
+type	timezone	libya	Africa/Tripoli
+type	timezone	livdz	Europe/Vaduz
+type	timezone	lkcmb	Asia/Colombo
+type	timezone	lrmlw	Africa/Monrovia
+type	timezone	lsmsu	Africa/Maseru
+type	timezone	ltvno	Europe/Vilnius
+type	timezone	lulux	Europe/Luxembourg
+type	timezone	lvrix	Europe/Riga
+type	timezone	lytip	Africa/Tripoli
+type	timezone	macas	Africa/Casablanca
+type	timezone	mcmon	Europe/Monaco
+type	timezone	mdkiv	Europe/Chisinau
+type	timezone	met	Europe/Brussels
+type	timezone	metgd	Europe/Podgorica
+type	timezone	mexico:bajanorte	America/Tijuana
+type	timezone	mexico:bajasur	America/Mazatlan
+type	timezone	mexico:general	America/Mexico_City
+type	timezone	mgtnr	Indian/Antananarivo
+type	timezone	mhkwa	Pacific/Kwajalein
+type	timezone	mhmaj	Pacific/Majuro
+type	timezone	mkskp	Europe/Skopje
+type	timezone	mlbko	Africa/Bamako
+type	timezone	mmrgn	Asia/Rangoon
+type	timezone	mncoq	Asia/Ulaanbaatar
+type	timezone	mnhvd	Asia/Hovd
+type	timezone	mnuln	Asia/Ulaanbaatar
+type	timezone	momfm	Asia/Macau
+type	timezone	mpspn	Pacific/Saipan
+type	timezone	mqfdf	America/Martinique
+type	timezone	mrnkc	Africa/Nouakchott
+type	timezone	msmni	America/Montserrat
+type	timezone	mst	America/Phoenix
+type	timezone	mst7mdt	MST7MDT
+type	timezone	mtmla	Europe/Malta
+type	timezone	muplu	Indian/Mauritius
+type	timezone	mvmle	Indian/Maldives
+type	timezone	mwblz	Africa/Blantyre
+type	timezone	mxchi	America/Chihuahua
+type	timezone	mxcjs	America/Ciudad_Juarez
+type	timezone	mxcun	America/Cancun
+type	timezone	mxhmo	America/Hermosillo
+type	timezone	mxmam	America/Matamoros
+type	timezone	mxmex	America/Mexico_City
+type	timezone	mxmid	America/Merida
+type	timezone	mxmty	America/Monterrey
+type	timezone	mxmzt	America/Mazatlan
+type	timezone	mxoji	America/Ojinaga
+type	timezone	mxpvr	America/Bahia_Banderas
+type	timezone	mxstis	America/Tijuana
+type	timezone	mxtij	America/Tijuana
+type	timezone	mykch	Asia/Kuching
+type	timezone	mykul	Asia/Kuala_Lumpur
+type	timezone	mzmpm	Africa/Maputo
+type	timezone	navajo	America/Denver
+type	timezone	nawdh	Africa/Windhoek
+type	timezone	ncnou	Pacific/Noumea
+type	timezone	nenim	Africa/Niamey
+type	timezone	nfnlk	Pacific/Norfolk
+type	timezone	nglos	Africa/Lagos
+type	timezone	nimga	America/Managua
+type	timezone	nlams	Europe/Amsterdam
+type	timezone	noosl	Europe/Oslo
+type	timezone	npktm	Asia/Katmandu
+type	timezone	nrinu	Pacific/Nauru
+type	timezone	nuiue	Pacific/Niue
+type	timezone	nz	Pacific/Auckland
+type	timezone	nz-chat	Pacific/Chatham
+type	timezone	nzakl	Pacific/Auckland
+type	timezone	nzcht	Pacific/Chatham
+type	timezone	ommct	Asia/Muscat
+type	timezone	pacific:chuuk	Pacific/Truk
+type	timezone	pacific:johnston	Pacific/Honolulu
+type	timezone	pacific:kanton	Pacific/Enderbury
+type	timezone	pacific:pohnpei	Pacific/Ponape
+type	timezone	pacific:samoa	Pacific/Pago_Pago
+type	timezone	pacific:yap	Pacific/Truk
+type	timezone	papty	America/Panama
+type	timezone	pelim	America/Lima
+type	timezone	pfgmr	Pacific/Gambier
+type	timezone	pfnhv	Pacific/Marquesas
+type	timezone	pfppt	Pacific/Tahiti
+type	timezone	pgpom	Pacific/Port_Moresby
+type	timezone	pgraw	Pacific/Bougainville
+type	timezone	phmnl	Asia/Manila
+type	timezone	pkkhi	Asia/Karachi
+type	timezone	plwaw	Europe/Warsaw
+type	timezone	pmmqc	America/Miquelon
+type	timezone	pnpcn	Pacific/Pitcairn
+type	timezone	poland	Europe/Warsaw
+type	timezone	portugal	Europe/Lisbon
+type	timezone	prc	Asia/Shanghai
+type	timezone	prsju	America/Puerto_Rico
+type	timezone	pst8pdt	PST8PDT
+type	timezone	ptfnc	Atlantic/Madeira
+type	timezone	ptlis	Europe/Lisbon
+type	timezone	ptpdl	Atlantic/Azores
+type	timezone	pwror	Pacific/Palau
+type	timezone	pyasu	America/Asuncion
+type	timezone	qadoh	Asia/Qatar
+type	timezone	rereu	Indian/Reunion
+type	timezone	robuh	Europe/Bucharest
+type	timezone	roc	Asia/Taipei
+type	timezone	rok	Asia/Seoul
+type	timezone	rsbeg	Europe/Belgrade
+type	timezone	ruasf	Europe/Astrakhan
+type	timezone	rubax	Asia/Barnaul
+type	timezone	ruchita	Asia/Chita
+type	timezone	rudyr	Asia/Anadyr
+type	timezone	rugdx	Asia/Magadan
+type	timezone	ruikt	Asia/Irkutsk
+type	timezone	rukgd	Europe/Kaliningrad
+type	timezone	rukhndg	Asia/Khandyga
+type	timezone	rukra	Asia/Krasnoyarsk
+type	timezone	rukuf	Europe/Samara
+type	timezone	rukvx	Europe/Kirov
+type	timezone	rumow	Europe/Moscow
+type	timezone	runoz	Asia/Novokuznetsk
+type	timezone	ruoms	Asia/Omsk
+type	timezone	ruovb	Asia/Novosibirsk
+type	timezone	rupkc	Asia/Kamchatka
+type	timezone	rurtw	Europe/Saratov
+type	timezone	rusred	Asia/Srednekolymsk
+type	timezone	rutof	Asia/Tomsk
+type	timezone	ruuly	Europe/Ulyanovsk
+type	timezone	ruunera	Asia/Ust-Nera
+type	timezone	ruuus	Asia/Sakhalin
+type	timezone	ruvog	Europe/Volgograd
+type	timezone	ruvvo	Asia/Vladivostok
+type	timezone	ruyek	Asia/Yekaterinburg
+type	timezone	ruyks	Asia/Yakutsk
+type	timezone	rwkgl	Africa/Kigali
+type	timezone	saruh	Asia/Riyadh
+type	timezone	sbhir	Pacific/Guadalcanal
+type	timezone	scmaw	Indian/Mahe
+type	timezone	sdkrt	Africa/Khartoum
+type	timezone	sesto	Europe/Stockholm
+type	timezone	sgsin	Asia/Singapore
+type	timezone	shshn	Atlantic/St_Helena
+type	timezone	silju	Europe/Ljubljana
+type	timezone	singapore	Asia/Singapore
+type	timezone	sjlyr	Arctic/Longyearbyen
+type	timezone	skbts	Europe/Bratislava
+type	timezone	slfna	Africa/Freetown
+type	timezone	smsai	Europe/San_Marino
+type	timezone	sndkr	Africa/Dakar
+type	timezone	somgq	Africa/Mogadishu
+type	timezone	srpbm	America/Paramaribo
+type	timezone	ssjub	Africa/Juba
+type	timezone	sttms	Africa/Sao_Tome
+type	timezone	svsal	America/El_Salvador
+type	timezone	sxphi	America/Lower_Princes
+type	timezone	sydam	Asia/Damascus
+type	timezone	szqmn	Africa/Mbabane
+type	timezone	tcgdt	America/Grand_Turk
+type	timezone	tdndj	Africa/Ndjamena
+type	timezone	tfpfr	Indian/Kerguelen
+type	timezone	tglfw	Africa/Lome
+type	timezone	thbkk	Asia/Bangkok
+type	timezone	tjdyu	Asia/Dushanbe
+type	timezone	tkfko	Pacific/Fakaofo
+type	timezone	tldil	Asia/Dili
+type	timezone	tmasb	Asia/Ashgabat
+type	timezone	tntun	Africa/Tunis
+type	timezone	totbu	Pacific/Tongatapu
+type	timezone	trist	Europe/Istanbul
+type	timezone	ttpos	America/Port_of_Spain
+type	timezone	turkey	Europe/Istanbul
+type	timezone	tvfun	Pacific/Funafuti
+type	timezone	twtpe	Asia/Taipei
+type	timezone	tzdar	Africa/Dar_es_Salaam
+type	timezone	uaiev	Europe/Kiev
+type	timezone	uaozh	Europe/Kiev
+type	timezone	uasip	Europe/Simferopol
+type	timezone	uauzh	Europe/Kiev
+type	timezone	uct	Etc/UTC
+type	timezone	ugkla	Africa/Kampala
+type	timezone	umawk	Pacific/Wake
+type	timezone	umjon	Pacific/Honolulu
+type	timezone	ummdy	Pacific/Midway
+type	timezone	universal	Etc/UTC
+type	timezone	unk	Etc/Unknown
+type	timezone	us:alaska	America/Anchorage
+type	timezone	us:aleutian	America/Adak
+type	timezone	us:arizona	America/Phoenix
+type	timezone	us:central	America/Chicago
+type	timezone	us:east-indiana	America/Indianapolis
+type	timezone	us:eastern	America/New_York
+type	timezone	us:hawaii	Pacific/Honolulu
+type	timezone	us:indiana-starke	America/Indiana/Knox
+type	timezone	us:michigan	America/Detroit
+type	timezone	us:mountain	America/Denver
+type	timezone	us:pacific	America/Los_Angeles
+type	timezone	us:pacific-new	America/Los_Angeles
+type	timezone	us:samoa	Pacific/Pago_Pago
+type	timezone	usadk	America/Adak
+type	timezone	usaeg	America/Indiana/Marengo
+type	timezone	usanc	America/Anchorage
+type	timezone	usboi	America/Boise
+type	timezone	uschi	America/Chicago
+type	timezone	usden	America/Denver
+type	timezone	usdet	America/Detroit
+type	timezone	ushnl	Pacific/Honolulu
+type	timezone	usind	America/Indianapolis
+type	timezone	usinvev	America/Indiana/Vevay
+type	timezone	usjnu	America/Juneau
+type	timezone	usknx	America/Indiana/Knox
+type	timezone	uslax	America/Los_Angeles
+type	timezone	uslui	America/Louisville
+type	timezone	usmnm	America/Menominee
+type	timezone	usmoc	America/Kentucky/Monticello
+type	timezone	usmtm	America/Metlakatla
+type	timezone	usnavajo	America/Denver
+type	timezone	usndcnt	America/North_Dakota/Center
+type	timezone	usndnsl	America/North_Dakota/New_Salem
+type	timezone	usnyc	America/New_York
+type	timezone	usoea	America/Indiana/Vincennes
+type	timezone	usome	America/Nome
+type	timezone	usphx	America/Phoenix
+type	timezone	ussit	America/Sitka
+type	timezone	ustel	America/Indiana/Tell_City
+type	timezone	uswlz	America/Indiana/Winamac
+type	timezone	uswsq	America/Indiana/Petersburg
+type	timezone	usxul	America/North_Dakota/Beulah
+type	timezone	usyak	America/Yakutat
+type	timezone	utc	Etc/UTC
+type	timezone	utce01	Etc/GMT-1
+type	timezone	utce02	Etc/GMT-2
+type	timezone	utce03	Etc/GMT-3
+type	timezone	utce04	Etc/GMT-4
+type	timezone	utce05	Etc/GMT-5
+type	timezone	utce06	Etc/GMT-6
+type	timezone	utce07	Etc/GMT-7
+type	timezone	utce08	Etc/GMT-8
+type	timezone	utce09	Etc/GMT-9
+type	timezone	utce10	Etc/GMT-10
+type	timezone	utce11	Etc/GMT-11
+type	timezone	utce12	Etc/GMT-12
+type	timezone	utce13	Etc/GMT-13
+type	timezone	utce14	Etc/GMT-14
+type	timezone	utcw01	Etc/GMT+1
+type	timezone	utcw02	Etc/GMT+2
+type	timezone	utcw03	Etc/GMT+3
+type	timezone	utcw04	Etc/GMT+4
+type	timezone	utcw05	Etc/GMT+5
+type	timezone	utcw06	Etc/GMT+6
+type	timezone	utcw07	Etc/GMT+7
+type	timezone	utcw08	Etc/GMT+8
+type	timezone	utcw09	Etc/GMT+9
+type	timezone	utcw10	Etc/GMT+10
+type	timezone	utcw11	Etc/GMT+11
+type	timezone	utcw12	Etc/GMT+12
+type	timezone	uymvd	America/Montevideo
+type	timezone	uzskd	Asia/Samarkand
+type	timezone	uztas	Asia/Tashkent
+type	timezone	vavat	Europe/Vatican
+type	timezone	vcsvd	America/St_Vincent
+type	timezone	veccs	America/Caracas
+type	timezone	vgtov	America/Tortola
+type	timezone	vistt	America/St_Thomas
+type	timezone	vnsgn	Asia/Saigon
+type	timezone	vuvli	Pacific/Efate
+type	timezone	w-su	Europe/Moscow
+type	timezone	wet	Europe/Lisbon
+type	timezone	wfmau	Pacific/Wallis
+type	timezone	wsapw	Pacific/Apia
+type	timezone	yeade	Asia/Aden
+type	timezone	ytmam	Indian/Mayotte
+type	timezone	zajnb	Africa/Johannesburg
+type	timezone	zmlun	Africa/Lusaka
+type	timezone	zulu	Etc/UTC
+type	timezone	zwhre	Africa/Harare
+reverse	calendar	ethiopic-amete-alem	ethioaa
+reverse	calendar	gregorian	gregory
+reverse	calendar	islamicc	islamic-civil
+reverse	colalternate	non-ignorable	noignore
+reverse	colbackwards	no	false
+reverse	colbackwards	yes	true
+reverse	colcasefirst	no	false
+reverse	colcaselevel	no	false
+reverse	colcaselevel	yes	true
+reverse	colhiraganaquaternary	no	false
+reverse	colhiraganaquaternary	yes	true
+reverse	collation	dictionary	dict
+reverse	collation	gb2312han	gb2312
+reverse	collation	phonebook	phonebk
+reverse	collation	traditional	trad
+reverse	colnormalization	no	false
+reverse	colnormalization	yes	true
+reverse	colnumeric	no	false
+reverse	colnumeric	yes	true
+reverse	colstrength	identical	identic
+reverse	colstrength	primary	level1
+reverse	colstrength	quarternary	level4
+reverse	colstrength	quaternary	level4
+reverse	colstrength	secondary	level2
+reverse	colstrength	tertiary	level3
+reverse	d0	fullwidth	fwidth
+reverse	d0	halfwidth	hwidth
+reverse	d0	name	charname
+reverse	d0	numericpinyin	npinyin
+reverse	d0	publishing	publish
+reverse	dx	script_code	SCRIPT_CODE
+reverse	m0	beta-metsehaf	betamets
+reverse	m0	c	c11
+reverse	m0	ies-jes	iesjes
+reverse	m0	names	prprname
+reverse	m0	tekie-alibekit	tekieali
+reverse	measure	imperial	uksystem
+reverse	numbers	traditional	traditio
+reverse	s0	numericpinyin	npinyin
+reverse	s0	publishing	publish
+reverse	sd	subdivision_code	SUBDIVISION_CODE
+reverse	timezone	africa/abidjan	ciabj
+reverse	timezone	africa/accra	ghacc
+reverse	timezone	africa/addis_ababa	etadd
+reverse	timezone	africa/algiers	dzalg
+reverse	timezone	africa/asmara	erasm
+reverse	timezone	africa/asmera	erasm
+reverse	timezone	africa/bamako	mlbko
+reverse	timezone	africa/bangui	cfbgf
+reverse	timezone	africa/banjul	gmbjl
+reverse	timezone	africa/bissau	gwoxb
+reverse	timezone	africa/blantyre	mwblz
+reverse	timezone	africa/brazzaville	cgbzv
+reverse	timezone	africa/bujumbura	bibjm
+reverse	timezone	africa/cairo	egcai
+reverse	timezone	africa/casablanca	macas
+reverse	timezone	africa/ceuta	esceu
+reverse	timezone	africa/conakry	gncky
+reverse	timezone	africa/dakar	sndkr
+reverse	timezone	africa/dar_es_salaam	tzdar
+reverse	timezone	africa/djibouti	djjib
+reverse	timezone	africa/douala	cmdla
+reverse	timezone	africa/el_aaiun	eheai
+reverse	timezone	africa/freetown	slfna
+reverse	timezone	africa/gaborone	bwgbe
+reverse	timezone	africa/harare	zwhre
+reverse	timezone	africa/johannesburg	zajnb
+reverse	timezone	africa/juba	ssjub
+reverse	timezone	africa/kampala	ugkla
+reverse	timezone	africa/khartoum	sdkrt
+reverse	timezone	africa/kigali	rwkgl
+reverse	timezone	africa/kinshasa	cdfih
+reverse	timezone	africa/lagos	nglos
+reverse	timezone	africa/libreville	galbv
+reverse	timezone	africa/lome	tglfw
+reverse	timezone	africa/luanda	aolad
+reverse	timezone	africa/lubumbashi	cdfbm
+reverse	timezone	africa/lusaka	zmlun
+reverse	timezone	africa/malabo	gqssg
+reverse	timezone	africa/maputo	mzmpm
+reverse	timezone	africa/maseru	lsmsu
+reverse	timezone	africa/mbabane	szqmn
+reverse	timezone	africa/mogadishu	somgq
+reverse	timezone	africa/monrovia	lrmlw
+reverse	timezone	africa/nairobi	kenbo
+reverse	timezone	africa/ndjamena	tdndj
+reverse	timezone	africa/niamey	nenim
+reverse	timezone	africa/nouakchott	mrnkc
+reverse	timezone	africa/ouagadougou	bfoua
+reverse	timezone	africa/porto-novo	bjptn
+reverse	timezone	africa/sao_tome	sttms
+reverse	timezone	africa/timbuktu	mlbko
+reverse	timezone	africa/tripoli	lytip
+reverse	timezone	africa/tunis	tntun
+reverse	timezone	africa/windhoek	nawdh
+reverse	timezone	america/adak	usadk
+reverse	timezone	america/anchorage	usanc
+reverse	timezone	america/anguilla	aiaxa
+reverse	timezone	america/antigua	aganu
+reverse	timezone	america/araguaina	braux
+reverse	timezone	america/argentina/buenos_aires	arbue
+reverse	timezone	america/argentina/catamarca	arctc
+reverse	timezone	america/argentina/comodrivadavia	arctc
+reverse	timezone	america/argentina/cordoba	arcor
+reverse	timezone	america/argentina/jujuy	arjuj
+reverse	timezone	america/argentina/la_rioja	arirj
+reverse	timezone	america/argentina/mendoza	armdz
+reverse	timezone	america/argentina/rio_gallegos	arrgl
+reverse	timezone	america/argentina/salta	arsla
+reverse	timezone	america/argentina/san_juan	aruaq
+reverse	timezone	america/argentina/san_luis	arluq
+reverse	timezone	america/argentina/tucuman	artuc
+reverse	timezone	america/argentina/ushuaia	arush
+reverse	timezone	america/aruba	awaua
+reverse	timezone	america/asuncion	pyasu
+reverse	timezone	america/atikokan	cayzs
+reverse	timezone	america/atka	usadk
+reverse	timezone	america/bahia	brssa
+reverse	timezone	america/bahia_banderas	mxpvr
+reverse	timezone	america/barbados	bbbgi
+reverse	timezone	america/belem	brbel
+reverse	timezone	america/belize	bzbze
+reverse	timezone	america/blanc-sablon	caybx
+reverse	timezone	america/boa_vista	brbvb
+reverse	timezone	america/bogota	cobog
+reverse	timezone	america/boise	usboi
+reverse	timezone	america/buenos_aires	arbue
+reverse	timezone	america/cambridge_bay	caycb
+reverse	timezone	america/campo_grande	brcgr
+reverse	timezone	america/cancun	mxcun
+reverse	timezone	america/caracas	veccs
+reverse	timezone	america/catamarca	arctc
+reverse	timezone	america/cayenne	gfcay
+reverse	timezone	america/cayman	kygec
+reverse	timezone	america/chicago	uschi
+reverse	timezone	america/chihuahua	mxchi
+reverse	timezone	america/ciudad_juarez	mxcjs
+reverse	timezone	america/coral_harbour	cayzs
+reverse	timezone	america/cordoba	arcor
+reverse	timezone	america/costa_rica	crsjo
+reverse	timezone	america/coyhaique	clcxq
+reverse	timezone	america/creston	cacfq
+reverse	timezone	america/cuiaba	brcgb
+reverse	timezone	america/curacao	ancur
+reverse	timezone	america/danmarkshavn	gldkshvn
+reverse	timezone	america/dawson	cayda
+reverse	timezone	america/dawson_creek	caydq
+reverse	timezone	america/denver	usden
+reverse	timezone	america/detroit	usdet
+reverse	timezone	america/dominica	dmdom
+reverse	timezone	america/edmonton	caedm
+reverse	timezone	america/eirunepe	brern
+reverse	timezone	america/el_salvador	svsal
+reverse	timezone	america/ensenada	mxtij
+reverse	timezone	america/fort_nelson	cafne
+reverse	timezone	america/fort_wayne	usind
+reverse	timezone	america/fortaleza	brfor
+reverse	timezone	america/glace_bay	caglb
+reverse	timezone	america/godthab	glgoh
+reverse	timezone	america/goose_bay	cagoo
+reverse	timezone	america/grand_turk	tcgdt
+reverse	timezone	america/grenada	gdgnd
+reverse	timezone	america/guadeloupe	gpbbr
+reverse	timezone	america/guatemala	gtgua
+reverse	timezone	america/guayaquil	ecgye
+reverse	timezone	america/guyana	gygeo
+reverse	timezone	america/halifax	cahal
+reverse	timezone	america/havana	cuhav
+reverse	timezone	america/hermosillo	mxhmo
+reverse	timezone	america/indiana/indianapolis	usind
+reverse	timezone	america/indiana/knox	usknx
+reverse	timezone	america/indiana/marengo	usaeg
+reverse	timezone	america/indiana/petersburg	uswsq
+reverse	timezone	america/indiana/tell_city	ustel
+reverse	timezone	america/indiana/vevay	usinvev
+reverse	timezone	america/indiana/vincennes	usoea
+reverse	timezone	america/indiana/winamac	uswlz
+reverse	timezone	america/indianapolis	usind
+reverse	timezone	america/inuvik	cayev
+reverse	timezone	america/iqaluit	caiql
+reverse	timezone	america/jamaica	jmkin
+reverse	timezone	america/jujuy	arjuj
+reverse	timezone	america/juneau	usjnu
+reverse	timezone	america/kentucky/louisville	uslui
+reverse	timezone	america/kentucky/monticello	usmoc
+reverse	timezone	america/knox_in	usknx
+reverse	timezone	america/kralendijk	bqkra
+reverse	timezone	america/la_paz	bolpb
+reverse	timezone	america/lima	pelim
+reverse	timezone	america/los_angeles	uslax
+reverse	timezone	america/louisville	uslui
+reverse	timezone	america/lower_princes	sxphi
+reverse	timezone	america/maceio	brmcz
+reverse	timezone	america/managua	nimga
+reverse	timezone	america/manaus	brmao
+reverse	timezone	america/marigot	gpmsb
+reverse	timezone	america/martinique	mqfdf
+reverse	timezone	america/matamoros	mxmam
+reverse	timezone	america/mazatlan	mxmzt
+reverse	timezone	america/mendoza	armdz
+reverse	timezone	america/menominee	usmnm
+reverse	timezone	america/merida	mxmid
+reverse	timezone	america/metlakatla	usmtm
+reverse	timezone	america/mexico_city	mxmex
+reverse	timezone	america/miquelon	pmmqc
+reverse	timezone	america/moncton	camon
+reverse	timezone	america/monterrey	mxmty
+reverse	timezone	america/montevideo	uymvd
+reverse	timezone	america/montreal	cator
+reverse	timezone	america/montserrat	msmni
+reverse	timezone	america/nassau	bsnas
+reverse	timezone	america/new_york	usnyc
+reverse	timezone	america/nipigon	cator
+reverse	timezone	america/nome	usome
+reverse	timezone	america/noronha	brfen
+reverse	timezone	america/north_dakota/beulah	usxul
+reverse	timezone	america/north_dakota/center	usndcnt
+reverse	timezone	america/north_dakota/new_salem	usndnsl
+reverse	timezone	america/nuuk	glgoh
+reverse	timezone	america/ojinaga	mxoji
+reverse	timezone	america/panama	papty
+reverse	timezone	america/pangnirtung	caiql
+reverse	timezone	america/paramaribo	srpbm
+reverse	timezone	america/phoenix	usphx
+reverse	timezone	america/port-au-prince	htpap
+reverse	timezone	america/port_of_spain	ttpos
+reverse	timezone	america/porto_acre	brrbr
+reverse	timezone	america/porto_velho	brpvh
+reverse	timezone	america/puerto_rico	prsju
+reverse	timezone	america/punta_arenas	clpuq
+reverse	timezone	america/rainy_river	cawnp
+reverse	timezone	america/rankin_inlet	cayek
+reverse	timezone	america/recife	brrec
+reverse	timezone	america/regina	careg
+reverse	timezone	america/resolute	careb
+reverse	timezone	america/rio_branco	brrbr
+reverse	timezone	america/rosario	arcor
+reverse	timezone	america/santa_isabel	mxtij
+reverse	timezone	america/santarem	brstm
+reverse	timezone	america/santiago	clscl
+reverse	timezone	america/santo_domingo	dosdq
+reverse	timezone	america/sao_paulo	brsao
+reverse	timezone	america/scoresbysund	globy
+reverse	timezone	america/shiprock	usden
+reverse	timezone	america/sitka	ussit
+reverse	timezone	america/st_barthelemy	gpsbh
+reverse	timezone	america/st_johns	casjf
+reverse	timezone	america/st_kitts	knbas
+reverse	timezone	america/st_lucia	lccas
+reverse	timezone	america/st_thomas	vistt
+reverse	timezone	america/st_vincent	vcsvd
+reverse	timezone	america/swift_current	cayyn
+reverse	timezone	america/tegucigalpa	hntgu
+reverse	timezone	america/thule	glthu
+reverse	timezone	america/thunder_bay	cator
+reverse	timezone	america/tijuana	mxtij
+reverse	timezone	america/toronto	cator
+reverse	timezone	america/tortola	vgtov
+reverse	timezone	america/vancouver	cavan
+reverse	timezone	america/virgin	vistt
+reverse	timezone	america/whitehorse	cayxy
+reverse	timezone	america/winnipeg	cawnp
+reverse	timezone	america/yakutat	usyak
+reverse	timezone	america/yellowknife	caedm
+reverse	timezone	antarctica/casey	aqcas
+reverse	timezone	antarctica/davis	aqdav
+reverse	timezone	antarctica/dumontdurville	aqddu
+reverse	timezone	antarctica/macquarie	aumqi
+reverse	timezone	antarctica/mawson	aqmaw
+reverse	timezone	antarctica/mcmurdo	aqmcm
+reverse	timezone	antarctica/palmer	aqplm
+reverse	timezone	antarctica/rothera	aqrot
+reverse	timezone	antarctica/south_pole	aqmcm
+reverse	timezone	antarctica/syowa	aqsyw
+reverse	timezone	antarctica/troll	aqtrl
+reverse	timezone	antarctica/vostok	aqvos
+reverse	timezone	aqams	aqmcm
+reverse	timezone	arctic/longyearbyen	sjlyr
+reverse	timezone	asia/aden	yeade
+reverse	timezone	asia/almaty	kzala
+reverse	timezone	asia/amman	joamm
+reverse	timezone	asia/anadyr	rudyr
+reverse	timezone	asia/aqtau	kzaau
+reverse	timezone	asia/aqtobe	kzakx
+reverse	timezone	asia/ashgabat	tmasb
+reverse	timezone	asia/ashkhabad	tmasb
+reverse	timezone	asia/atyrau	kzguw
+reverse	timezone	asia/baghdad	iqbgw
+reverse	timezone	asia/bahrain	bhbah
+reverse	timezone	asia/baku	azbak
+reverse	timezone	asia/bangkok	thbkk
+reverse	timezone	asia/barnaul	rubax
+reverse	timezone	asia/beirut	lbbey
+reverse	timezone	asia/bishkek	kgfru
+reverse	timezone	asia/brunei	bnbwn
+reverse	timezone	asia/calcutta	inccu
+reverse	timezone	asia/chita	ruchita
+reverse	timezone	asia/choibalsan	mnuln
+reverse	timezone	asia/chongqing	cnsha
+reverse	timezone	asia/chungking	cnsha
+reverse	timezone	asia/colombo	lkcmb
+reverse	timezone	asia/dacca	bddac
+reverse	timezone	asia/damascus	sydam
+reverse	timezone	asia/dhaka	bddac
+reverse	timezone	asia/dili	tldil
+reverse	timezone	asia/dubai	aedxb
+reverse	timezone	asia/dushanbe	tjdyu
+reverse	timezone	asia/famagusta	cyfmg
+reverse	timezone	asia/gaza	gazastrp
+reverse	timezone	asia/harbin	cnsha
+reverse	timezone	asia/hebron	hebron
+reverse	timezone	asia/ho_chi_minh	vnsgn
+reverse	timezone	asia/hong_kong	hkhkg
+reverse	timezone	asia/hovd	mnhvd
+reverse	timezone	asia/irkutsk	ruikt
+reverse	timezone	asia/istanbul	trist
+reverse	timezone	asia/jakarta	idjkt
+reverse	timezone	asia/jayapura	iddjj
+reverse	timezone	asia/jerusalem	jeruslm
+reverse	timezone	asia/kabul	afkbl
+reverse	timezone	asia/kamchatka	rupkc
+reverse	timezone	asia/karachi	pkkhi
+reverse	timezone	asia/kashgar	cnurc
+reverse	timezone	asia/kathmandu	npktm
+reverse	timezone	asia/katmandu	npktm
+reverse	timezone	asia/khandyga	rukhndg
+reverse	timezone	asia/kolkata	inccu
+reverse	timezone	asia/krasnoyarsk	rukra
+reverse	timezone	asia/kuala_lumpur	mykul
+reverse	timezone	asia/kuching	mykch
+reverse	timezone	asia/kuwait	kwkwi
+reverse	timezone	asia/macao	momfm
+reverse	timezone	asia/macau	momfm
+reverse	timezone	asia/magadan	rugdx
+reverse	timezone	asia/makassar	idmak
+reverse	timezone	asia/manila	phmnl
+reverse	timezone	asia/muscat	ommct
+reverse	timezone	asia/nicosia	cynic
+reverse	timezone	asia/novokuznetsk	runoz
+reverse	timezone	asia/novosibirsk	ruovb
+reverse	timezone	asia/omsk	ruoms
+reverse	timezone	asia/oral	kzura
+reverse	timezone	asia/phnom_penh	khpnh
+reverse	timezone	asia/pontianak	idpnk
+reverse	timezone	asia/pyongyang	kpfnj
+reverse	timezone	asia/qatar	qadoh
+reverse	timezone	asia/qostanay	kzksn
+reverse	timezone	asia/qyzylorda	kzkzo
+reverse	timezone	asia/rangoon	mmrgn
+reverse	timezone	asia/riyadh	saruh
+reverse	timezone	asia/saigon	vnsgn
+reverse	timezone	asia/sakhalin	ruuus
+reverse	timezone	asia/samarkand	uzskd
+reverse	timezone	asia/seoul	krsel
+reverse	timezone	asia/shanghai	cnsha
+reverse	timezone	asia/singapore	sgsin
+reverse	timezone	asia/srednekolymsk	rusred
+reverse	timezone	asia/taipei	twtpe
+reverse	timezone	asia/tashkent	uztas
+reverse	timezone	asia/tbilisi	getbs
+reverse	timezone	asia/tehran	irthr
+reverse	timezone	asia/tel_aviv	jeruslm
+reverse	timezone	asia/thimbu	btthi
+reverse	timezone	asia/thimphu	btthi
+reverse	timezone	asia/tokyo	jptyo
+reverse	timezone	asia/tomsk	rutof
+reverse	timezone	asia/ujung_pandang	idmak
+reverse	timezone	asia/ulaanbaatar	mnuln
+reverse	timezone	asia/ulan_bator	mnuln
+reverse	timezone	asia/urumqi	cnurc
+reverse	timezone	asia/ust-nera	ruunera
+reverse	timezone	asia/vientiane	lavte
+reverse	timezone	asia/vladivostok	ruvvo
+reverse	timezone	asia/yakutsk	ruyks
+reverse	timezone	asia/yangon	mmrgn
+reverse	timezone	asia/yekaterinburg	ruyek
+reverse	timezone	asia/yerevan	amevn
+reverse	timezone	atlantic/azores	ptpdl
+reverse	timezone	atlantic/bermuda	bmbda
+reverse	timezone	atlantic/canary	eslpa
+reverse	timezone	atlantic/cape_verde	cvrai
+reverse	timezone	atlantic/faeroe	fotho
+reverse	timezone	atlantic/faroe	fotho
+reverse	timezone	atlantic/jan_mayen	sjlyr
+reverse	timezone	atlantic/madeira	ptfnc
+reverse	timezone	atlantic/reykjavik	isrey
+reverse	timezone	atlantic/south_georgia	gsgrv
+reverse	timezone	atlantic/st_helena	shshn
+reverse	timezone	atlantic/stanley	fkpsy
+reverse	timezone	aukns	auhba
+reverse	timezone	australia/act	ausyd
+reverse	timezone	australia/adelaide	auadl
+reverse	timezone	australia/brisbane	aubne
+reverse	timezone	australia/broken_hill	aubhq
+reverse	timezone	australia/canberra	ausyd
+reverse	timezone	australia/currie	auhba
+reverse	timezone	australia/darwin	audrw
+reverse	timezone	australia/eucla	aueuc
+reverse	timezone	australia/hobart	auhba
+reverse	timezone	australia/lhi	auldh
+reverse	timezone	australia/lindeman	auldc
+reverse	timezone	australia/lord_howe	auldh
+reverse	timezone	australia/melbourne	aumel
+reverse	timezone	australia/north	audrw
+reverse	timezone	australia/nsw	ausyd
+reverse	timezone	australia/perth	auper
+reverse	timezone	australia/queensland	aubne
+reverse	timezone	australia/south	auadl
+reverse	timezone	australia/sydney	ausyd
+reverse	timezone	australia/tasmania	auhba
+reverse	timezone	australia/victoria	aumel
+reverse	timezone	australia/west	auper
+reverse	timezone	australia/yancowinna	aubhq
+reverse	timezone	brazil/acre	brrbr
+reverse	timezone	brazil/denoronha	brfen
+reverse	timezone	brazil/east	brsao
+reverse	timezone	brazil/west	brmao
+reverse	timezone	caffs	cawnp
+reverse	timezone	camtr	cator
+reverse	timezone	canada/atlantic	cahal
+reverse	timezone	canada/central	cawnp
+reverse	timezone	canada/east-saskatchewan	careg
+reverse	timezone	canada/eastern	cator
+reverse	timezone	canada/mountain	caedm
+reverse	timezone	canada/newfoundland	casjf
+reverse	timezone	canada/pacific	cavan
+reverse	timezone	canada/saskatchewan	careg
+reverse	timezone	canada/yukon	cayxy
+reverse	timezone	canpg	cator
+reverse	timezone	capnt	caiql
+reverse	timezone	cathu	cator
+reverse	timezone	cayzf	caedm
+reverse	timezone	cet	bebru
+reverse	timezone	chile/continental	clscl
+reverse	timezone	chile/easterisland	clipc
+reverse	timezone	cnckg	cnsha
+reverse	timezone	cnhrb	cnsha
+reverse	timezone	cnkhg	cnurc
+reverse	timezone	cuba	cuhav
+reverse	timezone	eet	grath
+reverse	timezone	egypt	egcai
+reverse	timezone	eire	iedub
+reverse	timezone	est	papty
+reverse	timezone	etc/gmt	gmt
+reverse	timezone	etc/gmt+0	gmt
+reverse	timezone	etc/gmt+1	utcw01
+reverse	timezone	etc/gmt+10	utcw10
+reverse	timezone	etc/gmt+11	utcw11
+reverse	timezone	etc/gmt+12	utcw12
+reverse	timezone	etc/gmt+2	utcw02
+reverse	timezone	etc/gmt+3	utcw03
+reverse	timezone	etc/gmt+4	utcw04
+reverse	timezone	etc/gmt+5	utcw05
+reverse	timezone	etc/gmt+6	utcw06
+reverse	timezone	etc/gmt+7	utcw07
+reverse	timezone	etc/gmt+8	utcw08
+reverse	timezone	etc/gmt+9	utcw09
+reverse	timezone	etc/gmt-0	gmt
+reverse	timezone	etc/gmt-1	utce01
+reverse	timezone	etc/gmt-10	utce10
+reverse	timezone	etc/gmt-11	utce11
+reverse	timezone	etc/gmt-12	utce12
+reverse	timezone	etc/gmt-13	utce13
+reverse	timezone	etc/gmt-14	utce14
+reverse	timezone	etc/gmt-2	utce02
+reverse	timezone	etc/gmt-3	utce03
+reverse	timezone	etc/gmt-4	utce04
+reverse	timezone	etc/gmt-5	utce05
+reverse	timezone	etc/gmt-6	utce06
+reverse	timezone	etc/gmt-7	utce07
+reverse	timezone	etc/gmt-8	utce08
+reverse	timezone	etc/gmt-9	utce09
+reverse	timezone	etc/gmt0	gmt
+reverse	timezone	etc/greenwich	gmt
+reverse	timezone	etc/uct	utc
+reverse	timezone	etc/universal	utc
+reverse	timezone	etc/unknown	unk
+reverse	timezone	etc/utc	utc
+reverse	timezone	etc/zulu	utc
+reverse	timezone	europe/amsterdam	nlams
+reverse	timezone	europe/andorra	adalv
+reverse	timezone	europe/astrakhan	ruasf
+reverse	timezone	europe/athens	grath
+reverse	timezone	europe/belfast	gblon
+reverse	timezone	europe/belgrade	rsbeg
+reverse	timezone	europe/berlin	deber
+reverse	timezone	europe/bratislava	skbts
+reverse	timezone	europe/brussels	bebru
+reverse	timezone	europe/bucharest	robuh
+reverse	timezone	europe/budapest	hubud
+reverse	timezone	europe/busingen	debsngn
+reverse	timezone	europe/chisinau	mdkiv
+reverse	timezone	europe/copenhagen	dkcph
+reverse	timezone	europe/dublin	iedub
+reverse	timezone	europe/gibraltar	gigib
+reverse	timezone	europe/guernsey	gggci
+reverse	timezone	europe/helsinki	fihel
+reverse	timezone	europe/isle_of_man	imdgs
+reverse	timezone	europe/istanbul	trist
+reverse	timezone	europe/jersey	jesth
+reverse	timezone	europe/kaliningrad	rukgd
+reverse	timezone	europe/kiev	uaiev
+reverse	timezone	europe/kirov	rukvx
+reverse	timezone	europe/kyiv	uaiev
+reverse	timezone	europe/lisbon	ptlis
+reverse	timezone	europe/ljubljana	silju
+reverse	timezone	europe/london	gblon
+reverse	timezone	europe/luxembourg	lulux
+reverse	timezone	europe/madrid	esmad
+reverse	timezone	europe/malta	mtmla
+reverse	timezone	europe/mariehamn	fimhq
+reverse	timezone	europe/minsk	bymsq
+reverse	timezone	europe/monaco	mcmon
+reverse	timezone	europe/moscow	rumow
+reverse	timezone	europe/nicosia	cynic
+reverse	timezone	europe/oslo	noosl
+reverse	timezone	europe/paris	frpar
+reverse	timezone	europe/podgorica	metgd
+reverse	timezone	europe/prague	czprg
+reverse	timezone	europe/riga	lvrix
+reverse	timezone	europe/rome	itrom
+reverse	timezone	europe/samara	rukuf
+reverse	timezone	europe/san_marino	smsai
+reverse	timezone	europe/sarajevo	basjj
+reverse	timezone	europe/saratov	rurtw
+reverse	timezone	europe/simferopol	uasip
+reverse	timezone	europe/skopje	mkskp
+reverse	timezone	europe/sofia	bgsof
+reverse	timezone	europe/stockholm	sesto
+reverse	timezone	europe/tallinn	eetll
+reverse	timezone	europe/tirane	altia
+reverse	timezone	europe/tiraspol	mdkiv
+reverse	timezone	europe/ulyanovsk	ruuly
+reverse	timezone	europe/uzhgorod	uaiev
+reverse	timezone	europe/vaduz	livdz
+reverse	timezone	europe/vatican	vavat
+reverse	timezone	europe/vienna	atvie
+reverse	timezone	europe/vilnius	ltvno
+reverse	timezone	europe/volgograd	ruvog
+reverse	timezone	europe/warsaw	plwaw
+reverse	timezone	europe/zagreb	hrzag
+reverse	timezone	europe/zaporozhye	uaiev
+reverse	timezone	europe/zurich	chzrh
+reverse	timezone	factory	unk
+reverse	timezone	gaza	gazastrp
+reverse	timezone	gb	gblon
+reverse	timezone	gb-eire	gblon
+reverse	timezone	gmt-0	gmt
+reverse	timezone	gmt0	gmt
+reverse	timezone	greenwich	gmt
+reverse	timezone	hongkong	hkhkg
+reverse	timezone	hst	ushnl
+reverse	timezone	iceland	isrey
+reverse	timezone	indian/antananarivo	mgtnr
+reverse	timezone	indian/chagos	iodga
+reverse	timezone	indian/christmas	cxxch
+reverse	timezone	indian/cocos	cccck
+reverse	timezone	indian/comoro	kmyva
+reverse	timezone	indian/kerguelen	tfpfr
+reverse	timezone	indian/mahe	scmaw
+reverse	timezone	indian/maldives	mvmle
+reverse	timezone	indian/mauritius	muplu
+reverse	timezone	indian/mayotte	ytmam
+reverse	timezone	indian/reunion	rereu
+reverse	timezone	iran	irthr
+reverse	timezone	israel	jeruslm
+reverse	timezone	jamaica	jmkin
+reverse	timezone	japan	jptyo
+reverse	timezone	kwajalein	mhkwa
+reverse	timezone	libya	lytip
+reverse	timezone	met	bebru
+reverse	timezone	mexico/bajanorte	mxtij
+reverse	timezone	mexico/bajasur	mxmzt
+reverse	timezone	mexico/general	mxmex
+reverse	timezone	mncoq	mnuln
+reverse	timezone	mst	usphx
+reverse	timezone	mxstis	mxtij
+reverse	timezone	navajo	usden
+reverse	timezone	nz	nzakl
+reverse	timezone	nz-chat	nzcht
+reverse	timezone	pacific/apia	wsapw
+reverse	timezone	pacific/auckland	nzakl
+reverse	timezone	pacific/bougainville	pgraw
+reverse	timezone	pacific/chatham	nzcht
+reverse	timezone	pacific/chuuk	fmtkk
+reverse	timezone	pacific/easter	clipc
+reverse	timezone	pacific/efate	vuvli
+reverse	timezone	pacific/enderbury	kipho
+reverse	timezone	pacific/fakaofo	tkfko
+reverse	timezone	pacific/fiji	fjsuv
+reverse	timezone	pacific/funafuti	tvfun
+reverse	timezone	pacific/galapagos	ecgps
+reverse	timezone	pacific/gambier	pfgmr
+reverse	timezone	pacific/guadalcanal	sbhir
+reverse	timezone	pacific/guam	gugum
+reverse	timezone	pacific/honolulu	ushnl
+reverse	timezone	pacific/johnston	ushnl
+reverse	timezone	pacific/kanton	kipho
+reverse	timezone	pacific/kiritimati	kicxi
+reverse	timezone	pacific/kosrae	fmksa
+reverse	timezone	pacific/kwajalein	mhkwa
+reverse	timezone	pacific/majuro	mhmaj
+reverse	timezone	pacific/marquesas	pfnhv
+reverse	timezone	pacific/midway	ummdy
+reverse	timezone	pacific/nauru	nrinu
+reverse	timezone	pacific/niue	nuiue
+reverse	timezone	pacific/norfolk	nfnlk
+reverse	timezone	pacific/noumea	ncnou
+reverse	timezone	pacific/pago_pago	asppg
+reverse	timezone	pacific/palau	pwror
+reverse	timezone	pacific/pitcairn	pnpcn
+reverse	timezone	pacific/pohnpei	fmpni
+reverse	timezone	pacific/ponape	fmpni
+reverse	timezone	pacific/port_moresby	pgpom
+reverse	timezone	pacific/rarotonga	ckrar
+reverse	timezone	pacific/saipan	mpspn
+reverse	timezone	pacific/samoa	asppg
+reverse	timezone	pacific/tahiti	pfppt
+reverse	timezone	pacific/tarawa	kitrw
+reverse	timezone	pacific/tongatapu	totbu
+reverse	timezone	pacific/truk	fmtkk
+reverse	timezone	pacific/wake	umawk
+reverse	timezone	pacific/wallis	wfmau
+reverse	timezone	pacific/yap	fmtkk
+reverse	timezone	poland	plwaw
+reverse	timezone	portugal	ptlis
+reverse	timezone	prc	cnsha
+reverse	timezone	roc	twtpe
+reverse	timezone	rok	krsel
+reverse	timezone	singapore	sgsin
+reverse	timezone	turkey	trist
+reverse	timezone	uaozh	uaiev
+reverse	timezone	uauzh	uaiev
+reverse	timezone	uct	utc
+reverse	timezone	umjon	ushnl
+reverse	timezone	universal	utc
+reverse	timezone	us/alaska	usanc
+reverse	timezone	us/aleutian	usadk
+reverse	timezone	us/arizona	usphx
+reverse	timezone	us/central	uschi
+reverse	timezone	us/east-indiana	usind
+reverse	timezone	us/eastern	usnyc
+reverse	timezone	us/hawaii	ushnl
+reverse	timezone	us/indiana-starke	usknx
+reverse	timezone	us/michigan	usdet
+reverse	timezone	us/mountain	usden
+reverse	timezone	us/pacific	uslax
+reverse	timezone	us/pacific-new	uslax
+reverse	timezone	us/samoa	asppg
+reverse	timezone	usnavajo	usden
+reverse	timezone	w-su	rumow
+reverse	timezone	wet	ptlis
+reverse	timezone	zulu	utc
+reverse	x0	private_use	PRIVATE_USE

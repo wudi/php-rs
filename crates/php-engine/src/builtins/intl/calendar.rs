@@ -253,6 +253,9 @@ pub fn millis_of(o: &ZObj) -> Option<Result<Option<f64>, i32>> {
 /// for (checked against the reference: "WEST", "utc", "GMT+99:00" fail;
 /// "Etc/Unknown", "PST", "US/Pacific" succeed).
 pub(crate) fn zone_known(id: &[u16]) -> bool {
+    if id.contains(&0) {
+        return false;
+    }
     let mut status: i32 = U_ZERO_ERROR;
     let mut buf = vec![0u16; 256];
     let mut sys: i8 = 0;
@@ -363,7 +366,7 @@ fn process_tz(vm: &mut Vm, v: &Zval, outside: Option<&ZObj>) -> Option<Vec<u8>> 
             "IntlException",
             format!(
                 "{name}(): No such time zone: \"{}\"",
-                String::from_utf8_lossy(&id)
+                String::from_utf8_lossy(icu::cstr_bytes(&id))
             ),
         );
         return None;
@@ -456,12 +459,7 @@ fn get_keyword_values_for_locale(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let common = crate::vm::ops::truthy(&arg(a, 2));
     let mut status: i32 = U_ZERO_ERROR;
     let e = unsafe {
-        icu::ucal_getKeywordValuesForLocale(
-            key.as_ptr(),
-            locale.as_ptr(),
-            common as i8,
-            &mut status,
-        )
+        icu::phprs_calendar_keywords(key.as_ptr(), locale.as_ptr(), common as i8, &mut status)
     };
     if e.is_null() {
         super::error_set(vm, status, "error calling underlying method");

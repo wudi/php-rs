@@ -17,91 +17,76 @@ use super::super::{BuiltinClass, arg, has_arg};
 /// `UCAL_ZONE_TYPE_*` (ucal.h).
 const ZONE_TYPE_ANY: i64 = 0;
 const ZONE_TYPE_CANONICAL_LOCATION: i64 = 2;
-/// `UCAL_TZ_LOCAL_FORMER` / `UCAL_TZ_LOCAL_LATTER`.
-const TZ_LOCAL_FORMER: i32 = 0x04;
-const TZ_LOCAL_LATTER: i32 = 0x0C;
-
-/// The `TimeZone_object`: an ICU `UCalendar` whose zone stands for the object
-/// (ICU's C API only exposes time zones through a calendar).
+/// Owns the same ICU TimeZone object used by PHP.
 pub struct TzData {
-    pub cal: *mut icu::UCalendar,
+    zone: *mut std::ffi::c_void,
     pub id: Vec<u8>,
     pub error: super::IntlError,
 }
 
 impl Drop for TzData {
     fn drop(&mut self) {
-        if !self.cal.is_null() {
-            unsafe { icu::ucal_close(self.cal) };
-            self.cal = std::ptr::null_mut();
+        if !self.zone.is_null() {
+            unsafe { icu::phprs_tz_close(self.zone) };
+            self.zone = std::ptr::null_mut();
         }
     }
 }
 
 fn create(_vm: &mut Vm, _ce: &std::rc::Rc<crate::class::ClassEntry>) -> Extra {
     Extra::Native(Box::new(TzData {
-        cal: std::ptr::null_mut(),
+        zone: std::ptr::null_mut(),
         id: Vec::new(),
         error: Default::default(),
     }))
 }
 
-/// `timezone_object_construct`: build an `IntlTimeZone` around an id. The
-/// stored id is the zone's own `getID()` (ICU canonicalizes: `utc` opens the
-/// unknown zone, whose id is `Etc/Unknown`; `GMT+0405` becomes `GMT+04:05`).
-pub fn make(vm: &mut Vm, id: &[u8], anonymous: bool) -> Option<Zval> {
+#[repr(i32)]
+enum ZoneKind {
+    Named,
+    Default,
+    Gmt,
+    Unknown,
+}
+
+pub fn make(vm: &mut Vm, id: &[u8], _anonymous: bool) -> Option<Zval> {
+    make_zone(vm, id, ZoneKind::Named)
+}
+
+fn make_zone(vm: &mut Vm, id: &[u8], kind: ZoneKind) -> Option<Zval> {
     let ce = vm.find_class(b"IntlTimeZone")?;
     let o = vm.instantiate_raw(&ce);
     let u = utf16_of(id);
-    let mut status: i32 = U_ZERO_ERROR;
-    let cal = unsafe {
-        icu::ucal_open(
-            u.as_ptr(),
-            u.len() as i32,
-            std::ptr::null(),
-            if anonymous { 0 } else { 0 },
-            &mut status,
-        )
-    };
-    if icu::u_failure(status) || cal.is_null() {
+    let zone = unsafe { icu::phprs_tz_open(u.as_ptr(), u.len() as i32, kind as i32) };
+    if zone.is_null() {
         return None;
     }
-    let mut actual = Vec::new();
-    let mut buf = vec![0u16; 128];
-    let mut st: i32 = U_ZERO_ERROR;
-    let mut n =
-        unsafe { icu::ucal_getTimeZoneID(cal, buf.as_mut_ptr(), buf.len() as i32, &mut st) };
-    if st == super::U_BUFFER_OVERFLOW_ERROR {
-        buf = vec![0u16; n as usize + 1];
-        st = U_ZERO_ERROR;
-        n = unsafe { icu::ucal_getTimeZoneID(cal, buf.as_mut_ptr(), buf.len() as i32, &mut st) };
-    }
-    if !icu::u_failure(st) && n >= 0 {
-        actual = utf8_of(&buf[..n as usize]).unwrap_or_default();
-    }
-    o.native(|d: &mut TzData| {
-        d.cal = cal;
-        d.id = if actual.is_empty() {
-            id.to_vec()
+    o.native(|data: &mut TzData| {
+        data.zone = zone;
+        let mut buf = [0u16; 128];
+        let len = unsafe { icu::phprs_tz_id(zone, buf.as_mut_ptr(), buf.len() as i32) } as usize;
+        data.id = if len <= buf.len() {
+            utf8_of(&buf[..len]).unwrap_or_default()
         } else {
-            actual
+            let mut buf = vec![0u16; len];
+            unsafe { icu::phprs_tz_id(zone, buf.as_mut_ptr(), buf.len() as i32) };
+            utf8_of(&buf).unwrap_or_default()
         };
     });
     Some(Zval::Obj(o))
 }
 
 pub fn zone_id(o: &ZObj) -> Option<String> {
-    o.native(|d: &mut TzData| d.id.clone())
-        .map(|v| String::from_utf8_lossy(&v).into_owned())
+    o.native(|data: &mut TzData| String::from_utf8_lossy(&data.id).into_owned())
 }
 
-fn cal_of(o: &ZObj) -> Option<*mut icu::UCalendar> {
-    o.native(|d: &mut TzData| d.cal)
+fn zone_of(o: &ZObj) -> *mut std::ffi::c_void {
+    o.native(|data: &mut TzData| data.zone)
+        .unwrap_or(std::ptr::null_mut())
 }
 
-/// `to->utimezone != NULL`.
 pub(crate) fn is_constructed(o: &ZObj) -> bool {
-    cal_of(o).is_some_and(|c| !c.is_null())
+    !zone_of(o).is_null()
 }
 
 fn obj_code(o: &ZObj) -> i32 {
@@ -120,7 +105,7 @@ fn fetch(vm: &mut Vm, a: &[Zval]) -> Option<ZObj> {
     error_reset(vm);
     let o = super::common_obj(vm, a)?;
     set_obj(&o, U_ZERO_ERROR, None);
-    if cal_of(&o).map(|c| c.is_null()).unwrap_or(true) {
+    if !is_constructed(&o) {
         vm.throw_error("Error", "Found unconstructed IntlTimeZone");
         return None;
     }
@@ -309,32 +294,17 @@ fn from_date_time_zone(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 fn create_default(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     error_reset(vm);
-    let mut status: i32 = U_ZERO_ERROR;
-    let mut buf = vec![0u16; 128];
-    let mut n =
-        unsafe { icu::ucal_getDefaultTimeZone(buf.as_mut_ptr(), buf.len() as i32, &mut status) };
-    if status == super::U_BUFFER_OVERFLOW_ERROR {
-        buf = vec![0u16; n as usize + 1];
-        status = U_ZERO_ERROR;
-        n = unsafe {
-            icu::ucal_getDefaultTimeZone(buf.as_mut_ptr(), buf.len() as i32, &mut status)
-        };
-    }
-    if icu::u_failure(status) {
-        return Zval::Null;
-    }
-    let id = utf8_of(&buf[..n.max(0) as usize]).unwrap_or_default();
-    make(vm, &id, false).unwrap_or(Zval::Null)
+    make_zone(vm, b"", ZoneKind::Default).unwrap_or(Zval::Null)
 }
 
 fn get_gmt(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     error_reset(vm);
-    make(vm, b"GMT", false).unwrap_or(Zval::Null)
+    make_zone(vm, b"", ZoneKind::Gmt).unwrap_or(Zval::Null)
 }
 
 fn get_unknown(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     error_reset(vm);
-    make(vm, b"Etc/Unknown", false).unwrap_or(Zval::Null)
+    make_zone(vm, b"", ZoneKind::Unknown).unwrap_or(Zval::Null)
 }
 
 /// The `IntlIterator` returned by the enumeration functions
@@ -558,10 +528,7 @@ fn use_daylight_time(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
-    // `TimeZone::useDaylightTime`, not "is DST in effect now"
-    let id = zone_id(&o).unwrap_or_default().into_bytes();
-    let u = utf16_of(&id);
-    Zval::Bool(unsafe { icu::phprs_tz_use_daylight_time(u.as_ptr(), u.len() as i32) } != 0)
+    Zval::Bool(unsafe { icu::phprs_tz_use_daylight_time(zone_of(&o)) } != 0)
 }
 
 fn get_offset(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -579,32 +546,19 @@ fn get_offset(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
-    let cal = cal_of(&o).unwrap_or(std::ptr::null_mut());
-    let mut status: i32 = U_ZERO_ERROR;
-    let mut raw = 0i32;
-    let mut dst = 0i32;
+    let mut status = U_ZERO_ERROR;
+    let mut raw = 0;
+    let mut dst = 0;
     unsafe {
-        icu::ucal_setMillis(cal, date, &mut status);
-        if !icu::u_failure(status) {
-            if local {
-                icu::ucal_getTimeZoneOffsetFromLocal(
-                    cal,
-                    TZ_LOCAL_FORMER,
-                    TZ_LOCAL_LATTER,
-                    &mut raw,
-                    &mut dst,
-                    &mut status,
-                );
-            } else {
-                // derive from the calendar's field difference to UTC
-                let mut s2: i32 = U_ZERO_ERROR;
-                let zoff = icu::ucal_get(cal, 15, &mut s2);
-                let doff = icu::ucal_get(cal, 16, &mut s2);
-                raw = zoff;
-                dst = doff;
-            }
-        }
-    }
+        icu::phprs_tz_offset(
+            zone_of(&o),
+            date,
+            i32::from(local),
+            &mut raw,
+            &mut dst,
+            &mut status,
+        )
+    };
     set_obj(&o, status, None);
     if !check(vm, &o, "error obtaining offset") {
         return Zval::Bool(false);
@@ -622,25 +576,7 @@ fn get_raw_offset(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
-    let cal = cal_of(&o).unwrap_or(std::ptr::null_mut());
-    let mut status: i32 = U_ZERO_ERROR;
-    let mut raw = 0i32;
-    let mut dst = 0i32;
-    unsafe {
-        icu::ucal_getTimeZoneOffsetFromLocal(
-            cal,
-            TZ_LOCAL_FORMER,
-            TZ_LOCAL_LATTER,
-            &mut raw,
-            &mut dst,
-            &mut status,
-        )
-    };
-    set_obj(&o, status, None);
-    if !check(vm, &o, "error obtaining raw offset") {
-        return Zval::Bool(false);
-    }
-    Zval::Long(raw as i64)
+    Zval::Long(i64::from(unsafe { icu::phprs_tz_raw_offset(zone_of(&o)) }))
 }
 
 fn has_same_rules(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -651,7 +587,7 @@ fn has_same_rules(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         Some(Zval::Obj(x)) => x.clone(),
         _ => return Zval::Null,
     };
-    if cal_of(&other).map(|c| c.is_null()).unwrap_or(true) {
+    if !is_constructed(&other) {
         errors_set(
             vm,
             Some(&o),
@@ -660,14 +596,7 @@ fn has_same_rules(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         );
         return Zval::Bool(false);
     }
-    let a_id = zone_id(&o).unwrap_or_default().into_bytes();
-    let b_id = zone_id(&other).unwrap_or_default().into_bytes();
-    let (ua, ub) = (utf16_of(&a_id), utf16_of(&b_id));
-    Zval::Bool(
-        unsafe {
-            icu::phprs_tz_has_same_rules(ua.as_ptr(), ua.len() as i32, ub.as_ptr(), ub.len() as i32)
-        } != 0,
-    )
+    Zval::Bool(unsafe { icu::phprs_tz_has_same_rules(zone_of(&o), zone_of(&other)) } != 0)
 }
 
 fn get_display_name(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -691,14 +620,12 @@ fn get_display_name(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         errors_set(vm, Some(&o), U_ILLEGAL_ARGUMENT_ERROR, "wrong display type");
         return Zval::Bool(false);
     }
-    let id = zone_id(&o).unwrap_or_default().into_bytes();
-    let u = utf16_of(&id);
+    let zone = zone_of(&o);
     let cl = icu::cstring(&locale);
     let mut buf = vec![0u16; 128];
     let mut n = unsafe {
         icu::phprs_tz_display_name(
-            u.as_ptr(),
-            u.len() as i32,
+            zone,
             daylight as i32,
             style as i32,
             cl.as_ptr(),
@@ -710,8 +637,7 @@ fn get_display_name(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         buf = vec![0u16; n as usize + 1];
         n = unsafe {
             icu::phprs_tz_display_name(
-                u.as_ptr(),
-                u.len() as i32,
+                zone,
                 daylight as i32,
                 style as i32,
                 cl.as_ptr(),
@@ -730,15 +656,7 @@ fn get_dst_savings(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
-    let id = zone_id(&o).unwrap_or_default().into_bytes();
-    let u = utf16_of(&id);
-    let mut status: i32 = U_ZERO_ERROR;
-    let v = unsafe { icu::ucal_getDSTSavings(u.as_ptr(), &mut status) };
-    set_obj(&o, status, None);
-    if !check(vm, &o, "error obtaining DST savings") {
-        return Zval::Bool(false);
-    }
-    Zval::Long(v as i64)
+    Zval::Long(i64::from(unsafe { icu::phprs_tz_dst_savings(zone_of(&o)) }))
 }
 
 fn to_date_time_zone(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -754,14 +672,7 @@ fn to_date_time_zone(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     };
     if id.starts_with(b"GMT") {
         // the DateTimeZone constructor does not take offset zones
-        let cal = cal_of(&o).unwrap_or(std::ptr::null_mut());
-        let mut status: i32 = U_ZERO_ERROR;
-        let raw = unsafe { icu::ucal_get(cal, 15, &mut status) };
-        let off = if icu::u_failure(status) {
-            0
-        } else {
-            raw as i64 / 1000
-        };
+        let off = i64::from(unsafe { icu::phprs_tz_raw_offset(zone_of(&o)) }) / 1000;
         z.native(|d: &mut crate::builtins::datetime::TzData| {
             d.zone = Some(crate::builtins::datetime::TzRef {
                 kind: super::calendar::TIMELIB_ZONETYPE_OFFSET,
@@ -821,7 +732,7 @@ fn get_error_message(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 fn get_windows_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    error_reset(vm);
+    set_error_code(vm, U_ZERO_ERROR);
     let id = vm.zval_to_bytes_silent(&arg(a, 0));
     let Some(u) = id_arg(vm, &id) else {
         return Zval::Bool(false);
@@ -851,7 +762,7 @@ fn get_windows_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 fn get_id_for_windows_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    error_reset(vm);
+    set_error_code(vm, U_ZERO_ERROR);
     let id = vm.zval_to_bytes_silent(&arg(a, 0));
     let Some(u) = id_arg(vm, &id) else {
         return Zval::Bool(false);
@@ -888,20 +799,19 @@ fn get_id_for_windows_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 /// `TimeZone_clone_obj`: clone the ICU zone; an unconstructed object throws.
 pub fn clone_data(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
-    let cal = cal_of(o)?;
-    if cal.is_null() {
+    let zone = o.native(|data: &mut TzData| data.zone)?;
+    if zone.is_null() {
         vm.throw_error("Error", "Cannot clone uninitialized IntlTimeZone");
         return Some(Extra::None);
     }
-    let mut status: i32 = U_ZERO_ERROR;
-    let n = unsafe { icu::ucal_clone(cal, &mut status) };
-    if icu::u_failure(status) || n.is_null() {
+    let cloned = unsafe { icu::phprs_tz_clone(zone) };
+    if cloned.is_null() {
         vm.throw_error("Error", "Failed to clone IntlTimeZone");
         return Some(Extra::None);
     }
     let id = zone_id(o).unwrap_or_default().into_bytes();
     Some(Extra::Native(Box::new(TzData {
-        cal: n,
+        zone: cloned,
         id,
         error: Default::default(),
     })))
@@ -924,24 +834,32 @@ pub fn compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
         );
         return Some(1);
     }
-    let xi = zone_id(x).unwrap_or_default().into_bytes();
-    let yi = zone_id(y).unwrap_or_default().into_bytes();
-    let (ux, uy) = (utf16_of(&xi), utf16_of(&yi));
-    let eq =
-        unsafe { icu::phprs_tz_equals(ux.as_ptr(), ux.len() as i32, uy.as_ptr(), uy.len() as i32) };
+    let eq = unsafe { icu::phprs_tz_equals(zone_of(x), zone_of(y)) };
     Some(if eq != 0 { 0 } else { 1 })
 }
 
 /// `TimeZone_get_debug_info` (timezone_class.cpp:258).
 pub fn debug_info(o: &ZObj) -> ZArray {
-    let cal = cal_of(o).unwrap_or(std::ptr::null_mut());
-    if cal.is_null() {
-        let mut out = ZArray::new();
-        out.set(Key::from("valid"), Zval::Bool(false));
-        return out;
+    let zone = zone_of(o);
+    let mut out = ZArray::new();
+    out.set(Key::from("valid"), Zval::Bool(!zone.is_null()));
+    if !zone.is_null() {
+        out.set(Key::from("id"), Zval::from(zone_id(o).unwrap_or_default()));
+        let mut status = U_ZERO_ERROR;
+        let mut raw = 0;
+        let mut dst = 0;
+        unsafe {
+            icu::phprs_tz_offset(zone, icu::ucal_getNow(), 0, &mut raw, &mut dst, &mut status)
+        };
+        if !icu::u_failure(status) {
+            out.set(Key::from("rawOffset"), Zval::Long(i64::from(raw)));
+            out.set(
+                Key::from("currentOffset"),
+                Zval::Long(i64::from(raw) + i64::from(dst)),
+            );
+        }
     }
-    let id = zone_id(o).unwrap_or_default();
-    debug_with_id(cal, id.as_bytes())
+    out
 }
 
 /// The `intlcal_get_debug_info` time zone sub-array (calendar_class.cpp:341
@@ -1069,7 +987,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
 crate::native_leaf!(
     TzData,
     TzData {
-        cal: _,
+        zone: _,
         id: _,
         error: _
     }

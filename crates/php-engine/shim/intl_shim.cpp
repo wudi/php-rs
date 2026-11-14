@@ -1,7 +1,9 @@
 // C++ trampolines for the ICU entry points ext/intl reaches only through the
 // C++ API. php-src's intl is C++ (TimeZone, MessageFormat); the C surface has
 // no equivalent for these, so call the same classes the reference calls.
+#include <unicode/calendar.h>
 #include <unicode/datefmt.h>
+#include <unicode/uenum.h>
 #include <unicode/rbbi.h>
 #include <unicode/brkiter.h>
 #include <unicode/timezone.h>
@@ -93,6 +95,13 @@ typedef struct {
 
 extern "C" {
 
+UEnumeration *phprs_calendar_keywords(const char *key, const char *locale,
+                                      int8_t common, UErrorCode *status) {
+    auto *items = icu::Calendar::getKeywordValuesForLocale(
+        key, Locale::createFromName(locale), common != 0, *status);
+    return items == nullptr ? nullptr : uenum_openFromStringEnumeration(items, status);
+}
+
 int32_t phprs_tz_region(const UChar *id, int32_t len, char *out, int32_t cap,
                         UErrorCode *status) {
     return TimeZone::getRegion(UnicodeString(id, len), out, cap, *status);
@@ -107,32 +116,50 @@ int32_t phprs_tz_equivalent_id(const UChar *id, int32_t len, int32_t index,
     return copy_u(TimeZone::getEquivalentID(UnicodeString(id, len), index), out, cap);
 }
 
-int32_t phprs_tz_display_name(const UChar *id, int32_t len, int32_t daylight,
+TimeZone *phprs_tz_open(const UChar *id, int32_t len, int32_t kind) {
+    switch (kind) {
+        case 1: return TimeZone::createDefault();
+        case 2: return TimeZone::getGMT()->clone();
+        case 3: return TimeZone::getUnknown().clone();
+        default: return TimeZone::createTimeZone(UnicodeString(id, len));
+    }
+}
+
+void phprs_tz_close(TimeZone *zone) { delete zone; }
+TimeZone *phprs_tz_clone(const TimeZone *zone) { return zone->clone(); }
+
+int32_t phprs_tz_id(const TimeZone *zone, UChar *out, int32_t cap) {
+    UnicodeString id;
+    return copy_u(zone->getID(id), out, cap);
+}
+
+void phprs_tz_offset(const TimeZone *zone, double date, int32_t local,
+                     int32_t *raw, int32_t *dst, UErrorCode *status) {
+    zone->getOffset(date, local != 0, *raw, *dst, *status);
+}
+
+int32_t phprs_tz_raw_offset(const TimeZone *zone) { return zone->getRawOffset(); }
+int32_t phprs_tz_dst_savings(const TimeZone *zone) { return zone->getDSTSavings(); }
+
+int32_t phprs_tz_display_name(const TimeZone *zone, int32_t daylight,
                               int32_t type, const char *locale, UChar *out,
                               int32_t cap) {
-    std::unique_ptr<TimeZone> tz(TimeZone::createTimeZone(UnicodeString(id, len)));
     UnicodeString result;
-    tz->getDisplayName(daylight != 0, (TimeZone::EDisplayType)type,
-                       Locale::createFromName(locale), result);
+    zone->getDisplayName(daylight != 0, (TimeZone::EDisplayType)type,
+                         Locale::createFromName(locale), result);
     return copy_u(result, out, cap);
 }
 
-int32_t phprs_tz_use_daylight_time(const UChar *id, int32_t len) {
-    std::unique_ptr<TimeZone> tz(TimeZone::createTimeZone(UnicodeString(id, len)));
-    return tz->useDaylightTime() ? 1 : 0;
+int32_t phprs_tz_use_daylight_time(const TimeZone *zone) {
+    return zone->useDaylightTime() ? 1 : 0;
 }
 
-int32_t phprs_tz_has_same_rules(const UChar *a, int32_t alen, const UChar *b,
-                                int32_t blen) {
-    std::unique_ptr<TimeZone> ta(TimeZone::createTimeZone(UnicodeString(a, alen)));
-    std::unique_ptr<TimeZone> tb(TimeZone::createTimeZone(UnicodeString(b, blen)));
-    return ta->hasSameRules(*tb) ? 1 : 0;
+int32_t phprs_tz_has_same_rules(const TimeZone *a, const TimeZone *b) {
+    return a->hasSameRules(*b) ? 1 : 0;
 }
 
-int32_t phprs_tz_equals(const UChar *a, int32_t alen, const UChar *b, int32_t blen) {
-    std::unique_ptr<TimeZone> ta(TimeZone::createTimeZone(UnicodeString(a, alen)));
-    std::unique_ptr<TimeZone> tb(TimeZone::createTimeZone(UnicodeString(b, blen)));
-    return (*ta == *tb) ? 1 : 0;
+int32_t phprs_tz_equals(const TimeZone *a, const TimeZone *b) {
+    return (*a == *b) ? 1 : 0;
 }
 
 // udat.h has no setter for the time zone; php-src calls

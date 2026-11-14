@@ -209,6 +209,7 @@ fn is_normalized(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let Some(uinput) = utf16(&input) else {
+        super::set_error_code(vm, icu::U_INVALID_CHAR_FOUND);
         super::set_custom_msg(vm, "Error converting string to UTF-16.");
         return Zval::Bool(false);
     };
@@ -226,23 +227,6 @@ fn is_normalized(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(r != 0)
 }
 
-/// The first code point of a UTF-8 buffer, advancing `i` past it. A malformed
-/// sequence consumes one byte and yields -1 (ICU's `U8_NEXT`).
-fn utf8_next(b: &[u8], i: &mut usize) -> Option<i32> {
-    let s = std::str::from_utf8(&b[*i..]).ok();
-    match s.and_then(|s| s.chars().next()) {
-        Some(c) => {
-            *i += c.len_utf8();
-            Some(c as i32)
-        }
-        None => {
-            // an invalid byte: ICU consumes exactly one and reports -1
-            *i += 1;
-            Some(-1)
-        }
-    }
-}
-
 fn get_raw_decomposition(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     super::error_reset(vm);
     let input = vm.zval_to_bytes_silent(&arg(a, 0));
@@ -255,36 +239,27 @@ fn get_raw_decomposition(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         vm.arg_value_error(2, "must be a a valid normalizer form");
         return Zval::Null;
     };
-    let mut offset = 0usize;
-    let cp = match utf8_next(&input, &mut offset) {
-        Some(c) => c,
-        None => {
-            super::error_set(
-                vm,
-                super::U_ILLEGAL_ARGUMENT_ERROR,
-                "Input string must be exactly one UTF-8 encoded code point long.",
-            );
+    let cp = match std::str::from_utf8(&input) {
+        Ok(text)
+            if let Some(ch) = text.chars().next()
+                && ch.len_utf8() == input.len() =>
+        {
+            ch as i32
+        }
+        invalid => {
+            let message = match invalid {
+                Err(error)
+                    if error.valid_up_to() == 0
+                        && error.error_len().unwrap_or(input.len()) == input.len() =>
+                {
+                    "Code point out of range"
+                }
+                _ => "Input string must be exactly one UTF-8 encoded code point long.",
+            };
+            super::error_set(vm, super::U_ILLEGAL_ARGUMENT_ERROR, message);
             return Zval::Null;
         }
     };
-    if offset != input.len() {
-        super::error_set(
-            vm,
-            super::U_ILLEGAL_ARGUMENT_ERROR,
-            "Input string must be exactly one UTF-8 encoded code point long.",
-        );
-        return Zval::Null;
-    }
-    // U8_NEXT reports a malformed lead byte as -1, which the range check
-    // below then rejects
-    if !(0..=0x10FFFF).contains(&cp) {
-        super::error_set(
-            vm,
-            super::U_ILLEGAL_ARGUMENT_ERROR,
-            "Code point out of range",
-        );
-        return Zval::Null;
-    }
     let mut status: i32 = U_ZERO_ERROR;
     let mut buf = [0u16; 32];
     let n = unsafe { icu::unorm2_getRawDecomposition(norm, cp, buf.as_mut_ptr(), 32, &mut status) };
