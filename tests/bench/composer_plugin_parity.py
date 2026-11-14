@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise a locked Composer plugin and a root script offline."""
+"""Compare Composer resolution, plugin activation and root scripts offline."""
 
 import argparse
 import json
@@ -51,14 +51,24 @@ def main():
         package = {
             "name": "fixture/plugin", "version": "1.0.0", "type": "composer-plugin",
             "dist": {"type": "zip", "url": archive.as_uri()},
-            "require": {"composer-plugin-api": "^2.0"},
+            "require": {"composer-plugin-api": "^2.0", "fixture/contract": "^1.0"},
             "extra": {"class": "Fixture\\Plugin"},
             "autoload": {"psr-4": {"Fixture\\": "src/"}},
         }
+        providers = [
+            {
+                "name": "fixture/provider", "version": version, "type": "metapackage",
+                "provide": {"fixture/contract": version},
+            }
+            for version in ("1.0.0", "1.1.0", "2.0.0")
+        ]
         manifest = {
             "name": "fixture/project",
-            "require": {"fixture/plugin": "1.0.0"},
-            "repositories": [{"packagist.org": False}, {"type": "package", "package": package}],
+            "require": {"fixture/plugin": "1.0.0", "fixture/provider": "*"},
+            "repositories": [
+                {"packagist.org": False},
+                {"type": "package", "package": [package, *providers]},
+            ],
             "config": {"allow-plugins": {"fixture/plugin": True}},
             "scripts": {"post-install-cmd": "@php record.php"},
         }
@@ -73,15 +83,31 @@ def main():
             'file_put_contents("events.log", "script\\n", FILE_APPEND);'
         )
         official = [args.php, phar]
-        subprocess.run([*official, "update", "--no-install", "--no-scripts", "--no-audit", *flags],
-                       cwd=project, env=env, check=True)
-        lock = (project / "composer.lock").read_bytes()
         expected = None
         commands = [
             ("official", official, args.php),
             ("system", [binary, "composer"], args.php),
             ("vm", [binary, "composer"], binary),
         ]
+        lock_path = project / "composer.lock"
+        manifest_path = project / "composer.json"
+        manifest_bytes = manifest_path.read_bytes()
+        lock = None
+        for label, command, runtime in commands:
+            env["PHP_RS_COMPOSER_PHP"] = runtime
+            subprocess.run([*command, "update", "--no-install", "--no-scripts", "--no-audit", *flags],
+                           cwd=project, env=env, check=True)
+            actual_lock = lock_path.read_bytes()
+            if lock is None:
+                lock = actual_lock
+                packages = {p["name"]: p["version"] for p in json.loads(lock)["packages"]}
+                assert packages == {"fixture/plugin": "1.0.0", "fixture/provider": "1.1.0"}, packages
+            assert actual_lock == lock, label
+            assert manifest_path.read_bytes() == manifest_bytes, label
+            lock_path.unlink()
+            print(f"{label}: resolver produced matching lock bytes")
+
+        lock_path.write_bytes(lock)
         for label, command, runtime in commands:
             env["PHP_RS_COMPOSER_PHP"] = runtime
             result = subprocess.run([*command, "install", *flags], cwd=project, env=env,
@@ -98,7 +124,6 @@ def main():
             (project / "events.log").unlink()
             shutil.rmtree(project / "vendor")
 
-
         manifest["config"]["allow-plugins"]["fixture/plugin"] = False
         (project / "composer.json").write_text(json.dumps(manifest))
         for label, command, runtime in commands:
@@ -110,6 +135,23 @@ def main():
             (project / "events.log").unlink()
             shutil.rmtree(project / "vendor")
             print(f"{label}: explicit plugin denial respected")
+
+
+        manifest["require"]["fixture/provider"] = "2.0.0"
+        manifest_path.write_text(json.dumps(manifest))
+        failure = None
+        for label, command, runtime in commands:
+            env["PHP_RS_COMPOSER_PHP"] = runtime
+            result = subprocess.run(
+                [*command, "update", "fixture/provider", "--no-install", "--no-scripts", "--no-audit", *flags],
+                cwd=project, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            )
+            assert result.returncode == 2, (label, result.stdout)
+            if failure is None:
+                failure = result.stdout
+            assert result.stdout == failure, (label, result.stdout)
+            assert lock_path.read_bytes() == lock, label
+            print(f"{label}: conflicting partial update preserved the lock and matched diagnostics")
 
 
 if __name__ == "__main__":
