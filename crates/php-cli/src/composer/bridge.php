@@ -157,19 +157,10 @@ final class LockedInstallApplication extends Application
 
             $manager = $composer->getDownloadManager();
 
-            // Keep the upstream downloader when plugins could replace it or
-            // take part in downloads.
-            if ($composer->getPluginManager()->getPlugins() !== []
-                || get_class($manager->getDownloader('zip')) !== ZipDownloader::class) {
+            // Keep custom downloaders. The ZIP subclass inherits download()
+            // unchanged, including Composer's plugin download events.
+            if (get_class($manager->getDownloader('zip')) !== ZipDownloader::class) {
                 return;
-            }
-            $pluginsDisabled = $composer->getPluginManager()->arePluginsDisabled('local');
-            foreach ($operations as $operation) {
-                $package = $operation instanceof UpdateOperation ? $operation->getTargetPackage()
-                    : ($operation instanceof InstallOperation ? $operation->getPackage() : null);
-                if (!$pluginsDisabled && $package !== null && in_array($package->getType(), ['composer-plugin', 'composer-installer'], true)) {
-                    return;
-                }
             }
 
             $loop = $composer->getLoop();
@@ -179,7 +170,7 @@ final class LockedInstallApplication extends Application
                 $event->getIO(), $config, $loop->getHttpDownloader(), $composer->getEventDispatcher(),
                 $cache, null, $loop->getProcessExecutor(),
             ));
-        });
+        }, PHP_INT_MIN);
 
         return $composer;
     }

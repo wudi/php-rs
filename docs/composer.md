@@ -15,8 +15,8 @@ The macOS ZIP helper caches successfully extracted trees beside the dist
 cache and restores them with copy-on-write clones. The key includes the
 archive's SHA-256, the install umask, and the extractor configuration. On a cache miss or failed restore,
 Composer extracts the ZIP using its normal extractor selection and error
-handling before the helper attempts to cache the result. Projects with active plugins
-or pending plugin installation use Composer's ZIP downloader. The extracted
+handling before the helper attempts to cache the result. The ZIP cache
+keeps Composer's download events and custom downloaders in place. The extracted
 cache honors `--no-cache` and read-only cache settings, and can be removed
 with `composer clear-cache`. The first ZIP extraction in a writable install
 prunes extracted trees older than Composer’s `cache-files-ttl`, measured
