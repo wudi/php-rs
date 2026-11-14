@@ -19,6 +19,16 @@ try {
         $root = dom_import_simplexml($sx);
         var_dump($root->ownerDocument->documentURI, (string) $sx->children('p', true)->child);
     }
+    foreach (['file://' . $canonical, 'file://localhost' . $canonical, 'file://' . $path] as $uri) {
+        var_dump($legacy->load($uri), $legacy->documentURI === $canonical);
+        $modern = Dom\XMLDocument::createFromFile($uri);
+        var_dump($modern->documentURI === 'file://' . $canonical);
+        foreach ([simplexml_load_file($uri), new SimpleXMLElement($uri, 0, true)] as $sx) {
+            $root = dom_import_simplexml($sx);
+            var_dump($root->ownerDocument->documentURI === str_replace(' ', '%20', $uri));
+            var_dump((string) $sx->children('p', true)->child);
+        }
+    }
 } finally {
     unlink('link.xml');
     unlink('main file.xml');

@@ -319,16 +319,27 @@ pub(super) fn parse_local_xml_file(
     // The Rust tree and the PHP-visible tree coexist during materialization.
     const MAX_BYTES: usize = 256 * 1024;
     if source.is_empty()
-        || source.iter().any(|&b| b == 0 || b == b':' || b == b'%')
+        || source.contains(&0)
         || !fs::wrapper_known(vm, b"file:///")
         || streams::user_wrapper_class(vm, b"file:///").is_some()
         || vm.ext.libxml.entity_loader_disabled
         || vm.ext.libxml.entity_loader.is_some()
-        || fs::check_open_basedir_ex(vm, source, false)
     {
         return None;
     }
-    let path = std::fs::canonicalize(fs::os_path(&fs::abs_path(vm, source))).ok()?;
+    let uri_path = source.strip_prefix(b"file://").and_then(|path| {
+        let path = path.strip_prefix(b"localhost").unwrap_or(path);
+        path.starts_with(b"/").then_some(path)
+    });
+    let input = uri_path.unwrap_or(source);
+    if input.contains(&b':') || (uri_path.is_none() && input.contains(&b'%')) {
+        return None;
+    }
+    let decoded = crate::builtins::string::url_decode(input, false);
+    if decoded.contains(&0) || fs::check_open_basedir_ex(vm, &decoded, false) {
+        return None;
+    }
+    let path = std::fs::canonicalize(fs::os_path(&fs::abs_path(vm, &decoded))).ok()?;
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
@@ -345,9 +356,12 @@ pub(super) fn parse_local_xml_file(
     if bytes.len() > MAX_BYTES {
         return None;
     }
-    let name = match kind {
-        XmlFileKind::SimpleXml => source,
-        _ => path.as_os_str().as_bytes(),
+    let (name, preserve_escapes) = match kind {
+        XmlFileKind::SimpleXml => (source, uri_path.is_some()),
+        // PHP can resolve the encoded URL separately from the filesystem
+        // path. Keep its escapes if they were supplied by the caller.
+        _ if input != decoded => (input, true),
+        _ => (path.as_os_str().as_bytes(), false),
     };
     use std::io::Write;
     let modern = matches!(kind, XmlFileKind::Modern);
@@ -356,8 +370,15 @@ pub(super) fn parse_local_xml_file(
     } else {
         Vec::new()
     };
-    for &byte in name {
-        if byte.is_ascii_alphanumeric() || b"-_.!~*'();/?:@&=+$,#".contains(&byte) {
+    for (offset, &byte) in name.iter().enumerate() {
+        if byte.is_ascii_alphanumeric()
+            || b"-_.!~*'();/?:@&=+$,#".contains(&byte)
+            || (preserve_escapes
+                && byte == b'%'
+                && name
+                    .get(offset + 1..offset + 3)
+                    .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit)))
+        {
             canonical.push(byte);
         } else {
             write!(canonical, "%{byte:02X}").ok()?;
