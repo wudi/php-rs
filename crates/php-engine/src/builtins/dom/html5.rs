@@ -610,10 +610,16 @@ fn supported_dtd_declarations(source: &str) -> Option<(usize, Vec<DtdDeclaration
                     {
                         return None;
                     }
-                    let normalized = normalize_dtd_default(
+                    let normalized = normalize_dtd_attribute(
                         default,
                         matches!(attribute.attribute_type, AttributeType::CData),
-                        &declarations,
+                        |entity| {
+                            declarations.iter().any(|declaration| {
+                                matches!(declaration, DtdDeclaration::Entity {
+                                    name, value: DtdEntityValue::Internal(value)
+                                } if name == entity && is_plain_entity_replacement(value))
+                            })
+                        },
                     )?;
                     match &mut attribute.default {
                         AttributeDefault::Default(value) | AttributeDefault::Fixed(value) => {
@@ -1742,14 +1748,25 @@ fn materialize_attribute(
             .map(normalize_attribute_space)
             .collect::<String>()
     };
-    let value = if let Some(default) = &default {
-        cstr(default.as_bytes())
+    let tokenized_reference = if kind > ffi::XML_ATTRIBUTE_CDATA && default.is_none() {
+        attribute.raw_value.as_deref().map(|raw| {
+            normalize_dtd_attribute(raw, false, |entity| {
+                entities
+                    .get(entity)
+                    .is_some_and(|value| is_plain_entity_replacement(value))
+            })
+        })
+    } else {
+        None
+    };
+    let tokenized_reference = match tokenized_reference {
+        Some(value) => Some(value?),
+        None => None,
+    };
+    let stored = default.as_deref().or(tokenized_reference.as_deref());
+    let value = if let Some(stored) = stored {
+        cstr(stored.as_bytes())
     } else if kind > ffi::XML_ATTRIBUTE_CDATA {
-        // libxml normalizes literal spaces before registering IDs. Entity
-        // references can change the registered value and keep their own nodes.
-        if attribute.raw_value.is_some() {
-            return None;
-        }
         cstr(collapse_attribute_space(&normalized()).as_bytes())
     } else if kind == ffi::XML_ATTRIBUTE_CDATA && attribute.raw_value.is_none() {
         cstr(normalized().as_bytes())
@@ -1762,20 +1779,28 @@ fn materialize_attribute(
         // Use the diagnostic parser for duplicate IDs.
         return None;
     }
-    let raw = default
-        .as_deref()
-        .filter(|value| value.contains('&'))
-        .or_else(|| {
-            attribute
-                .raw_value
-                .as_deref()
-                .filter(|_| !entities.is_empty())
-        });
+    let raw = match stored {
+        Some(value) => Some(value).filter(|value| value.contains('&')),
+        None => attribute
+            .raw_value
+            .as_deref()
+            .filter(|_| !entities.is_empty()),
+    };
     if let Some(mut raw) = raw {
         let mut attr: ffi::xmlAttrPtr = null_mut();
+        if is_id && tokenized_reference.is_some() {
+            // PHP indexes the normalized lexical value before expanding the
+            // attribute's reference nodes.
+            attr = unsafe { ffi::xmlNewNsProp(node, ns, name.as_ptr(), null_mut()) };
+            if attr.is_null()
+                || unsafe { ffi::xmlAddID(null_mut(), doc, value.as_ptr(), attr) }.is_null()
+            {
+                return None;
+            }
+        }
         let mut text = String::new();
         while let Some(amp) = raw.find('&') {
-            extend_attribute_text(&mut text, &raw[..amp], default.is_some());
+            extend_attribute_text(&mut text, &raw[..amp], stored.is_some());
             let mut stream = Stream::from(&raw[amp..]);
             match stream.consume_reference().ok()? {
                 Reference::Char(ch) => text.push(ch),
@@ -1805,10 +1830,10 @@ fn materialize_attribute(
             raw = &raw[amp + stream.pos()..];
         }
         if !attr.is_null() {
-            extend_attribute_text(&mut text, raw, default.is_some());
+            extend_attribute_text(&mut text, raw, stored.is_some());
             return append_attribute_text(doc, attr, &mut text);
         }
-        if default.is_some() {
+        if stored.is_some() {
             text.push_str(raw);
             let value = cstr(text.as_bytes());
             let attr = unsafe { ffi::xmlNewNsProp(node, ns, name.as_ptr(), value.as_ptr()) };
@@ -1819,10 +1844,10 @@ fn materialize_attribute(
     (!attr.is_null()).then_some(())
 }
 
-fn normalize_dtd_default(
+fn normalize_dtd_attribute(
     value: &str,
     cdata: bool,
-    declarations: &[DtdDeclaration<'_>],
+    entity_is_plain_text: impl Fn(&str) -> bool,
 ) -> Option<String> {
     use xmlparser::{Reference, Stream};
 
@@ -1842,11 +1867,7 @@ fn normalize_dtd_default(
                 output.push(ch);
             }
             Reference::Entity(entity) => {
-                if !declarations.iter().any(|declaration| {
-                    matches!(declaration, DtdDeclaration::Entity {
-                        name, value: DtdEntityValue::Internal(value)
-                    } if name == entity && is_plain_entity_replacement(value))
-                }) {
+                if !entity_is_plain_text(entity) {
                     return None;
                 }
                 output.push('&');

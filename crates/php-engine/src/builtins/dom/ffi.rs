@@ -794,6 +794,12 @@ unsafe extern "C" {
         prefix: *const xmlChar,
         default: *mut *const xmlChar,
     ) -> c_int;
+    pub fn xmlAddID(
+        context: *mut c_void,
+        doc: xmlDocPtr,
+        value: *const xmlChar,
+        attribute: xmlAttrPtr,
+    ) -> *mut c_void;
     pub fn xmlGetID(doc: xmlDocPtr, value: *const xmlChar) -> xmlAttrPtr;
     pub fn xmlValidateAttributeValue(kind: c_int, value: *const xmlChar) -> c_int;
     pub fn php_dom_shim_dtd_add_simple_element(

@@ -850,8 +850,10 @@ support character references and references to previously declared plain-text
 entities. The adapter preserves PHP's DTD spelling and inserts ordinary
 attribute nodes when `LIBXML_DTDATTR` is set. Literal namespace defaults
 bind prefixes with and without that flag, after explicit namespace
-declarations. References in namespace defaults and explicit tokenized
-attributes, and external DTD loading still use libxml2.
+declarations. Explicit tokenized attributes preserve character references
+and plain-text entity references, including the lexical ID lookup used
+before tree mutation. References in namespace defaults and external DTD
+loading still use libxml2.
 Entity references in namespace
 declarations and `xml:id`, markup replacement text, other entity forms,
 and unsupported encodings also use the libxml2 parser.

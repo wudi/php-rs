@@ -1321,7 +1321,6 @@ fn parse_into(
         // Wrappers that still refer to the previous tree lose those settings.
         dr.props.replace(d.props.take());
         dr.classmap.replace(d.classmap.take());
-        dr.bump();
     }
     remember_object(newdoc as *mut ffi::xmlNode, o);
     Zval::Bool(true)
@@ -1779,6 +1778,14 @@ pub fn doc_get_element_by_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     };
     let id = arg_bytes(vm, a, 0);
     let c = cstr(&id);
+    if docref_of(&o).is_some_and(|doc| doc.modification_nr.get() == 1)
+        && unsafe { ffi::php_dom_shim_doc_type(docp) } == XML_DOCUMENT_NODE
+        && !unsafe { ffi::php_dom_shim_doc_int_subset(docp) }.is_null()
+    {
+        let attr = unsafe { ffi::xmlGetID(docp, c.as_ptr()) };
+        let element = unsafe { ffi::php_dom_shim_attr_parent(attr) };
+        return create_related_opt(vm, element, &o);
+    }
     let base = docp as *const ffi::xmlNode;
     let mut node = unsafe { ffi::php_dom_shim_node_children(base) };
     while !node.is_null() {
