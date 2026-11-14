@@ -306,7 +306,7 @@ pub(super) fn parse_xml_document(
                     let start = span.end();
                     let mut namespace_defaults = Vec::new();
                     let (subset_len, parsed_declarations) =
-                        supported_dtd_declarations(&text[start..], &mut namespace_defaults)?;
+                        supported_dtd_declarations(&text[start..], &mut namespace_defaults, false)?;
                     if !namespace_defaults.is_empty() {
                         let mut source = text.to_string();
                         for (range, value) in namespace_defaults.into_iter().rev() {
@@ -367,8 +367,8 @@ pub(super) fn parse_xml_document(
         let decoded = decode_xml_source(&bytes, None, true)?;
         let declaration = xml_encoding_declaration(&decoded, true)?;
         let subset = &decoded[declaration.map_or(0, |(_, end)| end)..];
-        external_text = if subset.contains("<![") {
-            expand_dtd_sections(subset)?
+        external_text = if subset.contains("<![") || subset.contains('%') {
+            expand_external_dtd(subset)?
         } else {
             subset.to_owned()
         };
@@ -377,7 +377,7 @@ pub(super) fn parse_xml_document(
         external_text.push(']');
         let mut namespace_defaults = Vec::new();
         let (len, mut subset) =
-            supported_dtd_declarations(&external_text, &mut namespace_defaults)?;
+            supported_dtd_declarations(&external_text, &mut namespace_defaults, true)?;
         if len + 1 != external_text.len()
             || !external_declarations_are_compatible(&declarations, &mut subset)
         {
@@ -566,6 +566,7 @@ use xmloxide::validation::dtd::{
 
 enum DtdEntityValue {
     Internal(String),
+    Parameter(String),
     Unparsed {
         public: Option<String>,
         system: String,
@@ -583,6 +584,7 @@ enum DtdElementModel<'a> {
 fn supported_dtd_declarations<'a>(
     source: &'a str,
     namespace_defaults: &mut Vec<(std::ops::Range<usize>, String)>,
+    external: bool,
 ) -> Option<(usize, Vec<DtdDeclaration<'a>>)> {
     use crate::builtins::xml_names::{name, qname};
     let whitespace = |ch| matches!(ch, ' ' | '\t' | '\r' | '\n');
@@ -617,8 +619,13 @@ fn supported_dtd_declarations<'a>(
             (DtdDeclaration::ProcessingInstruction { target, data }, tail)
         } else if rest.starts_with("<!ENTITY") {
             let (declaration, tail) = take_dtd_markup(rest)?;
-            let (name, value) = parse_dtd_entity(declaration)?;
-            if !entities.insert(name.clone()) {
+            let (name, value) = if is_parameter_declaration(declaration) && external {
+                let (name, value) = parse_parameter_declaration(declaration)?;
+                (name, DtdEntityValue::Parameter(value))
+            } else {
+                parse_dtd_entity(declaration)?
+            };
+            if !entities.insert((name.clone(), matches!(value, DtdEntityValue::Parameter(_)))) {
                 return None;
             }
             (DtdDeclaration::Entity { name, value }, tail)
@@ -826,32 +833,72 @@ fn supported_dtd_declarations<'a>(
     Some((source.len() - rest.len(), declarations))
 }
 
-fn expand_dtd_sections(mut source: &str) -> Option<String> {
+fn expand_external_dtd(source: &str) -> Option<String> {
+    let mut output = String::new();
+    let mut remaining_bytes = 256 * 1024;
+    expand_dtd_sections(
+        source,
+        &mut HashMap::new(),
+        &mut output,
+        &mut remaining_bytes,
+        0,
+    )?;
+    Some(output)
+}
+
+fn expand_dtd_sections(
+    mut source: &str,
+    parameters: &mut HashMap<String, String>,
+    output: &mut String,
+    remaining_bytes: &mut usize,
+    depth: usize,
+) -> Option<()> {
+    // Charge every expansion, even if its entire result is ignored.
+    *remaining_bytes = remaining_bytes.checked_sub(source.len())?;
+    if depth == 32 {
+        return None;
+    }
     const MAX_DEPTH: usize = 128;
     let whitespace = |ch| matches!(ch, ' ' | '\t' | '\r' | '\n');
-    let mut output = String::with_capacity(source.len());
     let mut included = 0;
     while !source.is_empty() {
         source = source.trim_start_matches(whitespace);
         if source.is_empty() {
             break;
         }
-        if let Some(section) = source.strip_prefix("<![") {
+        if source.starts_with('%') {
+            let (name, tail) = parameter_reference(source)?;
+            let value = parameters.get(name)?.clone();
+            expand_dtd_sections(&value, parameters, output, remaining_bytes, depth + 1)?;
+            source = tail;
+        } else if let Some(section) = source.strip_prefix("<![") {
             let section = section.trim_start_matches(whitespace);
-            if let Some(tail) = section.strip_prefix("INCLUDE") {
+            let (include, tail) = if section.starts_with('%') {
+                let (name, tail) = parameter_reference(section)?;
+                let keyword = parameters.get(name)?.trim_matches(whitespace);
+                (
+                    match keyword {
+                        "INCLUDE" => true,
+                        "IGNORE" => false,
+                        _ => return None,
+                    },
+                    tail,
+                )
+            } else if let Some(tail) = section.strip_prefix("INCLUDE") {
+                (true, tail)
+            } else {
+                (false, section.strip_prefix("IGNORE")?)
+            };
+            source = tail.trim_start_matches(whitespace).strip_prefix('[')?;
+            if include {
                 included += 1;
                 if included > MAX_DEPTH {
                     return None;
                 }
-                source = tail.trim_start_matches(whitespace).strip_prefix('[')?;
             } else {
                 if included == MAX_DEPTH {
                     return None;
                 }
-                source = section
-                    .strip_prefix("IGNORE")?
-                    .trim_start_matches(whitespace)
-                    .strip_prefix('[')?;
                 let mut ignored = 1;
                 while ignored != 0 {
                     // In ignored content, delimiters count even inside
@@ -889,12 +936,46 @@ fn expand_dtd_sections(mut source: &str) -> Option<String> {
             } else {
                 return None;
             };
+            if is_parameter_declaration(markup) {
+                let (name, value) = parse_parameter_declaration(markup)?;
+                parameters.entry(name).or_insert(value);
+            }
             output.push_str(markup);
             output.push('\n');
             source = tail;
         }
     }
-    (included == 0).then_some(output)
+    (included == 0).then_some(())
+}
+
+fn parameter_reference(source: &str) -> Option<(&str, &str)> {
+    let mut stream = xmlparser::Stream::from(source);
+    stream.consume_byte(b'%').ok()?;
+    let name = stream.consume_name().ok()?;
+    stream.consume_byte(b';').ok()?;
+    Some((name.as_str(), &source[stream.pos()..]))
+}
+
+fn is_parameter_declaration(source: &str) -> bool {
+    source.strip_prefix("<!ENTITY").is_some_and(|tail| {
+        tail.trim_start_matches([' ', '\t', '\r', '\n'])
+            .starts_with('%')
+    })
+}
+
+fn parse_parameter_declaration(source: &str) -> Option<(String, String)> {
+    let source = source.replace("\r\n", "\n").replace('\r', "\n");
+    let dtd = xmloxide::validation::dtd::parse_dtd(&source).ok()?;
+    let (name, entity) = dtd.param_entities.into_iter().next()?;
+    let xmloxide::validation::dtd::EntityKind::Internal(value) = entity.kind else {
+        return None;
+    };
+    // Replacement text is expanded as a separate DTD input. References
+    // inside the entity declaration itself need XML's entity-value rules.
+    if value.contains(['%', '&']) || !crate::builtins::xml_names::ncname(name.as_bytes()) {
+        return None;
+    }
+    Some((name, value))
 }
 
 fn take_dtd_markup(source: &str) -> Option<(&str, &str)> {
@@ -1040,7 +1121,9 @@ fn external_declarations_are_compatible(
     external.iter().all(|declaration| match declaration {
         DtdDeclaration::Element { name, .. } => !names.contains(&(0, *name)),
         DtdDeclaration::Entity { name, value } => {
-            !names.contains(&(1, name.as_str())) && matches!(value, DtdEntityValue::Internal(_))
+            matches!(value, DtdEntityValue::Parameter(_))
+                || (!names.contains(&(1, name.as_str()))
+                    && matches!(value, DtdEntityValue::Internal(_)))
         }
         DtdDeclaration::Notation(notation) => !names.contains(&(2, notation.name.as_str())),
         DtdDeclaration::Attribute(attribute) => {
@@ -1103,6 +1186,12 @@ fn materialize_dtd_declarations(
                 let (kind, content, public, system) = match value {
                     DtdEntityValue::Internal(value) => (
                         ffi::XML_INTERNAL_GENERAL_ENTITY,
+                        cstr(value.as_bytes()),
+                        None,
+                        None,
+                    ),
+                    DtdEntityValue::Parameter(value) => (
+                        ffi::XML_INTERNAL_PARAMETER_ENTITY,
                         cstr(value.as_bytes()),
                         None,
                         None,

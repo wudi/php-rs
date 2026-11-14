@@ -861,8 +861,12 @@ system identifiers resolve against the document's directory. The adapter
 preserves internal declaration precedence and keeps the external subset
 out of document serialization. Literal external `INCLUDE` and `IGNORE`
 sections are processed in Rust, with section nesting bounded to 128.
-Custom loaders, nonlocal resources, unsupported encodings, parameter
-entities, and unsupported conditional section contents still use libxml2.
+Literal internal parameter entities in an external subset can supply
+complete declarations and conditional section keywords. The Rust path
+bounds cumulative input to 256 KiB and parameter expansion depth to 31.
+Custom loaders, nonlocal resources, unsupported encodings, external parameter
+entities, references within markup declarations, and unsupported conditional
+section contents still use libxml2.
 Entity references in namespace
 declarations and `xml:id`, markup replacement text, other entity forms,
 and unsupported encodings also use the libxml2 parser.
