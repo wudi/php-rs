@@ -29,6 +29,64 @@ final class Plugin implements \Composer\Plugin\PluginInterface
 """
 
 
+def check_source_install(root, project, commands, env, flags):
+    # Composer treats file:// Git sources as remote when offline mode is set.
+    env = dict(env, COMPOSER_DISABLE_NETWORK="0")
+    source = root / "source"
+    source.mkdir()
+
+    def git(*args, cwd=source):
+        return subprocess.check_output(["git", *args], cwd=cwd, env=env).strip()
+
+    git("init", "-q")
+    (source / "payload.php").write_text("<?php return 42;")
+    git("add", "payload.php")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "-c", "commit.gpgsign=false", "commit", "-qm", "Fixture")
+    reference = git("rev-parse", "HEAD").decode()
+    package = {
+        "name": "fixture/source", "version": "1.0.0",
+        "source": {"type": "git", "url": source.as_uri(), "reference": reference},
+    }
+    manifest = {
+        "name": "fixture/project", "require": {"fixture/source": "1.0.0"},
+        "repositories": [{"packagist.org": False}, {"type": "package", "package": package}],
+    }
+    config = project / "composer.json"
+    config.write_text(json.dumps(manifest))
+    lock = project / "composer.lock"
+    lock.unlink()
+    official, runtime = commands[0][1:]
+    env["PHP_RS_COMPOSER_PHP"] = runtime
+    subprocess.run([*official, "update", "--no-install", "--no-audit", *flags],
+                   cwd=project, env=env, capture_output=True, check=True)
+    lock_bytes = lock.read_bytes()
+    assert json.loads(lock_bytes)["packages"][0]["source"]["reference"] == reference
+    expected = None
+    for label, command, runtime in commands:
+        env["PHP_RS_COMPOSER_PHP"] = runtime
+        result = subprocess.run([*command, "install", "--prefer-source", *flags],
+                                cwd=project, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if result.returncode:
+            raise SystemExit(f"{label}: {result.stdout.decode(errors='replace')}")
+        vendor = project / "vendor"
+        checkout = vendor / "fixture/source"
+        assert git("rev-parse", "HEAD", cwd=checkout).decode() == reference, label
+        assert not git("status", "--porcelain", cwd=checkout), label
+        assert lock.read_bytes() == lock_bytes, label
+        actual = {name: entry for name, entry in snapshot(vendor).items()
+                  if ".git" not in Path(name).parts}
+        if expected is None:
+            expected = actual
+        assert actual == expected, label
+        # The official CLI can take over the installed repository unchanged.
+        subprocess.run([*official, "install", "--prefer-source", *flags],
+                       cwd=project, env=env, capture_output=True, check=True)
+        assert lock.read_bytes() == lock_bytes, label
+        shutil.rmtree(vendor)
+        print(f"{label}: source checkout and official handoff matched")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("phar", type=Path)
@@ -186,6 +244,8 @@ def main():
             assert result.stdout == failure, (label, result.stdout)
             assert lock_path.read_bytes() == lock, label
             print(f"{label}: conflicting partial update preserved the lock and matched diagnostics")
+
+        check_source_install(root, project, commands, env, flags)
 
 
 if __name__ == "__main__":
