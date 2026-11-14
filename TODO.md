@@ -854,11 +854,13 @@ Supported character and plain-text entity references in namespace defaults
 preserve PHP's lexical namespace URI. Explicit tokenized attributes preserve character references
 and plain-text entity references, including the lexical ID lookup used
 before tree mutation. With `LIBXML_DTDLOAD` or `LIBXML_DTDATTR`, xmloxide
-parses supported local UTF-8 external subsets up to 256 KiB. Relative
+parses supported local external subsets up to 256 KiB. It decodes UTF-8
+and UTF-16 BOMs and supported text declaration encodings, including
+ISO-8859-1 and Windows-1252. Relative
 system identifiers resolve against the document's directory. The adapter
 preserves internal declaration precedence and keeps the external subset
 out of document serialization. Custom loaders, nonlocal resources,
-external text declarations, parameter entities, and conditional sections
+unsupported encodings, parameter entities, and conditional sections
 still use libxml2.
 Entity references in namespace
 declarations and `xml:id`, markup replacement text, other entity forms,

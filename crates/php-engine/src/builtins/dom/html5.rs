@@ -282,7 +282,7 @@ pub(super) fn parse_xml_document(
     }
     let complete_attributes = options & i64::from(ffi::XML_PARSE_DTDATTR) != 0;
     let load_dtd = complete_attributes || options & i64::from(ffi::XML_PARSE_DTDLOAD) != 0;
-    let text = decode_xml_source(source, encoding)?;
+    let text = decode_xml_source(source, encoding, false)?;
     if text.contains('\0') {
         return None;
     }
@@ -363,7 +363,10 @@ pub(super) fn parse_xml_document(
             XmlDocumentKind::File { url, .. } => Some(url),
             _ => None,
         };
-        external_text = super::document::read_local_external_dtd(vm, system_id.as_str(), base)?;
+        let bytes = super::document::read_local_external_dtd(vm, system_id.as_str(), base)?;
+        let decoded = decode_xml_source(&bytes, None, true)?;
+        let declaration = xml_encoding_declaration(&decoded, true)?;
+        external_text = decoded[declaration.map_or(0, |(_, end)| end)..].to_owned();
         // Reuse the same declaration grammar for the external subset. Keep
         // the original DOCTYPE and its source offsets for the PHP-visible tree.
         external_text.push(']');
@@ -1332,6 +1335,7 @@ impl DtdParticle {
 fn decode_xml_source<'a>(
     source: &'a [u8],
     override_encoding: Option<&[u8]>,
+    external: bool,
 ) -> Option<std::borrow::Cow<'a, str>> {
     use std::borrow::Cow;
 
@@ -1351,7 +1355,7 @@ fn decode_xml_source<'a>(
         let decoded =
             codec.decode_without_bom_handling_and_without_replacement(&source[length..])?;
         if override_encoding.is_none()
-            && let Some(label) = xml_declaration_encoding(&decoded)?
+            && let Some((Some(label), _)) = xml_encoding_declaration(&decoded, external)?
             && !compatible(label)
         {
             return None;
@@ -1365,7 +1369,9 @@ fn decode_xml_source<'a>(
     } else if source.starts_with(b"<?xml") && source.get(5).is_some_and(u8::is_ascii_whitespace) {
         let end = source.windows(2).position(|bytes| bytes == b"?>")? + 2;
         let declaration = std::str::from_utf8(&source[..end]).ok()?;
-        xml_declaration_encoding(declaration)?.unwrap_or(b"UTF-8")
+        xml_encoding_declaration(declaration, external)?
+            .and_then(|(label, _)| label)
+            .unwrap_or(b"UTF-8")
     } else {
         b"UTF-8"
     };
@@ -1397,16 +1403,55 @@ fn decode_xml_source<'a>(
     (!decoded.chars().any(|ch| matches!(ch, '\u{80}'..='\u{9f}'))).then_some(decoded)
 }
 
-fn xml_declaration_encoding(text: &str) -> Option<Option<&[u8]>> {
+fn xml_encoding_declaration(text: &str, external: bool) -> Option<Option<(Option<&[u8]>, usize)>> {
     use xmlparser::{Token, Tokenizer};
 
     if !text.starts_with("<?xml") || !text.as_bytes().get(5).is_some_and(u8::is_ascii_whitespace) {
         return Some(None);
     }
-    let Token::Declaration { encoding, .. } = Tokenizer::from(text).next()?.ok()? else {
+    if external {
+        let mut stream = xmlparser::Stream::from(text);
+        stream.advance(5);
+        stream.skip_spaces();
+        if stream.starts_with(b"version") {
+            stream.skip_string(b"version").ok()?;
+            stream.consume_eq().ok()?;
+            let quote = stream.consume_quote().ok()?;
+            stream.skip_string(b"1.0").ok()?;
+            stream.consume_byte(quote).ok()?;
+            if !stream.starts_with_space() {
+                return None;
+            }
+            stream.skip_spaces();
+        }
+        stream.skip_string(b"encoding").ok()?;
+        stream.consume_eq().ok()?;
+        let quote = stream.consume_quote().ok()?;
+        let start = stream.pos();
+        let end = start
+            + text.as_bytes()[start..]
+                .iter()
+                .position(|&byte| byte == quote)?;
+        let label = &text.as_bytes()[start..end];
+        if !label.first().is_some_and(u8::is_ascii_alphabetic)
+            || !label
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(byte))
+        {
+            return None;
+        }
+        stream.advance(end - start + 1);
+        stream.skip_spaces();
+        stream.skip_string(b"?>").ok()?;
+        return Some(Some((Some(label), stream.pos())));
+    }
+    let Token::Declaration { encoding, span, .. } = Tokenizer::from(text).next()?.ok()? else {
         return None;
     };
-    Some(encoding.map(|label| label.as_str().as_bytes()))
+    Some(Some((
+        encoding.map(|label| label.as_str().as_bytes()),
+        span.end(),
+    )))
 }
 
 type ExplicitAttributes<'a> = HashMap<xmloxide::tree::NodeId, Vec<(&'a str, &'a str)>>;

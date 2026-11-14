@@ -487,7 +487,7 @@ pub(super) fn read_local_external_dtd(
     vm: &mut Vm,
     system: &str,
     base: Option<&[u8]>,
-) -> Option<String> {
+) -> Option<Vec<u8>> {
     if vm.ext.libxml.entity_loader_disabled
         || vm.ext.libxml.entity_loader.is_some()
         || system.is_empty()
@@ -513,13 +513,7 @@ pub(super) fn read_local_external_dtd(
     }
     path.extend_from_slice(system.as_bytes());
     let (file, _) = open_bounded_xml_file(vm, &path)?;
-    let text = String::from_utf8(read_bounded_xml(file)?).ok()?;
-    // Text declarations, BOMs and conditional sections require the full
-    // external-subset grammar.
-    if text.trim_start().starts_with("<?xml") || text.starts_with('\u{feff}') {
-        return None;
-    }
-    Some(text)
+    read_bounded_xml(file)
 }
 
 fn open_bounded_xml_file(vm: &mut Vm, input: &[u8]) -> Option<(std::fs::File, std::path::PathBuf)> {
