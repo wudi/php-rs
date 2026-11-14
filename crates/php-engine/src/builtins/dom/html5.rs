@@ -313,17 +313,21 @@ pub(super) fn parse_xml_document(
         parsed.remove_node(node);
     }
     let lines = xml_source_lines(&text, &parsed)?;
-    // libxml reports a diagnostic for relative or malformed default namespace
-    // URIs, even when the XML parser can build a tree.
+    // libxml reports diagnostics for malformed namespace URIs and relative
+    // default namespace URIs, even when a tree can be built.
     if parsed.descendants(parsed.root()).any(|id| {
         let NodeKind::Element { attributes, .. } = &parsed.node(id).kind else {
             return false;
         };
         attributes.iter().any(|attr| {
-            attr.name == "xmlns"
-                && attr.prefix.is_none()
-                && !attr.value.is_empty()
-                && fluent_uri::Uri::parse(attr.value.as_str()).is_err()
+            if attr.prefix.as_deref() == Some("xmlns") {
+                fluent_uri::UriRef::parse(attr.value.as_str()).is_err()
+            } else {
+                attr.name == "xmlns"
+                    && attr.prefix.is_none()
+                    && !attr.value.is_empty()
+                    && fluent_uri::Uri::parse(attr.value.as_str()).is_err()
+            }
         })
     }) {
         return None;
@@ -336,9 +340,10 @@ pub(super) fn parse_xml_document(
     let encoding = encoding
         .or_else(|| parsed.encoding.as_deref().map(str::as_bytes))
         .or_else(|| (!legacy).then_some(b"UTF-8"));
-    // Legacy namespace declarations live in nsDef. Modern multiline
-    // namespace handling still needs parity for XPath and SimpleXML interop.
-    if (legacy || text.contains(['\r', '\n']))
+    // Modern multiline namespace handling still needs parity for XPath
+    // and SimpleXML interop.
+    if !legacy
+        && text.contains(['\r', '\n'])
         && parsed.descendants(parsed.root()).any(|id| {
             parsed.node_namespace(id).is_some()
                 || parsed
@@ -497,6 +502,18 @@ fn materialize(
                 namespace: uri,
                 attributes,
             } => {
+                if legacy_xml {
+                    let node = materialize_legacy_element(
+                        doc,
+                        *parent,
+                        name,
+                        prefix.as_deref(),
+                        uri.as_deref(),
+                        attributes,
+                    )?;
+                    stack.push((node, parsed.children(id)));
+                    continue;
+                }
                 let ns = match html_default_namespace {
                     Some(true) => Some(uri.as_deref().unwrap_or(XHTML)),
                     Some(false) => None,
@@ -593,6 +610,60 @@ fn materialize(
         stack.push((node, parsed.children(id)));
     }
     Some(())
+}
+
+fn materialize_legacy_element(
+    doc: ffi::xmlDocPtr,
+    parent: ffi::xmlNodePtr,
+    name: &str,
+    prefix: Option<&str>,
+    uri: Option<&str>,
+    attributes: &[xmloxide::Attribute],
+) -> Option<ffi::xmlNodePtr> {
+    let node = append(parent, unsafe {
+        ffi::xmlNewDocNode(doc, null_mut(), cstr(name.as_bytes()).as_ptr(), null_mut())
+    })?;
+    for attr in attributes {
+        let declared_prefix = match attr.prefix.as_deref() {
+            Some("xmlns") => Some(cstr(attr.name.as_bytes())),
+            None if attr.name == "xmlns" => None,
+            _ => continue,
+        };
+        let href = cstr(attr.value.as_bytes());
+        let prefix = declared_prefix
+            .as_ref()
+            .map_or(std::ptr::null(), |prefix| prefix.as_ptr());
+        if unsafe { ffi::xmlNewNs(node, href.as_ptr(), prefix) }.is_null() {
+            return None;
+        }
+    }
+    let resolve = |prefix: Option<&str>, uri: Option<&str>| {
+        let Some(uri) = uri.filter(|uri| !uri.is_empty()) else {
+            return Some(null_mut());
+        };
+        let prefix = prefix.map(|prefix| cstr(prefix.as_bytes()));
+        let prefix = prefix
+            .as_ref()
+            .map_or(std::ptr::null(), |prefix| prefix.as_ptr());
+        let ns = unsafe { ffi::xmlSearchNs(doc, node, prefix) };
+        (super::ns_href(ns).as_deref() == Some(uri.as_bytes())).then_some(ns)
+    };
+    let ns = resolve(prefix, uri)?;
+    unsafe { ffi::php_dom_shim_node_set_ns(node, ns) };
+    for attr in attributes {
+        if attr.prefix.as_deref() == Some("xmlns")
+            || (attr.prefix.is_none() && attr.name == "xmlns")
+        {
+            continue;
+        }
+        let ns = resolve(attr.prefix.as_deref(), attr.namespace.as_deref())?;
+        let name = cstr(attr.name.as_bytes());
+        let value = cstr(attr.value.as_bytes());
+        if unsafe { ffi::xmlNewNsProp(node, ns, name.as_ptr(), value.as_ptr()) }.is_null() {
+            return None;
+        }
+    }
+    Some(node)
 }
 
 fn append(parent: ffi::xmlNodePtr, node: ffi::xmlNodePtr) -> Option<ffi::xmlNodePtr> {

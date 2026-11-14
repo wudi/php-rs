@@ -34,3 +34,27 @@ $legacy = new DOMDocument();
 $legacy->loadXML($xml);
 dumpSourceLines($legacy);
 dumpSourceLines(Dom\XMLDocument::createFromString($xml));
+
+$namespaced = <<<'XML'
+<root xmlns="urn:root" xmlns:p="urn:first" xml:lang="en">
+  <p:child p:attr="one"/>
+  <branch xmlns:p="urn:second" xmlns="">
+    <p:child p:attr="two"/>
+    <plain/>
+  </branch>
+</root>
+XML;
+$legacy->loadXML($namespaced);
+var_dump($legacy->saveXML());
+$xpath = new DOMXPath($legacy);
+$xpath->registerNamespace('second', 'urn:second');
+$branch = $legacy->documentElement->lastElementChild;
+$rebound = $xpath->query('second:child', $branch)->item(0);
+var_dump($branch->namespaceURI, $rebound->namespaceURI, $rebound->getLineNo());
+var_dump($rebound->lookupNamespaceURI('p'), $rebound->getAttributeNS('urn:second', 'attr'));
+foreach ([simplexml_load_string($namespaced), new SimpleXMLElement($namespaced)] as $sx) {
+    var_dump($sx->getDocNamespaces(true), $sx->asXML());
+    var_dump((string) $sx->children('p', true)->child->attributes('p', true)->attr);
+    $element = dom_import_simplexml($sx);
+    var_dump($element->getAttributeNS('http://www.w3.org/XML/1998/namespace', 'lang'));
+}
