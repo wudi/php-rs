@@ -11,6 +11,20 @@ use crate::func::{Func, acc};
 use crate::object::{Extra, SLOT_REINIT, SLOT_RO_INIT, SLOT_UNSET, ZObj};
 use crate::zval::{ZRef, ZStr, Zval};
 
+pub(super) fn lowercase_method_name<'a>(
+    name: &[u8],
+    buffer: &'a mut [u8],
+) -> std::borrow::Cow<'a, [u8]> {
+    match buffer.get_mut(..name.len()) {
+        Some(buffer) => {
+            buffer.copy_from_slice(name);
+            buffer.make_ascii_lowercase();
+            std::borrow::Cow::Borrowed(buffer)
+        }
+        None => std::borrow::Cow::Owned(name.to_ascii_lowercase()),
+    }
+}
+
 const GUARD_GET: u8 = 1;
 const GUARD_SET: u8 = 2;
 const GUARD_ISSET: u8 = 4;
@@ -2600,16 +2614,18 @@ impl Vm {
         scope: Option<&Rc<ClassEntry>>,
         late_static: bool,
     ) -> MethodLookup {
-        let mut inline = [0; 64];
-        let long_name;
-        let lc = if let Some(buffer) = inline.get_mut(..name.len()) {
-            buffer.copy_from_slice(name);
-            buffer.make_ascii_lowercase();
-            &*buffer
-        } else {
-            long_name = name.to_ascii_lowercase();
-            long_name.as_slice()
-        };
+        let mut buffer = [0; 64];
+        let lc = lowercase_method_name(name, &mut buffer);
+        self.find_method_lowercase(obj_ce, &lc, scope, late_static)
+    }
+
+    pub(super) fn find_method_lowercase(
+        &mut self,
+        obj_ce: &Rc<ClassEntry>,
+        lc: &[u8],
+        scope: Option<&Rc<ClassEntry>>,
+        late_static: bool,
+    ) -> MethodLookup {
         let Some(f) = obj_ce.methods.get(lc).cloned() else {
             if let Some(c) = obj_ce.magic.call.clone() {
                 return MethodLookup::Magic(c);

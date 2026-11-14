@@ -491,13 +491,14 @@ impl Vm {
     ) -> Option<Call> {
         let scope = self.scope_of(fi);
         let this = obj.or_else(|| self.frames[fi].this.clone());
-        let lc = name.to_ascii_lowercase();
-        let f = ce.methods.get(lc.as_slice()).cloned();
+        let mut buffer = [0; 64];
+        let lc = super::objects::lowercase_method_name(name, &mut buffer);
+        let f = ce.methods.get(lc.as_ref()).cloned();
         let f = match f {
             Some(f) => {
                 // visibility
                 let lookup = if f.flags & (acc::PRIVATE | acc::PROTECTED) != 0 {
-                    self.find_method_ex(ce, name, scope.as_ref(), true)
+                    self.find_method_lowercase(ce, &lc, scope.as_ref(), true)
                 } else if f.is_abstract() {
                     MethodLookup::Abstract(f.clone())
                 } else {
