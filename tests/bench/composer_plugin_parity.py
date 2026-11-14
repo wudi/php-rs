@@ -78,7 +78,10 @@ def main():
                 {"type": "package", "package": [package, dev_tool, *providers]},
             ],
             "config": {"allow-plugins": {"fixture/plugin": True}},
-            "scripts": {"post-install-cmd": "@php record.php"},
+            "scripts": {
+                "post-install-cmd": "@composer run-script record",
+                "record": "@php record.php",
+            },
         }
         project = root / "project"
         project.mkdir()
@@ -89,6 +92,7 @@ def main():
             '<?php require __DIR__ . "/vendor/autoload.php";'
             'if (!class_exists("Composer\\InstalledVersions")) exit(1);'
             'file_put_contents("events.log", "script\\n", FILE_APPEND);'
+            'file_put_contents("entry.log", basename(getenv("COMPOSER_BINARY")));'
         )
         official = [args.php, phar]
         expected = None
@@ -122,12 +126,14 @@ def main():
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             if result.returncode:
                 raise SystemExit(f"{label}: {result.stdout.decode(errors='replace')}")
-            assert (project / "events.log").read_bytes() == b"activate\nscript\n", label
+            assert (project / "events.log").read_bytes() == b"activate\nactivate\nscript\n", label
             assert (project / "composer.lock").read_bytes() == lock, label
             actual = snapshot(project / "vendor")
             if expected is None:
                 expected = actual
             assert actual == expected, label
+            entry = (project / "entry.log").read_text()
+            assert (entry == Path(phar).name if label == "official" else entry.startswith("bridge-")), entry
             print(f"{label}: plugin activation, script order and {len(actual)} vendor entries matched")
             (project / "events.log").unlink()
             shutil.rmtree(project / "vendor")
