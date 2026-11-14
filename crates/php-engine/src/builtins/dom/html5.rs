@@ -509,26 +509,48 @@ fn supported_dtd_declarations(source: &str) -> Option<(usize, Vec<DtdDeclaration
             if !syntax.starts_with(whitespace) {
                 return None;
             }
-            let mut tokens = syntax.split(whitespace).filter(|token| !token.is_empty());
-            let element = tokens.next()?;
+            // The DTD parser accepts missing space between consecutive
+            // attributes and silently discards duplicates. Check the
+            // declaration boundaries before using its typed representation.
+            let token_end = |text: &str| text.find(whitespace).unwrap_or(text.len());
+            let syntax = syntax.trim_start_matches(whitespace);
+            let (element, mut fields) = syntax.split_at(token_end(syntax));
             if !qname(element.as_bytes()) {
                 return None;
             }
             let mut count = 0;
-            while let Some(attribute) = tokens.next() {
+            while !fields.trim_start_matches(whitespace).is_empty() {
+                if !fields.starts_with(whitespace) {
+                    return None;
+                }
+                fields = fields.trim_start_matches(whitespace);
+                let (attribute, after_name) = fields.split_at(token_end(fields));
                 if !qname(attribute.as_bytes())
-                    // libxml reports a warning even without validation.
                     || attribute == "xml:id"
-                    || !matches!(
-                        tokens.next()?,
-                        "CDATA" | "ID" | "IDREF" | "IDREFS" | "ENTITY" | "ENTITIES" | "NMTOKEN" | "NMTOKENS"
-                    )
-                    || !matches!(tokens.next()?, "#IMPLIED" | "#REQUIRED")
                     || !attributes.insert((element, attribute))
                 {
                     return None;
                 }
+                let mut kind = after_name.trim_start_matches(whitespace);
+                if let Some(notation) = kind.strip_prefix("NOTATION") {
+                    kind = notation.trim_start_matches(whitespace);
+                }
+                let end = if kind.starts_with('(') {
+                    kind.find(')')? + 1
+                } else {
+                    token_end(kind)
+                };
+                let default = &kind[end..];
+                if !default.starts_with(whitespace) {
+                    return None;
+                }
+                let default = default.trim_start_matches(whitespace);
+                let (default, tail) = default.split_at(token_end(default));
+                if !matches!(default, "#IMPLIED" | "#REQUIRED") {
+                    return None;
+                }
                 count += 1;
+                fields = tail;
             }
             let dtd = xmloxide::validation::dtd::parse_dtd(declaration).ok()?;
             if dtd.declarations.len() != count {
@@ -554,6 +576,21 @@ fn supported_dtd_declarations(source: &str) -> Option<(usize, Vec<DtdDeclaration
                     && !id_elements.insert(element)
                 {
                     return None;
+                }
+                if let AttributeType::Enumeration(values) | AttributeType::Notation(values) =
+                    &attribute.attribute_type
+                {
+                    // libxml's enumeration free and dump recurse through this list.
+                    let mut unique = std::collections::HashSet::new();
+                    if values.len() > 128
+                        || values.iter().any(|value| {
+                            !unique.insert(value)
+                                || matches!(attribute.attribute_type, AttributeType::Notation(_))
+                                    && !crate::builtins::xml_names::name(value.as_bytes())
+                        })
+                    {
+                        return None;
+                    }
                 }
                 declarations.push(DtdDeclaration::Attribute(attribute));
             }
@@ -818,7 +855,7 @@ fn materialize_dtd_declarations(
             DtdDeclaration::Attribute(attribute) => {
                 use xmloxide::validation::dtd::{AttributeDefault, AttributeType};
 
-                let kind = match attribute.attribute_type {
+                let kind = match &attribute.attribute_type {
                     AttributeType::CData => ffi::XML_ATTRIBUTE_CDATA,
                     AttributeType::Id => ffi::XML_ATTRIBUTE_ID,
                     AttributeType::IdRef => ffi::XML_ATTRIBUTE_IDREF,
@@ -827,8 +864,17 @@ fn materialize_dtd_declarations(
                     AttributeType::Entities => ffi::XML_ATTRIBUTE_ENTITIES,
                     AttributeType::NmToken => ffi::XML_ATTRIBUTE_NMTOKEN,
                     AttributeType::NmTokens => ffi::XML_ATTRIBUTE_NMTOKENS,
-                    AttributeType::Notation(_) | AttributeType::Enumeration(_) => return None,
+                    AttributeType::Notation(_) => ffi::XML_ATTRIBUTE_NOTATION,
+                    AttributeType::Enumeration(_) => ffi::XML_ATTRIBUTE_ENUMERATION,
                 };
+                let values = match &attribute.attribute_type {
+                    AttributeType::Notation(values) | AttributeType::Enumeration(values) => values
+                        .iter()
+                        .map(|value| cstr(value.as_bytes()))
+                        .collect::<Vec<_>>(),
+                    _ => Vec::new(),
+                };
+                let values: Vec<_> = values.iter().map(|value| value.as_ptr()).collect();
                 let element = cstr(attribute.element_name.as_bytes());
                 let (prefix, name) = attribute.attribute_name.split_once(':').map_or(
                     (None, attribute.attribute_name.as_str()),
@@ -845,6 +891,8 @@ fn materialize_dtd_declarations(
                             .map_or(std::ptr::null(), |prefix| prefix.as_ptr()),
                         kind,
                         i32::from(matches!(attribute.default, AttributeDefault::Required)),
+                        values.as_ptr(),
+                        values.len(),
                     )
                 } == 0
                 {

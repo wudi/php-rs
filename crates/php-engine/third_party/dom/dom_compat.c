@@ -1464,10 +1464,34 @@ const xmlChar *php_dom_shim_dtd_element_prefix(const xmlElement *element)
 }
 
 int php_dom_shim_dtd_add_attribute(xmlDtdPtr dtd, const xmlChar *element,
-		const xmlChar *name, const xmlChar *prefix, int kind, int required)
+		const xmlChar *name, const xmlChar *prefix, int kind, int required,
+		const xmlChar *const *values, size_t value_count)
 {
+	xmlEnumerationPtr tree = NULL;
+	for (size_t i = value_count; i > 0; i--) {
+		xmlEnumerationPtr entry = xmlCreateEnumeration(values[i - 1]);
+		if (entry == NULL || entry->name == NULL) {
+			xmlFreeEnumeration(entry);
+			xmlFreeEnumeration(tree);
+			return 0;
+		}
+		entry->next = tree;
+		tree = entry;
+	}
 	return xmlAddAttributeDecl(NULL, dtd, element, name, prefix, kind,
-		required ? XML_ATTRIBUTE_REQUIRED : XML_ATTRIBUTE_IMPLIED, NULL, NULL) != NULL;
+		required ? XML_ATTRIBUTE_REQUIRED : XML_ATTRIBUTE_IMPLIED, NULL, tree) != NULL;
+}
+
+const xmlEnumeration *php_dom_shim_dtd_attribute_values(const xmlAttribute *attribute)
+{
+	return attribute->tree;
+}
+
+const xmlEnumeration *php_dom_shim_dtd_enumeration_next(const xmlEnumeration *entry,
+		const xmlChar **name)
+{
+	*name = entry->name;
+	return entry->next;
 }
 
 int php_dom_shim_dtd_attribute(const xmlAttribute *attribute,

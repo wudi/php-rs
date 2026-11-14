@@ -35,6 +35,11 @@ pub struct xmlNs {
 pub type xmlNsPtr = *mut xmlNs;
 
 #[repr(C)]
+pub struct xmlEnumeration {
+    _p: [u8; 0],
+}
+
+#[repr(C)]
 pub struct xmlElementContent {
     pub kind: c_int,
     pub occurrence: c_int,
@@ -206,8 +211,7 @@ pub const XML_WITH_XPATH: c_int = 16;
 pub const XML_WITH_XPTR: c_int = 17;
 pub const XML_WITH_SCHEMAS: c_int = 25;
 
-/// `xmlEntityType`
-// xmlAttributeType
+/// `xmlAttributeType`
 pub const XML_ATTRIBUTE_CDATA: c_int = 1;
 pub const XML_ATTRIBUTE_ID: c_int = 2;
 pub const XML_ATTRIBUTE_IDREF: c_int = 3;
@@ -216,7 +220,10 @@ pub const XML_ATTRIBUTE_ENTITY: c_int = 5;
 pub const XML_ATTRIBUTE_ENTITIES: c_int = 6;
 pub const XML_ATTRIBUTE_NMTOKEN: c_int = 7;
 pub const XML_ATTRIBUTE_NMTOKENS: c_int = 8;
+pub const XML_ATTRIBUTE_ENUMERATION: c_int = 9;
+pub const XML_ATTRIBUTE_NOTATION: c_int = 10;
 
+/// `xmlEntityType`
 pub const XML_INTERNAL_GENERAL_ENTITY: c_int = 1;
 pub const XML_EXTERNAL_GENERAL_PARSED_ENTITY: c_int = 2;
 pub const XML_EXTERNAL_GENERAL_UNPARSED_ENTITY: c_int = 3;
@@ -759,7 +766,14 @@ unsafe extern "C" {
         prefix: *const xmlChar,
         kind: c_int,
         required: c_int,
+        values: *const *const xmlChar,
+        value_count: usize,
     ) -> c_int;
+    pub fn php_dom_shim_dtd_attribute_values(node: *const xmlNode) -> *const xmlEnumeration;
+    pub fn php_dom_shim_dtd_enumeration_next(
+        entry: *const xmlEnumeration,
+        name: *mut *const xmlChar,
+    ) -> *const xmlEnumeration;
     pub fn php_dom_shim_dtd_attribute(
         node: *const xmlNode,
         element: *mut *const xmlChar,

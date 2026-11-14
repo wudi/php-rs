@@ -820,7 +820,7 @@ fn serialize(
                                         &mut required,
                                     )
                                 };
-                                let kind: &[u8] = match kind {
+                                let keyword: &[u8] = match kind {
                                     ffi::XML_ATTRIBUTE_CDATA => b" CDATA",
                                     ffi::XML_ATTRIBUTE_ID => b" ID",
                                     ffi::XML_ATTRIBUTE_IDREF => b" IDREF",
@@ -829,6 +829,8 @@ fn serialize(
                                     ffi::XML_ATTRIBUTE_ENTITIES => b" ENTITIES",
                                     ffi::XML_ATTRIBUTE_NMTOKEN => b" NMTOKEN",
                                     ffi::XML_ATTRIBUTE_NMTOKENS => b" NMTOKENS",
+                                    ffi::XML_ATTRIBUTE_ENUMERATION => b" (",
+                                    ffi::XML_ATTRIBUTE_NOTATION => b" NOTATION (",
                                     _ => return None,
                                 };
                                 out.extend_from_slice(b"<!ATTLIST ");
@@ -839,7 +841,30 @@ fn serialize(
                                     out.push(b':');
                                 }
                                 out.extend_from_slice(&node_name_bytes(declaration));
-                                out.extend_from_slice(kind);
+                                out.extend_from_slice(keyword);
+                                if matches!(
+                                    kind,
+                                    ffi::XML_ATTRIBUTE_ENUMERATION | ffi::XML_ATTRIBUTE_NOTATION
+                                ) {
+                                    let mut entry = unsafe {
+                                        ffi::php_dom_shim_dtd_attribute_values(declaration)
+                                    };
+                                    if entry.is_null() {
+                                        return None;
+                                    }
+                                    loop {
+                                        let mut name = std::ptr::null();
+                                        entry = unsafe {
+                                            ffi::php_dom_shim_dtd_enumeration_next(entry, &mut name)
+                                        };
+                                        out.extend_from_slice(&xmlbytes(name)?);
+                                        if entry.is_null() {
+                                            break;
+                                        }
+                                        out.extend_from_slice(b" | ");
+                                    }
+                                    out.push(b')');
+                                }
                                 out.extend_from_slice(if required != 0 {
                                     b" #REQUIRED>\n"
                                 } else {
