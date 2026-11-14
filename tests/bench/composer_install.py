@@ -36,6 +36,8 @@ def main():
     parser.add_argument("--php-rs", type=Path, default=Path("target/release/php-rs"))
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--no-dev", action="store_true")
+    parser.add_argument("--seed-cache", type=Path,
+                        help="start from a Composer dist cache and measure archive-cache installs offline")
     parser.add_argument("--include-vm", action="store_true",
                         help="also run the php-rs Composer bridge on the php-rs VM")
     args = parser.parse_args()
@@ -58,7 +60,8 @@ def main():
            if not key.startswith(("COMPOSER", "PHP_RS_COMPOSER"))}
     env.update(COMPOSER_ROOT_VERSION="1.0.0", PHP_RS_COMPOSER_PHAR=str(phar),
                PHP_RS_COMPOSER_PHP=args.php)
-    modes = ("cold", "warm", "unchanged")
+    first_mode = "cold" if args.seed_cache is None else "archive-cache"
+    modes = (first_mode, "warm", "unchanged")
     results = {label: {mode: [] for mode in modes} for label in commands}
     with tempfile.TemporaryDirectory(prefix="php-rs-composer-bench-") as tmp:
         root = Path(tmp)
@@ -75,7 +78,11 @@ def main():
                 project.mkdir()
                 for name, contents in inputs.items():
                     (project / name).write_bytes(contents)
-                env["COMPOSER_CACHE_DIR"] = str(project / "cache")
+                cache = project / "cache"
+                if args.seed_cache is not None:
+                    shutil.copytree(args.seed_cache, cache,
+                                    ignore=shutil.ignore_patterns(".php-rs-extracted-v1"))
+                env["COMPOSER_CACHE_DIR"] = str(cache)
                 for mode in modes:
                     env["COMPOSER_DISABLE_NETWORK"] = "0" if mode == "cold" else "1"
                     start = time.perf_counter()
@@ -84,7 +91,7 @@ def main():
                     elapsed = time.perf_counter() - start
                     if proc.returncode:
                         raise SystemExit(proc.stdout.decode(errors="replace"))
-                    if label != "official" and mode == "cold" and sys.platform == "darwin":
+                    if label != "official" and mode == first_mode and sys.platform == "darwin":
                         extracted = project / "cache/files/.php-rs-extracted-v1"
                         if not extracted.is_dir() or not any(extracted.iterdir()):
                             raise SystemExit("The fixture did not populate the extracted ZIP cache")
@@ -97,10 +104,10 @@ def main():
                                     'if (!class_exists("Composer\\InstalledVersions")) exit(1);'],
                                    cwd=project, check=True)
                     snapshots[label, mode] = snapshot(project / "vendor")
-                    if mode == "cold":
+                    if mode == first_mode:
                         shutil.rmtree(project / "vendor")
                 shutil.rmtree(project)
-            expected = snapshots["official", "cold"]
+            expected = snapshots["official", first_mode]
             for case, actual in snapshots.items():
                 if actual != expected:
                     diff = sorted(key for key in expected.keys() | actual.keys()

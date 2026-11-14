@@ -48,3 +48,9 @@ warm run removes vendor and reinstalls in offline mode from the preceding
 cold run's cache. The unchanged run repeats that offline install with vendor
 left in place. Runtime setup, vendor comparisons and autoload probes
 are outside the timed interval.
+
+
+Pass `--seed-cache /path/to/composer-cache` to benchmark offline using a
+copy of a cache that already contains the locked archives. The first run
+starts with those archives and an empty extracted-tree cache. This isolates
+download variability from archive extraction and vendor generation.
