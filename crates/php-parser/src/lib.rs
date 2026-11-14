@@ -668,7 +668,9 @@ fn build_ast(
     tokens: &[php_lexer::Token],
 ) -> Result<php_ast::Program, ParseError> {
     let ctx = tree::Ctx::new(src, tokens);
-    if let Some((line, offset)) = tree::invalid_open_echo_identifier(&ctx, tree) {
+    if tokens.iter().any(|token| token.kind == K::OpenTagWithEcho)
+        && let Some((line, offset)) = tree::invalid_open_echo_identifier(&ctx, tree)
+    {
         return Err(ParseError {
             line,
             message: r#"Cannot use "<?=" as an identifier"#.to_string(),
