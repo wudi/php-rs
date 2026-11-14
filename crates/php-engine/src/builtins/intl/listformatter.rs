@@ -1,10 +1,6 @@
-//! PHP IntlListFormatter backed by ICU4X.
-
-use icu_list::{
-    ListFormatter,
-    options::{ListFormatterOptions, ListLength},
-};
-use icu_locale_core::Locale;
+//! ext/intl/listformatter: the final `IntlListFormatter` class
+//! (listformatter_class.c). `ulistfmt_*` does the formatting; this is the
+//! constructor's validation and the UTF-8 result conversion.
 
 use super::icu::{self, U_ZERO_ERROR};
 use super::{error_reset, set_custom_msg, set_error_code};
@@ -24,83 +20,29 @@ const WIDTH_WIDE: i64 = 0;
 const WIDTH_SHORT: i64 = 1;
 const WIDTH_NARROW: i64 = 2;
 
-enum ListBackend {
-    Icu4x {
-        formatter: ListFormatter,
-        hebrew_and: bool,
-    },
-    Separators {
-        pair: &'static str,
-        middle: &'static str,
-        end: &'static str,
-    },
+pub struct ListFmtData {
+    pub lf: *mut icu::UListFormatter,
+    pub error: super::IntlError,
 }
 
-impl ListBackend {
-    fn format(&self, items: &[String]) -> String {
-        match self {
-            Self::Icu4x {
-                formatter,
-                hebrew_and,
-            } => {
-                let mut result = formatter.format_to_string(items.iter().map(String::as_str));
-                if *hebrew_and && items.len() > 1 {
-                    // ICU 79 uses ASCII hyphen in the Hebrew list literal.
-                    // Locate the literal before the final item to preserve its bytes.
-                    let end = result.len() - items.last().map_or(0, String::len);
-                    if result[..end].ends_with(" ו‑") {
-                        result.replace_range(end - '‑'.len_utf8()..end, "-");
-                    }
-                }
-                result
-            }
-            Self::Separators { pair, middle, end } => match items {
-                [] => String::new(),
-                [item] => item.clone(),
-                [first, second] => format!("{first}{pair}{second}"),
-                [rest @ .., last] => {
-                    let mut result = rest.join(middle);
-                    result.push_str(end);
-                    result.push_str(last);
-                    result
-                }
-            },
+impl Drop for ListFmtData {
+    fn drop(&mut self) {
+        if !self.lf.is_null() {
+            unsafe { icu::ulistfmt_close(self.lf) };
+            self.lf = std::ptr::null_mut();
         }
     }
 }
 
-fn reference_separators(language: &str, kind: i64, width: i64) -> Option<ListBackend> {
-    // These locale patterns are absent from the ICU4X 2.4 compiled list data.
-    let (pair, middle, end) = match (language, kind, width) {
-        ("ccp", TYPE_AND, _) => (" 𑄃𑄳𑄃 ", ", ", " 𑄃𑄳𑄃 "),
-        ("dz", TYPE_AND | TYPE_UNITS, _) => (" དང་ ", " དང་ ", " དང་ "),
-        ("fur", TYPE_AND | TYPE_UNITS, _) => (" e ", ", ", " e "),
-        ("gsw" | "wae", TYPE_AND | TYPE_UNITS, _) => (" und ", ", ", " und "),
-        ("jgo", TYPE_AND | TYPE_UNITS, _) => (" pɔp ", ", ŋ́gɛ ", ", ḿbɛn ŋ́gɛ "),
-        ("os", TYPE_AND | TYPE_UNITS, _) => (" ӕмӕ ", ", ", " ӕмӕ "),
-        ("se", TYPE_AND, _) => (" ja ", ", ", " ja "),
-        ("se", TYPE_UNITS, WIDTH_NARROW) => (" ", " ", " "),
-        ("yi", TYPE_AND | TYPE_UNITS, _) => (" און ", ", ", " און "),
-        _ => return None,
-    };
-    Some(ListBackend::Separators { pair, middle, end })
-}
-
-pub struct ListFmtData {
-    formatter: Option<ListBackend>,
-    error: super::IntlError,
-}
-
 fn create(_vm: &mut Vm, _ce: &std::rc::Rc<crate::class::ClassEntry>) -> Extra {
     Extra::Native(Box::new(ListFmtData {
-        formatter: None,
+        lf: std::ptr::null_mut(),
         error: Default::default(),
     }))
 }
 
-fn is_constructed(o: &ZObj) -> bool {
-    o.native(|data: &mut ListFmtData| data.formatter.is_some())
-        .unwrap_or(false)
+fn lf_of(o: &ZObj) -> Option<*mut icu::UListFormatter> {
+    o.native(|d: &mut ListFmtData| d.lf)
 }
 
 fn obj_code(o: &ZObj) -> i32 {
@@ -118,23 +60,121 @@ fn fetch(vm: &mut Vm, a: &[Zval]) -> Option<ZObj> {
     error_reset(vm);
     let o = super::common_obj(vm, a)?;
     set_obj(&o, U_ZERO_ERROR, None);
-    if !is_constructed(&o) {
+    let p = lf_of(&o)?;
+    if p.is_null() {
         vm.throw_error("Error", "Found unconstructed IntlListFormatter");
         return None;
     }
     Some(o)
 }
 
-fn list_data_locale(id: &[u8]) -> Locale {
-    // ICU selects list patterns from the resource bundle's base locale.
-    // Keywords can affect locale parsing, but do not select list patterns.
-    let Some(normalized) = super::locale::normalize_locale_id(id, true) else {
-        return Locale::UNKNOWN;
-    };
-    let base = icu::cstr_bytes(&normalized);
-    let base = base.split(|&byte| byte == b'@').next().unwrap_or_default();
-    let base = icu::cstring(base);
-    super::locale::locale_from_icu_id(base.as_c_str(), false).unwrap_or(Locale::UNKNOWN)
+fn check(vm: &mut Vm, o: &ZObj, msg: &str) -> bool {
+    let code = obj_code(o);
+    set_error_code(vm, code);
+    if icu::u_failure(code) {
+        let full = format!("{}(): {msg}", vm.current_function_name());
+        set_obj(o, code, Some(full));
+        set_custom_msg(vm, msg);
+        return false;
+    }
+    true
+}
+
+fn utf16_of(b: &[u8]) -> Option<Vec<u16>> {
+    let mut status: i32 = U_ZERO_ERROR;
+    let mut len = 0i32;
+    unsafe {
+        icu::u_strFromUTF8(
+            std::ptr::null_mut(),
+            0,
+            &mut len,
+            b.as_ptr() as *const _,
+            b.len() as i32,
+            &mut status,
+        );
+    }
+    if status != super::U_BUFFER_OVERFLOW_ERROR && status != super::U_STRING_NOT_TERMINATED_WARNING
+    {
+        if !icu::u_failure(status) && len == 0 {
+            return Some(Vec::new());
+        }
+        return None;
+    }
+    let mut out = vec![0u16; len as usize + 1];
+    status = U_ZERO_ERROR;
+    let mut got = 0i32;
+    unsafe {
+        icu::u_strFromUTF8(
+            out.as_mut_ptr(),
+            out.len() as i32,
+            &mut got,
+            b.as_ptr() as *const _,
+            b.len() as i32,
+            &mut status,
+        );
+    }
+    if icu::u_failure(status) {
+        return None;
+    }
+    out.truncate(got.max(0) as usize);
+    Some(out)
+}
+
+/// The `UErrorCode` a failed UTF-8 -> UTF-16 conversion leaves behind.
+fn utf16_err_code(b: &[u8]) -> i32 {
+    let mut status: i32 = U_ZERO_ERROR;
+    let mut len = 0i32;
+    unsafe {
+        icu::u_strFromUTF8(
+            std::ptr::null_mut(),
+            0,
+            &mut len,
+            b.as_ptr() as *const _,
+            b.len() as i32,
+            &mut status,
+        );
+    }
+    status
+}
+
+fn utf8_of(s: &[u16]) -> Option<Vec<u8>> {
+    let mut status: i32 = U_ZERO_ERROR;
+    let mut len = 0i32;
+    unsafe {
+        icu::u_strToUTF8(
+            std::ptr::null_mut(),
+            0,
+            &mut len,
+            s.as_ptr(),
+            s.len() as i32,
+            &mut status,
+        );
+    }
+    if status != super::U_BUFFER_OVERFLOW_ERROR && status != super::U_STRING_NOT_TERMINATED_WARNING
+    {
+        if !icu::u_failure(status) && len == 0 {
+            return Some(Vec::new());
+        }
+        return None;
+    }
+    let mut out = vec![0u8; len as usize + 1];
+    status = U_ZERO_ERROR;
+    let mut got = 0i32;
+    unsafe {
+        icu::u_strToUTF8(
+            out.as_mut_ptr() as *mut _,
+            len + 1,
+            &mut got,
+            s.as_ptr(),
+            s.len() as i32,
+            &mut status,
+        );
+    }
+    if icu::u_failure(status) {
+        return None;
+    }
+    out.truncate(got.max(0) as usize);
+    Some(out)
 }
 
 fn construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -154,7 +194,7 @@ fn construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     };
     error_reset(vm);
     set_obj(&o, U_ZERO_ERROR, None);
-    if is_constructed(&o) {
+    if !lf_of(&o).map(|p| p.is_null()).unwrap_or(false) {
         vm.throw_error("Error", "IntlListFormatter object is already constructed");
         return Zval::Null;
     }
@@ -171,13 +211,16 @@ fn construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         );
         return Zval::Null;
     }
-    if !super::locale::has_iso3_language(&locale) {
+    let c = icu::cstring(&locale);
+    let iso3 = unsafe { icu::uloc_getISO3Language(c.as_ptr()) };
+    let iso3_empty = iso3.is_null()
+        || unsafe { std::ffi::CStr::from_ptr(iso3) }
+            .to_bytes()
+            .is_empty();
+    if iso3_empty {
         vm.arg_value_error(
             1,
-            &format!(
-                "\"{}\" is invalid",
-                String::from_utf8_lossy(icu::cstr_bytes(&locale))
-            ),
+            &format!("\"{}\" is invalid", String::from_utf8_lossy(&locale)),
         );
         return Zval::Null;
     }
@@ -195,50 +238,16 @@ fn construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         );
         return Zval::Null;
     }
-    let language = locale
-        .split(|&byte| matches!(byte, b'_' | b'-' | b'@' | b'.' | 0))
-        .next()
-        .unwrap_or_default();
-    // ICU's resource bundles retain the legacy Hebrew and Indonesian
-    // aliases. Yiddish's legacy spelling instead uses the process locale.
-    let mut locale = if language.eq_ignore_ascii_case(b"ji") {
-        list_data_locale(super::process_default_locale().as_bytes())
-    } else {
-        list_data_locale(&locale)
-    };
-    match locale.id.language.as_str() {
-        "la" | "tlh" => locale = list_data_locale(super::process_default_locale().as_bytes()),
-        "tl" => locale = icu_locale_core::locale!("fil"),
-        _ => {}
-    }
-    let language = locale.id.language.as_str();
-    let hebrew_and = language == "he" && type_ == TYPE_AND;
-    if let Some(formatter) = reference_separators(language, type_, width) {
-        o.native(|d: &mut ListFmtData| d.formatter = Some(formatter));
-        return Zval::Null;
-    }
-    let options = ListFormatterOptions::default().with_length(match width {
-        WIDTH_WIDE => ListLength::Wide,
-        WIDTH_SHORT => ListLength::Short,
-        _ => ListLength::Narrow,
-    });
-    let formatter = match type_ {
-        TYPE_AND => ListFormatter::try_new_and(locale.into(), options),
-        TYPE_OR => ListFormatter::try_new_or(locale.into(), options),
-        _ => ListFormatter::try_new_unit(locale.into(), options),
-    };
-    let Ok(formatter) = formatter else {
-        set_error_code(vm, 2); // U_MISSING_RESOURCE_ERROR
+    let mut status: i32 = U_ZERO_ERROR;
+    let lf =
+        unsafe { icu::ulistfmt_openForType(c.as_ptr(), type_ as i32, width as i32, &mut status) };
+    if icu::u_failure(status) {
+        set_error_code(vm, status);
         set_custom_msg(vm, "Constructor failed");
         vm.throw_error("IntlException", "Constructor failed");
         return Zval::Null;
-    };
-    o.native(|d: &mut ListFmtData| {
-        d.formatter = Some(ListBackend::Icu4x {
-            formatter,
-            hebrew_and,
-        });
-    });
+    }
+    o.native(|d: &mut ListFmtData| d.lf = lf);
     Zval::Null
 }
 
@@ -254,31 +263,72 @@ fn format(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if arr.is_empty() {
         return Zval::Str(ZStr::empty());
     }
-    let mut items = Vec::with_capacity(arr.len());
-    for (_, value) in arr.iter() {
-        let item = vm.to_zstr(&value.deref()).unwrap_or_default();
-        let Ok(item) = String::from_utf8(item.as_bytes().to_vec()) else {
-            let code = icu::U_INVALID_CHAR_FOUND;
-            set_obj(
-                &o,
-                code,
-                Some(format!(
-                    "{}(): Failed to convert string to UTF-16",
-                    vm.current_function_name()
-                )),
-            );
-            set_error_code(vm, code);
-            set_custom_msg(vm, "Failed to convert string to UTF-16");
-            return Zval::Bool(false);
-        };
-        items.push(item);
+    let mut items: Vec<Vec<u16>> = Vec::with_capacity(arr.len());
+    for (_, v) in arr.iter() {
+        let s = vm.to_zstr(&v.deref()).unwrap_or_default();
+        match utf16_of(s.as_bytes()) {
+            Some(u) => items.push(u),
+            None => {
+                // the failed conversion's code, not U_ILLEGAL_ARGUMENT_ERROR
+                let code = utf16_err_code(s.as_bytes());
+                set_obj(
+                    &o,
+                    code,
+                    Some(format!(
+                        "{}(): Failed to convert string to UTF-16",
+                        vm.current_function_name()
+                    )),
+                );
+                set_error_code(vm, code);
+                set_custom_msg(vm, "Failed to convert string to UTF-16");
+                return Zval::Bool(false);
+            }
+        }
     }
-    let result = o.native(|data: &mut ListFmtData| {
-        data.formatter
-            .as_ref()
-            .map(|formatter| formatter.format(&items))
-    });
-    result.flatten().map_or(Zval::Bool(false), Zval::from)
+    let ptrs: Vec<*const u16> = items.iter().map(|u| u.as_ptr()).collect();
+    let lens: Vec<i32> = items.iter().map(|u| u.len() as i32).collect();
+    let p = lf_of(&o).unwrap_or(std::ptr::null_mut());
+    let mut status: i32 = U_ZERO_ERROR;
+    let need = unsafe {
+        icu::ulistfmt_format(
+            p,
+            ptrs.as_ptr(),
+            lens.as_ptr(),
+            items.len() as i32,
+            std::ptr::null_mut(),
+            0,
+            &mut status,
+        )
+    };
+    if icu::u_failure(status) && status != super::U_BUFFER_OVERFLOW_ERROR {
+        set_obj(&o, status, Some("Failed to format list".to_string()));
+        if !check(vm, &o, "Failed to format list") {
+            return Zval::Bool(false);
+        }
+    }
+    status = U_ZERO_ERROR;
+    let mut buf = vec![0u16; need.max(0) as usize + 1];
+    let n = unsafe {
+        icu::ulistfmt_format(
+            p,
+            ptrs.as_ptr(),
+            lens.as_ptr(),
+            items.len() as i32,
+            buf.as_mut_ptr(),
+            need,
+            &mut status,
+        )
+    };
+    if icu::u_failure(status) {
+        set_obj(&o, status, Some("Failed to format list".to_string()));
+        if !check(vm, &o, "Failed to format list") {
+            return Zval::Bool(false);
+        }
+    }
+    match utf8_of(&buf[..n.max(0) as usize]) {
+        Some(v) => Zval::Str(ZStr::new(v)),
+        None => Zval::Bool(false),
+    }
 }
 
 fn get_error_code(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -321,11 +371,5 @@ pub static LIST_FORMATTER: BuiltinClass = BuiltinClass {
     ctor_error: None,
 };
 
-// Owns Rust data only; no collectable PHP references.
-crate::native_leaf!(
-    ListFmtData,
-    ListFmtData {
-        formatter: _,
-        error: _
-    }
-);
+// Owns native handles/scalars only; no collectable PHP references.
+crate::native_leaf!(ListFmtData, ListFmtData { lf: _, error: _ });

@@ -1,10 +1,12 @@
 //! ext/zlib: one-shot codecs, `InflateContext`/`DeflateContext`, the gz*
 //! handle functions, `ob_gzhandler` and the `compress.zlib://` stream wrapper.
 //!
-//! Inflation uses zlib-rs. Compression uses the reference build's system
-//! zlib to preserve its exact compressed bytes. Gzip file readers use
-//! zlib-rs on a duplicate descriptor, as in `php_stream_gzopen`.
+//! The z_stream code comes from `libz-sys` (the same system libz the reference
+//! build links) so compressed bytes match ext/zlib byte for byte. A gz* handle
+//! is a real `gzFile` from `gzdopen()` on a dup of the inner stream's
+//! descriptor, mirroring `php_stream_gzopen` (zlib_fopen_wrapper.c).
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::{BuiltinClass, arg, has_arg};
@@ -15,7 +17,6 @@ use crate::resource::{ResourceKind, make_resource};
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
-use libz_rs_sys as inflate;
 use libz_sys as z;
 
 // PHP_ZLIB_ENCODING_* / the windowBits values zlib takes
@@ -70,15 +71,23 @@ pub fn buffer_size_guess(in_len: usize) -> usize {
 
 // ---------------------------------------------------------------- z_stream
 
-/// Compression stream with the same lifetime as its PHP context.
+/// One `z_stream` plus its preset dictionary. `deflateEnd`/`inflateEnd` run
+/// on drop, like the context destructors.
 pub struct ZStream {
     pub z: z::z_stream,
+    inflate: bool,
 }
 
 impl Drop for ZStream {
     fn drop(&mut self) {
         if !self.z.state.is_null() {
-            unsafe { z::deflateEnd(&mut self.z) };
+            unsafe {
+                if self.inflate {
+                    z::inflateEnd(&mut self.z);
+                } else {
+                    z::deflateEnd(&mut self.z);
+                }
+            }
             self.z.state = std::ptr::null_mut();
         }
     }
@@ -115,8 +124,22 @@ fn empty_stream() -> z::z_stream {
 }
 
 impl ZStream {
-    pub fn new() -> ZStream {
-        ZStream { z: empty_stream() }
+    pub fn new(inflate: bool) -> ZStream {
+        ZStream {
+            z: empty_stream(),
+            inflate,
+        }
+    }
+
+    pub(crate) fn init_inflate(&mut self, bits: i32) -> i32 {
+        unsafe {
+            z::inflateInit2_(
+                &mut self.z,
+                bits,
+                z::zlibVersion(),
+                std::mem::size_of::<z::z_stream>() as i32,
+            )
+        }
     }
 
     /// `deflateEnd` before a re-init, leaving the struct reusable
@@ -143,64 +166,10 @@ impl ZStream {
     }
 }
 
-/// A native Rust inflater shared by the PHP decoder and stream filter.
-pub(super) struct InflateStream(inflate::z_stream);
-
-impl InflateStream {
-    pub(super) fn new() -> Self {
-        Self(inflate::z_stream::default())
-    }
-
-    pub(super) fn init(&mut self, bits: i32) -> i32 {
-        unsafe {
-            inflate::inflateInit2_(
-                &mut self.0,
-                bits,
-                inflate::zlibVersion(),
-                std::mem::size_of::<inflate::z_stream>() as i32,
-            )
-        }
-    }
-
-    /// Advance the input slice and return the number of bytes written.
-    pub(super) fn run(&mut self, input: &mut &[u8], output: &mut [u8], flush: i32) -> (i32, usize) {
-        let in_len = input.len().min(u32::MAX as usize);
-        let out_len = output.len().min(u32::MAX as usize);
-        self.0.next_in = input.as_ptr();
-        self.0.avail_in = in_len as u32;
-        self.0.next_out = output.as_mut_ptr();
-        self.0.avail_out = out_len as u32;
-        let status = unsafe { inflate::inflate(&mut self.0, flush) };
-        *input = &input[in_len - self.0.avail_in as usize..];
-        let written = out_len - self.0.avail_out as usize;
-        self.0.next_in = std::ptr::null();
-        self.0.avail_in = 0;
-        self.0.next_out = std::ptr::null_mut();
-        self.0.avail_out = 0;
-        (status, written)
-    }
-
-    fn reset(&mut self) {
-        unsafe { inflate::inflateReset(&mut self.0) };
-    }
-
-    fn set_dictionary(&mut self, dict: &[u8]) -> i32 {
-        unsafe { inflate::inflateSetDictionary(&mut self.0, dict.as_ptr(), dict.len() as u32) }
-    }
-}
-
-impl Drop for InflateStream {
-    fn drop(&mut self) {
-        if !self.0.state.is_null() {
-            unsafe { inflate::inflateEnd(&mut self.0) };
-        }
-    }
-}
-
 /// `php_zlib_encode` (zlib.c:384): deflateInit2 with MAX_MEM_LEVEL, one
 /// Z_FINISH round into a guessed buffer.
 fn zlib_encode(input: &[u8], encoding: i64, level: i64) -> Result<Vec<u8>, &'static str> {
-    let mut st = ZStream::new();
+    let mut st = ZStream::new(false);
     let status = st.init_deflate(
         level as i32,
         encoding as i32,
@@ -238,13 +207,14 @@ fn zlib_decode(input: &[u8], encoding: i64, max_len: usize) -> Result<Vec<u8>, &
     let mut inbuf = input.to_vec();
     inbuf.push(0);
     loop {
-        let mut st = InflateStream::new();
-        let status = st.init(encoding as i32);
+        let mut st = ZStream::new(true);
+        let status = st.init_inflate(encoding as i32);
         if status != z::Z_OK {
             return Err(z_error(status));
         }
         // zlib.c:461: the input must be zero terminated and counts one extra byte
-        let mut remaining = inbuf.as_slice();
+        st.z.next_in = inbuf.as_ptr() as *mut u8;
+        st.z.avail_in = inbuf.len() as u32;
         let mut size = if max_len != 0 && max_len < input.len() {
             max_len
         } else {
@@ -259,13 +229,14 @@ fn zlib_decode(input: &[u8], encoding: i64, max_len: usize) -> Result<Vec<u8>, &
                 status = z::Z_MEM_ERROR;
             } else {
                 data.resize(size, 0);
-                let (result, written) = st.run(&mut remaining, &mut data[used..], z::Z_NO_FLUSH);
-                status = result;
-                used += written;
+                st.z.avail_out = (size - used) as u32;
+                st.z.next_out = unsafe { data.as_mut_ptr().add(used) };
+                status = unsafe { z::inflate(&mut st.z, z::Z_NO_FLUSH) };
+                used += (size - used) - st.z.avail_out as usize;
                 size += (size >> 3) + 1;
             }
             round += 1;
-            if !((status == z::Z_BUF_ERROR || (status == z::Z_OK && !remaining.is_empty()))
+            if !((status == z::Z_BUF_ERROR || (status == z::Z_OK && st.z.avail_in > 0))
                 && round < 100)
             {
                 break;
@@ -414,23 +385,31 @@ fn gzuncompress(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 // --------------------------------------------------------- Inflate/DeflateContext
 
-struct InflateContext {
-    stream: InflateStream,
-    status: i32,
-    /// `ctx->inflateDict`, consumed by the first Z_NEED_DICT.
+pub struct Ctx {
+    pub st: ZStream,
+    pub status: i32,
+    /// `ctx->inflateDict`, consumed by the first Z_NEED_DICT
     pending_dict: Option<Vec<u8>>,
 }
 
 fn ctx_create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
-    Extra::Native(Box::new(InflateContext {
-        stream: InflateStream::new(),
+    Extra::Native(Box::new(RefCell::new(Ctx {
+        st: ZStream::new(true),
         status: z::Z_OK,
         pending_dict: None,
-    }))
+    })))
 }
 
 fn dctx_create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
-    Extra::Native(Box::new(ZStream::new()))
+    Extra::Native(Box::new(RefCell::new(Ctx {
+        st: ZStream::new(false),
+        status: z::Z_OK,
+        pending_dict: None,
+    })))
+}
+
+fn with_ctx<R>(o: &ZObj, f: impl FnOnce(&mut Ctx) -> R) -> Option<R> {
+    o.native::<RefCell<Ctx>, R>(|c| f(&mut c.borrow_mut()))
 }
 
 /// `zlib_create_dictionary_string` (zlib.c:793): a string, or the array's
@@ -518,8 +497,8 @@ fn inflate_init(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         encoding - (15 - window)
     };
     let ctx = vm.instantiate_raw(&ce);
-    let ok = ctx.native(|c: &mut InflateContext| {
-        let status = c.stream.init(bits as i32);
+    let ok = with_ctx(&ctx, |c| {
+        let status = c.st.init_inflate(bits as i32);
         c.status = z::Z_OK;
         c.pending_dict = dict.clone();
         status
@@ -531,13 +510,15 @@ fn inflate_init(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if encoding == ENC_RAW
         && let Some(d) = dict
     {
-        let rc = ctx.native(|c: &mut InflateContext| c.stream.set_dictionary(&d));
+        let rc = with_ctx(&ctx, |c| unsafe {
+            z::inflateSetDictionary(&mut c.st.z, d.as_ptr(), d.len() as u32)
+        });
         if rc == Some(z::Z_DATA_ERROR) {
             vm.warn(
                 "inflate_init(): Dictionary does not match expected dictionary (incorrect adler32 hash)",
             );
         }
-        ctx.native(|c: &mut InflateContext| c.pending_dict = None);
+        with_ctx(&ctx, |c| c.pending_dict = None);
     }
     Zval::Obj(ctx)
 }
@@ -590,16 +571,16 @@ fn deflate_init(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         encoding - (15 - window)
     };
     let ctx = vm.instantiate_raw(&ce);
-    let ok = ctx.native(|c: &mut ZStream| {
-        c.init_deflate(level as i32, bits as i32, memory as i32, strategy as i32)
+    let ok = with_ctx(&ctx, |c| {
+        c.st.init_deflate(level as i32, bits as i32, memory as i32, strategy as i32)
     });
     if ok != Some(z::Z_OK) {
         vm.warn("deflate_init(): Failed allocating zlib.deflate context");
         return Zval::Bool(false);
     }
     if let Some(d) = dict {
-        ctx.native(|c: &mut ZStream| unsafe {
-            z::deflateSetDictionary(&mut c.z, d.as_ptr(), d.len() as u32)
+        with_ctx(&ctx, |c| unsafe {
+            z::deflateSetDictionary(&mut c.st.z, d.as_ptr(), d.len() as u32)
         });
     }
     Zval::Obj(ctx)
@@ -607,9 +588,9 @@ fn deflate_init(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 const FLUSH_NAMES: &str = "must be one of ZLIB_NO_FLUSH, ZLIB_PARTIAL_FLUSH, ZLIB_SYNC_FLUSH, ZLIB_FULL_FLUSH, ZLIB_BLOCK, or ZLIB_FINISH";
 
-fn ctx_arg<T: 'static>(vm: &mut Vm, args: &[Zval], class: &str) -> Option<ZObj> {
+fn ctx_arg(vm: &mut Vm, args: &[Zval], class: &str) -> Option<ZObj> {
     match arg(args, 0).deref() {
-        Zval::Obj(o) if o.native::<T, _>(|_| ()).is_some() => Some(o),
+        Zval::Obj(o) if with_ctx(&o, |_| ()).is_some() => Some(o),
         v => {
             vm.arg_type_error(
                 1,
@@ -621,7 +602,7 @@ fn ctx_arg<T: 'static>(vm: &mut Vm, args: &[Zval], class: &str) -> Option<ZObj> 
 }
 
 fn inflate_add(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(o) = ctx_arg::<InflateContext>(vm, args, "InflateContext") else {
+    let Some(o) = ctx_arg(vm, args, "InflateContext") else {
         return Zval::Null;
     };
     let input = s(vm, args, 1);
@@ -636,10 +617,10 @@ fn inflate_add(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     let flush = flush as i32;
     // lazy reset so ctx->total_in survives until the next call
-    o.native(|c: &mut InflateContext| {
+    with_ctx(&o, |c| {
         if c.status == z::Z_STREAM_END {
             c.status = z::Z_OK;
-            c.stream.reset();
+            unsafe { z::inflateReset(&mut c.st.z) };
         }
     });
     if input.is_empty() && flush != z::Z_FINISH {
@@ -648,18 +629,23 @@ fn inflate_add(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     const CHUNK: usize = 8192;
     let mut out = vec![0u8; input.len().max(CHUNK)];
     let mut used = 0usize;
-    let mut remaining = input.as_slice();
+    with_ctx(&o, |c| {
+        c.st.z.next_in = input.as_ptr() as *mut u8;
+        c.st.z.avail_in = input.len() as u32;
+    });
     loop {
-        let r = o.native(|c: &mut InflateContext| {
-            let (status, written) = c.stream.run(&mut remaining, &mut out[used..], flush);
+        let avail_out = out.len() - used;
+        let r = with_ctx(&o, |c| {
+            c.st.z.next_out = unsafe { out.as_mut_ptr().add(used) };
+            c.st.z.avail_out = avail_out as u32;
+            let status = unsafe { z::inflate(&mut c.st.z, flush) };
             c.status = status;
-            (status, written)
+            (status, c.st.z.avail_out as usize)
         });
-        let Some((status, written)) = r else {
+        let Some((status, avail_out)) = r else {
             return Zval::Null;
         };
-        used += written;
-        let avail_out = out.len() - used;
+        used = out.len() - avail_out;
         match status {
             z::Z_OK => {
                 if avail_out == 0 {
@@ -677,12 +663,12 @@ fn inflate_add(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 }
             }
             z::Z_NEED_DICT => {
-                let dict = o
-                    .native(|c: &mut InflateContext| c.pending_dict.take())
-                    .flatten();
+                let dict = with_ctx(&o, |c| c.pending_dict.take()).flatten();
                 match dict {
                     Some(d) => {
-                        let rc = o.native(|c: &mut InflateContext| c.stream.set_dictionary(&d));
+                        let rc = with_ctx(&o, |c| unsafe {
+                            z::inflateSetDictionary(&mut c.st.z, d.as_ptr(), d.len() as u32)
+                        });
                         if rc == Some(z::Z_DATA_ERROR) {
                             vm.warn(
                                 "inflate_add(): Dictionary does not match expected dictionary (incorrect adler32 hash)",
@@ -709,7 +695,7 @@ fn inflate_add(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn deflate_add(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(o) = ctx_arg::<ZStream>(vm, args, "DeflateContext") else {
+    let Some(o) = ctx_arg(vm, args, "DeflateContext") else {
         return Zval::Null;
     };
     let data = input_string(vm, args, 1);
@@ -733,20 +719,20 @@ fn deflate_add(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     let mut out = vec![0u8; size];
     let mut used = 0usize;
-    o.native(|c: &mut ZStream| {
-        c.z.next_in = input.as_ptr() as *mut u8;
-        c.z.avail_in = input.len() as u32;
+    with_ctx(&o, |c| {
+        c.st.z.next_in = input.as_ptr() as *mut u8;
+        c.st.z.avail_in = input.len() as u32;
     });
     loop {
         if used == out.len() {
             out.resize(out.len() + 64, 0);
         }
         let avail_out = out.len() - used;
-        let r = o.native(|c: &mut ZStream| {
-            c.z.next_out = unsafe { out.as_mut_ptr().add(used) };
-            c.z.avail_out = avail_out as u32;
-            let status = unsafe { z::deflate(&mut c.z, flush) };
-            (status, c.z.avail_out as usize)
+        let r = with_ctx(&o, |c| {
+            c.st.z.next_out = unsafe { out.as_mut_ptr().add(used) };
+            c.st.z.avail_out = avail_out as u32;
+            let status = unsafe { z::deflate(&mut c.st.z, flush) };
+            (status, c.st.z.avail_out as usize)
         });
         let Some((status, avail_out)) = r else {
             return Zval::Null;
@@ -761,7 +747,7 @@ fn deflate_add(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 return zs(out);
             }
             z::Z_STREAM_END => {
-                o.native(|c: &mut ZStream| unsafe { z::deflateReset(&mut c.z) });
+                with_ctx(&o, |c| unsafe { z::deflateReset(&mut c.st.z) });
                 out.truncate(used);
                 return zs(out);
             }
@@ -774,20 +760,20 @@ fn deflate_add(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn inflate_get_status(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(o) = ctx_arg::<InflateContext>(vm, args, "InflateContext") else {
+    let Some(o) = ctx_arg(vm, args, "InflateContext") else {
         return Zval::Null;
     };
-    match o.native(|c: &mut InflateContext| c.status) {
+    match with_ctx(&o, |c| c.status) {
         Some(s) => Zval::Long(s as i64),
         None => Zval::Null,
     }
 }
 
 fn inflate_get_read_len(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some(o) = ctx_arg::<InflateContext>(vm, args, "InflateContext") else {
+    let Some(o) = ctx_arg(vm, args, "InflateContext") else {
         return Zval::Null;
     };
-    match o.native(|c: &mut InflateContext| c.stream.0.total_in) {
+    match with_ctx(&o, |c| c.st.z.total_in) {
         Some(n) => Zval::Long(n as i64),
         None => Zval::Null,
     }
@@ -795,17 +781,15 @@ fn inflate_get_read_len(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 // ------------------------------------------------------------------ gz files
 
-enum GzipFile {
-    Reader(inflate::gzFile),
-    Writer(z::gzFile),
-}
-
-/// `php_gz_stream_data_t`: the gzip handle owns a duplicate descriptor
-/// while the inner stream supplies the PHP stream metadata.
+/// `php_gz_stream_data_t`: the gzFile plus the inner stream it reads/writes
+/// through (`gzdopen` owns its own dup of the descriptor).
 pub struct GzHandle {
-    file: GzipFile,
+    gz: z::gzFile,
     /// the php_stream the gzFile was opened over (zlib_fopen_wrapper.c:196)
     pub inner: crate::resource::Stream,
+    /// a read/write error happened: `gzerror` says Z_ERRNO and the notice
+    /// carries the errno (php_gziop_report_errors)
+    err: Option<(String, i32, i32)>,
     /// `PHP_STREAM_FLAG_WAS_WRITTEN`: closing such a stream flushes it first
     /// (streams.c:469), and php_gziop_flush is gzflush(Z_SYNC_FLUSH)
     pub written: bool,
@@ -813,101 +797,59 @@ pub struct GzHandle {
 
 impl Drop for GzHandle {
     fn drop(&mut self) {
-        unsafe {
-            match self.file {
-                GzipFile::Reader(file) => inflate::gzclose(file),
-                GzipFile::Writer(file) => z::gzclose(file),
-            };
+        if !self.gz.is_null() {
+            unsafe { z::gzclose(self.gz) };
+            self.gz = std::ptr::null_mut();
         }
     }
 }
 
 impl GzHandle {
-    pub(super) fn open(
-        fd: std::os::fd::RawFd,
-        mode: &[u8],
-        inner: crate::resource::Stream,
-    ) -> Option<Self> {
-        let mode = std::ffi::CString::new(crate::zval::prefix_nul(mode)).unwrap_or_default();
-        let duplicate = unsafe { libc::dup(fd) };
-        if duplicate < 0 {
-            return None;
-        }
-        // gzdopen uses the last direction character in the C string.
-        let reader = mode
-            .as_bytes()
-            .iter()
-            .rev()
-            .find(|&&b| matches!(b, b'r' | b'w' | b'a'))
-            == Some(&b'r');
-        let file = if reader {
-            let file = unsafe { inflate::gzdopen(duplicate, mode.as_ptr()) };
-            if file.is_null() {
-                unsafe { libc::close(duplicate) };
-                return None;
-            }
-            // Match the system zlib read-ahead used by the PHP reference.
-            unsafe { inflate::gzbuffer(file, 8192) };
-            GzipFile::Reader(file)
-        } else {
-            let file = unsafe { z::gzdopen(duplicate, mode.as_ptr()) };
-            if file.is_null() {
-                unsafe { libc::close(duplicate) };
-                return None;
-            }
-            GzipFile::Writer(file)
-        };
-        Some(Self {
-            file,
+    pub fn new(gz: z::gzFile, inner: crate::resource::Stream) -> GzHandle {
+        GzHandle {
+            gz,
             inner,
+            err: None,
             written: false,
-        })
-    }
-
-    pub(super) fn set_level(&self, level: i32) -> bool {
-        let GzipFile::Writer(file) = self.file else {
-            return false;
-        };
-        unsafe { z::gzsetparams(file, level, z::Z_DEFAULT_STRATEGY) == z::Z_OK }
+        }
     }
 
     /// php_gziop_read: loop over INT_MAX-sized `gzread` calls until the
     /// requested count is filled or the file ends.
     pub fn read(&mut self, n: usize, vm: &mut Vm) -> Option<Vec<u8>> {
-        let GzipFile::Reader(file) = self.file else {
-            return None;
-        };
         let mut buf = vec![0u8; n.max(1)];
         let mut total = 0usize;
         let mut left = n;
+        let mut eof = false;
         while left > 0 {
             let chunk = left.min(i32::MAX as usize);
             let got = unsafe {
-                inflate::gzread(
-                    file,
+                z::gzread(
+                    self.gz,
                     buf[total..].as_mut_ptr() as *mut std::ffi::c_void,
                     chunk as u32,
                 )
             };
+            if unsafe { z::gzeof(self.gz) } != 0 {
+                eof = true;
+            }
             if got < 0 {
-                Self::report_read_error(file, vm, chunk);
+                self.report(vm, "Read", chunk);
                 return None;
             }
             total += got as usize;
             left -= chunk;
-            if self.eof() {
+            if eof {
                 break;
             }
         }
+        let _ = eof;
         buf.truncate(total);
         Some(buf)
     }
 
     /// php_gziop_write: `gzwrite` the whole buffer.
     pub fn write(&mut self, data: &[u8]) -> Option<usize> {
-        let GzipFile::Writer(file) = self.file else {
-            return Some(0);
-        };
         self.written = true;
         let mut total = 0usize;
         let mut left = data.len();
@@ -915,7 +857,7 @@ impl GzHandle {
             let chunk = left.min(i32::MAX as usize);
             let n = unsafe {
                 z::gzwrite(
-                    file,
+                    self.gz,
                     data[total..].as_ptr() as *const std::ffi::c_void,
                     chunk as u32,
                 )
@@ -933,10 +875,7 @@ impl GzHandle {
     }
 
     pub fn flush(&mut self) -> bool {
-        let GzipFile::Writer(file) = self.file else {
-            return false;
-        };
-        unsafe { z::gzflush(file, z::Z_SYNC_FLUSH) == z::Z_OK }
+        unsafe { z::gzflush(self.gz, z::Z_SYNC_FLUSH) == z::Z_OK }
     }
 
     /// `php_gziop_seek`: SEEK_END warns and fails, otherwise `gzseek`.
@@ -945,52 +884,35 @@ impl GzHandle {
             vm.warn("gzseek(): SEEK_END is not supported");
             return None;
         }
-        let r = unsafe {
-            match self.file {
-                GzipFile::Reader(file) => inflate::gzseek64(file, offset, whence as i32),
-                GzipFile::Writer(file) => {
-                    z::gzseek(file, offset as z::z_off_t, whence as i32) as i64
-                }
-            }
-        };
-        if r < 0 { None } else { Some(r) }
+        let r = unsafe { z::gzseek(self.gz, offset as z::z_off_t, whence as i32) };
+        if r < 0 { None } else { Some(r as i64) }
     }
 
     pub fn tell(&self) -> i64 {
-        unsafe {
-            match self.file {
-                GzipFile::Reader(file) => inflate::gztell64(file),
-                GzipFile::Writer(file) => z::gztell(file) as i64,
-            }
-        }
+        unsafe { z::gztell(self.gz) as i64 }
     }
 
     pub fn eof(&self) -> bool {
-        let GzipFile::Reader(file) = self.file else {
-            return false;
-        };
-        unsafe { inflate::gzeof(file) != 0 }
+        unsafe { z::gzeof(self.gz) != 0 }
     }
 
     pub fn rewind(&mut self) -> bool {
-        let GzipFile::Reader(file) = self.file else {
-            return false;
-        };
-        unsafe { inflate::gzrewind(file) == 0 }
+        unsafe { z::gzrewind(self.gz) == 0 }
     }
 
     /// `gzerror` + the errno the libz call left behind.
-    fn report_read_error(file: inflate::gzFile, vm: &mut Vm, count: usize) {
-        let error = std::io::Error::last_os_error();
+    fn report(&mut self, vm: &mut Vm, verb: &str, count: usize) {
         let mut errnum = 0;
-        unsafe { inflate::gzerror(file, &mut errnum) };
+        unsafe { z::gzerror(self.gz, &mut errnum) };
         if errnum == z::Z_ERRNO {
-            let code = error.raw_os_error().unwrap_or(0);
+            let e = std::io::Error::last_os_error();
+            let code = e.raw_os_error().unwrap_or(0);
             let fname = vm.current_function_name();
             vm.notice(format!(
-                "{fname}(): Read of {count} bytes failed with errno={code} {}",
+                "{fname}(): {verb} of {count} bytes failed with errno={code} {}",
                 super::streams::os_error_text(code)
             ));
+            self.err = Some((verb.to_string(), count as i32, code));
         }
     }
 }
@@ -1182,11 +1104,10 @@ pub const FUNCS: &[(&str, BuiltinFn)] = &[
 ];
 
 // Owns native handles/scalars only; no collectable PHP references.
-crate::native_leaf!(ZStream, ZStream { z: _ });
 crate::native_leaf!(
-    InflateContext,
-    InflateContext {
-        stream: _,
+    Ctx,
+    Ctx {
+        st: _,
         status: _,
         pending_dict: _
     }

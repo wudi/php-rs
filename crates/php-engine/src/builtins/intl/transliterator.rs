@@ -3,18 +3,7 @@
 //! PHP's id/rule conversion, the direction argument and the
 //! grow-on-overflow transliteration loop.
 
-use self::{
-    case::{Case, LocaleCase},
-    hex::Hex,
-    kana::Kana,
-    keyboard::Keyboard,
-    latin_ascii::LatinAscii,
-    width::Width,
-};
 use super::icu::{self, U_ZERO_ERROR};
-use super::normalization_boundaries;
-use super::normalizer::Form;
-use super::utf::{utf8, utf8_or_none as utf8_of, utf16 as utf16_of};
 use super::{error_reset, set_custom_msg, set_error_code};
 use crate::array::ZArray;
 use crate::func::BuiltinFn;
@@ -25,342 +14,16 @@ use crate::zval::{ZStr, Zval};
 
 use super::super::{BuiltinClass, arg, has_arg};
 
-mod case;
-mod hex;
-mod kana;
-mod keyboard;
-mod latin_ascii;
-mod latin_ascii_tables;
-mod name;
-mod width;
-mod width_tables;
-
 /// `TRANSLITERATOR_FORWARD` / `_REVERSE`.
 const FORWARD: i64 = 0;
 const REVERSE: i64 = 1;
 /// `UTRANS_FORWARD` / `UTRANS_REVERSE` (the same values).
 const UTRANS_FORWARD: i32 = 0;
 const UTRANS_REVERSE: i32 = 1;
-const U_INVALID_ID: i32 = 65569;
 
 pub struct TransData {
     pub utrans: *mut icu::UTransliterator,
     pub error: super::IntlError,
-    native: Option<NativeTransliterator>,
-}
-
-#[derive(Clone)]
-struct NativeTransliterator {
-    steps: Vec<Step>,
-}
-
-#[derive(Clone)]
-struct Step {
-    id: String,
-    explicit_any: bool,
-    operation: Operation,
-}
-
-#[derive(Clone, Copy)]
-enum Operation {
-    Normalize(Form),
-    Remove,
-    Identity,
-    Hex(Hex),
-    Name { encode: bool },
-    Width(Width),
-    Kana(Kana),
-    LatinAscii(LatinAscii),
-    Keyboard(Keyboard),
-    Case(Case),
-    LocaleCase(LocaleCase),
-}
-
-impl NativeTransliterator {
-    fn parse(id: &[u8]) -> Option<Self> {
-        let id = std::str::from_utf8(id).ok()?.trim_ascii();
-        let id = id.strip_suffix(';').unwrap_or(id);
-        let mut steps = Vec::new();
-        for step in id.split(';').map(str::trim_ascii) {
-            if let Some((id, ascii)) = LatinAscii::parse(step) {
-                steps.push(Step {
-                    id,
-                    explicit_any: false,
-                    operation: Operation::LatinAscii(ascii),
-                });
-                continue;
-            }
-            if let Some((id, kana)) = Kana::parse(step) {
-                steps.push(Step {
-                    id,
-                    explicit_any: false,
-                    operation: Operation::Kana(kana),
-                });
-                continue;
-            }
-            if let Some((id, keyboard)) = Keyboard::parse(step) {
-                steps.push(Step {
-                    id,
-                    explicit_any: false,
-                    operation: Operation::Keyboard(keyboard),
-                });
-                continue;
-            }
-            if let Some((id, width)) = Width::parse(step) {
-                steps.push(Step {
-                    id,
-                    explicit_any: false,
-                    operation: Operation::Width(width),
-                });
-                continue;
-            }
-            if let Some((id, encode)) = name::parse_id(step) {
-                steps.push(Step {
-                    id,
-                    explicit_any: false,
-                    operation: Operation::Name { encode },
-                });
-                continue;
-            }
-            if let Some((id, hex)) = Hex::parse(step) {
-                steps.push(Step {
-                    id,
-                    explicit_any: false,
-                    operation: Operation::Hex(hex),
-                });
-                continue;
-            }
-            let upper = step.to_ascii_uppercase();
-            let target = upper.strip_prefix("ANY-").unwrap_or(&upper);
-            let operation = match target {
-                "NFC" => Operation::Normalize(Form::Nfc),
-                "NFD" => Operation::Normalize(Form::Nfd),
-                "NFKC" => Operation::Normalize(Form::Nfkc),
-                "NFKD" => Operation::Normalize(Form::Nfkd),
-                "FCD" => Operation::Normalize(Form::Fcd),
-                "FCC" => Operation::Normalize(Form::Fcc),
-                "REMOVE" => Operation::Remove,
-                "NULL" => Operation::Identity,
-                "UPPER" => Operation::Case(Case::Upper),
-                "LOWER" => Operation::Case(Case::Lower),
-                "TITLE" => Operation::Case(Case::Title),
-                _ => Operation::LocaleCase(LocaleCase::parse(&upper)?),
-            };
-            steps.push(Step {
-                id: step.to_owned(),
-                explicit_any: target != upper,
-                operation,
-            });
-        }
-        Some(Self { steps })
-    }
-
-    fn inverse(&self) -> Option<Self> {
-        let steps = self
-            .steps
-            .iter()
-            .rev()
-            .map(|step| {
-                if let Operation::Hex(hex) = step.operation {
-                    let (id, hex) = hex.inverse(&step.id);
-                    return Some(Step {
-                        id,
-                        explicit_any: false,
-                        operation: Operation::Hex(hex),
-                    });
-                }
-                let reversed = match step.operation {
-                    Operation::Name { encode } => Some(Operation::Name { encode: !encode }),
-                    Operation::Width(width) => Some(Operation::Width(width.inverse())),
-                    Operation::Kana(kana) => Some(Operation::Kana(kana.inverse())),
-                    Operation::LatinAscii(ascii) => Some(Operation::LatinAscii(ascii.inverse())),
-                    Operation::Keyboard(keyboard) => Some(Operation::Keyboard(keyboard.inverse())),
-                    _ => None,
-                };
-                if let Some(operation) = reversed {
-                    let (source, target) = step.id.split_once('-').unwrap_or(("Any", &step.id));
-                    return Some(Step {
-                        id: format!("{target}-{source}"),
-                        explicit_any: false,
-                        operation,
-                    });
-                }
-                let (target, operation) = match step.operation {
-                    Operation::Normalize(Form::Nfc) => ("NFD", Operation::Normalize(Form::Nfd)),
-                    Operation::Normalize(Form::Nfd) => ("NFC", Operation::Normalize(Form::Nfc)),
-                    Operation::Normalize(Form::Nfkc) => ("NFKD", Operation::Normalize(Form::Nfkd)),
-                    Operation::Normalize(Form::Nfkd) => ("NFKC", Operation::Normalize(Form::Nfkc)),
-                    Operation::Normalize(Form::Fcd) => ("FCD", Operation::Normalize(Form::Fcd)),
-                    Operation::Normalize(Form::Fcc) => ("NFD", Operation::Normalize(Form::Nfd)),
-                    Operation::Remove | Operation::Identity => ("Null", Operation::Identity),
-                    Operation::Case(Case::Upper | Case::Title) => {
-                        ("Lower", Operation::Case(Case::Lower))
-                    }
-                    Operation::Case(Case::Lower) => ("Upper", Operation::Case(Case::Upper)),
-                    Operation::LocaleCase(_) => return None,
-                    Operation::Hex(_)
-                    | Operation::Name { .. }
-                    | Operation::Width(_)
-                    | Operation::Kana(_)
-                    | Operation::LatinAscii(_)
-                    | Operation::Keyboard(_) => {
-                        unreachable!()
-                    }
-                    Operation::Normalize(Form::NfkcCasefold) => {
-                        unreachable!("unsupported transliterator form")
-                    }
-                };
-                let id = if step.explicit_any {
-                    format!("Any-{target}")
-                } else {
-                    target.to_owned()
-                };
-                Some(Step {
-                    id,
-                    explicit_any: step.explicit_any,
-                    operation,
-                })
-            })
-            .collect::<Option<_>>()?;
-        Some(Self { steps })
-    }
-
-    fn id(&self) -> String {
-        self.steps
-            .iter()
-            .map(|step| step.id.as_str())
-            .collect::<Vec<_>>()
-            .join(";")
-    }
-
-    fn apply(&self, input: &[u16], start: usize, mut end: usize) -> Option<Result<Vec<u8>, i32>> {
-        let mut input = input.to_vec();
-        for step in &self.steps {
-            if start >= end {
-                break;
-            }
-            match step.operation {
-                Operation::Normalize(form) => {
-                    end = normalize_range(form, &mut input, start, end);
-                }
-                Operation::Remove => {
-                    input.drain(start..end);
-                    break;
-                }
-                Operation::Identity => {}
-                Operation::Hex(hex) => {
-                    end = hex.apply(&mut input, start, end);
-                }
-                Operation::Name { encode } => {
-                    end = if encode {
-                        name::encode(&mut input, start, end)
-                    } else {
-                        name::decode(&mut input, start, end)
-                    };
-                }
-                Operation::Width(width) => {
-                    end = width.apply(&mut input, start, end);
-                }
-                Operation::Keyboard(keyboard) => {
-                    end = keyboard.apply(&mut input, start, end);
-                }
-                Operation::LatinAscii(ascii) => {
-                    end = ascii.apply(&mut input, start, end);
-                }
-                Operation::Kana(kana) => {
-                    end = kana.apply(&mut input, start, end);
-                }
-                Operation::Case(case) => {
-                    end = case.apply(&mut input, start, end);
-                }
-                Operation::LocaleCase(case) => {
-                    end = case.apply(&mut input, start, end)?;
-                }
-            }
-        }
-        Some(utf8(&input))
-    }
-}
-
-fn code_point_at(text: &[u16], index: usize) -> u32 {
-    let unit = text[index];
-    let pair = match unit {
-        0xd800..=0xdbff => text.get(index + 1).map(|&low| (unit, low)),
-        0xdc00..=0xdfff if index != 0 => Some((text[index - 1], unit)),
-        _ => None,
-    };
-    if let Some((high @ 0xd800..=0xdbff, low @ 0xdc00..=0xdfff)) = pair {
-        return 0x10000 + (u32::from(high - 0xd800) << 10) + u32::from(low - 0xdc00);
-    }
-    u32::from(unit)
-}
-
-fn normalize_range(form: Form, text: &mut Vec<u16>, start: usize, end: usize) -> usize {
-    let splits_pair = |index| matches!(text.get(index), Some(0xdc00..=0xdfff));
-    if !splits_pair(start)
-        && !splits_pair(end)
-        && let Ok(segment) = String::from_utf16(&text[start..end])
-    {
-        let normalized = form.normalize(&segment);
-        if normalized == segment {
-            return end;
-        }
-        let length = normalized.encode_utf16().count();
-        text.splice(start..end, normalized.encode_utf16());
-        return start + length;
-    }
-
-    let no_boundary = match form {
-        Form::Nfc | Form::Fcc => normalization_boundaries::NFC,
-        Form::Nfd | Form::Fcd => normalization_boundaries::NFD,
-        Form::Nfkc => normalization_boundaries::NFKC,
-        Form::Nfkd => normalization_boundaries::NFKD,
-        Form::NfkcCasefold => unreachable!("unsupported transliterator form"),
-    };
-    // ICU reads the code point containing the cursor, but advances and
-    // replaces from the original UTF-16 offset. This can cross the end
-    // of the selected range when either endpoint is inside a pair.
-    let mut limit = end;
-    let mut cursor = start;
-    let mut point = code_point_at(text, cursor);
-    let mut segment = String::new();
-    while cursor < limit {
-        if char::from_u32(point).is_none() {
-            // An unpaired surrogate is inert and separates normalization segments.
-            cursor += 1;
-            if cursor < limit {
-                point = code_point_at(text, cursor);
-            }
-            continue;
-        }
-        let segment_start = cursor;
-        segment.clear();
-        while let Some(ch) = char::from_u32(point) {
-            cursor += ch.len_utf16();
-            segment.push(ch);
-            if cursor >= limit {
-                break;
-            }
-            point = code_point_at(text, cursor);
-            let index = no_boundary.partition_point(|&(_, last)| last < point);
-            if no_boundary
-                .get(index)
-                .is_none_or(|&(first, _)| first > point)
-            {
-                break;
-            }
-        }
-        let normalized = form.normalize(&segment);
-        if normalized != segment {
-            let length = normalized.encode_utf16().count();
-            let consumed = cursor - segment_start;
-            let replace_end = cursor.min(text.len());
-            text.splice(segment_start..replace_end, normalized.encode_utf16());
-            cursor = segment_start + length;
-            limit = (limit + length).saturating_sub(consumed);
-        }
-    }
-    limit
 }
 
 impl Drop for TransData {
@@ -376,16 +39,11 @@ fn create(_vm: &mut Vm, _ce: &std::rc::Rc<crate::class::ClassEntry>) -> Extra {
     Extra::Native(Box::new(TransData {
         utrans: std::ptr::null_mut(),
         error: Default::default(),
-        native: None,
     }))
 }
 
 fn trans_of(o: &ZObj) -> Option<*mut icu::UTransliterator> {
     o.native(|d: &mut TransData| d.utrans)
-}
-
-fn native_of(o: &ZObj) -> Option<NativeTransliterator> {
-    o.native(|d: &mut TransData| d.native.clone()).flatten()
 }
 
 fn obj_code(o: &ZObj) -> i32 {
@@ -404,7 +62,7 @@ fn fetch(vm: &mut Vm, a: &[Zval]) -> Option<ZObj> {
     let o = super::common_obj(vm, a)?;
     set_obj(&o, U_ZERO_ERROR, None);
     let p = trans_of(&o)?;
-    if p.is_null() && native_of(&o).is_none() {
+    if p.is_null() {
         vm.throw_error("Error", "Found unconstructed Transliterator");
         return None;
     }
@@ -421,6 +79,86 @@ fn check(vm: &mut Vm, o: &ZObj, msg: &str) -> bool {
         return false;
     }
     true
+}
+
+fn utf16_of(b: &[u8]) -> Result<Vec<u16>, i32> {
+    let mut status: i32 = U_ZERO_ERROR;
+    let mut len = 0i32;
+    unsafe {
+        icu::u_strFromUTF8(
+            std::ptr::null_mut(),
+            0,
+            &mut len,
+            b.as_ptr() as *const _,
+            b.len() as i32,
+            &mut status,
+        );
+    }
+    if status != super::U_BUFFER_OVERFLOW_ERROR && status != super::U_STRING_NOT_TERMINATED_WARNING
+    {
+        if !icu::u_failure(status) && len == 0 {
+            return Ok(Vec::new());
+        }
+        return Err(status);
+    }
+    let mut out = vec![0u16; len as usize + 1];
+    status = U_ZERO_ERROR;
+    let mut got = 0i32;
+    unsafe {
+        icu::u_strFromUTF8(
+            out.as_mut_ptr(),
+            out.len() as i32,
+            &mut got,
+            b.as_ptr() as *const _,
+            b.len() as i32,
+            &mut status,
+        );
+    }
+    if icu::u_failure(status) {
+        return Err(status);
+    }
+    out.truncate(got.max(0) as usize);
+    Ok(out)
+}
+
+fn utf8_of(s: &[u16]) -> Option<Vec<u8>> {
+    let mut status: i32 = U_ZERO_ERROR;
+    let mut len = 0i32;
+    unsafe {
+        icu::u_strToUTF8(
+            std::ptr::null_mut(),
+            0,
+            &mut len,
+            s.as_ptr(),
+            s.len() as i32,
+            &mut status,
+        );
+    }
+    if status != super::U_BUFFER_OVERFLOW_ERROR && status != super::U_STRING_NOT_TERMINATED_WARNING
+    {
+        if !icu::u_failure(status) && len == 0 {
+            return Some(Vec::new());
+        }
+        return None;
+    }
+    let mut out = vec![0u8; len as usize + 1];
+    status = U_ZERO_ERROR;
+    let mut got = 0i32;
+    unsafe {
+        icu::u_strToUTF8(
+            out.as_mut_ptr() as *mut _,
+            len + 1,
+            &mut got,
+            s.as_ptr(),
+            s.len() as i32,
+            &mut status,
+        );
+    }
+    if icu::u_failure(status) {
+        return None;
+    }
+    out.truncate(got.max(0) as usize);
+    Some(out)
 }
 
 /// `transliterator_object_construct`: store the ICU handle and write the
@@ -440,45 +178,20 @@ fn object_construct(vm: &mut Vm, o: &ZObj, utrans: *mut icu::UTransliterator) ->
     };
     status = U_ZERO_ERROR;
     let _ = &mut status;
-    write_id(o, Zval::Str(ZStr::new(s)));
+    // the readonly `$id` slot is the class's first declared property
+    if let Some(slot) = o.props.borrow_mut().first_mut() {
+        *slot = Zval::Str(ZStr::new(s));
+    }
     let _ = vm;
     true
 }
 
-fn write_id(o: &ZObj, id: Zval) {
-    if let Some(slot) = o.props.borrow_mut().first_mut() {
-        *slot = id;
-    }
-}
-
-fn install_native(o: &ZObj, native: NativeTransliterator) {
-    write_id(o, Zval::from(native.id()));
-    o.native(|d: &mut TransData| d.native = Some(native));
-}
-
 /// `create_transliterator` (transliterator_methods.c:30).
 fn make(vm: &mut Vm, id: &[u8], direction: i64) -> Option<Zval> {
-    make_inner(vm, id, direction, true)
-}
-
-fn make_inner(vm: &mut Vm, id: &[u8], direction: i64, allow_native: bool) -> Option<Zval> {
     let ce = vm.find_class(b"Transliterator")?;
     let o = vm.instantiate_raw(&ce);
     if direction != FORWARD && direction != REVERSE {
         return None;
-    }
-    if allow_native && let Some(native) = NativeTransliterator::parse(id) {
-        let native = if direction == REVERSE {
-            let Some(inverse) = native.inverse() else {
-                report_open_error(vm, id, U_INVALID_ID);
-                return None;
-            };
-            inverse
-        } else {
-            native
-        };
-        install_native(&o, native);
-        return Some(Zval::Obj(o));
     }
     let u = match utf16_of(id) {
         Ok(u) => u,
@@ -506,24 +219,21 @@ fn make_inner(vm: &mut Vm, id: &[u8], direction: i64, allow_native: bool) -> Opt
         )
     };
     if icu::u_failure(status) || utrans.is_null() {
-        report_open_error(vm, id, status);
+        set_obj(&o, status, None);
+        set_error_code(vm, status);
+        set_custom_msg(
+            vm,
+            &format!(
+                "unable to open ICU transliterator with id \"{}\"",
+                String::from_utf8_lossy(id)
+            ),
+        );
         return None;
     }
     if !object_construct(vm, &o, utrans) {
         return None;
     }
     Some(Zval::Obj(o))
-}
-
-fn report_open_error(vm: &mut Vm, id: &[u8], status: i32) {
-    set_error_code(vm, status);
-    set_custom_msg(
-        vm,
-        &format!(
-            "unable to open ICU transliterator with id \"{}\"",
-            String::from_utf8_lossy(id)
-        ),
-    );
 }
 
 fn create_fn(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -623,15 +333,6 @@ fn create_inverse(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let no = vm.instantiate_raw(&ce);
-    if let Some(native) = native_of(&o) {
-        if let Some(inverse) = native.inverse() {
-            install_native(&no, inverse);
-            return Zval::Obj(no);
-        }
-        set_obj(&no, U_INVALID_ID, None);
-        check(vm, &no, "could not create inverse ICU transliterator");
-        return Zval::Null;
-    }
     let mut status: i32 = U_ZERO_ERROR;
     let n = unsafe { icu::utrans_openInverse(p, &mut status) };
     set_obj(&no, status, None);
@@ -646,9 +347,31 @@ fn create_inverse(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 fn list_ids(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     error_reset(vm);
+    let mut status: i32 = U_ZERO_ERROR;
+    let en = unsafe { icu::utrans_openIDs(&mut status) };
+    if !super::check_status(vm, status, "Failed to obtain registered transliterators") {
+        return Zval::Null;
+    }
     let mut out = ZArray::new();
-    for id in include_str!("transliterator_ids.txt").lines().skip(2) {
-        out.push(Zval::from(id));
+    loop {
+        let mut len = 0i32;
+        let elem = unsafe { icu::uenum_unext(en, &mut len, &mut status) };
+        if elem.is_null() {
+            break;
+        }
+        let u = unsafe { std::slice::from_raw_parts(elem, len.max(0) as usize) };
+        match utf8_of(u) {
+            Some(v) => {
+                out.push(Zval::Str(ZStr::new(v)));
+            }
+            None => break,
+        }
+    }
+    unsafe { icu::uenum_close(en) };
+    set_error_code(vm, status);
+    if icu::u_failure(status) {
+        set_custom_msg(vm, "Failed to build array of registered transliterators");
+        return Zval::Bool(false);
     }
     Zval::arr(out)
 }
@@ -744,31 +467,7 @@ fn transliterate(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         set_custom_msg(vm, &msg);
         return Zval::Bool(false);
     }
-    let compatibility;
-    let p = if let Some(native) = native_of(&o) {
-        let end = if limit == -1 {
-            ustr.len()
-        } else {
-            limit as usize
-        };
-        if let Some(result) = native.apply(&ustr, start as usize, end) {
-            return match result {
-                Ok(text) => Zval::Str(ZStr::new(text)),
-                Err(code) => {
-                    set_obj(&o, code, None);
-                    check(vm, &o, "Error converting value to UTF-8");
-                    Zval::Bool(false)
-                }
-            };
-        }
-        let Some(Zval::Obj(object)) = make_inner(vm, native.id().as_bytes(), FORWARD, false) else {
-            return Zval::Bool(false);
-        };
-        compatibility = object;
-        trans_of(&compatibility).unwrap_or(std::ptr::null_mut())
-    } else {
-        trans_of(&o).unwrap_or(std::ptr::null_mut())
-    };
+    let p = trans_of(&o).unwrap_or(std::ptr::null_mut());
     let mut capacity = ustr.len() + 1;
     loop {
         // ICU writes into a scratch copy; ustr stays the source for a retry
@@ -868,20 +567,6 @@ pub static TRANSLITERATOR: BuiltinClass = BuiltinClass {
 
 /// `transliterator_clone_object`: `utrans_clone` and a fresh `$id`.
 pub fn clone_data(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
-    if let Some(mut native) = native_of(o) {
-        // ICU's standalone Null and Remove clones use the internal Any
-        // source when creating an inverse, while retaining the public ID.
-        if let [step] = native.steps.as_mut_slice()
-            && matches!(step.operation, Operation::Identity | Operation::Remove)
-        {
-            step.explicit_any = true;
-        }
-        return Some(Extra::Native(Box::new(TransData {
-            utrans: std::ptr::null_mut(),
-            error: Default::default(),
-            native: Some(native),
-        })));
-    }
     let p = trans_of(o)?;
     if p.is_null() {
         vm.throw_error("Error", "Cannot clone uninitialized Transliterator");
@@ -898,7 +583,6 @@ pub fn clone_data(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
     Some(Extra::Native(Box::new(TransData {
         utrans: n,
         error: Default::default(),
-        native: None,
     })))
 }
 
@@ -917,7 +601,6 @@ crate::native_leaf!(
     TransData,
     TransData {
         utrans: _,
-        error: _,
-        native: _
+        error: _
     }
 );

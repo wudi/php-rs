@@ -321,11 +321,10 @@ fn main() {
     // libintl, so Homebrew's copy is the only one that can match.
     println!("cargo:rustc-link-search=native=/opt/homebrew/opt/gettext/lib");
     println!("cargo:rustc-link-lib=intl");
-    // ext/intl is ICU itself; `otool -L /opt/homebrew/bin/php | grep icu` points
-    // at Homebrew's icu4c@78, so link that same build (78 == uvernum.h major).
+    // Use the same ICU release as the pinned PHP compatibility reference.
     // ICU renames every symbol with a `_<major>` suffix; builtins/intl/icu.rs
     // builds its `link_name`s from this.
-    let icu_dir = "/opt/homebrew/opt/icu4c@78";
+    let icu_dir = "/opt/homebrew/opt/icu4c@79";
     println!("cargo:rustc-link-search=native={icu_dir}/lib");
     println!("cargo:rustc-link-lib=icui18n");
     println!("cargo:rustc-link-lib=icuuc");
@@ -336,7 +335,7 @@ fn main() {
                 .find_map(|l| l.strip_prefix("#define U_ICU_VERSION_MAJOR_NUM "))
                 .map(|v| v.trim().to_string())
         })
-        .unwrap_or_else(|| "78".into());
+        .unwrap_or_else(|| "79".into());
     println!("cargo:rustc-env=PHPRS_ICU_SYMSUFFIX=_{icu_major}");
     println!("cargo:rerun-if-changed={icu_dir}/include/unicode/uvernum.h");
     // TimeZone/MessageFormat have no C entry points; shim/intl_shim.cpp calls

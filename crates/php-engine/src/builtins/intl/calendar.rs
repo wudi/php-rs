@@ -26,7 +26,6 @@ const FIELD_COUNT: i64 = 24;
 const FIELD_YEAR: i32 = 1;
 const FIELD_MONTH: i32 = 2;
 const FIELD_DATE: i32 = 5;
-const FIELD_DAY_OF_WEEK: i32 = 7;
 const FIELD_HOUR_OF_DAY: i32 = 11;
 const FIELD_MINUTE: i32 = 12;
 const FIELD_SECOND: i32 = 13;
@@ -62,7 +61,6 @@ const UCAL_GREGORIAN: i32 = 1;
 pub struct CalData {
     pub cal: *mut icu::UCalendar,
     pub error: super::IntlError,
-    weekend: Weekend,
 }
 
 impl Drop for CalData {
@@ -77,7 +75,6 @@ impl Drop for CalData {
 fn create(_vm: &mut Vm, _ce: &std::rc::Rc<crate::class::ClassEntry>) -> Extra {
     Extra::Native(Box::new(CalData {
         cal: std::ptr::null_mut(),
-        weekend: Weekend::default(),
         error: Default::default(),
     }))
 }
@@ -177,7 +174,7 @@ fn dow_ok(vm: &mut Vm, v: i64, argno: usize) -> Option<i32> {
 
 /// `calendar_object_create`: an ICU calendar's C++ class picks the PHP class
 /// (`GregorianCalendar` unless the locale's default calendar differs).
-pub(super) fn from_cal(vm: &mut Vm, cal: *mut icu::UCalendar, weekend: Weekend) -> Option<Zval> {
+pub(crate) fn from_cal(vm: &mut Vm, cal: *mut icu::UCalendar) -> Option<Zval> {
     let mut status: i32 = U_ZERO_ERROR;
     let mut ty = Vec::new();
     if !cal.is_null() {
@@ -193,10 +190,7 @@ pub(super) fn from_cal(vm: &mut Vm, cal: *mut icu::UCalendar, weekend: Weekend) 
     };
     let ce = vm.find_class(name)?;
     let o = vm.instantiate_raw(&ce);
-    o.native(|d: &mut CalData| {
-        d.cal = cal;
-        d.weekend = weekend;
-    });
+    o.native(|d: &mut CalData| d.cal = cal);
     Some(Zval::Obj(o))
 }
 
@@ -259,10 +253,20 @@ pub fn millis_of(o: &ZObj) -> Option<Result<Option<f64>, i32>> {
 /// for (checked against the reference: "WEST", "utc", "GMT+99:00" fail;
 /// "Etc/Unknown", "PST", "US/Pacific" succeed).
 pub(crate) fn zone_known(id: &[u16]) -> bool {
-    let Ok(text) = String::from_utf16(id) else {
-        return false;
+    let mut status: i32 = U_ZERO_ERROR;
+    let mut buf = vec![0u16; 256];
+    let mut sys: i8 = 0;
+    unsafe {
+        icu::ucal_getCanonicalTimeZoneID(
+            id.as_ptr(),
+            id.len() as i32,
+            buf.as_mut_ptr(),
+            buf.len() as i32,
+            &mut sys,
+            &mut status,
+        )
     };
-    super::timezone::known_zone_id(text.as_bytes(), id.len())
+    !icu::u_failure(status)
 }
 
 /// `timelib`'s `TIMELIB_ZONETYPE_OFFSET`, as `TzRef::kind` reports it.
@@ -359,7 +363,7 @@ fn process_tz(vm: &mut Vm, v: &Zval, outside: Option<&ZObj>) -> Option<Vec<u8>> 
             "IntlException",
             format!(
                 "{name}(): No such time zone: \"{}\"",
-                String::from_utf8_lossy(icu::cstr_bytes(&id))
+                String::from_utf8_lossy(&id)
             ),
         );
         return None;
@@ -402,7 +406,6 @@ fn open_cal(vm: &mut Vm, id: &[u8], locale: &[u8], kind: i32, msg: &str) -> Zval
     let u = utf16_of(id);
     let loc = icu::cstring(locale);
     let mut status: i32 = U_ZERO_ERROR;
-    super::host_timezone::initialize();
     let cal =
         unsafe { icu::ucal_open(u.as_ptr(), u.len() as i32, loc.as_ptr(), kind, &mut status) };
     if cal.is_null() || icu::u_failure(status) {
@@ -420,7 +423,7 @@ fn open_cal(vm: &mut Vm, id: &[u8], locale: &[u8], kind: i32, msg: &str) -> Zval
         );
         return Zval::Null;
     }
-    match from_cal(vm, cal, Weekend::for_locale(locale)) {
+    match from_cal(vm, cal) {
         Some(v) => v,
         None => {
             unsafe { icu::ucal_close(cal) };
@@ -431,168 +434,40 @@ fn open_cal(vm: &mut Vm, id: &[u8], locale: &[u8], kind: i32, msg: &str) -> Zval
 
 fn get_now(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     error_reset(vm);
-    Zval::Double(now_millis())
-}
-
-pub(super) fn now_millis() -> f64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(duration) => duration.as_millis() as f64,
-        Err(error) => -(error.duration().as_millis() as f64),
-    }
+    Zval::Double(unsafe { icu::ucal_getNow() })
 }
 
 fn get_available_locales(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     error_reset(vm);
     let mut out = ZArray::new();
-    for locale in
-        super::resourcebundle::builtin_locales(b"").expect("generated default ICU locale list")
-    {
-        out.push(Zval::from(locale));
+    let n = unsafe { icu::ucal_countAvailable() };
+    for i in 0..n {
+        out.push(Zval::Str(ZStr::new(cstr_at(unsafe {
+            icu::ucal_getAvailable(i)
+        }))));
     }
     Zval::arr(out)
 }
 
-/// An explicit region wins for locale IDs without extensions.
-fn calendar_region_locale(locale: &[u8]) -> Option<Vec<u8>> {
-    let mut parts = locale.split(|&b| matches!(b, b'-' | b'_'));
-    let language = parts.next()?;
-    if !(2..=8).contains(&language.len()) || !language.iter().all(u8::is_ascii_alphabetic) {
-        return None;
-    }
-    let mut region = parts.next()?;
-    if region.len() == 4 && region.iter().all(u8::is_ascii_alphabetic) {
-        region = parts.next()?;
-    }
-    if !((region.len() == 2 && region.iter().all(u8::is_ascii_alphabetic))
-        || (region.len() == 3
-            && (region.iter().all(u8::is_ascii_digit)
-                || region.iter().all(u8::is_ascii_alphabetic))))
-    {
-        return None;
-    }
-    let region = region.to_ascii_uppercase();
-    let aliases = super::locale_languages::REGION_ALIASES;
-    let region = if region.len() == 3 && region[0].is_ascii_alphabetic() {
-        aliases
-            .binary_search_by_key(&region.as_slice(), |&(code, _)| code)
-            .map_or(b"001".as_slice(), |index| aliases[index].1)
-    } else {
-        region.as_slice()
-    };
-    let mut id = b"und_".to_vec();
-    id.extend_from_slice(region);
-    Some(id)
-}
-
-fn calendar_region_keyword(locale: &[u8], keyword: &[u8]) -> Result<Option<Vec<u8>>, ()> {
-    let Some(pairs) = super::locale::keyword_pairs(locale) else {
-        return Ok(None);
-    };
-    let Some((_, value)) = pairs.into_iter().find(|(name, _)| *name == keyword) else {
-        return Ok(None);
-    };
-    if !value
-        .iter()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'+' | b'/'))
-    {
-        return Err(());
-    }
-    Ok(calendar_override_region_key(value))
-}
-
-fn calendar_preference_region(locale: &[u8]) -> Result<Option<Vec<u8>>, ()> {
-    let Some(normalized) = super::locale::normalize_locale_id(locale, false) else {
-        return Ok(None);
-    };
-    let base = normalized
-        .split(|&b| matches!(b, b'@' | b'.'))
-        .next()
-        .unwrap_or_default();
-    if let Some(region) =
-        calendar_region_keyword(&normalized, b"rg")?.or_else(|| calendar_region_locale(base))
-    {
-        return Ok(Some(region));
-    }
-    if let Some(region) = calendar_region_keyword(&normalized, b"sd")? {
-        return Ok(Some(region));
-    }
-    if base.is_empty() {
-        return Ok(None);
-    }
-    Ok(super::locale::transform_likely_subtags(base, true)
-        .as_deref()
-        .and_then(calendar_region_locale))
-}
-
-fn calendar_override_region_key(value: &[u8]) -> Option<Vec<u8>> {
-    // ICU 79.1 RegionValidateMap indexes two ASCII letters in base 26.
-    const VALID_REGIONS: [u32; 22] = [
-        0xeedf597c, 0xdeddbdef, 0x15943f3f, 0x0e00d580, 0xb0095c00, 0x0015fb9f, 0x781c068d,
-        0x0340400f, 0xf42b1d00, 0xfd4f8141, 0x25d7fffc, 0x0100084b, 0x538f3c40, 0x40000001,
-        0xfdf15100, 0x9fbb7ae7, 0x0410419a, 0x00408557, 0x00004002, 0x00100001, 0x00400408,
-        0x00000001,
-    ];
-    if !(3..=6).contains(&value.len()) || !value[..2].iter().all(u8::is_ascii_alphabetic) {
-        return None;
-    }
-    let first = usize::from(value[0].to_ascii_uppercase() - b'A');
-    let second = usize::from(value[1].to_ascii_uppercase() - b'A');
-    let index = first * 26 + second;
-    if VALID_REGIONS[index / 32] & (1 << (index % 32)) == 0 {
-        return None;
-    }
-    let mut id = b"und_".to_vec();
-    id.extend(value[..2].to_ascii_uppercase());
-    Some(id)
-}
-
 fn get_keyword_values_for_locale(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     error_reset(vm);
-    // ICU ignores the keyword name and always returns calendar preferences.
-    let locale = vm.zval_to_bytes_silent(&arg(a, 1));
+    let key = icu::cstring(&vm.zval_to_bytes_silent(&arg(a, 0)));
+    let locale = icu::cstring(&vm.zval_to_bytes_silent(&arg(a, 1)));
     let common = crate::vm::ops::truthy(&arg(a, 2));
-    let locale_bytes = icu::cstr_bytes(&locale);
-    let keyword_start = locale_bytes.iter().position(|&b| b == b'@');
-    if keyword_start.is_some_and(|at| !locale_bytes[at + 1..].contains(&b'=')) {
-        super::error_set(
-            vm,
-            U_ILLEGAL_ARGUMENT_ERROR,
-            "error calling underlying method",
-        );
+    let mut status: i32 = U_ZERO_ERROR;
+    let e = unsafe {
+        icu::ucal_getKeywordValuesForLocale(
+            key.as_ptr(),
+            locale.as_ptr(),
+            common as i8,
+            &mut status,
+        )
+    };
+    if e.is_null() {
+        super::error_set(vm, status, "error calling underlying method");
         return Zval::Bool(false);
     }
-    let Ok(region_locale) = calendar_preference_region(locale_bytes) else {
-        super::error_set(
-            vm,
-            U_ILLEGAL_ARGUMENT_ERROR,
-            "error calling underlying method",
-        );
-        return Zval::Bool(false);
-    };
-    let rows = include_str!("calendar_preferences.txt").lines().skip(2);
-    let lookup = |locale: &[u8]| {
-        rows.clone().find_map(|row| {
-            let (locales, calendars) = row.split_once('\t')?;
-            locales
-                .split_ascii_whitespace()
-                .any(|id| id.as_bytes() == locale)
-                .then_some(calendars)
-        })
-    };
-    let calendars = lookup(locale_bytes)
-        .or_else(|| region_locale.as_deref().and_then(lookup))
-        .or_else(|| lookup(b"und_001"))
-        .expect("generated calendar preferences include the world region");
-    let (preferred, all) = calendars
-        .split_once('\t')
-        .expect("generated calendar lists");
-    let items = if common { preferred } else { all }
-        .split_ascii_whitespace()
-        .map(Zval::from)
-        .collect();
-    super::iterator::make(vm, items).unwrap_or(Zval::Bool(false))
+    super::iterator::from_enumeration(vm, e)
 }
 
 /// `intlcal_from_date_time`.
@@ -891,73 +766,6 @@ fn field_difference(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(r as i64)
 }
 
-/// ICU 79.1 supplemental weekend data. Each region uses whole days, and
-/// each schedule spans at most two consecutive days.
-#[derive(Clone, Copy)]
-pub(super) struct Weekend {
-    start: i32,
-    end: i32,
-}
-
-impl Default for Weekend {
-    fn default() -> Self {
-        Self { start: 7, end: 1 }
-    }
-}
-
-impl Weekend {
-    pub(super) fn for_locale(locale: &[u8]) -> Self {
-        let locale = icu::cstr_bytes(locale);
-        let locale = if locale.is_empty() {
-            super::process_default_locale().as_bytes()
-        } else {
-            locale
-        };
-        let region = weekend_region(locale);
-        let (start, end) = match region.as_deref() {
-            Some(b"und_AF") => (5, 6),
-            Some(
-                b"und_BH" | b"und_DZ" | b"und_EG" | b"und_IL" | b"und_IQ" | b"und_JO" | b"und_KW"
-                | b"und_LY" | b"und_OM" | b"und_QA" | b"und_SA" | b"und_SD" | b"und_SY" | b"und_YE",
-            ) => (6, 7),
-            Some(b"und_IN" | b"und_UG") => (1, 1),
-            Some(b"und_IR") => (6, 6),
-            _ => return Self::default(),
-        };
-        Self { start, end }
-    }
-
-    pub(super) fn of(object: &ZObj) -> Self {
-        object
-            .native(|data: &mut CalData| data.weekend)
-            .unwrap_or_default()
-    }
-
-    fn contains(self, day: i32) -> bool {
-        day == self.start || day == self.end
-    }
-}
-
-fn weekend_region(locale: &[u8]) -> Option<Vec<u8>> {
-    // Supplemental week data looks up explicit regions before applying
-    // territory aliases. These deprecated IDs would otherwise acquire a
-    // different weekend through normalization.
-    let base = locale.split(|&b| matches!(b, b'@' | b'.')).next()?;
-    let mut subtags = base.split(|&b| matches!(b, b'_' | b'-')).skip(1);
-    let mut region = subtags.next().unwrap_or_default();
-    if region.len() == 4 && region.iter().all(u8::is_ascii_alphabetic) {
-        region = subtags.next().unwrap_or_default();
-    }
-    if matches!(
-        region.to_ascii_uppercase().as_slice(),
-        b"NT" | b"YD" | b"736" | b"886"
-    ) {
-        let normalized = super::locale::normalize_locale_id(locale, false)?;
-        return calendar_region_keyword(&normalized, b"rg").ok().flatten();
-    }
-    calendar_preference_region(locale).ok().flatten()
-}
-
 fn get_day_of_week_type(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let base = super::common_base(vm);
     let dow = to_long(&arg(a, base));
@@ -967,7 +775,14 @@ fn get_day_of_week_type(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
-    Zval::Long(i64::from(Weekend::of(&o).contains(dow)))
+    let cal = cal_of(&o).unwrap_or(std::ptr::null_mut());
+    let mut status: i32 = U_ZERO_ERROR;
+    let r = unsafe { icu::ucal_getDayOfWeekType(cal, dow, &mut status) };
+    set_obj(&o, status, None);
+    if !check(vm, &o, "Call to ICU method has failed") {
+        return Zval::Bool(false);
+    }
+    Zval::Long(r as i64)
 }
 
 fn get_weekend_transition(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -979,20 +794,14 @@ fn get_weekend_transition(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
-    let weekend = Weekend::of(&o);
-    if dow == weekend.start {
-        Zval::Long(0)
-    } else if dow == weekend.end {
-        Zval::Long(86_400_000)
-    } else {
-        errors_set(
-            vm,
-            Some(&o),
-            U_ILLEGAL_ARGUMENT_ERROR,
-            "Error calling ICU method",
-        );
-        Zval::Bool(false)
+    let cal = cal_of(&o).unwrap_or(std::ptr::null_mut());
+    let mut status: i32 = U_ZERO_ERROR;
+    let r = unsafe { icu::ucal_getWeekendTransition(cal, dow, &mut status) };
+    set_obj(&o, status, None);
+    if !check(vm, &o, "Error calling ICU method") {
+        return Zval::Bool(false);
     }
+    Zval::Long(r as i64)
 }
 
 fn get_first_day_of_week(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -1094,7 +903,7 @@ fn get_time_zone(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     };
     let cal = cal_of(&o).unwrap_or(std::ptr::null_mut());
     let id = tz_id(cal);
-    match super::timezone::make(vm, &id) {
+    match super::timezone::make(vm, &id, true) {
         Some(v) => v,
         None => {
             errors_set(
@@ -1163,31 +972,19 @@ fn is_weekend(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let cal = cal_of(&o).unwrap_or(std::ptr::null_mut());
-    let mut status = U_ZERO_ERROR;
-    let dow = if has_date {
-        // Setting a date on a clone preserves pending fields on the caller.
-        let work = unsafe { icu::ucal_clone(cal, &mut status) };
-        if work.is_null() {
-            if !icu::u_failure(status) {
-                status = 7; // U_MEMORY_ALLOCATION_ERROR
-            }
-            0
-        } else {
-            unsafe { icu::ucal_setMillis(work, date, &mut status) };
-            let dow = unsafe { icu::ucal_get(work, FIELD_DAY_OF_WEEK, &mut status) };
-            unsafe { icu::ucal_close(work) };
-            dow
-        }
-    } else {
-        unsafe { icu::ucal_get(cal, FIELD_DAY_OF_WEEK, &mut status) }
-    };
-    if has_date {
-        set_obj(&o, status, None);
-        if !check(vm, &o, "Error calling ICU method") {
-            return Zval::Bool(false);
-        }
+    if !has_date {
+        // `Calendar::isWeekend()`: the calendar's own time, no error path
+        let mut status: i32 = U_ZERO_ERROR;
+        let now = unsafe { icu::ucal_getMillis(cal, &mut status) };
+        return Zval::Bool(unsafe { icu::ucal_isWeekend(cal, now, &mut status) } != 0);
     }
-    Zval::Bool(!icu::u_failure(status) && Weekend::of(&o).contains(dow))
+    let mut status: i32 = U_ZERO_ERROR;
+    let r = unsafe { icu::ucal_isWeekend(cal, date, &mut status) };
+    set_obj(&o, status, None);
+    if !check(vm, &o, "Error calling ICU method") {
+        return Zval::Bool(false);
+    }
+    Zval::Bool(r != 0)
 }
 
 fn other_cal(vm: &mut Vm, a: &[Zval], base: usize) -> Option<ZObj> {
@@ -1651,7 +1448,6 @@ fn greg_body(vm: &mut Vm, a: &mut [Zval], o: &ZObj) -> bool {
         let u = utf16_of(&id);
         let loc = icu::cstring(&locale);
         let mut status: i32 = U_ZERO_ERROR;
-        super::host_timezone::initialize();
         let cal = unsafe {
             icu::ucal_open(
                 u.as_ptr(),
@@ -1676,10 +1472,7 @@ fn greg_body(vm: &mut Vm, a: &mut [Zval], o: &ZObj) -> bool {
             );
             return false;
         }
-        o.native(|d: &mut CalData| {
-            d.cal = cal;
-            d.weekend = Weekend::for_locale(&locale);
-        });
+        o.native(|d: &mut CalData| d.cal = cal);
         return true;
     }
     // from date/time: 3, 5 or 6 arguments, all ints
@@ -1701,7 +1494,6 @@ fn greg_body(vm: &mut Vm, a: &mut [Zval], o: &ZObj) -> bool {
         return false;
     }
     let mut status: i32 = U_ZERO_ERROR;
-    super::host_timezone::initialize();
     let cal = unsafe {
         icu::ucal_open(
             std::ptr::null(),
@@ -1722,10 +1514,7 @@ fn greg_body(vm: &mut Vm, a: &mut [Zval], o: &ZObj) -> bool {
         unsafe { icu::ucal_close(cal) };
         return false;
     }
-    o.native(|d: &mut CalData| {
-        d.cal = cal;
-        d.weekend = Weekend::for_locale(b"");
-    });
+    o.native(|d: &mut CalData| d.cal = cal);
     true
 }
 
@@ -1791,7 +1580,6 @@ fn greg_from(vm: &mut Vm, a: &mut [Zval], nvals: usize, second: bool) -> Zval {
         None
     };
     let mut status: i32 = U_ZERO_ERROR;
-    super::host_timezone::initialize();
     let cal = unsafe {
         icu::ucal_open(
             std::ptr::null(),
@@ -1817,7 +1605,7 @@ fn greg_from(vm: &mut Vm, a: &mut [Zval], nvals: usize, second: bool) -> Zval {
         unsafe { icu::ucal_close(cal) };
         return Zval::Null;
     }
-    match from_cal(vm, cal, Weekend::for_locale(b"")) {
+    match from_cal(vm, cal) {
         Some(v) => v,
         None => {
             unsafe { icu::ucal_close(cal) };
@@ -1895,7 +1683,6 @@ pub fn clone_data(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
     }
     Some(Extra::Native(Box::new(CalData {
         cal: n,
-        weekend: Weekend::of(o),
         error: Default::default(),
     })))
 }
@@ -2122,11 +1909,4 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
 ];
 
 // Owns native handles/scalars only; no collectable PHP references.
-crate::native_leaf!(
-    CalData,
-    CalData {
-        cal: _,
-        error: _,
-        weekend: _
-    }
-);
+crate::native_leaf!(CalData, CalData { cal: _, error: _ });

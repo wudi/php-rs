@@ -39,9 +39,8 @@ pub struct Conv {
     mode: Mode,
     /// the codec's carried state
     st: State,
-    deflate: Option<Box<super::zlib::ZStream>>,
-    inflate: Option<super::zlib::InflateStream>,
-    zlib_finished: bool,
+    /// the zlib stream, for the stream filters
+    z: Option<ZState>,
     /// the `zError()` text of a failed zlib filter, reported as a notice
     pub error: Option<&'static str>,
     /// `PHP_CONV_ERR_INVALID_SEQ`: filters.c:1352's warning names the filter
@@ -75,6 +74,15 @@ enum State {
         lb_ptr: u32,
         lb_cnt: u32,
     },
+}
+
+/// `php_zlib_filter_data` (zlib_filter.c:26): the z_stream plus its fixed
+/// 0x8000 input/output buffers.
+struct ZState {
+    // boxed: zlib keeps a back-pointer into the z_stream, so it may not move
+    st: Box<super::zlib::ZStream>,
+    /// `data->finished`: deflate has a flush pending, inflate saw Z_STREAM_END
+    finished: bool,
 }
 
 /// `php_conv_get_ulong_prop_ex` (filters.c:1080): a negative value clamps to 0.
@@ -296,7 +304,7 @@ impl Conv {
                 eos: false,
             },
         };
-        let (deflate, inflate, zlib_finished) = match &mode {
+        let z = match &mode {
             Mode::ZlibDeflate {
                 level,
                 window,
@@ -304,29 +312,30 @@ impl Conv {
             } => {
                 // boxed before the init: zlib's deflate_state points back at
                 // the z_stream, so it must not move afterwards
-                let mut st = Box::new(super::zlib::ZStream::new());
+                let mut st = Box::new(super::zlib::ZStream::new(false));
                 // zlib_filter.c:430: deflateInit2(level, Z_DEFLATED, window,
                 // memLevel, 0); a bad init just makes the factory fail
                 if st.init_deflate(*level as i32, *window as i32, *memory as i32, 0) != 0 {
                     return Conv::new(Mode::Base64Decode);
                 }
-                (Some(st), None, true)
+                Some(ZState { st, finished: true })
             }
             Mode::ZlibInflate { window } => {
-                let mut st = super::zlib::InflateStream::new();
-                if st.init(*window as i32) != 0 {
+                let mut st = Box::new(super::zlib::ZStream::new(true));
+                if st.init_inflate(*window as i32) != 0 {
                     return Conv::new(Mode::Base64Decode);
                 }
-                (None, Some(st), false)
+                Some(ZState {
+                    st,
+                    finished: false,
+                })
             }
-            _ => (None, None, false),
+            _ => None,
         };
         Conv {
             mode,
             st,
-            deflate,
-            inflate,
-            zlib_finished,
+            z,
             error: None,
             invalid_seq: false,
         }
@@ -822,9 +831,7 @@ impl Conv {
     /// zlib_filter.c:200: one `deflate` per <=0x8000 input chunk, then the
     /// flush pass when the stream is closing or flushing.
     fn zlib_deflate(&mut self, input: &[u8], out: &mut Vec<u8>, flags: i64) -> bool {
-        let Some(st) = &mut self.deflate else {
-            return false;
-        };
+        let Some(z) = &mut self.z else { return false };
         let closing = flags & 2 != 0;
         let flushing = flags & 1 != 0;
         let mode = if closing {
@@ -837,34 +844,34 @@ impl Conv {
         for chunk in input.chunks(0x8000) {
             let mut remaining = chunk;
             while !remaining.is_empty() {
-                st.z.next_in = remaining.as_ptr() as *mut u8;
-                st.z.avail_in = remaining.len() as u32;
+                z.st.z.next_in = remaining.as_ptr() as *mut u8;
+                z.st.z.avail_in = remaining.len() as u32;
                 let mut buf = vec![0u8; 0x8000];
-                st.z.next_out = buf.as_mut_ptr();
-                st.z.avail_out = buf.len() as u32;
-                self.zlib_finished = mode != zlib_sys::Z_NO_FLUSH;
-                let status = unsafe { zlib_sys::deflate(&mut st.z, mode) };
-                let consumed = remaining.len() - st.z.avail_in as usize;
-                st.z.next_in = std::ptr::null_mut();
-                st.z.avail_in = 0;
-                if status != zlib_sys::Z_OK {
+                z.st.z.next_out = buf.as_mut_ptr();
+                z.st.z.avail_out = buf.len() as u32;
+                z.finished = mode != zlib_sys::Z_NO_FLUSH;
+                let st = unsafe { zlib_sys::deflate(&mut z.st.z, mode) };
+                let consumed = remaining.len() - z.st.z.avail_in as usize;
+                z.st.z.next_in = std::ptr::null_mut();
+                z.st.z.avail_in = 0;
+                if st != zlib_sys::Z_OK {
                     return false;
                 }
-                let n = buf.len() - st.z.avail_out as usize;
+                let n = buf.len() - z.st.z.avail_out as usize;
                 out.extend_from_slice(&buf[..n]);
                 remaining = &remaining[consumed..];
             }
         }
-        if closing || (flushing && !self.zlib_finished) {
+        if closing || (flushing && !z.finished) {
             // "Spit it out!": drain until deflate stops producing
-            let mut status = zlib_sys::Z_OK;
-            while status == zlib_sys::Z_OK {
+            let mut st = zlib_sys::Z_OK;
+            while st == zlib_sys::Z_OK {
                 let mut buf = vec![0u8; 0x8000];
-                st.z.next_out = buf.as_mut_ptr();
-                st.z.avail_out = buf.len() as u32;
-                status = unsafe {
+                z.st.z.next_out = buf.as_mut_ptr();
+                z.st.z.avail_out = buf.len() as u32;
+                st = unsafe {
                     zlib_sys::deflate(
-                        &mut st.z,
+                        &mut z.st.z,
                         if closing {
                             zlib_sys::Z_FINISH
                         } else {
@@ -872,8 +879,8 @@ impl Conv {
                         },
                     )
                 };
-                self.zlib_finished = true;
-                let n = buf.len() - st.z.avail_out as usize;
+                z.finished = true;
+                let n = buf.len() - z.st.z.avail_out as usize;
                 if n > 0 {
                     out.extend_from_slice(&buf[..n]);
                 }
@@ -885,43 +892,58 @@ impl Conv {
     /// zlib_filter.c:56: inflate each chunk, then a final Z_FINISH pass when
     /// the stream closes before Z_STREAM_END.
     fn zlib_inflate(&mut self, input: &[u8], out: &mut Vec<u8>, flags: i64) -> bool {
-        let Some(stream) = &mut self.inflate else {
-            return false;
-        };
+        let Some(z) = &mut self.z else { return false };
         let closing = flags & 2 != 0;
         let mode = if closing {
             zlib_sys::Z_FINISH
         } else {
             zlib_sys::Z_SYNC_FLUSH
         };
-        let mut buf = [0u8; 0x8000];
-        for mut chunk in input.chunks(0x8000) {
-            while !chunk.is_empty() && !self.zlib_finished {
+        for chunk in input.chunks(0x8000) {
+            let mut bin = 0usize;
+            while bin < chunk.len() && !z.finished {
                 if crate::mem::overflow_pending() {
                     return false;
                 }
-                let previous_len = chunk.len();
-                let (status, written) = stream.run(&mut chunk, &mut buf, mode);
-                out.extend_from_slice(&buf[..written]);
-                if status == zlib_sys::Z_STREAM_END {
-                    self.zlib_finished = true;
+                z.st.z.next_in = unsafe { chunk.as_ptr().add(bin) as *mut u8 };
+                z.st.z.avail_in = (chunk.len() - bin) as u32;
+                let mut buf = vec![0u8; 0x8000];
+                z.st.z.next_out = buf.as_mut_ptr();
+                z.st.z.avail_out = buf.len() as u32;
+                let st = unsafe { zlib_sys::inflate(&mut z.st.z, mode) };
+                let n = buf.len() - z.st.z.avail_out as usize;
+                if n > 0 {
+                    out.extend_from_slice(&buf[..n]);
+                }
+                let used = (chunk.len() - bin) - z.st.z.avail_in as usize;
+                z.st.z.next_in = std::ptr::null_mut();
+                z.st.z.avail_in = 0;
+                bin += used;
+                if st == zlib_sys::Z_STREAM_END {
+                    z.finished = true;
                     break;
                 }
-                if status != zlib_sys::Z_OK && status != zlib_sys::Z_BUF_ERROR {
-                    self.error = Some(super::zlib::z_error(status));
+                if st != zlib_sys::Z_OK && st != zlib_sys::Z_BUF_ERROR {
+                    // zlib_filter.c:86: E_NOTICE "zlib: %s"
+                    self.error = Some(super::zlib::z_error(st));
                     return false;
                 }
-                if chunk.len() == previous_len && written == 0 {
+                if used == 0 && n == 0 {
                     break;
                 }
             }
         }
-        if !self.zlib_finished && closing {
-            let mut status = zlib_sys::Z_OK;
-            while status == zlib_sys::Z_OK && !crate::mem::overflow_pending() {
-                let (result, written) = stream.run(&mut &[][..], &mut buf, zlib_sys::Z_FINISH);
-                out.extend_from_slice(&buf[..written]);
-                status = result;
+        if !z.finished && closing {
+            let mut st = zlib_sys::Z_OK;
+            while st == zlib_sys::Z_OK && !crate::mem::overflow_pending() {
+                let mut buf = vec![0u8; 0x8000];
+                z.st.z.next_out = buf.as_mut_ptr();
+                z.st.z.avail_out = buf.len() as u32;
+                st = unsafe { zlib_sys::inflate(&mut z.st.z, zlib_sys::Z_FINISH) };
+                let n = buf.len() - z.st.z.avail_out as usize;
+                if n > 0 {
+                    out.extend_from_slice(&buf[..n]);
+                }
             }
         }
         true

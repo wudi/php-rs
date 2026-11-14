@@ -2,7 +2,6 @@
 //! (datepatterngenerator_methods.cpp). `udatpg_*` maps a "skeleton" such as
 //! `YYYYMMMdd` onto the locale's date/time pattern for those fields.
 
-use super::utf::{utf8_or_none as utf8_of, utf16 as utf16_from_utf8};
 use std::rc::Rc;
 
 use super::icu::{self, U_ZERO_ERROR};
@@ -63,6 +62,75 @@ fn check(vm: &mut Vm, o: &ZObj, msg: &str) -> bool {
         return false;
     }
     true
+}
+
+/// `intl_stringFromChar` (intl_convertcpp.cpp:24): one `u_strFromUTF8WithSub`
+/// with no substitution, into a buffer of `len + 1` units.
+fn utf16_from_utf8(b: &[u8]) -> Result<Vec<u16>, i32> {
+    if b.len() > i32::MAX as usize {
+        return Err(icu::U_BUFFER_OVERFLOW_ERROR);
+    }
+    let cap = b.len() as i32 + 1;
+    let mut out = vec![0u16; cap as usize];
+    let mut got = 0i32;
+    let mut status: i32 = U_ZERO_ERROR;
+    unsafe {
+        icu::u_strFromUTF8WithSub(
+            out.as_mut_ptr(),
+            cap,
+            &mut got,
+            b.as_ptr().cast(),
+            b.len() as i32,
+            -1, // U_SENTINEL: no substitution
+            std::ptr::null_mut(),
+            &mut status,
+        );
+    }
+    if icu::u_failure(status) {
+        return Err(status);
+    }
+    out.truncate(got.max(0) as usize);
+    Ok(out)
+}
+
+fn utf8_of(s: &[u16]) -> Option<Vec<u8>> {
+    let mut status: i32 = U_ZERO_ERROR;
+    let mut len = 0i32;
+    unsafe {
+        icu::u_strToUTF8(
+            std::ptr::null_mut(),
+            0,
+            &mut len,
+            s.as_ptr(),
+            s.len() as i32,
+            &mut status,
+        );
+    }
+    if status != super::U_BUFFER_OVERFLOW_ERROR && status != super::U_STRING_NOT_TERMINATED_WARNING
+    {
+        if !icu::u_failure(status) && len == 0 {
+            return Some(Vec::new());
+        }
+        return None;
+    }
+    let mut out = vec![0u8; len as usize + 1];
+    status = U_ZERO_ERROR;
+    let mut got = 0i32;
+    unsafe {
+        icu::u_strToUTF8(
+            out.as_mut_ptr().cast(),
+            len + 1,
+            &mut got,
+            s.as_ptr(),
+            s.len() as i32,
+            &mut status,
+        );
+    }
+    if icu::u_failure(status) {
+        return None;
+    }
+    out.truncate(got.max(0) as usize);
+    Some(out)
 }
 
 /// The two-call `udatpg_getSkeleton` / `udatpg_getBestPattern` shape.

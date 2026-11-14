@@ -33,187 +33,10 @@ const KIND_CP: u8 = 2;
 /// `BreakIterator::DONE` / `U_SENTINEL`.
 const DONE: i64 = -1;
 
-struct GraphemeCursor {
-    boundaries: Rc<[usize]>,
-    index: usize,
-    cached_from: usize,
-    cached_through: usize,
-    done: bool,
-}
-
-impl GraphemeCursor {
-    fn new(text: &[u8]) -> Self {
-        Self {
-            boundaries: super::grapheme::byte_boundaries(text).collect(),
-            index: 0,
-            cached_from: 0,
-            cached_through: 0,
-            done: false,
-        }
-    }
-
-    fn current(&self) -> i64 {
-        self.boundaries[self.index] as i64
-    }
-
-    fn first(&mut self) -> i64 {
-        self.seek(0);
-        self.done = false;
-        0
-    }
-
-    fn last(&mut self) -> i64 {
-        self.seek(*self.boundaries.last().unwrap_or(&0));
-        self.done = false;
-        self.current()
-    }
-
-    fn next(&mut self) -> i64 {
-        if self.index + 1 == self.boundaries.len() {
-            self.done = true;
-            return DONE;
-        }
-        self.index += 1;
-        if self.index > self.cached_through {
-            // ICU prefetches six more boundaries on a cache miss. On a cache
-            // hit it preserves the DONE state from a preceding failed move.
-            self.extend_cache((self.index + 6).min(self.boundaries.len() - 1));
-            self.done = false;
-        }
-        if self.done { DONE } else { self.current() }
-    }
-
-    fn previous(&mut self) -> i64 {
-        self.done = self.index == 0;
-        if self.done {
-            return DONE;
-        }
-        self.index -= 1;
-        self.cached_from = self.cached_from.min(self.index);
-        self.current()
-    }
-
-    fn extend_cache(&mut self, through: usize) {
-        self.cached_through = through;
-        // The ICU cache retains up to 128 boundaries and drops six at a time.
-        if through - self.cached_from >= 128 {
-            self.cached_from += (through - self.cached_from - 127).div_ceil(6) * 6;
-        }
-    }
-
-    fn seek(&mut self, offset: usize) {
-        let index = self.boundaries.partition_point(|&pos| pos <= offset) - 1;
-        let near_start = offset.saturating_add(15) > self.boundaries[self.cached_from];
-        let near_end = offset < self.boundaries[self.cached_through].saturating_add(15);
-        if !near_start || !near_end {
-            let backup = index.saturating_sub(2);
-            if offset <= 15 {
-                self.cached_from = 0;
-                self.cached_through = 0;
-            } else if !(index > self.cached_through
-                && self.boundaries[backup]
-                    < self.boundaries[self.cached_through].saturating_add(15))
-            {
-                self.cached_from = backup;
-                self.cached_through = backup;
-            }
-        }
-        if index < self.cached_from {
-            self.cached_from = index;
-        }
-        if index > self.cached_through {
-            let batches = (index - self.cached_through).div_ceil(7);
-            self.extend_cache((self.cached_through + batches * 7).min(self.boundaries.len() - 1));
-        }
-        self.index = index;
-    }
-
-    fn following(&mut self, offset: i32, text: &[u8]) -> i64 {
-        if offset < 0 {
-            return self.first();
-        }
-        self.seek(utf8_codepoint_start(text, offset as usize));
-        self.done = false;
-        self.next()
-    }
-
-    fn preceding(&mut self, offset: i32, text: &[u8]) -> i64 {
-        if i64::from(offset) > text.len() as i64 {
-            return self.last();
-        }
-        let offset = utf8_codepoint_start(text, offset.max(0) as usize);
-        self.seek(offset);
-        if self.current() as usize == offset {
-            self.previous()
-        } else {
-            self.done = false;
-            self.current()
-        }
-    }
-
-    fn is_boundary(&mut self, offset: i32, text: &[u8]) -> bool {
-        if offset < 0 {
-            self.first();
-            return false;
-        }
-        self.seek(utf8_codepoint_start(text, offset as usize));
-        self.done = false;
-        if self.current() == i64::from(offset) {
-            return true;
-        }
-        if (offset as usize) <= text.len() {
-            self.next();
-        }
-        false
-    }
-
-    fn move_by(&mut self, count: i32) -> i64 {
-        let mut current = self.current();
-        for _ in 0..count.unsigned_abs() {
-            current = if count > 0 {
-                self.next()
-            } else {
-                self.previous()
-            };
-            if current == DONE {
-                break;
-            }
-        }
-        current
-    }
-}
-
-fn utf8_codepoint_start(text: &[u8], offset: usize) -> usize {
-    let offset = offset.min(text.len());
-    if !text.get(offset).is_some_and(|byte| byte & 0xc0 == 0x80) {
-        return offset;
-    }
-    for start in (offset.saturating_sub(3)..offset).rev() {
-        if !matches!(text[start], 0xc2..=0xf4) {
-            continue;
-        }
-        let end = (start + 4).min(text.len());
-        let Some(chunk) = text[start..end].utf8_chunks().next() else {
-            break;
-        };
-        let length = chunk
-            .valid()
-            .chars()
-            .next()
-            .map_or(chunk.invalid().len(), char::len_utf8);
-        if start + length > offset {
-            return start;
-        }
-        break;
-    }
-    offset
-}
-
 pub struct BiData {
     pub kind: u8,
     pub bi: *mut icu::UBreakIterator,
     pub error: super::IntlError,
-    grapheme: Option<GraphemeCursor>,
     /// the UTF-8 text of the last `setText()`, as `BreakIterator_object.text`.
     /// Shared with clones: ICU's UText only keeps the buffer, so the buffer
     /// must outlive every iterator built from it.
@@ -239,7 +62,6 @@ fn fresh() -> BiData {
         kind: KIND_NONE,
         bi: std::ptr::null_mut(),
         error: Default::default(),
-        grapheme: None,
         text: None,
         compiled: None,
         cp: 0,
@@ -412,152 +234,107 @@ fn biter(o: &ZObj) -> *mut icu::UBreakIterator {
 }
 
 pub(super) fn nav_first(o: &ZObj) -> i64 {
-    o.native(|d: &mut BiData| {
-        if let Some(cursor) = d.grapheme.as_mut() {
-            return cursor.first();
-        }
-        match d.kind {
-            KIND_ICU => unsafe { icu::ubrk_first(d.bi) as i64 },
-            _ => {
-                d.cp = 0;
-                d.last_cp = DONE;
-                0
-            }
+    o.native(|d: &mut BiData| match d.kind {
+        KIND_ICU => unsafe { icu::ubrk_first(d.bi) as i64 },
+        _ => {
+            d.cp = 0;
+            d.last_cp = DONE;
+            0
         }
     })
     .unwrap_or(DONE)
 }
 
 fn nav_last(o: &ZObj) -> i64 {
-    o.native(|d: &mut BiData| {
-        if let Some(cursor) = d.grapheme.as_mut() {
-            return cursor.last();
-        }
-        match d.kind {
-            KIND_ICU => unsafe { icu::ubrk_last(d.bi) as i64 },
-            _ => {
-                d.cp = d.text.as_ref().map_or(0, |t| t.len());
-                d.last_cp = DONE;
-                d.cp as i64
-            }
+    o.native(|d: &mut BiData| match d.kind {
+        KIND_ICU => unsafe { icu::ubrk_last(d.bi) as i64 },
+        _ => {
+            d.cp = d.text.as_ref().map_or(0, |t| t.len());
+            d.last_cp = DONE;
+            d.cp as i64
         }
     })
     .unwrap_or(DONE)
 }
 
 pub(super) fn nav_next(o: &ZObj) -> i64 {
-    o.native(|d: &mut BiData| {
-        if let Some(cursor) = d.grapheme.as_mut() {
-            return cursor.next();
-        }
-        match d.kind {
-            KIND_ICU => unsafe { icu::ubrk_next(d.bi) as i64 },
-            _ => cp_next(d),
-        }
+    o.native(|d: &mut BiData| match d.kind {
+        KIND_ICU => unsafe { icu::ubrk_next(d.bi) as i64 },
+        _ => cp_next(d),
     })
     .unwrap_or(DONE)
 }
 
 fn nav_previous(o: &ZObj) -> i64 {
-    o.native(|d: &mut BiData| {
-        if let Some(cursor) = d.grapheme.as_mut() {
-            return cursor.previous();
-        }
-        match d.kind {
-            KIND_ICU => unsafe { icu::ubrk_previous(d.bi) as i64 },
-            _ => cp_previous(d),
-        }
+    o.native(|d: &mut BiData| match d.kind {
+        KIND_ICU => unsafe { icu::ubrk_previous(d.bi) as i64 },
+        _ => cp_previous(d),
     })
     .unwrap_or(DONE)
 }
 
 pub(super) fn nav_current(o: &ZObj) -> i64 {
-    o.native(|d: &mut BiData| {
-        if let Some(cursor) = d.grapheme.as_mut() {
-            return cursor.current();
-        }
-        match d.kind {
-            KIND_ICU => unsafe { icu::ubrk_current(d.bi) as i64 },
-            _ => d.cp as i64,
-        }
+    o.native(|d: &mut BiData| match d.kind {
+        KIND_ICU => unsafe { icu::ubrk_current(d.bi) as i64 },
+        _ => d.cp as i64,
     })
     .unwrap_or(DONE)
 }
 
 fn nav_following(o: &ZObj, off: i32) -> i64 {
-    o.native(|d: &mut BiData| {
-        if let Some(cursor) = d.grapheme.as_mut() {
-            return cursor.following(off, d.text.as_deref().map_or(&[], Vec::as_slice));
-        }
-        match d.kind {
-            KIND_ICU => unsafe { icu::ubrk_following(d.bi, off) as i64 },
-            _ => {
-                d.cp = boundary_before(bytes(d), off.max(0) as usize);
-                cp_next(d)
-            }
+    o.native(|d: &mut BiData| match d.kind {
+        KIND_ICU => unsafe { icu::ubrk_following(d.bi, off) as i64 },
+        _ => {
+            d.cp = boundary_before(bytes(d), off.max(0) as usize);
+            cp_next(d)
         }
     })
     .unwrap_or(DONE)
 }
 
 fn nav_preceding(o: &ZObj, off: i32) -> i64 {
-    o.native(|d: &mut BiData| {
-        if let Some(cursor) = d.grapheme.as_mut() {
-            return cursor.preceding(off, d.text.as_deref().map_or(&[], Vec::as_slice));
-        }
-        match d.kind {
-            KIND_ICU => unsafe { icu::ubrk_preceding(d.bi, off) as i64 },
-            _ => {
-                d.cp = boundary_before(bytes(d), off.max(0) as usize);
-                cp_previous(d)
-            }
+    o.native(|d: &mut BiData| match d.kind {
+        KIND_ICU => unsafe { icu::ubrk_preceding(d.bi, off) as i64 },
+        _ => {
+            d.cp = boundary_before(bytes(d), off.max(0) as usize);
+            cp_previous(d)
         }
     })
     .unwrap_or(DONE)
 }
 
 fn nav_next_by(o: &ZObj, n: i32) -> i64 {
-    o.native(|d: &mut BiData| {
-        if let Some(cursor) = d.grapheme.as_mut() {
-            return cursor.move_by(n);
-        }
-        match d.kind {
-            KIND_ICU => {
-                let mut r = unsafe { icu::ubrk_current(d.bi) };
-                for _ in 0..n.unsigned_abs() {
-                    r = unsafe {
-                        if n > 0 {
-                            icu::ubrk_next(d.bi)
-                        } else {
-                            icu::ubrk_previous(d.bi)
-                        }
-                    };
-                    if r == DONE as i32 {
-                        break;
+    o.native(|d: &mut BiData| match d.kind {
+        KIND_ICU => {
+            let mut r = unsafe { icu::ubrk_current(d.bi) };
+            for _ in 0..n.unsigned_abs() {
+                r = unsafe {
+                    if n > 0 {
+                        icu::ubrk_next(d.bi)
+                    } else {
+                        icu::ubrk_previous(d.bi)
                     }
+                };
+                if r == DONE as i32 {
+                    break;
                 }
-                r as i64
             }
-            _ => cp_move(d, n),
+            r as i64
         }
+        _ => cp_move(d, n),
     })
     .unwrap_or(DONE)
 }
 
 fn nav_is_boundary(o: &ZObj, off: i32) -> bool {
-    o.native(|d: &mut BiData| {
-        if let Some(cursor) = d.grapheme.as_mut() {
-            return cursor.is_boundary(off, d.text.as_deref().map_or(&[], Vec::as_slice));
-        }
-        match d.kind {
-            KIND_ICU => unsafe { icu::ubrk_isBoundary(d.bi, off) != 0 },
-            _ => {
-                // `utext_setNativeIndex` has side effects, and the comparison is
-                // against the (possibly rounded) native index
-                let t = bytes(d);
-                d.cp = boundary_before(t, off.max(0) as usize);
-                d.cp as i64 == off as i64
-            }
+    o.native(|d: &mut BiData| match d.kind {
+        KIND_ICU => unsafe { icu::ubrk_isBoundary(d.bi, off) != 0 },
+        _ => {
+            // `utext_setNativeIndex` has side effects, and the comparison is
+            // against the (possibly rounded) native index
+            let t = bytes(d);
+            d.cp = boundary_before(t, off.max(0) as usize);
+            d.cp as i64 == off as i64
         }
     })
     .unwrap_or(false)
@@ -603,9 +380,6 @@ fn factory(vm: &mut Vm, a: &mut [Zval], kind: i32) -> Zval {
     o.native(|d: &mut BiData| {
         d.kind = KIND_ICU;
         d.bi = p;
-        if kind == UBRK_CHARACTER {
-            d.grapheme = Some(GraphemeCursor::new(&[]));
-        }
     });
     Zval::Obj(o)
 }
@@ -653,15 +427,6 @@ fn set_text(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Bool(false);
     };
-    if o.native(|d: &mut BiData| d.grapheme.is_some())
-        .unwrap_or(false)
-    {
-        o.native(|d: &mut BiData| {
-            d.grapheme = Some(GraphemeCursor::new(&text));
-            d.text = Some(Rc::new(text));
-        });
-        return Zval::Bool(true);
-    }
     let p = biter(&o);
     if !p.is_null() {
         let mut status: i32 = U_ZERO_ERROR;
@@ -1086,7 +851,6 @@ pub fn debug_info(o: &ZObj) -> crate::array::ZArray {
     let ty = if kind == KIND_CP {
         "N3PHP22CodePointBreakIteratorE"
     } else {
-        // Match the ICU version exposed by this extension and the pinned PHP.
         "N6icu_7922RuleBasedBreakIteratorE"
     };
     out.set(crate::array::Key::from("type"), Zval::from(ty));
@@ -1119,7 +883,7 @@ pub fn clone_data(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
     if !is_breakiter(o) {
         return None;
     }
-    let (kind, p, text, compiled, cp, last_cp, grapheme) = match o.native(|d: &mut BiData| {
+    let (kind, p, text, compiled, cp, last_cp) = match o.native(|d: &mut BiData| {
         (
             d.kind,
             d.bi,
@@ -1127,14 +891,6 @@ pub fn clone_data(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
             d.compiled.clone(),
             d.cp,
             d.last_cp,
-            d.grapheme.as_ref().map(|cursor| GraphemeCursor {
-                boundaries: cursor.boundaries.clone(),
-                index: cursor.index,
-                // ICU clones the position but starts with an empty break cache.
-                cached_from: cursor.index,
-                cached_through: cursor.index,
-                done: cursor.done,
-            }),
         )
     }) {
         Some(v) => v,
@@ -1157,7 +913,6 @@ pub fn clone_data(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
     Some(Extra::Native(Box::new(BiData {
         kind,
         bi: n,
-        grapheme,
         error: Default::default(),
         text,
         compiled,
@@ -1236,7 +991,6 @@ crate::native_leaf!(
         kind: _,
         bi: _,
         error: _,
-        grapheme: _,
         text: _,
         compiled: _,
         cp: _,

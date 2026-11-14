@@ -12,6 +12,8 @@ use crate::resource::{
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
+use libz_sys as z;
+
 /// `strerror` text, which is what PHP prints (Rust's adds "(os error N)").
 /// Uses the thread-safe `strerror_r`: `strerror` returns a shared static
 /// buffer, so two worker threads formatting a warning could tear it.
@@ -747,20 +749,22 @@ pub(crate) fn open_gz(
         ));
         return None;
     };
-    let Some(handle) = super::zlib::GzHandle::open(fd, mode, s) else {
+    let gz = unsafe { z::gzdopen(libc::dup(fd), cstring(mode).as_ptr()) };
+    if gz.is_null() {
         vm.warn(format!("{fname}(): gzopen failed"));
         return None;
-    };
+    }
     // the context's ["zlib"]["level"] option (zlib_fopen_wrapper.c:204)
     if let Some(lvl) = ctx
         .as_ref()
         .and_then(|c| super::context::get_option_deref(c, "zlib", "level"))
     {
         let level = crate::vm::ops::to_long(&lvl.deref()) as i32;
-        if !handle.set_level(level) {
+        if unsafe { z::gzsetparams(gz, level, z::Z_DEFAULT_STRATEGY) } != z::Z_OK {
             vm.warn("failed setting compression level");
         }
     }
+    let handle = super::zlib::GzHandle::new(gz, s);
     // only php_stream_gzopen through the wrapper sets stream->wrapper; gzopen()
     // calls it with a NULL wrapper, so no wrapper_type in the meta array
     let mut o = Opened::new(StreamData::Gz(Box::new(handle)), None, "ZLIB", mode);
@@ -775,6 +779,16 @@ fn is_plain_path(path: &[u8]) -> bool {
         return true;
     }
     path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"file://")
+}
+
+fn cstring(b: &[u8]) -> std::ffi::CString {
+    std::ffi::CString::new(
+        b.iter()
+            .copied()
+            .take_while(|&c| c != 0)
+            .collect::<Vec<u8>>(),
+    )
+    .unwrap_or_default()
 }
 
 /// `php_resolve_path` (fopen_wrappers.c:508): a plain relative name is tried

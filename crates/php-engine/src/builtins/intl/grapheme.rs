@@ -1,9 +1,7 @@
-//! PHP grapheme functions. ICU4X supplies Unicode cluster boundaries for
-//! slicing, extraction and edit distance. ICU4C still supplies collated
-//! substring searching.
-
-use icu_properties::{CodePointMapData, props::IndicConjunctBreak};
-use icu_segmenter::GraphemeClusterSegmenter;
+//! ext/intl/grapheme: the `grapheme_*` functions (grapheme_string.c and
+//! grapheme_util.c). ICU's character break iterator defines the clusters and
+//! `usearch_*` (over a collator) does the searching; this is PHP's ASCII fast
+//! paths, offset bookkeeping and the returned byte ranges.
 
 use super::icu::{self, U_ZERO_ERROR};
 use crate::func::BuiltinFn;
@@ -19,17 +17,96 @@ const EXTR_MAXBYTES: i64 = 1;
 const EXTR_MAXCHARS: i64 = 2;
 
 const UBRK_CHARACTER: i32 = 0;
+const UBRK_DONE: i32 = -1;
 const USEARCH_DONE: i32 = -1;
+const UCOL_EQUAL: i32 = 0;
 const UCOL_SECONDARY: i32 = 1;
 /// `UCOL_STRENGTH`
 const UCOL_ATTRIBUTE_STRENGTH: i32 = 5;
 
 // ---- shared conversions ---------------------------------------------------------------
 
-fn utf16_of(bytes: &[u8]) -> Option<Vec<u16>> {
-    Some(std::str::from_utf8(bytes).ok()?.encode_utf16().collect())
+fn utf16_of(b: &[u8]) -> Option<Vec<u16>> {
+    let mut status: i32 = U_ZERO_ERROR;
+    let mut len = 0i32;
+    unsafe {
+        icu::u_strFromUTF8(
+            std::ptr::null_mut(),
+            0,
+            &mut len,
+            b.as_ptr() as *const _,
+            b.len() as i32,
+            &mut status,
+        );
+    }
+    if status != super::U_BUFFER_OVERFLOW_ERROR && status != super::U_STRING_NOT_TERMINATED_WARNING
+    {
+        if !icu::u_failure(status) && len == 0 {
+            return Some(Vec::new());
+        }
+        return None;
+    }
+    let mut out = vec![0u16; len as usize + 1];
+    status = U_ZERO_ERROR;
+    let mut got = 0i32;
+    unsafe {
+        icu::u_strFromUTF8(
+            out.as_mut_ptr(),
+            out.len() as i32,
+            &mut got,
+            b.as_ptr() as *const _,
+            b.len() as i32,
+            &mut status,
+        );
+    }
+    if icu::u_failure(status) {
+        return None;
+    }
+    out.truncate(got.max(0) as usize);
+    Some(out)
 }
 
+pub(super) fn utf8_of(s: &[u16]) -> Option<Vec<u8>> {
+    let mut status: i32 = U_ZERO_ERROR;
+    let mut len = 0i32;
+    unsafe {
+        icu::u_strToUTF8(
+            std::ptr::null_mut(),
+            0,
+            &mut len,
+            s.as_ptr(),
+            s.len() as i32,
+            &mut status,
+        );
+    }
+    if status != super::U_BUFFER_OVERFLOW_ERROR && status != super::U_STRING_NOT_TERMINATED_WARNING
+    {
+        if !icu::u_failure(status) && len == 0 {
+            return Some(Vec::new());
+        }
+        return None;
+    }
+    let mut out = vec![0u8; len as usize + 1];
+    status = U_ZERO_ERROR;
+    let mut got = 0i32;
+    unsafe {
+        icu::u_strToUTF8(
+            out.as_mut_ptr() as *mut _,
+            len + 1,
+            &mut got,
+            s.as_ptr(),
+            s.len() as i32,
+            &mut status,
+        );
+    }
+    if icu::u_failure(status) {
+        return None;
+    }
+    out.truncate(got.max(0) as usize);
+    Some(out)
+}
+
+/// `grapheme_get_break_iterator`: a clone of the shared character iterator.
 fn get_bi() -> Option<*mut icu::UBreakIterator> {
     thread_local! {
         // `INTL_G(grapheme_iterator)`: one shared reader, cloned per call
@@ -64,51 +141,18 @@ fn get_bi() -> Option<*mut icu::UBreakIterator> {
     })
 }
 
-pub(super) fn byte_boundaries(bytes: &[u8]) -> impl Iterator<Item = usize> + '_ {
-    let properties = CodePointMapData::<IndicConjunctBreak>::new();
-    let mut previous = 0;
-    GraphemeClusterSegmenter::new()
-        .segment_utf8(bytes)
-        .filter(move |&offset| {
-            let preceding = &bytes[previous..offset];
-            previous = offset;
-            // ICU 79's GB9c joins Linker Extend* Consonant even if
-            // no consonant precedes the linker.
-            let next_bytes = &bytes[offset..];
-            let Some(next) = next_bytes[..next_bytes.len().min(4)]
-                .utf8_chunks()
-                .next()
-                .and_then(|chunk| chunk.valid().chars().next())
-            else {
-                return true;
-            };
-            if properties.get(next) != IndicConjunctBreak::Consonant {
-                return true;
-            }
-            let tail = preceding
-                .utf8_chunks()
-                .last()
-                .filter(|chunk| chunk.invalid().is_empty());
-            !tail.is_some_and(|chunk| {
-                chunk
-                    .valid()
-                    .chars()
-                    .rev()
-                    .map(|ch| properties.get(ch))
-                    .find(|&property| property != IndicConjunctBreak::Extend)
-                    == Some(IndicConjunctBreak::Linker)
-            })
-        })
-}
-
-fn utf16_boundaries(text: &str) -> impl Iterator<Item = usize> + '_ {
-    let mut byte_offset = 0;
-    let mut units = 0;
-    byte_boundaries(text.as_bytes()).map(move |end| {
-        units += text[byte_offset..end].encode_utf16().count();
-        byte_offset = end;
-        units
-    })
+fn count_graphemes(bi: *mut icu::UBreakIterator, s: &[u16]) -> i32 {
+    let mut status: i32 = U_ZERO_ERROR;
+    unsafe { icu::ubrk_setText(bi, s.as_ptr(), s.len() as i32, &mut status) };
+    let mut n = 0;
+    loop {
+        let pos = unsafe { icu::ubrk_next(bi) };
+        if pos == UBRK_DONE {
+            break;
+        }
+        n += 1;
+    }
+    n
 }
 
 /// `grapheme_ascii_check`: `None` when a byte is above 0x7f or a CR/LF pair
@@ -125,26 +169,32 @@ fn ascii_check(b: &[u8]) -> Option<usize> {
     Some(b.len())
 }
 
-fn haystack_offset(boundaries: &[(i32, usize)], offset: i32) -> Option<(usize, i32)> {
-    let clusters = boundaries.len() - 1;
-    let index = if offset < 0 {
-        clusters.checked_sub(offset.unsigned_abs() as usize)?
+/// `grapheme_get_haystack_offset`: turn a grapheme index into a UTF-16 offset.
+fn haystack_offset(bi: *mut icu::UBreakIterator, offset: i32) -> i32 {
+    if offset == 0 {
+        return 0;
+    }
+    let forward = offset > 0;
+    let mut off = offset;
+    if forward {
+        unsafe { icu::ubrk_first(bi) };
     } else {
-        offset as usize
-    };
-    boundaries.get(index).map(|&(units, _)| (index, units))
-}
-
-fn search_boundaries(text: &str) -> Vec<(i32, usize)> {
-    let mut bytes = 0;
-    let mut units = 0;
-    byte_boundaries(text.as_bytes())
-        .map(|end| {
-            units += text[bytes..end].encode_utf16().count() as i32;
-            bytes = end;
-            (units, end)
-        })
-        .collect()
+        unsafe { icu::ubrk_last(bi) };
+    }
+    let mut pos = 0;
+    while pos != UBRK_DONE && off != 0 {
+        pos = unsafe {
+            if forward {
+                icu::ubrk_next(bi)
+            } else {
+                icu::ubrk_previous(bi)
+            }
+        };
+        if pos != UBRK_DONE {
+            off += if forward { -1 } else { 1 };
+        }
+    }
+    if off != 0 { -1 } else { pos }
 }
 
 fn set_error(vm: &mut Vm, msg: &str) {
@@ -158,16 +208,21 @@ fn strlen(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if ascii_check(&s).is_some() {
         return Zval::Long(s.len() as i64);
     }
-    if std::str::from_utf8(&s).is_err() {
-        super::error_set(
-            vm,
-            icu::U_INVALID_CHAR_FOUND,
-            "Error converting input string to UTF-16",
-        );
+    let Some(u) = utf16_of(&s) else {
+        super::set_error_code(vm, 0);
+        set_error(vm, "Error converting input string to UTF-16");
         return Zval::Null;
+    };
+    let Some(bi) = get_bi() else {
+        return Zval::Bool(false);
+    };
+    let n = count_graphemes(bi, &u);
+    unsafe { icu::ubrk_close(bi) };
+    if n >= 0 {
+        Zval::Long(n as i64)
+    } else {
+        Zval::Bool(false)
     }
-    let count = byte_boundaries(&s).skip(1).count();
-    Zval::Long(count as i64)
 }
 
 // ---- strpos family --------------------------------------------------------------------
@@ -179,8 +234,8 @@ fn outside_string(v: i64, len: usize) -> bool {
 }
 
 /// `grapheme_strpos_utf16` (grapheme_util.c:95). `last` searches backwards,
-/// `ignore_case` lowers the collator strength. `byte_pos` receives the
-/// byte offset of the match in the original UTF-8 input.
+/// `ignore_case` lowers the collator strength; `uchar_pos` receives the UTF-16
+/// index the match starts at.
 fn strpos_utf16(
     vm: &mut Vm,
     haystack: &[u8],
@@ -189,12 +244,12 @@ fn strpos_utf16(
     ignore_case: bool,
     last: bool,
     locale: &[u8],
-    byte_pos: Option<&mut usize>,
+    uchar_pos: Option<&mut i32>,
 ) -> i32 {
     if haystack.is_empty() && !needle.is_empty() {
         return -1;
     }
-    let Ok(haystack_text) = std::str::from_utf8(haystack) else {
+    let Some(uh) = utf16_of(haystack) else {
         super::set_error_code(vm, 0);
         set_error(vm, "Error converting input string to UTF-16");
         return -1;
@@ -204,20 +259,6 @@ fn strpos_utf16(
         set_error(vm, "Error converting needle string to UTF-16");
         return -1;
     };
-    let boundaries = search_boundaries(haystack_text);
-    let offset_info = haystack_offset(&boundaries, offset);
-    if un.is_empty() {
-        let Some((index, _)) = offset_info else {
-            vm.arg_value_error(3, "must be contained in argument #1 ($haystack)");
-            return -1;
-        };
-        return if last && offset >= 0 {
-            (boundaries.len() - 1) as i32
-        } else {
-            index as i32
-        };
-    }
-    let uh: Vec<_> = haystack_text.encode_utf16().collect();
     let Some(bi) = get_bi() else {
         set_error(vm, "Failed to get iterator");
         return -1;
@@ -229,6 +270,22 @@ fn strpos_utf16(
         set_error(vm, "Failed to set up iterator");
         unsafe { icu::ubrk_close(bi) };
         return -1;
+    }
+    let mut offset_pos = 0;
+    if un.is_empty() {
+        offset_pos = haystack_offset(bi, offset);
+        if offset_pos == -1 {
+            vm.arg_value_error(3, "must be contained in argument #1 ($haystack)");
+            unsafe { icu::ubrk_close(bi) };
+            return -1;
+        }
+        let ret = if last && offset >= 0 {
+            count_graphemes(bi, &uh)
+        } else {
+            count_graphemes(bi, &uh[..offset_pos.max(0) as usize])
+        };
+        unsafe { icu::ubrk_close(bi) };
+        return ret;
     }
     status = U_ZERO_ERROR;
     let cl = icu::cstring(locale);
@@ -266,21 +323,16 @@ fn strpos_utf16(
         }
         unsafe { icu::usearch_reset(src) };
     }
-    let Some((_, offset_pos)) = offset_info else {
-        vm.arg_value_error(3, "must be contained in argument #1 ($haystack)");
-        unsafe {
-            icu::usearch_close(src);
-            icu::ubrk_close(bi);
-        }
-        return -1;
-    };
-    let boundary = |offset| boundaries.binary_search_by_key(&offset, |&(units, _)| units);
-    let valid_match = |start| {
-        start != USEARCH_DONE
-            && boundary(start).is_ok()
-            && boundary(start + unsafe { icu::usearch_getMatchedLength(src) }).is_ok()
-    };
     if offset != 0 {
+        offset_pos = haystack_offset(bi, offset);
+        if offset_pos == -1 {
+            vm.arg_value_error(3, "must be contained in argument #1 ($haystack)");
+            unsafe {
+                icu::usearch_close(src);
+                icu::ubrk_close(bi);
+            }
+            return -1;
+        }
         status = U_ZERO_ERROR;
         unsafe { icu::usearch_setOffset(src, if last { 0 } else { offset_pos }, &mut status) };
         if icu::u_failure(status) {
@@ -297,41 +349,23 @@ fn strpos_utf16(
     if last {
         if offset >= 0 {
             char_pos = unsafe { icu::usearch_last(src, &mut status) };
-            while !icu::u_failure(status) && char_pos >= offset_pos && !valid_match(char_pos) {
-                // ICU reports an ignorable needle as a zero-length match.
-                // PHP rejects it when that position is inside a cluster.
-                if unsafe { icu::usearch_getMatchedLength(src) } == 0 {
-                    char_pos = USEARCH_DONE;
-                    break;
-                }
-                char_pos = unsafe { icu::usearch_previous(src, &mut status) };
-            }
             if char_pos < offset_pos {
                 char_pos = USEARCH_DONE;
             }
         } else {
             // searching backwards is unreliable, so walk forwards
             let mut prev = USEARCH_DONE;
-            let mut search_from = 0;
             loop {
                 char_pos = unsafe { icu::usearch_next(src, &mut status) };
                 if char_pos == USEARCH_DONE || char_pos > offset_pos {
                     char_pos = prev;
                     break;
                 }
-                if valid_match(char_pos) {
-                    prev = char_pos;
-                }
-                let index = boundaries.partition_point(|&(units, _)| units <= char_pos);
-                let Some(&(next, _)) = boundaries.get(index) else {
-                    char_pos = prev;
-                    break;
-                };
-                if next <= search_from {
-                    char_pos = prev;
+                prev = char_pos;
+                let next = unsafe { icu::ubrk_following(bi, char_pos) };
+                if next == UBRK_DONE {
                     break;
                 }
-                search_from = next;
                 unsafe { icu::usearch_setOffset(src, next, &mut status) };
                 if icu::u_failure(status) {
                     super::set_error_code(vm, status);
@@ -346,22 +380,6 @@ fn strpos_utf16(
         }
     } else {
         char_pos = unsafe { icu::usearch_next(src, &mut status) };
-        let mut search_from = offset_pos;
-        while !icu::u_failure(status) && char_pos != USEARCH_DONE && !valid_match(char_pos) {
-            if unsafe { icu::usearch_getMatchedLength(src) } == 0 {
-                char_pos = USEARCH_DONE;
-                break;
-            }
-            let index =
-                boundaries.partition_point(|&(units, _)| units <= char_pos.max(search_from));
-            let Some(&(next, _)) = boundaries.get(index) else {
-                char_pos = USEARCH_DONE;
-                break;
-            };
-            search_from = next;
-            unsafe { icu::usearch_setOffset(src, next, &mut status) };
-            char_pos = unsafe { icu::usearch_next(src, &mut status) };
-        }
     }
     if icu::u_failure(status) {
         super::set_error_code(vm, status);
@@ -372,12 +390,14 @@ fn strpos_utf16(
         }
         return -1;
     }
-    let ret = boundary(char_pos).map_or(-1, |index| {
-        if let Some(position) = byte_pos {
-            *position = boundaries[index].1;
+    let ret = if char_pos != USEARCH_DONE && unsafe { icu::ubrk_isBoundary(bi, char_pos) } != 0 {
+        if let Some(p) = uchar_pos {
+            *p = unsafe { icu::u_countChar32(uh.as_ptr(), char_pos) };
         }
-        index as i32
-    });
+        count_graphemes(bi, &uh[..char_pos.max(0) as usize])
+    } else {
+        -1
+    };
     unsafe {
         icu::usearch_close(src);
         icu::ubrk_close(bi);
@@ -548,7 +568,7 @@ fn substr(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let s = vm.zval_to_bytes_silent(&arg(a, 0));
     let lstart = to_long(&arg(a, 1));
     let no_length = !has_arg(a, 2) || arg(a, 2).is_null();
-    let length = if no_length {
+    let mut length = if no_length {
         s.len() as i64
     } else {
         to_long(&arg(a, 2))
@@ -557,7 +577,7 @@ fn substr(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         vm.arg_value_error(2, "is too large");
         return Zval::Null;
     }
-    let start = lstart as i32;
+    let mut start = lstart as i32;
     if !(i32::MIN as i64..=i32::MAX as i64).contains(&length) {
         vm.arg_value_error(3, "is too large");
         return Zval::Null;
@@ -572,39 +592,94 @@ fn substr(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             }
         };
     }
-    if std::str::from_utf8(&s).is_err() {
-        super::error_set(
-            vm,
-            icu::U_INVALID_CHAR_FOUND,
-            "Error converting input string to UTF-16",
-        );
+    let Some(u) = utf16_of(&s) else {
+        super::set_error_code(vm, 0);
+        set_error(vm, "Error converting input string to UTF-16");
         return Zval::Bool(false);
+    };
+    let Some(bi) = get_bi() else {
+        return Zval::Bool(false);
+    };
+    let mut status: i32 = U_ZERO_ERROR;
+    unsafe { icu::ubrk_setText(bi, u.as_ptr(), u.len() as i32, &mut status) };
+    let forward = start >= 0;
+    if forward {
+        unsafe { icu::ubrk_first(bi) };
+    } else {
+        unsafe { icu::ubrk_last(bi) };
     }
-    let count = if start < 0 || length < 0 {
-        byte_boundaries(&s).skip(1).count() as i64
-    } else {
-        0
-    };
-    let first = if start < 0 {
-        (count + i64::from(start)).max(0)
-    } else {
-        i64::from(start)
-    };
-    let mut boundaries = byte_boundaries(&s);
-    let Some(begin) = boundaries.nth(first as usize) else {
+    let mut sub_start = 0i32;
+    while start != 0 {
+        sub_start = unsafe {
+            if forward {
+                icu::ubrk_next(bi)
+            } else {
+                icu::ubrk_previous(bi)
+            }
+        };
+        if sub_start == UBRK_DONE {
+            break;
+        }
+        start += if forward { -1 } else { 1 };
+    }
+    if start != 0 {
+        if start > 0 {
+            unsafe { icu::ubrk_close(bi) };
+            return Zval::Str(ZStr::empty());
+        }
+        sub_start = 0;
+        unsafe { icu::ubrk_first(bi) };
+    }
+    if length >= s.len() as i64 {
+        let r = utf8_of(&u[sub_start.max(0) as usize..]);
+        unsafe { icu::ubrk_close(bi) };
+        return match r {
+            Some(v) => Zval::Str(ZStr::new(v)),
+            None => {
+                set_error(vm, "Error converting output string to UTF-8");
+                Zval::Bool(false)
+            }
+        };
+    }
+    if length == 0 {
+        unsafe { icu::ubrk_close(bi) };
         return Zval::Str(ZStr::empty());
-    };
-    let clusters = if length < 0 {
-        (count + length - first).max(0)
-    } else {
-        length
-    };
-    let end = if clusters == 0 {
-        begin
-    } else {
-        boundaries.nth(clusters as usize - 1).unwrap_or(s.len())
-    };
-    Zval::Str(ZStr::from_slice(&s[begin..end]))
+    }
+    let fwd = length >= 0;
+    if !fwd {
+        unsafe { icu::ubrk_last(bi) };
+    }
+    let mut sub_end = 0i32;
+    while length != 0 {
+        sub_end = unsafe {
+            if fwd {
+                icu::ubrk_next(bi)
+            } else {
+                icu::ubrk_previous(bi)
+            }
+        };
+        if sub_end == UBRK_DONE {
+            break;
+        }
+        length += if fwd { -1 } else { 1 };
+    }
+    unsafe { icu::ubrk_close(bi) };
+    if sub_end == UBRK_DONE {
+        if length < 0 {
+            return Zval::Str(ZStr::empty());
+        }
+        sub_end = u.len() as i32;
+    }
+    if sub_start > sub_end {
+        return Zval::Str(ZStr::empty());
+    }
+    match utf8_of(&u[sub_start as usize..sub_end as usize]) {
+        Some(v) => Zval::Str(ZStr::new(v)),
+        None => {
+            set_error(vm, "Error converting output string to UTF-8");
+            Zval::Bool(false)
+        }
+    }
 }
 
 /// `grapheme_substr_ascii` (grapheme_util.c:47): the byte-slice fast path.
@@ -663,7 +738,7 @@ fn do_strstr(vm: &mut Vm, a: &mut [Zval], ignore_case: bool) -> Zval {
             None => Zval::Bool(false),
         };
     }
-    let mut p = 0;
+    let mut uchar_pos = 0i32;
     let ret = strpos_utf16(
         vm,
         &haystack,
@@ -672,10 +747,24 @@ fn do_strstr(vm: &mut Vm, a: &mut [Zval], ignore_case: bool) -> Zval {
         ignore_case,
         false,
         &locale,
-        Some(&mut p),
+        Some(&mut uchar_pos),
     );
     if ret < 0 {
         return Zval::Bool(false);
+    }
+    // `U8_FWD_N`: advance that many code points
+    let mut p = 0usize;
+    for _ in 0..uchar_pos {
+        let rest = &haystack[p..];
+        match std::str::from_utf8(rest)
+            .ok()
+            .and_then(|s| s.chars().next())
+        {
+            Some(c) => p += c.len_utf8(),
+            None => {
+                p += 1;
+            }
+        }
     }
     if part {
         Zval::Str(ZStr::new(haystack[..p].to_vec()))
@@ -738,7 +827,7 @@ fn extract(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
     let mut start = lstart as usize;
     // move to the next character boundary when the offset splits one
-    while start < s.len() && !matches!(s[start], 0..=0x7f | 0xc2..=0xf4) {
+    while start < s.len() && (s[start] & 0xC0) == 0x80 {
         start += 1;
     }
     if start >= s.len() {
@@ -759,37 +848,106 @@ fn extract(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         }
         return Zval::Str(ZStr::new(pstr[..n].to_vec()));
     }
-    let ret = extract_end(etype, size as usize, pstr);
-    if let Some(r) = &next_ref {
-        vm.assign_to_typed_ref(r, Zval::Long((start + ret) as i64));
+    // a heap UText (null argument) lets the iterator see the byte offsets
+    let mut status: i32 = U_ZERO_ERROR;
+    let utp = unsafe {
+        icu::utext_openUTF8(
+            std::ptr::null_mut(),
+            pstr.as_ptr() as *const _,
+            pstr.len() as i64,
+            &mut status,
+        )
+    };
+    if icu::u_failure(status) {
+        super::set_error_code(vm, status);
+        set_error(vm, "Error opening UTF-8 text");
+        return Zval::Bool(false);
     }
-    Zval::Str(ZStr::from_slice(&pstr[..ret]))
+    let Some(bi) = get_bi() else {
+        return Zval::Bool(false);
+    };
+    status = U_ZERO_ERROR;
+    unsafe { icu::ubrk_setUText(bi, utp, &mut status) };
+    let ret = extract_iter(etype, bi, size as i32, pstr);
+    unsafe {
+        icu::utext_close(utp);
+        icu::ubrk_close(bi);
+    }
+    if let Some(r) = &next_ref {
+        vm.assign_to_typed_ref(r, Zval::Long((start + ret as usize) as i64));
+    }
+    Zval::Str(ZStr::new(pstr[..ret.max(0) as usize].to_vec()))
 }
 
-fn extract_end(etype: i64, size: usize, bytes: &[u8]) -> usize {
-    let boundaries = byte_boundaries(bytes).skip(1);
-    if etype == EXTR_COUNT {
-        return boundaries.take(size).last().unwrap_or(0);
-    }
-    if etype == EXTR_MAXBYTES {
-        return boundaries
-            .take_while(|&end| end <= size)
-            .last()
-            .unwrap_or(0);
-    }
-    let mut count = 0;
-    let mut previous = 0;
-    for end in boundaries {
-        count += bytes[previous..end]
-            .utf8_chunks()
-            .map(|chunk| chunk.valid().chars().count() + usize::from(!chunk.invalid().is_empty()))
-            .sum::<usize>();
-        if count > size {
-            break;
+/// `grapheme_extract_{count,bytecount,charcount}_iter`.
+fn extract_iter(etype: i64, bi: *mut icu::UBreakIterator, size: i32, pstr: &[u8]) -> i32 {
+    match etype {
+        EXTR_COUNT => {
+            let mut ret = 0;
+            let mut left = size;
+            while left != 0 {
+                let p = unsafe { icu::ubrk_next(bi) };
+                if p == UBRK_DONE {
+                    break;
+                }
+                ret = p;
+                left -= 1;
+            }
+            ret
         }
-        previous = end;
+        EXTR_MAXBYTES => {
+            let mut ret = 0;
+            loop {
+                let p = unsafe { icu::ubrk_next(bi) };
+                if p == UBRK_DONE || p > size {
+                    break;
+                }
+                ret = p;
+            }
+            ret
+        }
+        _ => {
+            // MAXCHARS: the code-point count is cumulative over the whole walk,
+            // so it must live outside the per-cluster loop
+            let mut ret = 0usize;
+            let mut count: i32 = 0;
+            let mut csize = size;
+            loop {
+                let pos = unsafe { icu::ubrk_next(bi) };
+                if pos == UBRK_DONE {
+                    break;
+                }
+                let mut bp = ret;
+                while (bp as i32) < pos {
+                    count += 1;
+                    let prev = bp;
+                    // U8_FWD_1: skip one code point's bytes
+                    let c = pstr[bp];
+                    bp += if c < 0x80 {
+                        1
+                    } else if c & 0xE0 == 0xC0 {
+                        2
+                    } else if c & 0xF0 == 0xE0 {
+                        3
+                    } else if c & 0xF8 == 0xF0 {
+                        4
+                    } else {
+                        1
+                    };
+                    bp = bp.min(pstr.len());
+                    if prev == bp {
+                        csize = 0;
+                        break;
+                    }
+                }
+                if count > csize {
+                    break;
+                }
+                ret = bp;
+            }
+            ret as i32
+        }
     }
-    previous
 }
 
 fn str_split(vm: &mut Vm, a: &mut [Zval]) -> Zval {
@@ -809,17 +967,59 @@ fn str_split(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         );
         return Zval::Null;
     }
+    if s.is_empty() {
+        return Zval::arr(crate::array::ZArray::new());
+    }
+    let mut status: i32 = U_ZERO_ERROR;
+    let utp = unsafe {
+        icu::utext_openUTF8(
+            std::ptr::null_mut(),
+            s.as_ptr() as *const _,
+            s.len() as i64,
+            &mut status,
+        )
+    };
+    if icu::u_failure(status) {
+        super::set_error_code(vm, status);
+        set_error(vm, "Error opening UTF-8 text");
+        return Zval::Bool(false);
+    }
+    let Some(bi) = get_bi() else {
+        return Zval::Bool(false);
+    };
+    status = U_ZERO_ERROR;
+    unsafe { icu::ubrk_setUText(bi, utp, &mut status) };
     let mut out = crate::array::ZArray::new();
-    let boundaries = byte_boundaries(&s).skip(1);
-    let mut start = 0;
-    for (index, end) in boundaries.enumerate() {
-        if (index + 1) % split_len as usize == 0 {
-            out.push(Zval::Str(ZStr::from_slice(&s[start..end])));
-            start = end;
+    let mut pos = 0i32;
+    let mut current = 0i32;
+    let mut i: i64 = 0;
+    let mut end = 0usize;
+    let mut end_len;
+    loop {
+        end_len = pos - current;
+        pos = unsafe { icu::ubrk_next(bi) };
+        if pos == UBRK_DONE {
+            break;
+        }
+        if i == split_len - 1 {
+            out.push(Zval::Str(ZStr::from_slice(
+                &s[current as usize..pos as usize],
+            )));
+            end = pos as usize;
+            i = 0;
+            current = pos;
+        } else {
+            i += 1;
         }
     }
-    if start < s.len() {
-        out.push(Zval::Str(ZStr::from_slice(&s[start..])));
+    if i != 0 && end_len != 0 {
+        out.push(Zval::Str(ZStr::new(
+            s[end..end + end_len as usize].to_vec(),
+        )));
+    }
+    unsafe {
+        icu::utext_close(utp);
+        icu::ubrk_close(bi);
     }
     Zval::arr(out)
 }
@@ -827,12 +1027,8 @@ fn str_split(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 // ---- levenshtein ----------------------------------------------------------------------
 
 fn levenshtein(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let Some(mut s1) = vm.to_zstr(&arg(a, 0)) else {
-        return Zval::Null;
-    };
-    let Some(mut s2) = vm.to_zstr(&arg(a, 1)) else {
-        return Zval::Null;
-    };
+    let mut s1 = vm.zval_to_bytes_silent(&arg(a, 0));
+    let mut s2 = vm.zval_to_bytes_silent(&arg(a, 1));
     let cost_ins = if has_arg(a, 2) {
         to_long(&arg(a, 2))
     } else {
@@ -865,93 +1061,129 @@ fn levenshtein(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         std::mem::swap(&mut s1, &mut s2);
     }
 
-    let Ok(text1) = std::str::from_utf8(s1.as_bytes()) else {
+    let Some(u1) = utf16_of(&s1) else {
         super::set_error_code(vm, 0);
         set_error(vm, "Error converting input string to UTF-16");
         return Zval::Bool(false);
-    };
-    let Some(u1) = levenshtein_utf16(text1) else {
-        return Zval::Null;
     };
     // `ZEND_HAS_OOM()`: the conversion's allocation tripped memory_limit, and
     // the O(n^2) loop below would run to completion before the VM noticed.
     if crate::mem::overflow_pending() {
         return Zval::Null;
     }
-    let Ok(text2) = std::str::from_utf8(s2.as_bytes()) else {
+    let Some(u2) = utf16_of(&s2) else {
         super::set_error_code(vm, 0);
         set_error(vm, "Error converting input string to UTF-16");
         return Zval::Bool(false);
     };
-    let Some(u2) = levenshtein_utf16(text2) else {
-        return Zval::Null;
-    };
     if crate::mem::overflow_pending() {
         return Zval::Null;
     }
-    let len1 = utf16_boundaries(text1).skip(1).count();
-    let len2 = utf16_boundaries(text2).skip(1).count();
+    let Some(bi1) = get_bi() else {
+        return Zval::Bool(false);
+    };
+    let Some(bi2) = get_bi() else {
+        unsafe { icu::ubrk_close(bi1) };
+        return Zval::Bool(false);
+    };
+    let len1 = count_graphemes(bi1, &u1);
+    let len2 = count_graphemes(bi2, &u2);
+    let mut st: i32 = U_ZERO_ERROR;
+    unsafe { icu::ubrk_setText(bi1, u1.as_ptr(), u1.len() as i32, &mut st) };
+    if icu::u_failure(st) {
+        unsafe {
+            icu::ubrk_close(bi1);
+            icu::ubrk_close(bi2);
+        }
+        super::set_error_code(vm, st);
+        set_error(vm, "Error on ubrk_setText for argument #1 ($string1)");
+        return Zval::Bool(false);
+    }
+    unsafe { icu::ubrk_setText(bi2, u2.as_ptr(), u2.len() as i32, &mut st) };
+    if icu::u_failure(st) {
+        unsafe {
+            icu::ubrk_close(bi1);
+            icu::ubrk_close(bi2);
+        }
+        super::set_error_code(vm, st);
+        set_error(vm, "Error on ubrk_setText for argument #2 ($string2)");
+        return Zval::Bool(false);
+    }
+    let cl = icu::cstring(&locale);
+    let coll = unsafe { icu::ucol_open(cl.as_ptr(), &mut st) };
+    if icu::u_failure(st) {
+        unsafe {
+            icu::ubrk_close(bi1);
+            icu::ubrk_close(bi2);
+        }
+        super::set_error_code(vm, st);
+        set_error(vm, "Error on ucol_open");
+        return Zval::Bool(false);
+    }
     if len1 == 0 {
+        unsafe {
+            icu::ucol_close(coll);
+            icu::ubrk_close(bi1);
+            icu::ubrk_close(bi2);
+        }
         return Zval::Long(len2 as i64 * cost_ins);
     }
     if len2 == 0 {
+        unsafe {
+            icu::ucol_close(coll);
+            icu::ubrk_close(bi1);
+            icu::ubrk_close(bi2);
+        }
         return Zval::Long(len1 as i64 * cost_del);
     }
-
-    let collator = match super::native_collation::GraphemeCollator::open(&locale) {
-        Ok(collator) => collator,
-        Err(code) => {
-            super::error_set(vm, code, "Error on ucol_open");
-            return Zval::Bool(false);
+    let mut p1: Vec<i64> = (0..=len2 as i64).map(|i| i * cost_ins).collect();
+    let mut p2: Vec<i64> = vec![0; len2 as usize + 1];
+    loop {
+        let current1 = unsafe { icu::ubrk_current(bi1) };
+        let pos1 = unsafe { icu::ubrk_next(bi1) };
+        if pos1 == UBRK_DONE {
+            break;
         }
-    };
-    let Some(mut p1) = levenshtein_row(len2 + 1) else {
-        return Zval::Null;
-    };
-    let Some(mut p2) = levenshtein_row(len2 + 1) else {
-        return Zval::Null;
-    };
-    p1.extend((0..=len2 as i64).map(|i| i * cost_ins));
-    p2.resize(len2 + 1, 0);
-
-    let mut start1 = 0;
-    for end1 in utf16_boundaries(text1).skip(1) {
-        let cluster1 = &u1[start1..end1];
         p2[0] = p1[0] + cost_del;
-        let mut start2 = 0;
-        for (i, end2) in utf16_boundaries(text2).skip(1).enumerate() {
-            let cluster2 = &u2[start2..end2];
-            let eq = collator.equal(cluster1, cluster2);
-            let replace = p1[i] + if eq { 0 } else { cost_rep };
-            p2[i + 1] = replace.min(p1[i + 1] + cost_del).min(p2[i] + cost_ins);
-            start2 = end2;
+        let mut pos2 = 0i32;
+        let mut i2 = 0usize;
+        while pos2 != UBRK_DONE {
+            let current2 = unsafe { icu::ubrk_current(bi2) };
+            pos2 = unsafe { icu::ubrk_next(bi2) };
+            if pos2 == UBRK_DONE {
+                break;
+            }
+            let eq = unsafe {
+                icu::ucol_strcoll(
+                    coll,
+                    u1.as_ptr().add(current1.max(0) as usize),
+                    pos1 - current1,
+                    u2.as_ptr().add(current2.max(0) as usize),
+                    pos2 - current2,
+                )
+            } == UCOL_EQUAL;
+            let mut c0 = if eq { p1[i2] } else { p1[i2] + cost_rep };
+            let c1 = p1[i2 + 1] + cost_del;
+            if c1 < c0 {
+                c0 = c1;
+            }
+            let c2 = p2[i2] + cost_ins;
+            if c2 < c0 {
+                c0 = c2;
+            }
+            p2[i2 + 1] = c0;
+            i2 += 1;
         }
-        start1 = end1;
+        unsafe { icu::ubrk_first(bi2) };
         std::mem::swap(&mut p1, &mut p2);
     }
-    Zval::Long(p1[len2])
-}
-
-fn levenshtein_utf16(text: &str) -> Option<Vec<u16>> {
-    let capacity = text.encode_utf16().count().checked_add(1)?;
-    let mut units = Vec::new();
-    if crate::mem::demand_raw(capacity.checked_mul(2)?) {
-        return None;
+    let ret = p1[len2 as usize];
+    unsafe {
+        icu::ucol_close(coll);
+        icu::ubrk_close(bi1);
+        icu::ubrk_close(bi2);
     }
-    crate::mem::raw_next();
-    units.try_reserve_exact(capacity).ok()?;
-    units.extend(text.encode_utf16());
-    Some(units)
-}
-
-fn levenshtein_row(capacity: usize) -> Option<Vec<i64>> {
-    let mut row = Vec::new();
-    if crate::mem::demand_raw(capacity.checked_mul(size_of::<i64>())?) {
-        return None;
-    }
-    crate::mem::raw_next();
-    row.try_reserve_exact(capacity).ok()?;
-    (!crate::mem::overflow_pending()).then_some(row)
+    Zval::Long(ret)
 }
 
 pub static FUNCS: &[(&str, BuiltinFn)] = &[

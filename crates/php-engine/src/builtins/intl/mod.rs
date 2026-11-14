@@ -7,11 +7,7 @@
 //! …) are failures, and whether a custom message is prefixed with the active
 //! function name (intl_error.c:87).
 
-mod gmt;
-mod host_timezone;
 pub mod icu;
-mod icu_error_names;
-mod timezone_offsets;
 
 use super::ExtState;
 use crate::array::ZArray;
@@ -39,7 +35,7 @@ pub struct IntlState {
     /// `INTL_G(g_error)`
     pub error: IntlError,
     /// `INTL_G(default_locale)`: `None` = `intl.default_locale` unset, so ICU's
-    /// process locale applies.
+    /// own default (`uloc_getDefault`) applies.
     pub default_locale: Option<String>,
     /// `INTL_G(error_level)`
     pub error_level: i64,
@@ -62,68 +58,15 @@ impl Default for IntlState {
     }
 }
 
-fn posix_locale_id() -> Vec<u8> {
-    #[cfg(unix)]
-    {
-        let _guard = crate::builtins::locale::locale_lock();
-        let locale = unsafe { libc::setlocale(libc::LC_MESSAGES, std::ptr::null()) };
-        if !locale.is_null() {
-            let bytes = unsafe { std::ffi::CStr::from_ptr(locale) }.to_bytes();
-            if !matches!(bytes, b"C" | b"POSIX") {
-                return bytes.to_vec();
-            }
-        }
-    }
-    let _guard = crate::builtins::errfuncs::env_lock();
-    ["LC_ALL", "LC_MESSAGES", "LANG"]
-        .into_iter()
-        .find_map(std::env::var_os)
-        .map_or_else(
-            || b"en_US_POSIX".to_vec(),
-            |id| id.as_encoded_bytes().to_vec(),
-        )
-}
-
-pub(super) fn process_default_locale() -> &'static str {
-    static DEFAULT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    DEFAULT.get_or_init(|| {
-        let posix = posix_locale_id();
-        let mut id = posix
-            .split(|&byte| matches!(byte, b'.' | b'@'))
-            .next()
-            .unwrap_or_default()
-            .to_vec();
-        if matches!(id.as_slice(), b"C" | b"POSIX") {
-            id = b"en_US_POSIX".to_vec();
-        }
-        if let Some(at) = posix.iter().rposition(|&byte| byte == b'@') {
-            let suffix = &posix[at + 1..];
-            let variant = if suffix == b"nynorsk" {
-                b"NY"
-            } else {
-                suffix
-                    .split(|&byte| byte == b'.')
-                    .next()
-                    .unwrap_or_default()
-            };
-            if !id.contains(&b'_') {
-                id.push(b'_');
-            }
-            id.push(b'_');
-            id.extend_from_slice(variant);
-        }
-        locale::normalize_locale_id(&id, false).map_or_else(
-            || "en_US_POSIX".to_owned(),
-            |id| String::from_utf8_lossy(&id).into_owned(),
-        )
-    })
-}
-
 /// `intl_locale_get_default()` (php_intl.c:93).
 pub fn default_locale(st: &IntlState) -> String {
-    st.default_locale
-        .clone()
-        .unwrap_or_else(|| process_default_locale().to_owned())
+    match &st.default_locale {
+        Some(l) => l.clone(),
+        None => unsafe {
+            let p = icu::uloc_getDefault();
+            std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
+        },
+    }
 }
 
 // ---- error handling (intl_error.c) ----------------------------------------------------------
@@ -274,24 +217,14 @@ pub mod idn;
 pub mod iterator;
 pub mod listformatter;
 pub mod locale;
-mod locale_languages;
-mod locale_likely_aliases;
-mod locale_tag;
 pub mod msgformat;
-mod native_collation;
-mod normalization_boundaries;
 pub mod normalizer;
-mod normalizer_tables;
 pub mod resourcebundle;
 pub mod spoofchecker;
 pub mod timezone;
 pub mod transliterator;
 pub mod uchar;
-mod uchar_aliases;
-mod uchar_name_ranges;
-mod uchar_tables;
 pub mod uconverter;
-mod utf;
 
 pub use common::FUNCS;
 

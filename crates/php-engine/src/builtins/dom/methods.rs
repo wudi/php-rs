@@ -3931,7 +3931,6 @@ fn modern_parse(vm: &mut Vm, a: &mut [Zval], mode: LoadMode, html: bool) -> Zval
     };
     let props = DocProps::default();
     let func = vm.current_function_name();
-    let cwd = vm.cwd.clone();
     let (parsed, errors) = if mode == LoadMode::File && html {
         // `Dom\HTMLDocument::createFromFile` reads the file through PHP's
         // streams and hands the bytes to the HTML parser; only the XML
@@ -3959,28 +3958,6 @@ fn modern_parse(vm: &mut Vm, a: &mut [Zval], mode: LoadMode, html: bool) -> Zval
         }
     } else if html {
         parse_html(&source)
-    } else if mode == LoadMode::File
-        && let Some((doc, errors)) = document::parse_xml_resource(
-            vm,
-            &source,
-            options,
-            override_enc.as_deref(),
-            document::XmlFileKind::Modern,
-        )
-    {
-        (Some(doc), errors)
-    } else if mode == LoadMode::String
-        && let Some((doc, errors)) = html5::parse_xml_document(
-            vm,
-            &source,
-            options,
-            override_enc.as_deref(),
-            html5::XmlDocumentKind::Modern {
-                cwd: cwd.as_bytes(),
-            },
-        )
-    {
-        (Some(doc), errors)
     } else {
         let handler = if let Some(encoding) = &override_enc {
             if encoding.contains(&0) {
@@ -4048,6 +4025,9 @@ fn modern_parse(vm: &mut Vm, a: &mut [Zval], mode: LoadMode, html: bool) -> Zval
                 ffi::php_dom_shim_xml_strdup(c.as_ptr() as *const _),
             );
         }
+    }
+    if !html {
+        expose_namespace_attributes(docp);
     }
     let docref = DocRef::new(docp, true);
     let class = if html {

@@ -27,7 +27,7 @@ pub struct ObCtx {
 impl ObCtx {
     pub fn new() -> ObCtx {
         ObCtx {
-            st: ZStream::new(),
+            st: ZStream::new(false),
             buf: Vec::new(),
             init: false,
         }

@@ -100,6 +100,17 @@ pub fn locale_get_default(vm: &Vm) -> String {
     super::default_locale(&vm.ext.intl)
 }
 
+/// `locale_set_default()` writes the directive and ICU's own default.
+pub fn locale_set_default(vm: &mut Vm, value: &str) -> bool {
+    if !ini_handler(vm, b"intl.default_locale", value.as_bytes(), false) {
+        return false;
+    }
+    let mut status = super::U_ZERO_ERROR;
+    let c = super::icu::cstring(value.as_bytes());
+    unsafe { icu::uloc_setDefault(c.as_ptr(), &mut status) };
+    super::u_failure(status) == false
+}
+
 /// Reset the global error and clear the custom message; used by every wrapper
 /// before it parses arguments (`intl_error_reset(NULL)`).
 pub fn reset(vm: &mut Vm) {

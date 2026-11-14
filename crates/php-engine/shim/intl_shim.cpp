@@ -93,6 +93,20 @@ typedef struct {
 
 extern "C" {
 
+int32_t phprs_tz_region(const UChar *id, int32_t len, char *out, int32_t cap,
+                        UErrorCode *status) {
+    return TimeZone::getRegion(UnicodeString(id, len), out, cap, *status);
+}
+
+int32_t phprs_tz_count_equivalent_ids(const UChar *id, int32_t len) {
+    return TimeZone::countEquivalentIDs(UnicodeString(id, len));
+}
+
+int32_t phprs_tz_equivalent_id(const UChar *id, int32_t len, int32_t index,
+                               UChar *out, int32_t cap) {
+    return copy_u(TimeZone::getEquivalentID(UnicodeString(id, len), index), out, cap);
+}
+
 int32_t phprs_tz_display_name(const UChar *id, int32_t len, int32_t daylight,
                               int32_t type, const char *locale, UChar *out,
                               int32_t cap) {
@@ -101,6 +115,24 @@ int32_t phprs_tz_display_name(const UChar *id, int32_t len, int32_t daylight,
     tz->getDisplayName(daylight != 0, (TimeZone::EDisplayType)type,
                        Locale::createFromName(locale), result);
     return copy_u(result, out, cap);
+}
+
+int32_t phprs_tz_use_daylight_time(const UChar *id, int32_t len) {
+    std::unique_ptr<TimeZone> tz(TimeZone::createTimeZone(UnicodeString(id, len)));
+    return tz->useDaylightTime() ? 1 : 0;
+}
+
+int32_t phprs_tz_has_same_rules(const UChar *a, int32_t alen, const UChar *b,
+                                int32_t blen) {
+    std::unique_ptr<TimeZone> ta(TimeZone::createTimeZone(UnicodeString(a, alen)));
+    std::unique_ptr<TimeZone> tb(TimeZone::createTimeZone(UnicodeString(b, blen)));
+    return ta->hasSameRules(*tb) ? 1 : 0;
+}
+
+int32_t phprs_tz_equals(const UChar *a, int32_t alen, const UChar *b, int32_t blen) {
+    std::unique_ptr<TimeZone> ta(TimeZone::createTimeZone(UnicodeString(a, alen)));
+    std::unique_ptr<TimeZone> tb(TimeZone::createTimeZone(UnicodeString(b, blen)));
+    return (*ta == *tb) ? 1 : 0;
 }
 
 // udat.h has no setter for the time zone; php-src calls
@@ -395,6 +427,13 @@ int64_t phprs_msgfmt_val_i64(void *h, int32_t i) {
 int32_t phprs_msgfmt_val_str(void *h, int32_t i, UChar *out, int32_t cap) {
     MsgVals *v = reinterpret_cast<MsgVals *>(h);
     return copy_u(v->strs[(size_t)i], out, cap);
+}
+
+int32_t phprs_tz_iana_id(const UChar *id, int32_t len, UChar *out, int32_t cap,
+                         UErrorCode *status) {
+    UnicodeString result;
+    TimeZone::getIanaID(UnicodeString(id, len), result, *status);
+    return copy_u(result, out, cap);
 }
 
 // BreakIterator::getLocale().getName(): ubrk_getLocaleByType returns the

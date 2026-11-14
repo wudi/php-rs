@@ -5,10 +5,6 @@
 //! around parsing.
 
 use super::icu::{self, U_ZERO_ERROR};
-use super::utf::{
-    utf8_offset_to_utf16, utf8_or_none as utf8_of, utf16_invalid as utf16_failed,
-    utf16_or_empty as utf16_of,
-};
 use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
@@ -102,6 +98,99 @@ fn check(vm: &mut Vm, o: &ZObj, msg: &str) -> bool {
 
 // ---- UTF-16 ---------------------------------------------------------------------------
 
+fn utf16_of(b: &[u8]) -> Vec<u16> {
+    let mut status: i32 = U_ZERO_ERROR;
+    let mut len = 0i32;
+    unsafe {
+        icu::u_strFromUTF8(
+            std::ptr::null_mut(),
+            0,
+            &mut len,
+            b.as_ptr() as *const _,
+            b.len() as i32,
+            &mut status,
+        );
+    }
+    if status != super::U_BUFFER_OVERFLOW_ERROR && status != super::U_STRING_NOT_TERMINATED_WARNING
+    {
+        return Vec::new();
+    }
+    let mut out = vec![0u16; len as usize + 1];
+    status = U_ZERO_ERROR;
+    let mut got = 0i32;
+    unsafe {
+        icu::u_strFromUTF8(
+            out.as_mut_ptr(),
+            out.len() as i32,
+            &mut got,
+            b.as_ptr() as *const _,
+            b.len() as i32,
+            &mut status,
+        );
+    }
+    if icu::u_failure(status) {
+        return Vec::new();
+    }
+    out.truncate(got.max(0) as usize);
+    out
+}
+
+fn utf16_failed(b: &[u8]) -> bool {
+    let mut status: i32 = U_ZERO_ERROR;
+    let mut len = 0i32;
+    unsafe {
+        icu::u_strFromUTF8(
+            std::ptr::null_mut(),
+            0,
+            &mut len,
+            b.as_ptr() as *const _,
+            b.len() as i32,
+            &mut status,
+        );
+    }
+    icu::u_failure(status) && status != super::U_BUFFER_OVERFLOW_ERROR
+}
+
+fn utf8_of(s: &[u16]) -> Option<Vec<u8>> {
+    let mut status: i32 = U_ZERO_ERROR;
+    let mut len = 0i32;
+    unsafe {
+        icu::u_strToUTF8(
+            std::ptr::null_mut(),
+            0,
+            &mut len,
+            s.as_ptr(),
+            s.len() as i32,
+            &mut status,
+        );
+    }
+    if status != super::U_BUFFER_OVERFLOW_ERROR && status != super::U_STRING_NOT_TERMINATED_WARNING
+    {
+        if !icu::u_failure(status) && len == 0 {
+            return Some(Vec::new());
+        }
+        return None;
+    }
+    let mut out = vec![0u8; len as usize + 1];
+    status = U_ZERO_ERROR;
+    let mut got = 0i32;
+    unsafe {
+        icu::u_strToUTF8(
+            out.as_mut_ptr() as *mut _,
+            len + 1,
+            &mut got,
+            s.as_ptr(),
+            s.len() as i32,
+            &mut status,
+        );
+    }
+    if icu::u_failure(status) {
+        return None;
+    }
+    out.truncate(got.max(0) as usize);
+    Some(out)
+}
+
 // ---- construction ---------------------------------------------------------------------
 
 /// `numfmt_ctor` (formatter_main.c:26).
@@ -147,22 +236,28 @@ fn ctor(vm: &mut Vm, o: &ZObj, a: &[Zval]) -> bool {
         String::from_utf8_lossy(&locale).into_owned()
     };
     // `uloc_getISO3Language` is empty for a nonexistent language
-    if !super::locale::has_iso3_language(loc.as_bytes()) {
-        vm.arg_value_error(
-            1,
-            &format!(
-                "\"{}\" is invalid",
-                String::from_utf8_lossy(icu::cstr_bytes(loc.as_bytes()))
-            ),
-        );
+    let cl = icu::cstring(loc.as_bytes());
+    let iso3 = unsafe { icu::uloc_getISO3Language(cl.as_ptr()) };
+    let is_empty = iso3.is_null()
+        || unsafe { std::ffi::CStr::from_ptr(iso3) }
+            .to_bytes()
+            .is_empty();
+    if is_empty {
+        vm.arg_value_error(1, &format!("\"{loc}\" is invalid"));
         return false;
     }
-    let final_loc = super::locale::normalize_locale_id(loc.as_bytes(), true)
-        .filter(|id| !id.is_empty() && id.len() <= 157)
-        .map_or_else(
-            || loc.clone(),
-            |id| String::from_utf8_lossy(&id).into_owned(),
-        );
+    // canonicalize_locale_string
+    let mut canon = vec![0u8; 157];
+    let mut status: i32 = U_ZERO_ERROR;
+    let n = unsafe {
+        icu::uloc_canonicalize(cl.as_ptr(), canon.as_mut_ptr() as *mut _, 157, &mut status)
+    };
+    let final_loc = if !icu::u_failure(status) && n > 0 {
+        canon.truncate(n as usize);
+        String::from_utf8_lossy(&canon).into_owned()
+    } else {
+        loc
+    };
     let cfl = icu::cstring(final_loc.as_bytes());
     let mut status: i32 = U_ZERO_ERROR;
     let unum = unsafe {
@@ -421,6 +516,30 @@ fn format_currency(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 // ---- parsing ---------------------------------------------------------------------------
+
+/// `intl_convert_utf8_offset_to_utf16`: `Err(status)` leaves the caller's
+/// error code set, which `INTL_METHOD_CHECK_STATUS` turns into the failure.
+fn utf8_offset_to_utf16(s: &[u8], pos: i32) -> Result<i32, i32> {
+    if pos < 0 || pos as usize > s.len() {
+        return Ok(pos);
+    }
+    let mut status: i32 = U_ZERO_ERROR;
+    let mut len = 0i32;
+    unsafe {
+        icu::u_strFromUTF8(
+            std::ptr::null_mut(),
+            0,
+            &mut len,
+            s.as_ptr() as *const _,
+            pos,
+            &mut status,
+        );
+    }
+    if status != super::U_BUFFER_OVERFLOW_ERROR && icu::u_failure(status) {
+        return Err(status);
+    }
+    Ok(len)
+}
 
 /// `intl_convert_utf16_offset_to_utf8`.
 fn utf16_offset_to_utf8(u: &[u16], pos: i32) -> i32 {
