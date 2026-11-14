@@ -372,12 +372,7 @@ unsafe extern "C" {
     pub fn xmlGetIntSubset(doc: *const xmlDoc) -> xmlDtdPtr;
     pub fn xmlValidateDocument(ctxt: *mut c_void, doc: xmlDocPtr) -> c_int;
     pub fn xmlValidateDtd(vctxt: *mut c_void, doc: xmlDocPtr, dtd: xmlDtdPtr) -> c_int;
-    pub fn php_dom_shim_new_text_entity_reference(
-        doc: xmlDocPtr,
-        name: *const xmlChar,
-        content: *const xmlChar,
-        length: c_int,
-    ) -> xmlNodePtr;
+    pub fn php_dom_shim_text_entity(doc: xmlDocPtr, name: *const xmlChar) -> xmlNodePtr;
     pub fn php_dom_shim_add_dtd_entity(
         doc: xmlDocPtr,
         dtd: xmlDtdPtr,

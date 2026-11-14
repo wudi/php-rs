@@ -403,6 +403,34 @@ pub(super) fn parse_xml_document(
         }
         external_declarations = subset;
     }
+    // xmloxide walks declaration dependencies recursively before parsing
+    // document content, where its entity expansion depth limit applies.
+    let replacements = declarations
+        .iter()
+        .chain(&external_declarations)
+        .filter_map(|decl| match decl {
+            DtdDeclaration::Entity {
+                value: DtdEntityValue::Internal { replacement, .. },
+                ..
+            } => Some(replacement.as_str()),
+            _ => None,
+        });
+    let mut parse_options = xmloxide::parser::ParseOptions::default();
+    if replacements.clone().any(|value| value.contains('&')) {
+        if replacements
+            .clone()
+            .filter(|value| value.contains('&'))
+            .take(129)
+            .count()
+            > 128
+        {
+            return None;
+        }
+        // Attribute expansion can copy a large literal on each reference.
+        let max_value = replacements.map(str::len).max()?.max(1);
+        let count = ((4 * 1024 * 1024) / max_value) as u32;
+        parse_options.max_entity_expansions = parse_options.max_entity_expansions.min(count);
+    }
     // Normalize physical line endings before parsing so comments, CDATA,
     // and processing instructions follow XML 1.0. Keep the original text
     // for line accounting and leave character references untouched.
@@ -410,8 +438,11 @@ pub(super) fn parse_xml_document(
     let normalized = parser_source
         .contains('\r')
         .then(|| parser_source.replace("\r\n", "\n").replace('\r', "\n"));
-    let mut parsed =
-        xmloxide::parser::parse_str(normalized.as_deref().unwrap_or(parser_source)).ok()?;
+    let mut parsed = xmloxide::parser::parse_str_with_options(
+        normalized.as_deref().unwrap_or(parser_source),
+        &parse_options,
+    )
+    .ok()?;
     if !parsed.diagnostics.is_empty()
         || parsed.version.as_deref().is_some_and(|v| v != "1.0")
         || external.is_some() && parsed.standalone == Some(true)
@@ -740,7 +771,7 @@ fn supported_dtd_declarations<'a>(
                             declarations.iter().any(|declaration| {
                                 matches!(declaration, DtdDeclaration::Entity {
                                     name, value: DtdEntityValue::Internal { replacement: value, .. }
-                                } if name == entity && is_plain_entity_replacement(value))
+                                } if name == entity && is_text_entity_replacement(value))
                             })
                         },
                     )?;
@@ -1178,16 +1209,21 @@ fn decode_entity_character_references(value: &str) -> Option<String> {
     while let Some(amp) = remaining.find('&') {
         replacement.push_str(&remaining[..amp]);
         let mut stream = Stream::from(&remaining[amp..]);
-        let Reference::Char(ch) = stream.consume_reference().ok()? else {
-            return None;
-        };
-        // The predefined entities remain spelled as references in entity
-        // values. xmlparser also maps invalid numeric scalars to U+FFFD.
-        if !remaining[amp..].starts_with("&#") || ch == '\u{fffd}' {
-            return None;
+        let reference = stream.consume_reference().ok()?;
+        let end = amp + stream.pos();
+        if remaining[amp..].starts_with("&#") {
+            let Reference::Char(ch) = reference else {
+                return None;
+            };
+            // xmlparser substitutes U+FFFD for invalid numeric scalars.
+            if ch == '\u{fffd}' {
+                return None;
+            }
+            replacement.push(ch);
+        } else {
+            replacement.push_str(&remaining[amp..end]);
         }
-        replacement.push(ch);
-        remaining = &remaining[amp + stream.pos()..];
+        remaining = &remaining[end..];
     }
     replacement.push_str(remaining);
     Some(replacement)
@@ -1782,10 +1818,21 @@ fn xml_source_lines<'a>(
     };
     use xmlparser::{ElementEnd, Token, Tokenizer};
 
-    let mut nodes = parsed.descendants(parsed.root()).filter(|&id| {
-        !parsed
-            .parent(id)
-            .is_some_and(|parent| matches!(parsed.node(parent).kind, NodeKind::EntityRef { .. }))
+    let root = parsed.root();
+    let mut nodes = std::iter::successors(parsed.first_child(root), |&id| {
+        if !matches!(parsed.node(id).kind, NodeKind::EntityRef { .. })
+            && let Some(child) = parsed.first_child(id)
+        {
+            return Some(child);
+        }
+        let mut node = id;
+        while node != root {
+            if let Some(sibling) = parsed.next_sibling(node) {
+                return Some(sibling);
+            }
+            node = parsed.parent(node)?;
+        }
+        None
     });
     let mut positions = Vec::new();
     let mut lines = Vec::new();
@@ -1909,7 +1956,7 @@ fn xml_source_lines<'a>(
                 NodeKind::Text { .. } => XML_TEXT_NODE,
                 NodeKind::EntityRef {
                     value: Some(value), ..
-                } if is_plain_entity_replacement(value) => XML_ENTITY_REF_NODE,
+                } if is_text_entity_replacement(value) => XML_ENTITY_REF_NODE,
                 NodeKind::DocumentType { .. } => XML_DTD_NODE,
                 _ => return None,
             };
@@ -1936,8 +1983,8 @@ fn xml_source_lines<'a>(
     nodes.next().is_none().then_some(lines)
 }
 
-fn is_plain_entity_replacement(value: &str) -> bool {
-    !value.contains(['<', '&', '\r']) && !value.contains("]]>")
+fn is_text_entity_replacement(value: &str) -> bool {
+    !value.contains(['<', '\r']) && !value.contains("]]>")
 }
 
 pub(super) fn materialize_xml_fragment(
@@ -2106,18 +2153,13 @@ fn materialize(
                 // libxml shares the declaration and its replacement child
                 // across all references. Markup replacements remain on the
                 // fallback until their namespace and node ownership agree.
-                if !is_plain_entity_replacement(value) {
+                if !is_text_entity_replacement(value) {
                     return None;
                 }
-                let length = value.len().try_into().ok()?;
-                append(*parent, unsafe {
-                    ffi::php_dom_shim_new_text_entity_reference(
-                        doc,
-                        cstr(name.as_bytes()).as_ptr(),
-                        value.as_ptr(),
-                        length,
-                    )
-                })?;
+                append(
+                    *parent,
+                    materialize_entity_reference(doc, name, &entities, &mut Vec::new())?,
+                )?;
                 continue;
             }
             NodeKind::DocumentType {
@@ -2277,7 +2319,7 @@ fn materialize_attribute(
             normalize_dtd_attribute(raw, false, |entity| {
                 entities
                     .get(entity)
-                    .is_some_and(|value| is_plain_entity_replacement(value))
+                    .is_some_and(|value| is_text_entity_replacement(value))
             })
         })
     } else {
@@ -2329,33 +2371,24 @@ fn materialize_attribute(
             match stream.consume_reference().ok()? {
                 Reference::Char(ch) => text.push(ch),
                 Reference::Entity(entity) => {
-                    let replacement = entities.get(entity)?;
-                    if !is_plain_entity_replacement(replacement) {
-                        return None;
-                    }
                     if attr.is_null() {
                         attr = unsafe { ffi::xmlNewNsProp(node, ns, name.as_ptr(), null_mut()) };
                         if attr.is_null() {
                             return None;
                         }
                     }
-                    append_attribute_text(doc, attr, &mut text)?;
-                    let entity = cstr(entity.as_bytes());
-                    append(attr.cast(), unsafe {
-                        ffi::php_dom_shim_new_text_entity_reference(
-                            doc,
-                            entity.as_ptr(),
-                            replacement.as_ptr(),
-                            replacement.len().try_into().ok()?,
-                        )
-                    })?;
+                    append_text(doc, attr.cast(), &mut text)?;
+                    append(
+                        attr.cast(),
+                        materialize_entity_reference(doc, entity, entities, &mut Vec::new())?,
+                    )?;
                 }
             }
             raw = &raw[amp + stream.pos()..];
         }
         if !attr.is_null() {
             extend_attribute_text(&mut text, raw, stored.is_some());
-            return append_attribute_text(doc, attr, &mut text);
+            return append_text(doc, attr.cast(), &mut text);
         }
         if stored.is_some() {
             text.push_str(raw);
@@ -2409,6 +2442,52 @@ fn normalize_dtd_attribute(
     })
 }
 
+fn materialize_entity_reference<'a>(
+    doc: ffi::xmlDocPtr,
+    name: &'a str,
+    entities: &HashMap<&str, &'a str>,
+    active: &mut Vec<&'a str>,
+) -> Option<ffi::xmlNodePtr> {
+    use xmlparser::{Reference, Stream};
+
+    let value = *entities.get(name)?;
+    if active.len() == 32 || active.contains(&name) || !is_text_entity_replacement(value) {
+        return None;
+    }
+    let cname = cstr(name.as_bytes());
+    let declaration = unsafe { ffi::php_dom_shim_text_entity(doc, cname.as_ptr()) };
+    if declaration.is_null() {
+        return None;
+    }
+    if !value.is_empty() && super::node_children(declaration).is_null() {
+        active.push(name);
+        let mut remaining = value;
+        let mut text = String::new();
+        while let Some(amp) = remaining.find('&') {
+            text.push_str(&remaining[..amp]);
+            let mut stream = Stream::from(&remaining[amp..]);
+            match stream.consume_reference().ok()? {
+                Reference::Char(ch) => text.push(ch),
+                Reference::Entity(inner) => {
+                    // Resolve before linking any reference to this declaration.
+                    let reference = materialize_entity_reference(doc, inner, entities, active)?;
+                    if append_text(doc, declaration, &mut text).is_none() {
+                        unsafe { ffi::xmlFreeNode(reference) };
+                        return None;
+                    }
+                    append(declaration, reference)?;
+                }
+            }
+            remaining = &remaining[amp + stream.pos()..];
+        }
+        text.push_str(remaining);
+        append_text(doc, declaration, &mut text)?;
+        active.pop();
+    }
+    let reference = unsafe { ffi::xmlNewReference(doc, cname.as_ptr()) };
+    (!reference.is_null()).then_some(reference)
+}
+
 fn extend_attribute_text(text: &mut String, value: &str, normalized: bool) {
     if normalized {
         text.push_str(value);
@@ -2447,13 +2526,9 @@ fn normalize_attribute_space(ch: char) -> char {
     }
 }
 
-fn append_attribute_text(
-    doc: ffi::xmlDocPtr,
-    attr: ffi::xmlAttrPtr,
-    text: &mut String,
-) -> Option<()> {
+fn append_text(doc: ffi::xmlDocPtr, parent: ffi::xmlNodePtr, text: &mut String) -> Option<()> {
     if !text.is_empty() {
-        append(attr.cast(), unsafe {
+        append(parent, unsafe {
             ffi::xmlNewDocTextLen(doc, text.as_ptr(), text.len().try_into().ok()?)
         })?;
         text.clear();

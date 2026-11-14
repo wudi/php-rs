@@ -839,9 +839,12 @@ xmloxide and serialize through the modern Rust serializer. The adapter
 preserves their declaration order, original literal, identifiers, and
 base URI. Numeric character references in internal general entity values
 retain their original spelling in the declaration and are decoded in the
-replacement text. References to plain-text internal entities in content and
-ordinary attributes preserve their reference nodes and share the
-declaration's replacement text. Internal `ATTLIST` declarations for
+replacement text. References to internal entities in content and ordinary
+attributes preserve their reference nodes and share the declaration's
+replacement tree. Text replacements can reference other text entities,
+with dependency and expansion limits before materialization. Markup
+replacements and attribute expansions through `&lt;` still use libxml2.
+Internal `ATTLIST` declarations for
 `#IMPLIED` and `#REQUIRED` use xmloxide for scalar, enumeration, and NOTATION
 types. The bridge normalizes tokenized values and registers IDs in the
 shared tree. The modern Rust serializer writes one declaration per attribute,
