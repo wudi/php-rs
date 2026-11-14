@@ -127,10 +127,17 @@ fn restore(source: &Path, destination: &Path, parent: &Path) -> Result<()> {
 }
 
 fn store(tree: &Path, cached: &Path, root: &Path) -> Result<()> {
-    fs::create_dir_all(root)?;
-    // clonefile publishes a complete tree and fails if the destination exists.
-    // A concurrent installer can publish the same entry while we are cloning.
-    match clone_tree(tree, cached) {
+    // Try the clone first so subsequent stores can reuse the existing root
+    // without attempting to create it again.
+    let result = match clone_tree(tree, cached) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !root.is_dir() => {
+            fs::create_dir_all(root)?;
+            clone_tree(tree, cached)
+        }
+        result => result,
+    };
+    // A concurrent installer can publish the same entry first.
+    match result {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists && cached.is_dir() => Ok(()),
         Err(error) => Err(error.into()),
