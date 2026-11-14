@@ -578,7 +578,7 @@ fn extended_category(cp: u32) -> &'static str {
     }
 }
 
-fn character_name(cp: u32, choice: i32) -> Cow<'static, str> {
+pub(super) fn character_name(cp: u32, choice: i32) -> Cow<'static, str> {
     if matches!(choice, 0 | 2) {
         if (0xac00..=0xd7a3).contains(&cp) {
             return Cow::Owned(hangul_name(cp));
@@ -720,16 +720,8 @@ fn stored_codepoint(key: &[u8], choice: u32) -> Option<u32> {
     Some(encoded(&records[index]) / 4)
 }
 
-fn char_from_name(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    super::error_reset(vm);
-    let bytes = vm.zval_to_bytes_silent(&arg(a, 0));
-    let name = icu::cstr_bytes(&bytes);
-    let choice = to_long(&arg(a, 1)) as i32;
-    if name.is_empty() || choice >= 4 {
-        super::set_error_code(vm, super::U_ILLEGAL_ARGUMENT_ERROR);
-        return Zval::Null;
-    }
-    let cp = if name.len() >= 120 {
+pub(super) fn codepoint_from_name(name: &[u8], choice: i32) -> Option<u32> {
+    if name.len() >= 120 {
         None
     } else if name.starts_with(b"<") {
         (choice == 2).then(|| extended_codepoint(name)).flatten()
@@ -740,8 +732,19 @@ fn char_from_name(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             1 | 3 => stored_codepoint(&key, choice as u32),
             _ => None,
         }
-    };
-    match cp {
+    }
+}
+
+fn char_from_name(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    super::error_reset(vm);
+    let bytes = vm.zval_to_bytes_silent(&arg(a, 0));
+    let name = icu::cstr_bytes(&bytes);
+    let choice = to_long(&arg(a, 1)) as i32;
+    if name.is_empty() || choice >= 4 {
+        super::set_error_code(vm, super::U_ILLEGAL_ARGUMENT_ERROR);
+        return Zval::Null;
+    }
+    match codepoint_from_name(name, choice) {
         Some(cp) => Zval::Long(i64::from(cp)),
         None => {
             super::set_error_code(vm, 12); // U_ILLEGAL_CHAR_FOUND
