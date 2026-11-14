@@ -168,7 +168,9 @@ fn store(tree: &Path, cached: &Path, root: &Path) -> Result<()> {
     };
     // A concurrent installer can publish the same entry first.
     match result {
-        Ok(()) => Ok(()),
+        Ok(()) => fs::File::open(cached)?
+            .set_modified(SystemTime::now())
+            .map_err(Into::into),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists && cached.is_dir() => Ok(()),
         Err(error) => Err(error.into()),
     }
