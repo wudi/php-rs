@@ -23,6 +23,10 @@ size or age limit.
 Set `PHP_RS_COMPOSER_UPSTREAM=1` to run the official entry point without the
 optimizations, using the same pinned PHAR.
 
+To exercise the php-rs VM itself, set `PHP_RS_COMPOSER_PHP` to the absolute
+path of the php-rs executable. The default remains the system PHP CLI while
+VM compatibility and performance are evaluated.
+
 ## Reproduce the differential benchmark
 
 Use a real project with both Composer files and public dist packages. The
@@ -35,6 +39,9 @@ that the autoloader runs and both inputs remain byte-identical.
 cargo build --release
 python3 tests/bench/composer_install.py /path/to/project /path/to/composer.phar
 ```
+
+Pass `--include-vm` to add an install through the same php-rs subcommand
+using the php-rs VM. All three paths use the same pinned PHAR and lock file.
 
 Each cold run starts with an empty project-specific package cache. Each
 warm run removes vendor and reinstalls in offline mode from the preceding

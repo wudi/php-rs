@@ -36,6 +36,8 @@ def main():
     parser.add_argument("--php-rs", type=Path, default=Path("target/release/php-rs"))
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--no-dev", action="store_true")
+    parser.add_argument("--include-vm", action="store_true",
+                        help="also run the php-rs Composer bridge on the php-rs VM")
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
@@ -45,6 +47,8 @@ def main():
         "official": [args.php, str(phar)],
         "php-rs": [str(args.php_rs.resolve(strict=True)), "composer"],
     }
+    if args.include_vm:
+        commands["php-rs-vm"] = commands["php-rs"]
     flags = ["install", "--no-plugins", "--no-scripts", "--no-progress", "--no-interaction"]
     if args.no_dev:
         flags.append("--no-dev")
@@ -66,6 +70,7 @@ def main():
             if run % 2:
                 labels.reverse()
             for label in labels:
+                env["PHP_RS_COMPOSER_PHP"] = commands[label][0] if label == "php-rs-vm" else args.php
                 project = root / label
                 project.mkdir()
                 for name, contents in inputs.items():
@@ -79,7 +84,7 @@ def main():
                     elapsed = time.perf_counter() - start
                     if proc.returncode:
                         raise SystemExit(proc.stdout.decode(errors="replace"))
-                    if label == "php-rs" and mode == "cold" and sys.platform == "darwin":
+                    if label != "official" and mode == "cold" and sys.platform == "darwin":
                         extracted = project / "cache/files/.php-rs-extracted-v1"
                         if not extracted.is_dir() or not any(extracted.iterdir()):
                             raise SystemExit("The fixture did not populate the extracted ZIP cache")
@@ -104,8 +109,12 @@ def main():
             print(f"Vendor parity verified for {len(expected)} files and symlinks", flush=True)
 
     for mode in modes:
-        baseline, native = (statistics.median(results[label][mode]) for label in commands)
-        print(f"{mode}: official {baseline:.3f}s, php-rs {native:.3f}s, speedup {baseline / native:.2f}x")
+        baseline = statistics.median(results["official"][mode])
+        for label in commands:
+            if label == "official":
+                continue
+            elapsed = statistics.median(results[label][mode])
+            print(f"{mode}: official {baseline:.3f}s, {label} {elapsed:.3f}s, speedup {baseline / elapsed:.2f}x")
 
 
 if __name__ == "__main__":
