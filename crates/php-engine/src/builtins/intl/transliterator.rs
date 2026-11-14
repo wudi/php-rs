@@ -3,7 +3,7 @@
 //! PHP's id/rule conversion, the direction argument and the
 //! grow-on-overflow transliteration loop.
 
-use self::hex::Hex;
+use self::{case::Case, hex::Hex};
 use super::icu::{self, U_ZERO_ERROR};
 use super::normalization_boundaries;
 use super::normalizer::Form;
@@ -18,6 +18,7 @@ use crate::zval::{ZStr, Zval};
 
 use super::super::{BuiltinClass, arg, has_arg};
 
+mod case;
 mod hex;
 
 /// `TRANSLITERATOR_FORWARD` / `_REVERSE`.
@@ -51,6 +52,7 @@ enum Operation {
     Remove,
     Identity,
     Hex(Hex),
+    Case(Case),
 }
 
 impl NativeTransliterator {
@@ -76,6 +78,8 @@ impl NativeTransliterator {
                 "NFKD" => Operation::Normalize(Form::Nfkd),
                 "REMOVE" => Operation::Remove,
                 "NULL" => Operation::Identity,
+                "UPPER" => Operation::Case(Case::Upper),
+                "LOWER" => Operation::Case(Case::Lower),
                 _ => return None,
             };
             steps.push(Step {
@@ -107,6 +111,8 @@ impl NativeTransliterator {
                     Operation::Normalize(Form::Nfkc) => ("NFKD", Operation::Normalize(Form::Nfkd)),
                     Operation::Normalize(Form::Nfkd) => ("NFKC", Operation::Normalize(Form::Nfkc)),
                     Operation::Remove | Operation::Identity => ("Null", Operation::Identity),
+                    Operation::Case(Case::Upper) => ("Lower", Operation::Case(Case::Lower)),
+                    Operation::Case(Case::Lower) => ("Upper", Operation::Case(Case::Upper)),
                     Operation::Hex(_) => unreachable!(),
                     Operation::Normalize(Form::NfkcCasefold) => {
                         unreachable!("unsupported transliterator form")
@@ -151,6 +157,9 @@ impl NativeTransliterator {
                 Operation::Identity => {}
                 Operation::Hex(hex) => {
                     end = hex.apply(&mut input, start, end);
+                }
+                Operation::Case(case) => {
+                    end = case.apply(&mut input, start, end);
                 }
             }
         }
