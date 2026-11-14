@@ -126,13 +126,18 @@ final class CachedZipDownloader extends ZipDownloader
             return parent::extract($package, $file, $path);
         }
         $readOnly = $this->cache->isReadOnly();
-        $cacheRootExists = is_dir($cacheRoot);
-        if ($readOnly && !$cacheRootExists) {
-            return parent::extract($package, $file, $path);
+        // The same stat gives us the directory type and the device needed
+        // to check whether clonefile can use it.
+        $cacheStat = Silencer::call('stat', $cacheRoot);
+        $cacheRootExists = $cacheStat !== false && ($cacheStat['mode'] & 0170000) === 0040000;
+        if (!$cacheRootExists) {
+            if ($readOnly || $cacheStat !== false) {
+                return parent::extract($package, $file, $path);
+            }
+            $cacheStat = Silencer::call('stat', $cacheDir);
         }
 
         // clonefile requires both trees to be on the same filesystem.
-        $cacheStat = Silencer::call('stat', $cacheRootExists ? $cacheRoot : $cacheDir);
         $destinationStat = Silencer::call('stat', $path);
         if ($cacheStat !== false && $destinationStat !== false
             && $cacheStat['dev'] !== $destinationStat['dev']) {
@@ -150,7 +155,7 @@ final class CachedZipDownloader extends ZipDownloader
             return parent::extract($package, $file, $path);
         }
         $key = sprintf('%03o-%s', umask(), hash('sha256', $this->extractorFingerprint() . $digest));
-        if (is_dir($cacheRoot . '/' . $key)
+        if ($cacheRootExists && is_dir($cacheRoot . '/' . $key)
             && $this->cacheOperation('restore', $path, $cacheDir, $key)) {
             return \React\Promise\resolve(null);
         }
