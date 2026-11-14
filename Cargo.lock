@@ -2563,6 +2563,7 @@ dependencies = [
  "icu_normalizer 2.4.0",
  "icu_properties 2.4.0",
  "icu_segmenter 2.4.0",
+ "idna",
  "indexmap",
  "libc",
  "libsqlite3-sys",

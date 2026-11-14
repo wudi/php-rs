@@ -22,6 +22,7 @@ icu_list = { version = "=2.4.0", features = ["alloc"] }
 icu_locale_core = "=2.4.0"
 icu_locale = "=2.4.0"
 icu_collator = "=2.4.0"
+idna = "=1.1.0"
 xmloxide = { version = "=0.5.0", default-features = false }
 xmlparser = "0.13.6"
 xee-xslt-compiler = "=0.1.6"

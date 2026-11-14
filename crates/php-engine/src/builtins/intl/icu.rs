@@ -36,7 +36,6 @@ opaque!(
     UTimeZoneFormat,
     UDateIntervalFormat,
     UDateTimePatternGenerator,
-    UIDNA,
     UEnumeration,
     UStringSearch,
     USet,
@@ -189,12 +188,6 @@ unsafe extern "C" {
     icu!(ubrk_getRuleStatusVec(bi: *mut UBreakIterator, fillInVec: *mut i32, capacity: i32, status: *mut UErrorCode) -> i32);
     icu!(ubrk_getBinaryRules(bi: *mut UBreakIterator, binaryRules: *mut u8, rulesCapacity: i32, status: *mut UErrorCode) -> i32);
     icu!(ubrk_openBinaryRules(binaryRules: *const u8, rulesLength: i32, text: *const UChar, textLength: i32, status: *mut UErrorCode) -> *mut UBreakIterator);
-
-    // ---- uidna (uidna.h) ----
-    icu!(uidna_openUTS46(options: u32, pErrorCode: *mut UErrorCode) -> *mut UIDNA);
-    icu_v!(uidna_close(idna: *mut UIDNA));
-    icu!(uidna_nameToASCII_UTF8(idna: *const UIDNA, name: *const c_char, length: i32, dest: *mut c_char, capacity: i32, pInfo: *mut c_void, pErrorCode: *mut UErrorCode) -> i32);
-    icu!(uidna_nameToUnicodeUTF8(idna: *const UIDNA, name: *const c_char, length: i32, dest: *mut c_char, capacity: i32, pInfo: *mut c_void, pErrorCode: *mut UErrorCode) -> i32);
 
     // ---- ubrk extras / utext / usearch ----
     icu!(ubrk_clone(bi: *const UBreakIterator, status: *mut UErrorCode) -> *mut UBreakIterator);
