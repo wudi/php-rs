@@ -54,6 +54,6 @@ pub fn find(lc: &[u8]) -> Option<&'static BuiltinClass> {
 }
 
 /// `UConverter`'s `clone_obj` handler (converter.c:941).
-pub fn clone_data(o: &crate::object::ZObj) -> Option<crate::object::Extra> {
-    super::uconverter::clone_data(o)
+pub fn clone_data(vm: &mut crate::vm::Vm, o: &crate::object::ZObj) -> Option<crate::object::Extra> {
+    super::uconverter::clone_data(vm, o)
 }

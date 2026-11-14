@@ -2877,13 +2877,14 @@ impl Vm {
             // real instance, and never calls __clone
             return crate::builtins::lazy::clone_object(self, o);
         }
+        // Native clone handlers can run user callbacks on the original.
+        let extra = crate::builtins::classes::clone_extra(self, o)?;
         let props: Vec<Zval> = o
             .props
             .borrow()
             .iter()
             .map(Self::separate_clone_prop)
             .collect();
-        let extra = crate::builtins::classes::clone_extra(self, o)?;
         let n = ZObj::new(ce.clone(), props, extra);
         if crate::builtins::intl::uconverter::is_callback_object(&n) {
             n.set_flag(crate::object::oflags::NATIVE_DTOR);

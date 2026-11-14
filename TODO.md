@@ -447,7 +447,7 @@ run.
 | 6 | `pgsql` + `pdo_pgsql` | 102 + 77 | 3/0 + 3/0 | both merged over `libpq.5`. The counts are server-gated: 99 + 74 skip without the fixtures |
 | 7 | `dom` + `simplexml` + `xmlreader` + `xmlwriter` | 907 + 166 + 63 + 51 | 326/528, 159/1, 61/0, 51/0 | tree layer merged. `dom` is the work: see its section below. **`simplexml`, `xmlreader`, `xmlwriter` are effectively green** |
 | 8 | `gd` | 336 | 277/0 | merged; links `libgd.3` (4.11.0). 59 skips are libgd features the Homebrew dylib is not built with (bundled-GD-only, XPM, GD <= 2.3.2) |
-| 9 | `intl` | 515 | 446/2 | ICU 78 linked. Effectively done: the 2 failures are `uconverter_oop_callback2` and `uconverter_oop_callback_return` (the UConverter subclass callback protocol); 50 skips are ICU-build/platform gates (e.g. "for ICU < 64.0") |
+| 9 | `intl` | 515 | 464/0 | Bounded serial upstream run, with 50 skips and one expected failure. The executable still links ICU4C 78.3 and exposes ICU 79.1 compatibility data. |
 | 10 | `xsl` | 85 | 75/4 | merged. The 4: `xslt008`/`xslt008-mb` (libxml2 input callbacks bridged to PHP streams), `gh21357_2` (modern-DOM namespace-declaration attributes), `xsl-phpinfo` (missing `dba`/`dom` sections). See its section |
 | 11 | `openssl` | 237 | 186/37 | merged; the TLS half is done. The remainder is CMS/PKCS7 plus 37 per-behaviour cases (7 `san_*`/`peer_verification`, 2 SNI, 5 `stream_*`, `spki`, `bug*`) |
 | 12 | `zlib`, `hash`, `zip`, `bz2`, `exif`, `gmp`, `bcmath`, `random`, `posix`, `pcntl`, `xml`, `uri`, `sqlite3`, `ftp`, `gettext`, `readline`, `ctype` | — | merged | keep green; these are the regression canaries. Measured: `zlib` 132/0, `hash` 73/8, `zip` 123/1, `bz2` 21/0, `exif` 100/0, `gmp` 98/0, `bcmath` 167/0, `random` 66/2, `posix` 56/3, `pcntl` 28/5, `xml` 58/0, `uri` 311/0, `sqlite3` 92/1, `ftp` 65/0, `gettext` 18/1 (`gettext_phpinfo`), `readline` 15/0, `ctype` 35/13 |
@@ -657,8 +657,7 @@ table. All 1,218 lookup cases matched the pinned PHP reference. Canonical,
 IANA and Windows ID lookups use the generated Rust tables and track the
 cache behavior for embedded NULs. A fresh-process probe matched all 638
 system IDs. The ICU canonical ID and IANA shim calls were removed. Date parsing
-now writes back the UTF-8 offset on failure. The bounded serial upstream
-intl suite has 461 passes, three failures, 50 skips and one expected failure.
+now writes back the UTF-8 offset on failure.
 
 The explicit GMT display styles and all eight styles for custom fixed offsets
 and unknown zones use Rust and pinned locale patterns and digits. The
@@ -702,12 +701,14 @@ newline-swap variants. The 195-row differential probe covers all generated
 maps and selected aliases. Stateful code pages and combinations of
 converter options still use ICU.
 
-The three `uconverter_*callback*` failures need the subclass callback protocol
-at conversion, clone and close. Preserve both conversion passes and their
-reset events. Resolve callbacks on the receiving object, pass the status by
-reference, and check target capacity for each returned byte or UTF-16 unit.
-Validate error propagation and converter ownership when a callback reenters
-conversion or replaces an encoding.
+Rust now dispatches subclass callbacks during ICU conversion, clone and
+close. It retains both conversion passes and their reset events, passes the
+status by reference, and checks target capacity when appending substitutions.
+The four callback and shutdown PHPTs match the pinned reference. The bounded
+serial upstream intl suite has 464 passes, zero unexpected failures, 50 skips
+and one expected failure. To replace ICU converter handles in subclasses,
+implement the same callback events, preflight capacity and error behavior
+in the native codecs. Verify reentrant conversion and encoding replacement.
 
 Migrate the remaining character properties, break iteration and locale
 operations. Compare collation and localized formatting against the PHP

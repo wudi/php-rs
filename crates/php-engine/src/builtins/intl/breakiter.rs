@@ -1086,7 +1086,8 @@ pub fn debug_info(o: &ZObj) -> crate::array::ZArray {
     let ty = if kind == KIND_CP {
         "N3PHP22CodePointBreakIteratorE"
     } else {
-        "N6icu_7822RuleBasedBreakIteratorE"
+        // Match the ICU version exposed by this extension and the pinned PHP.
+        "N6icu_7922RuleBasedBreakIteratorE"
     };
     out.set(crate::array::Key::from("type"), Zval::from(ty));
     out

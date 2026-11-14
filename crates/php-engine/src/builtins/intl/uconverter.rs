@@ -152,7 +152,7 @@ impl IcuConverter {
         if self.active.replace(true) {
             // Re-entry must not reset an ICU handle already on the stack.
             let mut status = U_ZERO_ERROR;
-            let ptr = unsafe { icu::ucnv_clone(self.ptr, &mut status) };
+            let ptr = callback::silent(|| unsafe { icu::ucnv_clone(self.ptr, &mut status) });
             if ptr.is_null() {
                 return Err(status);
             }
@@ -1219,7 +1219,7 @@ fn default_callback(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     };
     let (bytes, status) = match source_substitution(&o) {
         Some(Ok(bytes)) => {
-            set_ref_long(&arg(a, 3), i64::from(U_ZERO_ERROR));
+            set_ref_long(a.get(3), i64::from(U_ZERO_ERROR));
             return Zval::Str(ZStr::new(bytes));
         }
         Some(Err(status)) => {
@@ -1236,13 +1236,13 @@ fn default_callback(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             (0x1A, U_INVALID_STATE_ERROR)
         }
     };
-    set_ref_long(&arg(a, 3), i64::from(status));
+    set_ref_long(a.get(3), i64::from(status));
     Zval::Str(ZStr::from_slice(&[bytes]))
 }
 
 /// `ZEND_TRY_ASSIGN_REF_LONG`: write only when the parameter is a reference.
-fn set_ref_long(v: &Zval, n: i64) {
-    if let Zval::Ref(r) = v {
+fn set_ref_long(v: Option<&Zval>, n: i64) {
+    if let Some(Zval::Ref(r)) = v {
         r.set(Zval::Long(n));
     }
 }
@@ -1406,14 +1406,23 @@ pub(crate) fn close_callbacks(vm: &mut Vm, o: &ZObj) {
 }
 
 /// `UConverter` clones by `ucnv_clone`, so a clone gets its own converters.
-pub fn clone_data(o: &ZObj) -> Option<Extra> {
-    o.native(|data: &mut ConvData| {
-        Extra::Native(Box::new(ConvData {
-            src: data.src.as_ref().and_then(Converter::duplicate),
-            dest: data.dest.as_ref().and_then(Converter::duplicate),
-            error: Default::default(),
-        }))
-    })
+pub fn clone_data(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
+    let (source, dest) = o.native(|data: &mut ConvData| (data.src.clone(), data.dest.clone()))?;
+    let (src, dest) = callback::scoped(vm, o, move || {
+        let src = source.as_ref().and_then(Converter::duplicate);
+        let dest = src
+            .as_ref()
+            .and_then(|_| dest.as_ref().and_then(Converter::duplicate));
+        (src, dest)
+    });
+    if (src.is_none() || dest.is_none()) && vm.exception.is_none() {
+        vm.plain_error("Failed to clone UConverter");
+    }
+    Some(Extra::Native(Box::new(ConvData {
+        src,
+        dest,
+        error: Default::default(),
+    })))
 }
 
 // Owns native handles/scalars only; no collectable PHP references.
