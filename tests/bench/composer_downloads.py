@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure Composer download concurrency across two local HTTP origins."""
+"""Measure Composer download concurrency across local HTTP origins."""
 
 import argparse
 from contextlib import ExitStack, contextmanager
@@ -46,7 +46,8 @@ def run_benchmark(project, urls, php, binary, phar, runs, counters, lock):
     manifest_bytes = json.dumps(manifest).encode()
     (project / "composer.json").write_bytes(manifest_bytes)
     env = {key: value for key, value in os.environ.items()
-           if not key.startswith(("COMPOSER", "PHP_RS_COMPOSER"))}
+           if not key.startswith(("COMPOSER", "PHP_RS_COMPOSER"))
+           and not key.lower().endswith("_proxy")}
     env.update(COMPOSER_ROOT_VERSION="1.0.0", PHP_RS_COMPOSER_PHAR=str(phar),
                PHP_RS_COMPOSER_PHP=php, COMPOSER_HOME=str(project / "home"),
                XDG_CACHE_HOME=str(project / "runtime"), NO_PROXY="127.0.0.1",
@@ -98,6 +99,7 @@ def main():
     parser.add_argument("--php", default=shutil.which("php"))
     parser.add_argument("--php-rs", type=Path, default=Path("target/release/php-rs"))
     parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--origins", type=int, choices=(1, 2), default=2)
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
@@ -128,7 +130,7 @@ def main():
             pass
 
     with tempfile.TemporaryDirectory(prefix="composer-downloads-") as tmp, ExitStack() as stack:
-        urls = [stack.enter_context(origin(Handler)) for _ in range(2)]
+        urls = [stack.enter_context(origin(Handler)) for _ in range(args.origins)]
         run_benchmark(Path(tmp), urls, args.php, args.php_rs.resolve(strict=True),
                       args.phar.resolve(strict=True), args.runs, counters, lock)
 

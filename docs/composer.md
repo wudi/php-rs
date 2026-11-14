@@ -10,7 +10,9 @@ bootstrap, set `PHP_RS_COMPOSER_PHAR` to the official local PHAR.
 Composer still performs platform and lock validation, package selection,
 archive downloads, installer operations and autoload generation. For
 `install`, the command defaults to 20 in-flight HTTP jobs through
-Composer's existing connection pool and honors `COMPOSER_MAX_PARALLEL_HTTP`.
+Composer's existing connection pool. Direct cURL connections allow up to
+16 connections per host with this default. Proxy connections and explicit
+`COMPOSER_MAX_PARALLEL_HTTP` settings retain Composer's host limit.
 The macOS ZIP helper caches successfully extracted trees beside the dist
 cache and restores them with copy-on-write clones. The key includes the
 archive's SHA-256, the install umask, and the extractor configuration. On a cache miss or failed restore,
@@ -65,4 +67,5 @@ plugin hooks without building or starting the project.
 To measure download concurrency without public-network variability, run
 `python3 tests/bench/composer_downloads.py /path/to/composer.phar`.
 The benchmark serves 32 archives from two local HTTP origins, counts
-in-flight requests and compares the installed vendor trees.
+in-flight requests and compares the installed vendor trees. Pass `--origins 1`
+to measure the per-host limit.

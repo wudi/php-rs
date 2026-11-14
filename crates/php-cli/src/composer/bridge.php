@@ -122,6 +122,7 @@ final class CachedZipDownloader extends ZipDownloader
 final class LockedInstallApplication extends Application
 {
     private ?\Composer\Composer $configured = null;
+    private bool $useInstallConcurrency = false;
 
     public function doRun(InputInterface $input, OutputInterface $output): int
     {
@@ -137,6 +138,7 @@ final class LockedInstallApplication extends Application
             try {
                 $name = $probe->getFirstArgument();
                 if ($name !== null && $this->find($name)->getName() === 'install') {
+                    $this->useInstallConcurrency = true;
                     Platform::putEnv('COMPOSER_MAX_PARALLEL_HTTP', '20');
                 }
             } catch (ExceptionInterface | \InvalidArgumentException $ignored) {
@@ -146,6 +148,26 @@ final class LockedInstallApplication extends Application
         return parent::doRun($input, $output);
     }
 
+    private function tuneHostConnections(\Composer\Composer $composer): void
+    {
+        if (!defined('CURLMOPT_MAX_HOST_CONNECTIONS') || !function_exists('curl_multi_setopt')
+            || \Composer\Util\Http\ProxyManager::getInstance()->hasProxy()) {
+            return;
+        }
+
+        // Composer 2.11.2 exposes no setter for the multi handle. Tune the
+        // pinned implementation while retaining its HTTP and retry logic.
+        $http = $composer->getLoop()->getHttpDownloader();
+        if (get_class($http) !== \Composer\Util\HttpDownloader::class) {
+            return;
+        }
+        $curl = (new \ReflectionProperty($http, 'curl'))->getValue($http);
+        if ($curl !== null && get_class($curl) === \Composer\Util\Http\CurlDownloader::class) {
+            $multi = (new \ReflectionProperty($curl, 'multiHandle'))->getValue($curl);
+            curl_multi_setopt($multi, CURLMOPT_MAX_HOST_CONNECTIONS, 16);
+        }
+    }
+
     public function getComposer(bool $required = true, ?bool $disablePlugins = null, ?bool $disableScripts = null): ?\Composer\Composer
     {
         $composer = parent::getComposer($required, $disablePlugins, $disableScripts);
@@ -153,6 +175,9 @@ final class LockedInstallApplication extends Application
             return $composer;
         }
         $this->configured = $composer;
+        if ($this->useInstallConcurrency) {
+            $this->tuneHostConnections($composer);
+        }
 
         $composer->getEventDispatcher()->addListener(InstallerEvents::PRE_OPERATIONS_EXEC, static function (InstallerEvent $event): void {
             if (PHP_OS_FAMILY !== 'Darwin' || !$event->isExecutingOperations()) {
