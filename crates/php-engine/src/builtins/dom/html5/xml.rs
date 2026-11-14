@@ -614,8 +614,12 @@ fn serialize(
                 out.extend_from_slice(b"]]>");
             }
             XML_ENTITY_REF_NODE => entity(&mut out, node),
-            XML_DTD_NODE if node_children(node).is_null() => {
+            XML_DTD_NODE => {
                 let dtd = node.cast::<ffi::xmlDtd>();
+                let mut declaration = node_children(node);
+                if !unsafe { ffi::php_dom_shim_dtd_notations(dtd) }.is_null() {
+                    return None;
+                }
                 let public = unsafe { xmlbytes(ffi::php_dom_shim_dtd_external_id(dtd)) };
                 let system = unsafe { xmlbytes(ffi::php_dom_shim_dtd_system_id(dtd)) };
                 out.extend_from_slice(b"<!DOCTYPE ");
@@ -628,6 +632,30 @@ fn serialize(
                 } else if let Some(system) = system {
                     out.extend_from_slice(b" SYSTEM ");
                     literal(&mut out, &system)?;
+                }
+                if !declaration.is_null() {
+                    out.extend_from_slice(b" [\n");
+                    while !declaration.is_null() {
+                        if node_type(declaration) != XML_ELEMENT_DECL {
+                            return None;
+                        }
+                        let model = unsafe {
+                            xmlbytes(ffi::php_dom_shim_dtd_simple_element_model(declaration))
+                        }?;
+                        out.extend_from_slice(b"<!ELEMENT ");
+                        if let Some(prefix) =
+                            unsafe { xmlbytes(ffi::php_dom_shim_dtd_element_prefix(declaration)) }
+                        {
+                            out.extend_from_slice(&prefix);
+                            out.push(b':');
+                        }
+                        out.extend_from_slice(&node_name_bytes(declaration));
+                        out.push(b' ');
+                        out.extend_from_slice(&model);
+                        out.extend_from_slice(b">\n");
+                        declaration = node_next(declaration);
+                    }
+                    out.push(b']');
                 }
                 out.extend_from_slice(b">\n");
             }

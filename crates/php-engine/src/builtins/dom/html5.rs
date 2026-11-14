@@ -267,19 +267,30 @@ pub(super) fn parse_xml_document(
     if text.contains('\0') {
         return None;
     }
-    // Keep DTD declarations out of the native parser until the adapter
-    // can preserve entity, notation, element and attribute declarations.
+    // xmlparser cannot tokenize ELEMENT declarations. Blank the subset for
+    // source-line tracking after verifying that the DOM bridge can build it.
+    let mut line_source = None;
+    let mut elements = Vec::new();
     if text.contains("<!DOCTYPE") {
         use xmlparser::Token;
 
-        let mut tokens = xmlparser::Tokenizer::from(text.as_ref());
-        while let Some(token) = tokens.next() {
+        for token in xmlparser::Tokenizer::from(text.as_ref()) {
             match token.ok()? {
                 Token::DtdStart { span, .. } => {
-                    if !xml::xml_chars(span.as_str().as_bytes())
-                        || !matches!(tokens.next()?.ok()?, Token::DtdEnd { .. })
-                    {
+                    if !xml::xml_chars(span.as_str().as_bytes()) {
                         return None;
+                    }
+                    let start = span.end();
+                    let (subset, _) = text[start..].split_once(']')?;
+                    elements = simple_element_declarations(subset)?;
+                    if !elements.is_empty() {
+                        let mut source = text.as_bytes().to_vec();
+                        for byte in &mut source[start..start + subset.len()] {
+                            if *byte != b'\n' {
+                                *byte = b' ';
+                            }
+                        }
+                        line_source = Some(String::from_utf8(source).ok()?);
                     }
                     break;
                 }
@@ -316,7 +327,7 @@ pub(super) fn parse_xml_document(
     for node in outer_whitespace {
         parsed.remove_node(node);
     }
-    let lines = xml_source_lines(&text, &parsed)?;
+    let lines = xml_source_lines(line_source.as_deref().unwrap_or(&text), &parsed)?;
     // libxml reports diagnostics for malformed namespace URIs and relative
     // default namespace URIs, even when a tree can be built.
     if parsed.descendants(parsed.root()).any(|id| {
@@ -375,6 +386,21 @@ pub(super) fn parse_xml_document(
         unsafe { ffi::xmlFreeDoc(doc) };
         return None;
     }
+    let dtd = unsafe { ffi::php_dom_shim_doc_int_subset(doc) };
+    for (name, empty) in elements {
+        if dtd.is_null()
+            || unsafe {
+                ffi::php_dom_shim_dtd_add_simple_element(
+                    dtd,
+                    cstr(name.as_bytes()).as_ptr(),
+                    i32::from(empty),
+                )
+            } == 0
+        {
+            unsafe { ffi::xmlFreeDoc(doc) };
+            return None;
+        }
+    }
     let mut node = super::node_children(doc.cast());
     for (kind, line) in lines {
         if node.is_null() || super::node_type(node) != kind {
@@ -392,6 +418,34 @@ pub(super) fn parse_xml_document(
         return None;
     }
     Some(doc)
+}
+
+fn simple_element_declarations(subset: &str) -> Option<Vec<(&str, bool)>> {
+    use crate::builtins::xml_names::qname;
+    let trim = |ch| matches!(ch, ' ' | '\t' | '\r' | '\n');
+    let mut rest = subset.trim_start_matches(trim);
+    let mut names = std::collections::HashSet::new();
+    let mut declarations = Vec::new();
+    while !rest.is_empty() {
+        let (decl, tail) = rest.strip_prefix("<!ELEMENT")?.split_once('>')?;
+        if !decl.starts_with(trim) {
+            return None;
+        }
+        let mut words = decl.split(trim).filter(|word| !word.is_empty());
+        let name = words.next()?;
+        let model = words.next()?;
+        if words.next().is_some() || !qname(name.as_bytes()) || !names.insert(name) {
+            return None;
+        }
+        let empty = match model {
+            "EMPTY" => true,
+            "ANY" => false,
+            _ => return None,
+        };
+        declarations.push((name, empty));
+        rest = tail.trim_start_matches(trim);
+    }
+    Some(declarations)
 }
 
 fn decode_xml_source<'a>(
@@ -530,10 +584,7 @@ fn xml_source_lines(source: &str, parsed: &Document) -> Option<Vec<(i32, u16)>> 
             NodeKind::ProcessingInstruction { .. } => XML_PI_NODE,
             NodeKind::CData { .. } => XML_CDATA_SECTION_NODE,
             NodeKind::Text { .. } => XML_TEXT_NODE,
-            NodeKind::DocumentType {
-                internal_subset: None,
-                ..
-            } => XML_DTD_NODE,
+            NodeKind::DocumentType { .. } => XML_DTD_NODE,
             _ => return None,
         };
         if kind != parsed_kind

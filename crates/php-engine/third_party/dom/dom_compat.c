@@ -1359,6 +1359,26 @@ char *php_dom_shim_save_html(xmlDocPtr doc, xmlNodePtr node, int format, size_t 
 	return b.data;
 }
 
+int php_dom_shim_dtd_add_simple_element(xmlDtdPtr dtd, const xmlChar *name, int empty)
+{
+	return xmlAddElementDecl(NULL, dtd, name,
+		empty ? XML_ELEMENT_TYPE_EMPTY : XML_ELEMENT_TYPE_ANY, NULL) != NULL;
+}
+
+const char *php_dom_shim_dtd_simple_element_model(const xmlElement *element)
+{
+	switch (element->etype) {
+		case XML_ELEMENT_TYPE_EMPTY: return "EMPTY";
+		case XML_ELEMENT_TYPE_ANY: return "ANY";
+		default: return NULL;
+	}
+}
+
+const xmlChar *php_dom_shim_dtd_element_prefix(const xmlElement *element)
+{
+	return element->prefix;
+}
+
 /* The DTD's `[ ... ]` internal subset, for
  * `DOMDocumentType::$internalSubset` (php_dom.c's
  * `dom_documenttype_internal_subset_read`). */

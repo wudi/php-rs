@@ -7,6 +7,7 @@ foreach ([
     '<!DOCTYPE root PUBLIC "-//Example//DTD Test 1.0//EN" "missing.dtd">',
     "<!DOCTYPE root [\r\n  ] >",
     '<!DOCTYPE root SYSTEM "missing.dtd" []>',
+    "<!DOCTYPE root [\n<!ELEMENT root ANY>\n<!ELEMENT p:child EMPTY>\n]>",
 ] as $declaration) {
     $xml = "<!--before-->\n$declaration\n<!--after--><root/>";
     $legacy = new DOMDocument;
@@ -25,7 +26,7 @@ foreach ([
 }
 
 $utf16 = "\xff\xfe" . pack('v*', ...array_values(unpack('C*',
-    '<?xml version="1.0" encoding="UTF-16"?><!DOCTYPE root><root/>'
+    '<?xml version="1.0" encoding="UTF-16"?><!DOCTYPE root [<!ELEMENT root EMPTY>]><root/>'
 )));
 $modern = Dom\XMLDocument::createFromString($utf16);
 var_dump($modern->doctype->name, $modern->charset, bin2hex($modern->saveXml()));

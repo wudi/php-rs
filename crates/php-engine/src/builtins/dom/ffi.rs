@@ -695,6 +695,13 @@ unsafe extern "C" {
     pub fn php_dom_shim_doc_set_url(d: xmlDocPtr, u: *mut xmlChar);
     pub fn php_dom_shim_doc_children(d: *const xmlDoc) -> xmlNodePtr;
     pub fn php_dom_shim_doc_int_subset(d: *const xmlDoc) -> xmlDtdPtr;
+    pub fn php_dom_shim_dtd_add_simple_element(
+        dtd: xmlDtdPtr,
+        name: *const xmlChar,
+        empty: c_int,
+    ) -> c_int;
+    pub fn php_dom_shim_dtd_simple_element_model(node: *const xmlNode) -> *const xmlChar;
+    pub fn php_dom_shim_dtd_element_prefix(node: *const xmlNode) -> *const xmlChar;
     pub fn php_dom_shim_doc_ext_subset(d: *const xmlDoc) -> xmlDtdPtr;
     pub fn php_dom_shim_doc_set_int_subset(d: xmlDocPtr, dtd: xmlDtdPtr);
     pub fn php_dom_shim_doc_type(d: *const xmlDoc) -> c_int;
