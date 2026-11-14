@@ -792,6 +792,7 @@ unsafe extern "C" {
         element: *const xmlChar,
         name: *const xmlChar,
         prefix: *const xmlChar,
+        default: *mut *const xmlChar,
     ) -> c_int;
     pub fn xmlGetID(doc: xmlDocPtr, value: *const xmlChar) -> xmlAttrPtr;
     pub fn xmlValidateAttributeValue(kind: c_int, value: *const xmlChar) -> c_int;

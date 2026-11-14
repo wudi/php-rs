@@ -1507,9 +1507,10 @@ int php_dom_shim_dtd_attribute(const xmlAttribute *attribute,
 }
 
 int php_dom_shim_dtd_attribute_type(xmlDocPtr doc, const xmlChar *element,
-		const xmlChar *name, const xmlChar *prefix)
+		const xmlChar *name, const xmlChar *prefix, const xmlChar **default_value)
 {
 	xmlAttributePtr decl = xmlGetDtdQAttrDesc(doc->intSubset, element, name, prefix);
+	*default_value = decl == NULL ? NULL : decl->defaultValue;
 	return decl == NULL ? 0 : decl->atype;
 }
 

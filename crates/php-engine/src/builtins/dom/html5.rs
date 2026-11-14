@@ -534,7 +534,7 @@ fn supported_dtd_declarations(source: &str) -> Option<(usize, Vec<DtdDeclaration
             if !qname(element.as_bytes()) {
                 return None;
             }
-            let mut count = 0;
+            let mut defaults = Vec::new();
             while !fields.trim_start_matches(whitespace).is_empty() {
                 if !fields.starts_with(whitespace) {
                     return None;
@@ -569,28 +569,32 @@ fn supported_dtd_declarations(source: &str) -> Option<(usize, Vec<DtdDeclaration
                 } else {
                     default
                 };
-                let tail = match value.as_bytes().first().copied()? {
+                let (literal, tail) = match value.as_bytes().first().copied()? {
                     quote @ (b'\'' | b'"') => {
                         let end = value[1..].find(char::from(quote))? + 2;
-                        &value[end..]
+                        (Some(&value[1..end - 1]), &value[end..])
                     }
                     _ => {
                         let (keyword, tail) = default.split_at(token_end(default));
                         if !matches!(keyword, "#IMPLIED" | "#REQUIRED") {
                             return None;
                         }
-                        tail
+                        (None, tail)
                     }
                 };
-                count += 1;
+                defaults.push(literal);
                 fields = tail;
             }
-            let dtd = xmloxide::validation::dtd::parse_dtd(declaration).ok()?;
-            if dtd.declarations.len() != count {
+            // Parsing this declaration alone has no entity table. The full
+            // xmloxide parse still checks references against the entire DTD.
+            let isolated = declaration.replace('&', "x");
+            let dtd = xmloxide::validation::dtd::parse_dtd(&isolated).ok()?;
+            if dtd.declarations.len() != defaults.len() {
                 return None;
             }
-            for entry in dtd.declarations {
-                let xmloxide::validation::dtd::DtdDeclaration::Attlist(attribute) = entry else {
+            for (entry, literal) in dtd.declarations.into_iter().zip(defaults) {
+                let xmloxide::validation::dtd::DtdDeclaration::Attlist(mut attribute) = entry
+                else {
                     return None;
                 };
                 let name = attribute.attribute_name.as_str();
@@ -599,12 +603,23 @@ fn supported_dtd_declarations(source: &str) -> Option<(usize, Vec<DtdDeclaration
                 {
                     return None;
                 }
-                if let Some(default) = attribute_default_value(&attribute.default) {
-                    if default.contains('&')
-                        || matches!(attribute.attribute_type, AttributeType::Id)
-                        || is_namespace_attribute(name) && default.contains(whitespace)
+                if let Some(default) = literal {
+                    if matches!(attribute.attribute_type, AttributeType::Id)
+                        || is_namespace_attribute(name)
+                            && (default.contains(whitespace) || default.contains('&'))
                     {
                         return None;
+                    }
+                    let normalized = normalize_dtd_default(
+                        default,
+                        matches!(attribute.attribute_type, AttributeType::CData),
+                        &declarations,
+                    )?;
+                    match &mut attribute.default {
+                        AttributeDefault::Default(value) | AttributeDefault::Fixed(value) => {
+                            *value = normalized;
+                        }
+                        _ => return None,
                     }
                 }
                 if matches!(attribute.attribute_type, AttributeType::Id)
@@ -920,18 +935,8 @@ fn materialize_dtd_declarations(
                     AttributeDefault::Implied => ffi::XML_ATTRIBUTE_IMPLIED,
                     AttributeDefault::Required => ffi::XML_ATTRIBUTE_REQUIRED,
                 };
-                let default = attribute_default_value(&attribute.default).map(|value| {
-                    let normalized: String = value
-                        .replace("\r\n", "\n")
-                        .chars()
-                        .map(normalize_attribute_space)
-                        .collect();
-                    if kind == ffi::XML_ATTRIBUTE_CDATA {
-                        cstr(normalized.as_bytes())
-                    } else {
-                        cstr(collapse_attribute_space(&normalized).as_bytes())
-                    }
-                });
+                let default =
+                    attribute_default_value(&attribute.default).map(|value| cstr(value.as_bytes()));
                 if default.as_ref().is_some_and(|value| unsafe {
                     ffi::xmlValidateAttributeValue(kind, value.as_ptr()) == 0
                 }) {
@@ -1511,6 +1516,7 @@ fn materialize(
                                 ) == namespace)
                     })
                 });
+                let attributes = attributes.map(|attribute| (attribute, !is_explicit(attribute)));
                 if legacy_xml {
                     let node = materialize_legacy_element(
                         doc,
@@ -1536,7 +1542,7 @@ fn materialize(
                     ffi::xmlNewDocNode(doc, ns, cstr(name.as_bytes()).as_ptr(), std::ptr::null())
                 };
                 let node = append(*parent, node)?;
-                for attribute in attributes {
+                for (attribute, defaulted) in attributes {
                     let uri = if html_default_namespace.is_none()
                         && (attribute.prefix.as_deref() == Some("xmlns")
                             || (attribute.prefix.is_none() && attribute.name == "xmlns"))
@@ -1553,7 +1559,7 @@ fn materialize(
                             attribute.prefix.as_deref(),
                         )
                     });
-                    materialize_attribute(doc, node, ns, attribute, &entities)?;
+                    materialize_attribute(doc, node, ns, attribute, defaulted, &entities)?;
                 }
                 node
             }
@@ -1644,13 +1650,13 @@ fn materialize_legacy_element<'a>(
     name: &str,
     prefix: Option<&str>,
     uri: Option<&str>,
-    attributes: impl Iterator<Item = &'a xmloxide::Attribute> + Clone,
+    attributes: impl Iterator<Item = (&'a xmloxide::Attribute, bool)> + Clone,
     entities: &HashMap<&str, &str>,
 ) -> Option<ffi::xmlNodePtr> {
     let node = append(parent, unsafe {
         ffi::xmlNewDocNode(doc, null_mut(), cstr(name.as_bytes()).as_ptr(), null_mut())
     })?;
-    for attr in attributes.clone() {
+    for (attr, _) in attributes.clone() {
         let declared_prefix = match attr.prefix.as_deref() {
             Some("xmlns") => Some(cstr(attr.name.as_bytes())),
             None if attr.name == "xmlns" => None,
@@ -1677,14 +1683,14 @@ fn materialize_legacy_element<'a>(
     };
     let ns = resolve(prefix, uri)?;
     unsafe { ffi::php_dom_shim_node_set_ns(node, ns) };
-    for attr in attributes {
+    for (attr, defaulted) in attributes {
         if attr.prefix.as_deref() == Some("xmlns")
             || (attr.prefix.is_none() && attr.name == "xmlns")
         {
             continue;
         }
         let ns = resolve(attr.prefix.as_deref(), attr.namespace.as_deref())?;
-        materialize_attribute(doc, node, ns, attr, entities)?;
+        materialize_attribute(doc, node, ns, attr, defaulted, entities)?;
     }
     Some(node)
 }
@@ -1694,11 +1700,13 @@ fn materialize_attribute(
     node: ffi::xmlNodePtr,
     ns: ffi::xmlNsPtr,
     attribute: &xmloxide::Attribute,
+    defaulted: bool,
     entities: &HashMap<&str, &str>,
 ) -> Option<()> {
     use xmlparser::{Reference, Stream};
 
     let name = cstr(attribute.name.as_bytes());
+    let mut default = std::ptr::null();
     let kind = if unsafe { ffi::php_dom_shim_doc_int_subset(doc) }.is_null() {
         0
     } else {
@@ -1715,8 +1723,17 @@ fn materialize_attribute(
                 prefix
                     .as_ref()
                     .map_or(std::ptr::null(), |prefix| prefix.as_ptr()),
+                &mut default,
             )
         }
+    };
+    let default = if defaulted
+        && !is_namespace_attribute_parts(attribute.prefix.as_deref(), &attribute.name)
+    {
+        let bytes = super::xmlbytes(default)?;
+        Some(String::from_utf8(bytes).ok()?)
+    } else {
+        None
     };
     let normalized = || {
         attribute
@@ -1725,7 +1742,9 @@ fn materialize_attribute(
             .map(normalize_attribute_space)
             .collect::<String>()
     };
-    let value = if kind > ffi::XML_ATTRIBUTE_CDATA {
+    let value = if let Some(default) = &default {
+        cstr(default.as_bytes())
+    } else if kind > ffi::XML_ATTRIBUTE_CDATA {
         // libxml normalizes literal spaces before registering IDs. Entity
         // references can change the registered value and keep their own nodes.
         if attribute.raw_value.is_some() {
@@ -1743,15 +1762,20 @@ fn materialize_attribute(
         // Use the diagnostic parser for duplicate IDs.
         return None;
     }
-    if let Some(mut raw) = attribute
-        .raw_value
+    let raw = default
         .as_deref()
-        .filter(|_| !entities.is_empty())
-    {
+        .filter(|value| value.contains('&'))
+        .or_else(|| {
+            attribute
+                .raw_value
+                .as_deref()
+                .filter(|_| !entities.is_empty())
+        });
+    if let Some(mut raw) = raw {
         let mut attr: ffi::xmlAttrPtr = null_mut();
         let mut text = String::new();
         while let Some(amp) = raw.find('&') {
-            text.extend(raw[..amp].chars().map(normalize_attribute_space));
+            extend_attribute_text(&mut text, &raw[..amp], default.is_some());
             let mut stream = Stream::from(&raw[amp..]);
             match stream.consume_reference().ok()? {
                 Reference::Char(ch) => text.push(ch),
@@ -1781,12 +1805,71 @@ fn materialize_attribute(
             raw = &raw[amp + stream.pos()..];
         }
         if !attr.is_null() {
-            text.extend(raw.chars().map(normalize_attribute_space));
+            extend_attribute_text(&mut text, raw, default.is_some());
             return append_attribute_text(doc, attr, &mut text);
+        }
+        if default.is_some() {
+            text.push_str(raw);
+            let value = cstr(text.as_bytes());
+            let attr = unsafe { ffi::xmlNewNsProp(node, ns, name.as_ptr(), value.as_ptr()) };
+            return (!attr.is_null()).then_some(());
         }
     }
     let attr = unsafe { ffi::xmlNewNsProp(node, ns, name.as_ptr(), value.as_ptr()) };
     (!attr.is_null()).then_some(())
+}
+
+fn normalize_dtd_default(
+    value: &str,
+    cdata: bool,
+    declarations: &[DtdDeclaration<'_>],
+) -> Option<String> {
+    use xmlparser::{Reference, Stream};
+
+    let normalized = value.replace("\r\n", "\n");
+    let mut remaining = normalized.as_str();
+    let mut output = String::with_capacity(remaining.len());
+    while let Some(amp) = remaining.find('&') {
+        output.extend(remaining[..amp].chars().map(normalize_attribute_space));
+        let mut stream = Stream::from(&remaining[amp..]);
+        match stream.consume_reference().ok()? {
+            Reference::Char('&') => output.push_str("&#38;"),
+            Reference::Char(ch) => {
+                // xmlparser substitutes U+FFFD for invalid Unicode scalars.
+                if ch == '\u{fffd}' {
+                    return None;
+                }
+                output.push(ch);
+            }
+            Reference::Entity(entity) => {
+                if !declarations.iter().any(|declaration| {
+                    matches!(declaration, DtdDeclaration::Entity {
+                        name, value: DtdEntityValue::Internal(value)
+                    } if name == entity && is_plain_entity_replacement(value))
+                }) {
+                    return None;
+                }
+                output.push('&');
+                output.push_str(entity);
+                output.push(';');
+            }
+        }
+        remaining = &remaining[amp + stream.pos()..];
+    }
+    output.extend(remaining.chars().map(normalize_attribute_space));
+    Some(if cdata {
+        output
+    } else {
+        collapse_attribute_space(&output)
+    })
+}
+
+fn extend_attribute_text(text: &mut String, value: &str, normalized: bool) {
+    if normalized {
+        text.push_str(value);
+    } else {
+        text.extend(value.chars().map(normalize_attribute_space));
+    }
 }
 
 fn attribute_default_value(default: &AttributeDefault) -> Option<&str> {

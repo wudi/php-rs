@@ -877,7 +877,19 @@ fn serialize(
                                 out.extend_from_slice(qualifier);
                                 if let Some(default) = xmlbytes(default) {
                                     out.push(b' ');
-                                    literal(&mut out, &default)?;
+                                    if default.contains(&b'"') && default.contains(&b'\'') {
+                                        out.push(b'"');
+                                        for byte in default {
+                                            if byte == b'"' {
+                                                out.extend_from_slice(b"&quot;");
+                                            } else {
+                                                out.push(byte);
+                                            }
+                                        }
+                                        out.push(b'"');
+                                    } else {
+                                        literal(&mut out, &default)?;
+                                    }
                                 }
                                 out.extend_from_slice(b">\n");
                             }

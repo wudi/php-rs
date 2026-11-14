@@ -845,11 +845,13 @@ types. The bridge normalizes tokenized values and registers IDs in the
 shared tree. The modern Rust serializer writes one declaration per attribute,
 including qualified names and ordered enumeration values. The libxml2 parser
 still supplies diagnostics for duplicate enumeration tokens and duplicate IDs.
-Literal defaults and `#FIXED` values parse through xmloxide. The adapter
-inserts ordinary defaults when `LIBXML_DTDATTR` is set. Literal namespace
-defaults bind prefixes with and without that flag, after explicit namespace
-declarations. References in default and tokenized values, and external DTD
-loading still use libxml2.
+Internal defaults and `#FIXED` values parse through xmloxide. Ordinary defaults
+support character references and references to previously declared plain-text
+entities. The adapter preserves PHP's DTD spelling and inserts ordinary
+attribute nodes when `LIBXML_DTDATTR` is set. Literal namespace defaults
+bind prefixes with and without that flag, after explicit namespace
+declarations. References in namespace defaults and explicit tokenized
+attributes, and external DTD loading still use libxml2.
 Entity references in namespace
 declarations and `xml:id`, markup replacement text, other entity forms,
 and unsupported encodings also use the libxml2 parser.
