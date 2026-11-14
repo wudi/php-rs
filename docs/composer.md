@@ -14,7 +14,10 @@ Composer's existing connection pool. Direct cURL connections allow up to
 16 connections per host with this default. Proxy connections and explicit
 `COMPOSER_MAX_PARALLEL_HTTP` settings retain Composer's host limit.
 The macOS ZIP helper caches successfully extracted trees beside the dist
-cache and restores them with copy-on-write clones. The key includes the
+cache and restores them with copy-on-write clones. The extracted directory
+uses the archive cache directory name with a `.php-rs-extracted-v2` suffix,
+so Composer’s archive size limit only counts files inside the archive cache.
+Existing nested entries can be removed with `composer clear-cache`. The key includes the
 archive's SHA-256, the install umask, and the extractor configuration. On a cache miss or failed restore,
 Composer extracts the ZIP using its normal extractor selection and error
 handling before the helper attempts to cache the result. The ZIP cache

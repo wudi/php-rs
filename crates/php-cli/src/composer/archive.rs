@@ -34,7 +34,7 @@ pub(super) fn serve() -> Result<()> {
 
 fn extract([mode, destination, cache_dir, key]: [&OsStr; 4]) -> Result<()> {
     let destination = Path::new(destination);
-    let root = Path::new(cache_dir).join(".php-rs-extracted-v2");
+    let root = cache_root(cache_dir);
     let key = key.to_str().ok_or("invalid ZIP cache key")?;
     if mode == "prune" || mode == "prune-async" {
         return prune(&root, Duration::from_secs(key.parse()?), false);
@@ -55,6 +55,12 @@ fn extract([mode, destination, cache_dir, key]: [&OsStr; 4]) -> Result<()> {
     }
 }
 
+fn cache_root(cache_dir: &OsStr) -> std::path::PathBuf {
+    let mut root = cache_dir.to_os_string();
+    root.push(".php-rs-extracted-v2");
+    root.into()
+}
+
 fn valid_key(key: &str) -> bool {
     key.split_once('-').is_some_and(|(mask, digest)| {
         mask.len() == 3
@@ -68,11 +74,7 @@ pub(super) fn prune_cache(mut args: impl Iterator<Item = OsString>) -> Result<()
     let directory = args.next().ok_or("missing Composer cache directory")?;
     let ttl = args.next().ok_or("missing Composer cache TTL")?;
     let ttl = ttl.to_str().ok_or("invalid Composer cache TTL")?.parse()?;
-    prune(
-        &Path::new(&directory).join(".php-rs-extracted-v2"),
-        Duration::from_secs(ttl),
-        true,
-    )
+    prune(&cache_root(&directory), Duration::from_secs(ttl), true)
 }
 
 fn prune(root: &Path, ttl: Duration, wait: bool) -> Result<()> {

@@ -126,7 +126,7 @@ final class CachedZipDownloader extends ZipDownloader
         }
 
         $cacheDir = $this->config->get('cache-files-dir');
-        $cacheRoot = $cacheDir . '/.php-rs-extracted-v2';
+        $cacheRoot = $cacheDir . '.php-rs-extracted-v2';
         if ($this->worker === false || !function_exists('proc_open') || !$this->cache?->isEnabled()) {
             return parent::extract($package, $file, $path);
         }
@@ -192,15 +192,15 @@ final class LockedInstallApplication extends Application
         } finally {
             $this->useInstallConcurrency = false;
         }
-        if ($status === 0 && $command instanceof ClearCacheCommand && $input->getOption('gc')
+        if ($status === 0 && $command instanceof ClearCacheCommand
             && PHP_OS_FAMILY === 'Darwin' && function_exists('proc_open')) {
             $config = $this->getComposer(false)?->getConfig() ?? Factory::createConfig();
             $cacheDir = $config->get('cache-files-dir');
             if (!$config->get('cache-read-only') && \Composer\Cache::isUsable($cacheDir)
-                && is_dir($cacheDir . '/.php-rs-extracted-v2')) {
+                && is_dir($cacheDir . '.php-rs-extracted-v2')) {
                 (new ProcessExecutor())->execute([
                     getenv('PHP_RS_COMPOSER_BINARY'), '--composer-prune-zip',
-                    $cacheDir, (string) $config->get('cache-files-ttl'),
+                    $cacheDir, $input->getOption('gc') ? (string) $config->get('cache-files-ttl') : '0',
                 ], $ignored);
             }
         }

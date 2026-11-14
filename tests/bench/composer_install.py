@@ -114,7 +114,7 @@ def main():
                 cache = root / f"{label}-cache"
                 if args.seed_cache is not None:
                     shutil.copytree(args.seed_cache, cache,
-                                    ignore=shutil.ignore_patterns(".php-rs-extracted-v*"))
+                                    ignore=shutil.ignore_patterns("*.php-rs-extracted-v*"))
                 env["COMPOSER_CACHE_DIR"] = str(cache)
                 for mode in modes:
                     env["COMPOSER_DISABLE_NETWORK"] = "0" if mode == "cold" else "1"
@@ -137,7 +137,7 @@ def main():
                             list(pool.map(install, active_projects))
                             elapsed = time.perf_counter() - start
                     if not with_plugins and label != "official" and mode == first_mode and sys.platform == "darwin":
-                        extracted = cache / "files/.php-rs-extracted-v2"
+                        extracted = cache / "files.php-rs-extracted-v2"
                         if not extracted.is_dir() or not any(
                             re.fullmatch(r"[0-7]{3}-[0-9a-f]{64}", entry.name)
                             and not entry.is_symlink() and entry.is_dir()
