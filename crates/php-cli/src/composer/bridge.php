@@ -236,12 +236,25 @@ if (!extension_loaded('iconv') && !extension_loaded('mbstring')) {
     exit(1);
 }
 
-$logsToSapiDefault = ini_get('error_log') === '' && (bool) ini_get('log_errors');
-ini_set('display_errors', $logsToSapiDefault ? '0' : 'stderr');
-if (($memoryLimit = getenv('COMPOSER_MEMORY_LIMIT')) !== false && $memoryLimit !== '') {
-    ini_set('memory_limit', $memoryLimit);
-} else {
-    ini_set('memory_limit', '1536M');
+if (function_exists('ini_set')) {
+    $logsToSapiDefault = ini_get('error_log') === '' && (bool) ini_get('log_errors');
+    @ini_set('display_errors', $logsToSapiDefault ? '0' : 'stderr');
+
+    $memoryLimit = getenv('COMPOSER_MEMORY_LIMIT');
+    if ($memoryLimit) {
+        @ini_set('memory_limit', $memoryLimit);
+    } else {
+        $memoryLimit = trim(ini_get('memory_limit'));
+        $multiplier = match (strtolower(substr($memoryLimit, -1))) {
+            'g' => 1024 ** 3,
+            'm' => 1024 ** 2,
+            'k' => 1024,
+            default => 1,
+        };
+        if ($memoryLimit != -1 && (int) $memoryLimit * $multiplier < 1536 * 1024 ** 2) {
+            @ini_set('memory_limit', '1536M');
+        }
+    }
 }
 Platform::putEnv('COMPOSER_BINARY', $phar);
 ErrorHandler::register();
