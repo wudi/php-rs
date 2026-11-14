@@ -229,6 +229,33 @@ def main():
             print(f"{label}: bidirectional vendor handoff and dev binary removal matched")
         shutil.rmtree(project / "vendor")
 
+        # Each downloader seeds an isolated cache. Hide the source archives
+        # before the other runtime installs, proving it can use that cache.
+        for index, (label, command, runtime) in enumerate(commands):
+            cache = root / f"download-only-{label}"
+            env["COMPOSER_CACHE_DIR"] = str(cache)
+            env["PHP_RS_COMPOSER_PHP"] = runtime
+            subprocess.run([*command, "install", "--download-only", "--no-scripts", *flags],
+                           cwd=project, env=env, capture_output=True, check=True)
+            vendor = project / "vendor"
+            assert not snapshot(vendor), label
+            assert lock_path.read_bytes() == lock, label
+            assert not (project / "events.log").exists(), label
+            cached_archives = list((cache / "files").rglob("*.zip"))
+            assert len(cached_archives) == 2, (label, cached_archives)
+            parked_archives = [path.with_suffix(".parked") for path in (archive, dev_archive)]
+            for original, parked in zip((archive, dev_archive), parked_archives, strict=True):
+                original.rename(parked)
+            try:
+                next_label, next_command, next_runtime = commands[(index + 1) % len(commands)]
+                assert install(next_command, next_runtime) == expected, (label, next_label)
+            finally:
+                for original, parked in zip((archive, dev_archive), parked_archives, strict=True):
+                    parked.rename(original)
+            shutil.rmtree(vendor)
+            print(f"{label}: --download-only cache consumed by {next_label}")
+        env["COMPOSER_CACHE_DIR"] = str(root / "cache")
+
         manifest["require"]["fixture/provider"] = "2.0.0"
         manifest_path.write_text(json.dumps(manifest))
         failure = None
