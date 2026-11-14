@@ -6,6 +6,7 @@
 use self::{
     case::{Case, LocaleCase},
     hex::Hex,
+    kana::Kana,
     keyboard::Keyboard,
     width::Width,
 };
@@ -25,6 +26,7 @@ use super::super::{BuiltinClass, arg, has_arg};
 
 mod case;
 mod hex;
+mod kana;
 mod keyboard;
 mod name;
 mod width;
@@ -64,6 +66,7 @@ enum Operation {
     Hex(Hex),
     Name { encode: bool },
     Width(Width),
+    Kana(Kana),
     Keyboard(Keyboard),
     Case(Case),
     LocaleCase(LocaleCase),
@@ -75,6 +78,14 @@ impl NativeTransliterator {
         let id = id.strip_suffix(';').unwrap_or(id);
         let mut steps = Vec::new();
         for step in id.split(';').map(str::trim_ascii) {
+            if let Some((id, kana)) = Kana::parse(step) {
+                steps.push(Step {
+                    id,
+                    explicit_any: false,
+                    operation: Operation::Kana(kana),
+                });
+                continue;
+            }
             if let Some((id, keyboard)) = Keyboard::parse(step) {
                 steps.push(Step {
                     id,
@@ -149,6 +160,7 @@ impl NativeTransliterator {
                 let reversed = match step.operation {
                     Operation::Name { encode } => Some(Operation::Name { encode: !encode }),
                     Operation::Width(width) => Some(Operation::Width(width.inverse())),
+                    Operation::Kana(kana) => Some(Operation::Kana(kana.inverse())),
                     Operation::Keyboard(keyboard) => Some(Operation::Keyboard(keyboard.inverse())),
                     _ => None,
                 };
@@ -176,6 +188,7 @@ impl NativeTransliterator {
                     Operation::Hex(_)
                     | Operation::Name { .. }
                     | Operation::Width(_)
+                    | Operation::Kana(_)
                     | Operation::Keyboard(_) => {
                         unreachable!()
                     }
@@ -236,6 +249,9 @@ impl NativeTransliterator {
                 }
                 Operation::Keyboard(keyboard) => {
                     end = keyboard.apply(&mut input, start, end);
+                }
+                Operation::Kana(kana) => {
+                    end = kana.apply(&mut input, start, end);
                 }
                 Operation::Case(case) => {
                     end = case.apply(&mut input, start, end);
