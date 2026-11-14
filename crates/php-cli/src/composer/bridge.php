@@ -237,7 +237,7 @@ final class LockedInstallApplication extends Application
         }
         $this->configured = $composer;
 
-        if (PHP_OS_FAMILY !== 'Darwin') {
+        if (PHP_OS_FAMILY !== 'Darwin' || !\Composer\Cache::isUsable($composer->getConfig()->get('cache-files-dir'))) {
             return $composer;
         }
         if (($disablePlugins ?? $this->getDisablePluginsByDefault())
