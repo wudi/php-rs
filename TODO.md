@@ -818,8 +818,9 @@ URLs with percent escapes. Valid `data://` streams use the PHP stream wrapper
 and xmloxide within the 256 KiB native input budget. Local
 `compress.zlib://` streams use the same budget for both compressed and
 decoded bytes. This XML path and compressed SWF image probing use flate2's
-Rust `miniz_oxide` backend. PHP's zlib APIs and stream filters still use
-`libz-sys`. The serial zlib suite has 142 passes and 20 skips, including
+Rust `miniz_oxide` backend. PHP's one-shot and incremental inflate APIs,
+Phar's in-memory inflate helpers, and the `zlib.inflate` stream filter use
+`libz-rs-sys` 0.6.8. The serial zlib suite has 142 passes and 20 skips, including
 all nine memory-limit fixtures. The compression entry points reuse the
 input string and preflight the output allocation.
 The `libz-rs-sys` 0.6.8 probe with its gzip file APIs enabled passed 138
@@ -829,9 +830,14 @@ output in `001.phpt`, `002.phpt`, and `003.phpt`. The sync-flush stream
 in `bug48725.phpt` emitted 137 bytes where PHP emitted 69. Keep the C
 encoder until a Rust implementation matches stock zlib 1.2.12's match
 selection and block emission at every PHP compression level, strategy,
-window size and flush boundary. Migrate decoding independently and
-verify dictionary handling, gzip member boundaries, seek, corrupt-input
-diagnostics and allocation accounting. Then rerun the full suite and a
+window size and flush boundary. The Rust inflater matched the pinned
+reference across 90 combinations of input, encoding and chunk size.
+The differential zlib suite has 141 passes, three allocator-size
+diagnostic differences reproduced by the C baseline, and 18 skips.
+The binary no longer imports C `inflate*` symbols. Gzip file handles
+still use `libz-sys`; verify gzip member boundaries, seek, corrupt-input
+diagnostics and allocation accounting when migrating their read path.
+Then rerun the full suite and a
 compressed-byte differential matrix and verify the executable imports.
 `curl-sys` also depends on `libz-sys` in the Cargo graph.
 Other stream wrappers, external loaders, and larger inputs
