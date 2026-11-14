@@ -129,16 +129,33 @@ final class LockedInstallApplication extends Application
         $this->configured = $composer;
 
         $composer->getEventDispatcher()->addListener(InstallerEvents::PRE_OPERATIONS_EXEC, static function (InstallerEvent $event): void {
+            if (PHP_OS_FAMILY !== 'Darwin' || !$event->isExecutingOperations()) {
+                return;
+            }
+
+            $operations = $event->getTransaction()->getOperations();
+            $installsZip = false;
+            foreach ($operations as $operation) {
+                $package = $operation instanceof UpdateOperation ? $operation->getTargetPackage()
+                    : ($operation instanceof InstallOperation ? $operation->getPackage() : null);
+                if ($package !== null && $package->getDistType() === 'zip') {
+                    $installsZip = true;
+                    break;
+                }
+            }
+            if (!$installsZip) {
+                return;
+            }
+
             $composer = $event->getComposer();
             $config = $composer->getConfig();
-            $loop = $composer->getLoop();
-            $manager = $composer->getDownloadManager();
             $cacheDir = $config->get('cache-files-dir');
-
-            if (PHP_OS_FAMILY !== 'Darwin' || !$composer->getLocker()->isLocked() || !$event->isExecutingOperations() || $config->get('cache-files-ttl') <= 0
+            if (!$composer->getLocker()->isLocked() || $config->get('cache-files-ttl') <= 0
                 || !\Composer\Cache::isUsable($cacheDir)) {
                 return;
             }
+
+            $manager = $composer->getDownloadManager();
 
             // Keep the upstream downloader when plugins could replace it or
             // take part in downloads.
@@ -147,7 +164,7 @@ final class LockedInstallApplication extends Application
                 return;
             }
             $pluginsDisabled = $composer->getPluginManager()->arePluginsDisabled('local');
-            foreach ($event->getTransaction()->getOperations() as $operation) {
+            foreach ($operations as $operation) {
                 $package = $operation instanceof UpdateOperation ? $operation->getTargetPackage()
                     : ($operation instanceof InstallOperation ? $operation->getPackage() : null);
                 if (!$pluginsDisabled && $package !== null && in_array($package->getType(), ['composer-plugin', 'composer-installer'], true)) {
@@ -155,6 +172,7 @@ final class LockedInstallApplication extends Application
                 }
             }
 
+            $loop = $composer->getLoop();
             $cache = new \Composer\Cache($event->getIO(), $cacheDir, 'a-z0-9_./');
             $cache->setReadOnly($config->get('cache-read-only'));
             $manager->setDownloader('zip', new CachedZipDownloader(
