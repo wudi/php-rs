@@ -822,9 +822,18 @@ Rust `miniz_oxide` backend. PHP's zlib APIs and stream filters still use
 `libz-sys`. The serial zlib suite has 142 passes and 20 skips, including
 all nine memory-limit fixtures. The compression entry points reuse the
 input string and preflight the output allocation.
-Test `libz-rs-sys` with its gzip file APIs enabled, comparing compressed
-bytes, stream flush and seek behavior, error messages and allocator limits
-against the pinned PHP reference before removing the direct C zlib link.
+The `libz-rs-sys` 0.6.8 probe with its gzip file APIs enabled passed 138
+tests with 20 skips. Four tests differed from the pinned reference.
+Default-level `gzdeflate`, `gzcompress`, and `gzencode` produced longer
+output in `001.phpt`, `002.phpt`, and `003.phpt`. The sync-flush stream
+in `bug48725.phpt` emitted 137 bytes where PHP emitted 69. Keep the C
+encoder until a Rust implementation matches stock zlib 1.2.12's match
+selection and block emission at every PHP compression level, strategy,
+window size and flush boundary. Migrate decoding independently and
+verify dictionary handling, gzip member boundaries, seek, corrupt-input
+diagnostics and allocation accounting. Then rerun the full suite and a
+compressed-byte differential matrix and verify the executable imports.
+`curl-sys` also depends on `libz-sys` in the Cargo graph.
 Other stream wrappers, external loaders, and larger inputs
 still use the existing parser path.
 
