@@ -97,22 +97,29 @@ final class CachedZipDownloader extends ZipDownloader
     protected function extract(\Composer\Package\PackageInterface $package, string $file, string $path): PromiseInterface
     {
         $cacheDir = $this->config->get('cache-files-dir');
-        if (!$this->pruned && !$this->config->get('cache-read-only')) {
+        $cacheRoot = $cacheDir . '/.php-rs-extracted-v2';
+        $readOnly = $this->config->get('cache-read-only');
+        if (!$this->pruned) {
             $this->pruned = true;
-            $this->cacheOperation('prune', '', $cacheDir, (string) $this->config->get('cache-files-ttl'));
+            if (!$readOnly && is_dir($cacheRoot)) {
+                $this->cacheOperation('prune', '', $cacheDir, (string) $this->config->get('cache-files-ttl'));
+            }
+        }
+        if ($readOnly && !is_dir($cacheRoot)) {
+            return parent::extract($package, $file, $path);
         }
         $digest = Silencer::call('hash_file', 'sha256', $file);
         if ($digest === false) {
             return parent::extract($package, $file, $path);
         }
         $key = sprintf('%03o-%s', umask(), hash('sha256', $this->extractorFingerprint() . $digest));
-        if (is_dir($cacheDir . '/.php-rs-extracted-v2/' . $key)
+        if (is_dir($cacheRoot . '/' . $key)
             && $this->cacheOperation('restore', $path, $cacheDir, $key)) {
             return \React\Promise\resolve(null);
         }
 
-        return parent::extract($package, $file, $path)->then(function () use ($path, $cacheDir, $key) {
-            if (!$this->config->get('cache-read-only')) {
+        return parent::extract($package, $file, $path)->then(function () use ($path, $cacheDir, $key, $readOnly) {
+            if (!$readOnly) {
                 $this->cacheOperation('store', $path, $cacheDir, $key);
             }
         });
