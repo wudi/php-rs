@@ -9,6 +9,8 @@ use xmloxide::{Document, NodeId};
 use crate::builtins::dom::{self, ffi};
 use crate::vm::Vm;
 
+mod html;
+
 const XSL: &str = "http://www.w3.org/1999/XSL/Transform";
 const MAX_STYLESHEET_BYTES: usize = 16 * 1024;
 const MAX_INCLUDE_DEPTH: usize = 8;
@@ -33,12 +35,14 @@ struct Output {
     omit_declaration: Option<bool>,
     standalone: Option<bool>,
     suppress_final_newline: Option<bool>,
+    html_indent: Option<bool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OutputMethod {
     Xml,
     Text,
+    Html,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -61,6 +65,7 @@ impl Output {
                     output.method = Some(match value {
                         "xml" => OutputMethod::Xml,
                         "text" => OutputMethod::Text,
+                        "html" => OutputMethod::Html,
                         _ => return None,
                     })
                 }
@@ -82,7 +87,10 @@ impl Output {
                 "standalone" if matches!(value, "yes" | "no") => {
                     output.standalone = Some(value == "yes")
                 }
-                "indent" if value == "no" => output.suppress_final_newline = Some(true),
+                "indent" if matches!(value, "yes" | "no") => {
+                    output.html_indent = Some(value == "yes");
+                    output.suppress_final_newline = Some(value == "no");
+                }
                 _ => return None,
             }
         }
@@ -99,6 +107,7 @@ impl Output {
             suppress_final_newline: higher
                 .suppress_final_newline
                 .or(self.suppress_final_newline),
+            html_indent: higher.html_indent.or(self.html_indent),
         }
     }
 
@@ -156,7 +165,6 @@ impl Stylesheet {
         let mut attribute_templates = Vec::new();
         let mut attribute_expressions = 0usize;
         let mut has_literal_elements = false;
-        let mut has_html_element = false;
         let mut has_result_namespace = false;
         let mut output_declarations = Vec::new();
         let mut loop_template = None;
@@ -345,12 +353,11 @@ impl Stylesheet {
                                 loop_selects_children = child_path(select);
                             }
                         }
-                        (None, Some(name))
+                        (None, Some(_))
                             if sheet.parent(node) != Some(root)
                                 && !attributes.iter().any(namespace_declaration) =>
                         {
                             has_literal_elements = true;
-                            has_html_element |= name.eq_ignore_ascii_case("html");
                             for attribute in attributes {
                                 if attribute.value.contains(['{', '}']) {
                                     let (value, expressions) =
@@ -391,7 +398,8 @@ impl Stylesheet {
                     && (!loop_selects_children || dispatching_templates.contains(&template))
             })
             || has_literal_elements && has_result_namespace
-            || has_html_element && output.method.is_none()
+            || output.html_indent == Some(true) && output.method != Some(OutputMethod::Html)
+            || output.method == Some(OutputMethod::Html) && output.version.is_some()
             || output.method == Some(OutputMethod::Text)
                 && (output.encoding.is_some()
                     || output.version.is_some()
@@ -542,11 +550,24 @@ impl Stylesheet {
     ) -> Option<ffi::xmlDocPtr> {
         let line_attribute = self.line_attribute.as_deref()?;
         let result = self.transform(input, values)?;
+        let explicit_html = self.output.method == Some(OutputMethod::Html);
+        let is_html = result.is_html(&self.output);
         let doc = unsafe { ffi::xmlNewDoc(dom::cstr(self.output.version().as_bytes()).as_ptr()) };
         if doc.is_null() {
             return None;
         }
         let owner = dom::DocRef::new(doc, false);
+        if is_html {
+            unsafe { ffi::php_dom_shim_doc_set_type(doc, dom::XML_HTML_DOCUMENT_NODE) };
+        }
+        if explicit_html {
+            unsafe {
+                let old = ffi::php_dom_shim_doc_version(doc);
+                ffi::php_dom_shim_doc_set_version(doc, std::ptr::null_mut());
+                ffi::php_dom_shim_free(old.cast_mut().cast());
+                ffi::php_dom_shim_doc_set_standalone(doc, 1);
+            }
+        }
         if let Some((label, _)) = &self.output.encoding {
             let name =
                 unsafe { ffi::php_dom_shim_xml_strdup(dom::cstr(label.as_bytes()).as_ptr()) };
@@ -565,8 +586,12 @@ impl Stylesheet {
         input: ffi::xmlDocPtr,
         values: &[Parameter],
     ) -> Option<Vec<u8>> {
+        let mut result = self.transform(input, values)?;
+        if result.is_html(&self.output) {
+            return html::serialize(&mut result, &self.output, self.line_attribute.as_deref());
+        }
         let text_output = self.output.method == Some(OutputMethod::Text);
-        let body = self.transform(input, values)?.serialize(
+        let body = result.serialize(
             text_output,
             self.output.encoding.is_none(),
             self.line_attribute.as_deref(),
@@ -920,6 +945,26 @@ pub(super) struct ResultTree {
 }
 
 impl ResultTree {
+    fn is_html(&self, output: &Output) -> bool {
+        if let Some(method) = output.method {
+            return method == OutputMethod::Html;
+        }
+        self.roots
+            .iter()
+            .copied()
+            .find(|&node| {
+                !self.tree.text_str(node).is_some_and(|text| {
+                    text.bytes()
+                        .all(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
+                })
+            })
+            .and_then(|node| self.tree.element(node))
+            .is_some_and(|element| {
+                let (name, namespace) = self.tree.name_ns_str(element.name());
+                namespace.is_empty() && name.eq_ignore_ascii_case("html")
+            })
+    }
+
     fn serialize(
         &self,
         text_output: bool,
