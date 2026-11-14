@@ -50,13 +50,6 @@ fn run(args: Vec<OsString>) -> Result<ExitCode> {
         write_atomic(&dir, &bridge, BRIDGE.as_bytes())?;
     }
 
-    if args
-        .first()
-        .is_some_and(|arg| arg == "install" || arg == "i")
-        && env::var_os("COMPOSER_MAX_PARALLEL_HTTP").is_none()
-    {
-        command.env("COMPOSER_MAX_PARALLEL_HTTP", "20");
-    }
     Err(command
         .arg(bridge)
         .args(args)

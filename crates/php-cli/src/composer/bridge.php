@@ -19,6 +19,9 @@ use Composer\Util\Silencer;
 use Composer\XdebugHandler\XdebugHandler;
 use React\Promise\PromiseInterface;
 use Symfony\Component\Process\ExecutableFinder;
+use Symfony\Component\Console\Exception\ExceptionInterface;
+use Symfony\Component\Console\Input\InputInterface;
+use Symfony\Component\Console\Output\OutputInterface;
 
 final class CachedZipDownloader extends ZipDownloader
 {
@@ -119,6 +122,29 @@ final class CachedZipDownloader extends ZipDownloader
 final class LockedInstallApplication extends Application
 {
     private ?\Composer\Composer $configured = null;
+
+    public function doRun(InputInterface $input, OutputInterface $output): int
+    {
+        if (Platform::getEnv('COMPOSER_MAX_PARALLEL_HTTP') === false) {
+            // Bind a clone as Composer does. This recognizes global options
+            // before the command without consuming the real input.
+            $probe = clone $input;
+            try {
+                $probe->bind($this->getDefinition());
+            } catch (ExceptionInterface $ignored) {
+                // Command-specific options are bound by Composer later.
+            }
+            try {
+                $name = $probe->getFirstArgument();
+                if ($name !== null && $this->find($name)->getName() === 'install') {
+                    Platform::putEnv('COMPOSER_MAX_PARALLEL_HTTP', '20');
+                }
+            } catch (ExceptionInterface | \InvalidArgumentException $ignored) {
+                // Composer reports invalid arguments through its normal path.
+            }
+        }
+        return parent::doRun($input, $output);
+    }
 
     public function getComposer(bool $required = true, ?bool $disablePlugins = null, ?bool $disableScripts = null): ?\Composer\Composer
     {
