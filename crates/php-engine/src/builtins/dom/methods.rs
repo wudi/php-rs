@@ -1453,7 +1453,8 @@ pub fn doc_save(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         vm.arg_value_error(1, "must not be empty");
         return Zval::Null;
     }
-    let options = arg_long(a, 1);
+    // The file handlers only honor LIBXML_NOEMPTYTAG.
+    let options = arg_long(a, 1) & super::serialize::LIBXML_NOEMPTYTAG;
     let props = docref_of(&o)
         .map(|d| d.props.borrow().clone())
         .unwrap_or_default();

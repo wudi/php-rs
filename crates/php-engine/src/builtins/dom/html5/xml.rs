@@ -152,9 +152,10 @@ pub(in crate::builtins::dom) fn save(
 ) -> Option<Vec<u8>> {
     let encoding = unsafe { xmlbytes(ffi::php_dom_shim_doc_encoding(doc)) };
     let label = encoding.as_deref().unwrap_or(b"UTF-8");
+    let generic_utf16 = label.eq_ignore_ascii_case(b"UTF-16");
     let output_encoding = if label.eq_ignore_ascii_case(b"UTF-8") {
         encoding_rs::UTF_8
-    } else if label.eq_ignore_ascii_case(b"UTF-16LE") {
+    } else if generic_utf16 || label.eq_ignore_ascii_case(b"UTF-16LE") {
         encoding_rs::UTF_16LE
     } else if label.eq_ignore_ascii_case(b"UTF-16BE") {
         encoding_rs::UTF_16BE
@@ -170,18 +171,34 @@ pub(in crate::builtins::dom) fn save(
             _ => return None,
         }
     };
-    let out = serialize(
-        doc,
-        selected.unwrap_or(doc.cast()),
-        options,
-        format,
-        encoding.as_deref(),
-    )?;
+    let root = selected.unwrap_or(doc.cast());
+    let document = matches!(node_type(root), XML_DOCUMENT_NODE | XML_HTML_DOCUMENT_NODE);
+    let options = if selected.is_some() {
+        options & !serialize::LIBXML_NOXMLDECL
+    } else {
+        options
+    };
+    let out = serialize(doc, root, options, format, encoding.as_deref())?;
     if output_encoding == encoding_rs::UTF_8 {
         return Some(out);
     }
     if output_encoding == encoding_rs::UTF_16LE || output_encoding == encoding_rs::UTF_16BE {
-        return Some(super::serialize::encode(out, output_encoding));
+        let encoded = super::serialize::encode(out, output_encoding);
+        if !generic_utf16 {
+            return Some(encoded);
+        }
+        // PHP's output buffer and save context each emit a BOM. The save
+        // context is flushed before the document body, or after a subtree.
+        let mut bytes = Vec::with_capacity(encoded.len().saturating_add(4));
+        bytes.extend_from_slice(b"\xff\xfe");
+        if document || node_type(root) == XML_DTD_NODE {
+            bytes.extend_from_slice(b"\xff\xfe");
+        }
+        bytes.extend_from_slice(&encoded);
+        if !document && node_type(root) != XML_DTD_NODE {
+            bytes.extend_from_slice(b"\xff\xfe");
+        }
+        return Some(bytes);
     }
 
     let text = std::str::from_utf8(&out).ok()?;

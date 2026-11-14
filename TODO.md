@@ -818,7 +818,9 @@ matched DOM and SimpleXML file and string loads with both libxml2 parser
 entry points disabled. The same path handles UTF-8, UTF-16LE and UTF-16BE
 BOMs with compatible declarations or explicit matching overrides.
 Conflicting declarations, DTDs and unsupported encodings still use libxml2.
-Generic UTF-16 output still differs in the BOM emitted by modern DOM.
+The modern DOM Rust serializer writes generic UTF-16 with PHP's BOM
+placement for documents and subtrees. Byte comparisons cover explicit
+document nodes, attributes, non-BMP text, file output and save flags.
 
 Legacy and modern DOM and SimpleXML also parse eligible local regular files
 with xmloxide. The Rust path uses the VM working directory and preserves
