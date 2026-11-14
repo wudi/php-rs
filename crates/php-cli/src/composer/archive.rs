@@ -1,18 +1,17 @@
 use std::ffi::OsString;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, BufRead, Write};
 use std::os::unix::ffi::OsStringExt;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use tempfile::{Builder, TempDir};
+use tempfile::Builder;
 
 use super::Result;
 
 pub(super) fn serve() -> Result<()> {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
-    let mut staging = None;
     loop {
         let mut args = Vec::with_capacity(4);
         for _ in 0..4 {
@@ -22,16 +21,12 @@ pub(super) fn serve() -> Result<()> {
             }
             args.push(OsString::from_vec(field));
         }
-        output.write_all(if extract(args, &mut staging).is_ok() {
-            b"1"
-        } else {
-            b"0"
-        })?;
+        output.write_all(if extract(args).is_ok() { b"1" } else { b"0" })?;
         output.flush()?;
     }
 }
 
-fn extract(args: Vec<OsString>, staging: &mut Option<TempDir>) -> Result<()> {
+fn extract(args: Vec<OsString>) -> Result<()> {
     let [mode, destination, cache_dir, key] = args.as_slice() else {
         return Err("invalid ZIP helper arguments".into());
     };
@@ -52,7 +47,7 @@ fn extract(args: Vec<OsString>, staging: &mut Option<TempDir>) -> Result<()> {
                 .ok_or("missing ZIP destination parent")?;
             restore(&cached, destination, parent)
         }
-        Some("store") => store(destination, &cached, &root, staging),
+        Some("store") => store(destination, &cached, &root),
         _ => Err("invalid ZIP helper mode".into()),
     }
 }
@@ -114,32 +109,15 @@ fn restore(source: &Path, destination: &Path, parent: &Path) -> Result<()> {
     Ok(())
 }
 
-fn store(tree: &Path, cached: &Path, root: &Path, staging: &mut Option<TempDir>) -> Result<()> {
-    if cached.is_dir() {
-        return Ok(());
+fn store(tree: &Path, cached: &Path, root: &Path) -> Result<()> {
+    fs::create_dir_all(root)?;
+    // clonefile publishes a complete tree and fails if the destination exists.
+    // A concurrent installer can publish the same entry while we are cloning.
+    match clone_tree(tree, cached) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && cached.is_dir() => Ok(()),
+        Err(error) => Err(error.into()),
     }
-    if staging
-        .as_ref()
-        .is_none_or(|work| work.path().parent() != Some(root))
-    {
-        fs::create_dir_all(root)?;
-        *staging = Some(Builder::new().prefix("php-rs-zip-").tempdir_in(root)?);
-    }
-    let staged = staging
-        .as_ref()
-        .expect("staging directory created")
-        .path()
-        .join("tree");
-    let result = clone_tree(tree, &staged)
-        .and_then(|()| File::open(&staged))
-        .and_then(|file| file.set_modified(SystemTime::now()))
-        .and_then(|()| fs::rename(&staged, cached));
-    if result.is_err() {
-        // Recreate the staging directory on the next request. This also
-        // handles a concurrent publisher winning the rename.
-        *staging = None;
-    }
-    result.map_err(Into::into)
 }
 
 #[cfg(target_os = "macos")]
