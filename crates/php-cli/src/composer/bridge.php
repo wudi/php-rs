@@ -160,17 +160,21 @@ final class CachedZipDownloader extends ZipDownloader
             return parent::extract($package, $file, $path);
         }
         $key = sprintf('%03o-%s', umask(), hash('sha256', $this->extractorFingerprint() . $digest));
-        $cached = $cacheRoot . '/' . $key;
-        $changed = $cacheRootExists && is_dir($cached) ? Silencer::call('filectime', $cached) : false;
-        if ($changed !== false && ($readOnly || time() - $changed < $this->config->get('cache-files-ttl'))
-            && $this->cacheOperation('restore', $path, $cacheDir, $key)) {
-            return \React\Promise\resolve(null);
+        if ($cacheRootExists) {
+            $cached = Silencer::call('lstat', $cacheRoot . '/' . $key);
+            if ($cached !== false && ($cached['mode'] & 0170000) === 0040000
+                && ($readOnly || time() - $cached['ctime'] < $this->config->get('cache-files-ttl'))
+                && $this->cacheOperation('restore', $path, $cacheDir, $key)) {
+                return \React\Promise\resolve(null);
+            }
         }
 
-        return parent::extract($package, $file, $path)->then(function () use ($path, $cacheDir, $key, $readOnly) {
-            if (!$readOnly) {
-                $this->cacheOperation('store', $path, $cacheDir, $key);
-            }
+        $extraction = parent::extract($package, $file, $path);
+        if ($readOnly) {
+            return $extraction;
+        }
+        return $extraction->then(function () use ($path, $cacheDir, $key) {
+            $this->cacheOperation('store', $path, $cacheDir, $key);
         });
     }
 }
