@@ -44,6 +44,7 @@ pub fn parse(
         &parsed,
         parsed.root(),
         Some(options & NO_DEFAULT_NS == 0),
+        false,
     )
     .is_none()
     {
@@ -233,7 +234,7 @@ pub(super) fn parse_fragment(
     if fragment.is_null() {
         return None;
     }
-    if materialize(doc, fragment, &parsed, root, Some(true)).is_none() {
+    if materialize(doc, fragment, &parsed, root, Some(true), false).is_none() {
         unsafe { ffi::xmlFreeNode(fragment) };
         return None;
     }
@@ -241,13 +242,17 @@ pub(super) fn parse_fragment(
 }
 
 /// Parse documents for which xmloxide's tree carries all required metadata.
+pub(super) enum XmlDocumentKind<'a> {
+    Modern { cwd: &'a [u8] },
+    Legacy { base: Option<&'a [u8]> },
+}
+
 pub(super) fn parse_xml_document(
     source: &[u8],
     options: i64,
     encoding: Option<&[u8]>,
+    kind: XmlDocumentKind<'_>,
 ) -> Option<ffi::xmlDocPtr> {
-    use std::os::unix::ffi::OsStrExt;
-
     // Diagnostics still go through the fallback parser. The other flags
     // only affect storage or external resources, which this route excludes.
     const SUPPORTED: i64 = (ffi::XML_PARSE_NOERROR
@@ -306,31 +311,48 @@ pub(super) fn parse_xml_document(
     }) {
         return None;
     }
-    let cwd = std::env::current_dir().ok()?;
-    let mut url = cwd.as_os_str().as_bytes().to_vec();
-    if !url.ends_with(b"/") {
-        url.push(b'/');
+    let legacy = matches!(kind, XmlDocumentKind::Legacy { .. });
+    let base = match kind {
+        XmlDocumentKind::Modern { cwd } => Some(cwd),
+        XmlDocumentKind::Legacy { base } => base,
+    };
+    let encoding = encoding
+        .or_else(|| parsed.encoding.as_deref().map(str::as_bytes))
+        .or_else(|| (!legacy).then_some(b"UTF-8"));
+    // Legacy namespace declarations live in nsDef and affect XPath and
+    // SimpleXML enumeration. Use the compatibility parser for those trees.
+    if legacy
+        && parsed.descendants(parsed.root()).any(|id| {
+            parsed.node_namespace(id).is_some()
+                || parsed
+                    .attributes(id)
+                    .iter()
+                    .any(|attr| attr.prefix.is_some() || attr.name == "xmlns")
+        })
+    {
+        return None;
     }
     let doc = unsafe { ffi::xmlNewDoc(cstr(b"1.0").as_ptr()) };
     if doc.is_null() {
         return None;
     }
     unsafe {
-        ffi::php_dom_shim_doc_set_url(doc, ffi::php_dom_shim_xml_strdup(cstr(&url).as_ptr()));
-        ffi::php_dom_shim_doc_set_encoding(
-            doc,
-            ffi::php_dom_shim_xml_strdup(
-                cstr(
-                    encoding
-                        .or_else(|| parsed.encoding.as_deref().map(str::as_bytes))
-                        .unwrap_or(b"UTF-8"),
-                )
-                .as_ptr(),
-            ),
-        );
+        if let Some(base) = base {
+            let mut url = base.to_vec();
+            if !url.ends_with(b"/") {
+                url.push(b'/');
+            }
+            ffi::php_dom_shim_doc_set_url(doc, ffi::php_dom_shim_xml_strdup(cstr(&url).as_ptr()));
+        }
+        if let Some(encoding) = encoding {
+            ffi::php_dom_shim_doc_set_encoding(
+                doc,
+                ffi::php_dom_shim_xml_strdup(cstr(encoding).as_ptr()),
+            );
+        }
         ffi::php_dom_shim_doc_set_standalone(doc, parsed.standalone.map_or(-1, i32::from));
     }
-    if materialize(doc, doc.cast(), &parsed, parsed.root(), None).is_none() {
+    if materialize(doc, doc.cast(), &parsed, parsed.root(), None, legacy).is_none() {
         unsafe { ffi::xmlFreeDoc(doc) };
         return None;
     }
@@ -351,7 +373,7 @@ pub(super) fn materialize_xml_fragment(
     if fragment.is_null() {
         return None;
     }
-    if materialize(doc, fragment, parsed, root, None).is_none() {
+    if materialize(doc, fragment, parsed, root, None, false).is_none() {
         unsafe { ffi::xmlFreeNode(fragment) };
         return None;
     }
@@ -364,9 +386,14 @@ fn materialize(
     parsed: &Document,
     root: xmloxide::tree::NodeId,
     html_default_namespace: Option<bool>,
+    legacy_xml: bool,
 ) -> Option<()> {
-    let xml_namespace = unsafe { ffi::xmlSearchNs(doc, doc.cast(), cstr(b"xml").as_ptr()) };
-    if xml_namespace.is_null() {
+    let xml_namespace = if legacy_xml {
+        null_mut()
+    } else {
+        unsafe { ffi::xmlSearchNs(doc, doc.cast(), cstr(b"xml").as_ptr()) }
+    };
+    if !legacy_xml && xml_namespace.is_null() {
         return None;
     }
     let mut namespaces = HashMap::new();

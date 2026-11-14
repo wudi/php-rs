@@ -3858,7 +3858,14 @@ fn modern_parse(vm: &mut Vm, a: &mut [Zval], mode: LoadMode, html: bool) -> Zval
     } else if html {
         parse_html(&source)
     } else if mode == LoadMode::String
-        && let Some(doc) = html5::parse_xml_document(&source, options, override_enc.as_deref())
+        && let Some(doc) = html5::parse_xml_document(
+            &source,
+            options,
+            override_enc.as_deref(),
+            html5::XmlDocumentKind::Modern {
+                cwd: vm.cwd.as_bytes(),
+            },
+        )
     {
         (Some(doc), document::ParseErrors::default())
     } else {

@@ -174,6 +174,20 @@ pub(super) fn parse_memory(
     if recover {
         opts |= ffi::XML_PARSE_RECOVER;
     }
+    if !as_html
+        && mode == LoadMode::String
+        && encoding.is_none()
+        && let Some(doc) = html5::parse_xml_document(
+            source,
+            i64::from(opts),
+            None,
+            html5::XmlDocumentKind::Legacy {
+                base: (!bare).then_some(vm.cwd.as_bytes()),
+            },
+        )
+    {
+        return (Some(doc), errors);
+    }
     if as_html {
         // `dom_load_html`: htmlCreate*ParserCtxt, then the same error bridge
         let src = crate::zval::prefix_nul(source).to_vec();
