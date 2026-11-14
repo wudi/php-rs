@@ -6,6 +6,7 @@
 use self::{
     case::{Case, LocaleCase},
     hex::Hex,
+    keyboard::Keyboard,
     width::Width,
 };
 use super::icu::{self, U_ZERO_ERROR};
@@ -24,6 +25,7 @@ use super::super::{BuiltinClass, arg, has_arg};
 
 mod case;
 mod hex;
+mod keyboard;
 mod name;
 mod width;
 mod width_tables;
@@ -62,6 +64,7 @@ enum Operation {
     Hex(Hex),
     Name { encode: bool },
     Width(Width),
+    Keyboard(Keyboard),
     Case(Case),
     LocaleCase(LocaleCase),
 }
@@ -72,6 +75,14 @@ impl NativeTransliterator {
         let id = id.strip_suffix(';').unwrap_or(id);
         let mut steps = Vec::new();
         for step in id.split(';').map(str::trim_ascii) {
+            if let Some((id, keyboard)) = Keyboard::parse(step) {
+                steps.push(Step {
+                    id,
+                    explicit_any: false,
+                    operation: Operation::Keyboard(keyboard),
+                });
+                continue;
+            }
             if let Some((id, width)) = Width::parse(step) {
                 steps.push(Step {
                     id,
@@ -136,6 +147,7 @@ impl NativeTransliterator {
                 let reversed = match step.operation {
                     Operation::Name { encode } => Some(Operation::Name { encode: !encode }),
                     Operation::Width(width) => Some(Operation::Width(width.inverse())),
+                    Operation::Keyboard(keyboard) => Some(Operation::Keyboard(keyboard.inverse())),
                     _ => None,
                 };
                 if let Some(operation) = reversed {
@@ -157,7 +169,10 @@ impl NativeTransliterator {
                     }
                     Operation::Case(Case::Lower) => ("Upper", Operation::Case(Case::Upper)),
                     Operation::LocaleCase(_) => return None,
-                    Operation::Hex(_) | Operation::Name { .. } | Operation::Width(_) => {
+                    Operation::Hex(_)
+                    | Operation::Name { .. }
+                    | Operation::Width(_)
+                    | Operation::Keyboard(_) => {
                         unreachable!()
                     }
                     Operation::Normalize(Form::NfkcCasefold) => {
@@ -214,6 +229,9 @@ impl NativeTransliterator {
                 }
                 Operation::Width(width) => {
                     end = width.apply(&mut input, start, end);
+                }
+                Operation::Keyboard(keyboard) => {
+                    end = keyboard.apply(&mut input, start, end);
                 }
                 Operation::Case(case) => {
                     end = case.apply(&mut input, start, end);
