@@ -799,9 +799,11 @@ of `SimpleXMLElement::__construct` parse supported XML with xmloxide. The
 shared tree retains legacy base URI, encoding, standalone metadata, and
 scoped namespace declarations, including prefix rebinding and default
 namespace resets. The parser preserves DOM source lines and normalizes
-physical XML line endings. Modern multiline namespace declarations,
-ambiguous text line metadata, DTDs, and parser diagnostics still use
-libxml2. The serial SimpleXML upstream suite reports 163 passed and two
+physical XML line endings. Modern DOM also parses supported multiline
+namespace declarations with xmloxide. XPath resolves the in-scope bindings,
+and C14N temporarily exposes declarations to libxml while preserving the
+original DOM attributes. Ambiguous text line metadata, DTDs, and parser
+diagnostics still use libxml2. The serial SimpleXML suite reports 163 passed and two
 skipped with `oom_xpath.phpt` excluded after the 512 MiB watchdog stopped
 the full run.
 

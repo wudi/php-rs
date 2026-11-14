@@ -340,20 +340,6 @@ pub(super) fn parse_xml_document(
     let encoding = encoding
         .or_else(|| parsed.encoding.as_deref().map(str::as_bytes))
         .or_else(|| (!legacy).then_some(b"UTF-8"));
-    // Modern multiline namespace handling still needs parity for XPath
-    // and SimpleXML interop.
-    if !legacy
-        && text.contains(['\r', '\n'])
-        && parsed.descendants(parsed.root()).any(|id| {
-            parsed.node_namespace(id).is_some()
-                || parsed
-                    .attributes(id)
-                    .iter()
-                    .any(|attr| attr.prefix.is_some() || attr.name == "xmlns")
-        })
-    {
-        return None;
-    }
     let doc = unsafe { ffi::xmlNewDoc(cstr(b"1.0").as_ptr()) };
     if doc.is_null() {
         return None;

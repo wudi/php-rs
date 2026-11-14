@@ -1103,7 +1103,8 @@ fn canonicalize(vm: &mut Vm, a: &mut [Zval], file: bool) -> Zval {
     };
     let doc = unsafe { ffi::php_dom_shim_node_doc(node) };
     let is_document = |n| matches!(node_type(n), XML_DOCUMENT_NODE | XML_HTML_DOCUMENT_NODE);
-    if follows_spec(&o) {
+    let modern = follows_spec(&o);
+    if modern {
         let mut root = node;
         while !node_parent(root).is_null() {
             root = node_parent(root);
@@ -1161,6 +1162,7 @@ fn canonicalize(vm: &mut Vm, a: &mut [Zval], file: bool) -> Zval {
         std::ptr::null_mut()
     };
     let result = if vm.exception.is_none() {
+        let _namespaces = modern.then(|| CanonicalNamespaces::new(doc));
         super::serialize::c14n(doc, subtree, nodes, exclusive, comments, &prefixes)
     } else {
         None
@@ -1170,6 +1172,67 @@ fn canonicalize(vm: &mut Vm, a: &mut [Zval], file: bool) -> Zval {
         (Some(bytes), Some(filename)) => write_file(vm, &filename, &bytes),
         (Some(bytes), None) => bstr(&bytes),
         (None, _) => Zval::Bool(false),
+    }
+}
+
+/// Present namespace attributes as declarations to libxml's canonicalizer.
+/// The original attribute nodes and their positions survive the call.
+struct CanonicalNamespaces(
+    Vec<(
+        ffi::xmlNodePtr,
+        ffi::xmlAttrPtr,
+        ffi::xmlAttrPtr,
+        ffi::xmlNsPtr,
+    )>,
+);
+
+impl CanonicalNamespaces {
+    fn new(doc: ffi::xmlDocPtr) -> Self {
+        let mut links = Self(Vec::new());
+        let top = doc.cast();
+        let mut node = node_children(top);
+        while !node.is_null() {
+            if node_type(node) == XML_ELEMENT_NODE {
+                let mut attr = unsafe { ffi::php_dom_shim_node_properties(node) };
+                while !attr.is_null() {
+                    let next = node_next(attr);
+                    if node_ns_href(attr).as_deref() == Some(b"http://www.w3.org/2000/xmlns/") {
+                        let prefix = node_prefix(attr).map(|_| cstr(&node_name_bytes(attr)));
+                        let prefix = prefix.as_ref().map_or(std::ptr::null(), |p| p.as_ptr());
+                        let value = cstr(&nodelist::attr_value(attr.cast()).unwrap_or_default());
+                        unsafe {
+                            let old_head = ffi::php_dom_shim_node_ns_def(node);
+                            let ns = ffi::xmlNewNs(std::ptr::null_mut(), value.as_ptr(), prefix);
+                            if !ns.is_null() {
+                                ffi::php_dom_shim_ns_set_next(ns, old_head);
+                                ffi::php_dom_shim_node_set_ns_def(node, ns);
+                                links
+                                    .0
+                                    .push((node, attr.cast(), node_prev(attr).cast(), old_head));
+                                ffi::xmlUnlinkNode(attr);
+                            }
+                        }
+                    }
+                    attr = next;
+                }
+            }
+            node = next_in_tree_order(node, top);
+        }
+        links
+    }
+}
+
+impl Drop for CanonicalNamespaces {
+    fn drop(&mut self) {
+        for &(node, attr, previous, head) in self.0.iter().rev() {
+            unsafe {
+                let ns = ffi::php_dom_shim_node_ns_def(node);
+                ffi::php_dom_shim_node_set_ns_def(node, head);
+                ffi::php_dom_shim_ns_set_next(ns, std::ptr::null_mut());
+                ffi::xmlFreeNs(ns);
+                ffi::php_dom_shim_restore_property(node, attr, previous);
+            }
+        }
     }
 }
 

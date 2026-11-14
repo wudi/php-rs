@@ -58,3 +58,19 @@ foreach ([simplexml_load_string($namespaced), new SimpleXMLElement($namespaced)]
     $element = dom_import_simplexml($sx);
     var_dump($element->getAttributeNS('http://www.w3.org/XML/1998/namespace', 'lang'));
 }
+
+$modern = Dom\XMLDocument::createFromString($namespaced);
+$branch = $modern->documentElement->lastElementChild;
+$xpath = new Dom\XPath($modern);
+var_dump($xpath->query('p:child', $branch)->item(0)->namespaceURI);
+var_dump($xpath->query('//p:child', $modern->documentElement)->length);
+$declaration = $branch->getAttributeNodeNS('http://www.w3.org/2000/xmlns/', 'p');
+var_dump($modern->C14N(), $modern->C14N(true));
+var_dump($declaration === $branch->getAttributeNodeNS('http://www.w3.org/2000/xmlns/', 'p'));
+
+$sx = simplexml_load_string($namespaced);
+$modernRoot = Dom\import_simplexml($sx);
+var_dump($modernRoot->attributes->length, $modernRoot->lookupNamespaceURI('p'));
+var_dump($modernRoot->ownerDocument->saveXML($modernRoot), $sx->getDocNamespaces(true));
+$modernRoot->appendChild($modernRoot->ownerDocument->createElementNS('urn:root', 'added'));
+var_dump($modernRoot->ownerDocument->saveXML($modernRoot), $modernRoot->ownerDocument->xmlEncoding);

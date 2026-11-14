@@ -1351,9 +1351,60 @@ fn import_simplexml_common(vm: &mut crate::vm::Vm, a: &mut [Zval], modern: bool)
     doc.class_type.set(new);
     if new == 2 {
         // `dom_document_convert_to_modern`: later wrappers use the modern API
+        if old == 0 {
+            expose_namespace_attributes(doc.ptr());
+        }
         doc.modern.set(true);
     }
     node::create_object_in(vm, node, doc)
+}
+
+/// Move legacy declarations to document ownership while exposing them as
+/// attributes. Existing DOM and SimpleXML nodes retain their namespace pointers.
+fn expose_namespace_attributes(doc: ffi::xmlDocPtr) {
+    let top = doc.cast();
+    let mut node = node_children(top);
+    while !node.is_null() {
+        if node_type(node) == XML_ELEMENT_NODE {
+            let mut ns = unsafe { ffi::php_dom_shim_node_ns_def(node) };
+            let mut previous = std::ptr::null_mut();
+            while !ns.is_null() {
+                let next = unsafe { ffi::php_dom_shim_ns_next(ns) };
+                let prefix = ns_prefix(ns);
+                let name = cstr(prefix.as_deref().unwrap_or(b"xmlns"));
+                let value = cstr(&ns_href(ns).unwrap_or_default());
+                let xmlns = html5::document_namespace(
+                    doc,
+                    "http://www.w3.org/2000/xmlns/",
+                    prefix.as_ref().map(|_| "xmlns"),
+                );
+                if !xmlns.is_null() {
+                    let attr =
+                        unsafe { ffi::xmlNewNsProp(node, xmlns, name.as_ptr(), value.as_ptr()) };
+                    if !attr.is_null() {
+                        unsafe {
+                            ffi::xmlUnlinkNode(attr.cast());
+                            ffi::php_dom_shim_restore_property(node, attr, previous);
+                        }
+                        previous = attr;
+                    }
+                }
+                unsafe {
+                    let head = ffi::php_dom_shim_doc_old_ns(doc);
+                    if !head.is_null() {
+                        ffi::php_dom_shim_ns_set_next(ns, ffi::php_dom_shim_ns_next(head));
+                        ffi::php_dom_shim_ns_set_next(head, ns);
+                    } else {
+                        ffi::php_dom_shim_ns_set_next(ns, std::ptr::null_mut());
+                        ffi::php_dom_shim_doc_set_old_ns(doc, ns);
+                    }
+                }
+                ns = next;
+            }
+            unsafe { ffi::php_dom_shim_node_set_ns_def(node, std::ptr::null_mut()) };
+        }
+        node = next_in_tree_order(node, top);
+    }
 }
 
 impl crate::object::NativeData for NodeData {

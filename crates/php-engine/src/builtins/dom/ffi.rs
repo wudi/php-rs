@@ -671,6 +671,7 @@ unsafe extern "C" {
     pub fn php_dom_shim_node_doc(n: *const xmlNode) -> xmlDocPtr;
     pub fn php_dom_shim_node_content(n: *const xmlNode) -> *mut xmlChar;
     pub fn php_dom_shim_node_properties(n: *const xmlNode) -> xmlNodePtr;
+    pub fn php_dom_shim_restore_property(node: xmlNodePtr, attr: xmlAttrPtr, previous: xmlAttrPtr);
     pub fn php_dom_shim_node_line(n: *const xmlNode) -> c_int;
     pub fn php_dom_shim_node_set_first_line(n: xmlNodePtr);
     pub fn php_dom_shim_node_set_line(n: xmlNodePtr, line: u16);

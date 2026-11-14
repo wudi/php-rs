@@ -125,6 +125,16 @@ xmlNodePtr php_dom_shim_node_prev(const xmlNode *n) { return n ? n->prev : NULL;
 xmlDocPtr php_dom_shim_node_doc(const xmlNode *n) { return n ? n->doc : NULL; }
 xmlChar *php_dom_shim_node_content(const xmlNode *n) { return n ? n->content : NULL; }
 xmlNodePtr php_dom_shim_node_properties(const xmlNode *n) { return n ? (xmlNodePtr) n->properties : NULL; }
+void php_dom_shim_restore_property(xmlNodePtr node, xmlAttrPtr attr, xmlAttrPtr previous)
+{
+	xmlAttrPtr next = previous ? previous->next : node->properties;
+	attr->parent = node;
+	attr->prev = previous;
+	attr->next = next;
+	if (next) next->prev = attr;
+	if (previous) previous->next = attr;
+	else node->properties = attr;
+}
 /* `xmlGetLineNo`: with XML_PARSE_BIG_LINES the number can exceed the
  * `unsigned short line` field. */
 int php_dom_shim_node_line(const xmlNode *n) { return n ? (int) xmlGetLineNo(n) : 0; }

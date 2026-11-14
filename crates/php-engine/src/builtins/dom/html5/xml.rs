@@ -150,21 +150,22 @@ pub(in crate::builtins::dom) fn save(
     options: i64,
     format: bool,
 ) -> Option<Vec<u8>> {
-    let encoding = unsafe { xmlbytes(ffi::php_dom_shim_doc_encoding(doc)) }?;
-    let output_encoding = if encoding.eq_ignore_ascii_case(b"UTF-8") {
+    let encoding = unsafe { xmlbytes(ffi::php_dom_shim_doc_encoding(doc)) };
+    let label = encoding.as_deref().unwrap_or(b"UTF-8");
+    let output_encoding = if label.eq_ignore_ascii_case(b"UTF-8") {
         encoding_rs::UTF_8
-    } else if encoding.eq_ignore_ascii_case(b"UTF-16LE") {
+    } else if label.eq_ignore_ascii_case(b"UTF-16LE") {
         encoding_rs::UTF_16LE
-    } else if encoding.eq_ignore_ascii_case(b"UTF-16BE") {
+    } else if label.eq_ignore_ascii_case(b"UTF-16BE") {
         encoding_rs::UTF_16BE
     } else {
-        match encoding.as_slice() {
+        match label {
             b"windows-1250" | b"windows-1251" | b"windows-1252" | b"windows-1253"
             | b"windows-1254" | b"windows-1255" | b"windows-1256" | b"windows-1257"
             | b"windows-1258" | b"ISO-8859-2" | b"ISO-8859-3" | b"ISO-8859-4" | b"ISO-8859-5"
             | b"ISO-8859-6" | b"ISO-8859-7" | b"ISO-8859-8" | b"ISO-8859-10" | b"ISO-8859-13"
             | b"ISO-8859-14" | b"ISO-8859-15" | b"KOI8-R" | b"KOI8-U" | b"IBM866" => {
-                encoding_rs::Encoding::for_label(&encoding)?
+                encoding_rs::Encoding::for_label(label)?
             }
             _ => return None,
         }
@@ -174,7 +175,7 @@ pub(in crate::builtins::dom) fn save(
         selected.unwrap_or(doc.cast()),
         options,
         format,
-        &encoding,
+        encoding.as_deref(),
     )?;
     if output_encoding == encoding_rs::UTF_8 {
         return Some(out);
@@ -197,7 +198,7 @@ pub(in crate::builtins::dom) fn fragment(
     doc: ffi::xmlDocPtr,
     node: ffi::xmlNodePtr,
 ) -> Option<Vec<u8>> {
-    serialize(doc, node, serialize::LIBXML_NOXMLDECL, false, b"UTF-8")
+    serialize(doc, node, serialize::LIBXML_NOXMLDECL, false, None)
 }
 
 fn xml_chars(bytes: &[u8]) -> bool {
@@ -280,16 +281,19 @@ fn serialize(
     root: ffi::xmlNodePtr,
     options: i64,
     format: bool,
-    encoding: &[u8],
+    encoding: Option<&[u8]>,
 ) -> Option<Vec<u8>> {
     let document = matches!(node_type(root), XML_HTML_DOCUMENT_NODE | XML_DOCUMENT_NODE);
     let mut out = Vec::new();
     if document && options & serialize::LIBXML_NOXMLDECL == 0 {
         out.extend_from_slice(b"<?xml version=\"");
         out.extend_from_slice(&unsafe { xmlbytes(ffi::php_dom_shim_doc_version(doc)) }?);
-        out.extend_from_slice(b"\" encoding=\"");
-        out.extend_from_slice(encoding);
         out.push(b'"');
+        if let Some(encoding) = encoding {
+            out.extend_from_slice(b" encoding=\"");
+            out.extend_from_slice(encoding);
+            out.push(b'"');
+        }
         match unsafe { ffi::php_dom_shim_doc_standalone(doc) } {
             1 => out.extend_from_slice(b" standalone=\"yes\""),
             0 => out.extend_from_slice(b" standalone=\"no\""),
@@ -432,6 +436,12 @@ fn serialize(
                 while !ns.is_null() {
                     let declared_prefix = ns_prefix(ns).unwrap_or_default();
                     let uri = ns_href(ns).unwrap_or_default();
+                    if unsafe { ffi::php_dom_shim_ns_is_implicit(ns) } != 0
+                        && bindings.get(&declared_prefix) == Some(&uri)
+                    {
+                        ns = unsafe { ffi::php_dom_shim_ns_next(ns) };
+                        continue;
+                    }
                     if (default_declaration.is_some() && declared_prefix.is_empty())
                         || (prefix != original_prefix
                             && declared_prefix == original_prefix

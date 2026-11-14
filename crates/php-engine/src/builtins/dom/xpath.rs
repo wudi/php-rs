@@ -125,6 +125,7 @@ struct EvaluationContext {
     owner: ZObj,
     ptr: ffi::xmlXPathContextPtr,
     in_scope_ns: *mut ffi::xmlNsPtr,
+    modern_ns: Vec<ffi::xmlNsPtr>,
 }
 
 impl Drop for EvaluationContext {
@@ -197,6 +198,7 @@ pub fn evaluate(vm: &mut Vm, a: &mut [Zval], query_only: bool) -> Zval {
         owner: o.clone(),
         ptr: ctx,
         in_scope_ns: std::ptr::null_mut(),
+        modern_ns: Vec::new(),
     };
     o.native(|d: &mut XPathData| {
         d.active_contexts.push(ctx);
@@ -235,7 +237,51 @@ pub fn evaluate(vm: &mut Vm, a: &mut [Zval], query_only: bool) -> Zval {
     } else {
         register_ns
     };
-    if register_ns && !node.is_null() {
+    if register_ns && doc.modern.get() && !node.is_null() {
+        let mut bindings = std::collections::BTreeMap::new();
+        let mut current = node;
+        while !current.is_null() {
+            if node_type(current) == XML_ELEMENT_NODE {
+                if let (Some(prefix), Some(uri)) = (node_prefix(current), node_ns_href(current)) {
+                    bindings.entry(prefix).or_insert(uri);
+                }
+                let mut attr = unsafe { ffi::php_dom_shim_node_properties(current) };
+                while !attr.is_null() {
+                    if node_prefix(attr).as_deref() == Some(b"xmlns")
+                        && node_ns_href(attr).as_deref() == Some(b"http://www.w3.org/2000/xmlns/")
+                    {
+                        bindings.entry(node_name_bytes(attr)).or_insert_with(|| {
+                            nodelist::attr_value(attr.cast()).unwrap_or_default()
+                        });
+                    }
+                    attr = node_next(attr);
+                }
+                let mut ns = unsafe { ffi::php_dom_shim_node_ns_def(current) };
+                while !ns.is_null() {
+                    if let (Some(prefix), Some(uri)) = (ns_prefix(ns), ns_href(ns)) {
+                        bindings.entry(prefix).or_insert(uri);
+                    }
+                    ns = unsafe { ffi::php_dom_shim_ns_next(ns) };
+                }
+            }
+            current = node_parent(current);
+        }
+        state
+            .modern_ns
+            .extend(bindings.iter().filter_map(|(prefix, uri)| {
+                let prefix = std::str::from_utf8(prefix).ok()?;
+                let uri = std::str::from_utf8(uri).ok()?;
+                let ns = html5::document_namespace(docp, uri, Some(prefix));
+                (!ns.is_null()).then_some(ns)
+            }));
+        unsafe {
+            ffi::php_dom_shim_xpath_set_namespaces(
+                ctx,
+                state.modern_ns.as_mut_ptr(),
+                state.modern_ns.len() as i32,
+            );
+        }
+    } else if register_ns && !node.is_null() {
         state.in_scope_ns = unsafe { ffi::xmlGetNsList(docp, node) };
         if !state.in_scope_ns.is_null() {
             let mut count = 0;
