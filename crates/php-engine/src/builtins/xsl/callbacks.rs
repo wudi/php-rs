@@ -379,12 +379,15 @@ fn dispatch(vm: &mut Vm, t: &Transform, ctxt: *mut c_void, name: &[u8], params: 
             // zend_call_function runs zend_is_callable_ex first and throws
             // `Invalid callback %s, %s` instead of "undefined function"
             if !vm.is_callable(&f, None) {
-                let msg = format!(
-                    "Invalid callback {}, {}",
-                    String::from_utf8_lossy(name),
-                    not_callable(&f)
-                );
-                vm.throw_error("Error", &msg);
+                // Callable resolution can run an autoloader that throws.
+                if vm.exception.is_none() && !vm.exiting && !vm.bailout {
+                    let msg = format!(
+                        "Invalid callback {}, {}",
+                        String::from_utf8_lossy(name),
+                        not_callable(&f)
+                    );
+                    vm.throw_error("Error", &msg);
+                }
                 push_str(ctxt, b"");
                 return;
             }
