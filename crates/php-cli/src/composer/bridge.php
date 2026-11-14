@@ -98,12 +98,15 @@ final class CachedZipDownloader extends ZipDownloader
             foreach ($commands as $command) {
                 $identity[] = [$command, Silencer::call('hash_file', 'sha256', $command[1])];
             }
-            foreach (['UNZIP', 'UNZIPOPT', 'LANG', 'LC_ALL', 'LC_CTYPE'] as $name) {
-                $identity[] = getenv($name);
-            }
             $this->extractorFingerprint = hash('sha256', serialize($identity));
         }
-        return $this->extractorFingerprint;
+
+        // Installation hooks can change these between package operations.
+        $environment = [setlocale(LC_CTYPE, '0')];
+        foreach (['UNZIP', 'UNZIPOPT', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ'] as $name) {
+            $environment[] = getenv($name);
+        }
+        return $this->extractorFingerprint . serialize($environment);
     }
 
     protected function extract(\Composer\Package\PackageInterface $package, string $file, string $path): PromiseInterface
