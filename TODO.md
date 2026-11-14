@@ -973,9 +973,11 @@ stubs, not Homebrew's libxslt.
 The Xee adapter expands bounded `xsl:include` trees for local files and
 `compress.zlib://` resources with matching stylesheet-root attributes. It
 uses PHP streams and resolves nested local includes against their stylesheet
-path. Included stylesheets need source-line tracking for native document
-results. Other include forms and `xsl:import` still use the shared libxml
-input bridge and libxslt.
+path. Document transforms track source lines across included stylesheets,
+including multiline tags and PHP's handling of mixed line endings. Multiple
+occurrences of the same literal element name on different lines still need
+result-node provenance. Other include forms and `xsl:import` use the shared
+libxml input bridge and libxslt.
 
 The differential runner flags `xsl-phpinfo` because it compares the complete
 `phpinfo()` output, including the interpreter build date and module list.

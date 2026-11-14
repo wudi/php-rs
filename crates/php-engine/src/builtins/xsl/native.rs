@@ -131,7 +131,16 @@ impl Stylesheet {
         }
         let base = dom::xmlbytes(unsafe { ffi::php_dom_shim_doc_url(doc) }).unwrap_or_default();
         let mut remaining = MAX_STYLESHEET_BYTES - bytes.len();
-        let included = expand_includes(vm, &mut sheet, root, &base, &mut remaining, 0)?;
+        let mut element_lines = literal_element_lines(doc);
+        expand_includes(
+            vm,
+            &mut sheet,
+            root,
+            &base,
+            &mut remaining,
+            0,
+            &mut element_lines,
+        )?;
         let mut value_of = Vec::new();
         let mut declarations = HashMap::new();
         let mut references = Vec::new();
@@ -354,12 +363,7 @@ impl Stylesheet {
         let program = compile_sheet(&sheet)?;
         Some(Self {
             program,
-            // Included source spans aren't available in the xmloxide tree.
-            element_lines: if included {
-                None
-            } else {
-                literal_element_lines(doc)
-            },
+            element_lines,
             value_of_count,
             parameters: (!declarations.is_empty()).then(|| {
                 RefCell::new(Parameters {
@@ -534,9 +538,9 @@ fn expand_includes(
     base: &[u8],
     remaining: &mut usize,
     depth: usize,
-) -> Option<bool> {
+    element_lines: &mut Option<HashMap<Vec<u8>, u16>>,
+) -> Option<()> {
     let children: Vec<_> = sheet.children(root).collect();
-    let mut expanded = false;
     for node in children {
         match &sheet.node(node).kind {
             NodeKind::Element { .. } => {}
@@ -592,7 +596,20 @@ fn expand_includes(
         {
             return None;
         }
-        expand_includes(vm, &mut source, source_root, &path, remaining, depth + 1)?;
+        if let Some(lines) = element_lines
+            && record_included_lines(lines, &source, &text).is_none()
+        {
+            *element_lines = None;
+        }
+        expand_includes(
+            vm,
+            &mut source,
+            source_root,
+            &path,
+            remaining,
+            depth + 1,
+            element_lines,
+        )?;
         for child in source.children(source_root) {
             if matches!(source.node(child).kind, NodeKind::Element { .. }) {
                 let copied = copy_stylesheet_node(sheet, &source, child);
@@ -600,9 +617,8 @@ fn expand_includes(
             }
         }
         sheet.remove_node(node);
-        expanded = true;
     }
-    Some(expanded)
+    Some(())
 }
 
 fn include_path(vm: &mut Vm, base: &[u8], href: &str) -> Option<Vec<u8>> {
@@ -901,6 +917,44 @@ fn literal_element_lines(doc: ffi::xmlDocPtr) -> Option<HashMap<Vec<u8>, u16>> {
         node = dom::next_in_tree_order(node, top);
     }
     Some(lines)
+}
+
+fn record_included_lines(
+    lines: &mut HashMap<Vec<u8>, u16>,
+    sheet: &xmloxide::Document,
+    text: &str,
+) -> Option<()> {
+    use xmlparser::{ElementEnd, Token, Tokenizer};
+
+    let mut elements = sheet
+        .descendants(sheet.root())
+        .filter(|&node| matches!(sheet.node(node).kind, NodeKind::Element { .. }));
+    let mut line = 1u16;
+    let mut offset = 0;
+    // libxml records the line at the end of the opening tag, including
+    // any continuation lines occupied by attributes. Only LF advances
+    // libxml's counter, so a bare CR does not change getLineNo().
+    for token in Tokenizer::from(text) {
+        if let Token::ElementEnd {
+            end: ElementEnd::Open | ElementEnd::Empty,
+            span,
+        } = token.ok()?
+        {
+            let node = elements.next()?;
+            line += text.as_bytes()[offset..span.end()]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count() as u16;
+            offset = span.end();
+            if sheet.node_namespace(node).is_none() {
+                let name = sheet.node_name(node)?.as_bytes().to_vec();
+                if lines.insert(name, line).is_some_and(|old| old != line) {
+                    return None;
+                }
+            }
+        }
+    }
+    elements.next().is_none().then_some(())
 }
 
 fn xml_space(byte: u8) -> bool {

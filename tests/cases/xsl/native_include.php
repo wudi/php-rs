@@ -1,6 +1,5 @@
 <?php
-// requires: xsl
-// requires: zlib
+// requires: xsl zlib
 
 $root = '<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">';
 $close = '</xsl:stylesheet>';
@@ -12,10 +11,11 @@ mkdir("$dir/nested");
 $cwd = getcwd();
 
 try {
-    $template = '<xsl:template match="/"><out><xsl:value-of select="/root"/></out></xsl:template>';
-    file_put_contents("$dir/nested/template.xsl", $root.$template.$close);
+    $template = "<xsl:template match=\"/\">\r\n<out\r label=\"source\">"
+        .'<xsl:value-of select="/root"/></out></xsl:template>';
+    file_put_contents("$dir/nested/template.xsl", $root."\n\n".$template.$close);
     file_put_contents("$dir/nested/wrapper.xsl", $root.'<xsl:include href="template.xsl"/>'.$close);
-    file_put_contents("$dir/template.xsl.gz", gzencode($root.$output.$template.$close));
+    file_put_contents("$dir/template.xsl.gz", gzencode($root.$output."\n".$template.$close));
     chdir($dir);
 
     $input = new DOMDocument();
@@ -30,6 +30,8 @@ try {
         $written = $processor->transformToURI($input, 'php://output');
         $contents = ob_get_clean();
         var_dump($written, bin2hex($contents));
+        $result = $processor->transformToDoc($input);
+        var_dump(bin2hex($result->saveXML()), $result->documentElement->getLineNo());
     }
 } finally {
     chdir($cwd);

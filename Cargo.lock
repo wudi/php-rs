@@ -2573,6 +2573,7 @@ dependencies = [
  "xee-interpreter",
  "xee-xslt-compiler",
  "xmloxide",
+ "xmlparser",
  "xot",
  "xxhash-rust",
 ]
