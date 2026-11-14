@@ -482,7 +482,9 @@ in string and stream output.
 Downward `apply-templates` dispatch supports explicit child paths and the
 built-in rules for unmatched nodes. The adapter implements
 first-node semantics for `value-of`, literal `xsl:text`, top-level string
-parameters with namespace resolution, and text output. Xee 0.1.6 lacks
+parameters with namespace resolution, and text output. Conditional templates
+support `xsl:if` and `xsl:choose` with node-set existence, string comparisons,
+boolean constants, and negation. Xee 0.1.6 lacks
 external XSLT parameter binding, so supplied
 values are quoted as XPath string literals and compiled into a temporary
 program for that transformation. XML result output supports declaration

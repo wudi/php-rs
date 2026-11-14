@@ -240,6 +240,34 @@ impl Stylesheet {
                             }
                             literal_text.push((node, text));
                         }
+                        (Some(XSL), Some("if")) if sheet.parent(node) != Some(root) => {
+                            if ordinary != 1
+                                || !sheet.attribute(node, "test").is_some_and(condition)
+                            {
+                                return None;
+                            }
+                        }
+                        (Some(XSL), Some("choose")) if sheet.parent(node) != Some(root) => {
+                            if ordinary != 0 || !valid_choice(&sheet, node) {
+                                return None;
+                            }
+                        }
+                        (Some(XSL), Some("when" | "otherwise"))
+                            if sheet.parent(node).is_some_and(|parent| {
+                                sheet.node_namespace(parent) == Some(XSL)
+                                    && sheet.node_name(parent) == Some("choose")
+                            }) =>
+                        {
+                            if sheet.node_name(node) == Some("when") {
+                                if ordinary != 1
+                                    || !sheet.attribute(node, "test").is_some_and(condition)
+                                {
+                                    return None;
+                                }
+                            } else if ordinary != 0 {
+                                return None;
+                            }
+                        }
                         (Some(XSL), Some("apply-templates"))
                             if sheet.parent(node) != Some(root) =>
                         {
@@ -1025,6 +1053,44 @@ fn child_path(path: &str) -> bool {
     path.trim()
         .split('/')
         .all(|step| step == "*" || crate::builtins::xml_names::ncname(step.as_bytes()))
+}
+
+fn valid_choice(sheet: &Document, node: NodeId) -> bool {
+    let mut has_when = false;
+    let mut has_otherwise = false;
+    for child in sheet.children(node) {
+        match &sheet.node(child).kind {
+            NodeKind::Comment { .. } => {}
+            NodeKind::Text { content } if content.bytes().all(xml_space) => {}
+            NodeKind::Element {
+                name, namespace, ..
+            } if namespace.as_deref() == Some(XSL) => match name.as_str() {
+                "when" if !has_otherwise => has_when = true,
+                "otherwise" if has_when && !has_otherwise => has_otherwise = true,
+                _ => return false,
+            },
+            _ => return false,
+        }
+    }
+    has_when
+}
+
+// Node-set truth and string comparisons have the same semantics in XPath
+// 1.0 and Xee for these untyped paths. Keep numeric coercions and arbitrary
+// expressions on the compatibility path.
+fn condition(expression: &str) -> bool {
+    let expression = expression.trim();
+    let expression = expression
+        .strip_prefix("not(")
+        .and_then(|argument| argument.strip_suffix(')'))
+        .unwrap_or(expression)
+        .trim();
+    if let Some((path, literal)) = expression.split_once('=') {
+        let path = path.strip_suffix('!').unwrap_or(path);
+        simple_path(path) && xpath_string_literal(literal).is_some()
+    } else {
+        simple_path(expression) || matches!(expression, "true()" | "false()")
+    }
 }
 
 /// Keep doubled braces literal and give each path XPath 1.0's string

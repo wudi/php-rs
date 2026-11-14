@@ -170,3 +170,33 @@ var_dump($result->saveXML());
 foreach ($result->getElementsByTagName('item') as $item) {
     var_dump($item->getLineNo(), $item->attributes->length);
 }
+
+$stylesheet->loadXML(<<<'XML'
+<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+  <xsl:template match="/">
+    <result><xsl:apply-templates select="items/item"/></result>
+  </xsl:template>
+  <xsl:template match="item">
+    <case>
+      <xsl:if test="@flag"><flag-present/></xsl:if>
+      <xsl:if test="not(@flag)"><flag-missing/></xsl:if>
+      <xsl:if test="@flag != 'yes'"><flag-different/></xsl:if>
+      <xsl:choose>
+        <xsl:when test="value = 'first=one'"><match>first</match></xsl:when>
+        <xsl:when test="value = 'second'"><match>second</match></xsl:when>
+        <xsl:otherwise><match>other</match></xsl:otherwise>
+      </xsl:choose>
+      <xsl:choose><xsl:when test="false()"><missing/></xsl:when></xsl:choose>
+    </case>
+  </xsl:template>
+</xsl:stylesheet>
+XML);
+$input->loadXML('<items><item flag=""><value>second</value><value>first=one</value></item><item><value>second</value></item><item flag="yes"/></items>');
+$processor = new XSLTProcessor();
+var_dump($processor->importStylesheet($stylesheet), $processor->transformToXml($input));
+var_dump($processor->transformToUri($input, 'php://output'));
+$result = $processor->transformToDoc($input);
+var_dump($result->saveXML());
+foreach ($result->getElementsByTagName('match') as $match) {
+    var_dump($match->textContent, $match->getLineNo());
+}
