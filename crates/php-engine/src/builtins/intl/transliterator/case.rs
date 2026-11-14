@@ -3,7 +3,7 @@
 use icu_casemap::CaseMapper;
 use icu_properties::{
     CodePointMapData, CodePointSetData,
-    props::{CanonicalCombiningClass as Ccc, CaseIgnorable, Cased, SoftDotted},
+    props::{CanonicalCombiningClass as Ccc, CaseIgnorable, Cased, Script, SoftDotted},
 };
 
 use super::{Form, code_point_at, normalize_range};
@@ -108,6 +108,7 @@ fn next_non_ignorable(
 pub(super) enum LocaleCase {
     Turkic(Case),
     Lithuanian(Case),
+    Greek(Case),
 }
 
 impl LocaleCase {
@@ -117,6 +118,8 @@ impl LocaleCase {
             "TR-LOWER" | "AZ-LOWER" => Some(Self::Turkic(Case::Lower)),
             "LT-UPPER" => Some(Self::Lithuanian(Case::Upper)),
             "LT-LOWER" => Some(Self::Lithuanian(Case::Lower)),
+            "EL-UPPER" => Some(Self::Greek(Case::Upper)),
+            "EL-LOWER" => Some(Self::Greek(Case::Lower)),
             _ => None,
         }
     }
@@ -124,20 +127,24 @@ impl LocaleCase {
     pub(super) fn apply(self, text: &mut Vec<u16>, start: usize, mut end: usize) -> usize {
         // The registered ICU IDs are compound transforms. Lithuanian
         // applies its tailoring to NFD, then recomposes after root casing.
-        let lithuanian = matches!(self, Self::Lithuanian(_));
-        if lithuanian {
+        let normalize = !matches!(self, Self::Turkic(_));
+        let compose_before_casing = matches!(self, Self::Greek(Case::Upper));
+        if normalize {
             end = normalize_range(Form::Nfd, text, start, end);
         }
         let case = match self {
-            Self::Turkic(case) | Self::Lithuanian(case) => case,
+            Self::Turkic(case) | Self::Lithuanian(case) | Self::Greek(case) => case,
         };
         if start < end {
             end = self.tailor(text, start, end);
         }
+        if compose_before_casing && start < end {
+            end = normalize_range(Form::Nfc, text, start, end);
+        }
         if start < end {
             end = case.apply(text, start, end);
         }
-        if lithuanian && start < end {
+        if normalize && !compose_before_casing && start < end {
             end = normalize_range(Form::Nfc, text, start, end);
         }
         end
@@ -146,6 +153,9 @@ impl LocaleCase {
     fn tailor(self, text: &mut Vec<u16>, start: usize, end: usize) -> usize {
         let combining_class = CodePointMapData::<Ccc>::new();
         let soft_dotted = CodePointSetData::new::<SoftDotted>();
+        let scripts = CodePointMapData::<Script>::new();
+        let ignorable = CodePointSetData::new::<CaseIgnorable>();
+        let cased = CodePointSetData::new::<Cased>();
         let intervening_mark =
             |point| !matches!(combining_class.get32(point), Ccc::NotReordered | Ccc::Above);
         let mut output = Vec::with_capacity(end - start);
@@ -186,6 +196,31 @@ impl LocaleCase {
                 (Self::Lithuanian(Case::Upper), 0x307)
                     if previous_non_ignorable(&output, intervening_mark)
                         .is_some_and(|point| soft_dotted.contains32(point)) => {}
+                (
+                    Self::Greek(Case::Upper),
+                    0x300 | 0x301 | 0x304 | 0x306 | 0x308 | 0x313 | 0x314 | 0x342 | 0x345,
+                ) if previous_non_ignorable(&output, |cp| {
+                    let ccc = combining_class.get32(cp);
+                    let blocker = if point == 0x345 {
+                        Ccc::IotaSubscript
+                    } else {
+                        Ccc::Above
+                    };
+                    ccc != Ccc::NotReordered && ccc != blocker
+                })
+                .is_some_and(|cp| scripts.get32(cp) == Script::Greek) => {}
+                (Self::Greek(Case::Lower), 0x3a3) => {
+                    let after =
+                        next_non_ignorable(text, cursor, end, |cp| ignorable.contains32(cp));
+                    let before = previous_non_ignorable(&output, |cp| ignorable.contains32(cp));
+                    if after.is_some_and(|cp| cased.contains32(cp)) {
+                        output.push(0x3c3);
+                    } else if before.is_some_and(|cp| cased.contains32(cp)) {
+                        output.push(0x3c2);
+                    } else {
+                        output.push(0x3a3);
+                    }
+                }
                 _ => output.extend_from_slice(&text[begin..cursor.min(text.len())]),
             }
         }

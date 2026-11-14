@@ -28,3 +28,11 @@ foreach (['tr-Lower', 'TR-Upper', 'az-Lower', 'az-Upper', 'lt-Lower', 'lt-Upper'
         var_dump($t->transliterate($input), $t->transliterate($input, 1));
     }
 }
+
+foreach (['EL-upper', 'el-Lower', 'NFC;el-Lower', 'el-Upper;NFD'] as $id) {
+    $t = clone Transliterator::create($id);
+    var_dump($t->id, $t->createInverse(), intl_get_error_code());
+    foreach (["ἄ ᾇ ΐ ῗ", "α\u{30B}\u{301}", "α\u{345}\u{345}", "AΣ\u{345}B", "😀ᾇ"] as $input) {
+        var_dump($t->transliterate($input), $t->transliterate($input, 1));
+    }
+}
