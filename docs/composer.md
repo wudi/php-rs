@@ -1,0 +1,42 @@
+# Built-in Composer command
+
+`php-rs composer install` runs the pinned Composer 2.11.2 release on a PHP
+CLI with Phar. It selects `php` from PATH by default. Set
+`PHP_RS_COMPOSER_PHP` to choose a different PHP executable. On first use the
+command downloads the official PHAR into the php-rs runtime cache and
+checks its SHA-256 against the published release digest. For an offline
+bootstrap, set `PHP_RS_COMPOSER_PHAR` to the official local PHAR.
+
+Composer still performs platform and lock validation, package selection,
+archive downloads, installer operations and autoload generation. For
+`install`, the command defaults to 20 in-flight HTTP jobs through
+Composer's existing connection pool and honors `COMPOSER_MAX_PARALLEL_HTTP`.
+The macOS ZIP helper caches successfully extracted trees beside the dist
+cache and restores them with copy-on-write clones. The key includes the
+archive's SHA-256 and the install umask. An unsupported archive or filesystem
+can use Composer's ordinary extraction path. Projects with active plugins
+or pending plugin installation use Composer's ZIP downloader. The extracted
+cache honors `--no-cache` and read-only cache settings, and can be removed
+with `composer clear-cache`. Extracted trees currently have no automatic
+size or age limit.
+
+Set `PHP_RS_COMPOSER_UPSTREAM=1` to run the official entry point without the
+optimizations, using the same pinned PHAR.
+
+## Reproduce the differential benchmark
+
+Use a real project with both Composer files and public dist packages. The
+benchmark copies both files as-is, runs official and php-rs installs on the
+same PHP with scripts and plugins disabled, and compares every vendor file
+byte-for-byte, including file modes and symlink targets. It also checks
+that the autoloader runs and both inputs remain byte-identical.
+
+```sh
+cargo build --release
+python3 tests/bench/composer_install.py /path/to/project /path/to/composer.phar
+```
+
+Each cold run starts with an empty project-specific package cache. Each
+warm run removes vendor and reinstalls in offline mode from the preceding
+cold run's cache. Runtime setup, vendor comparisons and autoload probes
+are outside the timed interval.

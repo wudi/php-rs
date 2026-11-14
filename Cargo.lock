@@ -1768,10 +1768,14 @@ name = "php-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "curl",
+ "hex",
  "libc",
  "php-engine",
  "php-lexer",
  "php-parser",
+ "sha2 0.11.1",
+ "tempfile",
 ]
 
 [[package]]

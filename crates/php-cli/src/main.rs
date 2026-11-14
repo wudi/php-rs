@@ -6,6 +6,8 @@ use php_cli::cli;
 use php_cli::direct::{self, Mode};
 use php_cli::worker;
 
+mod composer;
+
 /// Escape control characters so one token is exactly one line of output.
 fn escape(text: &[u8]) -> String {
     let mut out = String::new();
@@ -26,6 +28,9 @@ fn main() -> ExitCode {
     // php_cli.c:1237, before argv is read anywhere: the CLI keeps the argv
     // area for cli_set_process_title()
     php_engine::ps_title::save_ps_args();
+    if let Some(status) = composer::dispatch(std::env::args_os().skip(1)) {
+        return status;
+    }
     let (cli, matches) = cli::parse();
     let seq = cli::sequence(&matches);
     php_cli::configure_ini(&seq);

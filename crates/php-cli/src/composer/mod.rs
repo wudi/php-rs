@@ -1,0 +1,146 @@
+mod archive;
+
+use std::env;
+use std::error::Error;
+use std::ffi::OsString;
+use std::fs::{self, File};
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::time::Duration;
+
+use curl::easy::{Easy2, Handler, WriteError};
+use sha2::{Digest, Sha256};
+use tempfile::NamedTempFile;
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+const VERSION: &str = "2.11.2";
+const PHAR_SHA256: &str = "dd158c0afd41d15fac89e1b4e47b5d42911fe316c3687cd5edac98319b25d028";
+const BRIDGE: &str = include_str!("bridge.php");
+
+pub(super) fn dispatch(mut args: impl Iterator<Item = OsString>) -> Option<ExitCode> {
+    let result = match args.next()?.to_str()? {
+        "composer" => run(args.collect()),
+        "--composer-extract-zip" => archive::extract(args.collect()).map(|()| ExitCode::SUCCESS),
+        _ => return None,
+    };
+    Some(result.unwrap_or_else(|error| {
+        eprintln!("php-rs composer: {error}");
+        ExitCode::FAILURE
+    }))
+}
+
+fn run(args: Vec<OsString>) -> Result<ExitCode> {
+    let phar = composer_phar()?;
+    let mut command =
+        Command::new(env::var_os("PHP_RS_COMPOSER_PHP").unwrap_or_else(|| "php".into()));
+    // The Zend CLI remains the compatibility runtime for the pinned Composer.
+    // Keep upstream's CLI bootstrap available for troubleshooting and parity.
+    if env::var_os("PHP_RS_COMPOSER_UPSTREAM").is_some() {
+        return Err(command.arg(phar).args(args).exec().into());
+    }
+
+    let dir = runtime_dir()?;
+    let hash = hex::encode(Sha256::digest(BRIDGE));
+    let bridge = dir.join(format!("bridge-{hash}.php"));
+    if !fs::read(&bridge).is_ok_and(|file| file == BRIDGE.as_bytes()) {
+        write_atomic(&dir, &bridge, BRIDGE.as_bytes())?;
+    }
+
+    if args
+        .first()
+        .is_some_and(|arg| arg == "install" || arg == "i")
+        && env::var_os("COMPOSER_MAX_PARALLEL_HTTP").is_none()
+    {
+        command.env("COMPOSER_MAX_PARALLEL_HTTP", "20");
+    }
+    Err(command
+        .arg(bridge)
+        .args(args)
+        .env("PHP_RS_COMPOSER_PHAR", phar)
+        .env("PHP_RS_COMPOSER_BINARY", env::current_exe()?)
+        .exec()
+        .into())
+}
+
+fn composer_phar() -> Result<PathBuf> {
+    if let Some(path) = env::var_os("PHP_RS_COMPOSER_PHAR") {
+        let path = fs::canonicalize(path)?;
+        verify_phar(&path)?;
+        return Ok(path);
+    }
+
+    let dir = runtime_dir()?;
+    let path = dir.join(format!("composer-{VERSION}.phar"));
+    if path.exists() {
+        verify_phar(&path)?;
+        return Ok(path);
+    }
+
+    if env::var_os("COMPOSER_DISABLE_NETWORK").is_some_and(|value| value != "" && value != "0") {
+        return Err(format!(
+            "Composer {VERSION} is not cached. Set PHP_RS_COMPOSER_PHAR to its official PHAR."
+        )
+        .into());
+    }
+
+    let mut temp = NamedTempFile::new_in(&dir)?;
+    {
+        let mut request = Easy2::new(FileDownload(temp.as_file_mut()));
+        request.url(&format!(
+            "https://getcomposer.org/download/{VERSION}/composer.phar"
+        ))?;
+        request.fail_on_error(true)?;
+        request.connect_timeout(Duration::from_secs(15))?;
+        request.timeout(Duration::from_secs(120))?;
+        request.useragent(concat!("php-rs/", env!("CARGO_PKG_VERSION")))?;
+        request.perform()?;
+    }
+    verify_phar(temp.path())?;
+    temp.persist(&path)?;
+    Ok(path)
+}
+
+fn runtime_dir() -> Result<PathBuf> {
+    let root = env::var_os("XDG_CACHE_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+        .ok_or("set PHP_RS_COMPOSER_PHAR or configure a home directory")?;
+    let path = root.join("php-rs").join("composer");
+    if !path.is_absolute() {
+        return Err("Composer runtime cache directory must be absolute".into());
+    }
+    fs::create_dir_all(&path)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+    Ok(path)
+}
+
+fn verify_phar(path: &Path) -> Result<()> {
+    if hex::encode(Sha256::digest(fs::read(path)?)) != PHAR_SHA256 {
+        return Err(format!(
+            "{} failed the Composer {VERSION} SHA-256 check",
+            path.display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn write_atomic(dir: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut temp = NamedTempFile::new_in(dir)?;
+    temp.write_all(bytes)?;
+    temp.persist(path)?;
+    Ok(())
+}
+
+struct FileDownload<'a>(&'a mut File);
+
+impl Handler for FileDownload<'_> {
+    fn write(&mut self, data: &[u8]) -> std::result::Result<usize, WriteError> {
+        Ok(self.0.write_all(data).map_or(0, |()| data.len()))
+    }
+}
