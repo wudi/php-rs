@@ -21,7 +21,8 @@ handling before the helper attempts to cache the result. The ZIP cache
 keeps Composer's download events and custom downloaders in place. The extracted
 cache honors `--no-cache` and read-only cache settings, and can be removed
 with `composer clear-cache`. The first ZIP extraction in a writable install
-prunes extracted trees older than Composer’s `cache-files-ttl`, measured
+and `composer clear-cache --gc` prune extracted trees older than Composer’s
+`cache-files-ttl`, measured
 from when each tree was cached. Extracted trees have no automatic size limit.
 
 Set `PHP_RS_COMPOSER_UPSTREAM=1` to run the official entry point without the

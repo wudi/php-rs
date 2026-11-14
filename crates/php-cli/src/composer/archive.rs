@@ -61,6 +61,16 @@ fn valid_key(key: &str) -> bool {
     })
 }
 
+pub(super) fn prune_cache(mut args: impl Iterator<Item = OsString>) -> Result<()> {
+    let directory = args.next().ok_or("missing Composer cache directory")?;
+    let ttl = args.next().ok_or("missing Composer cache TTL")?;
+    let ttl = ttl.to_str().ok_or("invalid Composer cache TTL")?.parse()?;
+    prune(
+        &Path::new(&directory).join(".php-rs-extracted-v2"),
+        Duration::from_secs(ttl),
+    )
+}
+
 fn prune(root: &Path, ttl: Duration) -> Result<()> {
     let now = SystemTime::now();
     let entries = match fs::read_dir(root) {

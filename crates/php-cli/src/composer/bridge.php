@@ -8,6 +8,10 @@ Phar::loadPhar($phar, 'composer.phar');
 require 'phar://composer.phar/src/bootstrap.php';
 
 use Composer\Console\Application;
+use Composer\Command\ClearCacheCommand;
+use Composer\Factory;
+use Composer\Util\ProcessExecutor;
+use Symfony\Component\Console\Command\Command;
 use Composer\DependencyResolver\Operation\InstallOperation;
 use Composer\DependencyResolver\Operation\UpdateOperation;
 use Composer\Downloader\ZipDownloader;
@@ -153,6 +157,24 @@ final class LockedInstallApplication extends Application
             }
         }
         return parent::doRun($input, $output);
+    }
+
+    protected function doRunCommand(Command $command, InputInterface $input, OutputInterface $output)
+    {
+        $status = parent::doRunCommand($command, $input, $output);
+        if ($status === 0 && $command instanceof ClearCacheCommand && $input->getOption('gc')
+            && PHP_OS_FAMILY === 'Darwin' && function_exists('proc_open')) {
+            $config = $this->getComposer(false)?->getConfig() ?? Factory::createConfig();
+            $cacheDir = $config->get('cache-files-dir');
+            if (!$config->get('cache-read-only') && \Composer\Cache::isUsable($cacheDir)
+                && is_dir($cacheDir . '/.php-rs-extracted-v2')) {
+                (new ProcessExecutor())->execute([
+                    getenv('PHP_RS_COMPOSER_BINARY'), '--composer-prune-zip',
+                    $cacheDir, (string) $config->get('cache-files-ttl'),
+                ], $ignored);
+            }
+        }
+        return $status;
     }
 
     private function tuneHostConnections(\Composer\Composer $composer): void
