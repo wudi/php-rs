@@ -3920,6 +3920,16 @@ fn modern_parse(vm: &mut Vm, a: &mut [Zval], mode: LoadMode, html: bool) -> Zval
         }
     } else if html {
         parse_html(&source)
+    } else if mode == LoadMode::File
+        && let Some(doc) = document::parse_local_xml_file(
+            vm,
+            &source,
+            options,
+            override_enc.as_deref(),
+            document::XmlFileKind::Modern,
+        )
+    {
+        (Some(doc), document::ParseErrors::default())
     } else if mode == LoadMode::String
         && let Some(doc) = html5::parse_xml_document(
             &source,

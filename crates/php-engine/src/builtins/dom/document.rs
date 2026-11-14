@@ -276,7 +276,102 @@ pub fn parse_file(
     source: &[u8],
     options: i64,
 ) -> (Option<*mut ffi::xmlDoc>, ParseErrors) {
+    if !props.validateonparse
+        && !props.resolveexternals
+        && props.preservewhitespace
+        && !props.substituteentities
+        && !props.recover
+        && let Some(doc) = parse_local_xml_file(vm, source, options, None, XmlFileKind::Legacy)
+    {
+        return (Some(doc), ParseErrors::default());
+    }
     parse_file_with_encoding(vm, props, source, options, None)
+}
+
+pub fn parse_simplexml_file(
+    vm: &mut Vm,
+    source: &[u8],
+    options: i64,
+) -> (Option<*mut ffi::xmlDoc>, ParseErrors) {
+    if let Some(doc) = parse_local_xml_file(vm, source, options, None, XmlFileKind::SimpleXml) {
+        return (Some(doc), ParseErrors::default());
+    }
+    parse_file_with_encoding(vm, &DocProps::default(), source, options, None)
+}
+
+pub(super) enum XmlFileKind {
+    Legacy,
+    SimpleXml,
+    Modern,
+}
+
+pub(super) fn parse_local_xml_file(
+    vm: &mut Vm,
+    source: &[u8],
+    options: i64,
+    encoding: Option<&[u8]>,
+    kind: XmlFileKind,
+) -> Option<ffi::xmlDocPtr> {
+    use crate::builtins::{fs, streams};
+    use std::io::Read;
+    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+
+    // The Rust tree and the PHP-visible tree coexist during materialization.
+    const MAX_BYTES: usize = 256 * 1024;
+    if source.is_empty()
+        || source.iter().any(|&b| b == 0 || b == b':' || b == b'%')
+        || !fs::wrapper_known(vm, b"file:///")
+        || streams::user_wrapper_class(vm, b"file:///").is_some()
+        || vm.ext.libxml.entity_loader_disabled
+        || vm.ext.libxml.entity_loader.is_some()
+        || fs::check_open_basedir_ex(vm, source, false)
+    {
+        return None;
+    }
+    let path = std::fs::canonicalize(fs::os_path(&fs::abs_path(vm, source))).ok()?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_BYTES as u64 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take((MAX_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_BYTES {
+        return None;
+    }
+    let name = match kind {
+        XmlFileKind::SimpleXml => source,
+        _ => path.as_os_str().as_bytes(),
+    };
+    use std::io::Write;
+    let modern = matches!(kind, XmlFileKind::Modern);
+    let mut canonical = if modern {
+        b"file://".to_vec()
+    } else {
+        Vec::new()
+    };
+    for &byte in name {
+        if byte.is_ascii_alphanumeric() || b"-_.!~*'();/?:@&=+$,#".contains(&byte) {
+            canonical.push(byte);
+        } else {
+            write!(canonical, "%{byte:02X}").ok()?;
+        }
+    }
+    html5::parse_xml_document(
+        &bytes,
+        options,
+        encoding,
+        html5::XmlDocumentKind::File {
+            url: &canonical,
+            modern,
+        },
+    )
 }
 
 pub(super) fn parse_file_with_encoding(

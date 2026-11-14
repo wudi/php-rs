@@ -245,6 +245,7 @@ pub(super) fn parse_fragment(
 pub(super) enum XmlDocumentKind<'a> {
     Modern { cwd: &'a [u8] },
     Legacy { base: Option<&'a [u8]> },
+    File { url: &'a [u8], modern: bool },
 }
 
 pub(super) fn parse_xml_document(
@@ -332,10 +333,14 @@ pub(super) fn parse_xml_document(
     }) {
         return None;
     }
-    let legacy = matches!(kind, XmlDocumentKind::Legacy { .. });
+    let legacy = matches!(
+        kind,
+        XmlDocumentKind::Legacy { .. } | XmlDocumentKind::File { modern: false, .. }
+    );
     let base = match kind {
         XmlDocumentKind::Modern { cwd } => Some(cwd),
         XmlDocumentKind::Legacy { base } => base,
+        XmlDocumentKind::File { .. } => None,
     };
     let encoding = encoding
         .or_else(|| parsed.encoding.as_deref().map(str::as_bytes))
@@ -351,6 +356,9 @@ pub(super) fn parse_xml_document(
                 url.push(b'/');
             }
             ffi::php_dom_shim_doc_set_url(doc, ffi::php_dom_shim_xml_strdup(cstr(&url).as_ptr()));
+        }
+        if let XmlDocumentKind::File { url, .. } = kind {
+            ffi::php_dom_shim_doc_set_url(doc, ffi::php_dom_shim_xml_strdup(cstr(url).as_ptr()));
         }
         if let Some(encoding) = encoding {
             ffi::php_dom_shim_doc_set_encoding(

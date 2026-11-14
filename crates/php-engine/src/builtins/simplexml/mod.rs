@@ -298,7 +298,7 @@ pub fn load_and_wrap(
     is_prefix: bool,
 ) -> Option<Zval> {
     let (docp, errors) = if is_file {
-        let (d, e) = dom::document::parse_file(vm, &DocProps::default(), src, options);
+        let (d, e) = dom::document::parse_simplexml_file(vm, src, options);
         (d, e)
     } else {
         // SimpleXML parses with a NULL error context: libxml2 reports each

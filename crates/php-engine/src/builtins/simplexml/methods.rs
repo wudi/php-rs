@@ -115,7 +115,7 @@ fn construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Null;
     }
     let (docp, errors) = if is_url {
-        dom::document::parse_file(vm, &dom::DocProps::default(), &data, options)
+        dom::document::parse_simplexml_file(vm, &data, options)
     } else {
         // `xmlReadMemory` directly: no DOMDocument parser options, and a NULL
         // error context, so the messages come from the global handler

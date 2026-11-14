@@ -807,6 +807,11 @@ diagnostics still use libxml2. The serial SimpleXML suite reports 163 passed and
 skipped with `oom_xpath.phpt` excluded after the 512 MiB watchdog stopped
 the full run.
 
+Legacy and modern DOM and SimpleXML also parse eligible local regular files
+with xmloxide. The Rust path uses the VM working directory and preserves
+each API's document URI. Stream wrappers, external loaders, and files over
+the 256 KiB native input budget still use the existing parser path.
+
 ### `dom` — what is left (2026-10-31)
 
 The serial upstream `run-tests.php -P` audit against php-src `50207d1f5ad`
