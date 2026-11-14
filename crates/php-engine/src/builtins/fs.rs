@@ -2836,13 +2836,21 @@ pub(crate) fn dir_entries(vm: &mut Vm, path: &[u8]) -> Result<Vec<Vec<u8>>, std:
         return super::phar::stream::read_dir(vm, path)
             .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT));
     }
+    plain_dir_entries(vm, path, |name, _| name)
+}
+
+pub(crate) fn plain_dir_entries<T>(
+    vm: &Vm,
+    path: &[u8],
+    map: impl Fn(Vec<u8>, Option<&std::fs::DirEntry>) -> T,
+) -> std::io::Result<Vec<T>> {
     let full = abs_path(vm, path);
     let rd = std::fs::read_dir(os_path(&full))?;
-    let mut names = vec![b".".to_vec(), b"..".to_vec()];
-    for e in rd.flatten() {
-        names.push(e.file_name().as_bytes().to_vec());
+    let mut entries = vec![map(b".".to_vec(), None), map(b"..".to_vec(), None)];
+    for entry in rd.flatten() {
+        entries.push(map(entry.file_name().as_bytes().to_vec(), Some(&entry)));
     }
-    Ok(names)
+    Ok(entries)
 }
 
 /// `php_stream_opendir` as the callers that discard the stream use it
