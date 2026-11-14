@@ -61,7 +61,36 @@ try {
     foreach ($result->getElementsByTagName('*') as $element) {
         var_dump($element->tagName, $element->getLineNo());
     }
+    file_put_contents("$dir/rules.xsl", $root.'
+<xsl:template match="leaf"><rule><xsl:apply-imports/></rule></xsl:template>'.$close);
+    $sheet->loadXML($root.'
+<xsl:import href="middle.xsl"/>
+<xsl:import href="rules.xsl"/>
+<xsl:template match="/"><out><xsl:apply-templates select="item"/></out></xsl:template>
+<xsl:template match="item"><item><xsl:apply-imports/></item></xsl:template>
+<xsl:template match="container"><container><xsl:apply-imports/></container></xsl:template>
+<xsl:template match="leaf"><leaf><xsl:apply-imports/></leaf></xsl:template>
+<xsl:template match="branch"><branch>main</branch></xsl:template>'.$close);
+    $sheet->documentURI = "$dir/main.xsl";
+    $processor = new XSLTProcessor();
+    var_dump($processor->importStylesheet($sheet), $processor->transformToXml($input));
+    $input->loadXML('<container>text<leaf/><branch/></container>');
+    $sheet->loadXML(str_replace('select="item"', 'select="container"', $sheet->saveXML()));
+    $sheet->documentURI = "$dir/main.xsl";
+    var_dump($processor->importStylesheet($sheet), $processor->transformToXml($input));
+    var_dump($processor->transformToUri($input, 'php://output'));
+    $result = $processor->transformToDoc($input);
+    var_dump($result->saveXML());
+    foreach ($result->getElementsByTagName('leaf') as $element) {
+        var_dump($element->getLineNo());
+    }
+    $sheet->loadXML($root.'
+<xsl:template match="/"><out><xsl:apply-imports/></out></xsl:template>
+<xsl:template match="container"><container><xsl:apply-templates/></container></xsl:template>
+<xsl:template match="leaf"><leaf>local</leaf></xsl:template>'.$close);
+    var_dump($processor->importStylesheet($sheet), $processor->transformToXml($input));
 } finally {
+    unlink("$dir/rules.xsl");
     unlink("$dir/outer.xsl");
     unlink("$dir/wrapper.xsl");
     unlink("$dir/later.xsl");

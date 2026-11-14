@@ -163,6 +163,7 @@ impl Stylesheet {
         let mut loop_selects_children = false;
         let mut templates = HashSet::new();
         let mut template_priorities = Vec::new();
+        let mut apply_imports = Vec::new();
         let mut parameter_nodes = Vec::new();
         let mut parameter_levels = HashSet::new();
         let mut dispatching_templates = HashSet::new();
@@ -307,6 +308,16 @@ impl Stylesheet {
                                 return None;
                             }
                         }
+                        (Some(XSL), Some("apply-imports")) if sheet.parent(node) != Some(root) => {
+                            let template = current_template?;
+                            if ordinary != 0
+                                || !dispatching_templates.insert(template)
+                                || has_instruction_content(&sheet, node)
+                            {
+                                return None;
+                            }
+                            apply_imports.push((node, modules.precedence(template)));
+                        }
                         (Some(XSL), Some("value-of" | "for-each"))
                             if sheet.parent(node) != Some(root) =>
                         {
@@ -388,6 +399,9 @@ impl Stylesheet {
                     || output.omit_declaration == Some(true))
         {
             return None;
+        }
+        if !apply_imports.is_empty() {
+            lower_apply_imports(&mut sheet, root, &apply_imports, &template_priorities);
         }
         for (node, priority) in template_priorities {
             sheet.set_attribute(node, "priority", &priority.to_string());
@@ -590,6 +604,64 @@ impl Stylesheet {
 fn namespace_declaration(attribute: &xmloxide::Attribute) -> bool {
     attribute.prefix.as_deref() == Some("xmlns")
         || attribute.prefix.is_none() && attribute.name == "xmlns"
+}
+
+fn lower_apply_imports(
+    sheet: &mut Document,
+    root: NodeId,
+    instructions: &[(NodeId, usize)],
+    priorities: &[(NodeId, usize)],
+) {
+    // Each private mode admits just the rules below one import precedence.
+    // The ordinary mode remains the destination of explicit child dispatch.
+    let mut levels: Vec<_> = instructions.iter().map(|(_, level)| *level).collect();
+    levels.sort_unstable();
+    levels.dedup();
+    let mode_name = |level| format!("php-rs-imports-{level}");
+    for &(node, priority) in priorities {
+        let mut modes = "#default".to_owned();
+        for &level in &levels {
+            if priority / 2 < level {
+                modes.push(' ');
+                modes.push_str(&mode_name(level));
+            }
+        }
+        sheet.set_attribute(node, "mode", &modes);
+    }
+    for &level in &levels {
+        let mode = mode_name(level);
+        // With no imported match, the built-in rule visits children in the
+        // original mode, where higher-precedence templates are visible again.
+        for pattern in ["/", "*"] {
+            let template = xsl_element(sheet, root, "template");
+            sheet.set_attribute(template, "match", pattern);
+            sheet.set_attribute(template, "mode", &mode);
+            sheet.set_attribute(template, "priority", "-1");
+            let dispatch = xsl_element(sheet, root, "apply-templates");
+            sheet.append_child(template, dispatch);
+            sheet.append_child(root, template);
+        }
+    }
+    for &(instruction, level) in instructions {
+        let dispatch = sheet.create_node(NodeKind::Element {
+            name: "apply-templates".to_owned(),
+            prefix: sheet.node_prefix(instruction).map(str::to_owned),
+            namespace: Some(XSL.to_owned()),
+            attributes: sheet.attributes(instruction).to_vec(),
+        });
+        sheet.set_attribute(dispatch, "select", ".");
+        sheet.set_attribute(dispatch, "mode", &mode_name(level));
+        sheet.replace_node(instruction, dispatch);
+    }
+}
+
+fn xsl_element(sheet: &mut Document, scope: NodeId, name: &str) -> NodeId {
+    sheet.create_node(NodeKind::Element {
+        name: name.to_owned(),
+        prefix: sheet.node_prefix(scope).map(str::to_owned),
+        namespace: Some(XSL.to_owned()),
+        attributes: Vec::new(),
+    })
 }
 
 #[derive(Default)]
