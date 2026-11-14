@@ -865,8 +865,10 @@ Literal internal parameter entities in an external subset can supply
 complete declarations and conditional section keywords. The Rust path
 bounds cumulative input to 256 KiB and parameter expansion depth to 31.
 Referenced local parameter files resolve relative to their declarations,
-with up to 64 parameter file reads. Custom loaders, nonlocal resources,
-unsupported encodings, references within markup declarations, and unsupported
+with up to 64 parameter file reads. Parameter references can also supply
+tokens inside external `ELEMENT` and `ATTLIST` declarations. References
+inside quoted attribute defaults remain literal. Custom loaders, nonlocal
+resources, unsupported encodings, entity-value expansion, and unsupported
 conditional section contents still use libxml2.
 Entity references in namespace
 declarations and `xml:id`, markup replacement text, other entity forms,

@@ -864,12 +864,29 @@ struct DtdExpansion<'a> {
 }
 
 impl DtdExpansion<'_> {
-    fn expand(&mut self, mut source: &str, base: &[u8], depth: usize) -> Option<()> {
+    fn charge(&mut self, source: &str, depth: usize) -> Option<()> {
         // Charge every expansion, even if its entire result is ignored.
         self.remaining_bytes = self.remaining_bytes.checked_sub(source.len())?;
-        if depth == 32 {
-            return None;
+        (depth < 32).then_some(())
+    }
+
+    fn replacement(&mut self, name: &str, base: &[u8]) -> Option<(String, Vec<u8>)> {
+        let (kind, declaration_base) = self.parameters.get(name)?;
+        match kind {
+            EntityKind::Internal(value) => Some((value.clone(), base.to_vec())),
+            EntityKind::External { system_id, .. } => {
+                if self.reads == 64 {
+                    return None;
+                }
+                let input = read_external_dtd(self.vm, system_id, Some(declaration_base))?;
+                self.reads += 1;
+                Some(input)
+            }
         }
+    }
+
+    fn expand(&mut self, mut source: &str, base: &[u8], depth: usize) -> Option<()> {
+        self.charge(source, depth)?;
         const MAX_DEPTH: usize = 128;
         let whitespace = |ch| matches!(ch, ' ' | '\t' | '\r' | '\n');
         let mut included = 0;
@@ -880,19 +897,7 @@ impl DtdExpansion<'_> {
             }
             if source.starts_with('%') {
                 let (name, tail) = parameter_reference(source)?;
-                let (kind, declaration_base) = self.parameters.get(name)?.clone();
-                let (value, path) = match kind {
-                    EntityKind::Internal(value) => (value, base.to_vec()),
-                    EntityKind::External { system_id, .. } => {
-                        if self.reads == 64 {
-                            return None;
-                        }
-                        let input =
-                            read_external_dtd(self.vm, &system_id, Some(&declaration_base))?;
-                        self.reads += 1;
-                        input
-                    }
-                };
+                let (value, path) = self.replacement(name, base)?;
                 self.expand(&value, &path, depth + 1)?;
                 source = tail;
             } else if let Some(section) = source.strip_prefix("<![") {
@@ -968,13 +973,79 @@ impl DtdExpansion<'_> {
                     self.parameters
                         .entry(name)
                         .or_insert_with(|| (value, base.to_vec()));
+                    self.output.push_str(markup);
+                } else if markup.contains('%')
+                    && (markup.starts_with("<!ELEMENT") || markup.starts_with("<!ATTLIST"))
+                {
+                    let mut expanded = String::new();
+                    self.expand_markup_fields(
+                        &markup[2..markup.len() - 1],
+                        base,
+                        depth,
+                        markup.starts_with("<!ELEMENT"),
+                        &mut expanded,
+                    )?;
+                    self.output.push_str("<!");
+                    self.output.push_str(&expanded);
+                    self.output.push('>');
+                } else {
+                    self.output.push_str(markup);
                 }
-                self.output.push_str(markup);
                 self.output.push('\n');
                 source = tail;
             }
         }
         (included == 0).then_some(())
+    }
+
+    fn expand_markup_fields(
+        &mut self,
+        mut source: &str,
+        base: &[u8],
+        depth: usize,
+        element_model: bool,
+        output: &mut String,
+    ) -> Option<()> {
+        while let Some(index) = source.find(['%', '\'', '"', '<', '>']) {
+            output.push_str(&source[..index]);
+            source = &source[index..];
+            match source.as_bytes()[0] {
+                quote @ (b'\'' | b'"') => {
+                    let end = source[1..].find(char::from(quote))? + 2;
+                    output.push_str(&source[..end]);
+                    source = &source[end..];
+                }
+                b'%' => {
+                    let (name, tail) = parameter_reference(source)?;
+                    let (value, path) = self.replacement(name, base)?;
+                    self.charge(&value, depth + 1)?;
+                    // XML includes parameter replacement as tokens padded
+                    // by spaces so it cannot join adjacent names.
+                    output.push(' ');
+                    let start = output.len();
+                    self.expand_markup_fields(&value, &path, depth + 1, element_model, output)?;
+                    if element_model {
+                        let mut groups = 0usize;
+                        for byte in output[start..].bytes() {
+                            match byte {
+                                b'(' => groups += 1,
+                                b')' => groups = groups.checked_sub(1)?,
+                                _ => {}
+                            }
+                        }
+                        if groups != 0 {
+                            return None;
+                        }
+                    }
+                    output.push(' ');
+                    source = tail;
+                }
+                // A fragment cannot open or close a markup declaration.
+                _ => return None,
+            }
+        }
+        output.push_str(source);
+        Some(())
     }
 }
 
