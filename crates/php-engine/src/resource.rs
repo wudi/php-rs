@@ -323,17 +323,17 @@ impl Stream {
                 self.eof = true;
                 return Err(std::io::Error::from_raw_os_error(libc::EBADF));
             }
-            StreamData::Gz(g) => match g.read(n, vm) {
-                Some(b) => {
-                    let k = b.len();
-                    buf[..k].copy_from_slice(&b);
-                    // php_gziop_read sets stream->eof from gzeof() even when
-                    // it also returned data
-                    self.eof |= g.eof();
-                    Ok(k)
+            StreamData::Gz(g) => {
+                let data = g.read(n, vm);
+                self.eof |= g.eof();
+                match data {
+                    Some(bytes) => {
+                        buf[..bytes.len()].copy_from_slice(&bytes);
+                        Ok(bytes.len())
+                    }
+                    None => Err(std::io::Error::from_raw_os_error(libc::EIO)),
                 }
-                None => Err(std::io::Error::from_raw_os_error(libc::EIO)),
-            },
+            }
             StreamData::Zip(z) => match z.read(n, vm) {
                 Some(b) => {
                     // php_zip_ops_read: a short read or 0 sets stream->eof
@@ -463,7 +463,7 @@ impl Stream {
                                 super::builtins::streams::os_error_text(code)
                             ));
                         }
-                        if code != libc::EBADF {
+                        if code != libc::EBADF && !matches!(self.data, StreamData::Gz(_)) {
                             self.eof = true;
                         }
                         return Err(e);
@@ -632,7 +632,7 @@ impl Stream {
                                     super::builtins::streams::os_error_text(code)
                                 ));
                             }
-                            if code != libc::EBADF {
+                            if code != libc::EBADF && !matches!(self.data, StreamData::Gz(_)) {
                                 self.eof = true;
                             }
                             // a failed read with nothing buffered is fatal;
@@ -714,7 +714,7 @@ impl Stream {
                     ));
                 }
                 // plain_wrapper.c:480: every errno but EBADF sets eof
-                if code != libc::EBADF {
+                if code != libc::EBADF && !matches!(self.data, StreamData::Gz(_)) {
                     self.eof = true;
                 }
                 return Err(e);
