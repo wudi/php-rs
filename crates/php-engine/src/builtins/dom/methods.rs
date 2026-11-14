@@ -3931,6 +3931,7 @@ fn modern_parse(vm: &mut Vm, a: &mut [Zval], mode: LoadMode, html: bool) -> Zval
     };
     let props = DocProps::default();
     let func = vm.current_function_name();
+    let cwd = vm.cwd.clone();
     let (parsed, errors) = if mode == LoadMode::File && html {
         // `Dom\HTMLDocument::createFromFile` reads the file through PHP's
         // streams and hands the bytes to the HTML parser; only the XML
@@ -3970,11 +3971,12 @@ fn modern_parse(vm: &mut Vm, a: &mut [Zval], mode: LoadMode, html: bool) -> Zval
         (Some(doc), document::ParseErrors::default())
     } else if mode == LoadMode::String
         && let Some(doc) = html5::parse_xml_document(
+            vm,
             &source,
             options,
             override_enc.as_deref(),
             html5::XmlDocumentKind::Modern {
-                cwd: vm.cwd.as_bytes(),
+                cwd: cwd.as_bytes(),
             },
         )
     {

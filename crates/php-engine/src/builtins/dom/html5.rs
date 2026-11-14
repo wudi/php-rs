@@ -47,6 +47,7 @@ pub fn parse(
         false,
         &[],
         None,
+        None,
     )
     .is_none()
     {
@@ -236,7 +237,19 @@ pub(super) fn parse_fragment(
     if fragment.is_null() {
         return None;
     }
-    if materialize(doc, fragment, &parsed, root, Some(true), false, &[], None).is_none() {
+    if materialize(
+        doc,
+        fragment,
+        &parsed,
+        root,
+        Some(true),
+        false,
+        &[],
+        None,
+        None,
+    )
+    .is_none()
+    {
         unsafe { ffi::xmlFreeNode(fragment) };
         return None;
     }
@@ -251,21 +264,24 @@ pub(super) enum XmlDocumentKind<'a> {
 }
 
 pub(super) fn parse_xml_document(
+    vm: &mut crate::vm::Vm,
     source: &[u8],
     options: i64,
     encoding: Option<&[u8]>,
     kind: XmlDocumentKind<'_>,
 ) -> Option<ffi::xmlDocPtr> {
-    // Diagnostics and external DTD loading still use the fallback parser.
+    // Unsupported flags and DTD diagnostics use the fallback parser.
     const SUPPORTED: i64 = (ffi::XML_PARSE_NOERROR
         | ffi::XML_PARSE_NOWARNING
         | ffi::XML_PARSE_NONET
         | ffi::XML_PARSE_COMPACT
-        | ffi::XML_PARSE_DTDATTR) as i64;
+        | ffi::XML_PARSE_DTDATTR
+        | ffi::XML_PARSE_DTDLOAD) as i64;
     if options & !SUPPORTED != 0 {
         return None;
     }
     let complete_attributes = options & i64::from(ffi::XML_PARSE_DTDATTR) != 0;
+    let load_dtd = complete_attributes || options & i64::from(ffi::XML_PARSE_DTDLOAD) != 0;
     let text = decode_xml_source(source, encoding)?;
     if text.contains('\0') {
         return None;
@@ -275,6 +291,7 @@ pub(super) fn parse_xml_document(
     let mut line_source = None;
     let mut parser_source = None;
     let mut declarations = Vec::new();
+    let mut external = None;
     if text.contains("<!DOCTYPE") {
         use xmlparser::Token;
 
@@ -283,9 +300,7 @@ pub(super) fn parse_xml_document(
                 Token::DtdStart {
                     span, external_id, ..
                 } => {
-                    if complete_attributes && external_id.is_some()
-                        || !xml::xml_chars(span.as_str().as_bytes())
-                    {
+                    if !xml::xml_chars(span.as_str().as_bytes()) {
                         return None;
                     }
                     let start = span.end();
@@ -298,6 +313,16 @@ pub(super) fn parse_xml_document(
                             source.replace_range(start + range.start..start + range.end, &value);
                         }
                         parser_source = Some(source);
+                    }
+                    if load_dtd && let Some(id) = external_id {
+                        let length_delta = parser_source
+                            .as_ref()
+                            .map_or(0, |source| source.len() as isize - text.len() as isize);
+                        external = Some((
+                            id,
+                            (start + subset_len).checked_add_signed(length_delta)?,
+                            false,
+                        ));
                     }
                     declarations = parsed_declarations;
                     if !declarations.is_empty() {
@@ -314,10 +339,11 @@ pub(super) fn parse_xml_document(
                 Token::EmptyDtd {
                     span, external_id, ..
                 } => {
-                    if complete_attributes && external_id.is_some()
-                        || !xml::xml_chars(span.as_str().as_bytes())
-                    {
+                    if !xml::xml_chars(span.as_str().as_bytes()) {
                         return None;
+                    }
+                    if load_dtd && let Some(id) = external_id {
+                        external = Some((id, span.end().checked_sub(1)?, true));
                     }
                     break;
                 }
@@ -325,6 +351,41 @@ pub(super) fn parse_xml_document(
                 _ => {}
             }
         }
+    }
+    let mut external_text;
+    let mut external_declarations = Vec::new();
+    if let Some((id, offset, empty_subset)) = external {
+        use xmlparser::ExternalId;
+        let system_id = match id {
+            ExternalId::System(system) | ExternalId::Public(_, system) => system,
+        };
+        let base = match kind {
+            XmlDocumentKind::File { url, .. } => Some(url),
+            _ => None,
+        };
+        external_text = super::document::read_local_external_dtd(vm, system_id.as_str(), base)?;
+        // Reuse the same declaration grammar for the external subset. Keep
+        // the original DOCTYPE and its source offsets for the PHP-visible tree.
+        external_text.push(']');
+        let mut namespace_defaults = Vec::new();
+        let (len, mut subset) =
+            supported_dtd_declarations(&external_text, &mut namespace_defaults)?;
+        if len + 1 != external_text.len()
+            || !external_declarations_are_compatible(&declarations, &mut subset)
+        {
+            return None;
+        }
+        let mut input = external_text[..len].to_owned();
+        for (range, value) in namespace_defaults.into_iter().rev() {
+            input.replace_range(range, &value);
+        }
+        let source = parser_source.get_or_insert_with(|| text.to_string());
+        if empty_subset {
+            source.insert_str(offset, &format!(" [\n{input}\n]"));
+        } else {
+            source.insert_str(offset, &format!("\n{input}\n"));
+        }
+        external_declarations = subset;
     }
     // Normalize physical line endings before parsing so comments, CDATA,
     // and processing instructions follow XML 1.0. Keep the original text
@@ -335,7 +396,10 @@ pub(super) fn parse_xml_document(
         .then(|| parser_source.replace("\r\n", "\n").replace('\r', "\n"));
     let mut parsed =
         xmloxide::parser::parse_str(normalized.as_deref().unwrap_or(parser_source)).ok()?;
-    if !parsed.diagnostics.is_empty() || parsed.version.as_deref().is_some_and(|v| v != "1.0") {
+    if !parsed.diagnostics.is_empty()
+        || parsed.version.as_deref().is_some_and(|v| v != "1.0")
+        || external.is_some() && parsed.standalone == Some(true)
+    {
         return None;
     }
     // XML whitespace around the document element is legal, but libxml
@@ -352,11 +416,15 @@ pub(super) fn parse_xml_document(
     }
     let has_entities = declarations
         .iter()
+        .chain(&external_declarations)
         .any(|decl| matches!(decl, DtdDeclaration::Entity { .. }));
-    let has_defaults = declarations.iter().any(|declaration| {
-        matches!(declaration, DtdDeclaration::Attribute(attribute)
+    let has_defaults = declarations
+        .iter()
+        .chain(&external_declarations)
+        .any(|declaration| {
+            matches!(declaration, DtdDeclaration::Attribute(attribute)
             if attribute_default_value(&attribute.default).is_some())
-    });
+        });
     let mut explicit_attributes = HashMap::new();
     let lines = xml_source_lines(
         line_source.as_deref().unwrap_or(&text),
@@ -435,6 +503,7 @@ pub(super) fn parse_xml_document(
         None,
         legacy,
         &declarations,
+        external.map(|_| external_declarations.as_slice()),
         has_defaults.then_some((&explicit_attributes, complete_attributes)),
     )
     .is_none()
@@ -457,6 +526,9 @@ pub(super) fn parse_xml_document(
     if !node.is_null() {
         unsafe { ffi::xmlFreeDoc(doc) };
         return None;
+    }
+    if external.is_some() {
+        crate::resource::burn_resource_id(vm);
     }
     Some(doc)
 }
@@ -854,17 +926,56 @@ fn parse_dtd_notation(source: &str) -> Option<(NotationDecl, &str)> {
     Some((notation, tail))
 }
 
+fn external_declarations_are_compatible(
+    internal: &[DtdDeclaration<'_>],
+    external: &mut Vec<DtdDeclaration<'_>>,
+) -> bool {
+    use std::collections::HashSet;
+    let mut names = HashSet::new();
+    let mut attributes = HashSet::new();
+    let mut ids = HashSet::new();
+    for declaration in internal {
+        match declaration {
+            DtdDeclaration::Element { name, .. } => {
+                names.insert((0, *name));
+            }
+            DtdDeclaration::Entity { name, .. } => {
+                names.insert((1, name.as_str()));
+            }
+            DtdDeclaration::Notation(notation) => {
+                names.insert((2, notation.name.as_str()));
+            }
+            DtdDeclaration::Attribute(attribute) => {
+                attributes.insert((&attribute.element_name, &attribute.attribute_name));
+                if attribute.attribute_type == AttributeType::Id {
+                    ids.insert(&attribute.element_name);
+                }
+            }
+            _ => {}
+        }
+    }
+    external.retain(|declaration| {
+        !matches!(declaration, DtdDeclaration::Attribute(attribute)
+            if attributes.contains(&(&attribute.element_name, &attribute.attribute_name)))
+    });
+    external.iter().all(|declaration| match declaration {
+        DtdDeclaration::Element { name, .. } => !names.contains(&(0, *name)),
+        DtdDeclaration::Entity { name, value } => {
+            !names.contains(&(1, name.as_str())) && matches!(value, DtdEntityValue::Internal(_))
+        }
+        DtdDeclaration::Notation(notation) => !names.contains(&(2, notation.name.as_str())),
+        DtdDeclaration::Attribute(attribute) => {
+            attribute.attribute_type != AttributeType::Id || !ids.contains(&attribute.element_name)
+        }
+        _ => true,
+    })
+}
+
 fn materialize_dtd_declarations(
     doc: ffi::xmlDocPtr,
+    dtd: ffi::xmlDtdPtr,
     declarations: &[DtdDeclaration<'_>],
 ) -> Option<()> {
-    if declarations.is_empty() {
-        return Some(());
-    }
-    let dtd = unsafe { ffi::php_dom_shim_doc_int_subset(doc) };
-    if dtd.is_null() {
-        return None;
-    }
     let normalize = |text: &str| cstr(text.replace("\r\n", "\n").replace('\r', "\n").as_bytes());
     for declaration in declarations {
         match declaration {
@@ -931,6 +1042,7 @@ fn materialize_dtd_declarations(
                 if unsafe {
                     ffi::php_dom_shim_add_dtd_entity(
                         doc,
+                        dtd,
                         name.as_ptr(),
                         kind,
                         content.as_ptr(),
@@ -1478,7 +1590,7 @@ pub(super) fn materialize_xml_fragment(
     if fragment.is_null() {
         return None;
     }
-    if materialize(doc, fragment, parsed, root, None, false, &[], None).is_none() {
+    if materialize(doc, fragment, parsed, root, None, false, &[], None, None).is_none() {
         unsafe { ffi::xmlFreeNode(fragment) };
         return None;
     }
@@ -1493,6 +1605,7 @@ fn materialize(
     html_default_namespace: Option<bool>,
     legacy_xml: bool,
     declarations: &[DtdDeclaration<'_>],
+    external_declarations: Option<&[DtdDeclaration<'_>]>,
     attribute_defaults: Option<(&ExplicitAttributes<'_>, bool)>,
 ) -> Option<()> {
     let xml_namespace = if legacy_xml {
@@ -1506,6 +1619,7 @@ fn materialize(
     let mut namespaces = HashMap::new();
     let entities: HashMap<_, _> = declarations
         .iter()
+        .chain(external_declarations.into_iter().flatten())
         .filter_map(|declaration| match declaration {
             DtdDeclaration::Entity {
                 name,
@@ -1674,7 +1788,21 @@ fn materialize(
                     }
                     ffi::php_dom_shim_doc_set_int_subset(doc, dtd);
                 }
-                materialize_dtd_declarations(doc, declarations)?;
+                materialize_dtd_declarations(doc, dtd, declarations)?;
+                if let Some(declarations) = external_declarations {
+                    let dtd = unsafe {
+                        ffi::xmlNewDtd(
+                            doc,
+                            name.as_ptr(),
+                            public.as_ref().map_or(std::ptr::null(), |id| id.as_ptr()),
+                            system.as_ref().map_or(std::ptr::null(), |id| id.as_ptr()),
+                        )
+                    };
+                    if dtd.is_null() {
+                        return None;
+                    }
+                    materialize_dtd_declarations(doc, dtd, declarations)?;
+                }
                 continue;
             }
             _ => return None,

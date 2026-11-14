@@ -380,6 +380,7 @@ unsafe extern "C" {
     ) -> xmlNodePtr;
     pub fn php_dom_shim_add_dtd_entity(
         doc: xmlDocPtr,
+        dtd: xmlDtdPtr,
         name: *const xmlChar,
         kind: c_int,
         content: *const xmlChar,
@@ -424,6 +425,12 @@ unsafe extern "C" {
     pub fn xmlNodeGetBase(doc: xmlDocPtr, cur: xmlNodePtr) -> *mut xmlChar;
     pub fn xmlRemoveID(doc: xmlDocPtr, attr: xmlAttrPtr) -> c_int;
     pub fn xmlCreateIntSubset(
+        doc: xmlDocPtr,
+        name: *const xmlChar,
+        external_id: *const xmlChar,
+        system_id: *const xmlChar,
+    ) -> xmlDtdPtr;
+    pub fn xmlNewDtd(
         doc: xmlDocPtr,
         name: *const xmlChar,
         external_id: *const xmlChar,

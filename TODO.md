@@ -853,7 +853,13 @@ prefixes with and without that flag, after explicit namespace declarations.
 Supported character and plain-text entity references in namespace defaults
 preserve PHP's lexical namespace URI. Explicit tokenized attributes preserve character references
 and plain-text entity references, including the lexical ID lookup used
-before tree mutation. External DTD loading still uses libxml2.
+before tree mutation. With `LIBXML_DTDLOAD` or `LIBXML_DTDATTR`, xmloxide
+parses supported local UTF-8 external subsets up to 256 KiB. Relative
+system identifiers resolve against the document's directory. The adapter
+preserves internal declaration precedence and keeps the external subset
+out of document serialization. Custom loaders, nonlocal resources,
+external text declarations, parameter entities, and conditional sections
+still use libxml2.
 Entity references in namespace
 declarations and `xml:id`, markup replacement text, other entity forms,
 and unsupported encodings also use the libxml2 parser.

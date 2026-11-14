@@ -1378,10 +1378,12 @@ xmlNodePtr php_dom_shim_new_text_entity_reference(xmlDocPtr doc, const xmlChar *
 	return xmlNewReference(doc, name);
 }
 
-int php_dom_shim_add_dtd_entity(xmlDocPtr doc, const xmlChar *name, int kind,
+int php_dom_shim_add_dtd_entity(xmlDocPtr doc, xmlDtdPtr dtd, const xmlChar *name, int kind,
 		const xmlChar *content, const xmlChar *public_id, const xmlChar *system_id)
 {
-	xmlEntityPtr entity = xmlAddDocEntity(doc, name, kind, public_id, system_id, content);
+	xmlEntityPtr entity = dtd == doc->extSubset
+		? xmlAddDtdEntity(doc, name, kind, public_id, system_id, content)
+		: xmlAddDocEntity(doc, name, kind, public_id, system_id, content);
 	if (entity == NULL) {
 		return 0;
 	}
@@ -1510,6 +1512,9 @@ int php_dom_shim_dtd_attribute_type(xmlDocPtr doc, const xmlChar *element,
 		const xmlChar *name, const xmlChar *prefix, const xmlChar **default_value)
 {
 	xmlAttributePtr decl = xmlGetDtdQAttrDesc(doc->intSubset, element, name, prefix);
+	if (decl == NULL) {
+		decl = xmlGetDtdQAttrDesc(doc->extSubset, element, name, prefix);
+	}
 	*default_value = decl == NULL ? NULL : decl->defaultValue;
 	return decl == NULL ? 0 : decl->atype;
 }

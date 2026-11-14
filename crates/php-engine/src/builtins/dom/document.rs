@@ -174,15 +174,17 @@ pub(super) fn parse_memory(
     if recover {
         opts |= ffi::XML_PARSE_RECOVER;
     }
+    let cwd = vm.cwd.clone();
     if !as_html
         && mode == LoadMode::String
         && encoding.is_none()
         && let Some(doc) = html5::parse_xml_document(
+            vm,
             source,
             i64::from(opts),
             None,
             html5::XmlDocumentKind::Legacy {
-                base: (!bare).then_some(vm.cwd.as_bytes()),
+                base: (!bare).then_some(cwd.as_bytes()),
             },
         )
     {
@@ -356,6 +358,7 @@ fn parse_compressed_xml(
         read_bounded_xml(reader)?
     };
     let doc = html5::parse_xml_document(
+        vm,
         &bytes,
         options,
         encoding,
@@ -404,6 +407,7 @@ fn parse_data_xml(
         return None;
     }
     let doc = html5::parse_xml_document(
+        vm,
         &bytes,
         options,
         encoding,
@@ -468,6 +472,7 @@ fn parse_local_xml_file(
         }
     }
     html5::parse_xml_document(
+        vm,
         &bytes,
         options,
         encoding,
@@ -476,6 +481,45 @@ fn parse_local_xml_file(
             modern,
         },
     )
+}
+
+pub(super) fn read_local_external_dtd(
+    vm: &mut Vm,
+    system: &str,
+    base: Option<&[u8]>,
+) -> Option<String> {
+    if vm.ext.libxml.entity_loader_disabled
+        || vm.ext.libxml.entity_loader.is_some()
+        || system.is_empty()
+        || system.starts_with("//")
+        || system.contains([':', '%', '?', '#', '\\', '\0'])
+    {
+        return None;
+    }
+    let mut path = Vec::new();
+    if !system.starts_with('/')
+        && let Some(base) = base
+    {
+        let base = base.strip_prefix(b"file://").unwrap_or(base);
+        if base
+            .iter()
+            .any(|byte| matches!(byte, b':' | b'%' | b'?' | b'#'))
+        {
+            return None;
+        }
+        if let Some(slash) = base.iter().rposition(|&byte| byte == b'/') {
+            path.extend_from_slice(&base[..=slash]);
+        }
+    }
+    path.extend_from_slice(system.as_bytes());
+    let (file, _) = open_bounded_xml_file(vm, &path)?;
+    let text = String::from_utf8(read_bounded_xml(file)?).ok()?;
+    // Text declarations, BOMs and conditional sections require the full
+    // external-subset grammar.
+    if text.trim_start().starts_with("<?xml") || text.starts_with('\u{feff}') {
+        return None;
+    }
+    Some(text)
 }
 
 fn open_bounded_xml_file(vm: &mut Vm, input: &[u8]) -> Option<(std::fs::File, std::path::PathBuf)> {

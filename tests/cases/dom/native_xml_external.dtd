@@ -1,0 +1,4 @@
+<!ELEMENT root (item)>
+<!ELEMENT item (#PCDATA)>
+<!ATTLIST item source CDATA "external" other CDATA "extra" key ID #IMPLIED>
+<!ENTITY greeting "hello">
