@@ -1956,7 +1956,9 @@ fn xml_source_lines<'a>(
                 NodeKind::Text { .. } => XML_TEXT_NODE,
                 NodeKind::EntityRef {
                     value: Some(value), ..
-                } if is_text_entity_replacement(value) => XML_ENTITY_REF_NODE,
+                } if is_text_entity_replacement(value) || value.contains('<') => {
+                    XML_ENTITY_REF_NODE
+                }
                 NodeKind::DocumentType { .. } => XML_DTD_NODE,
                 _ => return None,
             };
@@ -2150,16 +2152,29 @@ fn materialize(
                 name,
                 value: Some(value),
             } => {
-                // libxml shares the declaration and its replacement child
-                // across all references. Markup replacements remain on the
-                // fallback until their namespace and node ownership agree.
-                if !is_text_entity_replacement(value) {
-                    return None;
+                if value.contains('<') {
+                    if attribute_defaults.is_some()
+                        || !entity_markup_has_local_namespaces(parsed, id)
+                    {
+                        return None;
+                    }
+                    let name = cstr(name.as_bytes());
+                    let declaration = unsafe { ffi::php_dom_shim_text_entity(doc, name.as_ptr()) };
+                    if declaration.is_null() {
+                        return None;
+                    }
+                    append(*parent, unsafe { ffi::xmlNewReference(doc, name.as_ptr()) })?;
+                    // References point to the declaration, which owns the
+                    // single replacement tree shared by all occurrences.
+                    if super::node_children(declaration).is_null() {
+                        stack.push((declaration, parsed.children(id)));
+                    }
+                } else {
+                    append(
+                        *parent,
+                        materialize_entity_reference(doc, name, &entities, &mut Vec::new())?,
+                    )?;
                 }
-                append(
-                    *parent,
-                    materialize_entity_reference(doc, name, &entities, &mut Vec::new())?,
-                )?;
                 continue;
             }
             NodeKind::DocumentType {
@@ -2440,6 +2455,73 @@ fn normalize_dtd_attribute(
     } else {
         collapse_attribute_space(&output)
     })
+}
+
+fn entity_markup_has_local_namespaces(
+    parsed: &Document,
+    reference: xmloxide::tree::NodeId,
+) -> bool {
+    for id in parsed.descendants(reference) {
+        let NodeKind::Element {
+            namespace,
+            prefix,
+            attributes,
+            ..
+        } = &parsed.node(id).kind
+        else {
+            continue;
+        };
+        if attributes.iter().any(|attribute| {
+            if is_namespace_attribute_parts(attribute.prefix.as_deref(), &attribute.name) {
+                attribute.raw_value.is_some()
+                    || !attribute.value.is_empty()
+                        && fluent_uri::Uri::parse(attribute.value.as_str()).is_err()
+            } else {
+                attribute.prefix.as_deref() == Some("xml")
+                    && attribute.name == "space"
+                    && !matches!(attribute.value.as_str(), "default" | "preserve")
+            }
+        }) {
+            return false;
+        }
+        let binding_is_local = |prefix: Option<&str>, uri: Option<&str>| {
+            let Some(uri) = uri.filter(|uri| !uri.is_empty()) else {
+                return prefix.is_none();
+            };
+            if prefix == Some("xml") {
+                return uri == "http://www.w3.org/XML/1998/namespace";
+            }
+            let mut current = Some(id);
+            while let Some(node) = current.filter(|&node| node != reference) {
+                if let NodeKind::Element { attributes, .. } = &parsed.node(node).kind
+                    && let Some(binding) = attributes.iter().find(|attribute| match prefix {
+                        Some(prefix) => {
+                            attribute.prefix.as_deref() == Some("xmlns") && attribute.name == prefix
+                        }
+                        None => attribute.prefix.is_none() && attribute.name == "xmlns",
+                    })
+                {
+                    return binding.value == uri
+                        && fluent_uri::Uri::parse(uri).is_ok()
+                        && binding.raw_value.is_none();
+                }
+                current = parsed.parent(node);
+            }
+            false
+        };
+        if !binding_is_local(prefix.as_deref(), namespace.as_deref())
+            || attributes.iter().any(|attribute| {
+                !is_namespace_attribute_parts(attribute.prefix.as_deref(), &attribute.name)
+                    && !binding_is_local(
+                        attribute.prefix.as_deref(),
+                        attribute.namespace.as_deref(),
+                    )
+            })
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn materialize_entity_reference<'a>(

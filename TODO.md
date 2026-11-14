@@ -843,7 +843,10 @@ replacement text. References to internal entities in content and ordinary
 attributes preserve their reference nodes and share the declaration's
 replacement tree. Text replacements can reference other text entities,
 with dependency and expansion limits before materialization. Markup
-replacements and attribute expansions through `&lt;` still use libxml2.
+replacements use the shared xmloxide tree when their namespace bindings
+are local to the replacement and no DTD attribute defaults are present.
+Context-dependent markup and attribute expansions through `&lt;` still
+use libxml2.
 Internal `ATTLIST` declarations for
 `#IMPLIED` and `#REQUIRED` use xmloxide for scalar, enumeration, and NOTATION
 types. The bridge normalizes tokenized values and registers IDs in the
