@@ -300,9 +300,10 @@ impl Vm {
             // `ZEND_VM_SET_OPCODE`: every taken jump checks the interrupt,
             // so a queued OOM is reported before the jump's target runs. A
             // `JMP` to the very next opcode still goes through SET_OPCODE.
-            let jumped = self.frames[fi].ip != ip as u32 + 1
-                || matches!(op.code, Opcode::Jmp | Opcode::FastCall);
-            if jumped && self.delayed_oom.is_some() {
+            if self.delayed_oom.is_some()
+                && (self.frames[fi].ip != ip as u32 + 1
+                    || matches!(op.code, Opcode::Jmp | Opcode::FastCall))
+            {
                 self.handle_delayed_oom();
                 return;
             }
