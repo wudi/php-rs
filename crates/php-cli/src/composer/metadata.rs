@@ -2,7 +2,7 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::Write as _;
+use std::io::{BufWriter, Write as _};
 use std::path::Path;
 
 use super::{Result, install::Package, lockfile::is_platform, relative_path, update, version};
@@ -23,7 +23,7 @@ fn package_path(package: &Package) -> Option<String> {
 }
 
 pub(super) fn inventory(packages: &[Package], dev: bool) -> Value {
-    let entries: Vec<_> = packages
+    let entries = packages
         .iter()
         .map(|package| {
             let mut metadata = package.metadata.clone();
@@ -35,15 +35,19 @@ pub(super) fn inventory(packages: &[Package], dev: bool) -> Value {
                 metadata.remove("installation-source");
             }
             metadata.insert("install-path".into(), json!(package_path(package)));
-            metadata
+            Value::Object(metadata)
         })
         .collect();
-    let dev_packages: Vec<_> = packages
+    let dev_packages = packages
         .iter()
         .filter(|package| package.dev)
-        .map(|package| &package.name)
+        .map(|package| Value::String(package.name.clone()))
         .collect();
-    json!({"packages": entries, "dev": dev, "dev-package-names": dev_packages})
+    Value::Object(Map::from_iter([
+        ("packages".into(), Value::Array(entries)),
+        ("dev".into(), Value::Bool(dev)),
+        ("dev-package-names".into(), Value::Array(dev_packages)),
+    ]))
 }
 
 pub(super) fn write_inventory(
@@ -56,9 +60,10 @@ pub(super) fn write_inventory(
     inventory: &Value,
 ) -> Result<()> {
     fs::create_dir_all(directory)?;
-    let mut output = File::create(directory.join("installed.json"))?;
+    let mut output = BufWriter::new(File::create(directory.join("installed.json"))?);
     serde_json::to_writer_pretty(&mut output, inventory)?;
     output.write_all(b"\n")?;
+    output.flush()?;
 
     write_versions(directory, vendor_dir, manifest, lock, packages, dev)
 }
