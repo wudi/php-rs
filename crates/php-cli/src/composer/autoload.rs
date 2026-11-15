@@ -4,6 +4,7 @@ use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use indexmap::IndexMap;
 use md5::{Digest, Md5};
 use php_ast::{Stmt, StmtKind};
 use regex::Regex;
@@ -15,11 +16,15 @@ use super::{Result, install::Package, metadata::php_string, platform, platform_i
 pub(super) struct Options {
     pub(super) optimize: bool,
     pub(super) authoritative: bool,
+    pub(super) strict_psr: bool,
 }
 
 impl Options {
     pub(super) fn enable_config(&mut self, manifest: &Value) {
         self.authoritative |= manifest["config"]["classmap-authoritative"]
+            .as_bool()
+            .unwrap_or(false);
+        self.strict_psr |= manifest["config"]["strict-psr-autoloader"]
             .as_bool()
             .unwrap_or(false);
         self.optimize |= self.authoritative
@@ -121,7 +126,7 @@ pub(super) fn write(
     dev: bool,
     platform_filter: &Filter,
     options: Options,
-) -> Result<()> {
+) -> Result<bool> {
     let mut entries = vec![&manifest["autoload"]];
     if dev {
         entries.push(&manifest["autoload-dev"]);
@@ -152,6 +157,7 @@ pub(super) fn write(
     let mut psr4 = BTreeMap::new();
     let mut classmap = BTreeMap::new();
     let mut scanned = HashSet::new();
+    let mut violations = IndexMap::<PathBuf, Vec<String>>::new();
     for rule in rules.iter().rev() {
         rule.prefixes("psr-0", &mut psr0);
         rule.prefixes("psr-4", &mut psr4);
@@ -167,6 +173,7 @@ pub(super) fn write(
                 None,
                 &mut scanned,
                 &mut classmap,
+                &mut violations,
             )?;
         }
     }
@@ -175,6 +182,10 @@ pub(super) fn write(
             .iter()
             .map(|rule| Ok((rule.directory.physical(root, vendor), exclusions(rule)?)))
             .collect::<Result<Vec<_>>>()?;
+        let exclusions: Vec<_> = exclusions
+            .into_iter()
+            .filter(|(_, rules)| !rules.is_empty())
+            .collect();
         let namespaces: std::collections::BTreeSet<_> = psr4.keys().chain(psr0.keys()).collect();
         for namespace in namespaces.into_iter().rev() {
             for (psr4, prefixes) in [(true, &psr4), (false, &psr0)] {
@@ -184,6 +195,7 @@ pub(super) fn write(
                         continue;
                     }
                     let psr = PsrScan {
+                        root,
                         base: &base,
                         vendor,
                         exclusions: &exclusions,
@@ -198,10 +210,14 @@ pub(super) fn write(
                         Some(&psr),
                         &mut scanned,
                         &mut classmap,
+                        &mut violations,
                     )?;
                 }
             }
         }
+    }
+    for warning in violations.values().flatten() {
+        eprintln!("{warning}");
     }
     classmap.insert(
         b"Composer\\InstalledVersions".to_vec(),
@@ -294,7 +310,7 @@ pub(super) fn write(
     } else {
         write_changed(&path, runtime.as_bytes())?;
     }
-    Ok(())
+    Ok(!violations.is_empty())
 }
 
 fn write_map<K: AsRef<[u8]>>(
@@ -349,6 +365,7 @@ fn exclusions(rule: &Rules<'_>) -> Result<Vec<Regex>> {
 }
 
 struct PsrScan<'a> {
+    root: &'a Path,
     base: &'a Path,
     vendor: &'a Path,
     exclusions: &'a [(PathBuf, Vec<Regex>)],
@@ -368,14 +385,35 @@ impl PsrScan<'_> {
             })
     }
 
+    fn warning(&self, class: &[u8], path: &Path) -> String {
+        let relative = |path: &Path| match path.strip_prefix(self.root) {
+            Ok(path) if path.as_os_str().is_empty() => ".".to_owned(),
+            Ok(path) => format!("./{}", path.display()),
+            Err(_) => path.display().to_string(),
+        };
+        let class = String::from_utf8_lossy(class);
+        let namespace = String::from_utf8_lossy(self.namespace);
+        let standard = if self.psr4 { "psr-4" } else { "psr-0" };
+        format!(
+            "Class {class} located in {} does not comply with {standard} autoloading standard (rule: {namespace} => {}). Skipping.",
+            relative(path),
+            relative(self.base)
+        )
+    }
+
     fn matches(&self, class: &[u8], path: &Path) -> bool {
         let relative = path
             .strip_prefix(self.base)
             .expect("scan path within PSR base");
-        let relative = relative.with_extension("");
-        let subpath = relative.as_os_str().as_encoded_bytes();
+        let bytes = relative.as_os_str().as_encoded_bytes();
+        let subpath = match relative.extension() {
+            Some(extension) => &bytes[..bytes.len() - extension.as_encoded_bytes().len() - 1],
+            None => bytes,
+        };
         if self.psr4 {
-            return class.strip_prefix(self.namespace).is_some_and(|rest| {
+            // Composer compares the path with the class suffix at the
+            // registered namespace's byte offset.
+            return class.get(self.namespace.len()..).is_some_and(|rest| {
                 rest.iter()
                     .map(|&byte| if byte == b'\\' { b'/' } else { byte })
                     .eq(subpath.iter().copied())
@@ -410,6 +448,7 @@ fn scan_classes(
     psr: Option<&PsrScan<'_>>,
     scanned: &mut HashSet<PathBuf>,
     classes: &mut BTreeMap<Vec<u8>, Located>,
+    violations: &mut IndexMap<PathBuf, Vec<String>>,
 ) -> Result<()> {
     let path_in_package = path.strip_prefix(package).unwrap_or(path).to_string_lossy();
     if exclude.iter().any(|rule| rule.is_match(&path_in_package))
@@ -441,6 +480,7 @@ fn scan_classes(
                 psr,
                 scanned,
                 classes,
+                violations,
             )?;
         }
     } else if path.is_file()
@@ -459,7 +499,21 @@ fn scan_classes(
         let mut found = Vec::new();
         collect_classes(&program, b"", &mut found);
         if let Some(psr) = psr {
-            found.retain(|class| psr.matches(class, path));
+            let mut rejected = Vec::new();
+            found.retain(|class| {
+                if psr.matches(class, path) {
+                    true
+                } else {
+                    if !path.starts_with(psr.vendor) {
+                        rejected.push(class.clone());
+                    }
+                    false
+                }
+            });
+            if found.is_empty() && !rejected.is_empty() {
+                let warnings = violations.entry(path.to_owned()).or_default();
+                warnings.extend(rejected.iter().map(|class| psr.warning(class, path)));
+            }
         }
         if psr.is_none() || !found.is_empty() {
             scanned.insert(canonical);

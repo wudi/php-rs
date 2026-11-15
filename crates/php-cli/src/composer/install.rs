@@ -73,6 +73,9 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     let lock = read_json(&root.join("composer.lock"))?;
     let mut options = options;
     options.autoload.enable_config(&manifest);
+    if options.autoload.strict_psr && !options.autoload.optimize {
+        return Err("--strict-psr-autoloader mode only works with optimized autoloader, use --optimize-autoloader or --classmap-authoritative if you want a strict return value.".into());
+    }
     let vendor_dir = env::var_os("COMPOSER_VENDOR_DIR")
         .map(PathBuf::from)
         .or_else(|| {
@@ -254,9 +257,8 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         && vendor.join("composer/installed.php").is_file()
         && vendor.join("composer/InstalledVersions.php").is_file()
     {
-        let autoload_written = !options.no_autoloader && !scripts.has_listener("pre-autoload-dump");
-        if autoload_written {
-            autoload::write(
+        let violations = if !options.no_autoloader && !scripts.has_listener("pre-autoload-dump") {
+            Some(autoload::write(
                 &root,
                 &vendor,
                 &vendor_dir,
@@ -265,8 +267,10 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
                 !options.no_dev,
                 &options.platform_filter,
                 options.autoload,
-            )?;
-        }
+            )?)
+        } else {
+            None
+        };
         drop(install_lock);
         return finish_install(
             &root,
@@ -276,7 +280,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
             &packages,
             &options,
             &mut scripts,
-            autoload_written,
+            violations,
         );
     }
 
@@ -310,9 +314,8 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         !options.no_dev,
         &installed,
     )?;
-    let autoload_pending = !options.no_autoloader && scripts.has_listener("pre-autoload-dump");
-    if !options.no_autoloader && !autoload_pending {
-        autoload::write(
+    let violations = if !options.no_autoloader && !scripts.has_listener("pre-autoload-dump") {
+        Some(autoload::write(
             &root,
             &staging,
             &vendor_dir,
@@ -321,8 +324,10 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
             !options.no_dev,
             &options.platform_filter,
             options.autoload,
-        )?;
-    }
+        )?)
+    } else {
+        None
+    };
     transaction::publish(&staging, &vendor)?;
     drop(install_lock);
     finish_install(
@@ -333,7 +338,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         &packages,
         &options,
         &mut scripts,
-        !autoload_pending,
+        violations,
     )
 }
 
@@ -345,10 +350,12 @@ fn finish_install(
     packages: &[Package],
     options: &Options,
     scripts: &mut Scripts<'_>,
-    autoload_written: bool,
+    violations: Option<bool>,
 ) -> Result<ExitCode> {
     if !options.no_autoloader {
-        if !autoload_written {
+        let violations = if let Some(violations) = violations {
+            violations
+        } else {
             let status = scripts.dispatch("pre-autoload-dump")?;
             if status != ExitCode::SUCCESS {
                 return Ok(status);
@@ -362,11 +369,14 @@ fn finish_install(
                 !options.no_dev,
                 &options.platform_filter,
                 options.autoload,
-            )?;
-        }
+            )?
+        };
         let status = scripts.dispatch("post-autoload-dump")?;
         if status != ExitCode::SUCCESS {
             return Ok(status);
+        }
+        if options.autoload.strict_psr && violations {
+            return Ok(ExitCode::from(6));
         }
     }
     scripts.dispatch("post-install-cmd")
@@ -395,6 +405,7 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Opti
             }
             Some("--optimize-autoloader" | "-o") => options.autoload.optimize = true,
             Some("--classmap-authoritative" | "-a") => options.autoload.authoritative = true,
+            Some("--strict-psr-autoloader") => options.autoload.strict_psr = true,
             Some("--no-autoloader") => options.no_autoloader = true,
             Some("--no-cache") => options.no_cache = true,
             Some("-v" | "-vv" | "-vvv" | "--verbose") => options.verbose = true,

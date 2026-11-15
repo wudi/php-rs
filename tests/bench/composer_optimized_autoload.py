@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import zipfile
 
 
 def main():
@@ -22,6 +23,10 @@ def main():
         verify(Path(tmp), args.php, official, native)
 
 
+def psr_warnings(result):
+    return [line for line in result.stderr.splitlines() if b"does not comply with psr-" in line]
+
+
 def verify(root, php, official, native):
     env = {key: value for key, value in os.environ.items() if not key.startswith("COMPOSER")}
     env.update(COMPOSER_HOME=str(root / "home"), COMPOSER_DISABLE_NETWORK="1",
@@ -34,6 +39,15 @@ def verify(root, php, official, native):
         return result
 
     assert b"Composer version 2.11.2 " in run([*official, "--version"], root).stdout
+    archive = root / "dependency.zip"
+    with zipfile.ZipFile(archive, "w") as output:
+        output.writestr("dependency/src/Misnamed.php", "<?php namespace Vendor; class Wrong {}")
+    package = {
+        "name": "fixture/dependency",
+        "version": "1.0.0",
+        "dist": {"type": "zip", "url": archive.as_uri()},
+        "autoload": {"psr-4": {"Vendor\\": "src/"}},
+    }
     manifest = {
         "name": "fixture/optimized",
         "autoload": {
@@ -43,14 +57,24 @@ def verify(root, php, official, native):
             "exclude-from-classmap": ["/src/Excluded/"],
         },
         "autoload-dev": {"psr-4": {"Dev\\": "dev/"}},
-        "repositories": [{"packagist.org": False}],
+        "require": {"fixture/dependency": "1.0.0"},
+        "repositories": [{"packagist.org": False}, {"type": "package", "package": package}],
+        "scripts": {
+            "pre-autoload-dump": "@php hook.php pre",
+            "post-autoload-dump": "@php hook.php post-autoload",
+            "post-install-cmd": "@php hook.php post-install",
+        },
     }
     fixture = {
         "src/Foo.php": "<?php namespace Fixture; class Foo {}",
+        "src/Alias.php": "<?php namespace Another; class Alias {}",
+        "src/Mixed.php": "<?php namespace Fixture; class Mixed {} class Extra {}",
         "src/Misnamed.php": "<?php namespace Fixture; class Wrong {}",
         "src/Excluded/Hidden.php": "<?php namespace Fixture\\Excluded; class Hidden {}",
         "nested/Foo.php": "<?php namespace Fixture\\Nested; class Foo {}",
         "legacy/Legacy/Deep/Item.php": "<?php class Legacy_Deep_Item {}",
+        "legacy/Legacy/Bad.php": "<?php class Legacy_Wrong {}",
+        "hook.php": '<?php file_put_contents("hooks.log", $argv[1].PHP_EOL, FILE_APPEND);',
         "explicit/Arbitrary.php": "<?php namespace Explicit; class Arbitrary {}",
         "dev/Probe.php": "<?php namespace Dev; class Probe {}",
     }
@@ -73,11 +97,13 @@ def verify(root, php, official, native):
         ({}, [], False, False),
     ]:
         maps = []
+        warnings = []
         for project, command in projects:
             (project / "composer.json").write_text(json.dumps(dict(manifest, config=config)))
             if not (project / "composer.lock").exists():
                 run([*official, "update", "--no-install", "--no-audit", *flags], project)
-            run([*command, "install", *flags, *options], project)
+            result = run([*command, "install", *flags, *options], project)
+            warnings.append(psr_warnings(result))
             maps.append((project / "vendor/composer/autoload_classmap.php").read_bytes())
             probe = r"""
 $loader = require 'vendor/autoload.php';
@@ -97,7 +123,44 @@ echo json_encode([
                 "--no-dev" not in options,
             ]
         assert maps[0] == maps[1], (options, maps)
+        assert warnings[0] == warnings[1], (options, warnings)
+        assert len(warnings[1]) == (2 if optimized else 0), warnings
         assert (b"Legacy_Deep_Item" in maps[1]) == optimized
+        assert (b"Another" in maps[1]) == optimized
+
+    for config, options, expected in [
+        ({}, ["-o", "--strict-psr-autoloader"], 6),
+        ({"classmap-authoritative": True, "strict-psr-autoloader": True}, [], 6),
+        ({}, ["-o", "--strict-psr-autoloader", "--no-autoloader"], 0),
+        ({}, ["-o", "--strict-psr-autoloader", "--dry-run"], 0),
+        ({}, ["--strict-psr-autoloader"], 1),
+    ]:
+        compared = []
+        for project, command in projects:
+            if not config and expected == 6:
+                shutil.rmtree(project / "vendor")
+            (project / "composer.json").write_text(json.dumps(dict(manifest, config=config)))
+            log = project / "hooks.log"
+            log.unlink(missing_ok=True)
+            result = run([*command, "install", "--no-plugins", "--no-interaction",
+                          *options], project, expected)
+            compared.append(psr_warnings(result))
+            if expected == 6:
+                assert log.read_text().splitlines() == ["pre", "post-autoload"]
+                assert (project / "vendor/composer/autoload_classmap.php").is_file()
+                assert (project / "vendor/fixture/dependency/src/Misnamed.php").is_file()
+            elif "--no-autoloader" in options:
+                assert log.read_text().splitlines() == ["post-install"]
+            else:
+                assert not log.exists()
+        assert compared[0] == compared[1], (options, compared)
+        assert len(compared[1]) == (2 if expected == 6 else 0), compared
+
+    # A dependency's invalid PSR classes never turn the root's strict check red.
+    for project, command in projects:
+        (project / "src/Misnamed.php").unlink()
+        (project / "legacy/Legacy/Bad.php").unlink()
+        run([*command, "install", *flags, "-o", "--strict-psr-autoloader"], project)
 
     fresh = root / "invalid-option"
     fresh.mkdir()
