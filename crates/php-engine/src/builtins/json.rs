@@ -833,6 +833,15 @@ impl<'a> Parser<'a> {
         let mut out = Vec::new();
         let mut p = self.pos;
         loop {
+            // Copy ordinary ASCII in one span. Composer manifests mostly
+            // contain unescaped keys, version constraints and URLs.
+            let tail = &s[p..];
+            let ascii = tail
+                .iter()
+                .position(|&c| !(0x20..0x80).contains(&c) || matches!(c, b'"' | b'\\'))
+                .unwrap_or(tail.len());
+            out.extend_from_slice(&tail[..ascii]);
+            p += ascii;
             if p >= s.len() {
                 return self.err(ERROR_CTRL_CHAR);
             }
@@ -896,11 +905,6 @@ impl<'a> Parser<'a> {
                     }
                     _ => return self.err(ERROR_SYNTAX),
                 }
-                continue;
-            }
-            if c < 0x80 {
-                out.push(c);
-                p += 1;
                 continue;
             }
             match utf8_seq(s, p) {
