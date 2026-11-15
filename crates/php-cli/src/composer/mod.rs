@@ -82,6 +82,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     let args = global.into_iter().chain(args);
     match command.as_deref().and_then(|arg| arg.to_str()) {
         Some("audit") => audit::run(args),
+        Some("run-script" | "run") => scripts::run(args),
         Some("check-platform-reqs") => check_platform::run(args),
         Some("create-project") => create::run(args),
         Some("remove" | "rm" | "uninstall") => remove::run(args),

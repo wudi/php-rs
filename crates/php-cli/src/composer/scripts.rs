@@ -1,15 +1,19 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsString;
-use std::os::unix::process::ExitStatusExt;
+use std::fs;
+use std::io::{self, IsTerminal};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, ExitStatus};
 use std::sync::LazyLock;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde_json::{Map, Value};
 
-use super::Result;
+use super::{Result, install, lockfile::Json};
 
 pub(super) struct Scripts<'a> {
     scripts: Option<&'a Map<String, Value>>,
@@ -17,6 +21,161 @@ pub(super) struct Scripts<'a> {
     bin: PathBuf,
     environment: BTreeMap<OsString, Option<OsString>>,
     stack: Vec<String>,
+    timeout: Duration,
+}
+
+pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
+    let mut options = install::Options::default();
+    let mut script = None;
+    let mut arguments = Vec::new();
+    let mut parse_options = true;
+    let mut list = false;
+    let mut dev = false;
+    let mut timeout = None;
+
+    while let Some(arg) = args.next() {
+        let arg = arg
+            .into_string()
+            .map_err(|_| "Composer script arguments must be UTF-8")?;
+        if parse_options {
+            match arg.as_str() {
+                "--" => parse_options = false,
+                "-h" | "--help" => {
+                    println!(
+                        "Usage: php-rs composer run-script [--timeout SECONDS] [--no-dev] <script> [-- <args>...]"
+                    );
+                    return Ok(ExitCode::SUCCESS);
+                }
+                "-l" | "--list" => list = true,
+                "--dev" => dev = true,
+                "--no-dev" => options.no_dev = true,
+                "--no-plugins" | "--no-interaction" | "-n" | "--no-ansi" | "--ansi" => {}
+                "-d" | "--working-dir" => {
+                    options.directory = args.next().ok_or("missing working directory")?.into();
+                }
+                "--timeout" => {
+                    let value = args.next().ok_or("missing --timeout value")?;
+                    timeout = Some(parse_timeout(&value.to_string_lossy())?);
+                }
+                _ if arg.starts_with("--working-dir=") => {
+                    options.directory = arg["--working-dir=".len()..].into();
+                }
+                _ if arg.starts_with("--timeout=") => {
+                    timeout = Some(parse_timeout(&arg["--timeout=".len()..])?);
+                }
+                _ if arg.starts_with('-') => {
+                    return Err(format!("unsupported run-script option: {arg}").into());
+                }
+                _ => push_argument(arg, &mut script, &mut arguments),
+            }
+        } else {
+            push_argument(arg, &mut script, &mut arguments);
+        }
+    }
+
+    options.no_dev &= !dev;
+    let root = if options.directory.as_os_str().is_empty() {
+        env::current_dir()?
+    } else {
+        options.directory.canonicalize()?
+    };
+    let path = root.join("composer.json");
+    let bytes = fs::read(&path)?;
+    let manifest = install::json_from_bytes(&path, &bytes)?;
+    if list {
+        list_scripts(&bytes, &manifest)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let name = script.ok_or("Missing required argument \"script\"")?;
+    let mut scripts = install::scripts(&root, &manifest, &options)?;
+    if !scripts.has_listener(&name) {
+        return Err(format!("Script \"{name}\" is not defined in this package").into());
+    }
+    scripts.timeout = match timeout {
+        Some(timeout) => timeout,
+        None => match env::var("COMPOSER_PROCESS_TIMEOUT") {
+            Ok(value) if !value.is_empty() => parse_timeout(&value)?,
+            _ => match &manifest["config"]["process-timeout"] {
+                Value::Null => Duration::from_secs(300),
+                Value::String(value) => parse_timeout(value)?,
+                value => parse_timeout(&value.to_string())?,
+            },
+        },
+    };
+    scripts.dispatch_with(&name, &arguments)
+}
+
+fn push_argument(arg: String, script: &mut Option<String>, arguments: &mut Vec<String>) {
+    if script.is_none() {
+        *script = Some(arg);
+    } else {
+        arguments.push(arg);
+    }
+}
+
+fn parse_timeout(value: &str) -> Result<Duration> {
+    if !value.is_empty()
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+        && let Ok(seconds) = value.parse()
+    {
+        return Ok(Duration::from_secs(seconds));
+    }
+    Err("Timeout value must be numeric and positive if defined, or 0 for forever".into())
+}
+
+fn list_scripts(bytes: &[u8], manifest: &Value) -> Result<()> {
+    let Json::Object(project) = serde_json::from_slice(bytes)? else {
+        return Ok(());
+    };
+    let Some(Json::Object(scripts)) = project.get("scripts") else {
+        return Ok(());
+    };
+    if scripts.is_empty() {
+        return Ok(());
+    }
+    const EVENTS: &[&str] = &[
+        "pre-install-cmd",
+        "post-install-cmd",
+        "pre-update-cmd",
+        "post-update-cmd",
+        "pre-status-cmd",
+        "post-status-cmd",
+        "pre-autoload-dump",
+        "post-autoload-dump",
+        "post-root-package-install",
+        "post-create-project-cmd",
+        "pre-archive-cmd",
+        "post-archive-cmd",
+    ];
+    let rows: Vec<_> = scripts
+        .keys()
+        .map(|name| {
+            let description = if EVENTS.contains(&name.as_str()) {
+                String::new()
+            } else {
+                manifest["scripts-descriptions"][name].as_str().map_or_else(
+                    || format!("Runs the {name} script as defined in composer.json"),
+                    str::to_owned,
+                )
+            };
+            (name, description)
+        })
+        .collect();
+    let width = rows
+        .iter()
+        .map(|(name, _)| name.chars().count())
+        .max()
+        .unwrap_or(0);
+    let description_width = rows
+        .iter()
+        .map(|(_, description)| description.chars().count())
+        .max()
+        .unwrap_or(0);
+    eprintln!("scripts:");
+    for (name, description) in rows {
+        println!("  {name:width$} {description:description_width$} ");
+    }
+    Ok(())
 }
 
 impl<'a> Scripts<'a> {
@@ -41,6 +200,7 @@ impl<'a> Scripts<'a> {
             bin,
             environment,
             stack: Vec::new(),
+            timeout: Duration::ZERO,
         }
     }
 
@@ -213,7 +373,7 @@ impl<'a> Scripts<'a> {
             }
             child.env("PATH", env::join_paths(paths)?);
         }
-        let status = child.status()?;
+        let status = execute(&mut child, self.timeout, &handler)?;
         let code = status
             .code()
             .unwrap_or_else(|| 128 + status.signal().unwrap_or(1));
@@ -223,6 +383,41 @@ impl<'a> Scripts<'a> {
             );
         }
         Ok(ExitCode::from(code.clamp(0, 255) as u8))
+    }
+}
+
+fn execute(command: &mut Command, timeout: Duration, handler: &str) -> Result<ExitStatus> {
+    if timeout.is_zero() {
+        return Ok(command.status()?);
+    }
+    let process_group = !io::stdin().is_terminal();
+    if process_group {
+        command.process_group(0);
+    }
+    let mut child = command.spawn()?;
+    let start = Instant::now();
+    let mut delay = Duration::from_micros(250);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            if process_group {
+                // The child is the leader of a group created by this command.
+                unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+            } else {
+                let _ = child.kill();
+            }
+            child.wait()?;
+            return Err(format!(
+                "The process \"{handler}\" exceeded the timeout of {} seconds.",
+                timeout.as_secs()
+            )
+            .into());
+        }
+        thread::sleep(delay.min(remaining));
+        delay = (delay * 2).min(Duration::from_millis(12));
     }
 }
 

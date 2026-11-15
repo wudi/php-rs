@@ -131,6 +131,7 @@ def verify(root, official, native):
     verify_binary_proxies(root, official, native, run, flags)
     verify_create_project(root, official, native, run, flags)
     verify_check_platform(root, official, native, run, flags)
+    verify_run_script(root, official, native, env)
     print("Local package resolution, platform backtracking, virtual links, dev locks, policy and official install matched")
 
 
@@ -924,6 +925,61 @@ def verify_check_platform(root, official, native, run, flags):
     results = [run([*command, *args], project, expected=2) for command in (official, native)]
     assert results[0] == results[1], results
     print("Platform JSON and text, actual runtime, library, provider and dev filtering matched")
+
+
+def verify_run_script(root, official, native, env):
+    project = root / "run-scripts"
+    project.mkdir()
+    manifest = {
+        "name": "fixture/run-scripts",
+        "scripts": {
+            "check": ["@putenv SCRIPT_VALUE=shared", "@probe first @additional_args last",
+                      "@probe fixed @no_additional_args"],
+            "probe": "@php probe.php",
+            "post-install-cmd": "@php probe.php",
+            "failure": ["@php failure.php", "touch should-not-run"],
+            "slow": "sleep 2 && touch finished",
+        },
+        "scripts-descriptions": {"check": "Check forwarded arguments"},
+    }
+    (project / "composer.json").write_text(json.dumps(manifest))
+    (project / "probe.php").write_text(
+        "<?php echo json_encode([getenv('COMPOSER_DEV_MODE'), getenv('SCRIPT_VALUE'),"
+        " array_slice($argv, 1)]), PHP_EOL;"
+    )
+    (project / "failure.php").write_text("<?php exit(7);")
+    outputs = []
+    for command in (official, native):
+        def execute(*args, status=0, extra_env=None):
+            result = subprocess.run([*command, args[0], "--no-ansi", "--no-plugins", "--no-interaction", *args[1:]],
+                                    cwd=project, env=env | (extra_env or {}), capture_output=True,
+                                    text=True, timeout=10)
+            assert result.returncode == status, (command, args, result.stdout, result.stderr)
+            return result
+
+        listed = execute("run-script", "--list")
+        assert "scripts:" in listed.stderr
+        rows = [line.rstrip() for line in listed.stdout.splitlines()]
+        assert [line.split()[0] for line in rows] == list(manifest["scripts"])
+        assert "Check forwarded arguments" in rows[0]
+        result = execute("run", "--no-dev", "check", "--", "--flag", "two words", "a'b", "")
+        arguments = [json.loads(line) for line in result.stdout.splitlines()]
+        assert arguments == [
+            ["0", "shared", ["first", "--flag", "two words", "a'b", "", "last"]],
+            ["0", "shared", ["fixed"]],
+        ]
+        outputs.append((listed.stdout, result.stdout))
+        result = execute("run-script", "--no-dev", "--dev", "post-install-cmd", "manual")
+        assert json.loads(result.stdout) == ["1", False, ["manual"]]
+        failure = execute("run-script", "failure", status=7)
+        assert "error code 7" in failure.stderr
+        assert not (project / "should-not-run").exists()
+        assert "is not defined" in execute("run-script", "missing", status=1).stderr
+        assert "exceeded the timeout" in execute("run-script", "--timeout=1", "slow", status=1).stderr
+        assert not (project / "finished").exists()
+        execute("run-script", "--timeout", "0", "probe", extra_env={"COMPOSER_PROCESS_TIMEOUT": "1"})
+    assert outputs[0] == outputs[1], outputs
+    print("Run-script listing, argument forwarding, dev mode, failure and timeout matched")
 
 
 if __name__ == "__main__":
