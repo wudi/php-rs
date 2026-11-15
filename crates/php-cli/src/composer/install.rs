@@ -1,16 +1,11 @@
+use serde_json::{Map, Value};
 use std::env;
 use std::ffi::OsString;
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
 
-use curl::easy::Easy;
-use serde_json::{Map, Value};
-use sha1::{Digest, Sha1};
-
-use super::{Result, binary, metadata, version};
+use super::{Result, binary, download, metadata, version};
 
 #[derive(Default)]
 struct Options {
@@ -25,8 +20,8 @@ pub(super) struct Package {
     pub(super) name: String,
     pub(super) version: String,
     pub(super) normalized: String,
-    url: String,
-    checksum: String,
+    pub(super) url: String,
+    pub(super) checksum: String,
     pub(super) dev: bool,
     pub(super) metadata: Map<String, Value>,
 }
@@ -98,9 +93,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
         .pointer("/config/secure-http")
         .and_then(Value::as_bool)
         != Some(false);
-    for package in &packages {
-        install_package(package, work.path(), &staging, secure_http)?;
-    }
+    download::install(&packages, work.path(), &staging, secure_http)?;
     binary::install(&staging, &bin_dir, &packages)?;
     metadata::write_inventory(
         &staging.join("composer"),
@@ -235,44 +228,20 @@ fn locked_packages(lock: &Value, options: &Options) -> Result<Vec<Package>> {
     Ok(packages)
 }
 
-fn install_package(package: &Package, work: &Path, vendor: &Path, secure_http: bool) -> Result<()> {
+pub(super) fn extract_package(
+    package: &Package,
+    archive: &Path,
+    work: &Path,
+    vendor: &Path,
+) -> Result<()> {
     eprintln!(
         "  - Installing {} ({}): Extracting archive",
         package.name, package.version
     );
-    let path = work.join("package.zip");
-    let archive = File::create(&path)?;
-    let mut request = Easy::new();
-    if !package.url.starts_with("file://")
-        && env::var_os("COMPOSER_DISABLE_NETWORK").is_some_and(|value| value != "" && value != "0")
-    {
-        return Err(format!("network disabled for {}", package.name).into());
-    }
-    request.fail_on_error(true)?;
-    request.connect_timeout(Duration::from_secs(15))?;
-    request.timeout(Duration::from_secs(300))?;
-    request.useragent(concat!("php-rs/", env!("CARGO_PKG_VERSION")))?;
-    download(&mut request, archive, &path, &package.url, secure_http)?;
-    if !package.checksum.is_empty() {
-        let mut digest = Sha1::new();
-        let mut file = File::open(&path)?;
-        let mut buffer = [0; 64 * 1024];
-        loop {
-            let count = file.read(&mut buffer)?;
-            if count == 0 {
-                break;
-            }
-            digest.update(&buffer[..count]);
-        }
-        if !hex::encode(digest.finalize()).eq_ignore_ascii_case(&package.checksum) {
-            return Err(format!("{}: ZIP checksum mismatch", package.name).into());
-        }
-    }
-
     let extracted = tempfile::tempdir_in(work)?;
     let output = Command::new("unzip")
         .arg("-qq")
-        .arg(&path)
+        .arg(archive)
         .arg("-d")
         .arg(extracted.path())
         .env_remove("UNZIP")
@@ -305,38 +274,4 @@ fn install_package(package: &Package, work: &Path, vendor: &Path, secure_http: b
         }
     }
     Ok(())
-}
-
-fn download(
-    request: &mut Easy,
-    mut archive: File,
-    path: &Path,
-    url: &str,
-    secure_http: bool,
-) -> Result<()> {
-    let mut url = url.to_owned();
-    for redirects in 0..=10 {
-        if !(url.starts_with("https://")
-            || (!secure_http && url.starts_with("http://"))
-            || (redirects == 0 && url.starts_with("file://")))
-        {
-            return Err("ZIP download blocked by the project's transport policy".into());
-        }
-        request.url(&url)?;
-        {
-            let mut transfer = request.transfer();
-            transfer
-                .write_function(|data| Ok(archive.write_all(data).map_or(0, |()| data.len())))?;
-            transfer.perform()?;
-        }
-        if !(300..400).contains(&request.response_code()?) {
-            return Ok(());
-        }
-        url = request
-            .redirect_url()?
-            .ok_or("ZIP redirect is missing a location")?
-            .to_owned();
-        archive = File::create(path)?;
-    }
-    Err("too many redirects downloading a locked ZIP".into())
 }

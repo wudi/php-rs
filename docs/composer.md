@@ -23,6 +23,8 @@ Unix PHP and shell binary proxies under `vendor/bin` or a configured bin
 directory inside the vendor directory. Autoload generation, Windows binary
 proxies, platform and lock freshness validation, plugins,
 scripts, non-ZIP distributions, source checkouts and incremental changes
-remain to be implemented. Downloads currently run sequentially and need a
-network connection unless the lock refers to local archives. Run
+remain to be implemented. The installer downloads and extracts packages in
+parallel with up to 32 workers by default. Set `COMPOSER_MAX_PARALLEL_HTTP`
+to choose a limit from 1 to 50. The installer needs network access for
+remote archives while persistent caching is under development. Run
 `php-rs composer install --help` for the current interface.

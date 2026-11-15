@@ -1,4 +1,5 @@
 mod binary;
+mod download;
 mod install;
 mod metadata;
 mod version;
