@@ -222,7 +222,7 @@ pub fn open(
         return None;
     }
     if !is_write {
-        a.borrow_mut().open_backing_stream(vm);
+        a.borrow_mut().open_backing_stream(vm, None);
     }
     // read the entry up front: the whole archive image is the source
     let raw = vm.ext.phar.stream_image(&a.borrow());

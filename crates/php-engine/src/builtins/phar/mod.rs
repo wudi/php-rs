@@ -12,6 +12,8 @@
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::rc::Rc;
 
@@ -184,8 +186,8 @@ pub struct Archive {
     pub ext_len: usize,
     /// whole-file compression (`PHAR_FILE_COMPRESSED_*`)
     pub compression: u32,
-    /// Whether Zend's backing stream for a native, uncompressed PHAR is open.
-    backing_stream_open: bool,
+    /// The native PHAR's open file, which may outlive a rename of its path.
+    backing_file: Option<File>,
 }
 
 impl Archive {
@@ -214,18 +216,21 @@ impl Archive {
             max_timestamp: 0,
             ext_len: 0,
             compression: 0,
-            backing_stream_open: false,
+            backing_file: None,
         }
     }
 
-    fn open_backing_stream(&mut self, vm: &mut Vm) {
-        if !self.backing_stream_open
-            && !self.is_tar
-            && !self.is_zip
-            && self.compression == 0
-            && !self.is_brandnew
+    fn open_backing_stream(&mut self, vm: &mut Vm, file: Option<File>) {
+        if self.backing_file.is_some()
+            || self.is_tar
+            || self.is_zip
+            || self.compression != 0
+            || self.is_brandnew
         {
-            self.backing_stream_open = true;
+            return;
+        }
+        if let Some(file) = file.or_else(|| open_image(&self.fname)) {
+            self.backing_file = Some(file);
             // Zend registers the archive's backing stream separately from
             // the entry stream.
             crate::resource::burn_resource_id(vm);
@@ -267,7 +272,7 @@ pub(crate) fn release_backing_stream(archive: &Rc<RefCell<Archive>>) {
     if Rc::strong_count(archive) == 2
         && let Ok(mut archive) = archive.try_borrow_mut()
     {
-        archive.backing_stream_open = false;
+        archive.backing_file = None;
     }
 }
 
@@ -316,8 +321,11 @@ pub struct PharState {
 
 impl PharState {
     fn stream_image(&mut self, archive: &Archive) -> Rc<Vec<u8>> {
-        let name = bytes_to_str(&archive.fname);
-        let version = std::fs::metadata(std::ffi::OsStr::new(&name))
+        let metadata = match &archive.backing_file {
+            Some(file) => file.metadata(),
+            None => std::fs::metadata(std::ffi::OsStr::new(&bytes_to_str(&archive.fname))),
+        };
+        let version = metadata
             .ok()
             .and_then(|metadata| ImageVersion::of(&metadata));
         if let Some(version) = &version
@@ -329,7 +337,10 @@ impl PharState {
             return image.bytes.clone();
         }
 
-        let bytes = Rc::new(archive_image(&archive.fname, archive.compression));
+        let bytes = Rc::new(match &archive.backing_file {
+            Some(file) => read_open_image(file).unwrap_or_default(),
+            None => archive_image(&archive.fname, archive.compression),
+        });
         self.stream_image = version
             .filter(|_| !bytes.is_empty())
             .map(|version| CachedImage {
@@ -1616,22 +1627,30 @@ pub fn read_file(fname: &[u8]) -> Option<Vec<u8>> {
 /// Load a candidate cache image and identify the same open file descriptor
 /// before and after reading. A changed image may still be parsed, but it
 /// must be read again if an entry is subsequently opened.
-fn read_versioned_image(fname: &[u8]) -> Option<(Vec<u8>, Option<ImageVersion>)> {
-    use std::io::Read;
-
-    let mut file = std::fs::File::open(std::ffi::OsStr::new(&bytes_to_str(fname))).ok()?;
+fn read_versioned_image(fname: &[u8]) -> Option<(Vec<u8>, Option<ImageVersion>, File)> {
+    let file = open_image(fname)?;
     let before = file
         .metadata()
         .ok()
         .and_then(|metadata| ImageVersion::of(&metadata));
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).ok()?;
+    let bytes = read_open_image(&file)?;
     let after = file
         .metadata()
         .ok()
         .and_then(|metadata| ImageVersion::of(&metadata));
     let version = before.filter(|v| after.as_ref() == Some(v) && v.size == bytes.len() as u64);
-    Some((bytes, version))
+    Some((bytes, version, file))
+}
+
+fn open_image(fname: &[u8]) -> Option<File> {
+    File::open(std::ffi::OsStr::new(&bytes_to_str(fname))).ok()
+}
+
+fn read_open_image(mut file: &File) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.seek(SeekFrom::Start(0)).ok()?;
+    file.read_to_end(&mut bytes).ok()?;
+    Some(bytes)
 }
 
 /// The bytes entry offsets refer to. A whole-archive compressed file is
@@ -1700,14 +1719,14 @@ pub fn open_from_filename(
     if let Some(a) = vm.ext.phar.get(fname) {
         return Ok(a);
     }
-    let Some((all, version)) = read_versioned_image(fname) else {
+    let Some((all, version, file)) = read_versioned_image(fname) else {
         return Err(format!(
             "unable to open phar for reading \"{}\"",
             String::from_utf8_lossy(fname)
         ));
     };
     let mut a = parse(&all, fname, alias)?;
-    a.open_backing_stream(vm);
+    a.open_backing_stream(vm, Some(file));
     vm.ext.phar.prime_stream_image(&a, all, version);
     let rc = Rc::new(RefCell::new(a));
     vm.ext.phar.insert(rc.clone());
@@ -1782,7 +1801,7 @@ pub fn open_or_create(
         }
         return Ok(a);
     }
-    if let Some((all, version)) = read_versioned_image(fname) {
+    if let Some((all, version, file)) = read_versioned_image(fname) {
         return match parse(&all, fname, alias) {
             Ok(mut a) => {
                 // `phar_open_from_fp` cannot take an alias another live archive
@@ -1809,7 +1828,7 @@ pub fn open_or_create(
                         ),
                     });
                 }
-                a.open_backing_stream(vm);
+                a.open_backing_stream(vm, Some(file));
                 vm.ext.phar.prime_stream_image(&a, all, version);
                 let rc = Rc::new(RefCell::new(a));
                 vm.ext.phar.insert(rc.clone());
