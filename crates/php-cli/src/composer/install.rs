@@ -8,7 +8,7 @@ use std::process::{Command, ExitCode, Stdio};
 use super::{
     Result, autoload, binary,
     cache::{self, Cache, CachePaths},
-    download, git_source, lockfile, metadata, platform_install,
+    download, git_source, lockfile, metadata, platform_install, preference,
     scripts::Scripts,
     transaction, version,
 };
@@ -22,7 +22,7 @@ struct Options {
     no_autoloader: bool,
     no_cache: bool,
     download_only: bool,
-    preferred_source: Option<bool>,
+    preference: Option<preference::Mode>,
     platform_filter: platform_install::Filter,
 }
 
@@ -129,7 +129,8 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
             return Ok(ExitCode::from(4));
         }
     }
-    let mut packages = locked_packages(&lock, &manifest, &options)?;
+    let preference = preference::Preferences::new(&source, &manifest, options.preference)?;
+    let mut packages = locked_packages(&lock, &options, &preference)?;
     if !lockfile::validate_graph(&manifest, &lock, !options.no_dev) {
         return Ok(ExitCode::from(2));
     }
@@ -172,20 +173,25 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
                 continue;
             };
             let package = &mut packages[index];
-            if package.is_metapackage()
-                || entry["version"].as_str() != Some(&package.version)
-                || !vendor.join(&package.name).is_dir()
-            {
+            if package.is_metapackage() || !vendor.join(&package.name).is_dir() {
                 continue;
             }
             match entry["installation-source"].as_str() {
-                Some("source") if package.metadata.get("source") == entry.get("source") => {
-                    if let Some(source) = git_source::Source::from_lock(&entry["source"]) {
+                Some("source") => {
+                    if let Some(source) = package
+                        .metadata
+                        .get("source")
+                        .and_then(git_source::Source::from_lock)
+                    {
                         package.git = Some(source);
                     }
                 }
                 Some("dist")
-                    if package.metadata.get("dist") == entry.get("dist") && zip_dist(entry) =>
+                    if package.metadata.get("dist").is_some_and(zip_dist)
+                        && (!version::is_dev(&package.normalized)
+                            || entry["version_normalized"]
+                                .as_str()
+                                .is_some_and(version::is_dev)) =>
                 {
                     package.git = None;
                 }
@@ -341,6 +347,9 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Opti
         directory: PathBuf::from("."),
         ..Options::default()
     };
+    let mut prefer_source = false;
+    let mut prefer_dist = false;
+    let mut prefer_install = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--help" | "-h") => {
@@ -366,11 +375,14 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Opti
                     .platform_filter
                     .add(&arg["--ignore-platform-req=".len()..])?;
             }
-            Some("--prefer-source" | "--prefer-install=source") => {
-                options.preferred_source = Some(true)
+            Some("--prefer-source") => prefer_source = true,
+            Some("--prefer-dist") => prefer_dist = true,
+            Some("--prefer-install") => {
+                let value = args.next().ok_or("missing --prefer-install value")?;
+                prefer_install = Some(preference::Mode::parse(value.to_str().unwrap_or_default())?);
             }
-            Some("--prefer-dist" | "--prefer-install=dist") => {
-                options.preferred_source = Some(false)
+            Some(arg) if arg.starts_with("--prefer-install=") => {
+                prefer_install = Some(preference::Mode::parse(&arg["--prefer-install=".len()..])?);
             }
             Some("--no-interaction" | "-n" | "--no-progress" | "--no-ansi") => {}
             Some("--working-dir" | "-d") => {
@@ -386,6 +398,23 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Opti
             }
         }
     }
+    options.preference = if prefer_source || prefer_dist {
+        if prefer_install.is_some() {
+            let flag = if prefer_source {
+                "--prefer-source"
+            } else {
+                "--prefer-dist"
+            };
+            return Err(format!("{flag} can not be used together with --prefer-install").into());
+        }
+        Some(if prefer_source {
+            preference::Mode::Source
+        } else {
+            preference::Mode::Dist
+        })
+    } else {
+        prefer_install
+    };
     Ok(Some(options))
 }
 
@@ -417,15 +446,19 @@ pub(super) fn valid_package_name(name: &str) -> bool {
 }
 
 fn zip_dist(entry: &Value) -> bool {
-    entry["dist"]["type"].as_str() == Some("zip")
-        && entry["dist"]["url"].as_str().is_some_and(|url| {
+    entry["type"].as_str() == Some("zip")
+        && entry["url"].as_str().is_some_and(|url| {
             ["https://", "http://", "file://"]
                 .iter()
                 .any(|scheme| url.starts_with(scheme))
         })
 }
 
-fn locked_packages(lock: &Value, manifest: &Value, options: &Options) -> Result<Vec<Package>> {
+fn locked_packages(
+    lock: &Value,
+    options: &Options,
+    preference: &preference::Preferences,
+) -> Result<Vec<Package>> {
     let mut packages = Vec::new();
     for (key, dev) in [("packages", false), ("packages-dev", true)] {
         if dev && options.no_dev {
@@ -455,14 +488,15 @@ fn locked_packages(lock: &Value, manifest: &Value, options: &Options) -> Result<
                 .pointer("/dist/url")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let zip = zip_dist(entry);
-            let prefer_source = options.preferred_source.unwrap_or_else(|| {
-                manifest
-                    .pointer("/config/preferred-install")
-                    .and_then(Value::as_str)
-                    == Some("source")
-            });
-            let git = if kind != "metapackage" && (!zip || prefer_source) {
+            let normalized = entry["version_normalized"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| version::normalize(version))
+                .ok_or_else(|| format!("{name}: invalid locked version {version}"))?;
+            let zip = zip_dist(&entry["dist"]);
+            let git = if kind != "metapackage"
+                && (!zip || preference.prefers_source(name, version::is_dev(&normalized)))
+            {
                 git_source::Source::from_lock(&entry["source"])
             } else {
                 None
@@ -476,11 +510,7 @@ fn locked_packages(lock: &Value, manifest: &Value, options: &Options) -> Result<
             packages.push(Package {
                 name: name.to_ascii_lowercase(),
                 version: version.into(),
-                normalized: entry["version_normalized"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .or_else(|| version::normalize(version))
-                    .ok_or_else(|| format!("{name}: invalid locked version {version}"))?,
+                normalized,
                 url: url.into(),
                 git,
                 checksum: entry

@@ -85,9 +85,12 @@ def verify_install(root, port, official, native, flags):
     with zipfile.ZipFile(zip_path, "w") as archive:
         archive.writestr("package/Widget.php", (remote / "Widget.php").read_bytes())
 
-    def generate():
-        manifest.write_text(json.dumps({"name": "fixture/root", "require": {"fixture/source": "1.0.0"},
-            "config": {"cache-vcs-dir": str(root / "vcs"), "secure-http": False},
+    def generate(preference=None):
+        config = {"cache-vcs-dir": str(root / "vcs"), "secure-http": False}
+        if preference is not None:
+            config["preferred-install"] = preference
+        manifest.write_text(json.dumps({"name": "fixture/root", "require": {"fixture/source": pkg["version"]},
+            "config": config,
             "repositories": [{"packagist.org": False}, {"type": "package", "package": pkg}]}))
         run(official + ["update", "--no-install", "--no-audit", *flags], project, env)
         return lock.read_bytes()
@@ -164,6 +167,45 @@ def verify_install(root, port, official, native, flags):
     run(native + install + ["--prefer-dist"], project, env)
     assert not (checkout / ".git").exists()
     assert snapshot() == from_dist
+    git("branch", "probe")
+    git("update-server-info")
+    for version, config, arguments, expected in [
+        ("1.0.0", {"*": "dist", "FIXTURE/SOURCE": "source", "fixture/*": "dist"},
+         [], "source"),
+        ("1.0.0", {"fixture/*": "dist", "fixture/source": "source"}, [], "dist"),
+        ("1.0.0", {"fixture/source": "source"}, ["--prefer-install", "dist"], "dist"),
+        ("1.0.0", {"fixture/source": "source"}, ["--prefer-install=auto"], "source"),
+        ("dev-probe", {"other/*": "source"}, [], "dist"),
+        ("dev-probe", "dist", ["--prefer-install=auto"], "source"),
+    ]:
+        pkg["version"] = version
+        generate(config)
+        output = None
+        for command in (official, native):
+            shutil.rmtree(project / "vendor")
+            run(command + install + arguments, project, env)
+            actual = snapshot()
+            assert actual[0]["packages"][0]["installation-source"] == expected, actual
+            if output is None:
+                output = actual
+            else:
+                assert actual == output
+
+    for arguments in (["--prefer-install=invalid"], ["--prefer-install=dist", "--prefer-source"]):
+        for command in (official, native):
+            run(command + install + arguments, project, env, success=False)
+
+    # An update keeps the installed source when both artifacts remain available.
+    for command in (official, native):
+        shutil.rmtree(project / "vendor")
+        pkg["version"] = "1.0.0"
+        generate()
+        run(command + install + ["--prefer-install=source"], project, env)
+        pkg["version"] = "1.1.0"
+        generate()
+        run(command + install + ["--prefer-install=dist"], project, env)
+        assert snapshot()[0]["packages"][0]["installation-source"] == "source"
+
     print("Composer 2.11.2 source checkout, inventory/autoload, offline cache handoff, update, dirty/failed transaction and preference passed")
 
 

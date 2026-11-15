@@ -24,7 +24,7 @@ const CONTENT_FIELDS: &[&str] = &[
     "extra",
 ];
 
-enum Json {
+pub(super) enum Json {
     Null,
     Bool(bool),
     Integer(i64),
@@ -93,6 +93,13 @@ impl<'de> Deserialize<'de> for Json {
 }
 
 impl Json {
+    pub(super) fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Self::Object(entries) => entries.get(key),
+            _ => None,
+        }
+    }
+
     fn encode(&self, output: &mut String) {
         match self {
             Self::Null => output.push_str("null"),

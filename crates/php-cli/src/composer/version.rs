@@ -2,6 +2,10 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+pub(super) fn is_dev(normalized: &str) -> bool {
+    normalized.starts_with("dev-") || normalized.ends_with("-dev")
+}
+
 pub(super) fn normalize(input: &str) -> Option<String> {
     static FLAG: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)@(?:stable|RC|beta|alpha|dev)$").unwrap());
