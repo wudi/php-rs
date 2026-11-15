@@ -9,6 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use curl::easy::{Easy, List};
+use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
 use serde_json::Value;
 use sha1::{Digest, Sha1};
@@ -95,6 +96,62 @@ impl Repository<'_> {
             }
         }
         Ok(None)
+    }
+
+    fn default_branch_funding(
+        self,
+        client: &Client,
+        names: &IndexSet<String>,
+        funding: &mut IndexMap<String, Value>,
+    ) -> Result<()> {
+        let selected: HashSet<_> = names
+            .iter()
+            .filter(|name| self.admits(name))
+            .map(String::as_str)
+            .collect();
+        let mut eager = HashSet::new();
+        for package in self.packages {
+            let Some(name) = package["name"].as_str().map(str::to_ascii_lowercase) else {
+                continue;
+            };
+            if selected.contains(name.as_str()) {
+                eager.insert(name.clone());
+                if has_default_branch_funding(&package) {
+                    funding.entry(name).or_insert_with(|| package.into_owned());
+                }
+            }
+        }
+        if let Some(lazy) = self.lazy {
+            let names = names
+                .iter()
+                .filter(|name| {
+                    selected.contains(name.as_str()) && !eager.contains(*name) && lazy.admits(name)
+                })
+                .collect::<Vec<_>>();
+            let requests = names
+                .iter()
+                .map(|name| lazy.request(name, true))
+                .collect::<Result<Vec<_>>>()?;
+            for (name, data) in names
+                .into_iter()
+                .zip(client.includes(&requests, lazy.cache.as_deref())?)
+            {
+                if let Some(versions) = data["packages"].get(name)
+                    && let Some(package) =
+                        expand_versions(versions, data["minified"].as_str(), None)?
+                            .into_iter()
+                            .find(|package| {
+                                package["name"]
+                                    .as_str()
+                                    .is_some_and(|field| field.eq_ignore_ascii_case(name))
+                                    && has_default_branch_funding(package)
+                            })
+                {
+                    funding.entry(name.clone()).or_insert(package);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -339,6 +396,47 @@ pub(super) fn find_version(
         return Ok(None);
     }
     packagist_repository(root, &client, &policy)?.find_version(&client, name, requirement)
+}
+
+fn has_default_branch_funding(package: &Value) -> bool {
+    package["default-branch"] == true
+        && package["funding"]
+            .as_array()
+            .is_some_and(|options| !options.is_empty())
+        && package["version"]
+            .as_str()
+            .and_then(version::normalize)
+            .is_some_and(|normalized| version::is_dev(&normalized))
+}
+
+pub(super) fn load_default_branch_funding(
+    root: &Path,
+    source: &[u8],
+    manifest: &Value,
+    names: &IndexSet<String>,
+    no_cache: bool,
+) -> Result<IndexMap<String, Value>> {
+    let mut funding = IndexMap::new();
+    if names.is_empty() {
+        return Ok(funding);
+    }
+    let ordered = serde_json::from_slice(source)?;
+    let (definitions, packagist_overridden) = definitions(&ordered, manifest);
+    let client = Client::new(root, manifest, no_cache)?;
+    let policy = Policy::new(manifest, true);
+    for (definition, ordered) in definitions {
+        if let Some(repository) = load_repository(root, definition, ordered, &client, &policy)? {
+            repository.default_branch_funding(&client, names, &mut funding)?;
+        }
+    }
+    if !packagist_overridden {
+        packagist_repository(root, &client, &policy)?.default_branch_funding(
+            &client,
+            names,
+            &mut funding,
+        )?;
+    }
+    Ok(funding)
 }
 
 fn definitions<'a, 'order>(

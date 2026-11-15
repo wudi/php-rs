@@ -12,6 +12,7 @@ mod create;
 mod depends;
 mod download;
 mod dump_autoload;
+mod fund;
 mod git_source;
 mod install;
 mod license;
@@ -86,6 +87,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     let args = global.into_iter().chain(args);
     match command.as_deref().and_then(|arg| arg.to_str()) {
         Some("audit") => audit::run(args),
+        Some("fund") => fund::run(args),
         Some("run-script" | "run") => scripts::run(args),
         Some("exec") => scripts::exec(args),
         Some("validate") => validate::run(args),

@@ -139,6 +139,7 @@ def verify(root, official, native):
     verify_show_platform(root, official, native, env)
     verify_depends(root, official, native, env, flags, run)
     verify_prohibits(root, official, native, env, flags, run)
+    verify_fund(root, official, native, env, flags)
     print("Local package resolution, platform backtracking, virtual links, dev locks, policy and official install matched")
 
 
@@ -1388,6 +1389,82 @@ def verify_prohibits(root, official, native, env, flags, run):
                 assert outputs[0] == outputs[1] and outputs[0][0] == status, (args, outputs)
     assert (config.read_bytes(), lock.read_bytes(), vendor_snapshot(project / "deps", True)) == before
     print("Version blockers, targeted repository candidates, conflicts and platform diagnostics matched")
+
+
+def verify_fund(root, official, native, env, flags):
+    project = root / "fund"
+    project.mkdir()
+    manifest = {
+        "name": "fixture/fund", "version": "1.0.0",
+        "config": {"vendor-dir": "deps"}, "repositories": [{"packagist.org": False}],
+    }
+    config = project / "composer.json"
+    config.write_text(json.dumps(manifest))
+
+    def compare(*args, status=0):
+        results = []
+        for command in (official, native):
+            result = subprocess.run([*command, "fund", *args, *flags], cwd=project, env=env,
+                                    capture_output=True, text=True)
+            results.append((result.returncode, result.stdout, result.stderr))
+        assert results[0] == results[1] and results[0][0] == status, (args, results)
+        return results[1][1]
+
+    assert compare("--format=json") == "[]\n"
+    compare()
+    compare("--format=xml", status=1)
+    installed = project / "deps" / "composer" / "installed.json"
+    installed.parent.mkdir(parents=True)
+
+    def package(name, funding, **fields):
+        return {"name": name, "version": "1.0.0", "type": "metapackage",
+                "funding": funding, **fields}
+
+    github = {"type": "github", "url": "https://github.com/sponsor-me"}
+    shared = {"type": "custom", "url": "https://fund.example/shared"}
+    invalid = {"type": "custom", "url": ""}
+    packages = [
+        package("fixture/z", [github, shared, invalid]),
+        package("other/b", [{"url": "https://fund.example/other"}]),
+        package("fixture/a", [github, shared]),
+        package("fixture/missing", []),
+    ]
+    for data in ({"packages": packages, "dev": True}, packages):
+        installed.write_text(json.dumps(data))
+        output = compare("-f", "json")
+        assert json.loads(output)["fixture"] == {
+            "https://github.com/sponsors/sponsor-me": ["z", "a"],
+            "https://fund.example/shared": ["z", "a"],
+        }
+        compare()
+
+    repository = root / "fund-repository"
+    (repository / "p2" / "fixture").mkdir(parents=True)
+    (repository / "packages.json").write_text(json.dumps({
+        "packages": {}, "metadata-url": repository.as_uri() + "/p2/%package%.json",
+        "available-packages": ["fixture/a", "fixture/z"],
+    }))
+    for name, branch in (("fixture/a", True), ("fixture/z", False)):
+        path = repository / "p2" / f"{name}~dev.json"
+        path.write_text(json.dumps({"packages": {name: [
+            package(name, [{"url": "https://fund.example/branch"}],
+                    version="dev-main", **{"default-branch": branch})
+        ]}}))
+    manifest["repositories"].extend([
+        {"type": "package", "package": package("fixture/a", [])},
+        {"type": "composer", "url": repository.as_uri()},
+    ])
+    config.write_text(json.dumps(manifest))
+    before = (config.read_bytes(), installed.read_bytes())
+    output = compare("--format=json")
+    assert json.loads(output)["fixture"] == {
+        "https://fund.example/branch": ["a"],
+        "https://github.com/sponsors/sponsor-me": ["z"],
+        "https://fund.example/shared": ["z"],
+    }
+    compare()
+    assert (config.read_bytes(), installed.read_bytes()) == before
+    print("Funding groups, default-branch lookup, installed fallback and output formats matched")
 
 
 def verify_show_platform(root, official, native, env):
