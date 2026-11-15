@@ -2202,6 +2202,21 @@ fn strtr(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let from = s(args, 1);
     let to = s(args, 2);
     let n = from.len().min(to.len());
+    if n == 0 {
+        return Zval::Str(st);
+    }
+    if n == 1 {
+        let mut matches = memchr::memchr_iter(from[0], &st);
+        let Some(first) = matches.next() else {
+            return Zval::Str(st);
+        };
+        let mut out = st.to_vec();
+        out[first] = to[0];
+        for index in matches {
+            out[index] = to[0];
+        }
+        return zs(out);
+    }
     let mut map: [u8; 256] = [0; 256];
     for (i, m) in map.iter_mut().enumerate() {
         *m = i as u8;
