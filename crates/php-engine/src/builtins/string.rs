@@ -743,9 +743,9 @@ fn str_replace_one(
     replace: &[u8],
     ci: bool,
     count: &mut i64,
-) -> Vec<u8> {
-    if search.is_empty() {
-        return subject.to_vec();
+) -> Option<Vec<u8>> {
+    if search.is_empty() || search.len() > subject.len() {
+        return None;
     }
     fn normalized(value: &[u8], ci: bool) -> Cow<'_, [u8]> {
         if ci {
@@ -756,16 +756,18 @@ fn str_replace_one(
     }
     let hay = normalized(subject, ci);
     let needle = normalized(search, ci);
+    let mut matches = memchr::memmem::find_iter(hay.as_ref(), needle.as_ref());
+    let first = matches.next()?;
     let mut out = Vec::with_capacity(subject.len());
     let mut end = 0;
-    for start in memchr::memmem::find_iter(hay.as_ref(), needle.as_ref()) {
+    for start in std::iter::once(first).chain(matches) {
         out.extend_from_slice(&subject[end..start]);
         out.extend_from_slice(replace);
         end = start + needle.len();
         *count += 1;
     }
     out.extend_from_slice(&subject[end..]);
-    out
+    Some(out)
 }
 
 fn str_replace_impl(vm: &mut Vm, args: &mut [Zval], ci: bool) -> Zval {
@@ -773,10 +775,10 @@ fn str_replace_impl(vm: &mut Vm, args: &mut [Zval], ci: bool) -> Zval {
     let replace = arg(args, 1);
     let subject = arg(args, 2);
     let mut count = 0i64;
-    let do_subject = |vm: &mut Vm, subj: &[u8], count: &mut i64| -> Vec<u8> {
+    let do_subject = |vm: &mut Vm, subj: Vec<u8>, count: &mut i64| -> Vec<u8> {
         match &search {
             Zval::Arr(sa) => {
-                let mut cur = subj.to_vec();
+                let mut cur = subj;
                 let reps: Option<Vec<Zval>> = match &replace {
                     Zval::Arr(ra) => Some(ra.values().cloned().collect()),
                     _ => None,
@@ -797,7 +799,9 @@ fn str_replace_impl(vm: &mut Vm, args: &mut [Zval], ci: bool) -> Zval {
                             .map(|s| s.to_vec())
                             .unwrap_or_default(),
                     };
-                    cur = str_replace_one(&cur, &sb, &rb, ci, count);
+                    if let Some(next) = str_replace_one(&cur, &sb, &rb, ci, count) {
+                        cur = next;
+                    }
                 }
                 cur
             }
@@ -810,7 +814,7 @@ fn str_replace_impl(vm: &mut Vm, args: &mut [Zval], ci: bool) -> Zval {
                     .to_zstr(&replace.deref())
                     .map(|s| s.to_vec())
                     .unwrap_or_default();
-                str_replace_one(subj, &sb, &rb, ci, count)
+                str_replace_one(&subj, &sb, &rb, ci, count).unwrap_or(subj)
             }
         }
     };
@@ -830,7 +834,7 @@ fn str_replace_impl(vm: &mut Vm, args: &mut [Zval], ci: bool) -> Zval {
                     Some(s) => s.to_vec(),
                     None => Vec::new(),
                 };
-                let r = do_subject(vm, &sb, &mut count);
+                let r = do_subject(vm, sb, &mut count);
                 out.set(k.clone(), zs(r));
             }
             Zval::arr(out)
@@ -840,7 +844,7 @@ fn str_replace_impl(vm: &mut Vm, args: &mut [Zval], ci: bool) -> Zval {
                 .to_zstr(&v.deref())
                 .map(|s| s.to_vec())
                 .unwrap_or_default();
-            zs(do_subject(vm, &sb, &mut count))
+            zs(do_subject(vm, sb, &mut count))
         }
     };
     if args.len() > 3 {
