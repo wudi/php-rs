@@ -21,7 +21,7 @@ pub(super) fn serve() -> Result<()> {
         let mut input = io::stdin().lock();
         let mut output = io::stdout().lock();
         let mut fields: [Vec<u8>; 4] = Default::default();
-        let mut cleanup: Option<thread::ScopedJoinHandle<()>> = None;
+        let mut pruning: Option<thread::ScopedJoinHandle<()>> = None;
         let mut pending_digests = HashMap::new();
         loop {
             for field in &mut fields {
@@ -73,21 +73,23 @@ pub(super) fn serve() -> Result<()> {
                 // A rejected extraction does not need to wait for a reply.
                 continue;
             }
-            let reply = args[0] != "prune-async";
-            let result = extract(args);
-            if !reply {
-                if let Ok(Some(work)) = result {
-                    if let Some(previous) = cleanup.take() {
-                        let _ = previous.join();
-                    }
-                    // The rename removed these entries from the lookup path.
-                    // Restore requests can proceed while the staged files unlink.
-                    cleanup = Some(scope.spawn(move || drop(work)));
+            if args[0] == "prune-async" {
+                if let Some(previous) = pruning.take() {
+                    let _ = previous.join();
+                }
+                if let Some(ttl) = args[3].to_str().and_then(|seconds| seconds.parse().ok()) {
+                    let root = cache_root(args[2]);
+                    // Restores check each entry's age independently. Let
+                    // them proceed while this scan stages and removes old entries.
+                    pruning = thread::Builder::new()
+                        .spawn_scoped(scope, move || {
+                            let _ = prune(&root, Duration::from_secs(ttl), false);
+                        })
+                        .ok();
                 }
                 continue;
             }
-            let ok = result.is_ok();
-            drop(result);
+            let ok = extract(args).is_ok();
             output.write_all(if ok { b"1" } else { b"0" })?;
             output.flush()?;
         }
@@ -112,7 +114,7 @@ fn extract([mode, destination, cache_dir, key]: [&OsStr; 4]) -> Result<Option<Pr
     let destination = Path::new(destination);
     let root = cache_root(cache_dir);
     let key = key.to_str().ok_or("invalid ZIP cache key")?;
-    if mode == "prune" || mode == "prune-async" {
+    if mode == "prune" {
         return prune(&root, Duration::from_secs(key.parse()?), false);
     }
     if !valid_key(key) {
