@@ -7,8 +7,8 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use lrlex::{DefaultLexeme, DefaultLexerTypes, LRNonStreamingLexer};
-use lrpar::Lexeme;
+use lrlex::{DefaultLexeme, DefaultLexerTypes, LRLexError, LRNonStreamingLexer};
+use lrpar::{Lexeme, Lexer};
 use php_lexer::TokenKind as K;
 
 lrpar::lrpar_mod!("zend.y");
@@ -215,15 +215,32 @@ static TERMINAL_IDS: LazyLock<HashMap<&'static str, u32>> =
     LazyLock::new(|| TOKENS.iter().copied().collect());
 
 /// Grammar terminal name for a lexer token kind (None: dropped before the parser).
-fn terminal(k: K, char_buffer: &mut [u8; 4]) -> Option<Cow<'_, str>> {
+fn terminal(k: K) -> Option<Cow<'static, str>> {
     Some(match k {
         K::Whitespace | K::Comment | K::DocComment | K::OpenTag => return None,
-        K::CloseTag => Cow::Borrowed(";"),
-        K::OpenTagWithEcho => Cow::Borrowed("T_ECHO"),
-        K::Char(c) => Cow::Borrowed((c as char).encode_utf8(char_buffer)),
+        K::CloseTag => ";".into(),
+        K::OpenTagWithEcho => "T_ECHO".into(),
         other => other.name(),
     })
 }
+
+// Single-character terminals are common. Resolve their IDs once instead
+// of allocating and hashing a one-character string for each occurrence.
+static CHAR_TERMINALS: LazyLock<[Option<u32>; 256]> = LazyLock::new(|| {
+    let mut terminals = [None; 256];
+    for &(name, id) in TOKENS {
+        let mut chars = name.chars();
+        if let Some(c) = chars.next()
+            && chars.next().is_none()
+            && c as u32 <= u8::MAX as u32
+        {
+            terminals[c as usize] = Some(id);
+        }
+    }
+    terminals
+});
+
+type Lexemes = Vec<Result<DefaultLexeme<u32>, LRLexError>>;
 
 /// Turn the scanned token stream into lrpar lexemes. Returns Err on a grammar
 /// terminal with no token id (a lexer/parser naming mismatch).
@@ -231,9 +248,9 @@ fn lexemes(
     src: &[u8],
     tokens: &[php_lexer::Token],
     mut errors: Vec<php_lexer::LexError>,
-) -> Result<(Vec<DefaultLexeme<u32>>, Vec<php_lexer::LexError>), String> {
+) -> Result<(Lexemes, Vec<php_lexer::LexError>), String> {
     let mut out = Vec::new();
-    let mut char_buffer = [0; 4];
+    let char_terminals = &*CHAR_TERMINALS;
     for t in tokens {
         if t.kind == K::BadCharacter {
             // Zend returns T_BAD_CHARACTER, which appears in no rule, so the
@@ -248,13 +265,15 @@ fn lexemes(
             });
             continue;
         }
-        let Some(name) = terminal(t.kind, &mut char_buffer) else {
-            continue;
+        let id = if let K::Char(c) = t.kind {
+            char_terminals[c as usize].ok_or_else(|| char::from(c).to_string())?
+        } else {
+            let Some(name) = terminal(t.kind) else {
+                continue;
+            };
+            *TERMINAL_IDS.get(name.as_ref()).ok_or_else(|| name.into_owned())?
         };
-        let Some(&id) = TERMINAL_IDS.get(name.as_ref()) else {
-            return Err(name.into_owned());
-        };
-        out.push(DefaultLexeme::new(id, t.start, t.end - t.start));
+        out.push(Ok(DefaultLexeme::new(id, t.start, t.end - t.start)));
     }
     // the first error in source order is the one Zend reports
     errors.sort_by_key(|e| e.offset);
@@ -293,8 +312,7 @@ fn parse_lexed_tree(
     let text = String::from_utf8_lossy(src);
     let mut nl = cfgrammar::NewlineCache::new();
     nl.feed(&text);
-    let lexer: LRNonStreamingLexer<LT> =
-        LRNonStreamingLexer::new(&text, lexemes.iter().copied().map(Ok).collect(), nl);
+    let lexer: LRNonStreamingLexer<LT> = LRNonStreamingLexer::new(&text, lexemes, nl);
     let (tree, errs) = zend_y::parse(&lexer);
     // a scanner error raised before the token the parser gave up on is the
     // error Zend reports (the scanner's T_ERROR token fails the parse there).
@@ -390,9 +408,10 @@ fn parse_lexed_tree(
             // The clause needs the whole token stream bison saw: it replays the
             // parse to the failing state because default reductions move the
             // error to a later state than lrpar reports.
-            let stream: Vec<u32> = lexemes
+            let stream: Vec<u32> = lexer
                 .iter()
-                .map(|l| l.tok_id() as u32)
+                .filter_map(Result::ok)
+                .map(|l| l.tok_id())
                 .chain(std::iter::once(ERR_EOF))
                 .collect();
             let mut names: Vec<&str> = vec![""; TOKENS.len()];
