@@ -201,6 +201,24 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         }
     }
     let names: Vec<_> = versions.keys().copied().collect();
+    let mut audit_lists = BTreeMap::new();
+    if policy != false {
+        let list_names = policy
+            .as_object()
+            .into_iter()
+            .flat_map(|lists| lists.keys().map(String::as_str))
+            .chain(["malware"]);
+        for list in list_names.filter(|list| super::advisory::is_filter_list(list)) {
+            let config = &policy[list];
+            if config == true || config.is_object() || (list == "malware" && config.is_null()) {
+                match config["audit"].as_str().unwrap_or("fail") {
+                    "fail" => audit_lists.insert(list, true),
+                    "report" => audit_lists.insert(list, false),
+                    _ => None,
+                };
+            }
+        }
+    }
     let report = repository::fetch_audit(
         &cwd,
         &source,
@@ -208,6 +226,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         &names,
         no_cache,
         ignore_unreachable,
+        &audit_lists,
     )?;
     let mut active = BTreeMap::<String, Vec<Value>>::new();
     let mut ignored = BTreeMap::<String, Vec<Value>>::new();
@@ -282,12 +301,40 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
             }
         }
     }
-    let failed = !active.is_empty() || (abandoned_mode == "fail" && !abandoned.is_empty());
+    let mut filters = BTreeMap::<String, Vec<Value>>::new();
+    let mut failed_filter = false;
+    for record in report.filters {
+        let name = record["packageName"]
+            .as_str()
+            .expect("validated filter package");
+        let list = record["listName"].as_str().expect("validated filter list");
+        let Some(affected) = record["constraint"].as_str().and_then(Constraint::parse) else {
+            continue;
+        };
+        let config = &policy[list];
+        if list == "malware"
+            && config["ignore-source"]
+                .as_array()
+                .is_some_and(|sources| sources.contains(&record["source"]))
+        {
+            continue;
+        }
+        if versions.get(name).is_some_and(|versions| {
+            versions.iter().any(|version| {
+                version.intersects(&affected) && !ignores_filter(&config["ignore"], name, version)
+            })
+        }) {
+            failed_filter |= audit_lists[list];
+            filters.entry(name.to_owned()).or_default().push(record);
+        }
+    }
+    let failed =
+        !active.is_empty() || (abandoned_mode == "fail" && !abandoned.is_empty()) || failed_filter;
     if format == Format::Json {
         let mut data = json!({
             "advisories": map_or_empty(&active),
             "abandoned": map_or_empty(&abandoned),
-            "filter": [],
+            "filter": map_or_empty(&filters),
             "cooldown": [],
         });
         if !ignored.is_empty() {
@@ -303,6 +350,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         serializer.into_inner().write_all(b"\n")?;
     } else {
         print_report(format, &active, &ignored, &abandoned, &report.unreachable);
+        print_filters(format, &filters);
     }
     Ok(if failed {
         ExitCode::FAILURE
@@ -334,6 +382,41 @@ fn ignore_rule(list: &Value, key: &str) -> Option<Option<String>> {
             .or_else(|| rule["reason"].as_str())
             .map(str::to_owned),
     )
+}
+
+fn ignores_filter(rules: &Value, name: &str, version: &Constraint) -> bool {
+    let matches = |pattern: &str| {
+        let pattern = regex::escape(pattern).replace(r"\*", ".*");
+        regex::Regex::new(&format!("(?i)^{pattern}$")).is_ok_and(|pattern| pattern.is_match(name))
+    };
+    rules
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(matches)
+        || rules
+            .as_object()
+            .into_iter()
+            .flatten()
+            .any(|(pattern, rule)| {
+                matches(pattern)
+                    && rule.as_array().map_or_else(
+                        || matches_filter_ignore_rule(rule, version),
+                        |rules| {
+                            rules
+                                .iter()
+                                .any(|rule| matches_filter_ignore_rule(rule, version))
+                        },
+                    )
+            })
+}
+
+fn matches_filter_ignore_rule(rule: &Value, version: &Constraint) -> bool {
+    rule["on-audit"] != false
+        && rule["constraint"].as_str().is_none_or(|text| {
+            Constraint::parse(text).is_some_and(|allowed| allowed.intersects(version))
+        })
 }
 
 fn audit_record(name: &str, advisory: &Value, id: &str, affected: &str) -> Value {
@@ -468,6 +551,75 @@ fn print_report(
                 }
             }
         }
+    }
+}
+
+fn print_filters(format: Format, filters: &BTreeMap<String, Vec<Value>>) {
+    if filters.is_empty() {
+        return;
+    }
+    let noun = if filters.len() == 1 {
+        "package"
+    } else {
+        "packages"
+    };
+    let punctuation = if format == Format::Summary { "." } else { ":" };
+    println!(
+        "Found {} {noun} matching filters{punctuation}",
+        filters.len()
+    );
+    if format == Format::Plain {
+        for (name, records) in filters {
+            for record in records {
+                let list = record["listName"].as_str().unwrap_or_default();
+                print!("{name} matched dependency policy \"{list}\"");
+                for (label, field) in [("Reason", "reason"), ("URL", "url"), ("Source", "source")] {
+                    if let Some(value) = record[field].as_str() {
+                        print!(". {label}: {value}");
+                    }
+                }
+                println!(".");
+            }
+        }
+    } else if format == Format::Table {
+        let fields = [
+            "packageName",
+            "constraint",
+            "listName",
+            "url",
+            "reason",
+            "id",
+            "source",
+        ];
+        let headers = [
+            "Package", "Versions", "List", "URL", "Reason", "ID", "Source",
+        ];
+        let rows: Vec<_> = filters
+            .values()
+            .flatten()
+            .map(|record| fields.map(|field| record[field].as_str().unwrap_or_default()))
+            .collect();
+        let widths = std::array::from_fn::<_, 7, _>(|column| {
+            rows.iter()
+                .map(|row| row[column].chars().count())
+                .fold(headers[column].len(), usize::max)
+        });
+        let border = widths
+            .iter()
+            .map(|width| "-".repeat(width + 2))
+            .collect::<Vec<_>>()
+            .join("+");
+        println!("+{border}+");
+        for (index, row) in std::iter::once(headers).chain(rows).enumerate() {
+            for (text, width) in row.into_iter().zip(widths) {
+                print!("| {text:width$} ");
+            }
+            println!("|");
+            if index == 0 {
+                println!("+{border}+");
+            }
+        }
+        println!("+{border}+");
     }
 }
 

@@ -202,8 +202,10 @@ fn definitions<'a, 'order>(
     (definitions, packagist_overridden)
 }
 
-pub(super) struct AdvisoryReport {
+#[derive(Default)]
+pub(super) struct AuditReport {
     pub(super) entries: BTreeMap<String, Vec<Value>>,
+    pub(super) filters: Vec<Value>,
     pub(super) unreachable: Vec<String>,
 }
 
@@ -214,29 +216,32 @@ pub(super) fn fetch_audit(
     names: &[&str],
     no_cache: bool,
     ignore_unreachable: bool,
-) -> Result<AdvisoryReport> {
-    let mut report = AdvisoryReport {
-        entries: BTreeMap::new(),
-        unreachable: Vec::new(),
-    };
+    audit_lists: &BTreeMap<&str, bool>,
+) -> Result<AuditReport> {
+    let mut report = AuditReport::default();
     if names.is_empty() {
         return Ok(report);
     }
     let ordered: Json = serde_json::from_slice(source)?;
     let (definitions, packagist_overridden) = definitions(&ordered, manifest);
     let client = Client::new(root, manifest, no_cache)?;
-    for address in definitions
+    for (address, user_filter) in definitions
         .iter()
         .filter_map(|(repo, _)| {
             (repo["type"] == "composer")
-                .then(|| repo["url"].as_str())
+                .then(|| {
+                    repo["url"]
+                        .as_str()
+                        .map(|address| (address, &repo["filter"]))
+                })
                 .flatten()
         })
-        .chain((!packagist_overridden).then_some("https://repo.packagist.org"))
+        .chain((!packagist_overridden).then_some(("https://repo.packagist.org", &Value::Null)))
     {
-        match client.audit_repository(root, address, names) {
-            Ok(entries) => {
-                for (name, advisories) in entries {
+        match client.audit_repository(root, address, names, user_filter, audit_lists) {
+            Ok(repository) => {
+                report.filters.extend(repository.filters);
+                for (name, advisories) in repository.entries {
                     report.entries.entry(name).or_default().extend(advisories);
                 }
             }
@@ -556,6 +561,21 @@ fn decode_advisories(
     Ok(result)
 }
 
+fn enabled_filter_lists<'a>(
+    metadata: &'a Value,
+    user_filter: &'a Value,
+) -> impl Iterator<Item = &'a str> {
+    metadata["filter"]["lists"]
+        .as_object()
+        .filter(|_| user_filter != false && metadata["filter"]["metadata"] == true)
+        .into_iter()
+        .flatten()
+        .filter(|(name, config)| {
+            config["enabled"] == true && user_filter.get(*name).is_none_or(|value| value != false)
+        })
+        .map(|(name, _)| name.as_str())
+}
+
 fn parse_lazy_index(
     root: &Url,
     metadata: &Value,
@@ -726,15 +746,22 @@ impl Client {
         project: &Path,
         address: &str,
         names: &[&str],
-    ) -> Result<BTreeMap<String, Vec<Value>>> {
+        user_filter: &Value,
+        audit_lists: &BTreeMap<&str, bool>,
+    ) -> Result<AuditReport> {
         let (root, cache, metadata) = self.open_root(project, address)?;
         let config = &metadata["security-advisories"];
-        let use_metadata = config["metadata"] == true;
+        let api = config["api-url"].as_str();
+        let use_metadata = config["metadata"] == true && api.is_none();
+        let filter_lists = enabled_filter_lists(&metadata, user_filter)
+            .filter(|list| audit_lists.contains_key(list))
+            .collect::<Vec<_>>();
+        let fetch_metadata = use_metadata || !filter_lists.is_empty();
         let lazy = parse_lazy_index(
             &root,
             &metadata,
             cache.clone(),
-            use_metadata,
+            fetch_metadata,
             BTreeMap::new(),
         )?;
         let names: Vec<_> = names
@@ -742,16 +769,16 @@ impl Client {
             .copied()
             .filter(|name| lazy.as_ref().is_none_or(|index| index.admits(name)))
             .collect();
-        if let Some(address) = config["api-url"].as_str() {
+        let mut report = AuditReport::default();
+        if let Some(address) = api {
             let api = root.join(address)?;
             self.check_url(&api)?;
             if !matches!(api.scheme(), "http" | "https") {
                 return Err("Composer advisory API requires an HTTP URL".into());
             }
-            return decode_advisories(&names, self.advisory_responses(&api, &names)?);
+            report.entries = decode_advisories(&names, self.advisory_responses(&api, &names)?)?;
         }
-        let mut entries = BTreeMap::new();
-        if use_metadata && let Some(lazy) = &lazy {
+        if fetch_metadata && let Some(lazy) = &lazy {
             let requests = names
                 .iter()
                 .map(|name| lazy.request(name, false))
@@ -760,12 +787,27 @@ impl Client {
                 .into_iter()
                 .zip(self.includes(&requests, cache.as_deref())?)
             {
-                if let Some(records) = response["security-advisories"].as_array() {
-                    entries.insert(name.to_owned(), records.clone());
+                if use_metadata && let Some(records) = response["security-advisories"].as_array() {
+                    report.entries.insert(name.to_owned(), records.clone());
+                }
+                for list in &filter_lists {
+                    for entry in response["filter"][list].as_array().into_iter().flatten() {
+                        if let Some(constraint) = entry["constraint"].as_str() {
+                            report.filters.push(serde_json::json!({
+                                "packageName": entry["package"].as_str().unwrap_or(name),
+                                "listName": list,
+                                "constraint": constraint,
+                                "url": entry["url"],
+                                "reason": entry["reason"],
+                                "id": entry["id"],
+                                "source": entry["source"],
+                            }));
+                        }
+                    }
                 }
             }
         }
-        Ok(entries)
+        Ok(report)
     }
 
     fn packages(
@@ -776,20 +818,13 @@ impl Client {
         user_filter: &Value,
     ) -> Result<RepositoryIndex> {
         let (root, cache, metadata) = self.open_root(project, address)?;
-        let mut filter_lists = BTreeMap::new();
-        if user_filter != false
-            && metadata["filter"]["metadata"] == true
-            && let Some(entries) = metadata["filter"]["lists"].as_object()
-        {
-            for (name, config) in entries {
-                if config["enabled"] == true
-                    && user_filter.get(name).is_none_or(|value| value != false)
-                    && let Some(scope) = policy.list_scope(name)
-                {
-                    filter_lists.insert(name.clone(), scope);
-                }
-            }
-        }
+        let filter_lists = enabled_filter_lists(&metadata, user_filter)
+            .filter_map(|name| {
+                policy
+                    .list_scope(name)
+                    .map(|scope| (name.to_owned(), scope))
+            })
+            .collect();
         let v2 = metadata["metadata-url"].is_string();
         let advisories = policy.block && v2 && metadata["security-advisories"]["metadata"] == true;
         let advisory_api = if policy.block && v2 {

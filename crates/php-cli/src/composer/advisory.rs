@@ -5,6 +5,26 @@ use serde_json::Value;
 
 use super::{Result, constraint::Constraint};
 
+pub(super) fn is_filter_list(name: &str) -> bool {
+    !(name.starts_with("ignore")
+        || matches!(
+            name,
+            "advisories"
+                | "abandoned"
+                | "cooldown"
+                | "package"
+                | "packages"
+                | "license"
+                | "licence"
+                | "licenses"
+                | "licences"
+                | "support"
+                | "maintenance"
+                | "security"
+                | "minimum-release-age"
+        ))
+}
+
 pub(super) struct Policy {
     pub(super) block: bool,
     pub(super) ignore_unreachable: bool,
@@ -78,25 +98,7 @@ impl Policy {
     }
 
     pub(super) fn list_scope(&self, name: &str) -> Option<Scope> {
-        if self.disable_lists
-            || name.starts_with("ignore")
-            || matches!(
-                name,
-                "advisories"
-                    | "abandoned"
-                    | "cooldown"
-                    | "package"
-                    | "packages"
-                    | "license"
-                    | "licence"
-                    | "licenses"
-                    | "licences"
-                    | "support"
-                    | "maintenance"
-                    | "security"
-                    | "minimum-release-age"
-            )
-        {
+        if self.disable_lists || !is_filter_list(name) {
             return None;
         }
         let config = &self.lists[name];

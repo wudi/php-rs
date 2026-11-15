@@ -568,6 +568,44 @@ def verify_audit(root, commands, address, bodies, encode, advisory):
     assert plain[0] == plain[1], plain
     print("Audit lock and installed scopes, severity, abandoned reporting and advisory data matched")
 
+    bodies["/audit/packages.json"] = encode({
+        "metadata-url": "/audit-metadata/%package%.json",
+        "filter": {"metadata": True, "lists": {
+            "malware": {"enabled": True}, "company-list": {"enabled": True},
+        }},
+    })
+    finding = {"constraint": "1.2.0", "id": "case-1", "reason": "Fixture finding",
+               "source": "fixture", "url": "https://example.test/filter"}
+    bodies["/audit-metadata/fixture/app.json"] = encode({
+        "packages": {"fixture/app": [app]},
+        "filter": {"malware": [finding], "company-list": [{"constraint": ">=1"}]},
+    })
+    for policy, repository_filter, expected_lists, status in [
+        ({}, True, {"malware"}, 1),
+        ({"malware": {"audit": "report", "block": False}}, True, {"malware"}, 0),
+        ({"malware": {"ignore-source": ["fixture"]}, "company-list": True}, True, {"company-list"}, 1),
+        ({"company-list": True}, {"malware": False}, {"company-list"}, 1),
+        ({"malware": {"ignore": {"fixture/*": {"constraint": "^1"}}}}, True, set(), 0),
+        ({"malware": {"ignore": {"fixture/*": {"constraint": "^1", "on-audit": False}}}},
+         True, {"malware"}, 1),
+        ({"malware": {"audit": "ignore"}}, True, set(), 0),
+        ({}, False, set(), 0),
+    ]:
+        manifest["config"]["policy"] = policy
+        manifest["repositories"][1]["filter"] = repository_filter
+        (fixture / "composer.json").write_text(json.dumps(manifest))
+        for output_format in ["json", "plain", "summary", "table"]:
+            output = [audit(cmd, ["--locked", "--no-dev", "--no-cache", f"--format={output_format}"], status)
+                      for cmd in commands.values()]
+            if output_format == "json":
+                official, rust = map(json.loads, output)
+                assert official == rust, output
+                records = official["filter"]["fixture/app"] if official["filter"] else []
+                assert {record["listName"] for record in records} == expected_lists, output
+            else:
+                assert output[0] == output[1], output
+    print("Audit dependency filter metadata, report modes and ignore rules matched")
+
 
 def run(command, project, cache, offline=False, error=False, extra=(), parallel=None):
     env = {key: value for key, value in os.environ.items() if not key.startswith("COMPOSER")}
