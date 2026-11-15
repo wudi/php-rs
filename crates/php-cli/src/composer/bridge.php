@@ -19,6 +19,8 @@ use Composer\DependencyResolver\Operation\UpdateOperation;
 use Composer\Downloader\ZipDownloader;
 use Composer\Installer\InstallerEvent;
 use Composer\Installer\InstallerEvents;
+use Composer\Script\Event as ScriptEvent;
+use Composer\Script\ScriptEvents;
 use Composer\Util\ErrorHandler;
 use Composer\Util\Platform;
 use Composer\Util\Silencer;
@@ -217,6 +219,8 @@ final class ParallelCreateProjectCommand extends CreateProjectCommand
 final class LockedInstallApplication extends Application
 {
     private ?\Composer\Composer $configured = null;
+    private bool $configuredForReinstall = false;
+    private bool $reinstall = false;
     private bool $tuneDownloadConcurrency = false;
     private ?\Composer\Composer $tunedComposer = null;
     private bool $skipZipCache = false;
@@ -237,6 +241,7 @@ final class LockedInstallApplication extends Application
     {
         // Resolved command classes account for aliases and abbreviations.
         $kind = get_class($command);
+        $this->reinstall = $kind === \Composer\Command\ReinstallCommand::class;
         $downloads = match ($kind) {
             \Composer\Command\InstallCommand::class,
             \Composer\Command\UpdateCommand::class,
@@ -265,6 +270,7 @@ final class LockedInstallApplication extends Application
             $this->tuneDownloadConcurrency = false;
             $this->tunedComposer = null;
             $this->skipZipCache = false;
+            $this->reinstall = false;
         }
         if ($status === 0 && $command instanceof ClearCacheCommand
             && PHP_OS_FAMILY === 'Darwin' && function_exists('proc_open')) {
@@ -322,23 +328,28 @@ final class LockedInstallApplication extends Application
             $this->tunedComposer = $composer;
             self::configureDownloadConcurrency($composer);
         }
-        if ($composer === $this->configured) {
+        if ($composer === $this->configured && $this->configuredForReinstall === $this->reinstall) {
             return $composer;
         }
         $this->configured = $composer;
+        $this->configuredForReinstall = $this->reinstall;
 
         if (!$this->skipZipCache) {
             self::enableArchiveCache(
                 $composer,
                 ($disablePlugins ?? $this->getDisablePluginsByDefault())
                     && ($disableScripts ?? $this->getDisableScriptsByDefault()),
+                $this->reinstall,
             );
         }
         return $composer;
     }
 
-    public static function enableArchiveCache(\Composer\Composer $composer, bool $withoutHooks): void
-    {
+    public static function enableArchiveCache(
+        \Composer\Composer $composer,
+        bool $withoutHooks,
+        bool $reinstall = false,
+    ): void {
         if (PHP_OS_FAMILY !== 'Darwin'
             || !\Composer\Cache::isUsable($composer->getConfig()->get('cache-files-dir'))) {
             return;
@@ -347,6 +358,15 @@ final class LockedInstallApplication extends Application
             // With no extension hooks, configuring the downloader directly
             // avoids the project autoloader setup triggered by a listener.
             self::configureZipCache($composer);
+            return;
+        }
+
+        if ($reinstall) {
+            // Reinstall executes the transaction directly after pre-install-cmd.
+            // Wait for plugins and root scripts before wrapping the downloader.
+            $composer->getEventDispatcher()->addListener(ScriptEvents::PRE_INSTALL_CMD, static function (ScriptEvent $event): void {
+                self::configureZipCache($event->getComposer());
+            }, PHP_INT_MIN);
             return;
         }
 
