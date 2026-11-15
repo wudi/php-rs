@@ -11,6 +11,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::os::unix::fs::MetadataExt;
 use std::rc::Rc;
 
 use crate::vm::Vm;
@@ -191,6 +192,22 @@ impl Archive {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct ImageVersion {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+struct CachedImage {
+    filename: Vec<u8>,
+    compression: u32,
+    version: ImageVersion,
+    bytes: Rc<Vec<u8>>,
+}
+
 /// `PHAR_G(...)`.
 #[derive(Default)]
 pub struct PharState {
@@ -203,9 +220,43 @@ pub struct PharState {
     pub require_hash: bool,
     /// the VM cwd, refreshed before a lookup by name
     pub cwd: Vec<u8>,
+    stream_image: Option<CachedImage>,
 }
 
 impl PharState {
+    fn stream_image(&mut self, archive: &Archive) -> Rc<Vec<u8>> {
+        let name = bytes_to_str(&archive.fname);
+        let version = std::fs::metadata(std::ffi::OsStr::new(&name))
+            .ok()
+            .filter(|metadata| metadata.is_file())
+            .map(|metadata| ImageVersion {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+                size: metadata.len(),
+                modified: (metadata.mtime(), metadata.mtime_nsec()),
+                changed: (metadata.ctime(), metadata.ctime_nsec()),
+            });
+        if let Some(version) = &version
+            && let Some(image) = &self.stream_image
+            && image.filename == archive.fname
+            && image.compression == archive.compression
+            && image.version == *version
+        {
+            return image.bytes.clone();
+        }
+
+        let bytes = Rc::new(archive_image(&archive.fname, archive.compression));
+        self.stream_image = version
+            .filter(|_| !bytes.is_empty())
+            .map(|version| CachedImage {
+                filename: archive.fname.clone(),
+                compression: archive.compression,
+                version,
+                bytes: bytes.clone(),
+            });
+        bytes
+    }
+
     pub fn lookup_fname(&self, fname: &[u8]) -> Option<Rc<RefCell<Archive>>> {
         self.archives
             .iter()

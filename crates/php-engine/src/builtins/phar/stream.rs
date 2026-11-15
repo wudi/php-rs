@@ -9,8 +9,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::{
-    Archive, PHAR_ENT_PERM_MASK, archive_image, entry_content, flush, path_check,
-    path_is_magic_phar, readonly,
+    Archive, PHAR_ENT_PERM_MASK, entry_content, flush, path_check, path_is_magic_phar, readonly,
 };
 use crate::builtins::streams::Opened;
 use crate::builtins::{fs, this_obj};
@@ -183,7 +182,7 @@ pub fn open(
                 return None;
             }
         };
-        let raw = archive_image(&a.borrow().fname, a.borrow().compression);
+        let raw = vm.ext.phar.stream_image(&a.borrow());
         let halt = a.borrow().halt_offset as usize;
         let stub = raw[..halt.min(raw.len())].to_vec();
         let mut o = Opened::new(
@@ -221,7 +220,7 @@ pub fn open(
         return None;
     }
     // read the entry up front: the whole archive image is the source
-    let raw = archive_image(&a.borrow().fname, a.borrow().compression);
+    let raw = vm.ext.phar.stream_image(&a.borrow());
     let data = if is_write {
         let existing = a.borrow().find(&name).cloned();
         match existing {
@@ -282,7 +281,7 @@ pub fn open(
 pub struct PharStream {
     pub archive: Rc<RefCell<Archive>>,
     /// the archive image the entry was read from
-    pub raw: Vec<u8>,
+    pub raw: Rc<Vec<u8>>,
     pub name: Vec<u8>,
     pub pos: usize,
     pub dirty: bool,
@@ -391,10 +390,7 @@ impl PharStream {
             vm.warn(e);
         }
         self.dirty = false;
-        self.raw = archive_image(
-            &self.archive.borrow().fname,
-            self.archive.borrow().compression,
-        );
+        self.raw = vm.ext.phar.stream_image(&self.archive.borrow());
     }
 }
 
