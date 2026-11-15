@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use allthehashes::get_algorithm;
+use sha2::{Digest, Sha256};
 
 use super::{BuiltinClass, arg, has_arg};
 use crate::array::Key;
@@ -164,6 +165,8 @@ fn digest(algo: &str, data: &[u8]) -> Vec<u8> {
 fn digest_opts(algo: &str, data: &[u8], o: &Opts) -> Vec<u8> {
     let seed32 = o.seed.unwrap_or(0) as u32;
     match algo {
+        // Use the same hardware-dispatched SHA-256 as the Composer worker.
+        "sha256" => Sha256::digest(data).to_vec(),
         // hash_murmur.c writes each lane big-endian, but the lanes come out in
         // reverse order from the crate's little-endian packing
         "murmur3a" => murmur3a(data, seed32).to_be_bytes().to_vec(),
