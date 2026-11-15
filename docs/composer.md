@@ -167,6 +167,11 @@ lock bytes. Add `--include-vm` to check the php-rs VM, with
 `--package-index` to enable indexed candidate loading and `--branch-aliases`
 to add branch aliases to the fixture. Add `--include-direct-vm` to measure the official PHAR
 on the VM directly and compare it with the bridge. Use `--packages 2 --runs 1` for a quick check of transitive version selection.
+Pass `--refresh-lock /path/to/project` to benchmark `update --lock` with
+that project's existing Composer files. The benchmark primes an isolated
+repository cache with official Composer and copies it before each offline
+run. It compares the refreshed lock bytes and verifies that production
+and development package versions are preserved.
 
 Run `python3 tests/bench/composer_metadata.py /path/to/composer.phar` to
 measure metadata request concurrency during `update --no-install`. A local
