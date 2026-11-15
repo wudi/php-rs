@@ -117,6 +117,16 @@ fn extract([mode, destination, cache_dir, key]: [&OsStr; 4]) -> Result<Option<Pr
     if mode == "prune" {
         return prune(&root, Duration::from_secs(key.parse()?), false);
     }
+    // Writable restores carry a TTL. Read-only caches retain Composer's
+    // existing behavior of reusing entries regardless of age.
+    let (key, ttl) = if mode == "restore" {
+        match key.split_once(':') {
+            Some((key, ttl)) => (key, Some(ttl.parse::<i64>()?)),
+            None => (key, None),
+        }
+    } else {
+        (key, None)
+    };
     if !valid_key(key) {
         return Err("invalid ZIP cache key".into());
     }
@@ -126,7 +136,7 @@ fn extract([mode, destination, cache_dir, key]: [&OsStr; 4]) -> Result<Option<Pr
             let parent = destination
                 .parent()
                 .ok_or("missing ZIP destination parent")?;
-            restore(&cached, destination, parent).map(|()| None)
+            restore(&cached, destination, parent, ttl).map(|()| None)
         }
         Some("store") => store(destination, &cached, &root).map(|()| None),
         _ => Err("invalid ZIP helper mode".into()),
@@ -252,9 +262,18 @@ fn prune_is_current(lock: &mut fs::File, now: i64, ttl: i64) -> bool {
             && now.saturating_sub(*scanned) < 60)
 }
 
-fn restore(source: &Path, destination: &Path, parent: &Path) -> Result<()> {
-    if !fs::symlink_metadata(source)?.is_dir() {
+fn restore(source: &Path, destination: &Path, parent: &Path, ttl: Option<i64>) -> Result<()> {
+    let metadata = fs::symlink_metadata(source)?;
+    if !metadata.is_dir() {
         return Err("cached ZIP extraction is not a directory".into());
+    }
+    if let Some(ttl) = ttl {
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)?
+            .as_secs() as i64;
+        if metadata.ctime().saturating_add(ttl) <= now {
+            return Err("cached ZIP extraction has expired".into());
+        }
     }
 
     #[cfg(target_os = "macos")]
