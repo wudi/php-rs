@@ -283,12 +283,14 @@ impl<'a> Plan<'a> {
             if let Some(bins) = package["bin"].as_array() {
                 for bin in bins.iter().filter_map(Value::as_str) {
                     if let Some(bin) = Path::new(bin).file_name() {
-                        let relative = bin_dir.join(bin);
-                        check_parents(staging, &relative)?;
-                        let proxy = staging.join(relative);
-                        // A directory may be an unrelated user-created entry.
-                        if !fs::symlink_metadata(&proxy).is_ok_and(|info| info.is_dir()) {
-                            remove_entry(&proxy)?;
+                        for filename in [bin.to_owned(), super::binary::batch_name(bin)] {
+                            let relative = bin_dir.join(filename);
+                            check_parents(staging, &relative)?;
+                            let proxy = staging.join(relative);
+                            // A directory may be an unrelated user-created entry.
+                            if !fs::symlink_metadata(&proxy).is_ok_and(|info| info.is_dir()) {
+                                remove_entry(&proxy)?;
+                            }
                         }
                     }
                 }

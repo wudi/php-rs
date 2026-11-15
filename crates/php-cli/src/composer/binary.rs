@@ -10,16 +10,25 @@ use serde_json::Value;
 
 use super::{Result, install::Package, relative_path};
 
-pub(super) fn directory(manifest: &Value, root: &Path, vendor: &Path) -> Result<PathBuf> {
-    let compatibility = env::var("COMPOSER_BIN_COMPAT").ok().or_else(|| {
+pub(super) fn full_compatibility(manifest: &Value) -> Result<bool> {
+    let compatibility = env::var("COMPOSER_BIN_COMPAT")
+        .ok()
+        .filter(|value| !value.is_empty());
+    match compatibility.as_deref().or_else(|| {
         manifest
             .pointer("/config/bin-compat")
             .and_then(Value::as_str)
-            .map(str::to_owned)
-    });
-    if !matches!(compatibility.as_deref(), None | Some("auto" | "proxy")) {
-        return Err("native installation currently supports bin-compat auto and proxy".into());
+    }) {
+        None | Some("auto" | "proxy" | "symlink") => Ok(false),
+        Some("full") => Ok(true),
+        Some(value) => Err(format!(
+            "Invalid value for 'bin-compat': {value}. Expected auto, full or proxy"
+        )
+        .into()),
     }
+}
+
+pub(super) fn directory(manifest: &Value, root: &Path, vendor: &Path) -> Result<PathBuf> {
     let configured = env::var_os("COMPOSER_BIN_DIR")
         .map(PathBuf::from)
         .or_else(|| {
@@ -54,6 +63,7 @@ pub(super) fn install(
     bin_dir: &Path,
     packages: &[Package],
     warn_on_overwrite: bool,
+    full_compatibility: bool,
 ) -> Result<()> {
     let directory = vendor.join(bin_dir);
     for package in packages {
@@ -91,35 +101,83 @@ pub(super) fn install(
                 warn("found a directory at that path");
                 continue;
             }
-            let Ok(package_relative) = target.strip_prefix(&install_path) else {
+            let Ok(canonical) = target.strip_prefix(&install_path) else {
                 warn("the bin resolves to a path outside of the package directory");
                 continue;
             };
+            let declared = Path::new(bin);
+            let entry = if declared.is_absolute()
+                || declared
+                    .components()
+                    .any(|part| part == Component::ParentDir)
+            {
+                canonical
+            } else {
+                declared
+            };
+            let path = Path::new(&package.name).join(entry);
+            let relative = relative_path(bin_dir, &path);
+            let autoload = relative_path(bin_dir, Path::new("autoload.php"));
+            if full_compatibility
+                && directory
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .iter()
+                    .any(|byte| matches!(byte, b'"' | b'\r' | b'\n' | 0x1a))
+            {
+                warn(
+                    "the path contains a double quote or line break, which cannot be used in a Windows bin proxy",
+                );
+                continue;
+            }
             create_directory(vendor, bin_dir)?;
             let link = directory.join(name);
-            let relative = relative_path(bin_dir, &Path::new(&package.name).join(package_relative));
-            let autoload = relative_path(bin_dir, Path::new("autoload.php"));
-            let contents = proxy(&target, &relative, &autoload)?;
-            let mut file = match OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o777)
-                .open(&link)
-            {
-                Ok(file) => file,
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if warn_on_overwrite {
-                        warn("name conflicts with an existing file");
-                    }
-                    continue;
-                }
-                Err(error) => return Err(error.into()),
+            let mut bytes = Vec::new();
+            File::open(&target)?.take(500).read_to_end(&mut bytes)?;
+            let batch_only = full_compatibility && path.extension().is_some_and(|ext| ext == "bat");
+            let body = if batch_only {
+                batch_proxy(&bytes, &relative, name)
+            } else {
+                proxy(&bytes, &relative, &autoload)
             };
-            file.write_all(contents.as_bytes())?;
-            fs::set_permissions(target, file.metadata()?.permissions())?;
+            let Some(permissions) = write_proxy(&link, &body)? else {
+                if warn_on_overwrite {
+                    warn("name conflicts with an existing file");
+                }
+                continue;
+            };
+            if full_compatibility && !batch_only {
+                let batch = batch_name(name);
+                let body = batch_proxy(&bytes, &relative, name);
+                if write_proxy(&directory.join(batch), &body)?.is_none() {
+                    warn("a .bat proxy was already installed");
+                }
+            }
+            fs::set_permissions(target, permissions)?;
         }
     }
     Ok(())
+}
+
+pub(super) fn batch_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
+    let mut batch = name.to_owned();
+    batch.push(".bat");
+    batch
+}
+
+fn write_proxy(path: &Path, contents: &str) -> Result<Option<fs::Permissions>> {
+    let mut file = match OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o777)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    file.write_all(contents.as_bytes())?;
+    Ok(Some(file.metadata()?.permissions()))
 }
 
 fn create_directory(vendor: &Path, bin_dir: &Path) -> Result<()> {
@@ -140,18 +198,61 @@ fn unsafe_character(byte: u8) -> bool {
     byte.is_ascii_control() || b"*$\x60\"&^|<>()%!;".contains(&byte)
 }
 
-fn proxy(target: &Path, relative: &Path, autoload: &Path) -> Result<String> {
+fn shebang_caller(line: &[u8]) -> Option<String> {
+    static SHEBANG: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^#!(?:/[a-zA-Z0-9_.+-]+)*/([a-zA-Z0-9_.+][a-zA-Z0-9_.+-]*(?:[ \t].*)?)$")
+            .unwrap()
+    });
+    static ENV: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^env[ \t]+(?:-S[ \t]*)?").unwrap());
+    let line = std::str::from_utf8(line)
+        .ok()?
+        .trim_end_matches([' ', '\t', '\r', '\n']);
+    let captures = SHEBANG.captures(line)?;
+    let caller = captures.get(1)?.as_str();
+    if caller.bytes().any(unsafe_character) {
+        return None;
+    }
+    let caller = ENV.replace(caller, "");
+    match caller.as_ref() {
+        "" | "env" => None,
+        caller if caller.starts_with('-') => Some(format!("env {caller}")),
+        _ => Some(caller.into_owned()),
+    }
+}
+
+fn is_php(caller: &str) -> bool {
+    static PHP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^php[0-9.]*(?:[ \t]|$)").unwrap());
+    PHP.is_match(caller)
+}
+
+fn batch_proxy(bytes: &[u8], relative: &Path, name: &std::ffi::OsStr) -> String {
+    let caller = if matches!(
+        relative.extension().and_then(|ext| ext.to_str()),
+        Some("bat" | "exe")
+    ) {
+        "call".to_owned()
+    } else {
+        let first_line = bytes
+            .split(|byte| *byte == b'\n')
+            .next()
+            .unwrap_or_default();
+        shebang_caller(first_line).unwrap_or_else(|| "php".into())
+    };
+    let target = if is_php(&caller) {
+        Path::new(name)
+    } else {
+        relative
+    };
+    let target = target.to_string_lossy().replace('%', "%%");
+    format!(
+        "@ECHO OFF\r\nsetlocal DISABLEDELAYEDEXPANSION\r\nSET \"BIN_TARGET=%~dp0/{target}\"\r\nSET \"COMPOSER_RUNTIME_BIN_DIR=%~dp0\"\r\n{caller} \"%BIN_TARGET%\" %*\r\n"
+    )
+}
+
+fn proxy(bytes: &[u8], relative: &Path, autoload: &Path) -> String {
     static PHP: LazyLock<BytesRegex> =
         LazyLock::new(|| BytesRegex::new(r"^(#![^\n]*\n)?[\r\n\t ]*<\?php").unwrap());
-    static SHEBANG: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r"^#!(?:/[a-zA-Z0-9_.+-]+)*/((?:env[ \t]+(?:-S[ \t]*)?)?php[0-9.]*(?:[ \t].*)?)$",
-        )
-        .unwrap()
-    });
-    let mut bytes = Vec::new();
-    File::open(target)?.take(500).read_to_end(&mut bytes)?;
-    let Some(captures) = PHP.captures(&bytes) else {
+    let Some(captures) = PHP.captures(bytes) else {
         static MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"@DIR@|@FILE@").unwrap());
         let dir = shell_quote(
             &relative
@@ -166,7 +267,7 @@ fn proxy(target: &Path, relative: &Path, autoload: &Path) -> Result<String> {
                 .expect("binary filename")
                 .to_string_lossy(),
         );
-        return Ok(MARKER
+        return MARKER
             .replace_all(
                 include_str!("runtime/bin-proxy.sh"),
                 |markers: &Captures| {
@@ -177,19 +278,13 @@ fn proxy(target: &Path, relative: &Path, autoload: &Path) -> Result<String> {
                     }
                 },
             )
-            .into_owned());
+            .into_owned();
     };
     let shebang = captures
         .get(1)
+        .filter(|line| shebang_caller(line.as_bytes()).is_some_and(|caller| is_php(&caller)))
         .and_then(|line| std::str::from_utf8(line.as_bytes()).ok())
-        .map(str::trim_end)
-        .filter(|line| {
-            SHEBANG.captures(line).is_some_and(|matched| {
-                !matched[1]
-                    .bytes()
-                    .any(|byte| byte != b'\t' && unsafe_character(byte))
-            })
-        })
+        .map(|line| line.trim_end_matches([' ', '\t', '\r', '\n']))
         .unwrap_or("#!/usr/bin/env php");
     let target = php_path(relative);
     let autoload = php_path(autoload);
@@ -206,9 +301,9 @@ fn proxy(target: &Path, relative: &Path, autoload: &Path) -> Result<String> {
     } else {
         "\n".to_owned()
     };
-    Ok(format!(
+    format!(
         "{shebang}\n<?php\n\n/**\n * Proxy PHP file generated by Composer\n *\n * This file includes the referenced bin path ({comment})\n *{hint}\n * @generated\n */\n\nnamespace Composer;\n\n$GLOBALS['_composer_bin_dir'] = __DIR__;\n$GLOBALS['_composer_autoload_path'] = {autoload};\n\n{wrapper}return include {target};\n"
-    ))
+    )
 }
 
 fn shell_quote(value: &str) -> String {

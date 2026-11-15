@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import tempfile
 import zipfile
@@ -127,6 +128,7 @@ def verify(root, official, native):
     verify_require(root, official, native, run, flags)
     verify_remove(root, official, native, run, flags)
     verify_refresh(root, official, native, run, flags)
+    verify_binary_proxies(root, official, native, run, flags)
     print("Local package resolution, platform backtracking, virtual links, dev locks, policy and official install matched")
 
 
@@ -738,6 +740,55 @@ def verify_refresh(root, official, native, run, flags):
         snapshots[label] = refreshed
     assert snapshots["official"] == snapshots["rust"]
     print("Lock refresh metadata, immutable versions and references, and failed refresh rollback matched")
+
+
+def verify_binary_proxies(root, official, native, run, flags):
+    archive = root / "with-binaries.zip"
+    with zipfile.ZipFile(archive, "w") as payload:
+        payload.writestr("pkg/tools/real.php", '#!/usr/bin/env -S php -d display_errors=1\n<?php echo "php";')
+        payload.writestr("pkg/tools/shell", "#!/bin/sh\nprintf 'shell %s' \"$1\"\n")
+        payload.writestr("pkg/tools/windows.bat", "@ECHO OFF\r\nECHO batch\r\n")
+        alias = zipfile.ZipInfo("pkg/tools/alias")
+        alias.create_system = 3
+        alias.external_attr = (stat.S_IFLNK | 0o777) << 16
+        payload.writestr(alias, "real.php")
+
+    for mode in ("proxy", "full"):
+        outputs = {}
+        for label, command in (("official", official), ("rust", native)):
+            project = root / f"binaries-{mode}-{label}"
+            project.mkdir()
+            manifest = {
+                "name": "fixture/binary-generator",
+                "require": {"fixture/binaries": "*"},
+                "config": {"vendor-dir": "deps/vendor", "bin-dir": "deps/vendor/tools/bin", "bin-compat": mode},
+                "repositories": [
+                    {"packagist.org": False},
+                    {"type": "package", "package": {
+                        "name": "fixture/binaries", "version": "1.0.0",
+                        "dist": {"type": "zip", "url": archive.as_uri()},
+                        "bin": ["tools/alias", "tools/shell", "tools/windows.bat"],
+                    }},
+                ],
+            }
+            (project / "composer.json").write_text(json.dumps(manifest))
+            run([*command, "update", "--no-audit", *flags], project)
+            directory = project / manifest["config"]["bin-dir"]
+            outputs[label] = {
+                path.name: (path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
+                for path in directory.iterdir()
+            }
+            expected = {"alias", "shell", "windows.bat"}
+            if mode == "full":
+                expected.update(("alias.bat", "shell.bat"))
+            assert outputs[label].keys() == expected
+            assert b"/fixture/binaries/tools/alias" in outputs[label]["alias"][0]
+            assert run([official[0], str(directory / "alias")], project) == "php"
+            assert run([str(directory / "shell"), "two words"], project) == "shell two words"
+            run([*command, "remove", "fixture/binaries", "--no-audit", *flags], project)
+            assert not directory.exists() or not list(directory.iterdir())
+        assert outputs["official"] == outputs["rust"], mode
+    print("PHP, shell, batch, symlink and removal behavior for executable proxies matched")
 
 
 if __name__ == "__main__":

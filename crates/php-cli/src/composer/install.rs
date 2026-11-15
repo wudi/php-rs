@@ -148,6 +148,7 @@ pub(super) fn install_locked(
 ) -> Result<ExitCode> {
     let vendor_dir = vendor_directory(manifest)?;
     let bin_dir = binary::directory(manifest, root, &vendor_dir)?;
+    let full_bins = binary::full_compatibility(manifest)?;
     let vendor = root.join(&vendor_dir);
     let parent = vendor.parent().expect("vendor has a parent");
     let development = if options.no_dev {
@@ -388,7 +389,7 @@ pub(super) fn install_locked(
         }
         installed = metadata::inventory(&packages, !options.no_dev);
     }
-    binary::install(&staging, &bin_dir, &packages, previous.is_none())?;
+    binary::install(&staging, &bin_dir, &packages, previous.is_none(), full_bins)?;
     metadata::write_inventory(
         &staging.join("composer"),
         &vendor_dir,
