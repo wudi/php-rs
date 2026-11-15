@@ -55,3 +55,12 @@ function make_return_item(): Item {
 gc_collect_cycles();
 $returned = make_return_item();
 echo gc_status()['roots'], "\n";
+
+function read_global_item(): Item {
+    return $GLOBALS['item'];
+}
+
+gc_collect_cycles();
+$global = read_global_item();
+echo gc_status()['roots'], "\n";
+var_dump($global === $item);

@@ -1955,7 +1955,7 @@ impl Vm {
                 return Zval::Obj(t.clone());
             }
         }
-        match self.var_get(target, name) {
+        match self.var_lookup(target, name) {
             Some(v) => v.deref(),
             None => {
                 if !is {

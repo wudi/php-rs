@@ -1278,13 +1278,17 @@ impl Vm {
 
     /// Look up a variable of frame `fi` by name (no creation).
     pub fn var_get(&self, fi: usize, name: &[u8]) -> Option<Zval> {
+        self.var_lookup(fi, name).cloned()
+    }
+
+    fn var_lookup(&self, fi: usize, name: &[u8]) -> Option<&Zval> {
         let (fi, slot) = self.var_owner(fi, name);
         let f = &self.frames[fi];
         if let Some(i) = slot {
             let v = &f.slots[i as usize];
-            return if v.is_undef() { None } else { Some(v.clone()) };
+            return (!v.is_undef()).then_some(v);
         }
-        f.sym.as_ref().and_then(|s| s.get_str(name)).cloned()
+        f.sym.as_ref().and_then(|s| s.get_str(name))
     }
 
     /// Pointer to a variable slot of frame `fi`, creating it if needed.
