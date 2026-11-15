@@ -108,7 +108,37 @@ pub(super) fn clone_snapshot(source: &Path, destination: &Path) -> bool {
     unsafe { libc::clonefile(source.as_ptr(), destination.as_ptr(), CLONE_NOFOLLOW) == 0 }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub(super) fn clone_snapshot(source: &Path, destination: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let Ok(input) = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(source)
+    else {
+        return false;
+    };
+    if !input.metadata().is_ok_and(|info| info.is_file()) {
+        return false;
+    }
+    let Ok(output) = File::options()
+        .write(true)
+        .create_new(true)
+        .open(destination)
+    else {
+        return false;
+    };
+    // Both descriptors stay open for the duration of the reflink request.
+    if unsafe { libc::ioctl(output.as_raw_fd(), libc::FICLONE, input.as_raw_fd()) } == 0 {
+        return true;
+    }
+    let _ = fs::remove_file(destination);
+    false
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(super) fn clone_snapshot(_source: &Path, _destination: &Path) -> bool {
     false
 }

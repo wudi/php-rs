@@ -56,6 +56,9 @@ The installer reuses ZIP archives in Composer's dist cache. It resolves
 `COMPOSER_CACHE_FILES_DIR` and `COMPOSER_CACHE_DIR` and honors read-only cache
 settings and `--no-cache`. A cached archive with a lock checksum is checked
 before extraction. New archives are published atomically after extraction.
+`install --download-only` populates the ZIP cache after download and checksum
+validation, without creating or changing vendor. Linux uses file reflinks for
+cache snapshots when the filesystem supports them.
 The current cache key uses the URL from the lock file. Cache keys rewritten
 by repository adapters or plugins remain to be implemented. Set
 `COMPOSER_DISABLE_NETWORK=1` to exercise offline reinstallation.

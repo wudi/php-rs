@@ -18,6 +18,7 @@ struct Options {
     no_plugins: bool,
     no_autoloader: bool,
     no_cache: bool,
+    download_only: bool,
     platform_filter: platform_install::Filter,
 }
 
@@ -140,6 +141,27 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     };
     let plan = transaction::Plan::build(&vendor, previous.as_ref(), &packages)?;
     plan.report();
+    let secure_http = manifest
+        .pointer("/config/secure-http")
+        .and_then(Value::as_bool)
+        != Some(false);
+    let cache = (!options.no_cache)
+        .then(|| Cache::from_config(&root, &manifest))
+        .flatten();
+    if options.download_only {
+        if !plan.downloads.is_empty() {
+            let work = tempfile::tempdir_in(parent)?;
+            download::install(
+                &plan.downloads,
+                work.path(),
+                None,
+                secure_http,
+                cache.as_ref(),
+            )?;
+        }
+        drop(install_lock);
+        return scripts.dispatch("post-install-cmd");
+    }
     if previous.as_ref() == Some(&installed)
         && plan.downloads.is_empty()
         && vendor.join("composer/installed.php").is_file()
@@ -173,17 +195,10 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     let work = tempfile::tempdir_in(parent)?;
     let staging = work.path().join("vendor");
     plan.prepare(&vendor, &staging, &bin_dir)?;
-    let secure_http = manifest
-        .pointer("/config/secure-http")
-        .and_then(Value::as_bool)
-        != Some(false);
-    let cache = (!options.no_cache)
-        .then(|| Cache::from_config(&root, &manifest))
-        .flatten();
     download::install(
         &plan.downloads,
         work.path(),
-        &staging,
+        Some(&staging),
         secure_http,
         cache.as_ref(),
     )?;
@@ -274,6 +289,7 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Opti
             Some("--no-plugins") => options.no_plugins = true,
             Some("--no-autoloader") => options.no_autoloader = true,
             Some("--no-cache") => options.no_cache = true,
+            Some("--download-only") => options.download_only = true,
             Some("--ignore-platform-reqs") => options.platform_filter.all = true,
             Some("--ignore-platform-req") => {
                 let name = args.next().ok_or("missing platform requirement")?;
