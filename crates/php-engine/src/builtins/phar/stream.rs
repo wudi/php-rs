@@ -221,6 +221,9 @@ pub fn open(
         ));
         return None;
     }
+    if !is_write {
+        a.borrow_mut().open_backing_stream(vm);
+    }
     // read the entry up front: the whole archive image is the source
     let raw = vm.ext.phar.stream_image(&a.borrow());
     let validation = {
@@ -275,6 +278,12 @@ pub struct PharStream {
     pub pos: usize,
     pub dirty: bool,
     pub writable: bool,
+}
+
+impl Drop for PharStream {
+    fn drop(&mut self) {
+        super::release_backing_stream(&self.archive);
+    }
 }
 
 impl PharStream {

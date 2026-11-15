@@ -94,6 +94,14 @@ pub(crate) struct FsData {
     pub phar: Option<Rc<std::cell::RefCell<crate::builtins::phar::Archive>>>,
 }
 
+impl Drop for FsData {
+    fn drop(&mut self) {
+        if let Some(archive) = &self.phar {
+            super::phar::release_backing_stream(archive);
+        }
+    }
+}
+
 /// `php_csv_handle_escape_argument`: -1 is "no escape" (PHP_CSV_NO_ESCAPE).
 const NO_ESCAPE: i32 = -1;
 

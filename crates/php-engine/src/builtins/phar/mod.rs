@@ -184,6 +184,8 @@ pub struct Archive {
     pub ext_len: usize,
     /// whole-file compression (`PHAR_FILE_COMPRESSED_*`)
     pub compression: u32,
+    /// Whether Zend's backing stream for a native, uncompressed PHAR is open.
+    backing_stream_open: bool,
 }
 
 impl Archive {
@@ -212,6 +214,21 @@ impl Archive {
             max_timestamp: 0,
             ext_len: 0,
             compression: 0,
+            backing_stream_open: false,
+        }
+    }
+
+    fn open_backing_stream(&mut self, vm: &mut Vm) {
+        if !self.backing_stream_open
+            && !self.is_tar
+            && !self.is_zip
+            && self.compression == 0
+            && !self.is_brandnew
+        {
+            self.backing_stream_open = true;
+            // Zend registers the archive's backing stream separately from
+            // the entry stream.
+            crate::resource::burn_resource_id(vm);
         }
     }
 
@@ -241,6 +258,16 @@ impl Archive {
             }
             end = i;
         }
+    }
+}
+
+pub(crate) fn release_backing_stream(archive: &Rc<RefCell<Archive>>) {
+    // The filename map owns one reference. Drop the backing stream when
+    // its last user-facing archive object or entry stream is released.
+    if Rc::strong_count(archive) == 2
+        && let Ok(mut archive) = archive.try_borrow_mut()
+    {
+        archive.backing_stream_open = false;
     }
 }
 
@@ -1635,7 +1662,8 @@ pub fn open_from_filename(
             String::from_utf8_lossy(fname)
         ));
     };
-    let a = parse(&all, fname, alias)?;
+    let mut a = parse(&all, fname, alias)?;
+    a.open_backing_stream(vm);
     let rc = Rc::new(RefCell::new(a));
     vm.ext.phar.insert(rc.clone());
     Ok(rc)
@@ -1711,7 +1739,7 @@ pub fn open_or_create(
     }
     if let Some(all) = read_file(fname) {
         return match parse(&all, fname, alias) {
-            Ok(a) => {
+            Ok(mut a) => {
                 // `phar_open_from_fp` cannot take an alias another live archive
                 // already answers to (phar.c:1292)
                 if let Some(ex) = vm.ext.phar.lookup_alias(&a.alias)
@@ -1736,6 +1764,7 @@ pub fn open_or_create(
                         ),
                     });
                 }
+                a.open_backing_stream(vm);
                 let rc = Rc::new(RefCell::new(a));
                 vm.ext.phar.insert(rc.clone());
                 if rc.borrow().is_data || !readonly(vm) {
