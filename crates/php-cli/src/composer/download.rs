@@ -3,6 +3,7 @@ use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -22,6 +23,44 @@ struct Transport<'a> {
     auth: &'a Auth,
     secure_http: bool,
     offline: bool,
+}
+
+pub(super) struct ExtractionSlots {
+    available: Mutex<usize>,
+    changed: Condvar,
+}
+
+impl ExtractionSlots {
+    fn new() -> Self {
+        let fallback = thread::available_parallelism().map_or(1, |count| count.get().min(8));
+        let limit = env::var("COMPOSER_MAX_PARALLEL_PROCESSES")
+            .ok()
+            .and_then(|value| value.trim().parse::<i32>().ok())
+            .map_or(fallback, |value| value.clamp(1, 50) as usize);
+        Self {
+            available: Mutex::new(limit),
+            changed: Condvar::new(),
+        }
+    }
+
+    pub(super) fn acquire(&self) -> ExtractionSlot<'_> {
+        let available = self.available.lock().unwrap();
+        let mut available = self
+            .changed
+            .wait_while(available, |count| *count == 0)
+            .unwrap();
+        *available -= 1;
+        ExtractionSlot(self)
+    }
+}
+
+pub(super) struct ExtractionSlot<'a>(&'a ExtractionSlots);
+
+impl Drop for ExtractionSlot<'_> {
+    fn drop(&mut self) {
+        *self.0.available.lock().unwrap() += 1;
+        self.0.changed.notify_one();
+    }
 }
 
 pub(super) fn install(
@@ -46,6 +85,7 @@ pub(super) fn install(
     let trees = vendor
         .and(cache)
         .and_then(|cache| TreeCache::new(cache, work));
+    let slots = ExtractionSlots::new();
     let next = AtomicUsize::new(0);
     let cancelled = AtomicBool::new(false);
     thread::scope(|scope| {
@@ -108,7 +148,14 @@ pub(super) fn install(
                             && cache.restore(package, &archive)?
                         {
                             let extracted = vendor.map_or(Ok(()), |vendor| {
-                                extract_package(package, &archive, work, vendor, trees.as_ref())
+                                extract_package(
+                                    package,
+                                    &archive,
+                                    work,
+                                    vendor,
+                                    trees.as_ref(),
+                                    &slots,
+                                )
                             });
                             std::fs::remove_file(&archive)?;
                             if extracted.is_ok() {
@@ -128,7 +175,14 @@ pub(super) fn install(
                         fetch(request, &archive, package, &transport)
                             .map_err(|error| format!("{}: {error}", package.name))?;
                         if let Some(vendor) = vendor {
-                            extract_package(package, &archive, work, vendor, trees.as_ref())?;
+                            extract_package(
+                                package,
+                                &archive,
+                                work,
+                                vendor,
+                                trees.as_ref(),
+                                &slots,
+                            )?;
                         }
                         if !cache.is_some_and(|cache| cache.store(package, &archive)) {
                             std::fs::remove_file(archive)?;

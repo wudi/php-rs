@@ -748,6 +748,7 @@ pub(super) fn extract_package(
     work: &Path,
     vendor: &Path,
     trees: Option<&super::tree_cache::TreeCache>,
+    slots: &download::ExtractionSlots,
 ) -> Result<()> {
     let destination = vendor.join(&package.name);
     let key = trees.and_then(|cache| cache.key(archive));
@@ -757,6 +758,9 @@ pub(super) fn extract_package(
         report_tree_restore(package);
         return Ok(());
     }
+    // Download and cache lookups can overlap, while unzip and the resulting
+    // filesystem writes use a separate concurrency budget.
+    let _slot = slots.acquire();
     fs::create_dir_all(destination.parent().expect("package has a vendor"))?;
     eprintln!(
         "  - Installing {} ({}): Extracting archive",
