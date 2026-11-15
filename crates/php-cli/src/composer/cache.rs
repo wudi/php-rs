@@ -17,88 +17,26 @@ pub(super) struct Cache {
 
 impl Cache {
     pub(super) fn from_config(project: &Path, manifest: &Value) -> Option<Self> {
-        let ttl = manifest
-            .pointer("/config/cache-files-ttl")
-            .or_else(|| manifest.pointer("/config/cache-ttl"));
-        if ttl
-            .and_then(Value::as_i64)
-            .is_some_and(|seconds| seconds <= 0)
-        {
+        let ttl = cache_ttl(manifest, true);
+        if ttl.is_zero() {
             return None;
         }
-        let home = env_path("HOME");
-        let composer_home = env_path("COMPOSER_HOME");
-        let default_cache = || {
-            if let Some(home) = composer_home {
-                return Some(home.join("cache"));
-            }
-            if cfg!(target_os = "macos") {
-                return Some(home.as_ref()?.join("Library/Caches/composer"));
-            }
-            Some(
-                env_path("XDG_CACHE_HOME")
-                    .or_else(|| home.as_ref().map(|home| home.join(".cache")))?
-                    .join("composer"),
-            )
-        };
-        let base = env_path("COMPOSER_CACHE_DIR")
-            .or_else(|| {
-                manifest
-                    .pointer("/config/cache-dir")
-                    .and_then(Value::as_str)
-                    .map(PathBuf::from)
-            })
-            .or_else(default_cache);
-        let directory = env_path("COMPOSER_CACHE_FILES_DIR")
-            .or_else(|| {
-                manifest
-                    .pointer("/config/cache-files-dir")
-                    .and_then(Value::as_str)
-                    .map(PathBuf::from)
-            })
-            .or_else(|| base.as_ref().map(|base| base.join("files")))?;
-        let directory = directory.to_str()?;
-        if directory.is_empty() {
-            return None;
-        }
-        let directory = if directory.contains("{$cache-dir}") {
-            directory.replace("{$cache-dir}", base.as_ref()?.to_str()?)
-        } else {
-            directory.to_owned()
-        };
-        let root = if let Some(relative) = directory.strip_prefix("~/") {
-            home?.join(relative)
-        } else {
-            project.join(directory)
-        };
+        let root = CachePaths::from_config(project, manifest).files?;
         if root.starts_with("/dev/null") {
             return None;
         }
-        let read_only = env::var("COMPOSER_CACHE_READ_ONLY")
-            .ok()
-            .filter(|value| !value.is_empty())
-            .map_or_else(
-                || {
-                    manifest
-                        .pointer("/config/cache-read-only")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
-                },
-                |value| !matches!(value.as_str(), "false" | "0"),
-            );
+        let read_only = read_only(manifest);
         Some(Self {
             root,
             read_only,
             #[cfg(target_os = "macos")]
-            ttl: std::time::Duration::from_secs(ttl.and_then(Value::as_u64).unwrap_or(15_552_000)),
+            ttl,
         })
     }
 
     #[cfg(target_os = "macos")]
     pub(super) fn tree_settings(&self) -> (PathBuf, bool, std::time::Duration) {
-        let mut path = self.root.as_os_str().to_owned();
-        path.push(".php-rs-extracted-v3");
-        (path.into(), self.read_only, self.ttl)
+        (tree_path(&self.root), self.read_only, self.ttl)
     }
 
     fn path(&self, package: &Package) -> PathBuf {
@@ -121,6 +59,11 @@ impl Cache {
         {
             fs::remove_file(archive)?;
             return Ok(false);
+        }
+        if !self.read_only
+            && let Ok(file) = File::open(path)
+        {
+            let _ = file.set_times(fs::FileTimes::new().set_accessed(std::time::SystemTime::now()));
         }
         Ok(true)
     }
@@ -168,6 +111,104 @@ pub(super) fn clone_snapshot(source: &Path, destination: &Path) -> bool {
 #[cfg(not(target_os = "macos"))]
 pub(super) fn clone_snapshot(_source: &Path, _destination: &Path) -> bool {
     false
+}
+
+pub(super) struct CachePaths {
+    pub(super) base: Option<PathBuf>,
+    pub(super) files: Option<PathBuf>,
+    pub(super) repo: Option<PathBuf>,
+    pub(super) vcs: Option<PathBuf>,
+}
+
+impl CachePaths {
+    pub(super) fn from_config(project: &Path, manifest: &Value) -> Self {
+        let home = env_path("HOME");
+        let composer_home = env_path("COMPOSER_HOME");
+        let default_cache = || {
+            if let Some(home) = &composer_home {
+                return Some(home.join("cache"));
+            }
+            if cfg!(target_os = "macos") {
+                return Some(home.as_ref()?.join("Library/Caches/composer"));
+            }
+            Some(
+                env_path("XDG_CACHE_HOME")
+                    .or_else(|| home.as_ref().map(|home| home.join(".cache")))?
+                    .join("composer"),
+            )
+        };
+        let expand_home = |path: PathBuf| -> Option<PathBuf> {
+            if let Some(relative) = path.to_str().and_then(|path| path.strip_prefix("~/")) {
+                Some(home.as_ref()?.join(relative))
+            } else {
+                Some(project.join(path))
+            }
+        };
+        let base = configured(manifest, "COMPOSER_CACHE_DIR", "cache-dir")
+            .or_else(default_cache)
+            .and_then(expand_home);
+        let child = |name: &str, env: &str, config: &str| -> Option<PathBuf> {
+            let Some(path) = configured(manifest, env, config) else {
+                return base.as_ref().map(|base| base.join(name));
+            };
+            let path = path.to_str()?;
+            if path.contains("{$cache-dir}") {
+                Some(PathBuf::from(
+                    path.replace("{$cache-dir}", base.as_ref()?.to_str()?),
+                ))
+            } else {
+                expand_home(PathBuf::from(path))
+            }
+        };
+        let files = child("files", "COMPOSER_CACHE_FILES_DIR", "cache-files-dir");
+        let repo = child("repo", "COMPOSER_CACHE_REPO_DIR", "cache-repo-dir");
+        let vcs = child("vcs", "COMPOSER_CACHE_VCS_DIR", "cache-vcs-dir");
+        Self {
+            base,
+            files,
+            repo,
+            vcs,
+        }
+    }
+}
+
+fn configured(manifest: &Value, env: &str, key: &str) -> Option<PathBuf> {
+    env_path(env).or_else(|| {
+        manifest["config"][key]
+            .as_str()
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+    })
+}
+
+pub(super) fn cache_ttl(manifest: &Value, files: bool) -> std::time::Duration {
+    let config = &manifest["config"];
+    let mut ttl = config["cache-files-ttl"].as_i64().filter(|_| files);
+    if ttl.is_none() {
+        ttl = config["cache-ttl"].as_i64();
+    }
+    std::time::Duration::from_secs(ttl.unwrap_or(15_552_000).max(0) as u64)
+}
+
+pub(super) fn read_only(manifest: &Value) -> bool {
+    env::var("COMPOSER_CACHE_READ_ONLY")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map_or_else(
+            || {
+                manifest["config"]["cache-read-only"]
+                    .as_bool()
+                    .unwrap_or(false)
+            },
+            |value| !matches!(value.as_str(), "false" | "0"),
+        )
+}
+
+pub(super) fn tree_path(root: &Path) -> PathBuf {
+    let normalized: PathBuf = root.components().collect();
+    let mut path = normalized.into_os_string();
+    path.push(".php-rs-extracted-v3");
+    path.into()
 }
 
 fn env_path(name: &str) -> Option<PathBuf> {
