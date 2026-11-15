@@ -520,9 +520,8 @@ pub struct Vm {
     pub assertions: i64,
     /// `BG(page_*)`: the main script's stat, computed once by php_statpage
     pub page_stat: Option<crate::builtins::fs::PageStat>,
-    /// `BG(realpath_cache)`: the requested paths realpath() resolved, with the
-    /// resolved name, whether it is a directory, and its expiry
-    pub realpath_cache: Vec<(Vec<u8>, Vec<u8>, bool, i64)>,
+    /// `BG(realpath_cache)`: resolved entries keyed by the requested path.
+    pub(crate) realpath_cache: indexmap::IndexMap<Vec<u8>, crate::builtins::fs::RealpathCacheEntry>,
     /// cached closures for first-class callables of builtin functions
     pub rand: crate::builtins::random::RandState,
     pub ext: crate::builtins::ExtState,
@@ -765,7 +764,7 @@ impl Vm {
             stack_limit: 0,
             assertions: 1,
             page_stat: None,
-            realpath_cache: Vec::new(),
+            realpath_cache: indexmap::IndexMap::new(),
             rand: Default::default(),
             ext: Default::default(),
             halt_offsets: HashMap::new(),
