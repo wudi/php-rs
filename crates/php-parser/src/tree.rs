@@ -71,29 +71,48 @@ fn stmt(kind: StmtKind, line: u32, span: Span) -> Stmt {
 // node inspection helpers
 // ---------------------------------------------------------------------------
 
-/// Last terminal in the subtree.
-pub(crate) fn last_tok(n: &PNode) -> Option<&DefaultLexeme<u32>> {
-    let mut stack = SmallVec::<[&PNode; 16]>::new();
-    stack.push(n);
-    while let Some(x) = stack.pop() {
-        match x {
+/// Find an edge terminal without copying the siblings onto the search stack.
+fn edge_tok<const LAST: bool>(mut node: &PNode) -> Option<&DefaultLexeme<u32>> {
+    let mut pending = SmallVec::<[&[PNode]; 16]>::new();
+    loop {
+        match node {
             Node::Term { lexeme } => return Some(lexeme),
-            Node::Nonterm { nodes, .. } => stack.extend(nodes.iter()),
+            Node::Nonterm { nodes, .. } => {
+                let edge = if LAST {
+                    nodes.split_last()
+                } else {
+                    nodes.split_first()
+                };
+                if let Some((child, siblings)) = edge {
+                    if !siblings.is_empty() {
+                        pending.push(siblings);
+                    }
+                    node = child;
+                    continue;
+                }
+            }
         }
+        let siblings = pending.last_mut()?;
+        let (child, rest) = if LAST {
+            siblings.split_last()
+        } else {
+            siblings.split_first()
+        }?;
+        if rest.is_empty() {
+            pending.pop();
+        } else {
+            *siblings = rest;
+        }
+        node = child;
     }
-    None
+}
+
+pub(crate) fn last_tok(n: &PNode) -> Option<&DefaultLexeme<u32>> {
+    edge_tok::<true>(n)
 }
 
 pub(crate) fn first_tok(n: &PNode) -> Option<&DefaultLexeme<u32>> {
-    let mut stack = SmallVec::<[&PNode; 16]>::new();
-    stack.push(n);
-    while let Some(x) = stack.pop() {
-        match x {
-            Node::Term { lexeme } => return Some(lexeme),
-            Node::Nonterm { nodes, .. } => stack.extend(nodes.iter().rev()),
-        }
-    }
-    None
+    edge_tok::<false>(n)
 }
 
 impl<'a> Ctx<'a> {
