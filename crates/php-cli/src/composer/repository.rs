@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::Write;
@@ -13,13 +13,21 @@ use serde_json::Value;
 use sha1::{Digest, Sha1};
 use url::Url;
 
-use super::{Result, cache, lockfile::Json};
+use super::{
+    Result, cache,
+    constraint::Constraint,
+    install::valid_package_name,
+    lockfile::{Json, is_platform},
+    update::version_stability,
+    version,
+};
 
 pub(super) struct Repository<'a> {
     pub(super) packages: Vec<Cow<'a, Value>>,
     pub(super) canonical: bool,
     only: Vec<Regex>,
     exclude: Vec<Regex>,
+    lazy: Option<LazyIndex>,
 }
 
 impl Repository<'_> {
@@ -34,6 +42,9 @@ pub(super) fn load<'a>(
     source: &[u8],
     manifest: &'a Value,
     no_cache: bool,
+    minimum: u8,
+    flags: &BTreeMap<String, u8>,
+    locked: Option<&Value>,
 ) -> Result<Vec<Repository<'a>>> {
     let ordered: Json = serde_json::from_slice(source)?;
     let repositories = &manifest["repositories"];
@@ -61,21 +72,18 @@ pub(super) fn load<'a>(
         {
             continue;
         }
-        let packages = match definition["type"].as_str() {
+        let (packages, lazy) = match definition["type"].as_str() {
             Some("package") => match &definition["package"] {
-                Value::Object(_) => vec![Cow::Borrowed(&definition["package"])],
-                Value::Array(entries) => entries.iter().map(Cow::Borrowed).collect(),
+                Value::Object(_) => (vec![Cow::Borrowed(&definition["package"])], None),
+                Value::Array(entries) => (entries.iter().map(Cow::Borrowed).collect(), None),
                 _ => return Err("invalid inline package repository".into()),
             },
             Some("composer") => {
                 let address = definition["url"]
                     .as_str()
                     .ok_or("Composer repository has no URL")?;
-                client
-                    .packages(root, address)?
-                    .into_iter()
-                    .map(Cow::Owned)
-                    .collect()
+                let (packages, lazy) = client.packages(root, address)?;
+                (packages.into_iter().map(Cow::Owned).collect(), lazy)
             }
             _ => {
                 return Err(
@@ -101,9 +109,230 @@ pub(super) fn load<'a>(
             canonical: definition["canonical"] != false,
             only: filters("only")?,
             exclude: filters("exclude")?,
+            lazy,
         });
     }
+    if result.iter().any(|repo| repo.lazy.is_some()) {
+        load_reachable(&client, &mut result, manifest, minimum, flags, locked)?;
+    }
     Ok(result)
+}
+
+fn requirements(package: &Value, section: &str) -> impl Iterator<Item = (String, String)> {
+    package[section]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, range)| {
+            let range = range.as_str()?;
+            (!is_platform(name) && valid_package_name(name))
+                .then(|| (name.to_ascii_lowercase(), range.to_owned()))
+        })
+}
+
+fn load_reachable(
+    client: &Client,
+    repositories: &mut [Repository<'_>],
+    manifest: &Value,
+    minimum: u8,
+    flags: &BTreeMap<String, u8>,
+    locked: Option<&Value>,
+) -> Result<()> {
+    let mut pending: Vec<_> = requirements(manifest, "require")
+        .chain(requirements(manifest, "require-dev"))
+        .collect();
+    if let Some(lock) = locked {
+        for package in ["packages", "packages-dev"]
+            .into_iter()
+            .flat_map(|section| lock[section].as_array().into_iter().flatten())
+        {
+            pending.extend(requirements(package, "require"));
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut fetched = HashSet::new();
+    let mut indexes: Vec<HashMap<String, Vec<usize>>> = repositories
+        .iter()
+        .map(|repo| {
+            let mut entries = HashMap::<String, Vec<usize>>::new();
+            for (index, package) in repo.packages.iter().enumerate() {
+                if let Some(name) = package["name"].as_str() {
+                    entries
+                        .entry(name.to_ascii_lowercase())
+                        .or_default()
+                        .push(index);
+                }
+            }
+            entries
+        })
+        .collect();
+    // Each dependency level is batched before loading the next level. A
+    // package may be reached through multiple version ranges and is fetched once.
+    while !pending.is_empty() {
+        let mut required = BTreeMap::<String, Vec<Constraint>>::new();
+        for (name, range) in pending.drain(..) {
+            if seen.insert((name.clone(), range.clone())) {
+                let constraint = Constraint::parse(&range)
+                    .ok_or_else(|| format!("invalid constraint {name} {range}"))?;
+                required.entry(name).or_default().push(constraint);
+            }
+        }
+        let mut claimed = HashSet::<String>::new();
+        for (repository_id, (repo, index)) in repositories.iter_mut().zip(&mut indexes).enumerate()
+        {
+            if let Some(lazy) = &repo.lazy {
+                let mut jobs = Vec::new();
+                for name in required
+                    .keys()
+                    .filter(|name| !claimed.contains(*name) && repo.admits(name))
+                {
+                    if !index.contains_key(name)
+                        && lazy.admits(name)
+                        && fetched.insert((repository_id, name.clone()))
+                    {
+                        jobs.push((name, lazy.request(name, false)?));
+                        if flags.get(name).copied().unwrap_or(minimum) >= 20 {
+                            jobs.push((name, lazy.request(name, true)?));
+                        }
+                    }
+                }
+                let (names, requests): (Vec<_>, Vec<_>) = jobs.into_iter().unzip();
+                for (name, response) in names
+                    .into_iter()
+                    .zip(client.includes(&requests, lazy.cache.as_deref())?)
+                {
+                    if let Some(packages) = response["packages"].get(name) {
+                        let versions = expand_versions(packages, response["minified"].as_str())?;
+                        let entries = index.entry(name.clone()).or_default();
+                        for mut package in versions {
+                            if package["name"]
+                                .as_str()
+                                .is_none_or(|candidate| !candidate.eq_ignore_ascii_case(name))
+                            {
+                                return Err(
+                                    "Composer package metadata does not match its index name"
+                                        .into(),
+                                );
+                            }
+                            if let Some(notification) = &lazy.notification {
+                                package
+                                    .as_object_mut()
+                                    .expect("validated package")
+                                    .entry("notification-url")
+                                    .or_insert_with(|| Value::String(notification.clone()));
+                            }
+                            entries.push(repo.packages.len());
+                            repo.packages.push(Cow::Owned(package));
+                        }
+                    }
+                }
+            }
+            for (name, ranges) in &required {
+                if claimed.contains(name) || !repo.admits(name) {
+                    continue;
+                }
+                let Some(entries) = index.get(name) else {
+                    continue;
+                };
+                if repo.canonical {
+                    claimed.insert(name.clone());
+                }
+                for &position in entries {
+                    let package = &repo.packages[position];
+                    let Some(normalized) = package["version"].as_str().and_then(version::normalize)
+                    else {
+                        continue;
+                    };
+                    if version_stability(&normalized) > flags.get(name).copied().unwrap_or(minimum)
+                    {
+                        continue;
+                    }
+                    let exact = Constraint::exact(normalized.clone());
+                    if ranges.iter().any(|range| range.intersects(&exact)) {
+                        pending.extend(requirements(package, "require").map(|(name, range)| {
+                            (
+                                name,
+                                if range == "self.version" {
+                                    normalized.clone()
+                                } else {
+                                    range
+                                },
+                            )
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn expand_versions(data: &Value, format: Option<&str>) -> Result<Vec<Value>> {
+    let versions = data.as_array().ok_or("invalid v2 Composer version list")?;
+    if format.is_none() {
+        return Ok(versions.clone());
+    }
+    if format != Some("composer/2.0") {
+        return Err("unsupported Composer metadata minification format".into());
+    }
+    let mut current = serde_json::Map::new();
+    let mut expanded = Vec::with_capacity(versions.len());
+    for (index, change) in versions.iter().enumerate() {
+        for (key, value) in change
+            .as_object()
+            .ok_or("invalid minified Composer metadata")?
+        {
+            if index > 0 && value == "__unset" {
+                current.remove(key);
+            } else {
+                current.insert(key.clone(), value.clone());
+            }
+        }
+        expanded.push(Value::Object(current.clone()));
+    }
+    Ok(expanded)
+}
+
+struct LazyIndex {
+    root: Url,
+    template: String,
+    cache: Option<PathBuf>,
+    available: Option<HashSet<String>>,
+    patterns: Option<Vec<Regex>>,
+    notification: Option<String>,
+}
+
+impl LazyIndex {
+    fn admits(&self, name: &str) -> bool {
+        if self.available.is_none() && self.patterns.is_none() {
+            return true;
+        }
+        self.available
+            .as_ref()
+            .is_some_and(|names| names.contains(name))
+            || self
+                .patterns
+                .as_ref()
+                .is_some_and(|patterns| patterns.iter().any(|pattern| pattern.is_match(name)))
+    }
+
+    fn request(&self, name: &str, dev: bool) -> Result<Index> {
+        let file = if dev {
+            format!("{name}~dev")
+        } else {
+            name.to_owned()
+        };
+        let url = self.root.join(&self.template.replace("%package%", &file))?;
+        if url.scheme() == "file" && self.root.scheme() != "file" {
+            return Err("remote Composer index cannot include a local file".into());
+        }
+        Ok(Index {
+            url,
+            key: format!("provider-{}.json", file.replace('/', "~")),
+            sha1: None,
+            optional: true,
+        })
+    }
 }
 
 struct Client {
@@ -131,7 +360,7 @@ impl Client {
         }
     }
 
-    fn packages(&self, project: &Path, address: &str) -> Result<Vec<Value>> {
+    fn packages(&self, project: &Path, address: &str) -> Result<(Vec<Value>, Option<LazyIndex>)> {
         let address = address.trim_end_matches('/');
         let url = if address.contains("://") {
             Url::parse(address)?
@@ -161,22 +390,65 @@ impl Client {
             url: root.clone(),
             key: "packages.json".into(),
             sha1: None,
+            optional: false,
         };
-        let mut data = vec![self.index(&mut http()?, &request, cache.as_deref())?];
+        let metadata = self.index(&mut http()?, &request, cache.as_deref())?;
+        if metadata["filter"].is_object()
+            || metadata["security-advisories"]["metadata"] == true
+            || metadata["security-advisories"]["api-url"].is_string()
+        {
+            return Err("Composer repository policy metadata is not yet supported".into());
+        }
+        let lazy = if let Some(template) = metadata["metadata-url"].as_str() {
+            if !template.contains("%package%") {
+                return Err("Composer metadata-url must contain %package%".into());
+            }
+            let patterns = metadata["available-package-patterns"]
+                .as_array()
+                .map(|patterns| {
+                    patterns
+                        .iter()
+                        .map(|pattern| {
+                            let pattern =
+                                pattern.as_str().ok_or("invalid Composer package pattern")?;
+                            let escaped = regex::escape(pattern).replace(r"\*", ".*");
+                            Ok(Regex::new(&format!("(?i)^{escaped}$"))?)
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })
+                .transpose()?;
+            let notification = metadata["notify-batch"]
+                .as_str()
+                .or_else(|| metadata["notify"].as_str())
+                .map(|value| root.join(value).map(|url| url.to_string()))
+                .transpose()?;
+            Some(LazyIndex {
+                root: root.clone(),
+                template: template.into(),
+                cache: cache.clone(),
+                available: metadata["available-packages"].as_array().map(|names| {
+                    names
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_ascii_lowercase)
+                        .collect()
+                }),
+                patterns,
+                notification,
+            })
+        } else {
+            None
+        };
+        let mut data = vec![metadata];
         let mut packages = Vec::new();
         let mut seen = HashMap::from([(root.clone(), None)]);
         let mut pending = Vec::new();
 
         loop {
             for mut index in data {
-                if [
-                    "metadata-url",
-                    "provider-includes",
-                    "providers-url",
-                    "providers-lazy-url",
-                ]
-                .into_iter()
-                .any(|key| index.get(key).is_some())
+                if ["provider-includes", "providers-url", "providers-lazy-url"]
+                    .into_iter()
+                    .any(|key| index.get(key).is_some())
                 {
                     return Err("lazy Composer repository metadata is not yet supported".into());
                 }
@@ -209,6 +481,7 @@ impl Client {
                                     url,
                                     key: cache_key(name, ".$~_"),
                                     sha1,
+                                    optional: false,
                                 });
                             }
                         }
@@ -216,7 +489,7 @@ impl Client {
                 }
             }
             if pending.is_empty() {
-                return Ok(packages);
+                return Ok((packages, lazy));
             }
             data = self.includes(&pending, cache.as_deref())?;
             pending.clear();
@@ -224,6 +497,9 @@ impl Client {
     }
 
     fn includes(&self, indexes: &[Index], cache: Option<&Path>) -> Result<Vec<Value>> {
+        if indexes.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut resolved = Vec::with_capacity(indexes.len());
         thread::scope(|scope| -> Result<()> {
             let mut workers = Vec::new();
@@ -265,6 +541,12 @@ impl Client {
 
     fn index(&self, request: &mut Easy, index: &Index, cache: Option<&Path>) -> Result<Value> {
         self.check_url(&index.url)?;
+        if index.optional
+            && index.url.scheme() == "file"
+            && index.url.to_file_path().is_ok_and(|path| !path.exists())
+        {
+            return Ok(Value::Null);
+        }
         let path = cache.map(|cache| cache.join(&index.key));
         let cached = path
             .as_ref()
@@ -277,6 +559,9 @@ impl Client {
             return Ok(cached);
         }
         if self.offline && index.url.scheme() != "file" {
+            if index.optional {
+                return Ok(Value::Null);
+            }
             return Err("network disabled and repository metadata is absent from cache".into());
         }
         let modified = cached
@@ -289,6 +574,7 @@ impl Client {
                 return cached
                     .ok_or_else(|| "repository returned 304 without cached metadata".into());
             }
+            Ok(Response::Missing) if index.optional => return Ok(Value::Null),
             Ok(Response::Missing) => return Err("repository metadata returned HTTP 404".into()),
             Err(error) => return cached.ok_or(error),
         };
@@ -375,6 +661,7 @@ struct Index {
     url: Url,
     key: String,
     sha1: Option<String>,
+    optional: bool,
 }
 
 impl Index {

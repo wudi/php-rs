@@ -153,6 +153,73 @@ def serve(root, commands):
                        for command in commands.values()]
             assert results[0] == results[1]
             assert results[0]["packages"] == baseline["packages"]
+            manifest["repositories"][1]["url"] = f"http://127.0.0.1:{server.server_port}/v2"
+            manifest["require-dev"] = {"fixture/dev": "dev-main"}
+            bodies["/v2/packages.json"] = encode({
+                "metadata-url": "/metadata/%package%.json",
+                "available-package-patterns": ["fixture/*"],
+                "notify-batch": "/metadata/notify",
+            })
+            bodies["/metadata/fixture/app.json"] = encode({
+                "minified": "composer/2.0",
+                "packages": {"fixture/app": [
+                    dict(app, version="2.0.0", require={"fixture/unneeded": "*"},
+                         description="only the rejected release has this field"),
+                    {"version": "1.2.0", "require": app["require"], "description": "__unset"},
+                    {"version": "1.1.0"},
+                ]},
+            })
+            bodies["/metadata/fixture/core.json"] = encode({"packages": {"fixture/core": [core]}})
+            bodies["/metadata/fixture/tools.json"] = encode({"packages": {"fixture/tools": [tools]}})
+            bodies["/metadata/fixture/dev~dev.json"] = encode({
+                "packages": {"fixture/dev": [dict(package("dev"), version="dev-main")]},
+            })
+            baseline = None
+            for producer, consumer in [("official", "rust"), ("rust", "official")]:
+                project = root / f"v2-{producer}"
+                project.mkdir()
+                (project / "composer.json").write_text(json.dumps(manifest))
+                cache = project / "cache"
+                with guard:
+                    stats.clear()
+                    peak = 0
+                start = time.perf_counter()
+                cold = run(commands[producer], project, cache)
+                cold_seconds = time.perf_counter() - start
+                if baseline is None:
+                    baseline = cold
+                assert cold == baseline
+                assert cold["packages"][0]["version"] == "1.2.0"
+                assert "description" not in cold["packages"][0]
+                assert cold["packages"][0]["notification-url"].endswith("/metadata/notify")
+                assert cold["packages-dev"][0]["version"] == "dev-main"
+                with guard:
+                    assert stats["/metadata/fixture/unneeded.json"] == 0, stats
+                    assert stats["/metadata/fixture/dev~dev.json"] == 1, stats
+                    if producer == "rust":
+                        assert peak >= 2, peak
+                (project / "composer.lock").unlink()
+                start = time.perf_counter()
+                assert run(commands[producer], project, cache) == baseline
+                print(f"v2 {producer}: cold {cold_seconds:.3f}s, revalidated {time.perf_counter() - start:.3f}s")
+                with guard:
+                    assert stats["304"] >= 4, stats
+                    before = stats.copy()
+                (project / "composer.lock").unlink()
+                assert run(commands[consumer], project, cache, offline=True) == baseline
+                with guard:
+                    assert stats == before
+
+            project = root / "policy-repository"
+            project.mkdir()
+            (project / "composer.json").write_text(json.dumps(manifest))
+            policy_root = json.loads(bodies["/v2/packages.json"])
+            policy_root["security-advisories"] = {"metadata": True}
+            bodies["/v2/packages.json"] = encode(policy_root)
+            error = run(commands["rust"], project, project / "cache", error=True)
+            assert "policy metadata is not yet supported" in error
+            assert not (project / "composer.lock").exists()
+            print("v2 metadata, minified deltas, dev snapshots and offline cache handoff matched")
         finally:
             server.shutdown()
             thread.join()

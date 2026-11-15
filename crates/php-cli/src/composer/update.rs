@@ -128,7 +128,15 @@ fn resolve(
     let prefer_stable =
         options.prefer_stable || manifest["prefer-stable"].as_bool().unwrap_or(false);
     let flags = stability_flags(manifest, stability)?;
-    let repositories = repository::load(root, source, manifest, install_options.no_cache)?;
+    let repositories = repository::load(
+        root,
+        source,
+        manifest,
+        install_options.no_cache,
+        stability,
+        &flags,
+        previous.as_ref(),
+    )?;
     let mut pool = load_pool(
         &repositories,
         stability,
@@ -690,7 +698,7 @@ fn stability_name(name: &str) -> Option<u8> {
     }
 }
 
-fn version_stability(version: &str) -> u8 {
+pub(super) fn version_stability(version: &str) -> u8 {
     if version::is_dev(version) {
         20
     } else if version.contains("-alpha") {
