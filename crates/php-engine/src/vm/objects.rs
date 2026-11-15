@@ -113,7 +113,7 @@ fn method_root_class(f: &Func) -> Option<Rc<ClassEntry>> {
     }
 }
 
-fn plain_stdclass(o: &ZObj) -> bool {
+pub(crate) fn plain_stdclass(o: &ZObj) -> bool {
     o.ce().lcname.as_bytes() == b"stdclass"
         && o.flags() & (crate::object::oflags::LAZY_PROXY | crate::object::oflags::LAZY_GHOST) == 0
 }

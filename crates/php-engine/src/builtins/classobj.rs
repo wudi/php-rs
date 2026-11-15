@@ -873,6 +873,30 @@ fn get_object_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Zval::Obj(o) = arg(args, 0) else {
         return Zval::Null;
     };
+    if crate::vm::objects::plain_stdclass(&o) {
+        let props = o.dyn_props.borrow();
+        let Some(props) = props.as_ref() else {
+            return Zval::arr(ZArray::new());
+        };
+        // Plain stdClass has no declared slots or scope-dependent visibility.
+        // Convert property names to array keys and unwrap unshared references
+        // the same way as the standard object-vars walk.
+        let mut out = ZArray::with_capacity(props.len());
+        for (key, value) in props.iter() {
+            let key = match key {
+                Key::Str(name) => Key::from_zstr(name),
+                key => key.clone(),
+            };
+            if out.get(&key).is_none() {
+                let value = match value {
+                    Zval::Ref(reference) if reference.refcount() == 1 => reference.get(),
+                    value => value.clone(),
+                };
+                out.set(key, value);
+            }
+        }
+        return Zval::arr(out);
+    }
     let scope = caller_scope(vm);
     // an object with its own `get_properties` handler (SimpleXMLElement) hands
     // its table back as is, without the scope filtering
