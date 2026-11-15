@@ -64,9 +64,10 @@ pub(super) fn write_inventory(
         .as_str()
         .unwrap_or("__root__")
         .to_ascii_lowercase();
-    let root_version = std::env::var("COMPOSER_ROOT_VERSION")
-        .ok()
-        .or_else(|| manifest["version"].as_str().map(str::to_owned))
+    let root_version = manifest["version"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| std::env::var("COMPOSER_ROOT_VERSION").ok())
         .unwrap_or_else(|| "1.0.0+no-version-set".into());
     let normalized = version::normalize(&root_version).ok_or("invalid root package version")?;
     let root_path = "../".repeat(vendor_dir.components().count() + 1);

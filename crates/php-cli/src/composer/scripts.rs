@@ -44,6 +44,11 @@ impl<'a> Scripts<'a> {
         }
     }
 
+    pub(super) fn set_root_version(&mut self, version: &str) {
+        self.environment
+            .insert("COMPOSER_ROOT_VERSION".into(), Some(version.into()));
+    }
+
     pub(super) fn has_listener(&self, name: &str) -> bool {
         self.scripts
             .is_some_and(|scripts| scripts.contains_key(name))

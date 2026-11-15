@@ -299,9 +299,7 @@ fn add_package_names(
     let root_version = root
         .then(|| std::env::var("COMPOSER_ROOT_VERSION").ok())
         .flatten();
-    let pretty = root_version
-        .as_deref()
-        .or_else(|| package["version"].as_str());
+    let pretty = package["version"].as_str().or(root_version.as_deref());
     let mut versions = vec![(
         pretty.unwrap_or("1.0.0+no-version-set"),
         package["version_normalized"].as_str(),

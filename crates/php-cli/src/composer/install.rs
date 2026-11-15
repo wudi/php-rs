@@ -29,7 +29,8 @@ pub(super) struct Options {
     pub(super) dry_run: bool,
     pub(super) validated_lock: bool,
     verbose: bool,
-    preference: Option<preference::Mode>,
+    pub(super) preference: Option<preference::Mode>,
+    pub(super) root_version: Option<String>,
     pub(super) platform_filter: platform_install::Filter,
 }
 
@@ -72,13 +73,26 @@ pub(super) fn help() {
 }
 
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
-    let Some(mut options) = parse_options(args)? else {
+    let Some(options) = parse_options(args)? else {
         return Ok(ExitCode::SUCCESS);
     };
     let root = options.directory.canonicalize()?;
+    run_in_project(&root, options, false)
+}
+
+pub(super) fn run_in_project(
+    root: &Path,
+    mut options: Options,
+    no_blocking: bool,
+) -> Result<ExitCode> {
     let manifest_path = root.join("composer.json");
     let source = fs::read(&manifest_path)?;
-    let manifest = json_from_bytes(&manifest_path, &source)?;
+    let mut manifest = json_from_bytes(&manifest_path, &source)?;
+    if manifest["version"].is_null()
+        && let Some(version) = &options.root_version
+    {
+        manifest["version"] = Value::String(version.clone());
+    }
     options.enable_config(&manifest)?;
     let lock_path = root.join("composer.lock");
     if manifest["config"]["lock"].as_bool() == Some(false) || !lock_path.try_exists()? {
@@ -90,16 +104,16 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         eprintln!(
             "{reason} Updating dependencies to latest instead of installing from lock file. See https://getcomposer.org/install for more information."
         );
-        return update::resolve_and_install(&root, &source, &manifest, options);
+        return update::resolve_and_install(root, &source, &manifest, options, no_blocking);
     }
     let lock = read_json(&lock_path)?;
-    let mut scripts = scripts(&root, &manifest, &options)?;
+    let mut scripts = scripts(root, &manifest, &options)?;
     let status = scripts.dispatch("pre-install-cmd")?;
     if status != ExitCode::SUCCESS {
         return Ok(status);
     }
     install_locked(
-        &root,
+        root,
         &source,
         &manifest,
         &lock,
@@ -127,13 +141,17 @@ pub(super) fn scripts<'a>(
 ) -> Result<Scripts<'a>> {
     let vendor = vendor_directory(manifest)?;
     let bin = binary::directory(manifest, root, &vendor)?;
-    Ok(Scripts::new(
+    let mut scripts = Scripts::new(
         manifest,
         root,
         root.join(vendor).join(bin),
         !options.no_scripts && !options.dry_run,
         !options.no_dev,
-    ))
+    );
+    if let Some(version) = &options.root_version {
+        scripts.set_root_version(version);
+    }
+    Ok(scripts)
 }
 
 pub(super) fn install_locked(
@@ -632,7 +650,7 @@ fn path_dist(dist: &Value) -> bool {
     dist["type"].as_str() == Some("path") && dist["url"].as_str().is_some_and(|url| !url.is_empty())
 }
 
-fn locked_packages(
+pub(super) fn locked_packages(
     lock: &Value,
     options: &Options,
     preference: &preference::Preferences,

@@ -5,6 +5,7 @@ mod binary;
 mod cache;
 mod clear_cache;
 mod constraint;
+mod create;
 mod download;
 mod dump_autoload;
 mod git_source;
@@ -77,6 +78,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     };
     let args = global.into_iter().chain(args);
     match command.as_deref().and_then(|arg| arg.to_str()) {
+        Some("create-project") => create::run(args),
         Some("remove" | "rm" | "uninstall") => remove::run(args),
         Some("require" | "r") => require::run(args),
         Some("update" | "u" | "upgrade") => update::run(args),

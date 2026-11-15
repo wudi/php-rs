@@ -254,8 +254,63 @@ pub(super) fn resolve_and_install(
     source: &[u8],
     manifest: &Value,
     options: install::Options,
+    no_blocking: bool,
 ) -> Result<ExitCode> {
-    resolve(root, source, manifest, options, Options::default(), None)
+    resolve(
+        root,
+        source,
+        manifest,
+        options,
+        Options {
+            no_blocking,
+            ..Options::default()
+        },
+        None,
+    )
+}
+
+pub(super) fn select_project(
+    root: &Path,
+    source: &[u8],
+    manifest: &Value,
+    name: &str,
+    requirement: &str,
+    stability: u8,
+    install_options: &install::Options,
+    no_blocking: bool,
+) -> Result<Value> {
+    let constraint = Constraint::parse(requirement)
+        .ok_or_else(|| format!("invalid project constraint {name} {requirement}"))?;
+    let (repositories, advisories) = repository::load(
+        root,
+        source,
+        manifest,
+        install_options.no_cache,
+        stability,
+        &BTreeMap::new(),
+        repository::Selection::Project,
+        &Policy::new(manifest, no_blocking),
+    )?;
+    let pool = load_pool(
+        &repositories,
+        &advisories,
+        None,
+        stability,
+        &BTreeMap::new(),
+        false,
+        false,
+    )?;
+    let platform = Platform::load(
+        manifest,
+        &json!({"platform-overrides": manifest["config"]["platform"]}),
+        &[],
+    );
+    let candidate = pool.get(name).into_iter().flatten().find(|candidate| {
+        candidate.exact.intersects(&constraint) && candidate.requires.iter().all(|link| {
+            platform.failure(&link.name, &link.text, &install_options.platform_filter).is_none()
+        })
+    }).ok_or_else(|| format!("Could not find package {name} with version {requirement} compatible with your platform."))?;
+    Ok(candidate.lock_data())
 }
 
 #[derive(Default)]
@@ -350,7 +405,7 @@ fn restore(path: &Path, original: Option<&[u8]>) -> io::Result<()> {
     }
 }
 
-fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mode = fs::metadata(path).map_or(0o666, |metadata| metadata.permissions().mode());
     let mut temporary = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(mode))
@@ -435,9 +490,10 @@ fn resolve(
     committed: Option<&Cell<bool>>,
 ) -> Result<ExitCode> {
     let root_version = std::env::var("COMPOSER_ROOT_VERSION").ok();
-    let root_version = root_version
-        .as_deref()
-        .or_else(|| manifest["version"].as_str())
+    let root_version = manifest["version"]
+        .as_str()
+        .or(install_options.root_version.as_deref())
+        .or(root_version.as_deref())
         .unwrap_or("1.0.0");
     let root_package = Candidate::load(
         manifest,

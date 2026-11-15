@@ -46,6 +46,7 @@ impl Repository<'_> {
 #[derive(Clone, Copy)]
 pub(super) enum Selection<'a> {
     Resolve,
+    Project,
     Partial(&'a Value),
     Refresh(&'a Value),
 }
@@ -369,7 +370,7 @@ fn load_reachable(
                         if !normalized.starts_with("dev-") {
                             advisory_candidates.insert(name.clone());
                         }
-                        if !selection.is_refresh() {
+                        if matches!(selection, Selection::Resolve | Selection::Partial(_)) {
                             pending.extend(requirements(package, "require").map(
                                 |(name, range)| {
                                     (

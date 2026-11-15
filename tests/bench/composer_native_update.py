@@ -129,6 +129,7 @@ def verify(root, official, native):
     verify_remove(root, official, native, run, flags)
     verify_refresh(root, official, native, run, flags)
     verify_binary_proxies(root, official, native, run, flags)
+    verify_create_project(root, official, native, run, flags)
     print("Local package resolution, platform backtracking, virtual links, dev locks, policy and official install matched")
 
 
@@ -789,6 +790,78 @@ def verify_binary_proxies(root, official, native, run, flags):
             assert not directory.exists() or not list(directory.iterdir())
         assert outputs["official"] == outputs["rust"], mode
     print("PHP, shell, batch, symlink and removal behavior for executable proxies matched")
+
+
+def verify_create_project(root, official, native, run, flags):
+    fixture = root / "template-source"
+    fixture.mkdir()
+    manifest = {
+        "name": "fixture/project",
+        "type": "project",
+        "require": {"fixture/runtime": "*"},
+        "require-dev": {"fixture/testing": "*"},
+        "repositories": [{"packagist.org": False}, {"type": "package", "package": [
+            {"name": f"fixture/{name}", "type": "metapackage", "version": "1.0.0"}
+            for name in ("runtime", "testing", "extra")
+        ]}],
+        "scripts": {event: f"@php hook.php {event}" for event in (
+            "post-root-package-install", "pre-install-cmd", "post-install-cmd",
+            "pre-update-cmd", "post-update-cmd", "post-create-project-cmd",
+        )},
+    }
+    (fixture / "composer.json").write_text(json.dumps(manifest))
+    (fixture / "hook.php").write_text(
+        "<?php file_put_contents('events', $argv[1].':'.getenv('COMPOSER_ROOT_VERSION').PHP_EOL, FILE_APPEND);"
+    )
+    run([*official, "update", "--no-install", "--no-audit", *flags], fixture)
+    archive = root / "project-template.zip"
+    with zipfile.ZipFile(archive, "w") as stream:
+        for name in ("composer.json", "composer.lock", "hook.php"):
+            stream.write(fixture / name, f"template/{name}")
+    repository = {"type": "package", "package": [
+        {"name": "fixture/project", "version": version, "type": "project",
+         "dist": {"type": "zip", "url": archive.as_uri()}, **metadata}
+        for version, metadata in [("1.0.0", {}), ("1.1.0", {}), ("2.0.0", {"require": {"php": ">=99"}})]
+    ]}
+    outputs = {}
+    for label, command in (("official", official), ("rust", native)):
+        cwd = root / f"create-{label}"
+        cwd.mkdir()
+        project = cwd / "child"
+        project.mkdir()  # An existing empty destination is valid.
+        args = [*command, "create-project", "--no-audit", "--repository", json.dumps(repository),
+                *[flag for flag in flags if flag != "--no-scripts"]]
+        run([*args, "fixture/project", "child", "--no-dev"], cwd)
+        assert (project / "composer.json").read_bytes() == (fixture / "composer.json").read_bytes()
+        assert (project / "composer.lock").read_bytes() == (fixture / "composer.lock").read_bytes()
+        assert (project / "events").read_text().splitlines() == [
+            f"{event}:1.1.0" for event in manifest["scripts"] if "update" not in event
+        ]
+        outputs[label] = vendor_snapshot(project / "vendor", True)
+        run([*args, "fixture/project", "child"], cwd, expected=1)
+        assert (project / "composer.lock").read_bytes() == (fixture / "composer.lock").read_bytes()
+
+        run([*args, "fixture/project:1.0.0", "modified", "--require=fixture/extra:^1",
+             "--add-repository", "--no-install"], cwd)
+        modified = cwd / "modified"
+        actual = json.loads((modified / "composer.json").read_bytes())
+        assert actual["require"]["fixture/extra"] == "^1"
+        assert actual["repositories"][0] == repository
+        assert not (modified / "composer.lock").exists() and not (modified / "vendor").exists()
+        assert (modified / "events").read_text().splitlines() == [
+            "post-root-package-install:1.0.0", "post-create-project-cmd:1.0.0",
+        ]
+        run([*args, "fixture/project:1.0.0", "resolved", "--require=fixture/extra:^1"], cwd)
+        resolved = cwd / "resolved"
+        assert {entry["name"] for entry in json.loads((resolved / "composer.lock").read_bytes())["packages"]} == {
+            "fixture/runtime", "fixture/extra",
+        }
+        assert (resolved / "events").read_text().splitlines() == [
+            f"{event}:1.0.0" for event in manifest["scripts"] if event not in ("pre-install-cmd", "post-install-cmd")
+        ]
+
+    assert outputs["official"] == outputs["rust"]
+    print("Project archive selection, locked installation, scripts and no-install options matched")
 
 
 if __name__ == "__main__":
