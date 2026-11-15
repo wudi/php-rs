@@ -22,12 +22,27 @@ use Composer\Installer\InstallerEvents;
 use Composer\Script\Event as ScriptEvent;
 use Composer\Script\ScriptEvents;
 use Composer\Util\ErrorHandler;
+use Composer\Util\Filesystem;
 use Composer\Util\Platform;
 use Composer\Util\Silencer;
 use Composer\XdebugHandler\XdebugHandler;
 use React\Promise\PromiseInterface;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Output\OutputInterface;
+
+final class ZipExtractionFilesystem extends Filesystem
+{
+    public function removeDirectoryAsync(string $directory)
+    {
+        // ArchiveDownloader generates these paths under vendor/composer.
+        // rmdir succeeds only after the archive's last entry has moved out.
+        if (preg_match('~/composer/[a-f0-9]{8}\z~', $directory) === 1
+            && function_exists('rmdir') && Silencer::call('rmdir', $directory)) {
+            return \React\Promise\resolve(true);
+        }
+        return parent::removeDirectoryAsync($directory);
+    }
+}
 
 final class CachedZipDownloader extends ZipDownloader
 {
@@ -39,9 +54,13 @@ final class CachedZipDownloader extends ZipDownloader
 
     public function __construct(ZipDownloader $downloader)
     {
+        $filesystem = $downloader->filesystem;
+        if (get_class($filesystem) === Filesystem::class && !$downloader->io->isDebug()) {
+            $filesystem = new ZipExtractionFilesystem($downloader->process);
+        }
         parent::__construct(
             $downloader->io, $downloader->config, $downloader->httpDownloader,
-            $downloader->eventDispatcher, $downloader->cache, $downloader->filesystem,
+            $downloader->eventDispatcher, $downloader->cache, $filesystem,
             $downloader->process,
         );
     }
