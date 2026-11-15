@@ -66,6 +66,13 @@ pub(super) fn serve() -> Result<()> {
                 output.flush()?;
                 continue;
             }
+            if args[0] == "hash-discard" {
+                if let Some(job) = pending_digests.remove(args[3]) {
+                    let _ = job.join();
+                }
+                // A rejected extraction does not need to wait for a reply.
+                continue;
+            }
             let reply = args[0] != "prune-async";
             let result = extract(args);
             if !reply {

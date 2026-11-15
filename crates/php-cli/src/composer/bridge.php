@@ -88,7 +88,7 @@ final class CachedZipDownloader extends ZipDownloader
         }
         // The worker processes requests in order. Hashing and extraction
         // on a miss can proceed while it scans the cache.
-        if ($mode === 'prune-async') {
+        if ($mode === 'prune-async' || $mode === 'hash-discard') {
             return true;
         }
         $result = Silencer::call('fread', $this->pipes[1], 1);
@@ -183,16 +183,25 @@ final class CachedZipDownloader extends ZipDownloader
             && function_exists('hash_file') && function_exists('filesize')
             && Silencer::call('filesize', $file) >= 4 * 1024 * 1024;
         if ($nativeHash && !$cacheRootExists) {
+            $fingerprint = $this->extractorFingerprint();
+            $mask = umask();
             $job = (string) ++$this->digestJob;
             if ($this->cacheOperation('hash-start', $file, '', $job) === true) {
-                $fingerprint = $this->extractorFingerprint();
-                $mask = umask();
-                return parent::extract($package, $file, $path)->then(function () use ($file, $path, $cacheDir, $job, $fingerprint, $mask) {
+                try {
+                    $extraction = parent::extract($package, $file, $path);
+                } catch (\Throwable $error) {
+                    $this->cacheOperation('hash-discard', '', '', $job);
+                    throw $error;
+                }
+                return $extraction->then(function () use ($file, $path, $cacheDir, $job, $fingerprint, $mask) {
                     $digest = $this->archiveDigest($file, true, $job);
                     if ($digest !== false) {
                         $key = sprintf('%03o-%s', $mask, hash('sha256', $fingerprint . $digest));
                         $this->cacheOperation('store', $path, $cacheDir, $key);
                     }
+                }, function (\Throwable $error) use ($job) {
+                    $this->cacheOperation('hash-discard', '', '', $job);
+                    throw $error;
                 });
             }
         }
