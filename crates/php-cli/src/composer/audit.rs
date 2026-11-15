@@ -189,6 +189,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         }
     }
     let mut versions = BTreeMap::<&str, Vec<Constraint>>::new();
+    let mut advisory_names = std::collections::BTreeSet::new();
     for package in &packages {
         let name = package["name"].as_str().ok_or("package has no name")?;
         let pretty = package["version"]
@@ -197,14 +198,14 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         let normalized = version::normalize(pretty)
             .ok_or_else(|| format!("invalid package version: {name} {pretty}"))?;
         if !normalized.starts_with("dev-") && normalized != "9999999-dev" {
-            versions
-                .entry(name)
-                .or_default()
-                .push(Constraint::exact(normalized));
+            advisory_names.insert(name);
         }
+        versions
+            .entry(name)
+            .or_default()
+            .push(Constraint::exact(normalized));
     }
     let cooldown = cooldown::audit(policy, &packages)?;
-    let names: Vec<_> = versions.keys().copied().collect();
     let mut audit_lists = BTreeMap::new();
     if policy != false {
         let list_names = policy
@@ -227,7 +228,8 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         &cwd,
         &source,
         &manifest,
-        &names,
+        &versions,
+        &advisory_names,
         no_cache,
         ignore_unreachable,
         &audit_lists,

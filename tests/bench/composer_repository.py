@@ -69,6 +69,23 @@ def serve(root, commands):
             pass
 
         def do_POST(self):
+            if self.path == "/audit-filter-api":
+                assert self.headers.get_content_type() == "application/json"
+                payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                assert set(payload["packages"]) == {"pkg://composer/fixture/app", "pkg://composer/fixture/tools"}
+                assert payload["lists"] == ["malware"]
+                with guard:
+                    stats[self.path] += 1
+                payload = bodies.get(self.path)
+                if payload is None:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
             assert self.path == "/advisories"
             assert self.headers.get_content_type() == "application/x-www-form-urlencoded"
             body = self.rfile.read(int(self.headers["Content-Length"])).decode()
@@ -503,7 +520,7 @@ def serve(root, commands):
                 "sources": [{"name": "fixture", "remoteId": "FIXTURE-123"}],
             }
             post_error = False
-            verify_audit(root, commands, address, bodies, encode, advisory)
+            verify_audit(root, commands, address, bodies, encode, advisory, stats)
             verify_cooldown_block(root, commands, address, bodies, encode)
 
             print("Repository filter metadata, list opt-outs, scopes and locked versions matched")
@@ -515,7 +532,7 @@ def serve(root, commands):
     print("HTTP shards, concurrency, 304, bidirectional offline cache, checksums and file repository matched")
 
 
-def verify_audit(root, commands, address, bodies, encode, advisory):
+def verify_audit(root, commands, address, bodies, encode, advisory, stats):
     url = address.removesuffix("/repo") + "/audit"
     bodies["/audit/packages.json"] = encode({
         "metadata-url": "/audit-metadata/%package%.json",
@@ -548,6 +565,8 @@ def verify_audit(root, commands, address, bodies, encode, advisory):
         result = subprocess.run([*command, "audit", *args, *flags], env=env, cwd=fixture,
                                 capture_output=True, text=True, timeout=30)
         assert result.returncode == status, (command, args, result.stdout, result.stderr)
+        if "--format=json" in args:
+            assert result.stdout, (command, args, result.stderr)
         return result.stdout
 
     expected_record = {**advisory, "reportedAt": "2026-01-01T12:00:00+00:00", "packageName": "fixture/app"}
@@ -607,6 +626,71 @@ def verify_audit(root, commands, address, bodies, encode, advisory):
             else:
                 assert output[0] == output[1], output
     print("Audit dependency filter metadata, report modes and ignore rules matched")
+
+    summary = "/audit-filter-summary.json"
+    api = "/audit-filter-api"
+    app_details = "/audit-metadata/fixture/app.json"
+    tools_details = "/audit-metadata/fixture/tools.json"
+    bodies[summary] = encode({"filter": {"malware": {"Fixture/App": "^1", "fixture/tools": "^2"}}})
+    bodies[tools_details] = encode({"packages": {"fixture/tools": [tools]}, "security-advisories": []})
+    app_payload = json.loads(bodies[app_details])
+    app_payload["security-advisories"] = []
+    bodies[app_details] = encode(app_payload)
+    bodies[api] = encode({"filter": {"malware": [
+        {**finding, "package": "fixture/app"},
+        {**finding, "package": "fixture/other"},
+        {**finding, "package": "fixture/tools"},
+    ]}})
+    manifest["config"]["policy"] = {"abandoned": {"audit": "ignore"}}
+    manifest["repositories"][1]["filter"] = True
+    (fixture / "composer.json").write_text(json.dumps(manifest))
+    outputs = []
+    for label, command in commands.items():
+        env["COMPOSER_CACHE_DIR"] = str(fixture / f"cache-{label}")
+        metadata = {
+            "metadata-url": "/audit-metadata/%package%.json",
+            "filter": {"metadata": True, "lists": {"malware": {"enabled": True}}, "summary-url": summary},
+        }
+        bodies["/audit/packages.json"] = encode(metadata)
+        args = ["--locked", "--format=json"]
+        before = stats.copy()
+        from_summary = json.loads(audit(command, args, 1))
+        assert stats[summary] == before[summary] + 1
+        assert stats[app_details] == before[app_details] + 1
+        assert stats[tools_details] == before[tools_details]
+        assert json.loads(audit(command, args, 1)) == from_summary
+        assert stats[summary] == before[summary] + 2 and stats["304"] > before["304"]
+
+        metadata["filter"]["api-url"] = api
+        bodies["/audit/packages.json"] = encode(metadata)
+        before = stats.copy()
+        from_api = json.loads(audit(command, [*args, "--no-cache"], 1))
+        assert from_api == from_summary
+        assert stats[api] == before[api] + 1
+        for endpoint in [summary, app_details, tools_details]:
+            assert stats[endpoint] == before[endpoint], (endpoint, stats, before)
+        assert set(from_api["filter"]) == {"fixture/app"}
+        outputs.append(from_api)
+
+        metadata["security-advisories"] = {"metadata": True}
+        metadata["available-packages"] = ["fixture/app", "fixture/tools"]
+        bodies["/audit/packages.json"] = encode(metadata)
+        before = stats.copy()
+        assert json.loads(audit(command, [*args, "--no-cache"], 1)) == from_summary
+        assert stats[api] == before[api] and stats[summary] == before[summary]
+        detail_requests = 2 if label == "official" else 1
+        for endpoint in [app_details, tools_details]:
+            assert stats[endpoint] - before[endpoint] == detail_requests, (label, endpoint, stats, before)
+    assert outputs[0] == outputs[1], outputs
+
+    metadata["security-advisories"]["api-url"] = "/advisories"
+    bodies["/audit/packages.json"] = encode(metadata)
+    del bodies[api]
+    for command in commands.values():
+        result = json.loads(audit(command, ["--locked", "--no-cache", "--ignore-unreachable", "--format=json"], 1))
+        assert result["advisories"] == {"fixture/app": [expected_record]}, result
+        assert len(result["unreachable-repositories"]) == 1 and result["filter"] == [], result
+    print("Audit filter summary pruning, cache revalidation and JSON API precedence matched")
 
     manifest["repositories"] = [{"packagist.org": False}]
     published = datetime.now(timezone(timedelta(hours=5, minutes=30))).replace(microsecond=0)

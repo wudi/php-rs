@@ -229,13 +229,14 @@ pub(super) fn fetch_audit(
     root: &Path,
     source: &[u8],
     manifest: &Value,
-    names: &[&str],
+    versions: &BTreeMap<&str, Vec<Constraint>>,
+    advisory_names: &BTreeSet<&str>,
     no_cache: bool,
     ignore_unreachable: bool,
     audit_lists: &BTreeMap<&str, bool>,
 ) -> Result<AuditReport> {
     let mut report = AuditReport::default();
-    if names.is_empty() {
+    if versions.is_empty() {
         return Ok(report);
     }
     let ordered: Json = serde_json::from_slice(source)?;
@@ -254,17 +255,24 @@ pub(super) fn fetch_audit(
         })
         .chain((!packagist_overridden).then_some(("https://repo.packagist.org", &Value::Null)))
     {
-        match client.audit_repository(root, address, names, user_filter, audit_lists) {
-            Ok(repository) => {
-                report.filters.extend(repository.filters);
-                for (name, advisories) in repository.entries {
-                    report.entries.entry(name).or_default().extend(advisories);
-                }
+        let mut repository = AuditReport::default();
+        if let Err(error) = client.audit_repository(
+            root,
+            address,
+            versions,
+            advisory_names,
+            user_filter,
+            audit_lists,
+            &mut repository,
+        ) {
+            if !ignore_unreachable {
+                return Err(error);
             }
-            Err(error) if ignore_unreachable => {
-                report.unreachable.push(format!("{address}: {error}"))
-            }
-            Err(error) => return Err(error),
+            report.unreachable.push(format!("{address}: {error}"));
+        }
+        report.filters.extend(repository.filters);
+        for (name, advisories) in repository.entries {
+            report.entries.entry(name).or_default().extend(advisories);
         }
     }
     Ok(report)
@@ -577,6 +585,32 @@ fn decode_advisories(
     Ok(result)
 }
 
+fn collect_filter_records(
+    records: &mut Vec<Value>,
+    response: &Value,
+    lists: &[&str],
+    default_package: Option<&str>,
+) {
+    for list in lists {
+        for entry in response["filter"][list].as_array().into_iter().flatten() {
+            if let (Some(constraint), Some(package)) = (
+                entry["constraint"].as_str(),
+                entry["package"].as_str().or(default_package),
+            ) {
+                records.push(serde_json::json!({
+                    "packageName": package,
+                    "listName": list,
+                    "constraint": constraint,
+                    "url": entry["url"],
+                    "reason": entry["reason"],
+                    "id": entry["id"],
+                    "source": entry["source"],
+                }));
+            }
+        }
+    }
+}
+
 fn enabled_filter_lists<'a>(
     metadata: &'a Value,
     user_filter: &'a Value,
@@ -761,40 +795,67 @@ impl Client {
         &self,
         project: &Path,
         address: &str,
-        names: &[&str],
+        versions: &BTreeMap<&str, Vec<Constraint>>,
+        advisory_names: &BTreeSet<&str>,
         user_filter: &Value,
         audit_lists: &BTreeMap<&str, bool>,
-    ) -> Result<AuditReport> {
+        report: &mut AuditReport,
+    ) -> Result<()> {
         let (root, cache, metadata) = self.open_root(project, address)?;
         let config = &metadata["security-advisories"];
         let api = config["api-url"].as_str();
         let use_metadata = config["metadata"] == true && api.is_none();
-        let filter_lists = enabled_filter_lists(&metadata, user_filter)
+        let filter_lists: Vec<_> = enabled_filter_lists(&metadata, user_filter)
             .filter(|list| audit_lists.contains_key(list))
-            .collect::<Vec<_>>();
-        let fetch_metadata = use_metadata || !filter_lists.is_empty();
+            .collect();
         let lazy = parse_lazy_index(
             &root,
             &metadata,
             cache.clone(),
-            fetch_metadata,
+            use_metadata || !filter_lists.is_empty(),
             BTreeMap::new(),
         )?;
-        let names: Vec<_> = names
-            .iter()
-            .copied()
-            .filter(|name| lazy.as_ref().is_none_or(|index| index.admits(name)))
-            .collect();
-        let mut report = AuditReport::default();
+        let admits = |name: &&str| lazy.as_ref().is_none_or(|index| index.admits(name));
+        let advisory_names: Vec<_> = advisory_names.iter().copied().filter(admits).collect();
         if let Some(address) = api {
-            let api = root.join(address)?;
-            self.check_url(&api)?;
+            let api = self.audit_endpoint(&root, address)?;
             if !matches!(api.scheme(), "http" | "https") {
                 return Err("Composer advisory API requires an HTTP URL".into());
             }
-            report.entries = decode_advisories(&names, self.advisory_responses(&api, &names)?)?;
+            report.entries = decode_advisories(
+                &advisory_names,
+                self.advisory_responses(&api, &advisory_names)?,
+            )?;
         }
-        if fetch_metadata && let Some(lazy) = &lazy {
+        let mut filter_names = BTreeSet::new();
+        if !filter_lists.is_empty() {
+            filter_names.extend(versions.keys().copied().filter(admits));
+            if !filter_names.is_empty() && !(use_metadata && !advisory_names.is_empty()) {
+                let filter = &metadata["filter"];
+                if let Some(address) = filter["api-url"]
+                    .as_str()
+                    .filter(|address| !address.is_empty())
+                {
+                    let endpoint = self.audit_endpoint(&root, address)?;
+                    let result = self.filter_api(&endpoint, &filter_names, &filter_lists)?;
+                    collect_filter_records(&mut report.filters, &result, &filter_lists, None);
+                    filter_names.clear();
+                } else if let Some(address) = filter["summary-url"]
+                    .as_str()
+                    .filter(|address| !address.is_empty())
+                {
+                    let endpoint = self.audit_endpoint(&root, address)?;
+                    let candidates =
+                        self.filter_summary(endpoint, cache.as_deref(), &filter_lists, versions)?;
+                    filter_names.retain(|name| candidates.contains(*name));
+                }
+            }
+        }
+        if let Some(lazy) = &lazy {
+            let mut names = filter_names.clone();
+            if use_metadata {
+                names.extend(advisory_names.iter().copied());
+            }
             let requests = names
                 .iter()
                 .map(|name| lazy.request(name, false))
@@ -803,27 +864,112 @@ impl Client {
                 .into_iter()
                 .zip(self.includes(&requests, cache.as_deref())?)
             {
-                if use_metadata && let Some(records) = response["security-advisories"].as_array() {
+                if use_metadata
+                    && advisory_names.binary_search(&name).is_ok()
+                    && let Some(records) = response["security-advisories"].as_array()
+                {
                     report.entries.insert(name.to_owned(), records.clone());
                 }
-                for list in &filter_lists {
-                    for entry in response["filter"][list].as_array().into_iter().flatten() {
-                        if let Some(constraint) = entry["constraint"].as_str() {
-                            report.filters.push(serde_json::json!({
-                                "packageName": entry["package"].as_str().unwrap_or(name),
-                                "listName": list,
-                                "constraint": constraint,
-                                "url": entry["url"],
-                                "reason": entry["reason"],
-                                "id": entry["id"],
-                                "source": entry["source"],
-                            }));
-                        }
+                if filter_names.contains(name) {
+                    collect_filter_records(
+                        &mut report.filters,
+                        &response,
+                        &filter_lists,
+                        Some(name),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn audit_endpoint(&self, root: &Url, address: &str) -> Result<Url> {
+        let url = root.join(address)?;
+        self.check_url(&url)?;
+        if url.scheme() == "file" && root.scheme() != "file" {
+            return Err("remote Composer index cannot include a local file".into());
+        }
+        Ok(url)
+    }
+
+    fn filter_api(&self, url: &Url, names: &BTreeSet<&str>, lists: &[&str]) -> Result<Value> {
+        if self.offline || !matches!(url.scheme(), "http" | "https") {
+            return Err("Composer filter API requires an enabled HTTP connection".into());
+        }
+        let packages: Vec<_> = names
+            .iter()
+            .map(|name| format!("pkg://composer/{name}"))
+            .collect();
+        let payload =
+            serde_json::to_vec(&serde_json::json!({"packages": packages, "lists": lists}))?;
+        let mut request = http()?;
+        request.timeout(Duration::from_secs(10))?;
+        if let Response::Data(bytes, _) = self.fetch(
+            &mut request,
+            url,
+            None,
+            Some((&payload, "Content-Type: application/json")),
+        )? {
+            let data: Value = serde_json::from_slice(&bytes)?;
+            if data["filter"].is_object() || data["filter"].as_array().is_some_and(Vec::is_empty) {
+                return Ok(data);
+            }
+        }
+        Err(format!("Filter api-url {url} returned an unexpected response").into())
+    }
+
+    fn filter_summary(
+        &self,
+        url: Url,
+        cache: Option<&Path>,
+        lists: &[&str],
+        versions: &BTreeMap<&str, Vec<Constraint>>,
+    ) -> Result<HashSet<String>> {
+        let index = Index {
+            url,
+            key: "filter-summary.json".into(),
+            sha1: None,
+            optional: false,
+            advisory: true,
+        };
+        let data = self.index(&mut http()?, &index, cache)?;
+        let mut names = HashSet::new();
+        if data["filter"].as_array().is_some_and(Vec::is_empty) {
+            return Ok(names);
+        }
+        let entries = data["filter"]
+            .as_object()
+            .ok_or("invalid Composer filter summary")?;
+        for (list, packages) in entries {
+            let relevant = lists.contains(&list.as_str());
+            if packages.as_array().is_some_and(Vec::is_empty) {
+                continue;
+            }
+            for (name, constraint) in packages
+                .as_object()
+                .ok_or("invalid Composer filter summary list")?
+            {
+                let text = constraint
+                    .as_str()
+                    .ok_or("invalid Composer filter summary constraint")?;
+                if !relevant {
+                    continue;
+                }
+                let name = if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                    Cow::Owned(name.to_ascii_lowercase())
+                } else {
+                    Cow::Borrowed(name.as_str())
+                };
+                if let Some(locked) = versions.get(name.as_ref()) {
+                    let range = Constraint::parse(text)
+                        .ok_or("invalid Composer filter summary version range")?;
+                    if locked.iter().any(|version| version.intersects(&range)) {
+                        names.insert(name.into_owned());
                     }
                 }
             }
         }
-        Ok(report)
+        Ok(names)
     }
 
     fn packages(
@@ -1021,7 +1167,15 @@ impl Client {
                 query.append_pair(&format!("packages[{index}]"), name);
             }
             let query = query.finish();
-            match self.fetch(request, api, None, Some(query.as_bytes()))? {
+            match self.fetch(
+                request,
+                api,
+                None,
+                Some((
+                    query.as_bytes(),
+                    "Content-Type: application/x-www-form-urlencoded",
+                )),
+            )? {
                 Response::Data(bytes, _) => Ok(bytes),
                 Response::Missing => Err("Composer advisory API returned HTTP 404".into()),
                 Response::NotModified => {
@@ -1116,7 +1270,7 @@ impl Client {
         request: &mut Easy,
         url: &Url,
         modified: Option<&str>,
-        mut post: Option<&[u8]>,
+        mut post: Option<(&[u8], &str)>,
     ) -> Result<Response> {
         let mut url = url.clone();
         let mut redirects = 0;
@@ -1124,10 +1278,10 @@ impl Client {
         loop {
             self.check_url(&url)?;
             let mut headers = List::new();
-            if let Some(body) = post {
+            if let Some((body, content_type)) = post {
                 request.post(true)?;
                 request.post_fields_copy(body)?;
-                headers.append("Content-Type: application/x-www-form-urlencoded")?;
+                headers.append(content_type)?;
             } else {
                 request.get(true)?;
             }
