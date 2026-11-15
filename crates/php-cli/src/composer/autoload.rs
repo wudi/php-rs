@@ -183,6 +183,7 @@ pub(super) fn write(
                 &exclude,
                 &rule.directory.physical(root, vendor),
                 None,
+                None,
                 &mut scan,
             )?;
         }
@@ -212,7 +213,7 @@ pub(super) fn write(
                         namespace: namespace.as_bytes(),
                         psr4,
                     };
-                    scan_classes(&base, location, &[], &base, Some(&psr), &mut scan)?;
+                    scan_classes(&base, location, &[], &base, Some(&psr), None, &mut scan)?;
                 }
             }
         }
@@ -577,39 +578,65 @@ fn scan_classes(
     exclude: &[Regex],
     package: &Path,
     psr: Option<&PsrScan<'_>>,
+    child: Option<(&fs::DirEntry, &Path)>,
     scan: &mut ClassScan,
 ) -> Result<()> {
-    let path_in_package = path.strip_prefix(package).unwrap_or(path).to_string_lossy();
-    if exclude.iter().any(|rule| rule.is_match(&path_in_package))
-        || psr.is_some_and(|psr| psr.excludes(path))
-    {
+    if psr.is_some_and(|psr| psr.excludes(path)) {
         return Ok(());
     }
-    let info = match fs::symlink_metadata(path) {
+    if !exclude.is_empty() {
+        let relative = path.strip_prefix(package).unwrap_or(path).to_string_lossy();
+        if exclude.iter().any(|rule| rule.is_match(&relative)) {
+            return Ok(());
+        }
+    }
+    let info = match child {
+        Some((entry, _)) => entry.file_type(),
+        None => fs::symlink_metadata(path).map(|metadata| metadata.file_type()),
+    };
+    let info = match info {
         Ok(info) => info,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
+    // Ordinary children inherit the resolved directory prefix. Resolve links
+    // separately so their targets still share the same scanned-file identity.
+    let canonical = || match child {
+        Some((entry, parent)) if !info.is_symlink() => Ok(parent.join(entry.file_name())),
+        _ => path.canonicalize(),
+    };
     if info.is_dir() || (path == package && info.is_symlink() && path.is_dir()) {
         let mut entries = fs::read_dir(path)?.collect::<std::io::Result<Vec<_>>>()?;
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let canonical = canonical()?;
         entries.sort_unstable_by_key(fs::DirEntry::file_name);
         for entry in entries {
-            if matches!(entry.file_name().to_str(), Some(".git" | ".hg" | ".svn")) {
+            let name = entry.file_name();
+            if matches!(name.to_str(), Some(".git" | ".hg" | ".svn")) {
                 continue;
             }
             let child = Located {
                 base: location.base,
-                relative: location.relative.join(entry.file_name()),
+                relative: location.relative.join(&name),
             };
-            scan_classes(&entry.path(), &child, exclude, package, psr, scan)?;
+            scan_classes(
+                &path.join(name),
+                &child,
+                exclude,
+                package,
+                psr,
+                Some((&entry, &canonical)),
+                scan,
+            )?;
         }
-    } else if path.is_file()
-        && matches!(
-            path.extension().and_then(|extension| extension.to_str()),
-            Some("php" | "inc" | "hh")
-        )
+    } else if matches!(
+        path.extension().and_then(|extension| extension.to_str()),
+        Some("php" | "inc" | "hh")
+    ) && (info.is_file() || (info.is_symlink() && path.is_file()))
     {
-        let canonical = path.canonicalize()?;
+        let canonical = canonical()?;
         if scan.scanned.contains(&canonical) {
             return Ok(());
         }

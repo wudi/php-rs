@@ -53,7 +53,7 @@ def verify(root, php, official, native):
         "autoload": {
             "psr-4": {"Fixture\\": "src/", "Fixture\\Nested\\": "nested/"},
             "psr-0": {"Legacy_": "legacy/"},
-            "classmap": ["explicit/"],
+            "classmap": ["explicit/Arbitrary.php", "explicit/"],
             "exclude-from-classmap": ["/src/Excluded/"],
         },
         "autoload-dev": {"psr-4": {"Dev\\": "dev/"}},
@@ -119,6 +119,7 @@ namespace Scan\Two {
             path = project / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content)
+        (project / "explicit" / "ZAlias.php").symlink_to("Arbitrary.php")
         projects.append((project, command))
 
     for config, options, optimized, authoritative in [
@@ -136,6 +137,7 @@ namespace Scan\Two {
             if not (project / "composer.lock").exists():
                 run([*official, "update", "--no-install", "--no-audit", *flags], project)
             result = run([*command, "install", *flags, *options], project)
+            assert b"Ambiguous class resolution" not in result.stderr, result.stderr
             warnings.append(psr_warnings(result))
             maps.append((project / "vendor/composer/autoload_classmap.php").read_bytes())
             probe = r"""
