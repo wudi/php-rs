@@ -2896,9 +2896,10 @@ impl Vm {
         scope: Option<&Rc<ClassEntry>>,
     ) -> Option<ZObj> {
         let ce = o.ce().clone();
+        let plain = !ce.has_internal_handlers && matches!(*o.extra.borrow(), Extra::None);
         if ce.is_enum()
             || ce.builtin.is_some_and(|b| b.no_clone)
-            || crate::builtins::spl_directory::uncloneable(&ce)
+            || (!plain && crate::builtins::spl_directory::uncloneable(&ce))
         {
             self.plain_error(format!(
                 "Trying to clone an uncloneable object of class {}",
@@ -2907,9 +2908,9 @@ impl Vm {
             return None;
         }
         // the native state is not cloneable (a `CurlHandle` duphandles)
-        if let Some(e) = crate::builtins::curl::clone_data(self, o) {
+        if !plain && let Some(e) = crate::builtins::curl::clone_data(self, o) {
             let n = ZObj::new(ce.clone(), o.props.borrow().clone(), e);
-            *n.slot_flags.borrow_mut() = o.slot_flags.borrow().clone();
+            n.slot_flags.borrow_mut().clone_from(&o.slot_flags.borrow());
             *n.dyn_props.borrow_mut() = o.dyn_props.borrow().clone();
             return Some(n);
         }
@@ -2945,7 +2946,11 @@ impl Vm {
             return crate::builtins::lazy::clone_object(self, o);
         }
         // Native clone handlers can run user callbacks on the original.
-        let extra = crate::builtins::classes::clone_extra(self, o)?;
+        let extra = if plain {
+            Extra::None
+        } else {
+            crate::builtins::classes::clone_extra(self, o)?
+        };
         let props: Vec<Zval> = o
             .props
             .borrow()
@@ -2953,13 +2958,13 @@ impl Vm {
             .map(Self::separate_clone_prop)
             .collect();
         let n = ZObj::new(ce.clone(), props, extra);
-        if crate::builtins::intl::uconverter::is_callback_object(&n) {
+        if !plain && crate::builtins::intl::uconverter::is_callback_object(&n) {
             n.set_flag(crate::object::oflags::NATIVE_DTOR);
         }
-        if crate::builtins::classobj::is_weakmap(&n) {
+        if !plain && crate::builtins::classobj::is_weakmap(&n) {
             crate::builtins::classobj::register_map(&n);
         }
-        *n.slot_flags.borrow_mut() = o.slot_flags.borrow().clone();
+        n.slot_flags.borrow_mut().clone_from(&o.slot_flags.borrow());
         *n.dyn_props.borrow_mut() = o.dyn_props.borrow().as_ref().map(|a| {
             let mut out = ZArray::new();
             for (k, v) in a.iter() {
