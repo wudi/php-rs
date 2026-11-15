@@ -1997,45 +1997,43 @@ impl Vm {
         // beyond args.len() must be filled too (zend_vm callers of
         // ZEND_INIT_FUNC with defaults; addFromString's FL_OVERWRITE hid this
         // as ER_EXISTS before). invoke/invokeArgs parse their own args.
-        for i in 0..(if own_zpp { 0 } else { nparams }) {
-            if i >= self.frames[idx].args.len() {
-                let p = &func.params[i];
-                match &p.default {
-                    // the `= UNKNOWN` cvalue sentinel is not a real default:
-                    // the arg stays absent and the body reads it as not passed
-                    // (array_keys' $filter_value, mt_rand()). Later positional
-                    // params must not be filled either — a pushed default would
-                    // shift the vec and turn has_arg(args, i) true for the
-                    // sentinel slot.
-                    Some(d) if matches!(d, crate::constexpr::CExpr::Const { name, .. } if name.as_bytes() == b"UNKNOWN") =>
-                    {
-                        break;
-                    }
-                    Some(d) => {
-                        let d = d.clone();
-                        // a builtin's default is baked into its arginfo at
-                        // compile time in C, so evaluating it warns nothing
-                        // (date_sunrise's SUNFUNCS_RET_STRING default)
-                        let saved = std::mem::replace(&mut self.const_eval_silent, true);
-                        let v = self.eval_const_expr(&d, None, None);
-                        self.const_eval_silent = saved;
-                        let Some(v) = v else {
-                            return false;
-                        };
-                        self.frames[idx].args.push(v);
-                    }
-                    None => {
-                        self.throw_error(
-                            "ArgumentCountError",
-                            format!(
-                                "{}(): Argument #{} (${}) not passed",
-                                fname(),
-                                i + 1,
-                                p.name.to_string_lossy()
-                            ),
-                        );
+        for i in n..(if own_zpp { n } else { nparams }) {
+            let p = &func.params[i];
+            match &p.default {
+                // the `= UNKNOWN` cvalue sentinel is not a real default:
+                // the arg stays absent and the body reads it as not passed
+                // (array_keys' $filter_value, mt_rand()). Later positional
+                // params must not be filled either — a pushed default would
+                // shift the vec and turn has_arg(args, i) true for the
+                // sentinel slot.
+                Some(d) if matches!(d, crate::constexpr::CExpr::Const { name, .. } if name.as_bytes() == b"UNKNOWN") =>
+                {
+                    break;
+                }
+                Some(d) => {
+                    let d = d.clone();
+                    // a builtin's default is baked into its arginfo at
+                    // compile time in C, so evaluating it warns nothing
+                    // (date_sunrise's SUNFUNCS_RET_STRING default)
+                    let saved = std::mem::replace(&mut self.const_eval_silent, true);
+                    let v = self.eval_const_expr(&d, None, None);
+                    self.const_eval_silent = saved;
+                    let Some(v) = v else {
                         return false;
-                    }
+                    };
+                    self.frames[idx].args.push(v);
+                }
+                None => {
+                    self.throw_error(
+                        "ArgumentCountError",
+                        format!(
+                            "{}(): Argument #{} (${}) not passed",
+                            fname(),
+                            i + 1,
+                            p.name.to_string_lossy()
+                        ),
+                    );
+                    return false;
                 }
             }
         }
