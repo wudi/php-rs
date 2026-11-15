@@ -1,0 +1,247 @@
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io::Write as _;
+use std::path::Path;
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde_json::{Map, Value, json};
+
+use super::{Result, install::Package, version};
+
+type Fields = Vec<(&'static str, Value)>;
+
+pub(super) fn inventory(packages: &[Package], dev: bool) -> Value {
+    let entries: Vec<_> = packages
+        .iter()
+        .map(|package| {
+            let mut metadata = package.metadata.clone();
+            metadata.insert("version_normalized".into(), json!(package.normalized));
+            metadata.entry("type").or_insert_with(|| json!("library"));
+            metadata.insert("installation-source".into(), json!("dist"));
+            metadata.insert("install-path".into(), json!(format!("../{}", package.name)));
+            metadata
+        })
+        .collect();
+    let dev_packages: Vec<_> = packages
+        .iter()
+        .filter(|package| package.dev)
+        .map(|package| &package.name)
+        .collect();
+    json!({"packages": entries, "dev": dev, "dev-package-names": dev_packages})
+}
+
+pub(super) fn write_inventory(
+    directory: &Path,
+    vendor_dir: &Path,
+    manifest: &Value,
+    lock: &Value,
+    packages: &[Package],
+    dev: bool,
+    inventory: &Value,
+) -> Result<()> {
+    fs::create_dir_all(directory)?;
+    let mut output = File::create(directory.join("installed.json"))?;
+    serde_json::to_writer_pretty(&mut output, inventory)?;
+    output.write_all(b"\n")?;
+
+    let root_name = manifest["name"]
+        .as_str()
+        .unwrap_or("__root__")
+        .to_ascii_lowercase();
+    let root_version = std::env::var("COMPOSER_ROOT_VERSION")
+        .ok()
+        .or_else(|| manifest["version"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| "1.0.0+no-version-set".into());
+    let normalized = version::normalize(&root_version).ok_or("invalid root package version")?;
+    let root_path = "../".repeat(vendor_dir.components().count() + 1);
+    let mut root = vec![
+        ("name", json!(root_name)),
+        ("pretty_version", json!(root_version)),
+        ("version", json!(normalized)),
+        ("reference", Value::Null),
+        (
+            "type",
+            json!(manifest["type"].as_str().unwrap_or("library")),
+        ),
+        ("install_path", json!(root_path)),
+        ("aliases", json!([])),
+    ];
+    let mut versions = BTreeMap::new();
+    let mut root_entry = root[1..].to_vec();
+    root_entry.push(("dev_requirement", json!(false)));
+    versions.insert(root_name.clone(), root_entry);
+    root.push(("dev", json!(dev)));
+
+    for package in packages {
+        let reference = package
+            .metadata
+            .get("dist")
+            .and_then(|dist| dist["reference"].as_str())
+            .or_else(|| {
+                package
+                    .metadata
+                    .get("source")
+                    .and_then(|source| source["reference"].as_str())
+            });
+        versions.insert(
+            package.name.clone(),
+            vec![
+                ("pretty_version", json!(package.version)),
+                ("version", json!(package.normalized)),
+                ("reference", json!(reference)),
+                (
+                    "type",
+                    json!(
+                        package
+                            .metadata
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("library")
+                    ),
+                ),
+                ("install_path", json!(format!("../{}", package.name))),
+                ("aliases", json!([])),
+                ("dev_requirement", json!(package.dev)),
+            ],
+        );
+    }
+    for package in packages {
+        add_virtual_versions(
+            &mut versions,
+            &package.metadata,
+            &package.version,
+            package.dev,
+        );
+    }
+    add_virtual_versions(
+        &mut versions,
+        manifest.as_object().expect("validated manifest"),
+        &root_version,
+        false,
+    );
+
+    if let Some(aliases) = lock["aliases"].as_array() {
+        for alias in aliases {
+            if let (Some(name), Some(pretty)) = (alias["package"].as_str(), alias["alias"].as_str())
+                && let Ok(index) =
+                    packages.binary_search_by(|package| package.name.as_str().cmp(name))
+            {
+                let package = &packages[index];
+                add_value(
+                    versions.get_mut(name).expect("installed package"),
+                    "aliases",
+                    pretty,
+                );
+                add_virtual_versions(&mut versions, &package.metadata, pretty, package.dev);
+            }
+        }
+    }
+
+    let mut php = String::from("<?php return array(\n    'root' => ");
+    write_fields(&mut php, &root);
+    php.push_str("    'versions' => array(\n");
+    for (name, fields) in versions {
+        writeln!(php, "        {} => array(", php_string(&name))?;
+        write_entries(&mut php, &fields, "            ");
+        php.push_str("        ),\n");
+    }
+    php.push_str("    ),\n);\n");
+    fs::write(directory.join("installed.php"), php)?;
+    fs::write(
+        directory.join("InstalledVersions.php"),
+        include_bytes!("runtime/InstalledVersions.php"),
+    )?;
+    Ok(())
+}
+
+fn add_virtual_versions(
+    versions: &mut BTreeMap<String, Fields>,
+    package: &Map<String, Value>,
+    pretty: &str,
+    dev: bool,
+) {
+    static PLATFORM: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:php(?:-64bit|-ipv6|-zts|-debug)?|hhvm|(?:ext|lib)-[a-z0-9](?:[_.-]?[a-z0-9]+)*|composer(?:-(?:plugin|runtime)-api)?)$").unwrap()
+    });
+    for (source, output) in [("replace", "replaced"), ("provide", "provided")] {
+        if let Some(links) = package.get(source).and_then(Value::as_object) {
+            for (name, constraint) in links {
+                let Some(constraint) = constraint.as_str() else {
+                    continue;
+                };
+                if PLATFORM.is_match(name) {
+                    continue;
+                }
+                let fields = versions
+                    .entry(name.to_ascii_lowercase())
+                    .or_insert_with(|| vec![("dev_requirement", json!(dev))]);
+                if !dev
+                    && let Some((_, flag)) =
+                        fields.iter_mut().find(|(key, _)| *key == "dev_requirement")
+                {
+                    *flag = json!(false);
+                }
+                add_value(
+                    fields,
+                    output,
+                    if constraint == "self.version" {
+                        pretty
+                    } else {
+                        constraint
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn add_value(fields: &mut Fields, key: &'static str, value: &str) {
+    if let Some((_, existing)) = fields.iter_mut().find(|(name, _)| *name == key) {
+        if let Some(values) = existing.as_array_mut() {
+            if !values.iter().any(|v| v.as_str() == Some(value)) {
+                values.push(json!(value));
+            }
+        }
+    } else {
+        fields.push((key, json!([value])));
+    }
+}
+
+fn php_string(value: &str) -> String {
+    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
+}
+
+fn write_fields(php: &mut String, fields: &Fields) {
+    php.push_str("array(\n");
+    write_entries(php, fields, "        ");
+    php.push_str("    ),\n");
+}
+
+fn write_entries(php: &mut String, fields: &Fields, indent: &str) {
+    for (key, value) in fields {
+        write!(php, "{indent}'{key}' => ").unwrap();
+        match value {
+            Value::String(value) if *key == "install_path" => {
+                write!(php, "__DIR__ . {}", php_string(&format!("/{value}"))).unwrap();
+            }
+            Value::String(value) => php.push_str(&php_string(value)),
+            Value::Array(values) if values.is_empty() => php.push_str("array()"),
+            Value::Array(values) => {
+                php.push_str("array(\n");
+                let mut values: Vec<_> = values.iter().filter_map(Value::as_str).collect();
+                values.sort_by(|a, b| {
+                    php_engine::builtins::string::strnatcmp_ex(a.as_bytes(), b.as_bytes(), false)
+                        .cmp(&0)
+                });
+                for (index, value) in values.into_iter().enumerate() {
+                    writeln!(php, "{indent}    {index} => {},", php_string(value)).unwrap();
+                }
+                write!(php, "{indent})").unwrap();
+            }
+            other => write!(php, "{other}").unwrap(),
+        }
+        php.push_str(",\n");
+    }
+}

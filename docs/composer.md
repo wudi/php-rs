@@ -7,7 +7,10 @@ The initial installer can stage ZIP distributions from a lock file into a
 fresh vendor directory on Unix. It uses libcurl for transfers, checks locked
 SHA-1 digests when present, and uses the system `unzip` utility. The installer
 publishes the staged vendor tree after all selected packages have been
-extracted and the installed package inventory has been written.
+extracted. It writes `vendor/composer/installed.json`, `installed.php`, and
+the Composer 2.11.2 `InstalledVersions.php` runtime class. Rust generates the
+inventory and the version table. Projects can use the PHP runtime class to
+query that table.
 
 ```sh
 cargo build --release -p php-cli --bin php-rs

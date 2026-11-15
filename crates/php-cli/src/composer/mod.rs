@@ -1,4 +1,6 @@
 mod install;
+mod metadata;
+mod version;
 
 use std::ffi::OsString;
 use std::process::ExitCode;

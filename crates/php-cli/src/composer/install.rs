@@ -7,10 +7,10 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use curl::easy::Easy;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use sha1::{Digest, Sha1};
 
-use super::Result;
+use super::{Result, metadata, version};
 
 #[derive(Default)]
 struct Options {
@@ -21,13 +21,14 @@ struct Options {
     no_autoloader: bool,
 }
 
-struct Package {
-    name: String,
-    version: String,
+pub(super) struct Package {
+    pub(super) name: String,
+    pub(super) version: String,
+    pub(super) normalized: String,
     url: String,
     checksum: String,
-    dev: bool,
-    metadata: Map<String, Value>,
+    pub(super) dev: bool,
+    pub(super) metadata: Map<String, Value>,
 }
 
 pub(super) fn help() {
@@ -64,12 +65,14 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
     {
         return Err("native installation requires a relative vendor directory".into());
     }
-    let vendor = root.join(vendor_dir);
+    let vendor = root.join(&vendor_dir);
     let parent = vendor.parent().expect("vendor has a parent");
-    let installed = installed_metadata(&packages, !options.no_dev);
+    let installed = metadata::inventory(&packages, !options.no_dev);
     let installed_path = vendor.join("composer/installed.json");
     if let Ok(existing) = read_json(&installed_path)
         && existing == installed
+        && vendor.join("composer/installed.php").is_file()
+        && vendor.join("composer/InstalledVersions.php").is_file()
         && packages
             .iter()
             .all(|package| vendor.join(&package.name).is_dir())
@@ -97,11 +100,15 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
     for package in &packages {
         install_package(package, work.path(), &staging, secure_http)?;
     }
-    let composer = staging.join("composer");
-    fs::create_dir_all(&composer)?;
-    let mut output = File::create(composer.join("installed.json"))?;
-    serde_json::to_writer_pretty(&mut output, &installed)?;
-    output.write_all(b"\n")?;
+    metadata::write_inventory(
+        &staging.join("composer"),
+        &vendor_dir,
+        &manifest,
+        &lock,
+        &packages,
+        !options.no_dev,
+        &installed,
+    )?;
     fs::rename(staging, vendor)?;
     Ok(())
 }
@@ -201,6 +208,11 @@ fn locked_packages(lock: &Value, options: &Options) -> Result<Vec<Package>> {
             packages.push(Package {
                 name: name.to_ascii_lowercase(),
                 version: version.into(),
+                normalized: entry["version_normalized"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| version::normalize(version))
+                    .ok_or_else(|| format!("{name}: invalid locked version {version}"))?,
                 url: url.into(),
                 checksum: entry
                     .pointer("/dist/shasum")
@@ -220,25 +232,6 @@ fn locked_packages(lock: &Value, options: &Options) -> Result<Vec<Package>> {
         return Err("duplicate locked package name".into());
     }
     Ok(packages)
-}
-
-fn installed_metadata(packages: &[Package], dev: bool) -> Value {
-    let entries: Vec<_> = packages
-        .iter()
-        .map(|package| {
-            let mut metadata = package.metadata.clone();
-            metadata.entry("type").or_insert_with(|| json!("library"));
-            metadata.insert("installation-source".into(), json!("dist"));
-            metadata.insert("install-path".into(), json!(format!("../{}", package.name)));
-            metadata
-        })
-        .collect();
-    let dev_packages: Vec<_> = packages
-        .iter()
-        .filter(|package| package.dev)
-        .map(|package| &package.name)
-        .collect();
-    json!({"packages": entries, "dev": dev, "dev-package-names": dev_packages})
 }
 
 fn install_package(package: &Package, work: &Path, vendor: &Path, secure_http: bool) -> Result<()> {
