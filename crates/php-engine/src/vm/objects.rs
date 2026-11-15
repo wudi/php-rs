@@ -11,20 +11,6 @@ use crate::func::{Func, acc};
 use crate::object::{Extra, SLOT_REINIT, SLOT_RO_INIT, SLOT_UNSET, ZObj};
 use crate::zval::{ZRef, ZStr, Zval};
 
-pub(super) fn lowercase_method_name<'a>(
-    name: &[u8],
-    buffer: &'a mut [u8],
-) -> std::borrow::Cow<'a, [u8]> {
-    match buffer.get_mut(..name.len()) {
-        Some(buffer) => {
-            buffer.copy_from_slice(name);
-            buffer.make_ascii_lowercase();
-            std::borrow::Cow::Borrowed(buffer)
-        }
-        None => std::borrow::Cow::Owned(name.to_ascii_lowercase()),
-    }
-}
-
 const GUARD_GET: u8 = 1;
 const GUARD_SET: u8 = 2;
 const GUARD_ISSET: u8 = 4;
@@ -2615,7 +2601,7 @@ impl Vm {
         late_static: bool,
     ) -> MethodLookup {
         let mut buffer = [0; 64];
-        let lc = lowercase_method_name(name, &mut buffer);
+        let lc = super::lowercase_lookup_name(name, &mut buffer);
         self.find_method_lowercase(obj_ce, &lc, scope, late_static)
     }
 

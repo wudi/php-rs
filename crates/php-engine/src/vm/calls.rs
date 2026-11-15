@@ -492,7 +492,7 @@ impl Vm {
         let scope = self.scope_of(fi);
         let this = obj.or_else(|| self.frames[fi].this.clone());
         let mut buffer = [0; 64];
-        let lc = super::objects::lowercase_method_name(name, &mut buffer);
+        let lc = super::lowercase_lookup_name(name, &mut buffer);
         let f = ce.methods.get(lc.as_ref()).cloned();
         let f = match f {
             Some(f) => {

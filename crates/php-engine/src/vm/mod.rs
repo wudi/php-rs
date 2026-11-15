@@ -153,6 +153,17 @@ pub struct Path {
     pub segs: Vec<Seg>,
 }
 
+fn lowercase_lookup_name<'a>(name: &[u8], buffer: &'a mut [u8]) -> std::borrow::Cow<'a, [u8]> {
+    match buffer.get_mut(..name.len()) {
+        Some(buffer) => {
+            buffer.copy_from_slice(name);
+            buffer.make_ascii_lowercase();
+            std::borrow::Cow::Borrowed(buffer)
+        }
+        None => std::borrow::Cow::Owned(name.to_ascii_lowercase()),
+    }
+}
+
 /// A cloned frame is a backtrace snapshot (fiber/reflection), never resumed:
 /// its foreach iterators keep the objects but drop their store handles.
 #[derive(Clone)]
@@ -829,16 +840,21 @@ impl Vm {
     /// Find a declared class (no autoload).
     pub fn find_class_noload(&mut self, name: &[u8]) -> Option<Rc<ClassEntry>> {
         let name = name.strip_prefix(b"\\").unwrap_or(name);
-        let lc = name.to_ascii_lowercase();
-        if self.linking.contains_key(lc.as_slice()) {
+        let mut buffer = [0; 128];
+        let lc = lowercase_lookup_name(name, &mut buffer);
+        if self.linking.contains_key(lc.as_ref()) {
             // `zend_lookup_class_ex` returns NULL for an entry that is not
             // LINKED; only `zend_lookup_class_allow_unlinked` sees it
             return None;
         }
-        if let Some(c) = self.classes.get(lc.as_slice()) {
+        self.find_linked_class(&lc)
+    }
+
+    fn find_linked_class(&mut self, key: &[u8]) -> Option<Rc<ClassEntry>> {
+        if let Some(c) = self.classes.get(key) {
             return Some(c.clone());
         }
-        crate::builtins::classes::load_builtin_class(self, &lc)
+        crate::builtins::classes::load_builtin_class(self, key)
     }
 
     /// `zend_lookup_class_ex(..., ZEND_FETCH_CLASS_ALLOW_UNLINKED |
@@ -864,21 +880,19 @@ impl Vm {
         // `zend_lookup_class_ex` finds the entry in the class table but, since
         // this fetch did not ask for an unlinked class, returns NULL right
         // there -- before the autoload section.
-        let lookup = name.strip_prefix(b"\\").unwrap_or(name);
-        if self
-            .linking
-            .contains_key(lookup.to_ascii_lowercase().as_slice())
-        {
+        let name = name.strip_prefix(b"\\").unwrap_or(name);
+        let mut buffer = [0; 128];
+        let key = lowercase_lookup_name(name, &mut buffer);
+        if self.linking.contains_key(key.as_ref()) {
             return None;
         }
-        if let Some(c) = self.find_class_noload(name) {
+        if let Some(c) = self.find_linked_class(&key) {
             return Some(c);
         }
-        let name = name.strip_prefix(b"\\").unwrap_or(name);
         if self.autoloaders.is_empty() || !crate::vm::classes::valid_class_name(name) {
             return None;
         }
-        let lc = ZStr::new(name.to_ascii_lowercase());
+        let lc = ZStr::new(key.into_owned());
         // `zend_lookup_class_ex`'s `EG(in_autoload)` guard: a name whose
         // autoloader already runs still reaches the other loaders. When that
         // outer autoload was the one linking a class that failed, the nested
