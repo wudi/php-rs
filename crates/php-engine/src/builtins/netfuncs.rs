@@ -378,13 +378,17 @@ fn net_get_interfaces(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
                 unreachable!()
             };
             let unicast = std::rc::Rc::make_mut(unicast);
+            #[cfg(target_os = "linux")]
+            let peer = (*p).ifa_ifu;
+            #[cfg(not(target_os = "linux"))]
+            let peer = (*p).ifa_dstaddr;
             let broad = if flags & libc::IFF_BROADCAST as i64 != 0 {
-                (*p).ifa_dstaddr
+                peer
             } else {
                 std::ptr::null_mut()
             };
             let ptp = if flags & libc::IFF_POINTOPOINT as i64 != 0 {
-                (*p).ifa_dstaddr
+                peer
             } else {
                 std::ptr::null_mut()
             };
@@ -439,7 +443,10 @@ fn gethostbyaddr(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     if let Some(a) = pton(libc::AF_INET6, &ip) {
         let mut sa6: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
-        sa6.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
+        #[cfg(target_os = "macos")]
+        {
+            sa6.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
+        }
         sa6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
         sa6.sin6_addr.s6_addr.copy_from_slice(&a);
         let r = resolve(
@@ -450,7 +457,10 @@ fn gethostbyaddr(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     if let Some(a) = pton(libc::AF_INET, &ip) {
         let mut sa4: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-        sa4.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+        #[cfg(target_os = "macos")]
+        {
+            sa4.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+        }
         sa4.sin_family = libc::AF_INET as libc::sa_family_t;
         sa4.sin_addr.s_addr = u32::from_ne_bytes([a[0], a[1], a[2], a[3]]);
         let r = resolve(

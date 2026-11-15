@@ -223,7 +223,7 @@ fn initgroups(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     }
     let c = cstring(&name);
-    Zval::Bool(unsafe { libc::initgroups(c.as_ptr(), gid as libc::c_int) } == 0)
+    Zval::Bool(unsafe { libc::initgroups(c.as_ptr(), gid as _) } == 0)
 }
 
 // ---- uname / times ---------------------------------------------------------
@@ -577,15 +577,25 @@ fn getpwuid(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 const UNLIMITED: &[u8] = b"unlimited";
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+type RlimitResource = libc::__rlimit_resource_t;
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+type RlimitResource = libc::c_int;
+
+#[cfg(target_os = "linux")]
+const ADDRESS_SPACE_LIMIT: RlimitResource = libc::RLIMIT_AS;
+#[cfg(not(target_os = "linux"))]
+const ADDRESS_SPACE_LIMIT: RlimitResource = 5;
+
 /// The limits[] table posix.c compiles in on this platform. The reference
 /// build defines RLIMIT_AS (as "totalmem") even on macOS, so the list is the
 /// same everywhere: no RLIMIT_VMEM/RLIMIT_OFILE/RLIMIT_KQUEUES/RLIMIT_NPTS.
-fn rlimit_list() -> &'static [(libc::c_int, &'static [u8])] {
+fn rlimit_list() -> &'static [(RlimitResource, &'static [u8])] {
     &[
         (libc::RLIMIT_CORE, b"core"),
         (libc::RLIMIT_DATA, b"data"),
         (libc::RLIMIT_STACK, b"stack"),
-        (5, b"totalmem"), // RLIMIT_AS
+        (ADDRESS_SPACE_LIMIT, b"totalmem"),
         (libc::RLIMIT_RSS, b"rss"),
         (libc::RLIMIT_NPROC, b"maxproc"),
         (libc::RLIMIT_MEMLOCK, b"memlock"),
@@ -608,7 +618,7 @@ fn getrlimit(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         if !matches!(v.deref(), Zval::Null) {
             let res = crate::vm::ops::to_long(v);
             let mut rl: libc::rlimit = unsafe { std::mem::zeroed() };
-            if unsafe { libc::getrlimit(res as libc::c_int, &mut rl) } < 0 {
+            if unsafe { libc::getrlimit(res as RlimitResource, &mut rl) } < 0 {
                 last_error(vm, errno());
                 return Zval::Bool(false);
             }
@@ -661,7 +671,7 @@ fn setrlimit(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         rlim_cur: cur as libc::rlim_t,
         rlim_max: max as libc::rlim_t,
     };
-    if unsafe { libc::setrlimit(res as libc::c_int, &rl) } == -1 {
+    if unsafe { libc::setrlimit(res as RlimitResource, &rl) } == -1 {
         last_error(vm, errno());
         return Zval::Bool(false);
     }

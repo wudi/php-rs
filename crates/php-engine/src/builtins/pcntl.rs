@@ -70,7 +70,7 @@ static ASYNC: AtomicBool = AtomicBool::new(false);
 static INTERRUPT: AtomicBool = AtomicBool::new(false);
 
 /// The fields of a queued signal, copied out of the ring by the dispatcher.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct SigInfo {
     signo: i64,
     errno: i64,
@@ -79,6 +79,45 @@ struct SigInfo {
     uid: i64,
     status: i64,
     addr: i64,
+}
+
+impl SigInfo {
+    fn from_native(signo: libc::c_int, info: &libc::siginfo_t) -> Self {
+        let mut signal = Self {
+            signo: info.si_signo as i64,
+            errno: info.si_errno as i64,
+            code: info.si_code as i64,
+            ..Self::default()
+        };
+        #[cfg(target_os = "linux")]
+        unsafe {
+            // Linux overlays the payloads for child, sender and fault signals.
+            match signo {
+                libc::SIGCHLD => {
+                    signal.pid = info.si_pid() as i64;
+                    signal.uid = info.si_uid() as i64;
+                    signal.status = info.si_status() as i64;
+                }
+                libc::SIGUSR1 | libc::SIGUSR2 => {
+                    signal.pid = info.si_pid() as i64;
+                    signal.uid = info.si_uid() as i64;
+                }
+                libc::SIGILL | libc::SIGFPE | libc::SIGSEGV | libc::SIGBUS => {
+                    signal.addr = info.si_addr() as i64;
+                }
+                _ => {}
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = signo;
+            signal.pid = info.si_pid as i64;
+            signal.uid = info.si_uid as i64;
+            signal.status = info.si_status as i64;
+            signal.addr = info.si_addr as i64;
+        }
+        signal
+    }
 }
 
 unsafe extern "C" fn signal_handler(
@@ -95,26 +134,15 @@ unsafe extern "C" fn signal_handler(
     let e = &RING_BUF[tail % RING];
     // SAFETY: the kernel filled `info` (SA_SIGINFO is always requested); it
     // may still be NULL on platforms that ignore the flag.
-    let (si_errno, si_code, si_pid, si_uid, si_status, si_addr) = if info.is_null() {
-        (0, 0, 0, 0, 0, 0)
-    } else {
-        let i = unsafe { &*info };
-        (
-            i.si_errno as i64,
-            i.si_code as i64,
-            i.si_pid as i64,
-            i.si_uid as i64,
-            i.si_status as i64,
-            i.si_addr as i64,
-        )
-    };
+    let signal = unsafe { info.as_ref() }
+        .map_or_else(SigInfo::default, |info| SigInfo::from_native(signo, info));
     e.signo.store(signo as i64, Ordering::Relaxed);
-    e.errno.store(si_errno, Ordering::Relaxed);
-    e.code.store(si_code, Ordering::Relaxed);
-    e.pid.store(si_pid, Ordering::Relaxed);
-    e.uid.store(si_uid, Ordering::Relaxed);
-    e.status.store(si_status, Ordering::Relaxed);
-    e.addr.store(si_addr, Ordering::Relaxed);
+    e.errno.store(signal.errno, Ordering::Relaxed);
+    e.code.store(signal.code, Ordering::Relaxed);
+    e.pid.store(signal.pid, Ordering::Relaxed);
+    e.uid.store(signal.uid, Ordering::Relaxed);
+    e.status.store(signal.status, Ordering::Relaxed);
+    e.addr.store(signal.addr, Ordering::Relaxed);
     RING_TAIL.store(tail.wrapping_add(1), Ordering::Release);
     if ASYNC.load(Ordering::Relaxed) {
         INTERRUPT.store(true, Ordering::Release);
@@ -599,15 +627,7 @@ fn waitid(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     // macOS has neither HAVE_WAIT6 nor a raw-syscall waitid, so the POSIX
     // branch runs: $resource_usage is never touched (pcntl.c:457).
     if info.si_signo > 0 {
-        let s = SigInfo {
-            signo: info.si_signo as i64,
-            errno: info.si_errno as i64,
-            code: info.si_code as i64,
-            pid: info.si_pid as i64,
-            uid: info.si_uid as i64,
-            status: info.si_status as i64,
-            addr: info.si_addr as i64,
-        };
+        let s = SigInfo::from_native(libc::SIGCHLD, &info);
         set_ref(
             a.get(2),
             Zval::arr(siginfo_to_zval(libc::SIGCHLD as i64, &s)),
@@ -996,7 +1016,7 @@ fn getpriority(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     };
     // any returned value is valid, so errno must be cleared first
     clear_errno();
-    let pri = unsafe { libc::getpriority(who as libc::c_int, pid as libc::id_t) };
+    let pri = unsafe { libc::getpriority(who as _, pid as libc::id_t) };
     let e = errno();
     if e != 0 {
         set_last_error(vm, e);
@@ -1005,6 +1025,7 @@ fn getpriority(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 "pcntl_getpriority(): Error {e}: No process was located using the given parameters"
             )),
             libc::EINVAL => {
+                #[cfg(target_os = "macos")]
                 if who != libc::PRIO_PGRP as i64
                     && who != libc::PRIO_USER as i64
                     && who != libc::PRIO_PROCESS as i64
@@ -1022,6 +1043,8 @@ fn getpriority(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 } else {
                     vm.arg_value_error(1, "is not a valid process, process group, or user ID");
                 }
+                #[cfg(not(target_os = "macos"))]
+                vm.arg_value_error(2, "must be one of PRIO_PGRP, PRIO_USER, or PRIO_PROCESS");
                 return Zval::Null;
             }
             _ => vm.warn(format!(
@@ -1045,7 +1068,7 @@ fn setpriority(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     } else {
         0
     };
-    let r = unsafe { libc::setpriority(who as libc::c_int, pid as libc::id_t, pri as libc::c_int) };
+    let r = unsafe { libc::setpriority(who as _, pid as libc::id_t, pri as libc::c_int) };
     if r != 0 {
         let e = errno();
         set_last_error(vm, e);
@@ -1054,6 +1077,7 @@ fn setpriority(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 "pcntl_setpriority(): Error {e}: No process was located using the given parameters"
             )),
             libc::EINVAL => {
+                #[cfg(target_os = "macos")]
                 if who != libc::PRIO_PGRP as i64
                     && who != libc::PRIO_USER as i64
                     && who != libc::PRIO_PROCESS as i64
@@ -1080,6 +1104,8 @@ fn setpriority(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 } else {
                     vm.arg_value_error(2, "is not a valid process, process group, or user ID");
                 }
+                #[cfg(not(target_os = "macos"))]
+                vm.arg_value_error(3, "must be one of PRIO_PGRP, PRIO_USER, or PRIO_PROCESS");
                 return Zval::Null;
             }
             libc::EPERM => vm.warn(format!(
