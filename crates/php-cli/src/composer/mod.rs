@@ -5,7 +5,7 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -153,7 +153,12 @@ fn runtime_dir() -> Result<PathBuf> {
 }
 
 fn verify_phar(path: &Path) -> io::Result<()> {
-    let metadata = fs::metadata(path)?;
+    // Validate the opened file and avoid blocking if the pathname is a FIFO.
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -163,7 +168,7 @@ fn verify_phar(path: &Path) -> io::Result<()> {
     if metadata.len() != PHAR_SIZE {
         return Err(invalid_phar(path));
     }
-    let mut file = File::open(path)?.take(PHAR_SIZE + 1);
+    let mut file = file.take(PHAR_SIZE + 1);
     let mut digest = Sha256::new();
     let mut buffer = [0; 64 * 1024];
     loop {
