@@ -10,6 +10,7 @@ php-ast = { path = "../php-ast" }
 php-lexer = { path = "../php-lexer" }
 php-parser = { path = "../php-parser" }
 hashbrown = "0.17"
+smallvec = "1"
 libc = "0.2"
 glob = "0.3.4"
 fluent-uri = "0.4.1"

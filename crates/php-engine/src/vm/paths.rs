@@ -229,15 +229,12 @@ impl Vm {
                 Loc::Ptr(unsafe { follow(p, &mut keep) })
             }
         };
-        let segs = path.segs;
-        let n = segs.len();
-        // `ZEND_FETCH_DIM_OBJ`: a dim whose result is fetched as a property
-        let next_is_obj: Vec<bool> = (0..n)
-            .map(|i| matches!(segs.get(i + 1), Some(Seg::Obj(_))))
-            .collect();
-        for (i, seg) in segs.into_iter().enumerate() {
-            let last = i + 1 == n;
-            let as_object = next_is_obj[i] || (last && container_is_object);
+        let mut segs = path.segs.into_iter();
+        while let Some(seg) = segs.next() {
+            let last = segs.as_slice().is_empty();
+            // `ZEND_FETCH_DIM_OBJ`: a dim whose result is fetched as a property
+            let as_object = matches!(segs.as_slice().first(), Some(Seg::Obj(_)))
+                || (last && container_is_object);
             // Zend frees an IS_VAR temporary as soon as the next fetch consumed
             // it (FREE_OP1), not at the end of the whole chain. The difference
             // is visible in SimpleXML's object handles: a view kept alive until

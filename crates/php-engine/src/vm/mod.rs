@@ -150,7 +150,7 @@ pub enum PathBase {
 #[derive(Default, Clone)]
 pub struct Path {
     pub base: PathBase,
-    pub segs: Vec<Seg>,
+    pub segs: smallvec::SmallVec<[Seg; 1]>,
 }
 
 fn lowercase_lookup_name<'a>(name: &[u8], buffer: &'a mut [u8]) -> std::borrow::Cow<'a, [u8]> {
