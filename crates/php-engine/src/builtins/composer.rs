@@ -124,20 +124,7 @@ fn clean(source: &[u8], raw: bool, stop_at_declaration: bool) -> Option<(Vec<u8>
                     break;
                 }
                 (b'"' | b'\'' | b'`', _) => {
-                    index += 1;
-                    while let Some(&ch) = source.get(index) {
-                        index += 1;
-                        if ch == byte {
-                            break;
-                        }
-                        if ch == b'\\'
-                            && source
-                                .get(index)
-                                .is_some_and(|next| *next == byte || *next == b'\\')
-                        {
-                            index += 1;
-                        }
-                    }
+                    index = skip_string(source, index + 1, byte);
                     cleaned.extend_from_slice(b"null");
                 }
                 (b'<', Some(b'<')) if source.get(index + 2) == Some(&b'<') => {
@@ -150,14 +137,7 @@ fn clean(source: &[u8], raw: bool, stop_at_declaration: bool) -> Option<(Vec<u8>
                     index += memchr::memmem::find(&source[index..], b"*/")? + 2;
                 }
                 (b'/', Some(b'/')) | (b'#', _) if byte == b'/' || (raw && next != Some(b'[')) => {
-                    while let Some(&ch) = source.get(index) {
-                        if matches!(ch, b'\r' | b'\n')
-                            || (raw && ch == b'?' && source.get(index + 1) == Some(&b'>'))
-                        {
-                            break;
-                        }
-                        index += 1;
-                    }
+                    index = skip_line_comment(source, index, raw);
                 }
                 _ => {
                     if stop_at_declaration
@@ -174,4 +154,36 @@ fn clean(source: &[u8], raw: bool, stop_at_declaration: bool) -> Option<(Vec<u8>
         }
     }
     Some((cleaned, None))
+}
+
+fn skip_string(source: &[u8], mut index: usize, delimiter: u8) -> usize {
+    while let Some(next) = memchr::memchr2(delimiter, b'\\', &source[index..]) {
+        index += next + 1;
+        if source[index - 1] == delimiter {
+            return index;
+        }
+        if source
+            .get(index)
+            .is_some_and(|byte| *byte == delimiter || *byte == b'\\')
+        {
+            index += 1;
+        }
+    }
+    source.len()
+}
+
+fn skip_line_comment(source: &[u8], mut index: usize, raw: bool) -> usize {
+    if !raw {
+        return memchr::memchr2(b'\r', b'\n', &source[index..])
+            .map_or(source.len(), |next| index + next);
+    }
+
+    while let Some(next) = memchr::memchr3(b'\r', b'\n', b'?', &source[index..]) {
+        index += next;
+        if source[index] != b'?' || source.get(index + 1) == Some(&b'>') {
+            return index;
+        }
+        index += 1;
+    }
+    source.len()
 }
