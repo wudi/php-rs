@@ -1,0 +1,228 @@
+use std::cmp::Ordering;
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+use super::version;
+
+#[derive(Clone)]
+struct Bound {
+    version: String,
+    inclusive: bool,
+}
+
+#[derive(Default)]
+struct Interval {
+    lower: Option<Bound>,
+    upper: Option<Bound>,
+    branch: Option<String>,
+    excluded: Vec<String>,
+    empty: bool,
+}
+
+impl Interval {
+    fn apply(&mut self, operator: &str, version: String) {
+        if matches!(operator, "!=" | "<>") {
+            self.excluded.push(version);
+            return;
+        }
+        if version.starts_with("dev-") {
+            if !matches!(operator, "=" | "==")
+                || self
+                    .branch
+                    .as_ref()
+                    .is_some_and(|branch| *branch != version)
+            {
+                self.empty = true;
+            } else {
+                self.branch = Some(version);
+            }
+            return;
+        }
+        let bound = Bound {
+            version,
+            inclusive: !matches!(operator, ">" | "<"),
+        };
+        if matches!(operator, ">" | ">=" | "=" | "==") {
+            update_bound(&mut self.lower, &bound, Ordering::Greater);
+        }
+        if matches!(operator, "<" | "<=" | "=" | "==") {
+            update_bound(&mut self.upper, &bound, Ordering::Less);
+        }
+    }
+
+    fn intersects(&self, other: &Self) -> bool {
+        if self.empty || other.empty {
+            return false;
+        }
+        if let Some(branch) = self.branch.as_ref().or(other.branch.as_ref()) {
+            return [self, other].into_iter().all(|range| {
+                range.lower.is_none()
+                    && range.upper.is_none()
+                    && range
+                        .branch
+                        .as_ref()
+                        .is_none_or(|candidate| candidate == branch)
+                    && !range.excluded.contains(branch)
+            });
+        }
+        let mut lower = self.lower.clone();
+        let mut upper = self.upper.clone();
+        if let Some(bound) = &other.lower {
+            update_bound(&mut lower, bound, Ordering::Greater);
+        }
+        if let Some(bound) = &other.upper {
+            update_bound(&mut upper, bound, Ordering::Less);
+        }
+        if let (Some(lower), Some(upper)) = (lower, upper) {
+            match compare(&lower.version, &upper.version) {
+                Ordering::Greater => return false,
+                Ordering::Equal => {
+                    return lower.inclusive
+                        && upper.inclusive
+                        && !self
+                            .excluded
+                            .iter()
+                            .chain(&other.excluded)
+                            .filter(|excluded| !excluded.starts_with("dev-"))
+                            .any(|excluded| compare(excluded, &lower.version) == Ordering::Equal);
+                }
+                Ordering::Less => {}
+            }
+        }
+        true
+    }
+}
+
+fn compare(left: &str, right: &str) -> Ordering {
+    php_engine::builtins::funcs::version_cmp(left.as_bytes(), right.as_bytes()).cmp(&0)
+}
+
+fn update_bound(target: &mut Option<Bound>, candidate: &Bound, order: Ordering) {
+    if target.as_ref().is_none_or(|previous| {
+        let compared = compare(&candidate.version, &previous.version);
+        compared == order || (compared == Ordering::Equal && !candidate.inclusive)
+    }) {
+        *target = Some(candidate.clone());
+    }
+}
+
+pub(super) struct Constraint(Vec<Interval>);
+
+impl Constraint {
+    pub(super) fn parse(text: &str) -> Option<Self> {
+        static TERM: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"^\s*(?:,\s*)?(>=|<=|!=|<>|==|>|<|=|\^|~)?\s*([^\s,]+)").unwrap()
+        });
+        static HYPHEN: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"^([^\s,]+)\s+-\s+([^\s,]+)$").unwrap());
+        let text = text.split_once(" as ").map_or(text, |(source, _)| source);
+        let mut alternatives = Vec::new();
+        for alternative in text
+            .split('|')
+            .map(str::trim)
+            .filter(|term| !term.is_empty())
+        {
+            let mut interval = Interval::default();
+            if let Some(parts) = HYPHEN.captures(alternative) {
+                interval.apply(">=", lower_version(&parts[1])?);
+                let upper = numeric_prefix(&parts[2]);
+                if let Some(upper) = upper.filter(|parts| parts.len() < 3) {
+                    interval.apply("<", next_version(&upper, upper.len() - 1)?);
+                } else {
+                    interval.apply("<=", version::normalize(&parts[2])?);
+                }
+            } else {
+                let mut remaining = alternative;
+                while !remaining.is_empty() {
+                    let captures = TERM.captures(remaining)?;
+                    apply_term(
+                        &mut interval,
+                        captures.get(1).map_or("", |op| op.as_str()),
+                        &captures[2],
+                    )?;
+                    remaining = remaining.get(captures.get(0)?.end()..)?.trim_start();
+                }
+            }
+            alternatives.push(interval);
+        }
+        (!alternatives.is_empty()).then_some(Self(alternatives))
+    }
+
+    pub(super) fn exact(normalized: String) -> Self {
+        let mut interval = Interval::default();
+        interval.apply("=", normalized);
+        Self(vec![interval])
+    }
+
+    pub(super) fn intersects(&self, other: &Self) -> bool {
+        self.0
+            .iter()
+            .any(|range| other.0.iter().any(|candidate| range.intersects(candidate)))
+    }
+}
+
+fn apply_term(interval: &mut Interval, operator: &str, text: &str) -> Option<()> {
+    let text = text.split_once('@').map_or(text, |(version, _)| version);
+    let text = text.split_once('#').map_or(text, |(version, _)| version);
+    if text.is_empty() || matches!(text, "*" | "x" | "X") {
+        return Some(());
+    }
+    let wildcard = text.trim_end_matches(['*', 'x', 'X', '.']);
+    if wildcard != text {
+        let parts = numeric_prefix(wildcard)?;
+        let lower = next_version(&parts, parts.len())?;
+        interval.apply(">=", lower);
+        interval.apply("<", next_version(&parts, parts.len() - 1)?);
+    } else if matches!(operator, "^" | "~") {
+        let parts = numeric_prefix(text.split(['-', '+']).next()?)?;
+        let index = if operator == "^" {
+            parts
+                .iter()
+                .take(2)
+                .position(|part| *part != 0)
+                .unwrap_or(parts.len().saturating_sub(1).min(2))
+        } else {
+            parts.len().saturating_sub(2)
+        };
+        interval.apply(">=", lower_version(text)?);
+        interval.apply("<", next_version(&parts, index)?);
+    } else {
+        let normalized = if matches!(operator, ">=" | "<") {
+            lower_version(text)?
+        } else {
+            version::normalize(text)?
+        };
+        interval.apply(if operator.is_empty() { "=" } else { operator }, normalized);
+    }
+    Some(())
+}
+
+fn lower_version(text: &str) -> Option<String> {
+    let mut normalized = version::normalize(text)?;
+    if numeric_prefix(text.split('+').next()?).is_some() {
+        normalized.push_str("-dev");
+    }
+    Some(normalized)
+}
+
+fn numeric_prefix(text: &str) -> Option<Vec<u64>> {
+    let text = text.strip_prefix(['v', 'V']).unwrap_or(text);
+    let parts = text
+        .split('.')
+        .map(str::parse)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .ok()?;
+    (parts.len() <= 4).then_some(parts)
+}
+
+fn next_version(parts: &[u64], increment: usize) -> Option<String> {
+    let mut base = [0; 4];
+    base[..parts.len()].copy_from_slice(parts);
+    if increment < parts.len() {
+        base[increment] = base[increment].checked_add(1)?;
+        base[(increment + 1)..].fill(0);
+    }
+    let [a, b, c, d] = base;
+    Some(format!("{a}.{b}.{c}.{d}-dev"))
+}

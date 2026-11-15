@@ -1165,7 +1165,7 @@ fn special_order(f: &[u8]) -> i32 {
 }
 
 /// `php_version_compare` (versioning.c:126).
-fn version_cmp(orig1: &[u8], orig2: &[u8]) -> i32 {
+pub fn version_cmp(orig1: &[u8], orig2: &[u8]) -> i32 {
     let norm = |a: i32| a.clamp(-1, 1);
     if orig1.is_empty() || orig2.is_empty() {
         return if orig1.is_empty() && orig2.is_empty() {

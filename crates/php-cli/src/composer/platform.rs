@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::{Map, Value};
 
-use super::{Result, install::Package, metadata::php_string, version};
+use super::{Result, constraint::Constraint, install::Package, metadata::php_string, version};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct Minimum {
@@ -30,6 +30,14 @@ pub(super) fn check_file(manifest: &Value, packages: &[Package]) -> Result<Optio
             for section in ["replace", "provide"] {
                 for (name, constraint) in links(package, section) {
                     if let Some(extension) = name.strip_prefix("ext-") {
+                        let constraint = if constraint == "self.version" {
+                            package
+                                .get("version")
+                                .and_then(Value::as_str)
+                                .unwrap_or("1.0.0")
+                        } else {
+                            constraint
+                        };
                         providers.entry(extension).or_default().push(constraint);
                     }
                 }
@@ -54,8 +62,12 @@ pub(super) fn check_file(manifest: &Value, packages: &[Package]) -> Result<Optio
             if check_extensions
                 && let Some(extension) = name.strip_prefix("ext-")
                 && !providers.get(extension).is_some_and(|provided| {
+                    let required = Constraint::parse(constraint);
                     provided.iter().any(|provided| {
-                        *provided == "*" || constraint == "*" || *provided == constraint
+                        required
+                            .as_ref()
+                            .zip(Constraint::parse(provided))
+                            .is_some_and(|(required, provided)| required.intersects(&provided))
                     })
                 })
             {

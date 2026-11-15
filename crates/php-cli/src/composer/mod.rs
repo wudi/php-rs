@@ -1,6 +1,7 @@
 mod autoload;
 mod binary;
 mod cache;
+mod constraint;
 mod download;
 mod install;
 mod lockfile;

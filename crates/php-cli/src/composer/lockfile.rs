@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::{self, Write};
 use std::sync::LazyLock;
 
@@ -8,7 +8,7 @@ use regex::Regex;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
-use super::Result;
+use super::{Result, constraint::Constraint, version};
 
 const CONTENT_FIELDS: &[&str] = &[
     "name",
@@ -198,9 +198,9 @@ pub(super) fn is_fresh(source: &[u8], lock: &Value) -> Result<bool> {
 }
 
 pub(super) fn missing(manifest: &Value, lock: &Value, dev: bool) -> Vec<String> {
-    let mut available = HashSet::new();
+    let mut available = HashMap::new();
     let mut missing = Vec::new();
-    add_package_names(manifest, &mut available);
+    add_package_names(manifest, lock, &mut available, true);
     for (section, requirement, description) in [
         ("packages", "require", "Required"),
         ("packages-dev", "require-dev", "Required (in require-dev)"),
@@ -209,18 +209,34 @@ pub(super) fn missing(manifest: &Value, lock: &Value, dev: bool) -> Vec<String> 
             break;
         }
         for package in lock[section].as_array().into_iter().flatten() {
-            add_package_names(package, &mut available);
+            add_package_names(package, lock, &mut available, false);
         }
         if let Some(links) = manifest[requirement].as_object() {
             for (name, constraint) in links {
                 let name = name.to_ascii_lowercase();
-                if constraint.as_str() != Some("self.version")
-                    && !is_platform(&name)
-                    && !available.contains(&name)
-                {
+                let Some(required) = constraint.as_str().filter(|value| *value != "self.version")
+                else {
+                    continue;
+                };
+                if is_platform(&name) {
+                    continue;
+                }
+                let Some(candidates) = available.get(&name) else {
                     missing.push(format!(
                         "- {description} package \"{name}\" is not present in the lock file."
                     ));
+                    continue;
+                };
+                if let Some(requirement) = Constraint::parse(required)
+                    && !candidates.iter().any(|candidate| {
+                        candidate
+                            .constraint
+                            .as_ref()
+                            .is_none_or(|constraint| requirement.intersects(constraint))
+                    })
+                {
+                    let version = &candidates[0].description;
+                    missing.push(format!("- {description} package \"{name}\" is in the lock file as \"{version}\" but that does not satisfy your constraint \"{required}\"."));
                 }
             }
         }
@@ -228,13 +244,85 @@ pub(super) fn missing(manifest: &Value, lock: &Value, dev: bool) -> Vec<String> 
     missing
 }
 
-fn add_package_names(package: &Value, available: &mut HashSet<String>) {
-    if let Some(name) = package["name"].as_str() {
-        available.insert(name.to_ascii_lowercase());
+struct Candidate {
+    constraint: Option<Constraint>,
+    description: String,
+}
+
+fn add_package_names(
+    package: &Value,
+    lock: &Value,
+    available: &mut HashMap<String, Vec<Candidate>>,
+    root: bool,
+) {
+    let name = package["name"].as_str().unwrap_or("__root__");
+    let root_version = root
+        .then(|| std::env::var("COMPOSER_ROOT_VERSION").ok())
+        .flatten();
+    let pretty = root_version
+        .as_deref()
+        .or_else(|| package["version"].as_str());
+    let mut versions = vec![(
+        pretty.unwrap_or("1.0.0+no-version-set"),
+        package["version_normalized"].as_str(),
+    )];
+    if !root && let Some(aliases) = lock["aliases"].as_array() {
+        let normalized = pretty.and_then(version::normalize);
+        for alias in aliases {
+            if alias["package"].as_str() == Some(name)
+                && let Some(label) = alias["alias"].as_str()
+                && let Some(source) = alias["version"].as_str()
+                && (version::normalize(source) == normalized
+                    || (source == "9999999-dev"
+                        && matches!(pretty, Some("dev-master" | "dev-trunk" | "dev-default"))))
+            {
+                versions.push((label, alias["alias_normalized"].as_str()));
+            }
+        }
     }
-    for section in ["provide", "replace"] {
-        if let Some(links) = package[section].as_object() {
-            available.extend(links.keys().map(|name| name.to_ascii_lowercase()));
+    if let Some(pretty) = pretty
+        && let Some(alias) = package["extra"]["branch-alias"][pretty].as_str()
+        && alias.ends_with("-dev")
+    {
+        versions.push((alias, None));
+    }
+    for (label, normalized) in versions {
+        let exact = || {
+            if root && pretty.is_none() {
+                return None;
+            }
+            normalized
+                .map(str::to_owned)
+                .or_else(|| version::normalize(label))
+                .map(Constraint::exact)
+        };
+        available
+            .entry(name.to_ascii_lowercase())
+            .or_default()
+            .push(Candidate {
+                constraint: exact(),
+                description: label.into(),
+            });
+        for (section, status) in [("replace", "replaced"), ("provide", "provided")] {
+            if let Some(links) = package[section].as_object() {
+                for (target, requirement) in links {
+                    let Some(requirement) = requirement.as_str() else {
+                        continue;
+                    };
+                    let constraint = if requirement == "self.version" {
+                        exact()
+                    } else {
+                        Constraint::parse(requirement)
+                    };
+                    available
+                        .entry(target.to_ascii_lowercase())
+                        .or_default()
+                        .push(Candidate {
+                            constraint,
+                            description: format!("{status} as {requirement} by {name} {label}"),
+                        });
+                }
+            }
         }
     }
 }
