@@ -177,6 +177,15 @@ def serve(root, commands):
                        for command in commands.values()]
             assert results[0] == results[1]
             assert results[0]["packages"] == baseline["packages"]
+            overridden = dict(manifest, repositories={
+                "packagist.org": {"type": "composer", "url": local.as_uri()},
+            })
+            (local / "composer.json").write_text(json.dumps(overridden))
+            results = [run(command, local, local / "cache", offline=True)
+                       for command in commands.values()]
+            assert results[0] == results[1]
+            assert results[0]["packages"] == baseline["packages"]
+
             manifest["repositories"][1]["url"] = f"http://127.0.0.1:{server.server_port}/v2"
             manifest["require-dev"] = {"fixture/dev": "dev-main"}
             bodies["/v2/packages.json"] = encode({

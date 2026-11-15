@@ -362,26 +362,19 @@ impl<'a> Candidate<'a> {
 
     fn lock_data(&self) -> Value {
         let mut package = self.data.as_object().expect("validated package").clone();
-        for field in ["version_normalized", "installation-source"] {
-            package.remove(field);
-        }
-        for field in [
-            "require",
-            "require-dev",
-            "provide",
-            "replace",
-            "conflict",
-            "suggest",
-            "autoload",
-            "extra",
-        ] {
-            if package
-                .get(field)
-                .and_then(Value::as_object)
-                .is_some_and(Map::is_empty)
-            {
+        package.retain(|key, value| {
+            !matches!(key.as_str(), "version_normalized" | "installation-source")
+                && !value.is_null()
+                && !value.as_array().is_some_and(Vec::is_empty)
+                && !value.as_object().is_some_and(Map::is_empty)
+        });
+        for field in ["abandoned", "default-branch"] {
+            if package.get(field) == Some(&Value::Bool(false)) {
                 package.remove(field);
             }
+        }
+        if let Some(keywords) = package.get_mut("keywords").and_then(Value::as_array_mut) {
+            keywords.sort_by(|left, right| left.as_str().cmp(&right.as_str()));
         }
         package.entry("type").or_insert(json!("library"));
         Value::Object(package)

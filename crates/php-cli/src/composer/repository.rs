@@ -60,13 +60,21 @@ pub(super) fn load<'a>(
         (_, Value::Array(values)) => values.iter().collect(),
         _ => Vec::new(),
     };
-    let disabled = repositories.get("packagist.org") == Some(&Value::Bool(false))
-        || definitions
-            .iter()
-            .any(|repo| repo["packagist.org"] == false || repo["packagist"] == false);
-    if !disabled {
-        return Err("native update currently requires Packagist to be disabled".into());
-    }
+    let packagist_overridden = repositories.get("packagist.org").is_some()
+        || repositories.get("packagist") == Some(&Value::Bool(false))
+        || definitions.iter().any(|repo| {
+            repo["packagist.org"] == false
+                || repo["packagist"] == false
+                || (repo["type"] == "composer"
+                    && repo["url"]
+                        .as_str()
+                        .and_then(|url| Url::parse(url).ok())
+                        .filter(|url| matches!(url.scheme(), "http" | "https"))
+                        .and_then(|url| url.host_str().map(str::to_owned))
+                        .is_some_and(|host| {
+                            host == "packagist.org" || host.ends_with(".packagist.org")
+                        }))
+        });
 
     let mut result = Vec::new();
     let client = Client::new(root, manifest, no_cache)?;
@@ -120,6 +128,22 @@ pub(super) fn load<'a>(
             exclude: filters("exclude")?,
             lazy,
             advisory_api,
+        });
+    }
+    if !packagist_overridden
+        && requirements(manifest, "require")
+            .chain(requirements(manifest, "require-dev"))
+            .next()
+            .is_some()
+    {
+        let index = client.packages(root, "https://repo.packagist.org", policy, &Value::Null)?;
+        result.push(Repository {
+            packages: index.packages.into_iter().map(Cow::Owned).collect(),
+            canonical: true,
+            only: Vec::new(),
+            exclude: Vec::new(),
+            lazy: index.lazy,
+            advisory_api: index.advisory_api,
         });
     }
     let mut advisories = Advisories::default();
@@ -553,9 +577,10 @@ impl Client {
 
         loop {
             for mut index in data {
-                if ["provider-includes", "providers-url", "providers-lazy-url"]
-                    .into_iter()
-                    .any(|key| index.get(key).is_some())
+                if !index["metadata-url"].is_string()
+                    && ["provider-includes", "providers-url", "providers-lazy-url"]
+                        .into_iter()
+                        .any(|key| index.get(key).is_some())
                 {
                     return Err("lazy Composer repository metadata is not yet supported".into());
                 }
