@@ -86,6 +86,14 @@ pub fn tokenize_with(src: &[u8], short_tags: bool) -> Vec<Token> {
 /// (`zend_scan_escape_string`). Heredoc scan-ahead is not a second pass here,
 /// so each escape is reported once.
 pub fn string_compile_warnings(src: &[u8], short_tags: bool) -> Vec<(u32, String)> {
+    // An overflowing sequence needs three octal digits and a value above
+    // \377. Run the full scanner only if those bytes occur in the source.
+    if !src
+        .windows(4)
+        .any(|w| matches!(w, [b'\\', b'4'..=b'7', b'0'..=b'7', b'0'..=b'7']))
+    {
+        return Vec::new();
+    }
     scan(src, short_tags)
         .2
         .into_iter()
