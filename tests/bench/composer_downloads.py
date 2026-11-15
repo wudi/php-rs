@@ -32,7 +32,7 @@ def origin(handler):
             thread.join()
 
 
-def run_benchmark(project, urls, php, binary, phar, runs, package_count, retry_status, counters, lock):
+def run_benchmark(project, urls, php, binary, phar, runs, package_count, operation, retry_status, counters, lock):
     packages = [
         {"name": f"fixture/package-{i:02}", "version": "1.0.0",
          "dist": {"type": "zip", "url": f"{urls[i % len(urls)]}/{i}.zip"}}
@@ -43,7 +43,7 @@ def run_benchmark(project, urls, php, binary, phar, runs, package_count, retry_s
         "require": {pkg["name"]: "1.0.0" for pkg in packages},
         "repositories": [{"packagist.org": False}, {"type": "package", "package": packages}],
         "config": {"secure-http": False},
-        "scripts": {"pre-install-cmd": "@php probe.php"},
+        "scripts": {"pre-install-cmd": "@php probe.php", "pre-update-cmd": "@php probe.php"},
     }
     manifest_bytes = json.dumps(manifest).encode()
     (project / "composer.json").write_bytes(manifest_bytes)
@@ -82,7 +82,8 @@ def run_benchmark(project, urls, php, binary, phar, runs, package_count, retry_s
                 counters.update(active=0, peak=0, requests=Counter(), per_origin=Counter(), origin_peak=0, retry_at={}, retry_delays=[])
             probe_output.unlink(missing_ok=True)
             start = time.perf_counter()
-            result = subprocess.run([*command, "-d", str(project), "install", *flags],
+            operation_flags = ["--no-audit"] if operation == "update" else []
+            result = subprocess.run([*command, "-d", str(project), operation, *flags, *operation_flags],
                                     cwd=project, env=case_env, capture_output=True, timeout=60)
             elapsed = time.perf_counter() - start
             if result.returncode:
@@ -121,6 +122,7 @@ def main():
                           help="return HTTP 503 once for each archive")
     failures.add_argument("--retry-after", dest="retry_status", action="store_const", const=429,
                           help="return HTTP 429 once per archive and require a one-second retry delay")
+    parser.add_argument("--operation", choices=("install", "update"), default="install")
     parser.add_argument("--origins", type=int, choices=(1, 2), default=2)
     args = parser.parse_args()
     if args.runs < 1:
@@ -172,7 +174,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="composer-downloads-") as tmp, ExitStack() as stack:
         urls = [stack.enter_context(origin(Handler)) for _ in range(args.origins)]
         run_benchmark(Path(tmp), urls, args.php, args.php_rs.resolve(strict=True),
-                      args.phar.resolve(strict=True), args.runs, args.packages, args.retry_status, counters, lock)
+                      args.phar.resolve(strict=True), args.runs, args.packages, args.operation,
+                      args.retry_status, counters, lock)
 
 
 if __name__ == "__main__":

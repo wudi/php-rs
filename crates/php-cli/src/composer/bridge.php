@@ -191,29 +191,36 @@ final class CachedZipDownloader extends ZipDownloader
 final class LockedInstallApplication extends Application
 {
     private ?\Composer\Composer $configured = null;
-    private bool $useInstallConcurrency = false;
+    private bool $tuneDownloadConcurrency = false;
     private bool $skipZipCache = false;
 
     protected function doRunCommand(Command $command, InputInterface $input, OutputInterface $output)
     {
-        $this->useInstallConcurrency = $command instanceof \Composer\Command\InstallCommand;
         // Resolved command classes account for aliases and abbreviations.
-        $this->skipZipCache = match (get_class($command)) {
+        $kind = get_class($command);
+        $downloads = match ($kind) {
+            \Composer\Command\InstallCommand::class,
+            \Composer\Command\UpdateCommand::class => !$input->hasParameterOption(
+                ['--dry-run', '--no-install'],
+                true,
+            ),
+            default => false,
+        };
+        $this->tuneDownloadConcurrency = $downloads;
+        $this->skipZipCache = match ($kind) {
             \Composer\Command\AuditCommand::class,
             \Composer\Command\CheckPlatformReqsCommand::class,
             \Composer\Command\ShowCommand::class,
             \Composer\Command\ValidateCommand::class => true,
             \Composer\Command\InstallCommand::class,
-            \Composer\Command\UpdateCommand::class => $input->hasParameterOption(
-                ['--dry-run', '--download-only', '--no-install'],
-                true,
-            ),
+            \Composer\Command\UpdateCommand::class => !$downloads
+                || $input->hasParameterOption('--download-only', true),
             default => false,
         };
         try {
             $status = parent::doRunCommand($command, $input, $output);
         } finally {
-            $this->useInstallConcurrency = false;
+            $this->tuneDownloadConcurrency = false;
             $this->skipZipCache = false;
         }
         if ($status === 0 && $command instanceof ClearCacheCommand
@@ -231,7 +238,7 @@ final class LockedInstallApplication extends Application
         return $status;
     }
 
-    private function tuneInstallConcurrency(\Composer\Composer $composer): void
+    private function configureDownloadConcurrency(\Composer\Composer $composer): void
     {
         $http = $composer->getLoop()->getHttpDownloader();
         if (get_class($http) !== \Composer\Util\HttpDownloader::class) {
@@ -264,10 +271,10 @@ final class LockedInstallApplication extends Application
         if ($composer === null) {
             return null;
         }
-        if ($this->useInstallConcurrency) {
-            $this->useInstallConcurrency = false;
+        if ($this->tuneDownloadConcurrency) {
+            $this->tuneDownloadConcurrency = false;
             if (Platform::getEnv('COMPOSER_MAX_PARALLEL_HTTP') === false) {
-                $this->tuneInstallConcurrency($composer);
+                $this->configureDownloadConcurrency($composer);
             }
         }
         if ($composer === $this->configured) {
