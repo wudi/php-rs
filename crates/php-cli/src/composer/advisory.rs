@@ -248,3 +248,38 @@ impl Advisories {
             .collect()
     }
 }
+
+pub(super) fn ignores_audit_package(rules: &Value, name: &str, version: &Constraint) -> bool {
+    let matches = |pattern: &str| {
+        let pattern = regex::escape(pattern).replace(r"\*", ".*");
+        regex::Regex::new(&format!("(?i)^{pattern}$")).is_ok_and(|pattern| pattern.is_match(name))
+    };
+    rules
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(matches)
+        || rules
+            .as_object()
+            .into_iter()
+            .flatten()
+            .any(|(pattern, rule)| {
+                matches(pattern)
+                    && rule.as_array().map_or_else(
+                        || matches_audit_ignore_rule(rule, version),
+                        |rules| {
+                            rules
+                                .iter()
+                                .any(|rule| matches_audit_ignore_rule(rule, version))
+                        },
+                    )
+            })
+}
+
+fn matches_audit_ignore_rule(rule: &Value, version: &Constraint) -> bool {
+    rule["on-audit"] != false
+        && rule["constraint"].as_str().is_none_or(|text| {
+            Constraint::parse(text).is_some_and(|allowed| allowed.intersects(version))
+        })
+}

@@ -9,7 +9,10 @@ use std::process::ExitCode;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::{Result, constraint::Constraint, install, repository, update, version};
+use super::{
+    Result, advisory::ignores_audit_package, constraint::Constraint, cooldown, install, repository,
+    update, version,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Format {
@@ -200,6 +203,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
                 .push(Constraint::exact(normalized));
         }
     }
+    let cooldown = cooldown::audit(policy, &packages)?;
     let names: Vec<_> = versions.keys().copied().collect();
     let mut audit_lists = BTreeMap::new();
     if policy != false {
@@ -321,21 +325,24 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         }
         if versions.get(name).is_some_and(|versions| {
             versions.iter().any(|version| {
-                version.intersects(&affected) && !ignores_filter(&config["ignore"], name, version)
+                version.intersects(&affected)
+                    && !ignores_audit_package(&config["ignore"], name, version)
             })
         }) {
             failed_filter |= audit_lists[list];
             filters.entry(name.to_owned()).or_default().push(record);
         }
     }
-    let failed =
-        !active.is_empty() || (abandoned_mode == "fail" && !abandoned.is_empty()) || failed_filter;
+    let failed = !active.is_empty()
+        || (abandoned_mode == "fail" && !abandoned.is_empty())
+        || failed_filter
+        || cooldown.fails();
     if format == Format::Json {
         let mut data = json!({
             "advisories": map_or_empty(&active),
             "abandoned": map_or_empty(&abandoned),
             "filter": map_or_empty(&filters),
-            "cooldown": [],
+            "cooldown": cooldown.json(),
         });
         if !ignored.is_empty() {
             data["ignored-advisories"] = json!(ignored);
@@ -351,6 +358,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
     } else {
         print_report(format, &active, &ignored, &abandoned, &report.unreachable);
         print_filters(format, &filters);
+        cooldown.print(format == Format::Summary);
     }
     Ok(if failed {
         ExitCode::FAILURE
@@ -382,41 +390,6 @@ fn ignore_rule(list: &Value, key: &str) -> Option<Option<String>> {
             .or_else(|| rule["reason"].as_str())
             .map(str::to_owned),
     )
-}
-
-fn ignores_filter(rules: &Value, name: &str, version: &Constraint) -> bool {
-    let matches = |pattern: &str| {
-        let pattern = regex::escape(pattern).replace(r"\*", ".*");
-        regex::Regex::new(&format!("(?i)^{pattern}$")).is_ok_and(|pattern| pattern.is_match(name))
-    };
-    rules
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .any(matches)
-        || rules
-            .as_object()
-            .into_iter()
-            .flatten()
-            .any(|(pattern, rule)| {
-                matches(pattern)
-                    && rule.as_array().map_or_else(
-                        || matches_filter_ignore_rule(rule, version),
-                        |rules| {
-                            rules
-                                .iter()
-                                .any(|rule| matches_filter_ignore_rule(rule, version))
-                        },
-                    )
-            })
-}
-
-fn matches_filter_ignore_rule(rule: &Value, version: &Constraint) -> bool {
-    rule["on-audit"] != false
-        && rule["constraint"].as_str().is_none_or(|text| {
-            Constraint::parse(text).is_some_and(|allowed| allowed.intersects(version))
-        })
 }
 
 fn audit_record(name: &str, advisory: &Value, id: &str, affected: &str) -> Value {

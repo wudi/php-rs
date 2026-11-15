@@ -3,6 +3,7 @@
 
 import argparse
 from collections import Counter
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 import json
@@ -605,6 +606,63 @@ def verify_audit(root, commands, address, bodies, encode, advisory):
             else:
                 assert output[0] == output[1], output
     print("Audit dependency filter metadata, report modes and ignore rules matched")
+
+    manifest["repositories"] = [{"packagist.org": False}]
+    published = datetime.now(timezone(timedelta(hours=5, minutes=30))).replace(microsecond=0)
+    published -= timedelta(hours=2, minutes=30)
+    fresh_epoch = int(published.timestamp())
+    old_epoch = fresh_epoch - 30 * 24 * 3600
+    locked["packages"] = [
+        {**app, "published-time": published.isoformat(), "time": old_epoch},
+        {**app, "name": "fixture/old", "published-time": old_epoch, "time": fresh_epoch},
+        {**app, "name": "fixture/fallback", "published-time": "not a date", "time": fresh_epoch},
+        {**app, "name": "fixture/branch", "version": "dev-main", "time": fresh_epoch},
+        {**app, "name": "fixture/ignored", "time": fresh_epoch},
+        {**app, "name": "fixture/unknown-time"},
+    ]
+    locked["packages-dev"] = [{**app, "name": "fixture/testing", "time": fresh_epoch}]
+    (fixture / "composer.lock").write_text(json.dumps(locked))
+    manifest["require"] = {package["name"]: "*" for package in locked["packages"]}
+    manifest["require-dev"] = {"fixture/testing": "*"}
+    for mode, period, override, no_dev, status in [
+        ("fail", "3 days", None, True, 1),
+        ("report", 1, "72 hours", False, 0),
+        ("fail", "3 days", "0", True, 0),
+        ("ignore", "3 days", None, True, 0),
+    ]:
+        if override is not None:
+            env["COMPOSER_POLICY_COOLDOWN_PERIOD"] = override
+        else:
+            env.pop("COMPOSER_POLICY_COOLDOWN_PERIOD", None)
+        manifest["config"]["policy"] = {"cooldown": {
+            "period": period, "audit": mode,
+            "ignore": {"fixture/ign*": [
+                {"constraint": "^2"}, {"constraint": "^1", "on-block": False},
+            ]},
+        }}
+        (fixture / "composer.json").write_text(json.dumps(manifest))
+        args = ["--locked"] + (["--no-dev"] if no_dev else [])
+        for output_format in ["json", "plain", "summary", "table"]:
+            output = [audit(cmd, [*args, f"--format={output_format}"], status) for cmd in commands.values()]
+            if output_format == "json":
+                official, rust = map(json.loads, output)
+                assert official == rust, output
+                if mode == "ignore" or override == "0":
+                    assert official["cooldown"] == []
+                else:
+                    findings = official["cooldown"]
+                    names = {"fixture/app", "fixture/fallback"}
+                    if not no_dev:
+                        names.add("fixture/testing")
+                    assert findings.keys() == names, findings
+                    assert findings["fixture/app"] == {
+                        "prettyVersion": "1.2.0", "releaseDate": published.isoformat(),
+                        "availableIn": "2 days 21 hours", "source": "published-time",
+                    }
+                    assert findings["fixture/fallback"]["source"] == "time"
+            else:
+                assert output[0] == output[1], output
+    print("Audit cooldown modes, publication-time precedence, environment override and ignore rules matched")
 
 
 def run(command, project, cache, offline=False, error=False, extra=(), parallel=None):

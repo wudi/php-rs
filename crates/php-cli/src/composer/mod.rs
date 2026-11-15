@@ -7,6 +7,7 @@ mod cache;
 mod check_platform;
 mod clear_cache;
 mod constraint;
+mod cooldown;
 mod create;
 mod download;
 mod dump_autoload;
