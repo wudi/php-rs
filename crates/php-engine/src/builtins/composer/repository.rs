@@ -16,51 +16,53 @@ pub(super) fn patch_repository(filename: &[u8], source: &[u8]) -> Option<Vec<u8>
         return None;
     }
 
-    let selector = concat!(
+    let select_packages = concat!(
+        "$packages = $this->getPackages();",
         " if (\\function_exists('get_class') && \\function_exists('ksort')",
         " && \\get_class($this) === PackageRepository::class) {",
-        " if ($this->phpRsPackagesByName === null) { $this->phpRsPackagesByName = [];",
-        " foreach ($packages as $index => $package) {",
-        " if (\\get_class($package) !== CompletePackage::class) { $this->phpRsPackagesByName = false; break; }",
-        " $this->phpRsPackagesByName[$package->getName()][$index] = $package; } }",
-        " if ($this->phpRsPackagesByName !== false) { $packages = [];",
-        " foreach ($packageNameMap as $name => $_) { $packages += $this->phpRsPackagesByName[$name] ?? []; }",
+        " if ($this->phpRsPackageIndex === null) { $byName = []; $aliases = [];",
+        " foreach ($packages as $index => $package) { $class = \\get_class($package);",
+        " if ($class === AliasPackage::class || $class === CompleteAliasPackage::class) { $aliases[] = $package; }",
+        " elseif ($class !== CompletePackage::class) { $this->phpRsPackageIndex = false; break; }",
+        " $byName[$package->getName()][$index] = $package; }",
+        " $this->phpRsPackageIndex ??= [$byName, $aliases]; }",
+        " if ($this->phpRsPackageIndex !== false) { [$byName, $indexedAliases] = $this->phpRsPackageIndex;",
+        " $packages = []; foreach ($packageNameMap as $name => $_) { $packages += $byName[$name] ?? []; }",
         " \\ksort($packages); } }",
+        "\n\n$result = [];",
     );
 
-    // Keep the upstream loop, including the alias and stability logic. The
-    // cached index only selects its input, restoring repository order even
-    // when the request lists packages in a different order.
-    let updates: [(&[u8], &[u8]); 4] = [
+    // Both loops still belong to Composer. Their inputs retain repository
+    // order, including aliases added during its second pass.
+    let updates: [(&[u8], &[u8]); 5] = [
         (
             b"protected $packageMap = null;",
-            b" private $phpRsPackagesByName = null;",
-        ),
-        (b"$packages = $this->getPackages();\n\n$result = [];", b""),
-        (
-            b"$this->packageMap = null;",
-            b" $this->phpRsPackagesByName = null;",
+            b"protected $packageMap = null; private $phpRsPackageIndex = null;",
         ),
         (
+            b"$packages = $this->getPackages();\n\n$result = [];",
+            select_packages.as_bytes(),
+        ),
+        (
+            b"foreach ($packages as $package) {\nif ($package instanceof AliasPackage) {",
+            b"foreach (($indexedAliases ?? $packages) as $package) {\nif ($package instanceof AliasPackage) {",
+        ),
+        (
             b"$this->packageMap = null;",
-            b" $this->phpRsPackagesByName = null;",
+            b"$this->packageMap = null; $this->phpRsPackageIndex = null;",
+        ),
+        (
+            b"$this->packageMap = null;",
+            b"$this->packageMap = null; $this->phpRsPackageIndex = null;",
         ),
     ];
-    let mut patched = Vec::with_capacity(source.len() + selector.len() + 150);
+    let mut patched = Vec::with_capacity(source.len() + select_packages.len() + 150);
     let mut remaining = source;
-    for (index, (needle, suffix)) in updates.into_iter().enumerate() {
+    for (needle, replacement) in updates {
         let position = memchr::memmem::find(remaining, needle)?;
-        let end = position + needle.len();
-        if index == 1 {
-            let after_packages = position + b"$packages = $this->getPackages();".len();
-            patched.extend_from_slice(&remaining[..after_packages]);
-            patched.extend_from_slice(selector.as_bytes());
-            patched.extend_from_slice(&remaining[after_packages..end]);
-        } else {
-            patched.extend_from_slice(&remaining[..end]);
-            patched.extend_from_slice(suffix);
-        }
-        remaining = &remaining[end..];
+        patched.extend_from_slice(&remaining[..position]);
+        patched.extend_from_slice(replacement);
+        remaining = &remaining[position + needle.len()..];
     }
     patched.extend_from_slice(remaining);
     Some(patched)

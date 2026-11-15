@@ -12,7 +12,7 @@ import tempfile
 import time
 
 
-def fixture(count):
+def fixture(count, branch_aliases=False):
     names = [f"fixture/package-{i:03}" for i in range(count)]
     packages = []
     for i, name in enumerate(names):
@@ -21,6 +21,13 @@ def fixture(count):
             if i + 1 < count:
                 package["require"] = {names[i + 1]: f"~1.{minor}.0"}
             packages.append(package)
+        if branch_aliases:
+            packages.append({
+                "name": name,
+                "version": "dev-main",
+                "type": "metapackage",
+                "extra": {"branch-alias": {"dev-main": "1.8.x-dev"}},
+            })
     manifest = {
         "name": "fixture/root",
         "require": {names[0]: "^1.0"},
@@ -42,6 +49,8 @@ def main():
                         help="enable experimental native manifest validation for VM runs")
     parser.add_argument("--package-index", action="store_true",
                         help="enable the experimental package-repository index for VM runs")
+    parser.add_argument("--branch-aliases", action="store_true",
+                        help="add a dev branch alias to each inline package")
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--packages", type=int, default=120)
     args = parser.parse_args()
@@ -63,7 +72,7 @@ def main():
     if args.include_direct_vm:
         commands.append(("direct-vm", [binary, phar], binary))
     modes = ("full", "partial")
-    names, manifest = fixture(args.packages)
+    names, manifest = fixture(args.packages, args.branch_aliases)
     full = json.dumps(manifest).encode()
     manifest["require"][names[0]] = "~1.3.0"
     partial = json.dumps(manifest).encode()
