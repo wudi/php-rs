@@ -9,10 +9,11 @@ bootstrap, set `PHP_RS_COMPOSER_PHAR` to the official local PHAR.
 
 Composer still performs platform and lock validation, package selection,
 archive downloads, installer operations and autoload generation. For
-`install`, the command defaults to 20 in-flight HTTP jobs through
-Composer's existing connection pool. Direct cURL connections allow up to
-16 connections per host with this default. Proxy connections and explicit
-`COMPOSER_MAX_PARALLEL_HTTP` settings retain Composer's host limit.
+`install` uses Composer's existing connection pool. Direct cURL connections
+default to 32 in-flight HTTP jobs and allow up to 24 connections per host.
+Other transports default to 20 jobs. Proxy connections retain Composer's
+host limit, and an explicit `COMPOSER_MAX_PARALLEL_HTTP` retains Composer's
+handling of both limits.
 The macOS ZIP helper caches successfully extracted trees beside the dist
 cache and restores them with copy-on-write clones. The extracted directory
 uses the archive cache directory name with a `.php-rs-extracted-v2` suffix,

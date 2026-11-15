@@ -229,7 +229,8 @@ final class LockedInstallApplication extends Application
 
         // Keep the default local to the downloader so scripts, plugins and
         // nested Composer commands inherit the caller's environment.
-        (new \ReflectionProperty($http, 'maxJobs'))->setValue($http, 20);
+        $maxJobs = new \ReflectionProperty($http, 'maxJobs');
+        $maxJobs->setValue($http, 20);
         if (!defined('CURLMOPT_MAX_HOST_CONNECTIONS') || !function_exists('curl_multi_setopt')
             || \Composer\Util\Http\ProxyManager::getInstance()->hasProxy()) {
             return;
@@ -240,7 +241,9 @@ final class LockedInstallApplication extends Application
         $curl = (new \ReflectionProperty($http, 'curl'))->getValue($http);
         if ($curl !== null && get_class($curl) === \Composer\Util\Http\CurlDownloader::class) {
             $multi = (new \ReflectionProperty($curl, 'multiHandle'))->getValue($curl);
-            curl_multi_setopt($multi, CURLMOPT_MAX_HOST_CONNECTIONS, 16);
+            if (curl_multi_setopt($multi, CURLMOPT_MAX_HOST_CONNECTIONS, 24)) {
+                $maxJobs->setValue($http, 32);
+            }
         }
     }
 
