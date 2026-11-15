@@ -28,7 +28,9 @@ Composer extracts the ZIP using its normal extractor selection and error
 handling before the helper attempts to cache the result. The ZIP cache
 keeps Composer's download events and custom downloaders in place. If an
 extractor executable cannot be fingerprinted or the extracted-cache root
-is a symbolic link, Composer uses its normal extraction path. The extracted
+is a symbolic link, Composer uses its normal extraction path. The native
+ZIP cache also defers to Composer when PHP has an `open_basedir` restriction.
+The extracted
 cache can compute SHA-256 for archives of 4 MiB or more in the native worker,
 with PHP hashing available for restricted or unsupported paths. Until the
 extracted cache directory exists, the worker can hash up to four archives

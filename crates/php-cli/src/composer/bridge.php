@@ -119,6 +119,11 @@ final class CachedZipDownloader extends ZipDownloader
 
     private function cacheOperation(string $mode, string $path, string $cacheDir, string $key): bool|string
     {
+        // An installation hook may tighten open_basedir while an async
+        // extraction is pending. The worker does not inherit PHP's check.
+        if (!LockedInstallApplication::nativeZipCacheAllowed()) {
+            return false;
+        }
         if ($this->worker === null && function_exists('proc_open')) {
             $this->worker = @proc_open(
                 [getenv('PHP_RS_COMPOSER_BINARY'), '--composer-extract-zip'],
@@ -202,7 +207,8 @@ final class CachedZipDownloader extends ZipDownloader
 
         $cacheDir = $this->config->get('cache-files-dir');
         $cacheRoot = $cacheDir . '.php-rs-extracted-v2';
-        if ($this->worker === false || !function_exists('proc_open') || !$this->cache?->isEnabled()) {
+        if ($this->worker === false || !function_exists('proc_open')
+            || !LockedInstallApplication::nativeZipCacheAllowed() || !$this->cache?->isEnabled()) {
             return parent::extract($package, $file, $path);
         }
         $readOnly = $this->cache->isReadOnly();
@@ -244,9 +250,7 @@ final class CachedZipDownloader extends ZipDownloader
             }
         }
         // Large archives benefit from the worker's hardware-accelerated digest.
-        // Keep PHP's file access rules for restricted installations.
-        $nativeHash = function_exists('ini_get') && ini_get('open_basedir') === ''
-            && function_exists('hash_file') && function_exists('filesize')
+        $nativeHash = function_exists('hash_file') && function_exists('filesize')
             && Silencer::call('filesize', $file) >= 4 * 1024 * 1024;
         if ($nativeHash && !$cacheRootExists) {
             $mask = umask();
@@ -389,7 +393,7 @@ final class LockedInstallApplication extends Application
             $this->reinstall = false;
         }
         if ($status === 0 && $command instanceof ClearCacheCommand
-            && PHP_OS_FAMILY === 'Darwin' && function_exists('proc_open')) {
+            && PHP_OS_FAMILY === 'Darwin' && function_exists('proc_open') && self::nativeZipCacheAllowed()) {
             $config = $this->getComposer(false)?->getConfig() ?? Factory::createConfig();
             $cacheDir = $config->get('cache-files-dir');
             if (!$config->get('cache-read-only') && \Composer\Cache::isUsable($cacheDir)
@@ -401,6 +405,11 @@ final class LockedInstallApplication extends Application
             }
         }
         return $status;
+    }
+
+    public static function nativeZipCacheAllowed(): bool
+    {
+        return function_exists('ini_get') && ini_get('open_basedir') === '';
     }
 
     public static function configureDownloadConcurrency(\Composer\Composer $composer): void

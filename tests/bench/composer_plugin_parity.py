@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import zipfile
 
@@ -158,6 +159,32 @@ def check_corrupt_zip(root, official, binary, env, flags):
                             capture_output=True, check=True, timeout=30)
     assert worker.stdout == b"1111011" + sha256(good_zip).hexdigest().encode(), worker.stdout
     print("ZIP worker: discarded job released its queue slot")
+
+    if sys.platform == "darwin":
+        restricted_archives = root / "restricted-cache" / "files"
+        restricted_archives.mkdir(parents=True)
+        restricted_php = project / "restricted-php"
+        restricted_php.write_text(
+            '#!/bin/sh\nexec "$TEST_SYSTEM_PHP" -d "open_basedir=$TEST_BASEDIR" '
+            '-d "sys_temp_dir=$TEST_TEMP" "$@"\n'
+        )
+        restricted_php.chmod(0o755)
+        allowed = [project, archive, restricted_archives, Path(official[1]).parent, Path("/usr/bin")]
+        env.update(TEST_SYSTEM_PHP=shutil.which(official[0]), TEST_TEMP=str(project),
+                   TEST_BASEDIR=os.pathsep.join(str(path.resolve()) for path in allowed),
+                   COMPOSER_HOME=str(project / "home"), COMPOSER_CACHE_DIR=str(project / "cache"),
+                   COMPOSER_CACHE_FILES_DIR=str(restricted_archives),
+                   XDG_CACHE_HOME=str(project / "runtime"), PHP_RS_COMPOSER_PHP=str(restricted_php),
+                   PATH="/usr/bin:/bin")
+        expected = install([restricted_php, official[1]], good_zip, fresh_cache=False)
+        shutil.rmtree(restricted_archives)
+        restricted_archives.mkdir()
+        actual = install(integrated, good_zip, fresh_cache=False)
+        assert actual.returncode == expected.returncode == 0, (expected.stdout, actual.stdout)
+        assert actual.stdout == expected.stdout, (expected.stdout, actual.stdout)
+        assert (project / "vendor" / "fixture" / "asset" / "asset").read_bytes() == payload
+        assert not restricted_archives.with_name("files.php-rs-extracted-v2").exists()
+        print("ZIP worker: restricted installation matched Composer and left the cache sibling untouched")
 
 
 def main():
