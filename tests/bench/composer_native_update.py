@@ -120,6 +120,7 @@ def verify(root, official, native):
         assert results[1]["packages"][0]["version"] == ("1.0.0" if canonical else "1.1.0")
 
     verify_install_update(root, official, native, run, flags, base)
+    verify_partial_update(root, official, native, run, flags)
     print("Local package resolution, platform backtracking, virtual links, dev locks, policy and official install matched")
 
 
@@ -181,6 +182,67 @@ def verify_install_update(root, official, native, run, flags, base):
             assert snapshots[0] == snapshots[1], (action, extra)
 
     print("Update-and-install, lockless install, disabled lock writing and script events matched")
+
+
+def verify_partial_update(root, official, native, run, flags):
+    def package(name, revision, **kwargs):
+        return dict(name="fixture/" + name, version=f"{revision}.0.0", type="metapackage", **kwargs)
+
+    old = [
+        package("application", 1, require={"fixture/transitive": "^1", "fixture/direct": "*"}),
+        package("transitive", 1),
+        package("direct", 1),
+        package("unrelated", 1, description="only present in the old repository"),
+    ]
+    new = [
+        old[0],
+        package("application", 2, require={"fixture/transitive": "^2", "fixture/direct": "*"}),
+        old[1],
+        package("transitive", 2),
+        package("direct", 2),
+        package("unrelated", 2),
+    ]
+    manifest = {
+        "name": "fixture/partial",
+        "require": {"fixture/application": "*", "fixture/direct": "*", "fixture/unrelated": "*"},
+        "repositories": [{"packagist.org": False}, {"type": "package", "package": old}],
+    }
+    for index, (args, expected) in enumerate([
+        (["fixture/application"], (1, 1, 1, 1)),
+        (["fixture/application", "-w"], (2, 2, 1, 1)),
+        (["fixture/application", "-W"], (2, 2, 2, 1)),
+        (["fixture/app*", "--with-all-dependencies"], (2, 2, 2, 1)),
+        (["fixture/missing"], (1, 1, 1, 1)),
+    ]):
+        locks = []
+        for label, command in (("official", official), ("rust", native)):
+            project = root / f"partial-{index}-{label}"
+            project.mkdir()
+            config = project / "composer.json"
+            lock = project / "composer.lock"
+            manifest["repositories"][1]["package"] = old
+            config.write_text(json.dumps(manifest))
+            common = [*command, "update", "--no-install", "--no-audit", *flags]
+            run([*common, *args], project, expected=3)
+            assert not lock.exists()
+            run(common, project)
+            before = lock.read_bytes()
+            manifest["repositories"][1]["package"] = new
+            config.write_text(json.dumps(manifest))
+            run([*common, "--dry-run", *args], project)
+            assert lock.read_bytes() == before
+            run([*common, *args], project)
+            actual = json.loads(lock.read_bytes())
+            snapshots = {package["name"]: package for package in actual["packages"]}
+            names = ("application", "transitive", "direct", "unrelated")
+            assert tuple(snapshots[f"fixture/{name}"]["version"] for name in names) == tuple(
+                f"{value}.0.0" for value in expected
+            )
+            assert snapshots["fixture/unrelated"]["description"] == old[-1]["description"]
+            locks.append(actual)
+        assert locks[0] == locks[1], (args, locks)
+
+    print("Partial updates, wildcard selection, transitive flags and locked metadata matched")
 
 
 if __name__ == "__main__":

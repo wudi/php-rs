@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
@@ -6,6 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::ExitCode;
 
+use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use super::{
@@ -22,6 +23,16 @@ struct Options {
     no_install: bool,
     prefer_lowest: bool,
     prefer_stable: bool,
+    packages: Vec<String>,
+    dependencies: Dependencies,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Dependencies {
+    #[default]
+    Listed,
+    Transitive,
+    All,
 }
 
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
@@ -31,9 +42,15 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--help" | "-h") => {
-                println!("Usage: php-rs composer update [--no-install] [--dry-run]");
+                println!(
+                    "Usage: php-rs composer update [package ...] [--with-dependencies | --with-all-dependencies] [--no-install] [--dry-run]"
+                );
                 return Ok(ExitCode::SUCCESS);
             }
+            Some("--with-dependencies" | "-w") => {
+                options.dependencies = options.dependencies.max(Dependencies::Transitive);
+            }
+            Some("--with-all-dependencies" | "-W") => options.dependencies = Dependencies::All,
             Some("--no-install") => options.no_install = true,
             Some("--prefer-lowest") => options.prefer_lowest = true,
             Some("--prefer-stable") => options.prefer_stable = true,
@@ -50,6 +67,13 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
             }
             Some(value) if value.starts_with('-') && value != "--download-only" => {
                 install_args.push(arg)
+            }
+            Some(value)
+                if value == "*"
+                    || is_platform(value)
+                    || valid_package_name(&value.replace('*', "x")) =>
+            {
+                options.packages.push(value.to_ascii_lowercase());
             }
             _ => {
                 return Err(format!("unsupported update option: {}", arg.to_string_lossy()).into());
@@ -88,12 +112,23 @@ fn resolve(
     if status != ExitCode::SUCCESS {
         return Ok(status);
     }
+    let lock_path = root.join("composer.lock");
+    let previous = if options.packages.is_empty() {
+        None
+    } else if manifest["config"]["lock"].as_bool() != Some(false) && lock_path.try_exists()? {
+        Some(read_json(&lock_path)?)
+    } else {
+        eprintln!(
+            "Cannot update only a partial set of packages without a lock file present. Run `composer update` to generate a lock file."
+        );
+        return Ok(ExitCode::from(3));
+    };
     let minimum = manifest["minimum-stability"].as_str().unwrap_or("stable");
     let stability = stability_name(minimum).ok_or("invalid minimum-stability")?;
     let prefer_stable =
         options.prefer_stable || manifest["prefer-stable"].as_bool().unwrap_or(false);
     let flags = stability_flags(manifest, stability)?;
-    let pool = load_pool(
+    let mut pool = load_pool(
         source,
         manifest,
         stability,
@@ -118,6 +153,17 @@ fn resolve(
         root_version,
     )?;
     let root_dev = links(&manifest["require-dev"], &root_package.version)?;
+    if let Some(previous) = &previous {
+        let scope = PartialUpdate {
+            previous,
+            patterns: &options.packages,
+            dependencies: options.dependencies,
+            requirements: root_package.requires.iter().chain(&root_dev).collect(),
+            minimum: stability,
+            flags: &flags,
+        };
+        scope.pin_unchanged(&mut pool)?;
+    }
     let mut state = State::default();
     let solver = Solver {
         pool: &pool,
@@ -403,6 +449,150 @@ fn load_pool<'a>(
         });
     }
     Ok(pool)
+}
+
+struct PartialUpdate<'data, 'scope> {
+    previous: &'data Value,
+    patterns: &'scope [String],
+    dependencies: Dependencies,
+    requirements: Vec<&'scope Link>,
+    minimum: u8,
+    flags: &'scope BTreeMap<String, u8>,
+}
+
+impl<'data> PartialUpdate<'data, '_> {
+    fn pin_unchanged(&self, pool: &mut Pool<'data>) -> Result<()> {
+        let mut locked = BTreeMap::new();
+        for section in ["packages", "packages-dev"] {
+            for package in self.previous[section]
+                .as_array()
+                .ok_or("invalid partial update lock file")?
+            {
+                let name = package["name"]
+                    .as_str()
+                    .filter(|name| valid_package_name(name))
+                    .ok_or("invalid locked package name")?;
+                let version = package["version"]
+                    .as_str()
+                    .ok_or("locked package has no version")?;
+                let candidate = Candidate::load(package, name, version)?;
+                locked.insert(candidate.name.clone(), candidate);
+            }
+        }
+
+        let mut unlocked = BTreeSet::new();
+        for pattern in self.patterns {
+            let expression = regex::escape(pattern).replace(r"\*", ".*");
+            let matcher = Regex::new(&format!("^{expression}$"))?;
+            unlocked.extend(locked.keys().filter(|name| matcher.is_match(name)).cloned());
+            unlocked.extend(
+                self.requirements
+                    .iter()
+                    .filter(|link| !is_platform(&link.name) && matcher.is_match(&link.name))
+                    .map(|link| link.name.clone()),
+            );
+            if !locked.keys().any(|name| matcher.is_match(name))
+                && !self
+                    .requirements
+                    .iter()
+                    .any(|link| !is_platform(&link.name) && matcher.is_match(&link.name))
+            {
+                if self
+                    .requirements
+                    .iter()
+                    .any(|link| is_platform(&link.name) && matcher.is_match(&link.name))
+                {
+                    eprintln!(
+                        "Pattern \"{pattern}\" listed for update matches platform packages, but these cannot be updated by Composer."
+                    );
+                } else if pattern.contains('*') {
+                    eprintln!(
+                        "Pattern \"{pattern}\" listed for update does not match any locked packages."
+                    );
+                } else {
+                    eprintln!("Package \"{pattern}\" listed for update is not locked.");
+                }
+            }
+        }
+
+        let mut replacers = HashMap::<&str, Vec<&str>>::new();
+        for candidate in locked.values() {
+            for replacement in &candidate.replaces {
+                replacers
+                    .entry(replacement.name.as_str())
+                    .or_default()
+                    .push(candidate.name.as_str());
+            }
+        }
+        let protected: HashSet<_> = if self.dependencies == Dependencies::Transitive {
+            self.requirements
+                .iter()
+                .flat_map(|link| {
+                    std::iter::once(link.name.as_str()).chain(
+                        replacers
+                            .get(link.name.as_str())
+                            .into_iter()
+                            .flatten()
+                            .copied(),
+                    )
+                })
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        if self.dependencies != Dependencies::Listed {
+            let mut pending: Vec<_> = unlocked.iter().cloned().collect();
+            let mut warned = HashSet::new();
+            while let Some(name) = pending.pop() {
+                for candidate in pool.get(&name).into_iter().flatten().filter(|candidate| {
+                    self.requirements
+                        .iter()
+                        .filter(|link| link.name == name)
+                        .all(|link| candidate.provides(link))
+                }) {
+                    for link in candidate.requires.iter().chain(&candidate.replaces) {
+                        if is_platform(&link.name) {
+                            continue;
+                        }
+                        let related = replacers
+                            .get(link.name.as_str())
+                            .into_iter()
+                            .flatten()
+                            .copied()
+                            .chain(std::iter::once(link.name.as_str()));
+                        for dependency in related {
+                            if unlocked.contains(dependency) {
+                                continue;
+                            }
+                            if protected.contains(dependency) {
+                                if warned.insert(dependency.to_owned()) {
+                                    eprintln!(
+                                        "Dependency {dependency} is also a root requirement. Package has not been listed as an update argument, so keeping locked at old version. Use --with-all-dependencies (-W) to include root dependencies."
+                                    );
+                                }
+                            } else {
+                                unlocked.insert(dependency.to_owned());
+                                pending.push(dependency.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (name, candidate) in locked {
+            if unlocked.contains(&name) {
+                continue;
+            }
+            let allowed = self.flags.get(&name).copied().unwrap_or(self.minimum);
+            if version_stability(&candidate.version) <= allowed {
+                pool.insert(name, vec![candidate]);
+            } else {
+                pool.remove(&name);
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]

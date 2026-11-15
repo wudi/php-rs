@@ -55,6 +55,8 @@ def main():
                         help="add a dev branch alias to each inline package")
     parser.add_argument("--refresh-lock", type=Path, metavar="PROJECT",
                         help="refresh a real project's lock from an isolated repository cache")
+    parser.add_argument("--compare-lock-json", action="store_true",
+                        help="compare parsed lock data across implementations")
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--packages", type=int, default=120)
     args = parser.parse_args()
@@ -134,10 +136,12 @@ def main():
                     if result.returncode:
                         raise SystemExit(f"{label} {mode} exited {result.returncode}\n"
                                          + result.stderr.decode(errors="replace"))
-                    output = (result.stdout, result.stderr)
-                    assert output == expected_output.setdefault(mode, output), (label, mode, output)
+                    if not args.compare_lock_json:
+                        output = (result.stdout, result.stderr)
+                        assert output == expected_output.setdefault(mode, output), (label, mode, output)
                     actual = lock.read_bytes()
-                    assert actual == expected.setdefault(mode, actual), (label, mode)
+                    equivalent = json.loads(actual) if args.compare_lock_json else actual
+                    assert equivalent == expected.setdefault(mode, equivalent), (label, mode)
                     assert locked_versions(actual) == versions, (label, mode)
                     assert config.read_bytes() == manifest_bytes, (label, mode)
                     assert not (project / "vendor").exists(), (label, mode)
