@@ -254,7 +254,7 @@ fn fetch(
             request.http_headers(headers)?;
         }
         request.url(&url)?;
-        {
+        let result = {
             let mut transfer = request.transfer();
             transfer.write_function(|data| {
                 if archive.write_all(data).is_err() {
@@ -265,7 +265,19 @@ fn fetch(
                 }
                 Ok(data.len())
             })?;
-            transfer.perform()?;
+            transfer.perform()
+        };
+        if let Err(error) = result {
+            if (error.is_ssl_connect_error()
+                || error.is_couldnt_connect()
+                || error.is_recv_error()
+                || error.is_send_error()
+                || error.is_partial_file())
+                && retry(&mut retries)
+            {
+                continue;
+            }
+            return Err(error.into());
         }
         match request.response_code()? {
             0 | 200..=299 => {
@@ -284,11 +296,17 @@ fn fetch(
                 redirects += 1;
             }
             300..=399 => return Err("too many redirects downloading a locked ZIP".into()),
-            500 | 502 | 503 | 504 if retries < 2 => {
-                retries += 1;
-                thread::sleep(Duration::from_millis(100 * retries));
-            }
+            500 | 502 | 503 | 504 if retry(&mut retries) => {}
             status => return Err(format!("ZIP download returned HTTP {status}").into()),
         }
     }
+}
+
+fn retry(retries: &mut u64) -> bool {
+    if *retries >= 2 {
+        return false;
+    }
+    *retries += 1;
+    thread::sleep(Duration::from_millis(100 * *retries));
+    true
 }
