@@ -161,6 +161,32 @@ fn array_merge(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         ));
         return Zval::Null;
     }
+    // zend_array_merge_wrapper can return the nonempty operand unchanged when
+    // two arguments need no numeric-key renumbering. Preserve its references,
+    // internal cursor and next-free index, just as Zend's ZVAL_COPY does.
+    if let [left, right] = args {
+        let left = left.deref();
+        let right = right.deref();
+        if let (Zval::Arr(left), Zval::Arr(right)) = (left, right) {
+            let candidate = if left.is_empty() {
+                Some(right)
+            } else if right.is_empty() {
+                Some(left)
+            } else {
+                None
+            };
+            if let Some(a) = candidate {
+                let unchanged = if a.is_packed() {
+                    a.is_list()
+                } else {
+                    a.keys().all(|key| matches!(key, Key::Str(_)))
+                };
+                if unchanged {
+                    return Zval::Arr(a);
+                }
+            }
+        }
+    }
     let mut out = ZArray::new();
     for a in args.iter() {
         if let Zval::Arr(a) = a.deref() {
