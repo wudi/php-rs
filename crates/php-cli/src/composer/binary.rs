@@ -91,13 +91,13 @@ pub(super) fn install(
                 warn("found a directory at that path");
                 continue;
             }
-            if !target.starts_with(&install_path) {
+            let Ok(package_relative) = target.strip_prefix(&install_path) else {
                 warn("the bin resolves to a path outside of the package directory");
                 continue;
-            }
+            };
             create_directory(vendor, bin_dir)?;
             let link = directory.join(name);
-            let relative = relative_path(bin_dir, target.strip_prefix(vendor)?);
+            let relative = relative_path(bin_dir, &Path::new(&package.name).join(package_relative));
             let autoload = relative_path(bin_dir, Path::new("autoload.php"));
             let contents = proxy(&target, &relative, &autoload)?;
             let mut file = match OpenOptions::new()

@@ -21,6 +21,7 @@ use super::{
     constraint::Constraint,
     install::valid_package_name,
     lockfile::{Json, is_platform},
+    path_repository,
     update::version_stability,
     version,
 };
@@ -54,15 +55,18 @@ pub(super) fn load<'a>(
     let ordered: Json = serde_json::from_slice(source)?;
     let repositories = &manifest["repositories"];
     let definitions: Vec<_> = match (ordered.get("repositories"), repositories) {
-        (Some(Json::Object(entries)), Value::Object(values)) => {
-            entries.keys().map(|name| &values[name]).collect()
+        (Some(Json::Object(entries)), Value::Object(values)) => entries
+            .iter()
+            .map(|(name, entry)| (&values[name], Some(entry)))
+            .collect(),
+        (Some(Json::List(entries)), Value::Array(values)) => {
+            values.iter().zip(entries.iter().map(Some)).collect()
         }
-        (_, Value::Array(values)) => values.iter().collect(),
         _ => Vec::new(),
     };
     let packagist_overridden = repositories.get("packagist.org").is_some()
         || repositories.get("packagist") == Some(&Value::Bool(false))
-        || definitions.iter().any(|repo| {
+        || definitions.iter().any(|(repo, _)| {
             repo["packagist.org"] == false
                 || repo["packagist"] == false
                 || (repo["type"] == "composer"
@@ -78,7 +82,7 @@ pub(super) fn load<'a>(
 
     let mut result = Vec::new();
     let client = Client::new(root, manifest, no_cache)?;
-    for definition in definitions {
+    for (definition, ordered) in definitions {
         if definition == &Value::Bool(false)
             || definition["packagist.org"] == false
             || definition["packagist"] == false
@@ -91,6 +95,14 @@ pub(super) fn load<'a>(
                 Value::Array(entries) => (entries.iter().map(Cow::Borrowed).collect(), None, None),
                 _ => return Err("invalid inline package repository".into()),
             },
+            Some("path") => (
+                path_repository::packages(root, definition, ordered)?
+                    .into_iter()
+                    .map(Cow::Owned)
+                    .collect(),
+                None,
+                None,
+            ),
             Some("composer") => {
                 let address = definition["url"]
                     .as_str()
@@ -104,7 +116,7 @@ pub(super) fn load<'a>(
             }
             _ => {
                 return Err(
-                    "native update currently supports package and Composer index repositories"
+                    "native update currently supports package, path and Composer index repositories"
                         .into(),
                 );
             }

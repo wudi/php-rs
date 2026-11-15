@@ -123,6 +123,7 @@ def verify(root, official, native):
     verify_partial_update(root, official, native, run, flags)
     verify_temporary_constraints(root, official, native, run, flags)
     verify_update_scope(root, official, native, run, flags)
+    verify_path_repository(root, official, native, run, flags)
     print("Local package resolution, platform backtracking, virtual links, dev locks, policy and official install matched")
 
 
@@ -390,6 +391,117 @@ def verify_update_scope(root, official, native, run, flags):
             assert manifest.read_bytes() == source
 
     print("Patch-only and direct-requirement updates matched, including partial and dev selections")
+
+
+def verify_path_repository(root, official, native, run, flags):
+    sources = {
+        "linked": {
+            "version": "1.2.3",
+            "autoload": {"psr-4": {"Fixture\\": "src/"}, "classmap": ["."]},
+            "bin": ["cli.php"],
+            "config": {"sort-packages": True},
+        },
+        "mirror": {"version": "1.0.0"},
+        "unversioned": {},
+        "revisioned": {},
+    }
+    roots = {}
+    locks = {}
+    inventories = {}
+    for label, command in (("official", official), ("rust", native)):
+        project = root / f"path-{label}"
+        project.mkdir()
+        roots[label] = project
+        for name, metadata in sources.items():
+            path = project / "packages" / name
+            (path / "src").mkdir(parents=True)
+            (path / "composer.json").write_text(json.dumps({"name": f"fixture/{name}", **metadata}))
+            (path / "src" / "Value.php").write_text("<?php namespace Fixture; class Value { const N = 42; }")
+            (path / "ignored.txt").write_text("skip this")
+            (path / ".gitattributes").write_text("ignored.txt export-ignore\n")
+            if name != "revisioned":
+                (path / ".git").mkdir()
+        (project / "packages" / "linked" / "cli.php").write_text("<?php echo 'path bin';")
+        vcs = project / "packages" / "revisioned"
+        git = ["git", "-C", str(vcs)]
+        subprocess.run([*git, "init", "-b", "2.7", "-q"], check=True)
+        subprocess.run([*git, "add", "."], check=True)
+        subprocess.run(
+            [*git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+             "-c", "commit.gpgsign=false", "commit", "-qm", "Path repository"],
+            env=dict(os.environ, GIT_AUTHOR_DATE="2026-01-01T00:00:00Z",
+                     GIT_COMMITTER_DATE="2026-01-01T00:00:00Z"), check=True,
+        )
+        revision = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+
+        config = {
+            "name": "fixture/paths",
+            "require": {**{f"fixture/{name}": "*" for name in sources}, "fixture/revisioned": "2.7.x-dev"},
+            "config": {"vendor-dir": "build/vendor"},
+            "repositories": [
+                {"packagist.org": False},
+                {"type": "path", "url": "./packages/{linked,unversioned}/", "options": {
+                    "reference": "config", "versions": {"fixture/unversioned": "3.4.5"},
+                }},
+                {"type": "path", "url": "packages/revisioned", "options": {"relative": False}},
+                {"type": "path", "url": "packages/mirror", "options": {
+                    "symlink": False, "reference": "none",
+                }},
+            ],
+        }
+        manifest = project / "composer.json"
+        manifest.write_text(json.dumps(config))
+        run([*command, "update", "--no-audit", "-o", *flags], project)
+        lock = project / "composer.lock"
+        locks[label] = lock.read_bytes()
+        locked_git = next(p for p in json.loads(locks[label])["packages"] if p["name"] == "fixture/revisioned")
+        assert locked_git["version"] == "2.7.x-dev", locked_git
+        assert locked_git["dist"]["reference"] == revision, locked_git
+
+        vendor = project / "build" / "vendor"
+        for name in ("linked", "unversioned"):
+            link = vendor / "fixture" / name
+            assert link.is_symlink()
+            assert link.resolve() == (project / "packages" / name).resolve()
+            assert os.readlink(link) == f"../../../packages/{name}/", os.readlink(link)
+        absolute = vendor / "fixture" / "revisioned"
+        assert os.readlink(absolute) == str(vcs.resolve()) + "/"
+        mirrored = vendor / "fixture" / "mirror"
+        assert mirrored.is_dir() and not mirrored.is_symlink()
+        assert (mirrored / "composer.json").is_file()
+        assert not (mirrored / "ignored.txt").exists()
+        assert not (mirrored / ".git").exists()
+        assert (mirrored / ".gitattributes").is_file()
+        assert run([official[0], str(vendor / "bin" / "cli.php")], project) == "path bin"
+        assert run([official[0], "-r", r'require "build/vendor/autoload.php"; echo Fixture\Value::N;'], project) == "42"
+        run([*command, "install", "-o", *flags], project)
+        assert lock.read_bytes() == locks[label]
+        inventories[label] = json.loads((vendor / "composer" / "installed.json").read_bytes())
+
+    assert inventories["official"] == inventories["rust"], inventories
+    assert json.loads(locks["official"]) == json.loads(locks["rust"]), {
+        label: json.loads(data) for label, data in locks.items()
+    }
+    for producer, consumer, command in (("official", "rust", native), ("rust", "official", official)):
+        project = roots[consumer]
+        lock = project / "composer.lock"
+        lock.write_bytes(locks[producer])
+        vendor = project / "build" / "vendor"
+        shutil.rmtree(vendor)
+        run([*command, "install", "--download-only", *flags], project)
+        assert not (vendor / "fixture").exists()
+        run([*command, "install", "-o", *flags], project)
+        assert run([official[0], "-r", r'require "build/vendor/autoload.php"; echo Fixture\Value::N;'], project) == "42"
+        assert lock.read_bytes() == locks[producer]
+        source = project / "packages" / "mirror" / "composer.json"
+        metadata = json.loads(source.read_bytes())
+        metadata["version"] = "1.0.1"
+        source.write_text(json.dumps(metadata))
+        run([*command, "update", "fixture/mirror", "--no-audit", "-o", *flags], project)
+        assert json.loads((vendor / "fixture" / "mirror" / "composer.json").read_bytes())["version"] == "1.0.1"
+        assert run([official[0], str(vendor / "bin" / "cli.php")], project) == "path bin"
+
+    print("Path repository locks, relative symlinks, mirrors, autoload and two-way install matched")
 
 
 if __name__ == "__main__":

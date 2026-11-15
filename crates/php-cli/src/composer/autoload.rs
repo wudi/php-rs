@@ -590,7 +590,7 @@ fn scan_classes(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    if info.is_dir() {
+    if info.is_dir() || (path == package && info.is_symlink() && path.is_dir()) {
         let mut entries = fs::read_dir(path)?.collect::<std::io::Result<Vec<_>>>()?;
         entries.sort_unstable_by_key(fs::DirEntry::file_name);
         for entry in entries {

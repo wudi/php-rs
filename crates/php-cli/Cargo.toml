@@ -22,6 +22,7 @@ path = "src/lib.rs"
 
 [dependencies]
 indexmap = "2"
+ignore = "0.4"
 serde = "1"
 php-ast = { path = "../php-ast" }
 md-5 = "0.11"

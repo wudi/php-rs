@@ -10,7 +10,7 @@ use super::{
     auth::Auth,
     autoload, binary,
     cache::{self, Cache, CachePaths},
-    download, git_source, lockfile, metadata, platform_install, preference,
+    download, git_source, lockfile, metadata, path_repository, platform_install, preference,
     scripts::Scripts,
     transaction, update, version,
 };
@@ -46,6 +46,10 @@ pub(super) struct Package {
 impl Package {
     pub(super) fn is_metapackage(&self) -> bool {
         self.metadata.get("type").and_then(Value::as_str) == Some("metapackage")
+    }
+
+    pub(super) fn is_path_dist(&self) -> bool {
+        self.metadata.get("dist").is_some_and(path_dist)
     }
 
     pub(super) fn installation_source(&self) -> Option<&'static str> {
@@ -231,10 +235,11 @@ pub(super) fn install_locked(
             }
             match entry["installation-source"].as_str() {
                 Some("source") => {
-                    if let Some(source) = package
-                        .metadata
-                        .get("source")
-                        .and_then(git_source::Source::from_lock)
+                    if !package.is_path_dist()
+                        && let Some(source) = package
+                            .metadata
+                            .get("source")
+                            .and_then(git_source::Source::from_lock)
                     {
                         package.git = Some(source);
                     }
@@ -259,7 +264,12 @@ pub(super) fn install_locked(
         return Ok(ExitCode::SUCCESS);
     }
     let mut installed = metadata::inventory(&packages, !options.no_dev);
-    let auth = if plan.downloads.is_empty() {
+    let (local, remote): (Vec<_>, Vec<_>) = plan
+        .downloads
+        .iter()
+        .copied()
+        .partition(|package| package.is_path_dist());
+    let auth = if remote.is_empty() {
         Auth::default()
     } else {
         Auth::load(root, manifest)?
@@ -279,10 +289,13 @@ pub(super) fn install_locked(
             read_only: cache::read_only(manifest),
         });
     if options.download_only {
-        if !plan.downloads.is_empty() {
+        for package in &local {
+            path_repository::install(root, &vendor, None, package)?;
+        }
+        if !remote.is_empty() {
             let work = tempfile::tempdir_in(parent)?;
             download::install(
-                &plan.downloads,
+                &remote,
                 work.path(),
                 None,
                 secure_http,
@@ -331,10 +344,25 @@ pub(super) fn install_locked(
     }
 
     let work = tempfile::tempdir_in(parent)?;
-    let staging = work.path().join("vendor");
+    // A sibling staging path keeps relative path-package symlinks valid before
+    // and after the vendor directory is published.
+    let sibling = packages
+        .iter()
+        .any(Package::is_path_dist)
+        .then(|| tempfile::tempdir_in(parent))
+        .transpose()?;
+    let staging = if let Some(sibling) = &sibling {
+        fs::remove_dir(sibling.path())?;
+        sibling.path().to_owned()
+    } else {
+        work.path().join("vendor")
+    };
     plan.prepare(&vendor, &staging, &bin_dir)?;
+    for package in local {
+        path_repository::install(root, &vendor, Some(&staging), package)?;
+    }
     let dist_fallbacks = download::install(
-        &plan.downloads,
+        &remote,
         work.path(),
         Some(&staging),
         secure_http,
@@ -587,6 +615,10 @@ pub(super) fn zip_dist(entry: &Value) -> bool {
         })
 }
 
+fn path_dist(dist: &Value) -> bool {
+    dist["type"].as_str() == Some("path") && dist["url"].as_str().is_some_and(|url| !url.is_empty())
+}
+
 fn locked_packages(
     lock: &Value,
     options: &Options,
@@ -630,16 +662,18 @@ fn locked_packages(
                 .or_else(|| version::normalize(version))
                 .ok_or_else(|| format!("{name}: invalid locked version {version}"))?;
             let zip = zip_dist(&entry["dist"]);
-            let git = if kind != "metapackage"
+            let path = path_dist(&entry["dist"]);
+            let git = if !path
+                && kind != "metapackage"
                 && (!zip || preference.prefers_source(name, version::is_dev(&normalized)))
             {
                 git_source::Source::from_lock(&entry["source"])
             } else {
                 None
             };
-            if !options.dry_run && kind != "metapackage" && !zip && git.is_none() {
+            if !options.dry_run && kind != "metapackage" && !zip && !path && git.is_none() {
                 return Err(format!(
-                    "{name}: native installation requires a ZIP distribution or a locked Git commit"
+                    "{name}: native installation requires a ZIP or path distribution, or a locked Git commit"
                 )
                 .into());
             }

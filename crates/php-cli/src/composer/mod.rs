@@ -11,6 +11,7 @@ mod git_source;
 mod install;
 mod lockfile;
 mod metadata;
+mod path_repository;
 mod platform;
 mod platform_install;
 mod preference;
