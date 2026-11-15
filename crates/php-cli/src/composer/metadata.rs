@@ -5,7 +5,7 @@ use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::Path;
 
-use super::{Result, install::Package, lockfile::is_platform, relative_path, version};
+use super::{Result, install::Package, lockfile::is_platform, relative_path, update, version};
 
 type Fields = Vec<(&'static str, Value)>;
 
@@ -60,6 +60,17 @@ pub(super) fn write_inventory(
     serde_json::to_writer_pretty(&mut output, inventory)?;
     output.write_all(b"\n")?;
 
+    write_versions(directory, vendor_dir, manifest, lock, packages, dev)
+}
+
+pub(super) fn write_versions(
+    directory: &Path,
+    vendor_dir: &Path,
+    manifest: &Value,
+    lock: &Value,
+    packages: &[Package],
+    dev: bool,
+) -> Result<()> {
     let root_name = manifest["name"]
         .as_str()
         .unwrap_or("__root__")
@@ -164,11 +175,18 @@ pub(super) fn write_inventory(
         php.push_str("        ),\n");
     }
     php.push_str("    ),\n);\n");
-    fs::write(directory.join("installed.php"), php)?;
-    fs::write(
-        directory.join("InstalledVersions.php"),
-        include_bytes!("runtime/InstalledVersions.php"),
-    )?;
+    for (file, contents) in [
+        (
+            "InstalledVersions.php",
+            include_bytes!("runtime/InstalledVersions.php").as_slice(),
+        ),
+        ("installed.php", php.as_bytes()),
+    ] {
+        let path = directory.join(file);
+        if !fs::read(&path).is_ok_and(|old| old == contents) {
+            update::write_file(&path, contents)?;
+        }
+    }
     Ok(())
 }
 

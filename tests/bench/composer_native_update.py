@@ -121,6 +121,7 @@ def verify(root, official, native):
         assert results[1]["packages"][0]["version"] == ("1.0.0" if canonical else "1.1.0")
 
     verify_install_update(root, official, native, run, flags, base)
+    verify_installed_versions_refresh(root, official, native, env, flags)
     verify_partial_update(root, official, native, run, flags)
     verify_temporary_constraints(root, official, native, run, flags)
     verify_update_scope(root, official, native, run, flags)
@@ -141,6 +142,71 @@ def verify(root, official, native):
     verify_prohibits(root, official, native, env, flags, run)
     verify_fund(root, official, native, env, flags)
     print("Local package resolution, platform backtracking, virtual links, dev locks, policy and official install matched")
+
+
+def verify_installed_versions_refresh(root, official, native, env, flags):
+    manifest = {
+        "name": "fixture/versions", "type": "project",
+        "provide": {"fixture/virtual": "self.version"},
+        "repositories": [{"packagist.org": False}, {"type": "package", "package": {
+            "name": "fixture/branch", "version": "dev-main", "type": "metapackage",
+        }}],
+    }
+
+    for implementation, command in (("official", official), ("native", native)):
+        project = root / f"installed-versions-{implementation}"
+        project.mkdir()
+        environment = dict(env, COMPOSER_ROOT_VERSION="1.0.0")
+
+        def execute(command, *args):
+            result = subprocess.run([*command, *args, *flags], cwd=project,
+                                    env=environment, capture_output=True, text=True)
+            assert result.returncode == 0, (command, args, result.stderr)
+            return result
+
+        def set_alias(alias):
+            data = dict(manifest, require={"fixture/branch": f"dev-main as {alias}"})
+            (project / "composer.json").write_text(json.dumps(data))
+            execute(official, "update", "--no-install", "--no-audit")
+
+        def check(version, alias):
+            result = subprocess.run([official[0], "-r", """
+                $data = require 'vendor/composer/installed.php';
+                echo json_encode([
+                    $data['root']['pretty_version'],
+                    $data['versions']['fixture/versions']['pretty_version'],
+                    $data['versions']['fixture/virtual']['provided'],
+                    $data['versions']['fixture/branch']['aliases'],
+                ]);
+            """], cwd=project, capture_output=True, text=True, check=True)
+            assert json.loads(result.stdout) == [version, version, [version], [alias]], result.stdout
+
+        set_alias("1.0.x-dev")
+        execute(command, "install")
+        check("1.0.0", "1.0.x-dev")
+        inventory = project / "vendor/composer/installed.json"
+        before = inventory.read_bytes()
+
+        environment["COMPOSER_ROOT_VERSION"] = "2.0.0"
+        set_alias("2.0.x-dev")
+        execute(command, "install", "--no-autoloader")
+        check("2.0.0", "2.0.x-dev")
+        assert inventory.read_bytes() == before
+
+        environment["COMPOSER_ROOT_VERSION"] = "3.0.0"
+        for option in ("--download-only", "--dry-run"):
+            execute(command, "install", option)
+            check("2.0.0", "2.0.x-dev")
+        execute(command, "install")
+        check("3.0.0", "2.0.x-dev")
+        assert inventory.read_bytes() == before
+
+        if implementation == "native":
+            versions = project / "vendor/composer/installed.php"
+            stamp = versions.stat().st_mtime_ns
+            execute(command, "install")
+            assert versions.stat().st_mtime_ns == stamp
+    print("Repeated installs refreshed root versions, virtual providers and aliases without replacing the inventory")
 
 
 def verify_install_update(root, official, native, run, flags, base):

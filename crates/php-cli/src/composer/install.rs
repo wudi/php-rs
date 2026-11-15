@@ -297,7 +297,52 @@ pub(super) fn install_locked(
         plan.report_operations(&packages, options.verbose);
         return Ok(ExitCode::SUCCESS);
     }
-    let mut installed = metadata::inventory(&packages, !options.no_dev);
+    let mut installed =
+        (!options.download_only).then(|| metadata::inventory(&packages, !options.no_dev));
+    if installed.is_some() && previous == installed && plan.downloads.is_empty() {
+        let violations = if !options.no_autoloader && !scripts.has_listener("pre-autoload-dump") {
+            Some(
+                autoload::write(
+                    root,
+                    &vendor,
+                    &vendor_dir,
+                    manifest,
+                    &packages,
+                    !options.no_dev,
+                    &options.platform_filter,
+                    &options.autoload,
+                )?
+                .psr_violations,
+            )
+        } else {
+            None
+        };
+        // The package inventory does not include root metadata or lock aliases.
+        metadata::write_versions(
+            &vendor.join("composer"),
+            &vendor_dir,
+            manifest,
+            lock,
+            &packages,
+            !options.no_dev,
+        )?;
+        if let Some(committed) = committed {
+            committed.set(true);
+        }
+        drop(install_lock);
+        return finish_install(
+            root,
+            &vendor,
+            &vendor_dir,
+            manifest,
+            &packages,
+            &options,
+            scripts,
+            violations,
+            post_event,
+        );
+    }
+
     let (local, remote): (Vec<_>, Vec<_>) = plan
         .downloads
         .iter()
@@ -341,45 +386,6 @@ pub(super) fn install_locked(
         drop(install_lock);
         return scripts.dispatch(post_event);
     }
-    if previous.as_ref() == Some(&installed)
-        && plan.downloads.is_empty()
-        && vendor.join("composer/installed.php").is_file()
-        && vendor.join("composer/InstalledVersions.php").is_file()
-    {
-        let violations = if !options.no_autoloader && !scripts.has_listener("pre-autoload-dump") {
-            Some(
-                autoload::write(
-                    root,
-                    &vendor,
-                    &vendor_dir,
-                    manifest,
-                    &packages,
-                    !options.no_dev,
-                    &options.platform_filter,
-                    &options.autoload,
-                )?
-                .psr_violations,
-            )
-        } else {
-            None
-        };
-        if let Some(committed) = committed {
-            committed.set(true);
-        }
-        drop(install_lock);
-        return finish_install(
-            root,
-            &vendor,
-            &vendor_dir,
-            manifest,
-            &packages,
-            &options,
-            scripts,
-            violations,
-            post_event,
-        );
-    }
-
     let work = tempfile::tempdir_in(parent)?;
     // A sibling staging path keeps relative path-package symlinks valid before
     // and after the vendor directory is published.
@@ -414,7 +420,7 @@ pub(super) fn install_locked(
                 .expect("fallback package is in the installation plan");
             packages[index].git = None;
         }
-        installed = metadata::inventory(&packages, !options.no_dev);
+        installed = Some(metadata::inventory(&packages, !options.no_dev));
     }
     binary::install(&staging, &bin_dir, &packages, previous.is_none(), full_bins)?;
     metadata::write_inventory(
@@ -424,7 +430,7 @@ pub(super) fn install_locked(
         lock,
         &packages,
         !options.no_dev,
-        &installed,
+        installed.as_ref().expect("installation inventory"),
     )?;
     let violations = if !options.no_autoloader && !scripts.has_listener("pre-autoload-dump") {
         Some(
