@@ -1210,16 +1210,38 @@ pub(crate) fn open_wrapper_ex(
         );
         return None;
     }
-    // _php_stream_fopen opens the expanded realpath, which collapses `a/../`
-    // lexically even when `a` is missing (plain_wrapper.c:1166)
-    let plain = super::fs::unknown_wrapper_path(vm, given);
-    let plain = super::fs::expand_filepath(vm, &plain, None).unwrap_or(plain);
     let flags = match parse_mode(mode) {
         Some((_, _, flags)) => flags,
         None if file_path.is_some() => return None,
         None => 0,
     };
-    match open_flags(&plain, flags) {
+    // Let the kernel resolve ordinary absolute read paths in one operation.
+    // Dot components, restricted paths and failed opens still need PHP's
+    // virtual cwd expansion and its error handling.
+    let direct = if mode == b"rb"
+        && given.starts_with(b"/")
+        && given.len() < 1023
+        && vm.open_basedir_expanded.is_none()
+        && vm
+            .ini
+            .get(b"open_basedir".as_slice())
+            .is_none_or(|value| value.is_empty())
+        && !given.split(|&b| b == b'/').any(|c| c == b"." || c == b"..")
+    {
+        open_flags(given, flags).ok()
+    } else {
+        None
+    };
+    let opened = match direct {
+        Some(file) => Ok(file),
+        None => {
+            // PHP collapses `a/../` lexically even when `a` is missing.
+            let plain = super::fs::unknown_wrapper_path(vm, given);
+            let plain = super::fs::expand_filepath(vm, &plain, None).unwrap_or(plain);
+            open_flags(&plain, flags)
+        }
+    };
+    match opened {
         Ok(f) => {
             // plain_wrapper.c:415: mtime/ctime may have changed
             vm.ext.stat_cache.clear();
