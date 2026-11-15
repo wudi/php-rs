@@ -43,7 +43,12 @@ impl<'a> Plan<'a> {
                     return Err(format!("invalid installed package name: {name}").into());
                 }
                 let name = name.to_ascii_lowercase();
-                if entry["install-path"].as_str() != Some(&metadata::install_path(&name)) {
+                let valid_path = if entry["type"].as_str() == Some("metapackage") {
+                    entry.get("install-path") == Some(&Value::Null)
+                } else {
+                    entry["install-path"].as_str() == Some(&metadata::install_path(&name))
+                };
+                if !valid_path {
                     return Err(format!(
                         "{name}: existing package uses an unsupported install path"
                     )
@@ -63,17 +68,23 @@ impl<'a> Plan<'a> {
             removals: 0,
         };
         for package in packages {
+            let needs_files = !package.is_metapackage();
             match old.remove(&package.name) {
                 Some(entry)
-                    if vendor.join(&package.name).is_dir() && same_package(entry, package) => {}
+                    if (!needs_files || vendor.join(&package.name).is_dir())
+                        && same_package(entry, package) => {}
                 Some(entry) => {
                     plan.updates += 1;
                     plan.previous.push(entry);
-                    plan.downloads.push(package);
+                    if needs_files {
+                        plan.downloads.push(package);
+                    }
                 }
                 None => {
                     plan.installs += 1;
-                    plan.downloads.push(package);
+                    if needs_files {
+                        plan.downloads.push(package);
+                    }
                 }
             }
         }
@@ -97,7 +108,7 @@ impl<'a> Plan<'a> {
     }
 
     pub(super) fn report(&self) {
-        if self.downloads.is_empty() && self.removals == 0 {
+        if self.installs + self.updates + self.removals == 0 {
             eprintln!("Nothing to install, update or remove");
         } else {
             eprintln!(
@@ -124,6 +135,9 @@ impl<'a> Plan<'a> {
             fs::create_dir(staging)?;
         }
         for package in &self.previous {
+            if package["type"].as_str() == Some("metapackage") {
+                continue;
+            }
             let name = package["name"]
                 .as_str()
                 .expect("validated package name")
@@ -173,13 +187,16 @@ impl<'a> Plan<'a> {
 }
 
 fn same_package(entry: &Value, package: &Package) -> bool {
-    entry["version"].as_str() == Some(&package.version)
-        && entry["installation-source"].as_str() == Some(package.installation_source())
-        && entry[package.installation_source()]
-            == *package
-                .metadata
-                .get(package.installation_source())
-                .unwrap_or(&Value::Null)
+    if entry["version"].as_str() != Some(&package.version) {
+        return false;
+    }
+    match package.installation_source() {
+        Some(source) => {
+            entry["installation-source"].as_str() == Some(source)
+                && entry.get(source) == package.metadata.get(source)
+        }
+        None => entry["type"].as_str() == Some("metapackage"),
+    }
 }
 
 fn check_parents(root: &Path, path: &Path) -> Result<()> {

@@ -57,6 +57,9 @@ pub(super) fn install(
 ) -> Result<()> {
     let directory = vendor.join(bin_dir);
     for package in packages {
+        if package.is_metapackage() {
+            continue;
+        }
         let Some(bins) = package.metadata.get("bin").and_then(Value::as_array) else {
             continue;
         };

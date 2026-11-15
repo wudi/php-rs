@@ -38,8 +38,18 @@ pub(super) struct Package {
 }
 
 impl Package {
-    pub(super) fn installation_source(&self) -> &'static str {
-        if self.git.is_some() { "source" } else { "dist" }
+    pub(super) fn is_metapackage(&self) -> bool {
+        self.metadata.get("type").and_then(Value::as_str) == Some("metapackage")
+    }
+
+    pub(super) fn installation_source(&self) -> Option<&'static str> {
+        if self.is_metapackage() {
+            None
+        } else if self.git.is_some() {
+            Some("source")
+        } else {
+            Some("dist")
+        }
     }
 }
 
@@ -162,7 +172,8 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
                 continue;
             };
             let package = &mut packages[index];
-            if entry["version"].as_str() != Some(&package.version)
+            if package.is_metapackage()
+                || entry["version"].as_str() != Some(&package.version)
                 || !vendor.join(&package.name).is_dir()
             {
                 continue;
@@ -451,12 +462,12 @@ fn locked_packages(lock: &Value, manifest: &Value, options: &Options) -> Result<
                     .and_then(Value::as_str)
                     == Some("source")
             });
-            let git = if !zip || prefer_source {
+            let git = if kind != "metapackage" && (!zip || prefer_source) {
                 git_source::Source::from_lock(&entry["source"])
             } else {
                 None
             };
-            if !zip && git.is_none() {
+            if kind != "metapackage" && !zip && git.is_none() {
                 return Err(format!(
                     "{name}: native installation requires a ZIP distribution or a locked Git commit"
                 )

@@ -117,6 +117,7 @@ pub(super) fn write(
     };
     let mut rules: Vec<_> = sort_packages(packages)
         .into_iter()
+        .filter(|package| !package.is_metapackage())
         .map(|package| Rules {
             name: &package.name,
             directory: Located {

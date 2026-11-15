@@ -144,16 +144,26 @@ def verify_install(root, port, official, native, flags):
     run(native + install, project, env, success=False)
     assert snapshot() == current and git("rev-parse", "HEAD", cwd=checkout) == new
     pkg["source"]["reference"] = new
-    pkg["dist"] = {"type": "zip", "url": zip_path.as_uri(), "reference": new}
+    pkg["dist"] = {"type": "zip", "url": zip_path.as_uri(), "reference": ref}
     generate()
     shutil.rmtree(project / "vendor")
+    run(official + install + ["--prefer-source"], project, env)
+    from_source = snapshot()
+    shutil.rmtree(project / "vendor")
+    run(official + install + ["--prefer-dist"], project, env)
+    from_dist = snapshot()
+    assert json.loads(from_source[1]) == [True, new]
+    assert json.loads(from_dist[1]) == [True, ref]
+    shutil.rmtree(project / "vendor")
     run(native + install + ["--prefer-source"], project, env)
+    assert snapshot() == from_source
     assert git("rev-parse", "HEAD", cwd=checkout) == new
     run(native + install + ["--prefer-dist"], project, env)
     assert git("rev-parse", "HEAD", cwd=checkout) == new
     shutil.rmtree(project / "vendor")
     run(native + install + ["--prefer-dist"], project, env)
     assert not (checkout / ".git").exists()
+    assert snapshot() == from_dist
     print("Composer 2.11.2 source checkout, inventory/autoload, offline cache handoff, update, dirty/failed transaction and preference passed")
 
 

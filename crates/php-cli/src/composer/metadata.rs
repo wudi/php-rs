@@ -18,6 +18,10 @@ pub(super) fn install_path(name: &str) -> String {
     }
 }
 
+fn package_path(package: &Package) -> Option<String> {
+    (!package.is_metapackage()).then(|| install_path(&package.name))
+}
+
 pub(super) fn inventory(packages: &[Package], dev: bool) -> Value {
     let entries: Vec<_> = packages
         .iter()
@@ -25,11 +29,12 @@ pub(super) fn inventory(packages: &[Package], dev: bool) -> Value {
             let mut metadata = package.metadata.clone();
             metadata.insert("version_normalized".into(), json!(package.normalized));
             metadata.entry("type").or_insert_with(|| json!("library"));
-            metadata.insert(
-                "installation-source".into(),
-                json!(package.installation_source()),
-            );
-            metadata.insert("install-path".into(), json!(install_path(&package.name)));
+            if let Some(source) = package.installation_source() {
+                metadata.insert("installation-source".into(), json!(source));
+            } else {
+                metadata.remove("installation-source");
+            }
+            metadata.insert("install-path".into(), json!(package_path(package)));
             metadata
         })
         .collect();
@@ -84,16 +89,17 @@ pub(super) fn write_inventory(
     root.push(("dev", json!(dev)));
 
     for package in packages {
+        let reference = |source| {
+            package
+                .metadata
+                .get(source)
+                .and_then(|entry| entry["reference"].as_str())
+        };
         let reference = package
-            .metadata
-            .get("dist")
-            .and_then(|dist| dist["reference"].as_str())
-            .or_else(|| {
-                package
-                    .metadata
-                    .get("source")
-                    .and_then(|source| source["reference"].as_str())
-            });
+            .installation_source()
+            .and_then(reference)
+            .or_else(|| reference("source").filter(|value| !value.is_empty()))
+            .or_else(|| reference("dist").filter(|value| !value.is_empty()));
         versions.insert(
             package.name.clone(),
             vec![
@@ -110,7 +116,7 @@ pub(super) fn write_inventory(
                             .unwrap_or("library")
                     ),
                 ),
-                ("install_path", json!(install_path(&package.name))),
+                ("install_path", json!(package_path(package))),
                 ("aliases", json!([])),
                 ("dev_requirement", json!(package.dev)),
             ],
