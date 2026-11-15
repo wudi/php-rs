@@ -154,6 +154,12 @@ pub(super) fn prune_cache(mut args: impl Iterator<Item = OsString>) -> Result<()
 }
 
 fn prune(root: &Path, ttl: Duration, wait: bool) -> Result<Option<PruneWork>> {
+    match fs::symlink_metadata(root) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
     let mut lock = match fs::File::options()
         .read(true)
         .write(true)

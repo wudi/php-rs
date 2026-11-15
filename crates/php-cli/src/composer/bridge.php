@@ -33,7 +33,7 @@ final class CachedZipDownloader extends ZipDownloader
 {
     private $worker = null;
     private array $pipes = [];
-    private ?string $extractorFingerprint = null;
+    private string|false|null $extractorFingerprint = null;
     private bool $pruned = false;
     private int $digestJob = 0;
 
@@ -106,7 +106,7 @@ final class CachedZipDownloader extends ZipDownloader
         return $result === '1';
     }
 
-    private function extractorFingerprint(): string
+    private function extractorFingerprint(): ?string
     {
         if ($this->extractorFingerprint === null) {
             // Composer resolves extractor commands during download. Use that
@@ -114,9 +114,17 @@ final class CachedZipDownloader extends ZipDownloader
             $commands = (new \ReflectionProperty(ZipDownloader::class, 'unzipCommands'))->getValue() ?? [];
             $identity = [PHP_VERSION, phpversion('zip'), defined('ZipArchive::LIBZIP_VERSION') ? \ZipArchive::LIBZIP_VERSION : null];
             foreach ($commands as $command) {
-                $identity[] = [$command, Silencer::call('hash_file', 'sha256', $command[1])];
+                $digest = Silencer::call('hash_file', 'sha256', $command[1]);
+                if ($digest === false) {
+                    $this->extractorFingerprint = false;
+                    return null;
+                }
+                $identity[] = [$command, $digest];
             }
             $this->extractorFingerprint = hash('sha256', serialize($identity));
+        }
+        if ($this->extractorFingerprint === false) {
+            return null;
         }
 
         // Installation hooks can change these between package operations.
@@ -146,13 +154,13 @@ final class CachedZipDownloader extends ZipDownloader
         $readOnly = $this->cache->isReadOnly();
         // The same stat gives us the directory type and the device needed
         // to check whether clonefile can use it.
-        $cacheStat = Silencer::call('stat', $cacheRoot);
+        $cacheStat = Silencer::call('lstat', $cacheRoot);
         if (!$this->pruned && !$readOnly && $cacheStat === false) {
             $legacy = $cacheDir . '/.php-rs-extracted-v2';
             if (!is_link($legacy) && is_dir($legacy)) {
                 // Reuse the existing trees without copying or re-extracting.
                 Silencer::call('rename', $legacy, $cacheRoot);
-                $cacheStat = Silencer::call('stat', $cacheRoot);
+                $cacheStat = Silencer::call('lstat', $cacheRoot);
             }
         }
         $cacheRootExists = $cacheStat !== false && ($cacheStat['mode'] & 0170000) === 0040000;
@@ -171,6 +179,10 @@ final class CachedZipDownloader extends ZipDownloader
             return parent::extract($package, $file, $path);
         }
 
+        $fingerprint = $this->extractorFingerprint();
+        if ($fingerprint === null) {
+            return parent::extract($package, $file, $path);
+        }
         if (!$this->pruned) {
             $this->pruned = true;
             if (!$readOnly && $cacheRootExists) {
@@ -183,7 +195,6 @@ final class CachedZipDownloader extends ZipDownloader
             && function_exists('hash_file') && function_exists('filesize')
             && Silencer::call('filesize', $file) >= 4 * 1024 * 1024;
         if ($nativeHash && !$cacheRootExists) {
-            $fingerprint = $this->extractorFingerprint();
             $mask = umask();
             $job = (string) ++$this->digestJob;
             if ($this->cacheOperation('hash-start', $file, '', $job) === true) {
@@ -209,7 +220,7 @@ final class CachedZipDownloader extends ZipDownloader
         if ($digest === false) {
             return parent::extract($package, $file, $path);
         }
-        $key = sprintf('%03o-%s', umask(), hash('sha256', $this->extractorFingerprint() . $digest));
+        $key = sprintf('%03o-%s', umask(), hash('sha256', $fingerprint . $digest));
         if ($cacheRootExists) {
             $cached = Silencer::call('lstat', $cacheRoot . '/' . $key);
             if ($cached !== false && ($cached['mode'] & 0170000) === 0040000
