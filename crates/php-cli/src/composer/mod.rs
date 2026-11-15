@@ -3,6 +3,7 @@ mod auth;
 mod autoload;
 mod binary;
 mod cache;
+mod check_platform;
 mod clear_cache;
 mod constraint;
 mod create;
@@ -78,6 +79,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     };
     let args = global.into_iter().chain(args);
     match command.as_deref().and_then(|arg| arg.to_str()) {
+        Some("check-platform-reqs") => check_platform::run(args),
         Some("create-project") => create::run(args),
         Some("remove" | "rm" | "uninstall") => remove::run(args),
         Some("require" | "r") => require::run(args),

@@ -130,6 +130,7 @@ def verify(root, official, native):
     verify_refresh(root, official, native, run, flags)
     verify_binary_proxies(root, official, native, run, flags)
     verify_create_project(root, official, native, run, flags)
+    verify_check_platform(root, official, native, run, flags)
     print("Local package resolution, platform backtracking, virtual links, dev locks, policy and official install matched")
 
 
@@ -862,6 +863,67 @@ def verify_create_project(root, official, native, run, flags):
 
     assert outputs["official"] == outputs["rust"]
     print("Project archive selection, locked installation, scripts and no-install options matched")
+
+
+def verify_check_platform(root, official, native, run, flags):
+    project = root / "check-platform"
+    project.mkdir()
+    manifest = {
+        "name": "fixture/platform-check", "type": "project",
+        "require": {"fixture/runtime": "*", "ext-virtual-fixture": "^1", "php": "^99"},
+        "require-dev": {"ext-missing-fixture-dev": "^2"},
+        "config": {"platform": {"php": "99.1.0", "ext-missing-fixture-dev": "2.0.0"}},
+        "repositories": [{"packagist.org": False}, {"type": "package", "package": {
+            "name": "fixture/runtime", "version": "1.0.0", "type": "metapackage",
+            "provide": {"ext-virtual-fixture": "1.2"},
+            "require": {"composer-runtime-api": "^2", "lib-zlib": "*"},
+        }}],
+    }
+    config = project / "composer.json"
+    config.write_text(json.dumps(manifest))
+    run([*official, "update", "--no-audit", "--ignore-platform-reqs", *flags], project)
+    before = (config.read_bytes(), (project / "composer.lock").read_bytes())
+    scenarios = [
+        (["--lock"], 2),
+        (["--lock", "--no-dev"], 1),
+        ([], 2),
+        (["--no-dev"], 1),
+    ]
+    for args, expected in scenarios:
+        outputs = []
+        for command in (official, native):
+            rows = json.loads(run([*command, "check-platform-reqs", "--format=json", *args, *flags],
+                                  project, expected=expected))
+            indexed = {row["name"]: row for row in rows}
+            assert indexed["php"]["status"] == "failed"
+            assert indexed["php"]["version"] != "99.1.0"
+            assert indexed["ext-virtual-fixture"]["provider"] == "provided by fixture/runtime"
+            assert indexed["lib-zlib"]["status"] == "success"
+            if "--no-dev" not in args:
+                row = indexed["ext-missing-fixture-dev"]
+                assert row["status"] == "missing"
+                assert row["failed_requirement"]["type"] == "requires (for development)"
+            else:
+                assert "ext-missing-fixture-dev" not in indexed
+            # The two executables carry different PHP and library builds.
+            for name in ("php", "lib-zlib"):
+                indexed[name]["version"] = "<runtime>"
+            outputs.append(rows)
+        assert outputs[0] == outputs[1], (args, outputs)
+        assert (config.read_bytes(), (project / "composer.lock").read_bytes()) == before
+
+    shutil.rmtree(project / "vendor")
+    manifest["require"].pop("php")
+    manifest["require"]["ext-missing-fixture-prod"] = "^4"
+    config.write_text(json.dumps(manifest))
+    lock_path = project / "composer.lock"
+    lock = json.loads(lock_path.read_bytes())
+    lock["packages"][0]["require"].pop("lib-zlib")
+    lock_path.write_text(json.dumps(lock))
+    args = ["check-platform-reqs", "--no-dev", *flags]
+    results = [run([*command, *args], project, expected=2) for command in (official, native)]
+    assert results[0] == results[1], results
+    print("Platform JSON and text, actual runtime, library, provider and dev filtering matched")
 
 
 if __name__ == "__main__":

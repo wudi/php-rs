@@ -167,6 +167,50 @@ impl Constraint {
         Self(vec![interval])
     }
 
+    pub(super) fn normalized_display(&self) -> String {
+        let parts = self
+            .0
+            .iter()
+            .map(|range| {
+                if range.empty {
+                    return "[]".into();
+                }
+                if let Some(branch) = &range.branch {
+                    return format!("== {branch}");
+                }
+                let mut terms = Vec::new();
+                match (&range.lower, &range.upper) {
+                    (Some(lower), Some(upper))
+                        if lower.inclusive && upper.inclusive && lower.version == upper.version =>
+                    {
+                        terms.push(format!("== {}", lower.version));
+                    }
+                    (lower, upper) => {
+                        if let Some(limit) = lower {
+                            let operator = if limit.inclusive { ">=" } else { ">" };
+                            terms.push(format!("{operator} {}", limit.version));
+                        }
+                        if let Some(limit) = upper {
+                            let operator = if limit.inclusive { "<=" } else { "<" };
+                            terms.push(format!("{operator} {}", limit.version));
+                        }
+                    }
+                }
+                terms.extend(range.excluded.iter().map(|version| format!("!= {version}")));
+                match terms.len() {
+                    0 => "*".into(),
+                    1 => terms.pop().expect("single term"),
+                    _ => format!("[{}]", terms.join(" ")),
+                }
+            })
+            .collect::<Vec<_>>();
+        if parts.len() == 1 {
+            parts.into_iter().next().expect("single range")
+        } else {
+            format!("[{}]", parts.join(" || "))
+        }
+    }
+
     pub(super) fn intersects(&self, other: &Self) -> bool {
         self.0
             .iter()

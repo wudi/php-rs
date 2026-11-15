@@ -742,6 +742,43 @@ auth_plugin_sha256_password",
     ]
 }
 
+/// Linked versions used by tools that check the runtime platform.
+pub fn platform_library_versions() -> Vec<(&'static str, String)> {
+    let pcre = pcre2_config_string(pcre2_sys::PCRE2_CONFIG_VERSION);
+    let bz2 = bzlib_version();
+    vec![
+        (
+            "lib-bz2",
+            bz2.split(',').next().unwrap_or_default().to_owned(),
+        ),
+        ("lib-date-timelib", TIMELIB_ASCII_VERSION.to_owned()),
+        ("lib-libsodium", sodium_version()),
+        ("lib-mbstring-oniguruma", oniguruma_version()),
+        (
+            "lib-pcre",
+            pcre.split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_owned(),
+        ),
+        (
+            "lib-pcre-unicode",
+            pcre2_config_string(pcre2_sys::PCRE2_CONFIG_UNICODE_VERSION),
+        ),
+        ("lib-pdo-pgsql-libpq", libpq_version()),
+        ("lib-pdo-sqlite-sqlite", sqlite3_version()),
+        ("lib-pgsql-libpq", libpq_version()),
+        ("lib-sqlite3-sqlite", sqlite3_version()),
+        (
+            "lib-zip-libzip",
+            unsafe { CStr::from_ptr(zip_libzip_version()) }
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        ("lib-zlib", zlib_version()),
+    ]
+}
+
 fn bzlib_version() -> String {
     unsafe { CStr::from_ptr(BZ2_bzlibVersion()) }
         .to_string_lossy()

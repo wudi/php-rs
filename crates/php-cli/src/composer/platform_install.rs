@@ -41,6 +41,29 @@ pub(super) struct Platform {
     providers: HashMap<String, Vec<Constraint>>,
 }
 
+pub(super) fn actual_versions() -> BTreeMap<String, String> {
+    let mut actual: BTreeMap<String, String> = BTreeMap::from([
+        ("php".into(), PHP_VERSION.into()),
+        ("php-ipv6".into(), PHP_VERSION.into()),
+        ("composer".into(), "2.11.2".into()),
+        ("composer-plugin-api".into(), "2.11.0".into()),
+        ("composer-runtime-api".into(), "2.2.2".into()),
+    ]);
+    if cfg!(target_pointer_width = "64") {
+        actual.insert("php-64bit".into(), PHP_VERSION.into());
+    }
+    for extension in EXTENSIONS {
+        let extension = extension.to_ascii_lowercase();
+        if let Some(version) = extension_version(extension.as_bytes()) {
+            actual.insert(
+                format!("ext-{}", extension.replace(' ', "-")),
+                version.into(),
+            );
+        }
+    }
+    actual
+}
+
 impl Platform {
     pub(super) fn load(manifest: &Value, lock: &Value, packages: &[Package]) -> Self {
         Self::with_providers(
@@ -70,25 +93,7 @@ impl Platform {
         lock: &Value,
         packages: impl Iterator<Item = (&'a Map<String, Value>, &'a str)>,
     ) -> Self {
-        let mut actual: BTreeMap<String, String> = BTreeMap::from([
-            ("php".into(), PHP_VERSION.into()),
-            ("php-ipv6".into(), PHP_VERSION.into()),
-            ("composer".into(), "2.11.2".into()),
-            ("composer-plugin-api".into(), "2.11.0".into()),
-            ("composer-runtime-api".into(), "2.2.2".into()),
-        ]);
-        if cfg!(target_pointer_width = "64") {
-            actual.insert("php-64bit".into(), PHP_VERSION.into());
-        }
-        for extension in EXTENSIONS {
-            let extension = extension.to_ascii_lowercase();
-            if let Some(version) = extension_version(extension.as_bytes()) {
-                actual.insert(
-                    format!("ext-{}", extension.replace(' ', "-")),
-                    version.into(),
-                );
-            }
-        }
+        let actual = actual_versions();
         let mut effective: BTreeMap<_, _> = actual
             .iter()
             .map(|(name, version)| (name.clone(), Some(version.clone())))
