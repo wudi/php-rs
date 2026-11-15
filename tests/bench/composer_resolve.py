@@ -40,11 +40,15 @@ def main():
                         help="also run the official PHAR directly on the php-rs VM")
     parser.add_argument("--native-schema", action="store_true",
                         help="enable experimental native manifest validation for VM runs")
+    parser.add_argument("--package-index", action="store_true",
+                        help="enable the experimental package-repository index for VM runs")
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--packages", type=int, default=120)
     args = parser.parse_args()
     if args.native_schema and not (args.include_vm or args.include_direct_vm):
         parser.error("--native-schema requires a VM run")
+    if args.package_index and not (args.include_vm or args.include_direct_vm):
+        parser.error("--package-index requires a VM run")
     if args.runs < 1 or args.packages < 2:
         parser.error("use at least one run and two packages")
 
@@ -88,6 +92,10 @@ def main():
                     env["PHP_RS_COMPOSER_NATIVE_SCHEMA"] = "1"
                 else:
                     env.pop("PHP_RS_COMPOSER_NATIVE_SCHEMA", None)
+                if args.package_index and label in ("php-rs-vm", "direct-vm"):
+                    env["PHP_RS_COMPOSER_PACKAGE_INDEX"] = "1"
+                else:
+                    env.pop("PHP_RS_COMPOSER_PACKAGE_INDEX", None)
                 lock.unlink(missing_ok=True)
                 for mode, manifest_bytes, options, version in (
                     ("full", full, [], "1.7.0"),

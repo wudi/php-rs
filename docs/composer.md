@@ -70,6 +70,11 @@ inputs and still produces the diagnostics. Run
 `python3 tests/bench/composer_schema.py /path/to/composer.phar` to check
 native acceptance against Composer across generated schema boundary cases.
 
+Set `PHP_RS_COMPOSER_PACKAGE_INDEX=1` to try indexing inline package
+repositories by name on the VM. The index is limited to the pinned Composer
+implementation with ordinary package objects. Adds and removals invalidate
+the index, and repositories with aliases use Composer's original scan.
+
 ## Reproduce the differential benchmark
 
 Use a real project with both Composer files and public dist packages. The
@@ -145,7 +150,8 @@ To measure offline lock generation and transitive partial updates, run
 `python3 tests/bench/composer_resolve.py /path/to/composer.phar`. The fixture
 offers eight versions of each package and checks the selected versions and
 lock bytes. Add `--include-vm` to check the php-rs VM, with
-`--native-schema` to exercise native manifest validation. Add `--include-direct-vm` to measure the official PHAR
+`--native-schema` to exercise native manifest validation. Use
+`--package-index` to enable indexed candidate loading. Add `--include-direct-vm` to measure the official PHAR
 on the VM directly and compare it with the bridge. Use `--packages 2 --runs 1` for a quick check of transitive version selection.
 
 Run `python3 tests/bench/composer_metadata.py /path/to/composer.phar` to
