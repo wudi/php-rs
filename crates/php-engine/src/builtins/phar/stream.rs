@@ -13,7 +13,7 @@ use super::{
     Archive, Entry, PHAR_ENT_PERM_MASK, entry_bytes, entry_content, flush, path_check,
     path_is_magic_phar, readonly,
 };
-use crate::builtins::streams::Opened;
+use crate::builtins::streams::{Opened, StreamContents};
 use crate::builtins::{fs, this_obj};
 use crate::resource::StreamData;
 use crate::vm::Vm;
@@ -331,8 +331,25 @@ impl PharStream {
         entry_bytes(&self.raw, entry, &archive.fname).unwrap_or_default()
     }
 
-    pub(crate) fn contents(&self) -> Vec<u8> {
-        self.bytes(&self.archive.borrow()).into_owned()
+    /// Take the contents of a freshly opened, unfiltered stream. The caller
+    /// has already validated the entry and will immediately drop the stream.
+    pub(crate) fn take_contents(&mut self) -> StreamContents {
+        if let Some((_, bytes)) = self.decoded.take() {
+            return StreamContents::Owned(bytes);
+        }
+        let archive = self.archive.borrow();
+        if let Some(entry) = archive.find(&self.name)
+            && entry.content.is_none()
+            && !entry.is_dir
+            && entry.compression() == 0
+        {
+            let start = entry.offset as usize;
+            let end = start + entry.uncompressed_filesize as usize;
+            if end <= self.raw.len() {
+                return StreamContents::Archive(self.raw.clone(), start..end);
+            }
+        }
+        StreamContents::Owned(self.bytes(&archive).into_owned())
     }
 
     pub fn read_into(&mut self, out: &mut [u8]) -> (usize, bool) {

@@ -1,6 +1,7 @@
 //! ext/standard/file.c: the minimal stream layer (plain files and stdio).
 
 use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 
 use super::{arg, has_arg};
@@ -410,21 +411,48 @@ impl Opened {
     }
 }
 
+pub(crate) enum StreamContents {
+    Owned(Vec<u8>),
+    Archive(Rc<Vec<u8>>, Range<usize>),
+}
+
+impl StreamContents {
+    fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Archive(image, range) => image[range].to_vec(),
+        }
+    }
+}
+
+impl AsRef<[u8]> for StreamContents {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Archive(image, range) => &image[range.clone()],
+        }
+    }
+}
+
 /// `php_stream_open_wrapper_ex` as `file_get_contents` and friends use it.
 pub fn open_for_read(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Vec<u8>> {
-    read_all(vm, path, fname, false, false)
+    read_all(vm, path, fname, false, false).map(StreamContents::into_vec)
 }
 
 /// `sha1_file`/`md5_file` fail when the read stops before EOF (a wrapper's
 /// `stream_read` returning "" with `stream_eof` false), which the copy
 /// helpers below do not care about.
 pub(crate) fn open_for_hash(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Vec<u8>> {
-    read_all(vm, path, fname, false, true)
+    read_all(vm, path, fname, false, true).map(StreamContents::into_vec)
 }
 
 /// The same open with `STREAM_OPEN_FOR_INCLUDE` set, which is what makes a
 /// URL wrapper need allow_url_include (streams.c:2161).
-pub(crate) fn open_for_read_include(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Vec<u8>> {
+pub(crate) fn open_for_read_include(
+    vm: &mut Vm,
+    path: &[u8],
+    fname: &str,
+) -> Option<StreamContents> {
     read_all(vm, path, fname, true, false)
 }
 
@@ -434,7 +462,7 @@ fn read_all(
     fname: &str,
     for_include: bool,
     require_eof: bool,
-) -> Option<Vec<u8>> {
+) -> Option<StreamContents> {
     let o = open_wrapper_ex(
         vm,
         path,
@@ -458,12 +486,13 @@ fn read_all(
     // The fresh native PHAR stream has no wrapper callbacks. Read the entry
     // directly after spending its stream id, but keep filtered reads on the
     // normal path so filter callbacks and byte transformations still run.
-    if s.read_filters.is_empty()
+    if let StreamData::Phar(phar) = &mut s.data
+        && s.read_filters.is_empty()
         && s.dechunk.is_none()
         && s.rbuf.is_empty()
-        && let StreamData::Phar(phar) = &s.data
+        && path_scheme(path).is_some_and(|scheme| scheme.eq_ignore_ascii_case(b"phar"))
     {
-        return Some(phar.contents());
+        return Some(phar.take_contents());
     }
     if for_include && let StreamData::User(user) = &mut s.data {
         // zend_stream_fixup() disables read buffering and probes the stream
@@ -528,7 +557,7 @@ fn read_all(
             vm.include_streams.retain(|r| !Rc::ptr_eq(r, &resource));
             *resource.kind.borrow_mut() = ResourceKind::Closed;
         }
-        return ok.then_some(out);
+        return ok.then_some(StreamContents::Owned(out));
     }
     let mut out = Vec::new();
     loop {
@@ -543,7 +572,7 @@ fn read_all(
             None => return None,
         }
     }
-    Some(out)
+    Some(StreamContents::Owned(out))
 }
 
 /// `zend_stream_fixup` -> `php_stream_open_wrapper_ex` as the highlight and
