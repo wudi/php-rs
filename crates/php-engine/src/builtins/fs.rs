@@ -607,27 +607,39 @@ fn read_body(vm: &mut Vm, s: &mut Stream, offset: i64, length: Option<u64>) -> R
     // `file_get_contents` disables the read buffer on a stdio stream
     // (file.c:416), so each php_stream_read goes straight to the ops
     s.chunk_size = 1;
+    const CHUNK_SIZE: u64 = 8192;
     let max = length.unwrap_or(u64::MAX);
-    let mut buf = Vec::new();
-    // `_php_stream_copy_to_mem`: the first read asks for the stream's size
-    // plus CHUNK_SIZE, and that count is what a read error quotes
-    let mut chunk = stream_stat(s)
-        .map(|b| {
-            (b.size as u64)
-                .saturating_sub(offset.max(0) as u64)
-                .saturating_add(8192)
-        })
-        .unwrap_or(8192);
-    if max != u64::MAX && chunk > max {
-        chunk = max;
+    if max == 0 {
+        return Ok(Vec::new());
     }
-    while (buf.len() as u64) < max {
-        let n = (max - buf.len() as u64).min(chunk) as usize;
-        match s.read_some(n, vm) {
+    // _php_stream_copy_to_mem fills the available space before growing it.
+    // In particular, a short read leaves only the remaining room for the
+    // next read, even if the original buffer was sized for a large file.
+    let small_limit = max < 4 * CHUNK_SIZE;
+    let mut capacity = if small_limit {
+        max
+    } else {
+        stream_stat(s)
+            .filter(|stat| stat.size > 0)
+            .map_or(CHUNK_SIZE, |stat| {
+                (stat.size as u64)
+                    .saturating_sub(s.position.max(0) as u64)
+                    .saturating_add(CHUNK_SIZE)
+            })
+            .min(max)
+    };
+    let mut buf = Vec::new();
+    while (buf.len() as u64) < max && (!small_limit || !s.eof(vm)) {
+        let used = buf.len() as u64;
+        let room = (capacity - used).min(usize::MAX as u64) as usize;
+        match s.read_some(room, vm) {
             Some(b) if b.is_empty() => break,
             Some(b) if buf.is_empty() => buf = b,
             Some(b) => buf.extend_from_slice(&b),
             None => break, // copy_to_mem treats a failed read as end of data
+        }
+        if !small_limit && capacity.saturating_sub(buf.len() as u64) <= CHUNK_SIZE / 4 {
+            capacity = capacity.saturating_add(CHUNK_SIZE).min(max);
         }
     }
     Ok(buf)
