@@ -214,9 +214,8 @@ pub struct ExtState {
     pub ini_error_reporting: Option<i64>,
     /// `BG(umask)`: applied to files and directories this VM creates
     pub umask: u32,
-    /// filestat.c stat cache: php_stat keeps the stat and lstat results apart
-    /// (BG(CurrentStatFile) vs BG(CurrentLStatFile)), so the key carries `follow`
-    pub stat_cache: std::collections::HashMap<(Vec<u8>, bool), fs::StatBuf>,
+    /// filestat.c stat cache (BG(CurrentStatFile) and BG(CurrentLStatFile)).
+    pub stat_cache: fs::StatCache,
     /// `MBSTRG(current_http_output_encoding)`, None = `pass`
     pub mb_http_output: Option<ZStr>,
     /// `MBSTRG(http_output_set)`: mbstring.http_output was set explicitly

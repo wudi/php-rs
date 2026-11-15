@@ -2,6 +2,7 @@
 
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
+use std::{borrow::Cow, collections::HashMap};
 
 use super::{arg, has_arg};
 use crate::array::{Key, ZArray};
@@ -77,18 +78,14 @@ pub(crate) fn check_open_basedir(vm: &mut Vm, path: &[u8]) -> bool {
 
 /// The warning `check_open_basedir` would emit, without emitting it (PDO
 /// chains it as the previous exception of the driver's own error).
-pub(crate) fn open_basedir_violation(vm: &mut Vm, path: &[u8]) -> Option<String> {
-    // `PG(open_basedir)`: a runtime ini_set() leaves the expanded form behind
-    // (fopen_wrappers.c:74), the ini entry only holds what was written
-    let expanded = vm.open_basedir_expanded.clone();
-    let bd = match expanded {
-        Some(v) if !v.is_empty() => v.to_vec(),
-        _ => vm
-            .ini
-            .get(ZStr::from("open_basedir").as_bytes())
-            .map(|s| s.as_bytes().to_vec())
-            .filter(|v| !v.is_empty())?,
-    };
+pub(crate) fn open_basedir_violation(vm: &Vm, path: &[u8]) -> Option<String> {
+    // Prefer the expanded form left behind by ini_set().
+    let bd = vm
+        .open_basedir_expanded
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .or_else(|| vm.ini.get(b"open_basedir".as_slice()).map(ZStr::as_bytes))
+        .filter(|value| !value.is_empty())?;
     const MAXPATHLEN: usize = 1024;
     let f = vm.current_function_name();
     if path.len() > MAXPATHLEN - 1 {
@@ -121,7 +118,7 @@ pub(crate) fn open_basedir_violation(vm: &mut Vm, path: &[u8]) -> Option<String>
     Some(format!(
         "{f}(): open_basedir restriction in effect. File({}) is not within the allowed path(s): ({})",
         String::from_utf8_lossy(path),
-        String::from_utf8_lossy(&bd)
+        String::from_utf8_lossy(bd)
     ))
 }
 
@@ -133,6 +130,10 @@ pub(crate) fn abs_path(vm: &Vm, p: &[u8]) -> Vec<u8> {
 /// `abs_path` against an explicit cwd (the phar cache is consulted without a
 /// `&Vm`).
 pub(crate) fn abs_path_from(cwd: &[u8], p: &[u8]) -> Vec<u8> {
+    absolute_path(cwd, p).into_owned()
+}
+
+fn absolute_path<'a>(cwd: &[u8], p: &'a [u8]) -> Cow<'a, [u8]> {
     // the plain-files wrapper drops a file:// prefix before syscalls
     let p = match p.len() >= 7 && p[..7].eq_ignore_ascii_case(b"file://") {
         true => &p[7..],
@@ -141,17 +142,17 @@ pub(crate) fn abs_path_from(cwd: &[u8], p: &[u8]) -> Vec<u8> {
     // "" reaches the kernel as "" (ENOENT) for every syscall caller; only
     // realpath() gives it cwd meaning (VCWD_REALPATH), so it does that itself
     if p.is_empty() {
-        return Vec::new();
+        return Cow::Borrowed(p);
     }
     if p.starts_with(b"/") {
-        p.to_vec()
+        Cow::Borrowed(p)
     } else {
         let mut out = cwd.to_vec();
         if !out.ends_with(b"/") {
             out.push(b'/');
         }
         out.extend_from_slice(p);
-        out
+        Cow::Owned(out)
     }
 }
 
@@ -1210,6 +1211,22 @@ pub(crate) fn stat_of(md: &std::fs::Metadata) -> StatBuf {
     }
 }
 
+/// Independent stat and lstat caches, with byte-slice lookups.
+#[derive(Default)]
+pub struct StatCache([HashMap<Vec<u8>, StatBuf>; 2]);
+
+impl StatCache {
+    pub fn clear(&mut self) {
+        self.0.iter_mut().for_each(HashMap::clear);
+    }
+
+    fn remove(&mut self, path: &[u8]) {
+        for cache in &mut self.0 {
+            cache.remove(path);
+        }
+    }
+}
+
 /// `PHP_STREAM_URL_STAT_*` (php_streams.h:452).
 const URL_STAT_LINK: i64 = 1;
 const URL_STAT_QUIET: i64 = 2;
@@ -1225,9 +1242,9 @@ pub(crate) fn do_stat(vm: &mut Vm, path: &[u8], flags: i64) -> Option<StatBuf> {
     let follow = flags & URL_STAT_LINK == 0;
     // filestat.c:1274: the cache is consulted before the wrapper runs;
     // php_stat keeps the stat and lstat results apart (BG(CurrentStatFile)
-    // vs BG(CurrentLStatFile)), so the key carries `follow`
-    let key = (path.to_vec(), follow);
-    if let Some(hit) = vm.ext.stat_cache.get(&key) {
+    // vs BG(CurrentLStatFile)), so look in its corresponding cache.
+    let cache_index = usize::from(follow);
+    if let Some(hit) = vm.ext.stat_cache.0[cache_index].get(path) {
         return Some(*hit);
     }
     // the phar wrapper answers its own stat (phar_wrapper_stat)
@@ -1239,7 +1256,7 @@ pub(crate) fn do_stat(vm: &mut Vm, path: &[u8], flags: i64) -> Option<StatBuf> {
         if scheme.eq_ignore_ascii_case(b"ftp") || scheme.eq_ignore_ascii_case(b"ftps") {
             let b = super::ftp_wrapper::url_stat(vm, path, &None)?;
             if follow {
-                vm.ext.stat_cache.insert(key, b);
+                vm.ext.stat_cache.0[cache_index].insert(path.to_vec(), b);
             }
             return Some(b);
         }
@@ -1251,11 +1268,11 @@ pub(crate) fn do_stat(vm: &mut Vm, path: &[u8], flags: i64) -> Option<StatBuf> {
         let fields = us.url_stat(vm, path, flags)?;
         let b = fields_to_stat(&fields);
         if follow {
-            vm.ext.stat_cache.insert(key, b);
+            vm.ext.stat_cache.0[cache_index].insert(path.to_vec(), b);
         }
         return Some(b);
     }
-    let full = abs_path(vm, path);
+    let full = absolute_path(&vm.cwd, path);
     let md = if follow {
         std::fs::metadata(os_path(&full))
     } else {
@@ -1264,7 +1281,7 @@ pub(crate) fn do_stat(vm: &mut Vm, path: &[u8], flags: i64) -> Option<StatBuf> {
     match md {
         Ok(md) => {
             let buf = stat_of(&md);
-            vm.ext.stat_cache.insert(key, buf);
+            vm.ext.stat_cache.0[cache_index].insert(path.to_vec(), buf);
             Some(buf)
         }
         Err(_) => None,
@@ -1504,7 +1521,7 @@ fn bad_stat_path(vm: &mut Vm, name: &str, path: &[u8]) -> bool {
 }
 
 fn stat_field(vm: &mut Vm, args: &mut [Zval], name: &str, pick: fn(&StatBuf) -> i64) -> Zval {
-    let path = path_bytes(vm, &arg(args, 0));
+    let path = stat_path(vm, args);
     if bad_stat_path(vm, name, &path) {
         return Zval::Bool(false);
     }
@@ -1549,8 +1566,15 @@ fn fileinode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     stat_field(vm, args, "fileinode", |b| b.ino)
 }
 
+fn stat_path<'a>(vm: &Vm, args: &'a [Zval]) -> Cow<'a, [u8]> {
+    match args.first() {
+        Some(Zval::Str(path)) => Cow::Borrowed(path.as_bytes()),
+        _ => Cow::Owned(path_bytes(vm, &arg(args, 0))),
+    }
+}
+
 fn file_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let path = path_bytes(vm, &arg(args, 0));
+    let path = stat_path(vm, args);
     // filestat.c:764: empty and NUL-byte paths never exist
     if path.is_empty() || path.contains(&0) {
         return Zval::Bool(false);
@@ -1572,7 +1596,7 @@ fn file_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn type_check(vm: &mut Vm, args: &mut [Zval], want: fn(&StatBuf) -> bool) -> Zval {
-    let path = path_bytes(vm, &arg(args, 0));
+    let path = stat_path(vm, args);
     // same access-check rule as file_exists (filestat.c:759)
     if check_open_basedir(vm, &path) {
         return Zval::Bool(false);
@@ -1592,7 +1616,7 @@ fn is_dir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     type_check(vm, args, |b| b.mode & S_IFMT == S_IFDIR)
 }
 fn is_link(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let path = path_bytes(vm, &arg(args, 0));
+    let path = stat_path(vm, args);
     if check_open_basedir(vm, &path) {
         return Zval::Bool(false);
     }
@@ -1642,7 +1666,7 @@ pub(crate) fn able_check(vm: &mut Vm, path: &[u8], which: i32) -> bool {
 /// filestat.c:764: an empty or NUL-byte path is never accessible, silently
 /// (the R/W/X types are existence checks, so the NUL warning is skipped).
 fn able(vm: &mut Vm, args: &mut [Zval], which: i32) -> Zval {
-    let path = path_bytes(vm, &arg(args, 0));
+    let path = stat_path(vm, args);
     if path.is_empty() || path.contains(&0) {
         return Zval::Bool(false);
     }
@@ -1663,7 +1687,7 @@ fn cstring(b: &[u8]) -> std::ffi::CString {
 }
 
 fn filetype(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let path = path_bytes(vm, &arg(args, 0));
+    let path = stat_path(vm, args);
     if bad_stat_path(vm, "filetype", &path) {
         return Zval::Bool(false);
     }
@@ -1703,8 +1727,7 @@ fn clearstatcache(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = arg(args, 1);
     if has_arg(args, 1) && !path.is_null() && !matches!(&path, Zval::Str(st) if st.is_empty()) {
         let path = path_bytes(vm, &path);
-        vm.ext.stat_cache.remove(&(path.clone(), true));
-        vm.ext.stat_cache.remove(&(path.clone(), false));
+        vm.ext.stat_cache.remove(&path);
         if clear_realpath {
             // realpath_cache_del: only that one bucket
             vm.realpath_cache.retain(|e| e.0 != path);
