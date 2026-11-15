@@ -78,9 +78,9 @@ native acceptance against Composer across generated schema boundary cases.
 
 Set `PHP_RS_COMPOSER_PACKAGE_INDEX=1` to try indexing inline package
 repositories by name on the VM. The index is limited to the pinned Composer
-implementation with ordinary package and standard alias objects. Adds and
-removals invalidate the index. Composer still selects eligible versions and
-fills in aliases in repository order.
+implementation with ordinary package objects and aliases whose base
+packages have the same name. Adds and removals invalidate the index.
+Composer selects eligible versions and fills in aliases in repository order.
 
 ## Reproduce the differential benchmark
 

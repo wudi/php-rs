@@ -20,20 +20,29 @@ pub(super) fn patch_repository(filename: &[u8], source: &[u8]) -> Option<Vec<u8>
         "$packages = $this->getPackages();",
         " if (\\function_exists('get_class') && \\function_exists('ksort')",
         " && \\get_class($this) === PackageRepository::class) {",
-        " if ($this->phpRsPackageIndex === null) { $byName = []; $aliases = [];",
+        " if ($this->phpRsPackageIndex === null) { $byName = []; $aliasesByName = [];",
         " foreach ($packages as $index => $package) { $class = \\get_class($package);",
-        " if ($class === AliasPackage::class || $class === CompleteAliasPackage::class) { $aliases[] = $package; }",
-        " elseif ($class !== CompletePackage::class) { $this->phpRsPackageIndex = false; break; }",
-        " $byName[$package->getName()][$index] = $package; }",
-        " $this->phpRsPackageIndex ??= [$byName, $aliases]; }",
-        " if ($this->phpRsPackageIndex !== false) { [$byName, $indexedAliases] = $this->phpRsPackageIndex;",
-        " $packages = []; foreach ($packageNameMap as $name => $_) { $packages += $byName[$name] ?? []; }",
-        " \\ksort($packages); } }",
+        " if ($class !== CompletePackage::class && $class !== AliasPackage::class",
+        " && $class !== CompleteAliasPackage::class) { $this->phpRsPackageIndex = false; break; }",
+        " $name = $package->getName();",
+        " if ($class === AliasPackage::class || $class === CompleteAliasPackage::class) {",
+        " $base = $package->getAliasOf(); $baseClass = \\get_class($base);",
+        " if (($baseClass !== CompletePackage::class && $baseClass !== AliasPackage::class",
+        " && $baseClass !== CompleteAliasPackage::class) || $base->getName() !== $name) {",
+        " $this->phpRsPackageIndex = false; break; }",
+        " $aliasesByName[$name][$index] = $package; }",
+        " $byName[$name][$index] = $package; }",
+        " $this->phpRsPackageIndex ??= [$byName, $aliasesByName]; }",
+        " if ($this->phpRsPackageIndex !== false) { [$byName, $aliasesByName] = $this->phpRsPackageIndex;",
+        " $packages = []; $indexedAliases = []; foreach ($packageNameMap as $name => $_) {",
+        " $packages += $byName[$name] ?? []; $indexedAliases += $aliasesByName[$name] ?? []; }",
+        " \\ksort($packages); \\ksort($indexedAliases); } }",
         "\n\n$result = [];",
     );
 
     // Both loops still belong to Composer. Their inputs retain repository
-    // order, including aliases added during its second pass.
+    // order. A match can add only same-name aliases (including chains) when
+    // each indexed alias has an ordinary, same-name base.
     let updates: [(&[u8], &[u8]); 5] = [
         (
             b"protected $packageMap = null;",
