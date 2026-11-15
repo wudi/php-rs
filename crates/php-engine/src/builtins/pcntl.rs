@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
 use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
+#[cfg(target_os = "macos")]
 use crate::object::ZObj;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
@@ -1123,6 +1124,7 @@ fn setpriority(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 // ---- QoS (macOS) ---------------------------------------------------------------
 
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn pthread_get_qos_class_np(
         thread: libc::pthread_t,
@@ -1133,12 +1135,18 @@ unsafe extern "C" {
     -> libc::c_int;
 }
 
+#[cfg(target_os = "macos")]
 const QOS_USER_INTERACTIVE: u32 = 0x21;
+#[cfg(target_os = "macos")]
 const QOS_USER_INITIATED: u32 = 0x19;
+#[cfg(target_os = "macos")]
 const QOS_DEFAULT: u32 = 0x15;
+#[cfg(target_os = "macos")]
 const QOS_UTILITY: u32 = 0x11;
+#[cfg(target_os = "macos")]
 const QOS_BACKGROUND: u32 = 0x09;
 
+#[cfg(target_os = "macos")]
 fn qos_class_of(o: &ZObj) -> u32 {
     match crate::builtins::enums::case_name(o).as_bytes() {
         b"UserInteractive" => QOS_USER_INTERACTIVE,
@@ -1149,6 +1157,7 @@ fn qos_class_of(o: &ZObj) -> u32 {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn getqos_class(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     let mut class: u32 = 0;
     // SAFETY: pthread_self() is always valid; the out pointer is ours.
@@ -1172,6 +1181,7 @@ fn getqos_class(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     crate::builtins::enums::enum_case(vm, &ce, &ZStr::from(name)).unwrap_or(Zval::Null)
 }
 
+#[cfg(target_os = "macos")]
 fn setqos_class(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let class = match arg(a, 0) {
         Zval::Obj(o) => qos_class_of(&o),
@@ -1208,6 +1218,8 @@ pub const FUNCS: &[(&str, BuiltinFn)] = &[
     ("pcntl_async_signals", async_signals),
     ("pcntl_getpriority", getpriority),
     ("pcntl_setpriority", setpriority),
+    #[cfg(target_os = "macos")]
     ("pcntl_getqos_class", getqos_class),
+    #[cfg(target_os = "macos")]
     ("pcntl_setqos_class", setqos_class),
 ];

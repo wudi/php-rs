@@ -319,8 +319,10 @@ fn main() {
     // ext/gettext is libintl itself, the same dylib the reference PHP links
     // (`otool -L /opt/homebrew/bin/php | grep intl`). macOS has no system
     // libintl, so Homebrew's copy is the only one that can match.
-    println!("cargo:rustc-link-search=native=/opt/homebrew/opt/gettext/lib");
-    println!("cargo:rustc-link-lib=intl");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
+        println!("cargo:rustc-link-search=native=/opt/homebrew/opt/gettext/lib");
+        println!("cargo:rustc-link-lib=intl");
+    }
     // Use the same ICU release as the pinned PHP compatibility reference.
     // ICU renames every symbol with a `_<major>` suffix; builtins/intl/icu.rs
     // builds its `link_name`s from this.

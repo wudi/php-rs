@@ -3,9 +3,8 @@
 //! (ext/standard/head.c) and the user stream-wrapper registry
 //! (main/streams/userspace.c).
 //!
-//! DNS goes through libresolv's `dns_open`/`dns_search`/`dn_expand` (php-src's
-//! `HAVE_DNS_SEARCH` path on this platform), so answers, ordering and the
-//! `h_errno` failure modes match the reference byte for byte.
+//! DNS uses the system resolver: `dns_search` on macOS and `res_search` on
+//! Linux. Both paths share the wire-format parser.
 
 use std::ffi::{CStr, CString};
 
@@ -38,12 +37,16 @@ unsafe extern "C" {
     fn getprotobyname(name: *const libc::c_char) -> *mut libc::protoent;
     fn getprotobynumber(proto: libc::c_int) -> *mut libc::protoent;
     /// macOS's `h_errno` global (netdb.h:101)
+    #[cfg(target_os = "macos")]
     static h_errno: libc::c_int;
 
     // The DNS client API dns.c uses when HAVE_DNS_SEARCH is set (macOS):
     // dns_open/dns_search/dns_free from libresolv.
+    #[cfg(target_os = "macos")]
     fn dns_open(name: *const libc::c_char) -> *const libc::c_void;
+    #[cfg(target_os = "macos")]
     fn dns_free(handle: *const libc::c_void);
+    #[cfg(target_os = "macos")]
     fn dns_search(
         handle: *const libc::c_void,
         name: *const libc::c_char,
@@ -54,6 +57,16 @@ unsafe extern "C" {
         from: *mut libc::sockaddr,
         fromlen: *mut u32,
     ) -> i32;
+    #[cfg(target_os = "linux")]
+    fn __h_errno_location() -> *mut libc::c_int;
+    #[cfg(target_os = "linux")]
+    fn res_search(
+        name: *const libc::c_char,
+        class: libc::c_int,
+        ty: libc::c_int,
+        buf: *mut u8,
+        len: libc::c_int,
+    ) -> libc::c_int;
     #[cfg_attr(target_os = "macos", link_name = "res_9_dn_expand")]
     fn dn_expand(
         msg: *const u8,
@@ -62,6 +75,17 @@ unsafe extern "C" {
         exp_dn: *mut libc::c_char,
         length: libc::c_int,
     ) -> libc::c_int;
+}
+
+pub(super) fn resolver_error() -> libc::c_int {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        h_errno
+    }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        *__h_errno_location()
+    }
 }
 
 // h_errno values (netdb.h)
@@ -722,6 +746,7 @@ impl Answer {
 }
 
 /// `php_dns_search`; `None` leaves h_errno for the caller.
+#[cfg(target_os = "macos")]
 fn query(name: &[u8], ty: libc::c_int) -> Option<Answer> {
     let handle = unsafe { dns_open(std::ptr::null()) };
     if handle.is_null() {
@@ -744,6 +769,24 @@ fn query(name: &[u8], ty: libc::c_int) -> Option<Answer> {
     };
     unsafe { dns_free(handle) };
     (n >= 0).then_some(Answer {
+        buf,
+        len: n as usize,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn query(name: &[u8], ty: libc::c_int) -> Option<Answer> {
+    let mut buf = vec![0u8; 65536];
+    let n = unsafe {
+        res_search(
+            cstr(name).as_ptr(),
+            C_IN,
+            ty,
+            buf.as_mut_ptr(),
+            buf.len() as libc::c_int,
+        )
+    };
+    (n >= 0 && n as usize <= buf.len()).then_some(Answer {
         buf,
         len: n as usize,
     })
@@ -1077,7 +1120,7 @@ fn dns_get_record(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
 
         let Some(a) = query(&hostname, type_to_fetch) else {
-            match unsafe { h_errno } {
+            match resolver_error() {
                 NO_DATA | HOST_NOT_FOUND => continue,
                 NO_RECOVERY => vm.warn("dns_get_record(): An unexpected server failure occurred."),
                 TRY_AGAIN => vm.warn("dns_get_record(): A temporary server error occurred."),

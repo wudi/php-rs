@@ -4,7 +4,7 @@
 //! php-rs implements a subset, so the registry cannot be derived from its own
 //! stubs. Keep in step with the reference binary.
 
-pub const CLASSES: [&str; 300] = [
+pub const CLASSES: &[&str] = &[
     "InternalIterator",
     "Exception",
     "ErrorException",
@@ -180,6 +180,7 @@ pub const CLASSES: [&str; 300] = [
     "mysqli_stmt",
     "Odbc\\Connection",
     "Odbc\\Result",
+    #[cfg(target_os = "macos")]
     "Pcntl\\QosClass",
     "PDOException",
     "PDO",

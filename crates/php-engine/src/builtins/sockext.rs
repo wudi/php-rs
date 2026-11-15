@@ -28,8 +28,6 @@ unsafe extern "C" {
         size: libc::socklen_t,
     ) -> *const libc::c_char;
     fn gethostbyname(name: *const libc::c_char) -> *mut libc::hostent;
-    /// macOS's `h_errno` global
-    static h_errno: libc::c_int;
     fn sockatmark(fd: libc::c_int) -> libc::c_int;
 }
 
@@ -99,7 +97,7 @@ fn last_error(vm: &mut Vm) -> &mut i32 {
 }
 
 /// `gethostbyname` returns a pointer to static storage, `hstrerror` to a
-/// static message, and this binding reads `h_errno` as a plain global:
+/// static message, and macOS exposes `h_errno` as a plain global:
 /// serialize them so two workers cannot read each other's result.
 static HOST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -262,7 +260,7 @@ fn set_inet_addr(vm: &mut Vm, st: &mut SockState, s: &[u8]) -> Option<[u8; 4]> {
         let _guard = HOST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let he = unsafe { gethostbyname(c.as_ptr()) };
         if he.is_null() {
-            Lookup::Failed(unsafe { h_errno })
+            Lookup::Failed(super::netfuncs::resolver_error())
         } else if unsafe { (*he).h_addrtype } != libc::AF_INET {
             Lookup::WrongFamily
         } else {
@@ -310,7 +308,7 @@ fn set_inet6_addr(vm: &mut Vm, st: &mut SockState, s: &[u8]) -> Option<([u8; 16]
         if res.is_null() {
             let h = {
                 let _guard = HOST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                unsafe { h_errno }
+                super::netfuncs::resolver_error()
             };
             socket_error(vm, st, "Host lookup failed", -10000 - h);
             return None;
