@@ -2,6 +2,7 @@
 """Measure Composer download concurrency across local HTTP origins."""
 
 import argparse
+from collections import Counter
 from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
@@ -31,11 +32,11 @@ def origin(handler):
             thread.join()
 
 
-def run_benchmark(project, urls, php, binary, phar, runs, counters, lock):
+def run_benchmark(project, urls, php, binary, phar, runs, package_count, counters, lock):
     packages = [
         {"name": f"fixture/package-{i:02}", "version": "1.0.0",
          "dist": {"type": "zip", "url": f"{urls[i % len(urls)]}/{i}.zip"}}
-        for i in range(32)
+        for i in range(package_count)
     ]
     manifest = {
         "name": "fixture/root",
@@ -76,7 +77,7 @@ def run_benchmark(project, urls, php, binary, phar, runs, counters, lock):
             if parallel is not None:
                 case_env["COMPOSER_MAX_PARALLEL_HTTP"] = parallel
             with lock:
-                counters.update(active=0, peak=0, requests=0)
+                counters.update(active=0, peak=0, requests=0, per_origin=Counter(), origin_peak=0)
             probe_output.unlink(missing_ok=True)
             start = time.perf_counter()
             result = subprocess.run([*command, "-d", str(project), "install", *flags],
@@ -96,7 +97,7 @@ def run_benchmark(project, urls, php, binary, phar, runs, counters, lock):
                 expected = actual
             assert actual == expected, label
             shutil.rmtree(project / "vendor")
-            print(f"{run + 1} {label:8} {elapsed:.3f}s, {counters['requests']} requests, peak {counters['peak']}", flush=True)
+            print(f"{run + 1} {label:8} {elapsed:.3f}s, {counters['requests']} requests, peak {counters['peak']}, per-origin peak {counters['origin_peak']}", flush=True)
     for label, times in timings.items():
         print(f"{label}: median {median(times):.3f}s")
 
@@ -107,20 +108,26 @@ def main():
     parser.add_argument("--php", default=shutil.which("php"))
     parser.add_argument("--php-rs", type=Path, default=Path("target/release/php-rs"))
     parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--packages", type=int, default=32, help="number of locked ZIP packages")
     parser.add_argument("--origins", type=int, choices=(1, 2), default=2)
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
+    if args.packages < 1:
+        parser.error("--packages must be positive")
     buffer = BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
         archive.writestr("package/README", "Composer concurrency fixture\n")
     body = buffer.getvalue()
-    counters = dict(active=0, peak=0, requests=0)
+    counters = {}
     lock = Lock()
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
+            port = self.server.server_port
             with lock:
+                counters["per_origin"][port] += 1
+                counters["origin_peak"] = max(counters["origin_peak"], counters["per_origin"][port])
                 counters["active"] += 1
                 counters["peak"] = max(counters["peak"], counters["active"])
                 counters["requests"] += 1
@@ -133,6 +140,7 @@ def main():
             finally:
                 with lock:
                     counters["active"] -= 1
+                    counters["per_origin"][port] -= 1
 
         def log_message(self, *_):
             pass
@@ -140,7 +148,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="composer-downloads-") as tmp, ExitStack() as stack:
         urls = [stack.enter_context(origin(Handler)) for _ in range(args.origins)]
         run_benchmark(Path(tmp), urls, args.php, args.php_rs.resolve(strict=True),
-                      args.phar.resolve(strict=True), args.runs, counters, lock)
+                      args.phar.resolve(strict=True), args.runs, args.packages, counters, lock)
 
 
 if __name__ == "__main__":

@@ -80,7 +80,8 @@ To measure download concurrency without public-network variability, run
 `python3 tests/bench/composer_downloads.py /path/to/composer.phar`.
 The benchmark serves 32 archives from two local HTTP origins, counts
 in-flight requests and compares the installed vendor trees. Pass `--origins 1`
-to measure the per-host limit.
+to measure the per-host limit. Pass `--packages 64` to measure multiple
+waves of downloads at the higher concurrency limit.
 
 To measure offline lock generation and transitive partial updates, run
 `python3 tests/bench/composer_resolve.py /path/to/composer.phar`. The fixture
