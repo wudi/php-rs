@@ -109,6 +109,8 @@ to measure the per-host limit. Pass `--packages 64` to measure multiple
 waves of downloads at the higher concurrency limit. Pass `--retry-once` to
 verify each archive can recover from one HTTP 503 response. Pass
 `--retry-after` to verify the delay requested by HTTP 429 responses.
+Pass `--slow-origin-delay 0.75` to add latency to one origin and measure
+when each origin finishes serving its packages.
 
 To measure offline lock generation and transitive partial updates, run
 `python3 tests/bench/composer_resolve.py /path/to/composer.phar`. The fixture

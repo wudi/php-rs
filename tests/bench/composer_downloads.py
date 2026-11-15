@@ -32,7 +32,8 @@ def origin(handler):
             thread.join()
 
 
-def run_benchmark(project, urls, php, binary, phar, runs, package_count, operation, retry_status, counters, lock):
+def run_benchmark(project, urls, php, binary, phar, runs, package_count, operation, retry_status, counters, lock,
+                  slow_origin_port):
     packages = [
         {"name": f"fixture/package-{i:02}", "version": "1.0.0",
          "dist": {"type": "zip", "url": f"{urls[i % len(urls)]}/{i}.zip"}}
@@ -65,6 +66,7 @@ def run_benchmark(project, urls, php, binary, phar, runs, package_count, operati
     subprocess.run([*official, "update", "--no-install", "--no-audit", *flags],
                    cwd=project, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True)
     subprocess.run([*native, "--version"], cwd=project, env=env, capture_output=True, check=True)
+    subprocess.run([*native, "install", "--help"], cwd=project, env=env, capture_output=True, check=True)
     lock_path = project / "composer.lock"
     lock_bytes = lock_path.read_bytes()
     target = project
@@ -94,7 +96,8 @@ def run_benchmark(project, urls, php, binary, phar, runs, package_count, operati
             if parallel is not None:
                 case_env["COMPOSER_MAX_PARALLEL_HTTP"] = parallel
             with lock:
-                counters.update(active=0, peak=0, requests=Counter(), per_origin=Counter(), origin_peak=0, retry_at={}, retry_delays=[])
+                counters.update(active=0, peak=0, requests=Counter(), per_origin=Counter(),
+                                origin_peak=0, retry_at={}, retry_delays=[], last_response={})
             probe_output.unlink(missing_ok=True)
             operation_flags = create_options.copy()
             if operation in ("update", "require"):
@@ -128,7 +131,15 @@ def run_benchmark(project, urls, php, binary, phar, runs, package_count, operati
                 expected = actual
             assert actual == expected, label
             shutil.rmtree(target if operation == "create-project" else target / "vendor")
-            print(f"{run + 1} {label:8} {elapsed:.3f}s, {request_count} requests, peak {counters['peak']}, per-origin peak {counters['origin_peak']}", flush=True)
+            origin_timings = ""
+            if slow_origin_port is not None:
+                completed = counters["last_response"]
+                slow = completed[slow_origin_port] - start
+                fast = next(at - start for port, at in completed.items() if port != slow_origin_port)
+                origin_timings = f", last fast-origin response {fast:.3f}s, last slow-origin response {slow:.3f}s"
+            print(f"{run + 1} {label:8} {elapsed:.3f}s, {request_count} requests, "
+                  f"peak {counters['peak']}, per-origin peak {counters['origin_peak']}"
+                  f"{origin_timings}", flush=True)
     for label, times in timings.items():
         print(f"{label}: median {median(times):.3f}s")
 
@@ -147,17 +158,24 @@ def main():
                           help="return HTTP 429 once per archive and require a one-second retry delay")
     parser.add_argument("--operation", choices=("install", "update", "require", "create-project"), default="install")
     parser.add_argument("--origins", type=int, choices=(1, 2), default=2)
+    parser.add_argument("--slow-origin-delay", type=float, default=0,
+                        help="extra response delay in seconds on the first of two origins")
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
     if args.packages < 1:
         parser.error("--packages must be positive")
+    if not 0 <= args.slow_origin_delay < 60:
+        parser.error("--slow-origin-delay must be between 0 and 60 seconds")
+    if args.slow_origin_delay and (args.origins != 2 or args.packages < 2):
+        parser.error("--slow-origin-delay requires two origins and at least two packages")
     buffer = BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
         archive.writestr("package/README", "Composer concurrency fixture\n")
     body = buffer.getvalue()
     counters = {}
     lock = Lock()
+    slow_origin_port = None
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -172,7 +190,7 @@ def main():
                 if self.path in counters["retry_at"]:
                     counters["retry_delays"].append(time.monotonic() - counters["retry_at"][self.path])
             try:
-                time.sleep(0.25)
+                time.sleep(0.25 + (args.slow_origin_delay if port == slow_origin_port else 0))
                 if retry:
                     self.send_response(args.retry_status)
                     if args.retry_status == 429:
@@ -186,6 +204,8 @@ def main():
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+                with lock:
+                    counters["last_response"][port] = time.perf_counter()
             finally:
                 with lock:
                     counters["active"] -= 1
@@ -196,9 +216,11 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="composer-downloads-") as tmp, ExitStack() as stack:
         urls = [stack.enter_context(origin(Handler)) for _ in range(args.origins)]
+        if args.slow_origin_delay:
+            slow_origin_port = int(urls[0].rsplit(":", 1)[1])
         run_benchmark(Path(tmp), urls, args.php, args.php_rs.resolve(strict=True),
                       args.phar.resolve(strict=True), args.runs, args.packages, args.operation,
-                      args.retry_status, counters, lock)
+                      args.retry_status, counters, lock, slow_origin_port)
 
 
 if __name__ == "__main__":
