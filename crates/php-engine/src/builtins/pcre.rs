@@ -1086,6 +1086,8 @@ fn replace_impl(
     };
     let s: &[u8] = subject;
     let slen = s.len();
+    let literal_replacement =
+        matches!(repl, Repl::Str(r) if !r.iter().any(|&byte| byte == b'\\' || byte == b'$'));
     vm.ext.preg_last_error = PHP_PCRE_NO_ERROR;
     let mut m = Matcher::new(vm, pce, s);
     let options = if pce.utf() { 0 } else { PCRE2_NO_UTF_CHECK };
@@ -1114,9 +1116,15 @@ fn replace_impl(
                 *replace_count += 1;
                 let cnt = count as usize;
                 let piece_bytes = &s[piece..ov[0].max(piece)];
-                let ins: Vec<u8> = match repl {
+                match repl {
+                    Repl::Str(r) if literal_replacement => {
+                        let out = result.get_or_insert_with(Vec::new);
+                        out.extend_from_slice(piece_bytes);
+                        out.extend_from_slice(r);
+                    }
                     Repl::Str(r) => {
-                        let mut out = Vec::with_capacity(r.len());
+                        let out = result.get_or_insert_with(Vec::new);
+                        out.extend_from_slice(piece_bytes);
                         let mut w = 0;
                         let mut walk_last = 0u8;
                         while w < r.len() {
@@ -1141,7 +1149,6 @@ fn replace_impl(
                             w += 1;
                             walk_last = c;
                         }
-                        out
                     }
                     Repl::Func(call, flags) => {
                         let mut a = ZArray::new();
@@ -1169,7 +1176,11 @@ fn replace_impl(
                             None => None,
                         };
                         match r {
-                            Some(st) if vm.exception.is_none() => st.to_vec(),
+                            Some(st) if vm.exception.is_none() => {
+                                let out = result.get_or_insert_with(Vec::new);
+                                out.extend_from_slice(piece_bytes);
+                                out.extend_from_slice(&st);
+                            }
                             _ => {
                                 handle_exec_error(vm, count);
                                 return None;
@@ -1177,9 +1188,6 @@ fn replace_impl(
                         }
                     }
                 };
-                let res = result.get_or_insert_with(Vec::new);
-                res.extend_from_slice(piece_bytes);
-                res.extend_from_slice(&ins);
                 limit -= 1;
                 start_offset = ov[1];
                 last_end = ov[1];
