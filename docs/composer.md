@@ -113,6 +113,8 @@ verify each archive can recover from one HTTP 503 response. Pass
 `--retry-after` to verify the delay requested by HTTP 429 responses.
 Pass `--slow-origin-delay 0.75` to add latency to one origin and measure
 when each origin finishes serving its packages.
+Pass `--include-vm` to check the php-rs VM with default and explicit HTTP
+parallelism limits.
 
 To measure offline lock generation and transitive partial updates, run
 `python3 tests/bench/composer_resolve.py /path/to/composer.phar`. The fixture

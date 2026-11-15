@@ -33,7 +33,7 @@ def origin(handler):
 
 
 def run_benchmark(project, urls, php, binary, phar, runs, package_count, operation, retry_status, counters, lock,
-                  slow_origin_port):
+                  slow_origin_port, include_vm):
     packages = [
         {"name": f"fixture/package-{i:02}", "version": "1.0.0",
          "dist": {"type": "zip", "url": f"{urls[i % len(urls)]}/{i}.zip"}}
@@ -83,16 +83,18 @@ def run_benchmark(project, urls, php, binary, phar, runs, package_count, operati
         }}
         create_options = [manifest["name"], str(target), "1.0.0", "--repository", json.dumps(repository)]
         probe_output = target / "parallel.json"
-    cases = [("official", official, None), ("php-rs", native, None), ("override", native, "4")]
+    cases = [("official", official, None, php), ("php-rs", native, None, php), ("override", native, "4", php)]
+    if include_vm:
+        cases.extend([("php-rs-vm", native, None, str(binary)), ("vm-override", native, "4", str(binary))])
     if retry_status == 429:
-        cases.append(("official-override", official, "4"))
-    timings = {label: [] for label, _, _ in cases}
+        cases.append(("official-override", official, "4", php))
+    timings = {label: [] for label, *_ in cases}
     expected = None
     expected_manifest = None
     for run in range(runs):
         order = cases[run % len(cases):] + cases[:run % len(cases)]
-        for label, command, parallel in order:
-            case_env = env.copy()
+        for label, command, parallel, runtime in order:
+            case_env = env | {"PHP_RS_COMPOSER_PHP": runtime}
             if parallel is not None:
                 case_env["COMPOSER_MAX_PARALLEL_HTTP"] = parallel
             with lock:
@@ -149,6 +151,8 @@ def main():
     parser.add_argument("phar", type=Path)
     parser.add_argument("--php", default=shutil.which("php"))
     parser.add_argument("--php-rs", type=Path, default=Path("target/release/php-rs"))
+    parser.add_argument("--include-vm", action="store_true",
+                        help="also run the downloader on the php-rs VM")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--packages", type=int, default=32, help="number of locked ZIP packages")
     failures = parser.add_mutually_exclusive_group()
@@ -220,7 +224,7 @@ def main():
             slow_origin_port = int(urls[0].rsplit(":", 1)[1])
         run_benchmark(Path(tmp), urls, args.php, args.php_rs.resolve(strict=True),
                       args.phar.resolve(strict=True), args.runs, args.packages, args.operation,
-                      args.retry_status, counters, lock, slow_origin_port)
+                      args.retry_status, counters, lock, slow_origin_port, args.include_vm)
 
 
 if __name__ == "__main__":
