@@ -953,9 +953,8 @@ impl Vm {
             }
             FetchObjR | FetchObjIs | FetchObjFuncArg => {
                 let is = op.code == FetchObjIs;
-                // `$cv->prop` where the property name is a literal: borrow the
-                // object and the frame scope instead of cloning both per read
-                // (Zend's SPEC_CV/SPEC_CONST FETCH_OBJ_R).
+                // Zend's SPEC_CV/SPEC_CONST FETCH_OBJ_R borrows the receiver.
+                // A Rust handle pins it across hooks that can replace the CV.
                 if !is {
                     if let (Operand::Cv(i), Operand::Const(li)) = (op.op1, op.op2) {
                         let scope = self.frames[fi].scope.clone();
@@ -966,8 +965,8 @@ impl Vm {
                                 let r = self.read_property(&o, &name, scope.as_ref(), false);
                                 if self.exception.is_none() {
                                     self.set(fi, op.result, r);
-                                    return;
                                 }
+                                o.drop_borrow();
                                 return;
                             }
                         }
@@ -987,12 +986,18 @@ impl Vm {
                     }
                 };
                 let n = self.rd(fi, op.op2);
-                let Some(name) = self.to_zstr(&n) else { return };
-                let r = self.fetch_obj_read(fi, &obj, &name, is);
-                if self.exception.is_none() {
-                    // ZEND_FETCH_OBJ_R always dereferences its result: only
-                    // the `MakeRef` path needs the `&get` reference itself
-                    self.set(fi, op.result, r.deref());
+                if let Some(name) = self.to_zstr(&n) {
+                    let r = self.fetch_obj_read(fi, &obj, &name, is);
+                    if self.exception.is_none() {
+                        // ZEND_FETCH_OBJ_R always dereferences its result: only
+                        // the `MakeRef` path needs the `&get` reference itself
+                        self.set(fi, op.result, r.unref());
+                    }
+                }
+                if matches!(op.op1, Operand::Cv(_) | Operand::Unused)
+                    && let Zval::Obj(o) = obj
+                {
+                    o.drop_borrow();
                 }
             }
             FetchStaticPropR | FetchStaticPropIs | FetchStaticPropFuncArg => {

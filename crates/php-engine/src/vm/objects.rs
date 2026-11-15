@@ -443,11 +443,10 @@ impl Vm {
     pub(crate) fn fetch_obj_read(&mut self, fi: usize, v: &Zval, name: &ZStr, is: bool) -> Zval {
         match v {
             Zval::Obj(o) => {
-                let o = o.clone();
                 let scope = self.scope_of(fi);
                 // a `&get` hook returns a reference, and ZEND_FETCH_OBJ_R
                 // leaves it in place (the reference is the fetched zval)
-                self.read_property(&o, name, scope.as_ref(), is)
+                self.read_property(o, name, scope.as_ref(), is)
             }
             Zval::Ref(r) => {
                 let v = r.get();
@@ -498,9 +497,13 @@ impl Vm {
         let silent = is || ce.magic.get.is_some();
         match self.prop_lookup_inner(&ce, name, scope, silent) {
             PropLookup::Slot(i, info) => {
-                let v = o.props.borrow()[i].clone();
-                if !v.is_undef() {
-                    return v.deref();
+                let value = {
+                    let props = o.props.borrow();
+                    let slot = &props[i];
+                    (!slot.is_undef()).then(|| slot.deref())
+                };
+                if let Some(value) = value {
+                    return value;
                 }
                 let was_unset = o.slot_flags.borrow()[i] & SLOT_UNSET != 0;
                 // a lazily-initialized slot initializes the object before
