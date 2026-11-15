@@ -1038,12 +1038,7 @@ impl Vm {
                     }
                 } else {
                     match op.op1 {
-                        // a `&get` hooked property hands its reference straight
-                        // through (`FETCH_OBJ_R` leaves the reference zval)
-                        Operand::Path => match self.path_read(fi) {
-                            Zval::Ref(r) => Zval::Ref(r),
-                            v => v,
-                        },
+                        Operand::Path => self.path_read(fi),
                         o => self.rd(fi, o),
                     }
                 }
@@ -1109,9 +1104,10 @@ impl Vm {
     /// Read the pending path with BP_VAR_R semantics (FUNC_ARG by value).
     pub(crate) fn path_read(&mut self, fi: usize) -> Zval {
         let path = std::mem::take(&mut self.frames[fi].path);
+        let mut borrowed = matches!(path.base, super::PathBase::Slot(_) | super::PathBase::This);
         let mut cur = match path.base {
             super::PathBase::Slot(i) => {
-                let v = self.frames[fi].slots[i as usize].clone();
+                let v = &self.frames[fi].slots[i as usize];
                 if v.is_undef() {
                     self.undefined_cv(fi, i);
                     Zval::Null
@@ -1139,37 +1135,38 @@ impl Vm {
             super::PathBase::None => return Zval::Null,
         };
         for seg in path.segs {
-            cur = match seg {
-                super::Seg::Dim(Some(k)) => self.fetch_dim_read(&cur, &k, false),
+            let next = match seg {
+                super::Seg::Dim(Some(k)) => Some(self.fetch_dim_read(&cur, &k, false)),
                 super::Seg::Dim(None) => {
                     self.plain_error("Cannot use [] for reading");
-                    return Zval::Null;
+                    None
                 }
                 super::Seg::DimCv(i) => {
                     // container `cur` is already a copy; the undefined-offset
                     // warning runs against that copy, not the live variable
                     let k = self.rd(fi, Operand::Cv(i));
-                    if self.exception.is_some() {
-                        return Zval::Null;
-                    }
-                    self.fetch_dim_read(&cur, &k, false)
+                    self.exception
+                        .is_none()
+                        .then(|| self.fetch_dim_read(&cur, &k, false))
                 }
-                super::Seg::Obj(n) => {
-                    let Some(name) = self.to_zstr(&n) else {
-                        return Zval::Null;
-                    };
-                    self.fetch_obj_read(fi, &cur, &name, false)
-                }
+                super::Seg::Obj(n) => self
+                    .to_zstr(&n)
+                    .map(|name| self.fetch_obj_read(fi, &cur, &name, false)),
             };
+            // The variable or $this only pins its receiver across the first
+            // fetch. Subsequent path values are owned Zend temporaries.
+            if borrowed && let Zval::Obj(o) = cur {
+                o.drop_borrow();
+            }
+            borrowed = false;
+            let Some(next) = next else { return Zval::Null };
+            cur = next;
             if self.exception.is_some() {
                 return Zval::Null;
             }
         }
-        // a `&get` hooked property yields its reference; keep it so a
-        // by-reference parameter binds to the backing slot
-        match cur {
-            v => v.deref(),
-        }
+        // The by-value send takes ownership of the dereferenced result.
+        cur.unref()
     }
 
     /// `ZEND_SEND_ARRAY`: spread a call_user_func_array() argument array.
@@ -2181,10 +2178,11 @@ impl Vm {
         if op.code != Opcode::RecvVariadic && i < num_args {
             let value = &frame.slots[i];
             if !value.is_undef()
-                && frame.func.params[i]
-                    .ty
-                    .as_ref()
-                    .is_none_or(|ty| accepts_plain_scalar(ty, value))
+                && frame.func.params[i].ty.as_ref().is_none_or(|ty| {
+                    accepts_plain_scalar(ty, value)
+                        || (ty.mask & crate::types::mask::OBJECT != 0
+                            && matches!(value, Zval::Obj(_)))
+                })
             {
                 return;
             }

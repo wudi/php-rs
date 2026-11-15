@@ -17,3 +17,11 @@ $name = 'item';
 $dynamic = $holder->$name;
 echo gc_status()['roots'], "\n";
 var_dump($literal === $dynamic);
+
+function read_property_argument(object $value): void {
+    echo gc_status()['roots'], "\n";
+}
+
+gc_collect_cycles();
+$call = 'read_property_argument';
+$call($holder->item);
