@@ -242,6 +242,7 @@ final class CachedZipDownloader extends ZipDownloader
         $cacheRoot = $cacheDir . '.php-rs-extracted-v2';
         if (!$this->filesystem instanceof ZipExtractionFilesystem
             || $this->worker === false || !function_exists('proc_open')
+            || !function_exists('hash_file') || !function_exists('hash')
             || !LockedInstallApplication::nativeZipCacheAllowed() || ($this->cache === null || !$this->cache->isEnabled())) {
             return parent::extract($package, $file, $path);
         }
@@ -290,7 +291,7 @@ final class CachedZipDownloader extends ZipDownloader
         // Read-only runs can still pick up entries published by another process.
         $tryRestore = $cacheRootExists && ($readOnly || $cacheRoot !== $this->initiallyMissingCacheRoot);
         // Large archives benefit from the worker's hardware-accelerated digest.
-        $nativeHash = function_exists('hash_file') && function_exists('filesize')
+        $nativeHash = function_exists('filesize')
             && Silencer::call('filesize', $file) >= 4 * 1024 * 1024;
         if ($nativeHash && !$tryRestore) {
             $mask = umask();
