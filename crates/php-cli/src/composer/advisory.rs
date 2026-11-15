@@ -7,6 +7,7 @@ use super::{Result, constraint::Constraint};
 
 pub(super) struct Policy {
     pub(super) block: bool,
+    pub(super) ignore_unreachable: bool,
     ignored: HashSet<String>,
 }
 
@@ -60,7 +61,16 @@ impl Policy {
                 }
             }
         }
-        Self { block, ignored }
+        let ignore_unreachable = match &policy["ignore-unreachable"] {
+            Value::Bool(value) => *value,
+            Value::Array(scopes) => scopes.iter().any(|scope| scope == "update"),
+            _ => audit["ignore-unreachable"] != true,
+        };
+        Self {
+            block,
+            ignored,
+            ignore_unreachable,
+        }
     }
 
     fn ignores(&self, advisory: &Value, id: &str) -> bool {

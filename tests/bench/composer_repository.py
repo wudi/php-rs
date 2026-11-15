@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from urllib.parse import parse_qs
 
 
 def main():
@@ -53,11 +54,34 @@ def serve(root, commands):
     active = 0
     peak = 0
     guard = threading.Lock()
+    post_batches = []
+    post_error = False
+    advisory = {"advisoryId": "PKSA-fixture-api", "affectedVersions": ">=1.2.0,<2.0.0"}
     timestamp = "Sat, 14 Nov 2026 00:00:00 GMT"
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
+
+        def do_POST(self):
+            assert self.path == "/advisories"
+            assert self.headers.get_content_type() == "application/x-www-form-urlencoded"
+            body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+            parameters = parse_qs(body)
+            assert set(parameters) == {f"packages[{i}]" for i in range(len(parameters))}
+            names = {value[0] for value in parameters.values()}
+            with guard:
+                post_batches.append(names)
+            if post_error:
+                self.send_error(503)
+                return
+            result = encode({"advisories": {"fixture/app": [advisory]}
+                             if "fixture/app" in names else {}})
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(result)))
+            self.end_headers()
+            self.wfile.write(result)
 
         def do_GET(self):
             nonlocal active, peak
@@ -265,6 +289,109 @@ def serve(root, commands):
                     assert "repository metadata is absent from cache" in failure
                     assert (project / "composer.lock").read_bytes() == before
             assert verified[0] == verified[1]
+            app_versions = [dict(app, version=version) for version in ("1.2.0", "1.1.0")]
+            bodies["/api-only/packages.json"] = encode({
+                "metadata-url": "/api-packages/%package%.json",
+                "security-advisories": {"api-url": "/advisories"},
+                "packages": {"fixture/app": app_versions, "fixture/core": [core],
+                             "fixture/tools": [tools]},
+            })
+            bodies["/api-fallback/packages.json"] = encode({
+                "metadata-url": "/api-packages/%package%.json",
+                "available-package-patterns": ["fixture/*"],
+                "security-advisories": {"metadata": True, "api-url": "/advisories"},
+            })
+            for name, versions in [("app", app_versions), ("core", [core]), ("tools", [tools])]:
+                data = {"packages": {f"fixture/{name}": versions}}
+                if name == "core":
+                    data["security-advisories"] = []
+                bodies[f"/api-packages/fixture/{name}.json"] = encode(data)
+            for route, expected_batch in [
+                ("api-only", {"fixture/app", "fixture/core", "fixture/tools"}),
+                ("api-fallback", {"fixture/app", "fixture/tools"}),
+            ]:
+                config = dict(manifest, repositories=[
+                    {"packagist.org": False}, {"type": "composer",
+                        "url": f"http://127.0.0.1:{server.server_port}/{route}"}])
+                del config["require-dev"]
+                results = []
+                for label, command in commands.items():
+                    project = root / f"{route}-{label}"
+                    project.mkdir()
+                    cache = project / "cache"
+                    (project / "composer.json").write_text(json.dumps(config))
+                    with guard:
+                        post_batches.clear()
+                    lock = run(command, project, cache)
+                    assert lock["packages"][0]["version"] == "1.1.0", (label, route, post_batches, lock)
+                    assert post_batches == [expected_batch], post_batches
+                    results.append(lock)
+                    with guard:
+                        post_batches.clear()
+                    without_policy = run(command, project, cache, extra=["--no-blocking"])
+                    assert without_policy["packages"][0]["version"] == "1.2.0"
+                    assert not post_batches
+                assert results[0] == results[1]
+
+            # v1 indexes do not advertise v2 advisory capabilities.
+            legacy = json.loads(bodies["/api-only/packages.json"])
+            del legacy["metadata-url"]
+            bodies["/legacy-policy/packages.json"] = encode(legacy)
+            for label, command in commands.items():
+                project = root / f"legacy-policy-{label}"
+                project.mkdir()
+                config = dict(manifest, repositories=[
+                    {"packagist.org": False}, {"type": "composer",
+                        "url": f"http://127.0.0.1:{server.server_port}/legacy-policy"}])
+                del config["require-dev"]
+                (project / "composer.json").write_text(json.dumps(config))
+                with guard:
+                    post_batches.clear()
+                lock = run(command, project, project / "cache")
+                assert lock["packages"][0]["version"] == "1.2.0"
+                assert not post_batches
+
+            many = [package(f"batch-{i:03d}") for i in range(501)]
+            bodies["/batch/packages.json"] = encode({
+                "metadata-url": "/batch-packages/%package%.json",
+                "security-advisories": {"api-url": "/advisories"},
+                "packages": {package["name"]: [package] for package in many},
+            })
+            batch_results = []
+            for label, command in commands.items():
+                project = root / f"batch-{label}"
+                project.mkdir()
+                config = dict(manifest, require={package["name"]: "*" for package in many},
+                              repositories=[{"packagist.org": False}, {"type": "composer",
+                                  "url": f"http://127.0.0.1:{server.server_port}/batch"}])
+                del config["require-dev"]
+                (project / "composer.json").write_text(json.dumps(config))
+                with guard:
+                    post_batches.clear()
+                start = time.perf_counter()
+                lock = run(command, project, project / "cache")
+                print(f"advisory batches {label}: {time.perf_counter() - start:.3f}s", flush=True)
+                batch_results.append(lock)
+                assert len(lock["packages"]) == len(many)
+                assert sorted(map(len, post_batches)) == [1, 500], post_batches
+                assert set.union(*post_batches) == set(config["require"])
+
+            assert batch_results[0] == batch_results[1]
+            post_error = True
+            for label, command in commands.items():
+                project = root / f"api-only-{label}"
+                path = project / "composer.json"
+                config = json.loads(path.read_bytes())
+                config["config"]["policy"] = {"ignore-unreachable": False}
+                path.write_text(json.dumps(config))
+                before = (project / "composer.lock").read_bytes()
+                assert "503" in run(command, project, project / "cache", error=True)
+                assert (project / "composer.lock").read_bytes() == before
+                del config["config"]["policy"]
+                path.write_text(json.dumps(config))
+                lock = run(command, project, project / "cache")
+                assert lock["packages"][0]["version"] == "1.2.0"
+            print("Advisory API fallback, batched requests and unreachable policy matched")
             print("Default advisory blocking, overrides and unsatisfiable lock preservation matched")
             print("v2 metadata, minified deltas, dev snapshots and offline cache handoff matched")
         finally:

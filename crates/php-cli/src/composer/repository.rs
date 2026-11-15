@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::Write;
@@ -31,6 +31,7 @@ pub(super) struct Repository<'a> {
     only: Vec<Regex>,
     exclude: Vec<Regex>,
     lazy: Option<LazyIndex>,
+    advisory_api: Option<Url>,
 }
 
 impl Repository<'_> {
@@ -76,18 +77,23 @@ pub(super) fn load<'a>(
         {
             continue;
         }
-        let (packages, lazy) = match definition["type"].as_str() {
+        let (packages, lazy, advisory_api) = match definition["type"].as_str() {
             Some("package") => match &definition["package"] {
-                Value::Object(_) => (vec![Cow::Borrowed(&definition["package"])], None),
-                Value::Array(entries) => (entries.iter().map(Cow::Borrowed).collect(), None),
+                Value::Object(_) => (vec![Cow::Borrowed(&definition["package"])], None, None),
+                Value::Array(entries) => (entries.iter().map(Cow::Borrowed).collect(), None, None),
                 _ => return Err("invalid inline package repository".into()),
             },
             Some("composer") => {
                 let address = definition["url"]
                     .as_str()
                     .ok_or("Composer repository has no URL")?;
-                let (packages, lazy) = client.packages(root, address, policy.block)?;
-                (packages.into_iter().map(Cow::Owned).collect(), lazy)
+                let index =
+                    client.packages(root, address, policy.block, definition["filter"] != false)?;
+                (
+                    index.packages.into_iter().map(Cow::Owned).collect(),
+                    index.lazy,
+                    index.advisory_api,
+                )
             }
             _ => {
                 return Err(
@@ -114,10 +120,14 @@ pub(super) fn load<'a>(
             only: filters("only")?,
             exclude: filters("exclude")?,
             lazy,
+            advisory_api,
         });
     }
     let mut advisories = Advisories::default();
-    if result.iter().any(|repo| repo.lazy.is_some()) {
+    if result
+        .iter()
+        .any(|repo| repo.lazy.is_some() || repo.advisory_api.is_some())
+    {
         load_reachable(
             &client,
             &mut result,
@@ -167,6 +177,8 @@ fn load_reachable(
     }
     let mut seen = HashSet::new();
     let mut fetched = HashSet::new();
+    let mut covered = HashSet::new();
+    let mut advisory_candidates = BTreeSet::new();
     let mut indexes: Vec<HashMap<String, Vec<usize>>> = repositories
         .iter()
         .map(|repo| {
@@ -219,11 +231,7 @@ fn load_reachable(
                     if lazy.advisories && !dev {
                         if let Some(entries) = response["security-advisories"].as_array() {
                             advisories.add(name, entries, policy)?;
-                        } else if lazy.advisory_api {
-                            return Err(
-                                "Composer repository advisory API fallback is not yet supported"
-                                    .into(),
-                            );
+                            covered.insert((repository_id, name.clone()));
                         }
                     }
                     if claimed.contains(name) {
@@ -277,6 +285,9 @@ fn load_reachable(
                     }
                     let exact = Constraint::exact(normalized.clone());
                     if ranges.iter().any(|range| range.intersects(&exact)) {
+                        if !normalized.starts_with("dev-") {
+                            advisory_candidates.insert(name.clone());
+                        }
                         pending.extend(requirements(package, "require").map(|(name, range)| {
                             (
                                 name,
@@ -291,6 +302,21 @@ fn load_reachable(
                 }
             }
         }
+    }
+    for (repository_id, repo) in repositories.iter().enumerate() {
+        let Some(api) = &repo.advisory_api else {
+            continue;
+        };
+        let names: Vec<_> = advisory_candidates
+            .iter()
+            .filter(|name| {
+                repo.admits(name)
+                    && repo.lazy.as_ref().is_none_or(|lazy| lazy.admits(name))
+                    && !covered.contains(&(repository_id, (*name).clone()))
+            })
+            .map(String::as_str)
+            .collect();
+        client.advisories(api, &names, policy, advisories)?;
     }
     Ok(())
 }
@@ -329,7 +355,6 @@ struct LazyIndex {
     patterns: Option<Vec<Regex>>,
     notification: Option<String>,
     advisories: bool,
-    advisory_api: bool,
 }
 
 impl LazyIndex {
@@ -366,6 +391,12 @@ impl LazyIndex {
     }
 }
 
+struct RepositoryIndex {
+    packages: Vec<Value>,
+    lazy: Option<LazyIndex>,
+    advisory_api: Option<Url>,
+}
+
 struct Client {
     auth: Auth,
     cache: Option<PathBuf>,
@@ -398,7 +429,8 @@ impl Client {
         project: &Path,
         address: &str,
         block: bool,
-    ) -> Result<(Vec<Value>, Option<LazyIndex>)> {
+        use_filters: bool,
+    ) -> Result<RepositoryIndex> {
         let address = address.trim_end_matches('/');
         let url = if address.contains("://") {
             Url::parse(address)?
@@ -432,16 +464,24 @@ impl Client {
             advisory: false,
         };
         let metadata = self.index(&mut http()?, &request, cache.as_deref())?;
-        if metadata["filter"].is_object() {
+        if use_filters && metadata["filter"].is_object() {
             return Err("Composer repository filter lists are not yet supported".into());
         }
-        let advisories = block && metadata["security-advisories"]["metadata"] == true;
-        let advisory_api = block && metadata["security-advisories"]["api-url"].is_string();
-        if advisory_api && !advisories {
-            return Err("Composer repository advisory API is not yet supported".into());
-        }
-        if advisories && !metadata["metadata-url"].is_string() {
-            return Err("Composer metadata advisories require a v2 index".into());
+        let v2 = metadata["metadata-url"].is_string();
+        let advisories = block && v2 && metadata["security-advisories"]["metadata"] == true;
+        let advisory_api = if block && v2 {
+            metadata["security-advisories"]["api-url"]
+                .as_str()
+                .map(|address| root.join(address))
+                .transpose()?
+        } else {
+            None
+        };
+        if let Some(api) = &advisory_api {
+            self.check_url(api)?;
+            if !matches!(api.scheme(), "http" | "https") {
+                return Err("Composer advisory API requires an HTTP URL".into());
+            }
         }
         let lazy = if let Some(template) = metadata["metadata-url"].as_str() {
             if !template.contains("%package%") {
@@ -480,7 +520,6 @@ impl Client {
                 patterns,
                 notification,
                 advisories,
-                advisory_api,
             })
         } else {
             None
@@ -536,7 +575,11 @@ impl Client {
                 }
             }
             if pending.is_empty() {
-                return Ok((packages, lazy));
+                return Ok(RepositoryIndex {
+                    packages,
+                    lazy,
+                    advisory_api,
+                });
             }
             data = self.includes(&pending, cache.as_deref())?;
             pending.clear();
@@ -544,21 +587,26 @@ impl Client {
     }
 
     fn includes(&self, indexes: &[Index], cache: Option<&Path>) -> Result<Vec<Value>> {
-        if indexes.is_empty() {
+        self.parallel(indexes, |request, index| self.index(request, index, cache))
+    }
+
+    fn parallel<T: Sync, R: Send>(
+        &self,
+        jobs: &[T],
+        run: impl Fn(&mut Easy, &T) -> Result<R> + Sync,
+    ) -> Result<Vec<R>> {
+        if jobs.is_empty() {
             return Ok(Vec::new());
         }
-        let mut resolved = Vec::with_capacity(indexes.len());
+        let mut resolved = Vec::with_capacity(jobs.len());
+        let run = &run;
         thread::scope(|scope| -> Result<()> {
             let mut workers = Vec::new();
-            for indexes in indexes.chunks(indexes.len().div_ceil(self.concurrency)) {
+            for jobs in jobs.chunks(jobs.len().div_ceil(self.concurrency)) {
                 workers.push(thread::Builder::new().spawn_scoped(scope, move || {
                     let mut request = http().map_err(|error| error.to_string())?;
-                    indexes
-                        .iter()
-                        .map(|index| {
-                            self.index(&mut request, index, cache)
-                                .map_err(|error| error.to_string())
-                        })
+                    jobs.iter()
+                        .map(|job| run(&mut request, job).map_err(|error| error.to_string()))
                         .collect::<std::result::Result<Vec<_>, _>>()
                 })?);
             }
@@ -572,6 +620,69 @@ impl Client {
             Ok(())
         })?;
         Ok(resolved)
+    }
+
+    fn advisories(
+        &self,
+        api: &Url,
+        names: &[&str],
+        policy: &Policy,
+        advisories: &mut Advisories,
+    ) -> Result<()> {
+        const BATCH_SIZE: usize = 500;
+        if names.is_empty() {
+            return Ok(());
+        }
+        let batches: Vec<_> = names.chunks(BATCH_SIZE).collect();
+        let responses = self.parallel(&batches, |request, names| {
+            if self.offline {
+                return Err("network disabled".into());
+            }
+            request.timeout(Duration::from_secs(10))?;
+            let mut query = url::form_urlencoded::Serializer::new(String::new());
+            for (index, name) in names.iter().enumerate() {
+                query.append_pair(&format!("packages[{index}]"), name);
+            }
+            let query = query.finish();
+            match self.fetch(request, api, None, Some(query.as_bytes()))? {
+                Response::Data(bytes, _) => Ok(bytes),
+                Response::Missing => Err("Composer advisory API returned HTTP 404".into()),
+                Response::NotModified => {
+                    Err("unexpected HTTP 304 from Composer advisory API".into())
+                }
+            }
+        });
+        let responses = match responses {
+            Ok(responses) => responses,
+            Err(error) if policy.ignore_unreachable => {
+                eprintln!(
+                    "Composer advisory API could not be reached ({error}); ignored per policy.ignore-unreachable."
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let requested: HashSet<_> = names.iter().copied().collect();
+        for bytes in responses {
+            let data: Value = serde_json::from_slice(&bytes)?;
+            let entries = &data["advisories"];
+            if entries.as_array().is_some_and(Vec::is_empty) {
+                continue;
+            }
+            let entries = entries
+                .as_object()
+                .ok_or("invalid Composer advisory API response")?;
+            for (name, values) in entries {
+                let name = name.to_ascii_lowercase();
+                if requested.contains(name.as_str()) {
+                    let values = values
+                        .as_array()
+                        .ok_or("invalid Composer advisory API entry")?;
+                    advisories.add(&name, values, policy)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn check_url(&self, url: &Url) -> Result<()> {
@@ -614,7 +725,7 @@ impl Client {
         let modified = cached
             .as_ref()
             .and_then(|data| data["last-modified"].as_str());
-        let response = self.fetch(request, &index.url, modified);
+        let response = self.fetch(request, &index.url, modified, None);
         let (mut bytes, modified) = match response {
             Ok(Response::Data(body, modified)) => (body, modified),
             Ok(Response::NotModified) => {
@@ -654,13 +765,26 @@ impl Client {
         Ok(data)
     }
 
-    fn fetch(&self, request: &mut Easy, url: &Url, modified: Option<&str>) -> Result<Response> {
+    fn fetch(
+        &self,
+        request: &mut Easy,
+        url: &Url,
+        modified: Option<&str>,
+        mut post: Option<&[u8]>,
+    ) -> Result<Response> {
         let mut url = url.clone();
         let mut redirects = 0;
         let mut retries = 0;
         loop {
             self.check_url(&url)?;
             let mut headers = List::new();
+            if let Some(body) = post {
+                request.post(true)?;
+                request.post_fields_copy(body)?;
+                headers.append("Content-Type: application/x-www-form-urlencoded")?;
+            } else {
+                request.get(true)?;
+            }
             if let Some(value) = modified.filter(|value| !value.contains(['\r', '\n'])) {
                 headers.append(&format!("If-Modified-Since: {value}"))?;
             }
@@ -699,6 +823,9 @@ impl Client {
                     self.check_url(&next)?;
                     if next.scheme() == "file" {
                         return Err("repository redirect to a local file was blocked".into());
+                    }
+                    if matches!(request.response_code()?, 301..=303) {
+                        post = None;
                     }
                     url = next;
                     redirects += 1;
