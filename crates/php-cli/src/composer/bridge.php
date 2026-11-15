@@ -32,6 +32,29 @@ use Symfony\Component\Console\Output\OutputInterface;
 
 final class ZipExtractionFilesystem extends Filesystem
 {
+    public function isDirEmpty(string $dir)
+    {
+        // Composer passes local package directories here. Finder counts every
+        // entry; an emptiness check only needs the first non-dot entry.
+        if (str_starts_with($dir, '/') && function_exists('opendir')
+            && function_exists('readdir') && function_exists('closedir')) {
+            $handle = Silencer::call('opendir', $dir);
+            if (is_resource($handle)) {
+                try {
+                    while (($name = readdir($handle)) !== false) {
+                        if ($name !== '.' && $name !== '..') {
+                            return false;
+                        }
+                    }
+                    return true;
+                } finally {
+                    closedir($handle);
+                }
+            }
+        }
+        return parent::isDirEmpty($dir);
+    }
+
     public function removeDirectoryAsync(string $directory)
     {
         // ArchiveDownloader generates these paths under vendor/composer.
@@ -41,6 +64,18 @@ final class ZipExtractionFilesystem extends Filesystem
             return \React\Promise\resolve(true);
         }
         return parent::removeDirectoryAsync($directory);
+    }
+
+    public function removeDirectoryPhp(string $directory)
+    {
+        // ArchiveDownloader removes an empty destination before renaming the
+        // extracted package into place. Avoid traversing it a second time.
+        if (str_starts_with($directory, '/') && !str_ends_with($directory, '/')
+            && function_exists('rmdir')
+            && Silencer::call('rmdir', $directory)) {
+            return true;
+        }
+        return parent::removeDirectoryPhp($directory);
     }
 }
 
