@@ -225,7 +225,8 @@ int pdo_mysql_shim_stmt_execute(MYSQL_STMT *stmt,
      * which is what its own error message prescribes */
     free(bind);
     free(lens);
-    bind = lens = NULL;
+    bind = NULL;
+    lens = NULL;
     if (!mysql_stmt_prepare(stmt, sql, sqllen) &&
         !bind_params(stmt, params, nparams, &bind, &lens)) {
       rc = mysql_stmt_execute(stmt);

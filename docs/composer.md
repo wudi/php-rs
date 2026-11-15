@@ -9,6 +9,13 @@ PHP 7.2-compatible syntax. Its macOS ZIP worker requires PHP 7.4 or later
 for array-form `proc_open` commands. For an offline
 bootstrap, set `PHP_RS_COMPOSER_PHAR` to the official local PHAR.
 
+The Linux CLI build uses the system ICU headers and libraries. It needs
+Oracle's MySQL client headers and library, and libsodium with AEGIS support.
+Set `MYSQL_INCLUDE_DIR`, `MYSQL_LIB_DIR` or `SODIUM_LIB_DIR` for dependencies
+outside the system paths. When running with shared libraries outside the
+loader's default paths, make those libraries available through the loader
+configuration or `LD_LIBRARY_PATH`.
+
 Composer still performs platform and lock validation, package selection,
 archive downloads, installer operations and autoload generation. The bridge
 tunes Composer's existing connection pool for downloads and for repository
