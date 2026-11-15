@@ -3363,13 +3363,33 @@ fn spn_impl(args: &[Zval], accept: bool) -> Zval {
         if ln < 0 {
             ((len + ln).max(start as i64)) as usize
         } else {
-            (start as i64 + ln).min(len) as usize
+            start + ln.min(len - start as i64) as usize
         }
     } else {
         len as usize
     };
     let seg = &st[start..end.max(start)];
-    let n = seg.iter().take_while(|c| m.contains(c) == accept).count();
+    let n = match (&m[..], accept) {
+        ([], false) => seg.len(),
+        ([], true) => 0,
+        ([a], false) => memchr::memchr(*a, seg).unwrap_or(seg.len()),
+        ([a, b], false) => memchr::memchr2(*a, *b, seg).unwrap_or(seg.len()),
+        ([a, b, c], false) => memchr::memchr3(*a, *b, *c, seg).unwrap_or(seg.len()),
+        ([a], true) => seg.iter().take_while(|c| *c == a).count(),
+        (mask, _) if seg.len() >= 16 && mask.len() >= 4 => {
+            let mut contains = [false; 256];
+            for &byte in mask {
+                contains[byte as usize] = true;
+            }
+            seg.iter()
+                .take_while(|&&byte| contains[byte as usize] == accept)
+                .count()
+        }
+        (mask, _) => seg
+            .iter()
+            .take_while(|c| mask.contains(c) == accept)
+            .count(),
+    };
     Zval::Long(n as i64)
 }
 
