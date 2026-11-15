@@ -491,6 +491,19 @@ def serve(root, commands):
                         run(command, project, cache, error=True, extra=["fixture/core"])
                         assert (project / "composer.lock").read_bytes() == before
                 assert locked[0] == locked[1]
+            advisory = {
+                "advisoryId": "PKSA-fixture-audit",
+                "affectedVersions": ">=1.2.0,<2.0.0",
+                "title": "Fixture advisory",
+                "reportedAt": "2026-01-01T12:00:00Z",
+                "cve": "CVE-2026-1234",
+                "link": "https://example.test/advisory",
+                "severity": "high",
+                "sources": [{"name": "fixture", "remoteId": "FIXTURE-123"}],
+            }
+            post_error = False
+            verify_audit(root, commands, address, bodies, encode, advisory)
+
             print("Repository filter metadata, list opt-outs, scopes and locked versions matched")
             print("Default advisory blocking, overrides and unsatisfiable lock preservation matched")
             print("v2 metadata, minified deltas, dev snapshots and offline cache handoff matched")
@@ -498,6 +511,62 @@ def serve(root, commands):
             server.shutdown()
             thread.join()
     print("HTTP shards, concurrency, 304, bidirectional offline cache, checksums and file repository matched")
+
+
+def verify_audit(root, commands, address, bodies, encode, advisory):
+    url = address.removesuffix("/repo") + "/audit"
+    bodies["/audit/packages.json"] = encode({
+        "metadata-url": "/audit-metadata/%package%.json",
+        "security-advisories": {"metadata": True, "api-url": "/advisories"},
+    })
+    manifest = {
+        "name": "fixture/audit",
+        "require": {"fixture/app": "*"},
+        "require-dev": {"fixture/tools": "*"},
+        "config": {"secure-http": False, "policy": {"abandoned": {"audit": "fail"}}},
+        "repositories": [{"packagist.org": False}, {"type": "composer", "url": url}],
+    }
+    app = {"name": "fixture/app", "version": "1.2.0", "type": "metapackage"}
+    tools = {"name": "fixture/tools", "version": "1.0.0", "type": "metapackage", "abandoned": True}
+    locked = {"packages": [app], "packages-dev": [tools]}
+    fixture = root / "audit-project"
+    fixture.mkdir()
+    (fixture / "composer.json").write_text(json.dumps(manifest))
+    (fixture / "composer.lock").write_text(json.dumps(locked))
+    installed = fixture / "vendor" / "composer"
+    installed.mkdir(parents=True)
+    (installed / "installed.json").write_text(json.dumps({
+        "packages": [app, tools], "dev": True, "dev-package-names": ["fixture/tools"],
+    }))
+    flags = ["--no-plugins", "--no-ansi", "--no-interaction"]
+    env = {key: value for key, value in os.environ.items() if not key.startswith("COMPOSER")}
+    env["COMPOSER_HOME"] = str(fixture / "home")
+
+    def audit(command, args, status):
+        result = subprocess.run([*command, "audit", *args, *flags], env=env, cwd=fixture,
+                                capture_output=True, text=True, timeout=30)
+        assert result.returncode == status, (command, args, result.stdout, result.stderr)
+        return result.stdout
+
+    expected_record = {**advisory, "reportedAt": "2026-01-01T12:00:00+00:00", "packageName": "fixture/app"}
+    for args, status, dev in [
+        (["--locked"], 1, True),
+        (["--locked", "--no-dev", "--direct"], 1, False),
+        ([], 1, True),
+        (["--no-dev"], 1, False),
+    ]:
+        output = [json.loads(audit(cmd, [*args, "--format=json"], status)) for cmd in commands.values()]
+        assert output[0] == output[1], output
+        assert output[0]["advisories"] == {"fixture/app": [expected_record]}
+        assert output[0]["abandoned"] == ({"fixture/tools": None} if dev else [])
+    results = [json.loads(audit(cmd, ["--locked", "--ignore-severity=high", "--abandoned=report", "--format=json"], 0))
+               for cmd in commands.values()]
+    assert results[0] == results[1], results
+    assert results[0]["advisories"] == []
+    assert results[0]["ignored-advisories"]["fixture/app"][0]["ignoreReason"] == "high severity is ignored"
+    plain = [audit(cmd, ["--locked", "--format=plain"], 1) for cmd in commands.values()]
+    assert plain[0] == plain[1], plain
+    print("Audit lock and installed scopes, severity, abandoned reporting and advisory data matched")
 
 
 def run(command, project, cache, offline=False, error=False, extra=(), parallel=None):

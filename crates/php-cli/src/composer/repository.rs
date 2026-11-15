@@ -68,32 +68,7 @@ pub(super) fn load<'a>(
     policy: &Policy,
 ) -> Result<(Vec<Repository<'a>>, Advisories)> {
     let ordered: Json = serde_json::from_slice(source)?;
-    let repositories = &manifest["repositories"];
-    let definitions: Vec<_> = match (ordered.get("repositories"), repositories) {
-        (Some(Json::Object(entries)), Value::Object(values)) => entries
-            .iter()
-            .map(|(name, entry)| (&values[name], Some(entry)))
-            .collect(),
-        (Some(Json::List(entries)), Value::Array(values)) => {
-            values.iter().zip(entries.iter().map(Some)).collect()
-        }
-        _ => Vec::new(),
-    };
-    let packagist_overridden = repositories.get("packagist.org").is_some()
-        || repositories.get("packagist") == Some(&Value::Bool(false))
-        || definitions.iter().any(|(repo, _)| {
-            repo["packagist.org"] == false
-                || repo["packagist"] == false
-                || (repo["type"] == "composer"
-                    && repo["url"]
-                        .as_str()
-                        .and_then(|url| Url::parse(url).ok())
-                        .filter(|url| matches!(url.scheme(), "http" | "https"))
-                        .and_then(|url| url.host_str().map(str::to_owned))
-                        .is_some_and(|host| {
-                            host == "packagist.org" || host.ends_with(".packagist.org")
-                        }))
-        });
+    let (definitions, packagist_overridden) = definitions(&ordered, manifest);
 
     let mut result = Vec::new();
     let client = Client::new(root, manifest, no_cache)?;
@@ -191,6 +166,87 @@ pub(super) fn load<'a>(
         )?;
     }
     Ok((result, advisories))
+}
+
+fn definitions<'a, 'order>(
+    ordered: &'order Json,
+    manifest: &'a Value,
+) -> (Vec<(&'a Value, Option<&'order Json>)>, bool) {
+    let repositories = &manifest["repositories"];
+    let definitions = match (ordered.get("repositories"), repositories) {
+        (Some(Json::Object(entries)), Value::Object(values)) => entries
+            .iter()
+            .map(|(name, entry)| (&values[name], Some(entry)))
+            .collect(),
+        (Some(Json::List(entries)), Value::Array(values)) => {
+            values.iter().zip(entries.iter().map(Some)).collect()
+        }
+        _ => Vec::new(),
+    };
+    let packagist_overridden = repositories.get("packagist.org").is_some()
+        || repositories.get("packagist") == Some(&Value::Bool(false))
+        || definitions.iter().any(|(repo, _)| {
+            repo["packagist.org"] == false
+                || repo["packagist"] == false
+                || (repo["type"] == "composer"
+                    && repo["url"]
+                        .as_str()
+                        .and_then(|url| Url::parse(url).ok())
+                        .filter(|url| matches!(url.scheme(), "http" | "https"))
+                        .and_then(|url| url.host_str().map(str::to_owned))
+                        .is_some_and(|host| {
+                            host == "packagist.org" || host.ends_with(".packagist.org")
+                        }))
+        });
+
+    (definitions, packagist_overridden)
+}
+
+pub(super) struct AdvisoryReport {
+    pub(super) entries: BTreeMap<String, Vec<Value>>,
+    pub(super) unreachable: Vec<String>,
+}
+
+pub(super) fn fetch_audit(
+    root: &Path,
+    source: &[u8],
+    manifest: &Value,
+    names: &[&str],
+    no_cache: bool,
+    ignore_unreachable: bool,
+) -> Result<AdvisoryReport> {
+    let mut report = AdvisoryReport {
+        entries: BTreeMap::new(),
+        unreachable: Vec::new(),
+    };
+    if names.is_empty() {
+        return Ok(report);
+    }
+    let ordered: Json = serde_json::from_slice(source)?;
+    let (definitions, packagist_overridden) = definitions(&ordered, manifest);
+    let client = Client::new(root, manifest, no_cache)?;
+    for address in definitions
+        .iter()
+        .filter_map(|(repo, _)| {
+            (repo["type"] == "composer")
+                .then(|| repo["url"].as_str())
+                .flatten()
+        })
+        .chain((!packagist_overridden).then_some("https://repo.packagist.org"))
+    {
+        match client.audit_repository(root, address, names) {
+            Ok(entries) => {
+                for (name, advisories) in entries {
+                    report.entries.entry(name).or_default().extend(advisories);
+                }
+            }
+            Err(error) if ignore_unreachable => {
+                report.unreachable.push(format!("{address}: {error}"))
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(report)
 }
 
 fn requirements(package: &Value, section: &str) -> impl Iterator<Item = (String, String)> {
@@ -469,6 +525,87 @@ fn expand_versions(data: &Value, format: Option<&str>, locked: Option<&str>) -> 
     Ok(expanded)
 }
 
+fn decode_advisories(
+    names: &[&str],
+    responses: Vec<Vec<u8>>,
+) -> Result<BTreeMap<String, Vec<Value>>> {
+    let requested: HashSet<_> = names.iter().copied().collect();
+    let mut result = BTreeMap::<String, Vec<Value>>::new();
+    for bytes in responses {
+        let mut data: Value = serde_json::from_slice(&bytes)?;
+        let entries = data["advisories"].take();
+        if entries.as_array().is_some_and(Vec::is_empty) {
+            continue;
+        }
+        let Value::Object(entries) = entries else {
+            return Err("invalid Composer advisory API response".into());
+        };
+        for (name, values) in entries {
+            let name = name.to_ascii_lowercase();
+            if requested.contains(name.as_str()) {
+                let values = values
+                    .as_array()
+                    .ok_or("invalid Composer advisory API entry")?;
+                result
+                    .entry(name)
+                    .or_default()
+                    .extend(values.iter().cloned());
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn parse_lazy_index(
+    root: &Url,
+    metadata: &Value,
+    cache: Option<PathBuf>,
+    advisories: bool,
+    filter_lists: BTreeMap<String, Scope>,
+) -> Result<Option<LazyIndex>> {
+    Ok(if let Some(template) = metadata["metadata-url"].as_str() {
+        if !template.contains("%package%") {
+            return Err("Composer metadata-url must contain %package%".into());
+        }
+        let patterns = metadata["available-package-patterns"]
+            .as_array()
+            .map(|patterns| {
+                patterns
+                    .iter()
+                    .map(|pattern| {
+                        let pattern = pattern.as_str().ok_or("invalid Composer package pattern")?;
+                        let escaped = regex::escape(pattern).replace(r"\*", ".*");
+                        Ok(Regex::new(&format!("(?i)^{escaped}$"))?)
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?;
+        let notification = metadata["notify-batch"]
+            .as_str()
+            .or_else(|| metadata["notify"].as_str())
+            .map(|value| root.join(value).map(|url| url.to_string()))
+            .transpose()?;
+        Some(LazyIndex {
+            root: root.clone(),
+            template: template.into(),
+            cache,
+            available: metadata["available-packages"].as_array().map(|names| {
+                names
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_ascii_lowercase)
+                    .collect()
+            }),
+            patterns,
+            notification,
+            advisories,
+            filter_lists,
+        })
+    } else {
+        None
+    })
+}
+
 struct LazyIndex {
     root: Url,
     template: String,
@@ -547,13 +684,7 @@ impl Client {
         })
     }
 
-    fn packages(
-        &self,
-        project: &Path,
-        address: &str,
-        policy: &Policy,
-        user_filter: &Value,
-    ) -> Result<RepositoryIndex> {
+    fn open_root(&self, project: &Path, address: &str) -> Result<(Url, Option<PathBuf>, Value)> {
         let address = address.trim_end_matches('/');
         let url = if address.contains("://") {
             Url::parse(address)?
@@ -587,6 +718,64 @@ impl Client {
             advisory: false,
         };
         let metadata = self.index(&mut http()?, &request, cache.as_deref())?;
+        Ok((root, cache, metadata))
+    }
+
+    fn audit_repository(
+        &self,
+        project: &Path,
+        address: &str,
+        names: &[&str],
+    ) -> Result<BTreeMap<String, Vec<Value>>> {
+        let (root, cache, metadata) = self.open_root(project, address)?;
+        let config = &metadata["security-advisories"];
+        let use_metadata = config["metadata"] == true;
+        let lazy = parse_lazy_index(
+            &root,
+            &metadata,
+            cache.clone(),
+            use_metadata,
+            BTreeMap::new(),
+        )?;
+        let names: Vec<_> = names
+            .iter()
+            .copied()
+            .filter(|name| lazy.as_ref().is_none_or(|index| index.admits(name)))
+            .collect();
+        if let Some(address) = config["api-url"].as_str() {
+            let api = root.join(address)?;
+            self.check_url(&api)?;
+            if !matches!(api.scheme(), "http" | "https") {
+                return Err("Composer advisory API requires an HTTP URL".into());
+            }
+            return decode_advisories(&names, self.advisory_responses(&api, &names)?);
+        }
+        let mut entries = BTreeMap::new();
+        if use_metadata && let Some(lazy) = &lazy {
+            let requests = names
+                .iter()
+                .map(|name| lazy.request(name, false))
+                .collect::<Result<Vec<_>>>()?;
+            for (name, response) in names
+                .into_iter()
+                .zip(self.includes(&requests, cache.as_deref())?)
+            {
+                if let Some(records) = response["security-advisories"].as_array() {
+                    entries.insert(name.to_owned(), records.clone());
+                }
+            }
+        }
+        Ok(entries)
+    }
+
+    fn packages(
+        &self,
+        project: &Path,
+        address: &str,
+        policy: &Policy,
+        user_filter: &Value,
+    ) -> Result<RepositoryIndex> {
+        let (root, cache, metadata) = self.open_root(project, address)?;
         let mut filter_lists = BTreeMap::new();
         if user_filter != false
             && metadata["filter"]["metadata"] == true
@@ -617,48 +806,7 @@ impl Client {
                 return Err("Composer advisory API requires an HTTP URL".into());
             }
         }
-        let lazy = if let Some(template) = metadata["metadata-url"].as_str() {
-            if !template.contains("%package%") {
-                return Err("Composer metadata-url must contain %package%".into());
-            }
-            let patterns = metadata["available-package-patterns"]
-                .as_array()
-                .map(|patterns| {
-                    patterns
-                        .iter()
-                        .map(|pattern| {
-                            let pattern =
-                                pattern.as_str().ok_or("invalid Composer package pattern")?;
-                            let escaped = regex::escape(pattern).replace(r"\*", ".*");
-                            Ok(Regex::new(&format!("(?i)^{escaped}$"))?)
-                        })
-                        .collect::<Result<Vec<_>>>()
-                })
-                .transpose()?;
-            let notification = metadata["notify-batch"]
-                .as_str()
-                .or_else(|| metadata["notify"].as_str())
-                .map(|value| root.join(value).map(|url| url.to_string()))
-                .transpose()?;
-            Some(LazyIndex {
-                root: root.clone(),
-                template: template.into(),
-                cache: cache.clone(),
-                available: metadata["available-packages"].as_array().map(|names| {
-                    names
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_ascii_lowercase)
-                        .collect()
-                }),
-                patterns,
-                notification,
-                advisories,
-                filter_lists,
-            })
-        } else {
-            None
-        };
+        let lazy = parse_lazy_index(&root, &metadata, cache.clone(), advisories, filter_lists)?;
         let mut data = vec![metadata];
         let mut packages = Vec::new();
         let mut seen = HashMap::from([(root.clone(), None)]);
@@ -790,12 +938,29 @@ impl Client {
         policy: &Policy,
         advisories: &mut Advisories,
     ) -> Result<()> {
+        let responses = match self.advisory_responses(api, names) {
+            Ok(entries) => entries,
+            Err(error) if policy.ignore_unreachable => {
+                eprintln!(
+                    "Composer advisory API could not be reached ({error}); ignored per policy.ignore-unreachable."
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        for (name, entries) in decode_advisories(names, responses)? {
+            advisories.add(&name, &entries, policy)?;
+        }
+        Ok(())
+    }
+
+    fn advisory_responses(&self, api: &Url, names: &[&str]) -> Result<Vec<Vec<u8>>> {
         const BATCH_SIZE: usize = 500;
         if names.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let batches: Vec<_> = names.chunks(BATCH_SIZE).collect();
-        let responses = self.parallel(&batches, |request, names| {
+        self.parallel(&batches, |request, names| {
             if self.offline {
                 return Err("network disabled".into());
             }
@@ -812,38 +977,7 @@ impl Client {
                     Err("unexpected HTTP 304 from Composer advisory API".into())
                 }
             }
-        });
-        let responses = match responses {
-            Ok(responses) => responses,
-            Err(error) if policy.ignore_unreachable => {
-                eprintln!(
-                    "Composer advisory API could not be reached ({error}); ignored per policy.ignore-unreachable."
-                );
-                return Ok(());
-            }
-            Err(error) => return Err(error),
-        };
-        let requested: HashSet<_> = names.iter().copied().collect();
-        for bytes in responses {
-            let data: Value = serde_json::from_slice(&bytes)?;
-            let entries = &data["advisories"];
-            if entries.as_array().is_some_and(Vec::is_empty) {
-                continue;
-            }
-            let entries = entries
-                .as_object()
-                .ok_or("invalid Composer advisory API response")?;
-            for (name, values) in entries {
-                let name = name.to_ascii_lowercase();
-                if requested.contains(name.as_str()) {
-                    let values = values
-                        .as_array()
-                        .ok_or("invalid Composer advisory API entry")?;
-                    advisories.add(&name, values, policy)?;
-                }
-            }
-        }
-        Ok(())
+        })
     }
 
     fn check_url(&self, url: &Url) -> Result<()> {
