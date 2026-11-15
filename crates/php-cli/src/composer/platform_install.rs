@@ -35,14 +35,14 @@ impl Filter {
     }
 }
 
-struct Platform {
+pub(super) struct Platform {
     actual: BTreeMap<String, String>,
     effective: BTreeMap<String, Option<String>>,
     providers: HashMap<String, Vec<Constraint>>,
 }
 
 impl Platform {
-    fn load(manifest: &Value, lock: &Value, packages: &[Package]) -> Self {
+    pub(super) fn load(manifest: &Value, lock: &Value, packages: &[Package]) -> Self {
         let mut actual: BTreeMap<String, String> = BTreeMap::from([
             ("php".into(), PHP_VERSION.into()),
             ("php-ipv6".into(), PHP_VERSION.into()),
@@ -119,7 +119,15 @@ impl Platform {
         }
     }
 
-    fn failure(&self, name: &str, text: &str, filter: &Filter) -> Option<String> {
+    pub(super) fn matches_version(&self, name: &str, constraint: &Constraint) -> bool {
+        self.effective
+            .get(name)
+            .and_then(|version| version.as_deref())
+            .and_then(version::normalize)
+            .is_some_and(|version| constraint.intersects(&Constraint::exact(version)))
+    }
+
+    pub(super) fn failure(&self, name: &str, text: &str, filter: &Filter) -> Option<String> {
         if filter.ignores(name) || !is_platform(name) {
             return None;
         }

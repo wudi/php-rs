@@ -496,7 +496,7 @@ pub(super) fn read_json(path: &Path) -> Result<Value> {
     json_from_bytes(path, &bytes)
 }
 
-fn json_from_bytes(path: &Path, bytes: &[u8]) -> Result<Value> {
+pub(super) fn json_from_bytes(path: &Path, bytes: &[u8]) -> Result<Value> {
     let value: Value =
         serde_json::from_slice(bytes).map_err(|error| format!("{}: {error}", path.display()))?;
     if !value.is_object() {

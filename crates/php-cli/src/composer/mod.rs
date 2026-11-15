@@ -15,6 +15,7 @@ mod preference;
 mod scripts;
 mod transaction;
 mod tree_cache;
+mod update;
 mod version;
 
 use std::ffi::OsString;
@@ -43,6 +44,7 @@ pub(super) fn dispatch(mut args: impl Iterator<Item = OsString>) -> Option<ExitC
     }
 
     let result = match args.next().as_deref().and_then(|arg| arg.to_str()) {
+        Some("update" | "u" | "upgrade") => update::run(args),
         Some("install" | "i") => install::run(args),
         Some("dump-autoload" | "dumpautoload") => dump_autoload::run(args),
         Some("clear-cache" | "clearcache" | "cc") => clear_cache::run(args),

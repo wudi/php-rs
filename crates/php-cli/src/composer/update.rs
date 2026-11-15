@@ -1,0 +1,557 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsString;
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use serde_json::{Map, Value, json};
+
+use super::{
+    Result, binary,
+    constraint::Constraint,
+    install::{json_from_bytes, read_json, valid_package_name, vendor_directory},
+    lockfile::{self, Json, is_platform},
+    platform_install::{Filter, Platform},
+    scripts::Scripts,
+    version,
+};
+
+#[derive(Default)]
+struct Options {
+    directory: PathBuf,
+    no_install: bool,
+    no_scripts: bool,
+    prefer_lowest: bool,
+    prefer_stable: bool,
+    dry_run: bool,
+}
+
+pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
+    let mut options = Options {
+        directory: ".".into(),
+        ..Options::default()
+    };
+    let mut args = args;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--help" | "-h") => {
+                println!("Usage: php-rs composer update --no-install [--dry-run]");
+                return Ok(ExitCode::SUCCESS);
+            }
+            Some("--no-install") => options.no_install = true,
+            Some("--dry-run") => options.dry_run = true,
+            Some("--prefer-lowest") => options.prefer_lowest = true,
+            Some("--prefer-stable") => options.prefer_stable = true,
+            Some("--no-scripts") => options.no_scripts = true,
+            Some(
+                "--no-audit" | "--no-interaction" | "-n" | "--no-plugins" | "--no-ansi"
+                | "--no-progress",
+            ) => {}
+            Some("--working-dir" | "-d") => {
+                options.directory = args.next().ok_or("missing working directory")?.into();
+            }
+            Some(arg) if arg.starts_with("--working-dir=") => {
+                options.directory = arg["--working-dir=".len()..].into();
+            }
+            _ => {
+                return Err(format!("unsupported update option: {}", arg.to_string_lossy()).into());
+            }
+        }
+    }
+    if !options.no_install && !options.dry_run {
+        return Err("native update currently requires --no-install or --dry-run".into());
+    }
+    let root = options.directory.canonicalize()?;
+    let manifest_path = root.join("composer.json");
+    let source = fs::read(&manifest_path)?;
+    let manifest = json_from_bytes(&manifest_path, &source)?;
+    let vendor = vendor_directory(&manifest)?;
+    let bin = binary::directory(&manifest, &root, &vendor)?;
+    let mut scripts = Scripts::new(
+        &manifest,
+        &root,
+        root.join(vendor).join(bin),
+        !options.no_scripts && !options.dry_run,
+        true,
+    );
+    let status = scripts.dispatch("pre-update-cmd")?;
+    if status != ExitCode::SUCCESS {
+        return Ok(status);
+    }
+    let minimum = manifest["minimum-stability"].as_str().unwrap_or("stable");
+    let stability = stability_name(minimum).ok_or("invalid minimum-stability")?;
+    let prefer_stable =
+        options.prefer_stable || manifest["prefer-stable"].as_bool().unwrap_or(false);
+    let flags = stability_flags(&manifest, stability)?;
+    let pool = load_pool(
+        &source,
+        &manifest,
+        stability,
+        &flags,
+        prefer_stable,
+        options.prefer_lowest,
+    )?;
+    let overrides = manifest
+        .pointer("/config/platform")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let platform = Platform::load(&manifest, &json!({"platform-overrides": &overrides}), &[]);
+    let root_version = std::env::var("COMPOSER_ROOT_VERSION").ok();
+    let root_version = root_version
+        .as_deref()
+        .or_else(|| manifest["version"].as_str())
+        .unwrap_or("1.0.0");
+    let root_package = Candidate::load(
+        &manifest,
+        manifest["name"].as_str().unwrap_or("__root__"),
+        root_version,
+    )?;
+    let root_dev = links(&manifest["require-dev"], &root_package.version)?;
+    let mut state = State::default();
+    let solver = Solver {
+        pool: &pool,
+        root: &root_package,
+        root_dev: &root_dev,
+        platform,
+        filter: Filter::default(),
+    };
+    eprintln!("Updating dependencies");
+    let result = solver
+        .root
+        .conflicts
+        .iter()
+        .find(|link| {
+            solver
+                .platform
+                .matches_version(&link.name, &link.constraint)
+        })
+        .map_or_else(|| solver.solve(&mut state), Err);
+    if let Err(requirement) = result {
+        eprintln!("Your requirements could not be resolved to an installable set of packages.");
+        eprintln!(
+            "  No compatible selection satisfies {} {}.",
+            requirement.name, requirement.text
+        );
+        return Ok(ExitCode::from(2));
+    }
+    let production = solver.production(&state);
+    let mut packages = Vec::new();
+    let mut dev_packages = Vec::new();
+    for candidate in state.selected.values() {
+        let package = candidate.lock_data();
+        if production.contains(candidate.name.as_str()) {
+            packages.push(package);
+        } else {
+            dev_packages.push(package);
+        }
+    }
+    let platform_links = |section: &str| -> Map<String, Value> {
+        manifest[section]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(name, _)| is_platform(name))
+            .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+            .collect()
+    };
+    let mut lock = json!({
+        "_readme": [
+            "This file locks the dependencies of your project to a known state",
+            "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
+            "This file is @generated automatically"
+        ],
+        "content-hash": lockfile::content_hash(&source)?,
+        "packages": packages,
+        "packages-dev": dev_packages,
+        "aliases": [],
+        "minimum-stability": minimum.to_ascii_lowercase(),
+        "stability-flags": flags,
+        "prefer-stable": prefer_stable,
+        "prefer-lowest": options.prefer_lowest,
+        "platform": platform_links("require"),
+        "platform-dev": platform_links("require-dev"),
+        "plugin-api-version": "2.11.0",
+    });
+    if !overrides.is_empty() {
+        lock["platform-overrides"] = Value::Object(overrides);
+    }
+    if !options.dry_run
+        && manifest["config"]["lock"].as_bool() != Some(false)
+        && !read_json(&root.join("composer.lock")).is_ok_and(|current| current == lock)
+    {
+        eprintln!("Writing lock file");
+        write_lock(&root, &lock)?;
+    }
+    scripts.dispatch("post-update-cmd")
+}
+
+fn write_lock(root: &Path, lock: &Value) -> Result<()> {
+    let destination = root.join("composer.lock");
+    let mode = fs::metadata(&destination).map_or(0o666, |metadata| metadata.permissions().mode());
+    let mut file = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(mode))
+        .tempfile_in(root)?;
+    serde_json::to_writer_pretty(&mut file, lock)?;
+    file.write_all(b"\n")?;
+    file.persist(destination)?;
+    Ok(())
+}
+
+struct Link {
+    name: String,
+    text: String,
+    constraint: Constraint,
+}
+
+fn links(value: &Value, version: &str) -> Result<Vec<Link>> {
+    value.as_object().into_iter().flatten().map(|(name, value)| {
+        let text = value.as_str().ok_or("package constraint must be a string")?;
+        if text.contains(" as ") || text.contains('#') {
+            return Err(format!("native update does not yet support aliased or pinned requirements: {name} {text}").into());
+        }
+        let constraint = if text == "self.version" {
+            Constraint::exact(version.to_owned())
+        } else {
+            Constraint::parse(text).ok_or_else(|| format!("invalid constraint {name} {text}"))?
+        };
+        Ok(Link { name: name.to_ascii_lowercase(), text: text.into(), constraint })
+    }).collect()
+}
+
+struct Candidate<'a> {
+    data: &'a Value,
+    name: String,
+    version: String,
+    exact: Constraint,
+    requires: Vec<Link>,
+    provides: Vec<Link>,
+    replaces: Vec<Link>,
+    conflicts: Vec<Link>,
+}
+
+impl<'a> Candidate<'a> {
+    fn load(data: &'a Value, name: &str, pretty: &str) -> Result<Self> {
+        let normalized = version::normalize(pretty)
+            .ok_or_else(|| format!("invalid package version {name} {pretty}"))?;
+        Ok(Self {
+            data,
+            name: name.to_ascii_lowercase(),
+            exact: Constraint::exact(normalized.clone()),
+            requires: links(&data["require"], &normalized)?,
+            provides: links(&data["provide"], &normalized)?,
+            replaces: links(&data["replace"], &normalized)?,
+            conflicts: links(&data["conflict"], &normalized)?,
+            version: normalized,
+        })
+    }
+
+    fn provides(&self, requirement: &Link) -> bool {
+        (self.name == requirement.name && self.exact.intersects(&requirement.constraint))
+            || self.provides.iter().chain(&self.replaces).any(|link| {
+                link.name == requirement.name && link.constraint.intersects(&requirement.constraint)
+            })
+    }
+
+    fn conflicts(&self, other: &Self) -> bool {
+        self.conflicts.iter().any(|link| other.provides(link))
+            || other.conflicts.iter().any(|link| self.provides(link))
+            || self.replaces.iter().any(|link| link.name == other.name)
+            || other.replaces.iter().any(|link| link.name == self.name)
+    }
+
+    fn lock_data(&self) -> Value {
+        let mut package = self.data.as_object().expect("validated package").clone();
+        for field in ["version_normalized", "installation-source"] {
+            package.remove(field);
+        }
+        for field in [
+            "require",
+            "require-dev",
+            "provide",
+            "replace",
+            "conflict",
+            "suggest",
+            "autoload",
+            "extra",
+        ] {
+            if package
+                .get(field)
+                .and_then(Value::as_object)
+                .is_some_and(Map::is_empty)
+            {
+                package.remove(field);
+            }
+        }
+        package.entry("type").or_insert(json!("library"));
+        Value::Object(package)
+    }
+}
+
+type Pool<'a> = HashMap<String, Vec<Candidate<'a>>>;
+
+fn load_pool<'a>(
+    source: &[u8],
+    manifest: &'a Value,
+    minimum: u8,
+    flags: &BTreeMap<String, u8>,
+    prefer_stable: bool,
+    prefer_lowest: bool,
+) -> Result<Pool<'a>> {
+    let ordered: Json = serde_json::from_slice(source)?;
+    let repositories = &manifest["repositories"];
+    let repos: Vec<_> = match (ordered.get("repositories"), repositories) {
+        (Some(Json::Object(entries)), Value::Object(values)) => {
+            entries.keys().map(|name| &values[name]).collect()
+        }
+        (_, Value::Array(values)) => values.iter().collect(),
+        _ => Vec::new(),
+    };
+    let mut pool = Pool::new();
+    let mut canonical = HashSet::new();
+    let mut offline = repositories.get("packagist.org") == Some(&Value::Bool(false));
+    for repository in repos {
+        if repository == &Value::Bool(false) {
+            continue;
+        }
+        if repository["packagist.org"] == false || repository["packagist"] == false {
+            offline = true;
+            continue;
+        }
+        if repository["type"] != "package" {
+            return Err("native update currently supports inline package repositories".into());
+        }
+        let entries = &repository["package"];
+        let entries: Vec<_> = match entries {
+            Value::Array(entries) => entries.iter().collect(),
+            Value::Object(_) => vec![entries],
+            _ => return Err("invalid inline package repository".into()),
+        };
+        let mut names = HashSet::new();
+        for entry in entries {
+            let name = entry["name"]
+                .as_str()
+                .filter(|name| valid_package_name(name))
+                .ok_or("invalid repository package name")?;
+            let pretty = entry["version"]
+                .as_str()
+                .ok_or("repository package has no version")?;
+            let key = name.to_ascii_lowercase();
+            if canonical.contains(&key) {
+                continue;
+            }
+            names.insert(key.clone());
+            let candidate = Candidate::load(entry, name, pretty)?;
+            if version_stability(&candidate.version) > flags.get(&key).copied().unwrap_or(minimum) {
+                continue;
+            }
+            let versions = pool.entry(key).or_default();
+            if !versions
+                .iter()
+                .any(|previous| previous.version == candidate.version)
+            {
+                versions.push(candidate);
+            }
+        }
+        if repository["canonical"] != false {
+            canonical.extend(names);
+        }
+    }
+    if !offline {
+        return Err("native update currently requires Packagist to be disabled".into());
+    }
+    for versions in pool.values_mut() {
+        versions.sort_by(|a, b| {
+            let version_order = php_engine::builtins::funcs::version_cmp(
+                a.version.as_bytes(),
+                b.version.as_bytes(),
+            )
+            .cmp(&0);
+            let stability_order = if prefer_stable {
+                version_stability(&a.version).cmp(&version_stability(&b.version))
+            } else {
+                std::cmp::Ordering::Equal
+            };
+            stability_order.then(if prefer_lowest {
+                version_order
+            } else {
+                version_order.reverse()
+            })
+        });
+    }
+    Ok(pool)
+}
+
+#[derive(Default)]
+struct State<'a> {
+    selected: BTreeMap<&'a str, &'a Candidate<'a>>,
+}
+
+struct Solver<'a> {
+    pool: &'a Pool<'a>,
+    root: &'a Candidate<'a>,
+    root_dev: &'a [Link],
+    platform: Platform,
+    filter: Filter,
+}
+
+impl<'a> Solver<'a> {
+    fn satisfied(&self, state: &State<'a>, link: &Link) -> bool {
+        (is_platform(&link.name)
+            && self
+                .platform
+                .failure(&link.name, &link.text, &self.filter)
+                .is_none())
+            || self.root.provides(link)
+            || state
+                .selected
+                .get(link.name.as_str())
+                .is_some_and(|candidate| candidate.provides(link))
+            || state.selected.values().any(|candidate| {
+                (!candidate.provides.is_empty() || !candidate.replaces.is_empty())
+                    && candidate.provides(link)
+            })
+    }
+
+    fn solve(&self, state: &mut State<'a>) -> std::result::Result<(), &'a Link> {
+        let required = self.root.requires.iter().chain(self.root_dev).chain(
+            state
+                .selected
+                .values()
+                .flat_map(|candidate| &candidate.requires),
+        );
+        let mut missing = None;
+        let mut next: Option<(&Link, Vec<&Candidate<'_>>)> = None;
+        for link in required.filter(|link| !self.satisfied(state, link)) {
+            let choices: Vec<_> =
+                self.pool
+                    .get(&link.name)
+                    .into_iter()
+                    .flatten()
+                    .filter(|candidate| {
+                        !state.selected.contains_key(candidate.name.as_str())
+                            && candidate.provides(link)
+                            && !candidate.conflicts(self.root)
+                            && !candidate.conflicts.iter().any(|link| {
+                                self.platform.matches_version(&link.name, &link.constraint)
+                            })
+                            && !state
+                                .selected
+                                .values()
+                                .any(|other| candidate.conflicts(other))
+                    })
+                    .collect();
+            if choices.is_empty() {
+                missing.get_or_insert(link);
+            } else if next
+                .as_ref()
+                .is_none_or(|(_, previous)| choices.len() < previous.len())
+            {
+                next = Some((link, choices));
+            }
+        }
+        let Some((link, choices)) = next else {
+            return missing.map_or(Ok(()), Err);
+        };
+        let mut failure = link;
+        for candidate in choices {
+            state.selected.insert(&candidate.name, candidate);
+            match self.solve(state) {
+                Ok(()) => return Ok(()),
+                Err(link) => failure = link,
+            }
+            state.selected.remove(candidate.name.as_str());
+        }
+        Err(failure)
+    }
+
+    fn production(&self, state: &State<'a>) -> HashSet<&'a str> {
+        let mut production = HashSet::new();
+        let mut pending: Vec<_> = self.root.requires.iter().collect();
+        while let Some(link) = pending.pop() {
+            if is_platform(&link.name) || self.root.provides(link) {
+                continue;
+            }
+            let provider = state
+                .selected
+                .get(link.name.as_str())
+                .copied()
+                .filter(|candidate| candidate.provides(link))
+                .or_else(|| {
+                    state
+                        .selected
+                        .values()
+                        .copied()
+                        .find(|candidate| candidate.provides(link))
+                });
+            if let Some(candidate) = provider
+                && production.insert(candidate.name.as_str())
+            {
+                pending.extend(&candidate.requires);
+            }
+        }
+        production
+    }
+}
+
+fn stability_name(name: &str) -> Option<u8> {
+    match name.to_ascii_lowercase().as_str() {
+        "stable" => Some(0),
+        "rc" => Some(5),
+        "beta" => Some(10),
+        "alpha" => Some(15),
+        "dev" => Some(20),
+        _ => None,
+    }
+}
+
+fn version_stability(version: &str) -> u8 {
+    if version::is_dev(version) {
+        20
+    } else if version.contains("-alpha") {
+        15
+    } else if version.contains("-beta") {
+        10
+    } else if version.contains("-RC") {
+        5
+    } else {
+        0
+    }
+}
+
+fn stability_flags(manifest: &Value, minimum: u8) -> Result<BTreeMap<String, u8>> {
+    let mut flags = BTreeMap::new();
+    for (name, value) in ["require", "require-dev"]
+        .into_iter()
+        .filter_map(|key| manifest[key].as_object())
+        .flatten()
+    {
+        let text = value
+            .as_str()
+            .ok_or("root package constraint must be a string")?;
+        let explicit = text
+            .split(['|', ',', ' '])
+            .filter_map(|part| {
+                part.rsplit_once('@')
+                    .and_then(|(_, stability)| stability_name(stability))
+            })
+            .max();
+        let inferred = text
+            .split(['|', ',', ' '])
+            .filter_map(|part| {
+                version::normalize(part.trim_start_matches(['^', '~', '<', '>', '=']))
+                    .map(|version| version_stability(&version))
+            })
+            .filter(|stability| *stability > 0 && *stability >= minimum)
+            .max();
+        if let Some(stability) = explicit.or(inferred) {
+            flags
+                .entry(name.to_ascii_lowercase())
+                .and_modify(|old: &mut u8| *old = (*old).max(stability))
+                .or_insert(stability);
+        }
+    }
+    Ok(flags)
+}

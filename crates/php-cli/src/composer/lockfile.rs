@@ -164,7 +164,7 @@ fn encode_string(output: &mut String, text: &str) {
     output.push('"');
 }
 
-fn content_hash(source: &[u8]) -> Result<String> {
+pub(super) fn content_hash(source: &[u8]) -> Result<String> {
     let Json::Object(mut manifest) = serde_json::from_slice(source)? else {
         return Err("composer.json must be a JSON object".into());
     };
