@@ -50,6 +50,13 @@ To exercise the php-rs VM itself, set `PHP_RS_COMPOSER_PHP` to the absolute
 path of the php-rs executable. The default remains the system PHP CLI while
 VM compatibility and performance are evaluated.
 
+To try native classmap source cleaning on the VM, set
+`PHP_RS_COMPOSER_NATIVE_CLASSMAP=1` as well. This experimental option
+uses the native cleaner for raw PHP source with multiple declaration
+matches and delegates heredocs and other inputs to the pinned Composer
+cleaner. The experiment loads the cleaner through the bridge, so its
+reflection source location differs from the official PHAR.
+
 ## Reproduce the differential benchmark
 
 Use a real project with both Composer files and public dist packages. The

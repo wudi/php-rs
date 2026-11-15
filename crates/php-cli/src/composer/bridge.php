@@ -7,6 +7,29 @@ $phar = getenv('PHP_RS_COMPOSER_PHAR');
 Phar::loadPhar($phar, 'composer.phar');
 require 'phar://composer.phar/src/bootstrap.php';
 
+if (getenv('PHP_RS_COMPOSER_NATIVE_CLASSMAP') === '1'
+    && function_exists('php_rs_composer_clean_source')
+    && function_exists('file_get_contents')
+    && !class_exists(\Composer\ClassMapGenerator\PhpFileCleaner::class, false)) {
+    // The launcher verifies the pinned PHAR before running this bridge.
+    $cleaner = file_get_contents('phar://composer.phar/vendor/composer/class-map-generator/src/PhpFileCleaner.php');
+    $entry = "public function clean(): string\n{";
+    if (is_string($cleaner) && str_starts_with($cleaner, '<?php') && substr_count($cleaner, $entry) === 1) {
+        $fastPath = <<<'PHP'
+
+if ($this->rawContents && $this->index === 0 && $this->maxMatches > 1) {
+    $native = \php_rs_composer_clean_source($this->contents);
+    if (is_string($native)) {
+        $this->index = $this->len;
+        return $native;
+    }
+}
+PHP;
+        eval(substr(str_replace($entry, $entry . $fastPath, $cleaner), 5));
+    }
+    unset($cleaner, $entry, $fastPath);
+}
+
 use Composer\Console\Application;
 use Composer\Command\ClearCacheCommand;
 use Composer\Command\CreateProjectCommand;

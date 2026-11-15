@@ -9,6 +9,7 @@ pub mod calendar;
 pub mod class_registry;
 pub mod classes;
 pub mod classobj;
+mod composer;
 pub mod constants;
 pub mod context;
 pub mod conv;
@@ -508,6 +509,12 @@ pub fn register(vm: &mut Vm) {
         for (name, f) in t.iter() {
             vm.builtin_fns.insert(name.as_bytes(), *f);
         }
+    }
+    if std::env::var("PHP_RS_COMPOSER_NATIVE_CLASSMAP").as_deref() == Ok("1") {
+        vm.builtin_fns.insert(
+            b"php_rs_composer_clean_source",
+            composer::clean_composer_source,
+        );
     }
     // `exit` / `die` are real functions (the `exit(...)` closure), and the
     // compiler still lowers a direct call to the EXIT opcode
