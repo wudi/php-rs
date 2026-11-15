@@ -163,9 +163,9 @@ pub(super) fn install_locked(
             "Warning: The lock file is not up to date with the latest changes in composer.json. You may be getting outdated dependencies. It is recommended that you run `composer update` or `composer update <package name>`."
         );
     }
-    let missing = lockfile::missing(manifest, lock, !options.no_dev);
-    if !missing.is_empty() {
-        for diagnostic in missing {
+    let index = lockfile::index(manifest, lock, !options.no_dev);
+    if !index.missing.is_empty() {
+        for diagnostic in &index.missing {
             eprintln!("{diagnostic}");
         }
         eprintln!(
@@ -187,7 +187,7 @@ pub(super) fn install_locked(
     }
     let preference = preference::Preferences::new(root, source, manifest, options.preference)?;
     let mut packages = locked_packages(lock, &options, &preference)?;
-    if !lockfile::validate_graph(manifest, lock, !options.no_dev) {
+    if !lockfile::validate_graph(index, manifest, lock, !options.no_dev) {
         return Ok(ExitCode::from(2));
     }
     if !platform_install::validate(

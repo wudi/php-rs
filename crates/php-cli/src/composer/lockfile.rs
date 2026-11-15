@@ -230,7 +230,12 @@ pub(super) fn is_fresh(source: &[u8], lock: &Value) -> Result<bool> {
         .is_some_and(|hash| hex::encode(Md5::digest(source)) == hash))
 }
 
-pub(super) fn missing(manifest: &Value, lock: &Value, dev: bool) -> Vec<String> {
+pub(super) struct LockIndex {
+    available: HashMap<String, Vec<Candidate>>,
+    pub(super) missing: Vec<String>,
+}
+
+pub(super) fn index(manifest: &Value, lock: &Value, dev: bool) -> LockIndex {
     let mut available = HashMap::new();
     let mut missing = Vec::new();
     add_package_names(manifest, lock, &mut available, true);
@@ -274,7 +279,7 @@ pub(super) fn missing(manifest: &Value, lock: &Value, dev: bool) -> Vec<String> 
             }
         }
     }
-    missing
+    LockIndex { available, missing }
 }
 
 struct Candidate {
@@ -301,7 +306,11 @@ fn add_package_names(
         pretty.unwrap_or("1.0.0+no-version-set"),
         package["version_normalized"].as_str(),
     )];
-    if !root && let Some(aliases) = lock["aliases"].as_array() {
+    if !root
+        && let Some(aliases) = lock["aliases"]
+            .as_array()
+            .filter(|aliases| !aliases.is_empty())
+    {
         let normalized = pretty.and_then(version::normalize);
         for alias in aliases {
             if alias["package"].as_str() == Some(name)
@@ -373,19 +382,17 @@ pub(super) fn is_platform(name: &str) -> bool {
     PLATFORM.is_match(name)
 }
 
-pub(super) fn validate_graph(manifest: &Value, lock: &Value, dev: bool) -> bool {
+pub(super) fn validate_graph(index: LockIndex, manifest: &Value, lock: &Value, dev: bool) -> bool {
+    let available = index.available;
     let packages: Vec<_> = ["packages", "packages-dev"]
         .into_iter()
         .take(if dev { 2 } else { 1 })
         .filter_map(|section| lock[section].as_array())
         .flatten()
         .collect();
-    let mut available = HashMap::new();
     let mut fixed = BTreeMap::new();
     let mut exclusive = BTreeMap::<String, BTreeSet<&str>>::new();
-    add_package_names(manifest, lock, &mut available, true);
     for &package in &packages {
-        add_package_names(package, lock, &mut available, false);
         let name = package["name"].as_str().expect("validated locked package");
         let pretty = package["version"]
             .as_str()

@@ -66,14 +66,8 @@ impl Interval {
                     && !range.excluded.contains(branch)
             });
         }
-        let mut lower = self.lower.clone();
-        let mut upper = self.upper.clone();
-        if let Some(bound) = &other.lower {
-            update_bound(&mut lower, bound, Ordering::Greater);
-        }
-        if let Some(bound) = &other.upper {
-            update_bound(&mut upper, bound, Ordering::Less);
-        }
+        let lower = tighter_bound(self.lower.as_ref(), other.lower.as_ref(), Ordering::Greater);
+        let upper = tighter_bound(self.upper.as_ref(), other.upper.as_ref(), Ordering::Less);
         if let (Some(lower), Some(upper)) = (lower, upper) {
             match compare(&lower.version, &upper.version) {
                 Ordering::Greater => return false,
@@ -98,11 +92,28 @@ fn compare(left: &str, right: &str) -> Ordering {
     php_engine::builtins::funcs::version_cmp(left.as_bytes(), right.as_bytes()).cmp(&0)
 }
 
+fn tighter_than(candidate: &Bound, previous: &Bound, order: Ordering) -> bool {
+    let compared = compare(&candidate.version, &previous.version);
+    compared == order || (compared == Ordering::Equal && !candidate.inclusive)
+}
+
+fn tighter_bound<'a>(
+    previous: Option<&'a Bound>,
+    candidate: Option<&'a Bound>,
+    order: Ordering,
+) -> Option<&'a Bound> {
+    candidate
+        .filter(|candidate| {
+            previous.is_none_or(|previous| tighter_than(candidate, previous, order))
+        })
+        .or(previous)
+}
+
 fn update_bound(target: &mut Option<Bound>, candidate: &Bound, order: Ordering) {
-    if target.as_ref().is_none_or(|previous| {
-        let compared = compare(&candidate.version, &previous.version);
-        compared == order || (compared == Ordering::Equal && !candidate.inclusive)
-    }) {
+    if target
+        .as_ref()
+        .is_none_or(|previous| tighter_than(candidate, previous, order))
+    {
         *target = Some(candidate.clone());
     }
 }
