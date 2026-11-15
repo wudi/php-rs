@@ -21,6 +21,8 @@ def main():
     parser.add_argument("phar", type=Path)
     parser.add_argument("--php", default=shutil.which("php"))
     parser.add_argument("--php-rs", type=Path, default=Path("target/release/php-rs"))
+    parser.add_argument("--include-vm", action="store_true",
+                        help="also resolve packages using the php-rs VM")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--packages", type=int, default=32)
     parser.add_argument("--parallel-http", type=int, choices=range(1, 51), metavar="1-50")
@@ -31,6 +33,8 @@ def main():
     phar = str(args.phar.resolve(strict=True))
     binary = str(args.php_rs.resolve(strict=True))
     commands = {"official": [args.php, phar], "php-rs": [binary, "composer"]}
+    if args.include_vm:
+        commands["php-rs-vm"] = commands["php-rs"]
     packages = {f"fixture/package-{i:02d}": "1.0.0" for i in range(args.packages)}
     active = peak = 0
     requests = {}
@@ -98,10 +102,11 @@ def main():
                 with guard:
                     requests.clear()
                     peak = 0
+                case_env = env | {"PHP_RS_COMPOSER_PHP": binary} if label == "php-rs-vm" else env
                 start = time.perf_counter()
                 result = subprocess.run([*commands[label], "update", "--no-install", "--no-cache",
                                          "--no-plugins", "--no-scripts", "--no-audit", "--no-interaction"],
-                                        cwd=project, env=env, capture_output=True, timeout=60)
+                                        cwd=project, env=case_env, capture_output=True, timeout=60)
                 elapsed = time.perf_counter() - start
                 if result.returncode:
                     raise SystemExit(result.stderr.decode(errors="replace"))
@@ -118,7 +123,7 @@ def main():
                     expected = actual
                 assert actual == expected, label
                 samples[label].append(elapsed)
-                print(f"{run + 1} {label:8} {elapsed:.3f}s, {len(requests)} metadata requests, peak {peak}",
+                print(f"{run + 1} {label:9} {elapsed:.3f}s, {len(requests)} metadata requests, peak {peak}",
                       flush=True)
     for label, times in samples.items():
         print(f"{label}: median {median(times):.3f}s")
