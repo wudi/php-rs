@@ -1104,7 +1104,7 @@ pub(crate) fn open_wrapper_ex(
             None
         });
     }
-    if lower.starts_with(b"file://") {
+    let file_path = if lower.starts_with(b"file://") {
         // streams.c:2043, 2108: an unregistered (or disabled) file wrapper
         if !super::fs::wrapper_known(vm, path) {
             log(
@@ -1141,17 +1141,13 @@ pub(crate) fn open_wrapper_ex(
             );
             return None;
         }
-        let flags = parse_mode(mode)?.2;
-        let f = open_flags(rest, flags).ok()?;
-        vm.ext.stat_cache.clear();
-        return Some(Opened::new(
-            StreamData::File(f),
-            Some("plainfile"),
-            "STDIO",
-            mode,
-        ));
-    }
-    if let Some(scheme) = path_scheme(path) {
+        Some(rest)
+    } else {
+        None
+    };
+    if file_path.is_none()
+        && let Some(scheme) = path_scheme(path)
+    {
         // stream_wrapper_register()'s class: userspace.c:user_wrapper_opener.
         // A URL wrapper is gated like http/ftp: allow_url_fopen, and
         // allow_url_include when an include opens it (streams.c:2161)
@@ -1196,7 +1192,7 @@ pub(crate) fn open_wrapper_ex(
             );
         }
     }
-    if lower.windows(3).any(|w| w == b"://") {
+    if file_path.is_none() && lower.windows(3).any(|w| w == b"://") {
         // streams.c:2043: warns, then falls through to the plain files
         // wrapper, which expands the whole URL against the cwd (bug76857)
         super::fs::warn_unknown_wrapper(vm, fname, path);
@@ -1204,10 +1200,10 @@ pub(crate) fn open_wrapper_ex(
     // `php_stream_locate_url_wrapper` hands the opener the path as written
     // (only a file:// prefix is stripped), and that is what the basedir
     // warning quotes (fopen_wrappers.c:331)
-    let given = super::fs::strip_file_scheme(path);
+    let given = file_path.unwrap_or(path);
     // php_plain_files_stream_opener checks open_basedir before opening and
     // leaves errno at EPERM (plain_wrapper.c:1265, fopen_wrappers.c:338)
-    if super::fs::check_open_basedir(vm, &given) {
+    if super::fs::check_open_basedir(vm, given) {
         log(
             vm,
             format!("{fname}({shown}): Failed to open stream: Operation not permitted"),
@@ -1216,9 +1212,13 @@ pub(crate) fn open_wrapper_ex(
     }
     // _php_stream_fopen opens the expanded realpath, which collapses `a/../`
     // lexically even when `a` is missing (plain_wrapper.c:1166)
-    let plain = super::fs::unknown_wrapper_path(vm, path);
+    let plain = super::fs::unknown_wrapper_path(vm, given);
     let plain = super::fs::expand_filepath(vm, &plain, None).unwrap_or(plain);
-    let flags = parse_mode(mode).map_or(0, |m| m.2);
+    let flags = match parse_mode(mode) {
+        Some((_, _, flags)) => flags,
+        None if file_path.is_some() => return None,
+        None => 0,
+    };
     match open_flags(&plain, flags) {
         Ok(f) => {
             // plain_wrapper.c:415: mtime/ctime may have changed
@@ -1231,7 +1231,7 @@ pub(crate) fn open_wrapper_ex(
             ))
         }
         Err(e) => {
-            let text = if path.len() >= 1023 {
+            let text = if given.len() >= 1023 {
                 // expand_filepath rejects MAXPATHLEN-1 with EINVAL (zend_virtual_cwd.c:1022)
                 os_error_text(libc::EINVAL)
             } else {

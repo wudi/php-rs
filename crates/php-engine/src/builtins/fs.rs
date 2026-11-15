@@ -2132,16 +2132,6 @@ pub(crate) fn is_stream_path(path: &[u8]) -> bool {
 /// `path_for_open` keeps the whole URL (streams.c:2046), and both `php_stat`
 /// (filestat.c:768) and `_php_stream_fopen` (plain_wrapper.c:1168) then expand
 /// it against the cwd, so `..` can climb out of it (bug76857).
-/// The path the plain-files opener sees: `file://` dropped, everything else
-/// as written (`php_stream_locate_url_wrapper`).
-pub(crate) fn strip_file_scheme(path: &[u8]) -> Vec<u8> {
-    if path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"file://") {
-        path[7..].to_vec()
-    } else {
-        path.to_vec()
-    }
-}
-
 pub(crate) fn unknown_wrapper_path(vm: &Vm, path: &[u8]) -> Vec<u8> {
     if !is_stream_path(path) {
         return abs_path(vm, path);
