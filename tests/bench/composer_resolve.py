@@ -38,9 +38,13 @@ def main():
                         help="also check the php-rs VM; resolver divergences fail the run")
     parser.add_argument("--include-direct-vm", action="store_true",
                         help="also run the official PHAR directly on the php-rs VM")
+    parser.add_argument("--native-schema", action="store_true",
+                        help="enable experimental native manifest validation for VM runs")
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--packages", type=int, default=120)
     args = parser.parse_args()
+    if args.native_schema and not (args.include_vm or args.include_direct_vm):
+        parser.error("--native-schema requires a VM run")
     if args.runs < 1 or args.packages < 2:
         parser.error("use at least one run and two packages")
 
@@ -66,6 +70,7 @@ def main():
                PHP_RS_COMPOSER_PHAR=phar)
     timings = {(label, mode): [] for label, _, _ in commands for mode in modes}
     expected = {}
+    expected_output = {}
     with tempfile.TemporaryDirectory(prefix="composer-resolve-") as tmp:
         project = Path(tmp)
         env.update(COMPOSER_HOME=str(project / "home"),
@@ -79,6 +84,10 @@ def main():
             offset = run % len(commands)
             for label, command, runtime in commands[offset:] + commands[:offset]:
                 env["PHP_RS_COMPOSER_PHP"] = runtime
+                if args.native_schema and label in ("php-rs-vm", "direct-vm"):
+                    env["PHP_RS_COMPOSER_NATIVE_SCHEMA"] = "1"
+                else:
+                    env.pop("PHP_RS_COMPOSER_NATIVE_SCHEMA", None)
                 lock.unlink(missing_ok=True)
                 for mode, manifest_bytes, options, version in (
                     ("full", full, [], "1.7.0"),
@@ -92,6 +101,8 @@ def main():
                     if result.returncode:
                         raise SystemExit(f"{label} {mode} exited {result.returncode}\n"
                                          + result.stderr.decode(errors="replace"))
+                    output = (result.stdout, result.stderr)
+                    assert output == expected_output.setdefault(mode, output), (label, mode, output)
                     actual = lock.read_bytes()
                     assert actual == expected.setdefault(mode, actual), (label, mode)
                     installed = {p["name"]: p["version"] for p in json.loads(actual)["packages"]}

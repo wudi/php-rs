@@ -516,6 +516,12 @@ pub fn register(vm: &mut Vm) {
             composer::clean_composer_source,
         );
     }
+    if std::env::var("PHP_RS_COMPOSER_NATIVE_SCHEMA").as_deref() == Ok("1") {
+        vm.builtin_fns.insert(
+            b"php_rs_composer_validate_manifest",
+            composer::validate_manifest,
+        );
+    }
     // `exit` / `die` are real functions (the `exit(...)` closure), and the
     // compiler still lowers a direct call to the EXIT opcode
     vm.builtin_fns.insert(b"exit", errfuncs::exit_fn);

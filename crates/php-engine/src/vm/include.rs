@@ -905,7 +905,7 @@ impl Vm {
         };
         let lex_src = mb.as_ref().map_or(src.as_ref(), |(s, _, _)| s.as_slice());
         let composer_source = if !is_eval && mb.is_none() {
-            crate::builtins::composer::patch_cleaner(self, filename, lex_src)
+            crate::builtins::composer::patch_source(self, filename, lex_src)
         } else {
             None
         };

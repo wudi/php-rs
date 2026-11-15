@@ -1,4 +1,4 @@
-//! Experimental fast path for the pinned Composer classmap scanner.
+//! Experimental fast paths for the pinned Composer PHAR.
 
 use std::rc::Rc;
 
@@ -6,10 +6,18 @@ use crate::array::ZArray;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
+mod schema;
+
+pub(crate) fn patch_source(vm: &Vm, filename: &[u8], source: &[u8]) -> Option<Vec<u8>> {
+    schema::patch_validator(vm, filename, source).or_else(|| patch_cleaner(vm, filename, source))
+}
+
+pub(super) use schema::validate_manifest;
+
 /// Add the optional native branch to the pinned PHAR method before parsing.
 /// Keeping the injected source on the existing line preserves reflection and
 /// diagnostics for the rest of the original class.
-pub(crate) fn patch_cleaner(vm: &Vm, filename: &[u8], source: &[u8]) -> Option<Vec<u8>> {
+fn patch_cleaner(vm: &Vm, filename: &[u8], source: &[u8]) -> Option<Vec<u8>> {
     use sha2::{Digest, Sha256};
 
     const SOURCE_SHA256: [u8; 32] = [
