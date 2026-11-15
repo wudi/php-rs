@@ -2167,8 +2167,25 @@ impl Vm {
             _ => return,
         };
         let i = argno - 1;
-        let func = self.frames[fi].func.clone();
-        let num_args = self.frames[fi].num_args as usize;
+        let frame = &self.frames[fi];
+        let num_args = frame.num_args as usize;
+        if op.code != Opcode::RecvVariadic && i < num_args {
+            let value = &frame.slots[i];
+            if !value.is_undef()
+                && frame.func.params[i].ty.as_ref().is_none_or(|ty| {
+                    // Plain scalars already accepted by the type need no
+                    // coercion. Keep refs and GC-managed values on the path
+                    // that handles their copy and drop semantics.
+                    matches!(
+                        value,
+                        Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_)
+                    ) && ty.accepts_scalar(value.ty())
+                })
+            {
+                return;
+            }
+        }
+        let func = frame.func.clone();
         let strict_caller = fi > 0
             && self.frames[fi - 1]
                 .oa
