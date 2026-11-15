@@ -178,9 +178,20 @@ def main():
             print(f"{label}: resolver produced matching lock bytes")
 
         lock_path.write_bytes(lock)
-        for label, command, runtime in commands:
-            env["PHP_RS_COMPOSER_PHP"] = runtime
-            result = subprocess.run([*command, "install", *flags], cwd=project, env=env,
+        # Exercise automatic fallback separately from an explicit VM override.
+        no_php_path = root / "no-php-path"
+        no_php_path.mkdir()
+        for tool in ("git", "unzip", "7z", "7zz"):
+            if executable := shutil.which(tool):
+                (no_php_path / tool).symlink_to(executable)
+        for label, command, runtime in [*commands, ("fallback", [binary, "composer"], None)]:
+            install_env = env.copy()
+            if runtime is None:
+                install_env.pop("PHP_RS_COMPOSER_PHP", None)
+                install_env["PATH"] = str(no_php_path)
+            else:
+                install_env["PHP_RS_COMPOSER_PHP"] = runtime
+            result = subprocess.run([*command, "install", *flags], cwd=project, env=install_env,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             if result.returncode:
                 raise SystemExit(f"{label}: {result.stdout.decode(errors='replace')}")
