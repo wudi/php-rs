@@ -319,18 +319,26 @@ pub(crate) struct RealpathCacheEntry {
 /// with `expires = t + ttl`. The realpath walk adds every existing path
 /// component, which is what `realpath_cache_get()` lists.
 pub(crate) fn realpath_cache_add(vm: &mut Vm, path: &[u8], resolved: &[u8], is_dir: bool) {
-    let now = crate::builtins::datetime::now_secs();
+    let expires = realpath_cache_expiry(vm, crate::builtins::datetime::now_secs());
+    realpath_cache_store(vm, path, resolved, is_dir, expires);
+}
+
+fn realpath_cache_expiry(vm: &Vm, now: i64) -> i64 {
     let ttl = match vm.ini.get(b"realpath_cache_ttl".as_slice()) {
         Some(v) => crate::vm::ops::to_long(&Zval::Str(v.clone())),
         None => 120,
     };
+    now + ttl
+}
+
+fn realpath_cache_store(vm: &mut Vm, path: &[u8], resolved: &[u8], is_dir: bool, expires: i64) {
     if let Some(entry) = vm.realpath_cache.get_mut(path) {
         if entry.resolved != resolved {
             entry.resolved.clear();
             entry.resolved.extend_from_slice(resolved);
         }
         entry.is_dir = is_dir;
-        entry.expires = now + ttl;
+        entry.expires = expires;
         return;
     }
     vm.realpath_cache.insert(
@@ -338,7 +346,7 @@ pub(crate) fn realpath_cache_add(vm: &mut Vm, path: &[u8], resolved: &[u8], is_d
         RealpathCacheEntry {
             resolved: resolved.to_vec(),
             is_dir,
-            expires: now + ttl,
+            expires,
         },
     );
 }
@@ -422,7 +430,7 @@ fn realpath(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.realpath_cache.shift_remove(full.as_ref());
     }
     if let Some(is_dir) = realpath_cached_parent(vm, &full, now) {
-        realpath_cache_add(vm, &full, &full, is_dir);
+        realpath_cache_store(vm, &full, &full, is_dir, realpath_cache_expiry(vm, now));
         return Zval::Str(ZStr::from_slice(&full));
     }
     // zend_virtual_cwd.c:tsrm_realpath_r with CWD_REALPATH: every component is
@@ -430,11 +438,12 @@ fn realpath(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     // non-existent final component fails even when the target exists.
     match tsrm_realpath_with_kind(&full) {
         Some((p, is_dir)) => {
-            // tsrm_realpath_r caches every existing component as it walks
+            // Zend passes the same timestamp through the recursive walk.
+            let expires = realpath_cache_expiry(vm, now);
             for prefix in realpath_prefixes(&p) {
-                realpath_cache_add(vm, prefix, prefix, true);
+                realpath_cache_store(vm, prefix, prefix, true, expires);
             }
-            realpath_cache_add(vm, &full, &p, is_dir);
+            realpath_cache_store(vm, &full, &p, is_dir, expires);
             Zval::Str(ZStr::new(p))
         }
         // with the cwd deleted, "." keeps its literal meaning (bug #77484)
