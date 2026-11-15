@@ -197,8 +197,19 @@ final class LockedInstallApplication extends Application
     protected function doRunCommand(Command $command, InputInterface $input, OutputInterface $output)
     {
         $this->useInstallConcurrency = $command instanceof \Composer\Command\InstallCommand;
-        $this->skipZipCache = $this->useInstallConcurrency
-            && $input->hasParameterOption(['--dry-run', '--download-only'], true);
+        // Resolved command classes account for aliases and abbreviations.
+        $this->skipZipCache = match (get_class($command)) {
+            \Composer\Command\AuditCommand::class,
+            \Composer\Command\CheckPlatformReqsCommand::class,
+            \Composer\Command\ShowCommand::class,
+            \Composer\Command\ValidateCommand::class => true,
+            \Composer\Command\InstallCommand::class,
+            \Composer\Command\UpdateCommand::class => $input->hasParameterOption(
+                ['--dry-run', '--download-only', '--no-install'],
+                true,
+            ),
+            default => false,
+        };
         try {
             $status = parent::doRunCommand($command, $input, $output);
         } finally {
