@@ -138,12 +138,12 @@ impl FsData {
     /// `spl_filesystem_object_get_path`: the directory the entry lives in.
     /// For a glob stream it is `pglob->path`, which the wrapper refreshes (and
     /// frees) on every read.
-    fn get_path(&self) -> Option<ZStr> {
+    fn get_path(&self) -> Option<&ZStr> {
         if self.glob {
             // glob_wrapper.c:112: a match with no directory part leaves path NULL
-            return self.glob_path.clone().filter(|p| !p.is_empty());
+            return self.glob_path.as_ref().filter(|p| !p.is_empty());
         }
-        self.path.clone()
+        self.path.as_ref()
     }
 
     /// `spl_filesystem_object_get_file_name`: the full path of the current
@@ -163,16 +163,11 @@ impl FsData {
                 } else {
                     std::path::MAIN_SEPARATOR as u8
                 };
-                let mut full = match self.get_path() {
-                    Some(p) => {
-                        let mut v = p.to_vec();
-                        v.push(slash);
-                        v
-                    }
-                    None => Vec::new(),
+                let full = match self.get_path() {
+                    Some(p) => join_entry(p, slash, name),
+                    None => ZStr::from_slice(name),
                 };
-                full.extend_from_slice(name);
-                self.file_name = Some(ZStr::new(full));
+                self.file_name = Some(full);
                 self.file_name.clone()
             }
             _ => None,
@@ -702,7 +697,7 @@ fn get_path(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     with_fs(&o, |d| match d.get_path() {
-        Some(p) => Zval::Str(p),
+        Some(p) => Zval::Str(p.clone()),
         None => Zval::empty_str(),
     })
     .unwrap_or(Zval::Null)
@@ -1441,12 +1436,7 @@ fn rdi_get_children(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         std::path::MAIN_SEPARATOR as u8
     };
     let new_sub = match sub_path {
-        Some(sp) if !sp.is_empty() => {
-            let mut v = sp.to_vec();
-            v.push(slash);
-            v.extend_from_slice(&entry);
-            ZStr::new(v)
-        }
+        Some(sp) if !sp.is_empty() => join_entry(&sp, slash, &entry),
         _ => ZStr::from_slice(&entry),
     };
     with_fs(&sub, |d| {
@@ -1478,18 +1468,21 @@ fn rdi_get_sub_pathname(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         } else {
             std::path::MAIN_SEPARATOR as u8
         };
-        let entry = d.entry_name().unwrap_or(b"").to_vec();
-        match &d.sub_path {
-            Some(sp) => {
-                let mut v = sp.to_vec();
-                v.push(slash);
-                v.extend_from_slice(&entry);
-                Zval::Str(ZStr::new(v))
-            }
-            None => Zval::Str(ZStr::from_slice(&entry)),
-        }
+        let entry = d.entry_name().unwrap_or(b"");
+        Zval::Str(match &d.sub_path {
+            Some(sp) => join_entry(sp, slash, entry),
+            None => ZStr::from_slice(entry),
+        })
     })
     .unwrap_or(Zval::Null)
+}
+
+fn join_entry(directory: &[u8], separator: u8, name: &[u8]) -> ZStr {
+    let mut path = Vec::with_capacity(directory.len() + 1 + name.len());
+    path.extend_from_slice(directory);
+    path.push(separator);
+    path.extend_from_slice(name);
+    ZStr::new(path)
 }
 
 // ---- GlobIterator ---------------------------------------------------------------------------

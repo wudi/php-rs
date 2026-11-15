@@ -1,7 +1,7 @@
 //! ext/standard/file.c, filestat.c, string.c (path functions), dir.c.
 
 use std::borrow::Cow;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 
 use super::{arg, has_arg};
@@ -2851,11 +2851,11 @@ pub(crate) fn dir_entries(vm: &mut Vm, path: &[u8]) -> Result<Vec<Vec<u8>>, std:
         return super::phar::stream::read_dir(vm, path)
             .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT));
     }
-    let full = abs_path(vm, path);
+    let full = absolute_path(&vm.cwd, path);
     let rd = std::fs::read_dir(os_path(&full))?;
     let mut names = vec![b".".to_vec(), b"..".to_vec()];
     for e in rd.flatten() {
-        names.push(e.file_name().as_bytes().to_vec());
+        names.push(e.file_name().into_vec());
     }
     Ok(names)
 }
