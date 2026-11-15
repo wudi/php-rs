@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 
 use sha2::{Digest, Sha256};
 
+use crate::array::Key;
 use crate::builtins::pcre::{PHP_PCRE_NO_ERROR, ini_long};
 use crate::vm::Vm;
 use crate::zval::Zval;
@@ -73,16 +74,59 @@ pub(super) fn patch_package_names(vm: &Vm, filename: &[u8], source: &[u8]) -> Op
     }
 
     let entry = b"public static function hasPackageNamingError(string $name, bool $isLink = false): ?string\n{";
-    let offset = memchr::memmem::find(source, entry)? + entry.len();
-    let branch = concat!(
+    let name_offset = memchr::memmem::find(source, entry)? + entry.len();
+    let name_branch = concat!(
         r" if (\function_exists('php_rs_composer_accepts_package_name')",
         r" && \php_rs_composer_accepts_package_name($name)) { return null; }",
     );
-    let mut patched = Vec::with_capacity(source.len() + branch.len());
-    patched.extend_from_slice(&source[..offset]);
-    patched.extend_from_slice(branch.as_bytes());
-    patched.extend_from_slice(&source[offset..]);
+    let metadata = memchr::memmem::find(source, b"$this->validateRegex('type',")?;
+    let links = memchr::memmem::find(source, b"$unboundConstraint = new Constraint")?;
+    let remaining_metadata = memchr::memmem::find(source, b"if ($this->validateArray('suggest')")?;
+    let errors = memchr::memmem::find(source, b"if ($this->errors) {")?;
+    let metadata_branch = concat!(
+        r"$phpRsSimpleMetadata = \function_exists('php_rs_composer_simple_package_metadata')",
+        r" && \php_rs_composer_simple_package_metadata($this->config); if (!$phpRsSimpleMetadata) { ",
+    );
+    // Keep the original version and link checks, their warnings, and the
+    // delegation to the underlying loader.
+    let mut patched =
+        Vec::with_capacity(source.len() + name_branch.len() + metadata_branch.len() + 50);
+    patched.extend_from_slice(&source[..metadata]);
+    patched.extend_from_slice(metadata_branch.as_bytes());
+    patched.extend_from_slice(&source[metadata..links]);
+    patched.extend_from_slice(b"} ");
+    patched.extend_from_slice(&source[links..remaining_metadata]);
+    patched.extend_from_slice(b"if (!$phpRsSimpleMetadata) { ");
+    patched.extend_from_slice(&source[remaining_metadata..errors]);
+    patched.extend_from_slice(b"} ");
+    patched.extend_from_slice(&source[errors..name_offset]);
+    patched.extend_from_slice(name_branch.as_bytes());
+    patched.extend_from_slice(&source[name_offset..]);
     Some(patched)
+}
+
+pub(in crate::builtins) fn simple_package_metadata(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(Zval::Arr(config)) = args.first() else {
+        return Zval::Bool(false);
+    };
+    if !matches!(config.get_str(b"type"), Some(Zval::Str(kind))
+        if matches!(kind.as_bytes(), b"library" | b"metapackage"))
+        || !config.iter().all(|(key, _)| {
+            matches!(key, Key::Str(field) if matches!(
+                field.as_bytes(), b"name" | b"version" | b"type" | b"require"
+                    | b"require-dev" | b"provide" | b"replace" | b"conflict"
+            ))
+        })
+        || vm
+            .ini
+            .get(b"disable_functions".as_slice())
+            .is_some_and(|value| !value.as_bytes().is_empty())
+        || !ordinary_pcre_limits(vm)
+    {
+        return Zval::Bool(false);
+    }
+    vm.ext.preg_last_error = PHP_PCRE_NO_ERROR;
+    Zval::Bool(true)
 }
 
 pub(in crate::builtins) fn accepts_package_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -102,14 +146,17 @@ pub(in crate::builtins) fn accepts_package_name(vm: &mut Vm, args: &mut [Zval]) 
     }
     // Composer can report a PCRE error under restricted limits even for an
     // otherwise valid name. Use the limits the engine actually applies.
-    if !vm.builtin_fns.contains_key(b"preg_match".as_slice())
-        || (ini_long(vm, b"pcre.backtrack_limit", 1_000_000) as u32) < 1_000_000
-        || (ini_long(vm, b"pcre.recursion_limit", 100_000) as u32) < 100_000
-    {
+    if !ordinary_pcre_limits(vm) {
         return Zval::Bool(false);
     }
     vm.ext.preg_last_error = PHP_PCRE_NO_ERROR;
     Zval::Bool(true)
+}
+
+fn ordinary_pcre_limits(vm: &Vm) -> bool {
+    vm.builtin_fns.contains_key(b"preg_match".as_slice())
+        && (ini_long(vm, b"pcre.backtrack_limit", 1_000_000) as u32) >= 1_000_000
+        && (ini_long(vm, b"pcre.recursion_limit", 100_000) as u32) >= 100_000
 }
 
 fn normal_name_component(component: &[u8]) -> bool {

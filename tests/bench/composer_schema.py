@@ -57,6 +57,41 @@ while (($line = fgets(STDIN)) !== false) {
 }
 """
 
+CHECK_METADATA = r"""
+$loader = new Composer\Package\Loader\ValidatingArrayLoader(new Composer\Package\Loader\ArrayLoader());
+$dumper = new Composer\Package\Dumper\ArrayDumper();
+while (($line = fgets(STDIN)) !== false) {
+    $config = json_decode($line, true, 512, JSON_THROW_ON_ERROR);
+    try {
+        $result = $dumper->dump($loader->load($config));
+    } catch (Throwable $error) {
+        $result = [get_class($error), $error->getMessage()];
+    }
+    echo json_encode([$result, $loader->getErrors(), $loader->getWarnings(), preg_last_error()]), PHP_EOL;
+}
+"""
+
+
+def check_package_metadata(php, vm, phar, env, native_env):
+    base = {"name": "fixture/package", "version": "1.0.0", "type": "metapackage"}
+    cases = [base]
+    for kind in ("metapackage", "library", "plugin", None):
+        for field in ("require", "require-dev", "conflict", "replace", "provide"):
+            for links in (None, False, [], {"other/package": "^1.2"}, {"other/package": ">2 <1"},
+                          {"Fixture/example": "self.version"}, {"fixture/package": "*"}):
+                cases.append(base | {"type": kind, field: links})
+    for field in ("bin", "description", "authors", "funding", "extra", "autoload", "source", "dist"):
+        for value in (None, [], "invalid", {"example": True}):
+            cases.append(base | {field: value})
+    payload = ("\n".join(map(json.dumps, cases)) + "\n").encode()
+
+    def diagnostics(binary, case_env):
+        return subprocess.check_output([binary, "-r", BOOT + CHECK_METADATA, phar],
+                                       input=payload, env=case_env, timeout=30)
+
+    assert diagnostics(vm, native_env) == diagnostics(php, env)
+    print(f"{len(cases)} package-metadata results and diagnostics matched")
+
 
 def check_package_names(php, vm, phar, env, native_env):
     components = ["", "a", "1", "one", "with-dash", "with--dash", "with---dash",
@@ -186,6 +221,7 @@ def main():
     print(f"{len(manifests)} manifests, {len(native)} native accepts, "
           f"{len(official - native)} valid fallbacks, no false accepts")
     check_package_names(args.php, vm, phar, env, native_env)
+    check_package_metadata(args.php, vm, phar, env, native_env)
 
 
 if __name__ == "__main__":

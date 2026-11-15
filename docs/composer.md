@@ -72,7 +72,9 @@ and verifies both the PHP source and schema content. The native check
 currently handles ASCII strings without control characters and integers in
 PHP's signed range. Composer's validator handles rejected or unsupported
 inputs and still produces the diagnostics. The same option also accelerates
-ordinary lowercase package names in the pinned package loader. Run
+ordinary lowercase names and the validation of simple package metadata in
+the pinned package loader. Composer validates versions and dependency
+links through its usual path. Run
 `python3 tests/bench/composer_schema.py /path/to/composer.phar` to check
 native acceptance against Composer across generated schema boundary cases.
 

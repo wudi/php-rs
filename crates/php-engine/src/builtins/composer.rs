@@ -16,7 +16,7 @@ pub(crate) fn patch_source(vm: &Vm, filename: &[u8], source: &[u8]) -> Option<Ve
         .or_else(|| patch_cleaner(vm, filename, source))
 }
 
-pub(super) use schema::{accepts_package_name, validate_manifest};
+pub(super) use schema::{accepts_package_name, simple_package_metadata, validate_manifest};
 
 /// Add the optional native branch to the pinned PHAR method before parsing.
 /// Keeping the injected source on the existing line preserves reflection and
