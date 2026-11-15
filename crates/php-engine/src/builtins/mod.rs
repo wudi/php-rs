@@ -650,11 +650,9 @@ pub fn zpp_arg_override(
         // needs the vm, and it must name the declared type. powmod has two
         // such parameters (powmod's scale is arg #3).
         1 | 2
-            if func.scope.is_some_and(|s| {
-                crate::class::class_by_id(s).lcname.as_bytes() == b"bcmath\\number"
-            }) && ((argno == 1
+            if ((argno == 1
                 && matches!(
-                    func.name.as_bytes(),
+                    name,
                     b"add"
                         | b"sub"
                         | b"mul"
@@ -665,7 +663,10 @@ pub fn zpp_arg_override(
                         | b"powmod"
                         | b"compare"
                 ))
-                || (argno == 2 && func.name.as_bytes() == b"powmod")) =>
+                || (argno == 2 && name == b"powmod"))
+                && func.scope.is_some_and(|s| {
+                    crate::class::class_by_id(s).lcname.as_bytes() == b"bcmath\\number"
+                }) =>
         {
             return Some(TypeDecl::simple(mask::MIXED));
         }
@@ -794,11 +795,11 @@ pub fn pre_zpp_deprecation(vm: &mut crate::vm::Vm, func: &crate::func::Func, num
     if num_args <= 2 {
         return;
     }
-    let scope = func
-        .scope
-        .map(|s| crate::class::class_by_id(s).lcname.clone());
     let name = func.name.as_bytes();
-    let in_class = |lc: &[u8]| scope.as_ref().is_some_and(|s| s.as_bytes() == lc);
+    let in_class = |lc: &[u8]| {
+        func.scope
+            .is_some_and(|s| crate::class::class_by_id(s).lcname.as_bytes() == lc)
+    };
     if name.eq_ignore_ascii_case(b"set") && in_class(b"intlcalendar") {
         vm.deprecated(
             "Calling IntlCalendar::set() with more than 2 arguments is deprecated, use either IntlCalendar::setDate() or IntlCalendar::setDateTime() instead",
@@ -823,7 +824,11 @@ pub fn zpp_skipped(func: &crate::func::Func) -> bool {
     // TypeError (php_date.c:5194)
     (func.name.as_bytes().eq_ignore_ascii_case(b"__construct")
         && func.scope.is_some_and(|s| {
-            crate::class::class_by_id(s).lcname.as_bytes() == b"dateperiod"
+            // ReflectionAttribute::__construct also throws before its own ZPP.
+            matches!(
+                crate::class::class_by_id(s).lcname.as_bytes(),
+                b"dateperiod" | b"reflectionattribute"
+            )
         }))
         || func.name.as_bytes().eq_ignore_ascii_case(b"invoke")
         || func.name.as_bytes().eq_ignore_ascii_case(b"invokeArgs")
@@ -832,11 +837,6 @@ pub fn zpp_skipped(func: &crate::func::Func) -> bool {
         || (func.name.as_bytes().eq_ignore_ascii_case(b"__invoke")
             && func.scope.is_some_and(|s| {
                 crate::class::class_by_id(s).lcname.as_bytes() == b"closure"
-            }))
-        // ReflectionAttribute::__construct throws before its own ZPP
-        || (func.name.as_bytes().eq_ignore_ascii_case(b"__construct")
-            && func.scope.is_some_and(|s| {
-                crate::class::class_by_id(s).lcname.as_bytes() == b"reflectionattribute"
             }))
         // session_set_save_handler parses "O|b" / "ffffff|f!f!f!" itself: the
         // stub's `callable` types would report the wrong argument first
