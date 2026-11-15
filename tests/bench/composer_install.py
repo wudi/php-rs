@@ -111,6 +111,7 @@ def main():
         subprocess.run([*commands["php-rs"], "--version"], env=env, check=True)
         for run in range(args.runs):
             snapshots = {}
+            unchanged_outputs = {}
             labels = list(commands)
             if run % 2:
                 labels.reverse()
@@ -178,11 +179,14 @@ def main():
                         if proc.returncode:
                             raise SystemExit(f"{directory.name} {mode} exited {proc.returncode}\n"
                                              + proc.stdout.decode(errors="replace"))
+                        return proc.stdout
 
                     if len(active_projects) == 1:
                         start = time.perf_counter()
-                        install(project)
+                        output = install(project)
                         elapsed = time.perf_counter() - start
+                        if mode == "unchanged" and not with_plugins:
+                            unchanged_outputs[label] = output
                     else:
                         with ThreadPoolExecutor(max_workers=len(active_projects)) as pool:
                             start = time.perf_counter()
@@ -217,6 +221,13 @@ def main():
                         if directory.exists():
                             shutil.rmtree(directory)
             expected = snapshots["official", first_mode, 0]
+            if unchanged_outputs:
+                official_output = unchanged_outputs.pop("official")
+                for label, output in unchanged_outputs.items():
+                    if output != official_output:
+                        raise SystemExit(f"{label}: unchanged install output differs\n"
+                                         f"official: {official_output!r}\n{label}: {output!r}")
+                print("Unchanged install output matched official Composer", flush=True)
             for case, actual in snapshots.items():
                 baseline = snapshots["official", case[1], case[2]] if args.with_scripts else expected
                 if actual != baseline:

@@ -52,7 +52,8 @@ Use a real project with both Composer files and public dist packages. The
 benchmark copies both files as-is, runs official and php-rs installs on the
 same PHP with scripts and plugins disabled, and compares vendor file contents, file and directory modes, empty
 directories, and symlink targets. It also checks
-that the autoloader runs and both inputs remain byte-identical.
+that the autoloader runs, both inputs remain byte-identical, and the
+unchanged install produces the same combined stdout and stderr.
 
 ```sh
 cargo build --release
