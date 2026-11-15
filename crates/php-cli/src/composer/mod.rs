@@ -3,6 +3,7 @@ mod binary;
 mod cache;
 mod download;
 mod install;
+mod lockfile;
 mod metadata;
 mod platform;
 mod version;
@@ -36,16 +37,16 @@ pub(super) fn dispatch(mut args: impl Iterator<Item = OsString>) -> Option<ExitC
         Some("install" | "i") => install::run(args),
         None | Some("--help" | "-h") => {
             install::help();
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Some("--version" | "-V") => {
             println!("php-rs Composer {}", env!("CARGO_PKG_VERSION"));
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Some(command) => Err(format!("unsupported Composer command: {command}").into()),
     };
     Some(match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(status) => status,
         Err(error) => {
             eprintln!("php-rs composer: {error}");
             ExitCode::FAILURE

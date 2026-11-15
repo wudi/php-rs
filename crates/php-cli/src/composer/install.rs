@@ -3,9 +3,9 @@ use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitCode, Stdio};
 
-use super::{Result, autoload, binary, cache::Cache, download, metadata, version};
+use super::{Result, autoload, binary, cache::Cache, download, lockfile, metadata, version};
 
 #[derive(Default)]
 struct Options {
@@ -31,15 +31,50 @@ pub(super) fn help() {
     println!("Usage: php-rs composer install [--working-dir DIR] [--no-dev] [--no-autoloader]");
 }
 
-pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
+pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     let Some(options) = parse_options(args)? else {
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     };
     let root = options.directory.canonicalize()?;
-    let manifest = read_json(&root.join("composer.json"))?;
+    let manifest_path = root.join("composer.json");
+    let source = fs::read(&manifest_path)?;
+    let manifest = json_from_bytes(&manifest_path, &source)?;
     let lock = read_json(&root.join("composer.lock"))?;
     if !options.no_scripts && manifest.get("scripts").is_some() {
         return Err("project scripts require --no-scripts for the native installer".into());
+    }
+    let development = if options.no_dev {
+        ""
+    } else {
+        " (including require-dev)"
+    };
+    eprintln!("Installing dependencies from lock file{development}");
+    if !lockfile::is_fresh(&source, &lock)? {
+        eprintln!(
+            "Warning: The lock file is not up to date with the latest changes in composer.json. You may be getting outdated dependencies. It is recommended that you run `composer update` or `composer update <package name>`."
+        );
+    }
+    let missing = lockfile::missing(&manifest, &lock, !options.no_dev);
+    if !missing.is_empty() {
+        for diagnostic in missing {
+            eprintln!("{diagnostic}");
+        }
+        eprintln!(
+            "This usually happens when composer files are incorrectly merged or the composer.json file is manually edited."
+        );
+        eprintln!(
+            "Read more about correctly resolving merge conflicts https://getcomposer.org/doc/articles/resolving-merge-conflicts.md"
+        );
+        eprintln!(
+            "and prefer using the \"require\" command over editing the composer.json file directly https://getcomposer.org/doc/03-cli.md#require--r"
+        );
+        if manifest
+            .pointer("/config/allow-missing-requirements")
+            .and_then(Value::as_bool)
+            != Some(true)
+        {
+            return Ok(ExitCode::from(4));
+        }
     }
     let packages = locked_packages(&lock, &options)?;
     let vendor_dir = env::var_os("COMPOSER_VENDOR_DIR")
@@ -82,13 +117,12 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
                 !options.no_dev,
             )?;
         }
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
     if vendor.symlink_metadata().is_ok() && fs::read_dir(&vendor)?.next().is_some() {
         return Err("native installation currently requires an empty vendor directory".into());
     }
 
-    eprintln!("Installing dependencies from lock file");
     eprintln!(
         "Package operations: {} installs, 0 updates, 0 removals",
         packages.len()
@@ -132,7 +166,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
         )?;
     }
     fs::rename(staging, vendor)?;
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>> {
@@ -171,8 +205,12 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Opti
 
 fn read_json(path: &Path) -> Result<Value> {
     let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    json_from_bytes(path, &bytes)
+}
+
+fn json_from_bytes(path: &Path, bytes: &[u8]) -> Result<Value> {
     let value: Value =
-        serde_json::from_slice(&bytes).map_err(|error| format!("{}: {error}", path.display()))?;
+        serde_json::from_slice(bytes).map_err(|error| format!("{}: {error}", path.display()))?;
     if !value.is_object() {
         return Err(format!("{}: expected a JSON object", path.display()).into());
     }

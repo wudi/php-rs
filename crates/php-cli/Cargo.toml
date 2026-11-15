@@ -21,6 +21,8 @@ name = "php_cli"
 path = "src/lib.rs"
 
 [dependencies]
+indexmap = "2"
+serde = "1"
 php-ast = { path = "../php-ast" }
 md-5 = "0.11"
 php-lexer = { path = "../php-lexer" }

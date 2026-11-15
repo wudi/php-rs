@@ -1,14 +1,11 @@
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::Path;
-use std::sync::LazyLock;
 
-use regex::Regex;
-use serde_json::{Map, Value, json};
-
-use super::{Result, install::Package, relative_path, version};
+use super::{Result, install::Package, lockfile::is_platform, relative_path, version};
 
 type Fields = Vec<(&'static str, Value)>;
 
@@ -171,16 +168,13 @@ fn add_virtual_versions(
     pretty: &str,
     dev: bool,
 ) {
-    static PLATFORM: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)^(?:php(?:-64bit|-ipv6|-zts|-debug)?|hhvm|(?:ext|lib)-[a-z0-9](?:[_.-]?[a-z0-9]+)*|composer(?:-(?:plugin|runtime)-api)?)$").unwrap()
-    });
     for (source, output) in [("replace", "replaced"), ("provide", "provided")] {
         if let Some(links) = package.get(source).and_then(Value::as_object) {
             for (name, constraint) in links {
                 let Some(constraint) = constraint.as_str() else {
                     continue;
                 };
-                if PLATFORM.is_match(name) {
+                if is_platform(name) {
                     continue;
                 }
                 let fields = versions

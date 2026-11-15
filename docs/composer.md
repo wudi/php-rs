@@ -26,8 +26,10 @@ The generated autoloader checks the PHP version and 64-bit runtime requirements.
 Setting `config.platform-check` to `true` also checks required extensions,
 and setting it to `false` suppresses the generated check. Extension provider
 matching currently handles exact and wildcard constraints.
-Optimized classmap generation, install-time platform and lock freshness
-validation, Windows binary proxies, plugins,
+The installer warns when the lock fingerprint is stale and detects missing
+direct production and development requirements before downloading. Constraint
+validation for versions already present in the lock remains to be implemented.
+Optimized classmap generation, install-time platform validation, Windows binary proxies, plugins,
 scripts, non-ZIP distributions, source checkouts and incremental changes
 remain to be implemented. The installer downloads and extracts packages in
 parallel with up to 32 workers by default. Set `COMPOSER_MAX_PARALLEL_HTTP`
