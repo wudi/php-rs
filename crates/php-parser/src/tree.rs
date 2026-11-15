@@ -32,18 +32,26 @@ pub struct Ctx<'a> {
 /// Token visibility for backup_doc_comment. An attribute group saves the
 /// outer pending comment; declarations inside it see only that group's tokens.
 struct DocScope {
-    tokens: Vec<php_lexer::Token>,
+    // With no attribute groups, the scope uses the original token list.
+    tokens: Option<Vec<php_lexer::Token>>,
     comments: Vec<usize>,
 }
 
 impl DocScope {
     fn new(tokens: Vec<php_lexer::Token>) -> Self {
-        let comments = tokens
+        let comments = Self::comment_positions(&tokens);
+        Self {
+            tokens: Some(tokens),
+            comments,
+        }
+    }
+
+    fn comment_positions(tokens: &[php_lexer::Token]) -> Vec<usize> {
+        tokens
             .iter()
             .enumerate()
             .filter_map(|(i, t)| (t.kind == php_lexer::TokenKind::DocComment).then_some(i))
-            .collect();
-        Self { tokens, comments }
+            .collect()
     }
 }
 
@@ -129,23 +137,30 @@ impl<'a> Ctx<'a> {
                 _ => {}
             }
         }
-        let mut scoped = vec![Vec::new(); groups.len() + 1];
-        let mut group = 0;
-        for token in &tokens {
-            while group < groups.len() && token.start >= groups[group].1 {
-                group += 1;
+        let doc_scopes = if groups.is_empty() {
+            vec![DocScope {
+                tokens: None,
+                comments: DocScope::comment_positions(&tokens),
+            }]
+        } else {
+            let mut scoped = vec![Vec::new(); groups.len() + 1];
+            let mut group = 0;
+            for token in &tokens {
+                while group < groups.len() && token.start >= groups[group].1 {
+                    group += 1;
+                }
+                let scope = if group < groups.len()
+                    && token.start >= groups[group].0
+                    && token.end <= groups[group].1
+                {
+                    group + 1
+                } else {
+                    0
+                };
+                scoped[scope].push(*token);
             }
-            let scope = if group < groups.len()
-                && token.start >= groups[group].0
-                && token.end <= groups[group].1
-            {
-                group + 1
-            } else {
-                0
-            };
-            scoped[scope].push(*token);
-        }
-        let doc_scopes = scoped.into_iter().map(DocScope::new).collect();
+            scoped.into_iter().map(DocScope::new).collect()
+        };
         Ctx {
             src,
             line_starts,
@@ -177,7 +192,7 @@ impl<'a> Ctx<'a> {
         } else {
             &self.doc_scopes[0]
         };
-        let vis = &scope.tokens;
+        let vis = scope.tokens.as_deref().unwrap_or(&self.tokens);
         let seen = vis.partition_point(|t| t.start < at);
         let comment = scope.comments.partition_point(|&i| i < seen);
         let pos = *scope.comments.get(comment.checked_sub(1)?)?;
