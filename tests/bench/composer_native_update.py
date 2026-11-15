@@ -10,6 +10,8 @@ import subprocess
 import tempfile
 import zipfile
 
+from composer_locked import vendor_snapshot
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -117,7 +119,68 @@ def verify(root, official, native):
         assert results[0] == results[1]
         assert results[1]["packages"][0]["version"] == ("1.0.0" if canonical else "1.1.0")
 
+    verify_install_update(root, official, native, run, flags, base)
     print("Local package resolution, platform backtracking, virtual links, dev locks, policy and official install matched")
+
+
+def verify_install_update(root, official, native, run, flags, base):
+    manifest = dict(base, scripts={
+        "pre-update-cmd": ["@putenv NATIVE_UPDATE_FIXTURE=shared", "@php hook.php pre-update"],
+        "pre-install-cmd": "@php hook.php pre-install",
+        "pre-autoload-dump": "@php hook.php pre-autoload",
+        "post-autoload-dump": "@php hook.php post-autoload",
+        "post-update-cmd": "@php hook.php post-update",
+        "post-install-cmd": "@php hook.php post-install",
+    })
+    hook = """<?php file_put_contents('events', $argv[1].':'.getenv('NATIVE_UPDATE_FIXTURE')
+        .':'.getenv('COMPOSER_DEV_MODE').PHP_EOL, FILE_APPEND);"""
+    script_flags = [flag for flag in flags if flag != "--no-scripts"]
+    projects = []
+    for label, command in (("official", official), ("rust", native)):
+        project = root / f"update-install-{label}"
+        project.mkdir()
+        (project / "hook.php").write_text(hook)
+        projects.append((project, command))
+
+    for index, (action, extra, lock_enabled, development) in enumerate([
+        ("update", ["--dry-run"], True, True),
+        ("update", [], True, True),
+        ("update", ["--no-dev", "--optimize-autoloader"], True, False),
+        ("install", [], True, True),
+        ("update", [], False, True),
+    ]):
+        snapshots = []
+        for project, command in projects:
+            lock = project / "composer.lock"
+            events = project / "events"
+            events.unlink(missing_ok=True)
+            current = json.loads(json.dumps(manifest))
+            current["config"]["lock"] = lock_enabled
+            if index == 2:
+                current["require"]["fixture/application"] = "1.0.0"
+            if action == "install" or not lock_enabled:
+                lock.unlink(missing_ok=True)
+            (project / "composer.json").write_text(json.dumps(current))
+            run([*command, action, *script_flags, *extra], project)
+            if "--dry-run" in extra:
+                assert not lock.exists()
+                assert not events.exists()
+                assert not (project / "vendor").exists()
+                continue
+            assert lock.exists() == lock_enabled
+            assert (project / "vendor/fixture/artifact/payload.txt").read_text() == "locked artifact"
+            installed = project / "vendor/composer/installed.json"
+            assert json.loads(installed.read_bytes())["dev"] == development
+            expected = ["pre-update", "pre-autoload", "post-autoload", "post-update"]
+            assert events.read_text().splitlines() == [
+                f"{event}:shared:{int(development)}" for event in expected
+            ]
+            snapshots.append((json.loads(lock.read_bytes()) if lock.exists() else None,
+                              vendor_snapshot(project / "vendor", True)))
+        if snapshots:
+            assert snapshots[0] == snapshots[1], (action, extra)
+
+    print("Update-and-install, lockless install, disabled lock writing and script events matched")
 
 
 if __name__ == "__main__":

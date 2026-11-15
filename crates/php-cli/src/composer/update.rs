@@ -3,79 +3,87 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
 use serde_json::{Map, Value, json};
 
 use super::{
-    Result, binary,
+    Result,
     constraint::Constraint,
-    install::{json_from_bytes, read_json, valid_package_name, vendor_directory},
+    install::{self, json_from_bytes, read_json, valid_package_name},
     lockfile::{self, Json, is_platform},
     platform_install::{Filter, Platform},
-    scripts::Scripts,
     version,
 };
 
 #[derive(Default)]
 struct Options {
-    directory: PathBuf,
     no_install: bool,
-    no_scripts: bool,
     prefer_lowest: bool,
     prefer_stable: bool,
-    dry_run: bool,
 }
 
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
-    let mut options = Options {
-        directory: ".".into(),
-        ..Options::default()
-    };
+    let mut options = Options::default();
+    let mut install_args = Vec::new();
     let mut args = args;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--help" | "-h") => {
-                println!("Usage: php-rs composer update --no-install [--dry-run]");
+                println!("Usage: php-rs composer update [--no-install] [--dry-run]");
                 return Ok(ExitCode::SUCCESS);
             }
             Some("--no-install") => options.no_install = true,
-            Some("--dry-run") => options.dry_run = true,
             Some("--prefer-lowest") => options.prefer_lowest = true,
             Some("--prefer-stable") => options.prefer_stable = true,
-            Some("--no-scripts") => options.no_scripts = true,
+            Some("--no-audit") => {}
             Some(
-                "--no-audit" | "--no-interaction" | "-n" | "--no-plugins" | "--no-ansi"
-                | "--no-progress",
-            ) => {}
-            Some("--working-dir" | "-d") => {
-                options.directory = args.next().ok_or("missing working directory")?.into();
+                "--working-dir"
+                | "-d"
+                | "--prefer-install"
+                | "--ignore-platform-req"
+                | "--apcu-autoloader-prefix",
+            ) => {
+                install_args.push(arg);
+                install_args.push(args.next().ok_or("missing update option value")?);
             }
-            Some(arg) if arg.starts_with("--working-dir=") => {
-                options.directory = arg["--working-dir=".len()..].into();
+            Some(value) if value.starts_with('-') && value != "--download-only" => {
+                install_args.push(arg)
             }
             _ => {
                 return Err(format!("unsupported update option: {}", arg.to_string_lossy()).into());
             }
         }
     }
-    if !options.no_install && !options.dry_run {
-        return Err("native update currently requires --no-install or --dry-run".into());
-    }
-    let root = options.directory.canonicalize()?;
+    let Some(mut install_options) = install::parse_options(install_args.into_iter())? else {
+        return Ok(ExitCode::SUCCESS);
+    };
+    let root = install_options.directory.canonicalize()?;
     let manifest_path = root.join("composer.json");
     let source = fs::read(&manifest_path)?;
     let manifest = json_from_bytes(&manifest_path, &source)?;
-    let vendor = vendor_directory(&manifest)?;
-    let bin = binary::directory(&manifest, &root, &vendor)?;
-    let mut scripts = Scripts::new(
-        &manifest,
-        &root,
-        root.join(vendor).join(bin),
-        !options.no_scripts && !options.dry_run,
-        true,
-    );
+    install_options.enable_config(&manifest)?;
+    resolve(&root, &source, &manifest, install_options, options)
+}
+
+pub(super) fn resolve_and_install(
+    root: &Path,
+    source: &[u8],
+    manifest: &Value,
+    options: install::Options,
+) -> Result<ExitCode> {
+    resolve(root, source, manifest, options, Options::default())
+}
+
+fn resolve(
+    root: &Path,
+    source: &[u8],
+    manifest: &Value,
+    install_options: install::Options,
+    options: Options,
+) -> Result<ExitCode> {
+    let mut scripts = install::scripts(root, manifest, &install_options)?;
     let status = scripts.dispatch("pre-update-cmd")?;
     if status != ExitCode::SUCCESS {
         return Ok(status);
@@ -84,10 +92,10 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     let stability = stability_name(minimum).ok_or("invalid minimum-stability")?;
     let prefer_stable =
         options.prefer_stable || manifest["prefer-stable"].as_bool().unwrap_or(false);
-    let flags = stability_flags(&manifest, stability)?;
+    let flags = stability_flags(manifest, stability)?;
     let pool = load_pool(
-        &source,
-        &manifest,
+        source,
+        manifest,
         stability,
         &flags,
         prefer_stable,
@@ -98,14 +106,14 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    let platform = Platform::load(&manifest, &json!({"platform-overrides": &overrides}), &[]);
+    let platform = Platform::load(manifest, &json!({"platform-overrides": &overrides}), &[]);
     let root_version = std::env::var("COMPOSER_ROOT_VERSION").ok();
     let root_version = root_version
         .as_deref()
         .or_else(|| manifest["version"].as_str())
         .unwrap_or("1.0.0");
     let root_package = Candidate::load(
-        &manifest,
+        manifest,
         manifest["name"].as_str().unwrap_or("__root__"),
         root_version,
     )?;
@@ -116,7 +124,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         root: &root_package,
         root_dev: &root_dev,
         platform,
-        filter: Filter::default(),
+        filter: &install_options.platform_filter,
     };
     eprintln!("Updating dependencies");
     let result = solver
@@ -124,9 +132,10 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         .conflicts
         .iter()
         .find(|link| {
-            solver
-                .platform
-                .matches_version(&link.name, &link.constraint)
+            !solver.filter.ignores(&link.name)
+                && solver
+                    .platform
+                    .matches_version(&link.name, &link.constraint)
         })
         .map_or_else(|| solver.solve(&mut state), Err);
     if let Err(requirement) = result {
@@ -163,7 +172,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
             "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
             "This file is @generated automatically"
         ],
-        "content-hash": lockfile::content_hash(&source)?,
+        "content-hash": lockfile::content_hash(source)?,
         "packages": packages,
         "packages-dev": dev_packages,
         "aliases": [],
@@ -178,14 +187,26 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     if !overrides.is_empty() {
         lock["platform-overrides"] = Value::Object(overrides);
     }
-    if !options.dry_run
+    if !install_options.dry_run
         && manifest["config"]["lock"].as_bool() != Some(false)
         && !read_json(&root.join("composer.lock")).is_ok_and(|current| current == lock)
     {
         eprintln!("Writing lock file");
-        write_lock(&root, &lock)?;
+        write_lock(root, &lock)?;
     }
-    scripts.dispatch("post-update-cmd")
+    if options.no_install {
+        scripts.dispatch("post-update-cmd")
+    } else {
+        install::install_locked(
+            root,
+            source,
+            manifest,
+            &lock,
+            install_options,
+            &mut scripts,
+            "post-update-cmd",
+        )
+    }
 }
 
 fn write_lock(root: &Path, lock: &Value) -> Result<()> {
@@ -394,7 +415,7 @@ struct Solver<'a> {
     root: &'a Candidate<'a>,
     root_dev: &'a [Link],
     platform: Platform,
-    filter: Filter,
+    filter: &'a Filter,
 }
 
 impl<'a> Solver<'a> {
@@ -402,7 +423,7 @@ impl<'a> Solver<'a> {
         (is_platform(&link.name)
             && self
                 .platform
-                .failure(&link.name, &link.text, &self.filter)
+                .failure(&link.name, &link.text, self.filter)
                 .is_none())
             || self.root.provides(link)
             || state
@@ -425,24 +446,25 @@ impl<'a> Solver<'a> {
         let mut missing = None;
         let mut next: Option<(&Link, Vec<&Candidate<'_>>)> = None;
         for link in required.filter(|link| !self.satisfied(state, link)) {
-            let choices: Vec<_> =
-                self.pool
-                    .get(&link.name)
-                    .into_iter()
-                    .flatten()
-                    .filter(|candidate| {
-                        !state.selected.contains_key(candidate.name.as_str())
-                            && candidate.provides(link)
-                            && !candidate.conflicts(self.root)
-                            && !candidate.conflicts.iter().any(|link| {
-                                self.platform.matches_version(&link.name, &link.constraint)
-                            })
-                            && !state
-                                .selected
-                                .values()
-                                .any(|other| candidate.conflicts(other))
-                    })
-                    .collect();
+            let choices: Vec<_> = self
+                .pool
+                .get(&link.name)
+                .into_iter()
+                .flatten()
+                .filter(|candidate| {
+                    !state.selected.contains_key(candidate.name.as_str())
+                        && candidate.provides(link)
+                        && !candidate.conflicts(self.root)
+                        && !candidate.conflicts.iter().any(|link| {
+                            !self.filter.ignores(&link.name)
+                                && self.platform.matches_version(&link.name, &link.constraint)
+                        })
+                        && !state
+                            .selected
+                            .values()
+                            .any(|other| candidate.conflicts(other))
+                })
+                .collect();
             if choices.is_empty() {
                 missing.get_or_insert(link);
             } else if next

@@ -10,23 +10,23 @@ use super::{
     cache::{self, Cache, CachePaths},
     download, git_source, lockfile, metadata, platform_install, preference,
     scripts::Scripts,
-    transaction, version,
+    transaction, update, version,
 };
 
 #[derive(Default)]
-struct Options {
-    directory: PathBuf,
-    no_dev: bool,
-    no_scripts: bool,
+pub(super) struct Options {
+    pub(super) directory: PathBuf,
+    pub(super) no_dev: bool,
+    pub(super) no_scripts: bool,
     no_plugins: bool,
     no_autoloader: bool,
     autoload: autoload::Options,
     no_cache: bool,
     download_only: bool,
-    dry_run: bool,
+    pub(super) dry_run: bool,
     verbose: bool,
     preference: Option<preference::Mode>,
-    platform_filter: platform_install::Filter,
+    pub(super) platform_filter: platform_install::Filter,
 }
 
 pub(super) struct Package {
@@ -64,34 +64,82 @@ pub(super) fn help() {
 }
 
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
-    let Some(options) = parse_options(args)? else {
+    let Some(mut options) = parse_options(args)? else {
         return Ok(ExitCode::SUCCESS);
     };
     let root = options.directory.canonicalize()?;
     let manifest_path = root.join("composer.json");
     let source = fs::read(&manifest_path)?;
     let manifest = json_from_bytes(&manifest_path, &source)?;
-    let lock = read_json(&root.join("composer.lock"))?;
-    let mut options = options;
-    options.autoload.enable_config(&manifest);
-    if options.autoload.strict_psr && !options.autoload.optimize {
-        return Err("--strict-psr-autoloader mode only works with optimized autoloader, use --optimize-autoloader or --classmap-authoritative if you want a strict return value.".into());
+    options.enable_config(&manifest)?;
+    let lock_path = root.join("composer.lock");
+    if manifest["config"]["lock"].as_bool() == Some(false) || !lock_path.try_exists()? {
+        let reason = if manifest["config"]["lock"].as_bool() == Some(false) {
+            "Lockfile creation is disabled in config."
+        } else {
+            "No composer.lock file present."
+        };
+        eprintln!(
+            "{reason} Updating dependencies to latest instead of installing from lock file. See https://getcomposer.org/install for more information."
+        );
+        return update::resolve_and_install(&root, &source, &manifest, options);
     }
-    let vendor_dir = vendor_directory(&manifest)?;
-    let bin_dir = binary::directory(&manifest, &root, &vendor_dir)?;
-    let vendor = root.join(&vendor_dir);
-    let parent = vendor.parent().expect("vendor has a parent");
-    let mut scripts = Scripts::new(
-        &manifest,
-        &root,
-        vendor.join(&bin_dir),
-        !options.no_scripts && !options.dry_run,
-        !options.no_dev,
-    );
+    let lock = read_json(&lock_path)?;
+    let mut scripts = scripts(&root, &manifest, &options)?;
     let status = scripts.dispatch("pre-install-cmd")?;
     if status != ExitCode::SUCCESS {
         return Ok(status);
     }
+    install_locked(
+        &root,
+        &source,
+        &manifest,
+        &lock,
+        options,
+        &mut scripts,
+        "post-install-cmd",
+    )
+}
+
+impl Options {
+    pub(super) fn enable_config(&mut self, manifest: &Value) -> Result<()> {
+        self.autoload.enable_config(manifest);
+        if self.autoload.strict_psr && !self.autoload.optimize {
+            return Err("--strict-psr-autoloader mode only works with optimized autoloader, use --optimize-autoloader or --classmap-authoritative if you want a strict return value.".into());
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn scripts<'a>(
+    root: &'a Path,
+    manifest: &'a Value,
+    options: &Options,
+) -> Result<Scripts<'a>> {
+    let vendor = vendor_directory(manifest)?;
+    let bin = binary::directory(manifest, root, &vendor)?;
+    Ok(Scripts::new(
+        manifest,
+        root,
+        root.join(vendor).join(bin),
+        !options.no_scripts && !options.dry_run,
+        !options.no_dev,
+    ))
+}
+
+pub(super) fn install_locked(
+    root: &Path,
+    source: &[u8],
+    manifest: &Value,
+    lock: &Value,
+    options: Options,
+    scripts: &mut Scripts<'_>,
+    post_event: &str,
+) -> Result<ExitCode> {
+    let vendor_dir = vendor_directory(manifest)?;
+    let bin_dir = binary::directory(manifest, root, &vendor_dir)?;
+    let vendor = root.join(&vendor_dir);
+    let parent = vendor.parent().expect("vendor has a parent");
     let development = if options.no_dev {
         ""
     } else {
@@ -101,12 +149,12 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     if options.dry_run {
         eprintln!("Verifying lock file contents can be installed on current platform.");
     }
-    if !lockfile::is_fresh(&source, &lock)? {
+    if !lockfile::is_fresh(source, lock)? {
         eprintln!(
             "Warning: The lock file is not up to date with the latest changes in composer.json. You may be getting outdated dependencies. It is recommended that you run `composer update` or `composer update <package name>`."
         );
     }
-    let missing = lockfile::missing(&manifest, &lock, !options.no_dev);
+    let missing = lockfile::missing(manifest, lock, !options.no_dev);
     if !missing.is_empty() {
         for diagnostic in missing {
             eprintln!("{diagnostic}");
@@ -128,14 +176,14 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
             return Ok(ExitCode::from(4));
         }
     }
-    let preference = preference::Preferences::new(&root, &source, &manifest, options.preference)?;
-    let mut packages = locked_packages(&lock, &options, &preference)?;
-    if !lockfile::validate_graph(&manifest, &lock, !options.no_dev) {
+    let preference = preference::Preferences::new(root, source, manifest, options.preference)?;
+    let mut packages = locked_packages(lock, &options, &preference)?;
+    if !lockfile::validate_graph(manifest, lock, !options.no_dev) {
         return Ok(ExitCode::from(2));
     }
     if !platform_install::validate(
-        &manifest,
-        &lock,
+        manifest,
+        lock,
         &packages,
         !options.no_dev,
         &options.platform_filter,
@@ -214,14 +262,14 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         .and_then(Value::as_bool)
         != Some(false);
     let cache = (!options.no_cache)
-        .then(|| Cache::from_config(&root, &manifest))
+        .then(|| Cache::from_config(root, manifest))
         .flatten();
     let git_cache = (!options.no_cache)
-        .then(|| CachePaths::from_config(&root, &manifest).vcs)
+        .then(|| CachePaths::from_config(root, manifest).vcs)
         .flatten()
         .map(|path| git_source::Cache {
             path,
-            read_only: cache::read_only(&manifest),
+            read_only: cache::read_only(manifest),
         });
     if options.download_only {
         if !plan.downloads.is_empty() {
@@ -236,7 +284,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
             )?;
         }
         drop(install_lock);
-        return scripts.dispatch("post-install-cmd");
+        return scripts.dispatch(post_event);
     }
     if previous.as_ref() == Some(&installed)
         && plan.downloads.is_empty()
@@ -246,10 +294,10 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         let violations = if !options.no_autoloader && !scripts.has_listener("pre-autoload-dump") {
             Some(
                 autoload::write(
-                    &root,
+                    root,
                     &vendor,
                     &vendor_dir,
-                    &manifest,
+                    manifest,
                     &packages,
                     !options.no_dev,
                     &options.platform_filter,
@@ -262,14 +310,15 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         };
         drop(install_lock);
         return finish_install(
-            &root,
+            root,
             &vendor,
             &vendor_dir,
-            &manifest,
+            manifest,
             &packages,
             &options,
-            &mut scripts,
+            scripts,
             violations,
+            post_event,
         );
     }
 
@@ -297,8 +346,8 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     metadata::write_inventory(
         &staging.join("composer"),
         &vendor_dir,
-        &manifest,
-        &lock,
+        manifest,
+        lock,
         &packages,
         !options.no_dev,
         &installed,
@@ -306,10 +355,10 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     let violations = if !options.no_autoloader && !scripts.has_listener("pre-autoload-dump") {
         Some(
             autoload::write(
-                &root,
+                root,
                 &staging,
                 &vendor_dir,
-                &manifest,
+                manifest,
                 &packages,
                 !options.no_dev,
                 &options.platform_filter,
@@ -323,14 +372,15 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     transaction::publish(&staging, &vendor)?;
     drop(install_lock);
     finish_install(
-        &root,
+        root,
         &vendor,
         &vendor_dir,
-        &manifest,
+        manifest,
         &packages,
         &options,
-        &mut scripts,
+        scripts,
         violations,
+        post_event,
     )
 }
 
@@ -343,6 +393,7 @@ fn finish_install(
     options: &Options,
     scripts: &mut Scripts<'_>,
     violations: Option<bool>,
+    post_event: &str,
 ) -> Result<ExitCode> {
     if !options.no_autoloader {
         let violations = if let Some(violations) = violations {
@@ -372,10 +423,10 @@ fn finish_install(
             return Ok(ExitCode::from(6));
         }
     }
-    scripts.dispatch("post-install-cmd")
+    scripts.dispatch(post_event)
 }
 
-fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>> {
+pub(super) fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>> {
     let mut options = Options {
         directory: PathBuf::from("."),
         ..Options::default()
