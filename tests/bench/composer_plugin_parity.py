@@ -306,8 +306,24 @@ def main():
         for tool in ("git", "unzip", "7z", "7zz"):
             if executable := shutil.which(tool):
                 (no_php_path / tool).symlink_to(executable)
-        for label, command, runtime in [*commands, ("fallback", [binary, "composer"], None)]:
+        # The runtime cache can be reached through a symlink. Scripts still
+        # receive the canonical PHAR filename, as in the official entry point.
+        runtime_cache = root / "runtime-physical"
+        cached_phar = runtime_cache / "php-rs" / "composer" / "composer-2.11.2.phar"
+        cached_phar.parent.mkdir(parents=True, mode=0o700)
+        shutil.copyfile(phar, cached_phar)
+        cache_alias = root / "runtime-alias"
+        cache_alias.symlink_to(runtime_cache, target_is_directory=True)
+        for label, command, runtime in [
+            *commands, ("fallback", [binary, "composer"], None),
+            ("cached", [binary, "composer"], args.php),
+        ]:
             install_env = env.copy()
+            expected_entry = phar
+            if label == "cached":
+                install_env.pop("PHP_RS_COMPOSER_PHAR")
+                install_env["XDG_CACHE_HOME"] = str(cache_alias)
+                expected_entry = str(cached_phar.resolve())
             if runtime is None:
                 install_env.pop("PHP_RS_COMPOSER_PHP", None)
                 install_env["PATH"] = str(no_php_path)
@@ -325,7 +341,7 @@ def main():
             assert actual == expected, label
             for execution in ("direct", "nested"):
                 entry = project / f"entry-{execution}.log"
-                assert entry.read_text() == phar, (label, execution, entry.read_text())
+                assert entry.read_text() == expected_entry, (label, execution, entry.read_text())
                 entry.unlink()
             print(f"{label}: plugin activation, script order and {len(actual)} vendor entries matched")
             (project / "events.log").unlink()

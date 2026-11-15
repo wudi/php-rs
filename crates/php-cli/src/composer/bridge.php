@@ -627,7 +627,7 @@ if (function_exists('ini_set')) {
     }
 }
 // Expose the official executable to scripts, including nested @composer calls.
-Platform::putEnv('COMPOSER_BINARY', $phar);
+Platform::putEnv('COMPOSER_BINARY', (string) realpath($phar));
 ErrorHandler::register();
 
 (new LockedInstallApplication())->run();
