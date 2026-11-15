@@ -58,7 +58,11 @@ def verify(root, php, official, native):
         },
         "autoload-dev": {"psr-4": {"Dev\\": "dev/"}},
         "require": {"fixture/dependency": "1.0.0"},
-        "repositories": [{"packagist.org": False}, {"type": "package", "package": package}],
+        "require-dev": {"fixture/development": "1.0.0"},
+        "repositories": [{"packagist.org": False}, {"type": "package", "package": [
+            package,
+            dict(package, name="fixture/development", autoload={"psr-4": {"DepDev\\": "dev/"}}),
+        ]}],
         "scripts": {
             "pre-autoload-dump": "@php hook.php pre",
             "post-autoload-dump": "@php hook.php post-autoload",
@@ -162,6 +166,8 @@ echo json_encode([
         (project / "legacy/Legacy/Bad.php").unlink()
         run([*command, "install", *flags, "-o", "--strict-psr-autoloader"], project)
 
+    dump_autoload(root, official, native, projects, run)
+
     fresh = root / "invalid-option"
     fresh.mkdir()
     for command in (official, native):
@@ -169,6 +175,66 @@ echo json_encode([
         assert b"composer update --no-install" in error.stderr
         assert not list(fresh.iterdir())
     print("Optimized and authoritative maps, loader behavior and reset matched Composer 2.11.2")
+
+
+def dump_autoload(root, official, native, projects, run):
+    files = ("autoload_psr4.php", "autoload_namespaces.php", "autoload_classmap.php",
+             "ClassLoader.php")
+    original_inventory = {}
+    for project, _ in projects:
+        (project / "composer.lock").unlink()
+        original_inventory[project] = (project / "vendor/composer/installed.json").read_bytes()
+        (project / "src/NewClass.php").write_text("<?php namespace Fixture; class NewClass {}")
+
+    for args, includes_dev in [
+        ([], True), (["-o"], True), (["-a", "--no-dev"], False), (["--dev"], True),
+    ]:
+        snapshots = []
+        for project, command in projects:
+            result = run([*command, "dumpautoload", "--no-plugins", "--no-scripts",
+                          "--no-ansi", *args], project)
+            generated = project / "vendor/composer"
+            maps = [(generated / name).read_bytes() for name in files]
+            assert (b"DepDev" in maps[0]) == includes_dev
+            assert (b"NewClass" in maps[2]) == ("-o" in args or "-a" in args)
+            assert (generated / "installed.json").read_bytes() == original_inventory[project]
+            assert not (project / "composer.lock").exists()
+            snapshots.append((maps, result.stdout))
+        assert snapshots[0] == snapshots[1]
+
+    for project, command in projects:
+        hook = project / "hooks.log"
+        hook.unlink(missing_ok=True)
+        generated = project / "vendor/composer/autoload_classmap.php"
+        original = generated.read_bytes()
+        result = run([*command, "dump-autoload", "--no-plugins", "--dry-run", "-a"], project)
+        assert b"containing" in result.stdout
+        assert generated.read_bytes() == original
+        assert hook.read_text().splitlines() == ["pre"]
+
+        invalid = project / "src/Misnamed.php"
+        invalid.write_text("<?php namespace Fixture; class Wrong {}")
+        hook.unlink()
+        result = run([*command, "dump-autoload", "--no-plugins", "-o", "--strict-psr"],
+                     project, expected=1)
+        assert len(psr_warnings(result)) == 1
+        assert hook.read_text().splitlines() == ["pre", "post-autoload"]
+
+        shutil.rmtree(project / "vendor/fixture/dependency")
+        run([*command, "dump-autoload", "--no-plugins", "--no-scripts"], project)
+        assert b"fixture/dependency" not in (project / "vendor/composer/autoload_psr4.php").read_bytes()
+        assert (project / "vendor/composer/installed.json").read_bytes() == original_inventory[project]
+
+    for name, command in [("empty-official", official), ("empty-native", native)]:
+        project = root / name
+        project.mkdir()
+        (project / "composer.json").write_text(json.dumps({"name": "fixture/empty",
+            "config": {"vendor-dir": "build/vendor"}, "repositories": [{"packagist.org": False}]}))
+        run([*command, "dump-autoload", "--no-plugins", "-d", str(project)], root)
+        assert (project / "build/vendor/autoload.php").is_file()
+        assert not (project / "composer.lock").exists()
+
+    print("Standalone autoload rebuilds, dev selection, dry run and errors matched Composer 2.11.2")
 
 
 if __name__ == "__main__":

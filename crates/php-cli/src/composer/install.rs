@@ -33,6 +33,7 @@ pub(super) struct Package {
     pub(super) name: String,
     pub(super) version: String,
     pub(super) normalized: String,
+    pub(super) autoload_path: PathBuf,
     pub(super) url: String,
     pub(super) checksum: String,
     pub(super) git: Option<git_source::Source>,
@@ -76,22 +77,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     if options.autoload.strict_psr && !options.autoload.optimize {
         return Err("--strict-psr-autoloader mode only works with optimized autoloader, use --optimize-autoloader or --classmap-authoritative if you want a strict return value.".into());
     }
-    let vendor_dir = env::var_os("COMPOSER_VENDOR_DIR")
-        .map(PathBuf::from)
-        .or_else(|| {
-            manifest
-                .pointer("/config/vendor-dir")
-                .and_then(Value::as_str)
-                .map(PathBuf::from)
-        })
-        .unwrap_or_else(|| PathBuf::from("vendor"));
-    if vendor_dir.as_os_str().is_empty()
-        || !vendor_dir
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)))
-    {
-        return Err("native installation requires a relative vendor directory".into());
-    }
+    let vendor_dir = vendor_directory(&manifest)?;
     let bin_dir = binary::directory(&manifest, &root, &vendor_dir)?;
     let vendor = root.join(&vendor_dir);
     let parent = vendor.parent().expect("vendor has a parent");
@@ -258,16 +244,19 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         && vendor.join("composer/InstalledVersions.php").is_file()
     {
         let violations = if !options.no_autoloader && !scripts.has_listener("pre-autoload-dump") {
-            Some(autoload::write(
-                &root,
-                &vendor,
-                &vendor_dir,
-                &manifest,
-                &packages,
-                !options.no_dev,
-                &options.platform_filter,
-                options.autoload,
-            )?)
+            Some(
+                autoload::write(
+                    &root,
+                    &vendor,
+                    &vendor_dir,
+                    &manifest,
+                    &packages,
+                    !options.no_dev,
+                    &options.platform_filter,
+                    options.autoload,
+                )?
+                .psr_violations,
+            )
         } else {
             None
         };
@@ -315,16 +304,19 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         &installed,
     )?;
     let violations = if !options.no_autoloader && !scripts.has_listener("pre-autoload-dump") {
-        Some(autoload::write(
-            &root,
-            &staging,
-            &vendor_dir,
-            &manifest,
-            &packages,
-            !options.no_dev,
-            &options.platform_filter,
-            options.autoload,
-        )?)
+        Some(
+            autoload::write(
+                &root,
+                &staging,
+                &vendor_dir,
+                &manifest,
+                &packages,
+                !options.no_dev,
+                &options.platform_filter,
+                options.autoload,
+            )?
+            .psr_violations,
+        )
     } else {
         None
     };
@@ -370,6 +362,7 @@ fn finish_install(
                 &options.platform_filter,
                 options.autoload,
             )?
+            .psr_violations
         };
         let status = scripts.dispatch("post-autoload-dump")?;
         if status != ExitCode::SUCCESS {
@@ -466,7 +459,27 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Opti
     Ok(Some(options))
 }
 
-fn read_json(path: &Path) -> Result<Value> {
+pub(super) fn vendor_directory(manifest: &Value) -> Result<PathBuf> {
+    let vendor_dir = env::var_os("COMPOSER_VENDOR_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            manifest
+                .pointer("/config/vendor-dir")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| PathBuf::from("vendor"));
+    if vendor_dir.as_os_str().is_empty()
+        || !vendor_dir
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return Err("native installation requires a relative vendor directory".into());
+    }
+    Ok(vendor_dir)
+}
+
+pub(super) fn read_json(path: &Path) -> Result<Value> {
     let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
     json_from_bytes(path, &bytes)
 }
@@ -562,6 +575,7 @@ fn locked_packages(
                 name: name.to_ascii_lowercase(),
                 version: version.into(),
                 normalized,
+                autoload_path: PathBuf::from(name.to_ascii_lowercase()),
                 url: url.into(),
                 git,
                 checksum: entry

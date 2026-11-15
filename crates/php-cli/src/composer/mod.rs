@@ -4,6 +4,7 @@ mod cache;
 mod clear_cache;
 mod constraint;
 mod download;
+mod dump_autoload;
 mod git_source;
 mod install;
 mod lockfile;
@@ -43,6 +44,7 @@ pub(super) fn dispatch(mut args: impl Iterator<Item = OsString>) -> Option<ExitC
 
     let result = match args.next().as_deref().and_then(|arg| arg.to_str()) {
         Some("install" | "i") => install::run(args),
+        Some("dump-autoload" | "dumpautoload") => dump_autoload::run(args),
         Some("clear-cache" | "clearcache" | "cc") => clear_cache::run(args),
         None | Some("--help" | "-h") => {
             install::help();

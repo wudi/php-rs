@@ -17,6 +17,7 @@ pub(super) struct Options {
     pub(super) optimize: bool,
     pub(super) authoritative: bool,
     pub(super) strict_psr: bool,
+    pub(super) dry_run: bool,
 }
 
 impl Options {
@@ -117,6 +118,11 @@ impl Rules<'_> {
     }
 }
 
+pub(super) struct Report {
+    pub(super) psr_violations: bool,
+    pub(super) classes: usize,
+}
+
 pub(super) fn write(
     root: &Path,
     vendor: &Path,
@@ -126,7 +132,7 @@ pub(super) fn write(
     dev: bool,
     platform_filter: &Filter,
     options: Options,
-) -> Result<bool> {
+) -> Result<Report> {
     let mut entries = vec![&manifest["autoload"]];
     if dev {
         entries.push(&manifest["autoload-dev"]);
@@ -146,7 +152,7 @@ pub(super) fn write(
             name: &package.name,
             directory: Located {
                 base: Base::Vendor,
-                relative: PathBuf::from(&package.name),
+                relative: package.autoload_path.clone(),
             },
             entries: package.metadata.get("autoload").into_iter().collect(),
         })
@@ -238,6 +244,13 @@ pub(super) fn write(
             }
         }
     }
+    let report = Report {
+        psr_violations: !violations.is_empty(),
+        classes: classmap.len(),
+    };
+    if options.dry_run {
+        return Ok(report);
+    }
     let directory = vendor.join("composer");
     fs::create_dir_all(&directory)?;
     let depth = vendor_dir.components().count();
@@ -310,7 +323,7 @@ pub(super) fn write(
     } else {
         write_changed(&path, runtime.as_bytes())?;
     }
-    Ok(!violations.is_empty())
+    Ok(report)
 }
 
 fn write_map<K: AsRef<[u8]>>(
