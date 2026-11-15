@@ -361,7 +361,15 @@ final class LockedInstallApplication extends Application
             \Composer\Command\ReinstallCommand::class => true,
             default => false,
         };
-        $this->tuneDownloadConcurrency = $downloads;
+        // Resolution can still fetch repository metadata when no packages
+        // will be installed. Keep ZIP cache decisions tied to installation.
+        $this->tuneDownloadConcurrency = match ($kind) {
+            \Composer\Command\UpdateCommand::class => true,
+            \Composer\Command\RequireCommand::class,
+            \Composer\Command\RemoveCommand::class => !$input->hasParameterOption('--no-update', true),
+            \Composer\Command\InstallCommand::class => !$input->hasParameterOption('--no-install', true),
+            default => $downloads,
+        };
         $this->skipZipCache = match ($kind) {
             \Composer\Command\AuditCommand::class,
             \Composer\Command\CheckPlatformReqsCommand::class,

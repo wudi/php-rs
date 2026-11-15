@@ -8,8 +8,10 @@ checks its SHA-256 against the published release digest. For an offline
 bootstrap, set `PHP_RS_COMPOSER_PHAR` to the official local PHAR.
 
 Composer still performs platform and lock validation, package selection,
-archive downloads, installer operations and autoload generation. For
-`install` uses Composer's existing connection pool. Direct cURL connections
+archive downloads, installer operations and autoload generation. The bridge
+tunes Composer's existing connection pool for downloads and for repository
+metadata requests during resolution, including `update --no-install`.
+Direct cURL connections
 default to 32 in-flight HTTP jobs and allow up to 24 connections per host.
 Other transports default to 20 jobs. Proxy connections retain Composer's
 host limit, and an explicit `COMPOSER_MAX_PARALLEL_HTTP` retains Composer's
