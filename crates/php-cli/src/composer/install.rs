@@ -21,7 +21,7 @@ pub(super) struct Options {
     no_plugins: bool,
     no_autoloader: bool,
     autoload: autoload::Options,
-    no_cache: bool,
+    pub(super) no_cache: bool,
     download_only: bool,
     pub(super) dry_run: bool,
     verbose: bool,

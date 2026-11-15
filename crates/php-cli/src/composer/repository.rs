@@ -1,0 +1,428 @@
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::env;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
+
+use curl::easy::{Easy, List};
+use regex::Regex;
+use serde_json::Value;
+use sha1::{Digest, Sha1};
+use url::Url;
+
+use super::{Result, cache, lockfile::Json};
+
+pub(super) struct Repository<'a> {
+    pub(super) packages: Vec<Cow<'a, Value>>,
+    pub(super) canonical: bool,
+    only: Vec<Regex>,
+    exclude: Vec<Regex>,
+}
+
+impl Repository<'_> {
+    pub(super) fn admits(&self, name: &str) -> bool {
+        (self.only.is_empty() || self.only.iter().any(|pattern| pattern.is_match(name)))
+            && !self.exclude.iter().any(|pattern| pattern.is_match(name))
+    }
+}
+
+pub(super) fn load<'a>(
+    root: &Path,
+    source: &[u8],
+    manifest: &'a Value,
+    no_cache: bool,
+) -> Result<Vec<Repository<'a>>> {
+    let ordered: Json = serde_json::from_slice(source)?;
+    let repositories = &manifest["repositories"];
+    let definitions: Vec<_> = match (ordered.get("repositories"), repositories) {
+        (Some(Json::Object(entries)), Value::Object(values)) => {
+            entries.keys().map(|name| &values[name]).collect()
+        }
+        (_, Value::Array(values)) => values.iter().collect(),
+        _ => Vec::new(),
+    };
+    let disabled = repositories.get("packagist.org") == Some(&Value::Bool(false))
+        || definitions
+            .iter()
+            .any(|repo| repo["packagist.org"] == false || repo["packagist"] == false);
+    if !disabled {
+        return Err("native update currently requires Packagist to be disabled".into());
+    }
+
+    let mut result = Vec::new();
+    let client = Client::new(root, manifest, no_cache);
+    for definition in definitions {
+        if definition == &Value::Bool(false)
+            || definition["packagist.org"] == false
+            || definition["packagist"] == false
+        {
+            continue;
+        }
+        let packages = match definition["type"].as_str() {
+            Some("package") => match &definition["package"] {
+                Value::Object(_) => vec![Cow::Borrowed(&definition["package"])],
+                Value::Array(entries) => entries.iter().map(Cow::Borrowed).collect(),
+                _ => return Err("invalid inline package repository".into()),
+            },
+            Some("composer") => {
+                let address = definition["url"]
+                    .as_str()
+                    .ok_or("Composer repository has no URL")?;
+                client
+                    .packages(root, address)?
+                    .into_iter()
+                    .map(Cow::Owned)
+                    .collect()
+            }
+            _ => {
+                return Err(
+                    "native update currently supports package and Composer index repositories"
+                        .into(),
+                );
+            }
+        };
+        let filters = |field: &str| -> Result<Vec<_>> {
+            definition[field]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|entry| {
+                    let pattern = entry.as_str().ok_or("invalid package name filter")?;
+                    let pattern = regex::escape(pattern).replace(r"\*", ".*");
+                    Ok(Regex::new(&format!("(?i)^{pattern}$"))?)
+                })
+                .collect()
+        };
+        result.push(Repository {
+            packages,
+            canonical: definition["canonical"] != false,
+            only: filters("only")?,
+            exclude: filters("exclude")?,
+        });
+    }
+    Ok(result)
+}
+
+struct Client {
+    cache: Option<PathBuf>,
+    read_only: bool,
+    secure_http: bool,
+    offline: bool,
+    concurrency: usize,
+}
+
+impl Client {
+    fn new(root: &Path, manifest: &Value, no_cache: bool) -> Self {
+        Self {
+            cache: (!no_cache)
+                .then(|| cache::CachePaths::from_config(root, manifest).repo)
+                .flatten(),
+            read_only: cache::read_only(manifest),
+            secure_http: manifest["config"]["secure-http"].as_bool() != Some(false),
+            offline: env::var_os("COMPOSER_DISABLE_NETWORK")
+                .is_some_and(|value| value != "" && value != "0"),
+            concurrency: env::var("COMPOSER_MAX_PARALLEL_HTTP")
+                .ok()
+                .and_then(|value| value.parse::<i32>().ok())
+                .map_or(32, |value| value.clamp(1, 50) as usize),
+        }
+    }
+
+    fn packages(&self, project: &Path, address: &str) -> Result<Vec<Value>> {
+        let address = address.trim_end_matches('/');
+        let url = if address.contains("://") {
+            Url::parse(address)?
+        } else {
+            Url::from_file_path(project.join(address))
+                .map_err(|_| "invalid local Composer repository path")?
+        };
+        self.check_url(&url)?;
+        let root = if url.path().contains(".json") {
+            url.clone()
+        } else {
+            let mut root = url.clone();
+            root.path_segments_mut()
+                .map_err(|_| "invalid Composer repository URL")?
+                .push("packages.json");
+            root
+        };
+        let cache = self.cache.as_ref().map(|path| {
+            let key = if url.query().is_some() {
+                hex::encode(Sha1::digest(url.as_str().as_bytes()))
+            } else {
+                cache_key(url.as_str().trim_end_matches('/'), "")
+            };
+            path.join(key)
+        });
+        let request = Index {
+            url: root.clone(),
+            key: "packages.json".into(),
+            sha1: None,
+        };
+        let mut data = vec![self.index(&mut http()?, &request, cache.as_deref())?];
+        let mut packages = Vec::new();
+        let mut seen = HashMap::from([(root.clone(), None)]);
+        let mut pending = Vec::new();
+
+        loop {
+            for mut index in data {
+                if [
+                    "metadata-url",
+                    "provider-includes",
+                    "providers-url",
+                    "providers-lazy-url",
+                ]
+                .into_iter()
+                .any(|key| index.get(key).is_some())
+                {
+                    return Err("lazy Composer repository metadata is not yet supported".into());
+                }
+                if let Some(entries) = index.get_mut("packages").and_then(Value::as_object_mut) {
+                    for versions in entries.values_mut() {
+                        match versions {
+                            Value::Object(versions) => {
+                                packages.extend(std::mem::take(versions).into_values())
+                            }
+                            Value::Array(versions) => packages.append(versions),
+                            _ => return Err("invalid Composer repository version list".into()),
+                        }
+                    }
+                }
+                if let Some(includes) = index["includes"].as_object() {
+                    for (name, metadata) in includes {
+                        let url = root.join(name)?;
+                        if url.scheme() == "file" && root.scheme() != "file" {
+                            return Err("remote Composer index cannot include a local file".into());
+                        }
+                        let sha1 = metadata["sha1"].as_str().map(str::to_ascii_lowercase);
+                        match seen.get(&url) {
+                            Some(previous) if previous != &sha1 => {
+                                return Err("conflicting Composer include checksums".into());
+                            }
+                            Some(_) => {}
+                            None => {
+                                seen.insert(url.clone(), sha1.clone());
+                                pending.push(Index {
+                                    url,
+                                    key: cache_key(name, ".$~_"),
+                                    sha1,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            if pending.is_empty() {
+                return Ok(packages);
+            }
+            data = self.includes(&pending, cache.as_deref())?;
+            pending.clear();
+        }
+    }
+
+    fn includes(&self, indexes: &[Index], cache: Option<&Path>) -> Result<Vec<Value>> {
+        let mut resolved = Vec::with_capacity(indexes.len());
+        thread::scope(|scope| -> Result<()> {
+            let mut workers = Vec::new();
+            for indexes in indexes.chunks(indexes.len().div_ceil(self.concurrency)) {
+                workers.push(thread::Builder::new().spawn_scoped(scope, move || {
+                    let mut request = http().map_err(|error| error.to_string())?;
+                    indexes
+                        .iter()
+                        .map(|index| {
+                            self.index(&mut request, index, cache)
+                                .map_err(|error| error.to_string())
+                        })
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                })?);
+            }
+            for worker in workers {
+                resolved.extend(
+                    worker
+                        .join()
+                        .map_err(|_| "repository download worker panicked")??,
+                );
+            }
+            Ok(())
+        })?;
+        Ok(resolved)
+    }
+
+    fn check_url(&self, url: &Url) -> Result<()> {
+        if !(matches!(url.scheme(), "file" | "https")
+            || (!self.secure_http && url.scheme() == "http"))
+        {
+            return Err("Composer repository blocked by the project's transport policy".into());
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err("authenticated Composer repository URLs are not yet supported".into());
+        }
+        Ok(())
+    }
+
+    fn index(&self, request: &mut Easy, index: &Index, cache: Option<&Path>) -> Result<Value> {
+        self.check_url(&index.url)?;
+        let path = cache.map(|cache| cache.join(&index.key));
+        let cached = path
+            .as_ref()
+            .and_then(|path| fs::read(path).ok())
+            .filter(|bytes| index.valid(bytes))
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        if (index.sha1.is_some() || (self.offline && index.url.scheme() != "file"))
+            && let Some(cached) = cached
+        {
+            return Ok(cached);
+        }
+        if self.offline && index.url.scheme() != "file" {
+            return Err("network disabled and repository metadata is absent from cache".into());
+        }
+        let modified = cached
+            .as_ref()
+            .and_then(|data| data["last-modified"].as_str());
+        let response = self.fetch(request, &index.url, modified);
+        let (mut bytes, modified) = match response {
+            Ok(Response::Data(body, modified)) => (body, modified),
+            Ok(Response::NotModified) => {
+                return cached
+                    .ok_or_else(|| "repository returned 304 without cached metadata".into());
+            }
+            Ok(Response::Missing) => return Err("repository metadata returned HTTP 404".into()),
+            Err(error) => return cached.ok_or(error),
+        };
+        if !index.valid(&bytes) {
+            return Err("Composer include checksum mismatch".into());
+        }
+        let mut data: Value = serde_json::from_slice(&bytes)?;
+        if !data.is_object() {
+            return Err("invalid Composer repository index".into());
+        }
+        if index.sha1.is_none()
+            && let Some(modified) = modified
+        {
+            data["last-modified"] = Value::String(modified);
+            bytes = serde_json::to_vec(&data)?;
+        }
+        if !self.read_only
+            && let Some(path) = path
+        {
+            let _ = store(&path, &bytes);
+        }
+        Ok(data)
+    }
+
+    fn fetch(&self, request: &mut Easy, url: &Url, modified: Option<&str>) -> Result<Response> {
+        let mut url = url.clone();
+        let mut redirects = 0;
+        let mut retries = 0;
+        loop {
+            self.check_url(&url)?;
+            let mut headers = List::new();
+            if let Some(value) = modified.filter(|value| !value.contains(['\r', '\n'])) {
+                headers.append(&format!("If-Modified-Since: {value}"))?;
+            }
+            request.http_headers(headers)?;
+            request.url(url.as_str())?;
+            let mut body = Vec::new();
+            let mut timestamp = None;
+            {
+                let mut transfer = request.transfer();
+                transfer.write_function(|bytes| {
+                    body.extend_from_slice(bytes);
+                    Ok(bytes.len())
+                })?;
+                transfer.header_function(|line| {
+                    if let Some((name, value)) = std::str::from_utf8(line)
+                        .ok()
+                        .and_then(|line| line.split_once(':'))
+                        && name.eq_ignore_ascii_case("last-modified")
+                    {
+                        timestamp = Some(value.trim().to_owned());
+                    }
+                    true
+                })?;
+                transfer.perform()?;
+            }
+            match request.response_code()? {
+                0 | 200..=299 => return Ok(Response::Data(body, timestamp)),
+                304 => return Ok(Response::NotModified),
+                404 => return Ok(Response::Missing),
+                301 | 302 | 303 | 307 | 308 if redirects < 10 => {
+                    let target = request
+                        .redirect_url()?
+                        .ok_or("repository redirect has no location")?;
+                    let next = url.join(target)?;
+                    self.check_url(&next)?;
+                    if next.scheme() == "file" {
+                        return Err("repository redirect to a local file was blocked".into());
+                    }
+                    url = next;
+                    redirects += 1;
+                }
+                500 | 502 | 503 | 504 if retries < 2 => {
+                    retries += 1;
+                    thread::sleep(Duration::from_millis(100 * retries));
+                }
+                status => return Err(format!("repository metadata returned HTTP {status}").into()),
+            }
+        }
+    }
+}
+
+struct Index {
+    url: Url,
+    key: String,
+    sha1: Option<String>,
+}
+
+impl Index {
+    fn valid(&self, bytes: &[u8]) -> bool {
+        self.sha1
+            .as_ref()
+            .is_none_or(|checksum| hex::encode(Sha1::digest(bytes)).eq_ignore_ascii_case(checksum))
+    }
+}
+
+enum Response {
+    Data(Vec<u8>, Option<String>),
+    NotModified,
+    Missing,
+}
+
+fn http() -> Result<Easy> {
+    let mut request = Easy::new();
+    request.connect_timeout(Duration::from_secs(15))?;
+    request.timeout(Duration::from_secs(120))?;
+    request.accept_encoding("")?;
+    request.useragent(concat!("php-rs/", env!("CARGO_PKG_VERSION")))?;
+    Ok(request)
+}
+
+fn cache_key(value: &str, extra: &str) -> String {
+    let key: String = value
+        .bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || byte == b'.' || extra.as_bytes().contains(&byte) {
+                char::from(byte)
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if matches!(key.as_str(), "" | "." | "..") {
+        hex::encode(Sha1::digest(value.as_bytes()))
+    } else {
+        key
+    }
+}
+
+fn store(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().ok_or("repository cache path has no parent")?;
+    fs::create_dir_all(parent)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(bytes)?;
+    file.persist(path)?;
+    Ok(())
+}

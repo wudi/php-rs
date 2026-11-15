@@ -13,9 +13,9 @@ use super::{
     Result,
     constraint::Constraint,
     install::{self, json_from_bytes, read_json, valid_package_name},
-    lockfile::{self, Json, is_platform},
+    lockfile::{self, is_platform},
     platform_install::{Filter, Platform},
-    version,
+    repository, version,
 };
 
 #[derive(Default)]
@@ -128,9 +128,9 @@ fn resolve(
     let prefer_stable =
         options.prefer_stable || manifest["prefer-stable"].as_bool().unwrap_or(false);
     let flags = stability_flags(manifest, stability)?;
+    let repositories = repository::load(root, source, manifest, install_options.no_cache)?;
     let mut pool = load_pool(
-        source,
-        manifest,
+        &repositories,
         stability,
         &flags,
         prefer_stable,
@@ -360,44 +360,18 @@ impl<'a> Candidate<'a> {
 type Pool<'a> = HashMap<String, Vec<Candidate<'a>>>;
 
 fn load_pool<'a>(
-    source: &[u8],
-    manifest: &'a Value,
+    repositories: &'a [repository::Repository<'_>],
     minimum: u8,
     flags: &BTreeMap<String, u8>,
     prefer_stable: bool,
     prefer_lowest: bool,
 ) -> Result<Pool<'a>> {
-    let ordered: Json = serde_json::from_slice(source)?;
-    let repositories = &manifest["repositories"];
-    let repos: Vec<_> = match (ordered.get("repositories"), repositories) {
-        (Some(Json::Object(entries)), Value::Object(values)) => {
-            entries.keys().map(|name| &values[name]).collect()
-        }
-        (_, Value::Array(values)) => values.iter().collect(),
-        _ => Vec::new(),
-    };
     let mut pool = Pool::new();
     let mut canonical = HashSet::new();
-    let mut offline = repositories.get("packagist.org") == Some(&Value::Bool(false));
-    for repository in repos {
-        if repository == &Value::Bool(false) {
-            continue;
-        }
-        if repository["packagist.org"] == false || repository["packagist"] == false {
-            offline = true;
-            continue;
-        }
-        if repository["type"] != "package" {
-            return Err("native update currently supports inline package repositories".into());
-        }
-        let entries = &repository["package"];
-        let entries: Vec<_> = match entries {
-            Value::Array(entries) => entries.iter().collect(),
-            Value::Object(_) => vec![entries],
-            _ => return Err("invalid inline package repository".into()),
-        };
+    for repository in repositories {
         let mut names = HashSet::new();
-        for entry in entries {
+        for entry in &repository.packages {
+            let entry = entry.as_ref();
             let name = entry["name"]
                 .as_str()
                 .filter(|name| valid_package_name(name))
@@ -406,7 +380,7 @@ fn load_pool<'a>(
                 .as_str()
                 .ok_or("repository package has no version")?;
             let key = name.to_ascii_lowercase();
-            if canonical.contains(&key) {
+            if canonical.contains(&key) || !repository.admits(&key) {
                 continue;
             }
             names.insert(key.clone());
@@ -422,12 +396,9 @@ fn load_pool<'a>(
                 versions.push(candidate);
             }
         }
-        if repository["canonical"] != false {
+        if repository.canonical {
             canonical.extend(names);
         }
-    }
-    if !offline {
-        return Err("native update currently requires Packagist to be disabled".into());
     }
     for versions in pool.values_mut() {
         versions.sort_by(|a, b| {
