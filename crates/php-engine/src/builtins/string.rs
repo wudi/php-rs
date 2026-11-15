@@ -518,10 +518,7 @@ fn find(h: &[u8], n: &[u8], from: usize) -> Option<usize> {
     if from > h.len() || n.len() > h.len() - from {
         return None;
     }
-    h[from..]
-        .windows(n.len())
-        .position(|w| w == n)
-        .map(|p| p + from)
+    memchr::memmem::find(&h[from..], n).map(|p| p + from)
 }
 
 fn rfind(h: &[u8], n: &[u8], until: usize) -> Option<usize> {
@@ -530,7 +527,7 @@ fn rfind(h: &[u8], n: &[u8], until: usize) -> Option<usize> {
         return None;
     }
     let max = (h.len() - n.len()).min(until);
-    (0..=max).rev().find(|&i| &h[i..i + n.len()] == n)
+    memchr::memmem::rfind(&h[..max + n.len()], n)
 }
 
 fn offset_arg(vm: &mut Vm, len: usize, off: i64, argno: usize) -> Option<usize> {
@@ -544,16 +541,17 @@ fn offset_arg(vm: &mut Vm, len: usize, off: i64, argno: usize) -> Option<usize> 
 }
 
 fn strpos_impl(vm: &mut Vm, args: &[Zval], ci: bool) -> Zval {
-    let mut h = s(args, 0).to_vec();
-    let mut n = s(args, 1).to_vec();
+    let h = s(args, 0);
+    let n = s(args, 1);
     let Some(off) = offset_arg(vm, h.len(), l(args, 2, 0), 3) else {
         return Zval::Null;
     };
-    if ci {
-        h.make_ascii_lowercase();
-        n.make_ascii_lowercase();
-    }
-    match find(&h, &n, off) {
+    let found = if ci {
+        find(&h.to_ascii_lowercase(), &n.to_ascii_lowercase(), off)
+    } else {
+        find(&h, &n, off)
+    };
+    match found {
         Some(p) => Zval::Long(p as i64),
         None => Zval::Bool(false),
     }
@@ -567,12 +565,15 @@ fn stripos(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn strrpos_impl(vm: &mut Vm, args: &[Zval], ci: bool) -> Zval {
-    let mut h = s(args, 0).to_vec();
-    let mut n = s(args, 1).to_vec();
-    if ci {
-        h.make_ascii_lowercase();
-        n.make_ascii_lowercase();
-    }
+    let h = s(args, 0);
+    let n = s(args, 1);
+    let search = |until| {
+        if ci {
+            rfind(&h.to_ascii_lowercase(), &n.to_ascii_lowercase(), until)
+        } else {
+            rfind(&h, &n, until)
+        }
+    };
     let off = l(args, 2, 0);
     let len = h.len() as i64;
     let r = if off >= 0 {
@@ -580,7 +581,7 @@ fn strrpos_impl(vm: &mut Vm, args: &[Zval], ci: bool) -> Zval {
             vm.arg_value_error(3, "must be contained in argument #1 ($haystack)");
             return Zval::Null;
         }
-        rfind(&h, &n, h.len()).filter(|&p| p as i64 >= off)
+        search(h.len()).filter(|&p| p as i64 >= off)
     } else {
         // -ZEND_LONG_MAX is the smallest accepted offset
         if off == i64::MIN || -off > len {
@@ -596,7 +597,7 @@ fn strrpos_impl(vm: &mut Vm, args: &[Zval], ci: bool) -> Zval {
         if n.len() as i64 > len {
             None
         } else {
-            rfind(&h, &n, until.max(0) as usize)
+            search(until.max(0) as usize)
         }
     };
     match r {
