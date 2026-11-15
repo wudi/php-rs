@@ -62,7 +62,7 @@ final class CachedZipDownloader extends ZipDownloader
         $this->worker = false;
     }
 
-    private function cacheOperation(string $mode, string $path, string $cacheDir, string $key): bool
+    private function cacheOperation(string $mode, string $path, string $cacheDir, string $key): bool|string
     {
         if ($this->worker === null && function_exists('proc_open')) {
             $this->worker = @proc_open(
@@ -91,6 +91,14 @@ final class CachedZipDownloader extends ZipDownloader
             return true;
         }
         $result = Silencer::call('fread', $this->pipes[1], 1);
+        if ($mode === 'hash' && $result === '1') {
+            $digest = Silencer::call('fread', $this->pipes[1], 64);
+            if (is_string($digest) && strlen($digest) === 64) {
+                return $digest;
+            }
+            $this->closeWorker();
+            return false;
+        }
         if ($result !== '0' && $result !== '1') {
             $this->closeWorker();
         }
@@ -168,7 +176,17 @@ final class CachedZipDownloader extends ZipDownloader
                 $this->cacheOperation('prune-async', '', $cacheDir, (string) $this->config->get('cache-files-ttl'));
             }
         }
-        $digest = Silencer::call('hash_file', 'sha256', $file);
+        // Large archives benefit from the worker's hardware-accelerated digest.
+        // Keep PHP's file access rules for restricted installations.
+        $digest = false;
+        if (function_exists('ini_get') && ini_get('open_basedir') === ''
+            && function_exists('hash_file') && function_exists('filesize')
+            && Silencer::call('filesize', $file) >= 4 * 1024 * 1024) {
+            $digest = $this->cacheOperation('hash', $file, '', '');
+        }
+        if ($digest === false) {
+            $digest = Silencer::call('hash_file', 'sha256', $file);
+        }
         if ($digest === false) {
             return parent::extract($package, $file, $path);
         }

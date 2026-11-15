@@ -25,6 +25,8 @@ archive's SHA-256, the install umask, and the extractor configuration. On a cach
 Composer extracts the ZIP using its normal extractor selection and error
 handling before the helper attempts to cache the result. The ZIP cache
 keeps Composer's download events and custom downloaders in place. The extracted
+cache can compute SHA-256 for archives of 4 MiB or more in the native worker,
+with PHP hashing available for restricted or unsupported paths. The extracted
 cache honors `--no-cache` and read-only cache settings, and can be removed
 with `composer clear-cache`. The first ZIP extraction in a writable install
 and `composer clear-cache --gc` prune extracted trees older than Composer’s

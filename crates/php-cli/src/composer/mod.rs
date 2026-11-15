@@ -186,17 +186,20 @@ fn verify_phar(path: &Path) -> io::Result<()> {
     if metadata.len() != PHAR_SIZE {
         return Err(invalid_phar(path));
     }
-    let mut file = file.take(PHAR_SIZE + 1);
+    check_digest(path, sha256_reader(file.take(PHAR_SIZE + 1))?)
+}
+
+fn sha256_reader(mut input: impl Read) -> io::Result<Sha256> {
     let mut digest = Sha256::new();
     let mut buffer = [0; 64 * 1024];
     loop {
-        let len = file.read(&mut buffer)?;
+        let len = input.read(&mut buffer)?;
         if len == 0 {
             break;
         }
         digest.update(&buffer[..len]);
     }
-    check_digest(path, digest)
+    Ok(digest)
 }
 
 fn check_digest(path: &Path, digest: Sha256) -> io::Result<()> {

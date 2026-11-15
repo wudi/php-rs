@@ -2,11 +2,12 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, SystemTime};
 
+use sha2::Digest;
 use tempfile::{Builder, TempDir};
 
 use super::Result;
@@ -28,6 +29,17 @@ pub(super) fn serve() -> Result<()> {
                 }
             }
             let args = fields.each_ref().map(|field| OsStr::from_bytes(field));
+            if args[0] == "hash" {
+                match archive_digest(Path::new(args[1])) {
+                    Ok(digest) => {
+                        output.write_all(b"1")?;
+                        output.write_all(&digest)?;
+                    }
+                    Err(_) => output.write_all(b"0")?,
+                }
+                output.flush()?;
+                continue;
+            }
             let reply = args[0] != "prune-async";
             let result = extract(args);
             if !reply {
@@ -47,6 +59,20 @@ pub(super) fn serve() -> Result<()> {
             output.flush()?;
         }
     })
+}
+
+fn archive_digest(path: &Path) -> io::Result<[u8; 64]> {
+    let file = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut output = [0; 64];
+    hex::encode_to_slice(super::sha256_reader(file)?.finalize(), &mut output)
+        .expect("SHA-256 hex encoding uses exactly 64 bytes");
+    Ok(output)
 }
 
 fn extract([mode, destination, cache_dir, key]: [&OsStr; 4]) -> Result<Option<PruneWork>> {
