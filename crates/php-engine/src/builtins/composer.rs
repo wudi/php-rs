@@ -31,15 +31,14 @@ pub(crate) fn patch_cleaner(vm: &Vm, filename: &[u8], source: &[u8]) -> Option<V
     let resume = b"$this->skipToPhp();\n$clean .= '<?';";
     let resume_offset = offset + memchr::memmem::find(&source[offset..], resume)?;
     let branch = concat!(
-        " if ($this->index === 0",
-        " && \\function_exists('php_rs_composer_clean_source')) {",
-        " if ($this->maxMatches > 1) {",
-        " $native = \\php_rs_composer_clean_source($this->contents, null, $this->rawContents);",
-        " if (\\is_string($native)) { $this->index = $this->len; return $native; }",
-        " } elseif ($this->maxMatches === 1 && self::$rejectChars === '?\"\\\'`</#cite') {",
-        " $nativePrefix = \\php_rs_composer_clean_source($this->contents, self::$typeConfig, $this->rawContents);",
+        " if ($this->index === 0 && \\function_exists('php_rs_composer_clean_source')",
+        " && ($this->maxMatches > 1",
+        " || ($this->maxMatches === 1 && self::$rejectChars === '?\"\\\'`</#cite'))) {",
+        " $nativePrefix = \\php_rs_composer_clean_source($this->contents,",
+        " $this->maxMatches === 1 ? self::$typeConfig : null, $this->rawContents);",
+        " if (\\is_string($nativePrefix)) { $this->index = $this->len; return $nativePrefix; }",
         " if (\\is_array($nativePrefix)) { [$clean, $this->index] = $nativePrefix; }",
-        " else { unset($nativePrefix); } } }",
+        " else { unset($nativePrefix); } }",
     );
     let mut patched = Vec::with_capacity(source.len() + branch.len());
     patched.extend_from_slice(&source[..offset]);
@@ -58,11 +57,8 @@ pub(super) fn clean_composer_source(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(Zval::Str(source)) = args.first() else {
         return Zval::Null;
     };
-    if memchr::memmem::find(source, b"<<<").is_some() {
-        return Zval::Null;
-    }
     let raw = !matches!(args.get(2), Some(Zval::Bool(false)));
-    if let Some(Zval::Arr(config)) = args.get(1) {
+    let stop_at_declaration = if let Some(Zval::Arr(config)) = args.get(1) {
         if !DECLARATIONS.iter().all(|name| {
             matches!(config.get_str(&name[..1]), Some(Zval::Arr(entry))
                 if matches!(entry.get_int(0), Some(Zval::Str(actual)) if actual.as_bytes() == *name)
@@ -70,18 +66,23 @@ pub(super) fn clean_composer_source(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }) {
             return Zval::Null;
         }
-        // Resume in PHP at the first possible declaration. Composer still
-        // applies its configured regex at the original byte offset and owns
-        // the subsequent state, including repeated calls on the same object.
-        let Some((prefix, Some(index))) = clean(source, raw, true) else {
-            return Zval::Null;
-        };
-        let mut result = ZArray::with_capacity(2);
-        result.push(Zval::Str(ZStr::new(prefix)));
-        result.push(Zval::Long(index as i64));
-        return Zval::Arr(Rc::new(result));
-    }
-    clean(source, raw, false).map_or(Zval::Null, |(cleaned, _)| Zval::Str(ZStr::new(cleaned)))
+        true
+    } else {
+        false
+    };
+    let Some((prefix, resume)) = clean(source, raw, stop_at_declaration) else {
+        return Zval::Null;
+    };
+    let prefix = Zval::Str(ZStr::new(prefix));
+    // Composer evaluates declaration candidates and heredoc markers at
+    // their original byte offsets, using its regex and cursor state.
+    let Some(index) = resume else {
+        return prefix;
+    };
+    let mut result = ZArray::with_capacity(2);
+    result.push(prefix);
+    result.push(Zval::Long(index as i64));
+    Zval::Arr(Rc::new(result))
 }
 
 fn clean(source: &[u8], raw: bool, stop_at_declaration: bool) -> Option<(Vec<u8>, Option<usize>)> {
@@ -118,6 +119,9 @@ fn clean(source: &[u8], raw: bool, stop_at_declaration: bool) -> Option<(Vec<u8>
                         }
                     }
                     cleaned.extend_from_slice(b"null");
+                }
+                (b'<', Some(b'<')) if source.get(index + 2) == Some(&b'<') => {
+                    return Some((cleaned, Some(index)));
                 }
                 (b'/', Some(b'*')) => {
                     index += 2;

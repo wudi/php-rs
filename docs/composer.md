@@ -56,9 +56,10 @@ uses the native cleaner for both raw and whitespace-stripped PHP source
 with multiple declaration matches. For a single match, it can clean the
 prefix and resume in Composer
 at the first possible declaration. Composer then applies its original
-matching and early-return logic. Heredocs use the Composer cleaner. The VM
-verifies the exact cleaner source before compiling the native branch into
-the original PHAR method.
+matching and early-return logic. The scanner skips heredoc markers in
+strings, comments and inline HTML, and resumes in Composer at a possible
+heredoc opener in PHP code. The VM verifies the exact cleaner source before
+compiling the native branch into the original PHAR method.
 
 ## Reproduce the differential benchmark
 
