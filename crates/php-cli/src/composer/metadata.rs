@@ -22,19 +22,50 @@ fn package_path(package: &Package) -> Option<String> {
     (!package.is_metapackage()).then(|| install_path(&package.name))
 }
 
-pub(super) fn inventory(packages: &[Package], dev: bool) -> Value {
+fn inventory_fields(package: &Package) -> [(&'static str, Option<Value>); 4] {
+    [
+        (
+            "version_normalized",
+            Some(Value::String(package.normalized.clone())),
+        ),
+        (
+            "type",
+            Some(
+                package
+                    .metadata
+                    .get("type")
+                    .cloned()
+                    .unwrap_or_else(|| Value::String("library".into())),
+            ),
+        ),
+        (
+            "installation-source",
+            package
+                .installation_source()
+                .map(|source| Value::String(source.into())),
+        ),
+        (
+            "install-path",
+            Some(package_path(package).map_or(Value::Null, Value::String)),
+        ),
+    ]
+}
+
+fn inventory(packages: &[Package], dev: bool) -> Value {
     let entries = packages
         .iter()
         .map(|package| {
             let mut metadata = package.metadata.clone();
-            metadata.insert("version_normalized".into(), json!(package.normalized));
-            metadata.entry("type").or_insert_with(|| json!("library"));
-            if let Some(source) = package.installation_source() {
-                metadata.insert("installation-source".into(), json!(source));
-            } else {
-                metadata.remove("installation-source");
+            for (key, value) in inventory_fields(package) {
+                match value {
+                    Some(value) => {
+                        metadata.insert(key.into(), value);
+                    }
+                    None => {
+                        metadata.remove(key);
+                    }
+                }
             }
-            metadata.insert("install-path".into(), json!(package_path(package)));
             Value::Object(metadata)
         })
         .collect();
@@ -50,6 +81,41 @@ pub(super) fn inventory(packages: &[Package], dev: bool) -> Value {
     ]))
 }
 
+pub(super) fn inventory_matches(previous: &Value, packages: &[Package], dev: bool) -> bool {
+    let (Some(entries), Some(dev_names)) = (
+        previous["packages"].as_array(),
+        previous["dev-package-names"].as_array(),
+    ) else {
+        return false;
+    };
+    previous.as_object().is_some_and(|fields| fields.len() == 3)
+        && previous["dev"] == dev
+        && dev_names.iter().map(Value::as_str).eq(packages
+            .iter()
+            .filter(|package| package.dev)
+            .map(|package| Some(package.name.as_str())))
+        && entries.len() == packages.len()
+        && entries.iter().zip(packages).all(|(entry, package)| {
+            let Some(entry) = entry.as_object() else {
+                return false;
+            };
+            let fields = inventory_fields(package);
+            let mut expected_len = package.metadata.len();
+            for (key, value) in &fields {
+                if entry.get(*key) != value.as_ref() {
+                    return false;
+                }
+                expected_len -= usize::from(package.metadata.contains_key(*key));
+                expected_len += usize::from(value.is_some());
+            }
+            entry.len() == expected_len
+                && package.metadata.iter().all(|(key, value)| {
+                    fields.iter().any(|(managed, _)| key == managed)
+                        || entry.get(key) == Some(value)
+                })
+        })
+}
+
 pub(super) fn write_inventory(
     directory: &Path,
     vendor_dir: &Path,
@@ -57,11 +123,10 @@ pub(super) fn write_inventory(
     lock: &Value,
     packages: &[Package],
     dev: bool,
-    inventory: &Value,
 ) -> Result<()> {
     fs::create_dir_all(directory)?;
     let mut output = BufWriter::new(File::create(directory.join("installed.json"))?);
-    serde_json::to_writer_pretty(&mut output, inventory)?;
+    serde_json::to_writer_pretty(&mut output, &inventory(packages, dev))?;
     output.write_all(b"\n")?;
     output.flush()?;
 

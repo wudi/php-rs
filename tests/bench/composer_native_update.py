@@ -204,8 +204,30 @@ def verify_installed_versions_refresh(root, official, native, env, flags):
         if implementation == "native":
             versions = project / "vendor/composer/installed.php"
             stamp = versions.stat().st_mtime_ns
+            identity = inventory.stat().st_ino
             execute(command, "install")
             assert versions.stat().st_mtime_ns == stamp
+            assert inventory.stat().st_ino == identity
+
+            # Preserve native metadata refreshes even when only non-version fields change.
+            lock = project / "composer.lock"
+            original = lock.read_bytes()
+            data = json.loads(original)
+            data["packages"][0]["extra"] = {"fixture": ["a new value"]}
+            lock.write_text(json.dumps(data))
+            execute(command, "install")
+            assert json.loads(inventory.read_bytes())["packages"][0]["extra"] == {
+                "fixture": ["a new value"],
+            }
+            lock.write_bytes(original)
+            execute(command, "install")
+            assert inventory.read_bytes() == before
+
+            data = json.loads(before)
+            data["packages"][0]["installation-source"] = "dist"
+            inventory.write_text(json.dumps(data))
+            execute(command, "install")
+            assert inventory.read_bytes() == before
     print("Repeated installs refreshed root versions, virtual providers and aliases without replacing the inventory")
 
 

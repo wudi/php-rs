@@ -297,9 +297,12 @@ pub(super) fn install_locked(
         plan.report_operations(&packages, options.verbose);
         return Ok(ExitCode::SUCCESS);
     }
-    let mut installed =
-        (!options.download_only).then(|| metadata::inventory(&packages, !options.no_dev));
-    if installed.is_some() && previous == installed && plan.downloads.is_empty() {
+    if !options.download_only
+        && plan.downloads.is_empty()
+        && previous.as_ref().is_some_and(|previous| {
+            metadata::inventory_matches(previous, &packages, !options.no_dev)
+        })
+    {
         let violations = if !options.no_autoloader && !scripts.has_listener("pre-autoload-dump") {
             Some(
                 autoload::write(
@@ -413,14 +416,11 @@ pub(super) fn install_locked(
         cache.as_ref(),
         git_cache.as_ref(),
     )?;
-    if !dist_fallbacks.is_empty() {
-        for name in dist_fallbacks {
-            let index = packages
-                .binary_search_by(|package| package.name.cmp(&name))
-                .expect("fallback package is in the installation plan");
-            packages[index].git = None;
-        }
-        installed = Some(metadata::inventory(&packages, !options.no_dev));
+    for name in dist_fallbacks {
+        let index = packages
+            .binary_search_by(|package| package.name.cmp(&name))
+            .expect("fallback package is in the installation plan");
+        packages[index].git = None;
     }
     binary::install(&staging, &bin_dir, &packages, previous.is_none(), full_bins)?;
     metadata::write_inventory(
@@ -430,7 +430,6 @@ pub(super) fn install_locked(
         lock,
         &packages,
         !options.no_dev,
-        installed.as_ref().expect("installation inventory"),
     )?;
     let violations = if !options.no_autoloader && !scripts.has_listener("pre-autoload-dump") {
         Some(
