@@ -529,6 +529,10 @@ pub fn register(vm: &mut Vm) {
             b"php_rs_composer_simple_package_metadata",
             composer::simple_package_metadata,
         );
+        vm.builtin_fns.insert(
+            b"php_rs_composer_expand_metadata",
+            composer::expand_metadata,
+        );
     }
     // `exit` / `die` are real functions (the `exit(...)` closure), and the
     // compiler still lowers a direct call to the EXIT opcode

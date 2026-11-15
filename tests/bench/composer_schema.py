@@ -71,6 +71,44 @@ while (($line = fgets(STDIN)) !== false) {
 }
 """
 
+CHECK_EXPANSION = r"""
+while (($line = fgets(STDIN)) !== false) {
+    $versions = json_decode($line, true, 512, JSON_THROW_ON_ERROR);
+    echo json_encode(Composer\MetadataMinifier\MetadataMinifier::expand($versions)), PHP_EOL;
+}
+"""
+
+
+def check_metadata_expansion(php, vm, phar, env, native_env):
+    rows = [{}, {"version": "1.0", "type": "library", "require": {"php": "^8"}},
+            {"version": "2.0", "type": "__unset"}, {"version": "__unset", "require": "__unset"},
+            {"license": "__unset"}, {"0": "numeric", "-1": None, "01": False},
+            {"01": "__unset", "0": [], "license": ["MIT"]}]
+    cases = [[]]
+    for first in rows:
+        for second in rows:
+            for last in rows:
+                cases.append([first, second, last])
+    data = ("\n".join(map(json.dumps, cases)) + "\n").encode()
+    expected = subprocess.check_output([php, "-r", BOOT + CHECK_EXPANSION, phar],
+                                       input=data, env=env, timeout=30)
+    actual = subprocess.check_output([vm, "-r", BOOT + CHECK_EXPANSION, phar],
+                                     input=data, env=native_env, timeout=30)
+    assert actual == expected
+    reference_case = r"""
+$value = 'original';
+$versions = [['field' => &$value], ['field' => 'updated']];
+$result = Composer\MetadataMinifier\MetadataMinifier::expand($versions);
+$value = 'after expansion';
+echo json_encode([$versions, $result]), PHP_EOL;
+"""
+    expected_reference = subprocess.check_output([php, "-r", BOOT + reference_case, phar],
+                                                 env=env, timeout=30)
+    actual_reference = subprocess.check_output([vm, "-r", BOOT + reference_case, phar],
+                                               env=native_env, timeout=30)
+    assert actual_reference == expected_reference
+    print(f"{len(cases)} minified metadata expansions matched, including a reference fallback")
+
 
 def check_package_metadata(php, vm, phar, env, native_env):
     base = {"name": "fixture/package", "version": "1.0.0", "type": "metapackage"}
@@ -222,6 +260,7 @@ def main():
           f"{len(official - native)} valid fallbacks, no false accepts")
     check_package_names(args.php, vm, phar, env, native_env)
     check_package_metadata(args.php, vm, phar, env, native_env)
+    check_metadata_expansion(args.php, vm, phar, env, native_env)
 
 
 if __name__ == "__main__":

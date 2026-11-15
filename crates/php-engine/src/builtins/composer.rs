@@ -6,16 +6,19 @@ use crate::array::ZArray;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
+mod metadata;
 mod repository;
 mod schema;
 
 pub(crate) fn patch_source(vm: &Vm, filename: &[u8], source: &[u8]) -> Option<Vec<u8>> {
     schema::patch_validator(vm, filename, source)
         .or_else(|| schema::patch_package_names(vm, filename, source))
+        .or_else(|| metadata::patch_expander(vm, filename, source))
         .or_else(|| repository::patch_repository(filename, source))
         .or_else(|| patch_cleaner(vm, filename, source))
 }
 
+pub(super) use metadata::expand_metadata;
 pub(super) use schema::{accepts_package_name, simple_package_metadata, validate_manifest};
 
 /// Add the optional native branch to the pinned PHAR method before parsing.
