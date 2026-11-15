@@ -2298,15 +2298,33 @@ impl Vm {
         strict: bool,
     ) {
         let v = self.frames[fi].slots[i].clone();
-        if let Zval::Ref(r) = &v {
+        if let Zval::Ref(r) = v {
             let inner = r.get();
             if let Some(nv) = self.coerce_user_arg(fi, func, i, t, inner, strict) {
-                r.set(nv);
+                let replacement = Self::recv_replacement(&r.borrow(), nv);
+                if let Some(replacement) = replacement {
+                    r.set(replacement);
+                }
             }
+            r.drop_borrow();
             return;
         }
-        if let Some(nv) = self.coerce_user_arg(fi, func, i, t, v, strict) {
+        if let Some(nv) = self.coerce_user_arg(fi, func, i, t, v, strict)
+            && let Some(nv) = Self::recv_replacement(&self.frames[fi].slots[i], nv)
+        {
             self.frames[fi].slots[i] = nv;
+        }
+    }
+
+    fn recv_replacement(current: &Zval, checked: Zval) -> Option<Zval> {
+        match checked {
+            Zval::Obj(object) if matches!(current, Zval::Obj(old) if ZObj::ptr_eq(old, &object)) => {
+                // Type checking only borrowed this object. Keep the actual
+                // argument slot and release our temporary handle without GC.
+                object.drop_borrow();
+                None
+            }
+            value => Some(value),
         }
     }
 

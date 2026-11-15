@@ -25,3 +25,25 @@ function read_property_argument(object $value): void {
 gc_collect_cycles();
 $call = 'read_property_argument';
 $call($holder->item);
+
+interface ReadableItem {}
+interface WritableItem {}
+class Item implements ReadableItem, WritableItem {}
+class_alias(Item::class, 'ItemAlias');
+
+function read_named_argument(ItemAlias $value): void {
+    echo gc_status()['roots'], "\n";
+}
+
+function read_intersection_argument(ReadableItem&WritableItem &$value): void {
+    echo gc_status()['roots'], "\n";
+}
+
+$holder->item = new Item();
+gc_collect_cycles();
+$call = 'read_named_argument';
+$call($holder->item);
+
+$item = &$holder->item;
+gc_collect_cycles();
+read_intersection_argument($item);
