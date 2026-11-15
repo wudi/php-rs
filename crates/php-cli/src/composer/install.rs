@@ -199,15 +199,9 @@ pub(super) fn install_locked(
         for diagnostic in &index.missing {
             eprintln!("{diagnostic}");
         }
-        eprintln!(
-            "This usually happens when composer files are incorrectly merged or the composer.json file is manually edited."
-        );
-        eprintln!(
-            "Read more about correctly resolving merge conflicts https://getcomposer.org/doc/articles/resolving-merge-conflicts.md"
-        );
-        eprintln!(
-            "and prefer using the \"require\" command over editing the composer.json file directly https://getcomposer.org/doc/03-cli.md#require--r"
-        );
+        for guidance in lockfile::MISSING_REQUIREMENT_GUIDANCE {
+            eprintln!("{guidance}");
+        }
         if manifest
             .pointer("/config/allow-missing-requirements")
             .and_then(Value::as_bool)

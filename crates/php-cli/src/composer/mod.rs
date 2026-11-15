@@ -27,6 +27,7 @@ mod scripts;
 mod transaction;
 mod tree_cache;
 mod update;
+mod validate;
 mod version;
 
 use std::env;
@@ -84,6 +85,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         Some("audit") => audit::run(args),
         Some("run-script" | "run") => scripts::run(args),
         Some("exec") => scripts::exec(args),
+        Some("validate") => validate::run(args),
         Some("check-platform-reqs") => check_platform::run(args),
         Some("create-project") => create::run(args),
         Some("remove" | "rm" | "uninstall") => remove::run(args),

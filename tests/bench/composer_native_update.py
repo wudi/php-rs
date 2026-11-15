@@ -133,6 +133,7 @@ def verify(root, official, native):
     verify_check_platform(root, official, native, run, flags)
     verify_run_script(root, official, native, env)
     verify_exec(root, official, native, env)
+    verify_validate(root, official, native, env)
     print("Local package resolution, platform backtracking, virtual links, dev locks, policy and official install matched")
 
 
@@ -1026,6 +1027,72 @@ def verify_exec(root, official, native, env):
             "Available binaries:\n- local\n- local (local)\n"
         )
     print("Exec binary listing, working directory, PATH, arguments and process status matched")
+
+
+def verify_validate(root, official, native, env):
+    project = root / "validate-project"
+    project.mkdir()
+    manifest = project / "composer.json"
+    lock = project / "composer.lock"
+    env = {**env, "COMPOSER_ROOT_VERSION": "1.0.0"}
+    clean = {"name": "fixture/validate", "description": "Validation fixture", "license": "MIT"}
+    flags = ["--no-plugins", "--no-interaction", "--no-ansi"]
+
+    def compare(args, status, same_output=True):
+        outputs = []
+        for command in (official, native):
+            result = subprocess.run([*command, "validate", *flags, *args], cwd=project, env=env,
+                                    capture_output=True, text=True, timeout=30)
+            assert result.returncode == status, (command, args, result.stdout, result.stderr)
+            outputs.append((result.stdout, result.stderr))
+        if same_output:
+            assert outputs[0] == outputs[1], (args, outputs)
+        return outputs[1]
+
+    compare([], 3)
+    manifest.write_text('{"name":')
+    compare([], 1, same_output=False)
+    manifest.write_text(json.dumps({**clean, "config": {"lock": "false"}}))
+    assert "config.lock" in compare([], 1, same_output=False)[1]
+    manifest.write_text(json.dumps(clean))
+    assert compare([], 0)[0] == "./composer.json is valid\n"
+    alternate = project / "other.json"
+    alternate.write_text(json.dumps(clean))
+    compare(["other.json"], 0)
+    manifest.write_text(json.dumps({"name": clean["name"], "private-key": 1}))
+    compare([], 2)
+    compare(["--no-check-publish"], 0)
+    compare(["--no-check-publish", "--strict"], 1)
+    manifest.write_text(json.dumps({**clean, "version": "1.1.0", "require": {"fixture/wild": "*", "fixture/precise": "1.2.0"}}))
+    _, warnings = compare(["--strict"], 1)
+    assert "unbound version constraints" in warnings and "exact version constraints" in warnings
+    compare(["--no-check-all", "--no-check-version", "--strict"], 0)
+    manifest.write_text(json.dumps({**clean, "require": {"fixture/missing": "^1"}, "config": {"lock": False}}))
+    lock.write_text(json.dumps({"content-hash": "stale", "packages": [], "packages-dev": []}))
+    original = lock.read_bytes()
+    compare([], 0)
+    compare(["--check-lock"], 0)
+    manifest.write_text(json.dumps({**clean, "require": {"fixture/missing": "^1"}}))
+    compare([], 2)
+    compare(["--no-check-lock", "--strict"], 0)
+    compare(["--check-lock", "--no-check-lock"], 2)
+    assert lock.read_bytes() == original
+    lock.unlink()
+
+    manifest.write_text(json.dumps(clean))
+    dependency = project / "vendor/fixture/dep"
+    dependency.mkdir(parents=True)
+    (dependency / "composer.json").write_text(json.dumps({"name": "fixture/dep", "description": "Dependency"}))
+    index = project / "vendor/composer"
+    index.mkdir()
+    (index / "installed.json").write_text(json.dumps({
+        "packages": [{"name": "fixture/dep", "version": "1.0.0", "version_normalized": "1.0.0.0",
+                      "type": "library", "install-path": "../fixture/dep"}],
+        "dev": True, "dev-package-names": [],
+    }))
+    compare(["--with-dependencies", "--strict"], 1)
+    compare(["--strict"], 0)
+    print("Validate schema, publish checks, lock diagnostics and dependency exit status matched")
 
 
 if __name__ == "__main__":

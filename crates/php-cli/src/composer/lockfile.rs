@@ -230,6 +230,12 @@ pub(super) fn is_fresh(source: &[u8], lock: &Value) -> Result<bool> {
         .is_some_and(|hash| hex::encode(Md5::digest(source)) == hash))
 }
 
+pub(super) const MISSING_REQUIREMENT_GUIDANCE: [&str; 3] = [
+    "This usually happens when composer files are incorrectly merged or the composer.json file is manually edited.",
+    "Read more about correctly resolving merge conflicts https://getcomposer.org/doc/articles/resolving-merge-conflicts.md",
+    "and prefer using the \"require\" command over editing the composer.json file directly https://getcomposer.org/doc/03-cli.md#require--r",
+];
+
 pub(super) struct LockIndex {
     available: HashMap<String, Vec<Candidate>>,
     pub(super) missing: Vec<String>,
