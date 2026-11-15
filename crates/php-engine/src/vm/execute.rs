@@ -655,8 +655,11 @@ impl Vm {
                         BwAnd => Some(Zval::Long(x & y)),
                         BwOr => Some(Zval::Long(x | y)),
                         BwXor => Some(Zval::Long(x ^ y)),
+                        IsIdentical | IsEqual => Some(Zval::Bool(x == y)),
+                        IsNotIdentical | IsNotEqual => Some(Zval::Bool(x != y)),
                         IsSmaller => Some(Zval::Bool(x < y)),
                         IsSmallerOrEqual => Some(Zval::Bool(x <= y)),
+                        Spaceship => Some(Zval::Long(x.cmp(&y) as i64)),
                         _ => None,
                     };
                     if let Some(r) = r {
