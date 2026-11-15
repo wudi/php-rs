@@ -11,6 +11,7 @@ use sha1::{Digest, Sha1};
 
 use super::{
     Result,
+    cache::Cache,
     install::{Package, extract_package},
 };
 
@@ -24,6 +25,7 @@ pub(super) fn install(
     work: &Path,
     vendor: &Path,
     secure_http: bool,
+    cache: Option<&Cache>,
 ) -> Result<()> {
     let limit = env::var("COMPOSER_MAX_PARALLEL_HTTP")
         .ok()
@@ -51,10 +53,24 @@ pub(super) fn install(
                             break;
                         };
                         let archive = work.join(format!("{index}.zip"));
+                        if let Some(cache) = cache
+                            && cache.restore(package, &archive)?
+                        {
+                            let extracted = extract_package(package, &archive, work, vendor);
+                            std::fs::remove_file(&archive)?;
+                            if extracted.is_ok() {
+                                continue;
+                            }
+                            if transport.offline && !package.url.starts_with("file://") {
+                                return extracted;
+                            }
+                        }
                         fetch(&mut request, &archive, package, &transport)
                             .map_err(|error| format!("{}: {error}", package.name))?;
                         extract_package(package, &archive, work, vendor)?;
-                        std::fs::remove_file(archive)?;
+                        if !cache.is_some_and(|cache| cache.store(package, &archive)) {
+                            std::fs::remove_file(archive)?;
+                        }
                     }
                     Ok(())
                 })();

@@ -25,6 +25,20 @@ proxies, platform and lock freshness validation, plugins,
 scripts, non-ZIP distributions, source checkouts and incremental changes
 remain to be implemented. The installer downloads and extracts packages in
 parallel with up to 32 workers by default. Set `COMPOSER_MAX_PARALLEL_HTTP`
-to choose a limit from 1 to 50. The installer needs network access for
-remote archives while persistent caching is under development. Run
-`php-rs composer install --help` for the current interface.
+to choose a limit from 1 to 50.
+
+The installer reuses ZIP archives in Composer's dist cache. It resolves
+`COMPOSER_CACHE_FILES_DIR` and `COMPOSER_CACHE_DIR` and honors read-only cache
+settings and `--no-cache`. A cached archive with a lock checksum is checked
+before extraction. New archives are published atomically after extraction.
+The current cache key uses the URL from the lock file. Cache keys rewritten
+by repository adapters or plugins and cache garbage collection remain to be
+implemented. Set `COMPOSER_DISABLE_NETWORK=1` to exercise offline reinstallation.
+
+Compare cold and offline warm installs and verify bidirectional cache handoff
+with the official PHAR. The benchmark compares vendor trees and checks that
+the two input files remain byte-identical.
+
+```sh
+python3 tests/bench/composer_locked.py /path/to/project /path/to/composer-2.11.2.phar --no-dev
+```

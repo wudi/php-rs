@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use super::{Result, binary, download, metadata, version};
+use super::{Result, binary, cache::Cache, download, metadata, version};
 
 #[derive(Default)]
 struct Options {
@@ -14,6 +14,7 @@ struct Options {
     no_scripts: bool,
     no_plugins: bool,
     no_autoloader: bool,
+    no_cache: bool,
 }
 
 pub(super) struct Package {
@@ -93,7 +94,16 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
         .pointer("/config/secure-http")
         .and_then(Value::as_bool)
         != Some(false);
-    download::install(&packages, work.path(), &staging, secure_http)?;
+    let cache = (!options.no_cache)
+        .then(|| Cache::from_config(&root, &manifest))
+        .flatten();
+    download::install(
+        &packages,
+        work.path(),
+        &staging,
+        secure_http,
+        cache.as_ref(),
+    )?;
     binary::install(&staging, &bin_dir, &packages)?;
     metadata::write_inventory(
         &staging.join("composer"),
@@ -124,6 +134,7 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Opti
             Some("--no-scripts") => options.no_scripts = true,
             Some("--no-plugins") => options.no_plugins = true,
             Some("--no-autoloader") => options.no_autoloader = true,
+            Some("--no-cache") => options.no_cache = true,
             Some("--no-interaction" | "-n" | "--no-progress" | "--no-ansi" | "--prefer-dist") => {}
             Some("--working-dir" | "-d") => {
                 options.directory = args.next().ok_or("missing working directory")?.into();
@@ -239,11 +250,13 @@ pub(super) fn extract_package(
         package.name, package.version
     );
     let extracted = tempfile::tempdir_in(work)?;
+    let payload = extracted.path().join("contents");
+    fs::create_dir(&payload)?;
     let output = Command::new("unzip")
         .arg("-qq")
         .arg(archive)
         .arg("-d")
-        .arg(extracted.path())
+        .arg(&payload)
         .env_remove("UNZIP")
         .env_remove("UNZIPOPT")
         .stdin(Stdio::null())
@@ -258,20 +271,12 @@ pub(super) fn extract_package(
     }
     let destination = vendor.join(&package.name);
     fs::create_dir_all(destination.parent().expect("package has a vendor"))?;
-    let mut entries = extracted.path().read_dir()?;
+    let mut entries = payload.read_dir()?;
     match (entries.next().transpose()?, entries.next().transpose()?) {
         (Some(entry), None) if entry.file_type()?.is_dir() => {
             fs::rename(entry.path(), destination)?
         }
-        _ => {
-            // TempDir uses 0700 for staging. Keep the package directory's
-            // creation mode governed by the caller's umask.
-            fs::create_dir(&destination)?;
-            for entry in extracted.path().read_dir()? {
-                let entry = entry?;
-                fs::rename(entry.path(), destination.join(entry.file_name()))?;
-            }
-        }
+        _ => fs::rename(payload, destination)?,
     }
     Ok(())
 }
