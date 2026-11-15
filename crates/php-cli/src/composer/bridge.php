@@ -32,6 +32,28 @@ use Symfony\Component\Console\Output\OutputInterface;
 
 final class ZipExtractionFilesystem extends Filesystem
 {
+    private array $systemExtractions = [];
+
+    public function startSystemExtraction(string $directory): void
+    {
+        $this->systemExtractions[$directory] = true;
+    }
+
+    public function finishSystemExtraction(string $directory): bool
+    {
+        $succeeded = $this->systemExtractions[$directory] ?? false;
+        unset($this->systemExtractions[$directory]);
+        return $succeeded;
+    }
+
+    public function removeDirectory(string $directory)
+    {
+        // The pinned ZipDownloader removes the extraction directory before
+        // using ZipArchive. Preserve its fallback diagnostics on later runs.
+        unset($this->systemExtractions[$directory]);
+        return parent::removeDirectory($directory);
+    }
+
     public function isDirEmpty(string $dir)
     {
         // Composer passes local package directories here. Finder counts every
@@ -171,7 +193,13 @@ final class CachedZipDownloader extends ZipDownloader
             // Composer resolves extractor commands during download. Use that
             // selection even if a plugin or script later modifies PATH.
             $commands = (new \ReflectionProperty(ZipDownloader::class, 'unzipCommands'))->getValue() ?? [];
-            $identity = [PHP_VERSION, phpversion('zip'), defined('ZipArchive::LIBZIP_VERSION') ? \ZipArchive::LIBZIP_VERSION : null];
+            if (($commands[0][0] ?? null) !== 'unzip') {
+                $this->extractorFingerprint = false;
+                return null;
+            }
+            // Entries written before fallback tracking can contain trees
+            // produced by ZipArchive after a failed external extraction.
+            $identity = ['system-unzip', PHP_VERSION, phpversion('zip'), defined('ZipArchive::LIBZIP_VERSION') ? \ZipArchive::LIBZIP_VERSION : null];
             foreach ($commands as $command) {
                 $digest = Silencer::call('hash_file', 'sha256', $command[1]);
                 if ($digest === false) {
@@ -207,7 +235,8 @@ final class CachedZipDownloader extends ZipDownloader
 
         $cacheDir = $this->config->get('cache-files-dir');
         $cacheRoot = $cacheDir . '.php-rs-extracted-v2';
-        if ($this->worker === false || !function_exists('proc_open')
+        if (!$this->filesystem instanceof ZipExtractionFilesystem
+            || $this->worker === false || !function_exists('proc_open')
             || !LockedInstallApplication::nativeZipCacheAllowed() || !$this->cache?->isEnabled()) {
             return parent::extract($package, $file, $path);
         }
@@ -257,12 +286,16 @@ final class CachedZipDownloader extends ZipDownloader
             $job = (string) ++$this->digestJob;
             if ($this->cacheOperation('hash-start', $file, '', $job) === true) {
                 try {
-                    $extraction = parent::extract($package, $file, $path);
+                    $extraction = $this->extractForCache($package, $file, $path);
                 } catch (\Throwable $error) {
                     $this->cacheOperation('hash-discard', '', '', $job);
                     throw $error;
                 }
-                return $extraction->then(function () use ($file, $path, $cacheDir, $job, $fingerprint, $mask) {
+                return $extraction->then(function (bool $cacheable) use ($file, $path, $cacheDir, $job, $fingerprint, $mask) {
+                    if (!$cacheable) {
+                        $this->cacheOperation('hash-discard', '', '', $job);
+                        return;
+                    }
                     $digest = $this->archiveDigest($file, true, $job);
                     if ($digest !== false) {
                         $key = sprintf('%03o-%s', $mask, hash('sha256', $fingerprint . $digest));
@@ -288,13 +321,32 @@ final class CachedZipDownloader extends ZipDownloader
             }
         }
 
-        $extraction = parent::extract($package, $file, $path);
         if ($readOnly) {
-            return $extraction;
+            return parent::extract($package, $file, $path);
         }
-        return $extraction->then(function () use ($path, $cacheDir, $key) {
-            $this->cacheOperation('store', $path, $cacheDir, $key);
+        return $this->extractForCache($package, $file, $path)->then(function (bool $cacheable) use ($path, $cacheDir, $key) {
+            if ($cacheable) {
+                $this->cacheOperation('store', $path, $cacheDir, $key);
+            }
         });
+    }
+
+    private function extractForCache(\Composer\Package\PackageInterface $package, string $file, string $path): PromiseInterface
+    {
+        $filesystem = $this->filesystem;
+        $filesystem->startSystemExtraction($path);
+        try {
+            return parent::extract($package, $file, $path)->then(
+                static fn (): bool => $filesystem->finishSystemExtraction($path),
+                static function (\Throwable $error) use ($filesystem, $path): never {
+                    $filesystem->finishSystemExtraction($path);
+                    throw $error;
+                },
+            );
+        } catch (\Throwable $error) {
+            $filesystem->finishSystemExtraction($path);
+            throw $error;
+        }
     }
 
     private function archiveDigest(string $file, bool $nativeHash, string $job = ''): string|false

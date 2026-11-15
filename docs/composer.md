@@ -25,8 +25,12 @@ the new location is absent. `composer clear-cache` removes any remaining
 nested entries. The key includes the
 archive's SHA-256, the install umask, and the extractor configuration. On a cache miss or failed restore,
 Composer extracts the ZIP using its normal extractor selection and error
-handling before the helper attempts to cache the result. The ZIP cache
-keeps Composer's download events and custom downloaders in place. If an
+handling before the helper attempts to cache the result. The helper
+caches successful external `unzip` extractions. Composer repeats its
+normal diagnostics and fallback on later installs when `unzip` fails.
+Previously cached extracted trees are rebuilt on demand and expire under
+the usual TTL. The ZIP cache keeps Composer's download events and custom
+downloaders in place. If an
 extractor executable cannot be fingerprinted or the extracted-cache root
 is a symbolic link, Composer uses its normal extraction path. The native
 ZIP cache also defers to Composer when PHP has an `open_basedir` restriction.

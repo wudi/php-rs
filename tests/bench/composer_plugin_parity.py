@@ -161,6 +161,28 @@ def check_corrupt_zip(root, official, binary, env, flags):
     print("ZIP worker: discarded job released its queue slot")
 
     if sys.platform == "darwin":
+        failing_tools = root / "failing-tools"
+        failing_tools.mkdir()
+        unzip = failing_tools / "unzip"
+        unzip.write_text("#!/bin/sh\necho 'fixture unzip failure' >&2\nexit 2\n")
+        unzip.chmod(0o755)
+        standard_path = env.get("PATH", os.defpath)
+        env["PATH"] = str(failing_tools) + os.pathsep + standard_path
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as fixture:
+            fixture.writestr("asset", payload)
+        small_zip = archive.read_bytes()
+        for data in (good_zip, small_zip):
+            expected = [install(official, data, fresh_cache=attempt == 0) for attempt in range(2)]
+            for attempt, baseline in enumerate(expected):
+                assert baseline.returncode == 0 and b"falling back to ZipArchive" in baseline.stdout, baseline.stdout
+                actual = install(integrated, data, fresh_cache=attempt == 0)
+                assert actual.returncode == 0, actual.stdout
+                assert diagnostics(actual) == diagnostics(baseline), (attempt, actual.stdout, baseline.stdout)
+                assert (project / "vendor" / "fixture" / "asset" / "asset").read_bytes() == payload
+                assert not (cache / "files.php-rs-extracted-v2").exists()
+        env["PATH"] = standard_path
+        print("ZIP worker: warm reinstall preserved external extractor failure diagnostics")
+
         restricted_archives = root / "restricted-cache" / "files"
         restricted_archives.mkdir(parents=True)
         restricted_php = project / "restricted-php"
