@@ -1277,6 +1277,10 @@ def verify_show_platform(root, official, native, env):
         assert show(command, "lib-pdo_pgsql-libpq")["description"] == "libpq for pdo_pgsql"
         assert show(command, "lib-pdo_sqlite-sqlite")["name"] == "lib-pdo_sqlite-sqlite"
         assert "lib-zip" in show(command, "lib-zip-libzip")["names"]
+        assert show(command, "lib-icu")["description"] == "The ICU unicode and globalization support library"
+        assert "lib-dom-libxml" in show(command, "lib-libxml")["provides"]
+        assert "lib-xsl" in show(command, "lib-libxslt")["replaces"]
+        assert show(command, "lib-openssl")["description"].startswith("OpenSSL ")
         tree = show(command, "--tree")["installed"]
         assert [item["name"] for item in tree] == ["php"]
         show(command, "ext-ctype", status=1)

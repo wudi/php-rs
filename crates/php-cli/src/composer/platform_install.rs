@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::sync::LazyLock;
 
 use php_engine::builtins::{
     constants::PHP_VERSION,
@@ -73,18 +74,113 @@ pub(super) fn actual_platform(libraries: bool) -> BTreeMap<String, String> {
             php_engine::builtins::phpinfo::platform_library_versions()
                 .into_iter()
                 .filter(|(_, version)| !version.is_empty())
-                .map(|(name, version)| {
+                .filter_map(|(name, version)| {
                     let name = match name {
                         "lib-pdo-pgsql-libpq" => "lib-pdo_pgsql-libpq",
                         "lib-pdo-sqlite-sqlite" => "lib-pdo_sqlite-sqlite",
                         name => name,
                     };
-                    (name.into(), version)
+                    let version = if name == "lib-icu-zoneinfo" {
+                        normalize_zoneinfo(&version)?
+                    } else {
+                        version
+                    };
+                    Some((name.into(), version))
                 }),
         );
-        platform.insert("lib-curl".into(), curl::Version::get().version().into());
+        let curl = curl::Version::get();
+        platform.insert("lib-curl".into(), curl.version().into());
+        if let Some(version) = curl.libz_version() {
+            platform.insert("lib-curl-zlib".into(), version.into());
+        }
+        if let Some((library, version)) =
+            curl.libssh_version().and_then(|text| text.split_once('/'))
+        {
+            let version = version.split('/').next().unwrap_or(version);
+            add_library(
+                &mut platform,
+                format!("lib-curl-{}", library.to_ascii_lowercase()),
+                version,
+            );
+        }
+        if let Some((backend, version)) = curl.ssl_version().and_then(|text| text.split_once('/')) {
+            if backend.eq_ignore_ascii_case("openssl") {
+                add_openssl(&mut platform, "lib-curl-openssl", version);
+            } else {
+                add_library(
+                    &mut platform,
+                    format!("lib-curl-{}", backend.to_ascii_lowercase()),
+                    version,
+                );
+            }
+        }
+        if let Some(version) = php_engine::builtins::phpinfo::openssl_library_version()
+            .split_ascii_whitespace()
+            .nth(1)
+        {
+            add_openssl(&mut platform, "lib-openssl", version);
+        }
     }
     platform
+}
+
+fn normalize_zoneinfo(version: &str) -> Option<String> {
+    let year = version.get(..4)?;
+    let revision = version.get(4..)?;
+    if !year.bytes().all(|byte| byte.is_ascii_digit())
+        || !revision.bytes().all(|byte| byte.is_ascii_lowercase())
+    {
+        return None;
+    }
+    Some(format!(
+        "{year}.{}",
+        revision
+            .bytes()
+            .map(|byte| u32::from(byte - b'a' + 1))
+            .sum::<u32>()
+    ))
+}
+
+fn add_library(platform: &mut BTreeMap<String, String>, name: String, pretty: &str) {
+    if is_platform(&name) && version::normalize(pretty).is_some() {
+        platform.insert(name, pretty.into());
+    }
+}
+
+fn add_openssl(platform: &mut BTreeMap<String, String>, name: &str, version: &str) {
+    static OPENSSL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^([0-9.]+)([a-z]{0,2})((?:-?(?:dev|pre|alpha|beta|rc|fips)[0-9]*)*)(?:-\w+)?(?: \(.+?\))?$")
+            .expect("OpenSSL version pattern")
+    });
+    let Some(parts) = OPENSSL.captures(version) else {
+        return;
+    };
+    let numeric = &parts[1];
+    let mut pretty = numeric.to_owned();
+    if numeric
+        .split('.')
+        .next()
+        .and_then(|value| value.parse::<u32>().ok())
+        .is_some_and(|major| major < 3)
+    {
+        let patch: u32 = parts[2]
+            .bytes()
+            .map(|byte| u32::from(byte - b'a' + 1))
+            .sum();
+        pretty.push_str(&format!(".{patch}"));
+    }
+    let suffix = &parts[3];
+    if !suffix.is_empty() {
+        pretty.push('-');
+        pretty.push_str(&suffix.trim_start_matches('-'));
+        pretty = pretty.replace("-fips", "").replace("-pre", "-alpha");
+    }
+    let name = if suffix.contains("fips") {
+        format!("{name}-fips")
+    } else {
+        name.to_owned()
+    };
+    add_library(platform, name, pretty.trim_end_matches('-'));
 }
 
 pub(super) fn show_packages(overrides: &Value) -> Result<Vec<Value>> {
@@ -124,7 +220,7 @@ pub(super) fn show_packages(overrides: &Value) -> Result<Vec<Value>> {
     for (name, pretty) in actual {
         let extension = extensions.get(&name);
         let description = extension.map_or_else(
-            || platform_description(&name),
+            || platform_description(&name, &pretty),
             |name| format!("The {name} PHP extension"),
         );
         let (version, description) = if version::normalize(&pretty).is_none() && extension.is_some()
@@ -167,8 +263,23 @@ pub(super) fn show_packages(overrides: &Value) -> Result<Vec<Value>> {
                 "library"
             };
             let mut package = platform_package(&name, &version, description, kind);
-            if name == "lib-zip-libzip" {
-                package["replace"] = json!({"lib-zip": version});
+            match name.as_str() {
+                "lib-zip-libzip" => package["replace"] = json!({"lib-zip": version}),
+                "lib-libxslt" => package["replace"] = json!({"lib-xsl": version}),
+                "lib-libxml" => {
+                    let links: Map<String, Value> =
+                        ["dom", "simplexml", "xml", "xmlreader", "xmlwriter"]
+                            .into_iter()
+                            .filter(|name| EXTENSIONS.contains(name))
+                            .map(|name| (format!("lib-{name}-libxml"), json!(version)))
+                            .collect();
+                    package["provide"] = Value::Object(links);
+                }
+                "lib-openssl-fips" => package["provide"] = json!({"lib-openssl": version}),
+                "lib-curl-openssl-fips" => {
+                    package["provide"] = json!({"lib-curl-openssl": version})
+                }
+                _ => {}
             }
             if override_value.is_some_and(|(_, value)| value == false) {
                 package["_disabled"] = json!(true);
@@ -203,7 +314,7 @@ fn platform_package(name: &str, version: &str, description: String, kind: &str) 
     json!({ "name": name, "version": version, "description": description, "type": kind })
 }
 
-fn platform_description(name: &str) -> String {
+fn platform_description(name: &str, version: &str) -> String {
     match name {
         "composer" => "Composer package".into(),
         "composer-plugin-api" => "The Composer Plugin API".into(),
@@ -211,6 +322,22 @@ fn platform_description(name: &str) -> String {
         "php" => "The PHP interpreter".into(),
         "php-64bit" => "The PHP interpreter, 64bit".into(),
         "php-ipv6" => "The PHP interpreter, with IPv6 support".into(),
+        "lib-curl-libssh2" => "curl libssh2 version".into(),
+        "lib-curl-openssl" | "lib-curl-openssl-fips" => format!("curl OpenSSL version ({version})"),
+        "lib-curl-zlib" => "curl zlib version".into(),
+        "lib-date-zoneinfo" => "zoneinfo (\"Olson\") database for date".into(),
+        "lib-fileinfo-libmagic" => "fileinfo libmagic version".into(),
+        "lib-icu" => "The ICU unicode and globalization support library".into(),
+        "lib-icu-cldr" => "ICU CLDR project version".into(),
+        "lib-icu-unicode" => "ICU unicode version".into(),
+        "lib-icu-zoneinfo" => "zoneinfo (\"Olson\") database for icu".into(),
+        "lib-ldap-openldap" => "OpenLDAP version of ldap".into(),
+        "lib-libxml" => "libxml library version".into(),
+        "lib-libxslt-libxml" => "libxml version libxslt is compiled against".into(),
+        "lib-mbstring-libmbfl" => "mbstring libmbfl version".into(),
+        "lib-openssl" | "lib-openssl-fips" => {
+            php_engine::builtins::phpinfo::openssl_library_version()
+        }
         "lib-date-timelib" => "date timelib version".into(),
         "lib-pcre-unicode" => "PCRE Unicode version support".into(),
         "lib-pdo_pgsql-libpq" => "libpq for pdo_pgsql".into(),
