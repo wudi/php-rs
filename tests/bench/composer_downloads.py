@@ -119,7 +119,7 @@ def run_benchmark(project, urls, php, binary, phar, runs, package_count, operati
                 (project / "composer.json").write_bytes(manifest_bytes)
                 operation_flags.append("fixture/package-00:1.0.0")
             start = time.perf_counter()
-            result = subprocess.run([*command, operation, *flags, *operation_flags],
+            result = subprocess.run([*command, "-d", str(project), operation, *flags, *operation_flags],
                                     cwd=project, env=case_env, capture_output=True, timeout=60)
             elapsed = time.perf_counter() - start
             if result.returncode:

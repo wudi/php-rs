@@ -488,9 +488,9 @@ def verify_path_repository(root, official, native, run, flags):
         lock.write_bytes(locks[producer])
         vendor = project / "build" / "vendor"
         shutil.rmtree(vendor)
-        run([*command, "install", "--download-only", *flags], project)
+        run([*command, "-d", str(project), "install", "--download-only", *flags], root)
         assert not (vendor / "fixture").exists()
-        run([*command, "install", "-o", *flags], project)
+        run([*command, f"--working-dir={project}", "install", "-o", *flags], root)
         assert run([official[0], "-r", r'require "build/vendor/autoload.php"; echo Fixture\Value::N;'], project) == "42"
         assert lock.read_bytes() == locks[producer]
         source = project / "packages" / "mirror" / "composer.json"
