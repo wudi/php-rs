@@ -54,10 +54,7 @@ pub(super) fn install(
             let worker = thread::Builder::new().spawn_scoped(scope, || {
                 let result = (|| -> Result<Vec<String>> {
                     let mut dist_fallbacks = Vec::new();
-                    let mut request = Easy::new();
-                    request.connect_timeout(Duration::from_secs(15))?;
-                    request.timeout(Duration::from_secs(300))?;
-                    request.useragent(concat!("php-rs/", env!("CARGO_PKG_VERSION")))?;
+                    let mut request = None;
                     while !cancelled.load(Relaxed) {
                         let index = next.fetch_add(1, Relaxed);
                         let Some(package) = packages.get(index) else {
@@ -100,6 +97,12 @@ pub(super) fn install(
                                 }
                             }
                         }
+                        if let (Some(cache), Some(trees), Some(vendor)) = (cache, &trees, vendor)
+                            && cache.restore_tree(package, trees, &vendor.join(&package.name), work)
+                        {
+                            super::install::report_tree_restore(package);
+                            continue;
+                        }
                         let archive = work.join(format!("{index}.zip"));
                         if let Some(cache) = cache
                             && cache.restore(package, &archive)?
@@ -118,7 +121,11 @@ pub(super) fn install(
                         if vendor.is_none() {
                             eprintln!("  - Downloading {} ({})", package.name, package.version);
                         }
-                        fetch(&mut request, &archive, package, &transport)
+                        let request = match &mut request {
+                            Some(request) => request,
+                            slot @ None => slot.insert(http_request()?),
+                        };
+                        fetch(request, &archive, package, &transport)
                             .map_err(|error| format!("{}: {error}", package.name))?;
                         if let Some(vendor) = vendor {
                             extract_package(package, &archive, work, vendor, trees.as_ref())?;
@@ -154,6 +161,14 @@ pub(super) fn install(
             None => Ok(dist_fallbacks),
         }
     })
+}
+
+fn http_request() -> Result<Easy> {
+    let mut request = Easy::new();
+    request.connect_timeout(Duration::from_secs(15))?;
+    request.timeout(Duration::from_secs(300))?;
+    request.useragent(concat!("php-rs/", env!("CARGO_PKG_VERSION")))?;
+    Ok(request)
 }
 
 fn fetch(

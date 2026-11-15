@@ -1,12 +1,14 @@
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, Read};
+#[cfg(target_os = "macos")]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use sha1::{Digest, Sha1};
 
-use super::install::Package;
+use super::{install::Package, tree_cache::TreeCache};
 
 pub(super) struct Cache {
     root: PathBuf,
@@ -44,6 +46,56 @@ impl Cache {
         self.root.join(&package.name).join(format!("{key}.zip"))
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn restore_tree(
+        &self,
+        package: &Package,
+        trees: &TreeCache,
+        destination: &Path,
+        work: &Path,
+    ) -> bool {
+        if !trees.has_entries() {
+            return false;
+        }
+        let Ok(file) = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.path(package))
+        else {
+            return false;
+        };
+        if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+            return false;
+        }
+        // The tree key identifies the bytes read here. If the archive is being
+        // rewritten, a miss falls back to an independent ZIP snapshot.
+        let Some(key) = trees.archive_key(&file, &package.checksum) else {
+            return false;
+        };
+        if !trees.restore(&key, destination, work) {
+            return false;
+        }
+        self.touch(&file);
+        true
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn restore_tree(
+        &self,
+        _package: &Package,
+        _trees: &TreeCache,
+        _destination: &Path,
+        _work: &Path,
+    ) -> bool {
+        false
+    }
+
+    fn touch(&self, file: &File) {
+        if !self.read_only {
+            let _ = file.set_times(fs::FileTimes::new().set_accessed(std::time::SystemTime::now()));
+        }
+    }
+
     pub(super) fn restore(&self, package: &Package, archive: &Path) -> io::Result<bool> {
         let path = self.path(package);
         if !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
@@ -63,7 +115,7 @@ impl Cache {
         if !self.read_only
             && let Ok(file) = File::open(path)
         {
-            let _ = file.set_times(fs::FileTimes::new().set_accessed(std::time::SystemTime::now()));
+            self.touch(&file);
         }
         Ok(true)
     }

@@ -716,6 +716,13 @@ fn locked_packages(
     Ok(packages)
 }
 
+pub(super) fn report_tree_restore(package: &Package) {
+    eprintln!(
+        "  - Installing {} ({}): Restoring cached archive",
+        package.name, package.version
+    );
+}
+
 pub(super) fn extract_package(
     package: &Package,
     archive: &Path,
@@ -724,17 +731,14 @@ pub(super) fn extract_package(
     trees: Option<&super::tree_cache::TreeCache>,
 ) -> Result<()> {
     let destination = vendor.join(&package.name);
-    fs::create_dir_all(destination.parent().expect("package has a vendor"))?;
     let key = trees.and_then(|cache| cache.key(archive));
     if let (Some(cache), Some(key)) = (trees, &key)
         && cache.restore(key, &destination, work)
     {
-        eprintln!(
-            "  - Installing {} ({}): Restoring cached archive",
-            package.name, package.version
-        );
+        report_tree_restore(package);
         return Ok(());
     }
+    fs::create_dir_all(destination.parent().expect("package has a vendor"))?;
     eprintln!(
         "  - Installing {} ({}): Extracting archive",
         package.name, package.version

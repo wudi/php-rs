@@ -14,6 +14,9 @@ use std::{
 #[cfg(target_os = "macos")]
 use sha2::{Digest, Sha256};
 
+#[cfg(target_os = "macos")]
+use sha1::Sha1;
+
 use super::cache::Cache;
 
 pub(super) struct TreeCache {
@@ -23,6 +26,8 @@ pub(super) struct TreeCache {
     extractor: PathBuf,
     #[cfg(target_os = "macos")]
     fingerprint: Sha256,
+    #[cfg(target_os = "macos")]
+    has_entries: bool,
     #[cfg(target_os = "macos")]
     ttl: Duration,
     #[cfg(target_os = "macos")]
@@ -65,6 +70,7 @@ impl TreeCache {
             fingerprint.update(value.as_os_str().as_bytes());
         }
         Some(Self {
+            has_entries: root.is_dir(),
             root,
             extractor,
             fingerprint,
@@ -87,14 +93,34 @@ impl TreeCache {
 
     #[cfg(target_os = "macos")]
     pub(super) fn key(&self, archive: &Path) -> Option<PathBuf> {
-        let mut digest = self.fingerprint.clone();
-        hash_file(archive, &mut digest).ok()?;
-        Some(self.root.join(hex::encode(digest.finalize())))
+        self.archive_key(fs::File::open(archive).ok()?, "")
     }
 
     #[cfg(not(target_os = "macos"))]
     pub(super) fn key(&self, _archive: &Path) -> Option<PathBuf> {
         None
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn has_entries(&self) -> bool {
+        self.has_entries
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn archive_key(&self, archive: impl Read, checksum: &str) -> Option<PathBuf> {
+        let mut digest = self.fingerprint.clone();
+        let mut sha1 = (!checksum.is_empty()).then(Sha1::new);
+        read_chunks(archive, |bytes| {
+            digest.update(bytes);
+            if let Some(sha1) = &mut sha1 {
+                sha1.update(bytes);
+            }
+        })
+        .ok()?;
+        if sha1.is_some_and(|sha1| !hex::encode(sha1.finalize()).eq_ignore_ascii_case(checksum)) {
+            return None;
+        }
+        Some(self.root.join(hex::encode(digest.finalize())))
     }
 
     #[cfg(target_os = "macos")]
@@ -109,6 +135,11 @@ impl TreeCache {
             super::cache::clone_snapshot(&key.join("tree"), &snapshot)
                 .then_some(())
                 .ok_or(io::ErrorKind::Unsupported)?;
+            fs::create_dir_all(
+                destination
+                    .parent()
+                    .expect("package has a vendor directory"),
+            )?;
             fs::rename(snapshot, destination)
         })();
         result.is_ok()
@@ -157,13 +188,17 @@ fn age(metadata: &fs::Metadata) -> Duration {
 
 #[cfg(target_os = "macos")]
 fn hash_file(path: &Path, digest: &mut Sha256) -> io::Result<()> {
-    let mut input = fs::File::open(path)?;
+    read_chunks(fs::File::open(path)?, |bytes| digest.update(bytes))
+}
+
+#[cfg(target_os = "macos")]
+fn read_chunks(mut input: impl Read, mut consume: impl FnMut(&[u8])) -> io::Result<()> {
     let mut buffer = [0; 64 * 1024];
     loop {
         let count = input.read(&mut buffer)?;
         if count == 0 {
             return Ok(());
         }
-        digest.update(&buffer[..count]);
+        consume(&buffer[..count]);
     }
 }
