@@ -9,8 +9,8 @@
 //! per expanded filename, shared by Phar/PharData objects, the `phar://`
 //! wrapper and the file-function interceptors.
 
-use std::cell::RefCell;
-use std::collections::HashSet;
+use std::cell::{OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::rc::Rc;
 
@@ -100,6 +100,59 @@ impl Entry {
     }
 }
 
+#[derive(Default)]
+pub struct Manifest {
+    entries: Vec<Entry>,
+    by_name: OnceCell<HashMap<Vec<u8>, usize>>,
+}
+
+impl Manifest {
+    fn find(&self, name: &[u8]) -> Option<&Entry> {
+        // A short manifest is cheaper to scan than to index.
+        if self.entries.len() < 64 {
+            return self
+                .entries
+                .iter()
+                .find(|e| !e.is_deleted && e.filename == name);
+        }
+        let by_name = self.by_name.get_or_init(|| {
+            let mut index = HashMap::with_capacity(self.entries.len());
+            for (slot, entry) in self.entries.iter().enumerate() {
+                if !entry.is_deleted {
+                    index.entry(entry.filename.clone()).or_insert(slot);
+                }
+            }
+            index
+        });
+        by_name.get(name).map(|&slot| &self.entries[slot])
+    }
+}
+
+impl Clone for Manifest {
+    fn clone(&self) -> Self {
+        Self {
+            entries: self.entries.clone(),
+            by_name: OnceCell::new(),
+        }
+    }
+}
+
+impl std::ops::Deref for Manifest {
+    type Target = Vec<Entry>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl std::ops::DerefMut for Manifest {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // Any mutable access can change names, offsets in the vector, or deletion state.
+        self.by_name.take();
+        &mut self.entries
+    }
+}
+
 /// One `phar_archive_data`.
 pub struct Archive {
     pub fname: Vec<u8>,
@@ -108,7 +161,7 @@ pub struct Archive {
     /// `alias` was given or stored, not just copied from `fname`; Zend's
     /// `getAlias` compares pointers and only reports the former
     pub alias_explicit: bool,
-    pub manifest: Vec<Entry>,
+    pub manifest: Manifest,
     pub virtual_dirs: HashSet<Vec<u8>>,
     pub flags: u32,
     pub halt_offset: u64,
@@ -139,7 +192,7 @@ impl Archive {
             alias: Vec::new(),
             is_temporary_alias: true,
             alias_explicit: false,
-            manifest: Vec::new(),
+            manifest: Manifest::default(),
             virtual_dirs: HashSet::new(),
             flags: 0,
             halt_offset: 0,
@@ -162,9 +215,7 @@ impl Archive {
     }
 
     pub fn find(&self, name: &[u8]) -> Option<&Entry> {
-        self.manifest
-            .iter()
-            .find(|e| !e.is_deleted && e.filename == name)
+        self.manifest.find(name)
     }
 
     pub fn find_mut(&mut self, name: &[u8]) -> Option<&mut Entry> {
