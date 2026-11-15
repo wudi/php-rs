@@ -13,6 +13,7 @@ use super::{
     Result,
     cache::Cache,
     install::{Package, extract_package},
+    tree_cache::TreeCache,
 };
 
 struct Transport {
@@ -36,6 +37,7 @@ pub(super) fn install(
         offline: env::var_os("COMPOSER_DISABLE_NETWORK")
             .is_some_and(|value| value != "" && value != "0"),
     };
+    let trees = cache.and_then(|cache| TreeCache::new(cache, work));
     let next = AtomicUsize::new(0);
     let cancelled = AtomicBool::new(false);
     thread::scope(|scope| {
@@ -56,7 +58,8 @@ pub(super) fn install(
                         if let Some(cache) = cache
                             && cache.restore(package, &archive)?
                         {
-                            let extracted = extract_package(package, &archive, work, vendor);
+                            let extracted =
+                                extract_package(package, &archive, work, vendor, trees.as_ref());
                             std::fs::remove_file(&archive)?;
                             if extracted.is_ok() {
                                 continue;
@@ -67,7 +70,7 @@ pub(super) fn install(
                         }
                         fetch(&mut request, &archive, package, &transport)
                             .map_err(|error| format!("{}: {error}", package.name))?;
-                        extract_package(package, &archive, work, vendor)?;
+                        extract_package(package, &archive, work, vendor, trees.as_ref())?;
                         if !cache.is_some_and(|cache| cache.store(package, &archive)) {
                             std::fs::remove_file(archive)?;
                         }

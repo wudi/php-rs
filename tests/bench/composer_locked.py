@@ -38,6 +38,8 @@ def main():
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--no-dev", action="store_true")
     parser.add_argument("--with-autoloader", action="store_true")
+    parser.add_argument("--require-extracted-cache", action="store_true",
+                        help="verify that Rust restores a cached extraction during warm reinstallation")
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
@@ -91,6 +93,9 @@ def main():
                     if result.returncode:
                         raise SystemExit(f"{label} {mode} exited {result.returncode}\n"
                                          + result.stdout.decode(errors="replace"))
+                    if (args.require_extracted_cache and label == "rust" and mode == "warm"
+                            and b"Restoring cached archive" not in result.stdout):
+                        raise SystemExit("Rust did not restore an extracted ZIP tree")
                     if args.with_autoloader:
                         subprocess.run(
                             [args.php, "-r", "$loader = require 'vendor/autoload.php'; "

@@ -51,6 +51,12 @@ The current cache key uses the URL from the lock file. Cache keys rewritten
 by repository adapters or plugins and cache garbage collection remain to be
 implemented. Set `COMPOSER_DISABLE_NETWORK=1` to exercise offline reinstallation.
 
+On macOS filesystems that support copy-on-write directory clones, Rust also
+stores extracted ZIP trees next to the dist cache. The cache key covers the
+archive bytes, unzip executable, creation permissions, and locale settings.
+Restored trees are independent snapshots, and expired entries are replaced
+when reused. Automatic cleanup of unreferenced extracted trees remains pending.
+
 Compare cold and offline warm installs and verify bidirectional cache handoff
 with the official PHAR. The benchmark compares vendor trees and checks that
 the two input files remain byte-identical.
@@ -62,3 +68,5 @@ python3 tests/bench/composer_locked.py /path/to/project /path/to/composer-2.11.2
 Pass `--with-autoloader` to include autoload generation in the timings. This
 mode runs each generated autoloader and compares its maps and platform check.
 Each implementation has its own bootstrap files.
+Pass `--require-extracted-cache` to verify tree restoration on a compatible
+macOS filesystem.

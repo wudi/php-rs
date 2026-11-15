@@ -328,7 +328,20 @@ pub(super) fn extract_package(
     archive: &Path,
     work: &Path,
     vendor: &Path,
+    trees: Option<&super::tree_cache::TreeCache>,
 ) -> Result<()> {
+    let destination = vendor.join(&package.name);
+    fs::create_dir_all(destination.parent().expect("package has a vendor"))?;
+    let key = trees.and_then(|cache| cache.key(archive));
+    if let (Some(cache), Some(key)) = (trees, &key)
+        && cache.restore(key, &destination, work)
+    {
+        eprintln!(
+            "  - Installing {} ({}): Restoring cached archive",
+            package.name, package.version
+        );
+        return Ok(());
+    }
     eprintln!(
         "  - Installing {} ({}): Extracting archive",
         package.name, package.version
@@ -336,7 +349,7 @@ pub(super) fn extract_package(
     let extracted = tempfile::tempdir_in(work)?;
     let payload = extracted.path().join("contents");
     fs::create_dir(&payload)?;
-    let output = Command::new("unzip")
+    let output = Command::new(trees.map_or(Path::new("unzip"), |cache| cache.unzip()))
         .arg("-qq")
         .arg(archive)
         .arg("-d")
@@ -353,14 +366,15 @@ pub(super) fn extract_package(
         )
         .into());
     }
-    let destination = vendor.join(&package.name);
-    fs::create_dir_all(destination.parent().expect("package has a vendor"))?;
     let mut entries = payload.read_dir()?;
     match (entries.next().transpose()?, entries.next().transpose()?) {
         (Some(entry), None) if entry.file_type()?.is_dir() => {
-            fs::rename(entry.path(), destination)?
+            fs::rename(entry.path(), &destination)?
         }
-        _ => fs::rename(payload, destination)?,
+        _ => fs::rename(payload, &destination)?,
+    }
+    if let (Some(cache), Some(key)) = (trees, &key) {
+        cache.store(key, &destination);
     }
     Ok(())
 }

@@ -11,6 +11,8 @@ use super::install::Package;
 pub(super) struct Cache {
     root: PathBuf,
     read_only: bool,
+    #[cfg(target_os = "macos")]
+    ttl: std::time::Duration,
 }
 
 impl Cache {
@@ -84,7 +86,19 @@ impl Cache {
                 },
                 |value| !matches!(value.as_str(), "false" | "0"),
             );
-        Some(Self { root, read_only })
+        Some(Self {
+            root,
+            read_only,
+            #[cfg(target_os = "macos")]
+            ttl: std::time::Duration::from_secs(ttl.and_then(Value::as_u64).unwrap_or(15_552_000)),
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn tree_settings(&self) -> (PathBuf, bool, std::time::Duration) {
+        let mut path = self.root.as_os_str().to_owned();
+        path.push(".php-rs-extracted-v3");
+        (path.into(), self.read_only, self.ttl)
     }
 
     fn path(&self, package: &Package) -> PathBuf {
@@ -99,7 +113,7 @@ impl Cache {
         }
         // Composer can rewrite a cache entry in place. Use an independent
         // snapshot so checksum validation and extraction see the same bytes.
-        if !clone_archive(&path, archive) && fs::copy(&path, archive).is_err() {
+        if !clone_snapshot(&path, archive) && fs::copy(&path, archive).is_err() {
             return Ok(false);
         }
         if !package.checksum.is_empty()
@@ -136,7 +150,7 @@ impl Cache {
 }
 
 #[cfg(target_os = "macos")]
-fn clone_archive(source: &Path, destination: &Path) -> bool {
+pub(super) fn clone_snapshot(source: &Path, destination: &Path) -> bool {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
@@ -152,7 +166,7 @@ fn clone_archive(source: &Path, destination: &Path) -> bool {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn clone_archive(_source: &Path, _destination: &Path) -> bool {
+pub(super) fn clone_snapshot(_source: &Path, _destination: &Path) -> bool {
     false
 }
 

@@ -8,6 +8,7 @@ mod lockfile;
 mod metadata;
 mod platform;
 mod platform_install;
+mod tree_cache;
 mod version;
 
 use std::ffi::OsString;
