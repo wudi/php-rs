@@ -20,9 +20,15 @@ import zipfile
 from composer_install import snapshot
 
 
+class BenchmarkHTTPServer(ThreadingHTTPServer):
+    # Older Python versions default to a listen backlog of five, which
+    # can introduce TCP retransmits when Composer opens connections in bulk.
+    request_queue_size = 128
+
+
 @contextmanager
 def origin(handler):
-    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+    with BenchmarkHTTPServer(("127.0.0.1", 0), handler) as server:
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
