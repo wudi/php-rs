@@ -25,12 +25,14 @@ fn escape(text: &[u8]) -> String {
 }
 
 fn main() -> ExitCode {
-    // php_cli.c:1237, before argv is read anywhere: the CLI keeps the argv
-    // area for cli_set_process_title()
-    php_engine::ps_title::save_ps_args();
+    // The native Composer launcher and archive workers never run PHP in this
+    // process. The PHP CLI reached by exec initializes its own process title.
     if let Some(status) = composer::dispatch(std::env::args_os().skip(1)) {
         return status;
     }
+    // Save the argv area for cli_set_process_title() before parsing PHP CLI
+    // options or passing arguments to a script.
+    php_engine::ps_title::save_ps_args();
     let (cli, matches) = cli::parse();
     let seq = cli::sequence(&matches);
     php_cli::configure_ini(&seq);
