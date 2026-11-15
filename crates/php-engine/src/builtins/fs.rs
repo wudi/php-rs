@@ -1,8 +1,8 @@
 //! ext/standard/file.c, filestat.c, string.c (path functions), dir.c.
 
+use std::borrow::Cow;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::{borrow::Cow, collections::HashMap};
 
 use super::{arg, has_arg};
 use crate::array::{Key, ZArray};
@@ -1212,18 +1212,24 @@ pub(crate) fn stat_of(md: &std::fs::Metadata) -> StatBuf {
     }
 }
 
-/// Independent stat and lstat caches, with byte-slice lookups.
+/// The last successful lstat and stat queries (BG(CurrentLStatFile) and
+/// BG(CurrentStatFile)).
 #[derive(Default)]
-pub struct StatCache([HashMap<Vec<u8>, StatBuf>; 2]);
+pub struct StatCache([Option<(Vec<u8>, StatBuf)>; 2]);
 
 impl StatCache {
     pub fn clear(&mut self) {
-        self.0.iter_mut().for_each(HashMap::clear);
+        self.0 = [None, None];
     }
 
-    fn remove(&mut self, path: &[u8]) {
-        for cache in &mut self.0 {
-            cache.remove(path);
+    fn store(&mut self, follow: bool, path: &[u8], stat: StatBuf) {
+        let slot = &mut self.0[usize::from(follow)];
+        if let Some((name, cached)) = slot {
+            name.clear();
+            name.extend_from_slice(path);
+            *cached = stat;
+        } else {
+            *slot = Some((path.to_vec(), stat));
         }
     }
 }
@@ -1245,48 +1251,39 @@ pub(crate) fn do_stat(vm: &mut Vm, path: &[u8], flags: i64) -> Option<StatBuf> {
     // php_stat keeps the stat and lstat results apart (BG(CurrentStatFile)
     // vs BG(CurrentLStatFile)), so look in its corresponding cache.
     let cache_index = usize::from(follow);
-    if let Some(hit) = vm.ext.stat_cache.0[cache_index].get(path) {
-        return Some(*hit);
+    if let Some((cached_path, stat)) = &vm.ext.stat_cache.0[cache_index]
+        && cached_path == path
+    {
+        return Some(*stat);
     }
     // the phar wrapper answers its own stat (phar_wrapper_stat)
-    if path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"phar://") {
-        return super::phar::stream::stat_buf(vm, path);
-    }
-    // the ftp wrapper answers its own url_stat; stat() passes no context
-    if let Some(scheme) = crate::builtins::streams::path_scheme(path) {
-        if scheme.eq_ignore_ascii_case(b"ftp") || scheme.eq_ignore_ascii_case(b"ftps") {
-            let b = super::ftp_wrapper::url_stat(vm, path, &None)?;
-            if follow {
-                vm.ext.stat_cache.0[cache_index].insert(path.to_vec(), b);
-            }
-            return Some(b);
-        }
-    }
-    // php_stat locates a wrapper first: a user wrapper's url_stat answers,
-    // and only the plain-files wrapper reaches the filesystem
-    if let Some(class) = crate::builtins::streams::user_wrapper_class(vm, path) {
+    let stat = if path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"phar://") {
+        super::phar::stream::stat_buf(vm, path)?
+    } else if crate::builtins::streams::path_scheme(path).is_some_and(|scheme| {
+        scheme.eq_ignore_ascii_case(b"ftp") || scheme.eq_ignore_ascii_case(b"ftps")
+    }) {
+        super::ftp_wrapper::url_stat(vm, path, &None)?
+    } else if let Some(class) = crate::builtins::streams::user_wrapper_class(vm, path) {
         let mut us = super::userstream::new_wrapper(vm, &class, &None)?;
         let fields = us.url_stat(vm, path, flags)?;
-        let b = fields_to_stat(&fields);
-        if follow {
-            vm.ext.stat_cache.0[cache_index].insert(path.to_vec(), b);
-        }
-        return Some(b);
-    }
-    let full = absolute_path(&vm.cwd, path);
-    let md = if follow {
-        std::fs::metadata(os_path(&full))
+        fields_to_stat(&fields)
     } else {
-        std::fs::symlink_metadata(os_path(&full))
+        let full = absolute_path(&vm.cwd, path);
+        let metadata = if follow {
+            std::fs::metadata(os_path(&full))
+        } else {
+            std::fs::symlink_metadata(os_path(&full))
+        };
+        stat_of(&metadata.ok()?)
     };
-    match md {
-        Ok(md) => {
-            let buf = stat_of(&md);
-            vm.ext.stat_cache.0[cache_index].insert(path.to_vec(), buf);
-            Some(buf)
-        }
-        Err(_) => None,
+    if !follow {
+        vm.ext.stat_cache.store(false, path, stat);
     }
+    // lstat on a non-link also supplies the follow result.
+    if follow || stat.mode & 0o170000 != 0o120000 {
+        vm.ext.stat_cache.store(true, path, stat);
+    }
+    Some(stat)
 }
 
 /// The flag set php_stat uses: `stat()`/`lstat()` pass IGNORE_OPEN_BASEDIR,
@@ -1726,16 +1723,13 @@ fn clearstatcache(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     // buckets go too; the first argument defaults to false
     let clear_realpath = has_arg(args, 0) && crate::vm::ops::truthy(&arg(args, 0));
     let path = arg(args, 1);
-    if has_arg(args, 1) && !path.is_null() && !matches!(&path, Zval::Str(st) if st.is_empty()) {
-        let path = path_bytes(vm, &path);
-        vm.ext.stat_cache.remove(&path);
-        if clear_realpath {
+    vm.ext.stat_cache.clear();
+    if clear_realpath {
+        if has_arg(args, 1) && !path.is_null() && !matches!(&path, Zval::Str(st) if st.is_empty()) {
+            let path = path_bytes(vm, &path);
             // realpath_cache_del: only that one bucket
             vm.realpath_cache.retain(|e| e.0 != path);
-        }
-    } else {
-        vm.ext.stat_cache.clear();
-        if clear_realpath {
+        } else {
             vm.realpath_cache.clear();
         }
     }
