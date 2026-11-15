@@ -113,7 +113,8 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
             collect_requirements(package, "require", &mut requirements)?;
         }
     }
-    let runtime = actual_platform(requirements.keys().any(|name| name.starts_with("lib-")));
+    let runtime =
+        platform_install::actual_platform(requirements.keys().any(|name| name.starts_with("lib-")));
     let mut rows = Vec::new();
     let mut exit_code = 0;
     for (name, links) in requirements {
@@ -297,22 +298,6 @@ fn provider(package: &Value, name: &str) -> Result<Option<(String, Constraint, O
         parse_link(package, pretty)?,
         Some(format!("provided by {source}")),
     )))
-}
-
-fn actual_platform(libraries: bool) -> BTreeMap<String, String> {
-    let mut platform = platform_install::actual_versions();
-    platform.remove("ext-core");
-    platform.remove("ext-standard");
-    if libraries {
-        platform.extend(
-            php_engine::builtins::phpinfo::platform_library_versions()
-                .into_iter()
-                .filter(|(_, version)| !version.is_empty())
-                .map(|(name, version)| (name.into(), version)),
-        );
-        platform.insert("lib-curl".into(), curl::Version::get().version().into());
-    }
-    platform
 }
 
 fn print_table(rows: &[Row<'_>]) {

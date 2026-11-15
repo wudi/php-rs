@@ -11,11 +11,14 @@ use regex::Regex;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::{Result, constraint::Constraint, install, license, lockfile, update, version};
+use super::{
+    Result, constraint::Constraint, install, license, lockfile, platform_install, update, version,
+};
 
 #[derive(Default)]
 struct Options {
     locked: bool,
+    platform: bool,
     installed: bool,
     root: bool,
     direct: bool,
@@ -42,11 +45,12 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
             "--" => positional = true,
             "--help" | "-h" => {
                 println!(
-                    "Usage: php-rs composer show [--locked] [--tree] [--direct] [--no-dev] [--format text|json] [package [version]]"
+                    "Usage: php-rs composer show [--locked | --platform] [--tree] [--direct] [--no-dev] [--format text|json] [package [version]]"
                 );
                 return Ok(ExitCode::SUCCESS);
             }
             "--locked" => options.locked = true,
+            "--platform" | "-p" => options.platform = true,
             "--installed" | "-i" => options.installed = true,
             "--self" | "-s" => options.root = true,
             "--direct" | "-D" => options.direct = true,
@@ -81,8 +85,17 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
     if options.tree && options.paths {
         return Err("The --tree (-t) option is not usable in combination with --path (-P)".into());
     }
+    if options.platform && options.direct {
+        return Err("The --direct (-D) option is not usable in combination with --all, --platform (-p) or --available (-a)".into());
+    }
     let root = directory.canonicalize()?;
-    let manifest = install::read_json(&root.join("composer.json"))?;
+    let manifest_path = root.join("composer.json");
+    let has_manifest = manifest_path.try_exists()?;
+    let manifest = if options.platform && !has_manifest && !options.root {
+        json!({})
+    } else {
+        install::read_json(&manifest_path)?
+    };
     let vendor = root.join(install::configured_vendor_directory(&manifest));
     let root_only = options.root && !options.locked && !options.installed;
     let mut root_package = manifest.clone();
@@ -114,7 +127,14 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         }
         return Ok(ExitCode::SUCCESS);
     }
-    let snapshot = if options.locked {
+    if options.platform && options.paths && !has_manifest {
+        eprintln!("No composer.json found in the current directory, disabling \"path\" option");
+        options.paths = false;
+    }
+    let snapshot = if options.platform {
+        options.locked = false;
+        json!({"packages": platform_install::show_packages(&manifest["config"]["platform"])?})
+    } else if options.locked {
         if manifest["config"]["lock"] == false {
             return Err("A valid composer.json and composer.lock files is required to run this command with --locked".into());
         }
@@ -140,10 +160,10 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         if !options.no_dev {
             packages.extend(snapshot["packages-dev"].as_array().into_iter().flatten());
         }
-    } else if options.no_dev {
+    } else if options.no_dev && !options.platform {
         packages = production_packages(&manifest, &packages);
     }
-    if options.root {
+    if options.root && !options.platform {
         packages.push(&root_package);
     }
     let direct: HashSet<_> = ["require", "require-dev"]
@@ -158,6 +178,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         .collect();
     if packages.is_empty()
         && !options.locked
+        && !options.platform
         && direct.iter().any(|name| !lockfile::is_platform(name))
     {
         eprintln!("No dependencies installed. Try running composer install or update.");
@@ -171,7 +192,14 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         }
     };
     let package_filter = parameters.first().and_then(|value| value.to_str());
-    let tree = options.tree.then(|| TreeIndex::new(&packages, &snapshot));
+    let tree = options.tree.then(|| {
+        let enabled: Vec<_> = packages
+            .iter()
+            .copied()
+            .filter(|package| package["_disabled"] != true)
+            .collect();
+        TreeIndex::new(&enabled, &snapshot)
+    });
     if let Some(name) = package_filter.filter(|name| !name.contains('*')) {
         let required = parameters
             .get(1)
@@ -182,7 +210,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
             tree.matching(name, required.as_ref())
         } else {
             packages.iter().copied().find(|package| {
-            field(package, "name").eq_ignore_ascii_case(name) &&
+            package["_disabled"] != true && field(package, "name").eq_ignore_ascii_case(name) &&
                 required.as_ref().is_none_or(|requirement| {
                     version::normalize(field(package, "version")).is_some_and(|normalized| {
                         requirement.intersects(&Constraint::exact(normalized))
@@ -199,7 +227,8 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         if let Some(tree) = &tree {
             display_trees([package], tree, options.json)?;
         } else {
-            display_package(package, paths(package), &options)?;
+            let path = (!options.platform).then(|| paths(package)).flatten();
+            display_package(package, path, &options)?;
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -208,7 +237,10 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         let mut roots: Vec<_> = packages
             .iter()
             .copied()
-            .filter(|package| direct.contains(&field(package, "name").to_ascii_lowercase()))
+            .filter(|package| {
+                package["_disabled"] != true
+                    && direct.contains(&field(package, "name").to_ascii_lowercase())
+            })
             .collect();
         roots.sort_by_key(|package| field(package, "name"));
         display_trees(roots, tree, options.json)?;
@@ -228,9 +260,10 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
             let name = package["name"].as_str()?;
             let key = name.to_ascii_lowercase();
             ((!options.direct || direct.contains(&key))
-                && pattern
-                    .as_ref()
-                    .is_none_or(|pattern| pattern.is_match(name)))
+                && (package["_disabled"] == true
+                    || pattern
+                        .as_ref()
+                        .is_none_or(|pattern| pattern.is_match(name))))
             .then_some((key, *package))
         })
         .collect();
@@ -264,7 +297,14 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         if entries.is_empty() {
             print_json(&json!([]))?;
         } else {
-            print_json(&json!({(if options.locked { "locked" } else { "installed" }): entries}))?;
+            let section = if options.platform {
+                "platform"
+            } else if options.locked {
+                "locked"
+            } else {
+                "installed"
+            };
+            print_json(&json!({(section): entries}))?;
         }
     } else {
         print_list(selected.values().copied(), &paths, &options);
@@ -535,7 +575,11 @@ fn production_packages<'a>(manifest: &Value, packages: &[&'a Value]) -> Vec<&'a 
 }
 
 fn package_names(package: &Value) -> Vec<&str> {
-    let mut names = vec![field(package, "name")];
+    let mut names = vec![
+        package["_platform_name"]
+            .as_str()
+            .unwrap_or_else(|| field(package, "name")),
+    ];
     for section in ["provide", "replace"] {
         for name in package[section]
             .as_object()
@@ -848,7 +892,9 @@ fn print_package(package: &Value, path: Option<PathBuf>) {
             field(location, "reference")
         );
     }
-    println!("path     : {}", resolved_path(path));
+    if package["_platform_name"].is_null() {
+        println!("path     : {}", resolved_path(path));
+    }
     println!("names    : {}", package_names(package).join(", "));
     if package["abandoned"] == true || package["abandoned"].is_string() {
         let replacement = package["abandoned"]

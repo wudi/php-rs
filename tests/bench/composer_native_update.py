@@ -135,6 +135,7 @@ def verify(root, official, native):
     verify_exec(root, official, native, env)
     verify_validate(root, official, native, env)
     verify_show(root, official, native, env)
+    verify_show_platform(root, official, native, env)
     print("Local package resolution, platform backtracking, virtual links, dev locks, policy and official install matched")
 
 
@@ -1227,6 +1228,66 @@ def verify_show(root, official, native, env):
     ]
     compare("--tree", "--path", status=1)
     print("Show dependency trees, cycles, missing versions and virtual packages matched")
+
+
+def verify_show_platform(root, official, native, env):
+    project = root / "show-platform"
+    project.mkdir()
+    bare = root / "show-platform-bare"
+    bare.mkdir()
+    manifest = {
+        "name": "fixture/show-platform",
+        "require": {"php": "^8"},
+        "config": {"platform": {
+            "php": "8.4.0", "ext-ctype": False, "ext-missing-fixture": False,
+            "ext-Custom-Fixture": "3.0", "lib-fixture": "4.5.6",
+        }},
+    }
+    path = project / "composer.json"
+    path.write_text(json.dumps(manifest))
+    env = {**env, "COMPOSER_ROOT_VERSION": "1.0.0"}
+    flags = ["--no-ansi", "--no-plugins", "--no-interaction"]
+
+    def show(command, *args, status=0, cwd=project, json_format=True):
+        result = subprocess.run([*command, "show", "--platform", *flags, *args,
+                                 *(["--format=json"] if json_format else [])],
+                                cwd=cwd, env=env, text=True, capture_output=True, timeout=20)
+        assert result.returncode == status, (command, args, result.stdout, result.stderr)
+        if status == 0:
+            return json.loads(result.stdout) if json_format else result.stdout
+
+    results = []
+    for command in (official, native):
+        bare_info = show(command, "composer-plugin-api", cwd=bare)
+        assert bare_info["versions"] == ["2.11.0"] and "path" not in bare_info
+        assert show(command, "composer", cwd=bare, json_format=False).endswith("names    : composer\n")
+        selected = show(command, "php*")["platform"]
+        rows = {package["name"]: package for package in selected}
+        assert set(rows) == {"php", "php-64bit", "php-ipv6", "ext-ctype"}
+        assert rows["php"]["direct-dependency"] and rows["php"]["version"] == "8.4.0"
+        assert "Package disabled via config.platform" in rows["ext-ctype"]["description"]
+        rows["ext-ctype"]["version"] = "<runtime>"
+        for name in ("php", "php-64bit", "php-ipv6"):
+            rows[name]["description"] = rows[name]["description"].split(",")[0]
+        package = show(command, "ext-custom-fixture")
+        assert package["name"] == "ext-Custom-Fixture" and package["names"] == ["ext-custom-fixture"]
+        assert package["type"] == "library" and package["versions"] == ["3.0"]
+        assert show(command, "lib-fixture")["versions"] == ["4.5.6"]
+        assert show(command, "lib-zlib")["description"] == "The zlib library"
+        assert show(command, "lib-pdo_pgsql-libpq")["description"] == "libpq for pdo_pgsql"
+        assert show(command, "lib-pdo_sqlite-sqlite")["name"] == "lib-pdo_sqlite-sqlite"
+        assert "lib-zip" in show(command, "lib-zip-libzip")["names"]
+        tree = show(command, "--tree")["installed"]
+        assert [item["name"] for item in tree] == ["php"]
+        show(command, "ext-ctype", status=1)
+        show(command, "--direct", status=1)
+        results.append((rows, bare_info, package))
+    assert results[0] == results[1], results
+    manifest["config"]["platform"] = {"php": False}
+    path.write_text(json.dumps(manifest))
+    for command in (official, native):
+        show(command, status=1)
+    print("Show platform inventory, overrides, disabled packages and bare-directory mode matched")
 
 
 if __name__ == "__main__":

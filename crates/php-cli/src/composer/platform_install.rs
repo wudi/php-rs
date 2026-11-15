@@ -5,7 +5,7 @@ use php_engine::builtins::{
     errfuncs::{EXTENSIONS, extension_version},
 };
 use regex::Regex;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::{Result, constraint::Constraint, install::Package, lockfile::is_platform, version};
 
@@ -62,6 +62,162 @@ pub(super) fn actual_versions() -> BTreeMap<String, String> {
         }
     }
     actual
+}
+
+pub(super) fn actual_platform(libraries: bool) -> BTreeMap<String, String> {
+    let mut platform = actual_versions();
+    platform.remove("ext-core");
+    platform.remove("ext-standard");
+    if libraries {
+        platform.extend(
+            php_engine::builtins::phpinfo::platform_library_versions()
+                .into_iter()
+                .filter(|(_, version)| !version.is_empty())
+                .map(|(name, version)| {
+                    let name = match name {
+                        "lib-pdo-pgsql-libpq" => "lib-pdo_pgsql-libpq",
+                        "lib-pdo-sqlite-sqlite" => "lib-pdo_sqlite-sqlite",
+                        name => name,
+                    };
+                    (name.into(), version)
+                }),
+        );
+        platform.insert("lib-curl".into(), curl::Version::get().version().into());
+    }
+    platform
+}
+
+pub(super) fn show_packages(overrides: &Value) -> Result<Vec<Value>> {
+    let actual = actual_platform(true);
+    let mut configured = BTreeMap::new();
+    for (name, value) in overrides.as_object().into_iter().flatten() {
+        if !is_platform(name) {
+            return Err(format!("Invalid platform package name in config.platform: {name}").into());
+        }
+        if !value.is_string() && value != false {
+            return Err(format!("config.platform.{name} should be a string or false").into());
+        }
+        if name == "php" && value == false {
+            return Err(
+                "config.platform.php cannot be set to false as you cannot disable php entirely."
+                    .into(),
+            );
+        }
+        if let Some(version) = value.as_str()
+            && version::normalize(version).is_none()
+        {
+            return Err(format!("Invalid version string \"{version}\"").into());
+        }
+        configured.insert(name.to_ascii_lowercase(), (name.as_str(), value));
+    }
+
+    let extensions: HashMap<_, _> = EXTENSIONS
+        .iter()
+        .map(|name| {
+            (
+                format!("ext-{}", name.to_ascii_lowercase().replace(' ', "-")),
+                *name,
+            )
+        })
+        .collect();
+    let mut packages = BTreeMap::new();
+    for (name, pretty) in actual {
+        let extension = extensions.get(&name);
+        let description = extension.map_or_else(
+            || platform_description(&name),
+            |name| format!("The {name} PHP extension"),
+        );
+        let (version, description) = if version::normalize(&pretty).is_none() && extension.is_some()
+        {
+            let fallback =
+                Regex::new(r"^\d+\.\d+\.\d+(?:\.\d+)?").expect("platform version pattern");
+            let version = fallback
+                .find(&pretty)
+                .map_or("0", |found| found.as_str())
+                .to_owned();
+            (version, format!("{description} (actual version: {pretty})"))
+        } else {
+            (pretty, description)
+        };
+        let override_value = configured.get(&name).copied().or_else(|| {
+            name.starts_with("php-")
+                .then(|| configured.get("php"))
+                .flatten()
+                .map(|(_, value)| (name.as_str(), *value))
+        });
+        let mut package = if let Some((override_name, value)) = override_value
+            && let Some(override_version) = value.as_str()
+        {
+            let actual_text =
+                if version::normalize(override_version) == version::normalize(&version) {
+                    "same as actual".to_owned()
+                } else {
+                    format!("actual: {version}")
+                };
+            platform_package(
+                override_name,
+                override_version,
+                format!("Package overridden via config.platform, {actual_text}"),
+                "library",
+            )
+        } else {
+            let kind = if extension.is_some() {
+                "php-ext"
+            } else {
+                "library"
+            };
+            let mut package = platform_package(&name, &version, description, kind);
+            if name == "lib-zip-libzip" {
+                package["replace"] = json!({"lib-zip": version});
+            }
+            if override_value.is_some_and(|(_, value)| value == false) {
+                package["_disabled"] = json!(true);
+                package["description"] = json!(format!(
+                    "{}. Package disabled via config.platform",
+                    package["description"].as_str().unwrap_or_default()
+                ));
+            }
+            package
+        };
+        package["_platform_name"] = json!(name);
+        packages.insert(name, package);
+    }
+    for (name, (pretty_name, value)) in configured {
+        if let Some(version) = value.as_str() {
+            packages.entry(name.clone()).or_insert_with(|| {
+                let mut package = platform_package(
+                    pretty_name,
+                    version,
+                    "Package overridden via config.platform".into(),
+                    "library",
+                );
+                package["_platform_name"] = json!(name);
+                package
+            });
+        }
+    }
+    Ok(packages.into_values().collect())
+}
+
+fn platform_package(name: &str, version: &str, description: String, kind: &str) -> Value {
+    json!({ "name": name, "version": version, "description": description, "type": kind })
+}
+
+fn platform_description(name: &str) -> String {
+    match name {
+        "composer" => "Composer package".into(),
+        "composer-plugin-api" => "The Composer Plugin API".into(),
+        "composer-runtime-api" => "The Composer Runtime API".into(),
+        "php" => "The PHP interpreter".into(),
+        "php-64bit" => "The PHP interpreter, 64bit".into(),
+        "php-ipv6" => "The PHP interpreter, with IPv6 support".into(),
+        "lib-date-timelib" => "date timelib version".into(),
+        "lib-pcre-unicode" => "PCRE Unicode version support".into(),
+        "lib-pdo_pgsql-libpq" => "libpq for pdo_pgsql".into(),
+        "lib-pgsql-libpq" => "libpq for pgsql".into(),
+        "lib-mbstring-oniguruma" => "mbstring oniguruma version".into(),
+        name => format!("The {} library", name.strip_prefix("lib-").unwrap_or(name)),
+    }
 }
 
 impl Platform {
