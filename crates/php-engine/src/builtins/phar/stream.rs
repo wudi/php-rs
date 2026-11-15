@@ -10,8 +10,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::{
-    Archive, PHAR_ENT_PERM_MASK, entry_bytes, entry_content, flush, path_check, path_is_magic_phar,
-    readonly,
+    Archive, Entry, PHAR_ENT_PERM_MASK, entry_bytes, entry_content, flush, path_check,
+    path_is_magic_phar, readonly,
 };
 use crate::builtins::streams::Opened;
 use crate::builtins::{fs, this_obj};
@@ -228,11 +228,15 @@ pub fn open(
     let raw = vm.ext.phar.stream_image(&a.borrow());
     let validation = {
         let archive = a.borrow();
-        archive
-            .find(&name)
-            .map(|entry| entry_bytes(&raw, entry, &archive.fname).map(drop))
+        archive.find(&name).map(|entry| {
+            entry_bytes(&raw, entry, &archive.fname).map(|bytes| match bytes {
+                Cow::Owned(bytes) if !is_write => Some((EntryImage::new(entry), bytes)),
+                _ => None,
+            })
+        })
     };
-    match validation {
+    let decoded = match validation {
+        Some(Ok(decoded)) => decoded,
         Some(Err(msg)) if !is_write => {
             vm.warn(format!(
                 "{fname}({}): Failed to open stream: {msg}",
@@ -249,11 +253,12 @@ pub fn open(
             ));
             return None;
         }
-        _ => {}
-    }
+        _ => None,
+    };
     let stream = super::stream::PharStream {
         archive: a.clone(),
         raw,
+        decoded,
         name,
         pos: 0,
         dirty: false,
@@ -269,11 +274,34 @@ pub fn open(
     Some(o)
 }
 
+/// The metadata used to validate and decompress an entry in an archive image.
+#[derive(PartialEq, Eq)]
+struct EntryImage {
+    offset: u64,
+    compressed_size: u32,
+    uncompressed_size: u32,
+    compression: u32,
+    crc32: u32,
+}
+
+impl EntryImage {
+    fn new(entry: &Entry) -> Self {
+        Self {
+            offset: entry.offset,
+            compressed_size: entry.compressed_filesize,
+            uncompressed_size: entry.uncompressed_filesize,
+            compression: entry.compression(),
+            crc32: entry.crc32,
+        }
+    }
+}
+
 /// A stream over one phar entry (`php_stream_ops phar_ops`).
 pub struct PharStream {
     pub archive: Rc<RefCell<Archive>>,
     /// the archive image the entry was read from
     pub raw: Rc<Vec<u8>>,
+    decoded: Option<(EntryImage, Vec<u8>)>,
     pub name: Vec<u8>,
     pub pos: usize,
     pub dirty: bool,
@@ -288,10 +316,19 @@ impl Drop for PharStream {
 
 impl PharStream {
     fn bytes<'a>(&'a self, archive: &'a Archive) -> Cow<'a, [u8]> {
-        archive
-            .find(&self.name)
-            .and_then(|entry| entry_bytes(&self.raw, entry, &archive.fname).ok())
-            .unwrap_or_default()
+        let Some(entry) = archive.find(&self.name) else {
+            return Cow::Borrowed(&[]);
+        };
+        // A modified or deleted entry must still be resolved through the
+        // current manifest. Only reuse data decoded from this raw image.
+        if entry.content.is_none()
+            && !entry.is_dir
+            && let Some((image, bytes)) = &self.decoded
+            && *image == EntryImage::new(entry)
+        {
+            return Cow::Borrowed(bytes);
+        }
+        entry_bytes(&self.raw, entry, &archive.fname).unwrap_or_default()
     }
 
     pub(crate) fn contents(&self) -> Vec<u8> {
@@ -394,6 +431,7 @@ impl PharStream {
         }
         self.dirty = false;
         self.raw = vm.ext.phar.stream_image(&self.archive.borrow());
+        self.decoded = None;
     }
 }
 
