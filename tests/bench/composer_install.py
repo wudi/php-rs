@@ -66,9 +66,13 @@ def main():
                         help="start from a Composer dist cache and measure archive-cache installs offline")
     parser.add_argument("--include-vm", action="store_true",
                         help="also run the php-rs Composer bridge on the php-rs VM")
+    parser.add_argument("--native-classmap", action="store_true",
+                        help="enable the experimental native cleaner for VM installs")
     parser.add_argument("--include-upstream", action="store_true",
                         help="also run the official PHAR through the php-rs launcher")
     args = parser.parse_args()
+    if args.native_classmap and not args.include_vm:
+        parser.error("--native-classmap requires --include-vm")
     if args.runs < 1:
         parser.error("--runs must be positive")
     if args.gc_before_warm and (args.with_plugins or args.with_scripts):
@@ -129,6 +133,8 @@ def main():
                     install_env["COMPOSER_MAX_PARALLEL_PROCESSES"] = str(args.php_rs_parallel_processes)
                 if label.endswith("-vm"):
                     install_env["PHP_RS_COMPOSER_PHP"] = commands[label][0]
+                    if args.native_classmap:
+                        install_env["PHP_RS_COMPOSER_NATIVE_CLASSMAP"] = "1"
                 if label == "php-rs-upstream":
                     install_env["PHP_RS_COMPOSER_UPSTREAM"] = "1"
                 project = root / label

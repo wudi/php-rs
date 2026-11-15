@@ -75,7 +75,9 @@ python3 tests/bench/composer_install.py /path/to/project /path/to/composer.phar
 ```
 
 Pass `--include-vm` to add an install through the same php-rs subcommand
-using the php-rs VM. All three paths use the same pinned PHAR and lock file.
+using the php-rs VM. Add `--native-classmap` to enable the experimental
+cleaner in the VM runs. All three paths use the same pinned PHAR and lock
+file.
 Pass `--include-upstream` to add the official entry point through the php-rs
 launcher. Compare this row with the direct official invocation to measure
 the launcher's overhead under the same install conditions.
