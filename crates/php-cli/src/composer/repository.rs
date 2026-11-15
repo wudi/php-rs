@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
@@ -35,6 +35,7 @@ pub(super) struct Repository<'a> {
     exclude: Vec<Regex>,
     lazy: Option<LazyIndex>,
     advisory_api: Option<Url>,
+    filter: Option<PolicyFilter>,
 }
 
 fn publication_source(address: &str) -> String {
@@ -91,10 +92,20 @@ pub(super) fn load<'a>(
         {
             continue;
         }
-        let (packages, lazy, advisory_api) = match definition["type"].as_str() {
+        let (packages, lazy, advisory_api, filter) = match definition["type"].as_str() {
             Some("package") => match &definition["package"] {
-                Value::Object(_) => (vec![Cow::Borrowed(&definition["package"])], None, None),
-                Value::Array(entries) => (entries.iter().map(Cow::Borrowed).collect(), None, None),
+                Value::Object(_) => (
+                    vec![Cow::Borrowed(&definition["package"])],
+                    None,
+                    None,
+                    None,
+                ),
+                Value::Array(entries) => (
+                    entries.iter().map(Cow::Borrowed).collect(),
+                    None,
+                    None,
+                    None,
+                ),
                 _ => return Err("invalid inline package repository".into()),
             },
             Some("path") => (
@@ -102,6 +113,7 @@ pub(super) fn load<'a>(
                     .into_iter()
                     .map(Cow::Owned)
                     .collect(),
+                None,
                 None,
                 None,
             ),
@@ -114,6 +126,7 @@ pub(super) fn load<'a>(
                     index.packages.into_iter().map(Cow::Owned).collect(),
                     index.lazy,
                     index.advisory_api,
+                    index.filter,
                 )
             }
             _ => {
@@ -145,6 +158,7 @@ pub(super) fn load<'a>(
             exclude: filters("exclude")?,
             lazy,
             advisory_api,
+            filter,
         });
     }
     if !packagist_overridden
@@ -163,12 +177,13 @@ pub(super) fn load<'a>(
             exclude: Vec::new(),
             lazy: index.lazy,
             advisory_api: index.advisory_api,
+            filter: index.filter,
         });
     }
     let mut advisories = Advisories::default();
     if result
         .iter()
-        .any(|repo| repo.lazy.is_some() || repo.advisory_api.is_some())
+        .any(|repo| repo.lazy.is_some() || repo.advisory_api.is_some() || repo.filter.is_some())
     {
         load_reachable(
             &client,
@@ -332,6 +347,12 @@ fn load_reachable(
     let mut fetched = HashSet::new();
     let mut covered = HashSet::new();
     let mut advisory_candidates = BTreeSet::new();
+    let collect_filter_candidates = repositories.iter().any(|repo| {
+        repo.filter
+            .as_ref()
+            .is_some_and(|filter| filter.endpoint.is_some())
+    });
+    let mut filter_candidates: BTreeMap<String, Vec<Constraint>> = BTreeMap::new();
     let mut indexes: Vec<HashMap<String, Vec<usize>>> = repositories
         .iter()
         .map(|repo| {
@@ -363,7 +384,11 @@ fn load_reachable(
         {
             if let Some(lazy) = &repo.lazy {
                 let mut jobs = Vec::new();
-                let policy_metadata = lazy.advisories || !lazy.filter_lists.is_empty();
+                let policy_metadata = lazy.advisories
+                    || repo
+                        .filter
+                        .as_ref()
+                        .is_some_and(|filter| filter.endpoint.is_none());
                 for name in required.keys().filter(|name| {
                     (!claimed.contains(*name) || policy_metadata) && repo.admits(name)
                 }) {
@@ -388,14 +413,8 @@ fn load_reachable(
                             covered.insert((repository_id, name.clone()));
                         }
                     }
-                    if !dev {
-                        for (list, scope) in &lazy.filter_lists {
-                            if let Some(entries) =
-                                response["filter"].get(list).and_then(Value::as_array)
-                            {
-                                advisories.add_filter(name, list, *scope, entries, policy)?;
-                            }
-                        }
+                    if !dev && let Some(filter) = &repo.filter {
+                        filter.add_records(&response, Some(name), &[], policy, advisories)?;
                     }
                     if claimed.contains(name) {
                         continue;
@@ -455,6 +474,12 @@ fn load_reachable(
                         if !normalized.starts_with("dev-") {
                             advisory_candidates.insert(name.clone());
                         }
+                        if collect_filter_candidates {
+                            filter_candidates
+                                .entry(name.clone())
+                                .or_default()
+                                .push(exact);
+                        }
                         if matches!(selection, Selection::Resolve | Selection::Partial(_)) {
                             pending.extend(requirements(package, "require").map(
                                 |(name, range)| {
@@ -488,6 +513,62 @@ fn load_reachable(
             .map(String::as_str)
             .collect();
         client.advisories(api, &names, policy, advisories)?;
+    }
+    // Reuse package metadata fetched by the solver. Repositories which only
+    // provide filter data can answer via a summary or a single JSON request.
+    for (repository_id, repo) in repositories.iter().enumerate() {
+        let Some(filter) = &repo.filter else { continue };
+        let Some(endpoint) = &filter.endpoint else {
+            continue;
+        };
+        let mut names: BTreeSet<_> = filter_candidates
+            .keys()
+            .map(String::as_str)
+            .filter(|name| {
+                repo.admits(name) && repo.lazy.as_ref().is_none_or(|lazy| lazy.admits(name))
+            })
+            .collect();
+        if names.is_empty() {
+            continue;
+        }
+        let loaded: HashSet<_> = fetched
+            .iter()
+            .filter(|(id, _)| *id == repository_id)
+            .map(|(_, name)| name.as_str())
+            .collect();
+        let result = if !loaded.is_empty() {
+            names.retain(|name| !loaded.contains(name));
+            client.load_filter_metadata(repo, filter, names, policy, advisories)
+        } else {
+            let lists: Vec<_> = filter.lists.keys().map(String::as_str).collect();
+            match endpoint {
+                FilterEndpoint::Api(url) => {
+                    client.filter_api(url, &names, &lists).and_then(|response| {
+                        filter.add_records(
+                            &response,
+                            None,
+                            &names.iter().copied().collect::<Vec<_>>(),
+                            policy,
+                            advisories,
+                        )
+                    })
+                }
+                FilterEndpoint::Summary(url, cache) => client
+                    .filter_summary(url.clone(), cache.as_deref(), &lists, &filter_candidates)
+                    .and_then(|matches| {
+                        names.retain(|name| matches.contains(*name));
+                        client.load_filter_metadata(repo, filter, names, policy, advisories)
+                    }),
+            }
+        };
+        if let Err(error) = result {
+            if !policy.ignore_unreachable_filters() {
+                return Err(error);
+            }
+            eprintln!(
+                "Composer filter repository could not be reached ({error}); ignored per policy.ignore-unreachable."
+            );
+        }
     }
     Ok(())
 }
@@ -617,7 +698,11 @@ fn enabled_filter_lists<'a>(
 ) -> impl Iterator<Item = &'a str> {
     metadata["filter"]["lists"]
         .as_object()
-        .filter(|_| user_filter != false && metadata["filter"]["metadata"] == true)
+        .filter(|_| {
+            user_filter != false
+                && metadata["metadata-url"].is_string()
+                && metadata["filter"]["metadata"] == true
+        })
         .into_iter()
         .flatten()
         .filter(|(name, config)| {
@@ -626,12 +711,57 @@ fn enabled_filter_lists<'a>(
         .map(|(name, _)| name.as_str())
 }
 
+enum FilterEndpoint {
+    Api(Url),
+    Summary(Url, Option<PathBuf>),
+}
+
+struct PolicyFilter {
+    lists: BTreeMap<String, Scope>,
+    endpoint: Option<FilterEndpoint>,
+}
+
+impl PolicyFilter {
+    fn add_records(
+        &self,
+        response: &Value,
+        default_name: Option<&str>,
+        api_names: &[&str],
+        policy: &Policy,
+        advisories: &mut Advisories,
+    ) -> Result<()> {
+        for (list, scope) in &self.lists {
+            let Some(entries) = response["filter"][list].as_array() else {
+                continue;
+            };
+            if let Some(name) = default_name {
+                advisories.add_filter(name, list, *scope, entries, policy)?;
+            } else {
+                for entry in entries {
+                    if let Some(name) = entry["package"].as_str()
+                        && api_names.binary_search(&name).is_ok()
+                    {
+                        advisories.add_filter(
+                            name,
+                            list,
+                            *scope,
+                            std::slice::from_ref(entry),
+                            policy,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 fn parse_lazy_index(
     root: &Url,
     metadata: &Value,
     cache: Option<PathBuf>,
     advisories: bool,
-    filter_lists: BTreeMap<String, Scope>,
+    filter_metadata: bool,
 ) -> Result<Option<LazyIndex>> {
     Ok(if let Some(template) = metadata["metadata-url"].as_str() {
         if !template.contains("%package%") {
@@ -669,7 +799,7 @@ fn parse_lazy_index(
             patterns,
             notification,
             advisories,
-            filter_lists,
+            filter_metadata,
         })
     } else {
         None
@@ -684,7 +814,7 @@ struct LazyIndex {
     patterns: Option<Vec<Regex>>,
     notification: Option<String>,
     advisories: bool,
-    filter_lists: BTreeMap<String, Scope>,
+    filter_metadata: bool,
 }
 
 impl LazyIndex {
@@ -716,7 +846,7 @@ impl LazyIndex {
             key: format!("provider-{}.json", file.replace('/', "~")),
             sha1: None,
             optional: true,
-            advisory: (self.advisories || !self.filter_lists.is_empty()) && !dev,
+            advisory: (self.advisories || self.filter_metadata) && !dev,
         })
     }
 }
@@ -725,6 +855,7 @@ struct RepositoryIndex {
     packages: Vec<Value>,
     lazy: Option<LazyIndex>,
     advisory_api: Option<Url>,
+    filter: Option<PolicyFilter>,
 }
 
 struct Client {
@@ -813,12 +944,12 @@ impl Client {
             &metadata,
             cache.clone(),
             use_metadata || !filter_lists.is_empty(),
-            BTreeMap::new(),
+            false,
         )?;
         let admits = |name: &&str| lazy.as_ref().is_none_or(|index| index.admits(name));
         let advisory_names: Vec<_> = advisory_names.iter().copied().filter(admits).collect();
         if let Some(address) = api {
-            let api = self.audit_endpoint(&root, address)?;
+            let api = self.policy_endpoint(&root, address)?;
             if !matches!(api.scheme(), "http" | "https") {
                 return Err("Composer advisory API requires an HTTP URL".into());
             }
@@ -836,7 +967,7 @@ impl Client {
                     .as_str()
                     .filter(|address| !address.is_empty())
                 {
-                    let endpoint = self.audit_endpoint(&root, address)?;
+                    let endpoint = self.policy_endpoint(&root, address)?;
                     let result = self.filter_api(&endpoint, &filter_names, &filter_lists)?;
                     collect_filter_records(&mut report.filters, &result, &filter_lists, None);
                     filter_names.clear();
@@ -844,7 +975,7 @@ impl Client {
                     .as_str()
                     .filter(|address| !address.is_empty())
                 {
-                    let endpoint = self.audit_endpoint(&root, address)?;
+                    let endpoint = self.policy_endpoint(&root, address)?;
                     let candidates =
                         self.filter_summary(endpoint, cache.as_deref(), &filter_lists, versions)?;
                     filter_names.retain(|name| candidates.contains(*name));
@@ -883,7 +1014,7 @@ impl Client {
         Ok(())
     }
 
-    fn audit_endpoint(&self, root: &Url, address: &str) -> Result<Url> {
+    fn policy_endpoint(&self, root: &Url, address: &str) -> Result<Url> {
         let url = root.join(address)?;
         self.check_url(&url)?;
         if url.scheme() == "file" && root.scheme() != "file" {
@@ -918,12 +1049,12 @@ impl Client {
         Err(format!("Filter api-url {url} returned an unexpected response").into())
     }
 
-    fn filter_summary(
+    fn filter_summary<K: Borrow<str> + Ord>(
         &self,
         url: Url,
         cache: Option<&Path>,
         lists: &[&str],
-        versions: &BTreeMap<&str, Vec<Constraint>>,
+        versions: &BTreeMap<K, Vec<Constraint>>,
     ) -> Result<HashSet<String>> {
         let index = Index {
             url,
@@ -972,6 +1103,30 @@ impl Client {
         Ok(names)
     }
 
+    fn load_filter_metadata(
+        &self,
+        repo: &Repository<'_>,
+        filter: &PolicyFilter,
+        names: BTreeSet<&str>,
+        policy: &Policy,
+        advisories: &mut Advisories,
+    ) -> Result<()> {
+        let Some(lazy) = &repo.lazy else {
+            return Ok(());
+        };
+        let requests = names
+            .iter()
+            .map(|name| lazy.request(name, false))
+            .collect::<Result<Vec<_>>>()?;
+        for (name, response) in names
+            .into_iter()
+            .zip(self.includes(&requests, lazy.cache.as_deref())?)
+        {
+            filter.add_records(&response, Some(name), &[], policy, advisories)?;
+        }
+        Ok(())
+    }
+
     fn packages(
         &self,
         project: &Path,
@@ -980,13 +1135,38 @@ impl Client {
         user_filter: &Value,
     ) -> Result<RepositoryIndex> {
         let (root, cache, metadata) = self.open_root(project, address)?;
-        let filter_lists = enabled_filter_lists(&metadata, user_filter)
+        let filter_lists: BTreeMap<_, _> = enabled_filter_lists(&metadata, user_filter)
             .filter_map(|name| {
                 policy
                     .list_scope(name)
                     .map(|scope| (name.to_owned(), scope))
             })
             .collect();
+        let filter = if filter_lists.is_empty() {
+            None
+        } else {
+            let config = &metadata["filter"];
+            let endpoint = if let Some(address) = config["api-url"]
+                .as_str()
+                .filter(|address| !address.is_empty())
+            {
+                Some(FilterEndpoint::Api(self.policy_endpoint(&root, address)?))
+            } else if let Some(address) = config["summary-url"]
+                .as_str()
+                .filter(|address| !address.is_empty())
+            {
+                Some(FilterEndpoint::Summary(
+                    self.policy_endpoint(&root, address)?,
+                    cache.clone(),
+                ))
+            } else {
+                None
+            };
+            Some(PolicyFilter {
+                lists: filter_lists,
+                endpoint,
+            })
+        };
         let v2 = metadata["metadata-url"].is_string();
         let advisories = policy.block && v2 && metadata["security-advisories"]["metadata"] == true;
         let advisory_api = if policy.block && v2 {
@@ -1003,7 +1183,13 @@ impl Client {
                 return Err("Composer advisory API requires an HTTP URL".into());
             }
         }
-        let lazy = parse_lazy_index(&root, &metadata, cache.clone(), advisories, filter_lists)?;
+        let lazy = parse_lazy_index(
+            &root,
+            &metadata,
+            cache.clone(),
+            advisories,
+            filter.is_some(),
+        )?;
         let mut data = vec![metadata];
         let mut packages = Vec::new();
         let mut seen = HashMap::from([(root.clone(), None)]);
@@ -1060,6 +1246,7 @@ impl Client {
                     packages,
                     lazy,
                     advisory_api,
+                    filter,
                 });
             }
             data = self.includes(&pending, cache.as_deref())?;

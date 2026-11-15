@@ -102,6 +102,13 @@ impl Policy {
         self.disable_lists
     }
 
+    pub(super) fn ignore_unreachable_filters(&self) -> bool {
+        self.ignore_unreachable
+            && self.lists["ignore-unreachable"]
+                .as_array()
+                .is_none_or(|scopes| scopes.iter().any(|scope| scope == "install"))
+    }
+
     pub(super) fn list_scope(&self, name: &str) -> Option<Scope> {
         if self.disable_lists || !is_filter_list(name) {
             return None;

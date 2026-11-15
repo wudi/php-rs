@@ -69,7 +69,7 @@ def serve(root, commands):
             pass
 
         def do_POST(self):
-            if self.path == "/audit-filter-api":
+            if self.path in {"/audit-filter-api", "/update-filter-api"}:
                 assert self.headers.get_content_type() == "application/json"
                 payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 assert set(payload["packages"]) == {"pkg://composer/fixture/app", "pkg://composer/fixture/tools"}
@@ -522,6 +522,7 @@ def serve(root, commands):
             post_error = False
             verify_audit(root, commands, address, bodies, encode, advisory, stats)
             verify_cooldown_block(root, commands, address, bodies, encode)
+            verify_resolver_filters(root, commands, address, bodies, encode, stats)
 
             print("Repository filter metadata, list opt-outs, scopes and locked versions matched")
             print("Default advisory blocking, overrides and unsatisfiable lock preservation matched")
@@ -848,6 +849,100 @@ def verify_cooldown_block(root, commands, address, bodies, encode):
         assert json.loads(config.read_bytes())["require"] == {"fixture/parent": "^1.0"}
     assert states["official"] == states["rust"], states
     print("Cooldown selection, pins, refresh, bypasses, publication requirements and rollback matched")
+
+
+def verify_resolver_filters(root, commands, address, bodies, encode, stats):
+    summary = "/update-filter-summary.json"
+    api = "/update-filter-api"
+    details = "/update-filter-packages/fixture/app.json"
+    tools_details = "/update-filter-packages/fixture/tools.json"
+    index = "/update-filter/packages.json"
+    finding = {"id": "PKG-fixture-block", "constraint": "1.2.0"}
+    bodies[summary] = encode({"filter": {
+        "malware": {"fixture/app": "1.2.0", "fixture/tools": "^2"},
+    }})
+    bodies[details] = encode({"filter": {"malware": [finding]}})
+    bodies[tools_details] = encode({"packages": {"fixture/tools": []}})
+    url = address.removesuffix("/repo") + "/update-filter"
+    repository = {"type": "composer", "url": url}
+    versions = [
+        {"name": name, "version": version, "type": "metapackage"}
+        for name, version in [("fixture/app", "1.1.0"), ("fixture/app", "1.2.0"), ("fixture/tools", "1.0.0")]
+    ]
+    manifest = {
+        "name": "fixture/resolve-filters",
+        "require": {"fixture/app": "*", "fixture/tools": "^1"},
+        "config": {"secure-http": False, "policy": {"ignore-unreachable": False}},
+        "repositories": [{"packagist.org": False}, {"type": "package", "package": versions}, repository],
+    }
+    baseline = None
+    for mode in ["summary", "api"]:
+        metadata = {
+            "metadata-url": "/update-filter-packages/%package%.json",
+            "filter": {"metadata": True, "lists": {"malware": {"enabled": True}}, "summary-url": summary},
+        }
+        if mode == "api":
+            metadata["filter"]["api-url"] = api
+        bodies[index] = encode(metadata)
+        for label, command in commands.items():
+            bodies[api] = encode({"filter": {"malware": [{**finding, "package": "fixture/app"}]}})
+            project = root / f"resolve-filter-{mode}-{label}"
+            project.mkdir()
+            cache = project / "cache"
+            path = project / "composer.json"
+            path.write_text(json.dumps(manifest))
+            before = stats.copy()
+            lock = run(command, project, cache)
+            assert lock["packages"][0]["version"] == "1.1.0", (mode, label, lock)
+            if baseline is None:
+                baseline = lock
+            assert baseline == lock
+            assert stats[tools_details] == before[tools_details]
+            assert stats[api] - before[api] == (mode == "api"), (label, mode, stats, before)
+            assert stats[summary] - before[summary] == (mode == "summary"), (label, mode, stats, before)
+            assert stats[details] - before[details] == (mode == "summary"), (label, mode, stats, before)
+
+            previous = (project / "composer.lock").read_bytes()
+            run(command, project, cache, error=True, extra=["--with", "fixture/app:1.2.0"])
+            assert (project / "composer.lock").read_bytes() == previous
+            before = stats.copy()
+            assert run(command, project, cache, extra=["--no-blocking"])["packages"][0]["version"] == "1.2.0"
+            assert all(stats[key] == before[key] for key in [summary, api, details, tools_details])
+            if mode == "api":
+                del bodies[api]
+                previous = (project / "composer.lock").read_bytes()
+                run(command, project, cache, error=True)
+                assert (project / "composer.lock").read_bytes() == previous
+                scoped = {**manifest, "config": {
+                    "secure-http": False, "policy": {"ignore-unreachable": ["update"]},
+                }}
+                path.write_text(json.dumps(scoped))
+                run(command, project, cache, error=True)
+                assert (project / "composer.lock").read_bytes() == previous
+                relaxed = {**manifest, "config": {"secure-http": False}}
+                path.write_text(json.dumps(relaxed))
+                assert run(command, project, cache)["packages"][0]["version"] == "1.2.0"
+
+    bodies[details] = encode({
+        "packages": {"fixture/app": [package for package in versions if package["name"] == "fixture/app"]},
+        "filter": {"malware": [finding]},
+    })
+    bodies[tools_details] = encode({"packages": {"fixture/tools": [versions[-1]]}})
+    direct = {**manifest, "repositories": [{"packagist.org": False}, repository]}
+    locks = []
+    for label, command in commands.items():
+        project = root / f"resolve-filter-metadata-{label}"
+        project.mkdir()
+        (project / "composer.json").write_text(json.dumps(direct))
+        before = stats.copy()
+        lock = run(command, project, project / "cache")
+        assert lock["packages"][0]["version"] == "1.1.0", (label, lock)
+        assert all(stats[key] == before[key] for key in [summary, api]), (label, stats, before)
+        for endpoint in [details, tools_details]:
+            assert stats[endpoint] == before[endpoint] + 1
+        locks.append(lock)
+    assert locks[0] == locks[1], locks
+    print("Resolver filter summary and API selection, request counts, policy bypass and rollback matched")
 
 
 def run(command, project, cache, offline=False, error=False, extra=(), parallel=None):
