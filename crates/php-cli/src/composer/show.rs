@@ -21,6 +21,7 @@ struct Options {
     direct: bool,
     names: bool,
     paths: bool,
+    tree: bool,
     no_dev: bool,
     json: bool,
     strict: bool,
@@ -41,7 +42,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
             "--" => positional = true,
             "--help" | "-h" => {
                 println!(
-                    "Usage: php-rs composer show [--locked] [--direct] [--no-dev] [--format text|json] [package [version]]"
+                    "Usage: php-rs composer show [--locked] [--tree] [--direct] [--no-dev] [--format text|json] [package [version]]"
                 );
                 return Ok(ExitCode::SUCCESS);
             }
@@ -51,6 +52,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
             "--direct" | "-D" => options.direct = true,
             "--name-only" | "-N" => options.names = true,
             "--path" | "-P" => options.paths = true,
+            "--tree" | "-t" => options.tree = true,
             "--no-dev" => options.no_dev = true,
             "--strict" => options.strict = true,
             "--no-ansi" | "--no-interaction" | "-n" | "--no-plugins" => {}
@@ -76,6 +78,9 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
     if parameters.len() > 2 {
         return Err("Too many arguments for show".into());
     }
+    if options.tree && options.paths {
+        return Err("The --tree (-t) option is not usable in combination with --path (-P)".into());
+    }
     let root = directory.canonicalize()?;
     let manifest = install::read_json(&root.join("composer.json"))?;
     let vendor = root.join(install::configured_vendor_directory(&manifest));
@@ -100,7 +105,12 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
                 print!("{} ", field(&root_package, "name"));
                 return Err("root package has no installation path".into());
             }
-            display_package(&root_package, Some(PathBuf::new()), &options)?;
+            if options.tree {
+                let graph = TreeIndex::new(&[&root_package], &Value::Null);
+                display_trees([&root_package], &graph, options.json)?;
+            } else {
+                display_package(&root_package, Some(PathBuf::new()), &options)?;
+            }
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -161,30 +171,49 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         }
     };
     let package_filter = parameters.first().and_then(|value| value.to_str());
+    let tree = options.tree.then(|| TreeIndex::new(&packages, &snapshot));
     if let Some(name) = package_filter.filter(|name| !name.contains('*')) {
         let required = parameters
             .get(1)
             .and_then(|value| value.to_str())
             .map(|text| Constraint::parse(text).ok_or("invalid requested package version"))
             .transpose()?;
-        let package = packages.iter().copied().find(|package| {
+        let package = if let Some(tree) = &tree {
+            tree.matching(name, required.as_ref())
+        } else {
+            packages.iter().copied().find(|package| {
             field(package, "name").eq_ignore_ascii_case(name) &&
                 required.as_ref().is_none_or(|requirement| {
                     version::normalize(field(package, "version")).is_some_and(|normalized| {
                         requirement.intersects(&Constraint::exact(normalized))
                     })
                 })
-        }).ok_or_else(|| format!("Package \"{name}\" not found{}, try using --available (-a) to show all available packages.", if options.locked { " in lock file" } else { "" }))?;
-        if options.direct && !direct.contains(&name.to_ascii_lowercase()) {
+            })
+        }.ok_or_else(|| format!("Package \"{name}\" not found{}, try using --available (-a) to show all available packages.", if options.locked { " in lock file" } else { "" }))?;
+        if options.direct && !direct.contains(&field(package, "name").to_ascii_lowercase()) {
             return Err(format!(
                 "Package \"{name}\" is installed but not a direct dependent of the root package."
             )
             .into());
         }
-        display_package(package, paths(package), &options)?;
+        if let Some(tree) = &tree {
+            display_trees([package], tree, options.json)?;
+        } else {
+            display_package(package, paths(package), &options)?;
+        }
         return Ok(ExitCode::SUCCESS);
     }
 
+    if let Some(tree) = &tree {
+        let mut roots: Vec<_> = packages
+            .iter()
+            .copied()
+            .filter(|package| direct.contains(&field(package, "name").to_ascii_lowercase()))
+            .collect();
+        roots.sort_by_key(|package| field(package, "name"));
+        display_trees(roots, tree, options.json)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let pattern = package_filter
         .map(|pattern| {
             Regex::new(&format!(
@@ -254,6 +283,218 @@ fn parse_format(format: &str) -> Result<bool> {
         _ => {
             Err(format!("Unsupported format \"{format}\". See help for supported formats.").into())
         }
+    }
+}
+
+struct TreeIndex<'a> {
+    providers: HashMap<String, Vec<&'a Value>>,
+    aliases: HashMap<&'a str, Vec<(&'a str, &'a str)>>,
+}
+
+impl<'a> TreeIndex<'a> {
+    fn new(packages: &[&'a Value], snapshot: &'a Value) -> Self {
+        let mut providers = HashMap::<String, Vec<&Value>>::new();
+        for &package in packages {
+            for name in package_names(package) {
+                providers
+                    .entry(name.to_ascii_lowercase())
+                    .or_default()
+                    .push(package);
+            }
+        }
+        let mut aliases = HashMap::<&str, Vec<(&str, &str)>>::new();
+        for alias in snapshot["aliases"].as_array().into_iter().flatten() {
+            if let (Some(name), Some(version), Some(normalized)) = (
+                alias["package"].as_str(),
+                alias["version"].as_str(),
+                alias["alias_normalized"].as_str(),
+            ) {
+                aliases.entry(name).or_default().push((version, normalized));
+            }
+        }
+        Self { providers, aliases }
+    }
+
+    fn matching(&self, name: &str, requirement: Option<&Constraint>) -> Option<&'a Value> {
+        let name = name.to_ascii_lowercase();
+        let candidates = self
+            .providers
+            .get(&name)?
+            .iter()
+            .copied()
+            .filter(|package| {
+                lockfile::is_platform(&name) || field(package, "name").eq_ignore_ascii_case(&name)
+            });
+        if let Some(requirement) = requirement {
+            candidates
+                .filter(|package| self.satisfies(package, &name, requirement))
+                .max_by(|left, right| {
+                    let left = field(left, "version");
+                    let right = field(right, "version");
+                    php_engine::builtins::funcs::version_cmp(left.as_bytes(), right.as_bytes())
+                        .cmp(&0)
+                })
+        } else {
+            candidates.last()
+        }
+    }
+
+    fn satisfies(&self, package: &Value, target: &str, requirement: &Constraint) -> bool {
+        let name = field(package, "name");
+        let pretty = field(package, "version");
+        let normalized = package["version_normalized"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| version::normalize(pretty));
+        if !target.eq_ignore_ascii_case(name) {
+            return ["provide", "replace"].into_iter().any(|section| {
+                let Some(text) = package[section][target].as_str() else {
+                    return false;
+                };
+                let range = if text == "self.version" {
+                    normalized.clone().map(Constraint::exact)
+                } else {
+                    Constraint::parse(text)
+                };
+                range.is_some_and(|range| range.intersects(requirement))
+            });
+        }
+        normalized
+            .as_ref()
+            .is_some_and(|version| requirement.intersects(&Constraint::exact(version.clone())))
+            || self
+                .aliases
+                .get(name)
+                .into_iter()
+                .flatten()
+                .any(|(version, alias)| {
+                    (version == &pretty || Some(*version) == normalized.as_deref())
+                        && requirement.intersects(&Constraint::exact((*alias).into()))
+                })
+    }
+
+    fn children(
+        &self,
+        package: &'a Value,
+        branch: &mut HashSet<&'a str>,
+    ) -> Vec<TreeRequirement<'a>> {
+        package["require"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, text)| {
+                let text = text.as_str()?;
+                let name = name.as_str();
+                let installed = self
+                    .providers
+                    .get(name)
+                    .and_then(|providers| providers.first())
+                    .map(|package| field(package, "version"));
+                let inserted = branch.insert(name);
+                let children = if inserted {
+                    let range = if text == "self.version" {
+                        version::normalize(field(package, "version")).map(Constraint::exact)
+                    } else {
+                        Constraint::parse(text)
+                    };
+                    let children = range
+                        .as_ref()
+                        .and_then(|range| self.matching(name, Some(range)))
+                        .map_or_else(Vec::new, |target| self.children(target, branch));
+                    branch.remove(name);
+                    children
+                } else {
+                    Vec::new()
+                };
+                Some(TreeRequirement {
+                    name,
+                    version: text,
+                    installed,
+                    children,
+                    circular: !inserted,
+                })
+            })
+            .collect()
+    }
+}
+
+#[derive(Serialize)]
+struct TreePackage<'a> {
+    name: &'a str,
+    version: &'a str,
+    description: Option<&'a str>,
+    #[serde(rename = "requires", skip_serializing_if = "Vec::is_empty")]
+    children: Vec<TreeRequirement<'a>>,
+}
+
+#[derive(Serialize)]
+struct TreeRequirement<'a> {
+    name: &'a str,
+    version: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    installed: Option<&'a str>,
+    #[serde(rename = "requires", skip_serializing_if = "Vec::is_empty")]
+    children: Vec<TreeRequirement<'a>>,
+    #[serde(skip)]
+    circular: bool,
+}
+
+fn display_trees<'a>(
+    packages: impl IntoIterator<Item = &'a Value>,
+    graph: &TreeIndex<'a>,
+    json: bool,
+) -> Result<()> {
+    let trees: Vec<_> = packages
+        .into_iter()
+        .map(|package| {
+            let name = field(package, "name");
+            TreePackage {
+                name,
+                version: field(package, "version"),
+                description: package["description"].as_str(),
+                children: graph.children(package, &mut HashSet::from([name])),
+            }
+        })
+        .collect();
+    if json {
+        #[derive(Serialize)]
+        struct Output<'a> {
+            installed: Vec<TreePackage<'a>>,
+        }
+        print_json(&Output { installed: trees })?;
+    } else {
+        for tree in trees {
+            let description = tree
+                .description
+                .and_then(|text| text.split(['\r', '\n']).find(|line| !line.is_empty()));
+            print!("{} {}", tree.name, tree.version);
+            if let Some(description) = description {
+                print!(" {description}");
+            }
+            println!();
+            print_branches(&tree.children, &mut String::new(), 0);
+        }
+    }
+    Ok(())
+}
+
+fn print_branches(requirements: &[TreeRequirement<'_>], prefix: &mut String, depth: usize) {
+    for (index, requirement) in requirements.iter().enumerate() {
+        let last = index + 1 == requirements.len();
+        let branch = if last { "`--" } else { "|--" };
+        let circular = if depth > 0 && requirement.circular {
+            " (circular dependency aborted here)"
+        } else {
+            ""
+        };
+        println!(
+            "{prefix}{branch}{} {}{circular}",
+            requirement.name, requirement.version
+        );
+        let previous = prefix.len();
+        prefix.push_str(if last { "   " } else { "|  " });
+        print_branches(&requirement.children, prefix, depth + 1);
+        prefix.truncate(previous);
     }
 }
 
@@ -686,7 +927,7 @@ fn strings(entries: &Value) -> String {
         .join(", ")
 }
 
-fn print_json(data: &Value) -> Result<()> {
+fn print_json(data: &impl Serialize) -> Result<()> {
     let mut serializer = serde_json::Serializer::with_formatter(
         io::stdout().lock(),
         serde_json::ser::PrettyFormatter::with_indent(b"    "),

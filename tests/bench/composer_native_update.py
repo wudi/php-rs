@@ -1196,6 +1196,38 @@ def verify_show(root, official, native, env):
     assert compare("--self", "--name-only") == "fixture/root\n"
     print("Show installed and locked packages, reachability, text and JSON matched")
 
+    app["require"].update({"ext-fixture": "*", "fixture/core": "^1", "php": "^8"})
+    core["provide"]["ext-fixture"] = "*"
+    core["require"] = {"fixture/app": "dev-branch", "fixture/missing": "^1"}
+    (project / "composer.lock").write_text(json.dumps(lock))
+    (index / "installed.json").write_text(json.dumps({
+        "packages": [{**app, "install-path": "../fixture/app"}, core, dev],
+        "dev": True, "dev-package-names": ["fixture/tools"],
+    }))
+    for mode in [[], ["--locked"]]:
+        tree = compare(*mode, "--tree", "fixture/app", as_json=True)["installed"]
+        assert len(tree) == 1 and tree[0]["name"] == "fixture/app"
+        direct = {dep["name"]: dep for dep in tree[0]["requires"]}
+        branch = direct["fixture/core"]
+        assert branch["installed"] == "v1.0.0"
+        assert branch["requires"] == [
+            {"name": "fixture/app", "version": "dev-branch", "installed": "dev-branch"},
+            {"name": "fixture/missing", "version": "^1"},
+        ]
+        assert "requires" not in direct["fixture/interface"]
+        assert direct["ext-fixture"]["requires"] == branch["requires"]
+        assert direct["php"] == {"name": "php", "version": "^8"}
+        assert "(circular dependency aborted here)" in compare(*mode, "--tree", "fixture/app")
+        full = compare(*mode, "--tree", as_json=True)["installed"]
+        assert [entry["name"] for entry in full] == ["fixture/app", "fixture/tools"]
+        root = compare(*mode, "--tree", "--no-dev", as_json=True)["installed"]
+        assert [entry["name"] for entry in root] == ["fixture/app"]
+    assert compare("--self", "--tree", as_json=True)["installed"][0]["requires"] == [
+        {"name": "fixture/app", "version": "*"}
+    ]
+    compare("--tree", "--path", status=1)
+    print("Show dependency trees, cycles, missing versions and virtual packages matched")
+
 
 if __name__ == "__main__":
     main()
