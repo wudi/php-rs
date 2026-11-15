@@ -1989,6 +1989,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "curl",
+ "getrandom 0.4.3",
  "hex",
  "indexmap",
  "libc",

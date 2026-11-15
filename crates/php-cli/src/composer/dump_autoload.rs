@@ -121,7 +121,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         &packages,
         dev,
         &options.platform,
-        options.autoload,
+        &options.autoload,
     )?;
     drop(lock);
     if !options.autoload.dry_run {
@@ -220,6 +220,15 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Opti
                 return Ok(None);
             }
             Some("--optimize" | "-o") => options.autoload.optimize = true,
+            Some("--apcu") => options.autoload.apcu = true,
+            Some("--apcu-prefix") => {
+                let prefix = args.next().ok_or("missing --apcu-prefix value")?;
+                options.autoload.apcu_prefix =
+                    Some(prefix.into_string().map_err(|_| "invalid APCu prefix")?);
+            }
+            Some(arg) if arg.starts_with("--apcu-prefix=") => {
+                options.autoload.apcu_prefix = Some(arg["--apcu-prefix=".len()..].into());
+            }
             Some("--classmap-authoritative" | "-a") => options.autoload.authoritative = true,
             Some("--strict-ambiguous") => options.autoload.strict_ambiguous = true,
             Some("--strict-psr") => options.autoload.strict_psr = true,

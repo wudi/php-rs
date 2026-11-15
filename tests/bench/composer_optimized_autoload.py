@@ -199,6 +199,7 @@ echo json_encode([
         (project / "legacy/Legacy/Bad.php").unlink()
         run([*command, "install", *flags, "-o", "--strict-psr-autoloader"], project)
 
+    apcu_autoload(php, projects, run)
     dump_autoload(root, official, native, projects, run)
     ambiguous_autoload(root, php, official, native, run)
 
@@ -209,6 +210,76 @@ echo json_encode([
         assert b"composer update --no-install" in error.stderr
         assert not list(fresh.iterdir())
     print("Optimized and authoritative maps, loader behavior and reset matched Composer 2.11.2")
+
+
+def apcu_autoload(php, projects, run):
+    def probe(project):
+        source = r"""
+namespace Composer\Autoload {
+    function function_exists($name) {
+        return $name === 'apcu_fetch' || \function_exists($name);
+    }
+    function ini_get($name) {
+        return $name === 'apc.enabled' ? '1' : \ini_get($name);
+    }
+    function apcu_fetch($key, &$hit) {
+        $hit = array_key_exists($key, $GLOBALS['cache']);
+        return $GLOBALS['cache'][$key] ?? false;
+    }
+    function apcu_add($key, $value) {
+        $GLOBALS['cache'][$key] = $value;
+    }
+}
+namespace {
+    $GLOBALS['cache'] = [];
+    $loader = require 'vendor/autoload.php';
+    $found = $loader->findFile('Fixture\Foo');
+    $missing = $loader->findFile('Fixture\Missing');
+    echo json_encode([$loader->getApcuPrefix(), array_keys($GLOBALS['cache']),
+        basename($found), $missing]);
+}
+"""
+        return json.loads(run([php, "-r", source], project).stdout)
+
+    prefix = "fixture'with\\slashes:"
+    flags = ["--no-plugins", "--no-scripts", "--no-interaction"]
+    for project, command in projects:
+        for action, args, expected in [
+            ("install", ["--apcu-autoloader-prefix", prefix], prefix),
+            ("dump-autoload", [f"--apcu-prefix={prefix}"], prefix),
+            ("dump-autoload", ["--apcu-prefix="], ""),
+            ("install", [], None),
+        ]:
+            run([*command, action, *flags, *args], project)
+            actual, keys, found, missing = probe(project)
+            assert actual == expected
+            assert found == "Foo.php" and missing is False
+            assert keys == ([] if expected is None else [
+                expected + r"Fixture\Foo", expected + r"Fixture\Missing"])
+            disabled = run([php, "-d", "apc.enabled=0", "-r",
+                            "echo json_encode((require 'vendor/autoload.php')->getApcuPrefix());"],
+                           project)
+            assert disabled.stdout == b"null"
+
+        def random_prefix():
+            result = probe(project)[0]
+            assert len(result) == 20 and all(char in "0123456789abcdef" for char in result)
+            return result
+
+        run([*command, "dump-autoload", *flags, "--apcu"], project)
+        first = random_prefix()
+        manifest_path = project / "composer.json"
+        manifest = json.loads(manifest_path.read_bytes())
+        manifest["config"]["apcu-autoloader"] = True
+        manifest_path.write_text(json.dumps(manifest))
+        run([*command, "install", *flags], project)
+        assert random_prefix() != first
+        del manifest["config"]["apcu-autoloader"]
+        manifest_path.write_text(json.dumps(manifest))
+        run([*command, "dump-autoload", *flags], project)
+        assert probe(project)[0] is None
+
+    print("APCu prefix, positive and negative cache keys, disabled APCu and reset matched Composer 2.11.2")
 
 
 def dump_autoload(root, official, native, projects, run):

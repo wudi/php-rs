@@ -253,7 +253,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
                     &packages,
                     !options.no_dev,
                     &options.platform_filter,
-                    options.autoload,
+                    &options.autoload,
                 )?
                 .psr_violations,
             )
@@ -313,7 +313,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
                 &packages,
                 !options.no_dev,
                 &options.platform_filter,
-                options.autoload,
+                &options.autoload,
             )?
             .psr_violations,
         )
@@ -360,7 +360,7 @@ fn finish_install(
                 packages,
                 !options.no_dev,
                 &options.platform_filter,
-                options.autoload,
+                &options.autoload,
             )?
             .psr_violations
         };
@@ -397,6 +397,18 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Opti
                 return Err("Invalid option \"--no-install\". Use \"composer update --no-install\" instead if you are trying to update the composer.lock file.".into());
             }
             Some("--optimize-autoloader" | "-o") => options.autoload.optimize = true,
+            Some("--apcu-autoloader") => options.autoload.apcu = true,
+            Some("--apcu-autoloader-prefix") => {
+                let prefix = args
+                    .next()
+                    .ok_or("missing --apcu-autoloader-prefix value")?;
+                options.autoload.apcu_prefix =
+                    Some(prefix.into_string().map_err(|_| "invalid APCu prefix")?);
+            }
+            Some(arg) if arg.starts_with("--apcu-autoloader-prefix=") => {
+                options.autoload.apcu_prefix =
+                    Some(arg["--apcu-autoloader-prefix=".len()..].into());
+            }
             Some("--classmap-authoritative" | "-a") => options.autoload.authoritative = true,
             Some("--strict-psr-autoloader") => options.autoload.strict_psr = true,
             Some("--no-autoloader") => options.no_autoloader = true,

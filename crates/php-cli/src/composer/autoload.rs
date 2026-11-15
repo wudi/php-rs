@@ -13,10 +13,12 @@ use serde_json::Value;
 
 use super::{Result, install::Package, metadata::php_string, platform, platform_install::Filter};
 
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub(super) struct Options {
     pub(super) optimize: bool,
     pub(super) authoritative: bool,
+    pub(super) apcu: bool,
+    pub(super) apcu_prefix: Option<String>,
     pub(super) strict_psr: bool,
     pub(super) strict_ambiguous: bool,
     pub(super) dry_run: bool,
@@ -25,6 +27,9 @@ pub(super) struct Options {
 impl Options {
     pub(super) fn enable_config(&mut self, manifest: &Value) {
         self.authoritative |= manifest["config"]["classmap-authoritative"]
+            .as_bool()
+            .unwrap_or(false);
+        self.apcu |= manifest["config"]["apcu-autoloader"]
             .as_bool()
             .unwrap_or(false);
         self.strict_psr |= manifest["config"]["strict-psr-autoloader"]
@@ -134,7 +139,7 @@ pub(super) fn write(
     packages: &[Package],
     dev: bool,
     platform_filter: &Filter,
-    options: Options,
+    options: &Options,
 ) -> Result<Report> {
     let mut entries = vec![&manifest["autoload"]];
     if dev {
@@ -306,11 +311,30 @@ pub(super) fn write(
     )?;
     let runtime = include_str!("runtime/autoload.php");
     let path = vendor.join("autoload.php");
-    if options.authoritative {
-        let runtime = runtime.replace(
-            "    $loader->register(true);",
-            "    $loader->setClassMapAuthoritative(true);\n    $loader->register(true);",
-        );
+    if options.authoritative || options.apcu || options.apcu_prefix.is_some() {
+        let mut setup = String::new();
+        if options.authoritative {
+            setup.push_str("    $loader->setClassMapAuthoritative(true);\n");
+        }
+        if options.apcu || options.apcu_prefix.is_some() {
+            let generated;
+            let prefix = match &options.apcu_prefix {
+                Some(prefix) => prefix,
+                None => {
+                    let mut bytes = [0; 10];
+                    getrandom::fill(&mut bytes)
+                        .map_err(|error| format!("could not generate an APCu prefix: {error}"))?;
+                    generated = hex::encode(bytes);
+                    &generated
+                }
+            };
+            setup.push_str(&format!(
+                "    $loader->setApcuPrefix({});\n",
+                php_string(prefix)
+            ));
+        }
+        setup.push_str("    $loader->register(true);");
+        let runtime = runtime.replacen("    $loader->register(true);", &setup, 1);
         write_changed(&path, runtime.as_bytes())?;
     } else {
         write_changed(&path, runtime.as_bytes())?;
