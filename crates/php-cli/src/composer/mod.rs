@@ -9,6 +9,7 @@ mod clear_cache;
 mod constraint;
 mod cooldown;
 mod create;
+mod depends;
 mod download;
 mod dump_autoload;
 mod git_source;
@@ -89,6 +90,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         Some("exec") => scripts::exec(args),
         Some("validate") => validate::run(args),
         Some("show" | "info") => show::run(args),
+        Some("depends" | "why") => depends::run(args),
         Some("check-platform-reqs") => check_platform::run(args),
         Some("create-project") => create::run(args),
         Some("remove" | "rm" | "uninstall") => remove::run(args),
