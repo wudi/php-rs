@@ -35,6 +35,7 @@ final class CachedZipDownloader extends ZipDownloader
     private array $pipes = [];
     private ?string $extractorFingerprint = null;
     private bool $pruned = false;
+    private int $digestJob = 0;
 
     public function __construct(ZipDownloader $downloader)
     {
@@ -178,15 +179,24 @@ final class CachedZipDownloader extends ZipDownloader
         }
         // Large archives benefit from the worker's hardware-accelerated digest.
         // Keep PHP's file access rules for restricted installations.
-        $digest = false;
-        if (function_exists('ini_get') && ini_get('open_basedir') === ''
+        $nativeHash = function_exists('ini_get') && ini_get('open_basedir') === ''
             && function_exists('hash_file') && function_exists('filesize')
-            && Silencer::call('filesize', $file) >= 4 * 1024 * 1024) {
-            $digest = $this->cacheOperation('hash', $file, '', '');
+            && Silencer::call('filesize', $file) >= 4 * 1024 * 1024;
+        if ($nativeHash && !$cacheRootExists) {
+            $job = (string) ++$this->digestJob;
+            if ($this->cacheOperation('hash-start', $file, '', $job) === true) {
+                $fingerprint = $this->extractorFingerprint();
+                $mask = umask();
+                return parent::extract($package, $file, $path)->then(function () use ($file, $path, $cacheDir, $job, $fingerprint, $mask) {
+                    $digest = $this->archiveDigest($file, true, $job);
+                    if ($digest !== false) {
+                        $key = sprintf('%03o-%s', $mask, hash('sha256', $fingerprint . $digest));
+                        $this->cacheOperation('store', $path, $cacheDir, $key);
+                    }
+                });
+            }
         }
-        if ($digest === false) {
-            $digest = Silencer::call('hash_file', 'sha256', $file);
-        }
+        $digest = $this->archiveDigest($file, $nativeHash);
         if ($digest === false) {
             return parent::extract($package, $file, $path);
         }
@@ -207,6 +217,12 @@ final class CachedZipDownloader extends ZipDownloader
         return $extraction->then(function () use ($path, $cacheDir, $key) {
             $this->cacheOperation('store', $path, $cacheDir, $key);
         });
+    }
+
+    private function archiveDigest(string $file, bool $nativeHash, string $job = ''): string|false
+    {
+        $digest = $nativeHash ? $this->cacheOperation('hash', $file, '', $job) : false;
+        return is_string($digest) ? $digest : Silencer::call('hash_file', 'sha256', $file);
     }
 }
 

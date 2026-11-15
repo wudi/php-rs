@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, BufRead, Write};
@@ -21,6 +22,7 @@ pub(super) fn serve() -> Result<()> {
         let mut output = io::stdout().lock();
         let mut fields: [Vec<u8>; 4] = Default::default();
         let mut cleanup: Option<thread::ScopedJoinHandle<()>> = None;
+        let mut pending_digests = HashMap::new();
         loop {
             for field in &mut fields {
                 field.clear();
@@ -29,8 +31,32 @@ pub(super) fn serve() -> Result<()> {
                 }
             }
             let args = fields.each_ref().map(|field| OsStr::from_bytes(field));
+            if args[0] == "hash-start" {
+                // Allow initial ZIP extraction to run while we read the archive.
+                // Bound the number of jobs even if an extraction fails and
+                // Composer never asks for its digest.
+                let mut started = false;
+                if pending_digests.len() < 4 && !pending_digests.contains_key(args[3]) {
+                    let path = Path::new(args[1]).to_path_buf();
+                    if let Ok(job) =
+                        thread::Builder::new().spawn_scoped(scope, move || archive_digest(&path))
+                    {
+                        pending_digests.insert(args[3].to_os_string(), job);
+                        started = true;
+                    }
+                }
+                output.write_all(if started { b"1" } else { b"0" })?;
+                output.flush()?;
+                continue;
+            }
             if args[0] == "hash" {
-                match archive_digest(Path::new(args[1])) {
+                let digest = match pending_digests.remove(args[3]) {
+                    Some(job) => job
+                        .join()
+                        .unwrap_or_else(|_| Err(io::ErrorKind::Other.into())),
+                    None => archive_digest(Path::new(args[1])),
+                };
+                match digest {
                     Ok(digest) => {
                         output.write_all(b"1")?;
                         output.write_all(&digest)?;
