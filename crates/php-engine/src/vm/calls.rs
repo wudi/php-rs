@@ -2179,9 +2179,16 @@ impl Vm {
             let value = &frame.slots[i];
             if !value.is_undef()
                 && frame.func.params[i].ty.as_ref().is_none_or(|ty| {
-                    accepts_plain_scalar(ty, value)
-                        || (ty.mask & crate::types::mask::OBJECT != 0
-                            && matches!(value, Zval::Obj(_)))
+                    if let Zval::Obj(object) = value {
+                        ty.mask & crate::types::mask::OBJECT != 0
+                            || matches!(ty.classes.as_slice(),
+                                [crate::types::TypeClass::Name(name)]
+                                    if object.ce().lcname.eq_ignore_ascii_case(name)
+                                        && !name.eq_ignore_ascii_case(b"self")
+                                        && !name.eq_ignore_ascii_case(b"parent"))
+                    } else {
+                        accepts_plain_scalar(ty, value)
+                    }
                 })
             {
                 return;
