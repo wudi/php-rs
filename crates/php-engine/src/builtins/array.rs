@@ -953,11 +953,10 @@ fn in_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let a = arr(args, 1);
     let strict = has_arg(args, 2) && truthy(&arg(args, 2));
     for v in a.values() {
-        let v = v.deref();
         if if strict {
-            crate::vm::ops::is_identical(vm, &v, &needle)
+            crate::vm::ops::is_identical(vm, v, &needle)
         } else {
-            vm.is_equal(&v, &needle)
+            vm.is_equal(&v.deref(), &needle)
         } {
             return Zval::Bool(true);
         }
@@ -970,11 +969,10 @@ fn array_search(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let a = arr(args, 1);
     let strict = has_arg(args, 2) && truthy(&arg(args, 2));
     for (k, v) in a.iter() {
-        let v = v.deref();
         if if strict {
-            crate::vm::ops::is_identical(vm, &v, &needle)
+            crate::vm::ops::is_identical(vm, v, &needle)
         } else {
-            vm.is_equal(&v, &needle)
+            vm.is_equal(&v.deref(), &needle)
         } {
             return key_zval(k);
         }
