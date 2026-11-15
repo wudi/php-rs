@@ -204,8 +204,26 @@ fn escape_string(vm: &Vm, buf: &mut Vec<u8>, s: &[u8], options: i64, enc: &mut E
     let checkpoint = buf.len();
     buf.reserve(s.len() + 2);
     buf.push(b'"');
+    let copy_ascii_runs = options & (HEX_TAG | HEX_AMP | HEX_APOS) == 0;
+    let escape_slashes = options & UNESCAPED_SLASHES == 0;
     let mut i = 0;
     while i < s.len() {
+        if copy_ascii_runs {
+            let tail = &s[i..];
+            let ordinary = tail
+                .iter()
+                .position(|&c| {
+                    !(0x20..0x80).contains(&c)
+                        || matches!(c, b'"' | b'\\')
+                        || (escape_slashes && c == b'/')
+                })
+                .unwrap_or(tail.len());
+            buf.extend_from_slice(&tail[..ordinary]);
+            i += ordinary;
+            if i == s.len() {
+                break;
+            }
+        }
         let c = s[i];
         if c >= 0x80 {
             let (us, pos, ok) = next_utf8_char(&s[i..]);
