@@ -5,11 +5,13 @@
 //! `phar://` URL to `open`, and `fs.rs` asks `stat_url`/`read_dir` before it
 //! falls back to the filesystem. Nothing else knows the archive layout.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::{
-    Archive, PHAR_ENT_PERM_MASK, entry_content, flush, path_check, path_is_magic_phar, readonly,
+    Archive, PHAR_ENT_PERM_MASK, entry_bytes, entry_content, flush, path_check, path_is_magic_phar,
+    readonly,
 };
 use crate::builtins::streams::Opened;
 use crate::builtins::{fs, this_obj};
@@ -221,43 +223,31 @@ pub fn open(
     }
     // read the entry up front: the whole archive image is the source
     let raw = vm.ext.phar.stream_image(&a.borrow());
-    let data = if is_write {
-        let existing = a.borrow().find(&name).cloned();
-        match existing {
-            Some(e) => {
-                let content = entry_content(&raw, &e, &a.borrow().fname).unwrap_or_default();
-                if mode.first() == Some(&b'w') {
-                    Vec::new()
-                } else {
-                    content
-                }
-            }
-            None => Vec::new(),
-        }
-    } else {
-        let e = a.borrow().find(&name).cloned();
-        match e {
-            Some(e) => match entry_content(&raw, &e, &a.borrow().fname) {
-                Ok(c) => c,
-                Err(msg) => {
-                    vm.warn(format!(
-                        "{fname}({}): Failed to open stream: {msg}",
-                        String::from_utf8_lossy(url)
-                    ));
-                    return None;
-                }
-            },
-            None => {
-                vm.warn(format!(
-                    "{fname}({}): Failed to open stream: phar error: \"{}\" is not a file in phar \"{}\"",
-                    String::from_utf8_lossy(url),
-                    String::from_utf8_lossy(&name),
-                    String::from_utf8_lossy(&parsed.arch)
-                ));
-                return None;
-            }
-        }
+    let validation = {
+        let archive = a.borrow();
+        archive
+            .find(&name)
+            .map(|entry| entry_bytes(&raw, entry, &archive.fname).map(drop))
     };
+    match validation {
+        Some(Err(msg)) if !is_write => {
+            vm.warn(format!(
+                "{fname}({}): Failed to open stream: {msg}",
+                String::from_utf8_lossy(url)
+            ));
+            return None;
+        }
+        None if !is_write => {
+            vm.warn(format!(
+                "{fname}({}): Failed to open stream: phar error: \"{}\" is not a file in phar \"{}\"",
+                String::from_utf8_lossy(url),
+                String::from_utf8_lossy(&name),
+                String::from_utf8_lossy(&parsed.arch)
+            ));
+            return None;
+        }
+        _ => {}
+    }
     let stream = super::stream::PharStream {
         archive: a.clone(),
         raw,
@@ -273,7 +263,6 @@ pub fn open(
         mode,
     );
     o.read_only = !writable;
-    let _ = data;
     Some(o)
 }
 
@@ -289,21 +278,19 @@ pub struct PharStream {
 }
 
 impl PharStream {
-    fn bytes(&self) -> Vec<u8> {
-        let ar = self.archive.borrow();
-        match ar.find(&self.name) {
-            Some(e) => match &e.content {
-                Some(c) => c.clone(),
-                None => entry_content(&self.raw, e, &ar.fname).unwrap_or_default(),
-            },
-            None => Vec::new(),
-        }
+    fn bytes<'a>(&'a self, archive: &'a Archive) -> Cow<'a, [u8]> {
+        archive
+            .find(&self.name)
+            .and_then(|entry| entry_bytes(&self.raw, entry, &archive.fname).ok())
+            .unwrap_or_default()
     }
 
     pub fn read(&mut self, n: usize) -> Vec<u8> {
-        let all = self.bytes();
-        let end = (self.pos + n).min(all.len());
+        let archive = self.archive.borrow();
+        let all = self.bytes(&archive);
+        let end = self.pos.saturating_add(n).min(all.len());
         let out = all[self.pos.min(all.len())..end].to_vec();
+        drop(all);
         self.pos = end;
         out
     }
@@ -359,7 +346,7 @@ impl PharStream {
     }
 
     pub fn len(&self) -> usize {
-        self.bytes().len()
+        self.bytes(&self.archive.borrow()).len()
     }
 
     pub fn seek(&mut self, offset: i64, whence: i64) -> Option<i64> {

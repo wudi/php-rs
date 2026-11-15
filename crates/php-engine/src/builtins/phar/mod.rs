@@ -9,6 +9,7 @@
 //! per expanded filename, shared by Phar/PharData objects, the `phar://`
 //! wrapper and the file-function interceptors.
 
+use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
@@ -1005,11 +1006,15 @@ pub fn ext_len_of(fname: &[u8]) -> usize {
 /// The uncompressed bytes of `e`, read from `all` when the entry has not been
 /// modified in memory.
 pub fn entry_content(all: &[u8], e: &Entry, fname: &[u8]) -> Result<Vec<u8>, String> {
+    entry_bytes(all, e, fname).map(Cow::into_owned)
+}
+
+fn entry_bytes<'a>(all: &'a [u8], e: &'a Entry, fname: &[u8]) -> Result<Cow<'a, [u8]>, String> {
     if let Some(c) = &e.content {
-        return Ok(c.clone());
+        return Ok(Cow::Borrowed(c));
     }
     if e.is_dir {
-        return Ok(Vec::new());
+        return Ok(Cow::Borrowed(&[]));
     }
     let start = e.offset as usize;
     let ulen = e.uncompressed_filesize as usize;
@@ -1033,13 +1038,13 @@ pub fn entry_content(all: &[u8], e: &Entry, fname: &[u8]) -> Result<Vec<u8>, Str
             if out.len() != ulen {
                 return Err(size_mismatch(fname, &e.filename));
             }
-            (out, true)
+            (Cow::Owned(out), true)
         }
         _ => {
             if all.len() < start + ulen {
                 return Err(crc_mismatch(fname, &e.filename));
             }
-            (all[start..start + ulen].to_vec(), false)
+            (Cow::Borrowed(&all[start..start + ulen]), false)
         }
     };
     // a decompressed entry is always checked; a stored one only when the
