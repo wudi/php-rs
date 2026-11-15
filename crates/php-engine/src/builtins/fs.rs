@@ -160,15 +160,19 @@ fn absolute_path<'a>(cwd: &[u8], p: &'a [u8]) -> Cow<'a, [u8]> {
 
 /// php_basename (string.c:1368), ASCII-compatible locale path only.
 pub(crate) fn php_basename(s: &[u8], suffix: &[u8]) -> Vec<u8> {
+    basename_slice(s, suffix).to_vec()
+}
+
+fn basename_slice<'a>(s: &'a [u8], suffix: &[u8]) -> &'a [u8] {
     if s.is_empty() {
-        return Vec::new();
+        return b"";
     }
     let mut end = s.len() - 1;
     while end > 0 && s[end] == b'/' {
         end -= 1;
     }
     if s[end] == b'/' {
-        return Vec::new();
+        return b"";
     }
     end += 1;
     let mut start = end;
@@ -178,7 +182,7 @@ pub(crate) fn php_basename(s: &[u8], suffix: &[u8]) -> Vec<u8> {
     if !suffix.is_empty() && suffix.len() < end - start && s[start..end].ends_with(suffix) {
         end -= suffix.len();
     }
-    s[start..end].to_vec()
+    &s[start..end]
 }
 
 /// zend_dirname (zend_compile.c:2177): mutates `path` in place and returns the
@@ -250,17 +254,25 @@ fn dirname(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn pathinfo(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let path = path_bytes(vm, &arg(args, 0));
+    let path = stat_path(vm, args);
     let opt = if has_arg(args, 1) {
         crate::vm::ops::to_long(&arg(args, 1))
     } else {
         15
     };
+    let base = basename_slice(&path, b"");
+    if matches!(opt, 2 | 4 | 8) {
+        let part = match opt {
+            2 => Some(base),
+            4 => memchr::memrchr(b'.', base).map(|dot| &base[dot + 1..]),
+            _ => Some(&base[..memchr::memrchr(b'.', base).unwrap_or(base.len())]),
+        };
+        return part.map_or_else(Zval::empty_str, |part| Zval::Str(ZStr::from_slice(part)));
+    }
     let mut a = ZArray::new();
-    let base = php_basename(&path, b"");
     if opt & 1 != 0 {
         // string.c:1606: an empty dirname (the path itself is empty) is omitted
-        let mut d = path.clone();
+        let mut d = path.to_vec();
         zend_dirname(&mut d);
         if !d.is_empty() {
             a.set(Key::from_bytes(b"dirname"), Zval::Str(ZStr::new(d)));
@@ -269,7 +281,7 @@ fn pathinfo(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if opt & 2 != 0 {
         a.set(
             Key::from_bytes(b"basename"),
-            Zval::Str(ZStr::new(base.clone())),
+            Zval::Str(ZStr::from_slice(base)),
         );
     }
     if opt & 4 != 0
