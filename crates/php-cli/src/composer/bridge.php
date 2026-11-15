@@ -626,8 +626,8 @@ if (function_exists('ini_set')) {
         }
     }
 }
-// Composer prefixes this path with the selected PHP executable for @composer.
-Platform::putEnv('COMPOSER_BINARY', __FILE__);
+// Expose the official executable to scripts, including nested @composer calls.
+Platform::putEnv('COMPOSER_BINARY', $phar);
 ErrorHandler::register();
 
 (new LockedInstallApplication())->run();

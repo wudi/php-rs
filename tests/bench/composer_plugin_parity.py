@@ -259,8 +259,8 @@ def main():
             ],
             "config": {"allow-plugins": {"fixture/plugin": True}},
             "scripts": {
-                "post-install-cmd": "@composer run-script record",
-                "record": "@php record.php",
+                "post-install-cmd": ["@php record.php direct", "@composer run-script record"],
+                "record": "@php record.php nested",
             },
         }
         project = root / "project"
@@ -271,8 +271,8 @@ def main():
         (project / "record.php").write_text(
             '<?php require __DIR__ . "/vendor/autoload.php";'
             'if (!class_exists("Composer\\InstalledVersions")) exit(1);'
-            'file_put_contents("events.log", "script\\n", FILE_APPEND);'
-            'file_put_contents("entry.log", basename(getenv("COMPOSER_BINARY")));'
+            'if ($argv[1] === "nested") file_put_contents("events.log", "script\\n", FILE_APPEND);'
+            'file_put_contents("entry-" . $argv[1] . ".log", getenv("COMPOSER_BINARY"));'
         )
         official = [args.php, phar]
         expected = None
@@ -323,8 +323,10 @@ def main():
             if expected is None:
                 expected = actual
             assert actual == expected, label
-            entry = (project / "entry.log").read_text()
-            assert (entry == Path(phar).name if label == "official" else entry.startswith("bridge-")), entry
+            for execution in ("direct", "nested"):
+                entry = project / f"entry-{execution}.log"
+                assert entry.read_text() == phar, (label, execution, entry.read_text())
+                entry.unlink()
             print(f"{label}: plugin activation, script order and {len(actual)} vendor entries matched")
             (project / "events.log").unlink()
             shutil.rmtree(project / "vendor")

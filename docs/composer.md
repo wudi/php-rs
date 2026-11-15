@@ -149,6 +149,8 @@ plugin hooks without building or starting the project.
 
 Run `python3 tests/bench/composer_plugin_parity.py /path/to/composer.phar`
 to compare plugin execution and failed ZIP recovery with the official CLI.
+Scripts see the canonical PHAR path in `COMPOSER_BINARY`. Nested `@composer`
+scripts run that PHAR with the selected PHP executable.
 
 To measure download concurrency without public-network variability, run
 `python3 tests/bench/composer_downloads.py /path/to/composer.phar`.
