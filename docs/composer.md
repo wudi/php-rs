@@ -88,7 +88,8 @@ build in the same rounds, including its VM when using `--include-vm`.
 Each cold run starts with an empty project-specific package cache. Each
 warm run removes vendor and reinstalls in offline mode from the preceding
 cold run's cache. The unchanged run repeats that offline install with vendor
-left in place. Pass `--warm-projects 4` to time four independent projects
+left in place. Use `--unchanged-only` with a fixture that already has
+a complete `vendor` tree to run just that scenario from isolated copies. Pass `--warm-projects 4` to time four independent projects
 reinstalling concurrently from the same warmed cache. Runtime setup, vendor comparisons and autoload probes
 are outside the timed interval.
 Pass `--optimize-autoloader` to include classmap generation in each timed

@@ -45,6 +45,8 @@ def main():
     parser.add_argument("--baseline-php-rs", type=Path,
                         help="compare a previous php-rs build in the same rounds")
     parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--unchanged-only", action="store_true",
+                        help="copy the fixture's installed vendor tree and run only offline repeat installs")
     parser.add_argument("--parallel-processes", type=int, choices=range(1, 51),
                         metavar="1-50", help="set Composer's extraction subprocess limit for all runtimes")
     parser.add_argument("--php-rs-parallel-processes", type=int, choices=range(1, 51),
@@ -80,6 +82,15 @@ def main():
     if args.warm_projects < 1:
         parser.error("--warm-projects must be positive")
 
+    if args.unchanged_only:
+        if args.gc_before_warm or args.warm_projects != 1:
+            parser.error("--unchanged-only cannot use warm reinstall options")
+        vendor = args.project / "vendor"
+        if vendor.is_symlink() or (vendor / "composer").is_symlink():
+            parser.error("--unchanged-only requires local vendor and vendor/composer directories")
+        if not (vendor / "composer/installed.json").is_file():
+            parser.error("--unchanged-only requires an installed vendor tree in the fixture")
+
     phar = args.phar.resolve(strict=True)
     commands = {
         "official": [args.php, str(phar)],
@@ -113,7 +124,7 @@ def main():
     if args.parallel_processes is not None:
         env["COMPOSER_MAX_PARALLEL_PROCESSES"] = str(args.parallel_processes)
     first_mode = "cold" if args.seed_cache is None else "archive-cache"
-    modes = (first_mode, "warm", "unchanged")
+    modes = ("unchanged",) if args.unchanged_only else (first_mode, "warm", "unchanged")
     results = {label: {mode: [] for mode in modes} for label in commands}
     with tempfile.TemporaryDirectory(prefix="php-rs-composer-bench-") as tmp:
         root = Path(tmp)
@@ -138,9 +149,10 @@ def main():
                 if label == "php-rs-upstream":
                     install_env["PHP_RS_COMPOSER_UPSTREAM"] = "1"
                 project = root / label
-                if with_plugins:
+                if with_plugins or args.unchanged_only:
+                    excluded = (".git",) if args.unchanged_only else (".git", "vendor")
                     shutil.copytree(args.project, project, symlinks=True,
-                                    ignore=shutil.ignore_patterns(".git", "vendor"))
+                                    ignore=shutil.ignore_patterns(*excluded))
                 else:
                     project.mkdir()
                     for name, contents in inputs.items():
@@ -236,7 +248,7 @@ def main():
                     for directory in (archives, extracted):
                         if directory.exists():
                             shutil.rmtree(directory)
-            expected = snapshots["official", first_mode, 0]
+            expected = snapshots["official", modes[0], 0]
             if unchanged_outputs:
                 official_output = unchanged_outputs.pop("official")
                 for label, output in unchanged_outputs.items():
