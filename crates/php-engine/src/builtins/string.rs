@@ -169,7 +169,7 @@ pub(crate) fn url_parse(s: &[u8]) -> Option<UrlParts<'_>> {
     let ue = s.len();
     let mut ret = UrlParts::default();
     let mut has_port = false;
-    let colon = s.iter().position(|&c| c == b':');
+    let colon = memchr::memchr(b':', s);
     let mut sp;
     let flow;
     if let Some(e) = colon.filter(|&e| e != 0) {
@@ -182,7 +182,7 @@ pub(crate) fn url_parse(s: &[u8]) -> Option<UrlParts<'_>> {
             }
         }
         if bad.is_some() {
-            let qmark = s.iter().position(|&c| c == b'?' || c == b'#');
+            let qmark = memchr::memchr2(b'?', b'#', s);
             if e + 1 < ue && qmark.is_none_or(|q| e < q) {
                 flow = Flow::Port;
             } else if 1 < ue && s[0] == b'/' && s[1] == b'/' {
@@ -273,11 +273,9 @@ pub(crate) fn url_parse(s: &[u8]) -> Option<UrlParts<'_>> {
     };
 
     // parse_host
-    let e = (sp..ue)
-        .find(|&i| matches!(s[i], b'/' | b'?' | b'#'))
-        .unwrap_or(ue);
-    if let Some(p) = (sp..e).rfind(|&i| s[i] == b'@') {
-        if let Some(pp) = (sp..p).find(|&i| s[i] == b':') {
+    let e = memchr::memchr3(b'/', b'?', b'#', &s[sp..]).map_or(ue, |i| sp + i);
+    if let Some(p) = memchr::memrchr(b'@', &s[sp..e]).map(|i| sp + i) {
+        if let Some(pp) = memchr::memchr(b':', &s[sp..p]).map(|i| sp + i) {
             ret.user = Some(ctrl_strip(&s[sp..pp]));
             ret.pass = Some(ctrl_strip(&s[pp + 1..p]));
         } else {
@@ -290,7 +288,7 @@ pub(crate) fn url_parse(s: &[u8]) -> Option<UrlParts<'_>> {
     let colon_p = if ipv6 {
         None
     } else {
-        (sp..e).rfind(|&i| s[i] == b':')
+        memchr::memrchr(b':', &s[sp..e]).map(|i| sp + i)
     };
     let host_end = match colon_p {
         Some(mut p) => {
@@ -326,11 +324,11 @@ pub(crate) fn url_parse(s: &[u8]) -> Option<UrlParts<'_>> {
 fn just_path<'a>(ret: &mut UrlParts<'a>, s: &'a [u8], sp: usize) {
     let ue = s.len();
     let mut e = ue;
-    if let Some(p) = (sp..e).find(|&i| s[i] == b'#') {
+    if let Some(p) = memchr::memchr(b'#', &s[sp..e]).map(|i| sp + i) {
         ret.fragment = Some(ctrl_strip(&s[p + 1..e]));
         e = p;
     }
-    if let Some(p) = (sp..e).find(|&i| s[i] == b'?') {
+    if let Some(p) = memchr::memchr(b'?', &s[sp..e]).map(|i| sp + i) {
         ret.query = Some(ctrl_strip(&s[p + 1..e]));
         e = p;
     }
