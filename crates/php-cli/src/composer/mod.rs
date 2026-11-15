@@ -13,6 +13,7 @@ mod download;
 mod dump_autoload;
 mod git_source;
 mod install;
+mod license;
 mod lockfile;
 mod metadata;
 mod path_repository;

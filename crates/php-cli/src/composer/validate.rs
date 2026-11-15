@@ -14,7 +14,7 @@ use serde_json::Value;
 use super::{
     Result,
     constraint::Constraint,
-    install,
+    install, license,
     lockfile::{self, Json},
     version,
 };
@@ -285,9 +285,14 @@ fn validate_manifest(
     }
     if manifest["license"].is_null()
         || manifest["license"] == ""
+        || manifest["license"] == "0"
         || manifest["license"].as_array().is_some_and(Vec::is_empty)
     {
         report.warnings.push("No license specified, it is recommended to do so. For closed-source software you may use \"proprietary\" as license.".into());
+    }
+    if let Err(error) = license::deprecation_warnings(&manifest["license"], &mut report.warnings) {
+        report.errors.push(error.to_string());
+        return report;
     }
     if !options.no_check_version && !manifest["version"].is_null() {
         report.warnings.push("The version field is present, it is recommended to leave it out if the package is published on Packagist.".into());
@@ -344,6 +349,9 @@ fn validate_manifest(
         if manifest["autoload"][mode].get("").is_some() {
             report.warnings.push(format!("Defining autoload.{mode} with an empty namespace prefix is a bad idea for performance"));
         }
+    }
+    if let Err(error) = license::validation_warnings(manifest, &mut report.warnings) {
+        report.errors.push(error.to_string());
     }
     validate_constraints(manifest, ordered, options, &mut report);
     report

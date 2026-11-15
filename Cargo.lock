@@ -1997,6 +1997,7 @@ dependencies = [
  "jsonschema",
  "libc",
  "md-5 0.11.0",
+ "pcre2-sys",
  "php-ast",
  "php-engine",
  "php-lexer",

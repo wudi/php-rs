@@ -1110,6 +1110,28 @@ def verify_validate(root, official, native, env):
     compare(["--strict"], 0)
     manifest.write_bytes((prefix + '"extra":{"nested":{"x":1,\n"x":2}}}').replace("\n", "\r\n").encode())
     assert "Key x is a duplicate in ./composer.json at line 3" in compare(["--strict"], 1)[1]
+
+    for fields, status, diagnostic in [
+        ({"license": "MIT"}, 0, None),
+        ({"license": "MIT\n"}, 0, None),
+        ({"license": "proprietary OR (Apache-2.0 AND MIT)"}, 0, None),
+        ({"license": "GPL-2.0+ WITH Classpath-exception-2.0"}, 0, None),
+        ({"license": "DocumentRef-local:LicenseRef-custom"}, 0, None),
+        ({"license": "none"}, 0, None),
+        ({"license": ["GPL-2.0", "gpl-2.0+", "MIT"]}, 1, "gpl-2.0-or-later"),
+        ({"license": "GFDL-1.1"}, 1, "is a deprecated SPDX license identifier"),
+        ({"license": " MIT "}, 1, "must not contain extra spaces"),
+        ({"license": "MIT WITH No-such-exception"}, 1, "is not a valid SPDX"),
+        ({"license": "Bad/许可证"}, 1, r"Bad\/\u8bb8\u53ef\u8bc1"),
+        ({"license": "Bad", "time": "2000-01-01"}, 0, None),
+        ({"license": "GPL-2.0+", "time": "2000-01-01"}, 1, "GPL-2.0-or-later"),
+    ]:
+        manifest.write_text(json.dumps({**clean, **fields}))
+        _, warnings = compare(["--strict"], status)
+        if diagnostic:
+            assert diagnostic in warnings, warnings
+    manifest.write_text(json.dumps({**clean, "license": ["MIT", 3]}))
+    compare(["--strict"], 1, same_output=False)
     print("Validate schema, publish checks, lock diagnostics and dependency exit status matched")
 
 
