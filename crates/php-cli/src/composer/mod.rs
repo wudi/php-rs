@@ -4,6 +4,7 @@ mod cache;
 mod download;
 mod install;
 mod metadata;
+mod platform;
 mod version;
 
 use std::ffi::OsString;

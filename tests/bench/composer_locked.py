@@ -14,8 +14,13 @@ import time
 from composer_install import snapshot
 
 
-def vendor_snapshot(vendor):
+def vendor_snapshot(vendor, with_autoloader):
     entries = snapshot(vendor)
+    if with_autoloader:
+        # Each implementation emits its own loader bootstrap. Compare the
+        # remaining files, including class maps and platform checks, exactly.
+        for name in ("autoload.php", "composer/autoload_real.php", "composer/autoload_static.php"):
+            entries.pop(name, None)
     # The inventory format is compatible JSON. Whitespace and key order
     # can differ between the Rust serializer and Composer's serializer.
     inventory = vendor / "composer/installed.json"
@@ -32,6 +37,7 @@ def main():
     parser.add_argument("--php-rs", type=Path, default=Path("target/release/php-rs"))
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--no-dev", action="store_true")
+    parser.add_argument("--with-autoloader", action="store_true")
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
@@ -42,8 +48,10 @@ def main():
     }
     inputs = {name: (args.project / name).read_bytes()
               for name in ("composer.json", "composer.lock")}
-    flags = ["install", "--no-autoloader", "--no-plugins", "--no-scripts",
+    flags = ["install", "--no-plugins", "--no-scripts",
              "--no-progress", "--no-interaction"]
+    if not args.with_autoloader:
+        flags.append("--no-autoloader")
     if args.no_dev:
         flags.append("--no-dev")
     base_env = {key: value for key, value in os.environ.items()
@@ -61,7 +69,11 @@ def main():
                 dist_cache = root / f"{writer}-cache"
                 for label, mode in ((writer, "cold"), (writer, "warm"), (reader, "handoff")):
                     project = root / f"{writer}-{label}-{mode}"
-                    project.mkdir()
+                    if args.with_autoloader:
+                        shutil.copytree(args.project, project, symlinks=True,
+                                        ignore=shutil.ignore_patterns("vendor", ".git"))
+                    else:
+                        project.mkdir()
                     for name, data in inputs.items():
                         (project / name).write_bytes(data)
                     env = base_env | {
@@ -79,7 +91,14 @@ def main():
                     if result.returncode:
                         raise SystemExit(f"{label} {mode} exited {result.returncode}\n"
                                          + result.stdout.decode(errors="replace"))
-                    current = vendor_snapshot(project / "vendor")
+                    if args.with_autoloader:
+                        subprocess.run(
+                            [args.php, "-r", "$loader = require 'vendor/autoload.php'; "
+                             "exit($loader instanceof Composer\\Autoload\\ClassLoader "
+                             "&& class_exists('Composer\\InstalledVersions') ? 0 : 1);"],
+                            cwd=project, env=env, check=True, timeout=30,
+                        )
+                    current = vendor_snapshot(project / "vendor", args.with_autoloader)
                     if expected is None:
                         expected = current
                     differences = [entry for entry in expected.keys() | current.keys()

@@ -22,8 +22,12 @@ This stage supports ordinary dist ZIP packages and `--no-dev`. Rust generates
 Unix PHP and shell binary proxies under `vendor/bin` or a configured bin
 directory inside the vendor directory. The autoloader handles PSR-0, PSR-4,
 explicit classmaps, and file includes, with development rules when enabled.
-Optimized classmap generation, platform checks, Windows binary proxies,
-lock freshness validation, plugins,
+The generated autoloader checks the PHP version and 64-bit runtime requirements.
+Setting `config.platform-check` to `true` also checks required extensions,
+and setting it to `false` suppresses the generated check. Extension provider
+matching currently handles exact and wildcard constraints.
+Optimized classmap generation, install-time platform and lock freshness
+validation, Windows binary proxies, plugins,
 scripts, non-ZIP distributions, source checkouts and incremental changes
 remain to be implemented. The installer downloads and extracts packages in
 parallel with up to 32 workers by default. Set `COMPOSER_MAX_PARALLEL_HTTP`
@@ -44,3 +48,7 @@ the two input files remain byte-identical.
 ```sh
 python3 tests/bench/composer_locked.py /path/to/project /path/to/composer-2.11.2.phar --no-dev
 ```
+
+Pass `--with-autoloader` to include autoload generation in the timings. This
+mode runs each generated autoloader and compares its maps and platform check.
+Each implementation has its own bootstrap files.

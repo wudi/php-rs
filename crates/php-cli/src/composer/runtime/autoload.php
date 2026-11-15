@@ -13,6 +13,11 @@ return (static function () {
         }
     }
 
+    $platform = __DIR__ . '/composer/platform_check.php';
+    if (is_file($platform)) {
+        require $platform;
+    }
+
     $loader = new \Composer\Autoload\ClassLoader(__DIR__);
     foreach (require __DIR__ . '/composer/autoload_namespaces.php' as $prefix => $paths) {
         $loader->add($prefix, $paths);

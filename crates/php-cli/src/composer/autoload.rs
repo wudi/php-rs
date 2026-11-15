@@ -9,7 +9,7 @@ use php_ast::{Stmt, StmtKind};
 use regex::Regex;
 use serde_json::Value;
 
-use super::{Result, install::Package, metadata::php_string};
+use super::{Result, install::Package, metadata::php_string, platform};
 
 #[derive(Clone, Copy)]
 enum Base {
@@ -211,9 +211,22 @@ pub(super) fn write(
             files.into_iter().map(|(id, location)| (id, location.php())),
         )?;
     }
+    let platform_path = directory.join("platform_check.php");
+    match platform::check_file(manifest, packages)? {
+        Some(source) => write_changed(&platform_path, source.as_bytes())?,
+        None => match fs::remove_file(platform_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        },
+    }
     write_changed(
         &directory.join("ClassLoader.php"),
         include_bytes!("runtime/ClassLoader.php"),
+    )?;
+    write_changed(
+        &directory.join("LICENSE"),
+        concat!(include_str!("runtime/LICENSE"), "\n").as_bytes(),
     )?;
     write_changed(
         &vendor.join("autoload.php"),
