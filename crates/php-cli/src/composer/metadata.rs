@@ -25,7 +25,10 @@ pub(super) fn inventory(packages: &[Package], dev: bool) -> Value {
             let mut metadata = package.metadata.clone();
             metadata.insert("version_normalized".into(), json!(package.normalized));
             metadata.entry("type").or_insert_with(|| json!("library"));
-            metadata.insert("installation-source".into(), json!("dist"));
+            metadata.insert(
+                "installation-source".into(),
+                json!(package.installation_source()),
+            );
             metadata.insert("install-path".into(), json!(install_path(&package.name)));
             metadata
         })

@@ -4,6 +4,7 @@ mod cache;
 mod clear_cache;
 mod constraint;
 mod download;
+mod git_source;
 mod install;
 mod lockfile;
 mod metadata;

@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Compare locked Git installs and VCS cache handoff with Composer 2.11.2."""
+
+import argparse
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import threading
+import zipfile
+
+
+def run(command, cwd, env, *, success=True):
+    result = subprocess.run(command, cwd=cwd, env=env, capture_output=True, text=True)
+    assert (result.returncode == 0) == success, (command, result.stdout, result.stderr)
+    return result.stdout.strip()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("phar", type=Path)
+    parser.add_argument("--php", default=shutil.which("php"))
+    parser.add_argument("--php-rs", type=Path, default=Path("target/release/php-rs"))
+    args = parser.parse_args()
+    official = [args.php, str(args.phar.resolve(strict=True))]
+    native = [str(args.php_rs.resolve(strict=True)), "composer"]
+    flags = ["--no-interaction", "--no-scripts", "--no-plugins"]
+    revision = subprocess.check_output([*official, "--version"], text=True, stderr=subprocess.PIPE)
+    assert "Composer version 2.11.2 " in revision, revision
+    with tempfile.TemporaryDirectory(prefix="composer-git-") as tmp:
+        verify(Path(tmp).resolve(), official, native, flags)
+
+
+def verify(root, official, native, flags):
+    class Handler(SimpleHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), partial(Handler, directory=root)) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            verify_install(root, server.server_port, official, native, flags)
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def verify_install(root, port, official, native, flags):
+    remote = root / "src"
+    remote.mkdir()
+    base_env = {key: value for key, value in os.environ.items()
+                if not key.startswith("COMPOSER")}
+    env = dict(base_env, COMPOSER_HOME=str(root / "home"),
+               COMPOSER_CACHE_VCS_DIR=str(root / "vcs"),
+               COMPOSER_ROOT_VERSION="1.0.0", COMPOSER_DISABLE_NETWORK="0")
+
+    def git(*args, cwd=remote):
+        return run(["git", *args], cwd, env)
+
+    def commit(text):
+        (remote / "Widget.php").write_text(text)
+        git("add", "Widget.php")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "-qm", "Fixture")
+        git("update-server-info")
+        return git("rev-parse", "HEAD")
+
+    git("init", "-q")
+    ref = commit("<?php namespace Fixture; class Widget {}")
+    pkg = {"name": "fixture/source", "version": "1.0.0", "type": "library",
+           "source": {"type": "git", "url": f"http://127.0.0.1:{port}/src/.git", "reference": ref},
+           "autoload": {"psr-4": {"Fixture\\": ""}}}
+    project = root / "project"
+    project.mkdir()
+    manifest = project / "composer.json"
+    lock = project / "composer.lock"
+    install = ["install", *flags]
+    checkout = project / "vendor/fixture/source"
+    zip_path = root / "test.zip"
+    with zipfile.ZipFile(zip_path, "w") as archive:
+        archive.writestr("package/Widget.php", (remote / "Widget.php").read_bytes())
+
+    def generate():
+        manifest.write_text(json.dumps({"name": "fixture/root", "require": {"fixture/source": "1.0.0"},
+            "config": {"cache-vcs-dir": str(root / "vcs"), "secure-http": False},
+            "repositories": [{"packagist.org": False}, {"type": "package", "package": pkg}]}))
+        run(official + ["update", "--no-install", "--no-audit", *flags], project, env)
+        return lock.read_bytes()
+
+    def snapshot():
+        versions = run(["php", "-r", "require 'vendor/autoload.php';"
+            "echo json_encode([class_exists('Fixture\\\\Widget'),Composer\\InstalledVersions::getReference('fixture/source')]);"],
+            project, env)
+        inventory = json.loads((project / "vendor/composer/installed.json").read_text())
+        return (inventory, versions, (checkout / "Widget.php").read_bytes())
+
+    original = generate()
+    run(official + install, project, env)
+    baseline = snapshot()
+    assert git("rev-parse", "HEAD", cwd=checkout) == ref
+    shutil.rmtree(project / "vendor")
+    offline = dict(env, COMPOSER_DISABLE_NETWORK="1")
+    run(native + install, project, offline)
+    assert snapshot() == baseline
+    shutil.rmtree(project / "vendor")
+    shutil.rmtree(env["COMPOSER_CACHE_VCS_DIR"])
+    run(native + install + ["--download-only"], project, env)
+    assert not (project / "vendor").exists()
+    remote.rename(root / "offline")
+    offline = dict(env, COMPOSER_DISABLE_NETWORK="1")
+    run(native + install, project, offline)
+    assert snapshot() == baseline
+    assert git("rev-parse", "HEAD", cwd=checkout) == ref and not git("status", "--porcelain", cwd=checkout)
+    run(official + install, project, offline)
+    assert snapshot() == baseline and lock.read_bytes() == original
+    shutil.rmtree(project / "vendor")
+    run(official + install, project, offline)
+    assert snapshot() == baseline
+    (root / "offline").rename(remote)
+
+    new = commit("<?php namespace Fixture; class Widget { public const V = 2; }")
+    pkg["source"]["reference"] = new
+    updated = generate()
+    dirty = checkout / "local.txt"
+    dirty.write_text("keep")
+    run(native + install, project, env, success=False)
+    assert dirty.read_text() == "keep" and git("rev-parse", "HEAD", cwd=checkout) == ref
+    dirty.unlink()
+    run(native + install, project, env)
+    assert git("rev-parse", "HEAD", cwd=checkout) == new
+    assert lock.read_bytes() == updated
+    current = snapshot()
+    shutil.rmtree(project / "vendor")
+    run(native + install, project, offline)
+    assert snapshot() == current
+
+    pkg["source"]["reference"] = "f" * 40
+    generate()
+    run(native + install, project, env, success=False)
+    assert snapshot() == current and git("rev-parse", "HEAD", cwd=checkout) == new
+    pkg["source"]["reference"] = new
+    pkg["dist"] = {"type": "zip", "url": zip_path.as_uri(), "reference": new}
+    generate()
+    shutil.rmtree(project / "vendor")
+    run(native + install + ["--prefer-source"], project, env)
+    assert git("rev-parse", "HEAD", cwd=checkout) == new
+    run(native + install + ["--prefer-dist"], project, env)
+    assert git("rev-parse", "HEAD", cwd=checkout) == new
+    shutil.rmtree(project / "vendor")
+    run(native + install + ["--prefer-dist"], project, env)
+    assert not (checkout / ".git").exists()
+    print("Composer 2.11.2 source checkout, inventory/autoload, offline cache handoff, update, dirty/failed transaction and preference passed")
+
+
+if __name__ == "__main__":
+    main()

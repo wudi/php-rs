@@ -6,8 +6,11 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 use super::{
-    Result, autoload, binary, cache::Cache, download, lockfile, metadata, platform_install,
-    scripts::Scripts, transaction, version,
+    Result, autoload, binary,
+    cache::{self, Cache, CachePaths},
+    download, git_source, lockfile, metadata, platform_install,
+    scripts::Scripts,
+    transaction, version,
 };
 
 #[derive(Default)]
@@ -19,6 +22,7 @@ struct Options {
     no_autoloader: bool,
     no_cache: bool,
     download_only: bool,
+    preferred_source: Option<bool>,
     platform_filter: platform_install::Filter,
 }
 
@@ -28,8 +32,15 @@ pub(super) struct Package {
     pub(super) normalized: String,
     pub(super) url: String,
     pub(super) checksum: String,
+    pub(super) git: Option<git_source::Source>,
     pub(super) dev: bool,
     pub(super) metadata: Map<String, Value>,
+}
+
+impl Package {
+    pub(super) fn installation_source(&self) -> &'static str {
+        if self.git.is_some() { "source" } else { "dist" }
+    }
 }
 
 pub(super) fn help() {
@@ -108,7 +119,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
             return Ok(ExitCode::from(4));
         }
     }
-    let packages = locked_packages(&lock, &options)?;
+    let mut packages = locked_packages(&lock, &manifest, &options)?;
     if !lockfile::validate_graph(&manifest, &lock, !options.no_dev) {
         return Ok(ExitCode::from(2));
     }
@@ -132,13 +143,46 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     if fs::symlink_metadata(vendor.join("composer")).is_ok_and(|info| !info.is_dir()) {
         return Err("vendor/composer must be a real directory".into());
     }
-    let installed = metadata::inventory(&packages, !options.no_dev);
     let installed_path = vendor.join("composer/installed.json");
     let previous = if installed_path.try_exists()? {
         Some(read_json(&installed_path)?)
     } else {
         None
     };
+    if let Some(entries) = previous
+        .as_ref()
+        .and_then(|value| value["packages"].as_array())
+    {
+        for entry in entries {
+            let Some(name) = entry["name"].as_str() else {
+                continue;
+            };
+            let Ok(index) = packages.binary_search_by(|package| package.name.as_str().cmp(name))
+            else {
+                continue;
+            };
+            let package = &mut packages[index];
+            if entry["version"].as_str() != Some(&package.version)
+                || !vendor.join(&package.name).is_dir()
+            {
+                continue;
+            }
+            match entry["installation-source"].as_str() {
+                Some("source") if package.metadata.get("source") == entry.get("source") => {
+                    if let Some(source) = git_source::Source::from_lock(&entry["source"]) {
+                        package.git = Some(source);
+                    }
+                }
+                Some("dist")
+                    if package.metadata.get("dist") == entry.get("dist") && zip_dist(entry) =>
+                {
+                    package.git = None;
+                }
+                _ => {}
+            }
+        }
+    }
+    let installed = metadata::inventory(&packages, !options.no_dev);
     let plan = transaction::Plan::build(&vendor, previous.as_ref(), &packages)?;
     plan.report();
     let secure_http = manifest
@@ -148,6 +192,13 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     let cache = (!options.no_cache)
         .then(|| Cache::from_config(&root, &manifest))
         .flatten();
+    let git_cache = (!options.no_cache)
+        .then(|| CachePaths::from_config(&root, &manifest).vcs)
+        .flatten()
+        .map(|path| git_source::Cache {
+            path,
+            read_only: cache::read_only(&manifest),
+        });
     if options.download_only {
         if !plan.downloads.is_empty() {
             let work = tempfile::tempdir_in(parent)?;
@@ -157,6 +208,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
                 None,
                 secure_http,
                 cache.as_ref(),
+                git_cache.as_ref(),
             )?;
         }
         drop(install_lock);
@@ -201,6 +253,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         Some(&staging),
         secure_http,
         cache.as_ref(),
+        git_cache.as_ref(),
     )?;
     binary::install(&staging, &bin_dir, &packages, previous.is_none())?;
     metadata::write_inventory(
@@ -302,7 +355,13 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Opti
                     .platform_filter
                     .add(&arg["--ignore-platform-req=".len()..])?;
             }
-            Some("--no-interaction" | "-n" | "--no-progress" | "--no-ansi" | "--prefer-dist") => {}
+            Some("--prefer-source" | "--prefer-install=source") => {
+                options.preferred_source = Some(true)
+            }
+            Some("--prefer-dist" | "--prefer-install=dist") => {
+                options.preferred_source = Some(false)
+            }
+            Some("--no-interaction" | "-n" | "--no-progress" | "--no-ansi") => {}
             Some("--working-dir" | "-d") => {
                 options.directory = args.next().ok_or("missing working directory")?.into();
             }
@@ -346,7 +405,16 @@ pub(super) fn valid_package_name(name: &str) -> bool {
     })
 }
 
-fn locked_packages(lock: &Value, options: &Options) -> Result<Vec<Package>> {
+fn zip_dist(entry: &Value) -> bool {
+    entry["dist"]["type"].as_str() == Some("zip")
+        && entry["dist"]["url"].as_str().is_some_and(|url| {
+            ["https://", "http://", "file://"]
+                .iter()
+                .any(|scheme| url.starts_with(scheme))
+        })
+}
+
+fn locked_packages(lock: &Value, manifest: &Value, options: &Options) -> Result<Vec<Package>> {
     let mut packages = Vec::new();
     for (key, dev) in [("packages", false), ("packages-dev", true)] {
         if dev && options.no_dev {
@@ -376,14 +444,23 @@ fn locked_packages(lock: &Value, options: &Options) -> Result<Vec<Package>> {
                 .pointer("/dist/url")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            if entry.pointer("/dist/type").and_then(Value::as_str) != Some("zip")
-                || !["https://", "http://", "file://"]
-                    .iter()
-                    .any(|scheme| url.starts_with(scheme))
-            {
-                return Err(
-                    format!("{name}: native installation requires a ZIP distribution").into(),
-                );
+            let zip = zip_dist(entry);
+            let prefer_source = options.preferred_source.unwrap_or_else(|| {
+                manifest
+                    .pointer("/config/preferred-install")
+                    .and_then(Value::as_str)
+                    == Some("source")
+            });
+            let git = if !zip || prefer_source {
+                git_source::Source::from_lock(&entry["source"])
+            } else {
+                None
+            };
+            if !zip && git.is_none() {
+                return Err(format!(
+                    "{name}: native installation requires a ZIP distribution or a locked Git commit"
+                )
+                .into());
             }
             packages.push(Package {
                 name: name.to_ascii_lowercase(),
@@ -394,6 +471,7 @@ fn locked_packages(lock: &Value, options: &Options) -> Result<Vec<Package>> {
                     .or_else(|| version::normalize(version))
                     .ok_or_else(|| format!("{name}: invalid locked version {version}"))?,
                 url: url.into(),
+                git,
                 checksum: entry
                     .pointer("/dist/shasum")
                     .and_then(Value::as_str)

@@ -12,6 +12,7 @@ use sha1::{Digest, Sha1};
 use super::{
     Result,
     cache::Cache,
+    git_source,
     install::{Package, extract_package},
     tree_cache::TreeCache,
 };
@@ -27,6 +28,7 @@ pub(super) fn install(
     vendor: Option<&Path>,
     secure_http: bool,
     cache: Option<&Cache>,
+    git_cache: Option<&git_source::Cache>,
 ) -> Result<()> {
     let limit = env::var("COMPOSER_MAX_PARALLEL_HTTP")
         .ok()
@@ -56,6 +58,19 @@ pub(super) fn install(
                         let Some(package) = packages.get(index) else {
                             break;
                         };
+                        if let Some(source) = &package.git {
+                            source
+                                .install(
+                                    &package.name,
+                                    work,
+                                    vendor,
+                                    transport.secure_http,
+                                    transport.offline,
+                                    git_cache,
+                                )
+                                .map_err(|error| format!("{}: {error}", package.name))?;
+                            continue;
+                        }
                         let archive = work.join(format!("{index}.zip"));
                         if let Some(cache) = cache
                             && cache.restore(package, &archive)?
@@ -94,7 +109,10 @@ pub(super) fn install(
         }
         let mut first_error = None;
         for worker in workers {
-            if let Err(error) = worker.join().map_err(|_| "ZIP worker panicked")? {
+            if let Err(error) = worker
+                .join()
+                .map_err(|_| "package download worker panicked")?
+            {
                 first_error.get_or_insert(error);
             }
         }

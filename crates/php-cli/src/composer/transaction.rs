@@ -11,6 +11,7 @@ use serde_json::Value;
 use super::{
     Result,
     cache::clone_snapshot,
+    git_source,
     install::{Package, valid_package_name},
     metadata,
 };
@@ -64,7 +65,7 @@ impl<'a> Plan<'a> {
         for package in packages {
             match old.remove(&package.name) {
                 Some(entry)
-                    if vendor.join(&package.name).is_dir() && same_archive(entry, package) => {}
+                    if vendor.join(&package.name).is_dir() && same_package(entry, package) => {}
                 Some(entry) => {
                     plan.updates += 1;
                     plan.previous.push(entry);
@@ -80,11 +81,16 @@ impl<'a> Plan<'a> {
         plan.previous.extend(old.into_values());
         for entry in &plan.previous {
             if entry["installation-source"].as_str() == Some("source") {
-                return Err(format!(
-                    "{}: changing source checkouts is not supported",
-                    entry["name"]
-                )
-                .into());
+                let name = entry["name"]
+                    .as_str()
+                    .expect("validated name")
+                    .to_ascii_lowercase();
+                check_parents(vendor, Path::new(&name))?;
+                let reference = entry["source"]["reference"]
+                    .as_str()
+                    .ok_or("installed source has no reference")?;
+                git_source::check_clean(&vendor.join(&name), reference)
+                    .map_err(|error| format!("{name}: {error}"))?;
             }
         }
         Ok(plan)
@@ -166,9 +172,14 @@ impl<'a> Plan<'a> {
     }
 }
 
-fn same_archive(entry: &Value, package: &Package) -> bool {
+fn same_package(entry: &Value, package: &Package) -> bool {
     entry["version"].as_str() == Some(&package.version)
-        && entry["dist"] == *package.metadata.get("dist").unwrap_or(&Value::Null)
+        && entry["installation-source"].as_str() == Some(package.installation_source())
+        && entry[package.installation_source()]
+            == *package
+                .metadata
+                .get(package.installation_source())
+                .unwrap_or(&Value::Null)
 }
 
 fn check_parents(root: &Path, path: &Path) -> Result<()> {
