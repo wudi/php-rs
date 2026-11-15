@@ -47,6 +47,8 @@ def main():
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--parallel-processes", type=int, choices=range(1, 51),
                         metavar="1-50", help="set Composer's extraction subprocess limit for all runtimes")
+    parser.add_argument("--php-rs-parallel-processes", type=int, choices=range(1, 51),
+                        metavar="1-50", help="override the limit for the current php-rs build")
     parser.add_argument("--warm-projects", type=int, default=1,
                         help="number of projects to reinstall concurrently from the same warm cache")
     parser.add_argument("--gc-before-warm", action="store_true",
@@ -117,6 +119,8 @@ def main():
                 labels.reverse()
             for label in labels:
                 install_env = env.copy()
+                if args.php_rs_parallel_processes is not None and label in ("php-rs", "php-rs-vm"):
+                    install_env["COMPOSER_MAX_PARALLEL_PROCESSES"] = str(args.php_rs_parallel_processes)
                 if label.endswith("-vm"):
                     install_env["PHP_RS_COMPOSER_PHP"] = commands[label][0]
                 if label == "php-rs-upstream":

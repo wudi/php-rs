@@ -80,6 +80,9 @@ Pass `--seed-cache /path/to/composer-cache` to benchmark offline using a
 copy of a cache that already contains the locked archives. The first run
 starts with those archives and an empty extracted-tree cache. This isolates
 download variability from archive extraction and vendor generation.
+Use `--php-rs-parallel-processes 6` to vary the extraction subprocess
+limit for the current php-rs build while keeping the official and baseline
+comparison settings fixed.
 
 Pass `--gc-before-warm` to run official Composer garbage collection before
 the timed warm reinstall, with a quota sized to the archive files. The
