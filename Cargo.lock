@@ -1797,6 +1797,7 @@ dependencies = [
  "glob",
  "hashbrown 0.17.1",
  "indexmap",
+ "itoa",
  "libc",
  "libsqlite3-sys",
  "libz-sys",
