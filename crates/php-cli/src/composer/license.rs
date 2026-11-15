@@ -11,13 +11,34 @@ use serde_json::Value;
 
 use super::Result;
 
-static LICENSES: LazyLock<HashMap<String, bool>> = LazyLock::new(|| {
+pub(super) struct License {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) osi_approved: bool,
+    deprecated: bool,
+}
+
+pub(super) fn lookup(identifier: &str) -> Option<&'static License> {
+    LICENSES.get(&identifier.to_ascii_lowercase())
+}
+
+static LICENSES: LazyLock<HashMap<String, License>> = LazyLock::new(|| {
     let entries: BTreeMap<String, (String, bool, bool)> =
         serde_json::from_str(include_str!("runtime/spdx/spdx-licenses.json"))
             .expect("bundled SPDX licenses");
     entries
         .into_iter()
-        .map(|(name, (_, _, deprecated))| (name.to_ascii_lowercase(), deprecated))
+        .map(|(id, (name, osi_approved, deprecated))| {
+            (
+                id.to_ascii_lowercase(),
+                License {
+                    id,
+                    name,
+                    osi_approved,
+                    deprecated,
+                },
+            )
+        })
         .collect()
 });
 
@@ -32,11 +53,7 @@ pub(super) fn deprecation_warnings(licenses: &Value, warnings: &mut Vec<String>)
         let license = license
             .as_str()
             .ok_or("License identifier must be a string")?;
-        if !LICENSES
-            .get(&license.to_ascii_lowercase())
-            .copied()
-            .unwrap_or(false)
-        {
+        if !lookup(license).is_some_and(|license| license.deprecated) {
             continue;
         }
         let replacement = if !GPL.is_match(license) {

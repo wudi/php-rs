@@ -25,6 +25,7 @@ mod remove;
 mod repository;
 mod require;
 mod scripts;
+mod show;
 mod transaction;
 mod tree_cache;
 mod update;
@@ -87,6 +88,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         Some("run-script" | "run") => scripts::run(args),
         Some("exec") => scripts::exec(args),
         Some("validate") => validate::run(args),
+        Some("show" | "info") => show::run(args),
         Some("check-platform-reqs") => check_platform::run(args),
         Some("create-project") => create::run(args),
         Some("remove" | "rm" | "uninstall") => remove::run(args),

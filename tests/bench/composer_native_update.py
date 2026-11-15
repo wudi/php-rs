@@ -134,6 +134,7 @@ def verify(root, official, native):
     verify_run_script(root, official, native, env)
     verify_exec(root, official, native, env)
     verify_validate(root, official, native, env)
+    verify_show(root, official, native, env)
     print("Local package resolution, platform backtracking, virtual links, dev locks, policy and official install matched")
 
 
@@ -1133,6 +1134,67 @@ def verify_validate(root, official, native, env):
     manifest.write_text(json.dumps({**clean, "license": ["MIT", 3]}))
     compare(["--strict"], 1, same_output=False)
     print("Validate schema, publish checks, lock diagnostics and dependency exit status matched")
+
+
+def verify_show(root, official, native, env):
+    project = root / "show-project"
+    project.mkdir()
+    app = {
+        "name": "fixture/app", "version": "dev-branch", "version_normalized": "dev-branch",
+        "description": "App fixture", "license": ["MIT"], "require": {"fixture/interface": "^1"},
+        "support": {"source": "https://example.test/project"},
+        "source": {"type": "git", "url": "https://example.test/repo", "reference": "1" * 40},
+        "autoload": {"psr-4": {"Fixture\\": "src"}, "files": ["entry.php"]},
+    }
+    core = {"name": "fixture/core", "version": "v1.0.0", "type": "metapackage",
+            "provide": {"fixture/interface": "1.0"}}
+    dev = {"name": "fixture/tools", "version": "1.0.0", "type": "metapackage", "abandoned": True}
+    manifest = {"name": "fixture/root", "require": {"fixture/app": "*"},
+                "require-dev": {"fixture/tools": "*"}}
+    lock = {"packages": [app, core], "packages-dev": [dev]}
+    index = project / "vendor/composer"
+    index.mkdir(parents=True)
+    (project / "vendor/fixture/app").mkdir(parents=True)
+    (project / "composer.json").write_text(json.dumps(manifest))
+    (project / "composer.lock").write_text(json.dumps(lock))
+    (index / "installed.json").write_text(json.dumps({
+        "packages": [{**app, "install-path": "../fixture/app"}, core, dev],
+        "dev": True, "dev-package-names": ["fixture/tools"],
+    }))
+    env = {**env, "COMPOSER_ROOT_VERSION": "1.1.0", "COLUMNS": "80"}
+    flags = ["--no-ansi", "--no-plugins", "--no-interaction"]
+
+    def compare(*args, as_json=False, status=0):
+        outputs = []
+        for command in (official, native):
+            result = subprocess.run([*command, "show", *flags, *args,
+                                     *(["--format=json"] if as_json else [])],
+                                    cwd=project, env=env, capture_output=True, text=True, timeout=20)
+            assert result.returncode == status, (command, args, result.stdout, result.stderr)
+            if not status:
+                outputs.append(json.loads(result.stdout) if as_json else result.stdout)
+        if outputs:
+            assert outputs[0] == outputs[1], (args, outputs)
+            return outputs[1]
+
+    assert "dev-branch 1111111" in compare()
+    for mode, key in [([], "installed"), (["--locked"], "locked")]:
+        all_packages = compare(*mode, as_json=True)[key]
+        assert [entry["name"] for entry in all_packages] == ["fixture/app", "fixture/core", "fixture/tools"]
+        assert all_packages[0]["source"] == "https://example.test/project"
+        assert all_packages[0]["version"] == "dev-branch 1111111"
+        prod = compare(*mode, "--no-dev", "--name-only", as_json=True)[key]
+        assert [entry["name"] for entry in prod] == ["fixture/app", "fixture/core"]
+        assert compare(*mode, "--no-dev", "--direct", "--name-only") == "fixture/app\n"
+        assert compare(*mode, "--path", as_json=True)[key][1]["path"] is None
+        assert compare(*mode, "fixture/a*", as_json=True)[key][0]["name"] == "fixture/app"
+        assert compare(*mode, "missing/*", as_json=True) == []
+        assert compare(*mode, "fixture/app", "dev-branch", as_json=True)["licenses"][0]["osi"] == "MIT"
+        assert "provides\nfixture/interface 1.0\n" in compare(*mode, "fixture/core")
+        compare(*mode, "--direct", "fixture/core", status=1)
+    assert compare("--self", as_json=True)["versions"] == ["1.1.0"]
+    assert compare("--self", "--name-only") == "fixture/root\n"
+    print("Show installed and locked packages, reachability, text and JSON matched")
 
 
 if __name__ == "__main__":
