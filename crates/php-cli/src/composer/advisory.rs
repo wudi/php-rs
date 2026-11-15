@@ -25,6 +25,16 @@ pub(super) fn is_filter_list(name: &str) -> bool {
         ))
 }
 
+pub(super) fn env_flag(key: &str) -> Option<bool> {
+    env::var(key)
+        .ok()
+        .and_then(|value| match value.to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Some(true),
+            "0" | "false" | "no" | "off" => Some(false),
+            _ => None,
+        })
+}
+
 pub(super) struct Policy {
     pub(super) block: bool,
     pub(super) ignore_unreachable: bool,
@@ -39,15 +49,6 @@ impl Policy {
         let policy = &config["policy"];
         let advisory = &policy["advisories"];
         let audit = &config["audit"];
-        let env_flag = |key| {
-            env::var(key)
-                .ok()
-                .and_then(|value| match value.to_ascii_lowercase().as_str() {
-                    "1" | "true" | "yes" | "on" => Some(true),
-                    "0" | "false" | "no" | "off" => Some(false),
-                    _ => None,
-                })
-        };
         let disable_lists = disabled
             || policy == false
             || ["COMPOSER_NO_BLOCKING", "COMPOSER_NO_SECURITY_BLOCKING"]
@@ -95,6 +96,10 @@ impl Policy {
             lists: policy.clone(),
             disable_lists,
         }
+    }
+
+    pub(super) fn blocking_disabled(&self) -> bool {
+        self.disable_lists
     }
 
     pub(super) fn list_scope(&self, name: &str) -> Option<Scope> {
@@ -249,7 +254,12 @@ impl Advisories {
     }
 }
 
-pub(super) fn ignores_audit_package(rules: &Value, name: &str, version: &Constraint) -> bool {
+pub(super) fn ignores_package(
+    rules: &Value,
+    name: &str,
+    version: &Constraint,
+    operation: &str,
+) -> bool {
     let matches = |pattern: &str| {
         let pattern = regex::escape(pattern).replace(r"\*", ".*");
         regex::Regex::new(&format!("(?i)^{pattern}$")).is_ok_and(|pattern| pattern.is_match(name))
@@ -267,18 +277,18 @@ pub(super) fn ignores_audit_package(rules: &Value, name: &str, version: &Constra
             .any(|(pattern, rule)| {
                 matches(pattern)
                     && rule.as_array().map_or_else(
-                        || matches_audit_ignore_rule(rule, version),
+                        || matches_ignore_rule(rule, version, operation),
                         |rules| {
                             rules
                                 .iter()
-                                .any(|rule| matches_audit_ignore_rule(rule, version))
+                                .any(|rule| matches_ignore_rule(rule, version, operation))
                         },
                     )
             })
 }
 
-fn matches_audit_ignore_rule(rule: &Value, version: &Constraint) -> bool {
-    rule["on-audit"] != false
+fn matches_ignore_rule(rule: &Value, version: &Constraint, operation: &str) -> bool {
+    rule[operation] != false
         && rule["constraint"].as_str().is_none_or(|text| {
             Constraint::parse(text).is_some_and(|allowed| allowed.intersects(version))
         })

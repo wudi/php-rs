@@ -16,6 +16,7 @@ use super::{
     Result,
     advisory::{Advisories, Policy},
     constraint::Constraint,
+    cooldown::Blocking,
     install::{self, json_from_bytes, read_json, valid_package_name},
     lockfile::{self, is_platform},
     platform_install::{Filter, Platform},
@@ -281,6 +282,11 @@ pub(super) fn select_project(
 ) -> Result<Value> {
     let constraint = Constraint::parse(requirement)
         .ok_or_else(|| format!("invalid project constraint {name} {requirement}"))?;
+    let policy = Policy::new(manifest, no_blocking);
+    let cooldown = Blocking::new(
+        manifest,
+        policy.blocking_disabled() || install_options.no_cooldown,
+    )?;
     let (repositories, advisories) = repository::load(
         root,
         source,
@@ -289,9 +295,9 @@ pub(super) fn select_project(
         stability,
         &BTreeMap::new(),
         repository::Selection::Project,
-        &Policy::new(manifest, no_blocking),
+        &policy,
     )?;
-    let pool = load_pool(
+    let mut pool = load_pool(
         &repositories,
         &advisories,
         None,
@@ -300,6 +306,12 @@ pub(super) fn select_project(
         false,
         false,
     )?;
+    let requested = Link {
+        name: name.into(),
+        text: requirement.into(),
+        constraint: constraint.clone(),
+    };
+    apply_cooldown(&mut pool, cooldown.as_ref(), [&requested], false)?;
     let platform = Platform::load(
         manifest,
         &json!({"platform-overrides": manifest["config"]["platform"]}),
@@ -429,6 +441,11 @@ pub(super) fn recommend(
     let minimum = manifest["minimum-stability"].as_str().unwrap_or("stable");
     let stability = stability_name(minimum).ok_or("invalid minimum-stability")?;
     let flags = stability_flags(manifest, stability)?;
+    let policy = Policy::new(manifest, options.no_blocking);
+    let cooldown = Blocking::new(
+        manifest,
+        policy.blocking_disabled() || install_options.no_cooldown,
+    )?;
     let (repositories, advisories) = repository::load(
         root,
         source,
@@ -437,9 +454,9 @@ pub(super) fn recommend(
         stability,
         &flags,
         repository::Selection::Resolve,
-        &Policy::new(manifest, options.no_blocking),
+        &policy,
     )?;
-    let pool = load_pool(
+    let mut pool = load_pool(
         &repositories,
         &advisories,
         None,
@@ -454,6 +471,17 @@ pub(super) fn recommend(
         &[],
     );
     let names: Vec<_> = edit.unresolved().map(str::to_owned).collect();
+    if cooldown.is_some() {
+        let requested: Vec<_> = names
+            .iter()
+            .map(|name| Link {
+                name: name.clone(),
+                text: "*".into(),
+                constraint: Constraint::parse("*").expect("match all versions"),
+            })
+            .collect();
+        apply_cooldown(&mut pool, cooldown.as_ref(), &requested, false)?;
+    }
     for name in names {
         if let Some(pretty) = platform.effective_version(&name)
             && let Some(normalized) = version::normalize(pretty)
@@ -564,6 +592,10 @@ fn resolve(
         insert_stability_flag(&mut flags, name, text, stability);
     }
     let policy = Policy::new(manifest, options.no_blocking);
+    let cooldown = Blocking::new(
+        manifest,
+        policy.blocking_disabled() || install_options.no_cooldown,
+    )?;
     let (repositories, advisories) = repository::load(
         root,
         source,
@@ -602,7 +634,7 @@ fn resolve(
             previous,
             patterns: &options.packages,
             dependencies: options.dependencies,
-            requirements,
+            requirements: &requirements,
             minimum: stability,
             flags: &flags,
         };
@@ -629,6 +661,12 @@ fn resolve(
             });
         }
     }
+    let cooldown_removed = apply_cooldown(
+        &mut pool,
+        cooldown.as_ref(),
+        requirements.iter().copied(),
+        true,
+    )?;
     let mut state = State::default();
     let solver = Solver {
         pool: &pool,
@@ -661,6 +699,19 @@ fn resolve(
                 "  Security advisories for {}: {}.",
                 requirement.name,
                 ids.join(", ")
+            );
+        }
+        if cooldown_removed
+            .get(&requirement.name)
+            .is_some_and(|versions| {
+                versions
+                    .values()
+                    .any(|version| version.intersects(&requirement.constraint))
+            })
+        {
+            eprintln!(
+                "  Versions of {} matching the requirement are still in the cooldown period configured in \"policy.cooldown\". Use --no-cooldown to bypass this policy.",
+                requirement.name
             );
         }
         return Ok(ExitCode::from(2));
@@ -790,6 +841,8 @@ fn links(value: &Value, version: &str) -> Result<Vec<Link>> {
 
 struct Candidate<'a> {
     data: &'a Value,
+    required_publication_source: Option<&'a str>,
+    pinned: bool,
     name: String,
     version: String,
     exact: Constraint,
@@ -805,6 +858,8 @@ impl<'a> Candidate<'a> {
             .ok_or_else(|| format!("invalid package version {name} {pretty}"))?;
         Ok(Self {
             data,
+            required_publication_source: None,
+            pinned: false,
             name: name.to_ascii_lowercase(),
             exact: Constraint::exact(normalized.clone()),
             requires: links(&data["require"], &normalized)?,
@@ -906,7 +961,9 @@ fn load_pool<'a>(
                 continue;
             }
             names.insert(key.clone());
-            let candidate = Candidate::load(entry, name, pretty)?;
+            let mut candidate = Candidate::load(entry, name, pretty)?;
+            candidate.required_publication_source =
+                repository.required_publication_source.as_deref();
             if version_stability(&candidate.version) > flags.get(&key).copied().unwrap_or(minimum) {
                 continue;
             }
@@ -948,11 +1005,55 @@ fn load_pool<'a>(
     Ok(pool)
 }
 
+fn apply_cooldown<'a>(
+    pool: &mut Pool<'_>,
+    cooldown: Option<&Blocking<'_>>,
+    requested: impl IntoIterator<Item = &'a Link>,
+    transitive: bool,
+) -> Result<HashMap<String, HashMap<String, Constraint>>> {
+    let mut removed = HashMap::<String, HashMap<String, Constraint>>::new();
+    let Some(cooldown) = cooldown else {
+        return Ok(removed);
+    };
+    let mut pending: Vec<_> = requested.into_iter().collect();
+    let mut seen = HashSet::new();
+    while let Some(link) = pending.pop() {
+        for candidate in pool.get(&link.name).into_iter().flatten() {
+            if !candidate.provides(link) || !seen.insert((&candidate.name, &candidate.version)) {
+                continue;
+            }
+            if transitive {
+                pending.extend(&candidate.requires);
+            }
+            if !candidate.pinned
+                && cooldown.blocks(
+                    &candidate.name,
+                    &candidate.version,
+                    &candidate.exact,
+                    candidate.data,
+                    candidate.required_publication_source,
+                )?
+            {
+                removed
+                    .entry(candidate.name.clone())
+                    .or_default()
+                    .insert(candidate.version.clone(), candidate.exact.clone());
+            }
+        }
+    }
+    for (name, versions) in &removed {
+        if let Some(candidates) = pool.get_mut(name) {
+            candidates.retain(|candidate| !versions.contains_key(&candidate.version));
+        }
+    }
+    Ok(removed)
+}
+
 struct PartialUpdate<'data, 'scope> {
     previous: &'data Value,
     patterns: &'scope [String],
     dependencies: Dependencies,
-    requirements: Vec<&'scope Link>,
+    requirements: &'scope [&'scope Link],
     minimum: u8,
     flags: &'scope BTreeMap<String, u8>,
 }
@@ -1076,7 +1177,7 @@ impl<'data> PartialUpdate<'data, '_> {
             }
         }
 
-        for (name, candidate) in locked {
+        for (name, mut candidate) in locked {
             if unlocked.contains(&name) {
                 continue;
             }
@@ -1084,6 +1185,7 @@ impl<'data> PartialUpdate<'data, '_> {
             if version_stability(&candidate.version) <= allowed
                 && !advisories.blocks(&candidate.name, &candidate.exact, true, true)
             {
+                candidate.pinned = true;
                 pool.insert(name, vec![candidate]);
             } else {
                 pool.remove(&name);

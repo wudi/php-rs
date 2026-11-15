@@ -8,7 +8,12 @@ use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{Result, advisory::ignores_audit_package, constraint::Constraint, lockfile, version};
+use super::{
+    Result,
+    advisory::{env_flag, ignores_package},
+    constraint::Constraint,
+    lockfile, version,
+};
 
 #[derive(Default)]
 pub(super) struct Audit<'a> {
@@ -74,20 +79,7 @@ pub(super) fn audit<'a>(policy: &Value, packages: &[&'a Value]) -> Result<Audit<
         return Ok(audit);
     }
     let config = &policy["cooldown"];
-    let configured = &config["period"];
-    let period = match configured {
-        Value::Null => 0,
-        Value::String(text) => parse_duration(text)?,
-        value => parse_duration(&value.to_string())?,
-    };
-    let period = match env::var("COMPOSER_POLICY_COOLDOWN_PERIOD") {
-        Ok(text) if !text.is_empty() => parse_duration(&text).map_err(|_| {
-            format!(
-                "Invalid value for COMPOSER_POLICY_COOLDOWN_PERIOD: {text}. Use formats like '7 days', '24 hours', or an integer number of seconds."
-            )
-        })?,
-        _ => period,
-    };
+    let period = period(config)?;
     let mode = config["audit"].as_str().unwrap_or("ignore");
     if period == 0 || !matches!(mode, "fail" | "report") {
         return Ok(audit);
@@ -108,12 +100,13 @@ pub(super) fn audit<'a>(policy: &Value, packages: &[&'a Value]) -> Result<Audit<
             continue;
         }
         let version = Constraint::exact(normalized);
-        if ignores_audit_package(&config["ignore"], name, &version) {
+        if ignores_package(&config["ignore"], name, &version, "on-audit") {
             continue;
         }
-        let Some((source, (released, microseconds, date))) = ["published-time", "time"]
-            .into_iter()
-            .find_map(|source| package_date(&package[source], now).map(|date| (source, date)))
+        let Some((source, (released, microseconds, date))) =
+            ["published-time", "time"].into_iter().find_map(|source| {
+                package_date(&package[source], b"c", now).map(|date| (source, date))
+            })
         else {
             continue;
         };
@@ -137,7 +130,81 @@ pub(super) fn audit<'a>(policy: &Value, packages: &[&'a Value]) -> Result<Audit<
     Ok(audit)
 }
 
-fn package_date(value: &Value, now: i64) -> Option<(i64, i64, Vec<u8>)> {
+pub(super) struct Blocking<'a> {
+    config: &'a Value,
+    period: i64,
+    now: i64,
+}
+
+impl<'a> Blocking<'a> {
+    pub(super) fn new(manifest: &'a Value, disabled: bool) -> Result<Option<Self>> {
+        let policy = &manifest["config"]["policy"];
+        if policy == false {
+            return Ok(None);
+        }
+        let config = &policy["cooldown"];
+        let period = period(config)?;
+        let enabled =
+            env_flag("COMPOSER_POLICY_COOLDOWN_BLOCK").unwrap_or(config["block"] != false);
+        if disabled || !enabled || period == 0 {
+            return Ok(None);
+        }
+        let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
+        Ok(Some(Self {
+            config,
+            period,
+            now,
+        }))
+    }
+
+    pub(super) fn blocks(
+        &self,
+        name: &str,
+        normalized: &str,
+        exact: &Constraint,
+        package: &Value,
+        required_source: Option<&str>,
+    ) -> Result<bool> {
+        if version::is_dev(normalized)
+            || ignores_package(&self.config["ignore"], name, exact, "on-block")
+        {
+            return Ok(false);
+        }
+        let published = package_date(&package["published-time"], b"", self.now);
+        if published.is_none()
+            && let Some(source) = required_source
+        {
+            let pretty = package["version"].as_str().unwrap_or(normalized);
+            return Err(format!(
+                "{name} {pretty} from composer repo ({source}) has no published-time, so the cooldown policy configured in \"policy.cooldown\" cannot tell whether it is new or old. Make sure the repository provides publication times (run \"composer clear-cache\" if it only recently started to), or set \"require-published-time\": false on that repository to fall back to the package-supplied \"time\" field, which offers weaker protection."
+            ).into());
+        }
+        let date = published.or_else(|| package_date(&package["time"], b"", self.now));
+        Ok(date.is_some_and(|(released, micros, _)| {
+            let cutoff = self.now.saturating_sub(self.period);
+            released > cutoff || (released == cutoff && micros > 0)
+        }))
+    }
+}
+
+fn period(config: &Value) -> Result<i64> {
+    let configured = &config["period"];
+    let period = match configured {
+        Value::Null => 0,
+        Value::String(text) => parse_duration(text)?,
+        value => parse_duration(&value.to_string())?,
+    };
+    match env::var("COMPOSER_POLICY_COOLDOWN_PERIOD") {
+        Ok(text) if !text.is_empty() => parse_duration(&text).map_err(|_| {
+            format!(
+                "Invalid value for COMPOSER_POLICY_COOLDOWN_PERIOD: {text}. Use formats like '7 days', '24 hours', or an integer number of seconds."
+            ).into()
+        }),
+        _ => Ok(period),
+    }
+}
+
+fn package_date(value: &Value, format: &[u8], now: i64) -> Option<(i64, i64, Vec<u8>)> {
     let numeric;
     let mut text = match value {
         Value::String(text) if !text.is_empty() => text.as_str(),
@@ -152,7 +219,7 @@ fn package_date(value: &Value, now: i64) -> Option<(i64, i64, Vec<u8>)> {
         epoch = format!("@{text}");
         text = &epoch;
     }
-    parse_and_format_utc(text.as_bytes(), b"c", now)
+    parse_and_format_utc(text.as_bytes(), format, now)
 }
 
 fn parse_duration(text: &str) -> Result<i64> {

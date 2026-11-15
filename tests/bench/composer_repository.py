@@ -504,6 +504,7 @@ def serve(root, commands):
             }
             post_error = False
             verify_audit(root, commands, address, bodies, encode, advisory)
+            verify_cooldown_block(root, commands, address, bodies, encode)
 
             print("Repository filter metadata, list opt-outs, scopes and locked versions matched")
             print("Default advisory blocking, overrides and unsatisfiable lock preservation matched")
@@ -663,6 +664,106 @@ def verify_audit(root, commands, address, bodies, encode, advisory):
             else:
                 assert output[0] == output[1], output
     print("Audit cooldown modes, publication-time precedence, environment override and ignore rules matched")
+
+
+def verify_cooldown_block(root, commands, address, bodies, encode):
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    old = (now - timedelta(days=30)).isoformat()
+    recent = (now - timedelta(days=1)).isoformat()
+    url = address.removesuffix("/repo") + "/cooldown"
+    bodies["/cooldown/packages.json"] = encode({
+        "metadata-url": "/cooldown-packages/%package%.json",
+    })
+    for name in ["parent", "child", "other", "missing", "unrelated"]:
+        full_name = f"fixture/{name}"
+        releases = []
+        for version, publication in [("1.0.0", old), ("2.0.0", recent)]:
+            package = {"name": full_name, "version": version, "type": "metapackage", "time": publication}
+            if name not in {"missing", "unrelated"}:
+                package.update({"published-time": publication, "time": old})
+            if name == "parent":
+                package["require"] = {"fixture/child": f"^{version[0]}"}
+            releases.append(package)
+        bodies[f"/cooldown-packages/{full_name}.json"] = encode({"packages": {full_name: releases}})
+    manifest = {
+        "name": "fixture/cooldown", "require": {"fixture/parent": "*", "fixture/other": "*"},
+        "config": {"secure-http": False, "policy": {"cooldown": {"period": "2 days"}}},
+        "repositories": [{"packagist.org": False}, {"type": "composer", "url": url}],
+    }
+    states = {}
+    neutral = {key: value for key, value in os.environ.items() if not key.startswith("COMPOSER")}
+    for label, command in commands.items():
+        project = root / f"cooldown-{label}"
+        project.mkdir()
+        config = project / "composer.json"
+        lock = project / "composer.lock"
+        current = json.loads(json.dumps(manifest))
+        env = {**neutral, "COMPOSER_HOME": str(project / "home")}
+
+        def execute(action, *args, status=0, extra_env=None, message=None):
+            result = subprocess.run(
+                [*command, action, *args, "--no-interaction", "--no-ansi", "--no-plugins", "--no-scripts"],
+                cwd=project, env=env | (extra_env or {}), text=True, capture_output=True, timeout=30,
+            )
+            assert result.returncode == status, (label, args, result.stdout, result.stderr)
+            if message:
+                assert message in result.stderr, result.stderr
+
+        def update(*args, **options):
+            execute("update", "--no-install", "--no-audit", *args, **options)
+
+        def check(parent, child, other):
+            data = json.loads(lock.read_bytes())
+            versions = {item["name"]: item["version"] for item in data["packages"]}
+            assert versions == {"fixture/parent": parent, "fixture/child": child, "fixture/other": other}, versions
+            return data
+
+        config.write_text(json.dumps(current))
+        update("--no-cooldown")
+        check("2.0.0", "2.0.0", "2.0.0")
+        execute("install")
+        check("2.0.0", "2.0.0", "2.0.0")
+        update("--lock")
+        check("2.0.0", "2.0.0", "2.0.0")
+        update("fixture/parent", "-W")
+        check("1.0.0", "1.0.0", "2.0.0")
+        update()
+        states[label] = check("1.0.0", "1.0.0", "1.0.0")
+        previous = lock.read_bytes()
+        update("--with", "fixture/parent:^2", status=2, message="cooldown")
+        assert lock.read_bytes() == previous
+        update(extra_env={"COMPOSER_POLICY_COOLDOWN_BLOCK": "0"})
+        check("2.0.0", "2.0.0", "2.0.0")
+        update(extra_env={"COMPOSER_POLICY_COOLDOWN_PERIOD": "0"})
+        check("2.0.0", "2.0.0", "2.0.0")
+        current["config"]["policy"]["cooldown"]["ignore"] = {
+            "fixture/other": {"constraint": "^2", "on-audit": False},
+        }
+        config.write_text(json.dumps(current))
+        update()
+        check("1.0.0", "1.0.0", "2.0.0")
+
+        current["require"] = {"fixture/missing": "*"}
+        config.write_text(json.dumps(current))
+        previous = lock.read_bytes()
+        update(status=1, message="has no published-time")
+        assert lock.read_bytes() == previous
+        current["repositories"][1]["require-published-time"] = False
+        config.write_text(json.dumps(current))
+        update()
+        assert json.loads(lock.read_bytes())["packages"][0]["version"] == "1.0.0"
+
+        current["require"] = {"fixture/parent": "*", "fixture/other": "*"}
+        config.write_text(json.dumps(current))
+        lock.unlink()
+        execute("install")
+        check("1.0.0", "1.0.0", "2.0.0")
+        current["require"] = {}
+        config.write_text(json.dumps(current))
+        execute("require", "--no-update", "fixture/parent")
+        assert json.loads(config.read_bytes())["require"] == {"fixture/parent": "^1.0"}
+    assert states["official"] == states["rust"], states
+    print("Cooldown selection, pins, refresh, bypasses, publication requirements and rollback matched")
 
 
 def run(command, project, cache, offline=False, error=False, extra=(), parallel=None):

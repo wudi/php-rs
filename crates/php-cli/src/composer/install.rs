@@ -20,6 +20,7 @@ use super::{
 pub(super) struct Options {
     pub(super) directory: PathBuf,
     pub(super) no_dev: bool,
+    pub(super) no_cooldown: bool,
     pub(super) no_scripts: bool,
     no_plugins: bool,
     no_autoloader: bool,
@@ -508,6 +509,7 @@ pub(super) fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<
                 help();
                 return Ok(None);
             }
+            Some("--no-cooldown") => options.no_cooldown = true,
             Some("--no-dev") => options.no_dev = true,
             Some("--dev") => options.no_dev = false,
             Some("--no-scripts") => options.no_scripts = true,

@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::{
-    Result, advisory::ignores_audit_package, constraint::Constraint, cooldown, install, repository,
+    Result, advisory::ignores_package, constraint::Constraint, cooldown, install, repository,
     update, version,
 };
 
@@ -326,7 +326,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         if versions.get(name).is_some_and(|versions| {
             versions.iter().any(|version| {
                 version.intersects(&affected)
-                    && !ignores_audit_package(&config["ignore"], name, version)
+                    && !ignores_package(&config["ignore"], name, version, "on-audit")
             })
         }) {
             failed_filter |= audit_lists[list];

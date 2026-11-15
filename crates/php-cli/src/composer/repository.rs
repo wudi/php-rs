@@ -30,10 +30,22 @@ use super::{
 pub(super) struct Repository<'a> {
     pub(super) packages: Vec<Cow<'a, Value>>,
     pub(super) canonical: bool,
+    pub(super) required_publication_source: Option<String>,
     only: Vec<Regex>,
     exclude: Vec<Regex>,
     lazy: Option<LazyIndex>,
     advisory_api: Option<Url>,
+}
+
+fn publication_source(address: &str) -> String {
+    if let Ok(mut url) = Url::parse(address) {
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        url.set_query(None);
+        url.set_fragment(None);
+        return url.to_string().trim_end_matches('/').to_owned();
+    }
+    address.to_owned()
 }
 
 impl Repository<'_> {
@@ -126,6 +138,9 @@ pub(super) fn load<'a>(
         result.push(Repository {
             packages,
             canonical: definition["canonical"] != false,
+            required_publication_source: (definition["type"] == "composer"
+                && definition["require-published-time"] != false)
+                .then(|| publication_source(definition["url"].as_str().expect("validated URL"))),
             only: filters("only")?,
             exclude: filters("exclude")?,
             lazy,
@@ -143,6 +158,7 @@ pub(super) fn load<'a>(
         result.push(Repository {
             packages: index.packages.into_iter().map(Cow::Owned).collect(),
             canonical: true,
+            required_publication_source: Some("https://repo.packagist.org".into()),
             only: Vec::new(),
             exclude: Vec::new(),
             lazy: index.lazy,
