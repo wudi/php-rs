@@ -2,7 +2,7 @@ mod archive;
 
 use std::env;
 use std::error::Error;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -45,30 +45,42 @@ fn run(args: Vec<OsString>) -> Result<ExitCode> {
         let dir = runtime_dir()?;
         (composer_phar(&dir)?, Some(dir))
     };
-    let mut command =
-        Command::new(env::var_os("PHP_RS_COMPOSER_PHP").unwrap_or_else(|| "php".into()));
-    // The Zend CLI remains the compatibility runtime for the pinned Composer.
-    // Keep upstream's CLI bootstrap available for troubleshooting and parity.
-    if upstream {
-        return Err(command.arg(phar).args(args).exec().into());
-    }
+    let bridge = if upstream {
+        None
+    } else {
+        let dir = runtime
+            .as_deref()
+            .expect("bridge runtime cache is required");
+        let hash = hex::encode(Sha256::digest(BRIDGE));
+        let bridge = dir.join(format!("bridge-{hash}.php"));
+        if !fs::read(&bridge).is_ok_and(|file| file == BRIDGE.as_bytes()) {
+            write_atomic(dir, &bridge, BRIDGE.as_bytes())?;
+        }
+        Some(bridge)
+    };
 
-    let dir = runtime
-        .as_deref()
-        .expect("bridge runtime cache is required");
-    let hash = hex::encode(Sha256::digest(BRIDGE));
-    let bridge = dir.join(format!("bridge-{hash}.php"));
-    if !fs::read(&bridge).is_ok_and(|file| file == BRIDGE.as_bytes()) {
-        write_atomic(dir, &bridge, BRIDGE.as_bytes())?;
-    }
+    let exec = |runtime: &OsStr| -> io::Result<ExitCode> {
+        let mut command = Command::new(runtime);
+        command.arg(bridge.as_deref().unwrap_or(&phar)).args(&args);
+        if bridge.is_some() {
+            command
+                .env("PHP_RS_COMPOSER_PHAR", &phar)
+                .env("PHP_RS_COMPOSER_BINARY", env::current_exe()?);
+        }
+        Err(command.exec())
+    };
 
-    Err(command
-        .arg(bridge)
-        .args(args)
-        .env("PHP_RS_COMPOSER_PHAR", phar)
-        .env("PHP_RS_COMPOSER_BINARY", env::current_exe()?)
-        .exec()
-        .into())
+    if let Some(runtime) = env::var_os("PHP_RS_COMPOSER_PHP") {
+        return exec(&runtime).map_err(Into::into);
+    }
+    match exec(OsStr::new("php")) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // Keep Zend as the default where installed. The PHAR can also run
+            // on the built-in VM when no system PHP is available.
+            exec(env::current_exe()?.as_os_str()).map_err(Into::into)
+        }
+        result => result.map_err(Into::into),
+    }
 }
 
 fn composer_phar(dir: &Path) -> Result<PathBuf> {
