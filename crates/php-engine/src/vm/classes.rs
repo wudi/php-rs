@@ -2148,6 +2148,11 @@ impl Vm {
                 decl.line_end
             },
             builtin,
+            has_internal_handlers: flags & cflags::INTERNAL != 0
+                || builtin.is_some()
+                || parent
+                    .as_ref()
+                    .is_some_and(|class| class.has_internal_handlers),
             enum_cases: RefCell::new(IndexMap::new()),
             backed_ok: Cell::new(false),
         });

@@ -150,6 +150,8 @@ pub struct ClassEntry {
     pub line_start: u32,
     pub line_end: u32,
     pub builtin: Option<&'static crate::builtins::BuiltinClass>,
+    /// The class or an ancestor may provide internal object handlers.
+    pub(crate) has_internal_handlers: bool,
     /// enum case objects (by case name), created lazily
     pub enum_cases: RefCell<IndexMap<ZStr, Zval>>,
     /// `zend_enum_build_backed_enum_table` succeeded for this class
@@ -191,6 +193,7 @@ impl ClassEntry {
             line_start: 0,
             line_end: 0,
             builtin: None,
+            has_internal_handlers: false,
             enum_cases: RefCell::new(IndexMap::new()),
             backed_ok: Cell::new(false),
         }
