@@ -78,6 +78,32 @@ while (($line = fgets(STDIN)) !== false) {
 }
 """
 
+CHECK_STABILITY = r"""
+while (($line = fgets(STDIN)) !== false) {
+    $version = json_decode($line, true, 512, JSON_THROW_ON_ERROR);
+    preg_match('//u', "\xff");
+    echo json_encode([Composer\Semver\VersionParser::parseStability($version), preg_last_error()]), PHP_EOL;
+}
+"""
+
+
+def check_version_stability(php, vm, phar, env, native_env):
+    versions = [None, False, 0, 1, 1.2, ""]
+    for prefix in ("", "v", "dev-", "DEV-", " ", "０"):
+        for core in ("0", "01.2", "1.2.3.4", "1..2", ".1", "1.", "99999.99999", "1" * 256):
+            for suffix in ("", "-dev", "-beta2", "-alpha", "-rc1", "-stable", "+build", "#hash", "\n"):
+                versions.append(prefix + core + suffix)
+    data = ("\n".join(map(json.dumps, versions)) + "\n").encode()
+
+    def stability(binary, settings, case_env):
+        return subprocess.check_output([binary, *settings, "-r", BOOT + CHECK_STABILITY, phar],
+                                       input=data, env=case_env, timeout=30)
+
+    assert stability(vm, [], native_env) == stability(php, [], env)
+    limited = ["-d", "pcre.jit=0", "-d", "pcre.backtrack_limit=1"]
+    assert stability(vm, limited, native_env) == stability(vm, limited, env)
+    print(f"{len(versions)} version stability results and PCRE statuses matched")
+
 
 def check_metadata_expansion(php, vm, phar, env, native_env):
     rows = [{}, {"version": "1.0", "type": "library", "require": {"php": "^8"}},
@@ -261,6 +287,7 @@ def main():
     check_package_names(args.php, vm, phar, env, native_env)
     check_package_metadata(args.php, vm, phar, env, native_env)
     check_metadata_expansion(args.php, vm, phar, env, native_env)
+    check_version_stability(args.php, vm, phar, env, native_env)
 
 
 if __name__ == "__main__":

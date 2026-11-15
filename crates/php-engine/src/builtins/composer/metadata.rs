@@ -5,8 +5,61 @@ use std::rc::Rc;
 use sha2::{Digest, Sha256};
 
 use crate::array::ZArray;
+use crate::builtins::pcre::PHP_PCRE_NO_ERROR;
 use crate::vm::Vm;
 use crate::zval::Zval;
+
+use super::schema::ordinary_pcre_limits;
+
+pub(super) fn patch_stability(vm: &Vm, filename: &[u8], source: &[u8]) -> Option<Vec<u8>> {
+    const SOURCE_DIGEST: [u8; 32] = [
+        0x4f, 0x43, 0x6e, 0xf8, 0xc6, 0x7d, 0x92, 0xb7, 0x29, 0x4f, 0x3e, 0x32, 0xb0, 0x10, 0xb3,
+        0x81, 0x41, 0x82, 0x45, 0x0d, 0x0a, 0x53, 0x2e, 0xe4, 0x71, 0x7e, 0x9d, 0x8e, 0x74, 0x85,
+        0x32, 0x1a,
+    ];
+    if !filename.starts_with(b"phar://")
+        || !filename.ends_with(b"/semver/src/VersionParser.php")
+        || !vm
+            .builtin_fns
+            .contains_key(b"php_rs_composer_is_stable_numeric_version".as_slice())
+        || Sha256::digest(source).as_slice() != SOURCE_DIGEST
+    {
+        return None;
+    }
+    let entry = b"public static function parseStability($version)\n{";
+    let offset = memchr::memmem::find(source, entry)? + entry.len();
+    let branch = concat!(
+        r" if (\function_exists('php_rs_composer_is_stable_numeric_version')",
+        r" && \php_rs_composer_is_stable_numeric_version($version)) { return 'stable'; }",
+    );
+    let mut patched = Vec::with_capacity(source.len() + branch.len());
+    patched.extend_from_slice(&source[..offset]);
+    patched.extend_from_slice(branch.as_bytes());
+    patched.extend_from_slice(&source[offset..]);
+    Some(patched)
+}
+
+pub(in crate::builtins) fn is_stable_numeric_version(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(Zval::Str(version)) = args.first() else {
+        return Zval::Bool(false);
+    };
+    let bytes = version.as_bytes();
+    if bytes.len() > 255
+        || !bytes
+            .split(|byte| *byte == b'.')
+            .all(|component| !component.is_empty() && component.iter().all(u8::is_ascii_digit))
+        || !ordinary_pcre_limits(vm)
+        || !vm.builtin_fns.contains_key(b"preg_replace".as_slice())
+        || !vm.builtin_fns.contains_key(b"strtolower".as_slice())
+        || !vm.builtin_fns.contains_key(b"strpos".as_slice())
+        || !vm.builtin_fns.contains_key(b"substr".as_slice())
+    {
+        return Zval::Bool(false);
+    }
+    // The original hash stripping and stability matching both succeed.
+    vm.ext.preg_last_error = PHP_PCRE_NO_ERROR;
+    Zval::Bool(true)
+}
 
 pub(super) fn patch_expander(vm: &Vm, filename: &[u8], source: &[u8]) -> Option<Vec<u8>> {
     const SOURCE_DIGEST: [u8; 32] = [

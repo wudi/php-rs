@@ -153,7 +153,7 @@ pub(in crate::builtins) fn accepts_package_name(vm: &mut Vm, args: &mut [Zval]) 
     Zval::Bool(true)
 }
 
-fn ordinary_pcre_limits(vm: &Vm) -> bool {
+pub(super) fn ordinary_pcre_limits(vm: &Vm) -> bool {
     vm.builtin_fns.contains_key(b"preg_match".as_slice())
         && (ini_long(vm, b"pcre.backtrack_limit", 1_000_000) as u32) >= 1_000_000
         && (ini_long(vm, b"pcre.recursion_limit", 100_000) as u32) >= 100_000

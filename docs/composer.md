@@ -75,7 +75,7 @@ inputs and still produces the diagnostics. The same option also accelerates
 ordinary lowercase names and the validation of simple package metadata in
 the pinned package loader. Composer validates versions and dependency
 links through its usual path. The option also expands minified repository
-metadata in Rust using the pinned Composer delta format. Run
+metadata in Rust and recognizes plain numeric versions as stable. Run
 `python3 tests/bench/composer_schema.py /path/to/composer.phar` to check
 native acceptance against Composer across generated schema boundary cases.
 
