@@ -131,7 +131,9 @@ def check_corrupt_zip(root, official, binary, env, flags):
         return result
 
     def diagnostics(result):
-        output = re.sub(rb"(?<=tmp-)[a-f0-9]{16,}", b"<id>", result.stdout)
+        # Symfony can wrap a temporary path in the middle of its name.
+        output = re.sub(rb"(?<=\S)[ \t]*\n[ \t]+(?=\S)", b"", result.stdout)
+        output = re.sub(rb"(?<=tmp-)[a-f0-9]{16,}", b"<id>", output)
         return re.sub(rb"(?<=vendor/composer/)[a-f0-9]{8}(?=[/\s])", b"<dir>", output)
 
     integrated = [binary, "composer"]
