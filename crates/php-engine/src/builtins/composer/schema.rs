@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 
 use sha2::{Digest, Sha256};
 
+use crate::builtins::pcre::{PHP_PCRE_NO_ERROR, ini_long};
 use crate::vm::Vm;
 use crate::zval::Zval;
 
@@ -65,33 +66,72 @@ pub(super) fn patch_package_names(vm: &Vm, filename: &[u8], source: &[u8]) -> Op
         || !filename.ends_with(b"/Composer/Package/Loader/ValidatingArrayLoader.php")
         || !vm
             .builtin_fns
-            .contains_key(b"php_rs_composer_validate_manifest".as_slice())
+            .contains_key(b"php_rs_composer_accepts_package_name".as_slice())
         || Sha256::digest(source).as_slice() != PACKAGE_LOADER_DIGEST
     {
         return None;
     }
 
-    // Recognize the usual lowercase vendor/package names in one match.
-    // Composer handles platform packages, uncommon separators and diagnostics.
     let entry = b"public static function hasPackageNamingError(string $name, bool $isLink = false): ?string\n{";
     let offset = memchr::memmem::find(source, entry)? + entry.len();
     let branch = concat!(
-        r" if (\function_exists('preg_match') && \function_exists('str_contains')",
-        r" && \function_exists('ini_get') && \function_exists('strlen')",
-        r" && \strlen($name) <= 255 && \str_contains($name, '/')",
-        r" && (int) \ini_get('pcre.backtrack_limit') >= 1000000",
-        r" && (int) \ini_get('pcre.recursion_limit') >= 100000",
-        r" && 1 === \preg_match('{\A",
-        r"(?!(?:nul|con|prn|aux|com[1-9]|lpt[1-9])/)(?!.*\.json\z)",
-        r"[a-z0-9]++(?:[_.-][a-z0-9]++)*+/",
-        r"(?!(?:nul|con|prn|aux|com[1-9]|lpt[1-9])\z)[a-z0-9]++(?:[_.-][a-z0-9]++)*+\z}',",
-        r" $name)) { return null; }",
+        r" if (\function_exists('php_rs_composer_accepts_package_name')",
+        r" && \php_rs_composer_accepts_package_name($name)) { return null; }",
     );
     let mut patched = Vec::with_capacity(source.len() + branch.len());
     patched.extend_from_slice(&source[..offset]);
     patched.extend_from_slice(branch.as_bytes());
     patched.extend_from_slice(&source[offset..]);
     Some(patched)
+}
+
+pub(in crate::builtins) fn accepts_package_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(Zval::Str(name)) = args.first() else {
+        return Zval::Bool(false);
+    };
+    let name = name.as_bytes();
+    if name.len() > 255 || name.ends_with(b".json") {
+        return Zval::Bool(false);
+    }
+    let Some(separator) = memchr::memchr(b'/', name) else {
+        return Zval::Bool(false);
+    };
+    if !normal_name_component(&name[..separator]) || !normal_name_component(&name[separator + 1..])
+    {
+        return Zval::Bool(false);
+    }
+    // Composer can report a PCRE error under restricted limits even for an
+    // otherwise valid name. Use the limits the engine actually applies.
+    if !vm.builtin_fns.contains_key(b"preg_match".as_slice())
+        || (ini_long(vm, b"pcre.backtrack_limit", 1_000_000) as u32) < 1_000_000
+        || (ini_long(vm, b"pcre.recursion_limit", 100_000) as u32) < 100_000
+    {
+        return Zval::Bool(false);
+    }
+    vm.ext.preg_last_error = PHP_PCRE_NO_ERROR;
+    Zval::Bool(true)
+}
+
+fn normal_name_component(component: &[u8]) -> bool {
+    if matches!(
+        component,
+        b"nul"
+            | b"con"
+            | b"prn"
+            | b"aux"
+            | [b'c', b'o', b'm', b'1'..=b'9']
+            | [b'l', b'p', b't', b'1'..=b'9']
+    ) {
+        return false;
+    }
+    component
+        .split(|byte| matches!(byte, b'-' | b'_' | b'.'))
+        .all(|word| {
+            !word.is_empty()
+                && word
+                    .iter()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        })
 }
 
 pub(in crate::builtins) fn validate_manifest(_vm: &mut Vm, args: &mut [Zval]) -> Zval {

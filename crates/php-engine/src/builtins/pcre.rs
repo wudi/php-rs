@@ -23,7 +23,7 @@ const PREG_SPLIT_DELIM_CAPTURE: i64 = 1 << 1;
 const PREG_SPLIT_OFFSET_CAPTURE: i64 = 1 << 2;
 const PREG_GREP_INVERT: i64 = 1 << 0;
 
-const PHP_PCRE_NO_ERROR: i64 = 0;
+pub(super) const PHP_PCRE_NO_ERROR: i64 = 0;
 const PHP_PCRE_INTERNAL_ERROR: i64 = 1;
 const PHP_PCRE_BACKTRACK_LIMIT_ERROR: i64 = 2;
 const PHP_PCRE_RECURSION_LIMIT_ERROR: i64 = 3;
@@ -141,7 +141,7 @@ fn with_g<R>(f: impl FnOnce(&mut Globals) -> R) -> R {
     })
 }
 
-fn ini_long(vm: &Vm, name: &[u8], def: i64) -> i64 {
+pub(super) fn ini_long(vm: &Vm, name: &[u8], def: i64) -> i64 {
     match vm.ini.get(name) {
         Some(v) => to_long(&Zval::Str(v.clone())),
         None => def,

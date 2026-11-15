@@ -46,6 +46,7 @@ CHECK_NAMES = r"""
 while (($line = fgets(STDIN)) !== false) {
     $name = json_decode($line, false, 512, JSON_THROW_ON_ERROR);
     foreach ([false, true] as $isLink) {
+        preg_match('//u', "\xff");
         try {
             $result = Composer\Package\Loader\ValidatingArrayLoader::hasPackageNamingError($name, $isLink);
         } catch (Throwable $error) {
@@ -75,6 +76,7 @@ def check_package_names(php, vm, phar, env, native_env):
     expected = diagnostics(php, [], env)
     assert diagnostics(vm, [], native_env) == expected
     for settings in (["-d", "pcre.backtrack_limit=5"],
+                     ["-d", "pcre.backtrack_limit=4294967301"],
                      ["-d", "pcre.jit=0", "-d", "pcre.recursion_limit=5"]):
         assert diagnostics(vm, settings, native_env) == diagnostics(vm, settings, env)
     print(f"{len(names) * 2} package-name diagnostics matched, including constrained PCRE fallbacks")
