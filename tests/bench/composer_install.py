@@ -42,6 +42,8 @@ def main():
     parser.add_argument("phar", type=Path)
     parser.add_argument("--php", default=shutil.which("php"))
     parser.add_argument("--php-rs", type=Path, default=Path("target/release/php-rs"))
+    parser.add_argument("--baseline-php-rs", type=Path,
+                        help="compare a previous php-rs build in the same rounds")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--parallel-processes", type=int, choices=range(1, 51),
                         metavar="1-50", help="set Composer's extraction subprocess limit for all runtimes")
@@ -79,6 +81,10 @@ def main():
         commands["php-rs-vm"] = commands["php-rs"]
     if args.include_upstream:
         commands["php-rs-upstream"] = commands["php-rs"]
+    if args.baseline_php_rs is not None:
+        commands["baseline-php-rs"] = [str(args.baseline_php_rs.resolve(strict=True)), "composer"]
+        if args.include_vm:
+            commands["baseline-php-rs-vm"] = commands["baseline-php-rs"]
     label_width = max(8, max(map(len, commands)))
     with_plugins = args.with_plugins or args.with_scripts
     flags = ["install", "--no-progress", "--no-interaction"]
@@ -110,7 +116,7 @@ def main():
                 labels.reverse()
             for label in labels:
                 install_env = env.copy()
-                if label == "php-rs-vm":
+                if label.endswith("-vm"):
                     install_env["PHP_RS_COMPOSER_PHP"] = commands[label][0]
                 if label == "php-rs-upstream":
                     install_env["PHP_RS_COMPOSER_UPSTREAM"] = "1"

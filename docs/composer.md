@@ -64,6 +64,8 @@ using the php-rs VM. All three paths use the same pinned PHAR and lock file.
 Pass `--include-upstream` to add the official entry point through the php-rs
 launcher. Compare this row with the direct official invocation to measure
 the launcher's overhead under the same install conditions.
+Pass `--baseline-php-rs /path/to/previous/php-rs` to compare a previous
+build in the same rounds, including its VM when using `--include-vm`.
 
 Each cold run starts with an empty project-specific package cache. Each
 warm run removes vendor and reinstalls in offline mode from the preceding
