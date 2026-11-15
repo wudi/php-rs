@@ -32,7 +32,7 @@ use Symfony\Component\Console\Output\OutputInterface;
 
 final class ZipExtractionFilesystem extends Filesystem
 {
-    private array $systemExtractions = [];
+    private $systemExtractions = [];
 
     public function startSystemExtraction(string $directory): void
     {
@@ -104,11 +104,11 @@ final class ZipExtractionFilesystem extends Filesystem
 final class CachedZipDownloader extends ZipDownloader
 {
     private $worker = null;
-    private array $pipes = [];
-    private string|false|null $extractorFingerprint = null;
-    private bool $pruned = false;
-    private ?string $initiallyMissingCacheRoot = null;
-    private int $digestJob = 0;
+    private $pipes = [];
+    private $extractorFingerprint = null;
+    private $pruned = false;
+    private $initiallyMissingCacheRoot = null;
+    private $digestJob = 0;
 
     public function __construct(ZipDownloader $downloader)
     {
@@ -119,7 +119,7 @@ final class CachedZipDownloader extends ZipDownloader
         parent::__construct(
             $downloader->io, $downloader->config, $downloader->httpDownloader,
             $downloader->eventDispatcher, $downloader->cache, $filesystem,
-            $downloader->process,
+            $downloader->process
         );
     }
 
@@ -140,7 +140,7 @@ final class CachedZipDownloader extends ZipDownloader
         $this->worker = false;
     }
 
-    private function cacheOperation(string $mode, string $path, string $cacheDir, string $key): bool|string
+    private function cacheOperation(string $mode, string $path, string $cacheDir, string $key)
     {
         // An installation hook may tighten open_basedir while an async
         // extraction is pending. The worker does not inherit PHP's check.
@@ -193,7 +193,7 @@ final class CachedZipDownloader extends ZipDownloader
         if ($this->extractorFingerprint === null) {
             // Composer resolves extractor commands during download. Use that
             // selection even if a plugin or script later modifies PATH.
-            $commands = (new \ReflectionProperty(ZipDownloader::class, 'unzipCommands'))->getValue() ?? [];
+            $commands = (LockedInstallApplication::property(ZipDownloader::class, 'unzipCommands'))->getValue() ?? [];
             if (($commands[0][0] ?? null) !== 'unzip') {
                 $this->extractorFingerprint = false;
                 return null;
@@ -238,7 +238,7 @@ final class CachedZipDownloader extends ZipDownloader
         $cacheRoot = $cacheDir . '.php-rs-extracted-v2';
         if (!$this->filesystem instanceof ZipExtractionFilesystem
             || $this->worker === false || !function_exists('proc_open')
-            || !LockedInstallApplication::nativeZipCacheAllowed() || !$this->cache?->isEnabled()) {
+            || !LockedInstallApplication::nativeZipCacheAllowed() || ($this->cache === null || !$this->cache->isEnabled())) {
             return parent::extract($package, $file, $path);
         }
         $readOnly = $this->cache->isReadOnly();
@@ -342,11 +342,13 @@ final class CachedZipDownloader extends ZipDownloader
         $filesystem->startSystemExtraction($path);
         try {
             return parent::extract($package, $file, $path)->then(
-                static fn (): bool => $filesystem->finishSystemExtraction($path),
-                static function (\Throwable $error) use ($filesystem, $path): never {
+                static function () use ($filesystem, $path): bool {
+                    return $filesystem->finishSystemExtraction($path);
+                },
+                static function (\Throwable $error) use ($filesystem, $path) {
                     $filesystem->finishSystemExtraction($path);
                     throw $error;
-                },
+                }
             );
         } catch (\Throwable $error) {
             $filesystem->finishSystemExtraction($path);
@@ -354,7 +356,7 @@ final class CachedZipDownloader extends ZipDownloader
         }
     }
 
-    private function archiveDigest(string $file, bool $nativeHash, string $job = ''): string|false
+    private function archiveDigest(string $file, bool $nativeHash, string $job = '')
     {
         $digest = $nativeHash ? $this->cacheOperation('hash', $file, '', $job) : false;
         return is_string($digest) ? $digest : Silencer::call('hash_file', 'sha256', $file);
@@ -368,7 +370,7 @@ final class ParallelCreateProjectCommand extends CreateProjectCommand
         IOInterface $io,
         $config = null,
         ?bool $disablePlugins = null,
-        ?bool $disableScripts = null,
+        ?bool $disableScripts = null
     ): \Composer\Composer {
         $composer = parent::createComposerInstance($input, $io, $config, $disablePlugins, $disableScripts);
         LockedInstallApplication::configureDownloadConcurrency($composer);
@@ -387,12 +389,12 @@ final class ParallelCreateProjectCommand extends CreateProjectCommand
 
 final class LockedInstallApplication extends Application
 {
-    private ?\Composer\Composer $configured = null;
-    private bool $configuredForReinstall = false;
-    private bool $reinstall = false;
-    private bool $tuneDownloadConcurrency = false;
-    private ?\Composer\Composer $tunedComposer = null;
-    private bool $skipZipCache = false;
+    private $configured = null;
+    private $configuredForReinstall = false;
+    private $reinstall = false;
+    private $tuneDownloadConcurrency = false;
+    private $tunedComposer = null;
+    private $skipZipCache = false;
 
     protected function getDefaultCommands(): array
     {
@@ -411,36 +413,30 @@ final class LockedInstallApplication extends Application
         // Resolved command classes account for aliases and abbreviations.
         $kind = get_class($command);
         $this->reinstall = $kind === \Composer\Command\ReinstallCommand::class;
-        $downloads = match ($kind) {
-            \Composer\Command\InstallCommand::class,
-            \Composer\Command\UpdateCommand::class,
-            \Composer\Command\RequireCommand::class,
-            \Composer\Command\RemoveCommand::class => !$input->hasParameterOption(
-                ['--dry-run', '--no-install', '--no-update'],
-                true,
-            ),
-            \Composer\Command\ReinstallCommand::class => true,
-            default => false,
-        };
-        // Resolution can still fetch repository metadata when no packages
-        // will be installed. Keep ZIP cache decisions tied to installation.
-        $this->tuneDownloadConcurrency = match ($kind) {
-            \Composer\Command\UpdateCommand::class => true,
-            \Composer\Command\RequireCommand::class,
-            \Composer\Command\RemoveCommand::class => !$input->hasParameterOption('--no-update', true),
-            \Composer\Command\InstallCommand::class => !$input->hasParameterOption('--no-install', true),
-            default => $downloads,
-        };
-        $this->skipZipCache = match ($kind) {
-            \Composer\Command\AuditCommand::class,
-            \Composer\Command\CheckPlatformReqsCommand::class,
-            \Composer\Command\ShowCommand::class,
-            \Composer\Command\ValidateCommand::class => true,
-            \Composer\Command\InstallCommand::class,
-            \Composer\Command\UpdateCommand::class => !$downloads
-                || $input->hasParameterOption('--download-only', true),
-            default => false,
-        };
+        $this->tuneDownloadConcurrency = $this->reinstall;
+        $this->skipZipCache = false;
+        // Resolution can fetch metadata even when no packages are installed.
+        switch ($kind) {
+            case \Composer\Command\InstallCommand::class:
+            case \Composer\Command\UpdateCommand::class:
+                $this->tuneDownloadConcurrency = $kind === \Composer\Command\UpdateCommand::class
+                    || !$input->hasParameterOption('--no-install', true);
+                $this->skipZipCache = $input->hasParameterOption(
+                    ['--dry-run', '--no-install', '--no-update', '--download-only'],
+                    true
+                );
+                break;
+            case \Composer\Command\RequireCommand::class:
+            case \Composer\Command\RemoveCommand::class:
+                $this->tuneDownloadConcurrency = !$input->hasParameterOption('--no-update', true);
+                break;
+            case \Composer\Command\AuditCommand::class:
+            case \Composer\Command\CheckPlatformReqsCommand::class:
+            case \Composer\Command\ShowCommand::class:
+            case \Composer\Command\ValidateCommand::class:
+                $this->skipZipCache = true;
+                break;
+        }
         try {
             $status = parent::doRunCommand($command, $input, $output);
         } finally {
@@ -451,7 +447,8 @@ final class LockedInstallApplication extends Application
         }
         if ($status === 0 && $command instanceof ClearCacheCommand
             && PHP_OS_FAMILY === 'Darwin' && function_exists('proc_open') && self::nativeZipCacheAllowed()) {
-            $config = $this->getComposer(false)?->getConfig() ?? Factory::createConfig();
+            $composer = $this->getComposer(false);
+            $config = $composer !== null ? $composer->getConfig() : Factory::createConfig();
             $cacheDir = $config->get('cache-files-dir');
             if (!$config->get('cache-read-only') && \Composer\Cache::isUsable($cacheDir)
                 && is_dir($cacheDir . '.php-rs-extracted-v2')) {
@@ -466,7 +463,17 @@ final class LockedInstallApplication extends Application
 
     public static function nativeZipCacheAllowed(): bool
     {
-        return function_exists('ini_get') && ini_get('open_basedir') === '';
+        return PHP_VERSION_ID >= 70400 && function_exists('ini_get') && ini_get('open_basedir') === '';
+    }
+
+    /** @param object|string $class */
+    public static function property($class, string $name): \ReflectionProperty
+    {
+        $property = new \ReflectionProperty($class, $name);
+        if (PHP_VERSION_ID < 80100) {
+            $property->setAccessible(true);
+        }
+        return $property;
     }
 
     public static function configureDownloadConcurrency(\Composer\Composer $composer): void
@@ -481,7 +488,7 @@ final class LockedInstallApplication extends Application
 
         // Keep the default local to the downloader so scripts, plugins and
         // nested Composer commands inherit the caller's environment.
-        $maxJobs = new \ReflectionProperty($http, 'maxJobs');
+        $maxJobs = self::property($http, 'maxJobs');
         $maxJobs->setValue($http, 20);
         if (!defined('CURLMOPT_MAX_HOST_CONNECTIONS') || !function_exists('curl_multi_setopt')
             || \Composer\Util\Http\ProxyManager::getInstance()->hasProxy()) {
@@ -490,9 +497,9 @@ final class LockedInstallApplication extends Application
 
         // Composer 2.11.2 exposes no setter for the multi handle. Tune the
         // pinned implementation while retaining its HTTP and retry logic.
-        $curl = (new \ReflectionProperty($http, 'curl'))->getValue($http);
+        $curl = (self::property($http, 'curl'))->getValue($http);
         if ($curl !== null && get_class($curl) === \Composer\Util\Http\CurlDownloader::class) {
-            $multi = (new \ReflectionProperty($curl, 'multiHandle'))->getValue($curl);
+            $multi = (self::property($curl, 'multiHandle'))->getValue($curl);
             if (curl_multi_setopt($multi, CURLMOPT_MAX_HOST_CONNECTIONS, 24)) {
                 $maxJobs->setValue($http, 32);
             }
@@ -521,7 +528,7 @@ final class LockedInstallApplication extends Application
                 $composer,
                 ($disablePlugins ?? $this->getDisablePluginsByDefault())
                     && ($disableScripts ?? $this->getDisableScriptsByDefault()),
-                $this->reinstall,
+                $this->reinstall
             );
         }
         return $composer;
@@ -530,9 +537,9 @@ final class LockedInstallApplication extends Application
     public static function enableArchiveCache(
         \Composer\Composer $composer,
         bool $withoutHooks,
-        bool $reinstall = false,
+        bool $reinstall = false
     ): void {
-        if (PHP_OS_FAMILY !== 'Darwin'
+        if (PHP_OS_FAMILY !== 'Darwin' || PHP_VERSION_ID < 70400
             || !\Composer\Cache::isUsable($composer->getConfig()->get('cache-files-dir'))) {
             return;
         }
@@ -615,12 +622,8 @@ if (function_exists('ini_set')) {
         @ini_set('memory_limit', $memoryLimit);
     } else {
         $memoryLimit = trim(ini_get('memory_limit'));
-        $multiplier = match (strtolower(substr($memoryLimit, -1))) {
-            'g' => 1024 ** 3,
-            'm' => 1024 ** 2,
-            'k' => 1024,
-            default => 1,
-        };
+        $multipliers = ['g' => 1024 ** 3, 'm' => 1024 ** 2, 'k' => 1024];
+        $multiplier = $multipliers[strtolower(substr($memoryLimit, -1))] ?? 1;
         if ($memoryLimit != -1 && (int) $memoryLimit * $multiplier < 1536 * 1024 ** 2) {
             @ini_set('memory_limit', '1536M');
         }

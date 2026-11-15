@@ -4,7 +4,9 @@
 CLI with Phar. It selects `php` from PATH by default. Set
 `PHP_RS_COMPOSER_PHP` to choose a different PHP executable. On first use the
 command downloads the official PHAR into the php-rs runtime cache and
-checks its SHA-256 against the published release digest. For an offline
+checks its SHA-256 against the published release digest. The bridge uses
+PHP 7.2-compatible syntax. Its macOS ZIP worker requires PHP 7.4 or later
+for array-form `proc_open` commands. For an offline
 bootstrap, set `PHP_RS_COMPOSER_PHAR` to the official local PHAR.
 
 Composer still performs platform and lock validation, package selection,
