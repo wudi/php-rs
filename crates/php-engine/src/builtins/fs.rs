@@ -601,6 +601,7 @@ fn read_body(vm: &mut Vm, s: &mut Stream, offset: i64, length: Option<u64>) -> R
         let n = (max - buf.len() as u64).min(chunk) as usize;
         match s.read_some(n, vm) {
             Some(b) if b.is_empty() => break,
+            Some(b) if buf.is_empty() => buf = b,
             Some(b) => buf.extend_from_slice(&b),
             None => break, // copy_to_mem treats a failed read as end of data
         }

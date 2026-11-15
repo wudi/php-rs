@@ -470,7 +470,12 @@ impl Stream {
                     }
                 };
                 self.position = self.position.saturating_add(got as i64);
-                out.extend_from_slice(&self.take_pending());
+                let bytes = self.take_pending();
+                if out.is_empty() {
+                    out = bytes;
+                } else {
+                    out.extend_from_slice(&bytes);
+                }
                 if got == 0 || out.len() >= n || !matches!(self.stream_type, "MEMORY" | "TEMP") {
                     break;
                 }
