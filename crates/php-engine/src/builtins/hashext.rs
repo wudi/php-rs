@@ -2,6 +2,7 @@
 //! `HashContext`. Algorithms come from the `allthehashes` crate; the ones it
 //! lacks (murmur3, xxhash) use their own crates.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -165,6 +166,7 @@ fn digest(algo: &str, data: &[u8]) -> Vec<u8> {
 fn digest_opts(algo: &str, data: &[u8], o: &Opts) -> Vec<u8> {
     let seed32 = o.seed.unwrap_or(0) as u32;
     match algo {
+        "sha1" => super::hash::sha1_digest(data).to_vec(),
         // Use the same hardware-dispatched SHA-256 as the Composer worker.
         "sha256" => Sha256::digest(data).to_vec(),
         // hash_murmur.c writes each lane big-endian, but the lanes come out in
@@ -302,7 +304,10 @@ fn hash(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some((algo, ..)) = fetch(vm, args, false, 1) else {
         return Zval::Null;
     };
-    let data = s(vm, args, 1);
+    let data = match args.get(1) {
+        Some(Zval::Str(data)) => Cow::Borrowed(data.as_bytes()),
+        value => Cow::Owned(value.map_or_else(Vec::new, |v| vm.zval_to_bytes_silent(v))),
+    };
     let opts = if has_arg(args, 3) {
         Some(arg(args, 3))
     } else {
