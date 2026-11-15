@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import ssl
 import subprocess
 import tempfile
 import threading
@@ -524,6 +525,7 @@ def serve(root, commands):
             verify_cooldown_block(root, commands, address, bodies, encode)
             verify_resolver_filters(root, commands, address, bodies, encode, stats)
             verify_locked_filters(root, commands, address, bodies, encode, stats)
+            verify_custom_sources(root, commands)
 
             print("Repository filter metadata, list opt-outs, scopes and locked versions matched")
             print("Default advisory blocking, overrides and unsatisfiable lock preservation matched")
@@ -1027,6 +1029,107 @@ def verify_locked_filters(root, commands, address, bodies, encode, stats):
             assert stats[endpoint] == old_stats[endpoint] + 1
         bodies[index] = encode(metadata)
     print("Locked install filters, dry-run, development scope and vendor preservation matched")
+
+
+def verify_custom_sources(root, commands):
+    cert = root / "filter-cert.pem"
+    key = root / "filter-key.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                    "-keyout", str(key), "-out", str(cert), "-days", "1",
+                    "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost"],
+                   check=True, capture_output=True)
+    seen = []
+    entry = {"package": "fixture/app", "constraint": "1.2.0", "id": "custom-rule",
+             "reason": "Fixture restriction"}
+
+    class Source(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert self.headers.get_content_type() == "application/json"
+            assert payload == {"packages": ["pkg://composer/fixture/app"], "lists": ["company-list"]}
+            seen.append(self.path)
+            if self.path != "/rules":
+                self.send_error(404)
+                return
+            data = json.dumps({"filter": [entry]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Source) as server:
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert, key)
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            origin = f"https://localhost:{server.server_port}"
+            for label, command in commands.items():
+                project = root / f"custom-filter-source-{label}"
+                project.mkdir()
+                manifest = {
+                    "name": "fixture/custom-filter", "require": {"fixture/app": "*"},
+                    "repositories": [{"packagist.org": False}, {"type": "package", "package": [
+                        {"name": "fixture/app", "version": version, "type": "metapackage"}
+                        for version in ("1.1.0", "1.2.0")
+                    ]}],
+                    "config": {"cafile": str(cert), "policy": {"company-list": {
+                        "block-scope": "all", "sources": [{"type": "url", "url": origin + "/rules"}],
+                    }}},
+                }
+                config = project / "composer.json"
+                config.write_text(json.dumps(manifest))
+                cache = project / "cache"
+                start = len(seen)
+                assert run(command, project, cache)["packages"][0]["version"] == "1.1.0"
+                assert seen[start:] == ["/rules"]
+                assert run(command, project, cache, extra=["--no-blocking"])["packages"][0]["version"] == "1.2.0"
+                assert seen[start:] == ["/rules"]
+                lock = (project / "composer.lock").read_bytes()
+                env = {k: v for k, v in os.environ.items() if not k.startswith("COMPOSER")}
+                env["COMPOSER_HOME"] = str(project / "home")
+
+                def execute(*args, status):
+                    result = subprocess.run([*command, *args, "--no-plugins", "--no-scripts", "--no-interaction"],
+                                            cwd=project, env=env, capture_output=True, text=True, timeout=20)
+                    assert result.returncode == status, (label, args, result.stdout, result.stderr)
+                    assert (project / "composer.lock").read_bytes() == lock
+                    return result
+
+                result = execute("audit", "--locked", "--format=json", status=1)
+                record, = json.loads(result.stdout)["filter"]["fixture/app"]
+                assert record == {"packageName": "fixture/app", "listName": "company-list",
+                                  "constraint": "1.2.0", "id": "custom-rule",
+                                  "reason": "Fixture restriction", "source": None, "url": None}
+                execute("install", "--dry-run", status=2)
+                assert not (project / "vendor").exists()
+                assert seen[start:] == ["/rules"] * 3
+
+                policy = manifest["config"]["policy"]
+                source = policy["company-list"]["sources"][0]
+                source["url"] = origin + "/missing"
+                policy["ignore-unreachable"] = ["audit", "install"]
+                config.write_text(json.dumps(manifest))
+                report = json.loads(execute("audit", "--locked", "--format=json", status=0).stdout)
+                assert report["filter"] == [] and len(report["unreachable-repositories"]) == 1
+                execute("install", "--dry-run", status=0)
+                run(command, project, cache, error=True)
+                assert (project / "composer.lock").read_bytes() == lock
+
+                source["url"] = origin.replace("https:", "http:") + "/rules"
+                config.write_text(json.dumps(manifest))
+                seen_before = len(seen)
+                failure = run(command, project, cache, error=True)
+                assert "https://" in failure, failure
+                assert len(seen) == seen_before
+        finally:
+            server.shutdown()
+            thread.join()
+    print("Custom HTTPS filter sources matched across update, locked audit and install")
 
 
 def run(command, project, cache, offline=False, error=False, extra=(), parallel=None):

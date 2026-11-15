@@ -70,6 +70,51 @@ impl Selection<'_> {
     }
 }
 
+struct FilterSource<'a> {
+    list: &'a str,
+    url: Url,
+}
+
+fn filter_sources(manifest: &Value) -> Result<Vec<FilterSource<'_>>> {
+    let mut sources = Vec::new();
+    for (list, config) in manifest["config"]["policy"]
+        .as_object()
+        .into_iter()
+        .flatten()
+    {
+        if list == "malware" || !super::advisory::is_filter_list(list) {
+            continue;
+        }
+        for source in config["sources"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|value| value.is_object())
+        {
+            let kind = source["type"]
+                .as_str()
+                .ok_or("Source configuration is missing the \"type\" field.")?;
+            if kind != "url" {
+                return Err(format!(
+                    "Unsupported source type \"{kind}\". Only \"url\" is currently supported."
+                )
+                .into());
+            }
+            let address = source["url"]
+                .as_str()
+                .ok_or("Source configuration is missing a string \"url\" field.")?;
+            if !address.starts_with("https://") {
+                return Err(format!("Source URL for policy list \"{list}\" must start with \"https://\"; got \"{address}\".").into());
+            }
+            sources.push(FilterSource {
+                list,
+                url: Url::parse(address)?,
+            });
+        }
+    }
+    Ok(sources)
+}
+
 pub(super) fn load<'a>(
     root: &Path,
     source: &[u8],
@@ -80,6 +125,7 @@ pub(super) fn load<'a>(
     selection: Selection<'_>,
     policy: &Policy,
 ) -> Result<(Vec<Repository<'a>>, Advisories)> {
+    let sources = filter_sources(manifest)?;
     let ordered: Json = serde_json::from_slice(source)?;
     let (definitions, packagist_overridden) = definitions(&ordered, manifest);
 
@@ -180,10 +226,15 @@ pub(super) fn load<'a>(
             filter: index.filter,
         });
     }
-    let mut advisories = Advisories::default();
-    if result
+    let active_sources: Vec<_> = sources
         .iter()
-        .any(|repo| repo.lazy.is_some() || repo.advisory_api.is_some() || repo.filter.is_some())
+        .filter_map(|source| policy.list_scope(source.list).map(|scope| (source, scope)))
+        .collect();
+    let mut advisories = Advisories::default();
+    if !active_sources.is_empty()
+        || result
+            .iter()
+            .any(|repo| repo.lazy.is_some() || repo.advisory_api.is_some() || repo.filter.is_some())
     {
         load_reachable(
             &client,
@@ -193,6 +244,7 @@ pub(super) fn load<'a>(
             flags,
             selection,
             policy,
+            &active_sources,
             &mut advisories,
         )?;
     }
@@ -252,6 +304,23 @@ pub(super) fn locked_filters(
     let ordered: Json = serde_json::from_slice(source)?;
     let (definitions, packagist_overridden) = definitions(&ordered, manifest);
     let client = Client::new(root, manifest, no_cache)?;
+    let sources = filter_sources(manifest)?;
+    let active_sources: Vec<_> = sources
+        .iter()
+        .filter_map(|source| {
+            policy
+                .list_scope(source.list)
+                .filter(|scope| scope.install)
+                .map(|scope| (source, scope))
+        })
+        .collect();
+    client.blocking_sources(
+        &active_sources,
+        &versions.keys().copied().collect(),
+        policy,
+        policy.ignore_unreachable_install(),
+        &mut advisories,
+    )?;
     for (address, user_filter) in composer_indexes(&definitions, packagist_overridden) {
         if user_filter == false {
             continue;
@@ -329,6 +398,25 @@ pub(super) fn fetch_audit(
     let ordered: Json = serde_json::from_slice(source)?;
     let (definitions, packagist_overridden) = definitions(&ordered, manifest);
     let client = Client::new(root, manifest, no_cache)?;
+    let sources = filter_sources(manifest)?;
+    let active_sources: Vec<_> = sources
+        .iter()
+        .filter(|source| audit_lists.contains_key(source.list))
+        .collect();
+    let names = versions.keys().copied().collect();
+    for (source, result) in active_sources
+        .iter()
+        .zip(client.source_responses(&active_sources, &names)?)
+    {
+        match result {
+            Ok(data) => {
+                let response = serde_json::json!({"filter": {source.list: data["filter"]}});
+                collect_filter_records(&mut report.filters, &response, &[source.list], None);
+            }
+            Err(error) if ignore_unreachable => report.unreachable.push(error),
+            Err(error) => return Err(error.into()),
+        }
+    }
     for (address, user_filter) in composer_indexes(&definitions, packagist_overridden) {
         let mut repository = AuditReport::default();
         if let Err(error) = client.audit_repository(
@@ -373,6 +461,7 @@ fn load_reachable(
     flags: &BTreeMap<String, u8>,
     selection: Selection<'_>,
     policy: &Policy,
+    sources: &[(&FilterSource<'_>, Scope)],
     advisories: &mut Advisories,
 ) -> Result<()> {
     let mut pending: Vec<_> = if selection.is_refresh() {
@@ -407,11 +496,12 @@ fn load_reachable(
     let mut fetched = HashSet::new();
     let mut covered = HashSet::new();
     let mut advisory_candidates = BTreeSet::new();
-    let collect_filter_candidates = repositories.iter().any(|repo| {
-        repo.filter
-            .as_ref()
-            .is_some_and(|filter| filter.endpoint.is_some())
-    });
+    let collect_filter_candidates = !sources.is_empty()
+        || repositories.iter().any(|repo| {
+            repo.filter
+                .as_ref()
+                .is_some_and(|filter| filter.endpoint.is_some())
+        });
     let mut filter_candidates: BTreeMap<String, Vec<Constraint>> = BTreeMap::new();
     let mut indexes: Vec<HashMap<String, Vec<usize>>> = repositories
         .iter()
@@ -618,7 +708,13 @@ fn load_reachable(
             );
         }
     }
-    Ok(())
+    client.blocking_sources(
+        sources,
+        &filter_candidates.keys().map(String::as_str).collect(),
+        policy,
+        policy.ignore_unreachable_filters(),
+        advisories,
+    )
 }
 
 fn expand_versions(data: &Value, format: Option<&str>, locked: Option<&str>) -> Result<Vec<Value>> {
@@ -911,6 +1007,7 @@ struct Client {
     cache: Option<PathBuf>,
     read_only: bool,
     secure_http: bool,
+    cafile: Option<PathBuf>,
     offline: bool,
     concurrency: usize,
 }
@@ -924,6 +1021,9 @@ impl Client {
                 .flatten(),
             read_only: cache::read_only(manifest),
             secure_http: manifest["config"]["secure-http"].as_bool() != Some(false),
+            cafile: manifest["config"]["cafile"]
+                .as_str()
+                .map(|file| root.join(file)),
             offline: env::var_os("COMPOSER_DISABLE_NETWORK")
                 .is_some_and(|value| value != "" && value != "0"),
             concurrency: env::var("COMPOSER_MAX_PARALLEL_HTTP")
@@ -1089,7 +1189,74 @@ impl Client {
         Ok(url)
     }
 
+    fn source_responses(
+        &self,
+        sources: &[&FilterSource<'_>],
+        names: &BTreeSet<&str>,
+    ) -> Result<Vec<std::result::Result<Value, String>>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.parallel(sources, |request, source| {
+            Ok(self
+                .filter_api_response(request, &source.url, names, &[source.list])
+                .map_err(|error| format!("{}: {error}", publication_source(source.url.as_str()))))
+        })
+    }
+
+    fn blocking_sources(
+        &self,
+        sources: &[(&FilterSource<'_>, Scope)],
+        names: &BTreeSet<&str>,
+        policy: &Policy,
+        ignore_unreachable: bool,
+        advisories: &mut Advisories,
+    ) -> Result<()> {
+        let endpoints: Vec<_> = sources.iter().map(|(source, _)| *source).collect();
+        for ((source, scope), response) in sources
+            .iter()
+            .zip(self.source_responses(&endpoints, names)?)
+        {
+            match response {
+                Ok(data) => {
+                    for entry in data["filter"].as_array().into_iter().flatten() {
+                        if let Some(name) = entry["package"].as_str()
+                            && names.contains(name)
+                        {
+                            advisories.add_filter(
+                                name,
+                                source.list,
+                                *scope,
+                                std::slice::from_ref(entry),
+                                policy,
+                            )?;
+                        }
+                    }
+                }
+                Err(error) if ignore_unreachable => eprintln!(
+                    "Composer filter source could not be reached ({error}); ignored per policy.ignore-unreachable."
+                ),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
     fn filter_api(&self, url: &Url, names: &BTreeSet<&str>, lists: &[&str]) -> Result<Value> {
+        let data = self.filter_api_response(&mut http()?, url, names, lists)?;
+        if data["filter"].is_object() || data["filter"].as_array().is_some_and(Vec::is_empty) {
+            return Ok(data);
+        }
+        Err(format!("Filter api-url {url} returned an unexpected response").into())
+    }
+
+    fn filter_api_response(
+        &self,
+        request: &mut Easy,
+        url: &Url,
+        names: &BTreeSet<&str>,
+        lists: &[&str],
+    ) -> Result<Value> {
         if self.offline || !matches!(url.scheme(), "http" | "https") {
             return Err("Composer filter API requires an enabled HTTP connection".into());
         }
@@ -1099,20 +1266,16 @@ impl Client {
             .collect();
         let payload =
             serde_json::to_vec(&serde_json::json!({"packages": packages, "lists": lists}))?;
-        let mut request = http()?;
         request.timeout(Duration::from_secs(10))?;
         if let Response::Data(bytes, _) = self.fetch(
-            &mut request,
+            request,
             url,
             None,
             Some((&payload, "Content-Type: application/json")),
         )? {
-            let data: Value = serde_json::from_slice(&bytes)?;
-            if data["filter"].is_object() || data["filter"].as_array().is_some_and(Vec::is_empty) {
-                return Ok(data);
-            }
+            return Ok(serde_json::from_slice(&bytes)?);
         }
-        Err(format!("Filter api-url {url} returned an unexpected response").into())
+        Err("Composer filter API returned an unexpected response".into())
     }
 
     fn filter_summary<K: Borrow<str> + Ord>(
@@ -1574,6 +1737,11 @@ impl Client {
         let mut retries = 0;
         loop {
             self.check_url(&url)?;
+            if url.scheme() == "https"
+                && let Some(cafile) = &self.cafile
+            {
+                request.cainfo(cafile)?;
+            }
             let mut headers = List::new();
             if let Some((body, content_type)) = post {
                 request.post(true)?;
