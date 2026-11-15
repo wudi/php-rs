@@ -121,6 +121,7 @@ def verify(root, official, native):
 
     verify_install_update(root, official, native, run, flags, base)
     verify_partial_update(root, official, native, run, flags)
+    verify_temporary_constraints(root, official, native, run, flags)
     print("Local package resolution, platform backtracking, virtual links, dev locks, policy and official install matched")
 
 
@@ -243,6 +244,68 @@ def verify_partial_update(root, official, native, run, flags):
         assert locks[0] == locks[1], (args, locks)
 
     print("Partial updates, wildcard selection, transitive flags and locked metadata matched")
+
+
+def verify_temporary_constraints(root, official, native, run, flags):
+    def package(name, version, **metadata):
+        return dict(name=f"fixture/{name}", version=version, type="metapackage", **metadata)
+
+    manifest = {
+        "name": "fixture/temporary",
+        "require": {"fixture/application": "^1", "fixture/unrelated": "*"},
+        "repositories": [
+            {"packagist.org": False},
+            {"type": "package", "package": [
+                package("application", "1.0.0", require={"fixture/transitive": "^1"}),
+                package("application", "1.1.0", require={"fixture/transitive": "^1"}),
+                package("application", "1.2.0-beta1", require={"fixture/transitive": "^1"}),
+                package("transitive", "1.0.0"),
+                package("transitive", "1.1.0"),
+                package("unrelated", "1.0.0"),
+                package("unrelated", "2.0.0"),
+                package("unused", "1.0.0"),
+            ]},
+        ],
+    }
+    scenarios = [
+        (["--with", "fixture/transitive:1.0.0"], ("1.1.0", "1.0.0", "2.0.0")),
+        (["--with=fixture/app*:1.0.0"], ("1.0.0", "1.1.0", "2.0.0")),
+        (["fixture/application:1.0.0"], ("1.0.0", "1.1.0", "1.0.0")),
+        (["fixture/application:1.0.0", "--with=fixture/application:1.1.0"], ("1.0.0", "1.1.0", "1.0.0")),
+        (["fixture/application=1.0.0"], ("1.0.0", "1.1.0", "1.0.0")),
+        (["--with", "fixture/application:>=1.0 <3"], ("1.1.0", "1.1.0", "2.0.0")),
+        (["--with", "fixture/application:1.2.0-beta1"], ("1.2.0-beta1", "1.1.0", "2.0.0")),
+        (["--with", "fixture/unused:1.0.0"], ("1.1.0", "1.1.0", "2.0.0")),
+        (["--with", "fixture/application:^2"], 1),
+        (["fixture/app*:^2"], 1),
+    ]
+    source = json.dumps(manifest).encode()
+    for index, (args, expected) in enumerate(scenarios):
+        locks = []
+        for label, command in (("official", official), ("rust", native)):
+            project = root / f"temporary-{index}-{label}"
+            project.mkdir()
+            config = project / "composer.json"
+            lock = project / "composer.lock"
+            config.write_bytes(source)
+            common = [*command, "update", "--no-install", "--no-audit", *flags]
+            run([*common, "--with", "fixture/unrelated:1.0.0"], project)
+            before = lock.read_bytes()
+            if isinstance(expected, int):
+                run([*common, *args], project, expected=expected)
+                assert lock.read_bytes() == before
+            else:
+                run([*common, "--dry-run", *args], project)
+                assert lock.read_bytes() == before
+                run([*common, *args], project)
+                actual = json.loads(lock.read_bytes())
+                assert tuple(p["version"] for p in actual["packages"]) == expected, (args, actual)
+                locks.append(actual)
+            assert config.read_bytes() == source
+        if locks:
+            assert locks[0] == locks[1], (args, locks)
+
+    print("Temporary full and partial update constraints, dry runs and lock preservation matched")
 
 
 if __name__ == "__main__":

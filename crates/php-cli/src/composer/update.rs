@@ -6,6 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::ExitCode;
 
+use indexmap::IndexMap;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
@@ -26,6 +27,7 @@ struct Options {
     prefer_lowest: bool,
     prefer_stable: bool,
     packages: Vec<String>,
+    temporary: IndexMap<String, String>,
     dependencies: Dependencies,
 }
 
@@ -39,13 +41,14 @@ enum Dependencies {
 
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     let mut options = Options::default();
+    let mut positional_constraints = IndexMap::new();
     let mut install_args = Vec::new();
     let mut args = args;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--help" | "-h") => {
                 println!(
-                    "Usage: php-rs composer update [package ...] [--with-dependencies | --with-all-dependencies] [--no-install] [--dry-run]"
+                    "Usage: php-rs composer update [package[:version] ...] [--with package:version] [--with-dependencies | --with-all-dependencies] [--no-install] [--dry-run]"
                 );
                 return Ok(ExitCode::SUCCESS);
             }
@@ -53,6 +56,16 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
                 options.dependencies = options.dependencies.max(Dependencies::Transitive);
             }
             Some("--with-all-dependencies" | "-W") => options.dependencies = Dependencies::All,
+            Some("--with") => {
+                let value = args.next().ok_or("missing --with package constraint")?;
+                let pair =
+                    temporary_pair(value.to_str().ok_or("invalid --with package constraint")?)?;
+                options.temporary.insert(pair.0, pair.1);
+            }
+            Some(value) if value.starts_with("--with=") => {
+                let pair = temporary_pair(&value["--with=".len()..])?;
+                options.temporary.insert(pair.0, pair.1);
+            }
             Some("--no-install") => options.no_install = true,
             Some("--prefer-lowest") => options.prefer_lowest = true,
             Some("--prefer-stable") => options.prefer_stable = true,
@@ -71,18 +84,24 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
             Some(value) if value.starts_with('-') && value != "--download-only" => {
                 install_args.push(arg)
             }
-            Some(value)
-                if value == "*"
-                    || is_platform(value)
-                    || valid_package_name(&value.replace('*', "x")) =>
-            {
-                options.packages.push(value.to_ascii_lowercase());
+            Some(value) if !value.starts_with('-') => {
+                let value = value.trim();
+                if value.contains([':', '=', ' ']) {
+                    let (name, constraint) = temporary_pair(value)?;
+                    options.packages.push(name.clone());
+                    positional_constraints.insert(name, constraint);
+                } else if valid_update_pattern(value) {
+                    options.packages.push(value.to_ascii_lowercase());
+                } else {
+                    return Err(format!("invalid update package: {value}").into());
+                }
             }
             _ => {
                 return Err(format!("unsupported update option: {}", arg.to_string_lossy()).into());
             }
         }
     }
+    options.temporary.extend(positional_constraints);
     let Some(mut install_options) = install::parse_options(install_args.into_iter())? else {
         return Ok(ExitCode::SUCCESS);
     };
@@ -92,6 +111,73 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     let manifest = json_from_bytes(&manifest_path, &source)?;
     install_options.enable_config(&manifest)?;
     resolve(&root, &source, &manifest, install_options, options)
+}
+
+fn valid_update_pattern(name: &str) -> bool {
+    name == "*" || is_platform(name) || valid_package_name(&name.replace('*', "x"))
+}
+
+fn temporary_pair(value: &str) -> Result<(String, String)> {
+    let (name, constraint) = value.trim().split_once([':', '=', ' ']).ok_or_else(|| {
+        format!("Option {value} is missing a version constraint, use e.g. {value}:^1.0")
+    })?;
+    if !valid_update_pattern(name) || constraint.trim().is_empty() {
+        return Err(format!("invalid temporary package constraint: {value}").into());
+    }
+    Ok((name.to_ascii_lowercase(), constraint.trim().into()))
+}
+
+fn temporary_constraints(
+    requested: &IndexMap<String, String>,
+    requirements: &[&Link],
+) -> Result<Option<BTreeMap<String, Constraint>>> {
+    let mut constraints = BTreeMap::new();
+    for (name, text) in requested {
+        if text.contains(" as ") || text.contains('#') {
+            return Err(format!(
+                "native update does not yet support aliased or pinned requirements: {name} {text}"
+            )
+            .into());
+        }
+        let constraint =
+            Constraint::parse(text).ok_or_else(|| format!("invalid constraint {name} {text}"))?;
+        if name.contains('*') {
+            let matcher = package_pattern(name)?;
+            for requirement in requirements
+                .iter()
+                .filter(|link| matcher.is_match(&link.name))
+            {
+                if !constraint.intersects(&requirement.constraint) {
+                    eprintln!(
+                        "The temporary constraint \"{text}\" for \"{name}\" matching \"{}\" must be a subset of the constraint in your composer.json ({})",
+                        requirement.name, requirement.text
+                    );
+                    return Ok(None);
+                }
+                constraints.insert(requirement.name.clone(), constraint.clone());
+            }
+        } else {
+            if let Some(requirement) = requirements.iter().rev().find(|link| link.name == *name)
+                && !constraint.intersects(&requirement.constraint)
+            {
+                eprintln!(
+                    "The temporary constraint \"{text}\" for \"{name}\" must be a subset of the constraint in your composer.json ({})",
+                    requirement.text
+                );
+                println!(
+                    "Run `composer require {name}` or `composer require {name}:{text}` instead to replace the constraint"
+                );
+                return Ok(None);
+            }
+            constraints.insert(name.clone(), constraint);
+        }
+    }
+    Ok(Some(constraints))
+}
+
+fn package_pattern(pattern: &str) -> Result<Regex> {
+    let expression = regex::escape(pattern).replace(r"\*", ".*");
+    Ok(Regex::new(&format!("^{expression}$"))?)
 }
 
 pub(super) fn resolve_and_install(
@@ -110,6 +196,21 @@ fn resolve(
     install_options: install::Options,
     options: Options,
 ) -> Result<ExitCode> {
+    let root_version = std::env::var("COMPOSER_ROOT_VERSION").ok();
+    let root_version = root_version
+        .as_deref()
+        .or_else(|| manifest["version"].as_str())
+        .unwrap_or("1.0.0");
+    let root_package = Candidate::load(
+        manifest,
+        manifest["name"].as_str().unwrap_or("__root__"),
+        root_version,
+    )?;
+    let root_dev = links(&manifest["require-dev"], &root_package.version)?;
+    let requirements: Vec<_> = root_package.requires.iter().chain(&root_dev).collect();
+    let Some(temporary) = temporary_constraints(&options.temporary, &requirements)? else {
+        return Ok(ExitCode::FAILURE);
+    };
     let mut scripts = install::scripts(root, manifest, &install_options)?;
     let status = scripts.dispatch("pre-update-cmd")?;
     if status != ExitCode::SUCCESS {
@@ -136,7 +237,10 @@ fn resolve(
     let stability = stability_name(minimum).ok_or("invalid minimum-stability")?;
     let prefer_stable =
         options.prefer_stable || manifest["prefer-stable"].as_bool().unwrap_or(false);
-    let flags = stability_flags(manifest, stability)?;
+    let mut flags = stability_flags(manifest, stability)?;
+    for (name, text) in &options.temporary {
+        insert_stability_flag(&mut flags, name, text, stability);
+    }
     let policy = Policy::new(manifest, options.no_blocking);
     let (repositories, advisories) = repository::load(
         root,
@@ -163,17 +267,6 @@ fn resolve(
         .cloned()
         .unwrap_or_default();
     let platform = Platform::load(manifest, &json!({"platform-overrides": &overrides}), &[]);
-    let root_version = std::env::var("COMPOSER_ROOT_VERSION").ok();
-    let root_version = root_version
-        .as_deref()
-        .or_else(|| manifest["version"].as_str())
-        .unwrap_or("1.0.0");
-    let root_package = Candidate::load(
-        manifest,
-        manifest["name"].as_str().unwrap_or("__root__"),
-        root_version,
-    )?;
-    let root_dev = links(&manifest["require-dev"], &root_package.version)?;
     if let Some(previous) = &previous
         && !options.packages.is_empty()
     {
@@ -181,11 +274,30 @@ fn resolve(
             previous,
             patterns: &options.packages,
             dependencies: options.dependencies,
-            requirements: root_package.requires.iter().chain(&root_dev).collect(),
+            requirements,
             minimum: stability,
             flags: &flags,
         };
         scope.pin_unchanged(&mut pool, &advisories)?;
+    }
+    if !temporary.is_empty() {
+        for versions in pool.values_mut() {
+            versions.retain(|candidate| {
+                std::iter::once(candidate.name.as_str())
+                    .chain(
+                        candidate
+                            .provides
+                            .iter()
+                            .chain(&candidate.replaces)
+                            .map(|link| link.name.as_str()),
+                    )
+                    .all(|name| {
+                        temporary
+                            .get(name)
+                            .is_none_or(|constraint| constraint.intersects(&candidate.exact))
+                    })
+            });
+        }
     }
     let mut state = State::default();
     let solver = Solver {
@@ -497,8 +609,7 @@ impl<'data> PartialUpdate<'data, '_> {
 
         let mut unlocked = BTreeSet::new();
         for pattern in self.patterns {
-            let expression = regex::escape(pattern).replace(r"\*", ".*");
-            let matcher = Regex::new(&format!("^{expression}$"))?;
+            let matcher = package_pattern(pattern)?;
             unlocked.extend(locked.keys().filter(|name| matcher.is_match(name)).cloned());
             unlocked.extend(
                 self.requirements
@@ -760,27 +871,31 @@ fn stability_flags(manifest: &Value, minimum: u8) -> Result<BTreeMap<String, u8>
         let text = value
             .as_str()
             .ok_or("root package constraint must be a string")?;
-        let explicit = text
-            .split(['|', ',', ' '])
-            .filter_map(|part| {
-                part.rsplit_once('@')
-                    .and_then(|(_, stability)| stability_name(stability))
-            })
-            .max();
-        let inferred = text
-            .split(['|', ',', ' '])
-            .filter_map(|part| {
-                version::normalize(part.trim_start_matches(['^', '~', '<', '>', '=']))
-                    .map(|version| version_stability(&version))
-            })
-            .filter(|stability| *stability > 0 && *stability >= minimum)
-            .max();
-        if let Some(stability) = explicit.or(inferred) {
-            flags
-                .entry(name.to_ascii_lowercase())
-                .and_modify(|old: &mut u8| *old = (*old).max(stability))
-                .or_insert(stability);
-        }
+        insert_stability_flag(&mut flags, name, text, minimum);
     }
     Ok(flags)
+}
+
+fn insert_stability_flag(flags: &mut BTreeMap<String, u8>, name: &str, text: &str, minimum: u8) {
+    let explicit = text
+        .split(['|', ',', ' '])
+        .filter_map(|part| {
+            part.rsplit_once('@')
+                .and_then(|(_, stability)| stability_name(stability))
+        })
+        .max();
+    let inferred = text
+        .split(['|', ',', ' '])
+        .filter_map(|part| {
+            version::normalize(part.trim_start_matches(['^', '~', '<', '>', '=']))
+                .map(|version| version_stability(&version))
+        })
+        .filter(|stability| *stability > 0 && *stability >= minimum)
+        .max();
+    if let Some(stability) = explicit.or(inferred) {
+        flags
+            .entry(name.to_ascii_lowercase())
+            .and_modify(|old: &mut u8| *old = (*old).max(stability))
+            .or_insert(stability);
+    }
 }

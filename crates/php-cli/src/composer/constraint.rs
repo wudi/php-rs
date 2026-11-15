@@ -11,7 +11,7 @@ struct Bound {
     inclusive: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Interval {
     lower: Option<Bound>,
     upper: Option<Bound>,
@@ -107,6 +107,7 @@ fn update_bound(target: &mut Option<Bound>, candidate: &Bound, order: Ordering) 
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Constraint(Vec<Interval>);
 
 impl Constraint {
