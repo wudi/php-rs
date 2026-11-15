@@ -113,6 +113,11 @@ fn method_root_class(f: &Func) -> Option<Rc<ClassEntry>> {
     }
 }
 
+fn plain_stdclass(o: &ZObj) -> bool {
+    o.ce().lcname.as_bytes() == b"stdclass"
+        && o.flags() & (crate::object::oflags::LAZY_PROXY | crate::object::oflags::LAZY_GHOST) == 0
+}
+
 impl Vm {
     pub(crate) fn frame_strict(&self, fi: usize) -> bool {
         match self.frames.get(fi).and_then(|f| f.oa.as_ref()) {
@@ -476,6 +481,17 @@ impl Vm {
         scope: Option<&Rc<ClassEntry>>,
         is: bool,
     ) -> Zval {
+        if plain_stdclass(o) && name.first() != Some(&0) {
+            if let Some(value) = o
+                .dyn_props
+                .borrow()
+                .as_ref()
+                .and_then(|props| props.get_str(name).map(Zval::deref))
+            {
+                return value;
+            }
+            return self.read_property_magic(o, name, is, false, None);
+        }
         if let Some(r) = crate::builtins::classes::read_property_hook(self, o, name, is) {
             return r;
         }
@@ -1932,6 +1948,21 @@ impl Vm {
         scope: Option<&Rc<ClassEntry>>,
         check_empty: bool,
     ) -> bool {
+        if plain_stdclass(o) {
+            let value = if name.first() == Some(&0) {
+                None
+            } else {
+                o.dyn_props
+                    .borrow()
+                    .as_ref()
+                    .and_then(|props| props.get_str(name).cloned())
+            };
+            return if check_empty {
+                !value.is_some_and(|value| super::ops::truthy(&value.deref()))
+            } else {
+                value.is_some_and(|value| !value.deref().is_null())
+            };
+        }
         if let Some(r) = crate::builtins::classes::isset_property_hook(self, o, name, check_empty) {
             return r;
         }
