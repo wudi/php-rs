@@ -70,10 +70,12 @@ Set `PHP_RS_COMPOSER_NATIVE_SCHEMA=1` to try experimental native manifest
 validation on the VM. It applies to the pinned Composer PHAR's LAX schema
 and verifies both the PHP source and schema content. The native check
 currently handles ASCII strings without control characters and integers in
-PHP's signed range. Composer's validator handles rejected or unsupported
-inputs and still produces the diagnostics. The same option also accelerates
-ordinary lowercase names and the validation of simple package metadata in
-the pinned package loader. Composer validates versions and dependency
+PHP's signed range. The top-level `description` and `keywords` also accept
+Unicode because the pinned schema only checks their types. Composer's
+validator handles rejected or unsupported inputs, reduced PCRE limits, and
+disabled PHP functions. The same option also accelerates ordinary lowercase
+names and the validation of simple package metadata in the pinned package
+loader. Composer validates versions and dependency
 links through its usual path. The option also expands minified repository
 metadata in Rust, recognizes plain numeric versions as stable, and
 shortens branch-alias checks for published versions. The repository loader

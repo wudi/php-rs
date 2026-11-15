@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 
 
 VALUES = (
@@ -41,6 +42,29 @@ for ($index = 0; ($line = fgets(STDIN)) !== false; $index++) {
     if ($valid) echo $index, PHP_EOL;
 }
 """
+
+def check_runtime_limits(vm, phar, env, native_env):
+    code = BOOT + r"""
+$file = new Composer\Json\JsonFile($argv[2]);
+try {
+    var_dump($file->validateSchema(Composer\Json\JsonFile::LAX_SCHEMA));
+} catch (Throwable $error) {
+    echo get_class($error), ": ", $error->getMessage(), PHP_EOL;
+}
+echo preg_last_error(), PHP_EOL;
+"""
+    with tempfile.TemporaryDirectory(prefix="composer-schema-") as directory:
+        manifest = Path(directory) / "composer.json"
+        manifest.write_text('{"name":"fixture/package"}')
+        for settings in (["-d", "pcre.jit=0", "-d", "pcre.backtrack_limit=1"],
+                         ["-d", "disable_functions=preg_replace"]):
+            command = [vm, *settings, "-r", code, phar, manifest]
+            expected = subprocess.run(command, env=env, capture_output=True, timeout=30)
+            actual = subprocess.run(command, env=native_env, capture_output=True, timeout=30)
+            assert (actual.returncode, actual.stdout, actual.stderr) == (
+                expected.returncode, expected.stdout, expected.stderr), settings
+    print("Manifest validation fallback matched under PCRE limits and disabled functions")
+
 
 CHECK_NAMES = r"""
 while (($line = fgets(STDIN)) !== false) {
@@ -313,6 +337,17 @@ def main():
     schema = json.loads(subprocess.check_output(
         [args.php, "-r", BOOT + "echo $schema;", phar], env=env, timeout=30))
     manifests = corpus(schema)
+    unicode_manifests = [
+        {"description": "中文描述"},
+        {"keywords": ["café", "日本語", "😀"]},
+        {"description": "مكتبة", "keywords": ["библиотека"]},
+    ]
+    unicode_start = len(manifests)
+    manifests += [json.dumps(manifest, ensure_ascii=ascii_only)
+                  for ascii_only in (False, True) for manifest in unicode_manifests]
+    manifests += [json.dumps({"description": "中文", "keywords": ["café", 42]}),
+                  json.dumps({"description": "中文", "name": "示例/包"}),
+                  json.dumps({"keywords": ["日本語"], "homepage": "invalid"})]
     data = ("\n".join(manifests) + "\n").encode()
 
     def accepted(binary, mode, env):
@@ -323,6 +358,7 @@ def main():
     official = accepted(args.php, "official", env)
     native_env = env | {"PHP_RS_COMPOSER_NATIVE_SCHEMA": "1"}
     native = accepted(vm, "native", native_env)
+    assert set(range(unicode_start, unicode_start + 2 * len(unicode_manifests))) <= native
     extra = sorted(native - official)
     if extra:
         examples = "\n".join(manifests[index] for index in extra[:10])
@@ -331,6 +367,7 @@ def main():
         raise SystemExit("Native validation accepted no manifests")
     print(f"{len(manifests)} manifests, {len(native)} native accepts, "
           f"{len(official - native)} valid fallbacks, no false accepts")
+    check_runtime_limits(vm, phar, env, native_env)
     check_package_names(args.php, vm, phar, env, native_env)
     check_package_metadata(args.php, vm, phar, env, native_env)
     check_metadata_expansion(args.php, vm, phar, env, native_env)

@@ -181,11 +181,20 @@ fn normal_name_component(component: &[u8]) -> bool {
         })
 }
 
-pub(in crate::builtins) fn validate_manifest(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(in crate::builtins) fn validate_manifest(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let [Zval::Str(manifest), Zval::Str(schema), ..] = args else {
         return Zval::Bool(false);
     };
-    Zval::Bool(accepts_manifest(manifest, schema))
+    // Composer's validator uses PCRE and other PHP builtins to load and
+    // validate the schema. Keep its diagnostics when those calls are limited.
+    Zval::Bool(
+        ordinary_pcre_limits(vm)
+            && !vm
+                .ini
+                .get(b"disable_functions".as_slice())
+                .is_some_and(|value| !value.as_bytes().is_empty())
+            && accepts_manifest(manifest, schema),
+    )
 }
 
 fn accepts_manifest(manifest: &[u8], schema: &[u8]) -> bool {
@@ -195,7 +204,13 @@ fn accepts_manifest(manifest: &[u8], schema: &[u8]) -> bool {
     let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(manifest) else {
         return false;
     };
-    if !manifest.is_object() || !supported_values(&manifest) {
+    let Some(fields) = manifest.as_object() else {
+        return false;
+    };
+    if !fields
+        .iter()
+        .all(|(key, value)| supported_string(key) && supported_manifest_field(key, value))
+    {
         return false;
     }
 
@@ -212,6 +227,21 @@ fn accepts_manifest(manifest: &[u8], schema: &[u8]) -> bool {
     validator
         .as_ref()
         .is_some_and(|validator| validator.is_valid(&manifest))
+}
+
+// In the pinned schema these fields only check the JSON type, so Unicode
+// cannot affect a pattern, format or string length check.
+fn supported_manifest_field(key: &str, value: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match (key, value) {
+        ("description", Value::String(value)) => !value.bytes().any(|byte| byte.is_ascii_control()),
+        ("keywords", Value::Array(values)) => values.iter().all(|value| {
+            value
+                .as_str()
+                .is_some_and(|value| !value.bytes().any(|byte| byte.is_ascii_control()))
+        }),
+        _ => supported_values(value),
+    }
 }
 
 fn supported_values(value: &serde_json::Value) -> bool {
