@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::{self, Write};
 use std::sync::LazyLock;
 
@@ -247,6 +247,8 @@ pub(super) fn missing(manifest: &Value, lock: &Value, dev: bool) -> Vec<String> 
 struct Candidate {
     constraint: Option<Constraint>,
     description: String,
+    owner: String,
+    pretty: String,
 }
 
 fn add_package_names(
@@ -302,6 +304,8 @@ fn add_package_names(
             .push(Candidate {
                 constraint: exact(),
                 description: label.into(),
+                owner: name.to_ascii_lowercase(),
+                pretty: label.into(),
             });
         for (section, status) in [("replace", "replaced"), ("provide", "provided")] {
             if let Some(links) = package[section].as_object() {
@@ -320,6 +324,8 @@ fn add_package_names(
                         .push(Candidate {
                             constraint,
                             description: format!("{status} as {requirement} by {name} {label}"),
+                            owner: name.to_ascii_lowercase(),
+                            pretty: label.into(),
                         });
                 }
             }
@@ -332,4 +338,196 @@ pub(super) fn is_platform(name: &str) -> bool {
         Regex::new(r"(?i)^(?:php(?:-64bit|-ipv6|-zts|-debug)?|hhvm|(?:ext|lib)-[a-z0-9](?:[_.-]?[a-z0-9]+)*|composer(?:-(?:plugin|runtime)-api)?)$").unwrap()
     });
     PLATFORM.is_match(name)
+}
+
+pub(super) fn validate_graph(manifest: &Value, lock: &Value, dev: bool) -> bool {
+    let packages: Vec<_> = ["packages", "packages-dev"]
+        .into_iter()
+        .take(if dev { 2 } else { 1 })
+        .filter_map(|section| lock[section].as_array())
+        .flatten()
+        .collect();
+    let mut available = HashMap::new();
+    let mut fixed = BTreeMap::new();
+    let mut exclusive = BTreeMap::<String, BTreeSet<&str>>::new();
+    add_package_names(manifest, lock, &mut available, true);
+    for &package in &packages {
+        add_package_names(package, lock, &mut available, false);
+        let name = package["name"].as_str().expect("validated locked package");
+        let pretty = package["version"]
+            .as_str()
+            .expect("validated locked package");
+        fixed.insert(name, pretty);
+    }
+    let mut issues = Vec::new();
+    let mut package_missing = false;
+    let mut version_mismatch = false;
+    let root_name = manifest["name"].as_str().unwrap_or("__root__");
+    let root_version = std::env::var("COMPOSER_ROOT_VERSION").ok();
+    let root_version = root_version
+        .as_deref()
+        .or_else(|| manifest["version"].as_str())
+        .unwrap_or("1.0.0");
+
+    for package in packages.iter().copied().chain([manifest]) {
+        let name = package["name"].as_str().unwrap_or("__root__");
+        let root = std::ptr::eq(package, manifest);
+        let version = package["version"].as_str().unwrap_or("1.0.0");
+        exclusive
+            .entry(name.to_ascii_lowercase())
+            .or_default()
+            .insert(name);
+        if let Some(replaces) = package["replace"].as_object() {
+            for target in replaces.keys().filter(|target| !is_platform(target)) {
+                exclusive
+                    .entry(target.to_ascii_lowercase())
+                    .or_default()
+                    .insert(name);
+            }
+        }
+        if root {
+            continue;
+        }
+        if let Some(links) = package["require"].as_object() {
+            for (target, requirement) in links {
+                let target = target.to_ascii_lowercase();
+                let Some(requirement) = requirement.as_str() else {
+                    continue;
+                };
+                if is_platform(&target) {
+                    continue;
+                }
+                let parsed = if requirement == "self.version" {
+                    version::normalize(version).map(Constraint::exact)
+                } else {
+                    Constraint::parse(requirement)
+                };
+                let provider = available.get(&target);
+                let cause = match provider {
+                    None => {
+                        package_missing = true;
+                        "could not be found in any version, there may be a typo in the package name.".into()
+                    }
+                    Some(candidates)
+                        if parsed.as_ref().is_some_and(|requirement| {
+                            !candidates.iter().any(|candidate| {
+                                candidate
+                                    .constraint
+                                    .as_ref()
+                                    .is_none_or(|constraint| requirement.intersects(constraint))
+                            })
+                        }) =>
+                    {
+                        version_mismatch = true;
+                        let candidate = &candidates[0];
+                        format!(
+                            "found {}[{}] but it does not match the constraint.",
+                            candidate.owner, candidate.pretty
+                        )
+                    }
+                    Some(_) => continue,
+                };
+                issues.push((
+                    BTreeSet::from([name]),
+                    format!("{name} {version} requires {target} {requirement} -> {cause}"),
+                ));
+            }
+        }
+    }
+    for package in packages.iter().copied().chain([manifest]) {
+        let name = package["name"].as_str().unwrap_or("__root__");
+        let version = package["version"].as_str().unwrap_or(root_version);
+        let Some(conflicts) = package["conflict"].as_object() else {
+            continue;
+        };
+        for (target, constraint) in conflicts {
+            let target = target.to_ascii_lowercase();
+            let Some(pretty) = constraint.as_str() else {
+                continue;
+            };
+            let Some(constraint) = Constraint::parse(pretty) else {
+                continue;
+            };
+            if !exclusive.contains_key(&target) {
+                continue;
+            }
+            if let Some(candidates) = available.get(&target) {
+                let mut providers = BTreeSet::new();
+                for candidate in candidates {
+                    if !candidate.owner.eq_ignore_ascii_case(name)
+                        && candidate
+                            .constraint
+                            .as_ref()
+                            .is_some_and(|version| constraint.intersects(version))
+                        && providers.insert(candidate.owner.as_str())
+                    {
+                        let owner = if candidate.owner.eq_ignore_ascii_case(root_name) {
+                            root_name
+                        } else {
+                            fixed
+                                .keys()
+                                .copied()
+                                .find(|owner| owner.eq_ignore_ascii_case(&candidate.owner))
+                                .expect("locked provider")
+                        };
+                        issues.push((
+                            BTreeSet::from([name, owner]),
+                            format!("{name} {version} conflicts with {target} {pretty}."),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for (target, packages) in exclusive {
+        if packages.len() < 2 {
+            continue;
+        }
+        let mut ordered: Vec<_> = packages.iter().copied().collect();
+        ordered.sort_by_key(|package| package.eq_ignore_ascii_case(&target));
+        let entries = ordered
+            .iter()
+            .map(|package| {
+                format!(
+                    "{package}[{}]",
+                    fixed.get(package).copied().unwrap_or("1.0.0")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let replacer = ordered[0];
+        issues.push((packages, format!("Only one of these can be installed: {entries}. {replacer} replaces {target} and thus cannot coexist with it.")));
+    }
+    if issues.is_empty() {
+        return true;
+    }
+    eprintln!(
+        "Your lock file does not contain a compatible set of packages. Please run composer update."
+    );
+    for (index, (packages, issue)) in issues.into_iter().enumerate() {
+        eprintln!("\n  Problem {}", index + 1);
+        if packages.contains(root_name) {
+            eprintln!(
+                "    - {root_name} is present at version {root_version} and cannot be modified by Composer"
+            );
+        }
+        for name in packages {
+            if let Some(version) = fixed.get(name) {
+                eprintln!(
+                    "    - {name} is locked to version {version} and an update of this package was not requested."
+                );
+            }
+        }
+        eprintln!("    - {issue}");
+    }
+    if package_missing {
+        eprintln!(
+            "\nPotential causes:\n - A typo in the package name\n - The package is not available in a stable-enough version according to your minimum-stability setting\n   see <https://getcomposer.org/doc/04-schema.md#minimum-stability-root-only> for more details.\n - It's a private package and you forgot to add a custom repository to find it\n\nRead <https://getcomposer.org/doc/articles/troubleshooting.md> for further common problems."
+        );
+    } else if version_mismatch {
+        eprintln!(
+            "\nUse the option --with-all-dependencies (-W) to allow upgrades, downgrades and removals for packages currently locked to specific versions."
+        );
+    }
+    false
 }

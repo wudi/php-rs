@@ -77,6 +77,9 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         }
     }
     let packages = locked_packages(&lock, &options)?;
+    if !lockfile::validate_graph(&manifest, &lock, !options.no_dev) {
+        return Ok(ExitCode::from(2));
+    }
     let vendor_dir = env::var_os("COMPOSER_VENDOR_DIR")
         .map(PathBuf::from)
         .or_else(|| {

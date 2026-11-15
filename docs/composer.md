@@ -29,8 +29,9 @@ matching uses the same version constraints as locked dependency validation.
 The installer warns when the lock fingerprint is stale and detects missing
 direct production and development requirements before downloading. It also
 checks supported version constraints against locked packages, aliases, and
-virtual providers. Transitive dependency validation and unsupported constraint
-forms still require further work.
+virtual providers. The fixed lock graph is checked for missing or incompatible
+transitive dependencies, conflicts, and overlapping replacements. Full
+constraint coverage and Composer's solver diagnostics remain in progress.
 Optimized classmap generation, install-time platform validation, Windows binary proxies, plugins,
 scripts, non-ZIP distributions, source checkouts and incremental changes
 remain to be implemented. The installer downloads and extracts packages in
