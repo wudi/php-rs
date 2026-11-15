@@ -35,7 +35,7 @@ fn cstring(b: &[u8]) -> std::ffi::CString {
 }
 
 fn errno() -> i32 {
-    unsafe { *libc::__error() }
+    errno::errno().0
 }
 
 fn last_error(vm: &mut Vm, e: i32) {

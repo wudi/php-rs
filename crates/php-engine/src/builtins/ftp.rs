@@ -774,7 +774,7 @@ fn connect_timeout(fd: i32, addr: std::net::SocketAddr, timeout_sec: i64) -> i32
 }
 
 fn set_errno(e: i32) {
-    unsafe { *libc::__error() = e };
+    errno::set_errno(errno::Errno(e));
 }
 
 fn parse_pasv(line: &[u8]) -> Option<(std::net::IpAddr, u16)> {

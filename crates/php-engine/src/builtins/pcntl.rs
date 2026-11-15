@@ -185,11 +185,11 @@ fn install(signo: libc::c_int, handler: libc::sighandler_t, restart: bool, mask_
 }
 
 fn errno() -> i32 {
-    unsafe { *libc::__error() }
+    errno::errno().0
 }
 
 fn clear_errno() {
-    unsafe { *libc::__error() = 0 };
+    errno::set_errno(errno::Errno(0));
 }
 
 fn zl(v: i64) -> Zval {

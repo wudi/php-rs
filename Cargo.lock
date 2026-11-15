@@ -2011,6 +2011,7 @@ dependencies = [
  "curl",
  "curl-sys",
  "encoding_rs",
+ "errno",
  "flate2",
  "fluent-uri 0.4.1",
  "getrandom 0.4.3",

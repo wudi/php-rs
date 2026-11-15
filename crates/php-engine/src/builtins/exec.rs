@@ -24,7 +24,6 @@ fn strip_trailing_ws(b: &[u8]) -> &[u8] {
 // libc 0.2 does not expose mblen on apple; declare it like php-src uses it.
 unsafe extern "C" {
     fn mblen(s: *const libc::c_char, n: libc::size_t) -> libc::c_int;
-    fn __error() -> *mut libc::c_int;
 }
 
 /// exec.c:293 php_mblen — length of the MB char at str[x..], per LC_CTYPE
@@ -333,9 +332,9 @@ pub(crate) fn php_escapeshellcmd(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn php_proc_nice(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let pri = crate::vm::ops::to_long(&arg(args, 0)) as libc::c_int;
     unsafe {
-        *__error() = 0;
+        errno::set_errno(errno::Errno(0));
         let r = libc::nice(pri);
-        if r == -1 && *__error() != 0 {
+        if r == -1 && errno::errno().0 != 0 {
             vm.warn(
                 "proc_nice(): Only a super user may attempt to increase the priority of a process",
             );

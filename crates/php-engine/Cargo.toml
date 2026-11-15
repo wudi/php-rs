@@ -12,6 +12,7 @@ php-parser = { path = "../php-parser" }
 hashbrown = "0.17"
 smallvec = "1"
 libc = "0.2"
+errno = "0.3"
 glob = "0.3.4"
 fluent-uri = "0.4.1"
 encoding_rs = "0.8"
