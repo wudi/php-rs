@@ -86,6 +86,47 @@ while (($line = fgets(STDIN)) !== false) {
 }
 """
 
+CHECK_BRANCH_ALIASES = r"""
+$loader = new Composer\Package\Loader\ArrayLoader();
+while (($line = fgets(STDIN)) !== false) {
+    $config = json_decode($line, true, 512, JSON_THROW_ON_ERROR);
+    preg_match('//u', "\xff");
+    try {
+        $result = $loader->getBranchAlias($config);
+    } catch (Throwable $error) {
+        $result = [get_class($error), $error->getMessage()];
+    }
+    echo json_encode([$result, preg_last_error()]), PHP_EOL;
+}
+"""
+
+
+def check_branch_aliases(php, vm, phar, env, native_env):
+    cases = [{}]
+    for version in ("", "1.2.3", "1.2.3-beta1", "1.2.3-dev", "2.x-dev",
+                    "dev-main", "DEV-main", "dev-feature/x", "version\0name",
+                    1, False, None, [], {"value": "invalid"}):
+        cases += [{"version": version}, {"version": version, "default-branch": True}]
+        if isinstance(version, str):
+            cases += [{"version": version, "extra": {"branch-alias": {version: alias}}}
+                      for alias in ("2.0.x-dev", "9999999-dev", "2.0")]
+    data = ("\n".join(map(json.dumps, cases)) + "\n").encode()
+
+    def aliases(binary, case_env):
+        return subprocess.check_output([binary, "-r", BOOT + CHECK_BRANCH_ALIASES, phar],
+                                       input=data, env=case_env, timeout=30)
+
+    assert aliases(vm, native_env) == aliases(php, env)
+    override = BOOT + r"""
+eval('namespace Composer\Package\Loader; function strpos($version, $needle) { return 0; }');
+$loader = new Composer\Package\Loader\ArrayLoader();
+echo json_encode($loader->getBranchAlias(['version' => 'example', 'default-branch' => true])), PHP_EOL;
+"""
+    expected_override = subprocess.check_output([php, "-r", override, phar], env=env, timeout=30)
+    actual_override = subprocess.check_output([vm, "-r", override, phar], env=native_env, timeout=30)
+    assert actual_override == expected_override
+    print(f"{len(cases)} branch-alias results, diagnostics, and PCRE statuses matched")
+
 
 def check_version_stability(php, vm, phar, env, native_env):
     versions = [None, False, 0, 1, 1.2, ""]
@@ -288,6 +329,7 @@ def main():
     check_package_metadata(args.php, vm, phar, env, native_env)
     check_metadata_expansion(args.php, vm, phar, env, native_env)
     check_version_stability(args.php, vm, phar, env, native_env)
+    check_branch_aliases(args.php, vm, phar, env, native_env)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,63 @@ use crate::zval::Zval;
 
 use super::schema::ordinary_pcre_limits;
 
+pub(super) fn patch_branch_alias(vm: &Vm, filename: &[u8], source: &[u8]) -> Option<Vec<u8>> {
+    const SOURCE_DIGEST: [u8; 32] = [
+        0xd9, 0x80, 0x34, 0xbc, 0x0d, 0xce, 0x16, 0x84, 0x2e, 0x87, 0x7d, 0xf4, 0x33, 0xe9, 0xdf,
+        0x3e, 0xa3, 0x7b, 0xf8, 0xbf, 0xd7, 0x6e, 0x86, 0xf2, 0x73, 0x70, 0xc6, 0x8a, 0xf8, 0x23,
+        0x07, 0x70,
+    ];
+    if !filename.starts_with(b"phar://")
+        || !filename.ends_with(b"/Composer/Package/Loader/ArrayLoader.php")
+        || !vm
+            .builtin_fns
+            .contains_key(b"php_rs_composer_has_no_branch_alias".as_slice())
+        || Sha256::digest(source).as_slice() != SOURCE_DIGEST
+    {
+        return None;
+    }
+    let entry = b"public function getBranchAlias(array $config): ?string\n{";
+    let offset = memchr::memmem::find(source, entry)? + entry.len();
+    let branch = concat!(
+        r" if (\function_exists('php_rs_composer_has_no_branch_alias')",
+        r" && \php_rs_composer_has_no_branch_alias($config)) { return null; }",
+    );
+    let mut patched = Vec::with_capacity(source.len() + branch.len());
+    patched.extend_from_slice(&source[..offset]);
+    patched.extend_from_slice(branch.as_bytes());
+    patched.extend_from_slice(&source[offset..]);
+    Some(patched)
+}
+
+pub(in crate::builtins) fn has_no_branch_alias(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let Some(Zval::Arr(config)) = args.first() else {
+        return Zval::Bool(false);
+    };
+    let Some(Zval::Str(version)) = config.get_str(b"version") else {
+        return Zval::Bool(false);
+    };
+    let version = version.as_bytes();
+    // Non-string versions and development branches retain the loader's
+    // coercion, validation, and alias handling.
+    Zval::Bool(
+        !version.starts_with(b"dev-")
+            && !version.ends_with(b"-dev")
+            && [
+                (
+                    b"is_scalar".as_slice(),
+                    b"composer\\package\\loader\\is_scalar".as_slice(),
+                ),
+                (b"is_string", b"composer\\package\\loader\\is_string"),
+                (b"strpos", b"composer\\package\\loader\\strpos"),
+                (b"substr", b"composer\\package\\loader\\substr"),
+            ]
+            .into_iter()
+            .all(|(builtin, namespaced)| {
+                vm.builtin_fns.contains_key(builtin) && !vm.functions.contains_key(namespaced)
+            }),
+    )
+}
+
 pub(super) fn patch_stability(vm: &Vm, filename: &[u8], source: &[u8]) -> Option<Vec<u8>> {
     const SOURCE_DIGEST: [u8; 32] = [
         0x4f, 0x43, 0x6e, 0xf8, 0xc6, 0x7d, 0x92, 0xb7, 0x29, 0x4f, 0x3e, 0x32, 0xb0, 0x10, 0xb3,
