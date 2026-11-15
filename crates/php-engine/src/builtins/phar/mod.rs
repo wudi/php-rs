@@ -280,6 +280,18 @@ struct ImageVersion {
     changed: (i64, i64),
 }
 
+impl ImageVersion {
+    fn of(metadata: &std::fs::Metadata) -> Option<Self> {
+        metadata.is_file().then(|| Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+}
+
 struct CachedImage {
     filename: Vec<u8>,
     compression: u32,
@@ -307,14 +319,7 @@ impl PharState {
         let name = bytes_to_str(&archive.fname);
         let version = std::fs::metadata(std::ffi::OsStr::new(&name))
             .ok()
-            .filter(|metadata| metadata.is_file())
-            .map(|metadata| ImageVersion {
-                device: metadata.dev(),
-                inode: metadata.ino(),
-                size: metadata.len(),
-                modified: (metadata.mtime(), metadata.mtime_nsec()),
-                changed: (metadata.ctime(), metadata.ctime_nsec()),
-            });
+            .and_then(|metadata| ImageVersion::of(&metadata));
         if let Some(version) = &version
             && let Some(image) = &self.stream_image
             && image.filename == archive.fname
@@ -334,6 +339,24 @@ impl PharState {
                 bytes: bytes.clone(),
             });
         bytes
+    }
+
+    fn prime_stream_image(
+        &mut self,
+        archive: &Archive,
+        bytes: Vec<u8>,
+        version: Option<ImageVersion>,
+    ) {
+        if archive.compression == 0
+            && let Some(version) = version
+        {
+            self.stream_image = Some(CachedImage {
+                filename: archive.fname.clone(),
+                compression: archive.compression,
+                version,
+                bytes: Rc::new(bytes),
+            });
+        }
     }
 
     pub fn lookup_fname(&self, fname: &[u8]) -> Option<Rc<RefCell<Archive>>> {
@@ -1590,6 +1613,27 @@ pub fn read_file(fname: &[u8]) -> Option<Vec<u8>> {
     std::fs::read(std::ffi::OsStr::new(&bytes_to_str(fname))).ok()
 }
 
+/// Load a candidate cache image and identify the same open file descriptor
+/// before and after reading. A changed image may still be parsed, but it
+/// must be read again if an entry is subsequently opened.
+fn read_versioned_image(fname: &[u8]) -> Option<(Vec<u8>, Option<ImageVersion>)> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(std::ffi::OsStr::new(&bytes_to_str(fname))).ok()?;
+    let before = file
+        .metadata()
+        .ok()
+        .and_then(|metadata| ImageVersion::of(&metadata));
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let after = file
+        .metadata()
+        .ok()
+        .and_then(|metadata| ImageVersion::of(&metadata));
+    let version = before.filter(|v| after.as_ref() == Some(v) && v.size == bytes.len() as u64);
+    Some((bytes, version))
+}
+
 /// The bytes entry offsets refer to. A whole-archive compressed file is
 /// decompressed once on open in Zend, so its offsets index this image.
 pub fn archive_image(fname: &[u8], compression: u32) -> Vec<u8> {
@@ -1656,7 +1700,7 @@ pub fn open_from_filename(
     if let Some(a) = vm.ext.phar.get(fname) {
         return Ok(a);
     }
-    let Some(all) = read_file(fname) else {
+    let Some((all, version)) = read_versioned_image(fname) else {
         return Err(format!(
             "unable to open phar for reading \"{}\"",
             String::from_utf8_lossy(fname)
@@ -1664,6 +1708,7 @@ pub fn open_from_filename(
     };
     let mut a = parse(&all, fname, alias)?;
     a.open_backing_stream(vm);
+    vm.ext.phar.prime_stream_image(&a, all, version);
     let rc = Rc::new(RefCell::new(a));
     vm.ext.phar.insert(rc.clone());
     Ok(rc)
@@ -1737,7 +1782,7 @@ pub fn open_or_create(
         }
         return Ok(a);
     }
-    if let Some(all) = read_file(fname) {
+    if let Some((all, version)) = read_versioned_image(fname) {
         return match parse(&all, fname, alias) {
             Ok(mut a) => {
                 // `phar_open_from_fp` cannot take an alias another live archive
@@ -1765,6 +1810,7 @@ pub fn open_or_create(
                     });
                 }
                 a.open_backing_stream(vm);
+                vm.ext.phar.prime_stream_image(&a, all, version);
                 let rc = Rc::new(RefCell::new(a));
                 vm.ext.phar.insert(rc.clone());
                 if rc.borrow().is_data || !readonly(vm) {
