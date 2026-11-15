@@ -53,6 +53,9 @@ python3 tests/bench/composer_install.py /path/to/project /path/to/composer.phar
 
 Pass `--include-vm` to add an install through the same php-rs subcommand
 using the php-rs VM. All three paths use the same pinned PHAR and lock file.
+Pass `--include-upstream` to add the official entry point through the php-rs
+launcher. Compare this row with the direct official invocation to measure
+the launcher's overhead under the same install conditions.
 
 Each cold run starts with an empty project-specific package cache. Each
 warm run removes vendor and reinstalls in offline mode from the preceding

@@ -58,6 +58,8 @@ def main():
                         help="start from a Composer dist cache and measure archive-cache installs offline")
     parser.add_argument("--include-vm", action="store_true",
                         help="also run the php-rs Composer bridge on the php-rs VM")
+    parser.add_argument("--include-upstream", action="store_true",
+                        help="also run the official PHAR through the php-rs launcher")
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
@@ -73,6 +75,9 @@ def main():
     }
     if args.include_vm:
         commands["php-rs-vm"] = commands["php-rs"]
+    if args.include_upstream:
+        commands["php-rs-upstream"] = commands["php-rs"]
+    label_width = max(8, max(map(len, commands)))
     with_plugins = args.with_plugins or args.with_scripts
     flags = ["install", "--no-progress", "--no-interaction"]
     if not args.with_scripts:
@@ -102,7 +107,11 @@ def main():
             if run % 2:
                 labels.reverse()
             for label in labels:
-                env["PHP_RS_COMPOSER_PHP"] = commands[label][0] if label == "php-rs-vm" else args.php
+                install_env = env.copy()
+                if label == "php-rs-vm":
+                    install_env["PHP_RS_COMPOSER_PHP"] = commands[label][0]
+                if label == "php-rs-upstream":
+                    install_env["PHP_RS_COMPOSER_UPSTREAM"] = "1"
                 project = root / label
                 if with_plugins:
                     shutil.copytree(args.project, project, symlinks=True,
@@ -120,9 +129,9 @@ def main():
                 if args.seed_cache is not None:
                     shutil.copytree(args.seed_cache, cache,
                                     ignore=shutil.ignore_patterns("*.php-rs-extracted-v*"))
-                env["COMPOSER_CACHE_DIR"] = str(cache)
+                install_env["COMPOSER_CACHE_DIR"] = str(cache)
                 for mode in modes:
-                    env["COMPOSER_DISABLE_NETWORK"] = "0" if mode == "cold" else "1"
+                    install_env["COMPOSER_DISABLE_NETWORK"] = "0" if mode == "cold" else "1"
                     if mode == "warm" and args.gc_before_warm:
                         archives = cache / "files"
                         # Size the quota for Composer's archives, excluding any
@@ -141,7 +150,7 @@ def main():
                             "config": {"cache-files-maxsize": sum(sizes.values())},
                         }))
                         subprocess.run([*commands["official"], "clear-cache", "--gc", "--no-plugins"],
-                                       cwd=project, env=env | {"COMPOSER_HOME": str(gc_home)},
+                                       cwd=project, env=install_env | {"COMPOSER_HOME": str(gc_home)},
                                        capture_output=True, check=True, timeout=60)
                         missing = [path for path in sizes if not path.is_file()]
                         if missing:
@@ -149,7 +158,7 @@ def main():
                     active_projects = warm_projects if mode == "warm" else [project]
 
                     def install(directory):
-                        proc = subprocess.run([*commands[label], *flags], cwd=directory, env=env,
+                        proc = subprocess.run([*commands[label], *flags], cwd=directory, env=install_env,
                                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
                         if proc.returncode:
                             raise SystemExit(f"{directory.name} {mode} exited {proc.returncode}\n"
@@ -164,7 +173,8 @@ def main():
                             start = time.perf_counter()
                             list(pool.map(install, active_projects))
                             elapsed = time.perf_counter() - start
-                    if not with_plugins and label != "official" and mode == first_mode and sys.platform == "darwin":
+                    if (not with_plugins and label in ("php-rs", "php-rs-vm")
+                            and mode == first_mode and sys.platform == "darwin"):
                         extracted = cache / "files.php-rs-extracted-v2"
                         if not extracted.is_dir() or not any(
                             re.fullmatch(r"[0-7]{3}-[0-9a-f]{64}", entry.name)
@@ -173,7 +183,7 @@ def main():
                         ):
                             raise SystemExit("The fixture did not populate the extracted ZIP cache")
                     results[label][mode].append(elapsed)
-                    print(f"{run + 1} {label:8} {mode:4} {elapsed:.3f}s", flush=True)
+                    print(f"{run + 1} {label:{label_width}} {mode:4} {elapsed:.3f}s", flush=True)
                     for index, directory in enumerate(active_projects):
                         for name, contents in inputs.items():
                             assert (directory / name).read_bytes() == contents, f"{label} changed {name}"
