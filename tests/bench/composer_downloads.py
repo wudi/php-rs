@@ -72,6 +72,7 @@ def run_benchmark(project, urls, php, binary, phar, runs, package_count, operati
         cases.append(("official-override", official, "4"))
     timings = {label: [] for label, _, _ in cases}
     expected = None
+    expected_manifest = None
     for run in range(runs):
         order = cases[run % len(cases):] + cases[:run % len(cases)]
         for label, command, parallel in order:
@@ -81,8 +82,11 @@ def run_benchmark(project, urls, php, binary, phar, runs, package_count, operati
             with lock:
                 counters.update(active=0, peak=0, requests=Counter(), per_origin=Counter(), origin_peak=0, retry_at={}, retry_delays=[])
             probe_output.unlink(missing_ok=True)
+            operation_flags = ["--no-audit"] if operation in ("update", "require") else []
+            if operation == "require":
+                (project / "composer.json").write_bytes(manifest_bytes)
+                operation_flags.append("fixture/package-00:1.0.0")
             start = time.perf_counter()
-            operation_flags = ["--no-audit"] if operation == "update" else []
             result = subprocess.run([*command, "-d", str(project), operation, *flags, *operation_flags],
                                     cwd=project, env=case_env, capture_output=True, timeout=60)
             elapsed = time.perf_counter() - start
@@ -99,7 +103,10 @@ def run_benchmark(project, urls, php, binary, phar, runs, package_count, operati
                 assert counters["peak"] <= int(parallel), counters
             assert json.loads(probe_output.read_bytes()) == (parallel if parallel is not None else False)
             assert lock_path.read_bytes() == lock_bytes
-            assert (project / "composer.json").read_bytes() == manifest_bytes
+            actual_manifest = (project / "composer.json").read_bytes()
+            if operation == "require" and expected_manifest is None:
+                expected_manifest = actual_manifest
+            assert actual_manifest == (expected_manifest if operation == "require" else manifest_bytes)
             actual = snapshot(project / "vendor")
             if expected is None:
                 expected = actual
@@ -122,7 +129,7 @@ def main():
                           help="return HTTP 503 once for each archive")
     failures.add_argument("--retry-after", dest="retry_status", action="store_const", const=429,
                           help="return HTTP 429 once per archive and require a one-second retry delay")
-    parser.add_argument("--operation", choices=("install", "update"), default="install")
+    parser.add_argument("--operation", choices=("install", "update", "require"), default="install")
     parser.add_argument("--origins", type=int, choices=(1, 2), default=2)
     args = parser.parse_args()
     if args.runs < 1:

@@ -192,6 +192,7 @@ final class LockedInstallApplication extends Application
 {
     private ?\Composer\Composer $configured = null;
     private bool $tuneDownloadConcurrency = false;
+    private ?\Composer\Composer $tunedComposer = null;
     private bool $skipZipCache = false;
 
     protected function doRunCommand(Command $command, InputInterface $input, OutputInterface $output)
@@ -200,10 +201,13 @@ final class LockedInstallApplication extends Application
         $kind = get_class($command);
         $downloads = match ($kind) {
             \Composer\Command\InstallCommand::class,
-            \Composer\Command\UpdateCommand::class => !$input->hasParameterOption(
-                ['--dry-run', '--no-install'],
+            \Composer\Command\UpdateCommand::class,
+            \Composer\Command\RequireCommand::class,
+            \Composer\Command\RemoveCommand::class => !$input->hasParameterOption(
+                ['--dry-run', '--no-install', '--no-update'],
                 true,
             ),
+            \Composer\Command\ReinstallCommand::class => true,
             default => false,
         };
         $this->tuneDownloadConcurrency = $downloads;
@@ -221,6 +225,7 @@ final class LockedInstallApplication extends Application
             $status = parent::doRunCommand($command, $input, $output);
         } finally {
             $this->tuneDownloadConcurrency = false;
+            $this->tunedComposer = null;
             $this->skipZipCache = false;
         }
         if ($status === 0 && $command instanceof ClearCacheCommand
@@ -271,8 +276,9 @@ final class LockedInstallApplication extends Application
         if ($composer === null) {
             return null;
         }
-        if ($this->tuneDownloadConcurrency) {
-            $this->tuneDownloadConcurrency = false;
+        if ($this->tuneDownloadConcurrency && $composer !== $this->tunedComposer) {
+            // require/remove can reset the Composer instance before resolving.
+            $this->tunedComposer = $composer;
             if (Platform::getEnv('COMPOSER_MAX_PARALLEL_HTTP') === false) {
                 $this->configureDownloadConcurrency($composer);
             }
