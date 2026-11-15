@@ -132,6 +132,7 @@ def verify(root, official, native):
     verify_create_project(root, official, native, run, flags)
     verify_check_platform(root, official, native, run, flags)
     verify_run_script(root, official, native, env)
+    verify_exec(root, official, native, env)
     print("Local package resolution, platform backtracking, virtual links, dev locks, policy and official install matched")
 
 
@@ -980,6 +981,51 @@ def verify_run_script(root, official, native, env):
         execute("run-script", "--timeout", "0", "probe", extra_env={"COMPOSER_PROCESS_TIMEOUT": "1"})
     assert outputs[0] == outputs[1], outputs
     print("Run-script listing, argument forwarding, dev mode, failure and timeout matched")
+
+
+def verify_exec(root, official, native, env):
+    project = root / "exec-project"
+    project.mkdir()
+    bins = root / "external-binaries"
+    bins.mkdir()
+    tools = project / "tools"
+    tools.mkdir()
+    manifest = {
+        "name": "fixture/exec",
+        "config": {"bin-dir": str(bins)},
+        "bin": ["tools/local"],
+    }
+    (project / "composer.json").write_text(json.dumps(manifest))
+    payload = (
+        '#!/bin/sh\nprintf "cwd=%s\\n" "$(basename "$PWD")"\n'
+        'printf "dev=%s\\n" "${COMPOSER_DEV_MODE-unset}"\nprintf "[%s]\\n" "$@"\nexit 7\n'
+    )
+    for path in [bins / "probe", bins / "probe.bat", bins / "solo.bat", bins / ".hidden", tools / "local"]:
+        path.write_text(payload)
+        path.chmod(0o755)
+    (bins / "directory").mkdir()
+    expected = "Available binaries:\n- directory\n- probe\n- solo.bat\n- local (local)\n"
+    for command in (official, native):
+        def execute(*args, status=0, extra_env=None):
+            proc = subprocess.run(
+                [*command, "--working-dir", str(project), "exec", "--no-ansi", "--no-plugins",
+                 "--no-interaction", *args], cwd=root, env=env | (extra_env or {}),
+                capture_output=True, text=True, timeout=10,
+            )
+            assert proc.returncode == status, (command, args, proc.stdout, proc.stderr)
+            return proc
+        assert execute("--list").stdout == expected
+        assert execute().stdout == expected
+        result = execute("probe", "--", "--flag", "two words", "a'b", "", status=7)
+        assert result.stdout == "cwd=exec-project\ndev=unset\n[--flag]\n[two words]\n[a'b]\n[]\n"
+        assert "handling the __exec_command event returned with error code 7" in result.stderr
+        assert execute("./tools/local", "direct", status=7).stdout.endswith("[direct]\n")
+        assert execute("printf ready").stdout == "ready"
+        execute("nonexistent-composer-exec-fixture", status=127)
+        assert execute("--list", extra_env={"COMPOSER_BIN_DIR": str(tools)}).stdout == (
+            "Available binaries:\n- local\n- local (local)\n"
+        )
+    print("Exec binary listing, working directory, PATH, arguments and process status matched")
 
 
 if __name__ == "__main__":

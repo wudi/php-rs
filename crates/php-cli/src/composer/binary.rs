@@ -28,8 +28,8 @@ pub(super) fn full_compatibility(manifest: &Value) -> Result<bool> {
     }
 }
 
-pub(super) fn directory(manifest: &Value, root: &Path, vendor: &Path) -> Result<PathBuf> {
-    let configured = env::var_os("COMPOSER_BIN_DIR")
+pub(super) fn configured_directory(manifest: &Value, vendor: &Path) -> Option<PathBuf> {
+    env::var_os("COMPOSER_BIN_DIR")
         .map(PathBuf::from)
         .or_else(|| {
             manifest
@@ -38,7 +38,11 @@ pub(super) fn directory(manifest: &Value, root: &Path, vendor: &Path) -> Result<
                 .map(|value| {
                     PathBuf::from(value.replace("{$vendor-dir}", &vendor.to_string_lossy()))
                 })
-        });
+        })
+}
+
+pub(super) fn directory(manifest: &Value, root: &Path, vendor: &Path) -> Result<PathBuf> {
+    let configured = configured_directory(manifest, vendor);
     match configured {
         None => Ok(PathBuf::from("bin")),
         Some(path) => {

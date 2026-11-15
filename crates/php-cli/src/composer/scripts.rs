@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 use serde_json::{Map, Value};
 
-use super::{Result, install, lockfile::Json};
+use super::{Result, binary, install, lockfile::Json};
 
 pub(super) struct Scripts<'a> {
     scripts: Option<&'a Map<String, Value>>,
@@ -93,16 +93,127 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
     }
     scripts.timeout = match timeout {
         Some(timeout) => timeout,
-        None => match env::var("COMPOSER_PROCESS_TIMEOUT") {
-            Ok(value) if !value.is_empty() => parse_timeout(&value)?,
-            _ => match &manifest["config"]["process-timeout"] {
-                Value::Null => Duration::from_secs(300),
-                Value::String(value) => parse_timeout(value)?,
-                value => parse_timeout(&value.to_string())?,
-            },
-        },
+        None => configured_timeout(&manifest)?,
     };
     scripts.dispatch_with(&name, &arguments)
+}
+
+pub(super) fn exec(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
+    let mut directory = PathBuf::from(".");
+    let mut command = None;
+    let mut arguments = Vec::new();
+    let mut list = false;
+    let mut parse_options = true;
+    while let Some(arg) = args.next() {
+        let arg = arg
+            .into_string()
+            .map_err(|_| "Composer exec arguments must be UTF-8")?;
+        if parse_options {
+            match arg.as_str() {
+                "--" => parse_options = false,
+                "-h" | "--help" => {
+                    println!("Usage: php-rs composer exec [--list] [binary [-- <args>...]]");
+                    return Ok(ExitCode::SUCCESS);
+                }
+                "-l" | "--list" => list = true,
+                "-d" | "--working-dir" => {
+                    directory = args.next().ok_or("missing working directory")?.into();
+                }
+                "--no-plugins" | "--no-interaction" | "-n" | "--no-ansi" | "--ansi" => {}
+                _ if arg.starts_with("--working-dir=") => {
+                    directory = arg["--working-dir=".len()..].into();
+                }
+                _ if arg.starts_with('-') => {
+                    return Err(format!("unsupported exec option: {arg}").into());
+                }
+                _ => push_argument(arg, &mut command, &mut arguments),
+            }
+        } else {
+            push_argument(arg, &mut command, &mut arguments);
+        }
+    }
+    let root = directory.canonicalize()?;
+    let manifest = install::read_json(&root.join("composer.json"))?;
+    let vendor = install::configured_vendor_directory(&manifest);
+    let bin = root.join(
+        binary::configured_directory(&manifest, &vendor).unwrap_or_else(|| vendor.join("bin")),
+    );
+    if list || command.is_none() {
+        list_binaries(&manifest, &bin)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mut scripts = Scripts::new(&manifest, &root, bin, false, true);
+    scripts.timeout = configured_timeout(&manifest)?;
+    scripts.run_handler(
+        "__exec_command",
+        &command.expect("checked binary"),
+        &arguments,
+        false,
+    )
+}
+
+fn list_binaries(manifest: &Value, bin: &Path) -> Result<()> {
+    let mut installed = match fs::read_dir(bin) {
+        Ok(entries) => entries
+            .collect::<io::Result<Vec<_>>>()?
+            .into_iter()
+            .map(|entry| entry.file_name())
+            .filter(|name| !name.as_encoded_bytes().starts_with(b"."))
+            .collect::<Vec<_>>(),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Vec::new()
+        }
+        Err(error) => return Err(error.into()),
+    };
+    installed.sort_unstable();
+    let mut names: Vec<String> = Vec::new();
+    for name in installed {
+        let name = name.to_string_lossy();
+        if name
+            .strip_suffix(".bat")
+            .is_none_or(|base| names.last().is_none_or(|previous| previous != base))
+        {
+            names.push(name.into_owned());
+        }
+    }
+    names.extend(
+        manifest["bin"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                let name = Path::new(entry.as_str()?).file_name()?.to_string_lossy();
+                Some(format!("{name} (local)"))
+            }),
+    );
+    if names.is_empty() {
+        return Err(format!(
+            "No binaries found in composer.json or in bin-dir ({})",
+            bin.display()
+        )
+        .into());
+    }
+    println!("Available binaries:");
+    for name in names {
+        println!("- {name}");
+    }
+    Ok(())
+}
+
+fn configured_timeout(manifest: &Value) -> Result<Duration> {
+    match env::var("COMPOSER_PROCESS_TIMEOUT") {
+        Ok(value) if !value.is_empty() => parse_timeout(&value),
+        _ => match &manifest["config"]["process-timeout"] {
+            Value::Null => Ok(Duration::from_secs(300)),
+            Value::String(value) => parse_timeout(value),
+            value => parse_timeout(&value.to_string()),
+        },
+    }
 }
 
 fn push_argument(arg: String, script: &mut Option<String>, arguments: &mut Vec<String>) {
@@ -237,7 +348,7 @@ impl<'a> Scripts<'a> {
                 let line = line
                     .as_str()
                     .ok_or("Composer script handler must be a string")?;
-                let status = self.run_handler(name, line, arguments)?;
+                let status = self.run_handler(name, line, arguments, true)?;
                 if status != ExitCode::SUCCESS {
                     return Ok(status);
                 }
@@ -253,6 +364,7 @@ impl<'a> Scripts<'a> {
         event: &str,
         handler: &str,
         arguments: &[String],
+        echo: bool,
     ) -> Result<ExitCode> {
         if handler.is_empty() {
             return Ok(ExitCode::SUCCESS);
@@ -263,7 +375,9 @@ impl<'a> Scripts<'a> {
             .replace("@no_additional_args", "");
         let arguments = if without_args { &[] } else { arguments };
         if let Some(value) = handler.strip_prefix("@putenv ") {
-            eprintln!("> {handler}");
+            if echo {
+                eprintln!("> {handler}");
+            }
             let (key, value) = match value.split_once('=') {
                 Some((name, value)) => (name, Some(OsString::from(value))),
                 None => (value, None),
@@ -330,7 +444,7 @@ impl<'a> Scripts<'a> {
         } else {
             format!("{handler} {args}")
         };
-        if !handler.starts_with("@composer ") {
+        if echo && !handler.starts_with("@composer ") {
             eprintln!("> {command}");
         }
         let executable = env::current_exe()?;

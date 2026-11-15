@@ -607,8 +607,8 @@ pub(super) fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<
     Ok(Some(options))
 }
 
-pub(super) fn vendor_directory(manifest: &Value) -> Result<PathBuf> {
-    let vendor_dir = env::var_os("COMPOSER_VENDOR_DIR")
+pub(super) fn configured_vendor_directory(manifest: &Value) -> PathBuf {
+    env::var_os("COMPOSER_VENDOR_DIR")
         .map(PathBuf::from)
         .or_else(|| {
             manifest
@@ -616,7 +616,11 @@ pub(super) fn vendor_directory(manifest: &Value) -> Result<PathBuf> {
                 .and_then(Value::as_str)
                 .map(PathBuf::from)
         })
-        .unwrap_or_else(|| PathBuf::from("vendor"));
+        .unwrap_or_else(|| PathBuf::from("vendor"))
+}
+
+pub(super) fn vendor_directory(manifest: &Value) -> Result<PathBuf> {
+    let vendor_dir = configured_vendor_directory(manifest);
     if vendor_dir.as_os_str().is_empty()
         || !vendor_dir
             .components()
