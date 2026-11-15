@@ -1991,6 +1991,8 @@ dependencies = [
  "curl",
  "hex",
  "libc",
+ "md-5 0.11.0",
+ "php-ast",
  "php-engine",
  "php-lexer",
  "php-parser",

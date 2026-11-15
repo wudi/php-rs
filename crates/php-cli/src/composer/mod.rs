@@ -1,3 +1,4 @@
+mod autoload;
 mod binary;
 mod cache;
 mod download;

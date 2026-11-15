@@ -1,0 +1,449 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::io::Write as _;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use md5::{Digest, Md5};
+use php_ast::{Stmt, StmtKind};
+use regex::Regex;
+use serde_json::Value;
+
+use super::{Result, install::Package, metadata::php_string};
+
+#[derive(Clone, Copy)]
+enum Base {
+    Root,
+    Vendor,
+}
+
+#[derive(Clone)]
+struct Located {
+    base: Base,
+    relative: PathBuf,
+}
+
+impl Located {
+    fn physical(&self, root: &Path, vendor: &Path) -> PathBuf {
+        match self.base {
+            Base::Root => root,
+            Base::Vendor => vendor,
+        }
+        .join(&self.relative)
+    }
+
+    fn php(&self) -> String {
+        let base = match self.base {
+            Base::Root => "$baseDir",
+            Base::Vendor => "$vendorDir",
+        };
+        let path = self.relative.to_string_lossy();
+        let path = path.trim_end_matches('/');
+        if path.is_empty() || path == "." {
+            base.to_owned()
+        } else {
+            format!("{base} . {}", php_string(&format!("/{path}")))
+        }
+    }
+}
+
+struct Rules<'a> {
+    name: &'a str,
+    directory: Located,
+    entries: Vec<&'a Value>,
+}
+
+impl Rules<'_> {
+    fn paths<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.entries
+            .iter()
+            .filter_map(move |entry| entry.get(key)?.as_array())
+            .flatten()
+            .filter_map(Value::as_str)
+    }
+
+    fn locate(&self, path: &str) -> Located {
+        Located {
+            base: self.directory.base,
+            relative: self.directory.relative.join(path.trim_start_matches('/')),
+        }
+    }
+
+    fn prefixes(&self, key: &str, out: &mut BTreeMap<String, Vec<Located>>) {
+        for entries in self
+            .entries
+            .iter()
+            .filter_map(|entry| entry[key].as_object())
+        {
+            for (prefix, value) in entries {
+                let paths = out
+                    .entry(prefix.trim_start_matches('\\').into())
+                    .or_default();
+                if let Some(path) = value.as_str() {
+                    paths.push(self.locate(path));
+                } else if let Some(values) = value.as_array() {
+                    paths.extend(
+                        values
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(|path| self.locate(path)),
+                    );
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn write(
+    root: &Path,
+    vendor: &Path,
+    vendor_dir: &Path,
+    manifest: &Value,
+    packages: &[Package],
+    dev: bool,
+) -> Result<()> {
+    let mut entries = vec![&manifest["autoload"]];
+    if dev {
+        entries.push(&manifest["autoload-dev"]);
+    }
+    let root_rules = Rules {
+        name: manifest["name"].as_str().unwrap_or("__root__"),
+        directory: Located {
+            base: Base::Root,
+            relative: PathBuf::new(),
+        },
+        entries,
+    };
+    let mut rules: Vec<_> = sort_packages(packages)
+        .into_iter()
+        .map(|package| Rules {
+            name: &package.name,
+            directory: Located {
+                base: Base::Vendor,
+                relative: PathBuf::from(&package.name),
+            },
+            entries: package.metadata.get("autoload").into_iter().collect(),
+        })
+        .collect();
+    rules.push(root_rules);
+
+    let mut psr0 = BTreeMap::new();
+    let mut psr4 = BTreeMap::new();
+    let mut classmap = BTreeMap::new();
+    let mut scanned = HashSet::new();
+    for rule in rules.iter().rev() {
+        rule.prefixes("psr-0", &mut psr0);
+        rule.prefixes("psr-4", &mut psr4);
+        let exclude = exclusions(rule)?;
+        for path in rule.paths("classmap") {
+            let location = rule.locate(path);
+            let physical = location.physical(root, vendor);
+            scan_classes(
+                &physical,
+                &location,
+                &exclude,
+                &rule.directory.physical(root, vendor),
+                &mut scanned,
+                &mut classmap,
+            )?;
+        }
+    }
+    classmap.insert(
+        b"Composer\\InstalledVersions".to_vec(),
+        Located {
+            base: Base::Vendor,
+            relative: PathBuf::from("composer/InstalledVersions.php"),
+        },
+    );
+    let mut files = Vec::new();
+    let mut identifiers = HashSet::new();
+    for rule in &rules {
+        for path in rule.paths("files") {
+            let id = hex::encode(Md5::digest(
+                format!("{}:{path}", rule.name.to_ascii_lowercase()).as_bytes(),
+            ));
+            if identifiers.insert(id.clone()) {
+                files.push((id, rule.locate(path)));
+            }
+        }
+    }
+    let directory = vendor.join("composer");
+    fs::create_dir_all(&directory)?;
+    let depth = vendor_dir.components().count();
+    for (file, mappings) in [
+        ("autoload_namespaces.php", psr0),
+        ("autoload_psr4.php", psr4),
+    ] {
+        write_map(
+            &directory,
+            file,
+            depth,
+            mappings.into_iter().rev().map(|(prefix, paths)| {
+                let values = paths
+                    .iter()
+                    .map(Located::php)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                (prefix, format!("array({values})"))
+            }),
+        )?;
+    }
+    write_map(
+        &directory,
+        "autoload_classmap.php",
+        depth,
+        classmap
+            .into_iter()
+            .map(|(class, location)| (class, location.php())),
+    )?;
+    let files_path = directory.join("autoload_files.php");
+    if files.is_empty() {
+        match fs::remove_file(files_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    } else {
+        write_map(
+            &directory,
+            "autoload_files.php",
+            depth,
+            files.into_iter().map(|(id, location)| (id, location.php())),
+        )?;
+    }
+    write_changed(
+        &directory.join("ClassLoader.php"),
+        include_bytes!("runtime/ClassLoader.php"),
+    )?;
+    write_changed(
+        &vendor.join("autoload.php"),
+        include_bytes!("runtime/autoload.php"),
+    )?;
+    Ok(())
+}
+
+fn write_map<K: AsRef<[u8]>>(
+    directory: &Path,
+    file: &str,
+    depth: usize,
+    entries: impl Iterator<Item = (K, String)>,
+) -> Result<()> {
+    let base = if depth == 1 {
+        "dirname($vendorDir)".into()
+    } else {
+        format!("dirname($vendorDir, {depth})")
+    };
+    let mut source = format!(
+        "<?php\n\n// {file} @generated by Composer\n\n$vendorDir = dirname(__DIR__);\n$baseDir = {base};\n\nreturn array(\n"
+    ).into_bytes();
+    for (key, value) in entries {
+        source.extend_from_slice(b"    '");
+        for &byte in key.as_ref() {
+            if matches!(byte, b'\\' | b'\'') {
+                source.push(b'\\');
+            }
+            source.push(byte);
+        }
+        writeln!(source, "' => {value},")?;
+    }
+    source.extend_from_slice(b");\n");
+    write_changed(&directory.join(file), &source)
+}
+
+fn write_changed(path: &Path, content: &[u8]) -> Result<()> {
+    if fs::read(path).is_ok_and(|old| old == content) {
+        return Ok(());
+    }
+    let mut temp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o666))
+        .tempfile_in(path.parent().expect("autoload file has a parent"))?;
+    temp.write_all(content)?;
+    temp.persist(path)?;
+    Ok(())
+}
+
+fn exclusions(rule: &Rules<'_>) -> Result<Vec<Regex>> {
+    rule.paths("exclude-from-classmap")
+        .map(|pattern| {
+            let pattern = regex::escape(pattern.trim_matches('/'))
+                .replace(r"\*\*", ".+?")
+                .replace(r"\*", "[^/]+?");
+            Regex::new(&format!("^{pattern}(?:$|/)")).map_err(Into::into)
+        })
+        .collect()
+}
+
+fn scan_classes(
+    path: &Path,
+    location: &Located,
+    exclude: &[Regex],
+    package: &Path,
+    scanned: &mut HashSet<PathBuf>,
+    classes: &mut BTreeMap<Vec<u8>, Located>,
+) -> Result<()> {
+    let path_in_package = path.strip_prefix(package).unwrap_or(path).to_string_lossy();
+    if exclude.iter().any(|rule| rule.is_match(&path_in_package)) {
+        return Ok(());
+    }
+    let info = match fs::symlink_metadata(path) {
+        Ok(info) => info,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if info.is_dir() {
+        let mut entries = fs::read_dir(path)?.collect::<std::io::Result<Vec<_>>>()?;
+        entries.sort_unstable_by_key(fs::DirEntry::file_name);
+        for entry in entries {
+            if matches!(entry.file_name().to_str(), Some(".git" | ".hg" | ".svn")) {
+                continue;
+            }
+            let child = Located {
+                base: location.base,
+                relative: location.relative.join(entry.file_name()),
+            };
+            scan_classes(&entry.path(), &child, exclude, package, scanned, classes)?;
+        }
+    } else if path.is_file()
+        && matches!(
+            path.extension().and_then(|extension| extension.to_str()),
+            Some("php" | "inc" | "hh")
+        )
+        && scanned.insert(path.canonicalize()?)
+    {
+        let source = fs::read(path)?;
+        let program = php_parser::parse(&source)
+            .map_err(|error| format!("{}:{}: {}", path.display(), error.line, error.message))?;
+        collect_classes(&program, b"", location, classes);
+    }
+    Ok(())
+}
+
+fn collect_classes(
+    statements: &[Stmt],
+    namespace: &[u8],
+    location: &Located,
+    classes: &mut BTreeMap<Vec<u8>, Located>,
+) {
+    let mut namespace = namespace;
+    for statement in statements {
+        match &statement.kind {
+            StmtKind::Namespace { name, body } => {
+                let name = name.as_ref().map_or(&b""[..], |name| name.text.as_slice());
+                if let Some(body) = body {
+                    collect_classes(body, name, location, classes);
+                } else {
+                    namespace = name;
+                }
+            }
+            StmtKind::Class(class) => {
+                if let Some(name) = class.name.as_deref() {
+                    let class = if namespace.is_empty() {
+                        name.to_vec()
+                    } else {
+                        [namespace, b"\\", name].concat()
+                    };
+                    classes.entry(class).or_insert_with(|| location.clone());
+                }
+            }
+            StmtKind::Block(body)
+            | StmtKind::While(_, body)
+            | StmtKind::DoWhile(body, _)
+            | StmtKind::For { body, .. }
+            | StmtKind::Foreach { body, .. }
+            | StmtKind::Declare(_, Some(body)) => {
+                collect_classes(body, namespace, location, classes)
+            }
+            StmtKind::If {
+                branches,
+                else_body,
+            } => {
+                for branch in branches {
+                    collect_classes(&branch.body, namespace, location, classes);
+                }
+                if let Some(body) = else_body {
+                    collect_classes(body, namespace, location, classes);
+                }
+            }
+            StmtKind::Switch(_, cases) => {
+                for case in cases {
+                    collect_classes(&case.body, namespace, location, classes);
+                }
+            }
+            StmtKind::Try {
+                body,
+                catches,
+                finally,
+            } => {
+                collect_classes(body, namespace, location, classes);
+                for catch in catches {
+                    collect_classes(&catch.body, namespace, location, classes);
+                }
+                if let Some(body) = finally {
+                    collect_classes(body, namespace, location, classes);
+                }
+            }
+            StmtKind::Function(function) => {
+                collect_classes(&function.body, namespace, location, classes)
+            }
+            _ => {}
+        }
+    }
+}
+
+fn sort_packages(packages: &[Package]) -> Vec<&Package> {
+    let names: HashMap<_, _> = packages
+        .iter()
+        .enumerate()
+        .map(|(index, package)| (package.name.as_str(), index))
+        .collect();
+    let mut users = vec![Vec::new(); packages.len()];
+    for (index, package) in packages.iter().enumerate() {
+        if let Some(requires) = package.metadata.get("require").and_then(Value::as_object) {
+            for dependency in requires.keys() {
+                if let Some(&target) = names.get(dependency.as_str()) {
+                    users[target].push(index);
+                }
+            }
+        }
+    }
+    let mut weights = vec![None; packages.len()];
+    let mut visiting = vec![false; packages.len()];
+    for index in 0..packages.len() {
+        importance(index, &users, &mut weights, &mut visiting);
+    }
+    let mut ordered: Vec<_> = packages.iter().enumerate().collect();
+    ordered.sort_by(|(a, left), (b, right)| {
+        weights[*a].cmp(&weights[*b]).then_with(|| {
+            php_engine::builtins::string::strnatcmp_ex(
+                left.name.as_bytes(),
+                right.name.as_bytes(),
+                true,
+            )
+            .cmp(&0)
+        })
+    });
+    ordered.into_iter().map(|(_, package)| package).collect()
+}
+
+fn importance(
+    index: usize,
+    users: &[Vec<usize>],
+    weights: &mut [Option<i64>],
+    visiting: &mut [bool],
+) -> i64 {
+    if let Some(weight) = weights[index] {
+        return weight;
+    }
+    if visiting[index] {
+        return 0;
+    }
+    visiting[index] = true;
+    let mut weight = 0_i64;
+    for &user in &users[index] {
+        weight =
+            weight.saturating_add(importance(user, users, weights, visiting).saturating_sub(1));
+    }
+    visiting[index] = false;
+    weights[index] = Some(weight);
+    weight
+}

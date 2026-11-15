@@ -15,13 +15,15 @@ query that table.
 ```sh
 cargo build --release -p php-cli --bin php-rs
 php-rs composer install --working-dir /path/to/project \
-  --no-plugins --no-scripts --no-autoloader
+  --no-plugins --no-scripts
 ```
 
 This stage supports ordinary dist ZIP packages and `--no-dev`. Rust generates
 Unix PHP and shell binary proxies under `vendor/bin` or a configured bin
-directory inside the vendor directory. Autoload generation, Windows binary
-proxies, platform and lock freshness validation, plugins,
+directory inside the vendor directory. The autoloader handles PSR-0, PSR-4,
+explicit classmaps, and file includes, with development rules when enabled.
+Optimized classmap generation, platform checks, Windows binary proxies,
+lock freshness validation, plugins,
 scripts, non-ZIP distributions, source checkouts and incremental changes
 remain to be implemented. The installer downloads and extracts packages in
 parallel with up to 32 workers by default. Set `COMPOSER_MAX_PARALLEL_HTTP`

@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use super::{Result, binary, cache::Cache, download, metadata, version};
+use super::{Result, autoload, binary, cache::Cache, download, metadata, version};
 
 #[derive(Default)]
 struct Options {
@@ -28,7 +28,7 @@ pub(super) struct Package {
 }
 
 pub(super) fn help() {
-    println!("Usage: php-rs composer install [--working-dir DIR] [--no-dev] --no-autoloader");
+    println!("Usage: php-rs composer install [--working-dir DIR] [--no-dev] [--no-autoloader]");
 }
 
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
@@ -40,9 +40,6 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
     let lock = read_json(&root.join("composer.lock"))?;
     if !options.no_scripts && manifest.get("scripts").is_some() {
         return Err("project scripts require --no-scripts for the native installer".into());
-    }
-    if !options.no_autoloader {
-        return Err("native autoloader generation is unavailable; use --no-autoloader".into());
     }
     let packages = locked_packages(&lock, &options)?;
     let vendor_dir = env::var_os("COMPOSER_VENDOR_DIR")
@@ -75,6 +72,16 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
             .all(|package| vendor.join(&package.name).is_dir())
     {
         eprintln!("Nothing to install, update or remove");
+        if !options.no_autoloader {
+            autoload::write(
+                &root,
+                &vendor,
+                &vendor_dir,
+                &manifest,
+                &packages,
+                !options.no_dev,
+            )?;
+        }
         return Ok(());
     }
     if vendor.symlink_metadata().is_ok() && fs::read_dir(&vendor)?.next().is_some() {
@@ -114,6 +121,16 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
         !options.no_dev,
         &installed,
     )?;
+    if !options.no_autoloader {
+        autoload::write(
+            &root,
+            &staging,
+            &vendor_dir,
+            &manifest,
+            &packages,
+            !options.no_dev,
+        )?;
+    }
     fs::rename(staging, vendor)?;
     Ok(())
 }
