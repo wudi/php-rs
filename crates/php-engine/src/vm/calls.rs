@@ -50,13 +50,23 @@ fn pass_func() -> Rc<Func> {
     })
 }
 
-// References and GC-managed values still use the coercion path so their
-// copy and drop semantics stay in effect.
-fn accepts_plain_scalar(ty: &crate::types::TypeDecl, value: &Zval) -> bool {
-    matches!(
-        value,
-        Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_)
-    ) && ty.accepts_scalar(value.ty())
+// Only accept types that can be resolved without coercion, class lookup, or
+// consulting the current scope. References use the full verification path.
+fn accepts_plain_value(ty: &crate::types::TypeDecl, value: &Zval) -> bool {
+    match value {
+        Zval::Obj(object) => {
+            ty.mask & crate::types::mask::OBJECT != 0
+                || matches!(ty.classes.as_slice(),
+                    [crate::types::TypeClass::Name(name)]
+                        if object.ce().lcname.eq_ignore_ascii_case(name)
+                            && !name.eq_ignore_ascii_case(b"self")
+                            && !name.eq_ignore_ascii_case(b"parent"))
+        }
+        Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_) => {
+            ty.accepts_scalar(value.ty())
+        }
+        _ => false,
+    }
 }
 
 impl Vm {
@@ -2178,18 +2188,10 @@ impl Vm {
         if op.code != Opcode::RecvVariadic && i < num_args {
             let value = &frame.slots[i];
             if !value.is_undef()
-                && frame.func.params[i].ty.as_ref().is_none_or(|ty| {
-                    if let Zval::Obj(object) = value {
-                        ty.mask & crate::types::mask::OBJECT != 0
-                            || matches!(ty.classes.as_slice(),
-                                [crate::types::TypeClass::Name(name)]
-                                    if object.ce().lcname.eq_ignore_ascii_case(name)
-                                        && !name.eq_ignore_ascii_case(b"self")
-                                        && !name.eq_ignore_ascii_case(b"parent"))
-                    } else {
-                        accepts_plain_scalar(ty, value)
-                    }
-                })
+                && frame.func.params[i]
+                    .ty
+                    .as_ref()
+                    .is_none_or(|ty| accepts_plain_value(ty, value))
             {
                 return;
             }
@@ -2478,7 +2480,7 @@ impl Vm {
         };
         let frame = &self.frames[fi];
         let t = frame.func.ret_type.as_ref().unwrap();
-        if accepts_plain_scalar(t, &raw) {
+        if accepts_plain_value(t, &raw) {
             self.set(fi, op.result, raw);
             return;
         }

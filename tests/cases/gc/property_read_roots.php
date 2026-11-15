@@ -47,3 +47,11 @@ $call($holder->item);
 $item = &$holder->item;
 gc_collect_cycles();
 read_intersection_argument($item);
+
+function make_return_item(): Item {
+    return new Item();
+}
+
+gc_collect_cycles();
+$returned = make_return_item();
+echo gc_status()['roots'], "\n";
