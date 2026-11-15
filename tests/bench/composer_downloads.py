@@ -32,7 +32,7 @@ def origin(handler):
             thread.join()
 
 
-def run_benchmark(project, urls, php, binary, phar, runs, package_count, retry_once, counters, lock):
+def run_benchmark(project, urls, php, binary, phar, runs, package_count, retry_status, counters, lock):
     packages = [
         {"name": f"fixture/package-{i:02}", "version": "1.0.0",
          "dist": {"type": "zip", "url": f"{urls[i % len(urls)]}/{i}.zip"}}
@@ -68,6 +68,8 @@ def run_benchmark(project, urls, php, binary, phar, runs, package_count, retry_o
     lock_path = project / "composer.lock"
     lock_bytes = lock_path.read_bytes()
     cases = [("official", official, None), ("php-rs", native, None), ("override", native, "4")]
+    if retry_status == 429:
+        cases.append(("official-override", official, "4"))
     timings = {label: [] for label, _, _ in cases}
     expected = None
     for run in range(runs):
@@ -77,7 +79,7 @@ def run_benchmark(project, urls, php, binary, phar, runs, package_count, retry_o
             if parallel is not None:
                 case_env["COMPOSER_MAX_PARALLEL_HTTP"] = parallel
             with lock:
-                counters.update(active=0, peak=0, requests=Counter(), per_origin=Counter(), origin_peak=0)
+                counters.update(active=0, peak=0, requests=Counter(), per_origin=Counter(), origin_peak=0, retry_at={}, retry_delays=[])
             probe_output.unlink(missing_ok=True)
             start = time.perf_counter()
             result = subprocess.run([*command, "-d", str(project), "install", *flags],
@@ -86,10 +88,13 @@ def run_benchmark(project, urls, php, binary, phar, runs, package_count, retry_o
             if result.returncode:
                 raise SystemExit((result.stdout + result.stderr).decode(errors="replace"))
             timings[label].append(elapsed)
-            attempts = 2 if retry_once else 1
+            attempts = 2 if retry_status else 1
             assert counters["requests"] == {f"/{i}.zip": attempts for i in range(len(packages))}, (label, counters)
+            if retry_status == 429:
+                delays = counters["retry_delays"]
+                assert len(delays) == len(packages) and min(delays) >= 0.99, (label, delays)
             request_count = sum(counters["requests"].values())
-            if parallel is not None:
+            if parallel is not None and retry_status != 429:
                 assert counters["peak"] <= int(parallel), counters
             assert json.loads(probe_output.read_bytes()) == (parallel if parallel is not None else False)
             assert lock_path.read_bytes() == lock_bytes
@@ -111,8 +116,11 @@ def main():
     parser.add_argument("--php-rs", type=Path, default=Path("target/release/php-rs"))
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--packages", type=int, default=32, help="number of locked ZIP packages")
-    parser.add_argument("--retry-once", action="store_true",
-                        help="return HTTP 503 once for each archive")
+    failures = parser.add_mutually_exclusive_group()
+    failures.add_argument("--retry-once", dest="retry_status", action="store_const", const=503,
+                          help="return HTTP 503 once for each archive")
+    failures.add_argument("--retry-after", dest="retry_status", action="store_const", const=429,
+                          help="return HTTP 429 once per archive and require a one-second retry delay")
     parser.add_argument("--origins", type=int, choices=(1, 2), default=2)
     args = parser.parse_args()
     if args.runs < 1:
@@ -135,11 +143,17 @@ def main():
                 counters["active"] += 1
                 counters["peak"] = max(counters["peak"], counters["active"])
                 counters["requests"][self.path] += 1
-                retry = args.retry_once and counters["requests"][self.path] == 1
+                retry = args.retry_status and counters["requests"][self.path] == 1
+                if self.path in counters["retry_at"]:
+                    counters["retry_delays"].append(time.monotonic() - counters["retry_at"][self.path])
             try:
                 time.sleep(0.25)
                 if retry:
-                    self.send_response(503)
+                    self.send_response(args.retry_status)
+                    if args.retry_status == 429:
+                        self.send_header("Retry-After", "1")
+                        with lock:
+                            counters["retry_at"][self.path] = time.monotonic()
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
@@ -158,7 +172,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="composer-downloads-") as tmp, ExitStack() as stack:
         urls = [stack.enter_context(origin(Handler)) for _ in range(args.origins)]
         run_benchmark(Path(tmp), urls, args.php, args.php_rs.resolve(strict=True),
-                      args.phar.resolve(strict=True), args.runs, args.packages, args.retry_once, counters, lock)
+                      args.phar.resolve(strict=True), args.runs, args.packages, args.retry_status, counters, lock)
 
 
 if __name__ == "__main__":
