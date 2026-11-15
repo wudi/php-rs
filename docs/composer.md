@@ -120,6 +120,10 @@ offers eight versions of each package and checks the selected versions and
 lock bytes. Add `--include-vm` to check the php-rs VM as well. Add `--include-direct-vm` to measure the official PHAR
 on the VM directly and compare it with the bridge. Use `--packages 2 --runs 1` for a quick check of transitive version selection.
 
+Run `python3 tests/bench/composer_metadata.py /path/to/composer.phar` to
+measure metadata request concurrency during `update --no-install`. A local
+HTTP repository delays each package response. The benchmark compares lock
+bytes and command output. Use `--parallel-http 4` to check an explicit limit.
 
 Pass `--with-scripts` to include the project's configured plugins and root
 scripts. Each result is compared with the official vendor snapshot from
