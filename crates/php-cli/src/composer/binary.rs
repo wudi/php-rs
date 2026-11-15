@@ -49,7 +49,12 @@ pub(super) fn directory(manifest: &Value, root: &Path, vendor: &Path) -> Result<
     }
 }
 
-pub(super) fn install(vendor: &Path, bin_dir: &Path, packages: &[Package]) -> Result<()> {
+pub(super) fn install(
+    vendor: &Path,
+    bin_dir: &Path,
+    packages: &[Package],
+    warn_on_overwrite: bool,
+) -> Result<()> {
     let directory = vendor.join(bin_dir);
     for package in packages {
         let Some(bins) = package.metadata.get("bin").and_then(Value::as_array) else {
@@ -100,7 +105,9 @@ pub(super) fn install(vendor: &Path, bin_dir: &Path, packages: &[Package]) -> Re
             {
                 Ok(file) => file,
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    warn("name conflicts with an existing file");
+                    if warn_on_overwrite {
+                        warn("name conflicts with an existing file");
+                    }
                     continue;
                 }
                 Err(error) => return Err(error.into()),

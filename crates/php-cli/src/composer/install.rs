@@ -1,13 +1,13 @@
 use serde_json::{Map, Value};
 use std::env;
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, File};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 use super::{
     Result, autoload, binary, cache::Cache, download, lockfile, metadata, platform_install,
-    scripts::Scripts, version,
+    scripts::Scripts, transaction, version,
 };
 
 #[derive(Default)]
@@ -120,17 +120,44 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     ) {
         return Ok(ExitCode::from(2));
     }
+    fs::create_dir_all(parent)?;
+    // Lock the stable parent directory rather than the vendor directory that
+    // is exchanged on commit. Release before running post-install scripts.
+    let install_lock = File::open(parent)?;
+    install_lock.lock()?;
+    if fs::symlink_metadata(&vendor).is_ok_and(|info| !info.is_dir()) {
+        return Err("vendor directory must be a real directory".into());
+    }
+    if fs::symlink_metadata(vendor.join("composer")).is_ok_and(|info| !info.is_dir()) {
+        return Err("vendor/composer must be a real directory".into());
+    }
     let installed = metadata::inventory(&packages, !options.no_dev);
     let installed_path = vendor.join("composer/installed.json");
-    if let Ok(existing) = read_json(&installed_path)
-        && existing == installed
+    let previous = if installed_path.try_exists()? {
+        Some(read_json(&installed_path)?)
+    } else {
+        None
+    };
+    let plan = transaction::Plan::build(&vendor, previous.as_ref(), &packages)?;
+    plan.report();
+    if previous.as_ref() == Some(&installed)
+        && plan.downloads.is_empty()
         && vendor.join("composer/installed.php").is_file()
         && vendor.join("composer/InstalledVersions.php").is_file()
-        && packages
-            .iter()
-            .all(|package| vendor.join(&package.name).is_dir())
     {
-        eprintln!("Nothing to install, update or remove");
+        let autoload_written = !options.no_autoloader && !scripts.has_listener("pre-autoload-dump");
+        if autoload_written {
+            autoload::write(
+                &root,
+                &vendor,
+                &vendor_dir,
+                &manifest,
+                &packages,
+                !options.no_dev,
+                &options.platform_filter,
+            )?;
+        }
+        drop(install_lock);
         return finish_install(
             &root,
             &vendor,
@@ -139,21 +166,13 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
             &packages,
             &options,
             &mut scripts,
-            false,
+            autoload_written,
         );
     }
-    if vendor.symlink_metadata().is_ok() && fs::read_dir(&vendor)?.next().is_some() {
-        return Err("native installation currently requires an empty vendor directory".into());
-    }
 
-    eprintln!(
-        "Package operations: {} installs, 0 updates, 0 removals",
-        packages.len()
-    );
-    fs::create_dir_all(parent)?;
     let work = tempfile::tempdir_in(parent)?;
     let staging = work.path().join("vendor");
-    fs::create_dir(&staging)?;
+    plan.prepare(&vendor, &staging, &bin_dir)?;
     let secure_http = manifest
         .pointer("/config/secure-http")
         .and_then(Value::as_bool)
@@ -162,13 +181,13 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         .then(|| Cache::from_config(&root, &manifest))
         .flatten();
     download::install(
-        &packages,
+        &plan.downloads,
         work.path(),
         &staging,
         secure_http,
         cache.as_ref(),
     )?;
-    binary::install(&staging, &bin_dir, &packages)?;
+    binary::install(&staging, &bin_dir, &packages, previous.is_none())?;
     metadata::write_inventory(
         &staging.join("composer"),
         &vendor_dir,
@@ -190,7 +209,8 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
             &options.platform_filter,
         )?;
     }
-    fs::rename(staging, &vendor)?;
+    transaction::publish(&staging, &vendor)?;
+    drop(install_lock);
     finish_install(
         &root,
         &vendor,
@@ -297,6 +317,19 @@ fn json_from_bytes(path: &Path, bytes: &[u8]) -> Result<Value> {
     Ok(value)
 }
 
+pub(super) fn valid_package_name(name: &str) -> bool {
+    name.split_once('/').is_some_and(|(vendor, package)| {
+        [vendor, package].into_iter().all(|part| {
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+        })
+    })
+}
+
 fn locked_packages(lock: &Value, options: &Options) -> Result<Vec<Package>> {
     let mut packages = Vec::new();
     for (key, dev) in [("packages", false), ("packages-dev", true)] {
@@ -311,16 +344,7 @@ fn locked_packages(lock: &Value, options: &Options) -> Result<Vec<Package>> {
             let version = entry["version"]
                 .as_str()
                 .ok_or("locked package has no version")?;
-            if !name.split_once('/').is_some_and(|(vendor, package)| {
-                [vendor, package].into_iter().all(|part| {
-                    !part.is_empty()
-                        && part != "."
-                        && part != ".."
-                        && part
-                            .bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
-                })
-            }) {
+            if !valid_package_name(name) {
                 return Err(format!("invalid locked package name: {name}").into());
             }
             let kind = entry["type"].as_str().unwrap_or("library");

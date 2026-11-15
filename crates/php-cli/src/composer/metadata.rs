@@ -9,7 +9,7 @@ use super::{Result, install::Package, lockfile::is_platform, relative_path, vers
 
 type Fields = Vec<(&'static str, Value)>;
 
-fn install_path(name: &str) -> String {
+pub(super) fn install_path(name: &str) -> String {
     let relative = relative_path(Path::new("composer"), Path::new(name));
     if relative.starts_with("..") {
         relative.to_string_lossy().into_owned()

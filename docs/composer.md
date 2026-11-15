@@ -3,14 +3,20 @@
 The command lives in php-rs and reads the project's Composer manifest and lock
 file directly. The official Composer 2.11.2 PHAR is the comparison reference.
 
-The initial installer can stage ZIP distributions from a lock file into a
-fresh vendor directory on Unix. It uses libcurl for transfers, checks locked
+The installer stages ZIP distributions from a lock file on Unix. It uses
+libcurl for transfers, checks locked
 SHA-1 digests when present, and uses the system `unzip` utility. The installer
 publishes the staged vendor tree after all selected packages have been
 extracted. It writes `vendor/composer/installed.json`, `installed.php`, and
 the Composer 2.11.2 `InstalledVersions.php` runtime class. Rust generates the
 inventory and the version table. Projects can use the PHP runtime class to
 query that table.
+
+When the installed inventory uses the standard vendor layout, a changed lock
+can update the vendor directory in place. Rust stages changes independently
+and atomically exchanges the directories on filesystems that support it.
+Packages with the same archive are retained. Source checkout updates and
+custom installer paths require further work.
 
 ```sh
 cargo build --release -p php-cli --bin php-rs
@@ -41,7 +47,7 @@ directory. Script aliases, argument placeholders, `@php`, `@composer` and
 `@putenv` are supported. `@php` uses php-rs, and `@putenv` affects subsequent
 child script processes. Use `--no-scripts` to skip the hooks. PHP callbacks,
 script process timeouts, plugins, optimized classmaps, Windows binary proxies,
-non-ZIP distributions, source checkouts and incremental changes
+non-ZIP distributions and source checkouts
 remain to be implemented. The installer downloads and extracts packages in
 parallel with up to 32 workers by default. Set `COMPOSER_MAX_PARALLEL_HTTP`
 to choose a limit from 1 to 50.

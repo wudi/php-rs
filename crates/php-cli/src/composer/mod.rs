@@ -10,6 +10,7 @@ mod metadata;
 mod platform;
 mod platform_install;
 mod scripts;
+mod transaction;
 mod tree_cache;
 mod version;
 

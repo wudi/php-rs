@@ -22,7 +22,7 @@ struct Transport {
 }
 
 pub(super) fn install(
-    packages: &[Package],
+    packages: &[&Package],
     work: &Path,
     vendor: &Path,
     secure_http: bool,
