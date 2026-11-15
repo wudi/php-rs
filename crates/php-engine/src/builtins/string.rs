@@ -114,21 +114,27 @@ fn rawurldecode(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 /// ext/standard/url.c:php_url_parse_ex2, goto targets turned into a mode.
 #[derive(Default)]
-pub(crate) struct UrlParts {
-    pub(crate) scheme: Option<Vec<u8>>,
-    pub(crate) host: Option<Vec<u8>>,
+pub(crate) struct UrlParts<'a> {
+    pub(crate) scheme: Option<Cow<'a, [u8]>>,
+    pub(crate) host: Option<Cow<'a, [u8]>>,
     pub(crate) port: Option<u16>,
-    pub(crate) user: Option<Vec<u8>>,
-    pub(crate) pass: Option<Vec<u8>>,
-    pub(crate) path: Option<Vec<u8>>,
-    pub(crate) query: Option<Vec<u8>>,
-    pub(crate) fragment: Option<Vec<u8>>,
+    pub(crate) user: Option<Cow<'a, [u8]>>,
+    pub(crate) pass: Option<Cow<'a, [u8]>>,
+    pub(crate) path: Option<Cow<'a, [u8]>>,
+    pub(crate) query: Option<Cow<'a, [u8]>>,
+    pub(crate) fragment: Option<Cow<'a, [u8]>>,
 }
 
-fn ctrl_strip(v: &[u8]) -> Vec<u8> {
-    v.iter()
-        .map(|&c| if c < 0x20 || c == 0x7f { b'_' } else { c })
-        .collect()
+fn ctrl_strip(v: &[u8]) -> Cow<'_, [u8]> {
+    let mut value = Cow::Borrowed(v);
+    if let Some(first) = v.iter().position(|&c| c.is_ascii_control()) {
+        for c in &mut value.to_mut()[first..] {
+            if c.is_ascii_control() {
+                *c = b'_';
+            }
+        }
+    }
+    value
 }
 
 /// strtol prefix: at least one digit, like `end != port_buf`.
@@ -159,7 +165,7 @@ enum Flow {
     Path(usize),
 }
 
-pub(crate) fn url_parse(s: &[u8]) -> Option<UrlParts> {
+pub(crate) fn url_parse(s: &[u8]) -> Option<UrlParts<'_>> {
     let ue = s.len();
     let mut ret = UrlParts::default();
     let mut has_port = false;
@@ -317,23 +323,15 @@ pub(crate) fn url_parse(s: &[u8]) -> Option<UrlParts> {
     Some(ret)
 }
 
-fn just_path(ret: &mut UrlParts, s: &[u8], sp: usize) {
+fn just_path<'a>(ret: &mut UrlParts<'a>, s: &'a [u8], sp: usize) {
     let ue = s.len();
     let mut e = ue;
     if let Some(p) = (sp..e).find(|&i| s[i] == b'#') {
-        ret.fragment = Some(if p + 1 < e {
-            ctrl_strip(&s[p + 1..e])
-        } else {
-            Vec::new()
-        });
+        ret.fragment = Some(ctrl_strip(&s[p + 1..e]));
         e = p;
     }
     if let Some(p) = (sp..e).find(|&i| s[i] == b'?') {
-        ret.query = Some(if p + 1 < e {
-            ctrl_strip(&s[p + 1..e])
-        } else {
-            Vec::new()
-        });
+        ret.query = Some(ctrl_strip(&s[p + 1..e]));
         e = p;
     }
     if sp < e || sp == ue {
@@ -342,7 +340,11 @@ fn just_path(ret: &mut UrlParts, s: &[u8], sp: usize) {
 }
 
 fn parse_url(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let url = vm.zval_to_bytes_silent(&arg(args, 0));
+    let input = arg(args, 0);
+    let url = match &input {
+        Zval::Str(s) => Cow::Borrowed(s.as_bytes()),
+        value => Cow::Owned(vm.zval_to_bytes_silent(value)),
+    };
     let key = if has_arg(args, 1) {
         to_long(&arg(args, 1))
     } else {
@@ -351,17 +353,17 @@ fn parse_url(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(r) = url_parse(&url) else {
         return Zval::Bool(false);
     };
-    let comp = |v: &Option<Vec<u8>>| v.clone().map_or(Zval::Null, |b| zs(b));
+    let comp = |v: Option<Cow<'_, [u8]>>| v.map_or(Zval::Null, |b| zs(b.into_owned()));
     if key > -1 {
         return match key {
-            0 => comp(&r.scheme),
-            1 => comp(&r.host),
+            0 => comp(r.scheme),
+            1 => comp(r.host),
             2 => r.port.map_or(Zval::Null, |p| Zval::Long(p as i64)),
-            3 => comp(&r.user),
-            4 => comp(&r.pass),
-            5 => comp(&r.path),
-            6 => comp(&r.query),
-            7 => comp(&r.fragment),
+            3 => comp(r.user),
+            4 => comp(r.pass),
+            5 => comp(r.path),
+            6 => comp(r.query),
+            7 => comp(r.fragment),
             _ => {
                 vm.arg_value_error(
                     2,
@@ -373,28 +375,28 @@ fn parse_url(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     let mut a = ZArray::new();
     if r.scheme.is_some() {
-        a.set(Key::from_bytes(b"scheme"), comp(&r.scheme));
+        a.set(Key::from_bytes(b"scheme"), comp(r.scheme));
     }
     if r.host.is_some() {
-        a.set(Key::from_bytes(b"host"), comp(&r.host));
+        a.set(Key::from_bytes(b"host"), comp(r.host));
     }
     if let Some(p) = r.port {
         a.set(Key::from_bytes(b"port"), Zval::Long(p as i64));
     }
     if r.user.is_some() {
-        a.set(Key::from_bytes(b"user"), comp(&r.user));
+        a.set(Key::from_bytes(b"user"), comp(r.user));
     }
     if r.pass.is_some() {
-        a.set(Key::from_bytes(b"pass"), comp(&r.pass));
+        a.set(Key::from_bytes(b"pass"), comp(r.pass));
     }
     if r.path.is_some() {
-        a.set(Key::from_bytes(b"path"), comp(&r.path));
+        a.set(Key::from_bytes(b"path"), comp(r.path));
     }
     if r.query.is_some() {
-        a.set(Key::from_bytes(b"query"), comp(&r.query));
+        a.set(Key::from_bytes(b"query"), comp(r.query));
     }
     if r.fragment.is_some() {
-        a.set(Key::from_bytes(b"fragment"), comp(&r.fragment));
+        a.set(Key::from_bytes(b"fragment"), comp(r.fragment));
     }
     Zval::Arr(std::rc::Rc::new(a))
 }

@@ -70,8 +70,8 @@ struct Url {
 
 fn parse_url(url: &[u8]) -> Option<Url> {
     let u = crate::builtins::string::url_parse(url)?;
-    let host = u.host.clone()?;
-    let path = u.path.clone()?;
+    let host = u.host?.into_owned();
+    let path = u.path?.into_owned();
     let ssl = u
         .scheme
         .as_deref()
@@ -79,8 +79,8 @@ fn parse_url(url: &[u8]) -> Option<Url> {
     Some(Url {
         host,
         port: u.port.filter(|&p| p != 0).unwrap_or(21),
-        user: u.user,
-        pass: u.pass,
+        user: u.user.map(std::borrow::Cow::into_owned),
+        pass: u.pass.map(std::borrow::Cow::into_owned),
         path,
         ssl,
     })

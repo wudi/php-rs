@@ -318,7 +318,7 @@ fn wrap(
         return None;
     }
     let u = super::string::url_parse(path)?;
-    let scheme = u.scheme.clone().unwrap_or_default();
+    let scheme = u.scheme.as_deref().unwrap_or_default();
     let use_ssl = scheme.len() > 4 && scheme[4] == b's';
     if mode.iter().any(|c| b"awx+".contains(c)) {
         errors.push("HTTP wrapper does not support writeable connections".into());
@@ -329,7 +329,7 @@ fn wrap(
         errors.push("HTTP wrapper full URI path does not allow CR or LF characters".into());
         return None;
     }
-    let host = u.host.clone().unwrap_or_default();
+    let host = u.host.as_deref().unwrap_or_default();
     let port = match u.port {
         Some(p) if p != 0 => p,
         _ => {
@@ -898,7 +898,7 @@ fn parse_header(
 }
 
 /// The redirect target for a `Location` header (http_fopen_wrapper.c:1120).
-fn redirect_path(u: &super::string::UrlParts, use_ssl: bool, port: u16, loc: &[u8]) -> Vec<u8> {
+fn redirect_path(u: &super::string::UrlParts<'_>, use_ssl: bool, port: u16, loc: &[u8]) -> Vec<u8> {
     let absolute = loc.len() >= 8
         && [b"http://".as_slice(), b"https://", b"ftp://", b"ftps://"]
             .iter()
