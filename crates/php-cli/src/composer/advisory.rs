@@ -109,6 +109,23 @@ impl Policy {
                 .is_none_or(|scopes| scopes.iter().any(|scope| scope == "install"))
     }
 
+    pub(super) fn has_install_filters(&self) -> bool {
+        self.lists
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(name, _)| name.as_str())
+            .chain(["malware"])
+            .any(|name| self.list_scope(name).is_some_and(|scope| scope.install))
+    }
+
+    pub(super) fn ignore_unreachable_install(&self) -> bool {
+        match &self.lists["ignore-unreachable"] {
+            Value::Array(scopes) => scopes.iter().any(|scope| scope == "install"),
+            _ => self.ignore_unreachable,
+        }
+    }
+
     pub(super) fn list_scope(&self, name: &str) -> Option<Scope> {
         if self.disable_lists || !is_filter_list(name) {
             return None;
@@ -162,14 +179,14 @@ impl Policy {
 
 #[derive(Clone, Copy)]
 pub(super) struct Scope {
-    install: bool,
+    pub(super) install: bool,
     update: bool,
 }
 
 struct Advisory {
     id: String,
     affected: Constraint,
-    scope: Option<Scope>,
+    filter: Option<(Scope, String)>,
 }
 
 #[derive(Default)]
@@ -193,7 +210,7 @@ impl Advisories {
             self.0.entry(name.to_owned()).or_default().push(Advisory {
                 id: id.to_owned(),
                 affected,
-                scope: None,
+                filter: None,
             });
         }
         Ok(())
@@ -225,7 +242,7 @@ impl Advisories {
             self.0.entry(name.to_owned()).or_default().push(Advisory {
                 id: entry["id"].as_str().unwrap_or(list).to_owned(),
                 affected,
-                scope: Some(scope),
+                filter: Some((scope, list.to_owned())),
             });
         }
         Ok(())
@@ -240,12 +257,31 @@ impl Advisories {
     ) -> bool {
         self.0.get(name).is_some_and(|entries| {
             entries.iter().any(|entry| {
-                entry.scope.map_or(
-                    !pinned,
-                    |scope| if locked { scope.install } else { scope.update },
-                ) && entry.affected.intersects(version)
+                entry.filter.as_ref().map_or(!pinned, |(scope, _)| {
+                    if locked { scope.install } else { scope.update }
+                }) && entry.affected.intersects(version)
             })
         })
+    }
+
+    pub(super) fn install_findings(
+        &self,
+        name: &str,
+        versions: &[Constraint],
+    ) -> BTreeSet<(&str, &str)> {
+        self.0
+            .get(name)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                let (scope, list) = entry.filter.as_ref()?;
+                (scope.install
+                    && versions
+                        .iter()
+                        .any(|version| entry.affected.intersects(version)))
+                .then_some((list.as_str(), entry.id.as_str()))
+            })
+            .collect()
     }
 
     pub(super) fn affecting(&self, name: &str, version: &Constraint) -> Vec<&str> {

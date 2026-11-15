@@ -523,6 +523,7 @@ def serve(root, commands):
             verify_audit(root, commands, address, bodies, encode, advisory, stats)
             verify_cooldown_block(root, commands, address, bodies, encode)
             verify_resolver_filters(root, commands, address, bodies, encode, stats)
+            verify_locked_filters(root, commands, address, bodies, encode, stats)
 
             print("Repository filter metadata, list opt-outs, scopes and locked versions matched")
             print("Default advisory blocking, overrides and unsatisfiable lock preservation matched")
@@ -943,6 +944,89 @@ def verify_resolver_filters(root, commands, address, bodies, encode, stats):
         locks.append(lock)
     assert locks[0] == locks[1], locks
     print("Resolver filter summary and API selection, request counts, policy bypass and rollback matched")
+
+
+def verify_locked_filters(root, commands, address, bodies, encode, stats):
+    summary = "/locked-filter-summary.json"
+    index = "/locked-filter/packages.json"
+    url = address.removesuffix("/repo") + "/locked-filter"
+    app_name, tools_name = "fixture/app", "fixture/tools"
+    finding = {"id": "PKG-fixture-locked", "constraint": "^1"}
+    records = {app_name: f"/locked-filter-packages/{app_name}.json",
+               tools_name: f"/locked-filter-packages/{tools_name}.json"}
+    manifest = {
+        "name": "fixture/locked-filters",
+        "require": {app_name: "^1"},
+        "require-dev": {tools_name: "^1"},
+        "config": {"secure-http": False},
+        "repositories": [{"packagist.org": False}, {
+            "type": "package", "package": [
+                {"name": name, "version": "1.0.0", "type": "metapackage"}
+                for name in records
+            ],
+        }, {"type": "composer", "url": url}],
+    }
+    metadata = {
+        "metadata-url": "/locked-filter-packages/%package%.json",
+        "filter": {"metadata": True, "lists": {"malware": {"enabled": True}}, "summary-url": summary},
+    }
+    bodies[index] = encode(metadata)
+    neutral = {key: value for key, value in os.environ.items() if not key.startswith("COMPOSER")}
+    for label, command in commands.items():
+        project = root / f"locked-filter-{label}"
+        project.mkdir()
+        config = project / "composer.json"
+        config.write_text(json.dumps(manifest))
+        cache = project / "cache"
+        run(command, project, cache, extra=["--no-blocking"])
+        before = (project / "composer.lock").read_bytes()
+        env = {**neutral, "COMPOSER_HOME": str(project / "home"), "COMPOSER_CACHE_DIR": str(cache)}
+
+        def install(*args, status=0):
+            proc = subprocess.run(
+                [*command, "install", "--no-scripts", "--no-plugins", "--no-interaction", "--no-ansi", *args],
+                cwd=project, env=env, capture_output=True, text=True, timeout=30,
+            )
+            assert proc.returncode == status, (label, args, proc.stdout, proc.stderr)
+            assert (project / "composer.lock").read_bytes() == before
+            return proc.stderr
+
+        for name, endpoint in records.items():
+            bodies[endpoint] = encode({"filter": {"malware": [finding]} if name == app_name else {}})
+        bodies[summary] = encode({"filter": {"malware": {app_name: "^1", tools_name: "^2"}}})
+        old_stats = stats.copy()
+        output = install("--dry-run", "--no-cache", status=2)
+        assert app_name in output and "malware" in output.lower(), output
+        assert not (project / "vendor").exists()
+        assert stats[summary] == old_stats[summary] + 1
+        assert stats[records[app_name]] == old_stats[records[app_name]] + 1
+        assert stats[records[tools_name]] == old_stats[records[tools_name]]
+        old_stats = stats.copy()
+        install("--no-blocking")
+        assert stats == old_stats
+        installed = project / "vendor" / "composer" / "installed.json"
+        installed_snapshot = installed.read_bytes()
+        install("--no-cache", status=2)
+        assert installed.read_bytes() == installed_snapshot
+
+        bodies[summary] = encode({"filter": {"malware": {tools_name: "^1"}}})
+        bodies[records[tools_name]] = encode({"filter": {"malware": [finding]}})
+        old_stats = stats.copy()
+        install("--no-dev", "--no-cache", "--dry-run")
+        assert all(stats[endpoint] == old_stats[endpoint] for endpoint in records.values())
+        assert tools_name in install("--no-cache", "--dry-run", status=2)
+
+        metadata_only = {**metadata, "filter": {
+            "metadata": True, "lists": {"malware": {"enabled": True}},
+        }}
+        bodies[index] = encode(metadata_only)
+        old_stats = stats.copy()
+        assert app_name in install("--no-cache", "--dry-run", status=2)
+        assert stats[summary] == old_stats[summary]
+        for endpoint in records.values():
+            assert stats[endpoint] == old_stats[endpoint] + 1
+        bodies[index] = encode(metadata)
+    print("Locked install filters, dry-run, development scope and vendor preservation matched")
 
 
 def run(command, project, cache, offline=False, error=False, extra=(), parallel=None):

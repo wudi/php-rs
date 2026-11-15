@@ -8,10 +8,13 @@ use std::process::{Command, ExitCode, Stdio};
 
 use super::{
     Result,
+    advisory::Policy,
     auth::Auth,
     autoload, binary,
     cache::{self, Cache, CachePaths},
+    constraint::Constraint,
     download, git_source, lockfile, metadata, path_repository, platform_install, preference,
+    repository,
     scripts::Scripts,
     transaction, update, version,
 };
@@ -21,6 +24,8 @@ pub(super) struct Options {
     pub(super) directory: PathBuf,
     pub(super) no_dev: bool,
     pub(super) no_cooldown: bool,
+    no_blocking: bool,
+    filter_locked: bool,
     pub(super) no_scripts: bool,
     no_plugins: bool,
     no_autoloader: bool,
@@ -78,7 +83,8 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     };
     let root = options.directory.canonicalize()?;
-    run_in_project(&root, options, false)
+    let no_blocking = options.no_blocking;
+    run_in_project(&root, options, no_blocking)
 }
 
 pub(super) fn run_in_project(
@@ -107,6 +113,8 @@ pub(super) fn run_in_project(
         );
         return update::resolve_and_install(root, &source, &manifest, options, no_blocking);
     }
+    options.no_blocking |= no_blocking;
+    options.filter_locked = true;
     let lock = read_json(&lock_path)?;
     let mut scripts = scripts(root, &manifest, &options)?;
     let status = scripts.dispatch("pre-install-cmd")?;
@@ -219,6 +227,12 @@ pub(super) fn install_locked(
                 !options.no_dev,
                 &options.platform_filter,
             ))
+    {
+        return Ok(ExitCode::from(2));
+    }
+    if options.filter_locked
+        && !packages.is_empty()
+        && blocked_locked_packages(root, source, manifest, lock, &packages, &options)?
     {
         return Ok(ExitCode::from(2));
     }
@@ -510,6 +524,7 @@ pub(super) fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<
                 return Ok(None);
             }
             Some("--no-cooldown") => options.no_cooldown = true,
+            Some("--no-blocking" | "--no-security-blocking") => options.no_blocking = true,
             Some("--no-dev") => options.no_dev = true,
             Some("--dev") => options.no_dev = false,
             Some("--no-scripts") => options.no_scripts = true,
@@ -650,6 +665,66 @@ pub(super) fn zip_dist(entry: &Value) -> bool {
 
 fn path_dist(dist: &Value) -> bool {
     dist["type"].as_str() == Some("path") && dist["url"].as_str().is_some_and(|url| !url.is_empty())
+}
+
+fn blocked_locked_packages(
+    root: &Path,
+    source: &[u8],
+    manifest: &Value,
+    lock: &Value,
+    packages: &[Package],
+    options: &Options,
+) -> Result<bool> {
+    let policy = Policy::new(manifest, options.no_blocking);
+    if !policy.has_install_filters() {
+        return Ok(false);
+    }
+    let mut versions: std::collections::BTreeMap<&str, Vec<Constraint>> = packages
+        .iter()
+        .map(|package| {
+            (
+                package.name.as_str(),
+                vec![Constraint::exact(package.normalized.clone())],
+            )
+        })
+        .collect();
+    for alias in lock["aliases"].as_array().into_iter().flatten() {
+        if let (Some(name), Some(original), Some(normalized)) = (
+            alias["package"].as_str(),
+            alias["version"].as_str(),
+            alias["alias_normalized"].as_str(),
+        ) && let Some(versions) = versions.get_mut(name)
+            && versions
+                .iter()
+                .any(|version| version.intersects(&Constraint::exact(original.to_owned())))
+        {
+            versions.push(Constraint::exact(normalized.to_owned()));
+        }
+    }
+    let filters =
+        repository::locked_filters(root, source, manifest, &versions, options.no_cache, &policy)?;
+    let mut blocked = false;
+    for package in packages {
+        let ids = filters.install_findings(&package.name, &versions[package.name.as_str()]);
+        if !ids.is_empty() {
+            if !blocked {
+                eprintln!(
+                    "Your lock file does not contain a compatible set of packages. Please run composer update."
+                );
+                blocked = true;
+            }
+            eprintln!(
+                "  {} {} is blocked by dependency policy filters: {}.",
+                package.name,
+                package.version,
+                ids.into_iter()
+                    .map(|(list, id)| format!("{list} ({id})"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+    }
+    Ok(blocked)
 }
 
 pub(super) fn locked_packages(
