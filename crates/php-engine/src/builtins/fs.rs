@@ -421,6 +421,10 @@ fn realpath(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
         vm.realpath_cache.shift_remove(full.as_ref());
     }
+    if let Some(is_dir) = realpath_cached_parent(vm, &full, now) {
+        realpath_cache_add(vm, &full, &full, is_dir);
+        return Zval::Str(ZStr::from_slice(&full));
+    }
     // zend_virtual_cwd.c:tsrm_realpath_r with CWD_REALPATH: every component is
     // lstat'd, symlinks are read and re-resolved, and a trailing slash or a
     // non-existent final component fails even when the target exists.
@@ -437,6 +441,23 @@ fn realpath(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         None if matches!(path.as_ref(), b"." | b"./") => Zval::Str(ZStr::from(".")),
         None => Zval::Bool(false),
     }
+}
+
+// Zend lstat's the final component before recursively resolving its parent.
+// A cached canonical parent makes that recursion unnecessary. Symlinks still
+// go through the resolver, which reads and resolves their targets.
+fn realpath_cached_parent(vm: &Vm, full: &[u8], now: i64) -> Option<bool> {
+    let slash = memchr::memrchr(b'/', full)?;
+    let (parent, leaf) = (&full[..slash], &full[slash + 1..]);
+    if matches!(leaf, b"" | b"." | b"..") {
+        return None;
+    }
+    let entry = vm.realpath_cache.get(parent)?;
+    if !entry.is_dir || entry.expires < now || entry.resolved != parent {
+        return None;
+    }
+    let metadata = std::fs::symlink_metadata(os_path(full)).ok()?;
+    (!metadata.file_type().is_symlink()).then(|| metadata.is_dir())
 }
 
 /// `tsrm_realpath_r` (zend_virtual_cwd.c:489) for absolute paths, `CWD_REALPATH`.
