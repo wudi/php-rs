@@ -54,8 +54,8 @@ To try native classmap source cleaning on the VM, set
 `PHP_RS_COMPOSER_NATIVE_CLASSMAP=1` as well. This experimental option
 uses the native cleaner for raw PHP source with multiple declaration
 matches and delegates heredocs and other inputs to the pinned Composer
-cleaner. The experiment loads the cleaner through the bridge, so its
-reflection source location differs from the official PHAR.
+cleaner. The VM verifies the exact cleaner source before compiling the
+native branch into the original PHAR method.
 
 ## Reproduce the differential benchmark
 

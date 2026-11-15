@@ -3,6 +3,41 @@
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
+/// Add the optional native branch to the pinned PHAR method before parsing.
+/// Keeping the injected source on the existing line preserves reflection and
+/// diagnostics for the rest of the original class.
+pub(crate) fn patch_cleaner(vm: &Vm, filename: &[u8], source: &[u8]) -> Option<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+
+    const SOURCE_SHA256: [u8; 32] = [
+        0xd5, 0x5d, 0x9c, 0x8a, 0xb4, 0x6f, 0x74, 0x98, 0x01, 0x14, 0xcd, 0x9b, 0x9b, 0xb3, 0xb7,
+        0xfc, 0x39, 0xcb, 0x7c, 0x2e, 0x47, 0x31, 0x56, 0x8a, 0x0c, 0x7d, 0xbc, 0x22, 0xa4, 0x10,
+        0xd8, 0xbe,
+    ];
+    if !filename.starts_with(b"phar://")
+        || !filename.ends_with(b"/class-map-generator/src/PhpFileCleaner.php")
+        || !vm
+            .builtin_fns
+            .contains_key(b"php_rs_composer_clean_source".as_slice())
+        || Sha256::digest(source).as_slice() != SOURCE_SHA256
+    {
+        return None;
+    }
+    let entry = b"public function clean(): string\n{";
+    let offset = memchr::memmem::find(source, entry)? + entry.len();
+    let branch = concat!(
+        " if ($this->rawContents && $this->index === 0 && $this->maxMatches > 1",
+        " && \\function_exists('php_rs_composer_clean_source')) {",
+        " $native = \\php_rs_composer_clean_source($this->contents);",
+        " if (\\is_string($native)) { $this->index = $this->len; return $native; } }",
+    );
+    let mut patched = Vec::with_capacity(source.len() + branch.len());
+    patched.extend_from_slice(&source[..offset]);
+    patched.extend_from_slice(branch.as_bytes());
+    patched.extend_from_slice(&source[offset..]);
+    Some(patched)
+}
+
 pub(super) fn clean_composer_source(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(Zval::Str(source)) = args.first() else {
         return Zval::Null;

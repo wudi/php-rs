@@ -9,7 +9,7 @@ pub mod calendar;
 pub mod class_registry;
 pub mod classes;
 pub mod classobj;
-mod composer;
+pub(crate) mod composer;
 pub mod constants;
 pub mod context;
 pub mod conv;
