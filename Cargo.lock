@@ -1994,7 +1994,8 @@ dependencies = [
  "php-engine",
  "php-lexer",
  "php-parser",
- "sha2 0.11.1",
+ "serde_json",
+ "sha1 0.11.0",
  "tempfile",
 ]
 

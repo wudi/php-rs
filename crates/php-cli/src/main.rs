@@ -25,8 +25,6 @@ fn escape(text: &[u8]) -> String {
 }
 
 fn main() -> ExitCode {
-    // The native Composer launcher and archive workers never run PHP in this
-    // process. The PHP CLI reached by exec initializes its own process title.
     if let Some(status) = composer::dispatch(std::env::args_os().skip(1)) {
         return status;
     }
