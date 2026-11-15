@@ -160,6 +160,33 @@ impl Constraint {
             .iter()
             .any(|range| other.0.iter().any(|candidate| range.intersects(candidate)))
     }
+
+    pub(super) fn intersects_ignoring_upper(&self, other: &Self) -> bool {
+        if self.intersects(other) {
+            return true;
+        }
+        let numeric: Vec<_> = self
+            .0
+            .iter()
+            .filter(|range| !range.empty && range.branch.is_none())
+            .collect();
+        if numeric.iter().any(|range| range.upper.is_none()) {
+            return false;
+        }
+        let Some(upper) = numeric
+            .into_iter()
+            .filter_map(|range| range.upper.as_ref())
+            .max_by(|a, b| compare(&a.version, &b.version))
+        else {
+            return false;
+        };
+        let mut extension = Interval::default();
+        extension.apply(">=", upper.version.clone());
+        other
+            .0
+            .iter()
+            .any(|candidate| extension.intersects(candidate))
+    }
 }
 
 fn apply_term(interval: &mut Interval, operator: &str, text: &str) -> Option<()> {

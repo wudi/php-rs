@@ -5,7 +5,9 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
-use super::{Result, autoload, binary, cache::Cache, download, lockfile, metadata, version};
+use super::{
+    Result, autoload, binary, cache::Cache, download, lockfile, metadata, platform_install, version,
+};
 
 #[derive(Default)]
 struct Options {
@@ -15,6 +17,7 @@ struct Options {
     no_plugins: bool,
     no_autoloader: bool,
     no_cache: bool,
+    platform_filter: platform_install::Filter,
 }
 
 pub(super) struct Package {
@@ -80,6 +83,15 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     if !lockfile::validate_graph(&manifest, &lock, !options.no_dev) {
         return Ok(ExitCode::from(2));
     }
+    if !platform_install::validate(
+        &manifest,
+        &lock,
+        &packages,
+        !options.no_dev,
+        &options.platform_filter,
+    ) {
+        return Ok(ExitCode::from(2));
+    }
     let vendor_dir = env::var_os("COMPOSER_VENDOR_DIR")
         .map(PathBuf::from)
         .or_else(|| {
@@ -118,6 +130,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
                 &manifest,
                 &packages,
                 !options.no_dev,
+                &options.platform_filter,
             )?;
         }
         return Ok(ExitCode::SUCCESS);
@@ -166,6 +179,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
             &manifest,
             &packages,
             !options.no_dev,
+            &options.platform_filter,
         )?;
     }
     fs::rename(staging, vendor)?;
@@ -189,6 +203,18 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Opti
             Some("--no-plugins") => options.no_plugins = true,
             Some("--no-autoloader") => options.no_autoloader = true,
             Some("--no-cache") => options.no_cache = true,
+            Some("--ignore-platform-reqs") => options.platform_filter.all = true,
+            Some("--ignore-platform-req") => {
+                let name = args.next().ok_or("missing platform requirement")?;
+                options
+                    .platform_filter
+                    .add(name.to_str().ok_or("invalid platform requirement")?)?;
+            }
+            Some(arg) if arg.starts_with("--ignore-platform-req=") => {
+                options
+                    .platform_filter
+                    .add(&arg["--ignore-platform-req=".len()..])?;
+            }
             Some("--no-interaction" | "-n" | "--no-progress" | "--no-ansi" | "--prefer-dist") => {}
             Some("--working-dir" | "-d") => {
                 options.directory = args.next().ok_or("missing working directory")?.into();

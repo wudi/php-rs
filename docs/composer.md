@@ -32,7 +32,12 @@ checks supported version constraints against locked packages, aliases, and
 virtual providers. The fixed lock graph is checked for missing or incompatible
 transitive dependencies, conflicts, and overlapping replacements. Full
 constraint coverage and Composer's solver diagnostics remain in progress.
-Optimized classmap generation, install-time platform validation, Windows binary proxies, plugins,
+Before downloading, Rust checks required PHP packages, extensions, and Composer
+API versions against the bundled php-rs platform and the lock's
+`platform-overrides`. It honors `--ignore-platform-reqs` and repeated
+`--ignore-platform-req` patterns, including `php+` for ignoring the upper bound.
+Linked library detection and platform conflict checks are still pending.
+Optimized classmap generation, Windows binary proxies, plugins,
 scripts, non-ZIP distributions, source checkouts and incremental changes
 remain to be implemented. The installer downloads and extracts packages in
 parallel with up to 32 workers by default. Set `COMPOSER_MAX_PARALLEL_HTTP`

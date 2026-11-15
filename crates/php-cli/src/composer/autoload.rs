@@ -9,7 +9,7 @@ use php_ast::{Stmt, StmtKind};
 use regex::Regex;
 use serde_json::Value;
 
-use super::{Result, install::Package, metadata::php_string, platform};
+use super::{Result, install::Package, metadata::php_string, platform, platform_install::Filter};
 
 #[derive(Clone, Copy)]
 enum Base {
@@ -101,6 +101,7 @@ pub(super) fn write(
     manifest: &Value,
     packages: &[Package],
     dev: bool,
+    platform_filter: &Filter,
 ) -> Result<()> {
     let mut entries = vec![&manifest["autoload"]];
     if dev {
@@ -212,7 +213,7 @@ pub(super) fn write(
         )?;
     }
     let platform_path = directory.join("platform_check.php");
-    match platform::check_file(manifest, packages)? {
+    match platform::check_file(manifest, packages, platform_filter)? {
         Some(source) => write_changed(&platform_path, source.as_bytes())?,
         None => match fs::remove_file(platform_path) {
             Ok(()) => {}

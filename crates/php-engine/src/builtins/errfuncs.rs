@@ -2391,40 +2391,26 @@ pub(crate) fn fpm_get_status(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::arr(a)
 }
 
-fn phpversion(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+/// Module version reported by phpversion() for a lower-case extension name.
+pub fn extension_version(extension: &[u8]) -> Option<&'static str> {
+    match extension {
+        b"dom" => Some("20031129"),
+        b"mysqlnd" => Some(super::mysqli::mysqlnd_version()),
+        b"zip" => Some(super::zip::VERSION),
+        b"openssl" => Some(super::openssl::VERSION),
+        b"simplexml" => Some(super::simplexml::VERSION),
+        b"core" | b"standard" => Some(super::constants::PHP_VERSION),
+        _ => EXTENSIONS
+            .iter()
+            .any(|name| name.as_bytes().eq_ignore_ascii_case(extension))
+            .then_some(super::constants::PHP_VERSION),
+    }
+}
+
+fn phpversion(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if has_arg(a, 0) && !arg(a, 0).is_null() {
-        // every bundled module registers PHP_VERSION as its version except
-        // zip and openssl; libxml's own version is not exposed by phpversion()
-        let ext = _vm.zval_to_bytes_silent(&arg(a, 0)).to_ascii_lowercase();
-        let listed = get_loaded_extensions(_vm, &mut [])
-            .as_arr()
-            .map(|a| {
-                a.values().any(|v| match v.deref() {
-                    Zval::Str(s) => s.as_bytes().eq_ignore_ascii_case(&ext),
-                    _ => false,
-                })
-            })
-            .unwrap_or(false);
-        // ext/dom reports its own API version and is not in the PHP-version set
-        if ext == b"dom" {
-            return Zval::from("20031129");
-        }
-        if ext == b"core" || ext == b"standard" || listed {
-            if ext == b"mysqlnd" {
-                return Zval::from(super::mysqli::mysqlnd_version());
-            }
-            if ext == b"zip" {
-                return Zval::from(super::zip::VERSION);
-            }
-            if ext == b"openssl" {
-                return Zval::from(super::openssl::VERSION);
-            }
-            if ext == b"simplexml" {
-                return Zval::from(super::simplexml::VERSION);
-            }
-            return Zval::from(super::constants::PHP_VERSION);
-        }
-        return Zval::Bool(false);
+        let extension = vm.zval_to_bytes_silent(&arg(a, 0)).to_ascii_lowercase();
+        return extension_version(&extension).map_or(Zval::Bool(false), Zval::from);
     }
     Zval::from(super::constants::PHP_VERSION)
 }
@@ -2970,6 +2956,75 @@ fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     ))
 }
 
+pub const EXTENSIONS: [&str; 66] = [
+    "Core",
+    "date",
+    "lexbor",
+    "openssl",
+    "pcre",
+    "sqlite3",
+    "zlib",
+    "bcmath",
+    "bz2",
+    "calendar",
+    "ctype",
+    "curl",
+    "dba",
+    "uri",
+    "json",
+    "mbstring",
+    "SPL",
+    "FFI",
+    "fileinfo",
+    "filter",
+    "ftp",
+    "gd",
+    "gettext",
+    "gmp",
+    "hash",
+    "iconv",
+    "intl",
+    "session",
+    "ldap",
+    "standard",
+    "libxml",
+    "mysqlnd",
+    "mysqli",
+    "odbc",
+    "Zend OPcache",
+    "pcntl",
+    "PDO",
+    "pdo_dblib",
+    "pdo_mysql",
+    "PDO_ODBC",
+    "pdo_pgsql",
+    "pdo_sqlite",
+    "pgsql",
+    "Phar",
+    "posix",
+    "random",
+    "readline",
+    "Reflection",
+    "exif",
+    "shmop",
+    "SimpleXML",
+    "snmp",
+    "soap",
+    "sockets",
+    "sodium",
+    "sysvmsg",
+    "sysvsem",
+    "sysvshm",
+    "tidy",
+    "tokenizer",
+    "dom",
+    "xml",
+    "xmlreader",
+    "xmlwriter",
+    "xsl",
+    "zip",
+];
+
 /// `get_loaded_extensions()` (basic_functions.c): the module registry in
 /// MINIT order. php-rs implements a subset, so the reference build's registry
 /// is spelled out to keep the list and its order identical.
@@ -2978,74 +3033,6 @@ fn get_loaded_extensions(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
         // the only Zend extension the reference build loads
         return Zval::arr([Zval::from("Zend OPcache")].into_iter().collect());
     }
-    const EXTENSIONS: [&str; 66] = [
-        "Core",
-        "date",
-        "lexbor",
-        "openssl",
-        "pcre",
-        "sqlite3",
-        "zlib",
-        "bcmath",
-        "bz2",
-        "calendar",
-        "ctype",
-        "curl",
-        "dba",
-        "uri",
-        "json",
-        "mbstring",
-        "SPL",
-        "FFI",
-        "fileinfo",
-        "filter",
-        "ftp",
-        "gd",
-        "gettext",
-        "gmp",
-        "hash",
-        "iconv",
-        "intl",
-        "session",
-        "ldap",
-        "standard",
-        "libxml",
-        "mysqlnd",
-        "mysqli",
-        "odbc",
-        "Zend OPcache",
-        "pcntl",
-        "PDO",
-        "pdo_dblib",
-        "pdo_mysql",
-        "PDO_ODBC",
-        "pdo_pgsql",
-        "pdo_sqlite",
-        "pgsql",
-        "Phar",
-        "posix",
-        "random",
-        "readline",
-        "Reflection",
-        "exif",
-        "shmop",
-        "SimpleXML",
-        "snmp",
-        "soap",
-        "sockets",
-        "sodium",
-        "sysvmsg",
-        "sysvsem",
-        "sysvshm",
-        "tidy",
-        "tokenizer",
-        "dom",
-        "xml",
-        "xmlreader",
-        "xmlwriter",
-        "xsl",
-        "zip",
-    ];
     Zval::arr(EXTENSIONS.iter().map(|s| Zval::from(*s)).collect())
 }
 

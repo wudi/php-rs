@@ -5,7 +5,10 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::{Map, Value};
 
-use super::{Result, constraint::Constraint, install::Package, metadata::php_string, version};
+use super::{
+    Result, constraint::Constraint, install::Package, metadata::php_string,
+    platform_install::Filter, version,
+};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct Minimum {
@@ -13,9 +16,13 @@ struct Minimum {
     exclusive: bool,
 }
 
-pub(super) fn check_file(manifest: &Value, packages: &[Package]) -> Result<Option<String>> {
+pub(super) fn check_file(
+    manifest: &Value,
+    packages: &[Package],
+    filter: &Filter,
+) -> Result<Option<String>> {
     let check = manifest.pointer("/config/platform-check");
-    if check.and_then(Value::as_bool) == Some(false) {
+    if filter.all || check.and_then(Value::as_bool) == Some(false) {
         return Ok(None);
     }
     let check_extensions = check.and_then(Value::as_bool) == Some(true);
@@ -55,6 +62,9 @@ pub(super) fn check_file(manifest: &Value, packages: &[Package]) -> Result<Optio
         .chain([root])
     {
         for (name, constraint) in links(package, "require") {
+            if filter.ignores(name) {
+                continue;
+            }
             if matches!(name, "php" | "php-64bit") {
                 minimum = minimum.max(lower_bound(constraint)?);
                 php64 |= name == "php-64bit";
