@@ -225,6 +225,10 @@ final class CachedZipDownloader extends ZipDownloader
 
     protected function extract(\Composer\Package\PackageInterface $package, string $file, string $path): PromiseInterface
     {
+        if (PHP_OS_FAMILY !== 'Darwin') {
+            return parent::extract($package, $file, $path);
+        }
+
         // Injected unzip options can request diagnostics, testing, or other
         // operations whose effects cannot be reproduced by cloning a tree.
         foreach (['UNZIP', 'UNZIPOPT'] as $name) {
@@ -539,7 +543,7 @@ final class LockedInstallApplication extends Application
         bool $withoutHooks,
         bool $reinstall = false
     ): void {
-        if (PHP_OS_FAMILY !== 'Darwin' || PHP_VERSION_ID < 70400
+        if (!in_array(PHP_OS_FAMILY, ['Darwin', 'Linux'], true) || PHP_VERSION_ID < 70400
             || !\Composer\Cache::isUsable($composer->getConfig()->get('cache-files-dir'))) {
             return;
         }

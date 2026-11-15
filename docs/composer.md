@@ -48,7 +48,10 @@ and `composer clear-cache --gc` prune extracted trees older than Composer’s
 from when each tree was cached. Installers sharing a cache can reuse a scan's
 expiry deadline for up to one minute. Install-time pruning runs alongside
 restoration, and each restored tree has its own expiry check.
-Extracted trees have no automatic size limit.
+Extracted trees have no automatic size limit. Linux uses the same
+empty-directory checks and cleanup for standard ZIP downloads during locked
+installs with an archive cache. Composer performs extraction and manages
+the archive cache on Linux.
 
 Set `PHP_RS_COMPOSER_UPSTREAM=1` to run the official entry point without the
 optimizations, using the same pinned PHAR. Standalone help and version flags
