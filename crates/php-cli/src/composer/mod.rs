@@ -159,8 +159,14 @@ fn runtime_dir() -> Result<PathBuf> {
     if !path.is_absolute() {
         return Err("Composer runtime cache directory must be absolute".into());
     }
-    fs::create_dir_all(&path)?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+    // A warm cache already has private permissions. Avoid a mkdir and chmod
+    // on every invocation, including when that directory is mounted read-only.
+    if !fs::metadata(&path)
+        .is_ok_and(|metadata| metadata.is_dir() && metadata.permissions().mode() & 0o7777 == 0o700)
+    {
+        fs::create_dir_all(&path)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+    }
     Ok(path)
 }
 
