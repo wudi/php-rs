@@ -13,7 +13,7 @@ use super::{
     Result,
     cache::Cache,
     git_source,
-    install::{Package, extract_package},
+    install::{Package, extract_package, zip_dist},
     tree_cache::TreeCache,
 };
 
@@ -29,7 +29,7 @@ pub(super) fn install(
     secure_http: bool,
     cache: Option<&Cache>,
     git_cache: Option<&git_source::Cache>,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let limit = env::var("COMPOSER_MAX_PARALLEL_HTTP")
         .ok()
         .and_then(|value| value.trim().parse::<i32>().ok())
@@ -48,7 +48,8 @@ pub(super) fn install(
         let mut workers = Vec::new();
         for _ in 0..limit.min(packages.len()) {
             let worker = thread::Builder::new().spawn_scoped(scope, || {
-                let result = (|| -> Result<()> {
+                let result = (|| -> Result<Vec<String>> {
+                    let mut dist_fallbacks = Vec::new();
                     let mut request = Easy::new();
                     request.connect_timeout(Duration::from_secs(15))?;
                     request.timeout(Duration::from_secs(300))?;
@@ -59,17 +60,41 @@ pub(super) fn install(
                             break;
                         };
                         if let Some(source) = &package.git {
-                            source
-                                .install(
-                                    &package.name,
-                                    work,
-                                    vendor,
-                                    transport.secure_http,
-                                    transport.offline,
-                                    git_cache,
-                                )
-                                .map_err(|error| format!("{}: {error}", package.name))?;
-                            continue;
+                            match source.prepare(
+                                transport.secure_http,
+                                transport.offline,
+                                git_cache,
+                            ) {
+                                Ok(mirror) => {
+                                    if let Some(vendor) = vendor {
+                                        source
+                                            .install(
+                                                &package.name,
+                                                work,
+                                                vendor,
+                                                transport.secure_http,
+                                                transport.offline,
+                                                mirror.as_deref(),
+                                            )
+                                            .map_err(|error| {
+                                                format!("{}: {error}", package.name)
+                                            })?;
+                                    }
+                                    continue;
+                                }
+                                Err(error) => {
+                                    let failure = format!(
+                                        "Failed to download {} from source: {error}",
+                                        package.name
+                                    );
+                                    if !package.metadata.get("dist").is_some_and(zip_dist) {
+                                        return Err(failure.into());
+                                    }
+                                    eprintln!("    {failure}");
+                                    eprintln!("    Now trying to download from dist");
+                                    dist_fallbacks.push(package.name.clone());
+                                }
+                            }
                         }
                         let archive = work.join(format!("{index}.zip"));
                         if let Some(cache) = cache
@@ -83,7 +108,7 @@ pub(super) fn install(
                                 continue;
                             }
                             if transport.offline && !package.url.starts_with("file://") {
-                                return extracted;
+                                extracted?;
                             }
                         }
                         if vendor.is_none() {
@@ -98,7 +123,7 @@ pub(super) fn install(
                             std::fs::remove_file(archive)?;
                         }
                     }
-                    Ok(())
+                    Ok(dist_fallbacks)
                 })();
                 if result.is_err() {
                     cancelled.store(true, Relaxed);
@@ -108,17 +133,21 @@ pub(super) fn install(
             workers.push(worker);
         }
         let mut first_error = None;
+        let mut dist_fallbacks = Vec::new();
         for worker in workers {
-            if let Err(error) = worker
+            match worker
                 .join()
                 .map_err(|_| "package download worker panicked")?
             {
-                first_error.get_or_insert(error);
+                Ok(fallbacks) => dist_fallbacks.extend(fallbacks),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
             }
         }
         match first_error {
             Some(error) => Err(error.into()),
-            None => Ok(()),
+            None => Ok(dist_fallbacks),
         }
     })
 }

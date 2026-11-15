@@ -199,7 +199,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
             }
         }
     }
-    let installed = metadata::inventory(&packages, !options.no_dev);
+    let mut installed = metadata::inventory(&packages, !options.no_dev);
     let plan = transaction::Plan::build(&vendor, previous.as_ref(), &packages)?;
     plan.report();
     let secure_http = manifest
@@ -264,7 +264,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     let work = tempfile::tempdir_in(parent)?;
     let staging = work.path().join("vendor");
     plan.prepare(&vendor, &staging, &bin_dir)?;
-    download::install(
+    let dist_fallbacks = download::install(
         &plan.downloads,
         work.path(),
         Some(&staging),
@@ -272,6 +272,15 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         cache.as_ref(),
         git_cache.as_ref(),
     )?;
+    if !dist_fallbacks.is_empty() {
+        for name in dist_fallbacks {
+            let index = packages
+                .binary_search_by(|package| package.name.cmp(&name))
+                .expect("fallback package is in the installation plan");
+            packages[index].git = None;
+        }
+        installed = metadata::inventory(&packages, !options.no_dev);
+    }
     binary::install(&staging, &bin_dir, &packages, previous.is_none())?;
     metadata::write_inventory(
         &staging.join("composer"),
@@ -445,7 +454,7 @@ pub(super) fn valid_package_name(name: &str) -> bool {
     })
 }
 
-fn zip_dist(entry: &Value) -> bool {
+pub(super) fn zip_dist(entry: &Value) -> bool {
     entry["type"].as_str() == Some("zip")
         && entry["url"].as_str().is_some_and(|url| {
             ["https://", "http://", "file://"]

@@ -206,6 +206,45 @@ def verify_install(root, port, official, native, flags):
         run(command + install + ["--prefer-install=dist"], project, env)
         assert snapshot()[0]["packages"][0]["installation-source"] == "source"
 
+    valid_source = pkg["source"].copy()
+    valid_dist = pkg["dist"].copy()
+    pkg["source"]["url"] += "-missing"
+    generate()
+    fallback = None
+    for index, command in enumerate((official, native)):
+        shutil.rmtree(project / "vendor", ignore_errors=True)
+        settings = dict(env, COMPOSER_CACHE_FILES_DIR=str(root / f"fallback-cache-{index}"))
+        run(command + install + ["--prefer-source", "--download-only"], project, settings)
+        assert not (project / "vendor").exists()
+        saved_archive = zip_path.with_suffix(".saved")
+        zip_path.rename(saved_archive)
+        try:
+            run(command + install + ["--prefer-source"], project, settings)
+        finally:
+            saved_archive.rename(zip_path)
+        actual = snapshot()
+        assert actual[0]["packages"][0]["installation-source"] == "dist"
+        assert json.loads(actual[1]) == [True, ref]
+        if fallback is None:
+            fallback = actual
+        else:
+            assert actual == fallback
+
+    for broken_source, broken_dist, preference, settings in [
+        (dict(valid_source, url=valid_source["url"] + "-uncached"), valid_dist,
+         "--prefer-source", offline),
+        (dict(valid_source, reference="f" * 40), valid_dist, "--prefer-source", env),
+        (valid_source, dict(valid_dist, url=(root / "missing.zip").as_uri()),
+         "--prefer-dist", env),
+    ]:
+        pkg["source"], pkg["dist"] = broken_source, broken_dist
+        generate()
+        for command in (official, native):
+            shutil.rmtree(project / "vendor", ignore_errors=True)
+            run(command + install + [preference], project, settings, success=False)
+            if command == native:
+                assert not checkout.exists()
+
     print("Composer 2.11.2 source checkout, inventory/autoload, offline cache handoff, update, dirty/failed transaction and preference passed")
 
 

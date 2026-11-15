@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde_json::Value;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 use regex::{Captures, Regex};
 
@@ -39,29 +39,55 @@ impl Source {
         })
     }
 
+    pub(super) fn is_local(&self) -> bool {
+        self.url.starts_with("file://") || Path::new(&self.url).is_absolute()
+    }
+
+    pub(super) fn prepare(
+        &self,
+        secure_http: bool,
+        offline: bool,
+        cache: Option<&Cache>,
+    ) -> Result<Option<PathBuf>> {
+        if self.is_local() {
+            return Ok(self.mirror(cache, offline, secure_http).unwrap_or_default());
+        }
+        if !offline && cache.is_some_and(|cache| !cache.read_only) {
+            self.check_transport(secure_http)?;
+        }
+        let mirror = self.mirror(cache, offline, secure_http)?;
+        if mirror.is_none() {
+            static GIT_AVAILABLE: OnceLock<bool> = OnceLock::new();
+            if !GIT_AVAILABLE.get_or_init(|| {
+                git(true, true)
+                    .arg("--version")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|status| status.success())
+            }) {
+                return Err("git was not found in your PATH, skipping source download".into());
+            }
+        }
+        Ok(mirror)
+    }
+
     pub(super) fn install(
         &self,
         name: &str,
         work: &Path,
-        vendor: Option<&Path>,
+        vendor: &Path,
         secure_http: bool,
         offline: bool,
-        cache: Option<&Cache>,
+        mirror: Option<&Path>,
     ) -> Result<()> {
-        let local = self.url.starts_with("file://") || Path::new(&self.url).is_absolute();
-        if secure_http && (self.url.starts_with("http://") || self.url.starts_with("git://")) {
-            return Err("insecure Git transport disabled by secure-http".into());
-        }
-        let mirror = self.mirror(cache, offline, secure_http)?;
-        if offline && !local && mirror.is_none() {
+        self.check_transport(secure_http)?;
+        if offline && !self.is_local() && mirror.is_none() {
             return Err("network disabled and locked Git commit is absent from cache".into());
         }
-        let Some(vendor) = vendor else {
-            return Ok(());
-        };
         let stage = tempfile::tempdir_in(work)?;
         let checkout = stage.path().join("checkout");
-        let remote = mirror.as_deref().unwrap_or_else(|| Path::new(&self.url));
+        let remote = mirror.unwrap_or_else(|| Path::new(&self.url));
         run(git(offline, secure_http)
             .args(["clone", "--quiet", "--no-checkout", "--no-hardlinks", "--"])
             .arg(remote)
@@ -100,6 +126,13 @@ impl Source {
             Err(error) => return Err(error.into()),
         }
         fs::rename(checkout, target)?;
+        Ok(())
+    }
+
+    fn check_transport(&self, secure_http: bool) -> Result<()> {
+        if secure_http && (self.url.starts_with("http://") || self.url.starts_with("git://")) {
+            return Err("insecure Git transport disabled by secure-http".into());
+        }
         Ok(())
     }
 
@@ -145,7 +178,7 @@ impl Source {
             .arg(&self.url)
             .arg(&checkout))?;
         if !self.contains(&checkout) {
-            self.fetch_ref(&checkout, secure_http)?;
+            let _ = self.fetch_ref(&checkout, secure_http);
         }
         if origin != self.url {
             run(git(false, secure_http)
