@@ -3389,18 +3389,22 @@ fn constant(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
 }
 
 fn magic_const(t: &[u8]) -> MagicConst {
-    // magic constants are case-insensitive (`__LINE__` / `__line__`)
-    match &t.to_ascii_lowercase()[..] {
-        b"__line__" => MagicConst::Line,
-        b"__file__" => MagicConst::File,
-        b"__dir__" => MagicConst::Dir,
-        b"__trait__" => MagicConst::Trait,
-        b"__method__" => MagicConst::Method,
-        b"__function__" => MagicConst::Function,
-        b"__property__" => MagicConst::Property,
-        b"__namespace__" => MagicConst::Namespace,
-        _ => MagicConst::Class, // __CLASS__
-    }
+    // The scanner already recognized the token. Preserve its original
+    // spelling and compare without allocating a lowercase copy.
+    const NAMES: [(&[u8], MagicConst); 8] = [
+        (b"__line__", MagicConst::Line),
+        (b"__file__", MagicConst::File),
+        (b"__dir__", MagicConst::Dir),
+        (b"__trait__", MagicConst::Trait),
+        (b"__method__", MagicConst::Method),
+        (b"__function__", MagicConst::Function),
+        (b"__property__", MagicConst::Property),
+        (b"__namespace__", MagicConst::Namespace),
+    ];
+    NAMES
+        .iter()
+        .find_map(|&(name, kind)| t.eq_ignore_ascii_case(name).then_some(kind))
+        .unwrap_or(MagicConst::Class)
 }
 
 fn class_constant(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
