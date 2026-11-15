@@ -1169,6 +1169,20 @@ fn method_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn property_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    if let [Zval::Obj(object), Zval::Str(name), ..] = args
+        && crate::vm::objects::plain_stdclass(object)
+    {
+        // Match the standard dynamic property lookup, including null values
+        // and the rejection of mangled names.
+        return Zval::Bool(
+            name.first() != Some(&0)
+                && object
+                    .dyn_props
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|props| props.get_str(name).is_some()),
+        );
+    }
     let p = vm.zval_to_bytes_silent(&arg(args, 1));
     let (ce, obj) = match arg(args, 0) {
         Zval::Obj(o) => (o.ce().clone(), Some(o)),
