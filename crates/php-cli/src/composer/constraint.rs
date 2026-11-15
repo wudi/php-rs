@@ -167,6 +167,21 @@ impl Constraint {
         Self(vec![interval])
     }
 
+    pub(super) fn lower_version(&self) -> Option<&str> {
+        self.0
+            .iter()
+            .filter(|interval| !interval.empty)
+            .map(|interval| {
+                interval
+                    .branch
+                    .as_deref()
+                    .or_else(|| interval.lower.as_ref().map(|lower| lower.version.as_str()))
+            })
+            .collect::<Option<Vec<_>>>()?
+            .into_iter()
+            .min_by(|left, right| compare(left, right))
+    }
+
     pub(super) fn normalized_display(&self) -> String {
         let parts = self
             .0

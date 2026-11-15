@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::ffi::OsString;
@@ -6,18 +7,24 @@ use std::process::ExitCode;
 
 use serde_json::{Value, json};
 
-use super::{Result, constraint::Constraint, install, lockfile, platform_install, update, version};
+use super::{
+    Result, constraint::Constraint, install, lockfile, platform_install, repository, update,
+    version,
+};
 
 const DEFAULT_ROOT_VERSION: &str = "1.0.0+no-version-set";
 
-pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
+pub(super) fn run(mut args: impl Iterator<Item = OsString>, inverted: bool) -> Result<ExitCode> {
+    let command = if inverted { "prohibits" } else { "depends" };
+    let version_argument = if inverted { " <version>" } else { "" };
+    let mut no_cache = false;
     let mut directory = PathBuf::from(".");
     let (mut locked, mut recursive, mut tree, mut positional) = (false, false, false, false);
-    let mut target = None;
+    let mut parameters = Vec::new();
     while let Some(arg) = args.next() {
         let value = arg
             .to_str()
-            .ok_or("Composer depends argument must be UTF-8")?;
+            .ok_or("Composer dependency query argument must be UTF-8")?;
         if !positional {
             match value {
                 "--" => {
@@ -26,11 +33,12 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
                 }
                 "-h" | "--help" => {
                     println!(
-                        "Usage: php-rs composer depends [--locked] [--recursive | --tree] <package>"
+                        "Usage: php-rs composer {command} [--locked] [--recursive | --tree] <package>{version_argument}"
                     );
                     return Ok(ExitCode::SUCCESS);
                 }
                 "--locked" => locked = true,
+                "--no-cache" => no_cache = true,
                 "-r" | "--recursive" => recursive = true,
                 "-t" | "--tree" => tree = true,
                 "--no-ansi" | "--no-interaction" | "-n" | "--no-plugins" | "--no-scripts" => {}
@@ -41,23 +49,36 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
                     directory = value["--working-dir=".len()..].into();
                 }
                 value if value.starts_with('-') => {
-                    return Err(format!("unsupported depends option: {value}").into());
+                    return Err(format!("unsupported {command} option: {value}").into());
                 }
-                _ => {
-                    if target.replace(arg).is_some() {
-                        return Err("Too many arguments for depends".into());
-                    }
-                }
+                _ => parameters.push(value.to_owned()),
             }
-        } else if target.replace(arg).is_some() {
-            return Err("Too many arguments for depends".into());
+        } else {
+            parameters.push(value.to_owned());
         }
     }
-    let target = target.ok_or("Specify a package to inspect")?;
-    let target = target.to_str().expect("validated UTF-8");
+    let [target, tail @ ..] = parameters.as_slice() else {
+        return Err("Specify a package to inspect".into());
+    };
+    let text = match (inverted, tail) {
+        (true, [version]) => version.as_str(),
+        (true, []) => return Err("Specify a version constraint to inspect".into()),
+        (false, []) => "*",
+        _ => return Err(format!("Too many arguments for {command}").into()),
+    };
+    let requested = if inverted {
+        Some(
+            Constraint::parse(text)
+                .ok_or_else(|| format!(r#"Invalid version constraint "{text}""#))?,
+        )
+    } else {
+        None
+    };
     let name = target.to_ascii_lowercase();
     let directory = directory.canonicalize()?;
-    let mut root = install::read_json(&directory.join("composer.json"))?;
+    let manifest_path = directory.join("composer.json");
+    let source = std::fs::read(&manifest_path)?;
+    let mut root = install::json_from_bytes(&manifest_path, &source)?;
     if root["name"].is_null() {
         root["name"] = json!("__root__");
     }
@@ -108,7 +129,8 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
     } else {
         &root["config"]["platform"]
     };
-    let platform = if lockfile::is_platform(&name) {
+    let platform_name = lockfile::is_platform(&name);
+    let platform = if inverted || platform_name {
         platform_install::show_packages(overrides)?
     } else {
         Vec::new()
@@ -134,8 +156,19 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
     else {
         return Err(format!("Could not find package \"{target}\" in your project").into());
     };
-    if let Some(package) = packages.iter().copied().find(matches_name) {
-        if lockfile::is_platform(&name) {
+    let matches_version = |package: &Value| {
+        requested.as_ref().is_none_or(|requested| {
+            normalized_version(package)
+                .is_some_and(|version| requested.intersects(&Constraint::exact(version)))
+        })
+    };
+    let local = packages
+        .iter()
+        .copied()
+        .filter(matches_name)
+        .find(|package| matches_version(package));
+    let candidate = if let Some(package) = local {
+        if platform_name {
             let override_note = if field(package, "description")
                 .starts_with("Package overridden via config.platform")
             {
@@ -144,23 +177,75 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
                 ""
             };
             eprintln!(
-                "Package \"{target} *\" found in version \"{}\"{override_note}.",
+                r#"Package "{target} {text}" found in version "{}"{override_note}."#,
                 field(package, "version")
             );
+        } else if inverted {
+            println!(
+                r#"Package "{target}" {} is already installed! To find out why, run `composer why {target}`"#,
+                field(package, "version")
+            );
+            return Ok(ExitCode::SUCCESS);
         }
-    } else if !lockfile::is_platform(&name) {
-        eprintln!(
-            "Package \"{target}\" could not be found with constraint \"*\", results below will most likely be incomplete."
-        );
+        None
+    } else if platform_name {
+        requested
+            .as_ref()
+            .and_then(Constraint::lower_version)
+            .map(|version| json!({"name": name, "version": version, "version_normalized": version}))
+    } else {
+        let any;
+        let requirement = if let Some(requested) = &requested {
+            requested
+        } else {
+            any = Constraint::parse("*").expect("match all");
+            &any
+        };
+        let package =
+            repository::find_version(&directory, &source, &root, &name, requirement, no_cache)?;
+        if package.is_none() {
+            eprintln!(
+                r#"Package "{target}" could not be found with constraint "{text}", results below will most likely be incomplete."#
+            );
+        }
+        package
+    };
+    let mut names = vec![name.as_str()];
+    let replaced = if inverted {
+        packages
+            .iter()
+            .copied()
+            .filter(|package| matches_name(package) || matches_link(package))
+            .flat_map(|package| package["replace"].as_object().into_iter().flatten())
+            .map(|(target, _)| target.to_ascii_lowercase())
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    for name in &replaced {
+        if !names.contains(&name.as_str()) {
+            names.push(name);
+        }
     }
-
+    packages.extend(candidate.as_ref());
     let index = Index::new(packages, &snapshot);
-    let rows = index.dependents(&name, recursive || tree, &mut vec![name.as_str()]);
+    let rows = index.dependents(
+        &names,
+        recursive || tree,
+        &mut names.clone(),
+        requested.as_ref().map(|version| BlockerQuery {
+            version,
+            filter_links: text != "*",
+        }),
+    );
     if rows.is_empty() {
-        eprintln!("There is no installed package depending on \"{target}\"");
-        return Ok(ExitCode::FAILURE);
-    }
-    if tree {
+        let range = if inverted && text != "*" {
+            format!(" in versions not matching {text}")
+        } else {
+            String::new()
+        };
+        eprintln!(r#"There is no installed package depending on "{target}"{range}"#);
+    } else if tree {
         println!(
             "{} {} {}",
             field(first, "name"),
@@ -171,7 +256,23 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
     } else {
         print_table(&rows);
     }
-    Ok(ExitCode::SUCCESS)
+    if inverted && !platform_name {
+        let action = if root["require-dev"].get(&name).is_some() {
+            "require --dev"
+        } else if root["require"].get(&name).is_some() {
+            "require"
+        } else {
+            "update"
+        };
+        eprintln!(
+            r#"Not finding what you were looking for? Try calling `composer {action} "{target}:{text}" --dry-run` to get another view on the problem."#
+        );
+    }
+    Ok(if rows.is_empty() == inverted {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 fn field<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -184,6 +285,7 @@ enum Relation {
     Replace,
     RequireDev,
     Conflict,
+    MissingRootRequirement,
 }
 
 impl Relation {
@@ -193,6 +295,7 @@ impl Relation {
             Self::Replace => "replace",
             Self::RequireDev => "require-dev",
             Self::Conflict => "conflict",
+            Self::MissingRootRequirement => unreachable!(),
         }
     }
 
@@ -202,6 +305,7 @@ impl Relation {
             Self::Replace => "replaces",
             Self::RequireDev => "requires (for development)",
             Self::Conflict => "conflicts",
+            Self::MissingRootRequirement => "does not require",
         }
     }
 }
@@ -213,10 +317,42 @@ struct Link<'a> {
     name: String,
 }
 
+impl Link<'_> {
+    fn range(&self, source: &Value) -> Option<Constraint> {
+        if self.constraint == "self.version" {
+            normalized_version(source).map(Constraint::exact)
+        } else {
+            Constraint::parse(self.constraint)
+        }
+    }
+}
+
 struct Package<'a> {
     name: String,
     data: &'a Value,
     links: Vec<Link<'a>>,
+}
+
+impl Package<'_> {
+    fn version_for(&self, name: &str) -> Option<Constraint> {
+        if self.name == name {
+            return normalized_version(self.data).map(Constraint::exact);
+        }
+        ["replace", "provide"].into_iter().find_map(|key| {
+            let constraint = self.data[key][name].as_str()?;
+            if constraint == "self.version" {
+                normalized_version(self.data).map(Constraint::exact)
+            } else {
+                Constraint::parse(constraint)
+            }
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BlockerQuery<'a> {
+    version: &'a Constraint,
+    filter_links: bool,
 }
 
 struct Index<'a> {
@@ -294,18 +430,32 @@ impl<'a> Index<'a> {
 
     fn dependents<'b>(
         &'b self,
-        name: &'b str,
+        initial_names: &[&'b str],
         recursive: bool,
         path: &mut Vec<&'b str>,
+        requested: Option<BlockerQuery<'_>>,
     ) -> Vec<Row<'b>> {
         let mut pending = BTreeSet::new();
-        self.enqueue(&mut pending, name, 0);
-        let mut names = vec![name];
+        for name in initial_names {
+            self.enqueue(&mut pending, name, 0);
+        }
+        let mut names = initial_names.to_vec();
+        if requested.is_some() {
+            pending.extend(
+                self.packages
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(position, package)| {
+                        names.contains(&package.name.as_str()).then_some(position)
+                    }),
+            );
+        }
         let mut rows = Vec::new();
         while let Some(index) = pending.pop_first() {
             let package = &self.packages[index];
             let depth = path.len();
-            if names.contains(&package.name.as_str()) {
+            let own = names.contains(&package.name.as_str());
+            if requested.is_none() && own {
                 for link in package
                     .links
                     .iter()
@@ -321,14 +471,40 @@ impl<'a> Index<'a> {
             }
             let mut seen = HashSet::new();
             for link in &package.links {
-                if !names.contains(&link.name.as_str()) {
-                    continue;
-                }
-                if link.relation == Relation::Conflict {
-                    self.conflicts(package, link, &mut rows);
-                } else if seen.insert(&link.name) {
+                if link.relation != Relation::Conflict
+                    && names.contains(&link.name.as_str())
+                    && (requested.is_none() || link.relation != Relation::Replace)
+                    && seen.insert(&link.name)
+                    && requested.is_none_or(|requested| {
+                        !requested.filter_links
+                            || link
+                                .range(package.data)
+                                .is_some_and(|range| !range.intersects(requested.version))
+                    })
+                {
                     rows.push(self.row(package, link, &package.name, recursive, path));
                 }
+            }
+            let conflicts = package
+                .links
+                .iter()
+                .filter(|link| link.relation == Relation::Conflict);
+            if own && requested.is_some() {
+                for link in conflicts.clone() {
+                    self.conflicts(package, link, true, &mut rows);
+                }
+            }
+            for link in conflicts.filter(|link| names.contains(&link.name.as_str())) {
+                self.conflicts(package, link, requested.is_some(), &mut rows);
+            }
+            if own
+                && requested.is_some_and(|requested| {
+                    normalized_version(package.data).is_some_and(|version| {
+                        requested.version.intersects(&Constraint::exact(version))
+                    })
+                })
+            {
+                self.requirement_blockers(package, &mut rows);
             }
             path.truncate(depth);
         }
@@ -339,28 +515,89 @@ impl<'a> Index<'a> {
         &'b self,
         package: &'b Package<'a>,
         link: &'b Link<'a>,
+        inverted: bool,
         rows: &mut Vec<Row<'b>>,
     ) {
         let Some(versions) = self.versions.get(&link.name) else {
             return;
         };
-        let constraint = if link.constraint == "self.version" {
-            normalized_version(package.data).map(Constraint::exact)
-        } else {
-            Constraint::parse(link.constraint)
-        };
-        if let Some(constraint) = constraint {
-            // Composer includes incompatibilities with other versions of the inspected package.
+        if let Some(constraint) = link.range(package.data) {
             rows.extend(
                 versions
                     .iter()
-                    .filter(|version| !constraint.intersects(version))
-                    .map(|_| Row {
-                        package: package.data,
-                        link,
-                        children: None,
-                    }),
+                    .filter(|version| constraint.intersects(version) == inverted)
+                    .map(|_| Row::new(package.data, link, None)),
             );
+        }
+    }
+
+    fn requirement_blockers<'b>(&'b self, package: &'b Package<'a>, rows: &mut Vec<Row<'b>>) {
+        let root = &self.packages[0];
+        for link in package
+            .links
+            .iter()
+            .filter(|link| link.relation == Relation::Require)
+        {
+            let Some(required) = link.range(package.data) else {
+                continue;
+            };
+            if lockfile::is_platform(&link.name) {
+                if self.versions.get(&link.name).is_some_and(|versions| {
+                    versions.iter().any(|version| required.intersects(version))
+                }) {
+                    continue;
+                }
+                let detail = self
+                    .packages
+                    .iter()
+                    .find(|installed| installed.name == link.name)
+                    .map_or_else(
+                        || "but it is missing".to_owned(),
+                        |installed| {
+                            format!("but {} is installed", field(installed.data, "version"))
+                        },
+                    );
+                rows.push(
+                    Row::new(package.data, link, None)
+                        .with_constraint(format!("{} {detail}", link.constraint)),
+                );
+                continue;
+            }
+            let Some((installed, version)) = self
+                .packages
+                .iter()
+                .find_map(|installed| Some((installed, installed.version_for(&link.name)?)))
+            else {
+                continue;
+            };
+            if required.intersects(&version) {
+                continue;
+            }
+            rows.push(Row::new(package.data, link, None));
+            if let Some(root_link) = root
+                .links
+                .iter()
+                .filter(|link| matches!(link.relation, Relation::Require | Relation::RequireDev))
+                .find(|root_link| {
+                    installed.version_for(&root_link.name).is_some()
+                        && root_link
+                            .range(root.data)
+                            .is_some_and(|range| !range.intersects(&required))
+                })
+            {
+                rows.push(Row::new(root.data, root_link, None));
+            } else {
+                rows.push(Row {
+                    package: root.data,
+                    target: link.target,
+                    constraint: Cow::Owned(format!(
+                        "but {} is installed",
+                        field(installed.data, "version")
+                    )),
+                    relation: Relation::MissingRootRequirement,
+                    children: None,
+                });
+            }
         }
     }
 
@@ -383,16 +620,12 @@ impl<'a> Index<'a> {
         } else {
             path.push(next);
             Some(if recursive {
-                self.dependents(next, true, path)
+                self.dependents(&[next], true, path, None)
             } else {
                 Vec::new()
             })
         };
-        Row {
-            package: package.data,
-            link,
-            children,
-        }
+        Row::new(package.data, link, children)
     }
 }
 
@@ -405,8 +638,27 @@ fn normalized_version(package: &Value) -> Option<String> {
 
 struct Row<'a> {
     package: &'a Value,
-    link: &'a Link<'a>,
+    target: &'a str,
+    constraint: Cow<'a, str>,
+    relation: Relation,
     children: Option<Vec<Row<'a>>>,
+}
+
+impl<'a> Row<'a> {
+    fn new(package: &'a Value, link: &'a Link<'_>, children: Option<Vec<Self>>) -> Self {
+        Self {
+            package,
+            target: link.target,
+            constraint: Cow::Borrowed(link.constraint),
+            relation: link.relation,
+            children,
+        }
+    }
+
+    fn with_constraint(mut self, constraint: String) -> Self {
+        self.constraint = Cow::Owned(constraint);
+        self
+    }
 }
 
 fn print_tree(rows: &[Row<'_>], prefix: &str) {
@@ -429,9 +681,9 @@ fn print_tree(rows: &[Row<'_>], prefix: &str) {
         println!(
             "{prefix}{branch}{} ({} {} {}){note}",
             display.trim_end(),
-            row.link.relation.description(),
-            row.link.target,
-            row.link.constraint,
+            row.relation.description(),
+            row.target,
+            row.constraint.as_ref(),
         );
         if let Some(children) = &row.children
             && !children.is_empty()
@@ -452,12 +704,7 @@ fn print_table(rows: &[Row<'_>]) {
         let mut lines = Vec::new();
         for row in level {
             let name = field(row.package, "name");
-            if !seen.insert((
-                name,
-                row.link.relation,
-                row.link.target,
-                row.link.constraint,
-            )) {
+            if !seen.insert((name, row.relation, row.target, row.constraint.as_ref())) {
                 continue;
             }
             let version = field(row.package, "version");
@@ -466,17 +713,12 @@ fn print_table(rows: &[Row<'_>]) {
             } else {
                 version
             };
-            let target = format!("{} ({})", row.link.target, row.link.constraint);
-            let cells = [
-                name,
-                version,
-                row.link.relation.description(),
-                target.as_str(),
-            ];
+            let target = format!("{} ({})", row.target, row.constraint.as_ref());
+            let cells = [name, version, row.relation.description(), target.as_str()];
             for (width, value) in widths.iter_mut().zip(cells) {
                 *width = (*width).max(value.chars().count());
             }
-            lines.push((name, version, row.link.relation.description(), target));
+            lines.push((name, version, row.relation.description(), target));
             next.extend(row.children.iter().flatten());
         }
         rendered.push(lines);

@@ -138,6 +138,7 @@ def verify(root, official, native):
     verify_show(root, official, native, env)
     verify_show_platform(root, official, native, env)
     verify_depends(root, official, native, env, flags, run)
+    verify_prohibits(root, official, native, env, flags, run)
     print("Local package resolution, platform backtracking, virtual links, dev locks, policy and official install matched")
 
 
@@ -1275,6 +1276,15 @@ def verify_show(root, official, native, env):
     print("Show dependency trees, cycles, missing versions and virtual packages matched")
 
 
+def dependency_query_output(result):
+    stdout = result.stdout
+    prefix = "php 8.5.0 Package overridden via config.platform, actual: "
+    if stdout.startswith(prefix):
+        _, _, tree = stdout.partition("\n")
+        stdout = prefix + "<runtime>\n" + tree
+    return result.returncode, stdout, result.stderr
+
+
 def verify_depends(root, official, native, env, flags, run):
     project = root / "depends"
     project.mkdir()
@@ -1300,15 +1310,7 @@ def verify_depends(root, official, native, env, flags, run):
         results = [subprocess.run(
             [*command, *args, *flags], cwd=project, env=env, capture_output=True, text=True,
         ) for command in (official, native)]
-        def output(result):
-            stdout = result.stdout
-            prefix = "php 8.5.0 Package overridden via config.platform, actual: "
-            if stdout.startswith(prefix):
-                _, _, tree = stdout.partition("\n")
-                stdout = prefix + "<runtime>\n" + tree
-            return result.returncode, stdout, result.stderr
-
-        first, second = map(output, results)
+        first, second = map(dependency_query_output, results)
         assert first == second and first[0] == status, (args, first, second)
 
     query("why", "fixture/a", status=1)
@@ -1322,6 +1324,70 @@ def verify_depends(root, official, native, env, flags, run):
         query("why", *source, "php-64bit", status=1)
     assert (config.read_bytes(), lock.read_bytes(), vendor_snapshot(project / "deps", True)) == before
     print("Reverse dependency tables and trees, providers, replacements and platform overrides matched")
+
+
+def verify_prohibits(root, official, native, env, flags, run):
+    project = root / "prohibits"
+    project.mkdir()
+    packages = [
+        {"name": "fixture/a", "require": {"fixture/b": "^1"}},
+        {"name": "fixture/b", "require": {"fixture/c": "^1"}},
+        {"name": "fixture/c"},
+        {"name": "fixture/d", "conflict": {"fixture/c": "^2"}},
+    ]
+    manifest = {
+        "name": "fixture/prohibits", "version": "1.0.0",
+        "require": {"fixture/a": "^1", "php": "^8.5"},
+        "require-dev": {"fixture/d": "^1"},
+        "config": {"vendor-dir": "deps", "platform": {"php": "8.5.0"}},
+        "repositories": [{"packagist.org": False}, {"type": "package", "package": [
+            dict(package, version="1.0.0", type="metapackage") for package in packages
+        ]}],
+    }
+    config = project / "composer.json"
+    config.write_text(json.dumps(manifest))
+    run([*official, "update", "--no-audit", *flags], project)
+    candidates = [
+        {"name": "fixture/a", "require": {"fixture/b": "^2", "fixture/d": "^2", "php": "^9"}},
+        {"name": "fixture/b", "require": {"ext-missing-fixture": "*", "fixture/c": "^2"}},
+        {"name": "fixture/c", "conflict": {"fixture/d": "^1"}},
+    ]
+    # Expose new candidates through Composer's lazy repository format.
+    repository = root / "prohibits-repository"
+    repository.mkdir()
+    (repository / "packages.json").write_text(json.dumps({
+        "packages": {}, "metadata-url": repository.as_uri() + "/p2/%package%.json",
+        "available-packages": [package["name"] for package in candidates],
+    }))
+    (repository / "p2" / "fixture").mkdir(parents=True)
+    for package in candidates:
+        name = package["name"]
+        path = repository / "p2" / f"{name}.json"
+        path.write_text(json.dumps({"packages": {
+            name: [dict(package, version="2.0.0", type="metapackage")]
+        }}))
+        path.with_name(f"{path.stem}~dev.json").write_text(json.dumps({"packages": {name: []}}))
+    manifest["repositories"].append({"type": "composer", "url": repository.as_uri()})
+    config.write_text(json.dumps(manifest))
+    lock = project / "composer.lock"
+    before = (config.read_bytes(), lock.read_bytes(), vendor_snapshot(project / "deps", True))
+
+    for source in ([], ["--locked"]):
+        for name, version, status in [
+            ("fixture/a", "^1", 0), ("fixture/a", "^2", 1), ("fixture/b", "^2", 1),
+            ("fixture/c", "^2", 1), ("fixture/d", "^2", 1), ("php", "7.4.1", 1),
+            ("php", "^8.5", 0), ("php", "*", 1),
+        ]:
+            for mode in ([], ["--recursive"], ["--tree"]):
+                args = ["why-not", *source, *mode, name, version, *flags]
+                outputs = []
+                for command in (official, native):
+                    result = subprocess.run([*command, *args], cwd=project, env=env,
+                                            capture_output=True, text=True)
+                    outputs.append(dependency_query_output(result))
+                assert outputs[0] == outputs[1] and outputs[0][0] == status, (args, outputs)
+    assert (config.read_bytes(), lock.read_bytes(), vendor_snapshot(project / "deps", True)) == before
+    print("Version blockers, targeted repository candidates, conflicts and platform diagnostics matched")
 
 
 def verify_show_platform(root, official, native, env):

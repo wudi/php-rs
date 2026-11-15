@@ -54,6 +54,48 @@ impl Repository<'_> {
         (self.only.is_empty() || self.only.iter().any(|pattern| pattern.is_match(name)))
             && !self.exclude.iter().any(|pattern| pattern.is_match(name))
     }
+
+    fn find_version(
+        self,
+        client: &Client,
+        name: &str,
+        requirement: &Constraint,
+    ) -> Result<Option<Value>> {
+        if !self.admits(name) {
+            return Ok(None);
+        }
+        let matches = |package: &Value| {
+            package["name"]
+                .as_str()
+                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(name))
+                && package["version"]
+                    .as_str()
+                    .and_then(version::normalize)
+                    .is_some_and(|version| requirement.intersects(&Constraint::exact(version)))
+        };
+        if let Some(package) = self.packages.into_iter().find(|package| matches(package)) {
+            return Ok(Some(package.into_owned()));
+        }
+        if let Some(lazy) = self.lazy.filter(|lazy| lazy.admits(name)) {
+            let mut request = http()?;
+            for dev in [false, true] {
+                let response = client.index(
+                    &mut request,
+                    &lazy.request(name, dev)?,
+                    lazy.cache.as_deref(),
+                )?;
+                if let Some(packages) = response["packages"].get(name)
+                    && let Some(package) =
+                        expand_versions(packages, response["minified"].as_str(), None)?
+                            .into_iter()
+                            .find(matches)
+                {
+                    return Ok(Some(package));
+                }
+            }
+        }
+        Ok(None)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -132,80 +174,9 @@ pub(super) fn load<'a>(
     let mut result = Vec::new();
     let client = Client::new(root, manifest, no_cache)?;
     for (definition, ordered) in definitions {
-        if definition == &Value::Bool(false)
-            || definition["packagist.org"] == false
-            || definition["packagist"] == false
-        {
-            continue;
+        if let Some(repository) = load_repository(root, definition, ordered, &client, policy)? {
+            result.push(repository);
         }
-        let (packages, lazy, advisory_api, filter) = match definition["type"].as_str() {
-            Some("package") => match &definition["package"] {
-                Value::Object(_) => (
-                    vec![Cow::Borrowed(&definition["package"])],
-                    None,
-                    None,
-                    None,
-                ),
-                Value::Array(entries) => (
-                    entries.iter().map(Cow::Borrowed).collect(),
-                    None,
-                    None,
-                    None,
-                ),
-                _ => return Err("invalid inline package repository".into()),
-            },
-            Some("path") => (
-                path_repository::packages(root, definition, ordered)?
-                    .into_iter()
-                    .map(Cow::Owned)
-                    .collect(),
-                None,
-                None,
-                None,
-            ),
-            Some("composer") => {
-                let address = definition["url"]
-                    .as_str()
-                    .ok_or("Composer repository has no URL")?;
-                let index = client.packages(root, address, policy, &definition["filter"])?;
-                (
-                    index.packages.into_iter().map(Cow::Owned).collect(),
-                    index.lazy,
-                    index.advisory_api,
-                    index.filter,
-                )
-            }
-            _ => {
-                return Err(
-                    "native update currently supports package, path and Composer index repositories"
-                        .into(),
-                );
-            }
-        };
-        let filters = |field: &str| -> Result<Vec<_>> {
-            definition[field]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|entry| {
-                    let pattern = entry.as_str().ok_or("invalid package name filter")?;
-                    let pattern = regex::escape(pattern).replace(r"\*", ".*");
-                    Ok(Regex::new(&format!("(?i)^{pattern}$"))?)
-                })
-                .collect()
-        };
-        result.push(Repository {
-            packages,
-            canonical: definition["canonical"] != false,
-            required_publication_source: (definition["type"] == "composer"
-                && definition["require-published-time"] != false)
-                .then(|| publication_source(definition["url"].as_str().expect("validated URL"))),
-            only: filters("only")?,
-            exclude: filters("exclude")?,
-            lazy,
-            advisory_api,
-            filter,
-        });
     }
     if !packagist_overridden
         && (selection.is_refresh()
@@ -214,17 +185,7 @@ pub(super) fn load<'a>(
                 .next()
                 .is_some())
     {
-        let index = client.packages(root, "https://repo.packagist.org", policy, &Value::Null)?;
-        result.push(Repository {
-            packages: index.packages.into_iter().map(Cow::Owned).collect(),
-            canonical: true,
-            required_publication_source: Some("https://repo.packagist.org".into()),
-            only: Vec::new(),
-            exclude: Vec::new(),
-            lazy: index.lazy,
-            advisory_api: index.advisory_api,
-            filter: index.filter,
-        });
+        result.push(packagist_repository(root, &client, policy)?);
     }
     let active_sources: Vec<_> = sources
         .iter()
@@ -249,6 +210,135 @@ pub(super) fn load<'a>(
         )?;
     }
     Ok((result, advisories))
+}
+
+fn load_repository<'a>(
+    root: &Path,
+    definition: &'a Value,
+    ordered: Option<&Json>,
+    client: &Client,
+    policy: &Policy,
+) -> Result<Option<Repository<'a>>> {
+    if definition == &Value::Bool(false)
+        || definition["packagist.org"] == false
+        || definition["packagist"] == false
+    {
+        return Ok(None);
+    }
+    let (packages, lazy, advisory_api, filter) = match definition["type"].as_str() {
+        Some("package") => match &definition["package"] {
+            Value::Object(_) => (
+                vec![Cow::Borrowed(&definition["package"])],
+                None,
+                None,
+                None,
+            ),
+            Value::Array(entries) => (
+                entries.iter().map(Cow::Borrowed).collect(),
+                None,
+                None,
+                None,
+            ),
+            _ => return Err("invalid inline package repository".into()),
+        },
+        Some("path") => (
+            path_repository::packages(root, definition, ordered)?
+                .into_iter()
+                .map(Cow::Owned)
+                .collect(),
+            None,
+            None,
+            None,
+        ),
+        Some("composer") => {
+            let address = definition["url"]
+                .as_str()
+                .ok_or("Composer repository has no URL")?;
+            let index = client.packages(root, address, policy, &definition["filter"])?;
+            (
+                index.packages.into_iter().map(Cow::Owned).collect(),
+                index.lazy,
+                index.advisory_api,
+                index.filter,
+            )
+        }
+        _ => {
+            return Err(
+                "native update currently supports package, path and Composer index repositories"
+                    .into(),
+            );
+        }
+    };
+    let filters = |field: &str| -> Result<Vec<_>> {
+        definition[field]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|entry| {
+                let pattern = entry.as_str().ok_or("invalid package name filter")?;
+                let pattern = regex::escape(pattern).replace(r"\*", ".*");
+                Ok(Regex::new(&format!("(?i)^{pattern}$"))?)
+            })
+            .collect()
+    };
+    Ok(Some(Repository {
+        packages,
+        canonical: definition["canonical"] != false,
+        required_publication_source: (definition["type"] == "composer"
+            && definition["require-published-time"] != false)
+            .then(|| publication_source(definition["url"].as_str().expect("validated URL"))),
+        only: filters("only")?,
+        exclude: filters("exclude")?,
+        lazy,
+        advisory_api,
+        filter,
+    }))
+}
+
+fn packagist_repository<'a>(
+    root: &Path,
+    client: &Client,
+    policy: &Policy,
+) -> Result<Repository<'a>> {
+    let index = client.packages(root, "https://repo.packagist.org", policy, &Value::Null)?;
+    Ok(Repository {
+        packages: index.packages.into_iter().map(Cow::Owned).collect(),
+        canonical: true,
+        required_publication_source: Some("https://repo.packagist.org".into()),
+        only: Vec::new(),
+        exclude: Vec::new(),
+        lazy: index.lazy,
+        advisory_api: index.advisory_api,
+        filter: index.filter,
+    })
+}
+
+pub(super) fn find_version(
+    root: &Path,
+    source: &[u8],
+    manifest: &Value,
+    name: &str,
+    requirement: &Constraint,
+    no_cache: bool,
+) -> Result<Option<Value>> {
+    if !valid_package_name(name) {
+        return Ok(None);
+    }
+    let ordered: Json = serde_json::from_slice(source)?;
+    let (definitions, packagist_overridden) = definitions(&ordered, manifest);
+    let client = Client::new(root, manifest, no_cache)?;
+    let policy = Policy::new(manifest, true);
+    for (definition, ordered) in definitions {
+        if let Some(repo) = load_repository(root, definition, ordered, &client, &policy)?
+            && let Some(candidate) = repo.find_version(&client, name, requirement)?
+        {
+            return Ok(Some(candidate));
+        }
+    }
+    if packagist_overridden {
+        return Ok(None);
+    }
+    packagist_repository(root, &client, &policy)?.find_version(&client, name, requirement)
 }
 
 fn definitions<'a, 'order>(
