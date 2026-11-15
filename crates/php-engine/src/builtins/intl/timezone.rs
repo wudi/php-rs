@@ -3,6 +3,8 @@
 //! the work; this is PHP's argument validation, the `IntlIterator` results
 //! (`IntlTimeZone::createEnumeration`) and the timezone id round-trips.
 
+use std::ffi::c_char;
+
 use super::icu::{self, U_ZERO_ERROR};
 use super::{U_ILLEGAL_ARGUMENT_ERROR, error_reset, set_custom_msg, set_error_code};
 use crate::array::{Key, ZArray};
@@ -434,7 +436,7 @@ fn get_region(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let mut status: i32 = U_ZERO_ERROR;
     // php passes a three-byte buffer, so "001" sets a
     // U_STRING_NOT_TERMINATED_WARNING that still counts as success
-    let mut out = [0i8; 3];
+    let mut out: [c_char; 3] = [0; 3];
     let n = unsafe {
         icu::phprs_tz_region(
             u.as_ptr(),

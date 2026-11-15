@@ -396,7 +396,7 @@ pub fn store_errors(vm: &mut Vm) {
 }
 
 fn copy_err_string(code: u64) -> String {
-    let mut buf = [0i8; 256];
+    let mut buf: [c_char; 256] = [0; 256];
     unsafe { ERR_error_string_n(code as c_ulong, buf.as_mut_ptr(), buf.len()) };
     let s = unsafe { CStr::from_ptr(buf.as_ptr()) };
     s.to_string_lossy().into_owned()
@@ -2983,7 +2983,7 @@ fn openssl_pkey_get_details(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                     if nid != NID_undef {
                         let obj = unsafe { sys::OBJ_nid2obj(nid) };
                         if !obj.is_null() {
-                            let mut buf = [0i8; 80];
+                            let mut buf: [c_char; 80] = [0; 80];
                             let n = unsafe {
                                 sys::OBJ_obj2txt(buf.as_mut_ptr(), buf.len() as c_int, obj, 1)
                             };
@@ -4023,7 +4023,7 @@ fn x509_parse(vm: &mut Vm, cert: *mut sys::X509, short: bool) -> Option<ZArray> 
                 }
                 CStr::from_ptr(n).to_bytes().to_vec()
             } else {
-                let mut buf = [0i8; 256];
+                let mut buf: [c_char; 256] = [0; 256];
                 let n = sys::OBJ_obj2txt(buf.as_mut_ptr(), 255, obj, 1);
                 std::slice::from_raw_parts(buf.as_ptr() as *const u8, n.max(0) as usize).to_vec()
             };
