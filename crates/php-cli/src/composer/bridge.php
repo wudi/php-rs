@@ -201,6 +201,15 @@ final class ParallelCreateProjectCommand extends CreateProjectCommand
     ): \Composer\Composer {
         $composer = parent::createComposerInstance($input, $io, $config, $disablePlugins, $disableScripts);
         LockedInstallApplication::configureDownloadConcurrency($composer);
+        if ($config === null && !$input->getOption('no-install')) {
+            $application = $this->getApplication();
+            // Match BaseCommand::createComposerInstance's effective hook flags.
+            $withoutPlugins = $disablePlugins || $input->hasParameterOption('--no-plugins')
+                || $application->getDisablePluginsByDefault();
+            $withoutScripts = $disableScripts || $input->hasParameterOption('--no-scripts')
+                || $application->getDisableScriptsByDefault();
+            LockedInstallApplication::enableArchiveCache($composer, $withoutPlugins && $withoutScripts);
+        }
         return $composer;
     }
 }
@@ -318,16 +327,27 @@ final class LockedInstallApplication extends Application
         }
         $this->configured = $composer;
 
-        if ($this->skipZipCache || PHP_OS_FAMILY !== 'Darwin'
-            || !\Composer\Cache::isUsable($composer->getConfig()->get('cache-files-dir'))) {
-            return $composer;
+        if (!$this->skipZipCache) {
+            self::enableArchiveCache(
+                $composer,
+                ($disablePlugins ?? $this->getDisablePluginsByDefault())
+                    && ($disableScripts ?? $this->getDisableScriptsByDefault()),
+            );
         }
-        if (($disablePlugins ?? $this->getDisablePluginsByDefault())
-            && ($disableScripts ?? $this->getDisableScriptsByDefault())) {
+        return $composer;
+    }
+
+    public static function enableArchiveCache(\Composer\Composer $composer, bool $withoutHooks): void
+    {
+        if (PHP_OS_FAMILY !== 'Darwin'
+            || !\Composer\Cache::isUsable($composer->getConfig()->get('cache-files-dir'))) {
+            return;
+        }
+        if ($withoutHooks) {
             // With no extension hooks, configuring the downloader directly
             // avoids the project autoloader setup triggered by a listener.
             self::configureZipCache($composer);
-            return $composer;
+            return;
         }
 
         $composer->getEventDispatcher()->addListener(InstallerEvents::PRE_OPERATIONS_EXEC, static function (InstallerEvent $event): void {
@@ -351,8 +371,6 @@ final class LockedInstallApplication extends Application
 
             self::configureZipCache($event->getComposer());
         }, PHP_INT_MIN);
-
-        return $composer;
     }
 
     private static function configureZipCache(\Composer\Composer $composer): void
