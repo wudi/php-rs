@@ -143,11 +143,13 @@ fn buffers_gone() -> bool {
 }
 
 /// `gc_check_possible_root` for an object whose refcount was decremented.
+#[inline]
 pub fn possible_root(o: &Rc<ZObject>) {
-    if buffers_gone() {
-        return;
-    }
-    if o.gc_idx.get() != 0 || COLLECTING.with(|a| a.get()) || SUPPRESS.with(|s| s.get()) {
+    if o.gc_idx.get() != 0
+        || buffers_gone()
+        || COLLECTING.with(|a| a.get())
+        || SUPPRESS.with(|s| s.get())
+    {
         return;
     }
     // `gc_possible_root_when_full`: collect before this root is inserted, and
@@ -161,11 +163,13 @@ pub fn possible_root(o: &Rc<ZObject>) {
 }
 
 /// ... for a reference.
+#[inline]
 pub fn possible_ref_root(r: &Rc<Reference>) {
-    if buffers_gone() {
-        return;
-    }
-    if r.gc_idx.get() != 0 || COLLECTING.with(|a| a.get()) || SUPPRESS.with(|s| s.get()) {
+    if r.gc_idx.get() != 0
+        || buffers_gone()
+        || COLLECTING.with(|a| a.get())
+        || SUPPRESS.with(|s| s.get())
+    {
         return;
     }
     // only references holding collectable values can be in a cycle. A failed
