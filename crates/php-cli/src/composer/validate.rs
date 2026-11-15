@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -85,7 +87,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
     };
     let (manifest, ordered) = decode_manifest(&bytes)
         .map_err(|error| format!("{name} does not contain valid JSON: {error}"))?;
-    let mut report = validate_manifest(&manifest, &ordered, &options);
+    let mut report = validate_manifest(&manifest, &ordered, &bytes, &file, &options);
     if !report.errors.is_empty() {
         return Err(format!(
             "{name} does not match the expected Composer manifest:\n- {}",
@@ -222,7 +224,13 @@ fn keys(value: Option<&Json>) -> impl Iterator<Item = &str> {
         .flat_map(|entries| entries.keys().map(String::as_str))
 }
 
-fn validate_manifest(manifest: &Value, ordered: &Json, options: &Options) -> Report {
+fn validate_manifest(
+    manifest: &Value,
+    ordered: &Json,
+    bytes: &[u8],
+    path: &Path,
+    options: &Options,
+) -> Report {
     // The unmodified Composer 2.11.2 schema is distributed under runtime/LICENSE.
     static SCHEMA: LazyLock<Value> = LazyLock::new(|| {
         serde_json::from_str(include_str!("runtime/composer-schema.json"))
@@ -263,6 +271,17 @@ fn validate_manifest(manifest: &Value, ordered: &Json, options: &Options) -> Rep
     }
     for name in keys(Some(ordered)).filter(|name| SCHEMA["properties"].get(*name).is_none()) {
         report.publish.push(format!("The property {name} is not defined and the definition does not allow additional properties"));
+    }
+    if let Some((key, line)) = (JsonKeys {
+        rest: bytes,
+        line: 1,
+    })
+    .value()
+    {
+        report.warnings.push(format!(
+            "Key {key} is a duplicate in {} at line {line}",
+            path.display()
+        ));
     }
     if manifest["license"].is_null()
         || manifest["license"] == ""
@@ -397,9 +416,14 @@ fn validate_dependencies(root: &Path, manifest: &Value, options: &Options) -> Re
         }
         let report = match fs::read(&path)
             .map_err(|error| error.to_string())
-            .and_then(|bytes| decode_manifest(&bytes).map_err(|error| error.to_string()))
-        {
-            Ok((manifest, ordered)) => validate_manifest(&manifest, &ordered, options),
+            .and_then(|bytes| {
+                let (manifest, ordered) =
+                    decode_manifest(&bytes).map_err(|error| error.to_string())?;
+                Ok(validate_manifest(
+                    &manifest, &ordered, &bytes, &path, options,
+                ))
+            }) {
+            Ok(report) => report,
             Err(error) => Report {
                 errors: vec![error],
                 ..Report::default()
@@ -408,4 +432,114 @@ fn validate_dependencies(root: &Path, manifest: &Value, options: &Options) -> Re
         status = status.max(report.print(name, options, false, false));
     }
     Ok(status)
+}
+
+// Manifest decoding has already checked the syntax and bounded the nesting
+// depth. Keep the original token positions for the first duplicate warning.
+struct JsonKeys<'a> {
+    rest: &'a [u8],
+    line: usize,
+}
+
+impl<'a> JsonKeys<'a> {
+    fn whitespace(&mut self) {
+        while let Some((&byte, rest)) = self.rest.split_first() {
+            if !matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
+                break;
+            }
+            self.line += usize::from(byte == b'\n');
+            self.rest = rest;
+        }
+    }
+
+    fn string(&mut self) -> (&'a [u8], bool) {
+        let mut escaped = false;
+        let mut end = 1;
+        loop {
+            match self.rest[end] {
+                b'\\' => {
+                    escaped = true;
+                    end += 2;
+                }
+                b'"' => break,
+                _ => end += 1,
+            }
+        }
+        let (token, rest) = self.rest.split_at(end + 1);
+        self.rest = rest;
+        (token, escaped)
+    }
+
+    fn value(&mut self) -> Option<(Cow<'a, str>, usize)> {
+        self.whitespace();
+        match self.rest[0] {
+            b'{' => return self.object(),
+            b'[' => {
+                self.rest = &self.rest[1..];
+                self.whitespace();
+                while self.rest[0] != b']' {
+                    if let Some(duplicate) = self.value() {
+                        return Some(duplicate);
+                    }
+                    self.whitespace();
+                    if self.rest[0] == b',' {
+                        self.rest = &self.rest[1..];
+                    }
+                    self.whitespace();
+                }
+                self.rest = &self.rest[1..];
+            }
+            b'"' => {
+                self.string();
+            }
+            _ => {
+                let end = self
+                    .rest
+                    .iter()
+                    .position(|byte| {
+                        matches!(*byte, b' ' | b'\t' | b'\r' | b'\n' | b',' | b']' | b'}')
+                    })
+                    .unwrap_or(self.rest.len());
+                self.rest = &self.rest[end..];
+            }
+        }
+        None
+    }
+
+    fn object(&mut self) -> Option<(Cow<'a, str>, usize)> {
+        self.rest = &self.rest[1..];
+        self.whitespace();
+        let mut seen = HashSet::new();
+        while self.rest[0] != b'}' {
+            let (token, escaped) = self.string();
+            let key: Cow<'a, str> = if escaped {
+                Cow::Owned(serde_json::from_slice(token).expect("validated JSON member name"))
+            } else {
+                Cow::Borrowed(
+                    std::str::from_utf8(&token[1..token.len() - 1]).expect("validated UTF-8"),
+                )
+            };
+            self.whitespace();
+            self.rest = &self.rest[1..];
+            self.whitespace();
+            let null = self.rest.starts_with(b"null");
+            if let Some(duplicate) = self.value() {
+                return Some(duplicate);
+            }
+            if seen.contains(&key) {
+                return Some((key, self.line));
+            }
+            // Composer uses isset() to check for previous members.
+            if !null {
+                seen.insert(key);
+            }
+            self.whitespace();
+            if self.rest[0] == b',' {
+                self.rest = &self.rest[1..];
+            }
+            self.whitespace();
+        }
+        self.rest = &self.rest[1..];
+        None
+    }
 }

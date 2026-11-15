@@ -1092,6 +1092,24 @@ def verify_validate(root, official, native, env):
     }))
     compare(["--with-dependencies", "--strict"], 1)
     compare(["--strict"], 0)
+
+    prefix = json.dumps(clean)[:-1] + ',\n'
+    duplicates = [
+        ('"extra": {\n  "a": 1,\n  "\\u0061": {\n    "value": 2\n  }\n}', "a", 6),
+        ('"extra": {\n  "outer": 1,\n  "outer": {\n    "inner": 1,\n    "inner": 2\n  }\n}', "inner", 6),
+        ('"extra": {\n  "array": [{"x": 1,\n    "x": null}]\n}', "x", 4),
+        ('"extra": {"a": 1, "a": 2, "b": 3, "b": 4}', "a", 2),
+    ]
+    for document, key, line in duplicates:
+        manifest.write_text(prefix + document + "\n}")
+        _, diagnostics = compare(["--strict"], 1)
+        assert diagnostics.count("is a duplicate") == 1
+        assert f"Key {key} is a duplicate in ./composer.json at line {line}" in diagnostics
+        compare([], 0)
+    manifest.write_text(prefix + '"extra": {"a":null,"a":2,"nested":[{"a":1},{"a":2}],"text":"{\\\"a\\\":3}"}\n}')
+    compare(["--strict"], 0)
+    manifest.write_bytes((prefix + '"extra":{"nested":{"x":1,\n"x":2}}}').replace("\n", "\r\n").encode())
+    assert "Key x is a duplicate in ./composer.json at line 3" in compare(["--strict"], 1)[1]
     print("Validate schema, publish checks, lock diagnostics and dependency exit status matched")
 
 
