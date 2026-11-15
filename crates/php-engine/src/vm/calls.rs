@@ -50,6 +50,15 @@ fn pass_func() -> Rc<Func> {
     })
 }
 
+// References and GC-managed values still use the coercion path so their
+// copy and drop semantics stay in effect.
+fn accepts_plain_scalar(ty: &crate::types::TypeDecl, value: &Zval) -> bool {
+    matches!(
+        value,
+        Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_)
+    ) && ty.accepts_scalar(value.ty())
+}
+
 impl Vm {
     // ---- class operands ------------------------------------------------------------------------
 
@@ -2172,15 +2181,10 @@ impl Vm {
         if op.code != Opcode::RecvVariadic && i < num_args {
             let value = &frame.slots[i];
             if !value.is_undef()
-                && frame.func.params[i].ty.as_ref().is_none_or(|ty| {
-                    // Plain scalars already accepted by the type need no
-                    // coercion. Keep refs and GC-managed values on the path
-                    // that handles their copy and drop semantics.
-                    matches!(
-                        value,
-                        Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_)
-                    ) && ty.accepts_scalar(value.ty())
-                })
+                && frame.func.params[i]
+                    .ty
+                    .as_ref()
+                    .is_none_or(|ty| accepts_plain_scalar(ty, value))
             {
                 return;
             }
@@ -2405,13 +2409,14 @@ impl Vm {
     }
 
     pub(crate) fn op_verify_return_type(&mut self, fi: usize, op: &Op) {
-        let func = self.frames[fi].func.clone();
-        let Some(t) = func.ret_type.clone() else {
+        if self.frames[fi].func.ret_type.is_none() {
             let v = self.rd_raw(fi, op.op1);
             self.set(fi, op.result, v);
             return;
-        };
+        }
         if op.op1.is_unused() {
+            let func = self.frames[fi].func.clone();
+            let t = func.ret_type.as_ref().unwrap();
             // implicit return
             if t.is_never() {
                 self.type_error(format!(
@@ -2430,7 +2435,7 @@ impl Vm {
                 self.type_error(format!(
                     "{}(): Return value must be of type {}, none returned",
                     super::errors::func_display_name(&func),
-                    self.type_display(&t, &func, fi)
+                    self.type_display(t, &func, fi)
                 ));
             }
             return;
@@ -2448,11 +2453,19 @@ impl Vm {
             }
             o => self.rd_raw(fi, o),
         };
+        let frame = &self.frames[fi];
+        let t = frame.func.ret_type.as_ref().unwrap();
+        if accepts_plain_scalar(t, &raw) {
+            self.set(fi, op.result, raw);
+            return;
+        }
+        let func = frame.func.clone();
+        let t = func.ret_type.as_ref().unwrap();
         let (is_ref, v) = match &raw {
             Zval::Ref(r) => (Some(r.clone()), r.get()),
             v => (None, v.clone()),
         };
-        if let Some(nv) = self.coerce_return(fi, &func, &t, v, strict) {
+        if let Some(nv) = self.coerce_return(fi, &func, t, v, strict) {
             match is_ref {
                 Some(r) if func.returns_ref() => {
                     r.set(nv);
