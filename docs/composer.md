@@ -66,7 +66,9 @@ validation on the VM. It applies to the pinned Composer PHAR's LAX schema
 and verifies both the PHP source and schema content. The native check
 currently handles ASCII strings without control characters and integers in
 PHP's signed range. Composer's validator handles rejected or unsupported
-inputs and still produces the diagnostics.
+inputs and still produces the diagnostics. Run
+`python3 tests/bench/composer_schema.py /path/to/composer.phar` to check
+native acceptance against Composer across generated schema boundary cases.
 
 ## Reproduce the differential benchmark
 
