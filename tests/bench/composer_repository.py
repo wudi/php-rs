@@ -210,15 +210,62 @@ def serve(root, commands):
                 with guard:
                     assert stats == before
 
-            project = root / "policy-repository"
-            project.mkdir()
-            (project / "composer.json").write_text(json.dumps(manifest))
             policy_root = json.loads(bodies["/v2/packages.json"])
             policy_root["security-advisories"] = {"metadata": True}
             bodies["/v2/packages.json"] = encode(policy_root)
-            error = run(commands["rust"], project, project / "cache", error=True)
-            assert "policy metadata is not yet supported" in error
-            assert not (project / "composer.lock").exists()
+            app_metadata = json.loads(bodies["/metadata/fixture/app.json"])
+            app_metadata["security-advisories"] = [{
+                "advisoryId": "PKSA-fixture-policy", "affectedVersions": ">=1.2.0,<2.0.0",
+            }]
+            bodies["/metadata/fixture/app.json"] = encode(app_metadata)
+
+            for index, (config, args, desired) in enumerate([
+                ({}, [], "1.1.0"),
+                ({}, ["--no-blocking"], "1.2.0"),
+                ({"policy": {"advisories": {"ignore-id": ["PKSA-fixture-policy"]}}}, [], "1.2.0"),
+                ({"policy": {"advisories": {"ignore-id": {"PKSA-fixture-policy": {"on-block": False}}}}}, [], "1.1.0"),
+            ]):
+                results = []
+                for label, command in commands.items():
+                    project = root / f"policy-{index}-{label}"
+                    project.mkdir()
+                    current = dict(manifest, config={"secure-http": False, **config})
+                    (project / "composer.json").write_text(json.dumps(current))
+                    lock = run(command, project, project / "cache", extra=args)
+                    assert lock["packages"][0]["version"] == desired, lock
+                    results.append(lock)
+                    if index == 0:
+                        before = (project / "composer.lock").read_bytes()
+                        current["require"] = {"fixture/app": "1.2.0"}
+                        (project / "composer.json").write_text(json.dumps(current))
+                        failure = run(command, project, project / "cache", error=True)
+                        assert "PKSA-fixture-policy" in failure, failure
+                        assert (project / "composer.lock").read_bytes() == before
+                assert results[0] == results[1]
+            cross_repo = dict(manifest, repositories=[
+                {"packagist.org": False},
+                {"type": "package", "package": [
+                    dict(app, version="1.2.0"), dict(app, version="1.1.0")]},
+                manifest["repositories"][1],
+            ])
+            verified = []
+            for label, command in commands.items():
+                project = root / f"policy-cross-{label}"
+                project.mkdir()
+                (project / "composer.json").write_text(json.dumps(cross_repo))
+                cache = project / "cache"
+                lock = run(command, project, cache)
+                assert lock["packages"][0]["version"] == "1.1.0"
+                verified.append(lock)
+                if label == "rust":
+                    before = (project / "composer.lock").read_bytes()
+                    [advisory_index] = cache.rglob("provider-fixture~app.json")
+                    advisory_index.unlink()
+                    failure = run(command, project, cache, offline=True, error=True)
+                    assert "repository metadata is absent from cache" in failure
+                    assert (project / "composer.lock").read_bytes() == before
+            assert verified[0] == verified[1]
+            print("Default advisory blocking, overrides and unsatisfiable lock preservation matched")
             print("v2 metadata, minified deltas, dev snapshots and offline cache handoff matched")
         finally:
             server.shutdown()
@@ -226,12 +273,12 @@ def serve(root, commands):
     print("HTTP shards, concurrency, 304, bidirectional offline cache, checksums and file repository matched")
 
 
-def run(command, project, cache, offline=False, error=False):
+def run(command, project, cache, offline=False, error=False, extra=()):
     env = {key: value for key, value in os.environ.items() if not key.startswith("COMPOSER")}
     env.update(COMPOSER_HOME=str(project / "home"), COMPOSER_CACHE_DIR=str(cache),
                COMPOSER_DISABLE_NETWORK="1" if offline else "0")
     result = subprocess.run([*command, "update", "--no-install", "--no-audit",
-                             "--no-scripts", "--no-plugins", "--no-interaction"],
+                             "--no-scripts", "--no-plugins", "--no-interaction", *extra],
                             env=env, cwd=project, capture_output=True, text=True, timeout=30)
     if error:
         assert result.returncode != 0

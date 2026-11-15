@@ -15,6 +15,7 @@ use url::Url;
 
 use super::{
     Result,
+    advisory::{Advisories, Policy},
     auth::Auth,
     cache,
     constraint::Constraint,
@@ -47,7 +48,8 @@ pub(super) fn load<'a>(
     minimum: u8,
     flags: &BTreeMap<String, u8>,
     locked: Option<&Value>,
-) -> Result<Vec<Repository<'a>>> {
+    policy: &Policy,
+) -> Result<(Vec<Repository<'a>>, Advisories)> {
     let ordered: Json = serde_json::from_slice(source)?;
     let repositories = &manifest["repositories"];
     let definitions: Vec<_> = match (ordered.get("repositories"), repositories) {
@@ -84,7 +86,7 @@ pub(super) fn load<'a>(
                 let address = definition["url"]
                     .as_str()
                     .ok_or("Composer repository has no URL")?;
-                let (packages, lazy) = client.packages(root, address)?;
+                let (packages, lazy) = client.packages(root, address, policy.block)?;
                 (packages.into_iter().map(Cow::Owned).collect(), lazy)
             }
             _ => {
@@ -114,10 +116,20 @@ pub(super) fn load<'a>(
             lazy,
         });
     }
+    let mut advisories = Advisories::default();
     if result.iter().any(|repo| repo.lazy.is_some()) {
-        load_reachable(&client, &mut result, manifest, minimum, flags, locked)?;
+        load_reachable(
+            &client,
+            &mut result,
+            manifest,
+            minimum,
+            flags,
+            locked,
+            policy,
+            &mut advisories,
+        )?;
     }
-    Ok(result)
+    Ok((result, advisories))
 }
 
 fn requirements(package: &Value, section: &str) -> impl Iterator<Item = (String, String)> {
@@ -139,6 +151,8 @@ fn load_reachable(
     minimum: u8,
     flags: &BTreeMap<String, u8>,
     locked: Option<&Value>,
+    policy: &Policy,
+    advisories: &mut Advisories,
 ) -> Result<()> {
     let mut pending: Vec<_> = requirements(manifest, "require")
         .chain(requirements(manifest, "require-dev"))
@@ -184,25 +198,37 @@ fn load_reachable(
         {
             if let Some(lazy) = &repo.lazy {
                 let mut jobs = Vec::new();
-                for name in required
-                    .keys()
-                    .filter(|name| !claimed.contains(*name) && repo.admits(name))
-                {
-                    if !index.contains_key(name)
+                for name in required.keys().filter(|name| {
+                    (!claimed.contains(*name) || lazy.advisories) && repo.admits(name)
+                }) {
+                    if (!index.contains_key(name) || lazy.advisories)
                         && lazy.admits(name)
                         && fetched.insert((repository_id, name.clone()))
                     {
-                        jobs.push((name, lazy.request(name, false)?));
+                        jobs.push(((name, false), lazy.request(name, false)?));
                         if flags.get(name).copied().unwrap_or(minimum) >= 20 {
-                            jobs.push((name, lazy.request(name, true)?));
+                            jobs.push(((name, true), lazy.request(name, true)?));
                         }
                     }
                 }
                 let (names, requests): (Vec<_>, Vec<_>) = jobs.into_iter().unzip();
-                for (name, response) in names
+                for ((name, dev), response) in names
                     .into_iter()
                     .zip(client.includes(&requests, lazy.cache.as_deref())?)
                 {
+                    if lazy.advisories && !dev {
+                        if let Some(entries) = response["security-advisories"].as_array() {
+                            advisories.add(name, entries, policy)?;
+                        } else if lazy.advisory_api {
+                            return Err(
+                                "Composer repository advisory API fallback is not yet supported"
+                                    .into(),
+                            );
+                        }
+                    }
+                    if claimed.contains(name) {
+                        continue;
+                    }
                     if let Some(packages) = response["packages"].get(name) {
                         let versions = expand_versions(packages, response["minified"].as_str())?;
                         let entries = index.entry(name.clone()).or_default();
@@ -302,6 +328,8 @@ struct LazyIndex {
     available: Option<HashSet<String>>,
     patterns: Option<Vec<Regex>>,
     notification: Option<String>,
+    advisories: bool,
+    advisory_api: bool,
 }
 
 impl LazyIndex {
@@ -333,6 +361,7 @@ impl LazyIndex {
             key: format!("provider-{}.json", file.replace('/', "~")),
             sha1: None,
             optional: true,
+            advisory: self.advisories && !dev,
         })
     }
 }
@@ -364,7 +393,12 @@ impl Client {
         })
     }
 
-    fn packages(&self, project: &Path, address: &str) -> Result<(Vec<Value>, Option<LazyIndex>)> {
+    fn packages(
+        &self,
+        project: &Path,
+        address: &str,
+        block: bool,
+    ) -> Result<(Vec<Value>, Option<LazyIndex>)> {
         let address = address.trim_end_matches('/');
         let url = if address.contains("://") {
             Url::parse(address)?
@@ -395,13 +429,19 @@ impl Client {
             key: "packages.json".into(),
             sha1: None,
             optional: false,
+            advisory: false,
         };
         let metadata = self.index(&mut http()?, &request, cache.as_deref())?;
-        if metadata["filter"].is_object()
-            || metadata["security-advisories"]["metadata"] == true
-            || metadata["security-advisories"]["api-url"].is_string()
-        {
-            return Err("Composer repository policy metadata is not yet supported".into());
+        if metadata["filter"].is_object() {
+            return Err("Composer repository filter lists are not yet supported".into());
+        }
+        let advisories = block && metadata["security-advisories"]["metadata"] == true;
+        let advisory_api = block && metadata["security-advisories"]["api-url"].is_string();
+        if advisory_api && !advisories {
+            return Err("Composer repository advisory API is not yet supported".into());
+        }
+        if advisories && !metadata["metadata-url"].is_string() {
+            return Err("Composer metadata advisories require a v2 index".into());
         }
         let lazy = if let Some(template) = metadata["metadata-url"].as_str() {
             if !template.contains("%package%") {
@@ -439,6 +479,8 @@ impl Client {
                 }),
                 patterns,
                 notification,
+                advisories,
+                advisory_api,
             })
         } else {
             None
@@ -486,6 +528,7 @@ impl Client {
                                     key: cache_key(name, ".$~_"),
                                     sha1,
                                     optional: false,
+                                    advisory: false,
                                 });
                             }
                         }
@@ -563,7 +606,7 @@ impl Client {
             return Ok(cached);
         }
         if self.offline && index.url.scheme() != "file" {
-            if index.optional {
+            if index.optional && !index.advisory {
                 return Ok(Value::Null);
             }
             return Err("network disabled and repository metadata is absent from cache".into());
@@ -578,7 +621,15 @@ impl Client {
                 return cached
                     .ok_or_else(|| "repository returned 304 without cached metadata".into());
             }
-            Ok(Response::Missing) if index.optional => return Ok(Value::Null),
+            Ok(Response::Missing) if index.optional => {
+                if index.advisory
+                    && !self.read_only
+                    && let Some(path) = path
+                {
+                    let _ = store(&path, b"{}");
+                }
+                return Ok(Value::Null);
+            }
             Ok(Response::Missing) => return Err("repository metadata returned HTTP 404".into()),
             Err(error) => return cached.ok_or(error),
         };
@@ -667,6 +718,7 @@ struct Index {
     key: String,
     sha1: Option<String>,
     optional: bool,
+    advisory: bool,
 }
 
 impl Index {

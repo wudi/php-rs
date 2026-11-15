@@ -11,6 +11,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Result,
+    advisory::{Advisories, Policy},
     constraint::Constraint,
     install::{self, json_from_bytes, read_json, valid_package_name},
     lockfile::{self, is_platform},
@@ -21,6 +22,7 @@ use super::{
 #[derive(Default)]
 struct Options {
     no_install: bool,
+    no_blocking: bool,
     prefer_lowest: bool,
     prefer_stable: bool,
     packages: Vec<String>,
@@ -54,6 +56,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
             Some("--no-install") => options.no_install = true,
             Some("--prefer-lowest") => options.prefer_lowest = true,
             Some("--prefer-stable") => options.prefer_stable = true,
+            Some("--no-blocking" | "--no-security-blocking") => options.no_blocking = true,
             Some("--no-audit") => {}
             Some(
                 "--working-dir"
@@ -128,7 +131,8 @@ fn resolve(
     let prefer_stable =
         options.prefer_stable || manifest["prefer-stable"].as_bool().unwrap_or(false);
     let flags = stability_flags(manifest, stability)?;
-    let repositories = repository::load(
+    let policy = Policy::new(manifest, options.no_blocking);
+    let (repositories, advisories) = repository::load(
         root,
         source,
         manifest,
@@ -136,9 +140,11 @@ fn resolve(
         stability,
         &flags,
         previous.as_ref(),
+        &policy,
     )?;
     let mut pool = load_pool(
         &repositories,
+        &advisories,
         stability,
         &flags,
         prefer_stable,
@@ -198,6 +204,14 @@ fn resolve(
             "  No compatible selection satisfies {} {}.",
             requirement.name, requirement.text
         );
+        let ids = advisories.affecting(&requirement.name, &requirement.constraint);
+        if !ids.is_empty() {
+            eprintln!(
+                "  Security advisories for {}: {}.",
+                requirement.name,
+                ids.join(", ")
+            );
+        }
         return Ok(ExitCode::from(2));
     }
     let production = solver.production(&state);
@@ -369,6 +383,7 @@ type Pool<'a> = HashMap<String, Vec<Candidate<'a>>>;
 
 fn load_pool<'a>(
     repositories: &'a [repository::Repository<'_>],
+    advisories: &Advisories,
     minimum: u8,
     flags: &BTreeMap<String, u8>,
     prefer_stable: bool,
@@ -394,6 +409,9 @@ fn load_pool<'a>(
             names.insert(key.clone());
             let candidate = Candidate::load(entry, name, pretty)?;
             if version_stability(&candidate.version) > flags.get(&key).copied().unwrap_or(minimum) {
+                continue;
+            }
+            if advisories.blocks(&candidate.name, &candidate.exact) {
                 continue;
             }
             let versions = pool.entry(key).or_default();

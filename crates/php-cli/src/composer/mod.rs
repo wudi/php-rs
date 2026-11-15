@@ -1,3 +1,4 @@
+mod advisory;
 mod auth;
 mod autoload;
 mod binary;
