@@ -4,35 +4,52 @@ use std::io::{self, BufRead, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::thread;
 use std::time::{Duration, SystemTime};
 
-use tempfile::Builder;
+use tempfile::{Builder, TempDir};
 
 use super::Result;
 
+// Keep the prune lock until the staging directory has been removed.
+type PruneWork = (TempDir, fs::File);
+
 pub(super) fn serve() -> Result<()> {
-    let mut input = io::stdin().lock();
-    let mut output = io::stdout().lock();
-    let mut fields: [Vec<u8>; 4] = Default::default();
-    loop {
-        for field in &mut fields {
-            field.clear();
-            if input.read_until(0, field)? == 0 || field.pop() != Some(0) {
-                return Ok(());
+    thread::scope(|scope| {
+        let mut input = io::stdin().lock();
+        let mut output = io::stdout().lock();
+        let mut fields: [Vec<u8>; 4] = Default::default();
+        let mut cleanup: Option<thread::ScopedJoinHandle<()>> = None;
+        loop {
+            for field in &mut fields {
+                field.clear();
+                if input.read_until(0, field)? == 0 || field.pop() != Some(0) {
+                    return Ok(());
+                }
             }
+            let args = fields.each_ref().map(|field| OsStr::from_bytes(field));
+            let reply = args[0] != "prune-async";
+            let result = extract(args);
+            if !reply {
+                if let Ok(Some(work)) = result {
+                    if let Some(previous) = cleanup.take() {
+                        let _ = previous.join();
+                    }
+                    // The rename removed these entries from the lookup path.
+                    // Restore requests can proceed while the staged files unlink.
+                    cleanup = Some(scope.spawn(move || drop(work)));
+                }
+                continue;
+            }
+            let ok = result.is_ok();
+            drop(result);
+            output.write_all(if ok { b"1" } else { b"0" })?;
+            output.flush()?;
         }
-        let args = fields.each_ref().map(|field| OsStr::from_bytes(field));
-        let reply = args[0] != "prune-async";
-        let result = extract(args);
-        if !reply {
-            continue;
-        }
-        output.write_all(if result.is_ok() { b"1" } else { b"0" })?;
-        output.flush()?;
-    }
+    })
 }
 
-fn extract([mode, destination, cache_dir, key]: [&OsStr; 4]) -> Result<()> {
+fn extract([mode, destination, cache_dir, key]: [&OsStr; 4]) -> Result<Option<PruneWork>> {
     let destination = Path::new(destination);
     let root = cache_root(cache_dir);
     let key = key.to_str().ok_or("invalid ZIP cache key")?;
@@ -48,9 +65,9 @@ fn extract([mode, destination, cache_dir, key]: [&OsStr; 4]) -> Result<()> {
             let parent = destination
                 .parent()
                 .ok_or("missing ZIP destination parent")?;
-            restore(&cached, destination, parent)
+            restore(&cached, destination, parent).map(|()| None)
         }
-        Some("store") => store(destination, &cached, &root),
+        Some("store") => store(destination, &cached, &root).map(|()| None),
         _ => Err("invalid ZIP helper mode".into()),
     }
 }
@@ -74,10 +91,10 @@ pub(super) fn prune_cache(mut args: impl Iterator<Item = OsString>) -> Result<()
     let directory = args.next().ok_or("missing Composer cache directory")?;
     let ttl = args.next().ok_or("missing Composer cache TTL")?;
     let ttl = ttl.to_str().ok_or("invalid Composer cache TTL")?.parse()?;
-    prune(&cache_root(&directory), Duration::from_secs(ttl), true)
+    prune(&cache_root(&directory), Duration::from_secs(ttl), true).map(drop)
 }
 
-fn prune(root: &Path, ttl: Duration, wait: bool) -> Result<()> {
+fn prune(root: &Path, ttl: Duration, wait: bool) -> Result<Option<PruneWork>> {
     let lock = match fs::File::options()
         .write(true)
         .create(true)
@@ -85,7 +102,7 @@ fn prune(root: &Path, ttl: Duration, wait: bool) -> Result<()> {
         .open(root.join(".prune.lock"))
     {
         Ok(lock) => lock,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
     if wait {
@@ -93,7 +110,7 @@ fn prune(root: &Path, ttl: Duration, wait: bool) -> Result<()> {
     } else {
         match lock.try_lock() {
             Ok(()) => {}
-            Err(fs::TryLockError::WouldBlock) => return Ok(()),
+            Err(fs::TryLockError::WouldBlock) => return Ok(None),
             Err(fs::TryLockError::Error(error)) => return Err(error.into()),
         }
     }
@@ -103,7 +120,7 @@ fn prune(root: &Path, ttl: Duration, wait: bool) -> Result<()> {
         .as_secs() as i64;
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
     let mut work = None;
@@ -126,7 +143,7 @@ fn prune(root: &Path, ttl: Duration, wait: bool) -> Result<()> {
             let _ = fs::rename(entry.path(), staging.path().join(entry.file_name()));
         }
     }
-    Ok(())
+    Ok(work.map(|staging| (staging, lock)))
 }
 
 fn restore(source: &Path, destination: &Path, parent: &Path) -> Result<()> {
