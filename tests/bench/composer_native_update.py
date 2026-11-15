@@ -124,6 +124,7 @@ def verify(root, official, native):
     verify_temporary_constraints(root, official, native, run, flags)
     verify_update_scope(root, official, native, run, flags)
     verify_path_repository(root, official, native, run, flags)
+    verify_require(root, official, native, run, flags)
     print("Local package resolution, platform backtracking, virtual links, dev locks, policy and official install matched")
 
 
@@ -502,6 +503,82 @@ def verify_path_repository(root, official, native, run, flags):
         assert run([official[0], str(vendor / "bin" / "cli.php")], project) == "path bin"
 
     print("Path repository locks, relative symlinks, mirrors, autoload and two-way install matched")
+
+
+def verify_require(root, official, native, run, flags):
+    def package(name, version, **extra):
+        return {"name": f"fixture/{name}", "version": version, "type": "metapackage", **extra}
+
+    manifest = {
+        "name": "fixture/require-project", "type": "project",
+        "require": {"fixture/base": "*"},
+        "repositories": [{"packagist.org": False}, {"type": "package", "package": [
+            package("base", "1.0.0"), package("base", "2.0.0"),
+            package("feature", "1.1.0", require={"fixture/base": "^1"}),
+            package("feature", "1.2.0", require={"fixture/base": "^2"}),
+            package("tool", "0.3.2"),
+            package("other", "3.0.0", require={"fixture/base": "^9"}),
+        ]}],
+    }
+    snapshots = {}
+    for label, command in (("official", official), ("rust", native)):
+        project = root / f"require-{label}"
+        project.mkdir()
+        config = project / "composer.json"
+        lock = project / "composer.lock"
+        config.write_text(json.dumps(manifest, indent=4) + "\n")
+        run([*command, "update", "--with=fixture/base:1.0.0", "--no-install", "--no-audit", *flags], project)
+        before = (config.read_bytes(), lock.read_bytes())
+        common = [*command, "require", "--no-audit", *flags]
+        run([*common, "fixture/feature", "--dry-run"], project)
+        assert (config.read_bytes(), lock.read_bytes()) == before
+        run([*common, "fixture/other:3.0.0"], project, expected=2)
+        assert (config.read_bytes(), lock.read_bytes()) == before
+
+        run([*common, "fixture/feature"], project)
+        assert json.loads(config.read_bytes())["require"]["fixture/feature"] == "^1.1"
+        packages = json.loads(lock.read_bytes())["packages"]
+        assert {p["name"]: p["version"] for p in packages} == {
+            "fixture/base": "1.0.0", "fixture/feature": "1.1.0",
+        }
+        run([*common, "fixture/feature:^1.2", "-W", "--no-install"], project)
+        assert json.loads(lock.read_bytes())["packages"][0]["version"] == "2.0.0"
+
+        run([*common, "fixture/feature:^1.2", "--dev", "--no-install"], project)
+        current = json.loads(config.read_bytes())
+        assert current["require"] == {"fixture/base": "*"}
+        assert current["require-dev"] == {"fixture/feature": "^1.2"}
+        current_lock = lock.read_bytes()
+        run([*common, "fixture/tool", "--fixed", "--dev", "--no-update", "--sort-packages"], project)
+        current = json.loads(config.read_bytes())
+        assert current["require-dev"] == {"fixture/feature": "^1.2", "fixture/tool": "0.3.2"}
+        assert lock.read_bytes() == current_lock
+
+        run([*common, "fixture/tool:^0.3", "--dev"], project)
+        current = json.loads(config.read_bytes())
+        assert current["require-dev"]["fixture/tool"] == "^0.3"
+        snapshots[label] = (current, json.loads(lock.read_bytes()), vendor_snapshot(project / "vendor", True))
+
+    assert snapshots["official"] == snapshots["rust"]
+    for event in ("pre-update-cmd", "post-update-cmd"):
+        published = event == "post-update-cmd"
+        for label, command in (("official", official), ("rust", native)):
+            project = root / f"require-hooks-{event}-{label}"
+            project.mkdir()
+            source = dict(manifest, scripts={event: "@php exit.php"})
+            original = json.dumps(source).encode()
+            config = project / "composer.json"
+            config.write_bytes(original)
+            (project / "exit.php").write_text("<?php exit(17);")
+            run([*command, "require", "fixture/tool:0.3.2", "--no-audit",
+                 "--no-plugins", "--no-interaction"], project, expected=17)
+            assert (project / "composer.lock").exists() == published
+            assert (project / "vendor" / "composer" / "installed.json").exists() == published
+            if published:
+                assert json.loads(config.read_bytes())["require"]["fixture/tool"] == "0.3.2"
+            else:
+                assert config.read_bytes() == original
+    print("Explicit and inferred require, partial updates, dev migration and failure rollback matched")
 
 
 if __name__ == "__main__":

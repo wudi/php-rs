@@ -1,4 +1,5 @@
 use serde_json::{Map, Value};
+use std::cell::Cell;
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -104,6 +105,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         options,
         &mut scripts,
         "post-install-cmd",
+        None,
     )
 }
 
@@ -141,6 +143,7 @@ pub(super) fn install_locked(
     options: Options,
     scripts: &mut Scripts<'_>,
     post_event: &str,
+    committed: Option<&Cell<bool>>,
 ) -> Result<ExitCode> {
     let vendor_dir = vendor_directory(manifest)?;
     let bin_dir = binary::directory(manifest, root, &vendor_dir)?;
@@ -329,6 +332,9 @@ pub(super) fn install_locked(
         } else {
             None
         };
+        if let Some(committed) = committed {
+            committed.set(true);
+        }
         drop(install_lock);
         return finish_install(
             root,
@@ -407,6 +413,9 @@ pub(super) fn install_locked(
         None
     };
     transaction::publish(&staging, &vendor)?;
+    if let Some(committed) = committed {
+        committed.set(true);
+    }
     drop(install_lock);
     finish_install(
         root,

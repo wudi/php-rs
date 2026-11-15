@@ -119,6 +119,12 @@ impl Platform {
         }
     }
 
+    pub(super) fn effective_version(&self, name: &str) -> Option<&str> {
+        self.effective
+            .get(name)
+            .and_then(|version| version.as_deref())
+    }
+
     pub(super) fn matches_version(&self, name: &str, constraint: &Constraint) -> bool {
         self.effective
             .get(name)

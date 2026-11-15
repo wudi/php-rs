@@ -6,6 +6,7 @@ use indexmap::IndexMap;
 use md5::{Digest, Md5};
 use regex::Regex;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::{Serialize, Serializer};
 use serde_json::Value;
 
 use super::{Result, constraint::Constraint, version};
@@ -32,6 +33,20 @@ pub(super) enum Json {
     Text(String),
     List(Vec<Json>),
     Object(IndexMap<String, Json>),
+}
+
+impl Serialize for Json {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::Null => serializer.serialize_none(),
+            Self::Bool(value) => serializer.serialize_bool(*value),
+            Self::Integer(value) => serializer.serialize_i64(*value),
+            Self::Float(value) => serializer.serialize_f64(*value),
+            Self::Text(value) => serializer.serialize_str(value),
+            Self::List(values) => values.serialize(serializer),
+            Self::Object(entries) => serializer.collect_map(entries),
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for Json {

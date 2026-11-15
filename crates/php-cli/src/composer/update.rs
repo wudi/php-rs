@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
@@ -18,7 +19,7 @@ use super::{
     install::{self, json_from_bytes, read_json, valid_package_name},
     lockfile::{self, is_platform},
     platform_install::{Filter, Platform},
-    repository, version,
+    repository, require, version,
 };
 
 #[derive(Default)]
@@ -32,10 +33,11 @@ struct Options {
     packages: Vec<String>,
     temporary: IndexMap<String, String>,
     dependencies: Dependencies,
+    require: Option<require::Edit>,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Dependencies {
+pub(super) enum Dependencies {
     #[default]
     Listed,
     Transitive,
@@ -115,7 +117,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     let source = fs::read(&manifest_path)?;
     let manifest = json_from_bytes(&manifest_path, &source)?;
     install_options.enable_config(&manifest)?;
-    resolve(&root, &source, &manifest, install_options, options)
+    resolve(&root, &source, &manifest, install_options, options, None)
 }
 
 fn valid_update_pattern(name: &str) -> bool {
@@ -228,7 +230,104 @@ pub(super) fn resolve_and_install(
     manifest: &Value,
     options: install::Options,
 ) -> Result<ExitCode> {
-    resolve(root, source, manifest, options, Options::default())
+    resolve(root, source, manifest, options, Options::default(), None)
+}
+
+pub(super) fn run_require(
+    root: &Path,
+    source: &[u8],
+    manifest: &Value,
+    install_options: install::Options,
+    flags: require::Update,
+    edit: require::Edit,
+    partial: bool,
+    committed: &Cell<bool>,
+) -> Result<ExitCode> {
+    let packages = if partial {
+        edit.names().cloned().collect()
+    } else {
+        Vec::new()
+    };
+    resolve(
+        root,
+        source,
+        manifest,
+        install_options,
+        Options {
+            packages,
+            no_install: flags.no_install,
+            no_blocking: flags.no_blocking,
+            prefer_stable: flags.prefer_stable,
+            prefer_lowest: flags.prefer_lowest,
+            dependencies: flags.dependencies,
+            require: Some(edit),
+            ..Options::default()
+        },
+        Some(committed),
+    )
+}
+
+pub(super) fn recommend(
+    root: &Path,
+    source: &[u8],
+    manifest: &Value,
+    install_options: &install::Options,
+    options: &require::Update,
+    edit: &mut require::Edit,
+) -> Result<()> {
+    let minimum = manifest["minimum-stability"].as_str().unwrap_or("stable");
+    let stability = stability_name(minimum).ok_or("invalid minimum-stability")?;
+    let flags = stability_flags(manifest, stability)?;
+    let (repositories, advisories) = repository::load(
+        root,
+        source,
+        manifest,
+        install_options.no_cache,
+        stability,
+        &flags,
+        None,
+        &Policy::new(manifest, options.no_blocking),
+    )?;
+    let pool = load_pool(
+        &repositories,
+        &advisories,
+        None,
+        stability,
+        &flags,
+        options.prefer_stable || manifest["prefer-stable"] == true,
+        options.prefer_lowest,
+    )?;
+    let platform = Platform::load(
+        manifest,
+        &json!({"platform-overrides": manifest["config"]["platform"]}),
+        &[],
+    );
+    let names: Vec<_> = edit.unresolved().map(str::to_owned).collect();
+    for name in names {
+        if let Some(pretty) = platform.effective_version(&name)
+            && let Some(normalized) = version::normalize(pretty)
+        {
+            edit.set_recommendation(&name, pretty, &normalized);
+            continue;
+        }
+        let candidate = pool
+            .get(&name)
+            .into_iter()
+            .flatten()
+            .find(|candidate| {
+                candidate.requires.iter().all(|link| {
+                    platform
+                        .failure(&link.name, &link.text, &install_options.platform_filter)
+                        .is_none()
+                })
+            })
+            .ok_or_else(|| format!("no compatible version found for {name}"))?;
+        let pretty = candidate.data["version"]
+            .as_str()
+            .expect("validated version");
+        edit.set_recommendation(&name, pretty, &candidate.version);
+    }
+    Ok(())
 }
 
 fn resolve(
@@ -237,6 +336,7 @@ fn resolve(
     manifest: &Value,
     install_options: install::Options,
     mut options: Options,
+    committed: Option<&Cell<bool>>,
 ) -> Result<ExitCode> {
     let root_version = std::env::var("COMPOSER_ROOT_VERSION").ok();
     let root_version = root_version
@@ -418,15 +518,6 @@ fn resolve(
             dev_packages.push(package);
         }
     }
-    let platform_links = |section: &str| -> Map<String, Value> {
-        manifest[section]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter(|(name, _)| is_platform(name))
-            .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
-            .collect()
-    };
     let mut lock = json!({
         "_readme": [
             "This file locks the dependencies of your project to a known state",
@@ -441,13 +532,35 @@ fn resolve(
         "stability-flags": flags,
         "prefer-stable": prefer_stable,
         "prefer-lowest": options.prefer_lowest,
-        "platform": platform_links("require"),
-        "platform-dev": platform_links("require-dev"),
+        "platform": manifest_platform_links(manifest, "require"),
+        "platform-dev": manifest_platform_links(manifest, "require-dev"),
         "plugin-api-version": "2.11.0",
     });
     if !overrides.is_empty() {
         lock["platform-overrides"] = Value::Object(overrides);
     }
+    let finalized = options
+        .require
+        .as_mut()
+        .map(|edit| edit.finalize(source, &lock, &solver.platform))
+        .transpose()?
+        .flatten();
+    let finalized_manifest;
+    let (source, manifest) = if let Some(finalized) = &finalized {
+        let path = root.join("composer.json");
+        finalized_manifest = json_from_bytes(&path, finalized)?;
+        lock["content-hash"] = json!(lockfile::content_hash(finalized)?);
+        lock["stability-flags"] = json!(stability_flags(&finalized_manifest, stability)?);
+        for (section, field) in [("require", "platform"), ("require-dev", "platform-dev")] {
+            lock[field] = json!(manifest_platform_links(&finalized_manifest, section));
+        }
+        if !install_options.dry_run {
+            require::write_file(&path, finalized)?;
+        }
+        (finalized.as_slice(), &finalized_manifest)
+    } else {
+        (source, manifest)
+    };
     if !install_options.dry_run
         && manifest["config"]["lock"].as_bool() != Some(false)
         && !read_json(&root.join("composer.lock")).is_ok_and(|current| current == lock)
@@ -456,6 +569,9 @@ fn resolve(
         write_lock(root, &lock)?;
     }
     if options.no_install {
+        if let Some(committed) = committed {
+            committed.set(true);
+        }
         scripts.dispatch("post-update-cmd")
     } else {
         install::install_locked(
@@ -466,8 +582,19 @@ fn resolve(
             install_options,
             &mut scripts,
             "post-update-cmd",
+            committed,
         )
     }
+}
+
+fn manifest_platform_links(manifest: &Value, section: &str) -> Map<String, Value> {
+    manifest[section]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(name, _)| is_platform(name))
+        .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+        .collect()
 }
 
 fn write_lock(root: &Path, lock: &Value) -> Result<()> {

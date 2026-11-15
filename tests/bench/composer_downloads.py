@@ -135,9 +135,13 @@ def run_benchmark(project, urls, php, binary, phar, runs, package_count, operati
             assert json.loads(probe_output.read_bytes()) == (parallel if parallel is not None else False)
             assert (target / "composer.lock").read_bytes() == lock_bytes
             actual_manifest = (target / "composer.json").read_bytes()
-            if operation == "require" and expected_manifest is None:
-                expected_manifest = actual_manifest
-            assert actual_manifest == (expected_manifest if operation == "require" else manifest_bytes)
+            if operation == "require":
+                actual_manifest = json.loads(actual_manifest)
+                if expected_manifest is None:
+                    expected_manifest = actual_manifest
+                assert actual_manifest == expected_manifest
+            else:
+                assert actual_manifest == manifest_bytes
             actual = vendor_snapshot(target / "vendor", with_autoloader=True)
             if expected is None:
                 expected = actual

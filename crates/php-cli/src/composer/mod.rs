@@ -16,6 +16,7 @@ mod platform;
 mod platform_install;
 mod preference;
 mod repository;
+mod require;
 mod scripts;
 mod transaction;
 mod tree_cache;
@@ -74,6 +75,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     };
     let args = global.into_iter().chain(args);
     match command.as_deref().and_then(|arg| arg.to_str()) {
+        Some("require" | "r") => require::run(args),
         Some("update" | "u" | "upgrade") => update::run(args),
         Some("install" | "i") => install::run(args),
         Some("dump-autoload" | "dumpautoload") => dump_autoload::run(args),
