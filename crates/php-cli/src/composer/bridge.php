@@ -9,6 +9,8 @@ require 'phar://composer.phar/src/bootstrap.php';
 
 use Composer\Console\Application;
 use Composer\Command\ClearCacheCommand;
+use Composer\Command\CreateProjectCommand;
+use Composer\IO\IOInterface;
 use Composer\Factory;
 use Composer\Util\ProcessExecutor;
 use Symfony\Component\Console\Command\Command;
@@ -188,12 +190,39 @@ final class CachedZipDownloader extends ZipDownloader
     }
 }
 
+final class ParallelCreateProjectCommand extends CreateProjectCommand
+{
+    protected function createComposerInstance(
+        InputInterface $input,
+        IOInterface $io,
+        $config = null,
+        ?bool $disablePlugins = null,
+        ?bool $disableScripts = null,
+    ): \Composer\Composer {
+        $composer = parent::createComposerInstance($input, $io, $config, $disablePlugins, $disableScripts);
+        LockedInstallApplication::configureDownloadConcurrency($composer);
+        return $composer;
+    }
+}
+
 final class LockedInstallApplication extends Application
 {
     private ?\Composer\Composer $configured = null;
     private bool $tuneDownloadConcurrency = false;
     private ?\Composer\Composer $tunedComposer = null;
     private bool $skipZipCache = false;
+
+    protected function getDefaultCommands(): array
+    {
+        $commands = parent::getDefaultCommands();
+        foreach ($commands as $index => $command) {
+            if (get_class($command) === CreateProjectCommand::class) {
+                $commands[$index] = new ParallelCreateProjectCommand();
+                break;
+            }
+        }
+        return $commands;
+    }
 
     protected function doRunCommand(Command $command, InputInterface $input, OutputInterface $output)
     {
@@ -243,8 +272,11 @@ final class LockedInstallApplication extends Application
         return $status;
     }
 
-    private function configureDownloadConcurrency(\Composer\Composer $composer): void
+    public static function configureDownloadConcurrency(\Composer\Composer $composer): void
     {
+        if (Platform::getEnv('COMPOSER_MAX_PARALLEL_HTTP') !== false) {
+            return;
+        }
         $http = $composer->getLoop()->getHttpDownloader();
         if (get_class($http) !== \Composer\Util\HttpDownloader::class) {
             return;
@@ -279,9 +311,7 @@ final class LockedInstallApplication extends Application
         if ($this->tuneDownloadConcurrency && $composer !== $this->tunedComposer) {
             // require/remove can reset the Composer instance before resolving.
             $this->tunedComposer = $composer;
-            if (Platform::getEnv('COMPOSER_MAX_PARALLEL_HTTP') === false) {
-                $this->configureDownloadConcurrency($composer);
-            }
+            self::configureDownloadConcurrency($composer);
         }
         if ($composer === $this->configured) {
             return $composer;

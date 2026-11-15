@@ -67,6 +67,20 @@ def run_benchmark(project, urls, php, binary, phar, runs, package_count, operati
     subprocess.run([*native, "--version"], cwd=project, env=env, capture_output=True, check=True)
     lock_path = project / "composer.lock"
     lock_bytes = lock_path.read_bytes()
+    target = project
+    create_options = []
+    if operation == "create-project":
+        target = project / "created"
+        template = project / "template.zip"
+        with zipfile.ZipFile(template, "w") as archive:
+            for name in ("composer.json", "composer.lock", "probe.php"):
+                archive.write(project / name, "template/" + name)
+        repository = {"type": "package", "package": {
+            "name": manifest["name"], "version": "1.0.0", "type": "project",
+            "dist": {"type": "zip", "url": template.as_uri()},
+        }}
+        create_options = [manifest["name"], str(target), "1.0.0", "--repository", json.dumps(repository)]
+        probe_output = target / "parallel.json"
     cases = [("official", official, None), ("php-rs", native, None), ("override", native, "4")]
     if retry_status == 429:
         cases.append(("official-override", official, "4"))
@@ -82,7 +96,9 @@ def run_benchmark(project, urls, php, binary, phar, runs, package_count, operati
             with lock:
                 counters.update(active=0, peak=0, requests=Counter(), per_origin=Counter(), origin_peak=0, retry_at={}, retry_delays=[])
             probe_output.unlink(missing_ok=True)
-            operation_flags = ["--no-audit"] if operation in ("update", "require") else []
+            operation_flags = create_options.copy()
+            if operation in ("update", "require"):
+                operation_flags.append("--no-audit")
             if operation == "require":
                 (project / "composer.json").write_bytes(manifest_bytes)
                 operation_flags.append("fixture/package-00:1.0.0")
@@ -102,16 +118,16 @@ def run_benchmark(project, urls, php, binary, phar, runs, package_count, operati
             if parallel is not None and retry_status != 429:
                 assert counters["peak"] <= int(parallel), counters
             assert json.loads(probe_output.read_bytes()) == (parallel if parallel is not None else False)
-            assert lock_path.read_bytes() == lock_bytes
-            actual_manifest = (project / "composer.json").read_bytes()
+            assert (target / "composer.lock").read_bytes() == lock_bytes
+            actual_manifest = (target / "composer.json").read_bytes()
             if operation == "require" and expected_manifest is None:
                 expected_manifest = actual_manifest
             assert actual_manifest == (expected_manifest if operation == "require" else manifest_bytes)
-            actual = snapshot(project / "vendor")
+            actual = snapshot(target / "vendor")
             if expected is None:
                 expected = actual
             assert actual == expected, label
-            shutil.rmtree(project / "vendor")
+            shutil.rmtree(target if operation == "create-project" else target / "vendor")
             print(f"{run + 1} {label:8} {elapsed:.3f}s, {request_count} requests, peak {counters['peak']}, per-origin peak {counters['origin_peak']}", flush=True)
     for label, times in timings.items():
         print(f"{label}: median {median(times):.3f}s")
@@ -129,7 +145,7 @@ def main():
                           help="return HTTP 503 once for each archive")
     failures.add_argument("--retry-after", dest="retry_status", action="store_const", const=429,
                           help="return HTTP 429 once per archive and require a one-second retry delay")
-    parser.add_argument("--operation", choices=("install", "update", "require"), default="install")
+    parser.add_argument("--operation", choices=("install", "update", "require", "create-project"), default="install")
     parser.add_argument("--origins", type=int, choices=(1, 2), default=2)
     args = parser.parse_args()
     if args.runs < 1:
