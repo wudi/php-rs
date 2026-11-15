@@ -107,6 +107,7 @@ final class CachedZipDownloader extends ZipDownloader
     private array $pipes = [];
     private string|false|null $extractorFingerprint = null;
     private bool $pruned = false;
+    private ?string $initiallyMissingCacheRoot = null;
     private int $digestJob = 0;
 
     public function __construct(ZipDownloader $downloader)
@@ -274,14 +275,20 @@ final class CachedZipDownloader extends ZipDownloader
         }
         if (!$this->pruned) {
             $this->pruned = true;
-            if (!$readOnly && $cacheRootExists) {
+            if (!$cacheRootExists) {
+                $this->initiallyMissingCacheRoot = $cacheRoot;
+            } elseif (!$readOnly) {
                 $this->cacheOperation('prune-async', '', $cacheDir, (string) $this->config->get('cache-files-ttl'));
             }
         }
+        // An initially absent cache has no preexisting trees to reuse.
+        // Avoid a worker round trip for each package as this run fills it.
+        // Read-only runs can still pick up entries published by another process.
+        $tryRestore = $cacheRootExists && ($readOnly || $cacheRoot !== $this->initiallyMissingCacheRoot);
         // Large archives benefit from the worker's hardware-accelerated digest.
         $nativeHash = function_exists('hash_file') && function_exists('filesize')
             && Silencer::call('filesize', $file) >= 4 * 1024 * 1024;
-        if ($nativeHash && !$cacheRootExists) {
+        if ($nativeHash && !$tryRestore) {
             $mask = umask();
             $job = (string) ++$this->digestJob;
             if ($this->cacheOperation('hash-start', $file, '', $job) === true) {
@@ -312,7 +319,7 @@ final class CachedZipDownloader extends ZipDownloader
             return parent::extract($package, $file, $path);
         }
         $key = sprintf('%03o-%s', umask(), hash('sha256', $fingerprint . $digest));
-        if ($cacheRootExists) {
+        if ($tryRestore) {
             $restoreKey = $readOnly ? $key : $key . ':' . $this->config->get('cache-files-ttl');
             if ($this->cacheOperation('restore', $path, $cacheDir, $restoreKey)) {
                 return \React\Promise\resolve(null);
