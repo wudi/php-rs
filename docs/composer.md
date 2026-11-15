@@ -98,6 +98,8 @@ Pass `--include-vm` to add an install through the same php-rs subcommand
 using the php-rs VM. Add `--native-classmap` to enable the experimental
 cleaner in the VM runs. All three paths use the same pinned PHAR and lock
 file.
+Add `--native-schema` to compare VM installs with and without experimental
+native manifest validation in the same rounds.
 Pass `--include-upstream` to add the official entry point through the php-rs
 launcher. Compare this row with the direct official invocation to measure
 the launcher's overhead under the same install conditions.
