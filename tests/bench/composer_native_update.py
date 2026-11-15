@@ -122,6 +122,7 @@ def verify(root, official, native):
     verify_install_update(root, official, native, run, flags, base)
     verify_partial_update(root, official, native, run, flags)
     verify_temporary_constraints(root, official, native, run, flags)
+    verify_update_scope(root, official, native, run, flags)
     print("Local package resolution, platform backtracking, virtual links, dev locks, policy and official install matched")
 
 
@@ -306,6 +307,89 @@ def verify_temporary_constraints(root, official, native, run, flags):
             assert locks[0] == locks[1], (args, locks)
 
     print("Temporary full and partial update constraints, dry runs and lock preservation matched")
+
+
+def verify_update_scope(root, official, native, run, flags):
+    def package(name, version, **metadata):
+        return dict(name=f"fixture/{name}", version=version, type="metapackage", **metadata)
+
+    old = [
+        package("app", "1.1.2", require={"fixture/child": "*"}),
+        package("branch", "1.1.x-dev"),
+        package("child", "1.2.2"),
+        package("tool", "3.2.1"),
+    ]
+    new = [
+        *old,
+        package("app", "1.1.1"),
+        package("app", "1.1.3", require={"fixture/child": "^1.2.3", "fixture/added": "*"}),
+        package("app", "1.2.0", require={"fixture/child": "*"}),
+        package("branch", "2.1.x-dev"),
+        package("child", "1.2.3"),
+        package("child", "2.0.0"),
+        package("added", "2.0.0"),
+        package("tool", "3.2.2"),
+        package("tool", "4.0.0"),
+    ]
+
+    def config(packages):
+        return json.dumps({
+            "name": "fixture/update-scope",
+            "require": {"fixture/app": "*", "fixture/branch": "*@dev"},
+            "require-dev": {"fixture/tool": "*"},
+            "repositories": [{"packagist.org": False}, {"type": "package", "package": packages}],
+        }).encode()
+
+    scenarios = [
+        (["--patch-only"], ("1.1.3", "2.1.x-dev", "1.2.3", "3.2.2", "2.0.0")),
+        (["--patch-only", "--with=fixture/app:1.1.2"], ("1.1.2", "2.1.x-dev", "1.2.3", "3.2.2", None)),
+        (["--patch-only", "--with=fixture/app:1.1.1"], 2),
+        (["--patch-only", "fixture/app", "-w"], ("1.1.3", "1.1.x-dev", "1.2.3", "3.2.1", "2.0.0")),
+        (["--root-reqs"], ("1.2.0", "2.1.x-dev", "1.2.2", "4.0.0", None)),
+        (["--root-reqs", "--no-dev"], ("1.2.0", "2.1.x-dev", "1.2.2", "3.2.1", None)),
+        (["--root-reqs", "fixture/app", "fixture/child"], ("1.2.0", "1.1.x-dev", "1.2.2", "3.2.1", None)),
+        (["--root-reqs", "fixture/app", "-w"], ("1.2.0", "1.1.x-dev", "2.0.0", "3.2.1", None)),
+    ]
+    locks = {}
+    for label, command in (("official", official), ("rust", native)):
+        project = root / f"update-scope-{label}"
+        project.mkdir()
+        manifest = project / "composer.json"
+        lock = project / "composer.lock"
+        common = [*command, "update", "--no-install", "--no-audit", *flags]
+        manifest.write_bytes(config(old))
+        run([*common, "--patch-only"], project, expected=1)
+        assert not lock.exists()
+        run(common, project)
+        original = lock.read_bytes()
+        source = config(new)
+        manifest.write_bytes(source)
+        for index, (args, expected) in enumerate(scenarios):
+            lock.write_bytes(original)
+            if isinstance(expected, int):
+                run([*common, *args], project, expected=expected)
+                assert lock.read_bytes() == original
+            else:
+                run([*common, "--dry-run", *args], project)
+                assert lock.read_bytes() == original
+                run([*common, *args], project)
+                actual = json.loads(lock.read_bytes())
+                packages = {
+                    package["name"]: package["version"]
+                    for section in ("packages", "packages-dev")
+                    for package in actual[section]
+                }
+                names = ("app", "branch", "child", "tool", "added")
+                assert tuple(packages.get("fixture/" + name) for name in names) == expected, (
+                    args, packages
+                )
+                if label == "official":
+                    locks[index] = actual
+                else:
+                    assert locks[index] == actual, (args, locks[index], actual)
+            assert manifest.read_bytes() == source
+
+    print("Patch-only and direct-requirement updates matched, including partial and dev selections")
 
 
 if __name__ == "__main__":

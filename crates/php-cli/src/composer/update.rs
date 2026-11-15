@@ -5,6 +5,7 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::LazyLock;
 
 use indexmap::IndexMap;
 use regex::Regex;
@@ -26,6 +27,8 @@ struct Options {
     no_blocking: bool,
     prefer_lowest: bool,
     prefer_stable: bool,
+    patch_only: bool,
+    root_reqs: bool,
     packages: Vec<String>,
     temporary: IndexMap<String, String>,
     dependencies: Dependencies,
@@ -48,7 +51,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         match arg.to_str() {
             Some("--help" | "-h") => {
                 println!(
-                    "Usage: php-rs composer update [package[:version] ...] [--with package:version] [--with-dependencies | --with-all-dependencies] [--no-install] [--dry-run]"
+                    "Usage: php-rs composer update [package[:version] ...] [--with package:version] [--patch-only] [--root-reqs] [--with-dependencies | --with-all-dependencies] [--no-install] [--dry-run]"
                 );
                 return Ok(ExitCode::SUCCESS);
             }
@@ -66,6 +69,8 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
                 let pair = temporary_pair(&value["--with=".len()..])?;
                 options.temporary.insert(pair.0, pair.1);
             }
+            Some("--patch-only") => options.patch_only = true,
+            Some("--root-reqs") => options.root_reqs = true,
             Some("--no-install") => options.no_install = true,
             Some("--prefer-lowest") => options.prefer_lowest = true,
             Some("--prefer-stable") => options.prefer_stable = true,
@@ -175,6 +180,43 @@ fn temporary_constraints(
     Ok(Some(constraints))
 }
 
+fn patch_constraints(lock: Option<&Value>) -> Result<BTreeMap<String, Constraint>> {
+    static RELEASE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[0-9]+\.[0-9]+\.[0-9]+").unwrap());
+
+    let lock = lock
+        .filter(|lock| {
+            lock.get("packages")
+                .is_some_and(|packages| !packages.is_null())
+        })
+        .ok_or("patch-only can only be used with a lock file present")?;
+    let mut constraints = BTreeMap::new();
+    for section in ["packages", "packages-dev"] {
+        for package in lock[section]
+            .as_array()
+            .ok_or_else(|| format!("invalid lock file section: {section}"))?
+        {
+            let name = package["name"]
+                .as_str()
+                .filter(|name| valid_package_name(name))
+                .ok_or("invalid locked package name")?;
+            let version = package["version"]
+                .as_str()
+                .and_then(version::normalize)
+                .ok_or_else(|| format!("invalid locked package version: {name}"))?;
+            if !version::is_dev(&version)
+                && let Some(release) = RELEASE.find(&version)
+            {
+                let range = format!("~{}", release.as_str());
+                let constraint = Constraint::parse(&range)
+                    .ok_or_else(|| format!("invalid patch range for {name}: {range}"))?;
+                constraints.insert(name.to_ascii_lowercase(), constraint);
+            }
+        }
+    }
+    Ok(constraints)
+}
+
 fn package_pattern(pattern: &str) -> Result<Regex> {
     let expression = regex::escape(pattern).replace(r"\*", ".*");
     Ok(Regex::new(&format!("^{expression}$"))?)
@@ -194,7 +236,7 @@ fn resolve(
     source: &[u8],
     manifest: &Value,
     install_options: install::Options,
-    options: Options,
+    mut options: Options,
 ) -> Result<ExitCode> {
     let root_version = std::env::var("COMPOSER_ROOT_VERSION").ok();
     let root_version = root_version
@@ -211,22 +253,50 @@ fn resolve(
     let Some(temporary) = temporary_constraints(&options.temporary, &requirements)? else {
         return Ok(ExitCode::FAILURE);
     };
+    if options.root_reqs {
+        let direct = root_package
+            .requires
+            .iter()
+            .chain(root_dev.iter().filter(|_| !install_options.no_dev));
+        if options.packages.is_empty() {
+            options
+                .packages
+                .extend(direct.map(|link| link.name.clone()));
+        } else {
+            let direct: HashSet<_> = direct.map(|link| link.name.as_str()).collect();
+            options
+                .packages
+                .retain(|name| direct.contains(name.as_str()));
+        }
+    }
+    let lock_path = root.join("composer.lock");
+    let read_previous = || -> Result<Option<Value>> {
+        if manifest["config"]["lock"].as_bool() == Some(false) || !lock_path.try_exists()? {
+            return Ok(None);
+        }
+        if options.patch_only || !options.packages.is_empty() {
+            Ok(Some(read_json(&lock_path)?))
+        } else {
+            Ok(read_json(&lock_path).ok())
+        }
+    };
+    let (patch_lock, patch) = if options.patch_only {
+        let lock = read_previous()?;
+        let constraints = patch_constraints(lock.as_ref())?;
+        (lock, constraints)
+    } else {
+        (None, BTreeMap::new())
+    };
     let mut scripts = install::scripts(root, manifest, &install_options)?;
     let status = scripts.dispatch("pre-update-cmd")?;
     if status != ExitCode::SUCCESS {
         return Ok(status);
     }
-    let lock_path = root.join("composer.lock");
-    let previous =
-        if manifest["config"]["lock"].as_bool() != Some(false) && lock_path.try_exists()? {
-            if options.packages.is_empty() {
-                read_json(&lock_path).ok()
-            } else {
-                Some(read_json(&lock_path)?)
-            }
-        } else {
-            None
-        };
+    let previous = if options.patch_only {
+        patch_lock
+    } else {
+        read_previous()?
+    };
     if previous.is_none() && !options.packages.is_empty() {
         eprintln!(
             "Cannot update only a partial set of packages without a lock file present. Run `composer update` to generate a lock file."
@@ -280,7 +350,7 @@ fn resolve(
         };
         scope.pin_unchanged(&mut pool, &advisories)?;
     }
-    if !temporary.is_empty() {
+    if !temporary.is_empty() || !patch.is_empty() {
         for versions in pool.values_mut() {
             versions.retain(|candidate| {
                 std::iter::once(candidate.name.as_str())
@@ -294,7 +364,9 @@ fn resolve(
                     .all(|name| {
                         temporary
                             .get(name)
-                            .is_none_or(|constraint| constraint.intersects(&candidate.exact))
+                            .into_iter()
+                            .chain(patch.get(name))
+                            .all(|constraint| constraint.intersects(&candidate.exact))
                     })
             });
         }
