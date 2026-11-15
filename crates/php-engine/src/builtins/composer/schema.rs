@@ -11,6 +11,8 @@ const JSON_FILE_DIGEST: [u8; 32] =
     hex_digest("7b3635ca90c6f9530ef83ea710bc815aa4137fc67b89da56dfe63ff135faac53");
 const SCHEMA_DIGEST: [u8; 32] =
     hex_digest("39cac7309375b805ea3897ae9a23cddbd7056eb7e94db64655c879259eebcd22");
+const PACKAGE_LOADER_DIGEST: [u8; 32] =
+    hex_digest("d57e58889291f1fb7286fefc7110845b10d27a17ceb2e49608bbd3c4d085cb8f");
 
 const fn hex_digest(hex: &str) -> [u8; 32] {
     const fn decode(byte: u8) -> u8 {
@@ -50,6 +52,40 @@ pub(super) fn patch_validator(vm: &Vm, filename: &[u8], source: &[u8]) -> Option
         " && \\function_exists('file_get_contents')",
         " && \\php_rs_composer_validate_manifest($content, @\\file_get_contents(self::COMPOSER_SCHEMA_PATH)))",
         " { return true; } ",
+    );
+    let mut patched = Vec::with_capacity(source.len() + branch.len());
+    patched.extend_from_slice(&source[..offset]);
+    patched.extend_from_slice(branch.as_bytes());
+    patched.extend_from_slice(&source[offset..]);
+    Some(patched)
+}
+
+pub(super) fn patch_package_names(vm: &Vm, filename: &[u8], source: &[u8]) -> Option<Vec<u8>> {
+    if !filename.starts_with(b"phar://")
+        || !filename.ends_with(b"/Composer/Package/Loader/ValidatingArrayLoader.php")
+        || !vm
+            .builtin_fns
+            .contains_key(b"php_rs_composer_validate_manifest".as_slice())
+        || Sha256::digest(source).as_slice() != PACKAGE_LOADER_DIGEST
+    {
+        return None;
+    }
+
+    // Recognize the usual lowercase vendor/package names in one match.
+    // Composer handles platform packages, uncommon separators and diagnostics.
+    let entry = b"public static function hasPackageNamingError(string $name, bool $isLink = false): ?string\n{";
+    let offset = memchr::memmem::find(source, entry)? + entry.len();
+    let branch = concat!(
+        r" if (\function_exists('preg_match') && \function_exists('str_contains')",
+        r" && \function_exists('ini_get') && \function_exists('strlen')",
+        r" && \strlen($name) <= 255 && \str_contains($name, '/')",
+        r" && (int) \ini_get('pcre.backtrack_limit') >= 1000000",
+        r" && (int) \ini_get('pcre.recursion_limit') >= 100000",
+        r" && 1 === \preg_match('{\A",
+        r"(?!(?:nul|con|prn|aux|com[1-9]|lpt[1-9])/)(?!.*\.json\z)",
+        r"[a-z0-9]++(?:[_.-][a-z0-9]++)*+/",
+        r"(?!(?:nul|con|prn|aux|com[1-9]|lpt[1-9])\z)[a-z0-9]++(?:[_.-][a-z0-9]++)*+\z}',",
+        r" $name)) { return null; }",
     );
     let mut patched = Vec::with_capacity(source.len() + branch.len());
     patched.extend_from_slice(&source[..offset]);

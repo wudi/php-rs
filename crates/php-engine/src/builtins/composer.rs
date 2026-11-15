@@ -11,6 +11,7 @@ mod schema;
 
 pub(crate) fn patch_source(vm: &Vm, filename: &[u8], source: &[u8]) -> Option<Vec<u8>> {
     schema::patch_validator(vm, filename, source)
+        .or_else(|| schema::patch_package_names(vm, filename, source))
         .or_else(|| repository::patch_repository(filename, source))
         .or_else(|| patch_cleaner(vm, filename, source))
 }

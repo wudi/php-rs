@@ -42,6 +42,43 @@ for ($index = 0; ($line = fgets(STDIN)) !== false; $index++) {
 }
 """
 
+CHECK_NAMES = r"""
+while (($line = fgets(STDIN)) !== false) {
+    $name = json_decode($line, false, 512, JSON_THROW_ON_ERROR);
+    foreach ([false, true] as $isLink) {
+        try {
+            $result = Composer\Package\Loader\ValidatingArrayLoader::hasPackageNamingError($name, $isLink);
+        } catch (Throwable $error) {
+            $result = [get_class($error), $error->getMessage()];
+        }
+        echo json_encode([$result, preg_last_error()]), PHP_EOL;
+    }
+}
+"""
+
+
+def check_package_names(php, vm, phar, env, native_env):
+    components = ["", "a", "1", "one", "with-dash", "with--dash", "with---dash",
+                  "under_score", "dotted.name", "my.json", "Upper", "-front",
+                  "trailing-", "double__underscore", "double..dot", "spacing pays",
+                  "with\nnewline", "trailing.JSON", "a\0b", "ä", "nul", "con", "prn", "aux"]
+    components.extend(f"{prefix}{number}" for prefix in ("com", "lpt") for number in range(11))
+    names = components + [f"{vendor}/{name}" for vendor in components for name in components]
+    names += ["a/b/c", "/a/b", "a/b/", "php", "php-64bit", "ext-json", "lib-curl",
+              "composer-plugin-api", "composer-runtime-api", "hhvm", "a" * 480 + "/b"]
+    data = ("\n".join(map(json.dumps, names)) + "\n").encode()
+
+    def diagnostics(binary, settings, case_env):
+        return subprocess.check_output([binary, *settings, "-r", BOOT + CHECK_NAMES, phar],
+                                       input=data, env=case_env, timeout=30)
+
+    expected = diagnostics(php, [], env)
+    assert diagnostics(vm, [], native_env) == expected
+    for settings in (["-d", "pcre.backtrack_limit=5"],
+                     ["-d", "pcre.jit=0", "-d", "pcre.recursion_limit=5"]):
+        assert diagnostics(vm, settings, native_env) == diagnostics(vm, settings, env)
+    print(f"{len(names) * 2} package-name diagnostics matched, including constrained PCRE fallbacks")
+
 
 def corpus(schema):
     manifests = {}
@@ -136,7 +173,8 @@ def main():
         return {int(index) for index in output.splitlines()}
 
     official = accepted(args.php, "official", env)
-    native = accepted(vm, "native", env | {"PHP_RS_COMPOSER_NATIVE_SCHEMA": "1"})
+    native_env = env | {"PHP_RS_COMPOSER_NATIVE_SCHEMA": "1"}
+    native = accepted(vm, "native", native_env)
     extra = sorted(native - official)
     if extra:
         examples = "\n".join(manifests[index] for index in extra[:10])
@@ -145,6 +183,7 @@ def main():
         raise SystemExit("Native validation accepted no manifests")
     print(f"{len(manifests)} manifests, {len(native)} native accepts, "
           f"{len(official - native)} valid fallbacks, no false accepts")
+    check_package_names(args.php, vm, phar, env, native_env)
 
 
 if __name__ == "__main__":
