@@ -127,6 +127,46 @@ def verify(root, official, native):
     archive.unlink()
     run([*native, *dry_flags, "--download-only"], fresh)
     assert sorted(file.name for file in fresh.iterdir()) == ["composer.json", "composer.lock"]
+    packages = []
+
+    def add(name, kind="metapackage", *, requirement=None, provides=None, download=False):
+        item = {"name": f"fixture/{name}", "type": kind, "version": "1.0.0"}
+        if kind in ("composer-plugin", "composer-installer"):
+            item["require"] = {"composer-plugin-api": "^2.0"}
+            item["extra"] = {"class": "Fixture.Plugin", "plugin-modifies-downloads": download}
+        if requirement:
+            item.setdefault("require", {})[f"fixture/{requirement}"] = "1.0.0"
+        if provides:
+            item["provide"] = {f"fixture/{provides}": "1.0.0"}
+        packages.append(item)
+
+    add("download-bare", "composer-plugin", download=True)
+    add("download-with-deps", "composer-plugin", requirement="virtual-adapter", download=True)
+    add("adapter", requirement="deep", provides="virtual-adapter")
+    add("deep")
+    add("bare-installer", "composer-installer")
+    add("plugin-with-deps", "composer-plugin", requirement="plugin-dependency")
+    add("plugin-dependency")
+    add("ordinary")
+    add("z-ordinary")
+    manifest = json.dumps({
+        "name": "fixture/project",
+        "require": {f"fixture/{name}": "1.0.0" for name in (
+            "download-bare", "download-with-deps", "bare-installer", "plugin-with-deps", "ordinary", "z-ordinary", "adapter")},
+        "repositories": [{"packagist.org": False}, {"type": "package", "package": packages}],
+    })
+    (oracle / "composer.json").write_text(manifest)
+    run([*official, "update", "--no-install", "--no-audit", *flags], oracle)
+    shutil.copyfile(oracle / "composer.json", candidate / "composer.json")
+    shutil.copyfile(oracle / "composer.lock", candidate / "composer.lock")
+    expected = run([*official, *dry_flags], oracle).stderr
+    actual = run([*native, *dry_flags], candidate).stderr
+    assert actual == expected, (expected, actual)
+    assert [line.split()[2] for line in actual.splitlines() if line.startswith("  - Installing ")] == [
+        "fixture/download-bare", "fixture/deep", "fixture/adapter", "fixture/download-with-deps",
+        "fixture/bare-installer", "fixture/plugin-dependency", "fixture/plugin-with-deps",
+        "fixture/ordinary", "fixture/z-ordinary",
+    ]
     print("Metapackage install, update, removal, dry run, autoload and Composer handoff matched")
 
 

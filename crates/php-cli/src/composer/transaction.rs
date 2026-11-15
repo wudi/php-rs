@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::CString;
 use std::fs;
 use std::io;
@@ -13,7 +13,7 @@ use super::{
     cache::clone_snapshot,
     git_source,
     install::{Package, valid_package_name},
-    metadata, version,
+    lockfile, metadata, version,
 };
 
 pub(super) struct Plan<'a> {
@@ -159,7 +159,9 @@ impl<'a> Plan<'a> {
         let mut updates = Vec::new();
         let mut lines = Vec::new();
 
-        for index in operation_order(packages) {
+        let mut order = operation_order(packages);
+        order.retain(|&index| self.changes[index].is_some());
+        for index in prioritize_plugins(packages, order) {
             let Some(change) = &self.changes[index] else {
                 continue;
             };
@@ -355,33 +357,23 @@ fn display_reference(pretty: &str, reference: Option<&str>, source_type: Option<
 
 fn operation_order(packages: &[Package]) -> Vec<usize> {
     let mut providers = HashMap::<&str, Vec<usize>>::new();
-    for (index, package) in packages.iter().enumerate() {
-        providers.entry(&package.name).or_default().push(index);
-        for field in ["provide", "replace"] {
-            if let Some(entries) = package.metadata.get(field).and_then(Value::as_object) {
-                for name in entries.keys() {
-                    providers.entry(name).or_default().push(index);
-                }
-            }
+    for (index, package) in packages.iter().enumerate().rev() {
+        for name in package_names(package) {
+            providers.entry(name).or_default().push(index);
         }
     }
     let dependencies: Vec<Vec<_>> = packages
         .iter()
         .map(|package| {
-            package
-                .metadata
-                .get("require")
-                .and_then(Value::as_object)
-                .into_iter()
-                .flat_map(|entries| entries.keys())
-                .filter_map(|name| providers.get(name.as_str()))
+            names_in(package, "require")
+                .filter_map(|name| providers.get(name))
                 .flatten()
                 .copied()
                 .collect()
         })
         .collect();
     let mut roots = vec![true; packages.len()];
-    for (index, requires) in dependencies.iter().enumerate() {
+    for (index, requires) in dependencies.iter().enumerate().rev() {
         if roots[index] {
             for &required in requires {
                 if required != index {
@@ -394,7 +386,7 @@ fn operation_order(packages: &[Package]) -> Vec<usize> {
     let mut order = Vec::with_capacity(packages.len());
     let mut seen = vec![false; packages.len()];
     let mut stack = Vec::new();
-    for index in (0..packages.len()).rev().filter(|&index| roots[index]) {
+    for index in (0..packages.len()).filter(|&index| roots[index]) {
         stack.push((index, false));
         while let Some((index, visited)) = stack.pop() {
             if visited {
@@ -411,6 +403,78 @@ fn operation_order(packages: &[Package]) -> Vec<usize> {
         }
     }
     order
+}
+
+fn names_in<'a>(package: &'a Package, field: &str) -> impl Iterator<Item = &'a str> {
+    package
+        .metadata
+        .get(field)
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|entries| entries.keys().map(String::as_str))
+}
+
+fn package_names(package: &Package) -> impl Iterator<Item = &str> {
+    std::iter::once(package.name.as_str())
+        .chain(names_in(package, "provide"))
+        .chain(names_in(package, "replace"))
+}
+
+fn prioritize_plugins(packages: &[Package], order: Vec<usize>) -> impl Iterator<Item = usize> {
+    let mut download_requirements = HashSet::new();
+    let mut plugin_requirements = HashSet::new();
+    let mut download_plugins = Vec::new();
+    let mut download_dependencies = Vec::new();
+    let mut plugins = Vec::new();
+    let mut plugin_dependencies = Vec::new();
+    let mut regular = Vec::new();
+
+    // Walk dependents first so a plugin's requirements propagate to the
+    // earlier operations that install or update their providers.
+    for index in order.into_iter().rev() {
+        let package = &packages[index];
+        let kind = package.metadata.get("type").and_then(Value::as_str);
+        let modifies_downloads = kind == Some("composer-plugin")
+            && package
+                .metadata
+                .get("extra")
+                .and_then(|extra| extra["plugin-modifies-downloads"].as_bool())
+                == Some(true);
+        let plugin = matches!(kind, Some("composer-plugin" | "composer-installer"));
+        let mut requirements = names_in(package, "require")
+            .filter(|name| !lockfile::is_platform(name))
+            .peekable();
+
+        if modifies_downloads
+            || package_names(package).any(|name| download_requirements.contains(name))
+        {
+            if modifies_downloads && requirements.peek().is_none() {
+                download_plugins.push(index);
+            } else {
+                download_requirements.extend(requirements);
+                download_dependencies.push(index);
+            }
+        } else if plugin || package_names(package).any(|name| plugin_requirements.contains(name)) {
+            if plugin && requirements.peek().is_none() {
+                plugins.push(index);
+            } else {
+                plugin_requirements.extend(requirements);
+                plugin_dependencies.push(index);
+            }
+        } else {
+            regular.push(index);
+        }
+    }
+
+    [
+        download_plugins,
+        download_dependencies,
+        plugins,
+        plugin_dependencies,
+        regular,
+    ]
+    .into_iter()
+    .flat_map(|group| group.into_iter().rev())
 }
 
 fn same_package(entry: &Value, package: &Package) -> bool {
