@@ -904,12 +904,6 @@ impl Vm {
             Err(e) => return Err(e),
         };
         let lex_src = mb.as_ref().map_or(src.as_ref(), |(s, _, _)| s.as_slice());
-        let composer_source = if !is_eval && mb.is_none() {
-            crate::builtins::composer::patch_source(self, filename, lex_src)
-        } else {
-            None
-        };
-        let lex_src = composer_source.as_deref().unwrap_or(lex_src);
         // Zend frees each statement's AST as it compiles, so the tree never
         // reaches `memory_limit`; this engine keeps the whole tree until the
         // op array is built, so those bytes are not charged (see `mem::pause`).

@@ -67,42 +67,8 @@ they appear before global options.
 
 To exercise the php-rs VM itself, set `PHP_RS_COMPOSER_PHP` to the absolute
 path of the php-rs executable. The default remains the system PHP CLI while
-VM compatibility and performance are evaluated.
-
-To try native classmap source cleaning on the VM, set
-`PHP_RS_COMPOSER_NATIVE_CLASSMAP=1` as well. This experimental option
-uses the native cleaner for both raw and whitespace-stripped PHP source
-with multiple declaration matches. For a single match, it can clean the
-prefix and resume in Composer
-at the first possible declaration. Composer then applies its original
-matching and early-return logic. The scanner skips heredoc markers in
-strings, comments and inline HTML, and resumes in Composer at a possible
-heredoc opener in PHP code. The VM verifies the exact cleaner source before
-compiling the native branch into the original PHAR method.
-
-Set `PHP_RS_COMPOSER_NATIVE_SCHEMA=1` to try experimental native manifest
-validation on the VM. It applies to the pinned Composer PHAR's LAX schema
-and verifies both the PHP source and schema content. The native check
-currently handles ASCII strings without control characters and integers in
-PHP's signed range. The top-level `description` and `keywords` also accept
-Unicode because the pinned schema only checks their types. Composer's
-validator handles rejected or unsupported inputs, reduced PCRE limits, and
-disabled PHP functions. The same option also accelerates ordinary lowercase
-names and the validation of simple package metadata in the pinned package
-loader. Composer validates versions and dependency
-links through its usual path. The option also expands minified repository
-metadata in Rust, recognizes plain numeric versions as stable, and
-shortens branch-alias checks for published versions. The repository loader
-can check the stability of numeric versions directly, including explicit
-stability flags. Run
-`python3 tests/bench/composer_schema.py /path/to/composer.phar` to check
-native acceptance against Composer across generated schema boundary cases.
-
-Set `PHP_RS_COMPOSER_PACKAGE_INDEX=1` to try indexing inline package
-repositories by name on the VM. The index is limited to the pinned Composer
-implementation with ordinary package objects and aliases whose base
-packages have the same name. Adds and removals invalidate the index.
-Composer selects eligible versions and fills in aliases in repository order.
+VM compatibility and performance are evaluated. The VM compiles the original
+PHP source from the PHAR with its standard compiler and runtime.
 
 ## Reproduce the differential benchmark
 
@@ -119,11 +85,7 @@ python3 tests/bench/composer_install.py /path/to/project /path/to/composer.phar
 ```
 
 Pass `--include-vm` to add an install through the same php-rs subcommand
-using the php-rs VM. Add `--native-classmap` to enable the experimental
-cleaner in the VM runs. All three paths use the same pinned PHAR and lock
-file.
-Add `--native-schema` to compare VM installs with and without experimental
-native manifest validation in the same rounds.
+using the php-rs VM. All three paths use the same pinned PHAR and lock file.
 Pass `--include-upstream` to add the official entry point through the php-rs
 launcher. Compare this row with the direct official invocation to measure
 the launcher's overhead under the same install conditions.
@@ -184,9 +146,7 @@ parallelism limits.
 To measure offline lock generation and transitive partial updates, run
 `python3 tests/bench/composer_resolve.py /path/to/composer.phar`. The fixture
 offers eight versions of each package and checks the selected versions and
-lock bytes. Add `--include-vm` to check the php-rs VM, with
-`--native-schema` to exercise native manifest validation. Use
-`--package-index` to enable indexed candidate loading and `--branch-aliases`
+lock bytes. Add `--include-vm` to check the php-rs VM and `--branch-aliases`
 to add branch aliases to the fixture. Add `--include-direct-vm` to measure the official PHAR
 on the VM directly and compare it with the bridge. Use `--packages 2 --runs 1` for a quick check of transitive version selection.
 Pass `--refresh-lock /path/to/project` to benchmark `update --lock` with

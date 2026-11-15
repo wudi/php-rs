@@ -68,17 +68,9 @@ def main():
                         help="start from a Composer dist cache and measure archive-cache installs offline")
     parser.add_argument("--include-vm", action="store_true",
                         help="also run the php-rs Composer bridge on the php-rs VM")
-    parser.add_argument("--native-classmap", action="store_true",
-                        help="enable the experimental native cleaner for VM installs")
-    parser.add_argument("--native-schema", action="store_true",
-                        help="add a VM run with experimental native manifest validation")
     parser.add_argument("--include-upstream", action="store_true",
                         help="also run the official PHAR through the php-rs launcher")
     args = parser.parse_args()
-    if args.native_classmap and not args.include_vm:
-        parser.error("--native-classmap requires --include-vm")
-    if args.native_schema and not args.include_vm:
-        parser.error("--native-schema requires --include-vm")
     if args.runs < 1:
         parser.error("--runs must be positive")
     if args.gc_before_warm and (args.with_plugins or args.with_scripts):
@@ -102,8 +94,6 @@ def main():
     }
     if args.include_vm:
         commands["php-rs-vm"] = commands["php-rs"]
-    if args.native_schema:
-        commands["php-rs-schema-vm"] = commands["php-rs"]
     if args.include_upstream:
         commands["php-rs-upstream"] = commands["php-rs"]
     if args.baseline_php_rs is not None:
@@ -146,15 +136,11 @@ def main():
                 labels.reverse()
             for label in labels:
                 install_env = env.copy()
-                current_build = label in ("php-rs", "php-rs-vm", "php-rs-schema-vm")
+                current_build = label in ("php-rs", "php-rs-vm")
                 if args.php_rs_parallel_processes is not None and current_build:
                     install_env["COMPOSER_MAX_PARALLEL_PROCESSES"] = str(args.php_rs_parallel_processes)
                 if label.endswith("-vm"):
                     install_env["PHP_RS_COMPOSER_PHP"] = commands[label][0]
-                    if args.native_classmap:
-                        install_env["PHP_RS_COMPOSER_NATIVE_CLASSMAP"] = "1"
-                if label == "php-rs-schema-vm":
-                    install_env["PHP_RS_COMPOSER_NATIVE_SCHEMA"] = "1"
                 if label == "php-rs-upstream":
                     install_env["PHP_RS_COMPOSER_UPSTREAM"] = "1"
                 project = root / label

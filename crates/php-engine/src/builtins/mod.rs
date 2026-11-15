@@ -9,7 +9,6 @@ pub mod calendar;
 pub mod class_registry;
 pub mod classes;
 pub mod classobj;
-pub(crate) mod composer;
 pub mod constants;
 pub mod context;
 pub mod conv;
@@ -509,42 +508,6 @@ pub fn register(vm: &mut Vm) {
         for (name, f) in t.iter() {
             vm.builtin_fns.insert(name.as_bytes(), *f);
         }
-    }
-    if std::env::var("PHP_RS_COMPOSER_NATIVE_CLASSMAP").as_deref() == Ok("1") {
-        vm.builtin_fns.insert(
-            b"php_rs_composer_clean_source",
-            composer::clean_composer_source,
-        );
-    }
-    if std::env::var("PHP_RS_COMPOSER_NATIVE_SCHEMA").as_deref() == Ok("1") {
-        vm.builtin_fns.insert(
-            b"php_rs_composer_validate_manifest",
-            composer::validate_manifest,
-        );
-        vm.builtin_fns.insert(
-            b"php_rs_composer_accepts_package_name",
-            composer::accepts_package_name,
-        );
-        vm.builtin_fns.insert(
-            b"php_rs_composer_simple_package_metadata",
-            composer::simple_package_metadata,
-        );
-        vm.builtin_fns.insert(
-            b"php_rs_composer_expand_metadata",
-            composer::expand_metadata,
-        );
-        vm.builtin_fns.insert(
-            b"php_rs_composer_is_stable_numeric_version",
-            composer::is_stable_numeric_version,
-        );
-        vm.builtin_fns.insert(
-            b"php_rs_composer_has_no_branch_alias",
-            composer::has_no_branch_alias,
-        );
-        vm.builtin_fns.insert(
-            b"php_rs_composer_numeric_version_allowed",
-            composer::numeric_version_allowed,
-        );
     }
     // `exit` / `die` are real functions (the `exit(...)` closure), and the
     // compiler still lowers a direct call to the EXIT opcode

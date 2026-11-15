@@ -51,10 +51,6 @@ def main():
                         help="also check the php-rs VM; resolver divergences fail the run")
     parser.add_argument("--include-direct-vm", action="store_true",
                         help="also run the official PHAR directly on the php-rs VM")
-    parser.add_argument("--native-schema", action="store_true",
-                        help="enable experimental native manifest validation for VM runs")
-    parser.add_argument("--package-index", action="store_true",
-                        help="enable the experimental package-repository index for VM runs")
     parser.add_argument("--branch-aliases", action="store_true",
                         help="add a dev branch alias to each inline package")
     parser.add_argument("--refresh-lock", type=Path, metavar="PROJECT",
@@ -62,10 +58,6 @@ def main():
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--packages", type=int, default=120)
     args = parser.parse_args()
-    if args.native_schema and not (args.include_vm or args.include_direct_vm):
-        parser.error("--native-schema requires a VM run")
-    if args.package_index and not (args.include_vm or args.include_direct_vm):
-        parser.error("--package-index requires a VM run")
     if args.runs < 1 or (not args.refresh_lock and args.packages < 2):
         parser.error("use at least one run and two packages for generated fixtures")
     if args.refresh_lock and args.branch_aliases:
@@ -129,14 +121,6 @@ def main():
             offset = run % len(commands)
             for label, command, runtime in commands[offset:] + commands[:offset]:
                 env["PHP_RS_COMPOSER_PHP"] = runtime
-                if args.native_schema and label in ("php-rs-vm", "direct-vm"):
-                    env["PHP_RS_COMPOSER_NATIVE_SCHEMA"] = "1"
-                else:
-                    env.pop("PHP_RS_COMPOSER_NATIVE_SCHEMA", None)
-                if args.package_index and label in ("php-rs-vm", "direct-vm"):
-                    env["PHP_RS_COMPOSER_PACKAGE_INDEX"] = "1"
-                else:
-                    env.pop("PHP_RS_COMPOSER_PACKAGE_INDEX", None)
                 lock.unlink(missing_ok=True)
                 if input_lock is not None:
                     lock.write_bytes(input_lock)
