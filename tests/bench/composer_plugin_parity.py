@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Compare Composer resolution, plugin activation and root scripts offline."""
+"""Compare Composer resolution, plugin activation, scripts and failure recovery."""
 
 import argparse
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -85,6 +87,77 @@ def check_source_install(root, project, commands, env, flags):
         assert lock.read_bytes() == lock_bytes, label
         shutil.rmtree(vendor)
         print(f"{label}: source checkout and official handoff matched")
+
+
+def check_corrupt_zip(root, official, binary, env, flags):
+    project = root / "corrupt-zip"
+    project.mkdir()
+    archive = root / "asset.zip"
+    payload = b"x" * (5 * 1024 * 1024)
+    with zipfile.ZipFile(archive, "w") as fixture:
+        fixture.writestr("asset", payload)
+    good_zip = archive.read_bytes()
+    bad_crc = bytearray(good_zip)
+    bad_crc[len(good_zip) // 2] ^= 1
+    package = {
+        "name": "fixture/asset", "version": "1.0.0",
+        "dist": {"type": "zip", "url": archive.as_uri()},
+    }
+    manifest = {
+        "name": "fixture/project", "require": {"fixture/asset": "1.0.0"},
+        "repositories": [{"packagist.org": False}, {"type": "package", "package": package}],
+    }
+    config = project / "composer.json"
+    config.write_text(json.dumps(manifest))
+    manifest_bytes = config.read_bytes()
+    cache = root / "corrupt-cache"
+    env = dict(env, COMPOSER_CACHE_DIR=str(cache), PHP_RS_COMPOSER_PHP=official[0])
+    flags = [*flags, "--no-scripts", "--no-plugins", "--no-ansi"]
+    subprocess.run([*official, "update", "--no-install", "--no-audit", *flags],
+                   cwd=project, env=env, capture_output=True, check=True, timeout=30)
+    lock = project / "composer.lock"
+    lock_bytes = lock.read_bytes()
+
+    def install(command, data, fresh_cache=True):
+        archive.write_bytes(data)
+        shutil.rmtree(project / "vendor", ignore_errors=True)
+        if fresh_cache:
+            shutil.rmtree(cache, ignore_errors=True)
+        result = subprocess.run([*command, "install", *flags], cwd=project,
+                                env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+        assert config.read_bytes() == manifest_bytes
+        assert lock.read_bytes() == lock_bytes
+        return result
+
+    def diagnostics(result):
+        output = re.sub(rb"(?<=tmp-)[a-f0-9]{16,}", b"<id>", result.stdout)
+        return re.sub(rb"(?<=vendor/composer/)[a-f0-9]{8}(?=[/\s])", b"<dir>", output)
+
+    integrated = [binary, "composer"]
+    for kind, data in (("truncated ZIP", good_zip[:-22]), ("bad CRC", bad_crc)):
+        expected = install(official, data)
+        actual = install(integrated, data)
+        assert expected.returncode != 0 and actual.returncode == expected.returncode, (kind, actual.stdout)
+        assert diagnostics(actual) == diagnostics(expected), (kind, actual.stdout, expected.stdout)
+        assert not (cache / "files.php-rs-extracted-v2").exists()
+        print(f"{kind}: matching failure and no extracted cache entry")
+
+    result = install(integrated, good_zip, fresh_cache=False)
+    assert result.returncode == 0, result.stdout
+    assert (project / "vendor" / "fixture" / "asset" / "asset").read_bytes() == payload
+    print("valid ZIP: retry installed the locked package")
+
+    # Fill the worker's queue, discard a rejected extraction, then submit
+    # another job. The discard must free a slot without sending a reply.
+    def request(mode, token):
+        return b"\0".join((mode, os.fsencode(archive), b"", token, b""))
+
+    requests = b"".join(request(b"hash-start", str(i).encode()) for i in range(5))
+    requests += request(b"hash-discard", b"1") + request(b"hash-start", b"5") + request(b"hash", b"5")
+    worker = subprocess.run([binary, "--composer-extract-zip"], input=requests,
+                            capture_output=True, check=True, timeout=30)
+    assert worker.stdout == b"1111011" + sha256(good_zip).hexdigest().encode(), worker.stdout
+    print("ZIP worker: discarded job released its queue slot")
 
 
 def main():
@@ -284,6 +357,7 @@ def main():
             print(f"{label}: conflicting partial update preserved the lock and matched diagnostics")
 
         check_source_install(root, project, commands, env, flags)
+        check_corrupt_zip(root, official, binary, env, flags)
 
 
 if __name__ == "__main__":

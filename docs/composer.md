@@ -83,6 +83,9 @@ by its Composer configuration. Use this option with a trusted fixture.
 Root scripts stay disabled, so timings measure dependency installation and
 plugin hooks without building or starting the project.
 
+Run `python3 tests/bench/composer_plugin_parity.py /path/to/composer.phar`
+to compare plugin execution and failed ZIP recovery with the official CLI.
+
 To measure download concurrency without public-network variability, run
 `python3 tests/bench/composer_downloads.py /path/to/composer.phar`.
 The benchmark serves 32 archives from two local HTTP origins, counts
