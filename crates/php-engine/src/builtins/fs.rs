@@ -333,17 +333,11 @@ pub(crate) fn realpath_cache_add(vm: &mut Vm, path: &[u8], resolved: &[u8], is_d
 
 /// Every existing prefix of the resolved path, deepest first: the walk in
 /// `tsrm_realpath_r` caches each component as it recurses (`save && start`).
-pub(crate) fn realpath_prefixes(resolved: &[u8]) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut end = resolved.len();
-    while let Some(i) = resolved[..end].iter().rposition(|&c| c == b'/') {
-        if i == 0 {
-            break;
-        }
-        out.push(resolved[..i].to_vec());
-        end = i;
-    }
-    out
+pub(crate) fn realpath_prefixes(resolved: &[u8]) -> impl Iterator<Item = &[u8]> {
+    memchr::memchr_iter(b'/', resolved)
+        .rev()
+        .take_while(|&i| i != 0)
+        .map(|i| &resolved[..i])
 }
 
 /// `realpath_cache_get()` (filestat.c:1109).
@@ -399,21 +393,21 @@ fn realpath_cache_size(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 }
 
 fn realpath(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let path = path_bytes(vm, &arg(args, 0));
+    let path = stat_path(vm, args);
     // VCWD_REALPATH resolves "" as the cwd (zend_virtual_cwd.c:virtual_realpath)
     let full = match path.is_empty() {
-        true => vm.cwd.as_bytes().to_vec(),
-        false => abs_path(vm, &path),
+        true => Cow::Owned(vm.cwd.as_bytes().to_vec()),
+        false => absolute_path(&vm.cwd, &path),
     };
     // zend_virtual_cwd.c:592: the walk consults BG(realpath_cache) first, so a
     // path resolved earlier keeps its answer until the bucket expires or
     // clearstatcache(true, ...) drops it
     let now = crate::builtins::datetime::now_secs();
-    if let Some(entry) = vm.realpath_cache.get(full.as_slice()) {
+    if let Some(entry) = vm.realpath_cache.get(full.as_ref()) {
         if entry.expires >= now {
             return Zval::Str(ZStr::new(entry.resolved.clone()));
         }
-        vm.realpath_cache.shift_remove(full.as_slice());
+        vm.realpath_cache.shift_remove(full.as_ref());
     }
     // zend_virtual_cwd.c:tsrm_realpath_r with CWD_REALPATH: every component is
     // lstat'd, symlinks are read and re-resolved, and a trailing slash or a
@@ -422,7 +416,7 @@ fn realpath(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         Some(p) => {
             // tsrm_realpath_r caches every existing component as it walks
             for prefix in realpath_prefixes(&p) {
-                realpath_cache_add(vm, &prefix, &prefix, true);
+                realpath_cache_add(vm, prefix, prefix, true);
             }
             realpath_cache_add(
                 vm,
@@ -435,7 +429,7 @@ fn realpath(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             Zval::Str(ZStr::new(p))
         }
         // with the cwd deleted, "." keeps its literal meaning (bug #77484)
-        None if path == b"." || path == b"./" => Zval::Str(ZStr::from(".")),
+        None if matches!(path.as_ref(), b"." | b"./") => Zval::Str(ZStr::from(".")),
         None => Zval::Bool(false),
     }
 }

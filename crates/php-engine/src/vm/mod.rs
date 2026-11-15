@@ -1501,11 +1501,11 @@ impl Vm {
         // the main script is opened through VCWD_REALPATH, so its absolute
         // name and every directory above it enter BG(realpath_cache)
         if !direct {
-            let absb = abs.as_bytes().to_vec();
-            for prefix in crate::builtins::fs::realpath_prefixes(&absb) {
-                crate::builtins::fs::realpath_cache_add(self, &prefix, &prefix, true);
+            let absb = abs.as_bytes();
+            for prefix in crate::builtins::fs::realpath_prefixes(absb) {
+                crate::builtins::fs::realpath_cache_add(self, prefix, prefix, true);
             }
-            crate::builtins::fs::realpath_cache_add(self, &absb, &absb, false);
+            crate::builtins::fs::realpath_cache_add(self, absb, absb, false);
         }
         // main.c:1946: request startup arms `max_execution_time` before the
         // script runs, so a slow compile counts against it too
