@@ -48,32 +48,7 @@ pub(super) fn dispatch(mut args: impl Iterator<Item = OsString>) -> Option<ExitC
         return None;
     }
 
-    Some(match run(args) {
-        Ok(status) => status,
-        Err(error) => {
-            eprintln!("php-rs composer: {error}");
-            ExitCode::FAILURE
-        }
-    })
-}
-
-fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
-    let mut global = Vec::new();
-    let command = loop {
-        let next = args.next();
-        match next.as_deref().and_then(|arg| arg.to_str()) {
-            Some("-d" | "--working-dir") => {
-                global.push(next.expect("matched working directory option"));
-                global.push(args.next().ok_or("missing working directory")?);
-            }
-            Some(option) if option.starts_with("--working-dir=") => {
-                global.push(next.expect("matched working directory option"));
-            }
-            _ => break next,
-        }
-    };
-    let args = global.into_iter().chain(args);
-    match command.as_deref().and_then(|arg| arg.to_str()) {
+    let result = match args.next().as_deref().and_then(|arg| arg.to_str()) {
         Some("update" | "u" | "upgrade") => update::run(args),
         Some("install" | "i") => install::run(args),
         Some("dump-autoload" | "dumpautoload") => dump_autoload::run(args),
@@ -87,7 +62,14 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Some(command) => Err(format!("unsupported Composer command: {command}").into()),
-    }
+    };
+    Some(match result {
+        Ok(status) => status,
+        Err(error) => {
+            eprintln!("php-rs composer: {error}");
+            ExitCode::FAILURE
+        }
+    })
 }
 
 fn composer_home() -> Option<PathBuf> {
