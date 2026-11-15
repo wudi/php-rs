@@ -115,6 +115,19 @@ impl Vm {
     }
 
     #[inline(always)]
+    fn borrowed_string(&self, fi: usize, operand: Operand) -> Option<&ZStr> {
+        let value = match operand {
+            Operand::Cv(_) => self.slot(fi, operand),
+            Operand::Const(i) => &self.frames[fi].oa.as_ref().unwrap().literals[i as usize],
+            _ => return None,
+        };
+        match value {
+            Zval::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
     pub(crate) fn set(&mut self, fi: usize, o: Operand, v: Zval) {
         match o {
             Operand::Tmp(i) | Operand::Cv(i) => self.frames[fi].slots[i as usize] = v,
@@ -666,6 +679,18 @@ impl Vm {
                         self.set(fi, op.result, r);
                         return;
                     }
+                }
+                // A strict comparison needs only the bytes of plain CVs and
+                // literals. Temporary operands still use rd() to consume them.
+                if matches!(op.code, IsIdentical | IsNotIdentical)
+                    && let (Some(x), Some(y)) = (
+                        self.borrowed_string(fi, op.op1),
+                        self.borrowed_string(fi, op.op2),
+                    )
+                {
+                    let same = x == y;
+                    self.set(fi, op.result, Zval::Bool(same == (op.code == IsIdentical)));
+                    return;
                 }
                 let a = self.rd(fi, op.op1);
                 let b = self.rd(fi, op.op2);

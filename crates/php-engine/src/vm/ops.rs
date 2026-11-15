@@ -303,7 +303,7 @@ pub fn is_identical(vm: &mut Vm, a: &Zval, b: &Zval) -> bool {
         (Zval::Bool(x), Zval::Bool(y)) => x == y,
         (Zval::Long(x), Zval::Long(y)) => x == y,
         (Zval::Double(x), Zval::Double(y)) => x == y,
-        (Zval::Str(x), Zval::Str(y)) => x.as_bytes() == y.as_bytes(),
+        (Zval::Str(x), Zval::Str(y)) => x == y,
         (Zval::Arr(x), Zval::Arr(y)) => {
             if Rc::ptr_eq(x, y) {
                 return true;
