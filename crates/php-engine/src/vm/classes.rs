@@ -1581,6 +1581,13 @@ impl Vm {
             b.methods.insert(lc, f);
         }
 
+        // User classes with no interface declarations take the same reverse
+        // inheritance path. Otherwise zend_do_implement_interfaces copies
+        // the parent's resolved list in its existing order.
+        if decl.flags & cflags::INTERNAL == 0 && ifaces.is_empty() {
+            b.interfaces.reverse();
+        }
+
         // a class with its own `__toString` implements Stringable: appended at
         // compile time for user classes (`add_stringable_interface`), inserted
         // first for internal ones (`do_register_internal_class`). `ce->__tostring`
@@ -2104,7 +2111,13 @@ impl Vm {
             parent: parent.clone(),
             pending_parent: None,
             interfaces: b.interfaces,
-            direct_interfaces: decl.interfaces.clone(),
+            extra_interface_names: decl
+                .interfaces
+                .iter()
+                .zip(&ifaces)
+                .filter(|(name, interface)| !name.eq_ignore_ascii_case(&interface.lcname))
+                .map(|(name, _)| name.clone())
+                .collect(),
             traits,
             trait_aliases,
             consts: b.consts,
