@@ -19,7 +19,7 @@ use super::{
     install::{self, json_from_bytes, read_json, valid_package_name},
     lockfile::{self, is_platform},
     platform_install::{Filter, Platform},
-    repository, require, version,
+    refresh, repository, require, version,
 };
 
 #[derive(Default)]
@@ -30,6 +30,7 @@ struct Options {
     prefer_stable: bool,
     patch_only: bool,
     root_reqs: bool,
+    refresh: bool,
     packages: Vec<String>,
     temporary: IndexMap<String, String>,
     dependencies: Dependencies,
@@ -53,7 +54,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         match arg.to_str() {
             Some("--help" | "-h") => {
                 println!(
-                    "Usage: php-rs composer update [package[:version] ...] [--with package:version] [--patch-only] [--root-reqs] [--with-dependencies | --with-all-dependencies] [--no-install] [--dry-run]"
+                    "Usage: php-rs composer update [package[:version] ...] [--with package:version] [--patch-only] [--root-reqs] [--lock] [--with-dependencies | --with-all-dependencies] [--no-install] [--dry-run]"
                 );
                 return Ok(ExitCode::SUCCESS);
             }
@@ -71,6 +72,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
                 let pair = temporary_pair(&value["--with=".len()..])?;
                 options.temporary.insert(pair.0, pair.1);
             }
+            Some("--lock" | "lock" | "nothing" | "mirrors") => options.refresh = true,
             Some("--patch-only") => options.patch_only = true,
             Some("--root-reqs") => options.root_reqs = true,
             Some("--no-install") => options.no_install = true,
@@ -117,6 +119,29 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     let source = fs::read(&manifest_path)?;
     let manifest = json_from_bytes(&manifest_path, &source)?;
     install_options.enable_config(&manifest)?;
+    if options.refresh {
+        if !options.packages.is_empty() || options.root_reqs {
+            return Err("You cannot simultaneously update only a selection of packages and regenerate the lock file metadata.".into());
+        }
+        if !options.temporary.is_empty() || options.patch_only {
+            return Err(
+                "the Rust lock refresh does not accept temporary version constraints".into(),
+            );
+        }
+        return refresh::run(
+            &root,
+            &source,
+            &manifest,
+            install_options,
+            MutationOptions {
+                no_install: options.no_install,
+                no_blocking: options.no_blocking,
+                prefer_stable: options.prefer_stable,
+                prefer_lowest: options.prefer_lowest,
+                ..MutationOptions::default()
+            },
+        );
+    }
     resolve(&root, &source, &manifest, install_options, options, None)
 }
 
@@ -356,7 +381,7 @@ pub(super) fn recommend(
         install_options.no_cache,
         stability,
         &flags,
-        None,
+        repository::Selection::Resolve,
         &Policy::new(manifest, options.no_blocking),
     )?;
     let pool = load_pool(
@@ -490,7 +515,13 @@ fn resolve(
         install_options.no_cache,
         stability,
         &flags,
-        previous.as_ref().filter(|_| !options.packages.is_empty()),
+        previous
+            .as_ref()
+            .filter(|_| !options.packages.is_empty())
+            .map_or(
+                repository::Selection::Resolve,
+                repository::Selection::Partial,
+            ),
         &policy,
     )?;
     let mut pool = load_pool(
@@ -658,7 +689,7 @@ fn resolve(
     }
 }
 
-fn manifest_platform_links(manifest: &Value, section: &str) -> Map<String, Value> {
+pub(super) fn manifest_platform_links(manifest: &Value, section: &str) -> Map<String, Value> {
     manifest[section]
         .as_object()
         .into_iter()
@@ -668,7 +699,7 @@ fn manifest_platform_links(manifest: &Value, section: &str) -> Map<String, Value
         .collect()
 }
 
-fn write_lock(root: &Path, lock: &Value) -> Result<()> {
+pub(super) fn write_lock(root: &Path, lock: &Value) -> Result<()> {
     let destination = root.join("composer.lock");
     let mode = fs::metadata(&destination).map_or(0o666, |metadata| metadata.permissions().mode());
     let mut file = tempfile::Builder::new()
@@ -743,24 +774,37 @@ impl<'a> Candidate<'a> {
     }
 
     fn lock_data(&self) -> Value {
-        let mut package = self.data.as_object().expect("validated package").clone();
-        package.retain(|key, value| {
-            !matches!(key.as_str(), "version_normalized" | "installation-source")
-                && !value.is_null()
-                && !value.as_array().is_some_and(Vec::is_empty)
-                && !value.as_object().is_some_and(Map::is_empty)
-        });
-        for field in ["abandoned", "default-branch"] {
-            if package.get(field) == Some(&Value::Bool(false)) {
-                package.remove(field);
-            }
-        }
-        if let Some(keywords) = package.get_mut("keywords").and_then(Value::as_array_mut) {
-            keywords.sort_by(|left, right| left.as_str().cmp(&right.as_str()));
-        }
-        package.entry("type").or_insert(json!("library"));
-        Value::Object(package)
+        package_lock_data(self.data)
     }
+}
+
+pub(super) fn package_lock_data(data: &Value) -> Value {
+    let mut package = data.as_object().expect("validated package").clone();
+    package.retain(|key, value| {
+        !matches!(key.as_str(), "version_normalized" | "installation-source")
+            && !value.is_null()
+            && !value.as_array().is_some_and(Vec::is_empty)
+            && !value.as_object().is_some_and(Map::is_empty)
+    });
+    for field in ["description", "homepage"] {
+        if package.get(field).is_some_and(|value| {
+            value
+                .as_str()
+                .is_none_or(|text| text.is_empty() || text == "0")
+        }) {
+            package.remove(field);
+        }
+    }
+    for field in ["abandoned", "default-branch"] {
+        if package.get(field) == Some(&Value::Bool(false)) {
+            package.remove(field);
+        }
+    }
+    if let Some(keywords) = package.get_mut("keywords").and_then(Value::as_array_mut) {
+        keywords.sort_by(|left, right| left.as_str().cmp(&right.as_str()));
+    }
+    package.entry("type").or_insert(json!("library"));
+    Value::Object(package)
 }
 
 type Pool<'a> = HashMap<String, Vec<Candidate<'a>>>;
@@ -1106,7 +1150,7 @@ impl<'a> Solver<'a> {
     }
 }
 
-fn stability_name(name: &str) -> Option<u8> {
+pub(super) fn stability_name(name: &str) -> Option<u8> {
     match name.to_ascii_lowercase().as_str() {
         "stable" => Some(0),
         "rc" => Some(5),
@@ -1131,7 +1175,7 @@ pub(super) fn version_stability(version: &str) -> u8 {
     }
 }
 
-fn stability_flags(manifest: &Value, minimum: u8) -> Result<BTreeMap<String, u8>> {
+pub(super) fn stability_flags(manifest: &Value, minimum: u8) -> Result<BTreeMap<String, u8>> {
     let mut flags = BTreeMap::new();
     for (name, value) in ["require", "require-dev"]
         .into_iter()

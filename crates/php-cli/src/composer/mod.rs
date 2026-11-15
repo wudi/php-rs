@@ -15,6 +15,7 @@ mod path_repository;
 mod platform;
 mod platform_install;
 mod preference;
+mod refresh;
 mod remove;
 mod repository;
 mod require;

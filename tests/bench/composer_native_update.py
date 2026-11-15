@@ -126,6 +126,7 @@ def verify(root, official, native):
     verify_path_repository(root, official, native, run, flags)
     verify_require(root, official, native, run, flags)
     verify_remove(root, official, native, run, flags)
+    verify_refresh(root, official, native, run, flags)
     print("Local package resolution, platform backtracking, virtual links, dev locks, policy and official install matched")
 
 
@@ -648,6 +649,95 @@ def verify_remove(root, official, native, run, flags):
         )
     assert snapshots["official"] == snapshots["rust"]
     print("Removal, dependent-package retention, unused locks and failure rollback matched")
+
+
+def verify_refresh(root, official, native, run, flags):
+    def package(name, version, **extra):
+        return dict(name=f"fixture/{name}", version=version, type="metapackage", **extra)
+
+    old_ref, new_ref = "a" * 40, "b" * 40
+    old_repo = [
+        package("linked", "1.0.0", description="original",
+                source={"type": "git", "url": "https://example.test/old.git", "reference": old_ref},
+                dist={"type": "zip", "url": f"https://api.github.com/repos/old/test/zipball/{old_ref}",
+                      "reference": old_ref}),
+        package("dev", "1.0.0"),
+        package("retained", "1.0.0", description="not available from the repository now"),
+    ]
+    new_repo = [
+        package("linked", "1.0.0", description="republished",
+                source={"type": "git", "url": "https://example.test/new.git", "reference": new_ref},
+                dist={"type": "zip", "url": f"https://api.github.com/repos/new/test/zipball/{new_ref}",
+                      "reference": new_ref}),
+        package("linked", "2.0.0"),
+        package("dev", "1.0.0", description="refreshed metadata"),
+        old_repo[2],
+    ]
+    snapshots = {}
+    for label, command in (("official", official), ("rust", native)):
+        project = root / f"refresh-{label}"
+        project.mkdir()
+        config, lock = project / "composer.json", project / "composer.lock"
+        manifest = {
+            "name": "fixture/refresh",
+            "require": {"fixture/linked": "*", "fixture/retained": "*"},
+            "require-dev": {"fixture/dev": "*"},
+            "repositories": [{"packagist.org": False}, {"type": "package", "package": old_repo}],
+        }
+        config.write_text(json.dumps(manifest))
+        common = [*command, "update", "--no-install", "--no-audit", *flags]
+        run([*common, "--lock"], project, expected=3)
+        run(common, project)
+        before = lock.read_bytes()
+
+        manifest["repositories"][1]["package"] = new_repo
+        manifest["require"] = {"fixture/dev": "*", "fixture/absent": "*", "php": ">=99"}
+        del manifest["require-dev"]
+        source = json.dumps(manifest).encode()
+        config.write_bytes(source)
+        run([*common, "--lock", "--dry-run"], project)
+        assert lock.read_bytes() == before
+        run([*common, "lock"], project)
+        changed = lock.read_bytes()
+        refreshed = json.loads(changed)
+        assert refreshed["packages-dev"] == []
+        entries = {p["name"]: p for p in refreshed["packages"]}
+        assert set(entries) == {"fixture/linked", "fixture/dev", "fixture/retained"}
+        assert entries["fixture/linked"]["version"] == "1.0.0"
+        assert entries["fixture/linked"]["description"] == "original"
+        assert entries["fixture/linked"]["dist"]["reference"] == old_ref
+        assert entries["fixture/linked"]["dist"]["url"].endswith(f"/new/test/zipball/{old_ref}")
+        assert entries["fixture/linked"]["source"]["url"].endswith("/new.git")
+        assert entries["fixture/dev"]["description"] == "refreshed metadata"
+        assert entries["fixture/retained"] == old_repo[2]
+        assert refreshed["platform"] == {"php": ">=99"}
+        assert refreshed["content-hash"] != json.loads(before)["content-hash"]
+        assert config.read_bytes() == source
+        run([*common, "--lock"], project)
+        assert lock.read_bytes() == changed
+
+        run([*command, "update", "--lock", "--no-audit", *flags], project)
+        assert lock.read_bytes() == changed
+        assert (project / "vendor" / "composer" / "installed.json").is_file()
+
+        manifest["repositories"][1]["package"] = [*new_repo[:3], package("retained", "2.0.0")]
+        config.write_text(json.dumps(manifest))
+        run([*common, "--lock"], project, expected=2)
+        assert lock.read_bytes() == changed
+
+        manifest["repositories"][1]["package"] = new_repo[:3]
+        config.write_text(json.dumps(manifest))
+        run([*common, "--lock"], project, expected=2)
+        assert lock.read_bytes() == changed
+
+        bad = {**new_repo[2], "require": {"php": ">=99"}}
+        manifest["repositories"][1]["package"] = [*new_repo[:2], bad, new_repo[3]]
+        config.write_text(json.dumps(manifest))
+        run([*common, "--lock"], project, expected=2)
+        assert lock.read_bytes() == changed
+        snapshots[label] = refreshed
+    assert snapshots["official"] == snapshots["rust"]
+    print("Lock refresh metadata, immutable versions and references, and failed refresh rollback matched")
 
 
 if __name__ == "__main__":

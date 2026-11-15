@@ -43,6 +43,33 @@ pub(super) struct Platform {
 
 impl Platform {
     pub(super) fn load(manifest: &Value, lock: &Value, packages: &[Package]) -> Self {
+        Self::with_providers(
+            manifest,
+            lock,
+            packages
+                .iter()
+                .map(|package| (&package.metadata, package.version.as_str())),
+        )
+    }
+
+    pub(super) fn for_locked<'a>(
+        manifest: &'a Value,
+        lock: &Value,
+        packages: impl Iterator<Item = &'a Value>,
+    ) -> Self {
+        Self::with_providers(
+            manifest,
+            lock,
+            packages
+                .filter_map(|package| Some((package.as_object()?, package["version"].as_str()?))),
+        )
+    }
+
+    fn with_providers<'a>(
+        manifest: &'a Value,
+        lock: &Value,
+        packages: impl Iterator<Item = (&'a Map<String, Value>, &'a str)>,
+    ) -> Self {
         let mut actual: BTreeMap<String, String> = BTreeMap::from([
             ("php".into(), PHP_VERSION.into()),
             ("php-ipv6".into(), PHP_VERSION.into()),
@@ -81,14 +108,10 @@ impl Platform {
             }
         }
         let mut providers: HashMap<_, Vec<_>> = HashMap::new();
-        for (metadata, pretty) in packages
-            .iter()
-            .map(|package| (&package.metadata, package.version.as_str()))
-            .chain([(
-                manifest.as_object().expect("validated manifest"),
-                manifest["version"].as_str().unwrap_or("1.0.0"),
-            )])
-        {
+        for (metadata, pretty) in packages.chain([(
+            manifest.as_object().expect("validated manifest"),
+            manifest["version"].as_str().unwrap_or("1.0.0"),
+        )]) {
             for field in ["provide", "replace"] {
                 if let Some(links) = metadata.get(field).and_then(Value::as_object) {
                     for (name, link) in links {

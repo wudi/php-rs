@@ -42,6 +42,19 @@ impl Repository<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Selection<'a> {
+    Resolve,
+    Partial(&'a Value),
+    Refresh(&'a Value),
+}
+
+impl Selection<'_> {
+    fn is_refresh(self) -> bool {
+        matches!(self, Self::Refresh(_))
+    }
+}
+
 pub(super) fn load<'a>(
     root: &Path,
     source: &[u8],
@@ -49,7 +62,7 @@ pub(super) fn load<'a>(
     no_cache: bool,
     minimum: u8,
     flags: &BTreeMap<String, u8>,
-    locked: Option<&Value>,
+    selection: Selection<'_>,
     policy: &Policy,
 ) -> Result<(Vec<Repository<'a>>, Advisories)> {
     let ordered: Json = serde_json::from_slice(source)?;
@@ -143,10 +156,11 @@ pub(super) fn load<'a>(
         });
     }
     if !packagist_overridden
-        && requirements(manifest, "require")
-            .chain(requirements(manifest, "require-dev"))
-            .next()
-            .is_some()
+        && (selection.is_refresh()
+            || requirements(manifest, "require")
+                .chain(requirements(manifest, "require-dev"))
+                .next()
+                .is_some())
     {
         let index = client.packages(root, "https://repo.packagist.org", policy, &Value::Null)?;
         result.push(Repository {
@@ -169,7 +183,7 @@ pub(super) fn load<'a>(
             manifest,
             minimum,
             flags,
-            locked,
+            selection,
             policy,
             &mut advisories,
         )?;
@@ -195,19 +209,36 @@ fn load_reachable(
     manifest: &Value,
     minimum: u8,
     flags: &BTreeMap<String, u8>,
-    locked: Option<&Value>,
+    selection: Selection<'_>,
     policy: &Policy,
     advisories: &mut Advisories,
 ) -> Result<()> {
-    let mut pending: Vec<_> = requirements(manifest, "require")
-        .chain(requirements(manifest, "require-dev"))
-        .collect();
-    if let Some(lock) = locked {
+    let mut pending: Vec<_> = if selection.is_refresh() {
+        Vec::new()
+    } else {
+        requirements(manifest, "require")
+            .chain(requirements(manifest, "require-dev"))
+            .collect()
+    };
+    let mut refresh_versions = HashMap::new();
+    if let Selection::Partial(lock) | Selection::Refresh(lock) = selection {
         for package in ["packages", "packages-dev"]
             .into_iter()
             .flat_map(|section| lock[section].as_array().into_iter().flatten())
         {
-            pending.extend(requirements(package, "require"));
+            if selection.is_refresh() {
+                if let (Some(name), Some(pretty)) =
+                    (package["name"].as_str(), package["version"].as_str())
+                {
+                    let name = name.to_ascii_lowercase();
+                    if let Some(normalized) = version::normalize(pretty) {
+                        refresh_versions.insert(name.clone(), normalized);
+                    }
+                    pending.push((name, pretty.to_owned()));
+                }
+            } else {
+                pending.extend(requirements(package, "require"));
+            }
         }
     }
     let mut seen = HashSet::new();
@@ -283,7 +314,11 @@ fn load_reachable(
                         continue;
                     }
                     if let Some(packages) = response["packages"].get(name) {
-                        let versions = expand_versions(packages, response["minified"].as_str())?;
+                        let versions = expand_versions(
+                            packages,
+                            response["minified"].as_str(),
+                            refresh_versions.get(name).map(String::as_str),
+                        )?;
                         let entries = index.entry(name.clone()).or_default();
                         for mut package in versions {
                             if package["name"]
@@ -333,16 +368,20 @@ fn load_reachable(
                         if !normalized.starts_with("dev-") {
                             advisory_candidates.insert(name.clone());
                         }
-                        pending.extend(requirements(package, "require").map(|(name, range)| {
-                            (
-                                name,
-                                if range == "self.version" {
-                                    normalized.clone()
-                                } else {
-                                    range
+                        if !selection.is_refresh() {
+                            pending.extend(requirements(package, "require").map(
+                                |(name, range)| {
+                                    (
+                                        name,
+                                        if range == "self.version" {
+                                            normalized.clone()
+                                        } else {
+                                            range
+                                        },
+                                    )
                                 },
-                            )
-                        }));
+                            ));
+                        }
                     }
                 }
             }
@@ -366,16 +405,41 @@ fn load_reachable(
     Ok(())
 }
 
-fn expand_versions(data: &Value, format: Option<&str>) -> Result<Vec<Value>> {
+fn expand_versions(data: &Value, format: Option<&str>, locked: Option<&str>) -> Result<Vec<Value>> {
     let versions = data.as_array().ok_or("invalid v2 Composer version list")?;
+    let matches = |package: &serde_json::Map<String, Value>, locked: &str| {
+        let normalized = package.get("version_normalized").and_then(Value::as_str);
+        normalized == Some(locked)
+            || ((normalized.is_none() || locked.starts_with("dev-"))
+                && package
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .and_then(version::normalize)
+                    .as_deref()
+                    == Some(locked))
+    };
     if format.is_none() {
-        return Ok(versions.clone());
+        return Ok(if let Some(locked) = locked {
+            versions
+                .iter()
+                .find(|version| {
+                    version
+                        .as_object()
+                        .is_some_and(|version| matches(version, locked))
+                })
+                .or_else(|| versions.first())
+                .cloned()
+                .into_iter()
+                .collect()
+        } else {
+            versions.clone()
+        });
     }
     if format != Some("composer/2.0") {
         return Err("unsupported Composer metadata minification format".into());
     }
     let mut current = serde_json::Map::new();
-    let mut expanded = Vec::with_capacity(versions.len());
+    let mut expanded = Vec::with_capacity(if locked.is_some() { 1 } else { versions.len() });
     for (index, change) in versions.iter().enumerate() {
         for (key, value) in change
             .as_object()
@@ -387,7 +451,18 @@ fn expand_versions(data: &Value, format: Option<&str>) -> Result<Vec<Value>> {
                 current.insert(key.clone(), value.clone());
             }
         }
-        expanded.push(Value::Object(current.clone()));
+        if let Some(locked) = locked {
+            if matches(&current, locked) {
+                return Ok(vec![Value::Object(current)]);
+            }
+            // Preserve evidence of a canonical package even when the locked
+            // version is absent from this entire index.
+            if index == 0 {
+                expanded.push(Value::Object(current.clone()));
+            }
+        } else {
+            expanded.push(Value::Object(current.clone()));
+        }
     }
     Ok(expanded)
 }

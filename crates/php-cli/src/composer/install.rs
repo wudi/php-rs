@@ -27,6 +27,7 @@ pub(super) struct Options {
     pub(super) no_cache: bool,
     download_only: bool,
     pub(super) dry_run: bool,
+    pub(super) validated_lock: bool,
     verbose: bool,
     preference: Option<preference::Mode>,
     pub(super) platform_filter: platform_install::Filter,
@@ -155,16 +156,18 @@ pub(super) fn install_locked(
         " (including require-dev)"
     };
     eprintln!("Installing dependencies from lock file{development}");
-    if options.dry_run {
+    if options.dry_run && !options.validated_lock {
         eprintln!("Verifying lock file contents can be installed on current platform.");
     }
-    if !lockfile::is_fresh(source, lock)? {
+    if !options.validated_lock && !lockfile::is_fresh(source, lock)? {
         eprintln!(
             "Warning: The lock file is not up to date with the latest changes in composer.json. You may be getting outdated dependencies. It is recommended that you run `composer update` or `composer update <package name>`."
         );
     }
-    let index = lockfile::index(manifest, lock, !options.no_dev);
-    if !index.missing.is_empty() {
+    let index = (!options.validated_lock).then(|| lockfile::index(manifest, lock, !options.no_dev));
+    if let Some(index) = &index
+        && !index.missing.is_empty()
+    {
         for diagnostic in &index.missing {
             eprintln!("{diagnostic}");
         }
@@ -187,16 +190,16 @@ pub(super) fn install_locked(
     }
     let preference = preference::Preferences::new(root, source, manifest, options.preference)?;
     let mut packages = locked_packages(lock, &options, &preference)?;
-    if !lockfile::validate_graph(index, manifest, lock, !options.no_dev) {
-        return Ok(ExitCode::from(2));
-    }
-    if !platform_install::validate(
-        manifest,
-        lock,
-        &packages,
-        !options.no_dev,
-        &options.platform_filter,
-    ) {
+    if let Some(index) = index
+        && (!lockfile::validate_graph(index, manifest, lock, !options.no_dev)
+            || !platform_install::validate(
+                manifest,
+                lock,
+                &packages,
+                !options.no_dev,
+                &options.platform_filter,
+            ))
+    {
         return Ok(ExitCode::from(2));
     }
     let install_lock = if options.dry_run {
