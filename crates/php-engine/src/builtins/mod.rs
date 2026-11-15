@@ -541,6 +541,10 @@ pub fn register(vm: &mut Vm) {
             b"php_rs_composer_has_no_branch_alias",
             composer::has_no_branch_alias,
         );
+        vm.builtin_fns.insert(
+            b"php_rs_composer_numeric_version_allowed",
+            composer::numeric_version_allowed,
+        );
     }
     // `exit` / `die` are real functions (the `exit(...)` closure), and the
     // compiler still lowers a direct call to the EXIT opcode

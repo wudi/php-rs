@@ -76,7 +76,9 @@ ordinary lowercase names and the validation of simple package metadata in
 the pinned package loader. Composer validates versions and dependency
 links through its usual path. The option also expands minified repository
 metadata in Rust, recognizes plain numeric versions as stable, and
-shortens branch-alias checks for published versions. Run
+shortens branch-alias checks for published versions. The repository loader
+can check the stability of numeric versions directly, including explicit
+stability flags. Run
 `python3 tests/bench/composer_schema.py /path/to/composer.phar` to check
 native acceptance against Composer across generated schema boundary cases.
 

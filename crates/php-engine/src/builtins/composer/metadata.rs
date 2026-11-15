@@ -4,12 +4,98 @@ use std::rc::Rc;
 
 use sha2::{Digest, Sha256};
 
-use crate::array::ZArray;
+use crate::array::{Key, ZArray};
 use crate::builtins::pcre::PHP_PCRE_NO_ERROR;
 use crate::vm::Vm;
 use crate::zval::Zval;
 
 use super::schema::ordinary_pcre_limits;
+
+pub(super) fn patch_repository_stability(
+    vm: &Vm,
+    filename: &[u8],
+    source: &[u8],
+) -> Option<Vec<u8>> {
+    const SOURCE_DIGEST: [u8; 32] = [
+        0x27, 0x78, 0x70, 0x07, 0xc6, 0x87, 0xc3, 0x40, 0xd5, 0x90, 0x41, 0xfc, 0xdd, 0xaa, 0x26,
+        0xb4, 0x0a, 0x18, 0x68, 0x72, 0x4e, 0x22, 0xcb, 0xc8, 0xd2, 0x2c, 0x4d, 0x01, 0xce, 0x0c,
+        0x57, 0xa1,
+    ];
+    if !filename.starts_with(b"phar://")
+        || !filename.ends_with(b"/Composer/Repository/ComposerRepository.php")
+        || !vm
+            .builtin_fns
+            .contains_key(b"php_rs_composer_numeric_version_allowed".as_slice())
+        || Sha256::digest(source).as_slice() != SOURCE_DIGEST
+    {
+        return None;
+    }
+    let target = b"!StabilityFilter::isPackageAcceptable($acceptableStabilities, $stabilityFlags, [$name], VersionParser::parseStability($version))";
+    let offset = memchr::memmem::find(source, target)?;
+    let branch = concat!(
+        r"!((\function_exists('php_rs_composer_numeric_version_allowed')",
+        r" ? \php_rs_composer_numeric_version_allowed($version, $name, $acceptableStabilities, $stabilityFlags) : null)",
+        r" ?? StabilityFilter::isPackageAcceptable($acceptableStabilities, $stabilityFlags, [$name], VersionParser::parseStability($version)))",
+    );
+    let mut patched = Vec::with_capacity(source.len() + branch.len() - target.len());
+    patched.extend_from_slice(&source[..offset]);
+    patched.extend_from_slice(branch.as_bytes());
+    patched.extend_from_slice(&source[offset + target.len()..]);
+    Some(patched)
+}
+
+pub(in crate::builtins) fn numeric_version_allowed(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    let [
+        _,
+        Zval::Str(name),
+        Zval::Arr(acceptable),
+        Zval::Arr(flags),
+        ..,
+    ] = args
+    else {
+        return Zval::Null;
+    };
+    let allowed = match flags.get(&Key::from_zstr(name)).map(Zval::deref) {
+        None | Some(Zval::Null) => acceptable
+            .get_str(b"stable")
+            .is_some_and(|value| !matches!(value.deref(), Zval::Null)),
+        Some(Zval::Long(flag)) => flag >= 0,
+        _ => return Zval::Null,
+    };
+    // The first call still lets Composer autoload the filter. Its normal
+    // implementation compares stable versions using a stability value of 0.
+    let Some(archive) = vm
+        .classes
+        .get(b"composer\\package\\version\\stabilityfilter".as_slice())
+        .and_then(|entry| entry.filename.as_ref())
+        .and_then(|path| path.strip_suffix(b"/src/Composer/Package/Version/StabilityFilter.php"))
+        .filter(|archive| archive.starts_with(b"phar://"))
+    else {
+        return Zval::Null;
+    };
+    let parser = vm
+        .classes
+        .get(b"composer\\package\\version\\versionparser".as_slice());
+    if !parser.is_some_and(|entry| {
+        entry
+            .filename
+            .as_ref()
+            .and_then(|path| path.strip_suffix(b"/src/Composer/Package/Version/VersionParser.php"))
+            == Some(archive)
+            && entry
+                .parent
+                .as_ref()
+                .and_then(|parent| parent.filename.as_ref())
+                .is_some_and(|path| {
+                    path.starts_with(b"phar://")
+                        && path.ends_with(b"/composer/semver/src/VersionParser.php")
+                })
+    }) || !matches!(is_stable_numeric_version(vm, args), Zval::Bool(true))
+    {
+        return Zval::Null;
+    }
+    Zval::Bool(allowed)
+}
 
 pub(super) fn patch_branch_alias(vm: &Vm, filename: &[u8], source: &[u8]) -> Option<Vec<u8>> {
     const SOURCE_DIGEST: [u8; 32] = [
@@ -110,6 +196,15 @@ pub(in crate::builtins) fn is_stable_numeric_version(vm: &mut Vm, args: &mut [Zv
         || !vm.builtin_fns.contains_key(b"strtolower".as_slice())
         || !vm.builtin_fns.contains_key(b"strpos".as_slice())
         || !vm.builtin_fns.contains_key(b"substr".as_slice())
+        || [
+            b"composer\\semver\\preg_replace".as_slice(),
+            b"composer\\semver\\preg_match",
+            b"composer\\semver\\strtolower",
+            b"composer\\semver\\strpos",
+            b"composer\\semver\\substr",
+        ]
+        .into_iter()
+        .any(|name| vm.functions.contains_key(name))
     {
         return Zval::Bool(false);
     }

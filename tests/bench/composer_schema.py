@@ -143,6 +143,12 @@ def check_version_stability(php, vm, phar, env, native_env):
     assert stability(vm, [], native_env) == stability(php, [], env)
     limited = ["-d", "pcre.jit=0", "-d", "pcre.backtrack_limit=1"]
     assert stability(vm, limited, native_env) == stability(vm, limited, env)
+    override = BOOT + r"""
+eval('namespace Composer\Semver; function strpos($version, $needle) { return 0; }');
+echo Composer\Semver\VersionParser::parseStability('1.2.3'), PHP_EOL;
+"""
+    expected = subprocess.check_output([php, "-r", override, phar], env=env, timeout=30)
+    assert subprocess.check_output([vm, "-r", override, phar], env=native_env, timeout=30) == expected
     print(f"{len(versions)} version stability results and PCRE statuses matched")
 
 

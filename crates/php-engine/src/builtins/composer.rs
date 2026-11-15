@@ -14,13 +14,16 @@ pub(crate) fn patch_source(vm: &Vm, filename: &[u8], source: &[u8]) -> Option<Ve
     schema::patch_validator(vm, filename, source)
         .or_else(|| schema::patch_package_names(vm, filename, source))
         .or_else(|| metadata::patch_expander(vm, filename, source))
+        .or_else(|| metadata::patch_repository_stability(vm, filename, source))
         .or_else(|| metadata::patch_stability(vm, filename, source))
         .or_else(|| metadata::patch_branch_alias(vm, filename, source))
         .or_else(|| repository::patch_repository(filename, source))
         .or_else(|| patch_cleaner(vm, filename, source))
 }
 
-pub(super) use metadata::{expand_metadata, has_no_branch_alias, is_stable_numeric_version};
+pub(super) use metadata::{
+    expand_metadata, has_no_branch_alias, is_stable_numeric_version, numeric_version_allowed,
+};
 pub(super) use schema::{accepts_package_name, simple_package_metadata, validate_manifest};
 
 /// Add the optional native branch to the pinned PHAR method before parsing.
