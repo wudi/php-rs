@@ -285,14 +285,21 @@ impl PharStream {
             .unwrap_or_default()
     }
 
-    pub fn read(&mut self, n: usize) -> Vec<u8> {
+    pub(crate) fn contents(&self) -> Vec<u8> {
+        self.bytes(&self.archive.borrow()).into_owned()
+    }
+
+    pub fn read_into(&mut self, out: &mut [u8]) -> (usize, bool) {
         let archive = self.archive.borrow();
         let all = self.bytes(&archive);
-        let end = self.pos.saturating_add(n).min(all.len());
-        let out = all[self.pos.min(all.len())..end].to_vec();
+        let start = self.pos.min(all.len());
+        let count = out.len().min(all.len() - start);
+        let end = start + count;
+        out[..count].copy_from_slice(&all[start..end]);
+        let at_end = end == all.len();
         drop(all);
         self.pos = end;
-        out
+        (count, at_end)
     }
 
     pub fn write(&mut self, data: &[u8]) -> Option<usize> {

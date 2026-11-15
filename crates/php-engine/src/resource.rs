@@ -419,13 +419,8 @@ impl Stream {
             },
             // phar_stream_read: stop at the entry's end and set eof there
             StreamData::Phar(p) => {
-                let bytes = p.read(n);
-                let k = bytes.len();
-                buf[..k].copy_from_slice(&bytes);
-                let len = p.len();
-                if k == 0 || p.pos >= len {
-                    self.eof = true;
-                }
+                let (k, at_end) = p.read_into(&mut buf);
+                self.eof |= k == 0 || at_end;
                 Ok(k)
             }
             // the stdio ops read through a real read(2): a plain file opened

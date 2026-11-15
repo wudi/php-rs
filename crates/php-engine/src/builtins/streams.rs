@@ -455,6 +455,16 @@ fn read_all(
     if !has_user_filter && !user_stream {
         burn_stream_id(vm, &s);
     }
+    // The fresh native PHAR stream has no wrapper callbacks. Read the entry
+    // directly after spending its stream id, but keep filtered reads on the
+    // normal path so filter callbacks and byte transformations still run.
+    if s.read_filters.is_empty()
+        && s.dechunk.is_none()
+        && s.rbuf.is_empty()
+        && let StreamData::Phar(phar) = &s.data
+    {
+        return Some(phar.contents());
+    }
     if for_include && let StreamData::User(user) = &mut s.data {
         // zend_stream_fixup() disables read buffering and probes the stream
         // size before reading an include. Userspace wrappers observe both
