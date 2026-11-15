@@ -524,10 +524,11 @@ impl MatchData {
         let n = unsafe { pcre2_get_ovector_count_8(md) } as usize;
         MatchData { md, n }
     }
-    fn ov(&self) -> Vec<usize> {
-        unsafe {
-            std::slice::from_raw_parts(pcre2_get_ovector_pointer_8(self.md), self.n * 2).to_vec()
-        }
+    fn ov(&self, count: i32) -> &[usize] {
+        // The match data owns the offsets. Matcher requires a mutable
+        // borrow to run another match, so the slice cannot span an update.
+        let pairs = (count.max(1) as usize).min(self.n);
+        unsafe { std::slice::from_raw_parts(pcre2_get_ovector_pointer_8(self.md), pairs * 2) }
     }
     fn mark(&self) -> Option<Vec<u8>> {
         let p = unsafe { pcre2_get_mark_8(self.md) };
@@ -571,7 +572,7 @@ impl<'a> Matcher<'a> {
             self.subject.as_ptr()
         }
     }
-    fn pcre_match(&self, start: usize, options: u32) -> i32 {
+    fn pcre_match(&mut self, start: usize, options: u32) -> i32 {
         unsafe {
             pcre2_match_8(
                 self.pce.re,
@@ -584,7 +585,7 @@ impl<'a> Matcher<'a> {
             )
         }
     }
-    fn jit_match(&self, start: usize) -> i32 {
+    fn jit_match(&mut self, start: usize) -> i32 {
         unsafe {
             pcre2_jit_match_8(
                 self.pce.re,
@@ -598,7 +599,7 @@ impl<'a> Matcher<'a> {
         }
     }
     /// The first match of a loop: JIT fast path unless a UTF check is needed.
-    fn first(&self, start: usize, options: u32) -> i32 {
+    fn first(&mut self, start: usize, options: u32) -> i32 {
         if self.pce.jit && options != 0 {
             self.jit_match(start)
         } else {
@@ -606,7 +607,7 @@ impl<'a> Matcher<'a> {
         }
     }
     /// Subsequent matches.
-    fn next(&self, start: usize) -> i32 {
+    fn next(&mut self, start: usize) -> i32 {
         if self.pce.jit {
             if start > self.subject.len() {
                 return PCRE2_ERROR_BADOFFSET;
@@ -616,7 +617,7 @@ impl<'a> Matcher<'a> {
             self.pcre_match(start, PCRE2_NO_UTF_CHECK)
         }
     }
-    fn retry_nonempty(&self, start: usize) -> i32 {
+    fn retry_nonempty(&mut self, start: usize) -> i32 {
         self.pcre_match(
             start,
             PCRE2_NO_UTF_CHECK | PCRE2_NOTEMPTY_ATSTART | PCRE2_ANCHORED,
@@ -867,7 +868,7 @@ fn match_impl(
     let names_ref = names.as_deref().map(|v| v.as_slice());
     let mut matched: i64 = 0;
     vm.ext.preg_last_error = PHP_PCRE_NO_ERROR;
-    let m = Matcher::new(vm, pce, subject);
+    let mut m = Matcher::new(vm, pce, subject);
     let mut match_sets: Option<Vec<ZArray>> =
         if global && subpats.is_some() && subpats_order == PREG_PATTERN_ORDER {
             Some((0..num_subpats).map(|_| ZArray::new()).collect())
@@ -895,7 +896,7 @@ fn match_impl(
             loop {
                 // matched:
                 matched += 1;
-                let ov = m.md.ov();
+                let ov = m.md.ov(count);
                 if subpats.is_some() {
                     if ov[1] < ov[0] {
                         fwarn(vm, b"Get subpatterns list failed");
@@ -950,7 +951,7 @@ fn match_impl(
                             populate_subpat_array(
                                 &mut rs,
                                 subject,
-                                &ov,
+                                ov,
                                 names_ref,
                                 num_subpats,
                                 cnt,
@@ -963,7 +964,7 @@ fn match_impl(
                         populate_subpat_array(
                             &mut result,
                             subject,
-                            &ov,
+                            ov,
                             names_ref,
                             num_subpats,
                             cnt,
@@ -1086,7 +1087,7 @@ fn replace_impl(
     let s: &[u8] = subject;
     let slen = s.len();
     vm.ext.preg_last_error = PHP_PCRE_NO_ERROR;
-    let m = Matcher::new(vm, pce, s);
+    let mut m = Matcher::new(vm, pce, s);
     let options = if pce.utf() { 0 } else { PCRE2_NO_UTF_CHECK };
     let mut result: Option<Vec<u8>> = None;
     let mut start_offset: usize = 0;
@@ -1105,7 +1106,7 @@ fn replace_impl(
             }
             loop {
                 // matched:
-                let ov = m.md.ov();
+                let ov = m.md.ov(count);
                 if ov[1] < ov[0] {
                     vm.ext.preg_last_error = PHP_PCRE_INTERNAL_ERROR;
                     return None;
@@ -1147,7 +1148,7 @@ fn replace_impl(
                         populate_subpat_array(
                             &mut a,
                             s,
-                            &ov,
+                            ov,
                             names.as_deref().map(|v| v.as_slice()),
                             num_subpats,
                             cnt,
@@ -1496,7 +1497,7 @@ fn split_impl(vm: &mut Vm, pce: &Pce, subject: &ZStr, mut limit_val: i64, flags:
         limit_val <= 1
     };
     if !skip {
-        let m = Matcher::new(vm, pce, s);
+        let mut m = Matcher::new(vm, pce, s);
         let options = if pce.utf() { 0 } else { PCRE2_NO_UTF_CHECK };
         let mut start_offset;
         let mut count = m.first(0, options);
@@ -1510,7 +1511,7 @@ fn split_impl(vm: &mut Vm, pce: &Pce, subject: &ZStr, mut limit_val: i64, flags:
                     count = pce.capture_count as i32 + 1;
                 }
                 loop {
-                    let ov = m.md.ov();
+                    let ov = m.md.ov(count);
                     if ov[1] < ov[0] {
                         vm.ext.preg_last_error = PHP_PCRE_INTERNAL_ERROR;
                         break 'outer;
@@ -1643,7 +1644,7 @@ fn preg_grep(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let options = if pce.utf() { 0 } else { PCRE2_NO_UTF_CHECK };
     for (k, entry) in input.iter() {
         let sv = vm.to_zstr(&entry.deref()).unwrap_or_default();
-        let m = Matcher::new(vm, &pce, &sv);
+        let mut m = Matcher::new(vm, &pce, &sv);
         let count = m.first(0, options);
         if count >= 0 {
             if count == 0 {
@@ -1735,7 +1736,7 @@ pub fn register(vm: &mut Vm) {
 
 /// `pcre2_match` with no captures: just "does it match" (options 0).
 pub fn regex_is_match(vm: &mut Vm, pce: &Pce, subject: &ZStr) -> bool {
-    let m = Matcher::new(vm, pce, subject);
+    let mut m = Matcher::new(vm, pce, subject);
     m.pcre_match(0, 0) >= 0
 }
 
