@@ -15,7 +15,7 @@ use url::Url;
 
 use super::{
     Result,
-    advisory::{Advisories, Policy},
+    advisory::{Advisories, Policy, Scope},
     auth::Auth,
     cache,
     constraint::Constraint,
@@ -87,8 +87,7 @@ pub(super) fn load<'a>(
                 let address = definition["url"]
                     .as_str()
                     .ok_or("Composer repository has no URL")?;
-                let index =
-                    client.packages(root, address, policy.block, definition["filter"] != false)?;
+                let index = client.packages(root, address, policy, &definition["filter"])?;
                 (
                     index.packages.into_iter().map(Cow::Owned).collect(),
                     index.lazy,
@@ -210,10 +209,11 @@ fn load_reachable(
         {
             if let Some(lazy) = &repo.lazy {
                 let mut jobs = Vec::new();
+                let policy_metadata = lazy.advisories || !lazy.filter_lists.is_empty();
                 for name in required.keys().filter(|name| {
-                    (!claimed.contains(*name) || lazy.advisories) && repo.admits(name)
+                    (!claimed.contains(*name) || policy_metadata) && repo.admits(name)
                 }) {
-                    if (!index.contains_key(name) || lazy.advisories)
+                    if (!index.contains_key(name) || policy_metadata)
                         && lazy.admits(name)
                         && fetched.insert((repository_id, name.clone()))
                     {
@@ -232,6 +232,15 @@ fn load_reachable(
                         if let Some(entries) = response["security-advisories"].as_array() {
                             advisories.add(name, entries, policy)?;
                             covered.insert((repository_id, name.clone()));
+                        }
+                    }
+                    if !dev {
+                        for (list, scope) in &lazy.filter_lists {
+                            if let Some(entries) =
+                                response["filter"].get(list).and_then(Value::as_array)
+                            {
+                                advisories.add_filter(name, list, *scope, entries, policy)?;
+                            }
                         }
                     }
                     if claimed.contains(name) {
@@ -355,6 +364,7 @@ struct LazyIndex {
     patterns: Option<Vec<Regex>>,
     notification: Option<String>,
     advisories: bool,
+    filter_lists: BTreeMap<String, Scope>,
 }
 
 impl LazyIndex {
@@ -386,7 +396,7 @@ impl LazyIndex {
             key: format!("provider-{}.json", file.replace('/', "~")),
             sha1: None,
             optional: true,
-            advisory: self.advisories && !dev,
+            advisory: (self.advisories || !self.filter_lists.is_empty()) && !dev,
         })
     }
 }
@@ -428,8 +438,8 @@ impl Client {
         &self,
         project: &Path,
         address: &str,
-        block: bool,
-        use_filters: bool,
+        policy: &Policy,
+        user_filter: &Value,
     ) -> Result<RepositoryIndex> {
         let address = address.trim_end_matches('/');
         let url = if address.contains("://") {
@@ -464,12 +474,23 @@ impl Client {
             advisory: false,
         };
         let metadata = self.index(&mut http()?, &request, cache.as_deref())?;
-        if use_filters && metadata["filter"].is_object() {
-            return Err("Composer repository filter lists are not yet supported".into());
+        let mut filter_lists = BTreeMap::new();
+        if user_filter != false
+            && metadata["filter"]["metadata"] == true
+            && let Some(entries) = metadata["filter"]["lists"].as_object()
+        {
+            for (name, config) in entries {
+                if config["enabled"] == true
+                    && user_filter.get(name).is_none_or(|value| value != false)
+                    && let Some(scope) = policy.list_scope(name)
+                {
+                    filter_lists.insert(name.clone(), scope);
+                }
+            }
         }
         let v2 = metadata["metadata-url"].is_string();
-        let advisories = block && v2 && metadata["security-advisories"]["metadata"] == true;
-        let advisory_api = if block && v2 {
+        let advisories = policy.block && v2 && metadata["security-advisories"]["metadata"] == true;
+        let advisory_api = if policy.block && v2 {
             metadata["security-advisories"]["api-url"]
                 .as_str()
                 .map(|address| root.join(address))
@@ -520,6 +541,7 @@ impl Client {
                 patterns,
                 notification,
                 advisories,
+                filter_lists,
             })
         } else {
             None

@@ -392,6 +392,56 @@ def serve(root, commands):
                 lock = run(command, project, project / "cache")
                 assert lock["packages"][0]["version"] == "1.2.0"
             print("Advisory API fallback, batched requests and unreachable policy matched")
+            bodies["/filters/packages.json"] = encode({
+                "metadata-url": "/filter-packages/%package%.json",
+                "filter": {"metadata": True, "lists": {
+                    "malware": {"enabled": True}, "company-list": {"enabled": True},
+                    "ignored-list": {"enabled": False},
+                }},
+            })
+            for name, versions in [("app", app_versions), ("core", [core]), ("tools", [tools])]:
+                data = {"packages": {f"fixture/{name}": versions}}
+                if name == "app":
+                    data["filter"] = {
+                        "malware": [{"id": "fixture-malware", "constraint": "1.2.0"}],
+                        "company-list": [{"id": "fixture-list", "constraint": "1.2.0"}],
+                        "ignored-list": [{"id": "fixture-ignored", "constraint": "*"}],
+                    }
+                bodies[f"/filter-packages/fixture/{name}.json"] = encode(data)
+            for index, (policy, selected_filter, expected) in enumerate([
+                ({}, True, "1.1.0"),
+                ({}, False, "1.2.0"),
+                ({"company-list": True}, {"malware": False}, "1.1.0"),
+                ({"malware": False, "company-list": {"block": False}}, True, "1.2.0"),
+                ({"malware": False, "company-list": {"block-scope": "install"}}, True, "1.2.0"),
+            ]):
+                locked = []
+                for label, command in commands.items():
+                    project = root / f"filters-{index}-{label}"
+                    project.mkdir()
+                    cache = project / "cache"
+                    current = dict(manifest, config={"secure-http": False, "policy": policy},
+                                   repositories=[{"packagist.org": False}, {
+                                       "type": "composer",
+                                       "url": f"http://127.0.0.1:{server.server_port}/filters",
+                                       "filter": selected_filter,
+                                   }])
+                    del current["require-dev"]
+                    (project / "composer.json").write_text(json.dumps(current))
+                    lock = run(command, project, cache)
+                    assert lock["packages"][0]["version"] == expected, (label, index, lock)
+                    if index == 4:
+                        lock = run(command, project, cache)
+                        assert lock["packages"][0]["version"] == "1.1.0"
+                    locked.append(lock)
+                    if index == 0:
+                        unsafe = run(command, project, cache, extra=["--no-blocking"])
+                        assert unsafe["packages"][0]["version"] == "1.2.0"
+                        before = (project / "composer.lock").read_bytes()
+                        run(command, project, cache, error=True, extra=["fixture/core"])
+                        assert (project / "composer.lock").read_bytes() == before
+                assert locked[0] == locked[1]
+            print("Repository filter metadata, list opt-outs, scopes and locked versions matched")
             print("Default advisory blocking, overrides and unsatisfiable lock preservation matched")
             print("v2 metadata, minified deltas, dev snapshots and offline cache handoff matched")
         finally:

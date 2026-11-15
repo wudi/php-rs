@@ -116,16 +116,22 @@ fn resolve(
         return Ok(status);
     }
     let lock_path = root.join("composer.lock");
-    let previous = if options.packages.is_empty() {
-        None
-    } else if manifest["config"]["lock"].as_bool() != Some(false) && lock_path.try_exists()? {
-        Some(read_json(&lock_path)?)
-    } else {
+    let previous =
+        if manifest["config"]["lock"].as_bool() != Some(false) && lock_path.try_exists()? {
+            if options.packages.is_empty() {
+                read_json(&lock_path).ok()
+            } else {
+                Some(read_json(&lock_path)?)
+            }
+        } else {
+            None
+        };
+    if previous.is_none() && !options.packages.is_empty() {
         eprintln!(
             "Cannot update only a partial set of packages without a lock file present. Run `composer update` to generate a lock file."
         );
         return Ok(ExitCode::from(3));
-    };
+    }
     let minimum = manifest["minimum-stability"].as_str().unwrap_or("stable");
     let stability = stability_name(minimum).ok_or("invalid minimum-stability")?;
     let prefer_stable =
@@ -139,12 +145,13 @@ fn resolve(
         install_options.no_cache,
         stability,
         &flags,
-        previous.as_ref(),
+        previous.as_ref().filter(|_| !options.packages.is_empty()),
         &policy,
     )?;
     let mut pool = load_pool(
         &repositories,
         &advisories,
+        previous.as_ref(),
         stability,
         &flags,
         prefer_stable,
@@ -167,7 +174,9 @@ fn resolve(
         root_version,
     )?;
     let root_dev = links(&manifest["require-dev"], &root_package.version)?;
-    if let Some(previous) = &previous {
+    if let Some(previous) = &previous
+        && !options.packages.is_empty()
+    {
         let scope = PartialUpdate {
             previous,
             patterns: &options.packages,
@@ -176,7 +185,7 @@ fn resolve(
             minimum: stability,
             flags: &flags,
         };
-        scope.pin_unchanged(&mut pool)?;
+        scope.pin_unchanged(&mut pool, &advisories)?;
     }
     let mut state = State::default();
     let solver = Solver {
@@ -384,11 +393,26 @@ type Pool<'a> = HashMap<String, Vec<Candidate<'a>>>;
 fn load_pool<'a>(
     repositories: &'a [repository::Repository<'_>],
     advisories: &Advisories,
+    previous: Option<&Value>,
     minimum: u8,
     flags: &BTreeMap<String, u8>,
     prefer_stable: bool,
     prefer_lowest: bool,
 ) -> Result<Pool<'a>> {
+    let pinned_versions: HashMap<_, _> = previous
+        .into_iter()
+        .flat_map(|lock| {
+            ["packages", "packages-dev"]
+                .into_iter()
+                .flat_map(|section| lock[section].as_array().into_iter().flatten())
+        })
+        .filter_map(|package| {
+            Some((
+                package["name"].as_str()?,
+                version::normalize(package["version"].as_str()?)?,
+            ))
+        })
+        .collect();
     let mut pool = Pool::new();
     let mut canonical = HashSet::new();
     for repository in repositories {
@@ -411,7 +435,8 @@ fn load_pool<'a>(
             if version_stability(&candidate.version) > flags.get(&key).copied().unwrap_or(minimum) {
                 continue;
             }
-            if advisories.blocks(&candidate.name, &candidate.exact) {
+            let locked = pinned_versions.get(candidate.name.as_str()) == Some(&candidate.version);
+            if advisories.blocks(&candidate.name, &candidate.exact, locked, false) {
                 continue;
             }
             let versions = pool.entry(key).or_default();
@@ -458,7 +483,7 @@ struct PartialUpdate<'data, 'scope> {
 }
 
 impl<'data> PartialUpdate<'data, '_> {
-    fn pin_unchanged(&self, pool: &mut Pool<'data>) -> Result<()> {
+    fn pin_unchanged(&self, pool: &mut Pool<'data>, advisories: &Advisories) -> Result<()> {
         let mut locked = BTreeMap::new();
         for section in ["packages", "packages-dev"] {
             for package in self.previous[section]
@@ -582,7 +607,9 @@ impl<'data> PartialUpdate<'data, '_> {
                 continue;
             }
             let allowed = self.flags.get(&name).copied().unwrap_or(self.minimum);
-            if version_stability(&candidate.version) <= allowed {
+            if version_stability(&candidate.version) <= allowed
+                && !advisories.blocks(&candidate.name, &candidate.exact, true, true)
+            {
                 pool.insert(name, vec![candidate]);
             } else {
                 pool.remove(&name);

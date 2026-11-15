@@ -9,6 +9,8 @@ pub(super) struct Policy {
     pub(super) block: bool,
     pub(super) ignore_unreachable: bool,
     ignored: HashSet<String>,
+    lists: Value,
+    disable_lists: bool,
 }
 
 impl Policy {
@@ -26,12 +28,12 @@ impl Policy {
                     _ => None,
                 })
         };
-        let block = if disabled
+        let disable_lists = disabled
             || policy == false
             || ["COMPOSER_NO_BLOCKING", "COMPOSER_NO_SECURITY_BLOCKING"]
                 .into_iter()
-                .any(|key| env_flag(key) == Some(true))
-        {
+                .any(|key| env_flag(key) == Some(true));
+        let block = if disable_lists {
             false
         } else if let Some(enabled) = env_flag("COMPOSER_POLICY_ADVISORIES_BLOCK") {
             enabled
@@ -70,7 +72,70 @@ impl Policy {
             block,
             ignored,
             ignore_unreachable,
+            lists: policy.clone(),
+            disable_lists,
         }
+    }
+
+    pub(super) fn list_scope(&self, name: &str) -> Option<Scope> {
+        if self.disable_lists
+            || name.starts_with("ignore")
+            || matches!(
+                name,
+                "advisories"
+                    | "abandoned"
+                    | "cooldown"
+                    | "package"
+                    | "packages"
+                    | "license"
+                    | "licence"
+                    | "licenses"
+                    | "licences"
+                    | "support"
+                    | "maintenance"
+                    | "security"
+                    | "minimum-release-age"
+            )
+        {
+            return None;
+        }
+        let config = &self.lists[name];
+        if (name != "malware" && config != true && !config.is_object())
+            || config == false
+            || config["block"] == false
+        {
+            return None;
+        }
+        match config["block-scope"]
+            .as_str()
+            .unwrap_or(if name == "malware" { "all" } else { "update" })
+        {
+            "install" => Some(Scope {
+                install: true,
+                update: false,
+            }),
+            "update" => Some(Scope {
+                install: false,
+                update: true,
+            }),
+            "all" => Some(Scope {
+                install: true,
+                update: true,
+            }),
+            _ => None,
+        }
+    }
+
+    fn ignores_package(&self, list: &str, name: &str) -> bool {
+        self.lists[list]["ignore"]
+            .as_array()
+            .is_some_and(|packages| {
+                packages.iter().any(|package| {
+                    package
+                        .as_str()
+                        .is_some_and(|value| value.eq_ignore_ascii_case(name))
+                })
+            })
     }
 
     fn ignores(&self, advisory: &Value, id: &str) -> bool {
@@ -81,9 +146,16 @@ impl Policy {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Scope {
+    install: bool,
+    update: bool,
+}
+
 struct Advisory {
     id: String,
     affected: Constraint,
+    scope: Option<Scope>,
 }
 
 #[derive(Default)]
@@ -107,16 +179,58 @@ impl Advisories {
             self.0.entry(name.to_owned()).or_default().push(Advisory {
                 id: id.to_owned(),
                 affected,
+                scope: None,
             });
         }
         Ok(())
     }
 
-    pub(super) fn blocks(&self, name: &str, version: &Constraint) -> bool {
+    pub(super) fn add_filter(
+        &mut self,
+        name: &str,
+        list: &str,
+        scope: Scope,
+        entries: &[Value],
+        policy: &Policy,
+    ) -> Result<()> {
+        if policy.ignores_package(list, name) {
+            return Ok(());
+        }
+        for entry in entries {
+            if entry["package"]
+                .as_str()
+                .is_some_and(|package| !package.eq_ignore_ascii_case(name))
+            {
+                continue;
+            }
+            let Some(range) = entry["constraint"].as_str() else {
+                continue;
+            };
+            let affected = Constraint::parse(range)
+                .ok_or_else(|| format!("invalid constraint in Composer filter list {list}"))?;
+            self.0.entry(name.to_owned()).or_default().push(Advisory {
+                id: entry["id"].as_str().unwrap_or(list).to_owned(),
+                affected,
+                scope: Some(scope),
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn blocks(
+        &self,
+        name: &str,
+        version: &Constraint,
+        locked: bool,
+        pinned: bool,
+    ) -> bool {
         self.0.get(name).is_some_and(|entries| {
-            entries
-                .iter()
-                .any(|entry| entry.affected.intersects(version))
+            entries.iter().any(|entry| {
+                entry.scope.map_or(
+                    !pinned,
+                    |scope| if locked { scope.install } else { scope.update },
+                ) && entry.affected.intersects(version)
+            })
         })
     }
 
