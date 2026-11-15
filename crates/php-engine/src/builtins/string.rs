@@ -1,5 +1,7 @@
 //! ext/standard/string.c and friends.
 
+use std::borrow::Cow;
+
 use super::{arg, has_arg};
 use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
@@ -745,28 +747,24 @@ fn str_replace_one(
     if search.is_empty() {
         return subject.to_vec();
     }
-    let hay: Vec<u8> = if ci {
-        subject.to_ascii_lowercase()
-    } else {
-        subject.to_vec()
-    };
-    let needle: Vec<u8> = if ci {
-        search.to_ascii_lowercase()
-    } else {
-        search.to_vec()
-    };
-    let mut out = Vec::with_capacity(subject.len());
-    let mut i = 0;
-    while i < subject.len() {
-        if i + needle.len() <= hay.len() && hay[i..i + needle.len()] == needle[..] {
-            out.extend_from_slice(replace);
-            i += needle.len();
-            *count += 1;
+    fn normalized(value: &[u8], ci: bool) -> Cow<'_, [u8]> {
+        if ci {
+            Cow::Owned(value.to_ascii_lowercase())
         } else {
-            out.push(subject[i]);
-            i += 1;
+            Cow::Borrowed(value)
         }
     }
+    let hay = normalized(subject, ci);
+    let needle = normalized(search, ci);
+    let mut out = Vec::with_capacity(subject.len());
+    let mut end = 0;
+    for start in memchr::memmem::find_iter(hay.as_ref(), needle.as_ref()) {
+        out.extend_from_slice(&subject[end..start]);
+        out.extend_from_slice(replace);
+        end = start + needle.len();
+        *count += 1;
+    }
+    out.extend_from_slice(&subject[end..]);
     out
 }
 

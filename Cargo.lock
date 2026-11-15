@@ -1803,6 +1803,7 @@ dependencies = [
  "libz-sys",
  "md-5 0.11.0",
  "md2 0.11.0",
+ "memchr",
  "murmur3",
  "num-bigint 0.5.1",
  "num-integer",
