@@ -31,6 +31,7 @@ php-engine = { path = "../php-engine" }
 clap = { version = "4.6.7", features = ["derive"] }
 libc = "0.2"
 curl = "=0.4.51"
+base64 = "0.23"
 url = "2"
 sha1 = "0.11"
 

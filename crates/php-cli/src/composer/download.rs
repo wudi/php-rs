@@ -11,13 +11,15 @@ use sha1::{Digest, Sha1};
 
 use super::{
     Result,
+    auth::Auth,
     cache::Cache,
     git_source,
     install::{Package, extract_package, zip_dist},
     tree_cache::TreeCache,
 };
 
-struct Transport {
+struct Transport<'a> {
+    auth: &'a Auth,
     secure_http: bool,
     offline: bool,
 }
@@ -27,6 +29,7 @@ pub(super) fn install(
     work: &Path,
     vendor: Option<&Path>,
     secure_http: bool,
+    auth: &Auth,
     cache: Option<&Cache>,
     git_cache: Option<&git_source::Cache>,
 ) -> Result<Vec<String>> {
@@ -35,6 +38,7 @@ pub(super) fn install(
         .and_then(|value| value.trim().parse::<i32>().ok())
         .map_or(32, |value| value.clamp(1, 50) as usize);
     let transport = Transport {
+        auth,
         secure_http,
         offline: env::var_os("COMPOSER_DISABLE_NETWORK")
             .is_some_and(|value| value != "" && value != "0"),
@@ -152,7 +156,12 @@ pub(super) fn install(
     })
 }
 
-fn fetch(request: &mut Easy, path: &Path, package: &Package, transport: &Transport) -> Result<()> {
+fn fetch(
+    request: &mut Easy,
+    path: &Path,
+    package: &Package,
+    transport: &Transport<'_>,
+) -> Result<()> {
     let mut url = package.url.as_str().to_owned();
     let mut redirects = 0;
     let mut retries = 0;
@@ -168,6 +177,13 @@ fn fetch(request: &mut Easy, path: &Path, package: &Package, transport: &Transpo
         }
         let mut archive = File::create(path)?;
         let mut digest = (!package.checksum.is_empty()).then(Sha1::new);
+        if !transport.auth.is_empty() {
+            let mut headers = curl::easy::List::new();
+            transport
+                .auth
+                .append(&url::Url::parse(&url)?, &mut headers)?;
+            request.http_headers(headers)?;
+        }
         request.url(&url)?;
         {
             let mut transfer = request.transfer();

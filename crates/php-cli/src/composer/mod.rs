@@ -1,3 +1,4 @@
+mod auth;
 mod autoload;
 mod binary;
 mod cache;
@@ -19,6 +20,7 @@ mod tree_cache;
 mod update;
 mod version;
 
+use std::env;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -66,4 +68,32 @@ pub(super) fn dispatch(mut args: impl Iterator<Item = OsString>) -> Option<ExitC
             ExitCode::FAILURE
         }
     })
+}
+
+fn composer_home() -> Option<PathBuf> {
+    let env_path = |name| {
+        env::var_os(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    if let Some(home) = env_path("COMPOSER_HOME") {
+        return Some(home);
+    }
+    if cfg!(windows) {
+        return env_path("APPDATA").map(|dir| dir.join("Composer"));
+    }
+
+    let home = env_path("HOME")?;
+    let legacy = home.join(".composer");
+    if Path::new("/etc/xdg").is_dir()
+        || env::vars_os().any(|(key, _)| key.as_encoded_bytes().starts_with(b"XDG_"))
+    {
+        let xdg = env_path("XDG_CONFIG_HOME")
+            .unwrap_or_else(|| home.join(".config"))
+            .join("composer");
+        if xdg.is_dir() || !legacy.is_dir() {
+            return Some(xdg);
+        }
+    }
+    Some(legacy)
 }

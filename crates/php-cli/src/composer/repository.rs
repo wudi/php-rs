@@ -14,7 +14,9 @@ use sha1::{Digest, Sha1};
 use url::Url;
 
 use super::{
-    Result, cache,
+    Result,
+    auth::Auth,
+    cache,
     constraint::Constraint,
     install::valid_package_name,
     lockfile::{Json, is_platform},
@@ -64,7 +66,7 @@ pub(super) fn load<'a>(
     }
 
     let mut result = Vec::new();
-    let client = Client::new(root, manifest, no_cache);
+    let client = Client::new(root, manifest, no_cache)?;
     for definition in definitions {
         if definition == &Value::Bool(false)
             || definition["packagist.org"] == false
@@ -336,6 +338,7 @@ impl LazyIndex {
 }
 
 struct Client {
+    auth: Auth,
     cache: Option<PathBuf>,
     read_only: bool,
     secure_http: bool,
@@ -344,8 +347,9 @@ struct Client {
 }
 
 impl Client {
-    fn new(root: &Path, manifest: &Value, no_cache: bool) -> Self {
-        Self {
+    fn new(root: &Path, manifest: &Value, no_cache: bool) -> Result<Self> {
+        Ok(Self {
+            auth: Auth::load(root, manifest)?,
             cache: (!no_cache)
                 .then(|| cache::CachePaths::from_config(root, manifest).repo)
                 .flatten(),
@@ -357,7 +361,7 @@ impl Client {
                 .ok()
                 .and_then(|value| value.parse::<i32>().ok())
                 .map_or(32, |value| value.clamp(1, 50) as usize),
-        }
+        })
     }
 
     fn packages(&self, project: &Path, address: &str) -> Result<(Vec<Value>, Option<LazyIndex>)> {
@@ -609,6 +613,7 @@ impl Client {
             if let Some(value) = modified.filter(|value| !value.contains(['\r', '\n'])) {
                 headers.append(&format!("If-Modified-Since: {value}"))?;
             }
+            self.auth.append(&url, &mut headers)?;
             request.http_headers(headers)?;
             request.url(url.as_str())?;
             let mut body = Vec::new();

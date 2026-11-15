@@ -6,7 +6,9 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 use super::{
-    Result, autoload, binary,
+    Result,
+    auth::Auth,
+    autoload, binary,
     cache::{self, Cache, CachePaths},
     download, git_source, lockfile, metadata, platform_install, preference,
     scripts::Scripts,
@@ -257,6 +259,11 @@ pub(super) fn install_locked(
         return Ok(ExitCode::SUCCESS);
     }
     let mut installed = metadata::inventory(&packages, !options.no_dev);
+    let auth = if plan.downloads.is_empty() {
+        Auth::default()
+    } else {
+        Auth::load(root, manifest)?
+    };
     let secure_http = manifest
         .pointer("/config/secure-http")
         .and_then(Value::as_bool)
@@ -279,6 +286,7 @@ pub(super) fn install_locked(
                 work.path(),
                 None,
                 secure_http,
+                &auth,
                 cache.as_ref(),
                 git_cache.as_ref(),
             )?;
@@ -330,6 +338,7 @@ pub(super) fn install_locked(
         work.path(),
         Some(&staging),
         secure_http,
+        &auth,
         cache.as_ref(),
         git_cache.as_ref(),
     )?;
