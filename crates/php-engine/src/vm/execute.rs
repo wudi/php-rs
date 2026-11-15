@@ -2204,6 +2204,26 @@ impl Vm {
     pub fn fetch_dim_read(&mut self, c: &Zval, d: &Zval, is: bool) -> Zval {
         match c {
             Zval::Arr(a) => {
+                // Plain string offsets cannot call an error handler during
+                // key conversion. Borrow the string for the successful lookup.
+                if let Zval::Str(name) = d {
+                    let index = crate::array::numeric_key(name);
+                    let hit = match index {
+                        Some(index) => a.get_int(index),
+                        None => a.get_str(name),
+                    };
+                    if let Some(value) = hit {
+                        return value.deref();
+                    }
+                    if !is {
+                        let key = match index {
+                            Some(index) => crate::array::Key::Int(index),
+                            None => crate::array::Key::Str(name.clone()),
+                        };
+                        self.undefined_key(&key);
+                    }
+                    return Zval::Null;
+                }
                 let k = match self.dim_key_guarded(
                     a,
                     d,
