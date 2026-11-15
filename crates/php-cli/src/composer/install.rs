@@ -129,7 +129,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
             return Ok(ExitCode::from(4));
         }
     }
-    let preference = preference::Preferences::new(&source, &manifest, options.preference)?;
+    let preference = preference::Preferences::new(&root, &source, &manifest, options.preference)?;
     let mut packages = locked_packages(&lock, &options, &preference)?;
     if !lockfile::validate_graph(&manifest, &lock, !options.no_dev) {
         return Ok(ExitCode::from(2));

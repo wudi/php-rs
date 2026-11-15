@@ -195,6 +195,43 @@ def verify_install(root, port, official, native, flags):
         for command in (official, native):
             run(command + install + arguments, project, env, success=False)
 
+    global_config = root / "home/config.json"
+    for global_rule, project_rule, arguments, expected in [
+        ("source", None, [], "source"),
+        ("source", "dist", [], "dist"),
+        ("source", {"fixture/source": "dist"}, [], "dist"),
+        ({"fixture/*": "dist"}, {"fixture/source": "source"}, [], "dist"),
+        ({"fixture/source": "source"}, "dist", [], "source"),
+        ({"*": "dist", "fixture/source": "source", "fixture/*": "source"},
+         {"fixture/source": "dist"}, [], "dist"),
+        ({"fixture/source": "source"}, None, ["--prefer-install=auto"], "source"),
+        ({"fixture/source": "source"}, None, ["--prefer-install=dist"], "dist"),
+    ]:
+        global_config.write_text(json.dumps({"config": {"preferred-install": global_rule}}))
+        pkg["version"] = "1.0.0"
+        generate(project_rule)
+        for command in (official, native):
+            shutil.rmtree(project / "vendor")
+            run(command + install + arguments, project, env)
+            assert snapshot()[0]["packages"][0]["installation-source"] == expected
+    global_config.unlink()
+
+    alternate = dict(env, HOME=str(root / "alternate"), XDG_CONFIG_HOME=str(root / "xdg"))
+    del alternate["COMPOSER_HOME"]
+    legacy = Path(alternate["HOME"]) / ".composer"
+    xdg = Path(alternate["XDG_CONFIG_HOME"]) / "composer"
+    legacy.mkdir(parents=True)
+    xdg.mkdir(parents=True)
+    for location, mode in ((legacy, "source"), (xdg, "dist")):
+        (location / "config.json").write_text(json.dumps({"config": {"preferred-install": mode}}))
+    generate()
+    for expected in ("dist", "source"):
+        for command in (official, native):
+            shutil.rmtree(project / "vendor")
+            run(command + install, project, alternate)
+            assert snapshot()[0]["packages"][0]["installation-source"] == expected
+        shutil.rmtree(xdg, ignore_errors=True)
+
     # An update keeps the installed source when both artifacts remain available.
     for command in (official, native):
         shutil.rmtree(project / "vendor")
