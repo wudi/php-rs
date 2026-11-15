@@ -4,6 +4,7 @@ use std::env;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::thread;
 use std::time::Duration;
 
@@ -729,31 +730,56 @@ impl Client {
         jobs: &[T],
         run: impl Fn(&mut Easy, &T) -> Result<R> + Sync,
     ) -> Result<Vec<R>> {
-        if jobs.is_empty() {
+        let worker_count = self.concurrency.min(jobs.len());
+        if worker_count == 0 {
             return Ok(Vec::new());
         }
-        let mut resolved = Vec::with_capacity(jobs.len());
+        if worker_count == 1 {
+            let mut request = http()?;
+            return jobs.iter().map(|job| run(&mut request, job)).collect();
+        }
+        let next = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let mut resolved: Vec<_> = std::iter::repeat_with(|| None).take(jobs.len()).collect();
         let run = &run;
         thread::scope(|scope| -> Result<()> {
-            let mut workers = Vec::new();
-            for jobs in jobs.chunks(jobs.len().div_ceil(self.concurrency)) {
-                workers.push(thread::Builder::new().spawn_scoped(scope, move || {
+            let mut workers = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                workers.push(thread::Builder::new().spawn_scoped(scope, || {
                     let mut request = http().map_err(|error| error.to_string())?;
-                    jobs.iter()
-                        .map(|job| run(&mut request, job).map_err(|error| error.to_string()))
-                        .collect::<std::result::Result<Vec<_>, _>>()
+                    let mut results = Vec::new();
+                    while !failed.load(Relaxed) {
+                        let index = next.fetch_add(1, Relaxed);
+                        let Some(job) = jobs.get(index) else {
+                            break;
+                        };
+                        let result = run(&mut request, job).map_err(|error| error.to_string());
+                        let stop = result.is_err();
+                        results.push((index, result));
+                        if stop {
+                            failed.store(true, Relaxed);
+                            break;
+                        }
+                    }
+                    Ok::<_, String>(results)
                 })?);
             }
             for worker in workers {
-                resolved.extend(
-                    worker
-                        .join()
-                        .map_err(|_| "repository download worker panicked")??,
-                );
+                for (index, result) in worker
+                    .join()
+                    .map_err(|_| "repository download worker panicked")??
+                {
+                    resolved[index] = Some(result);
+                }
             }
             Ok(())
         })?;
-        Ok(resolved)
+        // Preserve repository order even though requests can finish out of order.
+        resolved
+            .into_iter()
+            .flatten()
+            .map(|result| result.map_err(Into::into))
+            .collect()
     }
 
     fn advisories(

@@ -54,6 +54,10 @@ def serve(root, commands):
     active = 0
     peak = 0
     guard = threading.Lock()
+    slow_pair = set()
+    started = set()
+    ready = threading.Event()
+    expired = []
     post_batches = []
     post_error = False
     advisory = {"advisoryId": "PKSA-fixture-api", "affectedVersions": ">=1.2.0,<2.0.0"}
@@ -99,6 +103,14 @@ def serve(root, commands):
                     self.send_response(304)
                     self.end_headers()
                     return
+                if self.path in slow_pair:
+                    with guard:
+                        started.add(self.path)
+                        if started == slow_pair:
+                            ready.set()
+                    if not ready.wait(timeout=2):
+                        with guard:
+                            expired.append(self.path)
                 if not self.path.endswith("packages.json"):
                     time.sleep(0.10)
                 payload = bodies[self.path]
@@ -157,6 +169,35 @@ def serve(root, commands):
                 assert run(commands[consumer], project, cache, offline=True) == baseline
                 with guard:
                     assert stats == before
+
+            skewed_shards = {
+                f"{i:02}.json": snapshot(package(f"shard-{i}"))
+                for i in range(8)
+            }
+            bodies["/skewed/packages.json"] = index(skewed_shards)
+            bodies.update({f"/skewed/{name}": content for name, content in skewed_shards.items()})
+            skewed = dict(
+                manifest,
+                require={f"fixture/shard-{i}": "*" for i in range(8)},
+                repositories=[
+                    {"packagist.org": False},
+                    {"type": "composer", "url": f"http://127.0.0.1:{server.server_port}/skewed"},
+                ],
+            )
+            results = []
+            for label, command in commands.items():
+                project = root / f"skewed-{label}"
+                project.mkdir()
+                (project / "composer.json").write_text(json.dumps(skewed))
+                if label == "rust":
+                    slow_pair.update(("/skewed/00.json", "/skewed/01.json"))
+                results.append(run(command, project, project / "cache", parallel=2))
+                if label == "rust":
+                    with guard:
+                        assert ready.is_set() and not expired, expired
+                    slow_pair.clear()
+            assert results[0] == results[1]
+            print("Two workers start adjacent slow metadata requests concurrently")
 
             project = root / "bad-include"
             project.mkdir()
@@ -459,10 +500,12 @@ def serve(root, commands):
     print("HTTP shards, concurrency, 304, bidirectional offline cache, checksums and file repository matched")
 
 
-def run(command, project, cache, offline=False, error=False, extra=()):
+def run(command, project, cache, offline=False, error=False, extra=(), parallel=None):
     env = {key: value for key, value in os.environ.items() if not key.startswith("COMPOSER")}
     env.update(COMPOSER_HOME=str(project / "home"), COMPOSER_CACHE_DIR=str(cache),
                COMPOSER_DISABLE_NETWORK="1" if offline else "0")
+    if parallel is not None:
+        env["COMPOSER_MAX_PARALLEL_HTTP"] = str(parallel)
     result = subprocess.run([*command, "update", "--no-install", "--no-audit",
                              "--no-scripts", "--no-plugins", "--no-interaction", *extra],
                             env=env, cwd=project, capture_output=True, text=True, timeout=30)
