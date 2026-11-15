@@ -224,17 +224,23 @@ fn terminal(k: K) -> Option<Cow<'static, str>> {
     })
 }
 
-// Single-character terminals are common. Resolve their IDs once instead
-// of allocating and hashing a one-character string for each occurrence.
-static CHAR_TERMINALS: LazyLock<[Option<u32>; 256]> = LazyLock::new(|| {
-    let mut terminals = [None; 256];
+// The grammar gives tokens different IDs than the scanner. Translate them
+// once so the parser can index the table directly for every subsequent token.
+static TERMINALS: LazyLock<[Option<u32>; K::TABLE_SIZE]> = LazyLock::new(|| {
+    let ids: HashMap<_, _> = TOKENS.iter().copied().collect();
+    let mut terminals = [None; K::TABLE_SIZE];
+    for &kind in K::NAMED {
+        if let Some(name) = terminal(kind) {
+            terminals[kind.table_index()] = ids.get(name.as_ref()).copied();
+        }
+    }
     for &(name, id) in TOKENS {
         let mut chars = name.chars();
         if let Some(c) = chars.next()
             && chars.next().is_none()
-            && c as u32 <= u8::MAX as u32
+            && let Ok(byte) = u8::try_from(c)
         {
-            terminals[c as usize] = Some(id);
+            terminals[K::Char(byte).table_index()] = Some(id);
         }
     }
     terminals
@@ -250,7 +256,7 @@ fn lexemes(
     mut errors: Vec<php_lexer::LexError>,
 ) -> Result<(Lexemes, Vec<php_lexer::LexError>), String> {
     let mut out = Vec::new();
-    let char_terminals = &*CHAR_TERMINALS;
+    let terminals = &*TERMINALS;
     for t in tokens {
         if t.kind == K::BadCharacter {
             // Zend returns T_BAD_CHARACTER, which appears in no rule, so the
@@ -265,13 +271,12 @@ fn lexemes(
             });
             continue;
         }
-        let id = if let K::Char(c) = t.kind {
-            char_terminals[c as usize].ok_or_else(|| char::from(c).to_string())?
-        } else {
-            let Some(name) = terminal(t.kind) else {
-                continue;
-            };
-            *TERMINAL_IDS.get(name.as_ref()).ok_or_else(|| name.into_owned())?
+        let id = match terminals[t.kind.table_index()] {
+            Some(id) => id,
+            None => match terminal(t.kind) {
+                None => continue,
+                Some(name) => return Err(name.into_owned()),
+            },
         };
         out.push(Ok(DefaultLexeme::new(id, t.start, t.end - t.start)));
     }
@@ -302,7 +307,6 @@ fn parse_lexed_tree(
     tokens: &[php_lexer::Token],
     lex_errors: Vec<php_lexer::LexError>,
 ) -> Result<ParseNode, ParseError> {
-    let ids = &*TERMINAL_IDS;
     let (lexemes, lex_errors) = lexemes(src, tokens, lex_errors).map_err(|name| ParseError {
         line: 0,
         message: format!("no grammar terminal for {name}"),
@@ -323,7 +327,7 @@ fn parse_lexed_tree(
         Some(lrpar::LexParseError::ParseError(p)) => {
             let l = p.lexeme();
             let tok = l.tok_id();
-            let at_eof = l.span().start() >= src.len() || !ids.values().any(|v| *v == tok);
+            let at_eof = l.span().start() >= src.len() || !TOKENS.iter().any(|&(_, id)| id == tok);
             Some((l.span().start(), at_eof))
         }
         Some(lrpar::LexParseError::LexError(_)) => Some((0, false)),
@@ -379,6 +383,7 @@ fn parse_lexed_tree(
             scanner: false,
         }),
         Some(e) => {
+            let ids = &*TERMINAL_IDS;
             let (start, len, tok) = match e {
                 lrpar::LexParseError::ParseError(p) => {
                     let l = p.lexeme();

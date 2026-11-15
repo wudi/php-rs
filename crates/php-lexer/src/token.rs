@@ -10,7 +10,24 @@ macro_rules! define_tokens {
             Char(u8),
         }
 
+        // Keep the fieldless indices in the same order as the named kinds.
+        enum NamedTokenIndex {
+            $($variant,)*
+            Count,
+        }
+
         impl TokenKind {
+            pub const NAMED: &'static [Self] = &[$(Self::$variant,)*];
+            pub const TABLE_SIZE: usize = NamedTokenIndex::Count as usize + 256;
+
+            /// Dense index for tables keyed by token kind.
+            pub fn table_index(self) -> usize {
+                match self {
+                    $(Self::$variant => NamedTokenIndex::$variant as usize,)*
+                    Self::Char(c) => NamedTokenIndex::Count as usize + usize::from(c),
+                }
+            }
+
             /// The name PHP's tokenizer reports for this kind (`T_ECHO`, or the
             /// character itself for single-character tokens).
             pub fn name(self) -> Cow<'static, str> {
