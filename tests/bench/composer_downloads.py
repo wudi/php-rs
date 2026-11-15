@@ -32,7 +32,7 @@ def origin(handler):
             thread.join()
 
 
-def run_benchmark(project, urls, php, binary, phar, runs, package_count, counters, lock):
+def run_benchmark(project, urls, php, binary, phar, runs, package_count, retry_once, counters, lock):
     packages = [
         {"name": f"fixture/package-{i:02}", "version": "1.0.0",
          "dist": {"type": "zip", "url": f"{urls[i % len(urls)]}/{i}.zip"}}
@@ -77,7 +77,7 @@ def run_benchmark(project, urls, php, binary, phar, runs, package_count, counter
             if parallel is not None:
                 case_env["COMPOSER_MAX_PARALLEL_HTTP"] = parallel
             with lock:
-                counters.update(active=0, peak=0, requests=0, per_origin=Counter(), origin_peak=0)
+                counters.update(active=0, peak=0, requests=Counter(), per_origin=Counter(), origin_peak=0)
             probe_output.unlink(missing_ok=True)
             start = time.perf_counter()
             result = subprocess.run([*command, "-d", str(project), "install", *flags],
@@ -86,7 +86,9 @@ def run_benchmark(project, urls, php, binary, phar, runs, package_count, counter
             if result.returncode:
                 raise SystemExit((result.stdout + result.stderr).decode(errors="replace"))
             timings[label].append(elapsed)
-            assert counters["requests"] == len(packages), (label, counters)
+            attempts = 2 if retry_once else 1
+            assert counters["requests"] == {f"/{i}.zip": attempts for i in range(len(packages))}, (label, counters)
+            request_count = sum(counters["requests"].values())
             if parallel is not None:
                 assert counters["peak"] <= int(parallel), counters
             assert json.loads(probe_output.read_bytes()) == (parallel if parallel is not None else False)
@@ -97,7 +99,7 @@ def run_benchmark(project, urls, php, binary, phar, runs, package_count, counter
                 expected = actual
             assert actual == expected, label
             shutil.rmtree(project / "vendor")
-            print(f"{run + 1} {label:8} {elapsed:.3f}s, {counters['requests']} requests, peak {counters['peak']}, per-origin peak {counters['origin_peak']}", flush=True)
+            print(f"{run + 1} {label:8} {elapsed:.3f}s, {request_count} requests, peak {counters['peak']}, per-origin peak {counters['origin_peak']}", flush=True)
     for label, times in timings.items():
         print(f"{label}: median {median(times):.3f}s")
 
@@ -109,6 +111,8 @@ def main():
     parser.add_argument("--php-rs", type=Path, default=Path("target/release/php-rs"))
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--packages", type=int, default=32, help="number of locked ZIP packages")
+    parser.add_argument("--retry-once", action="store_true",
+                        help="return HTTP 503 once for each archive")
     parser.add_argument("--origins", type=int, choices=(1, 2), default=2)
     args = parser.parse_args()
     if args.runs < 1:
@@ -130,9 +134,15 @@ def main():
                 counters["origin_peak"] = max(counters["origin_peak"], counters["per_origin"][port])
                 counters["active"] += 1
                 counters["peak"] = max(counters["peak"], counters["active"])
-                counters["requests"] += 1
+                counters["requests"][self.path] += 1
+                retry = args.retry_once and counters["requests"][self.path] == 1
             try:
                 time.sleep(0.25)
+                if retry:
+                    self.send_response(503)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -148,7 +158,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="composer-downloads-") as tmp, ExitStack() as stack:
         urls = [stack.enter_context(origin(Handler)) for _ in range(args.origins)]
         run_benchmark(Path(tmp), urls, args.php, args.php_rs.resolve(strict=True),
-                      args.phar.resolve(strict=True), args.runs, args.packages, counters, lock)
+                      args.phar.resolve(strict=True), args.runs, args.packages, args.retry_once, counters, lock)
 
 
 if __name__ == "__main__":
