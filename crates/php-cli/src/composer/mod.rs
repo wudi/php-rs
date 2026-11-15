@@ -9,6 +9,7 @@ mod lockfile;
 mod metadata;
 mod platform;
 mod platform_install;
+mod scripts;
 mod tree_cache;
 mod version;
 

@@ -14,8 +14,7 @@ query that table.
 
 ```sh
 cargo build --release -p php-cli --bin php-rs
-php-rs composer install --working-dir /path/to/project \
-  --no-plugins --no-scripts
+php-rs composer install --working-dir /path/to/project --no-plugins
 ```
 
 This stage supports ordinary dist ZIP packages and `--no-dev`. Rust generates
@@ -37,8 +36,12 @@ API versions against the bundled php-rs platform and the lock's
 `platform-overrides`. It honors `--ignore-platform-reqs` and repeated
 `--ignore-platform-req` patterns, including `php+` for ignoring the upper bound.
 Linked library detection and platform conflict checks are still pending.
-Optimized classmap generation, Windows binary proxies, plugins,
-scripts, non-ZIP distributions, source checkouts and incremental changes
+Root pre/post-install and pre/post-autoload shell scripts run in the project
+directory. Script aliases, argument placeholders, `@php`, `@composer` and
+`@putenv` are supported. `@php` uses php-rs, and `@putenv` affects subsequent
+child script processes. Use `--no-scripts` to skip the hooks. PHP callbacks,
+script process timeouts, plugins, optimized classmaps, Windows binary proxies,
+non-ZIP distributions, source checkouts and incremental changes
 remain to be implemented. The installer downloads and extracts packages in
 parallel with up to 32 workers by default. Set `COMPOSER_MAX_PARALLEL_HTTP`
 to choose a limit from 1 to 50.

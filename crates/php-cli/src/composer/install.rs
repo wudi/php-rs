@@ -6,7 +6,8 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 use super::{
-    Result, autoload, binary, cache::Cache, download, lockfile, metadata, platform_install, version,
+    Result, autoload, binary, cache::Cache, download, lockfile, metadata, platform_install,
+    scripts::Scripts, version,
 };
 
 #[derive(Default)]
@@ -43,8 +44,35 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     let source = fs::read(&manifest_path)?;
     let manifest = json_from_bytes(&manifest_path, &source)?;
     let lock = read_json(&root.join("composer.lock"))?;
-    if !options.no_scripts && manifest.get("scripts").is_some() {
-        return Err("project scripts require --no-scripts for the native installer".into());
+    let vendor_dir = env::var_os("COMPOSER_VENDOR_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            manifest
+                .pointer("/config/vendor-dir")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| PathBuf::from("vendor"));
+    if vendor_dir.as_os_str().is_empty()
+        || !vendor_dir
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return Err("native installation requires a relative vendor directory".into());
+    }
+    let bin_dir = binary::directory(&manifest, &root, &vendor_dir)?;
+    let vendor = root.join(&vendor_dir);
+    let parent = vendor.parent().expect("vendor has a parent");
+    let mut scripts = Scripts::new(
+        &manifest,
+        &root,
+        vendor.join(&bin_dir),
+        !options.no_scripts,
+        !options.no_dev,
+    );
+    let status = scripts.dispatch("pre-install-cmd")?;
+    if status != ExitCode::SUCCESS {
+        return Ok(status);
     }
     let development = if options.no_dev {
         ""
@@ -92,25 +120,6 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     ) {
         return Ok(ExitCode::from(2));
     }
-    let vendor_dir = env::var_os("COMPOSER_VENDOR_DIR")
-        .map(PathBuf::from)
-        .or_else(|| {
-            manifest
-                .pointer("/config/vendor-dir")
-                .and_then(Value::as_str)
-                .map(PathBuf::from)
-        })
-        .unwrap_or_else(|| PathBuf::from("vendor"));
-    if vendor_dir.as_os_str().is_empty()
-        || !vendor_dir
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)))
-    {
-        return Err("native installation requires a relative vendor directory".into());
-    }
-    let bin_dir = binary::directory(&manifest, &root, &vendor_dir)?;
-    let vendor = root.join(&vendor_dir);
-    let parent = vendor.parent().expect("vendor has a parent");
     let installed = metadata::inventory(&packages, !options.no_dev);
     let installed_path = vendor.join("composer/installed.json");
     if let Ok(existing) = read_json(&installed_path)
@@ -122,18 +131,16 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
             .all(|package| vendor.join(&package.name).is_dir())
     {
         eprintln!("Nothing to install, update or remove");
-        if !options.no_autoloader {
-            autoload::write(
-                &root,
-                &vendor,
-                &vendor_dir,
-                &manifest,
-                &packages,
-                !options.no_dev,
-                &options.platform_filter,
-            )?;
-        }
-        return Ok(ExitCode::SUCCESS);
+        return finish_install(
+            &root,
+            &vendor,
+            &vendor_dir,
+            &manifest,
+            &packages,
+            &options,
+            &mut scripts,
+            false,
+        );
     }
     if vendor.symlink_metadata().is_ok() && fs::read_dir(&vendor)?.next().is_some() {
         return Err("native installation currently requires an empty vendor directory".into());
@@ -171,7 +178,8 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         !options.no_dev,
         &installed,
     )?;
-    if !options.no_autoloader {
+    let autoload_pending = !options.no_autoloader && scripts.has_listener("pre-autoload-dump");
+    if !options.no_autoloader && !autoload_pending {
         autoload::write(
             &root,
             &staging,
@@ -182,8 +190,51 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
             &options.platform_filter,
         )?;
     }
-    fs::rename(staging, vendor)?;
-    Ok(ExitCode::SUCCESS)
+    fs::rename(staging, &vendor)?;
+    finish_install(
+        &root,
+        &vendor,
+        &vendor_dir,
+        &manifest,
+        &packages,
+        &options,
+        &mut scripts,
+        !autoload_pending,
+    )
+}
+
+fn finish_install(
+    root: &Path,
+    vendor: &Path,
+    vendor_dir: &Path,
+    manifest: &Value,
+    packages: &[Package],
+    options: &Options,
+    scripts: &mut Scripts<'_>,
+    autoload_written: bool,
+) -> Result<ExitCode> {
+    if !options.no_autoloader {
+        if !autoload_written {
+            let status = scripts.dispatch("pre-autoload-dump")?;
+            if status != ExitCode::SUCCESS {
+                return Ok(status);
+            }
+            autoload::write(
+                root,
+                vendor,
+                vendor_dir,
+                manifest,
+                packages,
+                !options.no_dev,
+                &options.platform_filter,
+            )?;
+        }
+        let status = scripts.dispatch("post-autoload-dump")?;
+        if status != ExitCode::SUCCESS {
+            return Ok(status);
+        }
+    }
+    scripts.dispatch("post-install-cmd")
 }
 
 fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>> {
