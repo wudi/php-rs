@@ -767,6 +767,15 @@ impl Vm {
     pub(crate) fn op_assign_op(&mut self, fi: usize, op: &Op) {
         let v = self.rd(fi, op.op2);
         let code = opcode_from_ext(op.ext);
+        if code == Opcode::Concat
+            && op.result.is_unused()
+            && let Operand::Cv(i) = op.op1
+            && let Zval::Str(suffix) = &v
+            && let Zval::Str(current) = &mut self.frames[fi].slots[i as usize]
+        {
+            current.append(suffix);
+            return;
+        }
         let (p, _keep) = match op.op1 {
             Operand::Cv(i) => {
                 let mut keep = Vec::new();
@@ -827,7 +836,7 @@ impl Vm {
                 if let Zval::Str(s) = &v {
                     let z = unsafe { &mut *p };
                     if let Zval::Str(cur) = z {
-                        cur.make_mut().extend_from_slice(s);
+                        cur.append(s);
                         return Some(z.clone());
                     }
                 } else {
@@ -844,7 +853,7 @@ impl Vm {
                         && ZStr::ptr_eq(cur, &left)
                     {
                         drop(left);
-                        cur.make_mut().extend_from_slice(&right);
+                        cur.append(&right);
                         return Some(z.clone());
                     }
                     let mut bytes = left.as_bytes().to_vec();
