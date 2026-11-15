@@ -49,7 +49,9 @@ restoration, and each restored tree has its own expiry check.
 Extracted trees have no automatic size limit.
 
 Set `PHP_RS_COMPOSER_UPSTREAM=1` to run the official entry point without the
-optimizations, using the same pinned PHAR.
+optimizations, using the same pinned PHAR. Standalone help and version flags
+and commands such as `list`, `show` and `validate` use that entry point when
+they appear before global options.
 
 To exercise the php-rs VM itself, set `PHP_RS_COMPOSER_PHP` to the absolute
 path of the php-rs executable. The default remains the system PHP CLI while

@@ -36,10 +36,18 @@ pub(super) fn dispatch(mut args: impl Iterator<Item = OsString>) -> Option<ExitC
 }
 
 fn run(args: Vec<OsString>) -> Result<ExitCode> {
-    // Symfony handles a standalone version flag before running any command.
-    // Use the original entry point without materializing the install bridge.
-    let version_only = matches!(args.as_slice(), [arg] if arg == "--version" || arg == "-V");
-    let upstream = version_only || env::var_os("PHP_RS_COMPOSER_UPSTREAM").is_some();
+    // These commands use Composer's normal application without install or
+    // download tuning. Let Symfony parse their options in the official PHAR.
+    let upstream = args.is_empty()
+        || matches!(
+            args.first().and_then(|arg| arg.to_str()),
+            Some("about" | "audit" | "check-platform-reqs" | "help" | "list" | "show" | "validate")
+        )
+        || matches!(
+            args.as_slice(),
+            [arg] if arg == "--version" || arg == "-V" || arg == "--help" || arg == "-h"
+        )
+        || env::var_os("PHP_RS_COMPOSER_UPSTREAM").is_some();
     let (phar, runtime) = if let Some(path) = env::var_os("PHP_RS_COMPOSER_PHAR") {
         let path = fs::canonicalize(path)?;
         verify_phar(&path)?;
