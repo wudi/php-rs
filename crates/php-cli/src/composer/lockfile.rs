@@ -108,6 +108,17 @@ impl<'de> Deserialize<'de> for Json {
 }
 
 impl Json {
+    pub(super) fn to_pretty_bytes(&self) -> Result<Vec<u8>> {
+        let mut output = Vec::new();
+        let formatter = serde_json::ser::PrettyFormatter::with_indent(b"    ");
+        self.serialize(&mut serde_json::Serializer::with_formatter(
+            &mut output,
+            formatter,
+        ))?;
+        output.push(b'\n');
+        Ok(output)
+    }
+
     pub(super) fn get(&self, key: &str) -> Option<&Json> {
         match self {
             Self::Object(entries) => entries.get(key),

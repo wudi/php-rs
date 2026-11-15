@@ -125,6 +125,7 @@ def verify(root, official, native):
     verify_update_scope(root, official, native, run, flags)
     verify_path_repository(root, official, native, run, flags)
     verify_require(root, official, native, run, flags)
+    verify_remove(root, official, native, run, flags)
     print("Local package resolution, platform backtracking, virtual links, dev locks, policy and official install matched")
 
 
@@ -579,6 +580,74 @@ def verify_require(root, official, native, run, flags):
             else:
                 assert config.read_bytes() == original
     print("Explicit and inferred require, partial updates, dev migration and failure rollback matched")
+
+
+def verify_remove(root, official, native, run, flags):
+    def package(name, **extra):
+        return {"name": f"fixture/{name}", "version": "1.0.0", "type": "metapackage", **extra}
+
+    manifest = {
+        "name": "fixture/remove-project",
+        "require": {
+            "fixture/app": "*", "fixture/keeper": "*", "fixture/shared": "*", "fixture/spare": "*",
+        },
+        "require-dev": {"fixture/tool": "*"},
+        "config": {"allow-plugins": {"fixture/app": True}},
+        "repositories": [{"packagist.org": False}, {"type": "package", "package": [
+            package("app", require={"fixture/child": "*", "fixture/shared": "*"}),
+            package("keeper", require={"fixture/shared": "*"}),
+            package("child"), package("shared"), package("spare"), package("tool"),
+        ]}],
+    }
+    snapshots = {}
+    for label, command in (("official", official), ("rust", native)):
+        project = root / f"remove-{label}"
+        project.mkdir()
+        config = project / "composer.json"
+        lock = project / "composer.lock"
+        vendor = project / "vendor"
+        config.write_text(json.dumps(manifest, indent=4) + "\n")
+        run([*command, "update", "--no-audit", *flags], project)
+        before = (config.read_bytes(), lock.read_bytes(), vendor_snapshot(vendor, True))
+        common = [*command, "remove", "--no-audit", *flags]
+        run([*common, "fixture/app", "--dry-run"], project)
+        assert (config.read_bytes(), lock.read_bytes(), vendor_snapshot(vendor, True)) == before
+
+        broken = json.loads(config.read_bytes())
+        broken["require"]["fixture/missing"] = "*"
+        config.write_text(json.dumps(broken))
+        original = config.read_bytes()
+        run([*common, "fixture/app"], project, expected=2)
+        assert config.read_bytes() == original
+        assert lock.read_bytes() == before[1]
+        assert vendor_snapshot(vendor, True) == before[2]
+        config.write_bytes(before[0])
+
+        run([*common, "fixture/app"], project)
+        assert "allow-plugins" not in json.loads(config.read_bytes()).get("config", {})
+        assert {p["name"] for p in json.loads(lock.read_bytes())["packages"]} == {
+            "fixture/keeper", "fixture/shared", "fixture/spare",
+        }
+        run([*common, "fixture/shared"], project, expected=2)
+        assert "fixture/shared" not in json.loads(config.read_bytes())["require"]
+        assert any(p["name"] == "fixture/shared" for p in json.loads(lock.read_bytes())["packages"])
+
+        previous_lock = lock.read_bytes()
+        run([*common, "fixture/spa*", "--no-update"], project)
+        assert "fixture/spare" not in json.loads(config.read_bytes())["require"]
+        assert lock.read_bytes() == previous_lock
+        run([*common, "--unused"], project)
+        assert {p["name"] for p in json.loads(lock.read_bytes())["packages"]} == {
+            "fixture/keeper", "fixture/shared",
+        }
+        run([*common, "--dev", "fixture/to*"], project)
+        assert "require-dev" not in json.loads(config.read_bytes())
+        assert json.loads(lock.read_bytes())["packages-dev"] == []
+        snapshots[label] = (
+            json.loads(config.read_bytes()), json.loads(lock.read_bytes()), vendor_snapshot(vendor, True)
+        )
+    assert snapshots["official"] == snapshots["rust"]
+    print("Removal, dependent-package retention, unused locks and failure rollback matched")
 
 
 if __name__ == "__main__":

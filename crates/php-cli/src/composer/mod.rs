@@ -15,6 +15,7 @@ mod path_repository;
 mod platform;
 mod platform_install;
 mod preference;
+mod remove;
 mod repository;
 mod require;
 mod scripts;
@@ -75,6 +76,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     };
     let args = global.into_iter().chain(args);
     match command.as_deref().and_then(|arg| arg.to_str()) {
+        Some("remove" | "rm" | "uninstall") => remove::run(args),
         Some("require" | "r") => require::run(args),
         Some("update" | "u" | "upgrade") => update::run(args),
         Some("install" | "i") => install::run(args),

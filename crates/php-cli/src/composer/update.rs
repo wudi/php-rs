@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::ExitCode;
@@ -219,7 +219,7 @@ fn patch_constraints(lock: Option<&Value>) -> Result<BTreeMap<String, Constraint
     Ok(constraints)
 }
 
-fn package_pattern(pattern: &str) -> Result<Regex> {
+pub(super) fn package_pattern(pattern: &str) -> Result<Regex> {
     let expression = regex::escape(pattern).replace(r"\*", ".*");
     Ok(Regex::new(&format!("^{expression}$"))?)
 }
@@ -233,38 +233,109 @@ pub(super) fn resolve_and_install(
     resolve(root, source, manifest, options, Options::default(), None)
 }
 
-pub(super) fn run_require(
+#[derive(Default)]
+pub(super) struct MutationOptions {
+    pub(super) no_install: bool,
+    pub(super) no_blocking: bool,
+    pub(super) prefer_lowest: bool,
+    pub(super) prefer_stable: bool,
+    pub(super) dependencies: Dependencies,
+}
+
+pub(super) struct Mutation {
+    pub(super) options: MutationOptions,
+    pub(super) no_update: bool,
+    pub(super) packages: Vec<String>,
+    pub(super) require: Option<require::Edit>,
+}
+
+pub(super) fn run_mutation(
     root: &Path,
+    original: Option<&[u8]>,
     source: &[u8],
-    manifest: &Value,
     install_options: install::Options,
-    flags: require::Update,
-    edit: require::Edit,
-    partial: bool,
-    committed: &Cell<bool>,
+    mut mutation: Mutation,
 ) -> Result<ExitCode> {
-    let packages = if partial {
-        edit.names().cloned().collect()
+    let path = root.join("composer.json");
+    let manifest = json_from_bytes(&path, source)?;
+    let lock_path = root.join("composer.lock");
+    let dry_run = install_options.dry_run;
+    let original_lock = if mutation.no_update || dry_run {
+        None
     } else {
-        Vec::new()
+        read_optional(&lock_path)?
     };
-    resolve(
+    let locked = !mutation.no_update
+        && manifest["config"]["lock"] != false
+        && (original_lock.is_some() || (dry_run && lock_path.try_exists()?));
+    if !locked {
+        mutation.packages.clear();
+    }
+    if !dry_run && original != Some(source) {
+        write_file(&path, source)?;
+    }
+    if mutation.no_update {
+        return Ok(ExitCode::SUCCESS);
+    }
+    let committed = Cell::new(false);
+    let flags = mutation.options;
+    let result = resolve(
         root,
         source,
-        manifest,
+        &manifest,
         install_options,
         Options {
-            packages,
+            packages: mutation.packages,
             no_install: flags.no_install,
             no_blocking: flags.no_blocking,
             prefer_stable: flags.prefer_stable,
             prefer_lowest: flags.prefer_lowest,
             dependencies: flags.dependencies,
-            require: Some(edit),
+            require: mutation.require,
             ..Options::default()
         },
-        Some(committed),
-    )
+        Some(&committed),
+    );
+    if !dry_run
+        && !committed.get()
+        && !matches!(&result, Ok(status) if *status == ExitCode::SUCCESS)
+    {
+        restore(&path, original)?;
+        restore(&lock_path, original_lock.as_deref())?;
+    }
+    result
+}
+
+pub(super) fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn restore(path: &Path, original: Option<&[u8]>) -> io::Result<()> {
+    if read_optional(path)?.as_deref() == original {
+        return Ok(());
+    }
+    if let Some(original) = original {
+        write_file(path, original)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mode = fs::metadata(path).map_or(0o666, |metadata| metadata.permissions().mode());
+    let mut temporary = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(mode))
+        .tempfile_in(
+            path.parent()
+                .expect("composer file has a project directory"),
+        )?;
+    temporary.write_all(bytes)?;
+    temporary.persist(path)?;
+    Ok(())
 }
 
 pub(super) fn recommend(
@@ -272,7 +343,7 @@ pub(super) fn recommend(
     source: &[u8],
     manifest: &Value,
     install_options: &install::Options,
-    options: &require::Update,
+    options: &MutationOptions,
     edit: &mut require::Edit,
 ) -> Result<()> {
     let minimum = manifest["minimum-stability"].as_str().unwrap_or("stable");
@@ -555,7 +626,7 @@ fn resolve(
             lock[field] = json!(manifest_platform_links(&finalized_manifest, section));
         }
         if !install_options.dry_run {
-            require::write_file(&path, finalized)?;
+            write_file(&path, finalized)?;
         }
         (finalized.as_slice(), &finalized_manifest)
     } else {

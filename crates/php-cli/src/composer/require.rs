@@ -1,15 +1,8 @@
-use std::cell::Cell;
 use std::ffi::OsString;
-use std::fs;
-use std::io::{self, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
 use std::process::ExitCode;
 
 use indexmap::IndexMap;
-use serde::Serialize;
 use serde_json::Value;
-use serde_json::ser::{PrettyFormatter, Serializer};
 
 use super::{
     Result,
@@ -17,18 +10,9 @@ use super::{
     install,
     lockfile::{Json, is_platform},
     platform_install::Platform,
-    update::{self, Dependencies},
+    update::{self, Dependencies, Mutation, MutationOptions},
     version,
 };
-
-#[derive(Default)]
-pub(super) struct Update {
-    pub(super) no_install: bool,
-    pub(super) no_blocking: bool,
-    pub(super) prefer_lowest: bool,
-    pub(super) prefer_stable: bool,
-    pub(super) dependencies: Dependencies,
-}
 
 pub(super) struct Edit {
     section: &'static str,
@@ -39,7 +23,7 @@ pub(super) struct Edit {
 }
 
 pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
-    let mut update = Update::default();
+    let mut update = MutationOptions::default();
     let mut install_args = Vec::new();
     let mut requirements = IndexMap::new();
     let (mut dev, mut no_update, mut sort, mut fixed) = (false, false, false, false);
@@ -106,8 +90,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
     };
     let root = install_options.directory.canonicalize()?;
     let path = root.join("composer.json");
-    let lock_path = root.join("composer.lock");
-    let original = read_optional(&path)?;
+    let original = update::read_optional(&path)?;
     let source = original
         .as_deref()
         .filter(|source| !source.is_empty())
@@ -138,7 +121,6 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         sort: sort || manifest["config"]["sort-packages"] == true,
         fixed,
     };
-    let dry_run = install_options.dry_run;
     if no_update && edit.requirements.values().any(Option::is_none) {
         let provisional = edit.apply(source, &edit.requirements)?;
         let proposed = install::json_from_bytes(&path, &provisional)?;
@@ -152,52 +134,30 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         )?;
     }
     let modified = edit.apply(source, &edit.requirements)?;
-    let proposed = install::json_from_bytes(&path, &modified)?;
-    let lock = if no_update || dry_run {
-        None
+    let packages = if ["require", "require-dev"].iter().any(|key| {
+        manifest[key]
+            .as_object()
+            .is_some_and(|links| !links.is_empty())
+    }) {
+        edit.requirements.keys().cloned().collect()
     } else {
-        read_optional(&lock_path)?
+        Vec::new()
     };
-    let partial = !no_update
-        && manifest["config"]["lock"] != false
-        && (lock.is_some() || (dry_run && lock_path.try_exists()?))
-        && ["require", "require-dev"].iter().any(|key| {
-            manifest[key]
-                .as_object()
-                .is_some_and(|links| !links.is_empty())
-        });
-    if !dry_run && original.as_deref() != Some(modified.as_slice()) {
-        write_file(&path, &modified)?;
-    }
-    if no_update {
-        return Ok(ExitCode::SUCCESS);
-    }
-    let committed = Cell::new(false);
-    let result = update::run_require(
+    update::run_mutation(
         &root,
+        original.as_deref(),
         &modified,
-        &proposed,
         install_options,
-        update,
-        edit,
-        partial,
-        &committed,
-    );
-    if !dry_run
-        && !committed.get()
-        && !matches!(&result, Ok(status) if *status == ExitCode::SUCCESS)
-    {
-        restore(&path, original.as_deref())?;
-        restore(&lock_path, lock.as_deref())?;
-    }
-    result
+        Mutation {
+            options: update,
+            no_update,
+            packages,
+            require: Some(edit),
+        },
+    )
 }
 
 impl Edit {
-    pub(super) fn names(&self) -> impl Iterator<Item = &String> {
-        self.requirements.keys()
-    }
-
     pub(super) fn unresolved(&self) -> impl Iterator<Item = &str> {
         self.requirements
             .iter()
@@ -287,12 +247,7 @@ impl Edit {
         if !changed && !self.sort {
             return Ok(source.to_vec());
         }
-        let mut output = Vec::new();
-        let formatter = PrettyFormatter::with_indent(b"    ");
-        Json::Object(manifest)
-            .serialize(&mut Serializer::with_formatter(&mut output, formatter))?;
-        output.push(b'\n');
-        Ok(output)
+        Json::Object(manifest).to_pretty_bytes()
     }
 }
 
@@ -337,36 +292,4 @@ fn recommended_version(name: &str, pretty: &str, normalized: &str, fixed: bool) 
         _ => "",
     };
     format!("^{}{suffix}", numbers[..length].join("."))
-}
-
-fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-fn restore(path: &Path, original: Option<&[u8]>) -> io::Result<()> {
-    if read_optional(path)?.as_deref() == original {
-        return Ok(());
-    }
-    if let Some(original) = original {
-        write_file(path, original)
-    } else {
-        fs::remove_file(path)
-    }
-}
-
-pub(super) fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mode = fs::metadata(path).map_or(0o666, |metadata| metadata.permissions().mode());
-    let mut temporary = tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(mode))
-        .tempfile_in(
-            path.parent()
-                .expect("composer file has a project directory"),
-        )?;
-    temporary.write_all(bytes)?;
-    temporary.persist(path)?;
-    Ok(())
 }
