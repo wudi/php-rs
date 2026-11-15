@@ -111,6 +111,8 @@ def main():
         root = Path(tmp)
         env.update(COMPOSER_HOME=str(root / "home"), XDG_CACHE_HOME=str(root / "runtime"))
         subprocess.run([*commands["php-rs"], "--version"], env=env, check=True)
+        subprocess.run([*commands["php-rs"], "install", "--help"], env=env,
+                       cwd=root, stdout=subprocess.DEVNULL, check=True)
         for run in range(args.runs):
             snapshots = {}
             unchanged_outputs = {}
