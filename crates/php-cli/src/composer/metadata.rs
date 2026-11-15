@@ -8,9 +8,18 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
-use super::{Result, install::Package, version};
+use super::{Result, install::Package, relative_path, version};
 
 type Fields = Vec<(&'static str, Value)>;
+
+fn install_path(name: &str) -> String {
+    let relative = relative_path(Path::new("composer"), Path::new(name));
+    if relative.starts_with("..") {
+        relative.to_string_lossy().into_owned()
+    } else {
+        format!("./{}", relative.display())
+    }
+}
 
 pub(super) fn inventory(packages: &[Package], dev: bool) -> Value {
     let entries: Vec<_> = packages
@@ -20,7 +29,7 @@ pub(super) fn inventory(packages: &[Package], dev: bool) -> Value {
             metadata.insert("version_normalized".into(), json!(package.normalized));
             metadata.entry("type").or_insert_with(|| json!("library"));
             metadata.insert("installation-source".into(), json!("dist"));
-            metadata.insert("install-path".into(), json!(format!("../{}", package.name)));
+            metadata.insert("install-path".into(), json!(install_path(&package.name)));
             metadata
         })
         .collect();
@@ -101,7 +110,7 @@ pub(super) fn write_inventory(
                             .unwrap_or("library")
                     ),
                 ),
-                ("install_path", json!(format!("../{}", package.name))),
+                ("install_path", json!(install_path(&package.name))),
                 ("aliases", json!([])),
                 ("dev_requirement", json!(package.dev)),
             ],
@@ -209,7 +218,7 @@ fn add_value(fields: &mut Fields, key: &'static str, value: &str) {
     }
 }
 
-fn php_string(value: &str) -> String {
+pub(super) fn php_string(value: &str) -> String {
     format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 

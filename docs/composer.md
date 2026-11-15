@@ -18,8 +18,10 @@ php-rs composer install --working-dir /path/to/project \
   --no-plugins --no-scripts --no-autoloader
 ```
 
-This stage supports ordinary dist ZIP packages and `--no-dev`. Autoload
-generation, binary proxies, platform and lock freshness validation, plugins,
+This stage supports ordinary dist ZIP packages and `--no-dev`. Rust generates
+Unix PHP and shell binary proxies under `vendor/bin` or a configured bin
+directory inside the vendor directory. Autoload generation, Windows binary
+proxies, platform and lock freshness validation, plugins,
 scripts, non-ZIP distributions, source checkouts and incremental changes
 remain to be implemented. Downloads currently run sequentially and need a
 network connection unless the lock refers to local archives. Run

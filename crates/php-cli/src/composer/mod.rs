@@ -1,11 +1,27 @@
+mod binary;
 mod install;
 mod metadata;
 mod version;
 
 use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+fn relative_path(from: &Path, to: &Path) -> PathBuf {
+    let shared = from
+        .components()
+        .zip(to.components())
+        .take_while(|(from, to)| from == to)
+        .count();
+    let mut relative = PathBuf::new();
+    for _ in from.components().skip(shared) {
+        relative.push("..");
+    }
+    relative.extend(to.components().skip(shared));
+    relative
+}
 
 pub(super) fn dispatch(mut args: impl Iterator<Item = OsString>) -> Option<ExitCode> {
     if args.next()?.to_str()? != "composer" {

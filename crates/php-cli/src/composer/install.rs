@@ -10,7 +10,7 @@ use curl::easy::Easy;
 use serde_json::{Map, Value};
 use sha1::{Digest, Sha1};
 
-use super::{Result, metadata, version};
+use super::{Result, binary, metadata, version};
 
 #[derive(Default)]
 struct Options {
@@ -65,6 +65,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
     {
         return Err("native installation requires a relative vendor directory".into());
     }
+    let bin_dir = binary::directory(&manifest, &root, &vendor_dir)?;
     let vendor = root.join(&vendor_dir);
     let parent = vendor.parent().expect("vendor has a parent");
     let installed = metadata::inventory(&packages, !options.no_dev);
@@ -100,6 +101,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
     for package in &packages {
         install_package(package, work.path(), &staging, secure_http)?;
     }
+    binary::install(&staging, &bin_dir, &packages)?;
     metadata::write_inventory(
         &staging.join("composer"),
         &vendor_dir,
@@ -186,11 +188,10 @@ fn locked_packages(lock: &Value, options: &Options) -> Result<Vec<Package>> {
             if !options.no_plugins && matches!(kind, "composer-plugin" | "composer-installer") {
                 return Err(format!("{name} requires --no-plugins for native installation").into());
             }
-            if entry.get("target-dir").is_some() || entry.get("bin").is_some() {
-                return Err(format!(
-                    "{name}: target directories and binaries are not yet supported"
-                )
-                .into());
+            if entry.get("target-dir").is_some() {
+                return Err(
+                    format!("{name}: custom target directories are not yet supported").into(),
+                );
             }
             let url = entry
                 .pointer("/dist/url")
