@@ -52,8 +52,9 @@ VM compatibility and performance are evaluated.
 
 To try native classmap source cleaning on the VM, set
 `PHP_RS_COMPOSER_NATIVE_CLASSMAP=1` as well. This experimental option
-uses the native cleaner for raw PHP source with multiple declaration
-matches. For a single match, it can clean the prefix and resume in Composer
+uses the native cleaner for both raw and whitespace-stripped PHP source
+with multiple declaration matches. For a single match, it can clean the
+prefix and resume in Composer
 at the first possible declaration. Composer then applies its original
 matching and early-return logic. Heredocs use the Composer cleaner. The VM
 verifies the exact cleaner source before compiling the native branch into

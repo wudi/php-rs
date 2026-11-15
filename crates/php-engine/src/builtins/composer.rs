@@ -31,13 +31,13 @@ pub(crate) fn patch_cleaner(vm: &Vm, filename: &[u8], source: &[u8]) -> Option<V
     let resume = b"$this->skipToPhp();\n$clean .= '<?';";
     let resume_offset = offset + memchr::memmem::find(&source[offset..], resume)?;
     let branch = concat!(
-        " if ($this->rawContents && $this->index === 0",
+        " if ($this->index === 0",
         " && \\function_exists('php_rs_composer_clean_source')) {",
         " if ($this->maxMatches > 1) {",
-        " $native = \\php_rs_composer_clean_source($this->contents);",
+        " $native = \\php_rs_composer_clean_source($this->contents, null, $this->rawContents);",
         " if (\\is_string($native)) { $this->index = $this->len; return $native; }",
         " } elseif ($this->maxMatches === 1 && self::$rejectChars === '?\"\\\'`</#cite') {",
-        " $nativePrefix = \\php_rs_composer_clean_source($this->contents, self::$typeConfig);",
+        " $nativePrefix = \\php_rs_composer_clean_source($this->contents, self::$typeConfig, $this->rawContents);",
         " if (\\is_array($nativePrefix)) { [$clean, $this->index] = $nativePrefix; }",
         " else { unset($nativePrefix); } } }",
     );
@@ -61,10 +61,8 @@ pub(super) fn clean_composer_source(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if memchr::memmem::find(source, b"<<<").is_some() {
         return Zval::Null;
     }
-    if let Some(config) = args.get(1) {
-        let Zval::Arr(config) = config else {
-            return Zval::Null;
-        };
+    let raw = !matches!(args.get(2), Some(Zval::Bool(false)));
+    if let Some(Zval::Arr(config)) = args.get(1) {
         if !DECLARATIONS.iter().all(|name| {
             matches!(config.get_str(&name[..1]), Some(Zval::Arr(entry))
                 if matches!(entry.get_int(0), Some(Zval::Str(actual)) if actual.as_bytes() == *name)
@@ -75,7 +73,7 @@ pub(super) fn clean_composer_source(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
         // Resume in PHP at the first possible declaration. Composer still
         // applies its configured regex at the original byte offset and owns
         // the subsequent state, including repeated calls on the same object.
-        let (prefix, Some(index)) = clean(source, true) else {
+        let Some((prefix, Some(index))) = clean(source, raw, true) else {
             return Zval::Null;
         };
         let mut result = ZArray::with_capacity(2);
@@ -83,10 +81,10 @@ pub(super) fn clean_composer_source(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
         result.push(Zval::Long(index as i64));
         return Zval::Arr(Rc::new(result));
     }
-    Zval::Str(ZStr::new(clean(source, false).0))
+    clean(source, raw, false).map_or(Zval::Null, |(cleaned, _)| Zval::Str(ZStr::new(cleaned)))
 }
 
-fn clean(source: &[u8], stop_at_declaration: bool) -> (Vec<u8>, Option<usize>) {
+fn clean(source: &[u8], raw: bool, stop_at_declaration: bool) -> Option<(Vec<u8>, Option<usize>)> {
     let mut cleaned = Vec::with_capacity(source.len());
     let mut index = 0;
     while index < source.len() {
@@ -123,13 +121,14 @@ fn clean(source: &[u8], stop_at_declaration: bool) -> (Vec<u8>, Option<usize>) {
                 }
                 (b'/', Some(b'*')) => {
                     index += 2;
-                    index = memchr::memmem::find(&source[index..], b"*/")
-                        .map_or(source.len(), |close| index + close + 2);
+                    // Composer's unterminated-comment path can advance its
+                    // cursor past EOF. Leave that state to the original loop.
+                    index += memchr::memmem::find(&source[index..], b"*/")? + 2;
                 }
-                (b'/', Some(b'/')) | (b'#', _) if byte != b'#' || next != Some(b'[') => {
+                (b'/', Some(b'/')) | (b'#', _) if byte == b'/' || (raw && next != Some(b'[')) => {
                     while let Some(&ch) = source.get(index) {
                         if matches!(ch, b'\r' | b'\n')
-                            || (ch == b'?' && source.get(index + 1) == Some(&b'>'))
+                            || (raw && ch == b'?' && source.get(index + 1) == Some(&b'>'))
                         {
                             break;
                         }
@@ -142,7 +141,7 @@ fn clean(source: &[u8], stop_at_declaration: bool) -> (Vec<u8>, Option<usize>) {
                             .iter()
                             .any(|name| byte == name[0] && source[index..].starts_with(name))
                     {
-                        return (cleaned, Some(index));
+                        return Some((cleaned, Some(index)));
                     }
                     cleaned.push(byte);
                     index += 1;
@@ -150,5 +149,5 @@ fn clean(source: &[u8], stop_at_declaration: bool) -> (Vec<u8>, Option<usize>) {
             }
         }
     }
-    (cleaned, None)
+    Some((cleaned, None))
 }
