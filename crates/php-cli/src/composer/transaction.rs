@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::CString;
 use std::fs;
 use std::io;
@@ -13,7 +13,7 @@ use super::{
     cache::clone_snapshot,
     git_source,
     install::{Package, valid_package_name},
-    metadata,
+    metadata, version,
 };
 
 pub(super) struct Plan<'a> {
@@ -22,6 +22,12 @@ pub(super) struct Plan<'a> {
     installs: usize,
     updates: usize,
     removals: usize,
+    changes: Vec<Option<Change<'a>>>,
+}
+
+enum Change<'a> {
+    Install,
+    Update(&'a Value),
 }
 
 impl<'a> Plan<'a> {
@@ -29,6 +35,7 @@ impl<'a> Plan<'a> {
         vendor: &Path,
         previous: Option<&'a Value>,
         packages: &'a [Package],
+        dry_run: bool,
     ) -> Result<Self> {
         let mut old = BTreeMap::new();
         if let Some(previous) = previous {
@@ -48,7 +55,7 @@ impl<'a> Plan<'a> {
                 } else {
                     entry["install-path"].as_str() == Some(&metadata::install_path(&name))
                 };
-                if !valid_path {
+                if !dry_run && !valid_path {
                     return Err(format!(
                         "{name}: existing package uses an unsupported install path"
                     )
@@ -66,30 +73,46 @@ impl<'a> Plan<'a> {
             installs: 0,
             updates: 0,
             removals: 0,
+            changes: if dry_run {
+                Vec::with_capacity(packages.len())
+            } else {
+                Vec::new()
+            },
         };
         for package in packages {
             let needs_files = !package.is_metapackage();
-            match old.remove(&package.name) {
+            let change = match old.remove(&package.name) {
                 Some(entry)
                     if (!needs_files || vendor.join(&package.name).is_dir())
-                        && same_package(entry, package) => {}
+                        && same_package(entry, package) =>
+                {
+                    None
+                }
                 Some(entry) => {
                     plan.updates += 1;
                     plan.previous.push(entry);
                     if needs_files {
                         plan.downloads.push(package);
                     }
+                    Some(Change::Update(entry))
                 }
                 None => {
                     plan.installs += 1;
                     if needs_files {
                         plan.downloads.push(package);
                     }
+                    Some(Change::Install)
                 }
+            };
+            if dry_run {
+                plan.changes.push(change);
             }
         }
         plan.removals = old.len();
         plan.previous.extend(old.into_values());
+        if dry_run {
+            return Ok(plan);
+        }
         for entry in &plan.previous {
             if entry["installation-source"].as_str() == Some("source") {
                 let name = entry["name"]
@@ -112,9 +135,118 @@ impl<'a> Plan<'a> {
             eprintln!("Nothing to install, update or remove");
         } else {
             eprintln!(
-                "Package operations: {} installs, {} updates, {} removals",
-                self.installs, self.updates, self.removals
+                "Package operations: {} install{}, {} update{}, {} removal{}",
+                self.installs,
+                plural(self.installs),
+                self.updates,
+                plural(self.updates),
+                self.removals,
+                plural(self.removals)
             );
+        }
+    }
+
+    pub(super) fn report_operations(&self, packages: &[Package], verbose: bool) {
+        if self.installs + self.updates + self.removals == 0 {
+            return;
+        }
+        let removals: Vec<_> = self.previous[self.previous.len() - self.removals..]
+            .iter()
+            .rev()
+            .filter_map(|entry| entry["name"].as_str().map(|name| (name, entry)))
+            .collect();
+        let mut installs = Vec::new();
+        let mut updates = Vec::new();
+        let mut lines = Vec::new();
+
+        for index in operation_order(packages) {
+            let Some(change) = &self.changes[index] else {
+                continue;
+            };
+            let package = &packages[index];
+            let target = full_version(
+                &package.version,
+                version::is_dev(&package.normalized),
+                |key| package.metadata.get(key),
+            );
+            let label = format!("{}:{target}", package.name);
+            match change {
+                Change::Install => {
+                    installs.push(label);
+                    lines.push(format!("Installing {} ({target})", package.name));
+                }
+                Change::Update(entry) => {
+                    updates.push(label);
+                    let old = entry["version"].as_str().unwrap_or_default();
+                    let old_normalized = version::normalize(old).unwrap_or_else(|| old.into());
+                    let mut from =
+                        full_version(old, version::is_dev(&old_normalized), |key| entry.get(key));
+                    let mut target = target;
+                    if from == target {
+                        for kind in ["source", "dist"] {
+                            let old_ref = entry[kind]["reference"].as_str();
+                            let new_ref = package
+                                .metadata
+                                .get(kind)
+                                .and_then(|value| value["reference"].as_str());
+                            if old_ref != new_ref {
+                                from = display_reference(
+                                    old,
+                                    old_ref,
+                                    entry["source"]["type"].as_str(),
+                                );
+                                target = display_reference(
+                                    &package.version,
+                                    new_ref,
+                                    package
+                                        .metadata
+                                        .get("source")
+                                        .and_then(|value| value["type"].as_str()),
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    let action = if old_normalized.starts_with("dev-")
+                        || package.normalized.starts_with("dev-")
+                        || php_engine::builtins::funcs::version_cmp(
+                            old_normalized.as_bytes(),
+                            package.normalized.as_bytes(),
+                        ) <= 0
+                    {
+                        "Upgrading"
+                    } else {
+                        "Downgrading"
+                    };
+                    lines.push(format!("{action} {} ({from} => {target})", package.name));
+                }
+            }
+        }
+
+        if verbose && !installs.is_empty() {
+            eprintln!("Installs: {}", installs.join(", "));
+        }
+        if verbose && !updates.is_empty() {
+            eprintln!("Updates: {}", updates.join(", "));
+        }
+        if verbose && !removals.is_empty() {
+            eprintln!(
+                "Removals: {}",
+                removals
+                    .iter()
+                    .map(|(name, _)| *name)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        for (name, entry) in removals {
+            let pretty = entry["version"].as_str().unwrap_or_default();
+            let dev = version::normalize(pretty).is_some_and(|value| version::is_dev(&value));
+            let full = full_version(pretty, dev, |key| entry.get(key));
+            eprintln!("  - Removing {name} ({full})");
+        }
+        for line in lines {
+            eprintln!("  - {line}");
         }
     }
 
@@ -184,6 +316,101 @@ impl<'a> Plan<'a> {
         }
         Ok(())
     }
+}
+
+fn plural(count: usize) -> &'static str {
+    if count == 1 { "" } else { "s" }
+}
+
+fn full_version<'a>(pretty: &str, dev: bool, get: impl Fn(&str) -> Option<&'a Value>) -> String {
+    if !dev {
+        return pretty.to_owned();
+    }
+    let source = get("source");
+    let source_type = source.and_then(|value| value["type"].as_str());
+    let reference = match source_type {
+        Some("git" | "hg") => source
+            .and_then(|value| value["reference"].as_str())
+            .filter(|reference| !reference.is_empty())
+            .or_else(|| get("dist").and_then(|value| value["reference"].as_str())),
+        None => get("dist").and_then(|value| value["reference"].as_str()),
+        _ => None,
+    };
+    display_reference(pretty, reference, source_type)
+}
+
+fn display_reference(pretty: &str, reference: Option<&str>, source_type: Option<&str>) -> String {
+    match reference {
+        Some(reference) if !reference.is_empty() => {
+            let short = if reference.len() == 40 && source_type != Some("svn") {
+                reference.get(..7).unwrap_or(reference)
+            } else {
+                reference
+            };
+            format!("{pretty} {short}")
+        }
+        _ => pretty.to_owned(),
+    }
+}
+
+fn operation_order(packages: &[Package]) -> Vec<usize> {
+    let mut providers = HashMap::<&str, Vec<usize>>::new();
+    for (index, package) in packages.iter().enumerate() {
+        providers.entry(&package.name).or_default().push(index);
+        for field in ["provide", "replace"] {
+            if let Some(entries) = package.metadata.get(field).and_then(Value::as_object) {
+                for name in entries.keys() {
+                    providers.entry(name).or_default().push(index);
+                }
+            }
+        }
+    }
+    let dependencies: Vec<Vec<_>> = packages
+        .iter()
+        .map(|package| {
+            package
+                .metadata
+                .get("require")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flat_map(|entries| entries.keys())
+                .filter_map(|name| providers.get(name.as_str()))
+                .flatten()
+                .copied()
+                .collect()
+        })
+        .collect();
+    let mut roots = vec![true; packages.len()];
+    for (index, requires) in dependencies.iter().enumerate() {
+        if roots[index] {
+            for &required in requires {
+                if required != index {
+                    roots[required] = false;
+                }
+            }
+        }
+    }
+
+    let mut order = Vec::with_capacity(packages.len());
+    let mut seen = vec![false; packages.len()];
+    let mut stack = Vec::new();
+    for index in (0..packages.len()).rev().filter(|&index| roots[index]) {
+        stack.push((index, false));
+        while let Some((index, visited)) = stack.pop() {
+            if visited {
+                order.push(index);
+            } else if !seen[index] {
+                seen[index] = true;
+                stack.push((index, true));
+                stack.extend(
+                    dependencies[index]
+                        .iter()
+                        .map(|&dependency| (dependency, false)),
+                );
+            }
+        }
+    }
+    order
 }
 
 fn same_package(entry: &Value, package: &Package) -> bool {

@@ -62,6 +62,7 @@ def verify(root, official, native):
     for required, meta_version in [
         ("fixture/bundle", "1.0.0"),
         ("fixture/bundle", "1.1.0"),
+        ("fixture/bundle", "1.0.0"),
         ("fixture/library", None),
     ]:
         if meta_version:
@@ -73,6 +74,10 @@ def verify(root, official, native):
                 (unmanaged / "local.txt").write_text("preserve this file")
         manifest = json.dumps({
             "name": "fixture/project",
+            "scripts": {
+                "pre-install-cmd": '@php -r "file_put_contents(\'pre-ran\', \'yes\');"',
+                "post-install-cmd": '@php -r "file_put_contents(\'post-ran\', \'yes\');"',
+            },
             "require": {required: meta_version or "1.0.0"},
             "repositories": [{"packagist.org": False},
                              {"type": "package", "package": [meta, library]}],
@@ -82,6 +87,20 @@ def verify(root, official, native):
         (candidate / "composer.json").write_text(manifest)
         lock = (oracle / "composer.lock").read_bytes()
         (candidate / "composer.lock").write_bytes(lock)
+
+        dry_flags = ["install", "--dry-run", "--no-plugins", "--no-interaction", "--no-ansi"]
+        previews = []
+        for command, project in [(official, oracle), (native, candidate)]:
+            vendor = project / "vendor"
+            before = vendor_snapshot(vendor, True) if vendor.exists() else None
+            verbosity = ["-v"] if meta_version == "1.1.0" else []
+            result = run([*command, *dry_flags, *verbosity], project)
+            previews.append([line for line in result.stderr.splitlines()
+                             if not line.startswith("Dependency resolution completed in ")])
+            assert (vendor_snapshot(vendor, True) if vendor.exists() else None) == before
+            assert (project / "composer.lock").read_bytes() == lock
+            assert not any((project / name).exists() for name in ("pre-ran", "post-ran"))
+        assert previews[0] == previews[1], previews
 
         run([*official, "install", *flags], oracle)
         run([*native, "install", *flags], candidate)
@@ -99,7 +118,16 @@ def verify(root, official, native):
         run([*official, "install", *flags], candidate)
         assert vendor_snapshot(candidate / "vendor", True) == expected
 
-    print("Metapackage install, update, removal, autoload and Composer handoff matched")
+    fresh = root / "fresh"
+    fresh.mkdir()
+    custom = json.loads(manifest)
+    custom["config"] = {"vendor-dir": "absent/vendor", "cache-dir": str(fresh / "cache")}
+    (fresh / "composer.json").write_text(json.dumps(custom))
+    (fresh / "composer.lock").write_bytes(lock)
+    archive.unlink()
+    run([*native, *dry_flags, "--download-only"], fresh)
+    assert sorted(file.name for file in fresh.iterdir()) == ["composer.json", "composer.lock"]
+    print("Metapackage install, update, removal, dry run, autoload and Composer handoff matched")
 
 
 if __name__ == "__main__":

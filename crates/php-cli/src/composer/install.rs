@@ -22,6 +22,8 @@ struct Options {
     no_autoloader: bool,
     no_cache: bool,
     download_only: bool,
+    dry_run: bool,
+    verbose: bool,
     preference: Option<preference::Mode>,
     platform_filter: platform_install::Filter,
 }
@@ -54,7 +56,9 @@ impl Package {
 }
 
 pub(super) fn help() {
-    println!("Usage: php-rs composer install [--working-dir DIR] [--no-dev] [--no-autoloader]");
+    println!(
+        "Usage: php-rs composer install [--working-dir DIR] [--no-dev] [--no-autoloader] [--dry-run]"
+    );
 }
 
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
@@ -89,7 +93,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         &manifest,
         &root,
         vendor.join(&bin_dir),
-        !options.no_scripts,
+        !options.no_scripts && !options.dry_run,
         !options.no_dev,
     );
     let status = scripts.dispatch("pre-install-cmd")?;
@@ -102,6 +106,9 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         " (including require-dev)"
     };
     eprintln!("Installing dependencies from lock file{development}");
+    if options.dry_run {
+        eprintln!("Verifying lock file contents can be installed on current platform.");
+    }
     if !lockfile::is_fresh(&source, &lock)? {
         eprintln!(
             "Warning: The lock file is not up to date with the latest changes in composer.json. You may be getting outdated dependencies. It is recommended that you run `composer update` or `composer update <package name>`."
@@ -143,11 +150,15 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     ) {
         return Ok(ExitCode::from(2));
     }
-    fs::create_dir_all(parent)?;
-    // Lock the stable parent directory rather than the vendor directory that
-    // is exchanged on commit. Release before running post-install scripts.
-    let install_lock = File::open(parent)?;
-    install_lock.lock()?;
+    let install_lock = if options.dry_run {
+        None
+    } else {
+        fs::create_dir_all(parent)?;
+        // Lock the stable parent across publication and release before scripts.
+        let lock = File::open(parent)?;
+        lock.lock()?;
+        Some(lock)
+    };
     if fs::symlink_metadata(&vendor).is_ok_and(|info| !info.is_dir()) {
         return Err("vendor directory must be a real directory".into());
     }
@@ -199,9 +210,13 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
             }
         }
     }
-    let mut installed = metadata::inventory(&packages, !options.no_dev);
-    let plan = transaction::Plan::build(&vendor, previous.as_ref(), &packages)?;
+    let plan = transaction::Plan::build(&vendor, previous.as_ref(), &packages, options.dry_run)?;
     plan.report();
+    if options.dry_run {
+        plan.report_operations(&packages, options.verbose);
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mut installed = metadata::inventory(&packages, !options.no_dev);
     let secure_http = manifest
         .pointer("/config/secure-http")
         .and_then(Value::as_bool)
@@ -371,6 +386,8 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Opti
             Some("--no-plugins") => options.no_plugins = true,
             Some("--no-autoloader") => options.no_autoloader = true,
             Some("--no-cache") => options.no_cache = true,
+            Some("-v" | "-vv" | "-vvv" | "--verbose") => options.verbose = true,
+            Some("--dry-run") => options.dry_run = true,
             Some("--download-only") => options.download_only = true,
             Some("--ignore-platform-reqs") => options.platform_filter.all = true,
             Some("--ignore-platform-req") => {
@@ -485,10 +502,13 @@ fn locked_packages(
                 return Err(format!("invalid locked package name: {name}").into());
             }
             let kind = entry["type"].as_str().unwrap_or("library");
-            if !options.no_plugins && matches!(kind, "composer-plugin" | "composer-installer") {
+            if !options.dry_run
+                && !options.no_plugins
+                && matches!(kind, "composer-plugin" | "composer-installer")
+            {
                 return Err(format!("{name} requires --no-plugins for native installation").into());
             }
-            if entry.get("target-dir").is_some() {
+            if !options.dry_run && entry.get("target-dir").is_some() {
                 return Err(
                     format!("{name}: custom target directories are not yet supported").into(),
                 );
@@ -510,7 +530,7 @@ fn locked_packages(
             } else {
                 None
             };
-            if kind != "metapackage" && !zip && git.is_none() {
+            if !options.dry_run && kind != "metapackage" && !zip && git.is_none() {
                 return Err(format!(
                     "{name}: native installation requires a ZIP distribution or a locked Git commit"
                 )

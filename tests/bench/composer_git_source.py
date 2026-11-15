@@ -14,10 +14,10 @@ import threading
 import zipfile
 
 
-def run(command, cwd, env, *, success=True):
+def run(command, cwd, env, *, success=True, stderr=False):
     result = subprocess.run(command, cwd=cwd, env=env, capture_output=True, text=True)
     assert (result.returncode == 0) == success, (command, result.stdout, result.stderr)
-    return result.stdout.strip()
+    return (result.stderr if stderr else result.stdout).strip()
 
 
 def main():
@@ -131,6 +131,14 @@ def verify_install(root, port, official, native, flags):
     updated = generate()
     dirty = checkout / "local.txt"
     dirty.write_text("keep")
+    index = checkout / ".git/index"
+    before = index.stat().st_mtime_ns
+    dry_run = install + ["--dry-run", "--no-ansi"]
+    expected = run(official + dry_run, project, env, stderr=True)
+    assert run(native + dry_run, project, env, stderr=True) == expected
+    assert f"{ref[:7]} => 1.0.0 {new[:7]}" in expected
+    assert index.stat().st_mtime_ns == before
+    assert dirty.read_text() == "keep" and git("rev-parse", "HEAD", cwd=checkout) == ref
     run(native + install, project, env, success=False)
     assert dirty.read_text() == "keep" and git("rev-parse", "HEAD", cwd=checkout) == ref
     dirty.unlink()
