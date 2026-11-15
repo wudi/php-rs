@@ -11,6 +11,24 @@ use serde_json::Value;
 
 use super::{Result, install::Package, metadata::php_string, platform, platform_install::Filter};
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct Options {
+    pub(super) optimize: bool,
+    pub(super) authoritative: bool,
+}
+
+impl Options {
+    pub(super) fn enable_config(&mut self, manifest: &Value) {
+        self.authoritative |= manifest["config"]["classmap-authoritative"]
+            .as_bool()
+            .unwrap_or(false);
+        self.optimize |= self.authoritative
+            || manifest["config"]["optimize-autoloader"]
+                .as_bool()
+                .unwrap_or(false);
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Base {
     Root,
@@ -102,6 +120,7 @@ pub(super) fn write(
     packages: &[Package],
     dev: bool,
     platform_filter: &Filter,
+    options: Options,
 ) -> Result<()> {
     let mut entries = vec![&manifest["autoload"]];
     if dev {
@@ -145,9 +164,43 @@ pub(super) fn write(
                 &location,
                 &exclude,
                 &rule.directory.physical(root, vendor),
+                None,
                 &mut scanned,
                 &mut classmap,
             )?;
+        }
+    }
+    if options.optimize {
+        let exclusions = rules
+            .iter()
+            .map(|rule| Ok((rule.directory.physical(root, vendor), exclusions(rule)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let namespaces: std::collections::BTreeSet<_> = psr4.keys().chain(psr0.keys()).collect();
+        for namespace in namespaces.into_iter().rev() {
+            for (psr4, prefixes) in [(true, &psr4), (false, &psr0)] {
+                for location in prefixes.get(namespace).into_iter().flatten() {
+                    let base = location.physical(root, vendor);
+                    if !base.is_dir() {
+                        continue;
+                    }
+                    let psr = PsrScan {
+                        base: &base,
+                        vendor,
+                        exclusions: &exclusions,
+                        namespace: namespace.as_bytes(),
+                        psr4,
+                    };
+                    scan_classes(
+                        &base,
+                        location,
+                        &[],
+                        &base,
+                        Some(&psr),
+                        &mut scanned,
+                        &mut classmap,
+                    )?;
+                }
+            }
         }
     }
     classmap.insert(
@@ -230,10 +283,17 @@ pub(super) fn write(
         &directory.join("LICENSE"),
         concat!(include_str!("runtime/LICENSE"), "\n").as_bytes(),
     )?;
-    write_changed(
-        &vendor.join("autoload.php"),
-        include_bytes!("runtime/autoload.php"),
-    )?;
+    let runtime = include_str!("runtime/autoload.php");
+    let path = vendor.join("autoload.php");
+    if options.authoritative {
+        let runtime = runtime.replace(
+            "    $loader->register(true);",
+            "    $loader->setClassMapAuthoritative(true);\n    $loader->register(true);",
+        );
+        write_changed(&path, runtime.as_bytes())?;
+    } else {
+        write_changed(&path, runtime.as_bytes())?;
+    }
     Ok(())
 }
 
@@ -288,16 +348,73 @@ fn exclusions(rule: &Rules<'_>) -> Result<Vec<Regex>> {
         .collect()
 }
 
+struct PsrScan<'a> {
+    base: &'a Path,
+    vendor: &'a Path,
+    exclusions: &'a [(PathBuf, Vec<Regex>)],
+    namespace: &'a [u8],
+    psr4: bool,
+}
+
+impl PsrScan<'_> {
+    fn excludes(&self, path: &Path) -> bool {
+        (path == self.vendor && !self.base.starts_with(self.vendor))
+            || self.exclusions.iter().any(|(base, filters)| {
+                path.strip_prefix(base).is_ok_and(|relative| {
+                    filters
+                        .iter()
+                        .any(|filter| filter.is_match(&relative.to_string_lossy()))
+                })
+            })
+    }
+
+    fn matches(&self, class: &[u8], path: &Path) -> bool {
+        let relative = path
+            .strip_prefix(self.base)
+            .expect("scan path within PSR base");
+        let relative = relative.with_extension("");
+        let subpath = relative.as_os_str().as_encoded_bytes();
+        if self.psr4 {
+            return class.strip_prefix(self.namespace).is_some_and(|rest| {
+                rest.iter()
+                    .map(|&byte| if byte == b'\\' { b'/' } else { byte })
+                    .eq(subpath.iter().copied())
+            });
+        }
+        if !class.starts_with(self.namespace) {
+            return false;
+        }
+        let name = class
+            .iter()
+            .rposition(|&byte| byte == b'\\')
+            .map_or(0, |index| index + 1);
+        class
+            .iter()
+            .enumerate()
+            .map(|(index, &byte)| {
+                if byte == b'\\' || (index >= name && byte == b'_') {
+                    b'/'
+                } else {
+                    byte
+                }
+            })
+            .eq(subpath.iter().copied())
+    }
+}
+
 fn scan_classes(
     path: &Path,
     location: &Located,
     exclude: &[Regex],
     package: &Path,
+    psr: Option<&PsrScan<'_>>,
     scanned: &mut HashSet<PathBuf>,
     classes: &mut BTreeMap<Vec<u8>, Located>,
 ) -> Result<()> {
     let path_in_package = path.strip_prefix(package).unwrap_or(path).to_string_lossy();
-    if exclude.iter().any(|rule| rule.is_match(&path_in_package)) {
+    if exclude.iter().any(|rule| rule.is_match(&path_in_package))
+        || psr.is_some_and(|psr| psr.excludes(path))
+    {
         return Ok(());
     }
     let info = match fs::symlink_metadata(path) {
@@ -316,36 +433,52 @@ fn scan_classes(
                 base: location.base,
                 relative: location.relative.join(entry.file_name()),
             };
-            scan_classes(&entry.path(), &child, exclude, package, scanned, classes)?;
+            scan_classes(
+                &entry.path(),
+                &child,
+                exclude,
+                package,
+                psr,
+                scanned,
+                classes,
+            )?;
         }
     } else if path.is_file()
         && matches!(
             path.extension().and_then(|extension| extension.to_str()),
             Some("php" | "inc" | "hh")
         )
-        && scanned.insert(path.canonicalize()?)
     {
+        let canonical = path.canonicalize()?;
+        if scanned.contains(&canonical) {
+            return Ok(());
+        }
         let source = fs::read(path)?;
         let program = php_parser::parse(&source)
             .map_err(|error| format!("{}:{}: {}", path.display(), error.line, error.message))?;
-        collect_classes(&program, b"", location, classes);
+        let mut found = Vec::new();
+        collect_classes(&program, b"", &mut found);
+        if let Some(psr) = psr {
+            found.retain(|class| psr.matches(class, path));
+        }
+        if psr.is_none() || !found.is_empty() {
+            scanned.insert(canonical);
+        }
+        for class in found {
+            classes.entry(class).or_insert_with(|| location.clone());
+        }
     }
     Ok(())
 }
 
-fn collect_classes(
-    statements: &[Stmt],
-    namespace: &[u8],
-    location: &Located,
-    classes: &mut BTreeMap<Vec<u8>, Located>,
-) {
+fn collect_classes(statements: &[Stmt], namespace: &[u8], classes: &mut Vec<Vec<u8>>) {
     let mut namespace = namespace;
     for statement in statements {
         match &statement.kind {
             StmtKind::Namespace { name, body } => {
                 let name = name.as_ref().map_or(&b""[..], |name| name.text.as_slice());
                 if let Some(body) = body {
-                    collect_classes(body, name, location, classes);
+                    collect_classes(body, name, classes);
                 } else {
                     namespace = name;
                 }
@@ -357,7 +490,7 @@ fn collect_classes(
                     } else {
                         [namespace, b"\\", name].concat()
                     };
-                    classes.entry(class).or_insert_with(|| location.clone());
+                    classes.push(class);
                 }
             }
             StmtKind::Block(body)
@@ -365,23 +498,21 @@ fn collect_classes(
             | StmtKind::DoWhile(body, _)
             | StmtKind::For { body, .. }
             | StmtKind::Foreach { body, .. }
-            | StmtKind::Declare(_, Some(body)) => {
-                collect_classes(body, namespace, location, classes)
-            }
+            | StmtKind::Declare(_, Some(body)) => collect_classes(body, namespace, classes),
             StmtKind::If {
                 branches,
                 else_body,
             } => {
                 for branch in branches {
-                    collect_classes(&branch.body, namespace, location, classes);
+                    collect_classes(&branch.body, namespace, classes);
                 }
                 if let Some(body) = else_body {
-                    collect_classes(body, namespace, location, classes);
+                    collect_classes(body, namespace, classes);
                 }
             }
             StmtKind::Switch(_, cases) => {
                 for case in cases {
-                    collect_classes(&case.body, namespace, location, classes);
+                    collect_classes(&case.body, namespace, classes);
                 }
             }
             StmtKind::Try {
@@ -389,17 +520,15 @@ fn collect_classes(
                 catches,
                 finally,
             } => {
-                collect_classes(body, namespace, location, classes);
+                collect_classes(body, namespace, classes);
                 for catch in catches {
-                    collect_classes(&catch.body, namespace, location, classes);
+                    collect_classes(&catch.body, namespace, classes);
                 }
                 if let Some(body) = finally {
-                    collect_classes(body, namespace, location, classes);
+                    collect_classes(body, namespace, classes);
                 }
             }
-            StmtKind::Function(function) => {
-                collect_classes(&function.body, namespace, location, classes)
-            }
+            StmtKind::Function(function) => collect_classes(&function.body, namespace, classes),
             _ => {}
         }
     }

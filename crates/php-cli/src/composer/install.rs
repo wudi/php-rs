@@ -20,6 +20,7 @@ struct Options {
     no_scripts: bool,
     no_plugins: bool,
     no_autoloader: bool,
+    autoload: autoload::Options,
     no_cache: bool,
     download_only: bool,
     dry_run: bool,
@@ -70,6 +71,8 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     let source = fs::read(&manifest_path)?;
     let manifest = json_from_bytes(&manifest_path, &source)?;
     let lock = read_json(&root.join("composer.lock"))?;
+    let mut options = options;
+    options.autoload.enable_config(&manifest);
     let vendor_dir = env::var_os("COMPOSER_VENDOR_DIR")
         .map(PathBuf::from)
         .or_else(|| {
@@ -261,6 +264,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
                 &packages,
                 !options.no_dev,
                 &options.platform_filter,
+                options.autoload,
             )?;
         }
         drop(install_lock);
@@ -316,6 +320,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
             &packages,
             !options.no_dev,
             &options.platform_filter,
+            options.autoload,
         )?;
     }
     transaction::publish(&staging, &vendor)?;
@@ -356,6 +361,7 @@ fn finish_install(
                 packages,
                 !options.no_dev,
                 &options.platform_filter,
+                options.autoload,
             )?;
         }
         let status = scripts.dispatch("post-autoload-dump")?;
@@ -384,6 +390,11 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Opti
             Some("--dev") => options.no_dev = false,
             Some("--no-scripts") => options.no_scripts = true,
             Some("--no-plugins") => options.no_plugins = true,
+            Some("--no-install") => {
+                return Err("Invalid option \"--no-install\". Use \"composer update --no-install\" instead if you are trying to update the composer.lock file.".into());
+            }
+            Some("--optimize-autoloader" | "-o") => options.autoload.optimize = true,
+            Some("--classmap-authoritative" | "-a") => options.autoload.authoritative = true,
             Some("--no-autoloader") => options.no_autoloader = true,
             Some("--no-cache") => options.no_cache = true,
             Some("-v" | "-vv" | "-vvv" | "--verbose") => options.verbose = true,

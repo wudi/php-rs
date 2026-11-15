@@ -38,9 +38,12 @@ def main():
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--no-dev", action="store_true")
     parser.add_argument("--with-autoloader", action="store_true")
+    parser.add_argument("--optimize-autoloader", action="store_true",
+                        help="generate optimized PSR class maps in both implementations")
     parser.add_argument("--require-extracted-cache", action="store_true",
                         help="verify that Rust restores a cached extraction during warm reinstallation")
     args = parser.parse_args()
+    args.with_autoloader |= args.optimize_autoloader
     if args.runs < 1:
         parser.error("--runs must be positive")
 
@@ -54,6 +57,8 @@ def main():
              "--no-progress", "--no-interaction"]
     if not args.with_autoloader:
         flags.append("--no-autoloader")
+    if args.optimize_autoloader:
+        flags.append("--optimize-autoloader")
     if args.no_dev:
         flags.append("--no-dev")
     base_env = {key: value for key, value in os.environ.items()
