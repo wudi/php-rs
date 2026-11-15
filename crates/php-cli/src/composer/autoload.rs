@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
 use md5::{Digest, Md5};
-use php_ast::{Stmt, StmtKind};
+use php_lexer::{Lexer, TokenKind as Token};
 use regex::Regex;
 use serde_json::Value;
 
@@ -507,10 +507,7 @@ fn scan_classes(
             return Ok(());
         }
         let source = fs::read(path)?;
-        let program = php_parser::parse(&source)
-            .map_err(|error| format!("{}:{}: {}", path.display(), error.line, error.message))?;
-        let mut found = Vec::new();
-        collect_classes(&program, b"", &mut found);
+        let mut found = declared_classes(&source);
         if let Some(psr) = psr {
             let mut rejected = Vec::new();
             found.retain(|class| {
@@ -538,67 +535,86 @@ fn scan_classes(
     Ok(())
 }
 
-fn collect_classes(statements: &[Stmt], namespace: &[u8], classes: &mut Vec<Vec<u8>>) {
-    let mut namespace = namespace;
-    for statement in statements {
-        match &statement.kind {
-            StmtKind::Namespace { name, body } => {
-                let name = name.as_ref().map_or(&b""[..], |name| name.text.as_slice());
-                if let Some(body) = body {
-                    collect_classes(body, name, classes);
-                } else {
-                    namespace = name;
+fn declared_classes(source: &[u8]) -> Vec<Vec<u8>> {
+    let mut lexer = Lexer::new(source);
+    let mut tokens = std::iter::from_fn(|| lexer.next_token())
+        .filter(|token| !token.is_trivia())
+        .peekable();
+    let mut classes = Vec::new();
+    let mut namespace = &b""[..];
+    let mut namespace_depth = 0;
+    let mut depth = 0usize;
+    let mut previous = None;
+
+    while let Some(token) = tokens.next() {
+        match token.kind {
+            Token::Namespace if depth == 0 => {
+                let name = match tokens.peek() {
+                    Some(next) if matches!(next.kind, Token::String | Token::NameQualified) => {
+                        tokens.next().expect("peeked namespace").text(source)
+                    }
+                    _ => &b""[..],
+                };
+                match tokens.peek().map(|token| token.kind) {
+                    Some(Token::Char(b'{')) => {
+                        namespace = name;
+                        namespace_depth = depth + 1;
+                    }
+                    Some(Token::Char(b';')) => {
+                        namespace = name;
+                        namespace_depth = 0;
+                    }
+                    _ => {}
                 }
             }
-            StmtKind::Class(class) => {
-                if let Some(name) = class.name.as_deref() {
-                    let class = if namespace.is_empty() {
+            Token::Class | Token::Interface | Token::Trait | Token::Enum
+                if !matches!(
+                    previous,
+                    Some(
+                        Token::PaamayimNekudotayim
+                            | Token::ObjectOperator
+                            | Token::NullsafeObjectOperator
+                            | Token::New
+                            | Token::Function
+                    )
+                ) =>
+            {
+                if let Some(next) = tokens.peek().filter(|next| next.kind == Token::String) {
+                    let name = next.text(source);
+                    classes.push(if namespace.is_empty() {
                         name.to_vec()
                     } else {
                         [namespace, b"\\", name].concat()
-                    };
-                    classes.push(class);
+                    });
                 }
             }
-            StmtKind::Block(body)
-            | StmtKind::While(_, body)
-            | StmtKind::DoWhile(body, _)
-            | StmtKind::For { body, .. }
-            | StmtKind::Foreach { body, .. }
-            | StmtKind::Declare(_, Some(body)) => collect_classes(body, namespace, classes),
-            StmtKind::If {
-                branches,
-                else_body,
-            } => {
-                for branch in branches {
-                    collect_classes(&branch.body, namespace, classes);
+            Token::Char(b'{') | Token::CurlyOpen | Token::DollarOpenCurlyBraces => depth += 1,
+            Token::Char(b'}') => {
+                if namespace_depth == depth {
+                    namespace = b"";
+                    namespace_depth = 0;
                 }
-                if let Some(body) = else_body {
-                    collect_classes(body, namespace, classes);
-                }
+                depth = depth.saturating_sub(1);
             }
-            StmtKind::Switch(_, cases) => {
-                for case in cases {
-                    collect_classes(&case.body, namespace, classes);
-                }
+            Token::HaltCompiler
+                if depth == namespace_depth
+                    && !matches!(
+                        previous,
+                        Some(
+                            Token::PaamayimNekudotayim
+                                | Token::ObjectOperator
+                                | Token::NullsafeObjectOperator
+                                | Token::Function
+                        )
+                    ) =>
+            {
+                break;
             }
-            StmtKind::Try {
-                body,
-                catches,
-                finally,
-            } => {
-                collect_classes(body, namespace, classes);
-                for catch in catches {
-                    collect_classes(&catch.body, namespace, classes);
-                }
-                if let Some(body) = finally {
-                    collect_classes(body, namespace, classes);
-                }
-            }
-            StmtKind::Function(function) => collect_classes(&function.body, namespace, classes),
             _ => {}
         }
+        previous = Some(token.kind);
     }
+    classes
 }
 
 fn sort_packages(packages: &[Package]) -> Vec<&Package> {

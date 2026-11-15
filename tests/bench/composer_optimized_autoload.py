@@ -82,6 +82,35 @@ def verify(root, php, official, native):
         "explicit/Arbitrary.php": "<?php namespace Explicit; class Arbitrary {}",
         "dev/Probe.php": "<?php namespace Dev; class Probe {}",
     }
+    fixture["explicit/Declarations.php"] = r"""
+<section>class HtmlDecoy {}</section>
+<?php
+namespace Scan\One {
+    // class CommentDecoy {}
+    /* interface BlockDecoy {} */
+    $quoted = "class StringDecoy {}";
+    $text = <<<'TEXT'
+trait NowdocDecoy {}
+TEXT;
+    $more = <<<TEXT
+interface HeredocDecoy {}
+TEXT;
+    $command = `echo class ${quoted}`;
+    if (false) { class Conditional {} }
+    interface Contract {}
+    trait Behavior {}
+    enum Choice: string { case One = 'one'; }
+    readonly class Frozen {}
+    $anonymous = new class implements Contract {};
+    $reference = Conditional::class;
+}
+namespace {
+    class GlobalDeclaration {}
+}
+namespace Scan\Two {
+    class NonAscii_é {}
+}
+"""
     projects = []
     for name, command in (("official", official), ("native", native)):
         project = root / name
@@ -131,6 +160,10 @@ echo json_encode([
         assert len(warnings[1]) == (2 if optimized else 0), warnings
         assert (b"Legacy_Deep_Item" in maps[1]) == optimized
         assert (b"Another" in maps[1]) == optimized
+        for name in (b"Conditional", b"Contract", b"Behavior", b"Choice", b"Frozen",
+                     b"GlobalDeclaration", "NonAscii_é".encode()):
+            assert name in maps[1], name
+        assert b"Decoy" not in maps[1]
 
     for config, options, expected in [
         ({}, ["-o", "--strict-psr-autoloader"], 6),
