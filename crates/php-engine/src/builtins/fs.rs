@@ -452,35 +452,31 @@ pub fn tsrm_realpath(path: &[u8]) -> Option<Vec<u8>> {
         if depth > 40 {
             return None; // LINK_MAX
         }
-        let mut out: Vec<Vec<u8>> = Vec::new();
+        let mut current = b"/".to_vec();
         for (n, comp) in comps.iter().enumerate() {
             if comp.is_empty() || *comp == b"." {
                 continue;
             }
             if *comp == b".." {
-                out.pop();
+                let slash = memchr::memrchr(b'/', &current).unwrap_or(0);
+                current.truncate(slash.max(1));
                 continue;
             }
-            let mut cur = b"/".to_vec();
-            for c in &out {
-                cur.extend_from_slice(c);
-                cur.push(b'/');
+            let parent_len = current.len();
+            if parent_len > 1 {
+                current.push(b'/');
             }
-            cur.extend_from_slice(comp);
-            let md = std::fs::symlink_metadata(os_path(&cur)).ok()?;
+            current.extend_from_slice(comp);
+            let md = std::fs::symlink_metadata(os_path(&current)).ok()?;
             if md.file_type().is_symlink() {
-                let target = std::fs::read_link(os_path(&cur)).ok()?;
+                let target = std::fs::read_link(os_path(&current)).ok()?;
                 let tb = target.as_os_str().as_bytes();
                 let joined = if tb.starts_with(b"/") {
-                    tb.to_vec()
+                    target.into_os_string().into_vec()
                 } else {
-                    let mut j = b"/".to_vec();
-                    for c in &out {
-                        j.extend_from_slice(c);
-                        j.push(b'/');
-                    }
-                    j.extend_from_slice(tb);
-                    j
+                    current.truncate(parent_len + usize::from(parent_len > 1));
+                    current.extend_from_slice(tb);
+                    current
                 };
                 let mut rest = split_comps(&joined);
                 rest.extend_from_slice(&comps[n + 1..]);
@@ -490,19 +486,8 @@ pub fn tsrm_realpath(path: &[u8]) -> Option<Vec<u8>> {
             if n + 1 != comps.len() && !md.is_dir() {
                 return None;
             }
-            out.push(comp.to_vec());
         }
-        let mut res = b"/".to_vec();
-        for (i, c) in out.iter().enumerate() {
-            if i > 0 {
-                res.push(b'/');
-            }
-            res.extend_from_slice(c);
-        }
-        if res.is_empty() {
-            res.push(b'/');
-        }
-        Some(res)
+        Some(current)
     }
     let comps = split_comps(path);
     resolve(&comps, 0)
