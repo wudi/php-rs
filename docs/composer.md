@@ -81,6 +81,9 @@ download variability from archive extraction and vendor generation.
 Pass `--gc-before-warm` to run official Composer garbage collection before
 the timed warm reinstall, with a quota sized to the archive files. The
 benchmark checks that those archives remain available for offline installation.
+Add `--separate-dist-cache` to exercise an explicit
+`COMPOSER_CACHE_FILES_DIR` with a trailing slash and a location outside the
+main Composer cache.
 
 Pass `--with-plugins` to copy the fixture project and enable plugins allowed
 by its Composer configuration. Use this option with a trusted fixture.

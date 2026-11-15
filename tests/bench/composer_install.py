@@ -49,6 +49,8 @@ def main():
                         help="number of projects to reinstall concurrently from the same warm cache")
     parser.add_argument("--gc-before-warm", action="store_true",
                         help="run Composer cache GC with a quota equal to the archive size before the warm run")
+    parser.add_argument("--separate-dist-cache", action="store_true",
+                        help="use an explicit archive cache outside the main cache, with a trailing slash")
     parser.add_argument("--no-dev", action="store_true")
     parser.add_argument("--with-plugins", action="store_true",
                         help="copy the project and enable its configured Composer plugins")
@@ -130,10 +132,17 @@ def main():
                     shutil.copytree(args.seed_cache, cache,
                                     ignore=shutil.ignore_patterns("*.php-rs-extracted-v*"))
                 install_env["COMPOSER_CACHE_DIR"] = str(cache)
+                archives = cache / "files"
+                if args.separate_dist_cache:
+                    dist_cache = root / f"{label}-archives"
+                    if archives.exists():
+                        archives.rename(dist_cache)
+                    archives = dist_cache
+                    install_env["COMPOSER_CACHE_FILES_DIR"] = str(archives) + "/"
+                extracted = archives.with_name(archives.name + ".php-rs-extracted-v2")
                 for mode in modes:
                     install_env["COMPOSER_DISABLE_NETWORK"] = "0" if mode == "cold" else "1"
                     if mode == "warm" and args.gc_before_warm:
-                        archives = cache / "files"
                         # Size the quota for Composer's archives, excluding any
                         # auxiliary cache that an older php-rs placed inside it.
                         sizes = {
@@ -175,7 +184,6 @@ def main():
                             elapsed = time.perf_counter() - start
                     if (not with_plugins and label in ("php-rs", "php-rs-vm")
                             and mode == first_mode and sys.platform == "darwin"):
-                        extracted = cache / "files.php-rs-extracted-v2"
                         if not extracted.is_dir() or not any(
                             re.fullmatch(r"[0-7]{3}-[0-9a-f]{64}", entry.name)
                             and not entry.is_symlink() and entry.is_dir()
@@ -198,6 +206,10 @@ def main():
                     shutil.rmtree(directory)
                 if cache.exists():
                     shutil.rmtree(cache)
+                if args.separate_dist_cache:
+                    for directory in (archives, extracted):
+                        if directory.exists():
+                            shutil.rmtree(directory)
             expected = snapshots["official", first_mode, 0]
             for case, actual in snapshots.items():
                 baseline = snapshots["official", case[1], case[2]] if args.with_scripts else expected
