@@ -56,6 +56,8 @@ def main():
     parser.add_argument("--separate-dist-cache", action="store_true",
                         help="use an explicit archive cache outside the main cache, with a trailing slash")
     parser.add_argument("--no-dev", action="store_true")
+    parser.add_argument("--optimize-autoloader", action="store_true",
+                        help="include optimized classmap generation in each timed install")
     parser.add_argument("--with-plugins", action="store_true",
                         help="copy the project and enable its configured Composer plugins")
     parser.add_argument("--with-scripts", action="store_true",
@@ -96,6 +98,8 @@ def main():
         flags.append("--no-plugins")
     if args.no_dev:
         flags.append("--no-dev")
+    if args.optimize_autoloader:
+        flags.append("--optimize-autoloader")
 
     inputs = {name: (args.project / name).read_bytes() for name in ("composer.json", "composer.lock")}
     env = {key: value for key, value in os.environ.items()

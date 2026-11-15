@@ -74,6 +74,8 @@ cold run's cache. The unchanged run repeats that offline install with vendor
 left in place. Pass `--warm-projects 4` to time four independent projects
 reinstalling concurrently from the same warmed cache. Runtime setup, vendor comparisons and autoload probes
 are outside the timed interval.
+Pass `--optimize-autoloader` to include classmap generation in each timed
+install. The vendor comparison checks the generated autoload files too.
 
 
 Pass `--seed-cache /path/to/composer-cache` to benchmark offline using a
