@@ -2615,6 +2615,27 @@ impl Vm {
         scope: Option<&Rc<ClassEntry>>,
         late_static: bool,
     ) -> MethodLookup {
+        self.find_method_with_scope(obj_ce, lc, late_static, |_| scope.cloned())
+    }
+
+    pub(super) fn find_instance_method_in_frame(
+        &mut self,
+        obj_ce: &Rc<ClassEntry>,
+        name: &[u8],
+        fi: usize,
+    ) -> MethodLookup {
+        let mut buffer = [0; 64];
+        let lc = super::lowercase_lookup_name(name, &mut buffer);
+        self.find_method_with_scope(obj_ce, &lc, false, |vm| vm.scope_of(fi))
+    }
+
+    fn find_method_with_scope(
+        &mut self,
+        obj_ce: &Rc<ClassEntry>,
+        lc: &[u8],
+        late_static: bool,
+        scope: impl FnOnce(&Self) -> Option<Rc<ClassEntry>>,
+    ) -> MethodLookup {
         let Some(f) = obj_ce.methods.get(lc).cloned() else {
             if let Some(c) = obj_ce.magic.call.clone() {
                 return MethodLookup::Magic(c);
@@ -2622,6 +2643,8 @@ impl Vm {
             return MethodLookup::NotFound;
         };
         if f.flags & (acc::PRIVATE | acc::PROTECTED | acc::CHANGED) != 0 {
+            let scope = scope(self);
+            let scope = scope.as_ref();
             if f.scope != scope.map(|s| s.id) {
                 if f.flags & acc::CHANGED != 0 && !late_static {
                     // the calling scope's own private method wins over the

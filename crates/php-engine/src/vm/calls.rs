@@ -428,9 +428,8 @@ impl Vm {
         {
             return None;
         }
-        let scope = self.scope_of(fi);
         let ce = o.ce().clone();
-        match self.find_method(&ce, name, scope.as_ref()) {
+        match self.find_instance_method_in_frame(&ce, name, fi) {
             MethodLookup::Found(f) => {
                 // XMLReader::open()/XML() get a non-static override
                 // (`xmlreader_get_method`), so `$reader->open()` reloads in place
@@ -483,6 +482,7 @@ impl Vm {
                 None
             }
             MethodLookup::Inaccessible(f) => {
+                let scope = self.scope_of(fi);
                 self.method_access_error(&f, scope.as_ref());
                 None
             }
