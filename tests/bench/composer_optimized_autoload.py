@@ -200,6 +200,7 @@ echo json_encode([
         run([*command, "install", *flags, "-o", "--strict-psr-autoloader"], project)
 
     dump_autoload(root, official, native, projects, run)
+    ambiguous_autoload(root, php, official, native, run)
 
     fresh = root / "invalid-option"
     fresh.mkdir()
@@ -268,6 +269,61 @@ def dump_autoload(root, official, native, projects, run):
         assert not (project / "composer.lock").exists()
 
     print("Standalone autoload rebuilds, dev selection, dry run and errors matched Composer 2.11.2")
+
+
+def ambiguous_autoload(root, php, official, native, run):
+    project = (root / "ambiguous").resolve()
+    project.mkdir()
+    sources = {
+        "primary/First.php": "<?php class Collision { public const ID = 1; }",
+        "second/Other.php": "<?php class Collision { public const ID = 2; }",
+        "third/Other.php": "<?php class Collision { public const ID = 3; }",
+        "tests/Ignore.php": "<?php class Collision { public const ID = 4; }",
+        "CaseDir/One.php": "<?php class One {}",
+        "casedir/Two.php": "<?php class Two {}",
+        "src/Misnamed.php": "<?php namespace Fixture; class Wrong {}",
+    }
+    for name, content in sources.items():
+        path = project / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    manifest = {"name": "fixture/ambiguities", "repositories": [{"packagist.org": False}],
+                "autoload": {"psr-4": {"Fixture\\": "src/"}}}
+    pathname = project / "composer.json"
+    common = ["dump-autoload", "--no-scripts", "--no-plugins", "--no-ansi"]
+
+    for paths, args, status, warning in [
+        (["primary", "second", "third", "tests"], [], 0, b"found 3x"),
+        (["primary", "second", "third", "tests"], ["-o", "--strict-ambiguous"], 2, b"found 4x"),
+        (["primary", "tests"], ["-a"], 0, None),
+        (["primary", "tests"], ["-a", "--strict-ambiguous"], 2, b"found in both"),
+        (["CaseDir/One.php", "casedir/Two.php"], ["-o", "--strict-ambiguous"], 2, b"Ambiguous path casing"),
+        (["primary", "second"], ["-o", "--strict-ambiguous", "--strict-psr"], 1, b"found in both"),
+        (["primary", "second"], ["--strict-ambiguous"], 1, None),
+    ]:
+        manifest["autoload"]["classmap"] = paths
+        pathname.write_text(json.dumps(manifest))
+        outputs = []
+        for command in (official, native):
+            result = run([*command, *common, *args], project, expected=status)
+            warnings = [line for line in result.stderr.splitlines()
+                        if line.startswith((b"Warning: Ambiguous", b"To resolve ambiguity"))]
+            outputs.append(warnings)
+            if warning:
+                assert any(warning in line for line in warnings), warnings
+            else:
+                assert not warnings, warnings
+            if "primary" in paths and ("-o" in args or "-a" in args or not args):
+                output = run([php, "-r", "require 'vendor/autoload.php'; echo Collision::ID;"], project)
+                assert output.stdout == b"1"
+        assert outputs[0] == outputs[1], outputs
+
+    # --dry-run reports strict ambiguities and leaves the previous map intact.
+    file = project / "vendor/composer/autoload_classmap.php"
+    before = file.read_bytes()
+    run([*native, *common, "-o", "--strict-ambiguous", "--dry-run"], project, expected=2)
+    assert file.read_bytes() == before
+    print("Class ambiguity, path casing, first mapping and strict exits matched Composer 2.11.2")
 
 
 if __name__ == "__main__":

@@ -35,6 +35,9 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     if options.autoload.strict_psr && !options.autoload.optimize {
         return Err("--strict-psr mode only works with optimized autoloader, use --optimize or --classmap-authoritative if you want a strict return value.".into());
     }
+    if options.autoload.strict_ambiguous && !options.autoload.optimize {
+        return Err("--strict-ambiguous mode only works with optimized autoloader, use --optimize or --classmap-authoritative if you want a strict return value.".into());
+    }
     if options.dev && options.no_dev {
         return Err(
             "You can not use both --no-dev and --dev as they conflict with each other.".into(),
@@ -137,6 +140,8 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     }
     if options.autoload.strict_psr && report.psr_violations {
         Ok(ExitCode::FAILURE)
+    } else if options.autoload.strict_ambiguous && report.ambiguous {
+        Ok(ExitCode::from(2))
     } else {
         Ok(ExitCode::SUCCESS)
     }
@@ -216,6 +221,7 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Opti
             }
             Some("--optimize" | "-o") => options.autoload.optimize = true,
             Some("--classmap-authoritative" | "-a") => options.autoload.authoritative = true,
+            Some("--strict-ambiguous") => options.autoload.strict_ambiguous = true,
             Some("--strict-psr") => options.autoload.strict_psr = true,
             Some("--dry-run") => options.autoload.dry_run = true,
             Some("--dev") => options.dev = true,

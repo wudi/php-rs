@@ -3,6 +3,7 @@ use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use indexmap::IndexMap;
 use md5::{Digest, Md5};
@@ -17,6 +18,7 @@ pub(super) struct Options {
     pub(super) optimize: bool,
     pub(super) authoritative: bool,
     pub(super) strict_psr: bool,
+    pub(super) strict_ambiguous: bool,
     pub(super) dry_run: bool,
 }
 
@@ -35,13 +37,13 @@ impl Options {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Base {
     Root,
     Vendor,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Located {
     base: Base,
     relative: PathBuf,
@@ -120,6 +122,7 @@ impl Rules<'_> {
 
 pub(super) struct Report {
     pub(super) psr_violations: bool,
+    pub(super) ambiguous: bool,
     pub(super) classes: usize,
 }
 
@@ -161,9 +164,7 @@ pub(super) fn write(
 
     let mut psr0 = BTreeMap::new();
     let mut psr4 = BTreeMap::new();
-    let mut classmap = BTreeMap::new();
-    let mut scanned = HashSet::new();
-    let mut violations = IndexMap::<PathBuf, Vec<String>>::new();
+    let mut scan = ClassScan::default();
     for rule in rules.iter().rev() {
         rule.prefixes("psr-0", &mut psr0);
         rule.prefixes("psr-4", &mut psr4);
@@ -177,9 +178,7 @@ pub(super) fn write(
                 &exclude,
                 &rule.directory.physical(root, vendor),
                 None,
-                &mut scanned,
-                &mut classmap,
-                &mut violations,
+                &mut scan,
             )?;
         }
     }
@@ -208,30 +207,22 @@ pub(super) fn write(
                         namespace: namespace.as_bytes(),
                         psr4,
                     };
-                    scan_classes(
-                        &base,
-                        location,
-                        &[],
-                        &base,
-                        Some(&psr),
-                        &mut scanned,
-                        &mut classmap,
-                        &mut violations,
-                    )?;
+                    scan_classes(&base, location, &[], &base, Some(&psr), &mut scan)?;
                 }
             }
         }
     }
-    for warning in violations.values().flatten() {
-        eprintln!("{warning}");
-    }
-    classmap.insert(
+    scan.classes.insert(
         b"Composer\\InstalledVersions".to_vec(),
         Located {
             base: Base::Vendor,
             relative: PathBuf::from("composer/InstalledVersions.php"),
         },
     );
+    let ambiguous = scan.warn_ambiguity(root, &root.join(vendor_dir), options.strict_ambiguous);
+    for warning in scan.violations.values().flatten() {
+        eprintln!("{warning}");
+    }
     let mut files = Vec::new();
     let mut identifiers = HashSet::new();
     for rule in &rules {
@@ -245,8 +236,9 @@ pub(super) fn write(
         }
     }
     let report = Report {
-        psr_violations: !violations.is_empty(),
-        classes: classmap.len(),
+        psr_violations: !scan.violations.is_empty(),
+        ambiguous,
+        classes: scan.classes.len(),
     };
     if options.dry_run {
         return Ok(report);
@@ -276,7 +268,7 @@ pub(super) fn write(
         &directory,
         "autoload_classmap.php",
         depth,
-        classmap
+        scan.classes
             .into_iter()
             .map(|(class, location)| (class, location.php())),
     )?;
@@ -453,15 +445,115 @@ impl PsrScan<'_> {
     }
 }
 
+#[derive(Default)]
+struct ClassScan {
+    scanned: HashSet<PathBuf>,
+    classes: BTreeMap<Vec<u8>, Located>,
+    duplicates: IndexMap<Vec<u8>, Vec<Located>>,
+    violations: IndexMap<PathBuf, Vec<String>>,
+}
+
+impl ClassScan {
+    fn warn_ambiguity(&self, root: &Path, vendor: &Path, strict: bool) -> bool {
+        static IGNORED: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new("(?i)(?:^|/)(?:test|fixture|example|stub)s?/").unwrap());
+        let relevant = |path: &Path| strict || !IGNORED.is_match(&path.to_string_lossy());
+        let mut ambiguous = false;
+        for (class, locations) in &self.duplicates {
+            let paths: Vec<_> = locations
+                .iter()
+                .map(|path| path.physical(root, vendor))
+                .filter(|path| relevant(path))
+                .collect();
+            if paths.is_empty() {
+                continue;
+            }
+            let first = self.classes[class].physical(root, vendor);
+            let class = String::from_utf8_lossy(class);
+            let other = paths
+                .iter()
+                .map(|path| path.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("\", \"");
+            if paths.len() == 1 {
+                eprintln!(
+                    "Warning: Ambiguous class resolution, \"{class}\" was found in both \"{}\" and \"{other}\", the first will be used.",
+                    first.display()
+                );
+            } else {
+                eprintln!(
+                    "Warning: Ambiguous class resolution, \"{class}\" was found {}x: in \"{}\" and \"{other}\", the first will be used.",
+                    paths.len() + 1,
+                    first.display()
+                );
+            }
+            ambiguous = true;
+        }
+
+        let locations = self
+            .classes
+            .values()
+            .chain(self.duplicates.values().flatten());
+        let mut paths: Vec<_> = locations.map(|path| path.physical(root, vendor)).collect();
+        paths.sort_unstable();
+        paths.dedup();
+        let folded: Vec<_> = paths
+            .iter()
+            .map(|path| path.as_os_str().as_encoded_bytes().to_ascii_lowercase())
+            .collect();
+        let mut variants = HashMap::<&[u8], (&[u8], Vec<&[u8]>, bool)>::new();
+        for (path, key) in paths.iter().zip(&folded) {
+            let path_relevant = relevant(path);
+            let bytes = path.as_os_str().as_encoded_bytes();
+            for end in bytes
+                .iter()
+                .enumerate()
+                .filter_map(|(index, &byte)| (byte == b'/' && index > 0).then_some(index))
+                .chain([bytes.len()])
+            {
+                let prefix = &bytes[..end];
+                let (first, others, relevant) =
+                    variants
+                        .entry(&key[..end])
+                        .or_insert((prefix, Vec::new(), false));
+                *relevant |= path_relevant;
+                if *first != prefix && !others.contains(&prefix) {
+                    others.push(prefix);
+                }
+            }
+        }
+        let mut collisions: Vec<_> = variants
+            .into_iter()
+            .filter(|(_, (_, others, relevant))| *relevant && !others.is_empty())
+            .collect();
+        collisions.sort_unstable_by_key(|(key, _)| *key);
+        for (_, (first, paths, _)) in collisions {
+            let paths = std::iter::once(first)
+                .chain(paths)
+                .map(String::from_utf8_lossy)
+                .collect::<Vec<_>>()
+                .join("\", \"");
+            eprintln!(
+                "Warning: Ambiguous path casing, \"{paths}\" only differ in casing and merge into one on case-insensitive filesystems (e.g. Windows and macOS), which breaks autoloading there."
+            );
+            ambiguous = true;
+        }
+        if ambiguous {
+            eprintln!(
+                "To resolve ambiguity in classes not under your control you can ignore them by path using exclude-from-classmap"
+            );
+        }
+        ambiguous
+    }
+}
+
 fn scan_classes(
     path: &Path,
     location: &Located,
     exclude: &[Regex],
     package: &Path,
     psr: Option<&PsrScan<'_>>,
-    scanned: &mut HashSet<PathBuf>,
-    classes: &mut BTreeMap<Vec<u8>, Located>,
-    violations: &mut IndexMap<PathBuf, Vec<String>>,
+    scan: &mut ClassScan,
 ) -> Result<()> {
     let path_in_package = path.strip_prefix(package).unwrap_or(path).to_string_lossy();
     if exclude.iter().any(|rule| rule.is_match(&path_in_package))
@@ -485,16 +577,7 @@ fn scan_classes(
                 base: location.base,
                 relative: location.relative.join(entry.file_name()),
             };
-            scan_classes(
-                &entry.path(),
-                &child,
-                exclude,
-                package,
-                psr,
-                scanned,
-                classes,
-                violations,
-            )?;
+            scan_classes(&entry.path(), &child, exclude, package, psr, scan)?;
         }
     } else if path.is_file()
         && matches!(
@@ -503,7 +586,7 @@ fn scan_classes(
         )
     {
         let canonical = path.canonicalize()?;
-        if scanned.contains(&canonical) {
+        if scan.scanned.contains(&canonical) {
             return Ok(());
         }
         let source = fs::read(path)?;
@@ -521,15 +604,27 @@ fn scan_classes(
                 }
             });
             if found.is_empty() && !rejected.is_empty() {
-                let warnings = violations.entry(path.to_owned()).or_default();
+                let warnings = scan.violations.entry(path.to_owned()).or_default();
                 warnings.extend(rejected.iter().map(|class| psr.warning(class, path)));
             }
         }
         if psr.is_none() || !found.is_empty() {
-            scanned.insert(canonical);
+            scan.scanned.insert(canonical);
         }
         for class in found {
-            classes.entry(class).or_insert_with(|| location.clone());
+            match scan.classes.entry(class) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    scan.violations.shift_remove(path);
+                    entry.insert(location.clone());
+                }
+                std::collections::btree_map::Entry::Occupied(entry) if entry.get() != location => {
+                    scan.duplicates
+                        .entry(entry.key().clone())
+                        .or_default()
+                        .push(location.clone());
+                }
+                _ => {}
+            }
         }
     }
     Ok(())
