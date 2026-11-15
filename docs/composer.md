@@ -148,6 +148,8 @@ to measure the per-host limit. Pass `--packages 64` to measure multiple
 waves of downloads at the higher concurrency limit. Pass `--retry-once` to
 verify each archive can recover from one HTTP 503 response. Pass
 `--retry-after` to verify the delay requested by HTTP 429 responses.
+Combine either retry option with `--retry-first-origin` to leave the second
+origin healthy and verify that only the affected downloads are retried.
 Pass `--slow-origin-delay 0.75` to add latency to one origin and measure
 when each origin finishes serving its packages.
 Pass `--include-vm` to check the php-rs VM with default and explicit HTTP

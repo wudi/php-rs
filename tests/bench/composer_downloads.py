@@ -33,7 +33,7 @@ def origin(handler):
 
 
 def run_benchmark(project, urls, php, binary, phar, runs, package_count, operation, retry_status, counters, lock,
-                  slow_origin_port, include_vm):
+                  slow_origin_port, retry_first_origin, include_vm):
     packages = [
         {"name": f"fixture/package-{i:02}", "version": "1.0.0",
          "dist": {"type": "zip", "url": f"{urls[i % len(urls)]}/{i}.zip"}}
@@ -88,6 +88,11 @@ def run_benchmark(project, urls, php, binary, phar, runs, package_count, operati
         cases.extend([("php-rs-vm", native, None, str(binary)), ("vm-override", native, "4", str(binary))])
     if retry_status == 429:
         cases.append(("official-override", official, "4", php))
+    expected_requests = {
+        f"/{i}.zip": 2 if retry_status and (not retry_first_origin or i % 2 == 0) else 1
+        for i in range(package_count)
+    }
+    retry_count = sum(expected_requests.values()) - package_count
     timings = {label: [] for label, *_ in cases}
     expected = None
     expected_manifest = None
@@ -114,11 +119,10 @@ def run_benchmark(project, urls, php, binary, phar, runs, package_count, operati
             if result.returncode:
                 raise SystemExit((result.stdout + result.stderr).decode(errors="replace"))
             timings[label].append(elapsed)
-            attempts = 2 if retry_status else 1
-            assert counters["requests"] == {f"/{i}.zip": attempts for i in range(len(packages))}, (label, counters)
+            assert counters["requests"] == expected_requests, (label, counters)
             if retry_status == 429:
                 delays = counters["retry_delays"]
-                assert len(delays) == len(packages) and min(delays) >= 0.99, (label, delays)
+                assert len(delays) == retry_count and min(delays) >= 0.99, (label, delays)
             request_count = sum(counters["requests"].values())
             if parallel is not None and retry_status != 429:
                 assert counters["peak"] <= int(parallel), counters
@@ -139,9 +143,12 @@ def run_benchmark(project, urls, php, binary, phar, runs, package_count, operati
                 slow = completed[slow_origin_port] - start
                 fast = next(at - start for port, at in completed.items() if port != slow_origin_port)
                 origin_timings = f", last fast-origin response {fast:.3f}s, last slow-origin response {slow:.3f}s"
+            retry_timing = ""
+            if retry_status == 429:
+                retry_timing = f", shortest retry delay {min(delays):.3f}s"
             print(f"{run + 1} {label:8} {elapsed:.3f}s, {request_count} requests, "
                   f"peak {counters['peak']}, per-origin peak {counters['origin_peak']}"
-                  f"{origin_timings}", flush=True)
+                  f"{origin_timings}{retry_timing}", flush=True)
     for label, times in timings.items():
         print(f"{label}: median {median(times):.3f}s")
 
@@ -160,6 +167,8 @@ def main():
                           help="return HTTP 503 once for each archive")
     failures.add_argument("--retry-after", dest="retry_status", action="store_const", const=429,
                           help="return HTTP 429 once per archive and require a one-second retry delay")
+    parser.add_argument("--retry-first-origin", action="store_true",
+                        help="apply the selected retry scenario only to the first of two origins")
     parser.add_argument("--operation", choices=("install", "update", "require", "create-project"), default="install")
     parser.add_argument("--origins", type=int, choices=(1, 2), default=2)
     parser.add_argument("--slow-origin-delay", type=float, default=0,
@@ -173,6 +182,8 @@ def main():
         parser.error("--slow-origin-delay must be between 0 and 60 seconds")
     if args.slow_origin_delay and (args.origins != 2 or args.packages < 2):
         parser.error("--slow-origin-delay requires two origins and at least two packages")
+    if args.retry_first_origin and (not args.retry_status or args.origins != 2 or args.packages < 2):
+        parser.error("--retry-first-origin requires a retry scenario, two origins and at least two packages")
     buffer = BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
         archive.writestr("package/README", "Composer concurrency fixture\n")
@@ -180,6 +191,7 @@ def main():
     counters = {}
     lock = Lock()
     slow_origin_port = None
+    retry_origin_port = None
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -190,7 +202,8 @@ def main():
                 counters["active"] += 1
                 counters["peak"] = max(counters["peak"], counters["active"])
                 counters["requests"][self.path] += 1
-                retry = args.retry_status and counters["requests"][self.path] == 1
+                retry = (args.retry_status and counters["requests"][self.path] == 1
+                         and (retry_origin_port is None or retry_origin_port == port))
                 if self.path in counters["retry_at"]:
                     counters["retry_delays"].append(time.monotonic() - counters["retry_at"][self.path])
             try:
@@ -222,9 +235,11 @@ def main():
         urls = [stack.enter_context(origin(Handler)) for _ in range(args.origins)]
         if args.slow_origin_delay:
             slow_origin_port = int(urls[0].rsplit(":", 1)[1])
+        if args.retry_first_origin:
+            retry_origin_port = int(urls[0].rsplit(":", 1)[1])
         run_benchmark(Path(tmp), urls, args.php, args.php_rs.resolve(strict=True),
                       args.phar.resolve(strict=True), args.runs, args.packages, args.operation,
-                      args.retry_status, counters, lock, slow_origin_port, args.include_vm)
+                      args.retry_status, counters, lock, slow_origin_port, args.retry_first_origin, args.include_vm)
 
 
 if __name__ == "__main__":
