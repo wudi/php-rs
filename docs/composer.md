@@ -33,7 +33,9 @@ cache honors `--no-cache` and read-only cache settings, and can be removed
 with `composer clear-cache`. The first ZIP extraction in a writable install
 and `composer clear-cache --gc` prune extracted trees older than Composer’s
 `cache-files-ttl`, measured
-from when each tree was cached. Extracted trees have no automatic size limit.
+from when each tree was cached. Installers sharing a cache can reuse a scan's
+expiry deadline for up to one minute. Each restored tree still has its own
+expiry check. Extracted trees have no automatic size limit.
 
 Set `PHP_RS_COMPOSER_UPSTREAM=1` to run the official entry point without the
 optimizations, using the same pinned PHAR.

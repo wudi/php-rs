@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
@@ -154,7 +154,8 @@ pub(super) fn prune_cache(mut args: impl Iterator<Item = OsString>) -> Result<()
 }
 
 fn prune(root: &Path, ttl: Duration, wait: bool) -> Result<Option<PruneWork>> {
-    let lock = match fs::File::options()
+    let mut lock = match fs::File::options()
+        .read(true)
         .write(true)
         .create(true)
         .truncate(false)
@@ -177,32 +178,70 @@ fn prune(root: &Path, ttl: Duration, wait: bool) -> Result<Option<PruneWork>> {
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)?
         .as_secs() as i64;
+    let ttl_seconds = i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX);
+    if !wait && prune_is_current(&mut lock, now, ttl_seconds) {
+        return Ok(None);
+    }
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
     let mut work = None;
-    for entry in entries.flatten() {
+    // Entries added after this scan have a ctime no earlier than now.
+    let mut next_expiry = now.saturating_add(ttl_seconds);
+    for entry in entries {
+        let Ok(entry) = entry else {
+            next_expiry = now;
+            continue;
+        };
         if !entry.file_name().to_str().is_some_and(valid_key) {
             continue;
         }
         let Ok(metadata) = entry.metadata() else {
+            next_expiry = now;
             continue;
         };
+        if !metadata.is_dir() {
+            continue;
+        }
         // Use the new inode change time without rewriting directory metadata.
-        let age = now.saturating_sub(metadata.ctime());
-        let expired = age >= 0 && age as u64 >= ttl.as_secs();
-        if metadata.is_dir() && expired {
+        let expiry = metadata.ctime().saturating_add(ttl_seconds);
+        if expiry <= now {
             // Move the entry out of the lookup path before recursive removal.
             if work.is_none() {
                 work = Some(Builder::new().prefix("php-rs-prune-").tempdir_in(root)?);
             }
             let staging = work.as_ref().expect("prune staging directory exists");
-            let _ = fs::rename(entry.path(), staging.path().join(entry.file_name()));
+            if fs::rename(entry.path(), staging.path().join(entry.file_name())).is_err() {
+                next_expiry = now;
+            }
+        } else {
+            next_expiry = next_expiry.min(expiry);
         }
     }
+    // Keep the deadline in the lock file so installers agree on the next
+    // expiry. Explicit clear-cache always scans and replaces the deadline.
+    let _ = (|| -> io::Result<()> {
+        lock.rewind()?;
+        lock.set_len(0)?;
+        write!(lock, "{ttl_seconds} {now} {next_expiry}")
+    })();
     Ok(work.map(|staging| (staging, lock)))
+}
+
+fn prune_is_current(lock: &mut fs::File, now: i64, ttl: i64) -> bool {
+    let mut state = String::new();
+    if lock.take(80).read_to_string(&mut state).is_err() {
+        return false;
+    }
+    let times: Vec<_> = state
+        .split_ascii_whitespace()
+        .map(str::parse::<i64>)
+        .collect();
+    matches!(times.as_slice(), [Ok(previous_ttl), Ok(scanned), Ok(expiry)]
+        if *previous_ttl == ttl && *scanned <= now && now < *expiry
+            && now.saturating_sub(*scanned) < 60)
 }
 
 fn restore(source: &Path, destination: &Path, parent: &Path) -> Result<()> {
