@@ -655,6 +655,37 @@ enum Tok<'a> {
     Error,
 }
 
+// Test whole words for control bytes, high bytes, quotes and backslashes.
+// If a word has any of them, the scalar loop locates the first one.
+fn plain_ascii_prefix(bytes: &[u8]) -> usize {
+    const HIGH_BITS: u64 = u64::from_ne_bytes([0x80; 8]);
+
+    fn contains_zero(word: u64) -> bool {
+        const LOW_BITS: u64 = u64::from_ne_bytes([1; 8]);
+        word.wrapping_sub(LOW_BITS) & !word & HIGH_BITS != 0
+    }
+
+    let mut remaining = bytes;
+    while let Some((chunk, tail)) = remaining.split_first_chunk::<8>() {
+        let word = u64::from_ne_bytes(*chunk);
+        // If every input byte is ASCII, the first byte below 0x20
+        // sets a high bit on subtraction. Later borrows cannot clear it.
+        let controls = word.wrapping_sub(u64::from_ne_bytes([0x20; 8]));
+        if (word | controls) & HIGH_BITS != 0
+            || contains_zero(word ^ u64::from_ne_bytes([b'"'; 8]))
+            || contains_zero(word ^ u64::from_ne_bytes([b'\\'; 8]))
+        {
+            break;
+        }
+        remaining = tail;
+    }
+    bytes.len() - remaining.len()
+        + remaining
+            .iter()
+            .position(|&c| !(0x20..0x80).contains(&c) || matches!(c, b'"' | b'\\'))
+            .unwrap_or(remaining.len())
+}
+
 fn decoded_string(bytes: Cow<'_, [u8]>) -> ZStr {
     match bytes {
         Cow::Borrowed(bytes) => ZStr::from_slice(bytes),
@@ -862,10 +893,7 @@ impl<'a> Parser<'a> {
             // Copy ordinary ASCII in one span. Composer manifests mostly
             // contain unescaped keys, version constraints and URLs.
             let tail = &s[p..];
-            let ascii = tail
-                .iter()
-                .position(|&c| !(0x20..0x80).contains(&c) || matches!(c, b'"' | b'\\'))
-                .unwrap_or(tail.len());
+            let ascii = plain_ascii_prefix(tail);
             if p == self.pos && tail.get(ascii) == Some(&b'"') {
                 self.pos = p + ascii + 1;
                 return Tok::Str(Cow::Borrowed(&tail[..ascii]));
