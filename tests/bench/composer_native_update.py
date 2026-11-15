@@ -131,6 +131,7 @@ def verify(root, official, native):
     verify_binary_proxies(root, official, native, run, flags)
     verify_create_project(root, official, native, run, flags)
     verify_check_platform(root, official, native, run, flags)
+    verify_library_requirements(root, official, native, run, flags)
     verify_run_script(root, official, native, env)
     verify_exec(root, official, native, env)
     verify_validate(root, official, native, env)
@@ -929,6 +930,49 @@ def verify_check_platform(root, official, native, run, flags):
     results = [run([*command, *args], project, expected=2) for command in (official, native)]
     assert results[0] == results[1], results
     print("Platform JSON and text, actual runtime, library, provider and dev filtering matched")
+
+
+def verify_library_requirements(root, official, native, run, flags):
+    missing = "lib-fixture-missing"
+    scenarios = [
+        ("linked", {"lib-zlib": ">=1"}, {}, {}, [], 0),
+        ("missing", {missing: "*"}, {}, {}, [], 2),
+        ("wrong-version", {"lib-zlib": ">=999"}, {}, {}, [], 2),
+        ("override", {missing: "^1"}, {}, {missing: "1.2.3"}, [], 0),
+        ("disabled", {"lib-zlib": "*"}, {}, {"lib-zlib": False}, [], 2),
+        ("ignore", {missing: "*"}, {}, {}, [f"--ignore-platform-req={missing}"], 0),
+        ("upper-bound", {"lib-zlib": "<1"}, {}, {}, ["--ignore-platform-req=lib-zlib+"], 0),
+        ("conflict", {}, {"lib-zlib": ">=1"}, {}, [], 2),
+        ("ignore-conflict", {}, {"lib-zlib": ">=1"}, {}, ["--ignore-platform-req=lib-zlib"], 0),
+    ]
+    for scenario, requires, conflicts, overrides, extra, expected in scenarios:
+        manifest = {
+            "name": "fixture/library-requirement", "type": "project",
+            "require": {"fixture/runtime": "*"},
+            "config": {"platform": overrides},
+            "repositories": [{"packagist.org": False}, {"type": "package", "package": {
+                "name": "fixture/runtime", "version": "1.0.0", "type": "metapackage",
+                "require": requires, "conflict": conflicts,
+            }}],
+        }
+        locks = []
+        for implementation, command in (("official", official), ("native", native)):
+            project = root / f"library-{scenario}-{implementation}"
+            project.mkdir()
+            (project / "composer.json").write_text(json.dumps(manifest))
+            lock = project / "composer.lock"
+            update = [*command, "update", "--no-install", "--no-audit", *flags]
+            run([*update, *extra], project, expected=expected)
+            if expected:
+                assert not lock.exists()
+                run([*update, "--ignore-platform-reqs"], project)
+            original = lock.read_bytes()
+            locks.append(json.loads(original))
+            run([*command, "install", *flags, *extra], project, expected=expected)
+            assert (project / "vendor").exists() == (expected == 0)
+            assert lock.read_bytes() == original
+        assert locks[0] == locks[1], (scenario, locks)
+    print("Library requirements, conflicts, platform overrides and ignore flags matched")
 
 
 def verify_run_script(root, official, native, env):

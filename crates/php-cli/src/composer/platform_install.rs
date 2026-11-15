@@ -71,58 +71,66 @@ pub(super) fn actual_platform(libraries: bool) -> BTreeMap<String, String> {
     platform.remove("ext-standard");
     if libraries {
         platform.extend(
-            php_engine::builtins::phpinfo::platform_library_versions()
-                .into_iter()
-                .filter(|(_, version)| !version.is_empty())
-                .filter_map(|(name, version)| {
-                    let name = match name {
-                        "lib-pdo-pgsql-libpq" => "lib-pdo_pgsql-libpq",
-                        "lib-pdo-sqlite-sqlite" => "lib-pdo_sqlite-sqlite",
-                        name => name,
-                    };
-                    let version = if name == "lib-icu-zoneinfo" {
-                        normalize_zoneinfo(&version)?
-                    } else {
-                        version
-                    };
-                    Some((name.into(), version))
-                }),
+            LIBRARY_VERSIONS
+                .iter()
+                .map(|(name, version)| (name.clone(), version.clone())),
         );
-        let curl = curl::Version::get();
-        platform.insert("lib-curl".into(), curl.version().into());
-        if let Some(version) = curl.libz_version() {
-            platform.insert("lib-curl-zlib".into(), version.into());
-        }
-        if let Some((library, version)) =
-            curl.libssh_version().and_then(|text| text.split_once('/'))
-        {
-            let version = version.split('/').next().unwrap_or(version);
-            add_library(
-                &mut platform,
-                format!("lib-curl-{}", library.to_ascii_lowercase()),
-                version,
-            );
-        }
-        if let Some((backend, version)) = curl.ssl_version().and_then(|text| text.split_once('/')) {
-            if backend.eq_ignore_ascii_case("openssl") {
-                add_openssl(&mut platform, "lib-curl-openssl", version);
-            } else {
-                add_library(
-                    &mut platform,
-                    format!("lib-curl-{}", backend.to_ascii_lowercase()),
-                    version,
-                );
-            }
-        }
-        if let Some(version) = php_engine::builtins::phpinfo::openssl_library_version()
-            .split_ascii_whitespace()
-            .nth(1)
-        {
-            add_openssl(&mut platform, "lib-openssl", version);
-        }
     }
     platform
 }
+
+static LIBRARY_VERSIONS: LazyLock<BTreeMap<String, String>> = LazyLock::new(|| {
+    let mut platform = BTreeMap::new();
+    platform.extend(
+        php_engine::builtins::phpinfo::platform_library_versions()
+            .into_iter()
+            .filter(|(_, version)| !version.is_empty())
+            .filter_map(|(name, version)| {
+                let name = match name {
+                    "lib-pdo-pgsql-libpq" => "lib-pdo_pgsql-libpq",
+                    "lib-pdo-sqlite-sqlite" => "lib-pdo_sqlite-sqlite",
+                    name => name,
+                };
+                let version = if name == "lib-icu-zoneinfo" {
+                    normalize_zoneinfo(&version)?
+                } else {
+                    version
+                };
+                Some((name.into(), version))
+            }),
+    );
+    let curl = curl::Version::get();
+    platform.insert("lib-curl".into(), curl.version().into());
+    if let Some(version) = curl.libz_version() {
+        platform.insert("lib-curl-zlib".into(), version.into());
+    }
+    if let Some((library, version)) = curl.libssh_version().and_then(|text| text.split_once('/')) {
+        let version = version.split('/').next().unwrap_or(version);
+        add_library(
+            &mut platform,
+            format!("lib-curl-{}", library.to_ascii_lowercase()),
+            version,
+        );
+    }
+    if let Some((backend, version)) = curl.ssl_version().and_then(|text| text.split_once('/')) {
+        if backend.eq_ignore_ascii_case("openssl") {
+            add_openssl(&mut platform, "lib-curl-openssl", version);
+        } else {
+            add_library(
+                &mut platform,
+                format!("lib-curl-{}", backend.to_ascii_lowercase()),
+                version,
+            );
+        }
+    }
+    if let Some(version) = php_engine::builtins::phpinfo::openssl_library_version()
+        .split_ascii_whitespace()
+        .nth(1)
+    {
+        add_openssl(&mut platform, "lib-openssl", version);
+    }
+    platform
+});
 
 fn normalize_zoneinfo(version: &str) -> Option<String> {
     let year = version.get(..4)?;
@@ -430,27 +438,30 @@ impl Platform {
         }
     }
 
+    fn effective(&self, name: &str) -> Option<Option<&str>> {
+        if let Some(version) = self.effective.get(name) {
+            Some(version.as_deref())
+        } else if name.starts_with("lib-") {
+            LIBRARY_VERSIONS
+                .get(name)
+                .map(|version| Some(version.as_str()))
+        } else {
+            None
+        }
+    }
+
     pub(super) fn effective_version(&self, name: &str) -> Option<&str> {
-        self.effective
-            .get(name)
-            .and_then(|version| version.as_deref())
+        self.effective(name).flatten()
     }
 
     pub(super) fn matches_version(&self, name: &str, constraint: &Constraint) -> bool {
-        self.effective
-            .get(name)
-            .and_then(|version| version.as_deref())
+        self.effective_version(name)
             .and_then(version::normalize)
             .is_some_and(|version| constraint.intersects(&Constraint::exact(version)))
     }
 
     pub(super) fn failure(&self, name: &str, text: &str, filter: &Filter) -> Option<String> {
         if filter.ignores(name) || !is_platform(name) {
-            return None;
-        }
-        // Library packages depend on the runtime's linked library versions.
-        // Until these are enumerated, validate explicit lock overrides only.
-        if name.starts_with("lib-") && !self.effective.contains_key(name) {
             return None;
         }
         let required = Constraint::parse(text)?;
@@ -472,7 +483,13 @@ impl Platform {
         {
             return None;
         }
-        let Some(effective) = self.effective.get(name) else {
+        if name.starts_with("lib-") {
+            return (!self.effective_version(name)
+                .and_then(version::normalize)
+                .is_some_and(|version| compatible(&Constraint::exact(version))))
+            .then(|| "it has the wrong version installed or is missing from your system, make sure to load the extension providing it.".into());
+        }
+        let Some(effective) = self.effective(name) else {
             return Some(match name.strip_prefix("ext-") {
                 Some(extension) => format!(
                     "it is missing from your system. Install or enable PHP's {extension} extension."
@@ -488,11 +505,11 @@ impl Platform {
         if compatible(&Constraint::exact(version::normalize(pretty)?)) {
             return None;
         }
-        let detail = match self.actual.get(name) {
+        let detail = match self.actual.get(name).map(String::as_str) {
             Some(actual) if actual != pretty => {
                 format!("{pretty}; overridden via config.platform, actual: {actual}")
             }
-            _ => pretty.clone(),
+            _ => pretty.to_owned(),
         };
         Some(if name.starts_with("ext-") {
             format!("it has the wrong version installed ({detail}).")
@@ -534,6 +551,8 @@ pub(super) fn validate(
         if let Some(failure) = platform.failure(&name.to_ascii_lowercase(), requirement, filter) {
             let subject = if name.starts_with("ext-") {
                 "PHP extension "
+            } else if name.starts_with("lib-") {
+                "linked library "
             } else {
                 ""
             };
@@ -565,6 +584,36 @@ pub(super) fn validate(
                         ),
                     ));
                 }
+            }
+        }
+    }
+    for (owner, metadata) in std::iter::once((None, &manifest["conflict"])).chain(
+        packages
+            .iter()
+            .filter_map(|package| Some((Some(package), package.metadata.get("conflict")?))),
+    ) {
+        for (name, constraint) in metadata.as_object().into_iter().flatten() {
+            let normalized = name.to_ascii_lowercase();
+            if !is_platform(&normalized) || filter.ignores(&normalized) {
+                continue;
+            }
+            let Some(text) = constraint.as_str() else {
+                continue;
+            };
+            if Constraint::parse(text)
+                .is_some_and(|range| platform.matches_version(&normalized, &range))
+            {
+                let source = owner.map_or_else(
+                    || "Root composer.json".into(),
+                    |package| format!("{} {}", package.name, package.version),
+                );
+                let version = platform.effective_version(&normalized).unwrap_or_default();
+                failures.push((
+                    owner,
+                    format!(
+                        "{source} conflicts with {name} {text}, but {name}[{version}] is present."
+                    ),
+                ));
             }
         }
     }
