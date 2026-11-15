@@ -17,7 +17,7 @@ from threading import Lock, Thread
 import time
 import zipfile
 
-from composer_install import snapshot
+from composer_locked import vendor_snapshot
 
 
 class BenchmarkHTTPServer(ThreadingHTTPServer):
@@ -138,7 +138,7 @@ def run_benchmark(project, urls, php, binary, phar, runs, package_count, operati
             if operation == "require" and expected_manifest is None:
                 expected_manifest = actual_manifest
             assert actual_manifest == (expected_manifest if operation == "require" else manifest_bytes)
-            actual = snapshot(target / "vendor")
+            actual = vendor_snapshot(target / "vendor", with_autoloader=True)
             if expected is None:
                 expected = actual
             assert actual == expected, label
