@@ -11,6 +11,7 @@ pub mod gc;
 pub mod generator;
 pub mod include;
 pub mod iter;
+mod native_stack;
 pub mod objects;
 pub mod ops;
 pub mod output;
@@ -2543,8 +2544,8 @@ thread_local! {
     static MAX_ALLOWED: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
     /// `EG(reserved_stack_size)`; 0 means the 32K default is in effect
     static RESERVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// `EG(call_stack).base`: the main thread's stack base
-    static STACK_BASE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// `EG(call_stack)`: the current native thread's stack top and usable size.
+    static STACK_BOUNDS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 pub fn set_reserved_stack(size: usize) {
@@ -2577,14 +2578,21 @@ pub fn stack_limit(size: i64) -> usize {
     }
     // `zend_call_stack_get`: the real stack top, so the reserved size is a
     // full reserve and not partly spent by the init frame
-    let base = STACK_BASE.with(|b| {
-        if b.get() == 0 {
-            b.set(stack_top());
+    let (base, native_size) = STACK_BOUNDS.with(|bounds| {
+        if bounds.get().0 == 0 {
+            bounds.set(native_stack::bounds().unwrap_or_else(|| {
+                const DEFAULT_SIZE: usize = 8 * 1024 * 1024;
+                if cfg!(target_os = "linux") {
+                    (stack_position(), DEFAULT_SIZE - 32 * 1024)
+                } else {
+                    (stack_position().saturating_add(DEFAULT_SIZE), DEFAULT_SIZE)
+                }
+            }));
         }
-        b.get()
+        bounds.get()
     });
     let size = if size == 0 {
-        stack_size()
+        native_size
     } else {
         size as usize
     };
@@ -2607,30 +2615,6 @@ pub fn fiber_stack_limit(size: usize) -> usize {
     });
     // the caller sits at the top of the fiber stack
     stack_position().saturating_sub(size) + reserved
-}
-
-/// `zend_call_stack_get`: the main thread's stack bounds.
-fn stack_size() -> usize {
-    unsafe {
-        let top = libc::pthread_get_stackaddr_np(libc::pthread_self()) as usize;
-        let len = libc::pthread_get_stacksize_np(libc::pthread_self());
-        if top != 0 && len > 0 {
-            return len;
-        }
-    }
-    8 * 1024 * 1024
-}
-
-/// The stack top (`EG(call_stack).base`): the address the stack grows down
-/// from, so a `size` below it is the whole usable stack.
-fn stack_top() -> usize {
-    unsafe {
-        let top = libc::pthread_get_stackaddr_np(libc::pthread_self()) as usize;
-        if top != 0 {
-            return top;
-        }
-    }
-    stack_position() + stack_size()
 }
 
 impl Vm {
@@ -2677,7 +2661,7 @@ impl Vm {
 /// `zend_call_stack_size_error`: throws the "Maximum call stack size" Error.
 pub fn stack_size_error(vm: &mut Vm) {
     let limit = vm.stack_limit;
-    let base = STACK_BASE.with(|b| b.get());
+    let base = STACK_BOUNDS.with(|bounds| bounds.get().0);
     let max = base.saturating_sub(limit);
     vm.plain_error(format!(
         "Maximum call stack size of {max} bytes (zend.max_allowed_stack_size - zend.reserved_stack_size) reached. Infinite recursion?"
