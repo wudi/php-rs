@@ -424,20 +424,13 @@ fn realpath(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     // zend_virtual_cwd.c:tsrm_realpath_r with CWD_REALPATH: every component is
     // lstat'd, symlinks are read and re-resolved, and a trailing slash or a
     // non-existent final component fails even when the target exists.
-    match tsrm_realpath(&full) {
-        Some(p) => {
+    match tsrm_realpath_with_kind(&full) {
+        Some((p, is_dir)) => {
             // tsrm_realpath_r caches every existing component as it walks
             for prefix in realpath_prefixes(&p) {
                 realpath_cache_add(vm, prefix, prefix, true);
             }
-            realpath_cache_add(
-                vm,
-                &full,
-                &p,
-                std::fs::metadata(os_path(&p))
-                    .map(|m| m.is_dir())
-                    .unwrap_or(false),
-            );
+            realpath_cache_add(vm, &full, &p, is_dir);
             Zval::Str(ZStr::new(p))
         }
         // with the cwd deleted, "." keeps its literal meaning (bug #77484)
@@ -448,11 +441,16 @@ fn realpath(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 /// `tsrm_realpath_r` (zend_virtual_cwd.c:489) for absolute paths, `CWD_REALPATH`.
 pub fn tsrm_realpath(path: &[u8]) -> Option<Vec<u8>> {
-    fn resolve(comps: &[&[u8]], depth: u32) -> Option<Vec<u8>> {
+    tsrm_realpath_with_kind(path).map(|(resolved, _)| resolved)
+}
+
+fn tsrm_realpath_with_kind(path: &[u8]) -> Option<(Vec<u8>, bool)> {
+    fn resolve(comps: &[&[u8]], depth: u32) -> Option<(Vec<u8>, bool)> {
         if depth > 40 {
             return None; // LINK_MAX
         }
         let mut current = b"/".to_vec();
+        let mut is_dir = true;
         for (n, comp) in comps.iter().enumerate() {
             if comp.is_empty() || *comp == b"." {
                 continue;
@@ -482,12 +480,13 @@ pub fn tsrm_realpath(path: &[u8]) -> Option<Vec<u8>> {
                 rest.extend_from_slice(&comps[n + 1..]);
                 return resolve(&rest, depth + 1);
             }
+            is_dir = md.is_dir();
             // a non-final component must be a directory (cwd.c:940)
-            if n + 1 != comps.len() && !md.is_dir() {
+            if n + 1 != comps.len() && !is_dir {
                 return None;
             }
         }
-        Some(current)
+        Some((current, is_dir))
     }
     let comps = split_comps(path);
     resolve(&comps, 0)
