@@ -1340,6 +1340,28 @@ struct RepositoryIndex {
     filter: Option<PolicyFilter>,
 }
 
+pub(super) struct Connectivity(Client);
+
+impl Connectivity {
+    pub(super) fn new(root: &Path, manifest: &Value) -> Result<Self> {
+        let mut client = Client::new(root, manifest, true)?;
+        // Diagnose probes HTTP even when dependency downloads require HTTPS.
+        client.secure_http = false;
+        Ok(Self(client))
+    }
+
+    pub(super) fn get(&self, url: &Url) -> Result<Vec<u8>> {
+        let mut request = http()?;
+        request.connect_timeout(Duration::from_secs(5))?;
+        request.timeout(Duration::from_secs(15))?;
+        match self.0.fetch(&mut request, url, None, None)? {
+            Response::Data(body, _) => Ok(body),
+            Response::Missing => Err("HTTP 404".into()),
+            Response::NotModified => Err("unexpected HTTP 304".into()),
+        }
+    }
+}
+
 struct Client {
     auth: Auth,
     cache: Option<PathBuf>,

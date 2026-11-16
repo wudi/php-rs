@@ -243,6 +243,98 @@ pub(super) fn schema_errors(manifest: &Value) -> Vec<String> {
         .collect()
 }
 
+pub(super) fn project_diagnostics(bytes: &[u8], path: &Path) -> (Vec<String>, Vec<String>) {
+    match decode_manifest(bytes) {
+        Ok((manifest, ordered)) => {
+            let report = validate_manifest(&manifest, &ordered, bytes, path, &Options::default());
+            (report.errors, report.warnings)
+        }
+        Err(error) => (vec![error.to_string()], Vec::new()),
+    }
+}
+
+pub(super) fn lock_diagnostics(lock: &Value) -> Vec<String> {
+    static VALIDATOR: LazyLock<jsonschema::Validator> = LazyLock::new(|| {
+        let schema: Value = serde_json::from_str(include_str!("runtime/composer-lock-schema.json"))
+            .expect("bundled Composer lock schema");
+        let registry = jsonschema::Registry::new()
+            .add(
+                "https://getcomposer.org/schema/composer-schema.json",
+                SCHEMA.clone(),
+            )
+            .expect("valid Composer schema URI")
+            .prepare()
+            .expect("bundled Composer schema registry");
+        jsonschema::draft4::options()
+            .with_base_uri("https://getcomposer.org/schema/composer-lock-schema.json")
+            .with_registry(&registry)
+            .should_validate_formats(true)
+            .build(&schema)
+            .expect("valid bundled Composer lock schema")
+    });
+
+    VALIDATOR
+        .iter_errors(lock)
+        .map(|error| {
+            let mut path = String::new();
+            let mut parent = lock;
+            let location = error.instance_path().to_string();
+            for part in location.split('/').skip(1) {
+                let part = part.replace("~1", "/").replace("~0", "~");
+                if parent.is_array() {
+                    path.push_str(&format!("[{part}]"));
+                    parent = &parent[part.parse::<usize>().expect("array index")];
+                } else {
+                    if !path.is_empty() {
+                        path.push('.');
+                    }
+                    path.push_str(&part);
+                    parent = &parent[part];
+                }
+            }
+            let message = match error.kind() {
+                ValidationErrorKind::Required { property } => {
+                    let name = property.as_str().expect("schema property name");
+                    if !path.is_empty() {
+                        path.push('.');
+                    }
+                    path.push_str(name);
+                    format!("The property {name} is required")
+                }
+                ValidationErrorKind::Type {
+                    kind: jsonschema::error::TypeKind::Single(kind),
+                } => {
+                    let actual = match parent {
+                        Value::Null => "Null",
+                        Value::Bool(_) => "Boolean",
+                        Value::Number(n) if n.is_f64() => "Double",
+                        Value::Number(_) => "Integer",
+                        Value::String(_) => "String",
+                        Value::Array(_) => "Array",
+                        Value::Object(_) => "Object",
+                    };
+                    let expected = kind.to_string();
+                    let article = if matches!(expected.as_str(), "array" | "integer" | "object") {
+                        "an"
+                    } else {
+                        "a"
+                    };
+                    format!("{actual} value found, but {article} {expected} is required")
+                }
+                ValidationErrorKind::Pattern { pattern } => {
+                    format!("Does not match the regex pattern {pattern}")
+                }
+                _ => error.to_string(),
+            };
+            if path.is_empty() {
+                message
+            } else {
+                format!("{path} : {message}")
+            }
+        })
+        .collect()
+}
+
 fn validate_manifest(
     manifest: &Value,
     ordered: &Json,

@@ -13,6 +13,7 @@ mod constraint;
 mod cooldown;
 mod create;
 mod depends;
+mod diagnose;
 mod download;
 mod dump_autoload;
 mod fund;
@@ -127,6 +128,7 @@ fn run_command(command: Option<&str>, args: impl Iterator<Item = OsString>) -> R
         Some("run-script" | "run") => scripts::run(args),
         Some("exec") => scripts::exec(args),
         Some("validate") => validate::run(args),
+        Some("diagnose") => diagnose::run(args),
         Some("show" | "info") => show::run(args),
         Some("search") => search::run(args),
         Some("outdated") => outdated::run(args, false),

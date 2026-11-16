@@ -144,6 +144,7 @@ def verify(root, official, native):
     verify_run_script(root, official, native, env)
     verify_exec(root, official, native, env)
     verify_validate(root, official, native, env)
+    verify_diagnose(root, official, native, env, flags)
     verify_show(root, official, native, env)
     verify_show_platform(root, official, native, env)
     verify_depends(root, official, native, env, flags, run)
@@ -162,6 +163,79 @@ def verify(root, official, native):
     verify_bump(root, official, native, env, flags)
     verify_bump_after_update(root, official, native, env, flags)
     print("Local package resolution, platform backtracking, virtual links, dev locks, policy and official install matched")
+
+
+def verify_diagnose(root, official, native, env, flags):
+    project = root / "diagnose-project"
+    project.mkdir()
+    home = root / "diagnose-home"
+    home.mkdir()
+    # These files enable the PHAR's fingerprint reporting in offline diagnosis.
+    for key in ("keys.tags.pub", "keys.dev.pub"):
+        (home / key).touch()
+    diagnose_env = dict(env, COMPOSER_HOME=str(home), COMPOSER_ROOT_VERSION="1.0.0")
+    manifest = {
+        "name": "fixture/diagnose",
+        "description": "Diagnose fixture",
+        "license": "MIT",
+        "config": {"platform": {"php": "8.3.0"}},
+        "repositories": [
+            {"type": "composer", "url": "https://repository.example.invalid"},
+            {"type": "composer", "url": root.as_uri()},
+        ],
+    }
+    lock = {"content-hash": "example", "packages": [], "packages-dev": []}
+
+    def check(expected, project_lines):
+        network_skip = "SKIP Network is disabled by COMPOSER_DISABLE_NETWORK."
+        shared_lines = [
+            *project_lines,
+            "Checking platform settings: OK",
+            "Checking http connectivity to packagist: " + network_skip,
+            "Checking https connectivity to packagist: " + network_skip,
+            "Checking github.com rate limit: " + network_skip,
+            "Checking disk free space: OK",
+        ]
+        if project_lines:
+            shared_lines.insert(-2, "Checking connectivity to https://repository.example.invalid: " + network_skip)
+        for command in (official, native):
+            result = subprocess.run(
+                [*command, "diagnose", *flags], env=diagnose_env, cwd=project,
+                capture_output=True, text=True,
+            )
+            assert (result.returncode, result.stderr) == (expected, ""), (result.stdout, result.stderr)
+            lines = result.stdout.splitlines()
+            assert [line for line in lines if line in shared_lines] == shared_lines, lines
+            assert any(line.startswith("Checking git settings: OK git version ") for line in lines), lines
+            assert not any(root.as_uri() in line for line in lines), lines
+            if not project_lines:
+                assert not any(line.startswith("Checking composer.json:") for line in lines), lines
+            else:
+                assert any(line.startswith("PHP version: 8.3.0 - Package overridden via config.platform, actual: ")
+                           for line in lines), lines
+
+    check(0, [])
+    (project / "composer.json").write_text(json.dumps(manifest))
+    (project / "composer.lock").write_text(json.dumps(lock))
+    check(0, ["Checking composer.json: OK", "Checking composer.lock: OK"])
+
+    (project / "composer.json").write_text(json.dumps(dict(manifest, require={"fixture/example": "*"})))
+    warning = [
+        "Checking composer.json: WARNING",
+        "require.fixture/example : unbound version constraints (*) should be avoided",
+    ]
+    check(1, [*warning, "Checking composer.lock: OK"])
+
+    lock["packages"].append({"description": 42})
+    (project / "composer.lock").write_text(json.dumps(lock))
+    check(2, [*warning, "Checking composer.lock: FAIL",
+              "packages[0].description : Integer value found, but a string is required"])
+
+    (project / "composer.json").rename(project / "workbench.json")
+    (project / "composer.lock").rename(project / "workbench.lock")
+    diagnose_env["COMPOSER"] = "workbench.json"
+    check(2, [*warning, "Checking composer.lock: FAIL",
+              "packages[0].description : Integer value found, but a string is required"])
 
 
 def verify_init(root, official, native, env, flags):
