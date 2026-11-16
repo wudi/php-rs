@@ -22,6 +22,7 @@ mod license;
 mod licenses;
 mod lockfile;
 mod metadata;
+mod outdated;
 mod path_repository;
 mod platform;
 mod platform_install;
@@ -120,6 +121,7 @@ fn run_command(command: Option<&str>, args: impl Iterator<Item = OsString>) -> R
         Some("validate") => validate::run(args),
         Some("show" | "info") => show::run(args),
         Some("search") => search::run(args),
+        Some("outdated") => outdated::run(args, false),
         Some("depends" | "why") => depends::run(args, false),
         Some("prohibits" | "why-not") => depends::run(args, true),
         Some("check-platform-reqs") => check_platform::run(args),

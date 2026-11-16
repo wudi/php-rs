@@ -30,7 +30,16 @@ struct Options {
     strict: bool,
 }
 
-pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
+pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
+    let args: Vec<_> = args.collect();
+    if args
+        .iter()
+        .take_while(|arg| arg.as_os_str() != "--")
+        .any(|arg| matches!(arg.to_str(), Some("--latest" | "-l" | "--outdated" | "-o")))
+    {
+        return super::outdated::run(args.into_iter(), true);
+    }
+    let mut args = args.into_iter();
     let mut options = Options::default();
     let mut directory = PathBuf::from(".");
     let mut parameters = Vec::new();
@@ -593,7 +602,7 @@ fn package_names(package: &Value) -> Vec<&str> {
     names
 }
 
-fn package_path(package: &Value, vendor: &Path) -> Option<PathBuf> {
+pub(super) fn package_path(package: &Value, vendor: &Path) -> Option<PathBuf> {
     if package["type"] == "metapackage" {
         None
     } else if let Some(path) = package["install-path"].as_str() {
@@ -746,79 +755,83 @@ fn display_package(package: &Value, path: Option<PathBuf>, options: &Options) ->
     if options.paths {
         println!("{} {}", field(package, "name"), resolved_path(path));
     } else if options.json {
-        let mut data = json!({
-            "name": package["name"], "description": package["description"],
-            "keywords": package["keywords"].as_array().cloned().unwrap_or_default(),
-            "type": package["type"].as_str().unwrap_or("library"),
-            "homepage": package["homepage"],
-            "names": package_names(package), "versions": [package["version"].clone()],
-        });
-        let entries: Vec<_> = licenses(package).map(|id| {
-            license::lookup(id).map_or_else(|| json!(id), |license| json!({
-                "name": license.name, "osi": id, "url": format!("https://spdx.org/licenses/{}.html#licenseText", license.id)
-            }))
-        }).collect();
-        if !entries.is_empty() {
-            data["licenses"] = json!(entries);
-        }
-        for section in ["source", "dist"] {
-            if package[section]["type"].is_string() {
-                data[section] = json!({
-                    "type": package[section]["type"], "url": package[section]["url"],
-                    "reference": package[section]["reference"],
-                });
-            }
-        }
-        if let Some(path) = path_json(package, path, false) {
-            data["path"] = path;
-        }
-        if let Some((_, release)) = release_date(package) {
-            data["released"] = json!(release);
-        }
-        if package["abandoned"] == true || package["abandoned"].is_string() {
-            data["replacement"] = json!(package["abandoned"].as_str());
-        }
-        for (section, key) in [
-            ("suggest", "suggests"),
-            ("support", "support"),
-            ("include-path", "include_path"),
-        ] {
-            if nonempty(&package[section]) {
-                data[key] = package[section].clone();
-            }
-        }
-        if nonempty(&package["autoload"]) {
-            let mut output = serde_json::Map::new();
-            for kind in ["psr-0", "psr-4", "classmap"] {
-                if nonempty(&package["autoload"][kind]) {
-                    let mut entry = package["autoload"][kind].clone();
-                    if let Some(entries) = entry.as_object_mut() {
-                        if let Some(value) = entries.remove("") {
-                            entries.insert("*".into(), value);
-                        }
-                        for value in entries.values_mut().filter(|value| **value == "") {
-                            *value = json!(".");
-                        }
-                    }
-                    output.insert(kind.into(), entry);
-                }
-            }
-            data["autoload"] = if output.is_empty() {
-                json!([])
-            } else {
-                json!(output)
-            };
-        }
-        for (section, key, _) in LINKS {
-            if nonempty(&package[section]) {
-                data[key] = package[section].clone();
-            }
-        }
-        print_json(&data)?;
+        print_json(&detail_json(package, path))?;
     } else {
-        print_package(package, path);
+        print_package(package, path, None, package);
     }
     Ok(())
+}
+
+pub(super) fn detail_json(package: &Value, path: Option<PathBuf>) -> Value {
+    let mut data = json!({
+        "name": package["name"], "description": package["description"],
+        "keywords": package["keywords"].as_array().cloned().unwrap_or_default(),
+        "type": package["type"].as_str().unwrap_or("library"),
+        "homepage": package["homepage"],
+        "names": package_names(package), "versions": [package["version"].clone()],
+    });
+    let entries: Vec<_> = licenses(package).map(|id| {
+        license::lookup(id).map_or_else(|| json!(id), |license| json!({
+            "name": license.name, "osi": id, "url": format!("https://spdx.org/licenses/{}.html#licenseText", license.id)
+        }))
+    }).collect();
+    if !entries.is_empty() {
+        data["licenses"] = json!(entries);
+    }
+    for section in ["source", "dist"] {
+        if package[section]["type"].is_string() {
+            data[section] = json!({
+                "type": package[section]["type"], "url": package[section]["url"],
+                "reference": package[section]["reference"],
+            });
+        }
+    }
+    if let Some(path) = path_json(package, path, false) {
+        data["path"] = path;
+    }
+    if let Some((_, release)) = release_date(package) {
+        data["released"] = json!(release);
+    }
+    if package["abandoned"] == true || package["abandoned"].is_string() {
+        data["replacement"] = json!(package["abandoned"].as_str());
+    }
+    for (section, key) in [
+        ("suggest", "suggests"),
+        ("support", "support"),
+        ("include-path", "include_path"),
+    ] {
+        if nonempty(&package[section]) {
+            data[key] = package[section].clone();
+        }
+    }
+    if nonempty(&package["autoload"]) {
+        let mut output = serde_json::Map::new();
+        for kind in ["psr-0", "psr-4", "classmap"] {
+            if nonempty(&package["autoload"][kind]) {
+                let mut entry = package["autoload"][kind].clone();
+                if let Some(entries) = entry.as_object_mut() {
+                    if let Some(value) = entries.remove("") {
+                        entries.insert("*".into(), value);
+                    }
+                    for value in entries.values_mut().filter(|value| **value == "") {
+                        *value = json!(".");
+                    }
+                }
+                output.insert(kind.into(), entry);
+            }
+        }
+        data["autoload"] = if output.is_empty() {
+            json!([])
+        } else {
+            json!(output)
+        };
+    }
+    for (section, key, _) in LINKS {
+        if nonempty(&package[section]) {
+            data[key] = package[section].clone();
+        }
+    }
+    data
 }
 
 fn nonempty(value: &Value) -> bool {
@@ -826,14 +839,19 @@ fn nonempty(value: &Value) -> bool {
         || value.as_array().is_some_and(|value| !value.is_empty())
 }
 
-fn release_date(package: &Value) -> Option<(i64, String)> {
+pub(super) fn release_date(package: &Value) -> Option<(i64, String)> {
     let date = package["time"].as_str()?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
     let (released, _, date) = parse_and_format_utc(date.as_bytes(), b"c", now)?;
     Some((released, String::from_utf8(date).ok()?))
 }
 
-fn print_package(package: &Value, path: Option<PathBuf>) {
+pub(super) fn print_package(
+    package: &Value,
+    path: Option<PathBuf>,
+    latest: Option<&str>,
+    shown: &Value,
+) {
     println!("name     : {}", field(package, "name"));
     println!("descrip. : {}", field(package, "description"));
     println!("keywords : {}", strings(&package["keywords"]));
@@ -864,6 +882,9 @@ fn print_package(package: &Value, path: Option<PathBuf>) {
             "released : {}, {relative}",
             date.split_once('T').map_or(date.as_str(), |(date, _)| date)
         );
+    }
+    if let Some(latest) = latest {
+        println!("latest   : {latest}");
     }
     println!(
         "type     : {}",
@@ -898,8 +919,8 @@ fn print_package(package: &Value, path: Option<PathBuf>) {
         println!("path     : {}", resolved_path(path));
     }
     println!("names    : {}", package_names(package).join(", "));
-    if package["abandoned"] == true || package["abandoned"].is_string() {
-        let replacement = package["abandoned"]
+    if shown["abandoned"] == true || shown["abandoned"].is_string() {
+        let replacement = shown["abandoned"]
             .as_str()
             .map_or_else(String::new, |name| {
                 format!(" The author suggests using the {name} package instead.")
@@ -975,7 +996,7 @@ fn strings(entries: &Value) -> String {
         .join(", ")
 }
 
-fn print_json(data: &impl Serialize) -> Result<()> {
+pub(super) fn print_json(data: &impl Serialize) -> Result<()> {
     let mut serializer = serde_json::Serializer::with_formatter(
         io::stdout().lock(),
         serde_json::ser::PrettyFormatter::with_indent(b"    "),

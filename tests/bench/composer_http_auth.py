@@ -53,6 +53,7 @@ def main():
         verify(root, official, native)
         verify_dist_mirrors(root, official, native)
         verify_search(root, official, native)
+        verify_outdated_metadata(root, official, native)
 
 
 def verify(root, official, native):
@@ -393,6 +394,93 @@ def verify_search(root, official, native):
         assert config.read_bytes() == original
     a, b = timings
     print(f"Search text, JSON, filters, endpoint encoding and list cache matched; two origins {a:.3f}s official, {b:.3f}s Rust ({a/b:.2f}x)")
+
+
+def verify_outdated_metadata(root, official, native):
+    project = root / "outdated-v2"
+    project.mkdir()
+    names = [f"fixture/item-{index}" for index in range(6)]
+    requests = []
+    peak = active = 0
+    lock = threading.Lock()
+
+    def respond(request):
+        nonlocal peak, active
+        with lock:
+            requests.append(request.path)
+        if request.path == "/packages.json":
+            body = {"packages": [], "metadata-url": "/p2/%package%.json",
+                    "available-packages": names + ["fixture/unselected"]}
+        elif request.path.startswith("/p2/") and request.path.endswith(".json"):
+            name = request.path[len("/p2/"):-len(".json")]
+            if name not in names:
+                request.send_error(404)
+                return
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            time.sleep(0.12)
+            with lock:
+                active -= 1
+            body = {"packages": {name: [
+                {"name": name, "version": "2.0.0", "version_normalized": "2.0.0.0",
+                 "type": "metapackage"},
+                {"name": name, "version": "1.0.0", "version_normalized": "1.0.0.0",
+                 "type": "metapackage"},
+            ]}}
+        else:
+            request.send_error(404)
+            return
+        body = json.dumps(body).encode()
+        request.send_response(200)
+        request.send_header("Content-Length", str(len(body)))
+        request.end_headers()
+        request.wfile.write(body)
+
+    with server(respond) as authority:
+        manifest = {
+            "name": "fixture/outdated-http", "version": "1.0.0", "config": {"secure-http": False},
+            "require": {name: "^1" for name in names},
+            "repositories": [{"type": "composer", "url": f"http://{authority}"}, {"packagist.org": False}],
+        }
+        (project / "composer.json").write_text(json.dumps(manifest))
+        inventory = project / "vendor/composer/installed.json"
+        inventory.parent.mkdir(parents=True)
+        inventory.write_text(json.dumps({"packages": [
+            {"name": name, "version": "1.0.0", "type": "metapackage"} for name in names
+        ]}))
+        before = inventory.read_bytes()
+        options = ["outdated", "--format=json", "--direct", "--no-plugins", "--no-ansi", "--no-interaction"]
+        env = {key: value for key, value in os.environ.items() if not key.startswith("COMPOSER")}
+        env["COMPOSER_MAX_PARALLEL_HTTP"] = "4"
+        output, timings = [], []
+        for label, command in (("official", official), ("rust", native)):
+            samples = []
+            for iteration in range(5):
+                home = project / f"{label}-{iteration}"
+                home.mkdir()
+                requests.clear()
+                peak = 0
+                start = time.perf_counter()
+                result = subprocess.run([*command, *options], cwd=project, env=env | {"COMPOSER_HOME": str(home)},
+                                        capture_output=True, timeout=20)
+                samples.append(time.perf_counter() - start)
+                assert result.returncode == 0, result
+                assert all(f"/p2/{name}.json" in requests for name in names), requests
+                assert not any("unselected" in request for request in requests)
+                if label == "rust":
+                    assert sorted(requests) == sorted(["/packages.json"] + [f"/p2/{name}.json" for name in names]), requests
+                    assert 2 <= peak <= 4, peak
+                    assert not result.stderr, result.stderr
+                else:
+                    assert result.stderr == b"Warning: Accessing 127.0.0.1 over http which is an insecure protocol.\n"
+                output.append(result.stdout)
+            timings.append(median(samples))
+        assert all(result == output[0] for result in output), (output[0], output[-1])
+        assert [row["latest"] for row in json.loads(output[0])["installed"]] == ["2.0.0"] * len(names)
+        assert inventory.read_bytes() == before
+    a, b = timings
+    print(f"Outdated v2 metadata selection and concurrency matched; {a:.3f}s official, {b:.3f}s Rust ({a/b:.2f}x)")
 
 
 if __name__ == "__main__":

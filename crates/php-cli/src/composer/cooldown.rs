@@ -165,10 +165,39 @@ impl<'a> Blocking<'a> {
         package: &Value,
         required_source: Option<&str>,
     ) -> Result<bool> {
+        Ok(self
+            .remaining(name, normalized, exact, package, required_source)?
+            .is_some())
+    }
+
+    pub(super) fn for_lookup(
+        manifest: &'a Value,
+        override_period: Option<&str>,
+    ) -> Result<Option<Self>> {
+        let Some(period) = override_period else {
+            return Self::new(manifest, false);
+        };
+        let period = parse_duration(period).map_err(|_| format!("Invalid --cooldown-period value \"{period}\", use an integer number of seconds or a duration like \"7 days\"."))?;
+        let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
+        Ok((period > 0).then_some(Self {
+            config: &manifest["config"]["policy"]["cooldown"],
+            period,
+            now,
+        }))
+    }
+
+    pub(super) fn remaining(
+        &self,
+        name: &str,
+        normalized: &str,
+        exact: &Constraint,
+        package: &Value,
+        required_source: Option<&str>,
+    ) -> Result<Option<i64>> {
         if version::is_dev(normalized)
             || ignores_package(&self.config["ignore"], name, exact, "on-block")
         {
-            return Ok(false);
+            return Ok(None);
         }
         let published = package_date(&package["published-time"], b"", self.now);
         if published.is_none()
@@ -180,9 +209,13 @@ impl<'a> Blocking<'a> {
             ).into());
         }
         let date = published.or_else(|| package_date(&package["time"], b"", self.now));
-        Ok(date.is_some_and(|(released, micros, _)| {
+        Ok(date.and_then(|(released, micros, _)| {
             let cutoff = self.now.saturating_sub(self.period);
-            released > cutoff || (released == cutoff && micros > 0)
+            (released > cutoff || (released == cutoff && micros > 0)).then(|| {
+                released
+                    .saturating_add(self.period)
+                    .saturating_sub(self.now)
+            })
         }))
     }
 }
@@ -253,7 +286,7 @@ fn parse_duration(text: &str) -> Result<i64> {
     ).into())
 }
 
-fn available_in(seconds: i64) -> String {
+pub(super) fn available_in(seconds: i64) -> String {
     let days = seconds / 86_400;
     let hours = seconds % 86_400 / 3_600;
     let minutes = seconds % 3_600 / 60;

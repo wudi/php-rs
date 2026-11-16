@@ -159,6 +159,7 @@ impl Repository<'_> {
 pub(super) enum Selection<'a> {
     Resolve,
     Project { only_explicit_repositories: bool },
+    Latest(&'a [&'a str]),
     Partial(&'a Value),
     Refresh(&'a Value),
 }
@@ -245,6 +246,7 @@ pub(super) fn load<'a>(
     }
     if !packagist_overridden
         && (selection.is_refresh()
+            || matches!(selection, Selection::Latest(_))
             || requirements(manifest, "require")
                 .chain(requirements(manifest, "require-dev"))
                 .next()
@@ -749,12 +751,15 @@ fn load_reachable(
     sources: &[(&FilterSource<'_>, Scope)],
     advisories: &mut Advisories,
 ) -> Result<()> {
-    let mut pending: Vec<_> = if selection.is_refresh() {
-        Vec::new()
-    } else {
-        requirements(manifest, "require")
+    let mut pending: Vec<_> = match selection {
+        Selection::Latest(names) => names
+            .iter()
+            .map(|&name| (name.into(), "*".into()))
+            .collect(),
+        Selection::Refresh(_) => Vec::new(),
+        _ => requirements(manifest, "require")
             .chain(requirements(manifest, "require-dev"))
-            .collect()
+            .collect(),
     };
     let mut refresh_versions = HashMap::new();
     if let Selection::Partial(lock) | Selection::Refresh(lock) = selection {

@@ -2,6 +2,7 @@
 """Compare native local-package lock resolution with Composer 2.11.2."""
 
 import argparse
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -147,6 +148,7 @@ def verify(root, official, native):
     verify_global(root, official, native, env, flags)
     verify_config(root, official, native, env, flags)
     verify_global_repositories(root, official, native, env, flags)
+    verify_outdated(root, official, native, env, flags, run)
     verify_root_git_version(root, official, native, env, flags)
     verify_non_git_root_versions(root, official, native, env, flags)
     verify_bump(root, official, native, env, flags)
@@ -2272,6 +2274,80 @@ def verify_global_repositories(root, official, native, env, flags):
         reports.append((named, numbered, global_lock))
     assert reports[0] == reports[1], reports
     print("Global repository fallback, project priority, lock hashes, global require and create-project matched")
+
+
+def verify_outdated(root, official, native, env, flags, run):
+    project = root / "outdated"
+    project.mkdir()
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    recent = (now - timedelta(days=2, hours=3, minutes=15)).isoformat()
+    packages = []
+
+    def add(name, version, **metadata):
+        packages.append({
+            "name": f"fixture/{name}", "version": version, "type": "metapackage",
+            "description": f"{name} description", "time": "2025-01-05T12:00:00+00:00",
+            **metadata,
+        })
+
+    add("main", "1.0.0", require={"fixture/transitive": "0.1.0"})
+    add("main", "1.0.1")
+    add("main", "1.1.0")
+    add("main", "1.2.0", time=recent)
+    add("main", "2.0.0", require={"php": ">=9.0"})
+    add("transitive", "0.1.0")
+    add("transitive", "0.1.1")
+    add("transitive", "0.2.0")
+    add("dev", "1.0.0")
+    add("dev", "1.1.0", abandoned="fixture/replacement")
+    add("current", "1.0.0")
+    config = project / "composer.json"
+    manifest = {
+        "name": "fixture/outdated", "version": "1.0.0",
+        "require": {"fixture/main": "1.0.0", "fixture/current": "1.0.0"},
+        "require-dev": {"fixture/dev": "1.0.0"},
+        "config": {"platform": {"php": "8.5.0"}},
+        "repositories": [{"packagist.org": False}, {"type": "package", "package": packages}],
+    }
+    config.write_text(json.dumps(manifest))
+    run([*official, "update", "--no-audit", *flags], project)
+    lock = project / "composer.lock"
+    inventory = project / "vendor/composer/installed.json"
+    before = [path.read_bytes() for path in (config, lock, inventory)]
+    env = env | {"COLUMNS": "100"}
+    options = [flag for flag in flags if flag != "--no-scripts"]
+
+    def compare(*args, status=0, command="outdated", detail=False):
+        results = []
+        for cli in (official, native):
+            result = subprocess.run([*cli, command, *args, *options], cwd=project, env=env,
+                                    capture_output=True, timeout=20)
+            stdout = json.loads(result.stdout) if detail and result.stdout else result.stdout
+            results.append((result.returncode, stdout, result.stderr))
+        assert results[0] == results[1] and results[0][0] == status, (args, results)
+        return results[1][1]
+
+    default = json.loads(compare("--format=json"))["installed"]
+    assert {row["name"]: row["latest"] for row in default} == {
+        "fixture/main": "1.2.0", "fixture/dev": "1.1.0", "fixture/transitive": "0.2.0",
+    }
+    for args in (("--all",), ("--locked",), ("--direct", "--no-dev"), ("--sort-by-age",),
+                 ("--major-only",), ("--minor-only",), ("--patch-only",),
+                 ("--ignore=fixture/d*", "fixture/*"), ("nothing/*", "--strict"),
+                 ("--ignore-platform-req=php",), ("--cooldown-period", "14 days")):
+        compare("--format=json", *args)
+    compare("--format=json", "--strict", status=1)
+    compare("--format=json", "fixture/main", "--strict", detail=True, status=1)
+    compare("--format=json", "fixture/dev", "--strict", detail=True)
+    compare("fixture/main", "--cooldown-period", "14 days")
+    compare("fixture/dev")
+    compare("--format=json", "--latest", "--locked", command="show")
+    compare("--format=json", "--outdated", command="show")
+    compare()
+    compare("--all", "--direct")
+    compare("--sort-by-age", "--cooldown-period", "14 days")
+    assert [path.read_bytes() for path in (config, lock, inventory)] == before
+    print("Outdated/latest output, SemVer filters, platform, cooldown and strict status matched")
 
 
 def verify_root_git_version(root, official, native, env, flags):
