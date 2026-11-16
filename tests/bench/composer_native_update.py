@@ -125,6 +125,7 @@ def verify(root, official, native):
     verify_install_update(root, official, native, run, flags, base)
     verify_reinstall(root, official, native, env, flags, run)
     verify_installed_versions_refresh(root, official, native, env, flags)
+    verify_repeat_install_output(root, official, native, env, flags)
     verify_partial_update(root, official, native, run, flags)
     verify_temporary_constraints(root, official, native, run, flags)
     verify_update_scope(root, official, native, run, flags)
@@ -306,6 +307,42 @@ def verify_reinstall(root, official, native, env, flags, run):
     assert os.readlink(link) == target and link.resolve() == source.resolve()
     assert b"'Example'" in (path_project / "vendor/composer/autoload_classmap.php").read_bytes()
     print("Selected reinstall, type filters, hooks, binaries and failure rollback matched")
+
+
+def verify_repeat_install_output(root, official, native, env, flags):
+    reports = []
+    for label, command in (("official", official), ("native", native)):
+        project = root / f"repeat-install-output-{label}"
+        project.mkdir()
+        (project / "composer.json").write_text(json.dumps({
+            "name": "fixture/repeat-install", "version": "1.0.0",
+            "require": {"fixture/dependency": "1.0.0"},
+            "repositories": [{"packagist.org": False}, {"type": "package", "package": {
+                "name": "fixture/dependency", "version": "1.0.0", "type": "metapackage",
+                "abandoned": "fixture/replacement",
+                "funding": [{"type": "custom", "url": "https://funding.invalid"}],
+            }}],
+        }))
+
+        def execute(command, *args, funding="1"):
+            result = subprocess.run([*command, *args, *flags], cwd=project,
+                                    env=env | {"COMPOSER_FUND": funding},
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    check=True, timeout=20)
+            return result.stdout
+
+        execute(official, "update", "--no-install", "--no-audit")
+        execute(command, "install")
+        reports.append([execute(command, "install"), execute(command, "install", "--optimize-autoloader"),
+                        execute(command, "install", "--no-autoloader"),
+                        execute(command, "install", funding="0")])
+    assert reports[0] == reports[1], reports
+    normal, optimized, suppressed, no_funding = reports[0]
+    assert b"1 package you are using is looking for funding." in normal
+    assert b"Package fixture/dependency is abandoned" in normal
+    assert b"Generating optimized autoload files" in optimized
+    assert b"Generating" not in suppressed and b"looking for funding" not in no_funding
+    print("Unchanged install diagnostics, optimized autoload and funding controls matched")
 
 
 def verify_installed_versions_refresh(root, official, native, env, flags):

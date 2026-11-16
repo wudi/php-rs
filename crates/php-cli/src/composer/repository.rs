@@ -606,7 +606,7 @@ pub(super) fn locked_filters(
                 .map(|scope| (source, scope))
         })
         .collect();
-    client.blocking_sources(
+    let mut unreachable = client.blocking_sources(
         &active_sources,
         &versions.keys().copied().collect(),
         policy,
@@ -645,12 +645,22 @@ pub(super) fn locked_filters(
             if !policy.ignore_unreachable_install() {
                 return Err(error);
             }
-            eprintln!(
-                "Composer filter repository could not be reached ({error}); ignored per policy.ignore-unreachable."
-            );
+            unreachable.push(error.to_string());
         }
     }
+    warn_unreachable_filters(&unreachable);
     Ok(advisories)
+}
+
+fn warn_unreachable_filters(unreachable: &[String]) {
+    if !unreachable.is_empty() {
+        eprintln!(
+            "Filter list data could not be fetched from some sources (ignored per policy.ignore-unreachable); matches may be incomplete:"
+        );
+        for error in unreachable {
+            eprintln!("  - {error}");
+        }
+    }
 }
 
 fn composer_indexes<'a>(
@@ -956,6 +966,7 @@ fn load_reachable(
     }
     // Reuse package metadata fetched by the solver. Repositories which only
     // provide filter data can answer via a summary or a single JSON request.
+    let mut unreachable = Vec::new();
     for (repository_id, repo) in repositories.iter().enumerate() {
         let Some(filter) = &repo.filter else { continue };
         if filter.endpoint.is_none() {
@@ -993,18 +1004,18 @@ fn load_reachable(
             if !policy.ignore_unreachable_filters() {
                 return Err(error);
             }
-            eprintln!(
-                "Composer filter repository could not be reached ({error}); ignored per policy.ignore-unreachable."
-            );
+            unreachable.push(error.to_string());
         }
     }
-    client.blocking_sources(
+    unreachable.extend(client.blocking_sources(
         sources,
         &filter_candidates.keys().map(String::as_str).collect(),
         policy,
         policy.ignore_unreachable_filters(),
         advisories,
-    )
+    )?);
+    warn_unreachable_filters(&unreachable);
+    Ok(())
 }
 
 fn expand_versions(data: &Value, format: Option<&str>, locked: Option<&str>) -> Result<Vec<Value>> {
@@ -1634,8 +1645,9 @@ impl Client {
         policy: &Policy,
         ignore_unreachable: bool,
         advisories: &mut Advisories,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         let endpoints: Vec<_> = sources.iter().map(|(source, _)| *source).collect();
+        let mut unreachable = Vec::new();
         for ((source, scope), response) in sources
             .iter()
             .zip(self.source_responses(&endpoints, names)?)
@@ -1656,13 +1668,11 @@ impl Client {
                         }
                     }
                 }
-                Err(error) if ignore_unreachable => eprintln!(
-                    "Composer filter source could not be reached ({error}); ignored per policy.ignore-unreachable."
-                ),
+                Err(error) if ignore_unreachable => unreachable.push(error),
                 Err(error) => return Err(error.into()),
             }
         }
-        Ok(())
+        Ok(unreachable)
     }
 
     fn filter_api(&self, url: &Url, names: &BTreeSet<&str>, lists: &[&str]) -> Result<Value> {
@@ -2113,7 +2123,11 @@ impl Client {
             if index.optional && !index.advisory {
                 return Ok(Value::Null);
             }
-            return Err("network disabled and repository metadata is absent from cache".into());
+            return Err(format!(
+                "Network disabled, request canceled: {}",
+                publication_source(index.url.as_str())
+            )
+            .into());
         }
         let modified = cached
             .as_ref()

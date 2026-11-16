@@ -190,7 +190,7 @@ pub(super) fn install_locked(
     if options.reinstall.is_none() {
         eprintln!("Installing dependencies from lock file{development}");
     }
-    if options.dry_run && !options.validated_lock {
+    if !options.validated_lock {
         eprintln!("Verifying lock file contents can be installed on current platform.");
     }
     if !options.validated_lock && !lockfile::is_fresh(source, lock)? {
@@ -331,7 +331,9 @@ pub(super) fn install_locked(
             metadata::inventory_matches(previous, &packages, !options.no_dev)
         })
     {
+        report_abandoned(lock, &options);
         let violations = if !options.no_autoloader && !scripts.has_listener("pre-autoload-dump") {
+            report_autoload(&options);
             Some(
                 autoload::write(
                     root,
@@ -477,7 +479,9 @@ pub(super) fn install_locked(
         !options.no_dev,
     )?;
     let generate_autoload = !options.no_autoloader && !scripts.has_listener("pre-autoload-dump");
+    report_abandoned(lock, &options);
     let write_autoload = |location| -> Result<bool> {
+        report_autoload(&options);
         Ok(autoload::write_to(
             root,
             location,
@@ -551,6 +555,7 @@ fn finish_install(
         let violations = if let Some(violations) = violations {
             violations
         } else {
+            report_autoload(options);
             let status = scripts.dispatch("pre-autoload-dump")?;
             if status != ExitCode::SUCCESS {
                 return Ok(status);
@@ -575,7 +580,65 @@ fn finish_install(
             return Ok(ExitCode::from(6));
         }
     }
+    if options.reinstall.is_none() {
+        report_funding(packages);
+    }
     scripts.dispatch(post_event)
+}
+
+fn report_autoload(options: &Options) {
+    if options.reinstall.is_none() {
+        if options.autoload.optimize {
+            eprintln!("Generating optimized autoload files");
+        } else {
+            eprintln!("Generating autoload files");
+        }
+    }
+}
+
+fn report_abandoned(lock: &Value, options: &Options) {
+    if options.reinstall.is_some() {
+        return;
+    }
+    for package in ["packages", "packages-dev"]
+        .into_iter()
+        .flat_map(|section| lock[section].as_array().into_iter().flatten())
+    {
+        let Some(name) = package["name"].as_str() else {
+            continue;
+        };
+        let replacement = match &package["abandoned"] {
+            Value::Bool(true) => "No replacement was suggested".into(),
+            Value::String(replacement) => format!("Use {replacement} instead"),
+            _ => continue,
+        };
+        eprintln!("Package {name} is abandoned, you should avoid using it. {replacement}.");
+    }
+}
+
+fn report_funding(packages: &[Package]) {
+    if env::var("COMPOSER_FUND")
+        .ok()
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .is_some_and(|value| value.trunc() == 0.0)
+    {
+        return;
+    }
+    let funded = packages
+        .iter()
+        .filter(|package| {
+            package
+                .metadata
+                .get("funding")
+                .is_some_and(|funding| funding.as_array().is_some_and(|links| !links.is_empty()))
+        })
+        .count();
+    match funded {
+        0 => return,
+        1 => eprintln!("1 package you are using is looking for funding."),
+        count => eprintln!("{count} packages you are using are looking for funding."),
+    }
+    eprintln!("Use the `composer fund` command to find out more!");
 }
 
 pub(super) fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>> {
