@@ -169,7 +169,8 @@ def main():
                         archives.rename(dist_cache)
                     archives = dist_cache
                     install_env["COMPOSER_CACHE_FILES_DIR"] = str(archives) + "/"
-                extracted = archives.with_name(archives.name + ".php-rs-extracted-v2")
+                extracted = [archives.with_name(f"{archives.name}.php-rs-extracted-{version}")
+                             for version in ("v2", "v3")]
                 for mode in modes:
                     install_env["COMPOSER_DISABLE_NETWORK"] = "0" if mode == "cold" else "1"
                     if mode == "warm" and args.gc_before_warm:
@@ -217,10 +218,16 @@ def main():
                             elapsed = time.perf_counter() - start
                     if (not with_plugins and current_build
                             and mode == first_mode and sys.platform == "darwin"):
-                        if not extracted.is_dir() or not any(
-                            re.fullmatch(r"[0-7]{3}-[0-9a-f]{64}", entry.name)
-                            and not entry.is_symlink() and entry.is_dir()
-                            for entry in extracted.iterdir()
+                        if not any(
+                            not entry.is_symlink() and entry.is_dir() and (
+                                (directory.name.endswith("-v2")
+                                 and re.fullmatch(r"[0-7]{3}-[0-9a-f]{64}", entry.name))
+                                or (directory.name.endswith("-v3")
+                                    and re.fullmatch(r"[0-9a-f]{64}", entry.name)
+                                    and (entry / "tree").is_dir())
+                            )
+                            for directory in extracted if directory.is_dir()
+                            for entry in directory.iterdir()
                         ):
                             raise SystemExit("The fixture did not populate the extracted ZIP cache")
                     results[label][mode].append(elapsed)
@@ -240,7 +247,7 @@ def main():
                 if cache.exists():
                     shutil.rmtree(cache)
                 if args.separate_dist_cache:
-                    for directory in (archives, extracted):
+                    for directory in (archives, *extracted):
                         if directory.exists():
                             shutil.rmtree(directory)
             expected = snapshots["official", modes[0], 0]
