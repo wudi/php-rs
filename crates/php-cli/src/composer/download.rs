@@ -1,14 +1,17 @@
+use std::collections::HashMap;
 use std::env;
+use std::ffi::CString;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use curl::easy::Easy;
 use sha1::{Digest, Sha1};
+use url::{Origin, Url};
 
 use super::{
     Result,
@@ -23,6 +26,52 @@ struct Transport<'a> {
     auth: &'a Auth,
     secure_http: bool,
     offline: bool,
+    throttling: Throttling,
+}
+
+#[derive(Default)]
+struct Throttling {
+    active: AtomicBool,
+    cancelled: AtomicBool,
+    deadlines: Mutex<HashMap<Origin, Instant>>,
+    changed: Condvar,
+}
+
+impl Throttling {
+    fn delay(&self, url: &str, duration: Duration) -> Result<()> {
+        let origin = Url::parse(url)?.origin();
+        let until = Instant::now() + duration;
+        let mut deadlines = self.deadlines.lock().unwrap();
+        deadlines
+            .entry(origin)
+            .and_modify(|existing| *existing = (*existing).max(until))
+            .or_insert(until);
+        self.active.store(true, Relaxed);
+        Ok(())
+    }
+
+    fn wait(&self, url: &str) -> Result<bool> {
+        if self.active.load(Relaxed) {
+            let origin = Url::parse(url)?.origin();
+            let mut deadlines = self.deadlines.lock().unwrap();
+            while !self.cancelled.load(Relaxed) {
+                let Some(delay) = deadlines
+                    .get(&origin)
+                    .and_then(|deadline| deadline.checked_duration_since(Instant::now()))
+                else {
+                    break;
+                };
+                (deadlines, _) = self.changed.wait_timeout(deadlines, delay).unwrap();
+            }
+        }
+        Ok(!self.cancelled.load(Relaxed))
+    }
+
+    fn cancel(&self) {
+        let _deadlines = self.deadlines.lock().unwrap();
+        self.cancelled.store(true, Relaxed);
+        self.changed.notify_all();
+    }
 }
 
 pub(super) struct ExtractionSlots {
@@ -81,13 +130,13 @@ pub(super) fn install(
         secure_http,
         offline: env::var_os("COMPOSER_DISABLE_NETWORK")
             .is_some_and(|value| value != "" && value != "0"),
+        throttling: Throttling::default(),
     };
     let trees = vendor
         .and(cache)
         .and_then(|cache| TreeCache::new(cache, work));
     let slots = ExtractionSlots::new();
     let next = AtomicUsize::new(0);
-    let cancelled = AtomicBool::new(false);
     thread::scope(|scope| {
         let mut workers = Vec::new();
         for _ in 0..limit.min(packages.len()) {
@@ -95,7 +144,7 @@ pub(super) fn install(
                 let result = (|| -> Result<Vec<String>> {
                     let mut dist_fallbacks = Vec::new();
                     let mut request = None;
-                    while !cancelled.load(Relaxed) {
+                    while !transport.throttling.cancelled.load(Relaxed) {
                         let index = next.fetch_add(1, Relaxed);
                         let Some(package) = packages.get(index) else {
                             break;
@@ -172,8 +221,11 @@ pub(super) fn install(
                             Some(request) => request,
                             slot @ None => slot.insert(http_request()?),
                         };
-                        fetch(request, &archive, package, &transport)
-                            .map_err(|error| format!("{}: {error}", package.name))?;
+                        if !fetch(request, &archive, package, &transport)
+                            .map_err(|error| format!("{}: {error}", package.name))?
+                        {
+                            break;
+                        }
                         if let Some(vendor) = vendor {
                             extract_package(
                                 package,
@@ -191,7 +243,7 @@ pub(super) fn install(
                     Ok(dist_fallbacks)
                 })();
                 if result.is_err() {
-                    cancelled.store(true, Relaxed);
+                    transport.throttling.cancel();
                 }
                 result.map_err(|error| error.to_string())
             })?;
@@ -230,7 +282,7 @@ fn fetch(
     path: &Path,
     package: &Package,
     transport: &Transport<'_>,
-) -> Result<()> {
+) -> Result<bool> {
     let mut url = package.url.as_str().to_owned();
     let mut redirects = 0;
     let mut retries = 0;
@@ -244,8 +296,12 @@ fn fetch(
         if transport.offline && !url.starts_with("file://") {
             return Err("network disabled".into());
         }
+        if !transport.throttling.wait(&url)? {
+            return Ok(false);
+        }
         let mut archive = File::create(path)?;
         let mut digest = (!package.checksum.is_empty()).then(Sha1::new);
+        let mut retry_after = None;
         if !transport.auth.is_empty() {
             let mut headers = curl::easy::List::new();
             transport
@@ -256,6 +312,17 @@ fn fetch(
         request.url(&url)?;
         let result = {
             let mut transfer = request.transfer();
+            transfer.header_function(|line| {
+                if line.starts_with(b"HTTP/") {
+                    retry_after = None;
+                } else if line
+                    .get(..12)
+                    .is_some_and(|name| name.eq_ignore_ascii_case(b"retry-after:"))
+                {
+                    retry_after = parse_retry_after(&line[12..]);
+                }
+                true
+            })?;
             transfer.write_function(|data| {
                 if archive.write_all(data).is_err() {
                     return Ok(0);
@@ -286,7 +353,7 @@ fn fetch(
                 {
                     return Err("ZIP checksum mismatch".into());
                 }
-                return Ok(());
+                return Ok(true);
             }
             300..=399 if redirects < 10 => {
                 url = request
@@ -296,10 +363,38 @@ fn fetch(
                 redirects += 1;
             }
             300..=399 => return Err("too many redirects downloading a locked ZIP".into()),
-            500 | 502 | 503 | 504 if retry(&mut retries) => {}
-            status => return Err(format!("ZIP download returned HTTP {status}").into()),
+            status => {
+                let delay = retry_after.filter(|delay| *delay <= Duration::from_secs(60));
+                let retryable = matches!(status, 423 | 425 | 500 | 502 | 503 | 504 | 507 | 510)
+                    || (status == 429 && delay.is_some());
+                if !retryable || retries >= 3 {
+                    return Err(format!("ZIP download returned HTTP {status}").into());
+                }
+                retries += 1;
+                match delay {
+                    Some(delay) if !delay.is_zero() => transport.throttling.delay(&url, delay)?,
+                    _ if retries == 2 => thread::sleep(Duration::from_millis(100)),
+                    _ if retries == 3 => thread::sleep(Duration::from_millis(500)),
+                    _ => {}
+                }
+            }
         }
     }
+}
+
+fn parse_retry_after(value: &[u8]) -> Option<Duration> {
+    let value = std::str::from_utf8(value).ok()?.trim();
+    if value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return (value.len() <= 9)
+            .then(|| value.parse().ok().map(Duration::from_secs))
+            .flatten();
+    }
+    let date = CString::new(value).ok()?;
+    // libcurl accepts all three HTTP-date formats.
+    let timestamp = unsafe { curl_sys::curl_getdate(date.as_ptr(), std::ptr::null()) };
+    let timestamp = u64::try_from(timestamp).ok()?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    Some(Duration::from_secs(timestamp.saturating_sub(now.as_secs())))
 }
 
 fn retry(retries: &mut u64) -> bool {

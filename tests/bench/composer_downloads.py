@@ -4,6 +4,7 @@
 import argparse
 from collections import Counter
 from contextlib import ExitStack, contextmanager
+from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import json
@@ -130,7 +131,7 @@ def run_benchmark(project, urls, php, binary, phar, runs, package_count, operati
                 delays = counters["retry_delays"]
                 assert len(delays) == retry_count and min(delays) >= 0.99, (label, delays)
             request_count = sum(counters["requests"].values())
-            if parallel is not None and retry_status != 429:
+            if parallel is not None and (retry_status != 429 or command == native):
                 assert counters["peak"] <= int(parallel), counters
             assert json.loads(probe_output.read_bytes()) == (parallel if parallel is not None else False)
             assert (target / "composer.lock").read_bytes() == lock_bytes
@@ -177,6 +178,8 @@ def main():
                           help="return HTTP 503 once for each archive")
     failures.add_argument("--retry-after", dest="retry_status", action="store_const", const=429,
                           help="return HTTP 429 once per archive and require a one-second retry delay")
+    failures.add_argument("--retry-after-date", action="store_true",
+                          help="send the retry time as an HTTP date in an HTTP 429 response")
     parser.add_argument("--retry-first-origin", action="store_true",
                         help="apply the selected retry scenario only to the first of two origins")
     parser.add_argument("--operation", choices=("install", "update", "require", "create-project"), default="install")
@@ -184,6 +187,8 @@ def main():
     parser.add_argument("--slow-origin-delay", type=float, default=0,
                         help="extra response delay in seconds on the first of two origins")
     args = parser.parse_args()
+    if args.retry_after_date:
+        args.retry_status = 429
     if args.runs < 1:
         parser.error("--runs must be positive")
     if args.packages < 1:
@@ -221,7 +226,8 @@ def main():
                 if retry:
                     self.send_response(args.retry_status)
                     if args.retry_status == 429:
-                        self.send_header("Retry-After", "1")
+                        retry_after = formatdate(time.time() + 2, usegmt=True) if args.retry_after_date else "1"
+                        self.send_header("Retry-After", retry_after)
                         with lock:
                             counters["retry_at"][self.path] = time.monotonic()
                     self.send_header("Content-Length", "0")

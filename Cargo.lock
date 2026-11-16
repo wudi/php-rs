@@ -1990,6 +1990,7 @@ dependencies = [
  "base64",
  "clap",
  "curl",
+ "curl-sys",
  "getrandom 0.4.3",
  "hex",
  "ignore",
