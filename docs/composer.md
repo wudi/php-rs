@@ -49,7 +49,9 @@ child script processes. Use `--no-scripts` to skip the hooks. Static PHP
 `Class::method` callbacks use the root and installed packages' autoload rules
 and share a PHP request within one command. The callback event exposes
 arguments, development mode, propagation control, and basic console IO.
-The PHP Composer service API, Symfony command classes, plugins, Windows binary proxies,
+`getComposer()` provides read-only project package metadata, effective
+configuration, and lock data. Mutable Composer services, Symfony command
+classes, plugins, Windows binary proxies,
 non-ZIP distributions and source checkouts
 remain to be implemented. The installer downloads and extracts packages in
 parallel with up to 32 workers by default. Set `COMPOSER_MAX_PARALLEL_HTTP`

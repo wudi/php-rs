@@ -39,6 +39,7 @@ mod repository_config;
 mod require;
 mod root_package;
 mod script_callbacks;
+mod script_services;
 mod scripts;
 mod search;
 mod show;

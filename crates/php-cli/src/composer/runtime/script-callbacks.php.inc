@@ -35,9 +35,9 @@ namespace Composer\Script {
         public function getIO(): \PhpRs\Composer\ScriptIO { return $this->io; }
         public function getOriginatingEvent(): ?self { return $this->origin; }
 
-        public function getComposer(): object
+        public function getComposer(): \Composer\Composer
         {
-            throw new \LogicException('The Composer PHP service API is unavailable in native script callbacks');
+            return \PhpRs\Composer\ScriptCallbacks::composer();
         }
     }
 }
@@ -77,6 +77,13 @@ namespace PhpRs\Composer {
     {
         private static ?\Composer\Autoload\ClassLoader $loader = null;
         private static array $events = [];
+        private static ?\Composer\Composer $composer = null;
+
+        public static function composer(): \Composer\Composer
+        {
+            return self::$composer ??= new \Composer\Composer();
+        }
+
 
         public static function load(string $vendor, string $json): void
         {

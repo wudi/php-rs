@@ -144,6 +144,7 @@ def verify(root, official, native):
     verify_run_script(root, official, native, env)
     verify_named_scripts(root, official, native, env, flags)
     verify_php_callbacks(root, official, native, env, flags)
+    verify_php_callback_services(root, official, native, env, flags)
     verify_plugin_permissions(root, official, native, env, flags)
     verify_exec(root, official, native, env)
     verify_validate(root, official, native, env)
@@ -1936,6 +1937,152 @@ class Callback {
         ], result
         assert (installation / "composer.lock").read_bytes() == lock
     print("PHP callback event data, state, propagation, install lifecycle and exit behavior matched")
+
+
+def verify_php_callback_services(root, official, native, env, flags):
+    project = root / "callback-services"
+    project.mkdir()
+    home = root / "callback-services-home"
+    home.mkdir()
+    (home / "config.json").write_text(json.dumps({"config": {"process-timeout": 87}}))
+    manifest = {
+        "name": "fixture/callback-services",
+        "version": "1.4.0",
+        "description": "Callback Composer API fixture",
+        "license": "MIT",
+        "minimum-stability": "stable",
+        "prefer-stable": True,
+        "autoload": {"classmap": ["ServiceProbe.php"]},
+        "scripts": {
+            "probe": ["ServiceProbe::inspect", "ServiceProbe::checkIdentity"],
+            "pre-update-cmd": "ServiceProbe::beforeUpdate",
+            "post-update-cmd": "ServiceProbe::afterUpdate",
+        },
+        "extra": {"ordered": {"first": 1, "second": 2}},
+        "config": {"vendor-dir": "vendor-local", "bin-dir": "{$vendor-dir}/tools"},
+        "require": {"fixture/application": "^1", "php": "^8"},
+        "require-dev": {"fixture/development": "1.0.0"},
+        "repositories": [
+            {"packagist.org": False},
+            {"type": "package", "package": [
+                {"name": f"fixture/{part}", "type": "metapackage", "version": "1.0.0"}
+                for part in ("application", "development")
+            ]},
+        ],
+    }
+    path = project / "project.json"
+    path.write_text(json.dumps(manifest))
+    (project / "ServiceProbe.php").write_text(r"""<?php
+use Composer\Composer;
+use Composer\Config;
+use Composer\Package\RootPackageInterface;
+use Composer\Script\Event;
+class ServiceProbe
+{
+    private static Composer $composer;
+    private static \Composer\Package\Locker $locker;
+
+    public static function beforeUpdate(Event $event): void
+    {
+        self::$locker = $event->getComposer()->getLocker();
+        echo self::$locker->isLocked() ? "locked-before\n" : "unlocked-before\n";
+    }
+
+    public static function afterUpdate(Event $event): void
+    {
+        $locker = $event->getComposer()->getLocker();
+        echo ($locker === self::$locker && self::$locker->isLocked()) ? "locked-after\n" : "missing-after\n";
+    }
+
+    public static function inspect(Event $event): void
+    {
+        $composer = self::$composer = $event->getComposer();
+        $package = $composer->getPackage();
+        $config = $composer->getConfig();
+        $locker = $composer->getLocker();
+        $link = $package->getRequires()['fixture/application'];
+        $result = [
+            'type' => $package instanceof RootPackageInterface,
+            'name' => $package->getName(),
+            'versions' => [$package->getVersion(), $package->getPrettyVersion()],
+            'extra' => $package->getExtra(),
+            'description' => $package->getDescription(),
+            'root-license' => $package->getLicense(),
+            'root-config' => $package->getConfig(),
+            'links' => [$link->getSource(), $link->getTarget(), $link->getPrettyConstraint()],
+            'config' => [
+                $config->get('vendor-dir'), $config->get('vendor-dir', Config::RELATIVE_PATHS),
+                $config->get('bin-dir', Config::RELATIVE_PATHS), $config->get('process-timeout'),
+                $config->has('vendor-dir'), $config->has('unknown'),
+                $config->raw()['config']['vendor-dir'], $config->all(Config::RELATIVE_PATHS)['config']['bin-dir'],
+            ],
+            'locked' => $locker->isLocked(),
+        ];
+        if ($result['locked']) {
+            $result['fresh'] = $locker->isFresh();
+            $repository = $locker->getLockedRepository(true);
+            $result['packages'] = array_map(static fn ($p) => [
+                $p->getName(), $p->getVersion(), $p->getType(),
+            ], $repository->getPackages());
+            $result['package-count'] = count($repository);
+            $result['dev'] = $locker->getDevPackageNames();
+            $result['platform'] = $locker->getPlatformRequirements()['php']->getPrettyConstraint();
+            $result['locked-composer'] = $locker->getPluginApi();
+            $result['hash'] = $locker->getLockData()['content-hash'];
+        }
+        echo json_encode($result, JSON_THROW_ON_ERROR), PHP_EOL;
+    }
+
+    public static function checkIdentity(Event $event): void
+    {
+        echo $event->getComposer() === self::$composer ? "same\n" : "different\n";
+    }
+}
+""")
+    settings = dict(env, COMPOSER=str(path), COMPOSER_HOME=str(home), COMPOSER_VENDOR_DIR="injected-vendor")
+    agent_flags = [flag for flag in flags if flag != "--no-scripts"]
+
+    def compare():
+        outputs = []
+        for command in (official, native):
+            result = subprocess.run([*command, "run-script", "probe", *agent_flags], cwd=project,
+                                    env=settings, capture_output=True, text=True, timeout=15)
+            assert result.returncode == 0, (command, result)
+            lines = result.stdout.splitlines()
+            assert len(lines) == 2 and lines[1] == "same", result
+            outputs.append(json.loads(lines[0]))
+        assert outputs[0] == outputs[1], outputs
+        return outputs[0]
+
+    unsealed = compare()
+    assert not unsealed["locked"], unsealed
+    assert unsealed["config"][:4] == [
+        str(project / "injected-vendor"), "injected-vendor", "injected-vendor/tools", 87,
+    ], unsealed
+    subprocess.run([*official, "update", "--no-install", "--no-audit", *flags],
+                   cwd=project, env=settings, check=True, capture_output=True, timeout=15)
+    locked = compare()
+    assert locked["locked"] and locked["fresh"] and locked["dev"] == ["fixture/development"], locked
+    assert locked["packages"] == [
+        ["fixture/application", "1.0.0.0", "metapackage"],
+        ["fixture/development", "1.0.0.0", "metapackage"],
+    ], locked
+    manifest["extra"]["changed"] = True
+    path.write_text(json.dumps(manifest))
+    assert compare()["fresh"] is False
+    assert not (project / "injected-vendor").exists()
+    for label, command in (("official", official), ("native", native)):
+        update_project = root / f"callback-services-update-{label}"
+        update_project.mkdir()
+        update_manifest = update_project / "project.json"
+        update_manifest.write_bytes(path.read_bytes())
+        shutil.copyfile(project / "ServiceProbe.php", update_project / "ServiceProbe.php")
+        result = subprocess.run(
+            [*command, "update", "--no-audit", *agent_flags], cwd=update_project,
+            env=settings | {"COMPOSER": str(update_manifest)}, capture_output=True, text=True, timeout=15,
+        )
+        assert (result.returncode, result.stdout.splitlines()) == (0, ["unlocked-before", "locked-after"]), result
+    print("Callback Composer services, effective config, alternate lock and package queries matched")
 
 
 def verify_plugin_permissions(root, official, native, env, flags):

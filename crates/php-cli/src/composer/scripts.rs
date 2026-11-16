@@ -18,6 +18,7 @@ use super::{Result, binary, install, lockfile::Json, script_callbacks};
 
 pub(super) struct Scripts<'a> {
     manifest: &'a Value,
+    manifest_file: PathBuf,
     scripts: Option<&'a Map<String, Value>>,
     root: &'a Path,
     bin: PathBuf,
@@ -475,6 +476,7 @@ impl<'a> Scripts<'a> {
         }
         Self {
             manifest,
+            manifest_file: super::manifest_path(root),
             scripts,
             root,
             bin,
@@ -495,6 +497,7 @@ impl<'a> Scripts<'a> {
     }
 
     pub(super) fn set_manifest_path(&mut self, path: &Path) {
+        self.manifest_file = self.root.join(path);
         self.environment.insert(
             "COMPOSER".into(),
             (path != self.root.join("composer.json")).then(|| path.as_os_str().to_owned()),
@@ -580,7 +583,12 @@ impl<'a> Scripts<'a> {
         use serde_json::json;
 
         if self.callback_session.is_none() {
-            let mut session = Box::new(script_callbacks::Session::new(self.root, self.quiet)?);
+            let mut session = Box::new(script_callbacks::Session::new(
+                self.root,
+                &self.manifest_file,
+                self.manifest,
+                self.quiet,
+            )?);
             for (key, value) in &self.environment {
                 let value = value.as_deref().map(|value| value.to_string_lossy());
                 session.set_env(&key.to_string_lossy(), value.as_deref());

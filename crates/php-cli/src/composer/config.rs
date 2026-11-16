@@ -302,7 +302,7 @@ fn repo_key(key: &str) -> Option<Option<&str>> {
         })
 }
 
-struct Effective {
+pub(super) struct Effective {
     base: PathBuf,
     config: Map,
     repositories: Map,
@@ -312,6 +312,51 @@ struct Effective {
 }
 
 impl Effective {
+    pub(super) fn for_project(root: &Path, manifest: &Path) -> Result<Self> {
+        let home =
+            root.join(composer_home().ok_or("unable to determine the Composer home directory")?);
+        Self::load(
+            root,
+            &home,
+            manifest,
+            manifest,
+            &manifest.with_file_name("auth.json"),
+            false,
+        )
+    }
+
+    pub(super) fn callback_value(
+        &self,
+        operation: &str,
+        key: &str,
+        relative: bool,
+    ) -> Result<Json> {
+        let value = match operation {
+            "get" => self.resolved(key, !relative, 0)?,
+            "has" => Json::Bool(self.config.contains_key(key)),
+            "repositories" => Json::Object(self.repositories.clone()),
+            "raw" | "all" => {
+                let config = if operation == "raw" {
+                    self.config.clone()
+                } else {
+                    self.config
+                        .keys()
+                        .map(|key| Ok((key.clone(), self.resolved(key, !relative, 0)?)))
+                        .collect::<Result<Map>>()?
+                };
+                Json::Object(Map::from([
+                    (
+                        "repositories".into(),
+                        Json::Object(self.repositories.clone()),
+                    ),
+                    ("config".into(), Json::Object(config)),
+                ]))
+            }
+            _ => return Err(format!("unknown Composer config operation {operation}").into()),
+        };
+        Ok(value)
+    }
+
     fn load(
         cwd: &Path,
         home: &Path,

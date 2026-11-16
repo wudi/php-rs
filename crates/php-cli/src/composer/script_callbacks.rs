@@ -1,11 +1,12 @@
 use std::env;
 use std::path::Path;
 use std::process::ExitCode;
+use std::rc::Rc;
 
 use php_engine::{Vm, zval::Zval};
 use serde_json::Value;
 
-use super::{Result, autoload, dump_autoload, update::read_optional};
+use super::{Result, autoload, dump_autoload, script_services, update::read_optional};
 
 const API: &str = "PhpRs\\Composer\\ScriptCallbacks";
 
@@ -27,14 +28,21 @@ impl std::error::Error for RequestExit {}
 
 pub(super) struct Session {
     vm: Vm,
+    services: Rc<script_services::Context>,
     inventory: Option<Option<Vec<u8>>>,
     quiet: bool,
 }
 
 impl Session {
-    pub(super) fn new(root: &Path, quiet: bool) -> Result<Self> {
+    pub(super) fn new(
+        root: &Path,
+        manifest_path: &Path,
+        manifest: &Value,
+        quiet: bool,
+    ) -> Result<Self> {
         let mut vm = php_cli::build_vm(&[]);
         vm.cwd = php_engine::zval::ZStr::from(root.as_os_str().as_encoded_bytes());
+        script_services::register(&mut vm);
         vm.repl_start();
         if quiet {
             vm.capture_output();
@@ -48,6 +56,10 @@ impl Session {
             b"Composer ClassLoader",
         );
         vm.repl_eval_named(
+            include_bytes!("runtime/script-services.php.inc"),
+            b"Composer script services",
+        );
+        vm.repl_eval_named(
             include_bytes!("runtime/script-callbacks.php.inc"),
             b"Composer script callbacks",
         );
@@ -57,6 +69,11 @@ impl Session {
         }
         let mut session = Self {
             vm,
+            services: Rc::new(script_services::Context::new(
+                root.to_owned(),
+                manifest_path.to_owned(),
+                manifest.clone(),
+            )),
             inventory: None,
             quiet,
         };
@@ -105,6 +122,7 @@ impl Session {
     }
 
     pub(super) fn run(&mut self, name: &str, context: &Value) -> Result<Outcome> {
+        self.services.begin_callback();
         let outcome = self.call(
             "run",
             vec![
@@ -143,9 +161,10 @@ impl Session {
     }
 
     fn call(&mut self, method: &str, arguments: Vec<Zval>) -> Option<Zval> {
-        let result = self
-            .vm
-            .call_value(&Zval::from(format!("{API}::{method}")), arguments);
+        let result = script_services::with_context(&self.services, || {
+            self.vm
+                .call_value(&Zval::from(format!("{API}::{method}")), arguments)
+        });
         if self.vm.exception.is_some() {
             self.vm.uncaught_exception();
         }
@@ -166,6 +185,6 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.vm.shutdown();
+        script_services::with_context(&self.services, || self.vm.shutdown());
     }
 }
