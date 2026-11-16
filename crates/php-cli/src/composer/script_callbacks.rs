@@ -1,0 +1,171 @@
+use std::env;
+use std::path::Path;
+use std::process::ExitCode;
+
+use php_engine::{Vm, zval::Zval};
+use serde_json::Value;
+
+use super::{Result, autoload, dump_autoload, update::read_optional};
+
+const API: &str = "PhpRs\\Composer\\ScriptCallbacks";
+
+pub(super) enum Outcome {
+    Continue { failed: bool, stopped: bool },
+    Exit(ExitCode),
+}
+
+#[derive(Debug)]
+pub(super) struct RequestExit(pub(super) ExitCode);
+
+impl std::fmt::Display for RequestExit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("PHP script ended the Composer request")
+    }
+}
+
+impl std::error::Error for RequestExit {}
+
+pub(super) struct Session {
+    vm: Vm,
+    inventory: Option<Option<Vec<u8>>>,
+    quiet: bool,
+}
+
+impl Session {
+    pub(super) fn new(root: &Path, quiet: bool) -> Result<Self> {
+        let mut vm = php_cli::build_vm(&[]);
+        vm.cwd = php_engine::zval::ZStr::from(root.as_os_str().as_encoded_bytes());
+        vm.repl_start();
+        if quiet {
+            vm.capture_output();
+        }
+        let loader = include_str!("runtime/ClassLoader.php");
+        vm.repl_eval_named(
+            loader
+                .strip_prefix("<?php")
+                .expect("PHP class loader")
+                .as_bytes(),
+            b"Composer ClassLoader",
+        );
+        vm.repl_eval_named(
+            include_bytes!("runtime/script-callbacks.php.inc"),
+            b"Composer script callbacks",
+        );
+        if vm.exception.is_some() || vm.bailout {
+            vm.uncaught_exception();
+            return Err("could not start the Composer script callback runtime".into());
+        }
+        let mut session = Self {
+            vm,
+            inventory: None,
+            quiet,
+        };
+        let binary = env::current_exe()?;
+        for key in ["COMPOSER_BINARY", "PHP_BINARY"] {
+            session.set_env(key, Some(&binary.to_string_lossy()));
+        }
+        Ok(session)
+    }
+
+    pub(super) fn prepare(
+        &mut self,
+        root: &Path,
+        vendor: &Path,
+        manifest: &Value,
+        dev: bool,
+    ) -> Result<()> {
+        let path = vendor.join("composer/installed.json");
+        let inventory = read_optional(&path)?;
+        if self.inventory.as_ref() == Some(&inventory) {
+            return Ok(());
+        }
+        let packages = if let Some(bytes) = &inventory {
+            let snapshot = super::install::json_from_bytes(&path, bytes)?;
+            let mut packages = dump_autoload::installed_packages(&snapshot, vendor)?;
+            packages.retain(|package| {
+                !package.is_metapackage()
+                    && (dev || !package.dev)
+                    && vendor.join(&package.autoload_path).is_dir()
+            });
+            packages
+        } else {
+            Vec::new()
+        };
+        let json = autoload::script_loader(root, vendor, manifest, &packages, dev)?;
+        self.call(
+            "load",
+            vec![
+                Zval::from(vendor.to_string_lossy().into_owned()),
+                Zval::from(json),
+            ],
+        )
+        .ok_or("could not register Composer script autoload rules")?;
+        self.inventory = Some(inventory);
+        Ok(())
+    }
+
+    pub(super) fn run(&mut self, name: &str, context: &Value) -> Result<Outcome> {
+        let outcome = self.call(
+            "run",
+            vec![
+                Zval::from(name),
+                Zval::from(serde_json::to_string(context)?),
+            ],
+        );
+        if self.vm.exiting || self.vm.bailout {
+            return Err(
+                RequestExit(ExitCode::from(self.vm.exit_status.clamp(0, 255) as u8)).into(),
+            );
+        }
+        match outcome {
+            Some(Zval::Long(4)) => Ok(Outcome::Exit(ExitCode::FAILURE)),
+            Some(Zval::Long(flags)) => Ok(Outcome::Continue {
+                failed: flags & 1 != 0,
+                stopped: flags & 2 != 0,
+            }),
+            _ => Err("Composer script callback did not return a dispatch result".into()),
+        }
+    }
+
+    pub(super) fn finish(&mut self, id: i64) {
+        if !self.vm.exiting && !self.vm.bailout {
+            self.call("finish", vec![Zval::Long(id)]);
+        }
+    }
+
+    pub(super) fn set_env(&mut self, name: &str, value: Option<&str>) {
+        let assignment = match value {
+            Some(value) => format!("{name}={value}"),
+            None => name.to_owned(),
+        };
+        self.vm
+            .call_value(&Zval::from("putenv"), vec![Zval::from(assignment)]);
+    }
+
+    fn call(&mut self, method: &str, arguments: Vec<Zval>) -> Option<Zval> {
+        let result = self
+            .vm
+            .call_value(&Zval::from(format!("{API}::{method}")), arguments);
+        if self.vm.exception.is_some() {
+            self.vm.uncaught_exception();
+        }
+        self.flush();
+        result
+    }
+
+    fn flush(&mut self) {
+        if self.quiet {
+            self.vm.take_output();
+            self.vm.capture_output();
+        } else {
+            use std::io::Write;
+            let _ = self.vm.out.flush();
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.vm.shutdown();
+    }
+}

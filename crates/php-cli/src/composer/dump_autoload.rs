@@ -161,7 +161,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     }
 }
 
-fn installed_packages(inventory: &Value, vendor: &Path) -> Result<Vec<Package>> {
+pub(super) fn installed_packages(inventory: &Value, vendor: &Path) -> Result<Vec<Package>> {
     let entries = inventory
         .as_array()
         .or_else(|| inventory["packages"].as_array())

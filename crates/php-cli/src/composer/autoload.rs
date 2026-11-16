@@ -156,6 +156,115 @@ pub(super) const OUTPUT_FILES: &[&str] = &[
     "autoload.php",
 ];
 
+fn rules<'a>(manifest: &'a Value, packages: &'a [Package], dev: bool) -> Vec<Rules<'a>> {
+    let mut entries = vec![&manifest["autoload"]];
+    if dev {
+        entries.push(&manifest["autoload-dev"]);
+    }
+    let root_rules = Rules {
+        name: manifest["name"].as_str().unwrap_or("__root__"),
+        directory: Located {
+            base: Base::Root,
+            relative: PathBuf::new(),
+        },
+        entries,
+    };
+    let mut rules: Vec<_> = sort_packages(packages)
+        .into_iter()
+        .filter(|package| !package.is_metapackage())
+        .map(|package| Rules {
+            name: &package.name,
+            directory: Located {
+                base: Base::Vendor,
+                relative: package.autoload_path.clone(),
+            },
+            entries: package.metadata.get("autoload").into_iter().collect(),
+        })
+        .collect();
+    rules.push(root_rules);
+    rules
+}
+
+type Prefixes = BTreeMap<String, Vec<Located>>;
+
+fn collect_class_maps(
+    root: &Path,
+    vendor: &Path,
+    rules: &[Rules<'_>],
+) -> Result<(Prefixes, Prefixes, ClassScan)> {
+    let mut psr0 = BTreeMap::new();
+    let mut psr4 = BTreeMap::new();
+    let mut scan = ClassScan::default();
+    for rule in rules.iter().rev() {
+        rule.prefixes("psr-0", &mut psr0);
+        rule.prefixes("psr-4", &mut psr4);
+        let exclude = exclusions(rule)?;
+        for path in rule.paths("classmap") {
+            let location = rule.locate(path);
+            let physical = location.physical(root, vendor);
+            scan_classes(
+                &physical,
+                &location,
+                &exclude,
+                &rule.directory.physical(root, vendor),
+                None,
+                None,
+                &mut scan,
+            )?;
+        }
+    }
+    Ok((psr0, psr4, scan))
+}
+
+pub(super) fn script_loader(
+    root: &Path,
+    vendor: &Path,
+    manifest: &Value,
+    packages: &[Package],
+    dev: bool,
+) -> Result<String> {
+    use serde_json::json;
+    let rules = rules(manifest, packages, dev);
+    let (psr0, psr4, mut scan) = collect_class_maps(root, vendor, &rules)?;
+    let installed = vendor.join("composer/InstalledVersions.php");
+    if installed.is_file() {
+        scan.classes.insert(
+            b"Composer\\InstalledVersions".to_vec(),
+            Located {
+                base: Base::Vendor,
+                relative: PathBuf::from("composer/InstalledVersions.php"),
+            },
+        );
+    }
+    let resolve_prefixes = |prefixes: Prefixes| {
+        prefixes
+            .into_iter()
+            .map(|(name, paths)| {
+                let paths: Vec<_> = paths
+                    .into_iter()
+                    .map(|path| path.physical(root, vendor))
+                    .collect();
+                (name, paths)
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let classes: BTreeMap<_, _> = scan
+        .classes
+        .into_iter()
+        .map(|(name, path)| {
+            (
+                String::from_utf8_lossy(&name).into_owned(),
+                path.physical(root, vendor),
+            )
+        })
+        .collect();
+    Ok(serde_json::to_string(&json!({
+        "psr0": resolve_prefixes(psr0),
+        "psr4": resolve_prefixes(psr4),
+        "classes": classes,
+    }))?)
+}
+
 pub(super) fn write(
     root: &Path,
     vendor: &Path,
@@ -190,53 +299,8 @@ pub(super) fn write_to(
     platform_filter: &Filter,
     options: &Options,
 ) -> Result<Report> {
-    let mut entries = vec![&manifest["autoload"]];
-    if dev {
-        entries.push(&manifest["autoload-dev"]);
-    }
-    let root_rules = Rules {
-        name: manifest["name"].as_str().unwrap_or("__root__"),
-        directory: Located {
-            base: Base::Root,
-            relative: PathBuf::new(),
-        },
-        entries,
-    };
-    let mut rules: Vec<_> = sort_packages(packages)
-        .into_iter()
-        .filter(|package| !package.is_metapackage())
-        .map(|package| Rules {
-            name: &package.name,
-            directory: Located {
-                base: Base::Vendor,
-                relative: package.autoload_path.clone(),
-            },
-            entries: package.metadata.get("autoload").into_iter().collect(),
-        })
-        .collect();
-    rules.push(root_rules);
-
-    let mut psr0 = BTreeMap::new();
-    let mut psr4 = BTreeMap::new();
-    let mut scan = ClassScan::default();
-    for rule in rules.iter().rev() {
-        rule.prefixes("psr-0", &mut psr0);
-        rule.prefixes("psr-4", &mut psr4);
-        let exclude = exclusions(rule)?;
-        for path in rule.paths("classmap") {
-            let location = rule.locate(path);
-            let physical = location.physical(root, vendor);
-            scan_classes(
-                &physical,
-                &location,
-                &exclude,
-                &rule.directory.physical(root, vendor),
-                None,
-                None,
-                &mut scan,
-            )?;
-        }
-    }
+    let rules = rules(manifest, packages, dev);
+    let (psr0, psr4, mut scan) = collect_class_maps(root, vendor, &rules)?;
     if options.optimize {
         let exclusions = rules
             .iter()

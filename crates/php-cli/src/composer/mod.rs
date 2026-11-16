@@ -38,6 +38,7 @@ mod repository;
 mod repository_config;
 mod require;
 mod root_package;
+mod script_callbacks;
 mod scripts;
 mod search;
 mod show;
@@ -78,6 +79,9 @@ pub(super) fn dispatch(mut args: impl Iterator<Item = OsString>) -> Option<ExitC
     Some(match run(args) {
         Ok(status) => status,
         Err(error) => {
+            if let Some(exit) = error.downcast_ref::<script_callbacks::RequestExit>() {
+                return Some(exit.0);
+            }
             eprintln!("php-rs composer: {error}");
             ExitCode::FAILURE
         }

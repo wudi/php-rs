@@ -45,8 +45,11 @@ Linked library detection and platform conflict checks are still pending.
 Root pre/post-install and pre/post-autoload shell scripts run in the project
 directory. Script aliases, argument placeholders, `@php`, `@composer` and
 `@putenv` are supported. `@php` uses php-rs, and `@putenv` affects subsequent
-child script processes. Use `--no-scripts` to skip the hooks. PHP callbacks,
-script process timeouts, plugins, optimized classmaps, Windows binary proxies,
+child script processes. Use `--no-scripts` to skip the hooks. Static PHP
+`Class::method` callbacks use the root and installed packages' autoload rules
+and share a PHP request within one command. The callback event exposes
+arguments, development mode, propagation control, and basic console IO.
+The PHP Composer service API, Symfony command classes, plugins, Windows binary proxies,
 non-ZIP distributions and source checkouts
 remain to be implemented. The installer downloads and extracts packages in
 parallel with up to 32 workers by default. Set `COMPOSER_MAX_PARALLEL_HTTP`

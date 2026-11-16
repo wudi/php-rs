@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::ffi::OsString;
@@ -13,16 +14,43 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 use serde_json::{Map, Value};
 
-use super::{Result, binary, install, lockfile::Json};
+use super::{Result, binary, install, lockfile::Json, script_callbacks};
 
 pub(super) struct Scripts<'a> {
+    manifest: &'a Value,
     scripts: Option<&'a Map<String, Value>>,
     root: &'a Path,
     bin: PathBuf,
     environment: BTreeMap<OsString, Option<OsString>>,
-    stack: Vec<String>,
+    stack: Vec<ScriptFrame>,
+    callback_session: Option<Box<script_callbacks::Session>>,
+    next_event: i64,
+    dev: bool,
+    named: bool,
     timeout: Duration,
     quiet: bool,
+}
+
+struct ScriptFrame {
+    id: i64,
+    name: String,
+    arguments: Vec<String>,
+}
+
+enum ScriptOutcome {
+    Success,
+    CallbackFailed,
+    Exit(ExitCode),
+}
+
+impl ScriptOutcome {
+    fn status(self) -> ExitCode {
+        match self {
+            Self::Success => ExitCode::SUCCESS,
+            Self::CallbackFailed => ExitCode::FAILURE,
+            Self::Exit(status) => status,
+        }
+    }
 }
 
 pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
@@ -178,6 +206,7 @@ pub(super) fn run_named(
     let mut scripts = install::scripts(&root, &manifest, &options)?;
     scripts.timeout = configured_timeout(&manifest)?;
     scripts.quiet = quiet;
+    scripts.named = true;
     scripts.dispatch_with(name, &arguments)
 }
 
@@ -275,12 +304,14 @@ pub(super) fn exec(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode>
     }
     let mut scripts = Scripts::new(&manifest, &root, bin, false, true);
     scripts.timeout = configured_timeout(&manifest)?;
-    scripts.run_handler(
-        "__exec_command",
-        &command.expect("checked binary"),
-        &arguments,
-        false,
-    )
+    scripts
+        .run_handler(
+            "__exec_command",
+            &command.expect("checked binary"),
+            &arguments,
+            false,
+        )
+        .map(ScriptOutcome::status)
 }
 
 fn list_binaries(manifest: &Value, bin: &Path) -> Result<()> {
@@ -443,11 +474,16 @@ impl<'a> Scripts<'a> {
             );
         }
         Self {
+            manifest,
             scripts,
             root,
             bin,
             environment,
             stack: Vec::new(),
+            callback_session: None,
+            next_event: 0,
+            dev,
+            named: false,
             timeout: Duration::ZERO,
             quiet: false,
         }
@@ -473,35 +509,107 @@ impl<'a> Scripts<'a> {
     }
 
     pub(super) fn dispatch(&mut self, name: &str) -> Result<ExitCode> {
-        self.dispatch_with(name, &[])
+        // Composer ignores the callback return value when dispatching lifecycle hooks.
+        match self.dispatch_event(name, &[])? {
+            ScriptOutcome::Exit(status) => Ok(status),
+            ScriptOutcome::Success | ScriptOutcome::CallbackFailed => Ok(ExitCode::SUCCESS),
+        }
     }
 
     fn dispatch_with(&mut self, name: &str, arguments: &[String]) -> Result<ExitCode> {
+        self.dispatch_event(name, arguments)
+            .map(ScriptOutcome::status)
+    }
+
+    fn dispatch_event(&mut self, name: &str, arguments: &[String]) -> Result<ScriptOutcome> {
         if !self.has_listener(name) {
-            return Ok(ExitCode::SUCCESS);
+            return Ok(ScriptOutcome::Success);
         }
-        if self.stack.iter().any(|event| event == name) {
+        if self.stack.iter().any(|frame| frame.name == name) {
             return Err(format!("Circular call to script handler '{name}' detected").into());
         }
         let value = &self.scripts.expect("has listener")[name];
         let lines = value
             .as_array()
             .map_or_else(|| std::slice::from_ref(value), Vec::as_slice);
-        self.stack.push(name.into());
+        let id = self.next_event;
+        self.next_event += 1;
+        self.stack.push(ScriptFrame {
+            id,
+            name: name.into(),
+            arguments: arguments.to_vec(),
+        });
         let result = (|| {
+            let mut outcome = ScriptOutcome::Success;
             for line in lines {
                 let line = line
                     .as_str()
                     .ok_or("Composer script handler must be a string")?;
-                let status = self.run_handler(name, line, arguments, true)?;
-                if status != ExitCode::SUCCESS {
-                    return Ok(status);
+                if let Some(callback) = php_callback(line) {
+                    match self.run_callback(&callback)? {
+                        script_callbacks::Outcome::Exit(status) => {
+                            return Ok(ScriptOutcome::Exit(status));
+                        }
+                        script_callbacks::Outcome::Continue { failed, stopped } => {
+                            if failed {
+                                outcome = ScriptOutcome::CallbackFailed;
+                            }
+                            if stopped {
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    match self.run_handler(name, line, arguments, !self.named)? {
+                        ScriptOutcome::Success => {}
+                        ScriptOutcome::CallbackFailed => outcome = ScriptOutcome::CallbackFailed,
+                        exit @ ScriptOutcome::Exit(_) => return Ok(exit),
+                    }
                 }
             }
-            Ok(ExitCode::SUCCESS)
+            Ok(outcome)
         })();
         self.stack.pop();
+        if let Some(session) = &mut self.callback_session {
+            session.finish(id);
+        }
         result
+    }
+
+    fn run_callback(&mut self, callback: &str) -> Result<script_callbacks::Outcome> {
+        use serde_json::json;
+
+        if self.callback_session.is_none() {
+            let mut session = Box::new(script_callbacks::Session::new(self.root, self.quiet)?);
+            for (key, value) in &self.environment {
+                let value = value.as_deref().map(|value| value.to_string_lossy());
+                session.set_env(&key.to_string_lossy(), value.as_deref());
+            }
+            self.callback_session = Some(session);
+        }
+        let session = self
+            .callback_session
+            .as_deref_mut()
+            .expect("script callback session");
+        let vendor = self
+            .root
+            .join(install::configured_vendor_directory(self.manifest));
+        session.prepare(self.root, &vendor, self.manifest, self.dev)?;
+        let frames: Vec<_> = self.stack.iter().enumerate().map(|(index, frame)| {
+            let flags = if self.named && index == 0 {
+                let arguments = frame.arguments.iter().map(|argument| shell_quote(argument)).collect::<Vec<_>>();
+                json!({"script-alias-input": arguments.join(" ")})
+            } else {
+                json!([])
+            };
+            json!({"id": frame.id, "name": frame.name, "arguments": frame.arguments, "flags": flags})
+        }).collect();
+        session.run(
+            callback,
+            &json!({
+                "events": frames, "dev": self.dev, "quiet": self.quiet, "echo": !self.named,
+            }),
+        )
     }
 
     fn run_handler(
@@ -510,10 +618,10 @@ impl<'a> Scripts<'a> {
         handler: &str,
         arguments: &[String],
         echo: bool,
-    ) -> Result<ExitCode> {
+    ) -> Result<ScriptOutcome> {
         let echo = echo && !self.quiet;
         if handler.is_empty() {
-            return Ok(ExitCode::SUCCESS);
+            return Ok(ScriptOutcome::Success);
         }
         let without_args = handler.contains("@no_additional_args");
         let handler = handler
@@ -536,8 +644,12 @@ impl<'a> Scripts<'a> {
             {
                 return Err("invalid @putenv assignment".into());
             }
+            if let Some(session) = &mut self.callback_session {
+                let text = value.as_deref().map(|value| value.to_string_lossy());
+                session.set_env(key, text.as_deref());
+            }
             self.environment.insert(key.into(), value);
-            return Ok(ExitCode::SUCCESS);
+            return Ok(ScriptOutcome::Success);
         }
         if let Some(alias) = handler.strip_prefix('@')
             && !handler.starts_with("@php ")
@@ -554,7 +666,7 @@ impl<'a> Scripts<'a> {
                 if !self.quiet {
                     eprintln!("You made a reference to a non-existent script {handler}");
                 }
-                return Ok(ExitCode::SUCCESS);
+                return Ok(ScriptOutcome::Success);
             }
             let mut forwarded = Vec::new();
             let mut inserted = false;
@@ -569,8 +681,8 @@ impl<'a> Scripts<'a> {
             if !inserted {
                 forwarded.extend_from_slice(arguments);
             }
-            let status = self.dispatch_with(&name, &forwarded)?;
-            if status != ExitCode::SUCCESS && !self.quiet {
+            let status = self.dispatch_event(&name, &forwarded)?;
+            if matches!(status, ScriptOutcome::Exit(_)) && !self.quiet {
                 eprintln!("Script {handler} was called via {event}");
             }
             return Ok(status);
@@ -647,8 +759,27 @@ impl<'a> Scripts<'a> {
                 "Script {handler} handling the {event} event returned with error code {code}"
             );
         }
-        Ok(ExitCode::from(code.clamp(0, 255) as u8))
+        Ok(if code == 0 {
+            ScriptOutcome::Success
+        } else {
+            ScriptOutcome::Exit(ExitCode::from(code.clamp(0, 255) as u8))
+        })
     }
+}
+
+fn php_callback(line: &str) -> Option<Cow<'_, str>> {
+    if !line.contains("::") {
+        return None;
+    }
+    let callback = if line.contains("@no_additional_args") {
+        Cow::Owned(
+            line.replace(" @no_additional_args", "")
+                .replace("@no_additional_args", ""),
+        )
+    } else {
+        Cow::Borrowed(line)
+    };
+    (!callback.contains(' ')).then_some(callback)
 }
 
 fn execute(command: &mut Command, timeout: Duration, handler: &str) -> Result<ExitStatus> {

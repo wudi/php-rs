@@ -143,6 +143,7 @@ def verify(root, official, native):
     verify_library_requirements(root, official, native, run, flags)
     verify_run_script(root, official, native, env)
     verify_named_scripts(root, official, native, env, flags)
+    verify_php_callbacks(root, official, native, env, flags)
     verify_plugin_permissions(root, official, native, env, flags)
     verify_exec(root, official, native, env)
     verify_validate(root, official, native, env)
@@ -1796,6 +1797,145 @@ def verify_named_scripts(root, official, native, env, flags):
         assert "is not defined" in execute("run-script", "report", status=1).stderr
         assert not (project / "unexpected").exists()
     print("Named project scripts, aliases, argument handling, reserved names and exit codes matched")
+
+
+def verify_php_callbacks(root, official, native, env, flags):
+    project = root / "php-callbacks"
+    project.mkdir()
+    manifest = {
+        "license": "MIT",
+        "autoload": {"psr-4": {"Fixture\\": "src/"}},
+        "autoload-dev": {"classmap": ["DevHook.php"]},
+        "scripts": {
+            "entry": ["@putenv CALLBACK_ENV=from-shell", "@nested first", "Fixture\\Hook::inspect",
+                      'printf "%s" "$CALLBACK_ENV" @no_additional_args'],
+            "nested": ["Missing::run", "Fixture\\Hook::missing", "Fixture\\Hook::start",
+                       "Fixture\\Hook::stop", "touch unexpected"],
+            "development": "DevHook::run",
+            "exception": ["Fixture\\Hook::fail", "touch unexpected"],
+            "pre-install-cmd": "Fixture\\Hook::prepare",
+            "post-install-cmd": ["FixtureDependency\\Callback::run", "Fixture\\Hook::finish"],
+        },
+        "scripts-aliases": {"development": ["development-alias"]},
+    }
+    (project / "composer.json").write_text(json.dumps(manifest))
+    (project / "src").mkdir()
+    (project / "src/Hook.php").write_text(r"""<?php
+namespace Fixture;
+use Composer\Script\Event;
+final class Hook
+{
+    private static int $calls = 0;
+    public static function start(Event $event): bool
+    {
+        $event->getIO()->write(json_encode([
+            $event->getName(), $event->getArguments(), $event->isDevMode(),
+            $event->getOriginatingEvent()?->getName(), ++self::$calls, getenv('CALLBACK_ENV'),
+        ]));
+        return false;
+    }
+    public static function stop(Event $event): void
+    {
+        $event->getIO()->write('counter=' . ++self::$calls);
+        putenv('CALLBACK_ENV=from-php');
+        $event->stopPropagation();
+    }
+    public static function inspect(Event $event): void
+    {
+        $event->getIO()->write(getenv('CALLBACK_ENV'));
+    }
+    public static function prepare(Event $event): bool
+    {
+        if (getenv('EXIT_BEFORE_INSTALL')) {
+            exit(0);
+        }
+        self::$calls++;
+        $event->getIO()->write('pre-install');
+        return false;
+    }
+    public static function finish(Event $event): void
+    {
+        $event->getIO()->write('post-install counter=' . ++self::$calls);
+    }
+    public static function fail(Event $event): void
+    {
+        throw new \RuntimeException('fixture callback failed');
+    }
+}
+""")
+    (project / "DevHook.php").write_text(r"""<?php
+final class DevHook {
+    public static function run(Composer\Script\Event $event): void {
+        echo 'dev-callback', PHP_EOL;
+    }
+}
+""")
+    run_flags = [flag for flag in flags if flag != "--no-scripts"]
+    expected = [["nested", ["first", "--dash", "two words"], False, "entry", 1, "from-shell"]]
+
+    for command in (official, native):
+        def run(*args, status=0):
+            result = subprocess.run(
+                [*command, args[0], *run_flags, *args[1:]], cwd=project,
+                env=env | {"COLUMNS": "200"}, capture_output=True, text=True, timeout=15,
+            )
+            assert result.returncode == status, (command, args, result)
+            return result
+
+        result = run("run-script", "--no-dev", "entry", "--", "--dash", "two words", status=1)
+        lines = result.stdout.splitlines()
+        assert lines and [json.loads(lines[0])] == expected and lines[1:] == ["counter=2", "from-php", "from-shell"], result
+        assert "Class Missing is not autoloadable" in result.stderr, result
+        assert "Method Fixture\\Hook::missing is not callable" in result.stderr, result
+        assert run("development-alias").stdout == "dev-callback\n"
+        assert "Class DevHook is not autoloadable" in run("development-alias", "--no-dev").stderr
+        failure = run("run-script", "exception", status=1)
+        assert "terminated with an exception" in failure.stderr and "fixture callback failed" in failure.stderr
+        assert not (project / "unexpected").exists()
+        assert not (project / "vendor").exists()
+    package = {
+        "name": "fixture/callback-module",
+        "version": "1.0.0",
+        "autoload": {"psr-4": {"FixtureDependency\\": "src/"}},
+    }
+    archive = root / "callback-module.zip"
+    package["dist"] = {"type": "zip", "url": archive.as_uri()}
+    with zipfile.ZipFile(archive, "w") as stream:
+        stream.writestr("payload/src/Callback.php", r"""<?php
+namespace FixtureDependency;
+class Callback {
+    static function run(\Composer\Script\Event $event): void {
+        $event->getIO()->write($event->getName() . ' dependency-callback');
+    }
+}
+""")
+    manifest.update(
+        require={"fixture/callback-module": "^1"},
+        repositories=[{"packagist.org": False}, {"type": "package", "package": package}],
+    )
+    (project / "composer.json").write_text(json.dumps(manifest))
+    subprocess.run([*official, "update", "--no-install", "--no-audit", *flags], cwd=project,
+                   env=env, check=True, capture_output=True, timeout=15)
+    lock = (project / "composer.lock").read_bytes()
+    for label, command in (("official", official), ("native", native)):
+        installation = root / f"callback-install-{label}"
+        shutil.copytree(project, installation)
+        result = subprocess.run(
+            [*command, "install", *run_flags], cwd=installation,
+            env=env | {"EXIT_BEFORE_INSTALL": "1"}, capture_output=True, text=True, timeout=15,
+        )
+        assert (result.returncode, result.stdout) == (0, ""), result
+        assert not (installation / "vendor/fixture/callback-module").exists()
+        result = subprocess.run(
+            [*command, "install", *run_flags], cwd=installation,
+            env=env, capture_output=True, text=True, timeout=15,
+        )
+        assert result.returncode == 0, result
+        assert result.stdout.splitlines() == [
+            "pre-install", "post-install-cmd dependency-callback", "post-install counter=2",
+        ], result
+        assert (installation / "composer.lock").read_bytes() == lock
+    print("PHP callback event data, state, propagation, install lifecycle and exit behavior matched")
 
 
 def verify_plugin_permissions(root, official, native, env, flags):
