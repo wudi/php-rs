@@ -1,11 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, IsTerminal};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, ExitStatus};
+use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::sync::LazyLock;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -22,6 +22,7 @@ pub(super) struct Scripts<'a> {
     environment: BTreeMap<OsString, Option<OsString>>,
     stack: Vec<String>,
     timeout: Duration,
+    quiet: bool,
 }
 
 pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
@@ -96,6 +97,136 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         None => configured_timeout(&manifest)?,
     };
     scripts.dispatch_with(&name, &arguments)
+}
+
+pub(super) fn run_named(
+    command: &str,
+    mut args: impl Iterator<Item = OsString>,
+) -> Result<ExitCode> {
+    let mut options = install::Options::default();
+    let mut arguments = Vec::new();
+    let mut parse_options = true;
+    let mut forwarding = true;
+    let mut dev = false;
+    let mut help = false;
+    let mut quiet = false;
+    while let Some(arg) = args.next() {
+        let arg = arg
+            .into_string()
+            .map_err(|_| "Composer script arguments must be UTF-8")?;
+        if parse_options {
+            match arg.as_str() {
+                "--" => parse_options = false,
+                "--help" | "-h" => help = true,
+                "--quiet" | "-q" => quiet = true,
+                "--no-scripts" => options.no_scripts = true,
+                "--no-dev" if forwarding => options.no_dev = true,
+                "--dev" if forwarding => dev = true,
+                "--no-dev" | "--dev" | "--no-plugins" | "--no-interaction" | "-n" | "--ansi"
+                | "--no-ansi" | "--no-cache" | "--profile" | "--verbose" | "-v" | "-vv"
+                | "-vvv" => {}
+                "-d" | "--working-dir" => {
+                    options.directory = args.next().ok_or("missing working directory")?.into();
+                }
+                _ if arg.starts_with("--working-dir=") => {
+                    options.directory = arg["--working-dir=".len()..].into();
+                }
+                _ if arg.starts_with('-') && arg != "-" => {
+                    // Composer ignores script command input errors and keeps the parsed arguments.
+                    forwarding = false;
+                }
+                _ if forwarding => arguments.push(arg),
+                _ => {}
+            }
+        } else if forwarding {
+            arguments.push(arg);
+        }
+    }
+    options.no_dev &= !dev;
+
+    let root = if options.directory.as_os_str().is_empty() {
+        env::current_dir()?
+    } else {
+        options.directory.canonicalize()?
+    };
+    let path = super::manifest_path(&root);
+    let bytes = super::update::read_optional(&path)?;
+    let project = bytes
+        .as_deref()
+        .and_then(|bytes| serde_json::from_slice::<Json>(bytes).ok());
+    let undefined = || format!("Command \"{command}\" is not defined.");
+    let project = project.ok_or_else(undefined)?;
+    let name = resolve_command(&project, command, quiet).ok_or_else(undefined)?;
+    if help {
+        if !quiet {
+            let description = project
+                .get("scripts-descriptions")
+                .and_then(|value| value.get(name));
+            if let Some(Json::Text(description)) = description {
+                println!("{description}");
+            } else {
+                println!("Runs the {name} script as defined in composer.json");
+            }
+            println!("Usage: php-rs composer {name} [--dev] [--no-dev] [--] [<args>...]");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if options.no_scripts {
+        return Ok(ExitCode::SUCCESS);
+    }
+    let manifest = serde_json::to_value(&project)?;
+    let mut scripts = install::scripts(&root, &manifest, &options)?;
+    scripts.timeout = configured_timeout(&manifest)?;
+    scripts.quiet = quiet;
+    scripts.dispatch_with(name, &arguments)
+}
+
+fn resolve_command<'a>(project: &'a Json, command: &str, quiet: bool) -> Option<&'a str> {
+    let Some(Json::Object(scripts)) = project.get("scripts") else {
+        return None;
+    };
+    let aliases = project.get("scripts-aliases");
+    let mut commands = HashMap::new();
+    for name in scripts.keys().map(String::as_str) {
+        if reserved_event(name) {
+            continue;
+        }
+        if super::reserved_command(name) || commands.contains_key(name) {
+            if !quiet {
+                eprintln!(
+                    "A script named {name} would override a Composer command and has been skipped"
+                );
+            }
+            continue;
+        }
+        commands.insert(name, name);
+        if let Some(Json::List(aliases)) = aliases.and_then(|aliases| aliases.get(name)) {
+            for alias in aliases {
+                if let Json::Text(alias) = alias {
+                    commands.insert(alias.as_str(), name);
+                }
+            }
+        }
+    }
+    commands.get(command).copied()
+}
+
+fn reserved_event(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().replace('_', "-").as_str(),
+        "pre-install-cmd"
+            | "post-install-cmd"
+            | "pre-update-cmd"
+            | "post-update-cmd"
+            | "pre-status-cmd"
+            | "post-status-cmd"
+            | "pre-autoload-dump"
+            | "post-autoload-dump"
+            | "post-root-package-install"
+            | "post-create-project-cmd"
+            | "pre-archive-cmd"
+            | "post-archive-cmd"
+    )
 }
 
 pub(super) fn exec(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
@@ -318,6 +449,7 @@ impl<'a> Scripts<'a> {
             environment,
             stack: Vec::new(),
             timeout: Duration::ZERO,
+            quiet: false,
         }
     }
 
@@ -379,6 +511,7 @@ impl<'a> Scripts<'a> {
         arguments: &[String],
         echo: bool,
     ) -> Result<ExitCode> {
+        let echo = echo && !self.quiet;
         if handler.is_empty() {
             return Ok(ExitCode::SUCCESS);
         }
@@ -418,7 +551,9 @@ impl<'a> Scripts<'a> {
                 .scripts
                 .is_some_and(|scripts| scripts.contains_key(&name))
             {
-                eprintln!("You made a reference to a non-existent script {handler}");
+                if !self.quiet {
+                    eprintln!("You made a reference to a non-existent script {handler}");
+                }
                 return Ok(ExitCode::SUCCESS);
             }
             let mut forwarded = Vec::new();
@@ -435,7 +570,7 @@ impl<'a> Scripts<'a> {
                 forwarded.extend_from_slice(arguments);
             }
             let status = self.dispatch_with(&name, &forwarded)?;
-            if status != ExitCode::SUCCESS {
+            if status != ExitCode::SUCCESS && !self.quiet {
                 eprintln!("Script {handler} was called via {event}");
             }
             return Ok(status);
@@ -500,11 +635,14 @@ impl<'a> Scripts<'a> {
             }
             child.env("PATH", env::join_paths(paths)?);
         }
+        if self.quiet {
+            child.stdout(Stdio::null()).stderr(Stdio::null());
+        }
         let status = execute(&mut child, self.timeout, &handler)?;
         let code = status
             .code()
             .unwrap_or_else(|| 128 + status.signal().unwrap_or(1));
-        if code != 0 {
+        if code != 0 && !self.quiet {
             eprintln!(
                 "Script {handler} handling the {event} event returned with error code {code}"
             );

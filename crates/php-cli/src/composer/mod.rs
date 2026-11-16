@@ -112,37 +112,6 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
 
 fn run_command(command: Option<&str>, args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     match command {
-        Some("audit") => audit::run(args),
-        Some("init") => init::run(args),
-        Some("archive") => archive::run(args),
-        Some("config") => config::run(args),
-        Some("repository" | "repo") => {
-            config::actions::run(args, config::actions::Command::Repository)
-        }
-        Some("policy") => config::actions::run(args, config::actions::Command::Policy),
-        Some("fund") => fund::run(args),
-        Some("licenses") => licenses::run(args),
-        Some("suggests" | "suggest") => suggests::run(args),
-        Some("status") => status::run(args),
-        Some("bump") => bump::run(args),
-        Some("run-script" | "run") => scripts::run(args),
-        Some("exec") => scripts::exec(args),
-        Some("validate") => validate::run(args),
-        Some("diagnose") => diagnose::run(args),
-        Some("show" | "info") => show::run(args),
-        Some("search") => search::run(args),
-        Some("outdated") => outdated::run(args, false),
-        Some("depends" | "why") => depends::run(args, false),
-        Some("prohibits" | "why-not") => depends::run(args, true),
-        Some("check-platform-reqs") => check_platform::run(args),
-        Some("create-project") => create::run(args),
-        Some("remove" | "rm" | "uninstall") => remove::run(args),
-        Some("require" | "r") => require::run(args),
-        Some("update" | "u" | "upgrade") => update::run(args),
-        Some("install" | "i") => install::run(args),
-        Some("reinstall") => reinstall::run(args),
-        Some("dump-autoload" | "dumpautoload") => dump_autoload::run(args),
-        Some("clear-cache" | "clearcache" | "cc") => clear_cache::run(args),
         None | Some("--help" | "-h") => {
             install::help();
             Ok(ExitCode::SUCCESS)
@@ -151,8 +120,69 @@ fn run_command(command: Option<&str>, args: impl Iterator<Item = OsString>) -> R
             println!("php-rs Composer {}", env!("CARGO_PKG_VERSION"));
             Ok(ExitCode::SUCCESS)
         }
-        Some(command) => Err(format!("unsupported Composer command: {command}").into()),
+        Some(command) => match builtin_command(command) {
+            Some(run) => run(args),
+            None if command.starts_with('-') || reserved_command(command) => {
+                Err(format!("unsupported Composer command: {command}").into())
+            }
+            None => scripts::run_named(command, args),
+        },
     }
+}
+
+fn reserved_command(command: &str) -> bool {
+    matches!(
+        command,
+        "global"
+            | "g"
+            | "list"
+            | "help"
+            | "about"
+            | "home"
+            | "self-update"
+            | "selfupdate"
+            | "completion"
+            | "_complete"
+    ) || builtin_command::<std::iter::Empty<OsString>>(command).is_some()
+}
+
+fn builtin_command<A: Iterator<Item = OsString>>(
+    command: &str,
+) -> Option<fn(A) -> Result<ExitCode>> {
+    Some(match command {
+        "audit" => audit::run,
+        "init" => init::run,
+        "archive" => archive::run,
+        "config" => config::run,
+        "repository" | "repo" => {
+            |args| config::actions::run(args, config::actions::Command::Repository)
+        }
+        "policy" => |args| config::actions::run(args, config::actions::Command::Policy),
+        "fund" => fund::run,
+        "licenses" => licenses::run,
+        "suggests" | "suggest" => suggests::run,
+        "status" => status::run,
+        "bump" => bump::run,
+        "run-script" | "run" => scripts::run,
+        "exec" => scripts::exec,
+        "validate" => validate::run,
+        "diagnose" => diagnose::run,
+        "show" | "info" => show::run,
+        "search" => search::run,
+        "outdated" => |args| outdated::run(args, false),
+        "depends" | "why" => |args| depends::run(args, false),
+        "prohibits" | "why-not" => |args| depends::run(args, true),
+        "check-platform-reqs" => check_platform::run,
+        "create-project" => create::run,
+        "remove" | "rm" | "uninstall" => remove::run,
+        "require" | "r" => require::run,
+        "update" | "u" | "upgrade" => update::run,
+        "install" | "i" => install::run,
+        "reinstall" => reinstall::run,
+        "dump-autoload" | "dumpautoload" => dump_autoload::run,
+        "clear-cache" | "clearcache" | "cc" => clear_cache::run,
+        _ => return None,
+    })
 }
 
 fn composer_home() -> Option<PathBuf> {

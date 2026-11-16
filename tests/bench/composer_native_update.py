@@ -142,6 +142,7 @@ def verify(root, official, native):
     verify_check_platform(root, official, native, run, flags)
     verify_library_requirements(root, official, native, run, flags)
     verify_run_script(root, official, native, env)
+    verify_named_scripts(root, official, native, env, flags)
     verify_exec(root, official, native, env)
     verify_validate(root, official, native, env)
     verify_diagnose(root, official, native, env, flags)
@@ -1736,6 +1737,64 @@ def verify_run_script(root, official, native, env):
         execute("run-script", "--timeout", "0", "probe", extra_env={"COMPOSER_PROCESS_TIMEOUT": "1"})
     assert outputs[0] == outputs[1], outputs
     print("Run-script listing, argument forwarding, dev mode, failure and timeout matched")
+
+
+def verify_named_scripts(root, official, native, env, flags):
+    project = root / "named-scripts"
+    project.mkdir()
+    manifest = {
+        "license": "MIT",
+        "scripts": {
+            "show-args": "@php probe.php",
+            "alias-owner": "@php probe.php latest",
+            "failure": "@php failure.php",
+            "post-install-cmd": "touch unexpected",
+            "install": "touch unexpected",
+        },
+        "scripts-descriptions": {"show-args": "Show script arguments"},
+        "scripts-aliases": {
+            "show-args": ["report", "shared"],
+            "alias-owner": ["shared"],
+            "install": ["hidden-install"],
+            "post-install-cmd": ["hidden-event"],
+        },
+    }
+    (project / "composer.json").write_text(json.dumps(manifest))
+    (project / "probe.php").write_text(
+        "<?php echo json_encode([getenv('COMPOSER_DEV_MODE'), array_slice($argv, 1)]), PHP_EOL;"
+    )
+    (project / "failure.php").write_text("<?php exit(7);")
+    options = [flag for flag in flags if flag != "--no-scripts"]
+    for command in (official, native):
+        def execute(name, *args, status=0, extra_env=None):
+            result = subprocess.run(
+                [*command, "--working-dir", str(project), name, *options, *args],
+                cwd=root, env=env | (extra_env or {}), capture_output=True, text=True, timeout=10,
+            )
+            assert result.returncode == status, (name, args, result.stdout, result.stderr)
+            return result
+
+        direct = execute("show-args", "--no-dev", "--", "--dev", "two words", "a'b", "")
+        alias = execute("report", "--no-dev", "--", "--dev", "two words", "a'b", "")
+        assert direct.stdout == alias.stdout
+        assert json.loads(direct.stdout) == ["0", ["--dev", "two words", "a'b", ""]]
+        assert json.loads(execute("shared", "argument").stdout) == ["1", ["latest", "argument"]]
+        assert json.loads(execute("report", "first", "--unknown", "second").stdout) == ["1", ["first"]]
+        alternate = project / "custom.json"
+        alternate.write_text(json.dumps(manifest))
+        assert json.loads(execute("report", "override", extra_env={"COMPOSER": str(alternate)}).stdout) == [
+            "1", ["override"],
+        ]
+        assert execute("report", "--no-scripts").stdout == ""
+        assert execute("report", "--quiet").stdout == ""
+        assert execute("report", extra_env={"COMPOSER_SKIP_SCRIPTS": "show-args"}).stdout == ""
+        assert "Show script arguments" in execute("report", "--help").stdout
+        assert "error code 7" in execute("failure", status=7).stderr
+        for name in ("post-install-cmd", "hidden-event", "hidden-install"):
+            assert "is not defined" in execute(name, status=1).stderr
+        assert "is not defined" in execute("run-script", "report", status=1).stderr
+        assert not (project / "unexpected").exists()
+    print("Named project scripts, aliases, argument handling, reserved names and exit codes matched")
 
 
 def verify_exec(root, official, native, env):
