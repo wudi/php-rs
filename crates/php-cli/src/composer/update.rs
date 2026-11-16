@@ -167,7 +167,15 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     {
         options.bump_scope = Some(bump::Scope::from_mode(mode.as_str()));
     }
-    resolve(&root, &source, &manifest, install_options, options, None)
+    resolve(
+        &root,
+        &source,
+        &manifest,
+        install_options,
+        options,
+        None,
+        None,
+    )
 }
 
 fn valid_update_pattern(name: &str) -> bool {
@@ -291,6 +299,7 @@ pub(super) fn resolve_and_install(
             ..Options::default()
         },
         None,
+        None,
     )
 }
 
@@ -412,6 +421,7 @@ pub(super) fn run_mutation(
             require: mutation.require,
             ..Options::default()
         },
+        original,
         Some(&committed),
     );
     if !dry_run
@@ -541,6 +551,7 @@ fn resolve(
     manifest: &Value,
     install_options: install::Options,
     mut options: Options,
+    plugin_source: Option<&[u8]>,
     committed: Option<&Cell<bool>>,
 ) -> Result<ExitCode> {
     let resolved_root =
@@ -593,6 +604,11 @@ fn resolve(
         (None, BTreeMap::new())
     };
     let mut scripts = install::scripts(root, manifest, &install_options)?;
+    if let Some(previous_source) = plugin_source {
+        scripts.reload_installed_plugins(previous_source, install_options.no_plugins)?;
+    } else {
+        scripts.activate_installed_plugins(source, install_options.no_plugins)?;
+    }
     let status = scripts.dispatch("pre-update-cmd")?;
     if status != ExitCode::SUCCESS {
         return Ok(status);

@@ -144,6 +144,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
     options.validated_lock = true;
     options.reinstall = Some(Selection { original, names });
     let mut scripts = install::scripts(&root, &manifest, &options)?;
+    scripts.activate_installed_plugins(&source, options.no_plugins)?;
     let status = scripts.dispatch("pre-install-cmd")?;
     if status != ExitCode::SUCCESS {
         return Ok(status);

@@ -29,7 +29,7 @@ impl std::error::Error for RequestExit {}
 pub(super) struct Session {
     vm: Vm,
     services: Rc<script_services::Context>,
-    inventory: Option<Option<Vec<u8>>>,
+    inventory: Option<(Option<Vec<u8>>, bool)>,
     quiet: bool,
 }
 
@@ -58,6 +58,10 @@ impl Session {
         vm.repl_eval_named(
             include_bytes!("runtime/script-services.php.inc"),
             b"Composer script services",
+        );
+        vm.repl_eval_named(
+            include_bytes!("runtime/script-plugins.php.inc"),
+            b"Composer plugin runtime",
         );
         vm.repl_eval_named(
             include_bytes!("runtime/script-callbacks.php.inc"),
@@ -93,7 +97,11 @@ impl Session {
     ) -> Result<()> {
         let path = vendor.join("composer/installed.json");
         let inventory = read_optional(&path)?;
-        if self.inventory.as_ref() == Some(&inventory) {
+        if self
+            .inventory
+            .as_ref()
+            .is_some_and(|(previous, previous_dev)| previous == &inventory && *previous_dev == dev)
+        {
             return Ok(());
         }
         let packages = if let Some(bytes) = &inventory {
@@ -117,7 +125,7 @@ impl Session {
             ],
         )
         .ok_or("could not register Composer script autoload rules")?;
-        self.inventory = Some(inventory);
+        self.inventory = Some((inventory, dev));
         Ok(())
     }
 
@@ -142,6 +150,32 @@ impl Session {
                 stopped: flags & 2 != 0,
             }),
             _ => Err("Composer script callback did not return a dispatch result".into()),
+        }
+    }
+
+    pub(super) fn plugins(&mut self, operation: &str, data: &impl serde::Serialize) -> Result<()> {
+        self.services.begin_callback();
+        let result = self.call(
+            "plugins",
+            vec![
+                Zval::from(operation),
+                Zval::from(serde_json::to_string(data)?),
+                Zval::Bool(self.quiet),
+            ],
+        );
+        if self.vm.exiting || self.vm.bailout {
+            return Err(
+                RequestExit(ExitCode::from(self.vm.exit_status.clamp(0, 255) as u8)).into(),
+            );
+        }
+        match result {
+            Some(Zval::Null) => Ok(()),
+            Some(Zval::Str(message)) => Err(format!(
+                "Composer plugin {operation} failed: {}",
+                message.to_string_lossy()
+            )
+            .into()),
+            _ => Err(format!("Composer plugin {operation} did not return a result").into()),
         }
     }
 

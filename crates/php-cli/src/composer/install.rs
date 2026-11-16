@@ -28,7 +28,7 @@ pub(super) struct Options {
     no_blocking: bool,
     filter_locked: bool,
     pub(super) no_scripts: bool,
-    no_plugins: bool,
+    pub(super) no_plugins: bool,
     no_autoloader: bool,
     autoload: autoload::Options,
     pub(super) no_cache: bool,
@@ -121,6 +121,7 @@ pub(super) fn run_in_project(
     options.filter_locked = true;
     let lock = read_json(&lock_path)?;
     let mut scripts = scripts(root, &manifest, &options)?;
+    scripts.activate_installed_plugins(&source, options.no_plugins)?;
     let status = scripts.dispatch("pre-install-cmd")?;
     if status != ExitCode::SUCCESS {
         return Ok(status);
@@ -321,25 +322,27 @@ pub(super) fn install_locked(
     {
         return Err("Installed packages changed while preparing reinstall".into());
     }
-    if !options.no_plugins {
-        let installed = previous
+    let incoming_plugins = if options.no_plugins
+        || options.dry_run
+        || options.download_only
+        || !packages
             .iter()
-            .flat_map(audit::installed_entries)
-            .filter_map(Value::as_object)
-            .filter(|metadata| super::plugin::is_plugin(metadata))
-            .filter_map(|metadata| {
-                let name = metadata
-                    .get("name")?
-                    .as_str()
-                    .filter(|name| valid_package_name(name))?;
-                vendor.join(name).is_dir().then_some((name, metadata))
-            });
-        let incoming = packages
-            .iter()
-            .filter(|_| !options.dry_run && !options.download_only)
-            .map(|package| (package.name.as_str(), &package.metadata));
-        super::plugin::ensure_inactive(root, source, Some(lock), installed.chain(incoming))?;
-    }
+            .any(|package| super::plugin::is_plugin(&package.metadata))
+    {
+        Vec::new()
+    } else {
+        super::plugin::allowed(
+            root,
+            source,
+            Some(lock),
+            transaction::operation_order(&packages)
+                .into_iter()
+                .map(|index| {
+                    let package = &packages[index];
+                    (package.name.as_str(), &package.metadata)
+                }),
+        )?
+    };
     if let Some(entries) = previous
         .as_ref()
         .and_then(|value| value["packages"].as_array())
@@ -555,6 +558,12 @@ pub(super) fn install_locked(
         cache.as_ref(),
         git_cache.as_ref(),
     )?;
+    let changed_plugins = plan
+        .downloads
+        .iter()
+        .filter(|package| super::plugin::is_plugin(&package.metadata))
+        .map(|package| package.name.clone())
+        .collect();
     for name in dist_fallbacks {
         let index = packages
             .binary_search_by(|package| package.name.cmp(&name))
@@ -600,6 +609,14 @@ pub(super) fn install_locked(
         )?
         .psr_violations)
     };
+    if !options.no_plugins {
+        scripts.retire_plugins(
+            &packages,
+            &changed_plugins,
+            &incoming_plugins,
+            options.reinstall.is_some(),
+        )?;
+    }
     let violations = if let Some((changed, proxies)) = reinstall_paths {
         transaction::publish_reinstall(&vendor, &staging, |transaction| {
             for path in changed {
@@ -619,13 +636,20 @@ pub(super) fn install_locked(
                     transaction.replace(Path::new(file), false)?;
                 }
             }
+            scripts.activate_plugins(&vendor, &incoming_plugins)?;
             Ok(violations)
         })?
     } else {
         let violations = generate_autoload
             .then(|| write_autoload(&staging))
             .transpose()?;
-        transaction::publish(&staging, &vendor)?;
+        if incoming_plugins.is_empty() {
+            transaction::publish(&staging, &vendor)?;
+        } else {
+            transaction::publish_with(&staging, &vendor, || {
+                scripts.activate_plugins(&vendor, &incoming_plugins)
+            })?;
+        }
         violations
     };
     if let Some(committed) = committed {

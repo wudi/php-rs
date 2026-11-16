@@ -50,8 +50,10 @@ child script processes. Use `--no-scripts` to skip the hooks. Static PHP
 and share a PHP request within one command. The callback event exposes
 arguments, development mode, propagation control, and basic console IO.
 `getComposer()` provides read-only project package metadata, effective
-configuration, and lock data. Mutable Composer services, Symfony command
-classes, plugins, Windows binary proxies,
+configuration, and lock data. Authorized Composer plugins can activate,
+deactivate, and uninstall. Plugin event subscribers, custom installers,
+download and installation path hooks, mutable Composer services, Symfony command
+classes, Windows binary proxies,
 non-ZIP distributions and source checkouts
 remain to be implemented. The installer downloads and extracts packages in
 parallel with up to 32 workers by default. Set `COMPOSER_MAX_PARALLEL_HTTP`

@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 use serde_json::{Map, Value};
 
-use super::{Result, binary, install, lockfile::Json, script_callbacks};
+use super::{Result, binary, install, lockfile::Json, plugin, script_callbacks};
 
 pub(super) struct Scripts<'a> {
     manifest: &'a Value,
@@ -25,6 +25,7 @@ pub(super) struct Scripts<'a> {
     environment: BTreeMap<OsString, Option<OsString>>,
     stack: Vec<ScriptFrame>,
     callback_session: Option<Box<script_callbacks::Session>>,
+    active_plugins: BTreeSet<String>,
     next_event: i64,
     dev: bool,
     named: bool,
@@ -79,7 +80,8 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
                 "-l" | "--list" => list = true,
                 "--dev" => dev = true,
                 "--no-dev" => options.no_dev = true,
-                "--no-plugins" | "--no-interaction" | "-n" | "--no-ansi" | "--ansi" => {}
+                "--no-plugins" => options.no_plugins = true,
+                "--no-interaction" | "-n" | "--no-ansi" | "--ansi" => {}
                 "-d" | "--working-dir" => {
                     options.directory = args.next().ok_or("missing working directory")?.into();
                 }
@@ -125,6 +127,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         Some(timeout) => timeout,
         None => configured_timeout(&manifest)?,
     };
+    scripts.activate_installed_plugins(&bytes, options.no_plugins)?;
     scripts.dispatch_with(&name, &arguments)
 }
 
@@ -149,11 +152,11 @@ pub(super) fn run_named(
                 "--help" | "-h" => help = true,
                 "--quiet" | "-q" => quiet = true,
                 "--no-scripts" => options.no_scripts = true,
+                "--no-plugins" => options.no_plugins = true,
                 "--no-dev" if forwarding => options.no_dev = true,
                 "--dev" if forwarding => dev = true,
-                "--no-dev" | "--dev" | "--no-plugins" | "--no-interaction" | "-n" | "--ansi"
-                | "--no-ansi" | "--no-cache" | "--profile" | "--verbose" | "-v" | "-vv"
-                | "-vvv" => {}
+                "--no-dev" | "--dev" | "--no-interaction" | "-n" | "--ansi" | "--no-ansi"
+                | "--no-cache" | "--profile" | "--verbose" | "-v" | "-vv" | "-vvv" => {}
                 "-d" | "--working-dir" => {
                     options.directory = args.next().ok_or("missing working directory")?.into();
                 }
@@ -208,6 +211,10 @@ pub(super) fn run_named(
     scripts.timeout = configured_timeout(&manifest)?;
     scripts.quiet = quiet;
     scripts.named = true;
+    scripts.activate_installed_plugins(
+        bytes.as_deref().expect("loaded project"),
+        options.no_plugins,
+    )?;
     scripts.dispatch_with(name, &arguments)
 }
 
@@ -483,6 +490,7 @@ impl<'a> Scripts<'a> {
             environment,
             stack: Vec::new(),
             callback_session: None,
+            active_plugins: BTreeSet::new(),
             next_event: 0,
             dev,
             named: false,
@@ -579,9 +587,7 @@ impl<'a> Scripts<'a> {
         result
     }
 
-    fn run_callback(&mut self, callback: &str) -> Result<script_callbacks::Outcome> {
-        use serde_json::json;
-
+    fn prepare_session(&mut self) -> Result<()> {
         if self.callback_session.is_none() {
             let mut session = Box::new(script_callbacks::Session::new(
                 self.root,
@@ -595,6 +601,127 @@ impl<'a> Scripts<'a> {
             }
             self.callback_session = Some(session);
         }
+        Ok(())
+    }
+
+    pub(super) fn activate_installed_plugins(
+        &mut self,
+        source: &[u8],
+        disabled: bool,
+    ) -> Result<()> {
+        if disabled {
+            return Ok(());
+        }
+        let vendor = self
+            .root
+            .join(install::configured_vendor_directory(self.manifest));
+        let path = vendor.join("composer/installed.json");
+        let Some(bytes) = super::update::read_optional(&path)? else {
+            return Ok(());
+        };
+        let inventory = install::json_from_bytes(&path, &bytes)?;
+        let mut entries = plugin::installed_entries(Some(&inventory), &vendor).peekable();
+        if entries.peek().is_none() {
+            return Ok(());
+        }
+        let lock_path = super::lockfile::path_for_manifest(&self.manifest_file);
+        let lock = if self.manifest["config"]["lock"] != false {
+            super::update::read_optional(&lock_path)?
+                .map(|bytes| install::json_from_bytes(&lock_path, &bytes))
+                .transpose()?
+        } else {
+            None
+        };
+        let plugins = plugin::allowed(self.root, source, lock.as_ref(), entries)?;
+        self.activate_plugins(&vendor, &plugins)
+    }
+
+    pub(super) fn reload_installed_plugins(&mut self, source: &[u8], disabled: bool) -> Result<()> {
+        self.activate_installed_plugins(source, disabled)?;
+        if self.active_plugins.is_empty() {
+            return Ok(());
+        }
+        let removals: Vec<_> = self
+            .active_plugins
+            .iter()
+            .map(|name| (name, false))
+            .collect();
+        let session = self
+            .callback_session
+            .as_deref_mut()
+            .expect("plugin session");
+        session.plugins("remove", &removals)?;
+        self.active_plugins.clear();
+        self.activate_installed_plugins(source, disabled)
+    }
+
+    pub(super) fn activate_plugins(
+        &mut self,
+        vendor: &Path,
+        plugins: &[plugin::Plugin],
+    ) -> Result<()> {
+        let additions: Vec<_> = plugins
+            .iter()
+            .filter(|plugin| !self.active_plugins.contains(&plugin.name))
+            .collect();
+        if additions.is_empty() {
+            return Ok(());
+        }
+        self.prepare_session()?;
+        let session = self
+            .callback_session
+            .as_deref_mut()
+            .expect("plugin session");
+        session.prepare(self.root, vendor, self.manifest, true)?;
+        session.plugins("activate", &additions)?;
+        self.active_plugins
+            .extend(additions.into_iter().map(|plugin| plugin.name.clone()));
+        Ok(())
+    }
+
+    pub(super) fn retire_plugins(
+        &mut self,
+        incoming: &[install::Package],
+        downloads: &BTreeSet<String>,
+        permitted: &[plugin::Plugin],
+        reinstall: bool,
+    ) -> Result<()> {
+        if self.active_plugins.is_empty() {
+            return Ok(());
+        }
+        let mut changes = Vec::new();
+        for name in &self.active_plugins {
+            let present = incoming
+                .iter()
+                .any(|package| package.name == *name && plugin::is_plugin(&package.metadata));
+            if !present
+                || downloads.contains(name)
+                || !permitted.iter().any(|plugin| plugin.name == *name)
+            {
+                changes.push((
+                    name.as_str(),
+                    !present || (reinstall && downloads.contains(name)),
+                ));
+            }
+        }
+        if !changes.is_empty() {
+            self.callback_session
+                .as_deref_mut()
+                .expect("plugin session")
+                .plugins("remove", &changes)?;
+            let changes: BTreeSet<_> = changes
+                .into_iter()
+                .map(|(name, _)| name.to_owned())
+                .collect();
+            self.active_plugins.retain(|name| !changes.contains(name));
+        }
+        Ok(())
+    }
+
+    fn run_callback(&mut self, callback: &str) -> Result<script_callbacks::Outcome> {
+        use serde_json::json;
+
+        self.prepare_session()?;
         let session = self
             .callback_session
             .as_deref_mut()

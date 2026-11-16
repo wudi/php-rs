@@ -389,7 +389,7 @@ fn display_reference(pretty: &str, reference: Option<&str>, source_type: Option<
     }
 }
 
-fn operation_order(packages: &[Package]) -> Vec<usize> {
+pub(super) fn operation_order(packages: &[Package]) -> Vec<usize> {
     let mut providers = HashMap::<&str, Vec<usize>>::new();
     for (index, package) in packages.iter().enumerate().rev() {
         for name in package_names(package) {
@@ -741,6 +741,35 @@ pub(super) fn publish(staging: &Path, vendor: &Path) -> Result<()> {
     // tree is now inside the staging TempDir and is removed with it.
     exchange(staging, vendor)
         .map_err(|error| format!("could not exchange existing vendor directory: {error}"))?;
+    Ok(())
+}
+
+pub(super) fn publish_with(
+    staging: &Path,
+    vendor: &Path,
+    initialize: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let existed = vendor.try_exists()?;
+    if existed {
+        exchange(staging, vendor)?;
+    } else {
+        fs::rename(staging, vendor)?;
+    }
+    if let Err(error) = initialize() {
+        let rollback = if existed {
+            if vendor.exists() {
+                exchange(staging, vendor)
+            } else {
+                fs::rename(staging, vendor)
+            }
+        } else {
+            fs::rename(vendor, staging)
+        };
+        if let Err(rollback) = rollback {
+            return Err(format!("{error}; could not restore vendor directory: {rollback}").into());
+        }
+        return Err(error);
+    }
     Ok(())
 }
 

@@ -4,18 +4,24 @@ use serde_json::{Map, Value};
 
 use super::{Result, install::Package, lockfile::Json, repository_config, update::package_pattern};
 
-pub(super) fn ensure_inactive<'a>(
+#[derive(serde::Serialize)]
+pub(super) struct Plugin {
+    pub(super) name: String,
+    classes: Vec<String>,
+}
+
+pub(super) fn allowed<'a>(
     root: &Path,
     source: &[u8],
     lock: Option<&Value>,
     packages: impl IntoIterator<Item = (&'a str, &'a Map<String, Value>)>,
-) -> Result<()> {
+) -> Result<Vec<Plugin>> {
     let mut plugins = packages
         .into_iter()
         .filter(|(_, metadata)| is_plugin(metadata))
         .peekable();
     if plugins.peek().is_none() {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     let project: Json = serde_json::from_slice(source)?;
@@ -43,6 +49,7 @@ pub(super) fn ensure_inactive<'a>(
             "See https://getcomposer.org/allow-plugins"
         ).into());
     }
+    let mut enabled = Vec::new();
     for (name, metadata) in plugins {
         let allowed = if let Some(rule) = decision(local, name)? {
             Some(rule)
@@ -55,9 +62,7 @@ pub(super) fn ensure_inactive<'a>(
                 .get("extra")
                 .and_then(|extra| extra.get("plugin-optional"))
                 == Some(&Value::Bool(true)) => {}
-            Some(true) => {
-                return Err(format!("{name} is enabled by config.allow-plugins, but native Composer does not execute PHP plugins. Use --no-plugins to continue without loading it.").into());
-            }
+            Some(true) => enabled.extend(activation(name, metadata)?),
             None => {
                 let global = if super::global::home().is_some() {
                     "global "
@@ -70,7 +75,78 @@ pub(super) fn ensure_inactive<'a>(
             }
         }
     }
-    Ok(())
+    Ok(enabled)
+}
+
+fn activation(name: &str, metadata: &Map<String, Value>) -> Result<Option<Plugin>> {
+    let extra = metadata.get("extra");
+    if metadata.get("type").and_then(Value::as_str) == Some("composer-installer") {
+        return Err(format!(
+            "{name}: legacy Composer installers are not supported by the native plugin runtime"
+        )
+        .into());
+    }
+    let Some(requirement) = metadata
+        .get("require")
+        .and_then(|require| require.get("composer-plugin-api"))
+        .and_then(Value::as_str)
+    else {
+        return Err(format!("Plugin {name} is missing a require statement for a version of the composer-plugin-api package.").into());
+    };
+    use super::constraint::Constraint;
+    let required = Constraint::parse(requirement)
+        .ok_or_else(|| format!("{name}: invalid composer-plugin-api constraint {requirement}"))?;
+    if !required.intersects(&Constraint::exact("2.11.0.0".into())) {
+        eprintln!(
+            "The \"{name}\" plugin was skipped because it requires a Plugin API version (\"{requirement}\") that does not match your Composer installation (\"2.11.0\"). You may need to run composer update with the \"--no-plugins\" option."
+        );
+        return Ok(None);
+    }
+    for capability in ["plugin-modifies-downloads", "plugin-modifies-install-path"] {
+        if extra.and_then(|extra| extra.get(capability)) == Some(&Value::Bool(true)) {
+            return Err(format!(
+                "{name}: {capability} is not supported by the native plugin runtime"
+            )
+            .into());
+        }
+    }
+    let class = extra.and_then(|extra| extra.get("class"));
+    let classes = match class {
+        Some(Value::String(class)) if !class.is_empty() => vec![class.clone()],
+        Some(Value::Array(classes)) if !classes.is_empty() => classes
+            .iter()
+            .map(|class| {
+                class
+                    .as_str()
+                    .filter(|class| !class.is_empty())
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("{name}: extra.class must contain PHP class names"))
+            })
+            .collect::<std::result::Result<_, _>>()?,
+        _ => return Err(format!("{name}: extra.class must define a PHP plugin class").into()),
+    };
+    Ok(Some(Plugin {
+        name: name.to_owned(),
+        classes,
+    }))
+}
+
+pub(super) fn installed_entries<'a>(
+    inventory: Option<&'a Value>,
+    vendor: &'a Path,
+) -> impl Iterator<Item = (&'a str, &'a Map<String, Value>)> {
+    inventory
+        .into_iter()
+        .flat_map(super::audit::installed_entries)
+        .filter_map(Value::as_object)
+        .filter(|metadata| is_plugin(metadata))
+        .filter_map(|metadata| {
+            let name = metadata
+                .get("name")?
+                .as_str()
+                .filter(|name| super::install::valid_package_name(name))?;
+            vendor.join(name).is_dir().then_some((name, metadata))
+        })
 }
 
 pub(super) fn validate_download(package: &Package) -> Result<()> {

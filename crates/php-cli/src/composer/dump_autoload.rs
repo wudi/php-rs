@@ -89,16 +89,6 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     // when it opens the local repository. The installed.json file stays intact.
     packages
         .retain(|package| package.is_metapackage() || vendor.join(&package.autoload_path).exists());
-    if !options.no_plugins {
-        super::plugin::ensure_inactive(
-            &root,
-            &source,
-            project_lock.as_ref(),
-            packages
-                .iter()
-                .map(|package| (package.name.as_str(), &package.metadata)),
-        )?;
-    }
     if !dev {
         packages.retain(|package| !package.dev);
     }
@@ -119,6 +109,15 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         !options.no_scripts,
         dev,
     );
+    if !options.no_plugins {
+        let plugins = super::plugin::allowed(
+            &root,
+            &source,
+            project_lock.as_ref(),
+            super::plugin::installed_entries(Some(&inventory), &vendor),
+        )?;
+        scripts.activate_plugins(&vendor, &plugins)?;
+    }
     // User hooks may invoke Composer themselves.
     if scripts.has_listener("pre-autoload-dump") {
         drop(lock.take());

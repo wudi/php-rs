@@ -28,6 +28,7 @@ pub(super) fn run(
     flags: MutationOptions,
 ) -> Result<ExitCode> {
     let mut scripts = install::scripts(root, manifest, &install_options)?;
+    scripts.activate_installed_plugins(source, install_options.no_plugins)?;
     let status = scripts.dispatch("pre-update-cmd")?;
     if status != ExitCode::SUCCESS {
         return Ok(status);

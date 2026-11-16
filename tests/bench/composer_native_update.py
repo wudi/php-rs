@@ -146,6 +146,7 @@ def verify(root, official, native):
     verify_php_callbacks(root, official, native, env, flags)
     verify_php_callback_services(root, official, native, env, flags)
     verify_plugin_permissions(root, official, native, env, flags)
+    verify_plugin_lifecycle(root, official, native, env, flags)
     verify_exec(root, official, native, env)
     verify_validate(root, official, native, env)
     verify_diagnose(root, official, native, env, flags)
@@ -2123,7 +2124,7 @@ final class Plugin implements PluginInterface {
                    env=env, check=True, capture_output=True, timeout=15)
     locked = json.loads((seed / "composer.lock").read_bytes())
 
-    for case in ("disabled", "ordered", "inherited", "local-first", "optional", "unknown", "legacy", "enabled"):
+    for case in ("disabled", "ordered", "inherited", "local-first", "optional", "unknown", "legacy", "enabled", "early-download"):
         for label, command in (("official", official), ("native", native)):
             project = root / f"plugin-{case}-{label}"
             project.mkdir()
@@ -2144,8 +2145,10 @@ final class Plugin implements PluginInterface {
                 lock["packages"][0]["extra"]["plugin-optional"] = True
             elif case == "legacy":
                 lock.pop("plugin-api-version")
-            elif case == "enabled":
+            elif case in ("enabled", "early-download"):
                 data["config"] = {"allow-plugins": {name: True}}
+                if case == "early-download":
+                    lock["packages"][0]["extra"]["plugin-modifies-downloads"] = True
             (project / "composer.json").write_text(json.dumps(data))
             lock_path = project / "composer.lock"
             lock_path.write_text(json.dumps(lock))
@@ -2170,24 +2173,123 @@ final class Plugin implements PluginInterface {
                 assert "blocked by your allow-plugins config" in run("install", status=1)
             elif case == "legacy":
                 assert "generated before the allow-plugins security feature" in run("install", status=1)
-            elif case == "enabled" and label == "native":
-                assert "does not execute PHP plugins" in run("install", status=1)
+            elif case == "early-download" and label == "native":
+                assert "plugin-modifies-downloads is not supported" in run("install", status=1)
+                assert not inventory.exists() and not marker.exists()
             else:
                 run("install")
                 assert inventory.is_file()
                 run("dump-autoload")
                 assert (project / "vendor/fixture/sample-plugin/src/Plugin.php").is_file()
-                assert marker.exists() == (case == "enabled")
-                if case == "disabled" and label == "native":
-                    vendor = project / "vendor"
-                    snapshot = vendor_snapshot(vendor, True)
+                assert marker.exists() == (case in ("enabled", "early-download"))
+                if case == "disabled":
                     data["config"] = {"allow-plugins": True}
                     (project / "composer.json").write_text(json.dumps(data))
-                    for subcommand in ("install", "dump-autoload"):
-                        assert "does not execute PHP plugins" in run(subcommand, status=1)
-                    assert not marker.exists()
-                    assert vendor_snapshot(vendor, True) == snapshot
+                    run("install")
+                    assert marker.exists()
     print("Plugin permissions, inactive installs and autoload, and dry-run/download-only matched")
+
+
+def verify_plugin_lifecycle(root, official, native, env, flags):
+    name = "fixture/lifecycle"
+    packages = []
+    for version in ("1.0.0", "2.0.0"):
+        archive = root / f"lifecycle-{version}.zip"
+        with zipfile.ZipFile(archive, "w") as stream:
+            script = r"""<?php
+namespace FixtureLifecycle;
+use Composer\Composer;
+use Composer\IO\IOInterface;
+use Composer\Plugin\PluginInterface;
+final class Plugin implements PluginInterface
+{
+    private static int $activations = 0;
+
+    public static function record(\Composer\Script\Event $event): void
+    {
+        file_put_contents('lifecycle.log', $event->getName() . ':' . self::$activations . "\n", FILE_APPEND);
+    }
+
+    public function activate(Composer $composer, IOInterface $io): void
+    {
+        if (getenv('FAIL_ACTIVATION') === 'VERSION') {
+            throw new \RuntimeException('fixture activation failed');
+        }
+        self::$activations++;
+        file_put_contents('lifecycle.log', "activate:VERSION\n", FILE_APPEND);
+    }
+    public function deactivate(Composer $composer, IOInterface $io): void
+    {
+        file_put_contents('lifecycle.log', "deactivate:VERSION\n", FILE_APPEND);
+    }
+    public function uninstall(Composer $composer, IOInterface $io): void
+    {
+        file_put_contents('lifecycle.log', "uninstall:VERSION\n", FILE_APPEND);
+    }
+}
+"""
+            stream.writestr("payload/src/Plugin.php", script.replace("VERSION", version))
+        packages.append({
+            "name": name, "version": version, "type": "composer-plugin",
+            "require": {"composer-plugin-api": "^2.0"},
+            "autoload": {"psr-4": {"FixtureLifecycle\\": "src/"}},
+            "extra": {"class": "FixtureLifecycle\\Plugin"},
+            "dist": {"type": "zip", "url": archive.as_uri()},
+        })
+    options = [flag for flag in flags if flag != "--no-plugins"]
+    for label, command in (("official", official), ("native", native)):
+        project = root / f"lifecycle-{label}"
+        project.mkdir()
+        manifest = {
+            "license": "MIT",
+            "require": {name: "1.0.0"},
+            "config": {"allow-plugins": {name: True}},
+            "scripts": {
+                "post-install-cmd": ["FixtureLifecycle\\Plugin::record", "@composer run-script nested"],
+                "nested": "FixtureLifecycle\\Plugin::record",
+            },
+            "repositories": [{"packagist.org": False}, {"type": "package", "package": packages}],
+        }
+        path = project / "composer.json"
+        path.write_text(json.dumps(manifest))
+        logfile = project / "lifecycle.log"
+        settings = dict(env, COMPOSER_HOME=str(project / "home"), COLUMNS="200")
+
+        def run(args, expected, status=0, extra_env=None, scripts=False):
+            logfile.unlink(missing_ok=True)
+            command_flags = [flag for flag in options if not scripts or flag != "--no-scripts"]
+            result = subprocess.run([*command, *args, *command_flags], cwd=project,
+                                    env=settings | (extra_env or {}), capture_output=True, text=True, timeout=15)
+            assert result.returncode == status, (label, args, result)
+            lines = logfile.read_text().splitlines() if logfile.exists() else []
+            assert lines == expected, (label, args, lines, result)
+            return result
+
+        run(["update", "--no-install", "--no-audit"], [])
+        lock = project / "composer.lock"
+        before = lock.read_bytes()
+        error = run(["install"], [], status=1, extra_env={"FAIL_ACTIVATION": "1.0.0"})
+        assert "fixture activation failed" in error.stderr, error
+        assert lock.read_bytes() == before and not (project / "vendor" / name).exists()
+        run(["install"], ["activate:1.0.0"])
+        run(["install"], ["activate:1.0.0", "post-install-cmd:1", "activate:1.0.0", "nested:1"], scripts=True)
+        run(["dump-autoload"], ["activate:1.0.0"])
+        run(["reinstall", name], ["activate:1.0.0", "deactivate:1.0.0", "uninstall:1.0.0", "activate:1.0.0"])
+        manifest["require"][name] = "2.0.0"
+        path.write_text(json.dumps(manifest))
+        if label == "native":
+            vendor = project / "vendor"
+            snapshot = vendor_snapshot(vendor, True)
+            failed = run(["update", "--no-audit"], ["activate:1.0.0", "deactivate:1.0.0"],
+                         status=1, extra_env={"FAIL_ACTIVATION": "2.0.0"})
+            assert "fixture activation failed" in failed.stderr
+            assert vendor_snapshot(vendor, True) == snapshot
+        run(["update", "--no-audit"], ["activate:1.0.0", "deactivate:1.0.0", "activate:2.0.0"])
+        run(["remove", name, "--no-audit"], [
+            "activate:2.0.0", "deactivate:2.0.0", "activate:2.0.0", "deactivate:2.0.0", "uninstall:2.0.0",
+        ])
+        assert not (project / "vendor" / name).exists()
+    print("Authorized plugin activation, replacement, removal and failed activation matched")
 
 
 def verify_exec(root, official, native, env):

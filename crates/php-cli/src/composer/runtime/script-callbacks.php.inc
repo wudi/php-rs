@@ -43,7 +43,7 @@ namespace Composer\Script {
 }
 
 namespace PhpRs\Composer {
-    final class ScriptIO
+    final class ScriptIO implements \Composer\IO\IOInterface
     {
         public function __construct(private bool $quiet) {}
         public function isInteractive(): bool { return false; }
@@ -52,18 +52,18 @@ namespace PhpRs\Composer {
         public function isDebug(): bool { return false; }
         public function isDecorated(): bool { return false; }
 
-        public function write($messages, bool $newline = true, int $verbosity = 1): void
+        public function write($messages, bool $newline = true, int $verbosity = self::NORMAL): void
         {
-            if (!$this->quiet && $verbosity <= 1) {
+            if (!$this->quiet && $verbosity <= self::NORMAL) {
                 foreach ((array) $messages as $message) {
                     echo $message, $newline ? "\n" : '';
                 }
             }
         }
 
-        public function writeError($messages, bool $newline = true, int $verbosity = 1): void
+        public function writeError($messages, bool $newline = true, int $verbosity = self::NORMAL): void
         {
-            if (!$this->quiet && $verbosity <= 1) {
+            if (!$this->quiet && $verbosity <= self::NORMAL) {
                 $stderr = fopen('php://stderr', 'wb');
                 foreach ((array) $messages as $message) {
                     fwrite($stderr, $message . ($newline ? "\n" : ''));
@@ -84,6 +84,27 @@ namespace PhpRs\Composer {
             return self::$composer ??= new \Composer\Composer();
         }
 
+
+        public static function plugins(string $operation, string $json, bool $quiet): ?string
+        {
+            try {
+                if ($operation === 'activate') {
+                    ScriptPlugins::activate($json, $quiet);
+                } else {
+                    foreach (json_decode($json, true, 512, JSON_THROW_ON_ERROR) as [$name, $uninstall]) {
+                        ScriptPlugins::remove($name, $uninstall, $quiet);
+                    }
+                }
+            } catch (\Throwable $exception) {
+                return $exception->getMessage();
+            }
+            return null;
+        }
+
+        public static function findClassFile(string $class)
+        {
+            return self::$loader?->findFile($class);
+        }
 
         public static function load(string $vendor, string $json): void
         {
