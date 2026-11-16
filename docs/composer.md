@@ -1,103 +1,134 @@
 # Native Composer
 
-The command lives in php-rs and reads the project's Composer manifest and lock
-file directly. The official Composer 2.11.2 PHAR is the comparison reference.
+The implementation lives in `crates/php-cli/src/composer` on
+`codex/builtin-composer`. It reads existing Composer manifests and lock files.
+The comparison reference is official Composer **2.11.2** running on PHP.
+The project goal is Composer compatibility and end-to-end performance in Rust.
+Framework and package behavior should come from Composer metadata and extension
+points.
 
-The installer stages ZIP distributions from a lock file on Unix. It uses
-libcurl for transfers, checks locked
-SHA-1 digests when present, and uses the system `unzip` utility. The installer
-publishes the staged vendor tree after all selected packages have been
-extracted. It writes `vendor/composer/installed.json`, `installed.php`, and
-the Composer 2.11.2 `InstalledVersions.php` runtime class. Rust generates the
-inventory and the version table. Projects can use the PHP runtime class to
-query that table.
+## Implemented
 
-When the installed inventory uses the standard vendor layout, a changed lock
-can update the vendor directory in place. Rust stages changes independently
-and atomically exchanges the directories on filesystems that support it.
-Packages with the same archive are retained. Source checkout updates and
-custom installer paths require further work.
+- **Dependency operations.** Native locked and lockless installs, updates,
+  require, remove, reinstall, lock refresh, and create-project. The resolver
+  handles platform requirements, aliases, virtual providers, path and Composer
+  repositories, and policy filters on the covered paths. `COMPOSER` selects
+  the manifest and its paired lock file.
+- **Install and cache.** ZIP distributions, supported locked Git sources, and
+  path repositories land in a staged vendor tree. Native install retains
+  unchanged packages and publishes the staged tree atomically on supported
+  filesystems. Downloads and extraction run concurrently. ZIP cache entries
+  can be reused across implementations. Native install supports mirrors,
+  checksum verification, offline and read-only caches, and download-only mode.
+  macOS directory clones and Linux reflinks accelerate supported cache paths.
+- **Layout and autoload.** Composer installed inventories and autoload
+  metadata, PSR-0, PSR-4, classmaps, file includes, optimized and authoritative
+  maps, APCu options, platform checks, and PHP and shell bin proxies. Legacy
+  dependency `target-dir` installs package contents under the declared
+  directory and resolves PSR-0 from the package base. Nested targets work
+  with ZIPs, cache restore, local Git checkouts, path links, bin proxies,
+  reinstall, updates, and removal in the differential fixture. Parent traversal
+  components in the target directory are rejected. PSR-4 with `target-dir`
+  reports the Composer incompatibility.
+- **Scripts and plugins.** Root shell scripts, named scripts, aliases,
+  `@php`, `@composer`, `@putenv`, and PHP static callbacks run through the
+  native CLI. PHP callbacks share a request and can read project metadata,
+  effective config, and lock data from `getComposer()`. Authorized plugins
+  support activation, deactivation, and uninstall. Plugin subscribers and
+  root scripts share script and package events, including priority order,
+  propagation, and originating events. Package callback failures can roll
+  back the vendor publication. `--no-scripts` suppresses root scripts while
+  plugin listeners still receive applicable events.
+- **Supporting commands.** Native commands include `init`, `show`, `search`,
+  `outdated`, `depends`, `prohibits`, `check-platform-reqs`, `validate`,
+  `diagnose`, `audit`, `config`, `repository`, `policy`, `status`, `bump`,
+  `fund`, `licenses`, `suggests`, `exec`, `archive`, and `clear-cache`.
+  `global` runs commands in the Composer home. `archive` can create ZIP and
+  TAR files. `clear-cache --gc` enforces expiry and ZIP cache size limits.
+
+Set `COMPOSER_MAX_PARALLEL_HTTP` to choose a download concurrency limit from
+1 to 50. The default is 32. The installer honors `COMPOSER_CACHE_DIR`,
+`COMPOSER_CACHE_FILES_DIR`, and `COMPOSER_DISABLE_NETWORK`.
+
+## Remaining work
+
+1. **Download extension points.** Implement `pre-file-download` and
+   `post-file-download` for package and repository transfers. The PHP
+   dispatcher runs on the command thread and Rust transfers run in workers.
+   Apply URL and cache-key changes before cache lookup, and verify mirror,
+   authentication, offline, and transport-policy behavior after a rewrite.
+   Plugins declaring `plugin-modifies-downloads` currently report unsupported.
+2. **Custom installers.** Implement the installer registration, installation
+   manager, and path hooks, including installer-managed paths outside vendor.
+   The current `Package::install_path` and `Package::base_path()` provide the
+   starting point for the install path and autoload mapping. Legacy
+   `composer-installer` plugins and `plugin-modifies-install-path` currently
+   report unsupported.
+3. **Plugin and event parity.** Extend the mutable Composer PHP APIs,
+   repository and package objects, full constraint APIs, IO, and plugin
+   capabilities. Package callbacks currently observe a logical repository
+   view while Rust publishes the physical vendor tree atomically. The timing
+   of filesystem changes within the batch differs from official Composer.
+   Aliases in the operation list need separate verification. Package hooks
+   run while the vendor transaction holds its lock. Recursive mutations
+   targeting that same vendor need a design and regression coverage.
+4. **Distribution and platform coverage.** Add extraction for non-ZIP
+   distributions, finish Windows install and proxy parity, and verify the
+   remaining constraint and solver diagnostics. Automatic cache GC on the
+   normal install path is pending. Lock updates currently serialize valid
+   Composer JSON with different indentation and key order.
+5. **CLI and diagnostics.** Implement remaining command discovery and
+   abbreviation behavior, completion, Symfony command classes, and
+   interactive plugin authorization. Native `diagnose` still has coverage
+   gaps for PHAR checks and GitHub OAuth. The `phpunit` bin proxy difference
+   in the 155-package fixture is a known byte-level discrepancy.
+
+## Verify and continue
+
+Use the release binary and a local official Composer 2.11.2 PHAR. These
+commands assume a working PHP binary on `PATH`.
 
 ```sh
+PHAR=/path/to/composer-2.11.2.phar
+php "$PHAR" --version
+cargo fmt --all --check
 cargo build --release -p php-cli --bin php-rs
-php-rs composer install --working-dir /path/to/project --no-plugins
+python3 -u tests/bench/composer_native_update.py "$PHAR"
+python3 -u tests/bench/composer_optimized_autoload.py "$PHAR"
+python3 -u tests/bench/composer_git_source.py "$PHAR"
+python3 -u tests/bench/composer_repository.py "$PHAR"
 ```
 
-This stage supports ordinary dist ZIP packages and `--no-dev`. Rust generates
-Unix PHP and shell binary proxies under `vendor/bin` or a configured bin
-directory inside the vendor directory. The autoloader handles PSR-0, PSR-4,
-explicit classmaps, and file includes, with development rules when enabled.
-The generated autoloader checks the PHP version and 64-bit runtime requirements.
-Setting `config.platform-check` to `true` also checks required extensions,
-and setting it to `false` suppresses the generated check. Extension provider
-matching uses the same version constraints as locked dependency validation.
-The installer warns when the lock fingerprint is stale and detects missing
-direct production and development requirements before downloading. It also
-checks supported version constraints against locked packages, aliases, and
-virtual providers. The fixed lock graph is checked for missing or incompatible
-transitive dependencies, conflicts, and overlapping replacements. Full
-constraint coverage and Composer's solver diagnostics remain in progress.
-Before downloading, Rust checks required PHP packages, extensions, and Composer
-API versions against the bundled php-rs platform and the lock's
-`platform-overrides`. It honors `--ignore-platform-reqs` and repeated
-`--ignore-platform-req` patterns, including `php+` for ignoring the upper bound.
-Linked library detection and platform conflict checks are still pending.
-Root pre/post-install and pre/post-autoload shell scripts run in the project
-directory. Script aliases, argument placeholders, `@php`, `@composer` and
-`@putenv` are supported. `@php` uses php-rs, and `@putenv` affects subsequent
-child script processes. Use `--no-scripts` to skip the hooks. Static PHP
-`Class::method` callbacks use the root and installed packages' autoload rules
-and share a PHP request within one command. The callback event exposes
-arguments, development mode, propagation control, and basic console IO.
-`getComposer()` provides read-only project package metadata, effective
-configuration, and lock data. Authorized Composer plugins can activate,
-deactivate, uninstall, and subscribe to script events. Listeners use Composer
-priority order and share the script event with root handlers. Plugins can
-observe package install, update, and uninstall events. Package callbacks receive
-the operation and a repository view for that phase of the transaction.
-Root package-event scripts share the event and run after priority-zero listeners.
-Custom installers, download and installation path hooks, mutable Composer
-services, Symfony command
-classes, Windows binary proxies,
-non-ZIP distributions and source checkouts
-remain to be implemented. The installer downloads and extracts packages in
-parallel with up to 32 workers by default. Set `COMPOSER_MAX_PARALLEL_HTTP`
-to choose a limit from 1 to 50.
-
-The installer reuses ZIP archives in Composer's dist cache. It resolves
-`COMPOSER_CACHE_FILES_DIR` and `COMPOSER_CACHE_DIR` and honors read-only cache
-settings and `--no-cache`. A cached archive with a lock checksum is checked
-before extraction. New archives are published atomically after extraction.
-`install --download-only` populates the ZIP cache after download and checksum
-validation, without creating or changing vendor. Linux uses file reflinks for
-cache snapshots when the filesystem supports them.
-Locked ZIP distributions can list preferred and fallback mirrors. The
-downloader expands URL templates and uses the selected URL before redirects
-as the cache key. Set `COMPOSER_DISABLE_NETWORK=1` to exercise offline
-reinstallation from the first URL's cache.
-
-On macOS filesystems that support copy-on-write directory clones, Rust also
-stores extracted ZIP trees next to the dist cache. The cache key covers the
-archive bytes, unzip executable, creation permissions, and locale settings.
-Restored trees are independent snapshots, and expired entries are replaced
-when reused.
-
-`php-rs composer clear-cache` clears the configured Composer cache and the
-extracted tree cache. `clear-cache --gc` removes expired entries and enforces
-`cache-files-maxsize` on the archive cache by removing the least recently
-accessed files first. Both commands respect read-only caches. Automatic
-garbage collection during installation remains pending.
-
-Compare cold and offline warm installs and verify bidirectional cache handoff
-with the official PHAR. The benchmark compares vendor trees and checks that
-the two input files remain byte-identical.
+The locked-install benchmark uses an existing `composer.json` and
+`composer.lock`, checks that both files stay byte-identical during install,
+and tests cache handoff in both directions.
 
 ```sh
-python3 tests/bench/composer_locked.py /path/to/project /path/to/composer-2.11.2.phar --no-dev
+python3 tests/bench/composer_locked.py /path/to/project "$PHAR" \
+    --runs 7 --optimize-autoloader
 ```
 
-Pass `--with-autoloader` to include autoload generation in the timings. This
-mode runs each generated autoloader and compares its maps and platform check.
-Each implementation has its own bootstrap files.
-Pass `--require-extracted-cache` to verify tree restoration on a compatible
-macOS filesystem.
+Use `--no-dev` to benchmark the production dependency set. Use
+`--require-extracted-cache` on compatible macOS filesystems to require reuse
+of extracted trees. The vendor comparison omits three generated bootstrap
+files and compares normalized installed JSON alongside the remaining files.
+The target-directory regression also executes the generated loader and bin
+proxy.
+
+## Measured checkpoint
+
+The local `target-dir` ZIP fixture used one official lock file and optimized
+autoload generation. The cold run started with a clean project and an empty
+cache. The warm run removed vendor and temporarily moved the source archive
+away, so installation had to use the populated cache. Both runs kept the
+lock file byte-identical and matched the benchmark vendor snapshot.
+
+| Scenario | Official Composer 2.11.2 | Rust | Speedup |
+| --- | ---: | ---: | ---: |
+| Cold local ZIP | 202.20 ms | 30.33 ms | 6.67× |
+| Warm offline with source ZIP absent | 197.43 ms | 26.61 ms | 7.42× |
+
+These are medians over seven measured runs on the same host. They cover
+this local fixture. Future measurements should include real project cold
+downloads, offline reinstalls, retained-vendor installs, and plugin-heavy
+cases with the same inputs for both implementations.
