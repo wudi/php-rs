@@ -145,6 +145,7 @@ def verify(root, official, native):
     verify_licenses(root, official, native, env, flags, run)
     verify_suggests(root, official, native, env, flags, run)
     verify_global(root, official, native, env, flags)
+    verify_config(root, official, native, env, flags)
     verify_root_git_version(root, official, native, env, flags)
     verify_non_git_root_versions(root, official, native, env, flags)
     verify_bump(root, official, native, env, flags)
@@ -2097,6 +2098,92 @@ def verify_global(root, official, native, env, flags):
         assert not (caller / "composer.lock").exists() and not (caller / "vendor").exists()
     assert reports[0] == reports[1], reports
     print("Global home creation, require/update, query, binary arguments and exit code, and removal matched")
+
+
+def verify_config(root, official, native, env, flags):
+    project = root / "config"
+    project.mkdir()
+    home = project / "home"
+    manifest = project / "composer.json"
+    lock = project / "composer.lock"
+    lock.write_text('{"packages":[],"packages-dev":[]}\n')
+    original_lock = lock.read_bytes()
+    env = env | {"COMPOSER_HOME": str(home), "COMPOSER_CACHE_DIR": str(project / "cache")}
+    flags = [flag for flag in flags if flag != "--no-scripts"]
+    reports = []
+    for command in (official, native):
+        if home.exists():
+            shutil.rmtree(home)
+        (project / "auth.json").unlink(missing_ok=True)
+        manifest.write_text('{"name":"fixture/config","version":"1.0.0","config":{"vendor-dir":"./deps"}}\n')
+        (project / "alt.json").write_text('{"name":"fixture/custom","version":"1.0.0"}\n')
+
+        def execute(*args, expected=0, overrides=None):
+            result = subprocess.run([*command, "config", *args, *flags], cwd=project,
+                                    env=env | (overrides or {}), capture_output=True, timeout=20)
+            assert result.returncode == expected, (args, result)
+            return result.stdout, result.stderr
+
+        outputs = [execute("--list", "--source")]
+        outputs.append(execute("--global", "bin-dir", "--source"))
+        execute("--global", "process-timeout", "41")
+        execute("--global", "sort-packages", "true")
+        outputs.append(execute("process-timeout", "--source"))
+        outputs.append(execute("process-timeout", "--source", overrides={"COMPOSER_PROCESS_TIMEOUT": "9"}))
+        outputs.append(execute("bin-dir", "--absolute", "--source"))
+        outputs.append(execute("bin-dir", "--source"))
+        execute("platform.php", "8.3.4")
+        execute("platform.ext-fixture", "false")
+        execute("cache-files-maxsize", "128MiB")
+        outputs.append(execute("cache-files-maxsize"))
+        execute("allow-plugins.fixture/plugin", "true")
+        execute("extra.alpha", "--json", '{"z":1,"m":[4]}')
+        execute("extra.alpha", "--json", "--merge", '{"a":2,"z":3}')
+        execute("suggest.fixture/cli", "Optional", "CLI")
+        execute("scripts.check", "echo first", "echo second")
+        execute("repositories.fallback", "composer", "https://fallback.invalid")
+        execute("repo.primary", "composer", "https://primary.invalid")
+        execute("repo.local", "--append", '{"type":"path","url":"packages/*"}')
+        execute("repo.packagist.org", "false")
+        execute("http-basic.example.invalid", "fixture-user", "fixture-password")
+        assert "fixture-password" not in manifest.read_text()
+        auth = project / "auth.json"
+        assert auth.stat().st_mode & 0o777 == 0o600
+        outputs.append(execute("http-basic.example.invalid"))
+        saved_auth = json.loads(auth.read_bytes())
+        for key in ("platform", "allow-plugins.fixture/plugin", "extra.alpha", "suggest.fixture/cli", "repositories"):
+            outputs.append(execute(key))
+        execute("--file", "alt.json", "description", "test config file")
+        execute("--unset", "platform.ext-fixture")
+        execute("--unset", "repositories.fallback")
+        execute("--unset", "http-basic.example.invalid")
+        before_invalid = manifest.read_bytes()
+        execute("extra.alpha", "--json", "not JSON", expected=1)
+        assert manifest.read_bytes() == before_invalid
+        assert lock.read_bytes() == original_lock
+        reports.append((outputs, saved_auth, json.loads(auth.read_bytes()),
+                        json.loads(manifest.read_bytes()), json.loads((project / "alt.json").read_bytes()),
+                        json.loads((home / "config.json").read_bytes())))
+    assert reports[0] == reports[1], [
+        (index, left, right) for index, (left, right) in
+        enumerate(zip(reports[0], reports[1])) if left != right
+    ]
+    handoff = root / "config-handoff"
+    handoff.mkdir()
+    (handoff / "composer.json").write_text(json.dumps({
+        "name": "fixture/config-handoff", "version": "1.0.0",
+        "require": {"fixture/meta": "1.0.0"},
+    }))
+    for args in (("vendor-dir", "deps"),
+                 ("repo.fixture", '{"type":"package","package":{"name":"fixture/meta","version":"1.0.0","type":"metapackage"}}'),
+                 ("repo.packagist.org", "false")):
+        subprocess.run([*native, "config", *args, *flags], cwd=handoff, env=env,
+                       check=True, capture_output=True, timeout=20)
+    subprocess.run([*official, "update", "--no-audit", *flags], cwd=handoff, env=env,
+                   check=True, capture_output=True, timeout=20)
+    assert (handoff / "deps/composer/installed.json").is_file()
+    assert json.loads((handoff / "composer.lock").read_bytes())["packages"][0]["name"] == "fixture/meta"
+    print("Project and global config, sources, paths, repositories, JSON and private auth matched")
 
 
 def verify_root_git_version(root, official, native, env, flags):

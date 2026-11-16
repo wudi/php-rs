@@ -25,6 +25,7 @@ const CONTENT_FIELDS: &[&str] = &[
     "extra",
 ];
 
+#[derive(Clone)]
 pub(super) enum Json {
     Null,
     Bool(bool),

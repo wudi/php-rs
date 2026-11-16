@@ -142,7 +142,7 @@ fn empty_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn archive_budget(manifest: &Value) -> Result<u64> {
+pub(super) fn archive_budget(manifest: &Value) -> Result<u64> {
     static SIZE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)^\s*([0-9.]+)\s*([kmg])?(?:i?b)?\s*$").unwrap());
     let value = &manifest["config"]["cache-files-maxsize"];

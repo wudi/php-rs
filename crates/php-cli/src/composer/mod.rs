@@ -7,6 +7,7 @@ mod bump;
 mod cache;
 mod check_platform;
 mod clear_cache;
+mod config;
 mod constraint;
 mod cooldown;
 mod create;
@@ -106,6 +107,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
 fn run_command(command: Option<&str>, args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     match command {
         Some("audit") => audit::run(args),
+        Some("config") => config::run(args),
         Some("fund") => fund::run(args),
         Some("licenses") => licenses::run(args),
         Some("suggests" | "suggest") => suggests::run(args),
