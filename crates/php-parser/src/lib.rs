@@ -3,7 +3,9 @@
 //! `Zend/zend_language_parser.y` with actions stripped). The generic parse
 //! tree is then converted into a `php_ast` program in `tree.rs`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use lrlex::{DefaultLexeme, DefaultLexerTypes, LRNonStreamingLexer};
 use lrpar::Lexeme;
@@ -15,7 +17,10 @@ include!(concat!(env!("OUT_DIR"), "/rule_map.rs"));
 include!(concat!(env!("OUT_DIR"), "/err_table.rs"));
 
 pub mod lit;
+mod token_roles;
 pub(crate) mod tree;
+
+pub use token_roles::{FormattingSyntax, TokenRole};
 
 use lit::Num;
 
@@ -204,27 +209,31 @@ pub struct ParseError {
 const YYMAXDEPTH: usize = 10000;
 
 type LT = DefaultLexerTypes;
+type ParseNode = lrpar::parser::_deprecated_moved_::Node<DefaultLexeme<u32>, u32>;
+
+static TERMINAL_IDS: LazyLock<HashMap<&'static str, u32>> =
+    LazyLock::new(|| TOKENS.iter().copied().collect());
 
 /// Grammar terminal name for a lexer token kind (None: dropped before the parser).
-fn terminal(k: K) -> Option<String> {
+fn terminal(k: K, char_buffer: &mut [u8; 4]) -> Option<Cow<'_, str>> {
     Some(match k {
         K::Whitespace | K::Comment | K::DocComment | K::OpenTag => return None,
-        K::CloseTag => ";".into(),
-        K::OpenTagWithEcho => "T_ECHO".into(),
-        K::Char(c) => format!("{}", c as char),
-        other => other.name().into_owned(),
+        K::CloseTag => Cow::Borrowed(";"),
+        K::OpenTagWithEcho => Cow::Borrowed("T_ECHO"),
+        K::Char(c) => Cow::Borrowed((c as char).encode_utf8(char_buffer)),
+        other => other.name(),
     })
 }
 
 /// Turn the scanned token stream into lrpar lexemes. Returns Err on a grammar
 /// terminal with no token id (a lexer/parser naming mismatch).
 fn lexemes(
-    ids: &HashMap<String, u32>,
     src: &[u8],
-    tokens: Vec<php_lexer::Token>,
+    tokens: &[php_lexer::Token],
     mut errors: Vec<php_lexer::LexError>,
 ) -> Result<(Vec<DefaultLexeme<u32>>, Vec<php_lexer::LexError>), String> {
     let mut out = Vec::new();
+    let mut char_buffer = [0; 4];
     for t in tokens {
         if t.kind == K::BadCharacter {
             // Zend returns T_BAD_CHARACTER, which appears in no rule, so the
@@ -239,11 +248,11 @@ fn lexemes(
             });
             continue;
         }
-        let Some(name) = terminal(t.kind) else {
+        let Some(name) = terminal(t.kind, &mut char_buffer) else {
             continue;
         };
-        let Some(&id) = ids.get(&name) else {
-            return Err(name);
+        let Some(&id) = TERMINAL_IDS.get(name.as_ref()) else {
+            return Err(name.into_owned());
         };
         out.push(DefaultLexeme::new(id, t.start, t.end - t.start));
     }
@@ -259,21 +268,29 @@ fn lexeme_span(l: &DefaultLexeme<u32>) -> lrpar::Span {
 /// A successful parse: the generic tree plus the scanner tokens the parser
 /// consumed (used to replay `zend_lex_tstring` feedback).
 pub struct ParseTree {
-    pub tree: lrpar::parser::_deprecated_moved_::Node<DefaultLexeme<u32>, u32>,
+    pub tree: ParseNode,
     pub tokens: Vec<php_lexer::Token>,
 }
 
 fn parse_tree(src: &[u8], short_tags: bool) -> Result<ParseTree, ParseError> {
-    let ids: HashMap<String, u32> = TOKENS.iter().map(|(k, v)| (k.to_string(), *v)).collect();
     let (tokens, lex_errors) = php_lexer::tokenize_and_errors(src, short_tags);
-    let (lexemes, lex_errors) =
-        lexemes(&ids, src, tokens.clone(), lex_errors).map_err(|name| ParseError {
-            line: 0,
-            message: format!("no grammar terminal for {name}"),
-            offset: 0,
-            scanner: false,
-        })?;
-    let text = String::from_utf8_lossy(src).into_owned();
+    let tree = parse_lexed_tree(src, &tokens, lex_errors)?;
+    Ok(ParseTree { tree, tokens })
+}
+
+fn parse_lexed_tree(
+    src: &[u8],
+    tokens: &[php_lexer::Token],
+    lex_errors: Vec<php_lexer::LexError>,
+) -> Result<ParseNode, ParseError> {
+    let ids = &*TERMINAL_IDS;
+    let (lexemes, lex_errors) = lexemes(src, tokens, lex_errors).map_err(|name| ParseError {
+        line: 0,
+        message: format!("no grammar terminal for {name}"),
+        offset: 0,
+        scanner: false,
+    })?;
+    let text = String::from_utf8_lossy(src);
     let mut nl = cfgrammar::NewlineCache::new();
     nl.feed(&text);
     let lexer: LRNonStreamingLexer<LT> =
@@ -297,7 +314,7 @@ fn parse_tree(src: &[u8], short_tags: bool) -> Result<ParseTree, ParseError> {
     // YYMAXDEPTH aborts before the parser can report a syntax error.
     let mut depth = 0usize;
     let mut overflow = None;
-    for t in &tokens {
+    for t in tokens {
         match t.kind {
             K::Char(b'[' | b'(' | b'{') => {
                 depth += 1;
@@ -337,14 +354,12 @@ fn parse_tree(src: &[u8], short_tags: bool) -> Result<ParseTree, ParseError> {
         }
     }
     match errs.first() {
-        None => tree
-            .map(|tree| ParseTree { tree, tokens })
-            .ok_or_else(|| ParseError {
-                line: 0,
-                message: "empty parse".into(),
-                offset: 0,
-                scanner: false,
-            }),
+        None => tree.ok_or_else(|| ParseError {
+            line: 0,
+            message: "empty parse".into(),
+            offset: 0,
+            scanner: false,
+        }),
         Some(e) => {
             let (start, len, tok) = match e {
                 lrpar::LexParseError::ParseError(p) => {
@@ -365,7 +380,7 @@ fn parse_tree(src: &[u8], short_tags: bool) -> Result<ParseTree, ParseError> {
             };
             let line = 1 + src[..line_at].iter().filter(|&&b| b == b'\n').count() as u32;
             let name = tok
-                .and_then(|t| ids.iter().find(|(_, v)| **v == t).map(|(k, _)| k.clone()))
+                .and_then(|t| ids.iter().find(|(_, v)| **v == t).map(|(k, _)| *k))
                 .unwrap_or_default();
             let text = if at_eof {
                 &[][..]
@@ -381,8 +396,8 @@ fn parse_tree(src: &[u8], short_tags: bool) -> Result<ParseTree, ParseError> {
                 .chain(std::iter::once(ERR_EOF))
                 .collect();
             let mut names: Vec<&str> = vec![""; TOKENS.len()];
-            for (k, v) in &ids {
-                names[*v as usize] = k.as_str();
+            for (&k, &v) in ids {
+                names[v as usize] = k;
             }
             let mut clause = zend_err::expecting_clause(&stream, &names);
             // `namespace NAMEspace\xyz` is scanned as a namespace-relative
@@ -398,7 +413,7 @@ fn parse_tree(src: &[u8], short_tags: bool) -> Result<ParseTree, ParseError> {
             }
             let message = format!(
                 "syntax error, unexpected {}{clause}",
-                zend_err::unexpected(&name, text, at_eof)
+                zend_err::unexpected(name, text, at_eof)
             );
             Err(ParseError {
                 line,
@@ -612,9 +627,48 @@ pub fn parse(src: &[u8]) -> Result<php_ast::Program, ParseError> {
 
 /// Like [`parse`], with the `short_open_tag` setting chosen by the caller.
 pub fn parse_with(src: &[u8], short_tags: bool) -> Result<php_ast::Program, ParseError> {
-    let p = parse_tree(src, short_tags)?;
-    let ctx = tree::Ctx::new(src);
-    if let Some((line, offset)) = tree::invalid_open_echo_identifier(&ctx, &p.tree) {
+    let (tokens, errors) = php_lexer::tokenize_and_errors(src, short_tags);
+    parse_tokens(src, &tokens, errors)
+}
+
+/// Parse the tokens and scanner errors from `tokenize_and_errors` for `src`.
+pub fn parse_tokens(
+    src: &[u8],
+    tokens: &[php_lexer::Token],
+    errors: Vec<php_lexer::LexError>,
+) -> Result<php_ast::Program, ParseError> {
+    let tree = parse_lexed_tree(src, tokens, errors)?;
+    build_ast(src, &tree, tokens)
+}
+
+/// Parse once and retain the grammar roles and statement boundaries needed for formatting.
+pub fn parse_for_formatting(
+    src: &[u8],
+    short_tags: bool,
+) -> Result<(php_ast::Program, FormattingSyntax), ParseError> {
+    let (tokens, errors) = php_lexer::tokenize_and_errors(src, short_tags);
+    parse_tokens_for_formatting(src, &tokens, errors)
+}
+
+/// Like `parse_tokens`, with grammar roles and statement boundaries.
+pub fn parse_tokens_for_formatting(
+    src: &[u8],
+    tokens: &[php_lexer::Token],
+    errors: Vec<php_lexer::LexError>,
+) -> Result<(php_ast::Program, FormattingSyntax), ParseError> {
+    let tree = parse_lexed_tree(src, tokens, errors)?;
+    let program = build_ast(src, &tree, tokens)?;
+    let syntax = token_roles::formatting_syntax(src, &tree, &program);
+    Ok((program, syntax))
+}
+
+fn build_ast(
+    src: &[u8],
+    tree: &ParseNode,
+    tokens: &[php_lexer::Token],
+) -> Result<php_ast::Program, ParseError> {
+    let ctx = tree::Ctx::new(src, tokens);
+    if let Some((line, offset)) = tree::invalid_open_echo_identifier(&ctx, tree) {
         return Err(ParseError {
             line,
             message: r#"Cannot use "<?=" as an identifier"#.to_string(),
@@ -622,12 +676,29 @@ pub fn parse_with(src: &[u8], short_tags: bool) -> Result<php_ast::Program, Pars
             scanner: false,
         });
     }
-    Ok(tree::program(&ctx, &p.tree))
+    Ok(tree::program(&ctx, tree))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doc_comments_use_the_parsers_short_tag_setting() {
+        use php_ast::StmtKind;
+
+        let source = b"<? /** short tag */ ?>\n<?php class Foo {}";
+        for short_tags in [false, true] {
+            let program = parse_with(source, short_tags).unwrap();
+            let StmtKind::Class(class) = &program.last().unwrap().kind else {
+                panic!("expected a class declaration");
+            };
+            assert_eq!(
+                class.doc.as_deref(),
+                short_tags.then_some(b"/** short tag */".as_slice())
+            );
+        }
+    }
 
     #[test]
     fn accepts_core_syntax() {

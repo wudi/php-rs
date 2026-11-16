@@ -155,6 +155,7 @@ pub struct Closure {
     pub attrs: Vec<Attribute>,
     /// `decl->doc_comment` (`backup_doc_comment` after the `function` keyword)
     pub doc: Option<Bytes>,
+    pub doc_span: Option<Span>,
     /// line of the `function` keyword (`decl->start_lineno`)
     pub kw_line: u32,
 }
@@ -169,6 +170,7 @@ pub struct ArrowFn {
     pub attrs: Vec<Attribute>,
     /// `decl->doc_comment` (`backup_doc_comment` after the `fn` keyword)
     pub doc: Option<Bytes>,
+    pub doc_span: Option<Span>,
     /// line of the `fn` keyword (`decl->start_lineno`)
     pub kw_line: u32,
 }

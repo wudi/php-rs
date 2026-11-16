@@ -2,6 +2,7 @@ use crate::{Arg, Expr, Span};
 
 pub type Bytes = Vec<u8>;
 
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NameKind {
     /// `Foo\Bar`
@@ -13,6 +14,7 @@ pub enum NameKind {
 }
 
 /// A possibly-qualified name; `parts` holds the text without a leading `\` or `namespace\`.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, PartialEq, Debug)]
 pub struct Name {
     pub kind: NameKind,
@@ -199,8 +201,9 @@ pub struct StaticVar {
 #[derive(Clone, PartialEq, Debug)]
 pub struct FuncDecl {
     pub attrs: Vec<Attribute>,
-    /// preceding doc comment (without the `/**` delimiters stripped)
+    /// Preceding doc comment, including its delimiters.
     pub doc: Option<Bytes>,
+    pub doc_span: Option<Span>,
     pub by_ref: bool,
     pub name: Bytes,
     pub params: Vec<Param>,
@@ -288,6 +291,8 @@ pub enum TraitAdaptation {
         method: Bytes,
         modifiers: Modifiers,
         alias: Option<Bytes>,
+        /// the new alias token, when a name is supplied
+        alias_span: Option<Span>,
         /// the adapted method name token
         name_span: Span,
         span: Span,
@@ -298,6 +303,7 @@ pub enum TraitAdaptation {
 pub struct Method {
     pub attrs: Vec<Attribute>,
     pub doc: Option<Bytes>,
+    pub doc_span: Option<Span>,
     pub modifiers: Modifiers,
     pub by_ref: bool,
     pub name: Bytes,

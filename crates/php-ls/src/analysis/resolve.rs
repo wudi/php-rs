@@ -7,12 +7,13 @@
 use std::collections::HashMap;
 
 use php_ast::{Name, NameKind, UseKind};
+use smallvec::SmallVec;
 
-use super::Scope;
+use super::{CallArg, CallSite, CallTarget, FileAnalysis, Scope, VarOccurrence};
 
 /// One namespace block's imports. Index 0 of a file's context table is the
 /// global namespace.
-#[derive(Clone, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct NsContext {
     pub namespace: String,
     /// lowercase alias -> fully qualified name
@@ -44,6 +45,14 @@ impl NsContext {
             UseKind::Const => {
                 self.consts.insert(alias, fqn);
             }
+        }
+    }
+
+    pub fn has_import(&self, kind: UseKind, name: &str) -> bool {
+        match kind {
+            UseKind::Class => self.classes.contains_key(&name.to_lowercase()),
+            UseKind::Function => self.functions.contains_key(&name.to_lowercase()),
+            UseKind::Const => self.consts.contains_key(name),
         }
     }
 
@@ -82,6 +91,14 @@ impl NsContext {
     /// Candidate names for a function reference, in lookup order.
     pub fn function_candidates(&self, name: &Name) -> Vec<String> {
         self.candidates(name, &self.functions, false)
+    }
+
+    fn may_call_extract(&self, name: &Name) -> bool {
+        (name_text(name).eq_ignore_ascii_case("extract") || !self.functions.is_empty())
+            && self
+                .function_candidates(name)
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case("extract"))
     }
 
     /// Candidate names for a constant reference, in lookup order.
@@ -144,6 +161,152 @@ pub fn binding_scope(scopes: &[Scope], mut scope: usize, name: &str) -> usize {
         }
         scope = parent;
     }
+}
+
+/// Reads that lack a preceding local write. Calls with by-reference
+/// parameters can suppress these candidates after workspace resolution.
+fn unbound_variable_reads(
+    analysis: &FileAnalysis,
+    source_len: usize,
+) -> impl Iterator<Item = UnboundVariableRead<'_>> {
+    let mut dynamic_scopes: Vec<_> = analysis
+        .scopes
+        .iter()
+        .map(|scope| scope.dynamic_locals)
+        .collect();
+    for call in &analysis.calls {
+        if !dynamic_scopes[call.scope]
+            && let CallTarget::Function(name) = &call.target
+            && analysis.contexts[call.ctx as usize].may_call_extract(name)
+        {
+            dynamic_scopes[call.scope] = true;
+        }
+    }
+    let mut writes = HashMap::new();
+    for occurrence in analysis.vars.iter().filter(|occurrence| occurrence.write) {
+        first_variable_write(
+            &mut writes,
+            (occurrence.scope, &occurrence.name),
+            occurrence.at,
+        );
+    }
+    analysis.vars.iter().filter_map(move |occurrence| {
+        if (occurrence.write && occurrence.origin != super::VariableOrigin::ValueCapture)
+            || occurrence.guarded
+            || is_superglobal(&occurrence.name)
+            || occurrence.span.start as usize >= source_len
+        {
+            return None;
+        }
+        let name = occurrence.name.as_str();
+        let mut sites = VariableReadSites::new();
+        let (mut scope, mut at) = if occurrence.origin == super::VariableOrigin::ValueCapture {
+            let closure = &analysis.scopes[occurrence.scope];
+            (
+                closure.parent.expect("closure has an enclosing scope"),
+                closure.span.start,
+            )
+        } else {
+            (occurrence.scope, occurrence.at)
+        };
+        loop {
+            let current = &analysis.scopes[scope];
+            if dynamic_scopes[scope]
+                || writes.get(&(scope, name)).is_some_and(|write| *write <= at)
+                || current
+                    .guarded_captures
+                    .iter()
+                    .any(|captured| captured == name)
+            {
+                return None;
+            }
+            sites.push((scope, at));
+            if !current.implicit_parent {
+                return Some(UnboundVariableRead { occurrence, sites });
+            }
+            // Each arrow captures by value when that particular closure is
+            // created. A later write in its parent cannot initialize it.
+            scope = current
+                .parent
+                .expect("arrow function has an enclosing scope");
+            at = current.span.start;
+        }
+    })
+}
+
+/// Local read position followed by each enclosing arrow's capture cutoff.
+pub(crate) type VariableReadSites = SmallVec<[(usize, u32); 1]>;
+
+pub(crate) struct UnboundVariableRead<'a> {
+    pub(crate) occurrence: &'a VarOccurrence,
+    pub(crate) sites: VariableReadSites,
+}
+
+pub(crate) struct UnboundVariableReads<'a> {
+    pub(crate) reads: Vec<UnboundVariableRead<'a>>,
+    last_reads: HashMap<(usize, &'a str), u32>,
+}
+
+impl<'a> UnboundVariableReads<'a> {
+    pub(crate) fn new(analysis: &'a FileAnalysis, source_len: usize) -> Self {
+        let reads: Vec<_> = unbound_variable_reads(analysis, source_len).collect();
+        let mut last_reads = HashMap::new();
+        for read in &reads {
+            for &(scope, at) in &read.sites {
+                last_reads
+                    .entry((scope, read.occurrence.name.as_str()))
+                    .and_modify(|last: &mut u32| *last = (*last).max(at))
+                    .or_insert(at);
+            }
+        }
+        Self { reads, last_reads }
+    }
+
+    /// Arguments that could supply a write before a candidate read.
+    pub(crate) fn possible_outputs<'b>(
+        &'b self,
+        call: &'b CallSite,
+    ) -> impl Iterator<Item = (usize, &'b CallArg, usize)> + 'b {
+        call.args
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, arg)| {
+                let name = arg.var.as_deref()?;
+                let scope = call.scope;
+                let last = *self.last_reads.get(&(scope, name))?;
+                (arg.span.start <= last).then_some((index, arg, scope))
+            })
+    }
+}
+
+pub(crate) fn first_variable_write<'a>(
+    writes: &mut HashMap<(usize, &'a str), u32>,
+    key: (usize, &'a str),
+    at: u32,
+) {
+    writes
+        .entry(key)
+        .and_modify(|first| *first = (*first).min(at))
+        .or_insert(at);
+}
+
+fn is_superglobal(name: &str) -> bool {
+    matches!(
+        name,
+        "this"
+            | "GLOBALS"
+            | "_SERVER"
+            | "_GET"
+            | "_POST"
+            | "_FILES"
+            | "_COOKIE"
+            | "_SESSION"
+            | "_REQUEST"
+            | "_ENV"
+            | "http_response_header"
+            | "argc"
+            | "argv"
+    )
 }
 
 /// Names visible from `scope`, innermost first, without duplicates.

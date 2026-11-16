@@ -14,12 +14,16 @@ pub struct Config {
     pub max_index_files: usize,
     pub max_file_size: u64,
     pub short_open_tag: bool,
+    pub formatting_layout: bool,
+    pub formatting_embedded: bool,
     pub diagnostics: Diagnostics,
     pub inlay_hints: InlayHints,
     pub builtins: bool,
+    pub document_root: Option<std::path::PathBuf>,
+    pub code_lens_command: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Diagnostics {
     pub undefined_class: bool,
@@ -30,12 +34,17 @@ pub struct Diagnostics {
     pub undefined_constant: bool,
     pub undefined_class_constant: bool,
     pub type_errors: bool,
+    pub return_types: bool,
+    pub phpdoc_types: bool,
+    pub unreachable_code: bool,
+    pub deprecated_symbols: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct InlayHints {
     pub parameter_names: bool,
+    pub closure_parameter_types: bool,
     pub return_types: bool,
 }
 
@@ -48,10 +57,31 @@ impl Default for Config {
             max_index_files: 20_000,
             max_file_size: 2 * 1024 * 1024,
             short_open_tag: true,
+            formatting_layout: false,
+            formatting_embedded: false,
             diagnostics: Diagnostics::default(),
             inlay_hints: InlayHints::default(),
             builtins: true,
+            document_root: None,
+            code_lens_command: None,
         }
+    }
+}
+
+impl Diagnostics {
+    pub(crate) fn any_enabled(&self) -> bool {
+        self.undefined_class
+            || self.undefined_function
+            || self.undefined_member
+            || self.undefined_variable
+            || self.undefined_property
+            || self.undefined_constant
+            || self.undefined_class_constant
+            || self.type_errors
+            || self.return_types
+            || self.phpdoc_types
+            || self.unreachable_code
+            || self.deprecated_symbols
     }
 }
 
@@ -66,6 +96,10 @@ impl Default for Diagnostics {
             undefined_constant: false,
             undefined_class_constant: false,
             type_errors: false,
+            return_types: false,
+            phpdoc_types: false,
+            unreachable_code: false,
+            deprecated_symbols: false,
         }
     }
 }
@@ -74,6 +108,7 @@ impl Default for InlayHints {
     fn default() -> Self {
         Self {
             parameter_names: true,
+            closure_parameter_types: true,
             return_types: false,
         }
     }
@@ -101,6 +136,8 @@ mod tests {
     fn defaults() {
         let config = Config::from_value(&json!(null));
         assert!(config.index_vendor);
+        assert!(!config.formatting_layout);
+        assert!(!config.formatting_embedded);
         assert_eq!(config.max_index_files, 20_000);
         assert!(!config.diagnostics.undefined_class);
         assert!(!config.diagnostics.undefined_function);
@@ -118,9 +155,11 @@ mod tests {
         let flat = Config::from_value(&json!({ "maxIndexFiles": 5 }));
         assert_eq!(flat.max_index_files, 5);
         let nested = Config::from_value(&json!({
-            "phpLs": { "indexVendor": false, "inlayHints": { "returnTypes": true } }
+            "phpLs": { "indexVendor": false, "formattingLayout": true, "formattingEmbedded": true, "inlayHints": { "returnTypes": true } }
         }));
         assert!(!nested.index_vendor);
+        assert!(nested.formatting_layout);
+        assert!(nested.formatting_embedded);
         assert!(nested.inlay_hints.return_types);
         assert_eq!(nested.extensions, ["php", "inc", "phtml"]);
     }

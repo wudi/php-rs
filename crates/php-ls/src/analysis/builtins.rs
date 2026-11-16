@@ -3,6 +3,8 @@
 //! Lookups are binary searches over tables sorted at build time; nothing is
 //! read from disk and no stub is parsed at startup.
 
+use std::borrow::Cow;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MemberKind {
     Method,
@@ -44,6 +46,7 @@ pub struct BuiltinClass {
     pub name: &'static str,
     pub fqn: &'static str,
     pub kind: &'static str,
+    pub deprecated: bool,
     /// resolved lowercase FQNs
     pub extends: &'static [&'static str],
     /// resolved lowercase FQNs
@@ -56,24 +59,122 @@ pub struct BuiltinConstant {
     pub fqn: &'static str,
     pub detail: &'static str,
     pub doc: Option<&'static str>,
+    pub deprecated: bool,
+}
+
+struct StubLocation {
+    key: &'static str,
+    file: &'static str,
+    line: u32,
+    parameters: &'static [(&'static str, u32, u32, u32)],
 }
 
 include!(concat!(env!("OUT_DIR"), "/builtins_table.rs"));
 
-pub fn function(name: &str) -> Option<&'static BuiltinFunction> {
-    let key = name.to_lowercase();
-    let index = FUNCTIONS
-        .binary_search_by(|function| function.fqn.to_lowercase().cmp(&key))
+fn stub_location(key: &str) -> Option<&'static StubLocation> {
+    let index = SOURCE_LOCATIONS
+        .binary_search_by_key(&key, |location| location.key)
         .ok()?;
+    Some(&SOURCE_LOCATIONS[index])
+}
+
+pub(crate) fn source_location(key: &str) -> Option<(&'static str, u32)> {
+    let location = stub_location(key)?;
+    Some((location.file, location.line))
+}
+
+pub(crate) fn parameter_source_location(
+    key: &str,
+    name: &str,
+) -> Option<(&'static str, lsp_types::Range)> {
+    let location = stub_location(key)?;
+    let &(_, line, start, end) = location
+        .parameters
+        .iter()
+        .find(|(parameter, ..)| *parameter == name)?;
+    Some((
+        location.file,
+        lsp_types::Range::new(
+            lsp_types::Position::new(line, start),
+            lsp_types::Position::new(line, end),
+        ),
+    ))
+}
+
+#[derive(Default)]
+pub(crate) struct StubFiles {
+    directory: std::cell::RefCell<Option<std::path::PathBuf>>,
+}
+
+impl StubFiles {
+    /// Materialize a stub lazily so ordinary file URIs work in any LSP editor.
+    pub(crate) fn source(&self, name: &str) -> Option<std::path::PathBuf> {
+        use std::io::Write;
+        let (_, contents) = STUB_SOURCES.iter().find(|(file, _)| *file == name)?;
+        let mut directory = self.directory.try_borrow_mut().ok()?;
+        if directory.is_none() {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_nanos();
+            let path =
+                std::env::temp_dir().join(format!("php-ls-stubs-{}-{stamp}", std::process::id()));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(&path).ok()?;
+            *directory = Some(path);
+        }
+        let path = directory.as_ref()?.join(name);
+        if std::fs::read(&path).is_ok_and(|existing| existing == *contents) {
+            return Some(path);
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .ok()?;
+        if file.write_all(contents).is_err() {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+        Some(path)
+    }
+}
+
+impl Drop for StubFiles {
+    fn drop(&mut self) {
+        if let Some(path) = self.directory.get_mut().take() {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
+pub fn function(name: &str) -> Option<&'static BuiltinFunction> {
+    let key = folded_name(name);
+    let index = FUNCTION_NAMES.binary_search(&key.as_ref()).ok()?;
     Some(&FUNCTIONS[index])
 }
 
 pub fn class(name: &str) -> Option<&'static BuiltinClass> {
-    let key = name.to_lowercase();
-    let index = CLASSES
-        .binary_search_by(|class| class.fqn.to_lowercase().cmp(&key))
-        .ok()?;
+    let key = folded_name(name);
+    let index = CLASS_NAMES.binary_search(&key.as_ref()).ok()?;
     Some(&CLASSES[index])
+}
+
+fn folded_name(name: &str) -> Cow<'_, str> {
+    if name
+        .bytes()
+        .all(|byte| byte.is_ascii() && !byte.is_ascii_uppercase())
+    {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(name.to_lowercase())
+    }
 }
 
 pub fn constant(name: &str) -> Option<&'static BuiltinConstant> {
@@ -114,9 +215,71 @@ pub fn constants() -> &'static [BuiltinConstant] {
     CONSTANTS
 }
 
+// The generated tables are stably sorted by these keys. Completion uses
+// the first declaration of a duplicate, including its original metadata.
+fn first_of_each<T: 'static>(
+    entries: impl Iterator<Item = (&'static T, &'static str)>,
+) -> impl Iterator<Item = &'static T> {
+    let mut previous = None;
+    entries.filter_map(move |(entry, name)| (previous.replace(name) != Some(name)).then_some(entry))
+}
+
+pub(crate) fn completion_functions() -> impl Iterator<Item = &'static BuiltinFunction> {
+    first_of_each(FUNCTIONS.iter().zip(FUNCTION_NAMES.iter().copied()))
+}
+
+pub(crate) fn completion_classes() -> impl Iterator<Item = &'static BuiltinClass> {
+    first_of_each(CLASSES.iter().zip(CLASS_NAMES.iter().copied()))
+}
+
+pub(crate) fn completion_constants() -> impl Iterator<Item = &'static BuiltinConstant> {
+    first_of_each(CONSTANTS.iter().map(|entry| (entry, entry.fqn)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_uses_the_first_builtin_with_each_name() {
+        assert!(
+            FUNCTION_NAMES
+                .iter()
+                .copied()
+                .eq(functions().iter().map(|entry| entry.fqn.to_lowercase()))
+        );
+        assert!(
+            CLASS_NAMES
+                .iter()
+                .copied()
+                .eq(classes().iter().map(|entry| entry.fqn.to_lowercase()))
+        );
+
+        fn check<T>(
+            source: &[T],
+            actual: impl Iterator<Item = &'static T>,
+            key: impl Fn(&T) -> String,
+        ) where
+            T: 'static,
+        {
+            let mut seen = std::collections::HashSet::new();
+            let expected = source
+                .iter()
+                .filter(|entry| seen.insert(key(entry)))
+                .map(std::ptr::from_ref);
+            assert!(actual.map(std::ptr::from_ref).eq(expected));
+        }
+
+        check(functions(), completion_functions(), |entry| {
+            entry.fqn.to_lowercase()
+        });
+        check(classes(), completion_classes(), |entry| {
+            entry.fqn.to_lowercase()
+        });
+        check(constants(), completion_constants(), |entry| {
+            entry.fqn.to_owned()
+        });
+    }
 
     #[test]
     fn functions_are_generated_with_signatures() {

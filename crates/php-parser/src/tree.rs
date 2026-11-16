@@ -63,7 +63,7 @@ fn stmt(kind: StmtKind, line: u32, span: Span) -> Stmt {
 // ---------------------------------------------------------------------------
 
 /// Terminal text of the first token in the subtree.
-fn last_tok(n: &PNode) -> Option<&DefaultLexeme<u32>> {
+pub(crate) fn last_tok(n: &PNode) -> Option<&DefaultLexeme<u32>> {
     let mut stack = vec![n];
     while let Some(x) = stack.pop() {
         match x {
@@ -74,7 +74,7 @@ fn last_tok(n: &PNode) -> Option<&DefaultLexeme<u32>> {
     None
 }
 
-fn first_tok(n: &PNode) -> Option<&DefaultLexeme<u32>> {
+pub(crate) fn first_tok(n: &PNode) -> Option<&DefaultLexeme<u32>> {
     let mut stack = vec![n];
     while let Some(x) = stack.pop() {
         match x {
@@ -86,15 +86,16 @@ fn first_tok(n: &PNode) -> Option<&DefaultLexeme<u32>> {
 }
 
 impl<'a> Ctx<'a> {
-    pub fn new(src: &'a [u8]) -> Ctx<'a> {
+    pub fn new(src: &'a [u8], tokens: &[php_lexer::Token]) -> Ctx<'a> {
         let mut line_starts = vec![0usize];
         for (i, b) in src.iter().enumerate() {
             if *b == b'\n' {
                 line_starts.push(i + 1);
             }
         }
-        let tokens: Vec<_> = php_lexer::tokenize_with(src, true)
-            .into_iter()
+        let tokens: Vec<_> = tokens
+            .iter()
+            .copied()
             .filter(|t| {
                 !matches!(
                     t.kind,
@@ -157,6 +158,11 @@ impl<'a> Ctx<'a> {
     /// `/** d */ $x = 1; function f() {}` still gives `f` the comment, while
     /// `/** d */ const A = 1; function f() {}` gives it to `A`.
     fn doc_before(&self, at: usize, in_class: bool) -> Option<Bytes> {
+        let span = self.doc_span_before(at, in_class)?;
+        Some(self.src[span.start as usize..span.end as usize].to_vec())
+    }
+
+    fn doc_span_before(&self, at: usize, in_class: bool) -> Option<Span> {
         // `attribute: T_ATTRIBUTE backup_doc_comment attribute_group ... ']'
         // { CG(doc_comment) = $2; }`: `#[` saves the pending comment and clears
         // it, so a declaration after the group sees the comment before `#[`
@@ -214,7 +220,10 @@ impl<'a> Ctx<'a> {
             // a consumer before `at` is this declaration's own keyword
             // (`const A = 1`) only if nothing separated it from `at`
             let same = t.start >= at || !vis[pos + 1..seen].iter().any(sep);
-            return same.then(|| self.src[start.start..start.end].to_vec());
+            return same.then_some(Span {
+                start: start.start as u32,
+                end: start.end as u32,
+            });
         }
         None
     }
@@ -1474,7 +1483,8 @@ fn function_decl(ctx: &Ctx, n: &PNode) -> FuncDecl {
     let c = children(n);
     let by_ref = returns_ref(ctx, &c[1]);
     let name = ctx.text(&c[2]).to_vec();
-    let doc = ctx.doc_before(ctx.line_byte(n), false);
+    let doc_span = ctx.doc_span_before(ctx.line_byte(n), false);
+    let doc = doc_span.map(|span| ctx.src[span.start as usize..span.end as usize].to_vec());
     let params = parameter_list(ctx, &c[5]);
     let return_type = return_type(ctx, &c[7]);
     let mut body = Vec::new();
@@ -1482,6 +1492,7 @@ fn function_decl(ctx: &Ctx, n: &PNode) -> FuncDecl {
     FuncDecl {
         attrs: Vec::new(),
         doc,
+        doc_span,
         by_ref,
         name,
         params,
@@ -2048,9 +2059,11 @@ fn attributed_class_statement(ctx: &Ctx, n: &PNode, attrs: Vec<Attribute>) -> Me
                     (Some(body), ctx.line_of(&c[1]))
                 }
             };
+            let doc_span = ctx.doc_span_before(ctx.line_byte(n), true);
             Member::Method(Method {
                 attrs,
-                doc: ctx.doc_before(ctx.line_byte(n), true),
+                doc: doc_span.map(|span| ctx.src[span.start as usize..span.end as usize].to_vec()),
+                doc_span,
                 modifiers,
                 by_ref,
                 name,
@@ -2137,24 +2150,22 @@ fn trait_adaptation(ctx: &Ctx, n: &PNode) -> TraitAdaptation {
         // trait_alias: trait_method_reference T_AS ...
         let (tname, method, name_span) = trait_method_reference(ctx, &c[0]);
         let mut modifiers = Modifiers::default();
-        let mut alias: Option<Bytes> = None;
-        match &c[2] {
+        let alias_node = match &c[2] {
             x if ridx_if(x) == Some(zend_y::R_MEMBER_MODIFIER) => {
                 apply_member_modifiers(ctx, x, ModTarget::Method, &mut modifiers);
-                if c.len() > 3 {
-                    alias = Some(ctx.text(&c[3]).to_vec());
-                }
+                c.get(3)
             }
             x => {
                 // T_STRING or reserved_non_modifiers used as alias name
-                alias = Some(ctx.text(x).to_vec());
+                Some(x)
             }
-        }
+        };
         TraitAdaptation::Alias {
             trait_name: tname,
             method,
             modifiers,
-            alias,
+            alias: alias_node.map(|node| ctx.text(node).to_vec()),
+            alias_span: alias_node.map(|node| ctx.span(node)),
             name_span,
             span,
         }
@@ -3163,7 +3174,22 @@ fn inline_function(
     //   fn returns_ref backup_doc_comment '(' parameter_list ')' return_type T_DOUBLE_ARROW backup_fn_flags backup_lex_pos expr backup_fn_flags
     let c = children(n);
     let by_ref = returns_ref(ctx, &c[1]);
-    let doc = ctx.doc_before(ctx.line_byte(&c[3]), false);
+    let keyword = ctx.line_byte(&c[0]);
+    let parameters = ctx.line_byte(&c[3]);
+    // The inline declaration consumes the pending doc comment immediately
+    // before its parameter list. A doc comment after the keyword can replace
+    // one that was already pending before the keyword.
+    let start = ctx.tokens.partition_point(|token| token.start < keyword);
+    let end = ctx.tokens.partition_point(|token| token.start < parameters);
+    let doc_span = ctx.tokens[start..end]
+        .iter()
+        .rfind(|token| token.kind == php_lexer::TokenKind::DocComment)
+        .map(|token| Span {
+            start: token.start as u32,
+            end: token.end as u32,
+        })
+        .or_else(|| ctx.doc_span_before(parameters, false));
+    let doc = doc_span.map(|span| ctx.src[span.start as usize..span.end as usize].to_vec());
     let params = parameter_list(ctx, &c[4]);
     if ctx.is_kw(&c[0], "fn") {
         // arrow function: find return_type, then the body expr
@@ -3183,6 +3209,7 @@ fn inline_function(
                 body: boxed(body),
                 attrs,
                 doc,
+                doc_span,
                 kw_line: ctx.line_of(&c[0]),
             })),
             line,
@@ -3205,6 +3232,7 @@ fn inline_function(
                 body,
                 attrs,
                 doc,
+                doc_span,
                 kw_line: ctx.line_of(&c[0]),
             })),
             line,

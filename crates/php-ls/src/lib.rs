@@ -51,7 +51,7 @@ pub fn server_capabilities() -> ServerCapabilities {
         completion_provider: Some(CompletionOptions {
             resolve_provider: Some(true),
             trigger_characters: Some(
-                ["$", ">", "\\", ":", "(", ","]
+                ["$", ">", "\\", ":", "(", ",", "<", ".", "/"]
                     .iter()
                     .map(|value| (*value).to_owned())
                     .collect(),
@@ -76,6 +76,8 @@ pub fn server_capabilities() -> ServerCapabilities {
             prepare_provider: Some(true),
             work_done_progress_options: Default::default(),
         })),
+        document_formatting_provider: Some(OneOf::Left(true)),
+        document_range_formatting_provider: Some(OneOf::Left(true)),
         folding_range_provider: Some(FoldingRangeProviderCapability::Simple(true)),
         selection_range_provider: Some(SelectionRangeProviderCapability::Simple(true)),
         semantic_tokens_provider: Some(SemanticTokensServerCapabilities::SemanticTokensOptions(
@@ -91,9 +93,14 @@ pub fn server_capabilities() -> ServerCapabilities {
             resolve_provider: Some(false),
             work_done_progress_options: Default::default(),
         }),
+        inline_value_provider: Some(OneOf::Left(true)),
+        code_lens_provider: Some(lsp_types::CodeLensOptions {
+            resolve_provider: Some(true),
+        }),
         code_action_provider: Some(CodeActionProviderCapability::Options(CodeActionOptions {
             code_action_kinds: Some(vec![
                 CodeActionKind::QUICKFIX,
+                CodeActionKind::REFACTOR_REWRITE,
                 CodeActionKind::SOURCE_ORGANIZE_IMPORTS,
             ]),
             work_done_progress_options: Default::default(),
@@ -103,8 +110,10 @@ pub fn server_capabilities() -> ServerCapabilities {
         diagnostic_provider: Some(DiagnosticServerCapabilities::Options(DiagnosticOptions {
             identifier: Some("php-ls".to_owned()),
             inter_file_dependencies: true,
-            workspace_diagnostics: false,
-            work_done_progress_options: Default::default(),
+            workspace_diagnostics: true,
+            work_done_progress_options: lsp_types::WorkDoneProgressOptions {
+                work_done_progress: Some(true),
+            },
         })),
         workspace: Some(WorkspaceServerCapabilities {
             workspace_folders: Some(WorkspaceFoldersServerCapabilities {
@@ -123,12 +132,15 @@ pub fn run(connection: Connection) -> Result<()> {
     let params: InitializeParams = serde_json::from_value(params)?;
 
     let mut server = Server::new(connection, Config::default());
+    server.enable_background_indexing();
     protocol::apply_initialize(&mut server, &params);
 
     server
         .connection
         .initialize_finish(id, initialize_result()?)?;
 
+    // initialize_finish consumes the initialized notification.
+    protocol::initialized(&mut server);
     server.main_loop()
 }
 

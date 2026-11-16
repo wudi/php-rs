@@ -2,13 +2,20 @@
 //! `None` for methods it does not handle, so `protocol.rs` stays a flat list.
 
 pub mod code_actions;
+pub mod code_lens;
 pub mod completion;
+mod css;
 pub mod definition;
 pub mod diagnostics;
+mod embedded_formatting;
 pub mod folding;
+pub mod formatting;
 pub mod hierarchy;
 pub mod hover;
+mod implement_methods;
 pub mod inlay_hints;
+pub mod inline_values;
+mod javascript;
 pub mod links;
 pub mod references;
 pub mod rename;

@@ -387,6 +387,9 @@ fn token_map(
 ) -> HashMap<usize, (usize, TokenType, u32)> {
     let mut map = HashMap::new();
     for decl in &analysis.decls {
+        if decl.kind.is_class_like() && crate::analysis::is_anonymous_class(&decl.fqn) {
+            continue;
+        }
         let token_type = match decl.kind {
             DeclKind::Function => TokenType::Function,
             DeclKind::Method => TokenType::Method,
@@ -434,19 +437,17 @@ fn token_map(
         let token_type = match reference.kind {
             MemberKind::Method => TokenType::Method,
             MemberKind::Property => TokenType::Property,
-            MemberKind::ClassConst => {
-                match util::member_target_for_ref(server, analysis, reference) {
-                    Some(MemberTarget::Project(location))
-                        if matches!(
-                            server.index.decl(&location).map(|decl| decl.kind),
-                            Some(DeclKind::EnumCase)
-                        ) =>
-                    {
-                        TokenType::EnumMember
-                    }
-                    _ => TokenType::Property,
+            MemberKind::ClassConst => match util::member_target_for_ref(server, reference) {
+                Some(MemberTarget::Project(location))
+                    if matches!(
+                        server.index.decl(&location).map(|decl| decl.kind),
+                        Some(DeclKind::EnumCase)
+                    ) =>
+                {
+                    TokenType::EnumMember
                 }
-            }
+                _ => TokenType::Property,
+            },
         };
         map.insert(
             reference.span.start as usize,
@@ -456,8 +457,10 @@ fn token_map(
     for call in &analysis.calls {
         let token_type = match &call.target {
             CallTarget::Function(_) => TokenType::Function,
+            CallTarget::Callable(_) => continue,
             CallTarget::Method { .. } => TokenType::Method,
             CallTarget::Constructor { .. } => TokenType::Class,
+            CallTarget::AnonymousConstructor { .. } => continue,
         };
         map.insert(
             call.span.start as usize,

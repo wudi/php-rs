@@ -4,10 +4,11 @@
 //! compiles its builtins from. Parsing them at build time keeps the language
 //! server free of a runtime stub parse and of a link against `php-engine`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic::AssertUnwindSafe;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use php_ast::{
     ClassDecl, ClassKind, ConstItem, Expr, ExprKind, FuncDecl, Member, Modifiers, Name, Param,
@@ -27,6 +28,7 @@ struct Class {
     name: String,
     fqn: String,
     kind: &'static str,
+    deprecated: bool,
     extends: Vec<String>,
     implements: Vec<String>,
     members: Vec<MemberEntry>,
@@ -51,10 +53,12 @@ enum MemberEntry {
         name: String,
         detail: String,
         doc: Option<String>,
+        deprecated: bool,
     },
     EnumCase {
         name: String,
         doc: Option<String>,
+        deprecated: bool,
     },
 }
 
@@ -63,6 +67,49 @@ struct Constant {
     fqn: String,
     detail: String,
     doc: Option<String>,
+    deprecated: bool,
+}
+
+struct SourceLocation {
+    file: String,
+    line: u32,
+    parameters: Vec<(String, u32, u32, u32)>,
+}
+
+const RESERVED_NAME_PREFIX: &str = "__php_ls_";
+
+struct StubSource<'a> {
+    original: &'a str,
+    file: &'a str,
+    inserted_prefixes: Vec<usize>,
+}
+
+impl StubSource<'_> {
+    fn line_prefix(&self, offset: u32) -> (u32, &str) {
+        let offset = offset as usize;
+        let insertions = self
+            .inserted_prefixes
+            .partition_point(|start| *start < offset);
+        let prefix = &self.original[..offset - insertions * RESERVED_NAME_PREFIX.len()];
+        let line = prefix.bytes().filter(|byte| *byte == b'\n').count() as u32;
+        (line, prefix.rsplit('\n').next().unwrap())
+    }
+}
+
+fn hash_index_inputs(path: &Path, fingerprint: &mut DefaultHasher) {
+    if path.is_dir() {
+        let mut children: Vec<_> = std::fs::read_dir(path)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        children.sort();
+        for child in children {
+            hash_index_inputs(&child, fingerprint);
+        }
+    } else {
+        path.file_name().hash(fingerprint);
+        std::fs::read(path).unwrap().hash(fingerprint);
+    }
 }
 
 fn main() {
@@ -77,20 +124,44 @@ fn main() {
         .filter(|path| path.to_string_lossy().ends_with(".stub.php"))
         .collect();
     files.sort();
+    let mut index_fingerprint = DefaultHasher::new();
+    for input in [
+        "src",
+        "build.rs",
+        "Cargo.toml",
+        "../../Cargo.lock",
+        "../php-ast",
+        "../php-lexer",
+        "../php-parser",
+    ] {
+        let path = manifest.join(input);
+        println!("cargo:rerun-if-changed={}", path.display());
+        hash_index_inputs(&path, &mut index_fingerprint);
+    }
 
     let mut functions: Vec<Function> = Vec::new();
     let mut classes: Vec<Class> = Vec::new();
     let mut constants: Vec<Constant> = Vec::new();
     let mut failures = Vec::new();
+    let mut locations = BTreeMap::new();
 
     for path in &files {
         let raw = std::fs::read(path).unwrap();
-        let src = sentinel_reserved_names(&String::from_utf8_lossy(&raw));
+        path.file_name().hash(&mut index_fingerprint);
+        raw.hash(&mut index_fingerprint);
+        let original = std::str::from_utf8(&raw).unwrap();
+        let (src, inserted_prefixes) = sentinel_reserved_names(original);
+        let stub = StubSource {
+            original,
+            file: path.file_name().unwrap().to_str().unwrap(),
+            inserted_prefixes,
+        };
         let source = src.as_bytes();
         let parsed =
             std::panic::catch_unwind(AssertUnwindSafe(|| php_parser::parse_with(source, true)));
         match parsed {
             Ok(Ok(program)) => {
+                collect_locations(&program, "", &stub, &mut locations);
                 collect(
                     &program,
                     String::new(),
@@ -104,6 +175,10 @@ fn main() {
             Err(_) => failures.push(format!("{}: parser panicked", path.display())),
         }
     }
+    println!(
+        "cargo:rustc-env=PHP_LS_INDEX_BUILD={:016x}",
+        index_fingerprint.finish()
+    );
 
     if !failures.is_empty() {
         panic!("php-ls: cannot parse stubs:\n{}", failures.join("\n"));
@@ -128,31 +203,179 @@ fn main() {
         constants.len()
     );
 
-    functions.sort_by(|a, b| a.fqn.to_lowercase().cmp(&b.fqn.to_lowercase()));
-    classes.sort_by(|a, b| a.fqn.to_lowercase().cmp(&b.fqn.to_lowercase()));
+    functions.sort_by_cached_key(|entry| entry.fqn.to_lowercase());
+    classes.sort_by_cached_key(|entry| entry.fqn.to_lowercase());
     constants.sort_by(|a, b| a.fqn.cmp(&b.fqn));
 
     let mut out = String::new();
     write_functions(&mut out, &functions);
     write_classes(&mut out, &classes);
     write_constants(&mut out, &constants);
+    write_folded_names(
+        &mut out,
+        "FUNCTION_NAMES",
+        functions.iter().map(|entry| entry.fqn.as_str()),
+    );
+    write_folded_names(
+        &mut out,
+        "CLASS_NAMES",
+        classes.iter().map(|entry| entry.fqn.as_str()),
+    );
+
+    out.push_str("static SOURCE_LOCATIONS: &[StubLocation] = &[\n");
+    for (symbol, location) in locations {
+        let SourceLocation {
+            file,
+            line,
+            parameters,
+        } = location;
+        writeln!(
+            out,
+            "    StubLocation {{ key: {symbol:?}, file: {file:?}, line: {line}, parameters: &["
+        )
+        .unwrap();
+        for (name, line, start, end) in parameters {
+            writeln!(out, "        ({name:?}, {line}, {start}, {end}),").unwrap();
+        }
+        out.push_str("    ] },\n");
+    }
+    out.push_str("];\n");
+
+    out.push_str("pub static STUB_SOURCES: &[(&str, &[u8])] = &[\n");
+    for path in &files {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        writeln!(out, "    ({name:?}, include_bytes!({path:?})),").unwrap();
+    }
+    out.push_str("];\n");
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     std::fs::write(out_dir.join("builtins_table.rs"), out).unwrap();
 }
 
+fn collect_locations<'a>(
+    program: &'a [Stmt],
+    mut namespace: &'a str,
+    source: &StubSource<'_>,
+    locations: &mut BTreeMap<String, SourceLocation>,
+) {
+    for stmt in program {
+        let mut insert = |symbol: String, offset: u32, params: &[Param]| {
+            locations.entry(symbol).or_insert_with(|| {
+                let (line, _) = source.line_prefix(offset);
+                let parameters = params
+                    .iter()
+                    .map(|param| {
+                        let name = bytes_str(&param.name);
+                        let (line, prefix) = source.line_prefix(param.name_span.start);
+                        let start = prefix.encode_utf16().count() as u32;
+                        let end = start + 1 + name.encode_utf16().count() as u32;
+                        (name.to_owned(), line, start, end)
+                    })
+                    .collect();
+                SourceLocation {
+                    file: source.file.to_owned(),
+                    line,
+                    parameters,
+                }
+            });
+        };
+        match &stmt.kind {
+            StmtKind::Namespace { name, body } => {
+                namespace = name.as_ref().map(name_str).unwrap_or("");
+                if let Some(body) = body {
+                    collect_locations(body, namespace, source, locations);
+                    namespace = "";
+                }
+            }
+            StmtKind::Function(decl) => insert(
+                format!(
+                    "function:{}",
+                    qualify(
+                        namespace,
+                        bytes_str(&decl.name).trim_start_matches(RESERVED_NAME_PREFIX)
+                    )
+                    .to_lowercase()
+                ),
+                decl.name_span.start,
+                &decl.params,
+            ),
+            StmtKind::Const(items) => {
+                for item in items {
+                    insert(
+                        format!("const:{}", qualify(namespace, bytes_str(&item.name))),
+                        item.name_span.start,
+                        &[],
+                    );
+                }
+            }
+            StmtKind::Class(decl) => {
+                let Some(name) = &decl.name else {
+                    continue;
+                };
+                let class = qualify(namespace, bytes_str(name)).to_lowercase();
+                insert(format!("class:{class}"), decl.name_span.start, &[]);
+                for member in &decl.members {
+                    match member {
+                        Member::Method(method) => insert(
+                            format!("method:{class}::{}", bytes_str(&method.name).to_lowercase()),
+                            method.name_span.start,
+                            &method.params,
+                        ),
+                        Member::Properties { props, .. } => {
+                            for prop in props {
+                                insert(
+                                    format!("property:{class}::{}", bytes_str(&prop.name)),
+                                    prop.name_span.start,
+                                    &[],
+                                );
+                            }
+                        }
+                        Member::Consts { consts, .. } => {
+                            for item in consts {
+                                insert(
+                                    format!("member-const:{class}::{}", bytes_str(&item.name)),
+                                    item.name_span.start,
+                                    &[],
+                                );
+                            }
+                        }
+                        Member::EnumCase {
+                            name, name_span, ..
+                        } => insert(
+                            format!("member-const:{class}::{}", bytes_str(name)),
+                            name_span.start,
+                            &[],
+                        ),
+                        Member::UseTrait { .. } => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// `function clone`, `function exit` and `function die` are not legal
 /// declarations, but the file also declares `stdClass`, so rename the three
 /// identifier tokens instead of dropping the file.
-fn sentinel_reserved_names(src: &str) -> String {
-    let mut text = src.to_owned();
-    for name in ["clone", "exit", "die"] {
-        text = text.replace(
-            &format!("function {name}("),
-            &format!("function __php_ls_{name}("),
-        );
+fn sentinel_reserved_names(src: &str) -> (String, Vec<usize>) {
+    let mut text = String::with_capacity(src.len());
+    let mut prefixes = Vec::new();
+    let mut previous = 0;
+    for (start, keyword) in src.match_indices("function ") {
+        let name_start = start + keyword.len();
+        if ["clone(", "exit(", "die("]
+            .iter()
+            .any(|name| src[name_start..].starts_with(name))
+        {
+            text.push_str(&src[previous..name_start]);
+            prefixes.push(text.len());
+            text.push_str(RESERVED_NAME_PREFIX);
+            previous = name_start;
+        }
     }
-    text
+    text.push_str(&src[previous..]);
+    (text, prefixes)
 }
 
 fn collect(
@@ -195,7 +418,7 @@ fn collect(
 fn function_entry(decl: &FuncDecl, namespace: &str, src: &[u8]) -> Option<Function> {
     let name = bytes_str(&decl.name);
     // Sentinels are emitted under their real names; `stdClass` must not get one.
-    let name = name.trim_start_matches("__php_ls_").to_owned();
+    let name = name.trim_start_matches(RESERVED_NAME_PREFIX).to_owned();
     let fqn = qualify(namespace, &name);
     Some(Function {
         params: render_params(&decl.params, src),
@@ -273,10 +496,10 @@ fn class_entry(decl: &ClassDecl, namespace: &str, src: &[u8]) -> Option<Class> {
                 }
             }
             Member::Consts {
+                attrs,
                 modifiers,
                 ty,
                 consts,
-                ..
             } => {
                 for constant in consts {
                     let const_name = bytes_str(&constant.name).to_owned();
@@ -298,12 +521,16 @@ fn class_entry(decl: &ClassDecl, namespace: &str, src: &[u8]) -> Option<Class> {
                         name: const_name,
                         detail,
                         doc: clean_doc(constant.doc.as_deref()),
+                        deprecated: has_attribute(attrs),
                     });
                 }
             }
-            Member::EnumCase { name, doc, .. } => members.push(MemberEntry::EnumCase {
+            Member::EnumCase {
+                attrs, name, doc, ..
+            } => members.push(MemberEntry::EnumCase {
                 name: bytes_str(name).to_owned(),
                 doc: clean_doc(doc.as_deref()),
+                deprecated: has_attribute(attrs),
             }),
             Member::UseTrait { .. } => {}
         }
@@ -313,6 +540,7 @@ fn class_entry(decl: &ClassDecl, namespace: &str, src: &[u8]) -> Option<Class> {
         name: name.to_owned(),
         fqn,
         kind,
+        deprecated: has_attribute(&decl.attrs) || doc_deprecated(decl.doc.as_deref()),
         extends,
         implements,
         members,
@@ -333,6 +561,7 @@ fn constant_entry(item: &ConstItem, namespace: &str, src: &[u8]) -> Constant {
             None => format!("const {name}"),
         },
         doc: None,
+        deprecated: has_attribute(&item.attrs),
     }
 }
 
@@ -379,6 +608,14 @@ fn resolve_parents(classes: &mut [Class]) {
     }
 }
 
+fn write_folded_names<'a>(out: &mut String, table: &str, names: impl Iterator<Item = &'a str>) {
+    writeln!(out, "static {table}: &[&str] = &[").unwrap();
+    for name in names {
+        writeln!(out, "    {},", lit(&name.to_lowercase())).unwrap();
+    }
+    out.push_str("];\n");
+}
+
 fn write_functions(out: &mut String, functions: &[Function]) {
     out.push_str("pub static FUNCTIONS: &[BuiltinFunction] = &[\n");
     for function in functions {
@@ -401,10 +638,11 @@ fn write_classes(out: &mut String, classes: &[Class]) {
     for class in classes {
         let _ = writeln!(
             out,
-            "    BuiltinClass {{ name: {}, fqn: {}, kind: {}, extends: &[{}], implements: &[{}], members: &[",
+            "    BuiltinClass {{ name: {}, fqn: {}, kind: {}, deprecated: {}, extends: &[{}], implements: &[{}], members: &[",
             lit(&class.name),
             lit(&class.fqn),
             lit(class.kind),
+            class.deprecated,
             class
                 .extends
                 .iter()
@@ -452,24 +690,35 @@ fn write_classes(out: &mut String, classes: &[Class]) {
                         opt(doc)
                     );
                 }
-                MemberEntry::Constant { name, detail, doc } => {
+                MemberEntry::Constant {
+                    name,
+                    detail,
+                    doc,
+                    deprecated,
+                } => {
                     let _ = writeln!(
                         out,
-                        "        BuiltinMember {{ name: {}, lower: {}, kind: MemberKind::Const, detail: {}, params: &[], doc: {}, return_type: None, is_static: false, deprecated: false }},",
+                        "        BuiltinMember {{ name: {}, lower: {}, kind: MemberKind::Const, detail: {}, params: &[], doc: {}, return_type: None, is_static: false, deprecated: {} }},",
                         lit(name),
                         lit(name),
                         lit(detail),
-                        opt(doc)
+                        opt(doc),
+                        deprecated
                     );
                 }
-                MemberEntry::EnumCase { name, doc } => {
+                MemberEntry::EnumCase {
+                    name,
+                    doc,
+                    deprecated,
+                } => {
                     let _ = writeln!(
                         out,
-                        "        BuiltinMember {{ name: {}, lower: {}, kind: MemberKind::EnumCase, detail: {}, params: &[], doc: {}, return_type: None, is_static: false, deprecated: false }},",
+                        "        BuiltinMember {{ name: {}, lower: {}, kind: MemberKind::EnumCase, detail: {}, params: &[], doc: {}, return_type: None, is_static: false, deprecated: {} }},",
                         lit(name),
                         lit(name),
                         lit(&format!("case {name}")),
-                        opt(doc)
+                        opt(doc),
+                        deprecated
                     );
                 }
             }
@@ -484,11 +733,12 @@ fn write_constants(out: &mut String, constants: &[Constant]) {
     for constant in constants {
         let _ = writeln!(
             out,
-            "    BuiltinConstant {{ name: {}, fqn: {}, detail: {}, doc: {} }},",
+            "    BuiltinConstant {{ name: {}, fqn: {}, detail: {}, doc: {}, deprecated: {} }},",
             lit(&constant.name),
             lit(&constant.fqn),
             lit(&constant.detail),
-            opt(&constant.doc)
+            opt(&constant.doc),
+            constant.deprecated
         );
     }
     out.push_str("];\n");
@@ -611,6 +861,15 @@ fn modifier_text(modifiers: &Modifiers, prefix: &str) -> String {
     }
     text.push_str(prefix);
     text
+}
+
+fn doc_deprecated(doc: Option<&[u8]>) -> bool {
+    clean_doc(doc).is_some_and(|doc| {
+        doc.lines().any(|line| {
+            line.strip_prefix("@deprecated")
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace))
+        })
+    })
 }
 
 fn has_attribute(attrs: &[php_ast::Attribute]) -> bool {

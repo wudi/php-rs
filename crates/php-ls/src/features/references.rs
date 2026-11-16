@@ -1,29 +1,30 @@
 //! `textDocument/references` and `textDocument/documentHighlight`.
 //!
 //! Both features share one symbol identity: the cursor's declaration or
-//! reference is resolved to a resolved FQN / declaration location, then every
-//! known file is scanned for references that resolve to the same identity.
+//! reference resolves to an FQN or declaration location. Candidates retrieved
+//! from the index or open documents are checked against that identity.
 //! Closed files only expose the data kept in [`FileIndex`]; open documents use
 //! the full analysis, which adds local variables and assignment-based receiver
 //! inference.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use lsp_server::{Request, Response};
 use lsp_types::request::Request as _;
 use lsp_types::{
-    DocumentHighlight, DocumentHighlightKind, DocumentHighlightParams, Location, Range,
+    DocumentHighlight, DocumentHighlightKind, DocumentHighlightParams, Location, Position, Range,
     ReferenceParams, request as r,
 };
 use php_ast::Span;
 
-use crate::analysis::builtins::{self, MemberKind as BuiltinKind};
-use crate::analysis::index::{DeclLocation, FileIndex};
+use crate::analysis::builtins;
+use crate::analysis::index::{DeclLocation, FileIndex, ReferenceKind, ReferenceRanges};
 use crate::analysis::resolve::{self, NsContext};
 use crate::analysis::types;
 use crate::analysis::{
-    Decl, DeclKind, FileAnalysis, MemberKind, MemberRef, NameRef, Receiver, RefKind, ValueAssign,
-    VarOccurrence,
+    DeclKind, FileAnalysis, MemberKind, MemberRef, NameRef, Receiver, RefKind, TraitAlias,
+    TraitMethodRule, VarOccurrence,
 };
 use crate::features::{cancelled, null, ok, params, util};
 use crate::server::Server;
@@ -35,10 +36,16 @@ pub fn handle(server: &mut Server, request: &Request) -> Option<Response> {
             let Some(params) = params::<ReferenceParams>(request) else {
                 return Some(null(request));
             };
-            let Some((path, offset)) = cursor(server, &params.text_document_position) else {
+            let position = &params.text_document_position;
+            let Some(path) = uri::to_path(&position.text_document.uri) else {
                 return Some(null(request));
             };
-            let Some(target) = target_at(server, &path, offset) else {
+            let target = if let Some(document) = server.documents.get(&path) {
+                reference_target_at(server, &path, document.offset(position.position))
+            } else {
+                indexed_target_at(server, &path, position.position).map(|(target, _)| target)
+            };
+            let Some(target) = target else {
                 return Some(null(request));
             };
             let hits = find(server, &target, params.context.include_declaration, false);
@@ -54,7 +61,7 @@ pub fn handle(server: &mut Server, request: &Request) -> Option<Response> {
             let Some((path, offset)) = cursor(server, &params.text_document_position_params) else {
                 return Some(null(request));
             };
-            let Some(target) = target_at(server, &path, offset) else {
+            let Some(target) = reference_target_at(server, &path, offset) else {
                 return Some(null(request));
             };
             let marks = highlights(server, &path, &target);
@@ -91,6 +98,7 @@ pub(crate) enum Target {
         location: DeclLocation,
         kind: MemberKind,
     },
+    TraitAlias(TraitAliasTarget),
     /// a member declared by an internal class
     BuiltinMember {
         class: String,
@@ -105,12 +113,137 @@ pub(crate) enum Target {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TraitAliasTarget {
+    pub path: PathBuf,
+    pub owner: String,
+    pub name: String,
+    pub span: Span,
+}
+
 /// One matched occurrence.
 pub(crate) struct Hit {
     pub path: PathBuf,
     pub span: Span,
+    pub range: Option<Range>,
     pub write: bool,
     pub declaration: bool,
+}
+
+fn declaration_target(path: &Path, index: usize, decl: &crate::analysis::Decl) -> Option<Target> {
+    Some(match decl.kind {
+        DeclKind::Class | DeclKind::Interface | DeclKind::Trait | DeclKind::Enum => {
+            Target::Class(decl.fqn.clone())
+        }
+        DeclKind::Function => Target::Function(decl.fqn.clone()),
+        DeclKind::Constant => Target::Const(decl.fqn.clone()),
+        kind => Target::Member {
+            location: DeclLocation {
+                path: path.to_owned(),
+                index,
+            },
+            kind: member_kind(kind)?,
+        },
+    })
+}
+
+pub(crate) enum IndexedSymbol<'a> {
+    Alias(&'a TraitAlias),
+    Member(&'a MemberRef),
+    Declaration(usize, &'a crate::analysis::Decl),
+    Name(&'a NameRef),
+}
+
+impl IndexedSymbol<'_> {
+    fn span(&self) -> Span {
+        match self {
+            Self::Alias(alias) => alias.span,
+            Self::Member(reference) => reference.span,
+            Self::Declaration(_, decl) => decl.name_span,
+            Self::Name(reference) => reference.name.span,
+        }
+    }
+
+    pub(super) fn target(
+        &self,
+        server: &Server,
+        file: &FileIndex,
+        aliases: bool,
+    ) -> Option<Target> {
+        match self {
+            Self::Alias(alias) if aliases => Some(trait_alias_target(&file.path, alias)),
+            Self::Alias(alias) => method_target(
+                server,
+                crate::analysis::methods::lookup(&server.index, &alias.owner, &alias.name),
+                false,
+            ),
+            Self::Member(reference) if aliases => {
+                reference_member_identity(server, &file.path, reference)
+            }
+            Self::Member(reference) => {
+                if let Some(resolved) = adaptation_source(server, &file.path, reference) {
+                    method_target(server, resolved, false)
+                } else {
+                    resolve_member(server, reference)
+                }
+            }
+            Self::Declaration(index, decl) => declaration_target(&file.path, *index, decl),
+            Self::Name(reference) => name_ref_target(server, &file.contexts, reference),
+        }
+    }
+}
+
+pub(crate) fn indexed_symbol_at(
+    file: &FileIndex,
+    position: Position,
+    references_first: bool,
+) -> Option<IndexedSymbol<'_>> {
+    let contains = |range: Range| range.start <= position && position < range.end;
+    if let Some(&(span, _)) = file.alias_ranges.iter().find(|(_, range)| contains(*range)) {
+        let alias = file
+            .trait_method_rules
+            .values()
+            .flatten()
+            .find_map(|rule| match rule {
+                TraitMethodRule::Alias(alias) if alias.span == span => Some(alias),
+                _ => None,
+            })?;
+        return Some(IndexedSymbol::Alias(alias));
+    }
+    let declaration = || {
+        let index = file.declaration_at(position)?;
+        Some(IndexedSymbol::Declaration(index, file.decls.get(index)?))
+    };
+    let member = || {
+        file.member_refs
+            .get(file.reference_at(position, true)?)
+            .map(IndexedSymbol::Member)
+    };
+    let symbol = if references_first {
+        member().or_else(declaration)
+    } else {
+        declaration().or_else(member)
+    };
+    symbol.or_else(|| {
+        file.name_refs
+            .get(file.reference_at(position, false)?)
+            .map(IndexedSymbol::Name)
+    })
+}
+
+/// Looks up a saved origin using only the ranges and symbols published by
+/// the background index. Local variables require an open document.
+pub(crate) fn indexed_target_at(
+    server: &Server,
+    path: &Path,
+    position: Position,
+) -> Option<(Target, Span)> {
+    let file = server.index.file(path)?;
+    if !file.matches_disk() {
+        return None;
+    }
+    let symbol = indexed_symbol_at(file, position, true)?;
+    Some((symbol.target(server, file, true)?, symbol.span()))
 }
 
 /// Resolves the symbol under the cursor, in Zend's order: a declaration name,
@@ -118,32 +251,95 @@ pub(crate) struct Hit {
 pub(crate) fn target_at(server: &Server, path: &Path, offset: usize) -> Option<Target> {
     let analysis = server.analyses.get(path)?;
     if let Some(index) = util::decl_at(analysis, offset) {
-        let decl = analysis.decls.get(index)?;
-        return match decl.kind {
-            DeclKind::Class | DeclKind::Interface | DeclKind::Trait | DeclKind::Enum => {
-                Some(Target::Class(decl.fqn.clone()))
-            }
-            DeclKind::Function => Some(Target::Function(decl.fqn.clone())),
-            DeclKind::Constant => Some(Target::Const(decl.fqn.clone())),
-            kind => Some(Target::Member {
-                location: DeclLocation {
-                    path: path.to_path_buf(),
-                    index,
-                },
-                kind: member_kind(kind)?,
-            }),
-        };
+        return declaration_target(path, index, analysis.decls.get(index)?);
     }
     if let Some(reference) = util::member_ref_at(analysis, offset) {
-        return resolve_member(server, &FileData::from_analysis(path, analysis), reference);
+        if let Some(resolved) = adaptation_source(server, path, reference) {
+            return method_target(server, resolved, false);
+        }
+        return resolve_member(server, reference);
     }
     if let Some(reference) = util::name_ref_at(analysis, offset) {
-        return name_ref_target(server, analysis, reference);
+        return name_ref_target(server, &analysis.contexts, reference);
     }
     if let Some(var) = util::var_at(analysis, offset) {
         return variable_target(path, analysis, var);
     }
     None
+}
+
+pub(crate) fn reference_target_at(server: &Server, path: &Path, offset: usize) -> Option<Target> {
+    let analysis = server.analyses.get(path)?;
+    if let Some(alias) =
+        analysis
+            .trait_method_rules
+            .values()
+            .flatten()
+            .find_map(|rule| match rule {
+                TraitMethodRule::Alias(alias) if util::contains(alias.span, offset) => Some(alias),
+                _ => None,
+            })
+    {
+        return Some(trait_alias_target(path, alias));
+    }
+    if let Some(reference) = util::member_ref_at(analysis, offset) {
+        return reference_member_identity(server, path, reference);
+    }
+    target_at(server, path, offset)
+}
+
+fn trait_alias_target(path: &Path, alias: &TraitAlias) -> Target {
+    Target::TraitAlias(TraitAliasTarget {
+        path: path.to_owned(),
+        owner: alias.owner.clone(),
+        name: alias.name.clone(),
+        span: alias.span,
+    })
+}
+
+fn adaptation_source<'a>(
+    server: &'a Server,
+    path: &Path,
+    reference: &MemberRef,
+) -> Option<crate::analysis::methods::MethodLookup<'a>> {
+    if reference.kind != MemberKind::Method || !matches!(reference.receiver, Receiver::Class(_)) {
+        return None;
+    }
+    let rules = &server.index.file(path)?.trait_method_rules;
+    if rules.is_empty() {
+        return None;
+    }
+    let owner = reference.enclosing_class.as_deref()?.to_lowercase();
+    let (source, method) = rules.get(&owner)?.iter().find_map(|rule| match rule {
+        TraitMethodRule::Alias(alias) if alias.method_span == reference.span => {
+            Some((alias.source.as_deref(), alias.method.as_str()))
+        }
+        TraitMethodRule::Visibility {
+            source,
+            method,
+            method_span,
+            ..
+        } if *method_span == reference.span => Some((source.as_deref(), method.as_str())),
+        _ => None,
+    })?;
+    Some(crate::analysis::methods::lookup_trait_source(
+        &server.index,
+        &owner,
+        source,
+        method,
+    ))
+}
+
+fn reference_member_identity(
+    server: &Server,
+    path: &Path,
+    reference: &MemberRef,
+) -> Option<Target> {
+    if let Some(resolved) = adaptation_source(server, path, reference) {
+        return method_target(server, resolved, true);
+    }
+    let receiver = method_receiver_for_ref(server, reference)?;
+    member_on_receiver_with_aliases(server, &receiver, reference.kind, &reference.name, true)
 }
 
 fn member_kind(kind: DeclKind) -> Option<MemberKind> {
@@ -155,35 +351,28 @@ fn member_kind(kind: DeclKind) -> Option<MemberKind> {
     }
 }
 
-fn name_ref_target(
-    server: &Server,
-    analysis: &FileAnalysis,
-    reference: &NameRef,
-) -> Option<Target> {
-    let context = analysis.contexts.get(reference.ctx as usize)?;
+fn name_ref_target(server: &Server, contexts: &[NsContext], reference: &NameRef) -> Option<Target> {
+    let context = contexts.get(reference.ctx as usize)?;
     match reference.kind {
         RefKind::Class => {
             let fqn = context.class_name(&reference.name);
+            if server.index.canonical_class(&fqn) != fqn {
+                // Keep alias spelling as the reference identity. Definition
+                // still follows the alias through the class index.
+                return Some(Target::Class(fqn));
+            }
             let resolved = declared_fqn(server, &server.index.class_decls(&fqn)).unwrap_or(fqn);
             Some(Target::Class(resolved))
         }
         RefKind::Function => {
-            let candidates = context.function_candidates(&reference.name);
-            for candidate in &candidates {
-                if let Some(fqn) = declared_fqn(server, &server.index.function_decls(candidate)) {
-                    return Some(Target::Function(fqn));
-                }
-            }
-            candidates.first().cloned().map(Target::Function)
+            let name = selected_name(server, context, reference)?;
+            let fqn = declared_fqn(server, &server.index.function_decls(&name)).unwrap_or(name);
+            Some(Target::Function(fqn))
         }
         RefKind::Const => {
-            let candidates = context.const_candidates(&reference.name);
-            for candidate in &candidates {
-                if let Some(fqn) = declared_fqn(server, &server.index.constant_decls(candidate)) {
-                    return Some(Target::Const(fqn));
-                }
-            }
-            candidates.first().cloned().map(Target::Const)
+            let name = selected_name(server, context, reference)?;
+            let fqn = declared_fqn(server, &server.index.constant_decls(&name)).unwrap_or(name);
+            Some(Target::Const(fqn))
         }
     }
 }
@@ -205,6 +394,86 @@ fn variable_target(path: &Path, analysis: &FileAnalysis, var: &VarOccurrence) ->
         binding,
         name: var.name.clone(),
     })
+}
+
+pub(super) struct LocalBinding<'a> {
+    pub(super) analysis: &'a FileAnalysis,
+    pub(super) origin: &'a VarOccurrence,
+    pub(super) scope: usize,
+}
+
+impl<'a> LocalBinding<'a> {
+    pub(super) fn at(analysis: &'a FileAnalysis, offset: usize) -> Option<Self> {
+        let origin = util::var_at(analysis, offset)?;
+        if !renameable_var(&origin.name) {
+            return None;
+        }
+        let scope = resolve::binding_scope(&analysis.scopes, origin.scope, &origin.name);
+        Some(Self {
+            analysis,
+            origin,
+            scope,
+        })
+    }
+
+    fn declaration_index(&self) -> Option<usize> {
+        var_declaration(self.analysis, self.scope, &self.origin.name)
+    }
+
+    pub(super) fn occurrences(&self) -> impl Iterator<Item = (usize, &VarOccurrence)> {
+        binding_occurrences(self.analysis, self.scope, &self.origin.name)
+    }
+}
+
+fn binding_occurrences<'a>(
+    analysis: &'a FileAnalysis,
+    binding: usize,
+    name: &'a str,
+) -> impl Iterator<Item = (usize, &'a VarOccurrence)> {
+    analysis.vars.iter().enumerate().filter(move |(_, var)| {
+        var.name == name && resolve::binding_scope(&analysis.scopes, var.scope, name) == binding
+    })
+}
+
+pub(crate) fn closed_local_response(
+    server: &Server,
+    request: &Request,
+    snapshot: &crate::server::closed_navigation::Snapshot,
+    path: &Path,
+    offset: usize,
+) -> Option<Response> {
+    let local = LocalBinding::at(&snapshot.analysis, offset)?;
+    let uri = server.uri_for(path)?;
+    match request.method.as_str() {
+        r::References::METHOD => {
+            let include_declaration = params::<ReferenceParams>(request)?
+                .context
+                .include_declaration;
+            let declaration = local.declaration_index();
+            let mut ranges: Vec<_> = local
+                .occurrences()
+                .filter(|(index, _)| include_declaration || Some(*index) != declaration)
+                .map(|(_, var)| snapshot.range(var.span))
+                .collect();
+            ranges.sort_unstable_by_key(range_key);
+            ranges.dedup();
+            Some(ok(
+                request,
+                ranges
+                    .into_iter()
+                    .map(|range| Location::new(uri.clone(), range))
+                    .collect::<Vec<_>>(),
+            ))
+        }
+        r::GotoDefinition::METHOD | r::GotoDeclaration::METHOD => {
+            let var = local.analysis.vars.get(local.declaration_index()?)?;
+            Some(ok(request, Location::new(uri, snapshot.range(var.span))))
+        }
+        r::PrepareRenameRequest::METHOD | r::Rename::METHOD => {
+            super::rename::closed_local_response(server, request, snapshot, path, uri, local)
+        }
+        _ => None,
+    }
 }
 
 /// `$this` and superglobals are not renameable and have no declaration.
@@ -232,24 +501,22 @@ fn is_superglobal(name: &str) -> bool {
 }
 
 /// The data both open analyses and indexed files can provide.
-pub(crate) struct FileData<'a> {
+struct FileData<'a> {
     path: &'a Path,
     contexts: &'a [NsContext],
-    decls: &'a [Decl],
     name_refs: &'a [NameRef],
     member_refs: &'a [MemberRef],
-    assignments: &'a [ValueAssign],
+    reference_ranges: Option<&'a ReferenceRanges>,
 }
 
 impl<'a> FileData<'a> {
-    pub(crate) fn from_analysis(path: &'a Path, analysis: &'a FileAnalysis) -> Self {
+    fn from_analysis(path: &'a Path, analysis: &'a FileAnalysis) -> Self {
         Self {
             path,
             contexts: &analysis.contexts,
-            decls: &analysis.decls,
             name_refs: &analysis.name_refs,
             member_refs: &analysis.member_refs,
-            assignments: &analysis.assignments,
+            reference_ranges: None,
         }
     }
 
@@ -257,10 +524,19 @@ impl<'a> FileData<'a> {
         Self {
             path: &file.path,
             contexts: &file.contexts,
-            decls: &file.decls,
             name_refs: &file.name_refs,
             member_refs: &file.member_refs,
-            assignments: &[],
+            reference_ranges: Some(&file.reference_ranges),
+        }
+    }
+
+    fn reference_hit(&self, span: Span, index: usize) -> Hit {
+        Hit {
+            path: self.path.to_path_buf(),
+            span,
+            range: self.reference_ranges.and_then(|ranges| ranges.get(index)),
+            write: false,
+            declaration: false,
         }
     }
 
@@ -270,135 +546,158 @@ impl<'a> FileData<'a> {
 }
 
 /// Resolves a member access to the declaration it refers to, walking parents
-/// and traits nearest-first. `util::member_target` needs assignment data that
-/// indexed files do not keep, so the walk is repeated here over [`FileData`].
-pub(crate) fn resolve_member(
+/// and traits nearest-first.
+pub(crate) fn resolve_member(server: &Server, reference: &MemberRef) -> Option<Target> {
+    let receiver = method_receiver_for_ref(server, reference)?;
+    member_on_receiver(server, &receiver, reference.kind, &reference.name)
+}
+
+pub(super) fn member_on_receiver(
     server: &Server,
-    file: &FileData,
-    reference: &MemberRef,
+    receiver: &types::TypeRef,
+    kind: MemberKind,
+    name: &str,
 ) -> Option<Target> {
-    let class = receiver_class(
+    member_on_receiver_with_aliases(server, receiver, kind, name, false)
+}
+
+fn member_on_receiver_with_aliases(
+    server: &Server,
+    receiver: &types::TypeRef,
+    kind: MemberKind,
+    name: &str,
+    aliases: bool,
+) -> Option<Target> {
+    if let types::TypeRef::Union(parts) = receiver {
+        // A nullable branch has no method. All possible object branches must
+        // agree before references and rename use one declaration identity.
+        let mut candidates = parts
+            .iter()
+            .filter(|part| **part != types::TypeRef::Scalar("null"));
+        let first =
+            member_on_receiver_with_aliases(server, candidates.next()?, kind, name, aliases)?;
+        return candidates
+            .all(|part| {
+                member_on_receiver_with_aliases(server, part, kind, name, aliases)
+                    .is_some_and(|target| same_member(&first, &target))
+            })
+            .then_some(first);
+    }
+    let target = |class, member| match member {
+        util::MemberTarget::Project(location) => Target::Member { location, kind },
+        util::MemberTarget::Builtin(member) => Target::BuiltinMember {
+            class,
+            kind,
+            name: member.name.to_owned(),
+        },
+    };
+    if kind == MemberKind::Method {
+        let sources = types::member_sources(&server.index, receiver);
+        let (method, _) = types::method_from_sources(&server.index, &sources, name);
+        return method_target(server, method, aliases);
+    }
+    let class = types::class_of(receiver)?.to_lowercase();
+    // The receiver's own concrete declaration precedes ancestors and mixins.
+    // Interface declarations are ordered after concrete owners and traits.
+    if let Some(member) = util::member_target_in(server, &class, kind, name)
+        && !server
+            .index
+            .class_entries(&class)
+            .any(|(file, index)| file.decls[index].kind == DeclKind::Interface)
+    {
+        return Some(target(class, member));
+    }
+    types::member_sources(&server.index, receiver)
+        .into_iter()
+        .find_map(|(class, _)| {
+            let member = util::member_target_in(server, &class, kind, name)?;
+            Some(target(class, member))
+        })
+}
+
+fn method_target(
+    server: &Server,
+    target: crate::analysis::methods::MethodLookup<'_>,
+    aliases: bool,
+) -> Option<Target> {
+    use crate::analysis::methods::MethodLookup;
+    let MethodLookup::Found(owner, method, binding) = target else {
+        return None;
+    };
+    if aliases && let Some(alias) = binding.alias {
+        let (file, _) = server.index.class_entries(&alias.owner).next()?;
+        return Some(trait_alias_target(&file.path, alias));
+    }
+    Some(match util::method_member_target(method) {
+        util::MemberTarget::Project(location) => Target::Member {
+            location,
+            kind: MemberKind::Method,
+        },
+        util::MemberTarget::Builtin(member) => Target::BuiltinMember {
+            class: owner,
+            kind: MemberKind::Method,
+            name: member.name.to_owned(),
+        },
+    })
+}
+
+pub(super) fn method_receiver_for_ref(
+    server: &Server,
+    reference: &MemberRef,
+) -> Option<types::TypeRef> {
+    receiver_type(
         server,
-        file,
         &reference.receiver,
         reference.enclosing_class.as_deref(),
-        reference.enclosing,
-    )?;
-    member_in_class(server, &class, reference.kind, &reference.name)
+    )
 }
 
-fn receiver_class(
+pub(super) fn receiver_type(
     server: &Server,
-    file: &FileData,
     receiver: &Receiver,
     enclosing_class: Option<&str>,
-    function: Option<usize>,
-) -> Option<String> {
-    match receiver {
+) -> Option<types::TypeRef> {
+    use types::TypeRef;
+    let class = match receiver {
         Receiver::This | Receiver::SelfType => enclosing_class.map(str::to_owned),
-        Receiver::Parent => {
-            let child = enclosing_class?.to_lowercase();
-            server.index.parents(&child).into_iter().next()
-        }
+        Receiver::Parent => server.index.class_parent(enclosing_class?),
         Receiver::Class(class) | Receiver::New(class) => Some(class.clone()),
-        Receiver::Var(name) => {
-            if let Some(decl) = function.and_then(|index| file.decls.get(index)) {
-                if let Some(context) = file.context(decl.ctx) {
-                    if let Some(param) = decl.params.iter().find(|param| &param.name == name) {
-                        if let Some(class) = param
-                            .type_text
-                            .as_deref()
-                            .and_then(|text| types::class_from_type_text(text, context))
-                        {
-                            return Some(class);
-                        }
-                    }
-                }
-            }
-            file.assignments
-                .iter()
-                .filter(|assign| assign.function == function && &assign.var == name)
-                .filter_map(|assign| types::class_of(&assign.ty))
-                .next_back()
-        }
+        Receiver::Value(ty) => return Some(types::resolve_value(&server.index, ty)),
         Receiver::Unknown => None,
-    }
-}
-
-fn member_in_class(server: &Server, class: &str, kind: MemberKind, name: &str) -> Option<Target> {
-    let mut hierarchy = vec![class.to_lowercase()];
-    for ancestor in server.index.ancestors(&hierarchy[0]) {
-        if !hierarchy.contains(&ancestor) {
-            hierarchy.push(ancestor);
-        }
-    }
-    let mut index = 0;
-    while index < hierarchy.len() {
-        let class = hierarchy[index].clone();
-        for used in server.index.traits(&class) {
-            if !hierarchy.contains(&used) {
-                hierarchy.push(used);
-            }
-        }
-        index += 1;
-    }
-    for class in hierarchy {
-        if let Some(location) = server
-            .index
-            .member_decls(&class, kind, name)
-            .into_iter()
-            .next()
-        {
-            return Some(Target::Member { location, kind });
-        }
-        let builtin_kind = match kind {
-            MemberKind::Method => BuiltinKind::Method,
-            MemberKind::Property => BuiltinKind::Property,
-            MemberKind::ClassConst => BuiltinKind::Const,
-        };
-        if let Some(member) = builtins::class(&class)
-            .and_then(|builtin| builtins::member(builtin, builtin_kind, name))
-        {
-            return Some(Target::BuiltinMember {
-                class,
-                kind,
-                name: member.name.to_owned(),
-            });
-        }
-    }
-    None
-}
-
-/// Visits every known file once: open documents first (full analysis), then
-/// indexed files that have no open document.
-fn for_each_file<'a>(
-    server: &'a Server,
-    include_vendor: bool,
-    mut visit: impl FnMut(&FileData<'a>),
-) {
-    for (path, analysis) in &server.analyses {
-        if server.is_cancelled() {
-            return;
-        }
-        server.check_cancelled();
-        visit(&FileData::from_analysis(path, analysis));
-    }
-    for file in server.index.files() {
-        if server.is_cancelled() {
-            return;
-        }
-        server.check_cancelled();
-        if server.analyses.contains_key(&file.path) || (file.vendor && !include_vendor) {
-            continue;
-        }
-        visit(&FileData::from_index(file));
-    }
+    }?;
+    Some(TypeRef::Class(class))
 }
 
 /// All occurrences of `target` in the workspace.
 pub(crate) fn find(
     server: &Server,
     target: &Target,
+    include_declaration: bool,
+    include_vendor: bool,
+) -> Vec<Hit> {
+    find_occurrences(
+        server,
+        target,
+        &HashSet::new(),
+        include_declaration,
+        include_vendor,
+    )
+}
+
+/// Collect references to a method and its same-name overrides in one pass.
+pub(super) fn find_for_rename(
+    server: &Server,
+    target: &Target,
+    overrides: &[DeclLocation],
+) -> Vec<Hit> {
+    let overrides = overrides.iter().collect();
+    find_occurrences(server, target, &overrides, true, true)
+}
+
+fn find_occurrences(
+    server: &Server,
+    target: &Target,
+    overrides: &HashSet<&DeclLocation>,
     include_declaration: bool,
     include_vendor: bool,
 ) -> Vec<Hit> {
@@ -411,13 +710,7 @@ pub(crate) fn find(
     {
         if let Some(analysis) = server.analyses.get(path) {
             let declaration = var_declaration(analysis, *binding, name);
-            for (index, var) in analysis.vars.iter().enumerate() {
-                if &var.name != name {
-                    continue;
-                }
-                if resolve::binding_scope(&analysis.scopes, var.scope, name) != *binding {
-                    continue;
-                }
+            for (index, var) in binding_occurrences(analysis, *binding, name) {
                 let is_declaration = declaration == Some(index);
                 if is_declaration && !include_declaration {
                     continue;
@@ -425,6 +718,7 @@ pub(crate) fn find(
                 hits.push(Hit {
                     path: path.clone(),
                     span: var.span,
+                    range: None,
                     write: var.write,
                     declaration: is_declaration,
                 });
@@ -435,40 +729,127 @@ pub(crate) fn find(
 
     if include_declaration {
         hits.extend(declaration_hits(server, target));
+        for &location in overrides {
+            if matches!(target, Target::Member { location: original, .. } if original == location) {
+                continue;
+            }
+            hits.extend(decl_hits(server, std::slice::from_ref(location)));
+        }
     }
-    for_each_file(server, include_vendor, |file| {
-        for reference in file.name_refs {
-            if name_matches(file, reference, target) {
-                hits.push(Hit {
-                    path: file.path.to_path_buf(),
-                    span: reference.name.span,
-                    write: false,
-                    declaration: false,
-                });
+    let member = match target {
+        Target::Member { location, kind } => server
+            .index
+            .decl(location)
+            .map(|decl| (*kind, decl.name.as_str())),
+        Target::BuiltinMember { kind, name, .. } => Some((*kind, name.as_str())),
+        Target::TraitAlias(alias) => Some((MemberKind::Method, alias.name.as_str())),
+        _ => None,
+    };
+    let mut class_matches = HashMap::new();
+    let mut scan = |file: &FileData| {
+        if let Some((kind, name)) = member {
+            for (index, reference) in
+                file.member_refs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, reference)| {
+                        reference.kind == kind && member_name_eq(kind, &reference.name, name)
+                    })
+            {
+                if member_matches(
+                    server,
+                    file.path,
+                    reference,
+                    target,
+                    overrides,
+                    &mut class_matches,
+                ) {
+                    hits.push(file.reference_hit(reference.span, file.name_refs.len() + index));
+                }
+            }
+        } else {
+            for (index, reference) in file.name_refs.iter().enumerate() {
+                if name_matches(server, file, reference, target) {
+                    hits.push(file.reference_hit(reference.name.span, index));
+                }
             }
         }
-        for reference in file.member_refs {
-            if member_matches(server, file, reference, target) {
-                hits.push(Hit {
-                    path: file.path.to_path_buf(),
-                    span: reference.span,
-                    write: false,
-                    declaration: false,
-                });
+    };
+    for (path, analysis) in &server.analyses {
+        server.check_cancelled();
+        if server.is_cancelled() {
+            return hits;
+        }
+        scan(&FileData::from_analysis(path, analysis));
+    }
+    if include_vendor {
+        for file in server.index.files().filter(|file| file.vendor) {
+            server.check_cancelled();
+            if server.is_cancelled() {
+                return hits;
+            }
+            if !server.analyses.contains_key(&file.path) {
+                scan(&FileData::from_index(file));
             }
         }
-    });
+    }
+    let (kind, name) = match (target, member) {
+        (_, Some((kind, name))) => (ReferenceKind::Member(kind), name),
+        (Target::Class(fqn), _) => (ReferenceKind::Named(RefKind::Class), fqn.as_str()),
+        (Target::Function(fqn), _) => (ReferenceKind::Named(RefKind::Function), fqn.as_str()),
+        (Target::Const(fqn), _) => (ReferenceKind::Named(RefKind::Const), fqn.as_str()),
+        _ => return hits,
+    };
+    for (offset, (indexed, index)) in server.index.reference_entries(kind, name).enumerate() {
+        if offset % 64 == 0 {
+            server.check_cancelled();
+            if server.is_cancelled() {
+                break;
+            }
+        }
+        if server.analyses.contains_key(&indexed.path) {
+            continue;
+        }
+        let file = FileData::from_index(indexed);
+        if member.is_some() {
+            let reference = &file.member_refs[index];
+            if member_matches(
+                server,
+                file.path,
+                reference,
+                target,
+                overrides,
+                &mut class_matches,
+            ) {
+                hits.push(file.reference_hit(reference.span, file.name_refs.len() + index));
+            }
+        } else {
+            let reference = &file.name_refs[index];
+            if reference.kind == RefKind::Class || name_matches(server, &file, reference, target) {
+                hits.push(file.reference_hit(reference.name.span, index));
+            }
+        }
+    }
     hits
 }
 
 /// The declaration(s) denoted by `target`; builtins have none.
 pub(crate) fn declaration_hits(server: &Server, target: &Target) -> Vec<Hit> {
+    if let Some(locations) = indexed_declarations(server, target) {
+        return decl_hits(server, &locations);
+    }
     match target {
-        Target::Class(fqn) => decl_hits(server, &server.index.class_decls(fqn)),
-        Target::Function(fqn) => decl_hits(server, &server.index.function_decls(fqn)),
-        Target::Const(fqn) => decl_hits(server, &server.index.constant_decls(fqn)),
-        Target::Member { location, .. } => decl_hits(server, std::slice::from_ref(location)),
-        Target::BuiltinMember { .. } => Vec::new(),
+        Target::TraitAlias(alias) => vec![Hit {
+            path: alias.path.clone(),
+            span: alias.span,
+            range: server.index.file(&alias.path).and_then(|file| {
+                file.alias_ranges
+                    .iter()
+                    .find_map(|(span, range)| (*span == alias.span).then_some(*range))
+            }),
+            write: false,
+            declaration: true,
+        }],
         Target::Variable {
             path,
             binding,
@@ -484,11 +865,26 @@ pub(crate) fn declaration_hits(server: &Server, target: &Target) -> Vec<Hit> {
             vec![Hit {
                 path: path.clone(),
                 span: var.span,
+                range: None,
                 write: var.write,
                 declaration: true,
             }]
         }
+        _ => Vec::new(),
     }
+}
+
+/// Indexed declarations have precomputed ranges for files parsed from disk.
+pub(super) fn indexed_declarations(server: &Server, target: &Target) -> Option<Vec<DeclLocation>> {
+    Some(match target {
+        Target::Class(fqn) => server.index.class_decls(fqn),
+        Target::Function(fqn) => server.index.function_decls(fqn),
+        Target::Const(fqn) => server.index.constant_decls(fqn),
+        Target::Member { location, .. } => vec![location.clone()],
+        Target::Variable { .. } | Target::BuiltinMember { .. } | Target::TraitAlias(_) => {
+            return None;
+        }
+    })
 }
 
 fn decl_hits(server: &Server, locations: &[DeclLocation]) -> Vec<Hit> {
@@ -499,6 +895,7 @@ fn decl_hits(server: &Server, locations: &[DeclLocation]) -> Vec<Hit> {
             Some(Hit {
                 path: location.path.clone(),
                 span: decl.name_span,
+                range: server.index.file_for(location)?.decl_range(location.index),
                 write: false,
                 declaration: true,
             })
@@ -517,7 +914,38 @@ fn var_declaration(analysis: &FileAnalysis, binding: usize, name: &str) -> Optio
         .or_else(|| analysis.vars.iter().position(matches))
 }
 
-fn name_matches(file: &FileData, reference: &NameRef, target: &Target) -> bool {
+/// Resolve namespace fallback against the current index. Posting lists keep
+/// all syntactic candidates so a declaration added later can shadow a fallback.
+fn selected_name(server: &Server, context: &NsContext, reference: &NameRef) -> Option<String> {
+    let kind = reference.kind;
+    let names = match kind {
+        RefKind::Function => context.function_candidates(&reference.name),
+        RefKind::Const => context.const_candidates(&reference.name),
+        RefKind::Class => return Some(context.class_name(&reference.name)),
+    };
+    let mut names = names.into_iter();
+    let first = names.next()?;
+    let mut candidates = names.peekable();
+    let known = |name: &str| {
+        server.index.has_named_declaration(kind, name)
+            || match kind {
+                RefKind::Function => builtins::function(name).is_some(),
+                RefKind::Const => builtins::constant(name).is_some(),
+                RefKind::Class => false,
+            }
+    };
+    if candidates.peek().is_none() || known(&first) {
+        Some(first)
+    } else {
+        Some(
+            candidates
+                .find(|candidate| known(candidate))
+                .unwrap_or(first),
+        )
+    }
+}
+
+fn name_matches(server: &Server, file: &FileData, reference: &NameRef, target: &Target) -> bool {
     let Some(context) = file.context(reference.ctx) else {
         return false;
     };
@@ -525,28 +953,56 @@ fn name_matches(file: &FileData, reference: &NameRef, target: &Target) -> bool {
         (Target::Class(fqn), RefKind::Class) => context
             .class_name(&reference.name)
             .eq_ignore_ascii_case(fqn),
-        (Target::Function(fqn), RefKind::Function) => context
-            .function_candidates(&reference.name)
-            .iter()
-            .any(|candidate| candidate.eq_ignore_ascii_case(fqn)),
-        (Target::Const(fqn), RefKind::Const) => context
-            .const_candidates(&reference.name)
-            .iter()
-            .any(|candidate| candidate == fqn),
+        (Target::Function(fqn), RefKind::Function) => selected_name(server, context, reference)
+            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(fqn)),
+        (Target::Const(fqn), RefKind::Const) => {
+            selected_name(server, context, reference).is_some_and(|candidate| candidate == *fqn)
+        }
         _ => false,
     }
 }
 
 fn member_matches(
     server: &Server,
-    file: &FileData,
+    path: &Path,
     reference: &MemberRef,
     target: &Target,
+    overrides: &HashSet<&DeclLocation>,
+    class_matches: &mut HashMap<String, bool>,
 ) -> bool {
-    let Some(resolved) = resolve_member(server, file, reference) else {
+    let matches_target = |resolved: &Target| {
+        same_member(target, resolved)
+            || matches!(resolved, Target::Member { location, .. } if overrides.contains(location))
+    };
+    if let Some(resolved) = adaptation_source(server, path, reference) {
+        return method_target(server, resolved, true)
+            .as_ref()
+            .is_some_and(matches_target);
+    }
+    let Some(receiver) = method_receiver_for_ref(server, reference) else {
         return false;
     };
-    match (target, &resolved) {
+    let matches = |receiver| {
+        member_on_receiver_with_aliases(server, receiver, reference.kind, &reference.name, true)
+            .as_ref()
+            .is_some_and(matches_target)
+    };
+    // Each search has one member name and one index snapshot. A generic
+    // receiver may project a different mixin for each set of type arguments.
+    if let types::TypeRef::Class(class) = &receiver {
+        if let Some(&matched) = class_matches.get(class) {
+            return matched;
+        }
+        let matched = matches(&receiver);
+        class_matches.insert(class.clone(), matched);
+        return matched;
+    }
+    matches(&receiver)
+}
+
+fn same_member(target: &Target, resolved: &Target) -> bool {
+    match (target, resolved) {
+        (Target::TraitAlias(a), Target::TraitAlias(b)) => a == b,
         (
             Target::Member { location, .. },
             Target::Member {
@@ -599,24 +1055,40 @@ fn highlights(server: &Server, path: &Path, target: &Target) -> Vec<DocumentHigh
 
 /// Sorted, de-duplicated LSP locations for a set of hits.
 pub(crate) fn locations(server: &Server, hits: &[Hit]) -> Vec<Location> {
-    let mut entries: Vec<(PathBuf, Range)> = hits
-        .iter()
-        .map(|hit| {
-            (
-                hit.path.clone(),
-                server.range(&hit.path, hit.span.start, hit.span.end),
-            )
-        })
-        .collect();
-    entries.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| range_key(&a.1).cmp(&range_key(&b.1)))
-    });
-    entries.dedup();
-    entries
-        .into_iter()
-        .filter_map(|(path, range)| uri::from_path(&path).map(|uri| Location::new(uri, range)))
-        .collect()
+    let mut hits: Vec<_> = hits.iter().collect();
+    hits.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    let mut locations = Vec::new();
+    for group in hits.chunk_by(|a, b| a.path == b.path) {
+        let path = &group[0].path;
+        let Some(uri) = uri::from_path(path) else {
+            continue;
+        };
+        let mut source = None;
+        let mut ranges: Vec<_> = group
+            .iter()
+            .map(|hit| {
+                hit.range.unwrap_or_else(|| {
+                    source
+                        .get_or_insert_with(|| server.line_index(path))
+                        .as_ref()
+                        .map_or_else(Range::default, |(text, lines)| {
+                            Range::new(
+                                lines.position(text, hit.span.start as usize),
+                                lines.position(text, hit.span.end as usize),
+                            )
+                        })
+                })
+            })
+            .collect();
+        ranges.sort_unstable_by_key(range_key);
+        ranges.dedup();
+        locations.extend(
+            ranges
+                .into_iter()
+                .map(|range| Location::new(uri.clone(), range)),
+        );
+    }
+    locations
 }
 
 pub(crate) fn range_key(range: &Range) -> (u32, u32, u32, u32) {
@@ -665,6 +1137,99 @@ mod tests {
     }
 
     #[test]
+    fn indexed_named_references_keep_import_aliases_and_skip_shadowed_buffers() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/project");
+        let declaration = "<?php namespace Demo; class Service {}";
+        let path = root.join("index.php");
+        let source = "<?php namespace Other; use Demo\\Service as Alias; new Alias();";
+        let mut server = test_server(&[("/service.php", declaration)]);
+        server.index.index_file(
+            path.clone(),
+            false,
+            source.len() as u64,
+            None,
+            crate::analysis::analyze(source.as_bytes(), false),
+        );
+        let target = Target::Class("Demo\\Service".into());
+        let hits = find(&server, &target, false, false);
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|hit| hit.path == path));
+        server.open_document(path.clone(), 2, "<?php new \\Demo\\Service();".into());
+        assert_eq!(find(&server, &target, false, false).len(), 1);
+        server.open_document(path, 3, "<?php new \\Other\\Service();".into());
+        assert!(find(&server, &target, false, false).is_empty());
+    }
+
+    #[test]
+    fn global_function_and_constant_references_respect_live_namespace_shadowing() {
+        let global = "<?php function probe() {} const LIMIT = 10;";
+        let local = "<?php namespace App; function probe() {} const LIMIT = 20;";
+        let caller = r"<?php namespace App; probe(); \probe(); echo LIMIT; echo \LIMIT;";
+        let path = Path::new("/caller.php");
+        let mut server = test_server(&[("/global.php", global)]);
+        server.index.index_file(
+            path.into(),
+            false,
+            caller.len() as u64,
+            None,
+            crate::analysis::analyze(caller.as_bytes(), false),
+        );
+        let targets = [
+            (Target::Function("probe".into()), r"\probe"),
+            (Target::Const("LIMIT".into()), r"\LIMIT"),
+        ];
+        for (target, _) in &targets {
+            assert_eq!(find(&server, target, false, false).len(), 2);
+        }
+        server.open_document("/local.php".into(), 1, local.into());
+        for (target, explicit) in &targets {
+            let hits = find(&server, target, false, false);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].span.start as usize, caller.find(explicit).unwrap());
+        }
+        server.open_document(path.into(), 1, caller.into());
+        for (target, _) in &targets {
+            assert_eq!(find(&server, target, false, false).len(), 1);
+        }
+        server.open_document("/local.php".into(), 2, "<?php namespace App;".into());
+        for (target, _) in &targets {
+            assert_eq!(find(&server, target, false, false).len(), 2);
+        }
+    }
+
+    #[test]
+    fn member_reference_search_keeps_generic_receivers_distinct() {
+        let source = r"<?php
+class User { function detail() {} }
+class Guest { function detail() {} }
+/**
+ * @template T
+ * @mixin T
+ */
+class Proxy {}
+/**
+ * @param Proxy<User> $user
+ * @param Proxy<Guest> $guest
+ */
+function inspect(Proxy $user, Proxy $guest) {
+    $user->detail();
+    $guest->detail();
+    $user->DETAIL();
+}
+";
+        let path = Path::new("/proxy.php");
+        let server = test_server(&[("/proxy.php", source)]);
+        let target = target_at(&server, path, source.find("detail").unwrap()).unwrap();
+        let hits = locations(&server, &find(&server, &target, false, false));
+        assert_eq!(
+            hits.iter()
+                .map(|hit| hit.range.start.line)
+                .collect::<Vec<_>>(),
+            [13, 15]
+        );
+    }
+
+    #[test]
     fn member_references_resolve_this_and_typed_parameters() {
         let source = "<?php\nclass Service {\n    public function run(): void {}\n    public function go() { $this->run(); }\n}\nfunction call(Service $s) { $s->run(); }\n";
         let server = test_server(&[("/a.php", source)]);
@@ -672,6 +1237,57 @@ mod tests {
         let target = target_at(&server, Path::new("/a.php"), offset).expect("target");
         let hits = find(&server, &target, true, false);
         assert_eq!(hits.len(), 3, "declaration, $this->run and $s->run");
+    }
+
+    #[test]
+    fn closed_file_member_references_keep_utf16_ranges_and_symbol_identity() {
+        let declaration =
+            "<?php class Service { function run() {} } class Other { function run() {} }";
+        let server_source = "<?php function run(Service $service, Other $other) { '😀'; $service->run(); $service->RUN(); $other->run(); }";
+        let directory =
+            std::env::temp_dir().join(format!("php-ls-member-refs-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("calls.php");
+        std::fs::write(&path, server_source).unwrap();
+
+        let mut server = test_server(&[("/declaration.php", declaration)]);
+        server.index_from_disk(&path);
+        let target = target_at(
+            &server,
+            Path::new("/declaration.php"),
+            declaration.find("run").unwrap(),
+        )
+        .unwrap();
+        let hits = find(&server, &target, false, false);
+        // Index ranges refer to the same snapshot as the reference spans.
+        server.config.max_file_size = 0;
+        assert!(server.text(&path).is_none());
+        let ranges: Vec<_> = locations(&server, &hits)
+            .into_iter()
+            .map(|location| location.range)
+            .collect();
+        let expected = ["->run", "->RUN"].map(|name| {
+            let start = server_source.find(name).unwrap() + 2;
+            let column = server_source[..start].encode_utf16().count() as u32;
+            Range::new(
+                lsp_types::Position::new(0, column),
+                lsp_types::Position::new(0, column + 3),
+            )
+        });
+        assert_eq!(ranges, expected);
+        let named = locations(
+            &server,
+            &find(&server, &Target::Class("Service".into()), false, false),
+        );
+        let start = server_source.find("Service").unwrap() as u32;
+        assert_eq!(
+            named[0].range,
+            Range::new(
+                lsp_types::Position::new(0, start),
+                lsp_types::Position::new(0, start + "Service".len() as u32),
+            )
+        );
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

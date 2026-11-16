@@ -46,9 +46,8 @@ change.
   warning when `maxIndexFiles` truncates the walk. Long scans honour
   `$/cancelRequest`.
 
-Formatting is intentionally not implemented; use an external PHP formatter.
-Code lens is intentionally not implemented: every useful lens needs a
-client-side command, and a lens that cannot navigate is worse than no lens.
+Document and range formatting support PHP indentation and spacing.
+Code Lens is available with a configured editor navigation command.
 
 ## Editor setup
 
@@ -87,6 +86,28 @@ it. With `vscode-languageclient`, use a server command of
 selector for `php` files. The server advertises pull diagnostics, incremental
 sync, and UTF-16 positions.
 
+To enable Code Lens in a VS Code client extension, register a command adapter
+and pass its ID as `initializationOptions.codeLensCommand`:
+
+```typescript
+context.subscriptions.push(vscode.commands.registerCommand(
+  "phpLs.showLocations", (uri, position, locations) => {
+    const point = (p) => new vscode.Position(p.line, p.character);
+    return vscode.commands.executeCommand(
+      "editor.action.showReferences",
+      vscode.Uri.parse(uri),
+      point(position),
+      locations.map(({ uri, range }) => new vscode.Location(
+        vscode.Uri.parse(uri),
+        new vscode.Range(point(range.start), point(range.end)),
+      )),
+    );
+  },
+));
+```
+
+Use `phpLs.showLocations` as the configured command ID.
+
 ## Configuration
 
 Settings arrive through `initializationOptions` or
@@ -115,7 +136,8 @@ Settings arrive through `initializationOptions` or
 ## Limits
 
 - Name resolution follows Zend's namespace and `use` rules, but resolution is
-  per file and query time; Composer's autoloader is not consulted.
+  per file and at query time. Static Composer maps guide the background
+  scan order, and symbol lookup uses the indexed declarations.
 - Type inference is best effort and per file. A variable's type at a use is
   the nearest assignment written before it (literals, `new`, casts, `.`,
   operand-aware arithmetic, `??`, typed parameters, catch types, `static`
@@ -126,8 +148,11 @@ Settings arrive through `initializationOptions` or
   are tracked), so a later assignment never rescues an earlier use. Same-file
   docblock `@return`, `@param` on untyped parameters and a `/** @var T */`
   immediately before an assignment refine these types; `@return void`/`never`
-  is not a value. Cross-file return types, generics and array element types
-  are not inferred; unknown types simply produce no completion or navigation.
+  is not a value. Indexed functions provide cross-file return types. Generic
+  receiver arguments and PHPDoc callable signatures can infer inline closure
+  and arrow-function parameters. Explicit `@extends` maps class templates,
+  and simple callback returns can instantiate generic method results.
+  Generic arrays, lists and `T[]` propagate indexed element types.
   `diagnostics.typeErrors` checks function, constructor, method and static
   method arguments against declared scalar, class, union, intersection and
   nullable parameter types, resolving `self`/`static`/`parent` and
@@ -136,14 +161,18 @@ Settings arrive through `initializationOptions` or
   and the exact rules of a call site's `declare(strict_types=1)`, where only
   `int` widens to `float`. `mixed`, `object` and `callable` are accepted where
   they could match, and an unknown side always stays quiet.
-- `diagnostics.undefinedVariable` skips a whole file that uses `include`/
-  `require`, `eval`, `extract()` or variable variables, because those can
-  define locals the analysis cannot see. Within a checked file a read is
-  reported only when no write precedes it in source order; reads under
+- `diagnostics.undefinedVariable` skips the scope containing `include`/
+  `require`, `eval`, a possible call to the built-in `extract()`, or a variable
+  variable, because those can define locals the analysis cannot see. In a
+  checked scope a read is reported only when no write precedes it in source order. Reads under
   `isset`/`empty`/`??`/`??=`/`@`/`unset`, superglobals, by-ref output
   parameters and captured variables are not reported. `global $x` and
-  `use ($x)` define the name from their statement onward; compound
-  assignments (`.=`, `++`) read the old value before writing.
+  `use ($x)` define the name in their respective scopes. Array dimension
+  assignments can initialize a local, and `use (&$x)` can initialize the
+  outer binding. For a dynamic function call with a known set of names,
+  the server recognizes an output parameter when every candidate takes
+  that argument by reference. Compound assignments (`.=`, `++`) read the
+  old value before writing.
 - `diagnostics.undefinedProperty` is skipped for `stdClass` and its
   subclasses, for classes marked `#[AllowDynamicProperties]`, and for classes
   with `__get` or `__set`. Reads through a variable whose class cannot be

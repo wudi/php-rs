@@ -1,7 +1,6 @@
 //! Document outline (`textDocument/documentSymbol`) and workspace symbol search.
 
-use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use lsp_server::{Request, Response};
@@ -13,7 +12,8 @@ use lsp_types::{
 use php_ast::Span;
 
 use crate::analysis::index::DeclLocation;
-use crate::analysis::{self, Decl, DeclKind, FileAnalysis};
+use crate::analysis::resolve::split_last;
+use crate::analysis::{self, Decl, DeclKind};
 use crate::document::LineIndex;
 use crate::features::util;
 use crate::features::{cancelled, null, ok, params};
@@ -32,11 +32,9 @@ pub fn handle(server: &mut Server, request: &Request) -> Option<Response> {
             let Some(path) = uri::to_path(&params.text_document.uri) else {
                 return Some(null(request));
             };
-            let Some((text, lines)) = server.line_index(&path) else {
+            let Some(symbols) = outline(server, &path) else {
                 return Some(null(request));
             };
-            let analysis = analysis_for(server, &path, &text);
-            let symbols = document_symbols(&analysis, &lines, &text);
             Some(ok(request, DocumentSymbolResponse::Nested(symbols)))
         }
         r::WorkspaceSymbolRequest::METHOD => {
@@ -53,20 +51,62 @@ pub fn handle(server: &mut Server, request: &Request) -> Option<Response> {
     }
 }
 
-fn analysis_for<'a>(server: &'a Server, path: &Path, text: &str) -> Cow<'a, FileAnalysis> {
-    match server.analyses.get(path) {
-        Some(analysis) => Cow::Borrowed(analysis),
-        None => Cow::Owned(analysis::analyze(
-            text.as_bytes(),
-            server.config.short_open_tag,
-        )),
+fn outline(server: &Server, path: &Path) -> Option<Vec<DocumentSymbol>> {
+    if let Some(document) = server.documents.get(path) {
+        if let Some(analysis) = server.analyses.get(path) {
+            return Some(document_symbols(
+                &analysis.decls,
+                analysis.repaired_tail,
+                &document.lines,
+                &document.text,
+            ));
+        }
+        let analysis =
+            analysis::analyze_at(path, document.text.as_bytes(), server.config.short_open_tag);
+        return Some(document_symbols(
+            &analysis.decls,
+            analysis.repaired_tail,
+            &document.lines,
+            &document.text,
+        ));
     }
+
+    let metadata = std::fs::metadata(path).ok()?;
+    if metadata.len() > server.config.max_file_size {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let lines = LineIndex::new(&text);
+    let modified = metadata.modified().ok();
+    if let Some(file) = server.index.file(path)
+        && modified.is_some()
+        && !file.is_stale(text.len() as u64, modified)
+        && std::fs::metadata(path)
+            .is_ok_and(|current| !file.is_stale(current.len(), current.modified().ok()))
+    {
+        return Some(document_symbols(&file.decls, false, &lines, &text));
+    }
+    let analysis = analysis::analyze_at(path, text.as_bytes(), server.config.short_open_tag);
+    Some(document_symbols(
+        &analysis.decls,
+        analysis.repaired_tail,
+        &lines,
+        &text,
+    ))
 }
 
 /// A declaration's `(range, selection_range)` in byte offsets, or `None` when
 /// the span is synthetic (zero length or past the end of the text).
-fn offsets(decl: &Decl, len: usize) -> Option<((usize, usize), (usize, usize))> {
-    let span = valid(decl.span, len).or_else(|| valid(decl.name_span, len))?;
+fn offsets(
+    decl: &Decl,
+    len: usize,
+    repaired_tail: bool,
+) -> Option<((usize, usize), (usize, usize))> {
+    let mut written = decl.span;
+    if repaired_tail {
+        written.end = written.end.min(len as u32);
+    }
+    let span = valid(written, len).or_else(|| valid(decl.name_span, len))?;
     let name = valid(decl.name_span, len)
         .filter(|(start, end)| *start >= span.0 && *end <= span.1)
         .unwrap_or(span);
@@ -91,33 +131,34 @@ fn symbol_kind(kind: DeclKind) -> SymbolKind {
     }
 }
 
-fn document_symbols(analysis: &FileAnalysis, lines: &LineIndex, text: &str) -> Vec<DocumentSymbol> {
-    if analysis.parse_error.is_some() {
-        return Vec::new();
-    }
+fn document_symbols(
+    decls: &[Decl],
+    repaired_tail: bool,
+    lines: &LineIndex,
+    text: &str,
+) -> Vec<DocumentSymbol> {
     let len = text.len();
     let mut owners: HashMap<String, usize> = HashMap::new();
-    for (index, decl) in analysis.decls.iter().enumerate() {
+    for (index, decl) in decls.iter().enumerate() {
         if decl.kind.is_class_like() {
             owners.entry(decl.fqn.to_lowercase()).or_insert(index);
         }
     }
 
-    let mut children: Vec<Vec<usize>> = vec![Vec::new(); analysis.decls.len()];
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); decls.len()];
     let mut rendered: Vec<Option<((usize, usize), (usize, usize))>> =
-        Vec::with_capacity(analysis.decls.len());
-    let mut seen: Vec<(usize, usize)> = Vec::new();
+        Vec::with_capacity(decls.len());
+    let mut seen = HashSet::with_capacity(decls.len());
     let mut roots = Vec::new();
-    for (index, decl) in analysis.decls.iter().enumerate() {
-        let Some(ranges) = offsets(decl, len) else {
+    for (index, decl) in decls.iter().enumerate() {
+        let Some(ranges) = offsets(decl, len, repaired_tail) else {
             rendered.push(None);
             continue;
         };
-        if seen.contains(&ranges.1) {
+        if !seen.insert(ranges.1) {
             rendered.push(None);
             continue;
         }
-        seen.push(ranges.1);
         rendered.push(Some(ranges));
         match decl.container.as_ref().and_then(|class| owners.get(class)) {
             Some(&parent) if decl.kind.is_member() && parent != index => {
@@ -129,24 +170,24 @@ fn document_symbols(analysis: &FileAnalysis, lines: &LineIndex, text: &str) -> V
 
     roots
         .iter()
-        .map(|&index| render(index, analysis, &children, &rendered, lines, text))
+        .map(|&index| render(index, decls, &children, &rendered, lines, text))
         .collect()
 }
 
 #[allow(deprecated)] // `deprecated` is the only wire field lsp-types offers; `tags` stays None.
 fn render(
     index: usize,
-    analysis: &FileAnalysis,
+    decls: &[Decl],
     children: &[Vec<usize>],
     rendered: &[Option<((usize, usize), (usize, usize))>],
     lines: &LineIndex,
     text: &str,
 ) -> DocumentSymbol {
-    let decl = &analysis.decls[index];
+    let decl = &decls[index];
     let (range, selection) = rendered[index].expect("validated above");
     let kids: Vec<DocumentSymbol> = children[index]
         .iter()
-        .map(|&child| render(child, analysis, children, rendered, lines, text))
+        .map(|&child| render(child, decls, children, rendered, lines, text))
         .collect();
     DocumentSymbol {
         name: decl.name.clone(),
@@ -164,97 +205,222 @@ fn lsp_range(lines: &LineIndex, text: &str, (start, end): (usize, usize)) -> Ran
     Range::new(lines.position(text, start), lines.position(text, end))
 }
 
-#[allow(deprecated)] // see `render`
-fn workspace_symbols(server: &Server, query: &str) -> Vec<SymbolInformation> {
-    let query = query.to_lowercase();
-    let mut hits: Vec<(u8, String, SymbolInformation)> = Vec::new();
+enum SymbolSource<'a> {
+    Project {
+        path: &'a Path,
+        index: usize,
+    },
+    BuiltinMember(String),
+    Builtin {
+        category: &'static str,
+        fqn: &'static str,
+    },
+}
 
-    for file in server.index.files() {
-        if server.is_cancelled() {
-            break;
-        }
-        server.check_cancelled();
-        for (index, decl) in file.decls.iter().enumerate() {
-            if !(decl.kind.is_class_like()
-                || matches!(decl.kind, DeclKind::Function | DeclKind::Constant))
-            {
-                continue;
+struct SymbolHit<'a> {
+    name: &'a str,
+    container: &'a str,
+    kind: SymbolKind,
+    source: SymbolSource<'a>,
+}
+
+#[allow(deprecated)]
+fn workspace_symbols<'a>(server: &'a Server, query: &str) -> Vec<SymbolInformation> {
+    use crate::analysis::builtins;
+
+    let query = query.trim();
+    if let Some((owner, member)) = query.split_once("::") {
+        return workspace_members(server, owner, member);
+    }
+    let query = query.to_lowercase();
+    let (namespace, query) = match query.rsplit_once('\\') {
+        Some((namespace, name)) => (Some(namespace.trim_start_matches('\\')), name),
+        None => (None, query.as_str()),
+    };
+    let mut hits = Vec::new();
+    let mut add_hit = |name: &'a str, fqn: &'a str, kind, source| {
+        let (container, _) = split_last(fqn.trim_start_matches('\\'));
+        if let Some(namespace) = namespace {
+            let lowered = container.to_lowercase();
+            let matches = lowered == namespace
+                || (query.is_empty()
+                    && !namespace.is_empty()
+                    && lowered
+                        .strip_prefix(namespace)
+                        .is_some_and(|suffix| suffix.starts_with('\\')));
+            if !matches {
+                return;
             }
-            let Some(rank) = rank(&query, &decl.name) else {
-                continue;
-            };
-            let location = DeclLocation {
-                path: file.path.clone(),
-                index,
-            };
-            let Some(location) = server.location(&location) else {
-                continue;
-            };
+        }
+        let lowered = name.to_lowercase();
+        if let Some(rank) = rank(query, name, &lowered) {
             hits.push((
                 rank,
-                decl.name.to_lowercase(),
-                SymbolInformation {
-                    name: decl.name.clone(),
-                    kind: symbol_kind(decl.kind),
-                    tags: None,
-                    deprecated: None,
-                    location,
-                    container_name: None,
+                lowered,
+                SymbolHit {
+                    name,
+                    container: container,
+                    kind,
+                    source,
                 },
             ));
+        }
+    };
+
+    for file in server.index.files() {
+        server.check_cancelled();
+        if server.is_cancelled() {
+            return Vec::new();
+        }
+        for (index, decl) in file.workspace_symbols() {
+            add_hit(
+                decl.name.as_str(),
+                decl.fqn.as_str(),
+                symbol_kind(decl.kind),
+                SymbolSource::Project {
+                    path: &file.path,
+                    index,
+                },
+            );
         }
     }
 
     if server.config.builtins {
-        for class in crate::analysis::builtins::classes() {
-            let Some(rank) = rank(&query, class.name) else {
-                continue;
-            };
-            if let Some(location) = builtin_location("class", class.name) {
-                hits.push(builtin_hit(
-                    rank,
-                    class.name,
-                    builtin_kind(class.kind),
-                    location,
-                ));
-            }
-        }
-        for function in crate::analysis::builtins::functions() {
-            let Some(rank) = rank(&query, function.name) else {
-                continue;
-            };
-            if let Some(location) = builtin_location("function", function.name) {
-                hits.push(builtin_hit(
-                    rank,
-                    function.name,
-                    SymbolKind::FUNCTION,
-                    location,
-                ));
-            }
-        }
-        for constant in crate::analysis::builtins::constants() {
-            let Some(rank) = rank(&query, constant.name) else {
-                continue;
-            };
-            if let Some(location) = builtin_location("constant", constant.name) {
-                hits.push(builtin_hit(
-                    rank,
-                    constant.name,
-                    SymbolKind::CONSTANT,
-                    location,
-                ));
-            }
+        let classes = builtins::classes()
+            .iter()
+            .map(|class| (class.name, class.fqn, builtin_kind(class.kind), "class"));
+        let functions = builtins::functions().iter().map(|function| {
+            (
+                function.name,
+                function.fqn,
+                SymbolKind::FUNCTION,
+                "function",
+            )
+        });
+        let constants = builtins::constants()
+            .iter()
+            .map(|constant| (constant.name, constant.fqn, SymbolKind::CONSTANT, "const"));
+        for (name, fqn, kind, category) in classes.chain(functions).chain(constants) {
+            add_hit(name, fqn, kind, SymbolSource::Builtin { category, fqn });
         }
     }
 
+    render_hits(server, hits)
+}
+
+fn workspace_members(server: &Server, owner: &str, member: &str) -> Vec<SymbolInformation> {
+    use crate::analysis::builtins::{self, MemberKind};
+
+    let owner = owner.trim_start_matches('\\');
+    let key = owner.to_lowercase();
+    let display_owner = server.index.class_display_name(&key);
+    let properties_only = member.starts_with('$');
+    let query = member.trim_start_matches('$').to_lowercase();
+    let mut hits = Vec::new();
+
+    for (path, index, decl) in server.index.declared_member_entries(&key) {
+        if properties_only && decl.kind != DeclKind::Property {
+            continue;
+        }
+        let lowered = decl.name.to_lowercase();
+        if let Some(rank) = rank(&query, &decl.name, &lowered) {
+            hits.push((
+                rank,
+                lowered,
+                SymbolHit {
+                    name: &decl.name,
+                    container: display_owner.as_deref().unwrap_or(owner),
+                    kind: symbol_kind(decl.kind),
+                    source: SymbolSource::Project { path, index },
+                },
+            ));
+        }
+    }
+    if server.config.builtins
+        && let Some(class) = builtins::class(owner)
+    {
+        for member in class.members {
+            if properties_only && member.kind != MemberKind::Property {
+                continue;
+            }
+            let Some(rank) = rank(&query, member.name, member.lower) else {
+                continue;
+            };
+            let (kind, prefix, name) = match member.kind {
+                MemberKind::Method => (SymbolKind::METHOD, "method", member.lower),
+                MemberKind::Property => (SymbolKind::PROPERTY, "property", member.name),
+                MemberKind::Const => (SymbolKind::CONSTANT, "member-const", member.name),
+                MemberKind::EnumCase => (SymbolKind::ENUM_MEMBER, "member-const", member.name),
+            };
+            hits.push((
+                rank,
+                member.lower.to_owned(),
+                SymbolHit {
+                    name: member.name,
+                    container: class.fqn,
+                    kind,
+                    source: SymbolSource::BuiltinMember(format!("{prefix}:{key}::{name}")),
+                },
+            ));
+        }
+    }
+    render_hits(server, hits)
+}
+
+#[allow(deprecated)]
+fn render_hits(
+    server: &Server,
+    mut hits: Vec<(u8, String, SymbolHit<'_>)>,
+) -> Vec<SymbolInformation> {
+    use crate::analysis::builtins;
+    let mut stub_uris = HashMap::new();
+    let mut stub_location = |key: &str| {
+        let (file, line) = builtins::source_location(key)?;
+        let uri = stub_uris
+            .entry(file)
+            .or_insert_with(|| {
+                server
+                    .stub_files
+                    .source(file)
+                    .and_then(|path| server.uri_for(&path))
+            })
+            .clone()?;
+        let position = Position::new(line, 0);
+        Some(Location::new(uri, Range::new(position, position)))
+    };
     hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    hits.truncate(SYMBOL_LIMIT);
-    hits.into_iter().map(|(_, _, info)| info).collect()
+    hits.into_iter()
+        .filter_map(|(_, _, hit)| {
+            let location = match hit.source {
+                SymbolSource::Project { path, index } => server.location(&DeclLocation {
+                    path: path.to_path_buf(),
+                    index,
+                })?,
+                SymbolSource::BuiltinMember(key) => stub_location(&key)?,
+                SymbolSource::Builtin { category, fqn } => {
+                    let key = if category == "const" {
+                        format!("{category}:{fqn}")
+                    } else {
+                        format!("{category}:{}", fqn.to_lowercase())
+                    };
+                    stub_location(&key).or_else(|| builtin_location(category, fqn))?
+                }
+            };
+            Some(SymbolInformation {
+                name: hit.name.to_owned(),
+                kind: hit.kind,
+                tags: None,
+                deprecated: None,
+                location,
+                container_name: (!hit.container.is_empty()).then(|| hit.container.to_owned()),
+            })
+        })
+        .take(SYMBOL_LIMIT)
+        .collect()
 }
 
 /// `0` for a prefix match, `1` for a substring match.
-fn rank(query: &str, name: &str) -> Option<u8> {
-    let lowered = name.to_lowercase();
+fn rank(query: &str, name: &str, lowered: &str) -> Option<u8> {
     if lowered.starts_with(query) {
         Some(0)
     } else if lowered.contains(query) {
@@ -274,29 +440,9 @@ fn builtin_kind(kind: &str) -> SymbolKind {
     }
 }
 
-#[allow(deprecated)] // see `render`
-fn builtin_hit(
-    rank: u8,
-    name: &str,
-    kind: SymbolKind,
-    location: Location,
-) -> (u8, String, SymbolInformation) {
-    (
-        rank,
-        name.to_lowercase(),
-        SymbolInformation {
-            name: name.to_owned(),
-            kind,
-            tags: None,
-            deprecated: None,
-            location,
-            container_name: None,
-        },
-    )
-}
-
-/// Builtins have no source file; clients that jump there simply open nothing.
+/// Retain discoverability for builtins without a bundled source location.
 fn builtin_location(kind: &str, name: &str) -> Option<Location> {
+    let kind = if kind == "const" { "constant" } else { kind };
     let uri = format!("php-ls-builtin://{kind}/{name}").parse().ok()?;
     Some(Location::new(
         uri,
@@ -307,11 +453,15 @@ fn builtin_location(kind: &str, name: &str) -> Option<Location> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analysis::FileAnalysis;
 
     fn symbols(src: &str) -> (Vec<DocumentSymbol>, FileAnalysis) {
         let analysis = analysis::analyze(src.as_bytes(), true);
         let lines = LineIndex::new(src);
-        (document_symbols(&analysis, &lines, src), analysis)
+        (
+            document_symbols(&analysis.decls, analysis.repaired_tail, &lines, src),
+            analysis,
+        )
     }
 
     #[test]
@@ -351,12 +501,12 @@ mod tests {
 
     #[test]
     fn workspace_symbol_ranks_camel_case_initials() {
-        assert_eq!(rank("gfb", "getFooBar"), Some(2));
-        assert_eq!(rank("gtf", "getFooBar"), None);
-        assert_eq!(rank("foo", "getFooBar"), Some(1));
-        assert_eq!(rank("get", "getFooBar"), Some(0));
-        assert_eq!(rank("gfb", "get_foo_bar"), Some(2));
-        assert_eq!(rank("zzz", "getFooBar"), None);
+        assert_eq!(rank("gfb", "getFooBar", "getfoobar"), Some(2));
+        assert_eq!(rank("gtf", "getFooBar", "getfoobar"), None);
+        assert_eq!(rank("foo", "getFooBar", "getfoobar"), Some(1));
+        assert_eq!(rank("get", "getFooBar", "getfoobar"), Some(0));
+        assert_eq!(rank("gfb", "get_foo_bar", "get_foo_bar"), Some(2));
+        assert_eq!(rank("zzz", "getFooBar", "getfoobar"), None);
     }
 
     #[test]
@@ -367,27 +517,52 @@ mod tests {
     }
 
     #[test]
+    fn recovered_document_symbols_keep_nested_selection_ranges() {
+        for body in ["$invalid = ;\n return 1; } }", "return $value->read("] {
+            let source = format!("<?php class Editor {{ function edit(Service $value) {{ {body}");
+            let analysis = analysis::analyze_open(source.as_bytes(), true);
+            assert!(analysis.parse_error.is_some());
+            let lines = LineIndex::new(&source);
+            let symbols =
+                document_symbols(&analysis.decls, analysis.repaired_tail, &lines, &source);
+            let [class] = symbols.as_slice() else {
+                panic!("expected recovered class");
+            };
+            assert_eq!(class.name, "Editor");
+            let method = &class.children.as_ref().unwrap()[0];
+            assert_eq!(method.name, "edit");
+            assert_eq!(
+                method.selection_range.start,
+                lines.position(&source, source.find("edit").unwrap())
+            );
+            assert!(class.range.start <= method.range.start);
+            assert!(method.range.end <= class.range.end);
+            assert!(class.range.end <= lines.position(&source, source.len()));
+        }
+    }
+
+    #[test]
     fn duplicate_and_synthetic_spans_are_skipped() {
         let src = "<?php\nfunction a() {}\n";
-        let mut analysis = analysis::analyze(src.as_bytes(), true);
-        assert_eq!(analysis.decls.len(), 1);
-        let duplicate = analysis.decls[0].clone();
-        analysis.decls.push(duplicate);
+        let analysis = analysis::analyze(src.as_bytes(), true);
+        let mut decls = analysis.decls.to_vec();
+        assert_eq!(decls.len(), 1);
+        decls.push(decls[0].clone());
         let lines = LineIndex::new(src);
-        let symbols = document_symbols(&analysis, &lines, src);
+        let symbols = document_symbols(&decls, analysis.repaired_tail, &lines, src);
         assert_eq!(symbols.len(), 1);
 
-        analysis.decls.truncate(1);
-        analysis.decls[0].span = Span::default();
-        analysis.decls[0].name_span = Span::default();
-        assert!(document_symbols(&analysis, &lines, src).is_empty());
+        decls.truncate(1);
+        decls[0].span = Span::default();
+        decls[0].name_span = Span::default();
+        assert!(document_symbols(&decls, analysis.repaired_tail, &lines, src).is_empty());
     }
 
     #[test]
     fn prefix_matches_sort_before_substrings() {
-        assert_eq!(rank("str", "strlen"), Some(0));
-        assert_eq!(rank("len", "strlen"), Some(1));
-        assert_eq!(rank("zzz", "strlen"), None);
+        assert_eq!(rank("str", "strlen", "strlen"), Some(0));
+        assert_eq!(rank("len", "strlen", "strlen"), Some(1));
+        assert_eq!(rank("zzz", "strlen", "strlen"), None);
     }
 
     fn request(method: &str, params: serde_json::Value) -> Request {
@@ -419,6 +594,159 @@ mod tests {
             .expect("result");
         assert_eq!(value[0]["name"], "A");
         assert_eq!(value[0]["children"][0]["name"], "m");
+    }
+
+    #[test]
+    fn closed_outline_uses_current_disk_contents() {
+        let (connection, _client) = lsp_server::Connection::memory();
+        let mut server = Server::new(connection, Default::default());
+        let dir = std::env::temp_dir().join(format!("php-ls-outline-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("outline.php");
+        std::fs::write(
+            &path,
+            "<?php /* 📦 */ class Original { function child() {} }",
+        )
+        .unwrap();
+        let uncached = outline(&server, &path).unwrap();
+        server.index_from_disk(&path);
+        assert!(server.index.file(&path).is_some());
+        assert_eq!(outline(&server, &path).unwrap(), uncached);
+
+        std::fs::write(&path, "<?php class Updated {}").unwrap();
+        assert_eq!(outline(&server, &path).unwrap()[0].name, "Updated");
+        assert!(server.index.file(&path).is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn qualified_member_search_resolves_project_and_builtin_declarations() {
+        let (connection, _client) = lsp_server::Connection::memory();
+        let mut server = Server::new(connection, crate::config::Config::default());
+        server.open_document(
+            "/members.php".into(),
+            1,
+            r"<?php
+namespace Vendor;
+class Service {
+    public string $value;
+    public const LIMIT = 2;
+    public function value() {}
+    public function getFooBar() {}
+}
+class Other { function getFooBar() {} }
+"
+            .to_owned(),
+        );
+        let methods = workspace_symbols(&server, r"\vendor\service::gFB");
+        assert_eq!(methods.len(), 1);
+        assert_eq!(methods[0].name, "getFooBar");
+        assert_eq!(methods[0].kind, SymbolKind::METHOD);
+        assert_eq!(
+            methods[0].container_name.as_deref(),
+            Some(r"Vendor\Service")
+        );
+        assert_eq!(methods[0].location.range.start.line, 6);
+        let properties = workspace_symbols(&server, r"Vendor\Service::$val");
+        assert_eq!(properties.len(), 1);
+        assert_eq!(properties[0].kind, SymbolKind::PROPERTY);
+        assert_eq!(
+            workspace_symbols(&server, r"Vendor\Service::LIMIT")[0].kind,
+            SymbolKind::CONSTANT
+        );
+        assert_eq!(workspace_symbols(&server, r"Vendor\Service::").len(), 4);
+        let builtins = workspace_symbols(&server, r"\ArrayIterator::current");
+        let hit = builtins.iter().find(|hit| hit.name == "current").unwrap();
+        let path = server.path_for(&hit.location.uri).unwrap();
+        let source = std::fs::read_to_string(path).unwrap();
+        assert!(
+            source
+                .lines()
+                .nth(hit.location.range.start.line as usize)
+                .unwrap()
+                .contains("function current(")
+        );
+    }
+
+    #[test]
+    fn workspace_symbols_filter_namespaces_and_report_containers() {
+        let (connection, _client) = lsp_server::Connection::memory();
+        let mut config = crate::config::Config::default();
+        config.builtins = false;
+        let mut server = Server::new(connection, config);
+        server.open_document(
+            "/symbols.php".into(),
+            1,
+            r"<?php
+namespace App\Http { class ApiRequest {} function decode() {} }
+namespace App\Http\Nested { class ApiRequest {} }
+namespace App\HttpExtra { class ApiRequest {} }
+namespace Vendor\Http { class ApiRequest {} }
+namespace { class ApiRequest {} }
+"
+            .to_owned(),
+        );
+        let hits = workspace_symbols(&server, r"\APP\http\AR");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "ApiRequest");
+        assert_eq!(hits[0].container_name.as_deref(), Some(r"App\Http"));
+        let nested = workspace_symbols(&server, "App\\Http\\");
+        assert_eq!(nested.len(), 3);
+        assert!(
+            nested
+                .iter()
+                .any(|hit| hit.container_name.as_deref() == Some(r"App\Http\Nested"))
+        );
+        let global = workspace_symbols(&server, r"\ApiRequest");
+        assert_eq!(global.len(), 1);
+        assert!(global[0].container_name.is_none());
+        assert_eq!(workspace_symbols(&server, "ApiRequest").len(), 5);
+    }
+
+    #[test]
+    fn workspace_symbol_limit_applies_after_ranking() {
+        let (connection, _client) = lsp_server::Connection::memory();
+        let mut config = crate::config::Config::default();
+        config.builtins = false;
+        let mut server = Server::new(connection, config);
+        let mut text = String::from("<?php\n");
+        for n in (0..SYMBOL_LIMIT + 5).rev() {
+            text.push_str(&format!("function elsewhereNeedle{n:03}() {{}}\n"));
+        }
+        text.push_str("function needleFirst() {}\n");
+        server.open_document("/symbols.php".into(), 1, text);
+        let results = workspace_symbols(&server, "Needle");
+        assert_eq!(results.len(), SYMBOL_LIMIT);
+        assert_eq!(results[0].name, "needleFirst");
+        assert_eq!(
+            results[0].location.range.start.line as usize,
+            SYMBOL_LIMIT + 6
+        );
+        assert_eq!(results[1].name, "elsewhereNeedle000");
+        assert_eq!(results[SYMBOL_LIMIT - 1].name, "elsewhereNeedle498");
+    }
+
+    #[test]
+    fn workspace_builtin_symbols_link_to_stub_declarations() {
+        let (connection, _client) = lsp_server::Connection::memory();
+        let mut server = Server::new(connection, crate::config::Config::default());
+        for (name, declaration) in [
+            ("strlen", "function strlen("),
+            ("ArrayIterator", "class ArrayIterator"),
+            ("PHP_VERSION", "const PHP_VERSION "),
+        ] {
+            let hits = workspace_symbols(&server, name);
+            let hit = hits.iter().find(|hit| hit.name == name).unwrap();
+            let path = server.path_for(&hit.location.uri).unwrap();
+            let source = std::fs::read_to_string(path).unwrap();
+            let line = source
+                .lines()
+                .nth(hit.location.range.start.line as usize)
+                .unwrap();
+            assert!(line.contains(declaration), "{line}");
+        }
+        server.config.builtins = false;
+        assert!(workspace_symbols(&server, "strlen").is_empty());
     }
 
     #[test]

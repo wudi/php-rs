@@ -1,4 +1,4 @@
-//! Code actions: import-class quickfixes and `source.organizeImports`.
+//! Code actions: symbol import quickfixes and `source.organizeImports`.
 //!
 //! Both actions are computed eagerly (there is nothing to resolve later), so
 //! `codeAction/resolve` just returns the action it was handed.
@@ -13,12 +13,14 @@ use lsp_types::{
 };
 use php_lexer::{Token, TokenKind};
 
-use crate::analysis::FileAnalysis;
 use crate::analysis::builtins;
 use crate::analysis::resolve::{name_text, split_last};
+use crate::analysis::{DeclKind, FileAnalysis, RefKind};
 use crate::features::{null, ok, params};
 use crate::server::Server;
 use crate::uri;
+
+mod phpdoc_throws;
 
 pub fn handle(server: &mut Server, request: &Request) -> Option<Response> {
     match request.method.as_str() {
@@ -56,6 +58,38 @@ fn code_actions(server: &Server, params: &CodeActionParams) -> Vec<CodeActionOrC
             import_fixes(server, &analysis, &path, diagnostic, &mut actions);
         }
     }
+    if wanted(&params.context.only, &CodeActionKind::REFACTOR_REWRITE)
+        && let Some(document) = server.documents.get(&path)
+        && let Some(edit) = phpdoc_edit(
+            server,
+            &analysis,
+            document,
+            document.offset(params.range.start),
+        )
+    {
+        actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+            title: "Generate PHPDoc".to_owned(),
+            kind: Some(CodeActionKind::REFACTOR_REWRITE),
+            edit: Some(edit),
+            ..CodeAction::default()
+        }));
+    }
+    if wanted(&params.context.only, &CodeActionKind::REFACTOR_REWRITE)
+        && let Some(document) = server.documents.get(&path)
+        && let Some(edit) = super::implement_methods::edit(
+            server,
+            &analysis,
+            document,
+            document.offset(params.range.start),
+        )
+    {
+        actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+            title: "Implement abstract methods".to_owned(),
+            kind: Some(CodeActionKind::REFACTOR_REWRITE),
+            edit: Some(edit),
+            ..CodeAction::default()
+        }));
+    }
     if wanted(
         &params.context.only,
         &CodeActionKind::SOURCE_ORGANIZE_IMPORTS,
@@ -70,6 +104,117 @@ fn code_actions(server: &Server, params: &CodeActionParams) -> Vec<CodeActionOrC
         }
     }
     actions
+}
+
+fn phpdoc_edit(
+    server: &Server,
+    analysis: &FileAnalysis,
+    document: &crate::document::Document,
+    offset: usize,
+) -> Option<WorkspaceEdit> {
+    use crate::analysis::types::{self, TypeRef};
+    let (index, decl) = analysis
+        .decls
+        .iter()
+        .enumerate()
+        .filter(|(_, decl)| {
+            decl.kind.is_class_like() || matches!(decl.kind, DeclKind::Function | DeclKind::Method)
+        })
+        .filter(|(_, decl)| super::util::contains(decl.span, offset))
+        .min_by_key(|(_, decl)| decl.span.end - decl.span.start)?;
+    let start = decl.span.start as usize;
+    if decl.doc.is_some()
+        || analysis
+            .tokens
+            .iter()
+            .rev()
+            .find(|token| {
+                token.end <= start && (!token.is_trivia() || token.kind == TokenKind::DocComment)
+            })
+            .is_some_and(|token| token.kind == TokenKind::DocComment)
+    {
+        return None;
+    }
+    let newline = if document.text.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let indent = line_indent(&document.text, start);
+    let mut lines = vec!["/**".to_owned(), format!(" * {}", decl.name)];
+    for param in &decl.params {
+        lines.push(format!(
+            " * @param {} {}${}",
+            param.type_text.as_deref().unwrap_or("mixed"),
+            if param.variadic { "..." } else { "" },
+            param.name
+        ));
+    }
+    let returns: Vec<_> = analysis
+        .doc_returns
+        .iter()
+        .filter(|(function, _)| *function == index)
+        .map(|(_, ty)| types::resolve_value(&server.index, ty))
+        .collect();
+    if let Some(ty) = &decl.return_type {
+        lines.push(format!(" * @return {ty}"));
+    } else if !returns.is_empty() {
+        let mut rendered = if returns.contains(&TypeRef::Unknown) {
+            vec!["mixed".to_owned()]
+        } else {
+            returns
+                .iter()
+                .map(|ty| types::describe(&qualified_doc_type(ty)))
+                .collect()
+        };
+        rendered.sort();
+        rendered.dedup();
+        lines.push(format!(" * @return {}", rendered.join("|")));
+    }
+    lines.extend(
+        phpdoc_throws::escaping(server, &document.path, index)
+            .into_iter()
+            .map(|ty| format!(" * @throws {ty}")),
+    );
+    lines.push(" */".into());
+    let separator = format!("{newline}{indent}");
+    let new_text = lines.join(&separator) + &separator;
+    let position = document.position(start);
+    let edit = TextEdit {
+        range: lsp_types::Range::new(position, position),
+        new_text,
+    };
+    Some(WorkspaceEdit {
+        changes: Some(HashMap::from([(
+            server.uri_for(&document.path)?,
+            vec![edit],
+        )])),
+        ..WorkspaceEdit::default()
+    })
+}
+
+pub(super) fn qualified_doc_type(
+    ty: &crate::analysis::types::TypeRef,
+) -> crate::analysis::types::TypeRef {
+    use crate::analysis::types::TypeRef;
+    match ty {
+        TypeRef::Class(name) if crate::analysis::is_anonymous_class(name) => {
+            TypeRef::Scalar("object")
+        }
+        TypeRef::ClassString(name) if crate::analysis::is_anonymous_class(name) => {
+            TypeRef::Scalar("class-string")
+        }
+        TypeRef::Class(name) => TypeRef::Class(format!("\\{}", name.trim_start_matches('\\'))),
+        TypeRef::Generic(base, args) => TypeRef::Generic(
+            Box::new(qualified_doc_type(base)),
+            args.iter().map(qualified_doc_type).collect(),
+        ),
+        TypeRef::Union(parts) => TypeRef::Union(parts.iter().map(qualified_doc_type).collect()),
+        TypeRef::Intersection(parts) => {
+            TypeRef::Intersection(parts.iter().map(qualified_doc_type).collect())
+        }
+        _ => ty.clone(),
+    }
 }
 
 /// LSP kind filtering: a requested kind matches its own kind and every
@@ -90,19 +235,71 @@ fn import_fixes(
     diagnostic: &Diagnostic,
     actions: &mut Vec<CodeActionOrCommand>,
 ) {
-    const PREFIX: &str = "Undefined class ";
-    let Some(rest) = diagnostic.message.strip_prefix(PREFIX) else {
+    let Some((kind, label, modifier)) = [
+        ("Undefined class ", RefKind::Class, "class", ""),
+        (
+            "Undefined function ",
+            RefKind::Function,
+            "function",
+            "function ",
+        ),
+        ("Undefined constant ", RefKind::Const, "constant", "const "),
+    ]
+    .into_iter()
+    .find_map(|(prefix, kind, label, modifier)| {
+        diagnostic
+            .message
+            .starts_with(prefix)
+            .then_some((kind, label, modifier))
+    }) else {
         return;
     };
-    let unresolved = rest.trim();
-    let Some(anchor) = import_anchor(analysis, usize::MAX) else {
+    let Some(document) = server.documents.get(path) else {
         return;
+    };
+    let offset = document.offset(diagnostic.range.start);
+    let Some(reference) = analysis
+        .name_refs
+        .iter()
+        .find(|reference| reference.kind == kind && reference.name.span.start as usize == offset)
+    else {
+        return;
+    };
+    let unresolved = name_text(&reference.name);
+    if reference.name.kind != php_ast::NameKind::Unqualified || unresolved.contains('\\') {
+        return;
+    }
+    let Some(ctx) = analysis.contexts.get(reference.ctx as usize) else {
+        return;
+    };
+    let import_kind = match kind {
+        RefKind::Class => php_ast::UseKind::Class,
+        RefKind::Function => php_ast::UseKind::Function,
+        RefKind::Const => php_ast::UseKind::Const,
+    };
+    if ctx.has_import(import_kind, unresolved) {
+        return;
+    }
+    let Some(anchor) = import_anchor(analysis, offset) else {
+        return;
+    };
+    let newline = if document.text.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let prefix = if document.text[..anchor].ends_with(char::is_whitespace) {
+        ""
+    } else {
+        newline
     };
     let range = server.range(path, anchor as u32, anchor as u32);
-    for candidate in import_candidates(server, analysis, unresolved) {
+    let candidates = import_candidates(server, kind, unresolved);
+    let preferred = candidates.len() == 1;
+    for candidate in candidates {
         let edit = TextEdit {
             range,
-            new_text: format!("use {candidate};\n"),
+            new_text: format!("{prefix}use {modifier}{candidate};{newline}"),
         };
         let mut changes = HashMap::new();
         changes
@@ -110,14 +307,14 @@ fn import_fixes(
             .or_insert_with(Vec::new)
             .push(edit);
         actions.push(CodeActionOrCommand::CodeAction(CodeAction {
-            title: format!("Import class {candidate}"),
+            title: format!("Import {label} {candidate}"),
             kind: Some(CodeActionKind::QUICKFIX),
             diagnostics: Some(vec![diagnostic.clone()]),
             edit: Some(WorkspaceEdit {
                 changes: Some(changes),
                 ..WorkspaceEdit::default()
             }),
-            is_preferred: Some(true),
+            is_preferred: Some(preferred),
             ..CodeAction::default()
         }));
     }
@@ -129,48 +326,46 @@ fn params_uri(server: &Server, path: &std::path::Path) -> lsp_types::Uri {
         .unwrap_or_else(|| "file:///".parse().expect("static URI"))
 }
 
-/// Project and builtin classes whose short name matches the unresolved
-/// reference. Fully qualified references also accept an exact known class.
-fn import_candidates(server: &Server, analysis: &FileAnalysis, unresolved: &str) -> Vec<String> {
-    let short = split_last(unresolved).1;
-    let mut seen: HashSet<String> = HashSet::new();
+fn import_candidates(server: &Server, kind: RefKind, short: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
     let mut candidates = Vec::new();
     let mut push = |fqn: &str| {
-        if split_last(fqn).1.eq_ignore_ascii_case(short) && seen.insert(fqn.to_lowercase()) {
-            candidates.push(fqn.to_owned());
+        let last = split_last(fqn).1;
+        let matches = if kind == RefKind::Const {
+            last == short
+        } else {
+            last.eq_ignore_ascii_case(short)
+        };
+        if matches {
+            let key = if kind == RefKind::Const {
+                fqn.to_owned()
+            } else {
+                fqn.to_lowercase()
+            };
+            if seen.insert(key) {
+                candidates.push(fqn.to_owned());
+            }
         }
     };
-
     for file in server.index.files() {
         for decl in &file.decls {
-            if decl.kind.is_class_like() {
+            let matches = match kind {
+                RefKind::Class => decl.kind.is_class_like(),
+                RefKind::Function => decl.kind == DeclKind::Function,
+                RefKind::Const => decl.kind == DeclKind::Constant,
+            };
+            if matches {
                 push(&decl.fqn);
             }
         }
     }
-    for class in builtins::classes() {
-        push(class.fqn);
+    match kind {
+        RefKind::Class => builtins::classes().iter().for_each(|item| push(item.fqn)),
+        RefKind::Function => builtins::functions().iter().for_each(|item| push(item.fqn)),
+        RefKind::Const => builtins::constants().iter().for_each(|item| push(item.fqn)),
     }
-
-    candidates.retain(|candidate| !already_imported(analysis, candidate));
+    candidates.sort();
     candidates
-}
-
-/// A reference already resolving to `candidate` means the short name is
-/// imported (possibly under an alias) under the cursor's namespace.
-fn already_imported(analysis: &FileAnalysis, candidate: &str) -> bool {
-    let short = split_last(candidate).1;
-    analysis.name_refs.iter().any(|reference| {
-        let written = name_text(&reference.name);
-        split_last(written).1.eq_ignore_ascii_case(short)
-            && analysis
-                .contexts
-                .get(reference.ctx as usize)
-                .is_some_and(|ctx| {
-                    ctx.class_name(&reference.name)
-                        .eq_ignore_ascii_case(candidate)
-                })
-    })
 }
 
 /// Byte offset just after the statement that a new `use` should follow for a
@@ -593,6 +788,266 @@ mod tests {
     }
 
     #[test]
+    fn phpdoc_for_anonymous_return_uses_a_writable_type() {
+        let (connection, _) = lsp_server::Connection::memory();
+        let mut server = Server::new(connection, Default::default());
+        let path = std::path::PathBuf::from("/virtual/anonymous-docs.php");
+        let source = "<?php function make() { return new class {}; }";
+        server.open_document(path.clone(), 1, source.into());
+        let edit = phpdoc_edit(
+            &server,
+            &server.analyses[&path],
+            &server.documents[&path],
+            source.find("function make").unwrap(),
+        )
+        .unwrap();
+        let changes = edit.changes.unwrap();
+        assert!(
+            changes[&server.uri_for(&path).unwrap()][0]
+                .new_text
+                .contains("@return object")
+        );
+    }
+
+    #[test]
+    fn generates_phpdoc_before_attributes_and_preserves_existing_docs() {
+        let (connection, _) = lsp_server::Connection::memory();
+        let mut server = Server::new(connection, Default::default());
+        let path = std::path::PathBuf::from("/virtual/docs.php");
+        let source = r"<?php
+namespace App;
+class Result {}
+class Service {
+    #[Example]
+    public function run(int $id, ...$flags) {
+        $fn = function () { return false; };
+        if ($id < 0) { throw new \InvalidArgumentException(); }
+        return new Result();
+    }
+}";
+        server.open_document(path.clone(), 1, source.into());
+        let doc = &server.documents[&path];
+        let offset = source.find("function run").unwrap();
+        let edit = phpdoc_edit(&server, &server.analyses[&path], doc, offset).unwrap();
+        let changes = edit.changes.unwrap();
+        let edit = &changes[&server.uri_for(&path).unwrap()][0];
+        assert!(edit.new_text.contains("@param int $id"));
+        assert!(edit.new_text.contains("@param mixed ...$flags"));
+        assert!(edit.new_text.contains("@return \\App\\Result"));
+        assert!(edit.new_text.contains("@throws \\InvalidArgumentException"));
+        let anchor = doc.offset(edit.range.start);
+        assert!(source[anchor..].starts_with("#[Example]"));
+        let mut fixed = source.to_owned();
+        fixed.insert_str(anchor, &edit.new_text);
+        assert!(analyze(&fixed).parse_error.is_none());
+        let offset = fixed.find("function run").unwrap();
+        server.open_document(path.clone(), 2, fixed);
+        assert!(
+            phpdoc_edit(
+                &server,
+                &server.analyses[&path],
+                &server.documents[&path],
+                offset
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn generates_escaping_throws_from_calls_and_nested_handlers() {
+        let (connection, _) = lsp_server::Connection::memory();
+        let mut server = Server::new(connection, Default::default());
+        let provider = r"<?php
+namespace Vendor;
+use LogicException as Internal;
+class Retry extends \RuntimeException {}
+class Lookup extends \RuntimeException {}
+class Configuration extends \RuntimeException {}
+/** @throws Internal|Retry description */
+function request() {}
+class Adapter {
+    /** @throws Lookup */
+    public function fetch() {}
+    /** @throws Configuration */
+    public function __construct() {}
+}";
+        let caller = r"<?php
+namespace App;
+use Vendor\Adapter;
+use function Vendor\request as send;
+class Local extends \UnexpectedValueException {}
+class CustomAdapter extends Adapter {}
+function run(CustomAdapter $adapter, Local $error, int $mode) {
+    try {
+        try { send(); } catch (\LogicException|\TypeError $caught) {}
+        throw $error;
+    } catch (\UnexpectedValueException $caught) {}
+    if ($mode === 1) {
+        try { throw new \DomainException(); }
+        catch (\DomainException $caught) { throw $caught; }
+    }
+    if ($mode === 2) {
+        try { throw new \Exception(); } finally { $cleanup = true; }
+    }
+    try { new CustomAdapter(); } finally { $cleanup = false; }
+    $fn = function () { throw new \OutOfBoundsException(); };
+    try { throw new \Error(); } finally { return $adapter->fetch(); }
+}";
+        let path = std::path::PathBuf::from("/virtual/exception-caller.php");
+        server.open_document("/virtual/provider.php".into(), 1, provider.into());
+        server.open_document(path.clone(), 1, caller.into());
+        let edit = phpdoc_edit(
+            &server,
+            &server.analyses[&path],
+            &server.documents[&path],
+            caller.find("function run").unwrap(),
+        )
+        .unwrap();
+        let changes = edit.changes.unwrap();
+        let text = &changes[&server.uri_for(&path).unwrap()][0].new_text;
+        let throws: Vec<_> = text
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("* @throws "))
+            .collect();
+        assert_eq!(
+            throws,
+            [
+                "\\DomainException",
+                "\\Exception",
+                "\\Vendor\\Configuration",
+                "\\Vendor\\Lookup",
+                "\\Vendor\\Retry",
+            ],
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn generates_throws_across_closed_vendor_files_with_recursive_calls() {
+        let (connection, _) = lsp_server::Connection::memory();
+        let mut server = Server::new(connection, Default::default());
+        for (path, source) in [
+            (
+                "/virtual/leaf.php",
+                r"<?php
+function fallback() { throw new \RangeException(); }
+",
+            ),
+            (
+                "/virtual/vendor/chain.php",
+                r"<?php
+namespace Chain;
+function first(bool $repeat) {
+    if ($repeat) { second(false); }
+    throw new \DomainException();
+}
+function second(bool $repeat) {
+    if ($repeat) {
+        try { first(false); } catch (\LogicException $caught) {}
+    }
+    fallback();
+}
+function hidden() {
+    try { first(true); } finally { return; }
+}
+class Task {
+    public function step() { second(true); }
+}
+class BaseWorker {
+    protected function delegate(Task $task) { $task->step(); }
+}
+class Worker extends BaseWorker {
+    public function next() { parent::delegate(new Task()); }
+}
+",
+            ),
+        ] {
+            let path = std::path::PathBuf::from(path);
+            let analysis = crate::analysis::analyze_at(&path, source.as_bytes(), true);
+            let vendor = path.starts_with("/virtual/vendor");
+            server
+                .index
+                .index_file(path, vendor, source.len() as u64, None, analysis);
+        }
+        let caller = r"<?php
+use Chain\Worker;
+use function Chain\first;
+use function Chain\hidden;
+function run(Worker $worker, bool $repeat) {
+    hidden();
+    if ($repeat) {
+        try { first($repeat); } catch (\RuntimeException $caught) {}
+    }
+    $worker->next();
+}";
+        let path = std::path::PathBuf::from("/virtual/recursive-caller.php");
+        server.open_document(path.clone(), 1, caller.into());
+        assert_eq!(
+            server
+                .index
+                .callers(DeclKind::Function, "Chain\\second")
+                .count(),
+            0
+        );
+        assert_eq!(
+            phpdoc_throws::escaping(
+                &server,
+                &path,
+                server.analyses[&path]
+                    .decls
+                    .iter()
+                    .position(|decl| decl.name == "run")
+                    .unwrap()
+            ),
+            ["\\DomainException", "\\RangeException"],
+        );
+    }
+
+    #[test]
+    fn generates_throws_for_closed_conditional_and_invokable_targets() {
+        let (connection, _) = lsp_server::Connection::memory();
+        let mut server = Server::new(connection, Default::default());
+        let path = std::path::PathBuf::from("/virtual/vendor/dispatch.php");
+        let source = r"<?php
+namespace Edge;
+function first() { throw new \InvalidArgumentException(); }
+function second() { throw new \DomainException(); }
+function third() { throw new \RangeException(); }
+function unused() { throw new \Error(); }
+class Handler {
+    public function __invoke() { throw new \OverflowException(); }
+}
+function dispatch(bool $flag, int $mode, Handler $handler) {
+    $choice = $flag ? first(...) : second(...);
+    try { $choice(); } catch (\InvalidArgumentException $caught) {}
+    $matched = match ($mode) { 1 => third(...), default => $handler };
+    $matched();
+    $literal = match (2) { 1 => unused(...), 2 => third(...), default => unused(...) };
+    $literal();
+    if ($flag) { $joined = second(...); } else { $joined = third(...); }
+    $joined();
+}";
+        let analysis = crate::analysis::analyze_at(&path, source.as_bytes(), true);
+        server
+            .index
+            .index_file(path, true, source.len() as u64, None, analysis);
+        let caller = r"<?php
+function run(bool $flag, int $mode, \Edge\Handler $handler) {
+    \Edge\dispatch($flag, $mode, $handler);
+}";
+        let path = std::path::PathBuf::from("/virtual/dispatcher-caller.php");
+        server.open_document(path.clone(), 1, caller.into());
+        assert_eq!(
+            phpdoc_throws::escaping(&server, &path, 0),
+            [
+                "\\DomainException",
+                "\\OverflowException",
+                "\\RangeException"
+            ]
+        );
+    }
+
+    #[test]
     fn import_anchor_follows_imports() {
         let source = "<?php\nnamespace App;\n\nuse Vendor\\Base;\n\nclass X {}\n";
         let analysis = analyze(source);
@@ -712,10 +1167,45 @@ mod tests {
     }
 
     #[test]
-    fn candidates_respect_existing_imports() {
-        let source = "<?php\nnamespace App;\nuse Other\\Thing;\nnew Thing();\n";
-        let analysis = analyze(source);
-        assert!(already_imported(&analysis, "Other\\Thing"));
-        assert!(!already_imported(&analysis, "Vendor\\Thing"));
+    fn import_quickfix_uses_reference_kind_and_namespace() {
+        let (connection, _) = lsp_server::Connection::memory();
+        let mut server = Server::new(connection, Default::default());
+        server.open_document(
+            "/library.php".into(),
+            1,
+            r"<?php namespace Lib; function helper() {} const LIMIT = 1;".into(),
+        );
+        let path = std::path::Path::new("/caller.php");
+        let source = "<?php\nnamespace First { helper(); echo LIMIT; }\nnamespace Second {}";
+        server.open_document(path.into(), 1, source.into());
+        let analysis = &server.analyses[path];
+        for (word, message, expected) in [
+            (
+                "helper",
+                "Undefined function helper",
+                "use function Lib\\helper;",
+            ),
+            ("LIMIT", "Undefined constant LIMIT", "use const Lib\\LIMIT;"),
+        ] {
+            let start = source.find(word).unwrap() as u32;
+            let diagnostic = Diagnostic {
+                message: message.into(),
+                range: server.range(path, start, start + word.len() as u32),
+                ..Default::default()
+            };
+            let mut actions = Vec::new();
+            import_fixes(&server, analysis, path, &diagnostic, &mut actions);
+            let [CodeActionOrCommand::CodeAction(action)] = actions.as_slice() else {
+                panic!("{actions:?}")
+            };
+            let edit = &action.edit.as_ref().unwrap().changes.as_ref().unwrap()
+                [&params_uri(&server, path)][0];
+            let anchor = server.documents[path].offset(edit.range.start);
+            assert!(source[..anchor].ends_with("namespace First {"));
+            assert_eq!(edit.new_text.trim(), expected);
+            let mut fixed = source.to_owned();
+            fixed.insert_str(anchor, &edit.new_text);
+            assert!(analyze(&fixed).parse_error.is_none(), "{fixed}");
+        }
     }
 }

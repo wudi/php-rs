@@ -22,3 +22,5 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo build --release -p php-ls --locked
       - run: cargo test -p php-ls --locked
+      - run: python3 tests/bench/lsp_correctness.py --require-clean --command 'target/release/php-ls --stdio'
+      - run: python3 tests/bench/lsp_edit_correctness.py --require-clean --command 'target/release/php-ls --stdio'

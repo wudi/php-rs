@@ -1,17 +1,32 @@
 //! Workspace index: a compact projection of every known file, plus name-keyed
 //! lookup maps. Open documents are inserted as they are analysed; closed files
-//! are parsed on demand in bounded batches.
+//! are parsed by background workers in the running server.
 
-use std::collections::{HashMap, VecDeque};
+use std::borrow::Borrow;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasher, RandomState};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
-use super::resolve::{name_text, split_last};
+use hashbrown::HashTable;
+use hashbrown::hash_table::OccupiedEntry;
+use lsp_types::{Position, Range};
+use php_ast::Span;
+use smallvec::SmallVec;
+
+use super::positions::RangeIndex;
+use super::types::{self, TypeRef};
 use super::{
-    CallSite, Decl, DeclKind, FileAnalysis, Heritage, HeritageKind, MemberKind, MemberRef, NameRef,
-    NsContext, RefKind, SyntaxError,
+    AnonymousConstructor, CallSite, CallTarget, Decl, DeclKind, DocumentedMembers,
+    DocumentedMethod, DocumentedProperty, FileAnalysis, Heritage, HeritageKind, IndexedRecords,
+    MemberKind, MemberRef, NameRef, NsContext, Receiver, RefKind,
 };
 use crate::config::Config;
+use crate::document::LineIndex;
+
+pub(crate) mod disk_cache;
 
 /// Whether `path` lives under a `vendor` directory (dependency tier).
 pub fn is_vendor(path: &Path) -> bool {
@@ -19,43 +34,182 @@ pub fn is_vendor(path: &Path) -> bool {
         .any(|component| component.as_os_str() == "vendor")
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct FileIndex {
     pub path: PathBuf,
     pub vendor: bool,
     pub len: u64,
     pub modified: Option<SystemTime>,
-    pub parse_error: Option<SyntaxError>,
-    pub contexts: Vec<NsContext>,
-    pub decls: Vec<Decl>,
-    pub name_refs: Vec<NameRef>,
-    pub member_refs: Vec<MemberRef>,
-    pub calls: Vec<CallSite>,
-    pub heritage: Vec<Heritage>,
-    pub dynamic_classes: Vec<String>,
+    records: Arc<IndexedRecords>,
+    workspace_symbols: Box<[u32]>,
+    declaration_ranges: DeclarationRanges,
+    pub(crate) alias_ranges: Box<[(Span, Range)]>,
+    pub(crate) syntax_diagnostic: Option<Box<(Range, String)>>,
+    pub(crate) variable_diagnostics: IndexedVariableDiagnostics,
+    pub(crate) reference_ranges: ReferenceRanges,
+    #[serde(skip)]
+    cursor: Option<Box<IndexedCursor>>,
+    calls: Box<[CallRecord]>,
+    call_details: Option<Box<CallDetails>>,
+    named_calls: Box<[NamedCall]>,
+}
+
+struct IndexedCursor {
+    decls: RangeIndex,
+    names: RangeIndex,
+    members: RangeIndex,
+}
+
+impl std::ops::Deref for FileIndex {
+    type Target = IndexedRecords;
+
+    fn deref(&self) -> &Self::Target {
+        &self.records
+    }
 }
 
 impl FileIndex {
+    pub(crate) fn records_identity(&self) -> Weak<IndexedRecords> {
+        Arc::downgrade(&self.records)
+    }
+
+    pub(crate) fn has_records(&self, identity: &Weak<IndexedRecords>) -> bool {
+        std::ptr::eq(Arc::as_ptr(&self.records), identity.as_ptr())
+    }
+
     pub fn new(
         path: PathBuf,
         vendor: bool,
         len: u64,
         modified: Option<SystemTime>,
-        analysis: FileAnalysis,
+        analysis: impl Borrow<FileAnalysis>,
     ) -> Self {
+        let records = Arc::clone(&analysis.borrow().records);
+        let workspace_symbols = records
+            .decls
+            .iter()
+            .enumerate()
+            .filter_map(|(index, decl)| {
+                (!decl.kind.is_member() && !super::is_anonymous_class(&decl.fqn))
+                    .then_some(index as u32)
+            })
+            .collect();
         Self {
             path,
             vendor,
             len,
             modified,
-            parse_error: analysis.parse_error,
-            contexts: analysis.contexts,
-            decls: analysis.decls,
-            name_refs: analysis.name_refs,
-            member_refs: analysis.member_refs,
-            calls: analysis.calls,
-            heritage: analysis.heritage,
-            dynamic_classes: analysis.dynamic_classes,
+            records,
+            workspace_symbols,
+            declaration_ranges: DeclarationRanges::default(),
+            alias_ranges: Box::default(),
+            syntax_diagnostic: None,
+            variable_diagnostics: IndexedVariableDiagnostics::Unavailable,
+            reference_ranges: ReferenceRanges::default(),
+            cursor: None,
+            calls: Box::default(),
+            call_details: None,
+            named_calls: Box::default(),
         }
+    }
+
+    pub(crate) fn declaration_at(&self, position: Position) -> Option<usize> {
+        let len = self.declaration_ranges.rows.len();
+        let range = |index| self.decl_range(index).expect("indexed declaration range");
+        match &self.cursor {
+            Some(cursor) => cursor.decls.containing(len, position, range),
+            None => (0..len).find(|&index| {
+                let r = range(index);
+                r.start <= position && position < r.end
+            }),
+        }
+    }
+
+    pub(crate) fn decl_range(&self, ordinal: usize) -> Option<Range> {
+        self.declaration_ranges.selection(ordinal)
+    }
+
+    pub(crate) fn body_range(&self, ordinal: usize) -> Option<Range> {
+        self.declaration_ranges.body(ordinal)
+    }
+
+    pub(crate) fn reference_at(&self, position: Position, member: bool) -> Option<usize> {
+        let (base, len) = self.reference_range_group(member);
+        let range = |index| {
+            self.reference_ranges
+                .get(base + index)
+                .expect("indexed range")
+        };
+        match &self.cursor {
+            Some(cursor) => {
+                let group = if member {
+                    &cursor.members
+                } else {
+                    &cursor.names
+                };
+                group.containing(len, position, range)
+            }
+            None => (0..len).find(|&index| {
+                let r = range(index);
+                r.start <= position && position < r.end
+            }),
+        }
+    }
+
+    fn reference_range_group(&self, member: bool) -> (usize, usize) {
+        let len = self.reference_ranges.compact.len();
+        let names = self.name_refs.len().min(len);
+        if member {
+            (names, len - names)
+        } else {
+            (0, names)
+        }
+    }
+
+    fn index_cursor(&mut self) {
+        let (name_base, names) = self.reference_range_group(false);
+        let (member_base, members) = self.reference_range_group(true);
+        if self.declaration_ranges.rows.len().max(names).max(members) < RangeIndex::MIN_SIZE {
+            return;
+        }
+        self.cursor = Some(Box::new(IndexedCursor {
+            decls: RangeIndex::new(self.declaration_ranges.rows.len(), |index| {
+                self.decl_range(index).expect("indexed declaration range")
+            }),
+            names: RangeIndex::new(names, |index| {
+                self.reference_ranges
+                    .get(name_base + index)
+                    .expect("name range")
+            }),
+            members: RangeIndex::new(members, |index| {
+                self.reference_ranges
+                    .get(member_base + index)
+                    .expect("member range")
+            }),
+        }));
+    }
+
+    pub(crate) fn workspace_symbols(&self) -> impl Iterator<Item = (usize, &Decl)> {
+        self.workspace_symbols.iter().map(|&index| {
+            let index = index as usize;
+            (index, &self.decls[index])
+        })
+    }
+
+    pub(crate) fn calls_in(&self, owner: usize) -> impl Iterator<Item = IndexedCall<'_>> {
+        let start = self
+            .calls
+            .partition_point(|call| (call.enclosing as usize) < owner);
+        self.calls[start..]
+            .iter()
+            .take_while(move |call| call.enclosing as usize == owner)
+            .map(|call| call.resolve(self))
+    }
+
+    pub(crate) fn matches_disk(&self) -> bool {
+        self.modified.is_some()
+            && std::fs::metadata(&self.path)
+                .is_ok_and(|metadata| !self.is_stale(metadata.len(), metadata.modified().ok()))
     }
 
     pub fn is_stale(&self, len: u64, modified: Option<SystemTime>) -> bool {
@@ -63,32 +217,1116 @@ impl FileIndex {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) enum IndexedVariableDiagnostics {
+    Unavailable,
+    Empty,
+    Ready(Box<VariableDiagnostics>),
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct VariableDiagnostics {
+    pub(crate) reads: Box<[IndexedVariableRead]>,
+    pub(crate) calls: Box<[IndexedVariableCall]>,
+    pub(crate) unbound_this: Box<[Range]>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct IndexedVariableRead {
+    pub(crate) name: String,
+    pub(crate) sites: super::resolve::VariableReadSites,
+    pub(crate) range: Range,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct IndexedVariableCall {
+    pub(crate) call: CallSite,
+    /// Argument ordinal and the scope that owns the variable binding.
+    pub(crate) outputs: Box<[(usize, usize)]>,
+}
+
+impl IndexedVariableDiagnostics {
+    fn collect(analysis: &FileAnalysis, source_len: usize, range: impl Fn(Span) -> Range) -> Self {
+        let unbound = super::resolve::UnboundVariableReads::new(analysis, source_len);
+        let unbound_this: Box<[_]> = analysis
+            .vars
+            .iter()
+            .filter(|occurrence| occurrence.unbound_this)
+            .map(|occurrence| range(occurrence.span))
+            .collect();
+        if unbound.reads.is_empty() && unbound_this.is_empty() {
+            return Self::Empty;
+        }
+        let calls = analysis
+            .calls
+            .iter()
+            .filter(|_| !unbound.reads.is_empty())
+            .filter_map(|call| {
+                let outputs: Box<[_]> = unbound
+                    .possible_outputs(call)
+                    .map(|(index, _, scope)| (index, scope))
+                    .collect();
+                (!outputs.is_empty()).then(|| IndexedVariableCall {
+                    call: call.clone(),
+                    outputs,
+                })
+            })
+            .collect();
+        let reads = unbound
+            .reads
+            .into_iter()
+            .map(|read| IndexedVariableRead {
+                name: read.occurrence.name.clone(),
+                sites: read.sites,
+                range: range(read.occurrence.span),
+            })
+            .collect();
+        Self::Ready(Box::new(VariableDiagnostics {
+            reads,
+            calls,
+            unbound_this,
+        }))
+    }
+}
+
+/// A short UTF-16 range, or an index into a side table of full ranges.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy)]
+struct PackedRange([u16; 3]);
+
+impl PackedRange {
+    const WIDE: u16 = u16::MAX;
+    const MISSING: Self = Self([Self::WIDE, u16::MAX, u16::MAX]);
+
+    fn full(range: Range, wide: &mut Vec<Range>) -> Self {
+        let index = u32::try_from(wide.len()).expect("too many ranges");
+        assert_ne!(index, u32::MAX, "too many ranges");
+        wide.push(range);
+        Self([Self::WIDE, (index >> 16) as u16, index as u16])
+    }
+
+    fn absolute(range: Range, wide: &mut Vec<Range>) -> Self {
+        if range.start.line == range.end.line
+            && range.start.line < u32::from(Self::WIDE)
+            && let (Ok(start), Ok(end)) = (
+                u16::try_from(range.start.character),
+                u16::try_from(range.end.character),
+            )
+        {
+            Self([range.start.line as u16, start, end])
+        } else {
+            Self::full(range, wide)
+        }
+    }
+
+    fn relative(range: Range, anchor: u32, wide: &mut Vec<Range>) -> Self {
+        let before = anchor.checked_sub(range.start.line);
+        let after = range.end.line.checked_sub(anchor);
+        if let (Some(before), Some(after), Ok(start), Ok(end)) = (
+            before.and_then(|lines| u8::try_from(lines).ok()),
+            after.and_then(|lines| u8::try_from(lines).ok()),
+            u16::try_from(range.start.character),
+            u16::try_from(range.end.character),
+        ) && u16::from_be_bytes([before, after]) != Self::WIDE
+        {
+            Self([u16::from_be_bytes([before, after]), start, end])
+        } else {
+            Self::full(range, wide)
+        }
+    }
+
+    fn range(self, wide: &[Range], anchor: Option<u32>) -> Option<Range> {
+        let [line, start, end] = self.0;
+        if line == Self::WIDE {
+            return wide
+                .get((usize::from(start) << 16) | usize::from(end))
+                .copied();
+        }
+        let (first, last) = if let Some(anchor) = anchor {
+            let [before, after] = line.to_be_bytes();
+            (anchor - u32::from(before), anchor + u32::from(after))
+        } else {
+            (u32::from(line), u32::from(line))
+        };
+        Some(Range::new(
+            Position::new(first, u32::from(start)),
+            Position::new(last, u32::from(end)),
+        ))
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+pub(crate) struct ReferenceRanges {
+    compact: Box<[PackedRange]>,
+    wide: Box<[Range]>,
+}
+
+impl ReferenceRanges {
+    fn new(ranges: impl Iterator<Item = Range>) -> Self {
+        let mut wide = Vec::new();
+        let compact = ranges
+            .map(|range| PackedRange::absolute(range, &mut wide))
+            .collect();
+        Self {
+            compact,
+            wide: wide.into_boxed_slice(),
+        }
+    }
+
+    pub(crate) fn get(&self, index: usize) -> Option<Range> {
+        self.compact.get(index)?.range(&self.wide, None)
+    }
+}
+
+/// Each row keeps its declaration ordinal. Body lines are relative to the
+/// selection start, so common multiline declarations need only six bytes
+/// per range without a separate ordinal table.
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct DeclarationRanges {
+    rows: Box<[[PackedRange; 2]]>,
+    wide: Box<[Range]>,
+}
+
+impl DeclarationRanges {
+    fn new(ranges: impl Iterator<Item = (Range, Option<Range>)>) -> Self {
+        let mut wide = Vec::new();
+        let rows = ranges
+            .map(|(selection, body)| {
+                let name = PackedRange::absolute(selection, &mut wide);
+                let body = body.map_or(PackedRange::MISSING, |body| {
+                    PackedRange::relative(body, selection.start.line, &mut wide)
+                });
+                [name, body]
+            })
+            .collect();
+        Self {
+            rows,
+            wide: wide.into_boxed_slice(),
+        }
+    }
+
+    fn selection(&self, ordinal: usize) -> Option<Range> {
+        self.rows.get(ordinal)?[0].range(&self.wide, None)
+    }
+
+    fn body(&self, ordinal: usize) -> Option<Range> {
+        let [selection, body] = *self.rows.get(ordinal)?;
+        let anchor = selection.range(&self.wide, None)?.start.line;
+        body.range(&self.wide, Some(anchor))
+    }
+}
+
+// Most calls already have a name or member reference with the original span.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CallRecord {
+    enclosing: u32,
+    target: CallRecordTarget,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum CallRecordTarget {
+    Function(u32),
+    FunctionNamespace(u32),
+    Member(u32),
+    Detailed(u32),
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CallDetails {
+    sites: Box<[CallDetail]>,
+    names: Box<[Box<str>]>,
+    ranges: ReferenceRanges,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct NamedCall {
+    pub(crate) targets: Box<[NamedCallTarget]>,
+    pub(crate) labels: Box<[(String, Span)]>,
+    pub(crate) unpack: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) enum NamedCallTarget {
+    Function(Box<[String]>),
+    Member(u32),
+    MethodCallable {
+        name: String,
+        receiver: Box<TypeRef>,
+        #[serde(with = "disk_cache::shared_arc::optional")]
+        scope: Option<Arc<str>>,
+        method_static: bool,
+        late_static: bool,
+    },
+    Constructor(String),
+    AnonymousConstructor(Box<AnonymousConstructor>),
+    Closure,
+    UnknownMember,
+    Unknown,
+}
+
+pub(crate) fn named_call_targets(
+    contexts: &[NsContext],
+    call: &CallSite,
+) -> SmallVec<[NamedCallTarget; 1]> {
+    let mut targets = SmallVec::new();
+    match &call.target {
+        CallTarget::Function(name) => {
+            if let Some(context) = contexts.get(call.ctx as usize) {
+                targets.push(NamedCallTarget::Function(
+                    context.function_candidates(name).into_boxed_slice(),
+                ));
+            }
+        }
+        CallTarget::Method { name, .. } if !name.is_empty() => {
+            if let Some(reference) = call.reference {
+                targets.push(NamedCallTarget::Member(reference.get() - 1));
+            }
+        }
+        CallTarget::Constructor { class } => {
+            targets.push(NamedCallTarget::Constructor(class.clone()));
+        }
+        CallTarget::AnonymousConstructor { target, .. } => {
+            targets.push(NamedCallTarget::AnonymousConstructor(Box::new(
+                target.clone(),
+            )));
+        }
+        CallTarget::Method { .. } => targets.push(NamedCallTarget::UnknownMember),
+        CallTarget::Callable(target) => target.visit_call_targets(&mut |branch| {
+            targets.push(match branch {
+                types::CallbackResult::FunctionCallable { candidates, .. } => {
+                    NamedCallTarget::Function(candidates.clone().into_boxed_slice())
+                }
+                types::CallbackResult::MethodCallable {
+                    receiver,
+                    name,
+                    method_scope,
+                    method_static,
+                    late_static,
+                    first_class,
+                } => NamedCallTarget::MethodCallable {
+                    name: name.clone(),
+                    receiver: Box::new(receiver.clone()),
+                    scope: if *first_class {
+                        method_scope.clone()
+                    } else {
+                        call.enclosing_class.clone()
+                    },
+                    method_static: *method_static,
+                    late_static: *late_static,
+                },
+                types::CallbackResult::ClosureCallable { .. } => NamedCallTarget::Closure,
+                _ => NamedCallTarget::Unknown,
+            });
+        }),
+    }
+    targets
+}
+
+fn project_named_calls(
+    file: &FileIndex,
+    calls: &[CallSite],
+    mut add: impl FnMut(Key, usize),
+) -> Box<[NamedCall]> {
+    let mut result = Vec::new();
+    for call in calls {
+        if !call.args.iter().any(|arg| arg.name.is_some() || arg.unpack) {
+            continue;
+        }
+        let targets = named_call_targets(&file.contexts, call);
+        let mut keys = SmallVec::<[Key; 2]>::new();
+        let mut remember = |key| {
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        };
+        for target in &targets {
+            match target {
+                NamedCallTarget::Function(names) => {
+                    for name in names {
+                        remember(Key::NamedFunctionCaller(name.to_ascii_lowercase()));
+                    }
+                }
+                NamedCallTarget::Member(index) => {
+                    if let Some(member) = file.member_refs.get(*index as usize) {
+                        remember(Key::NamedMethodCaller(member.name.to_ascii_lowercase()));
+                    }
+                }
+                NamedCallTarget::MethodCallable { name, .. } => {
+                    remember(Key::NamedMethodCaller(name.to_ascii_lowercase()));
+                }
+                NamedCallTarget::Constructor(_) | NamedCallTarget::AnonymousConstructor(_) => {
+                    remember(Key::NamedMethodCaller("__construct".to_owned()));
+                }
+                NamedCallTarget::Unknown | NamedCallTarget::UnknownMember => {
+                    for name in call.args.iter().filter_map(|arg| arg.name.as_ref()) {
+                        let key = if matches!(target, NamedCallTarget::UnknownMember) {
+                            Key::UnresolvedMethodArgument(name.clone())
+                        } else {
+                            Key::UnresolvedArgument(name.clone())
+                        };
+                        add(key, 0);
+                    }
+                }
+                NamedCallTarget::Closure => {}
+            }
+        }
+        if keys.is_empty() {
+            continue;
+        }
+        for key in keys {
+            add(key, result.len());
+        }
+        result.push(NamedCall {
+            targets: targets.into_vec().into_boxed_slice(),
+            labels: call
+                .args
+                .iter()
+                .filter_map(|arg| {
+                    let name = arg.name.as_ref()?;
+                    let end = arg.span.start.checked_add(name.len().try_into().ok()?)?;
+                    Some((
+                        name.clone(),
+                        Span {
+                            start: arg.span.start,
+                            end,
+                        },
+                    ))
+                })
+                .collect(),
+            unpack: call.args.iter().any(|arg| arg.unpack),
+        });
+    }
+    result.into_boxed_slice()
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CallDetail {
+    span: Span,
+    target: CallDetailTarget,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum CallDetailTarget {
+    Function { name: u32, preferred: Option<u32> },
+    Method { name: u32, receiver: Box<TypeRef> },
+    Constructor(u32),
+    AnonymousConstructor(Box<AnonymousConstructor>),
+}
+
+pub(crate) struct IndexedCall<'a> {
+    pub span: Span,
+    pub range: Option<Range>,
+    pub enclosing: u32,
+    pub receiver: CallReceiver<'a>,
+}
+
+pub(crate) enum CallReceiver<'a> {
+    Function(&'a super::NameRef),
+    FunctionNamespace(&'a super::NameRef),
+    FunctionCallable(&'a str),
+    FunctionFallback(&'a str, &'a str),
+    MethodCallable(&'a TypeRef, &'a str),
+    Member(&'a super::MemberRef),
+    Constructor(&'a str),
+    AnonymousConstructor(&'a AnonymousConstructor),
+}
+
+impl CallRecord {
+    fn resolve<'a>(&self, file: &'a FileIndex) -> IndexedCall<'a> {
+        let (span, receiver, range) = match self.target {
+            CallRecordTarget::Function(index) => {
+                let reference = &file.name_refs[index as usize];
+                (
+                    reference.name.span,
+                    CallReceiver::Function(reference),
+                    file.reference_ranges.get(index as usize),
+                )
+            }
+            CallRecordTarget::FunctionNamespace(index) => {
+                let reference = &file.name_refs[index as usize];
+                (
+                    reference.name.span,
+                    CallReceiver::FunctionNamespace(reference),
+                    file.reference_ranges.get(index as usize),
+                )
+            }
+            CallRecordTarget::Member(index) => {
+                let reference = &file.member_refs[index as usize];
+                (
+                    reference.span,
+                    CallReceiver::Member(reference),
+                    file.reference_ranges
+                        .get(file.name_refs.len() + index as usize),
+                )
+            }
+            CallRecordTarget::Detailed(index) => {
+                let details = file.call_details.as_ref().expect("stored call details");
+                let site = &details.sites[index as usize];
+                let name_at = |index| details.names[index as usize].as_ref();
+                let receiver = match &site.target {
+                    CallDetailTarget::Function {
+                        name,
+                        preferred: None,
+                    } => CallReceiver::FunctionCallable(name_at(*name)),
+                    CallDetailTarget::Function {
+                        name,
+                        preferred: Some(preferred),
+                    } => CallReceiver::FunctionFallback(name_at(*preferred), name_at(*name)),
+                    CallDetailTarget::Method { name, receiver } => {
+                        CallReceiver::MethodCallable(receiver, name_at(*name))
+                    }
+                    CallDetailTarget::Constructor(name) => {
+                        CallReceiver::Constructor(name_at(*name))
+                    }
+                    CallDetailTarget::AnonymousConstructor(target) => {
+                        CallReceiver::AnonymousConstructor(target)
+                    }
+                };
+                (site.span, receiver, details.ranges.get(index as usize))
+            }
+        };
+        IndexedCall {
+            span,
+            range,
+            enclosing: self.enclosing,
+            receiver,
+        }
+    }
+}
+
+fn project_calls(
+    records: &IndexedRecords,
+    calls: &[CallSite],
+    with_postings: bool,
+    add: impl FnMut(Key, usize),
+) -> (Box<[CallRecord]>, Option<Box<CallDetails>>) {
+    let calls = calls.iter().filter(|call| call.enclosing.is_some());
+    if calls.clone().map(|call| call.enclosing).is_sorted() {
+        return project_ordered_calls(records, calls, with_postings, add);
+    }
+    // Group nested declarations before assigning posting ordinals. Keep the
+    // original traversal order within each owner.
+    let mut sorted: Vec<_> = calls.collect();
+    sorted.sort_by_key(|call| call.enclosing);
+    project_ordered_calls(records, sorted.into_iter(), with_postings, add)
+}
+
+fn project_ordered_calls<'a>(
+    records: &IndexedRecords,
+    input: impl Iterator<Item = &'a CallSite>,
+    with_postings: bool,
+    mut add: impl FnMut(Key, usize),
+) -> (Box<[CallRecord]>, Option<Box<CallDetails>>) {
+    let mut calls = Vec::new();
+    let mut names = HashMap::<Box<str>, u32>::new();
+    let mut sites = Vec::new();
+    for call in input {
+        let Some(enclosing) = call.enclosing else {
+            continue;
+        };
+        let Some(decl) = records.decls.get(enclosing) else {
+            continue;
+        };
+        let reference = || call.reference.expect("direct calls have a reference").get() - 1;
+        let mut intern = |name: &str| {
+            if let Some(&id) = names.get(name) {
+                return id;
+            }
+            let id = names.len() as u32;
+            names.insert(name.into(), id);
+            id
+        };
+        let mut record_details = |target| {
+            let index = sites.len() as u32;
+            sites.push(CallDetail {
+                span: call.span,
+                target,
+            });
+            CallRecordTarget::Detailed(index)
+        };
+        if let CallTarget::Callable(target) = &call.target {
+            target.visit_call_targets(&mut |target| {
+                let ordinal = calls.len();
+                let detail = match target {
+                    types::CallbackResult::FunctionCallable { candidates, .. } => {
+                        let Some(name) = candidates.last() else {
+                            return;
+                        };
+                        if with_postings {
+                            for candidate in candidates {
+                                add(Key::FunctionCaller(candidate.to_ascii_lowercase()), ordinal);
+                            }
+                        }
+                        let preferred = match candidates.as_slice() {
+                            [preferred, _] => Some(intern(preferred)),
+                            _ => None,
+                        };
+                        CallDetailTarget::Function {
+                            name: intern(name),
+                            preferred,
+                        }
+                    }
+                    types::CallbackResult::MethodCallable { receiver, name, .. } => {
+                        if with_postings {
+                            add(Key::MethodCaller(name.to_ascii_lowercase()), ordinal);
+                        }
+                        CallDetailTarget::Method {
+                            name: intern(name),
+                            receiver: Box::new(receiver.clone()),
+                        }
+                    }
+                    _ => return,
+                };
+                calls.push(CallRecord {
+                    enclosing: enclosing as u32,
+                    target: record_details(detail),
+                });
+            });
+            continue;
+        }
+        let mut add_method = |name: &str| {
+            if with_postings {
+                add(Key::MethodCaller(name.to_ascii_lowercase()), calls.len());
+            }
+        };
+        let target = match &call.target {
+            // Forward lookups recover qualified and fallback names from the
+            // reference. Only incoming calls need postings.
+            CallTarget::Function(_) if !with_postings => CallRecordTarget::Function(reference()),
+            CallTarget::Function(name) => {
+                let Some(context) = records.contexts.get(call.ctx as usize) else {
+                    continue;
+                };
+                let mut candidates = context.function_candidates(name);
+                let target = if candidates.len() > 1 {
+                    CallRecordTarget::FunctionNamespace(reference())
+                } else {
+                    CallRecordTarget::Function(reference())
+                };
+                for name in &mut candidates {
+                    name.make_ascii_lowercase();
+                }
+                candidates.dedup();
+                for name in candidates {
+                    add(Key::FunctionCaller(name), calls.len());
+                }
+                target
+            }
+            CallTarget::Callable(_) => unreachable!("callable targets were projected above"),
+            CallTarget::Method { receiver, name, .. } => {
+                match receiver {
+                    Receiver::This | Receiver::SelfType | Receiver::Parent
+                        if decl.container.is_some() => {}
+                    Receiver::Class(_) | Receiver::New(_) | Receiver::Value(_) => {}
+                    _ => continue,
+                }
+                add_method(name);
+                CallRecordTarget::Member(reference())
+            }
+            CallTarget::Constructor { class } => {
+                add_method("__construct");
+                record_details(CallDetailTarget::Constructor(intern(class)))
+            }
+            CallTarget::AnonymousConstructor { target, .. } => {
+                add_method("__construct");
+                record_details(CallDetailTarget::AnonymousConstructor(Box::new(
+                    target.clone(),
+                )))
+            }
+        };
+        calls.push(CallRecord {
+            enclosing: enclosing as u32,
+            target,
+        });
+    }
+    let details = (!sites.is_empty()).then(|| {
+        let mut call_names = vec![Box::default(); names.len()];
+        for (name, id) in names {
+            call_names[id as usize] = name;
+        }
+        Box::new(CallDetails {
+            sites: sites.into_boxed_slice(),
+            names: call_names.into_boxed_slice(),
+            ranges: ReferenceRanges::default(),
+        })
+    });
+    (calls.into_boxed_slice(), details)
+}
+
 /// A record inside a file. `index` points into that file's declaration,
 /// reference, call-site or heritage list, matching the key space.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DeclLocation {
     pub path: PathBuf,
     pub index: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
 enum Key {
     Class(String),
+    ClassAlias(String),
+    ClassAliasTarget(String),
+    ReturnOverride(String),
+    ExpectedArguments(String, usize),
+    ExpectedReturnValues(String),
+    ExitPoint(String),
+    ArgumentSet(String),
     /// heritage edges of a child class
     Parent(String),
     Function(String),
     Constant(String),
+    DefinedConstant(String),
     Member(String),
-    Ref(&'static str, String),
-    Call(String),
+    Ref(RefKind, String),
+    MemberRef(MemberKind, String),
+    FunctionCaller(String),
+    NamedFunctionCaller(String),
+    NamedMethodCaller(String),
+    UnresolvedArgument(String),
+    UnresolvedMethodArgument(String),
+    MethodCaller(String),
+    TraitAliasSource(String),
     Subclass(String),
+}
+
+fn member_key(class: &str, kind: MemberKind, name: &str) -> Key {
+    let (prefix, name) = match kind {
+        MemberKind::Method => ("method", std::borrow::Cow::Owned(name.to_lowercase())),
+        MemberKind::Property => ("property", std::borrow::Cow::Borrowed(name)),
+        MemberKind::ClassConst => ("const", std::borrow::Cow::Borrowed(name)),
+    };
+    Key::Member(format!("{prefix}:{}::{name}", class.to_lowercase()))
+}
+
+pub(crate) enum ReferenceKind {
+    Named(RefKind),
+    Member(MemberKind),
+}
+
+// Workers prepare keys before knowing which live index epoch will use them.
+static POSTING_HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+
+struct PreparedPosting {
+    key: Arc<PostingKey>,
+    indices: SmallVec<[u32; 1]>,
+}
+
+type FilePostings = HashTable<PreparedPosting>;
+
+pub(crate) struct PreparedFile {
+    pub file: FileIndex,
+    entries: FilePostings,
+    posting_count: usize,
+}
+
+fn add_prepared_posting(entries: &mut FilePostings, count: &mut usize, key: Key, index: usize) {
+    use hashbrown::hash_table::Entry;
+    let hash = POSTING_HASHER.hash_one(&key);
+    let entry = match entries.entry(hash, |entry| entry.key.value == key, |entry| entry.key.hash) {
+        Entry::Occupied(entry) => entry,
+        Entry::Vacant(entry) => entry.insert(PreparedPosting {
+            key: Arc::new(PostingKey { value: key, hash }),
+            indices: SmallVec::new(),
+        }),
+    };
+    entry
+        .into_mut()
+        .indices
+        .push(u32::try_from(index).expect("file has too many index entries"));
+    *count += 1;
+}
+
+impl PreparedFile {
+    pub fn new(
+        path: PathBuf,
+        vendor: bool,
+        len: u64,
+        modified: Option<SystemTime>,
+        analysis: impl Borrow<FileAnalysis>,
+    ) -> Self {
+        let analysis = analysis.borrow();
+        let file = FileIndex::new(path, vendor, len, modified, analysis);
+        Self::with_calls(file, &analysis.calls).with_symbol_postings()
+    }
+
+    fn with_calls(mut file: FileIndex, calls: &[CallSite]) -> Self {
+        let mut entries = FilePostings::new();
+        let mut posting_count = 0;
+        let (projected_calls, call_details) =
+            project_calls(&file, calls, !file.vendor, |key, index| {
+                add_prepared_posting(&mut entries, &mut posting_count, key, index);
+            });
+        file.calls = projected_calls;
+        file.call_details = call_details;
+        file.named_calls = project_named_calls(&file, calls, |key, index| {
+            add_prepared_posting(&mut entries, &mut posting_count, key, index);
+        });
+        Self {
+            file,
+            entries,
+            posting_count,
+        }
+    }
+
+    fn with_symbol_postings(mut self) -> Self {
+        let file = &self.file;
+        let mut add = |key, index| {
+            add_prepared_posting(&mut self.entries, &mut self.posting_count, key, index);
+        };
+        if let Some(metadata) = &file.metadata {
+            for (index, rule) in metadata.return_overrides.iter().enumerate() {
+                add(Key::ReturnOverride(rule.target.clone()), index);
+            }
+            for (index, rule) in metadata.expected_arguments.iter().enumerate() {
+                add(
+                    Key::ExpectedArguments(rule.target.clone(), rule.position),
+                    index,
+                );
+            }
+            for (index, rule) in metadata.expected_return_values.iter().enumerate() {
+                add(Key::ExpectedReturnValues(rule.target.clone()), index);
+            }
+            for (index, exit) in metadata.exit_points.iter().enumerate() {
+                add(Key::ExitPoint(exit.target.clone()), index);
+            }
+            for (index, set) in metadata.argument_sets.iter().enumerate() {
+                add(Key::ArgumentSet(set.name.to_string()), index);
+            }
+        }
+        for (index, constant) in file.defined_constants.iter().enumerate() {
+            add(Key::DefinedConstant(constant.name.clone()), index);
+        }
+        for (index, alias) in file.class_aliases.iter().enumerate() {
+            add(Key::ClassAlias(alias.name.clone()), index);
+            add(Key::ClassAliasTarget(alias.target.to_lowercase()), index);
+        }
+        for (index, decl) in file.decls.iter().enumerate() {
+            if decl.kind == DeclKind::Method && decl.container.is_none() {
+                continue;
+            }
+            if file.vendor
+                && !(decl.kind.is_class_like()
+                    || decl.kind.is_member()
+                    || matches!(decl.kind, DeclKind::Function | DeclKind::Constant))
+            {
+                continue;
+            }
+            add(decl_key(decl), index);
+            if !file.trait_method_rules.is_empty() && decl.kind.is_class_like() {
+                let mut sources = SmallVec::<[&str; 4]>::new();
+                for rule in file
+                    .trait_method_rules
+                    .get(&decl.fqn.to_lowercase())
+                    .into_iter()
+                    .flatten()
+                {
+                    if let super::TraitMethodRule::Alias(alias) = rule
+                        && !sources.contains(&alias.method.as_str())
+                    {
+                        sources.push(&alias.method);
+                        add(
+                            Key::TraitAliasSource(alias.method.to_ascii_lowercase()),
+                            index,
+                        );
+                    }
+                }
+            }
+        }
+        if !file.vendor {
+            for (index, reference) in file.name_refs.iter().enumerate() {
+                let Some(context) = file.contexts.get(reference.ctx as usize) else {
+                    continue;
+                };
+                let names = match reference.kind {
+                    RefKind::Class => vec![context.class_name(&reference.name)],
+                    RefKind::Function => context.function_candidates(&reference.name),
+                    RefKind::Const => context.const_candidates(&reference.name),
+                };
+                for name in names {
+                    add(
+                        Key::Ref(reference.kind, ref_name_key(reference.kind, &name)),
+                        index,
+                    );
+                }
+            }
+            for (index, reference) in file.member_refs.iter().enumerate() {
+                if !reference.name.is_empty() || reference.kind == MemberKind::Property {
+                    add(
+                        Key::MemberRef(
+                            reference.kind,
+                            member_ref_name(reference.kind, &reference.name),
+                        ),
+                        index,
+                    );
+                }
+            }
+        }
+        for (index, heritage) in file.heritage.iter().enumerate() {
+            add(Key::Subclass(heritage.parent.clone()), index);
+            add(Key::Parent(heritage.child.clone()), index);
+        }
+
+        self
+    }
+
+    pub(crate) fn posting_count(&self) -> usize {
+        self.posting_count
+    }
+
+    pub fn read(path: PathBuf, vendor: bool, config: &Config) -> Option<Self> {
+        Self::read_cached(path, vendor, config, None)
+    }
+
+    pub(crate) fn read_cached(
+        path: PathBuf,
+        vendor: bool,
+        config: &Config,
+        cache: Option<&disk_cache::DiskCache>,
+    ) -> Option<Self> {
+        let metadata = std::fs::metadata(&path).ok()?;
+        let len = metadata.len();
+        if !metadata.is_file() || len > config.max_file_size {
+            return None;
+        }
+        let source = std::fs::read(&path).ok()?;
+        let modified = metadata.modified().ok();
+        let entry = cache.map(|cache| {
+            let entry = cache.entry(&path, vendor, config, &source);
+            let prepared = cache.load(&entry, &path);
+            if prepared.is_some() {
+                cache.record_hit();
+            }
+            (entry, prepared)
+        });
+        if let Some((_, Some(mut prepared))) = entry {
+            prepared.file.modified = modified;
+            prepared.file.len = len;
+            return Some(prepared);
+        }
+        let prepared = Self::from_source(path, vendor, len, modified, source, config);
+        if let (Some(cache), Some((entry, None))) = (cache, entry) {
+            cache.save(entry, &prepared);
+        }
+        Some(prepared)
+    }
+
+    fn from_source(
+        path: PathBuf,
+        vendor: bool,
+        len: u64,
+        modified: Option<SystemTime>,
+        source: Vec<u8>,
+        config: &Config,
+    ) -> Self {
+        let mut analysis = super::analyze_at(&path, &source, config.short_open_tag);
+        let mut file = FileIndex::new(path, vendor, len, modified, &analysis);
+        let positions = std::str::from_utf8(&source)
+            .ok()
+            .map(|text| (text, LineIndex::new(text)));
+        let range = positions.as_ref().map(|(text, lines)| {
+            move |span: Span| {
+                Range::new(
+                    lines.position(text, span.start as usize),
+                    lines.position(text, span.end as usize),
+                )
+            }
+        });
+        if let Some(range) = range {
+            file.syntax_diagnostic = analysis.parse_error.as_ref().map(|error| {
+                let span = Span {
+                    start: error.offset,
+                    end: error.offset.saturating_add(1),
+                };
+                Box::new((range(span), error.message.clone()))
+            });
+            if !vendor && config.diagnostics.undefined_variable && analysis.parse_error.is_none() {
+                file.variable_diagnostics =
+                    IndexedVariableDiagnostics::collect(&analysis, source.len(), range);
+            }
+        }
+        // Closed-file indexing retains the shared records and projected
+        // calls. Release request-only facts before allocating postings.
+        let calls = std::mem::take(&mut analysis.calls);
+        drop(analysis);
+        let mut prepared = Self::with_calls(file, &calls);
+        drop(calls);
+        let file = &mut prepared.file;
+        if let Some(range) = range {
+            file.declaration_ranges = DeclarationRanges::new(file.decls.iter().map(|decl| {
+                let body = decl.kind.is_class_like()
+                    || matches!(decl.kind, DeclKind::Function | DeclKind::Method);
+                (range(decl.name_span), body.then(|| range(decl.span)))
+            }));
+            file.alias_ranges = file
+                .trait_method_rules
+                .values()
+                .flatten()
+                .filter_map(|rule| match rule {
+                    super::TraitMethodRule::Alias(alias) => Some((alias.span, range(alias.span))),
+                    _ => None,
+                })
+                .collect();
+            if !vendor {
+                let spans = file
+                    .name_refs
+                    .iter()
+                    .map(|reference| reference.name.span)
+                    .chain(file.member_refs.iter().map(|reference| reference.span));
+                file.reference_ranges = ReferenceRanges::new(spans.map(range));
+            }
+            if let Some(details) = file.call_details.as_mut() {
+                details.ranges =
+                    ReferenceRanges::new(details.sites.iter().map(|site| range(site.span)));
+            }
+            file.index_cursor();
+        }
+        drop(positions);
+        drop(source);
+        prepared.with_symbol_postings()
+    }
+}
+
+struct IndexedFile {
+    data: FileIndex,
+    keys: Box<[Arc<PostingKey>]>,
+    posting_count: usize,
+}
+
+struct PostingKey {
+    value: Key,
+    hash: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Posting {
+    file: u32,
+    index: u32,
+}
+
+struct PostingList {
+    key: Arc<PostingKey>,
+    postings: SmallVec<[Posting; 1]>,
+}
+
+// Keep a table growth local to one shard when the message loop
+// publishes an indexed file.
+const POSTING_SHARDS: usize = 32;
+
+struct PostingIndex {
+    shards: [HashTable<PostingList>; POSTING_SHARDS],
+    may_have_aliases: bool,
+    may_have_return_overrides: bool,
+    may_have_expected_arguments: bool,
+    may_have_expected_return_values: bool,
+    may_have_exit_points: bool,
+}
+
+impl PostingIndex {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| HashTable::new()),
+            may_have_aliases: false,
+            may_have_return_overrides: false,
+            may_have_expected_arguments: false,
+            may_have_expected_return_values: false,
+            may_have_exit_points: false,
+        }
+    }
+
+    fn shard(hash: u64) -> usize {
+        // Leave the low bucket bits and the high control-byte bits available
+        // to the hash table even after routing to a shard.
+        ((hash >> 32) as usize) & (POSTING_SHARDS - 1)
+    }
+
+    fn get(&self, key: &Key) -> Option<&[Posting]> {
+        let hash = POSTING_HASHER.hash_one(key);
+        self.shards[Self::shard(hash)]
+            .find(hash, |entry| entry.key.value == *key)
+            .map(|entry| entry.postings.as_slice())
+    }
+
+    fn append(&mut self, key: Arc<PostingKey>) -> &mut PostingList {
+        self.may_have_aliases |= matches!(key.value, Key::ClassAlias(_));
+        self.may_have_return_overrides |= matches!(key.value, Key::ReturnOverride(_));
+        self.may_have_expected_arguments |= matches!(key.value, Key::ExpectedArguments(..));
+        self.may_have_expected_return_values |= matches!(key.value, Key::ExpectedReturnValues(_));
+        self.may_have_exit_points |= matches!(key.value, Key::ExitPoint(_));
+        let hash = key.hash;
+        let shard = Self::shard(hash);
+        match self.shards[shard].find_entry(hash, |entry| entry.key.value == key.value) {
+            Ok(entry) => entry.into_mut(),
+            Err(entry) => entry
+                .into_table()
+                .insert_unique(
+                    hash,
+                    PostingList {
+                        key,
+                        postings: SmallVec::new(),
+                    },
+                    // Growing a shard does not hash its existing strings again.
+                    |entry| entry.key.hash,
+                )
+                .into_mut(),
+        }
+    }
+
+    fn existing(&mut self, key: &PostingKey) -> Option<OccupiedEntry<'_, PostingList>> {
+        let shard = Self::shard(key.hash);
+        self.shards[shard]
+            .find_entry(key.hash, |entry| std::ptr::eq(entry.key.as_ref(), key))
+            .ok()
+    }
+
+    fn posting_count(&self, key: &PostingKey) -> usize {
+        self.shards[Self::shard(key.hash)]
+            .find(key.hash, |entry| std::ptr::eq(entry.key.as_ref(), key))
+            .expect("indexed file owns the posting key")
+            .postings
+            .len()
+    }
+
+    fn clear(&mut self) {
+        self.may_have_aliases = false;
+        self.may_have_return_overrides = false;
+        self.may_have_expected_arguments = false;
+        self.may_have_expected_return_values = false;
+        self.may_have_exit_points = false;
+        for shard in &mut self.shards {
+            shard.clear();
+        }
+    }
+}
+
+struct StagedFile {
+    id: u32,
+    discarding: bool,
+    file: FileIndex,
+    entries: hashbrown::hash_table::IntoIter<PreparedPosting>,
+    keys: Vec<Arc<PostingKey>>,
+    remaining_indices: Option<smallvec::IntoIter<[u32; 1]>>,
+    posting_count: usize,
+}
+
+struct RetiredFile {
+    id: u32,
+    keys: std::vec::IntoIter<Arc<PostingKey>>,
+    current: Option<PostingCleanup>,
+}
+
+struct PostingCleanup {
+    key: Arc<PostingKey>,
+    visited: usize,
+    kept: usize,
 }
 
 pub struct WorkspaceIndex {
     pub root: Option<PathBuf>,
-    files: HashMap<PathBuf, FileIndex>,
-    file_keys: HashMap<PathBuf, Vec<Key>>,
-    keys: HashMap<Key, Vec<DeclLocation>>,
+    file_ids: HashMap<PathBuf, u32>,
+    files: HashMap<u32, IndexedFile>,
+    next_file_id: u32,
+    keys: PostingIndex,
+    staged: Option<StagedFile>,
+    retired: VecDeque<RetiredFile>,
     pending: VecDeque<(PathBuf, bool)>,
     pub overflowed: bool,
     /// Bumped whenever a file enters or leaves the index, so caches that
@@ -97,12 +1335,41 @@ pub struct WorkspaceIndex {
 }
 
 impl WorkspaceIndex {
+    pub(crate) fn named_callers(
+        &self,
+        kind: DeclKind,
+        name: &str,
+    ) -> impl Iterator<Item = (&FileIndex, &NamedCall)> {
+        let name = name.to_ascii_lowercase();
+        let key = if kind == DeclKind::Function {
+            Key::NamedFunctionCaller(name)
+        } else {
+            Key::NamedMethodCaller(name)
+        };
+        self.entries(&key)
+            .map(|(file, index)| (file, &file.named_calls[index]))
+    }
+
+    pub(crate) fn has_unresolved_argument(&self, kind: DeclKind, name: &str) -> bool {
+        self.postings(&Key::UnresolvedArgument(name.to_owned()))
+            .next()
+            .is_some()
+            || (kind == DeclKind::Method
+                && self
+                    .postings(&Key::UnresolvedMethodArgument(name.to_owned()))
+                    .next()
+                    .is_some())
+    }
+
     pub fn new() -> Self {
         Self {
             root: None,
+            file_ids: HashMap::new(),
             files: HashMap::new(),
-            file_keys: HashMap::new(),
-            keys: HashMap::new(),
+            next_file_id: 0,
+            keys: PostingIndex::new(),
+            staged: None,
+            retired: VecDeque::new(),
             pending: VecDeque::new(),
             overflowed: false,
             epoch: 0,
@@ -127,12 +1394,23 @@ impl WorkspaceIndex {
 
     /// Drops every file and queued path, keeping no root.
     pub fn clear(&mut self) {
+        self.epoch += 1;
+        self.file_ids.clear();
         self.files.clear();
-        self.file_keys.clear();
+        self.next_file_id = 0;
         self.keys.clear();
+        self.staged = None;
+        self.retired.clear();
         self.pending.clear();
         self.root = None;
         self.overflowed = false;
+    }
+
+    /// Starts a new epoch while letting the caller retire the old index elsewhere.
+    pub(crate) fn replace_with_empty(&mut self) -> Self {
+        let mut empty = Self::new();
+        empty.epoch = self.epoch + 1;
+        std::mem::replace(self, empty)
     }
 
     /// Queues the PHP files under `root`. Files already indexed are skipped
@@ -146,7 +1424,7 @@ impl WorkspaceIndex {
     /// Drops every file and queued path under `root`.
     pub fn remove_root(&mut self, root: &Path) {
         let paths: Vec<PathBuf> = self
-            .files
+            .file_ids
             .keys()
             .filter(|path| path.starts_with(root))
             .cloned()
@@ -158,15 +1436,109 @@ impl WorkspaceIndex {
     }
 
     pub fn files(&self) -> impl Iterator<Item = &FileIndex> {
-        self.files.values()
+        self.files.values().map(|file| &file.data)
+    }
+
+    pub(crate) fn files_by_id(&self) -> impl Iterator<Item = (u32, &FileIndex)> {
+        self.files.iter().map(|(&id, file)| (id, &file.data))
+    }
+
+    pub(crate) fn file_by_id(&self, id: u32) -> Option<&FileIndex> {
+        self.files.get(&id).map(|file| &file.data)
+    }
+
+    pub(crate) fn file_id(&self, path: &Path) -> Option<u32> {
+        self.file_ids.get(path).copied()
+    }
+
+    /// Republishing a shared declaration can change the order of its
+    /// candidates, even if the declarations themselves have not changed.
+    pub(crate) fn has_competing_declarations(&self, path: &Path) -> bool {
+        let Some(id) = self.file_id(path) else {
+            return false;
+        };
+        self.files[&id].keys.iter().any(|key| {
+            matches!(
+                key.value,
+                Key::Class(_)
+                    | Key::ClassAlias(_)
+                    | Key::Function(_)
+                    | Key::Constant(_)
+                    | Key::DefinedConstant(_)
+                    | Key::Member(_)
+                    | Key::Parent(_)
+            ) && self.postings(&key.value).any(|posting| posting.file != id)
+        })
+    }
+
+    /// Return matching workspace declarations in their existing browse order.
+    /// A match may depend on the spelling of an individual declaration, in
+    /// which case a preceding duplicate can still hide it.
+    pub(crate) fn matching_workspace_symbols<'a>(
+        &'a self,
+        matches: impl Fn(&Decl) -> Option<bool> + 'a,
+    ) -> impl Iterator<Item = (&'a FileIndex, usize, &'a Decl)> + 'a {
+        let mut seen = HashSet::new();
+        let mut file_order = None;
+        self.files()
+            .flat_map(|file| {
+                file.workspace_symbols()
+                    .map(move |(ordinal, decl)| (file, ordinal, decl))
+            })
+            .filter(move |(_, _, decl)| {
+                let Some(spelling_sensitive) = matches(decl) else {
+                    return false;
+                };
+                let key = decl_key(decl);
+                if spelling_sensitive
+                    && self.completion_is_shadowed(&key, &matches, &mut file_order)
+                {
+                    return false;
+                }
+                seen.insert(key)
+            })
+    }
+
+    fn completion_is_shadowed(
+        &self,
+        key: &Key,
+        matches: &impl Fn(&Decl) -> Option<bool>,
+        file_order: &mut Option<HashMap<u32, usize>>,
+    ) -> bool {
+        let Some(postings) = self.keys.get(key).filter(|entries| entries.len() > 1) else {
+            return false;
+        };
+        // A staged file has no published data. Its postings must not shadow
+        // an open or otherwise already published declaration.
+        let declarations = || {
+            postings.iter().filter_map(|posting| {
+                let file = self.files.get(&posting.file)?;
+                Some((posting, &file.data.decls[posting.index as usize]))
+            })
+        };
+        if !declarations().any(|(_, decl)| matches(decl).is_none()) {
+            return false;
+        }
+        let order = file_order.get_or_insert_with(|| {
+            self.files
+                .keys()
+                .enumerate()
+                .map(|(rank, id)| (*id, rank))
+                .collect()
+        });
+        declarations()
+            .min_by_key(|(posting, _)| (order[&posting.file], posting.index))
+            .is_some_and(|(_, decl)| matches(decl).is_none())
     }
 
     pub fn file(&self, path: &Path) -> Option<&FileIndex> {
-        self.files.get(path)
+        self.files
+            .get(self.file_ids.get(path)?)
+            .map(|file| &file.data)
     }
 
     pub fn is_indexed(&self, path: &Path) -> bool {
-        self.files.contains_key(path)
+        self.file_ids.contains_key(path)
     }
 
     pub fn pending_count(&self) -> usize {
@@ -179,68 +1551,355 @@ impl WorkspaceIndex {
         vendor: bool,
         len: u64,
         modified: Option<SystemTime>,
-        analysis: FileAnalysis,
+        analysis: impl Borrow<FileAnalysis>,
     ) {
-        self.remove(&path);
-        let file = FileIndex::new(path.clone(), vendor, len, modified, analysis);
+        self.insert_prepared(PreparedFile::new(path, vendor, len, modified, analysis));
+    }
 
-        let mut entries: Vec<(Key, usize)> = Vec::new();
-        for (index, decl) in file.decls.iter().enumerate() {
-            if file.vendor
-                && !(decl.kind.is_class_like()
-                    || decl.kind.is_member()
-                    || matches!(decl.kind, DeclKind::Function | DeclKind::Constant))
-            {
-                continue;
-            }
-            entries.push((decl_key(decl), index));
-        }
-        if !file.vendor {
-            for (index, reference) in file.name_refs.iter().enumerate() {
-                entries.push((
-                    Key::Ref(
-                        ref_kind_key(reference.kind),
-                        ref_name_key(reference.kind, name_text(&reference.name)),
-                    ),
-                    index,
-                ));
-            }
-            for (index, call) in file.calls.iter().enumerate() {
-                entries.push((Key::Call(call_name(call).to_lowercase()), index));
-            }
-        }
-        for (index, heritage) in file.heritage.iter().enumerate() {
-            entries.push((Key::Subclass(heritage.parent.clone()), index));
-            entries.push((Key::Parent(heritage.child.clone()), index));
-        }
+    pub(crate) fn insert_prepared(&mut self, prepared: PreparedFile) {
+        let PreparedFile {
+            file,
+            mut entries,
+            posting_count,
+        } = prepared;
+        let (id, mut keys) = if let Some(&id) = self.file_ids.get(&file.path) {
+            let prior = self.files.remove(&id).expect("indexed file ID");
+            let mut keys = prior.keys.into_vec();
+            keys.retain(|key| {
+                if let Ok(entry) =
+                    entries.find_entry(key.hash, |entry| entry.key.value == key.value)
+                {
+                    self.replace_postings(id, key, entry.remove().0.indices);
+                    true
+                } else {
+                    self.remove_postings(id, key);
+                    false
+                }
+            });
+            (id, keys)
+        } else {
+            (self.allocate_file_id(), Vec::new())
+        };
+        keys.extend(
+            entries
+                .into_iter()
+                .map(|posting| self.add_postings(id, posting)),
+        );
+        self.publish_file(id, file, keys.into_boxed_slice(), posting_count);
+    }
 
-        let mut keys = Vec::with_capacity(entries.len());
-        for (key, index) in entries {
-            if !keys.contains(&key) {
-                keys.push(key.clone());
-            }
-            self.keys.entry(key).or_default().push(DeclLocation {
-                path: path.clone(),
-                index,
+    pub(crate) fn stage_prepared(&mut self, prepared: PreparedFile) {
+        assert!(self.staged.is_none());
+        self.staged = Some(StagedFile {
+            id: self.allocate_file_id(),
+            discarding: false,
+            file: prepared.file,
+            keys: Vec::with_capacity(prepared.entries.len()),
+            entries: prepared.entries.into_iter(),
+            remaining_indices: None,
+            posting_count: prepared.posting_count,
+        });
+    }
+
+    pub(crate) fn staged_path(&self) -> Option<&Path> {
+        self.staged
+            .as_ref()
+            .map(|pending| pending.file.path.as_path())
+    }
+
+    pub(crate) fn has_pending_publication(&self) -> bool {
+        self.staged.is_some() || !self.retired.is_empty()
+    }
+
+    pub(crate) fn update_exceeds_budget(
+        &self,
+        path: &Path,
+        new_postings: usize,
+        budget: usize,
+    ) -> bool {
+        let Some(mut remaining) = budget.checked_sub(new_postings) else {
+            return true;
+        };
+        let Some(id) = self.file_ids.get(path) else {
+            return false;
+        };
+        let old = &self.files[id];
+        if old.posting_count > remaining {
+            return true;
+        }
+        // Replacing or deleting a file inspects its shared lists, even when
+        // the file is responsible for only one reference in a long list.
+        for key in &old.keys {
+            let Some(left) = remaining.checked_sub(self.keys.posting_count(key)) else {
+                return true;
+            };
+            remaining = left;
+        }
+        false
+    }
+
+    /// Remove the file from lookups immediately and clean up its keys in slices.
+    pub(crate) fn stage_removal(&mut self, path: &Path) {
+        self.retire_file(path);
+        self.epoch += 1;
+    }
+
+    fn retire_file(&mut self, path: &Path) {
+        if let Some(id) = self.file_ids.remove(path) {
+            let old = self.files.remove(&id).expect("indexed file ID");
+            self.retired.push_back(RetiredFile {
+                id,
+                keys: old.keys.into_vec().into_iter(),
+                current: None,
             });
         }
-        self.files.insert(path.clone(), file);
-        self.file_keys.insert(path, keys);
+    }
+
+    /// Returns true when publication and any posting cleanup are complete.
+    pub(crate) fn advance_staged(&mut self, budget: usize, discard: bool) -> bool {
+        if let Some(staged) = &mut self.staged {
+            staged.discarding |= discard;
+        }
+        if let Some(mut retired) = self.retired.pop_front() {
+            self.clean_retired_postings(&mut retired, budget);
+            if retired.current.is_some() || retired.keys.len() != 0 {
+                self.retired.push_front(retired);
+            }
+            return !self.has_pending_publication();
+        }
+        let mut pending = self.staged.take().expect("a file is staged");
+        if pending.discarding {
+            pending.remaining_indices = None;
+            pending.entries.by_ref().take(budget).for_each(drop);
+            if pending.entries.len() > 0 {
+                self.staged = Some(pending);
+                return false;
+            }
+            if !pending.keys.is_empty() {
+                self.retired.push_back(RetiredFile {
+                    id: pending.id,
+                    keys: pending.keys.into_iter(),
+                    current: None,
+                });
+                return false;
+            }
+            return true;
+        }
+        self.install_staged_postings(&mut pending, budget);
+        if pending.entries.len() > 0 || pending.remaining_indices.is_some() {
+            self.staged = Some(pending);
+            return false;
+        }
+        self.retire_file(&pending.file.path);
+        self.publish_file(
+            pending.id,
+            pending.file,
+            pending.keys.into_boxed_slice(),
+            pending.posting_count,
+        );
+        self.retired.is_empty()
+    }
+
+    fn clean_retired_postings(&mut self, retired: &mut RetiredFile, mut budget: usize) {
+        while budget > 0 {
+            let Some(mut cleanup) = retired.current.take().or_else(|| {
+                retired.keys.next().map(|key| PostingCleanup {
+                    key,
+                    visited: 0,
+                    kept: 0,
+                })
+            }) else {
+                break;
+            };
+            let Some(mut entry) = self.keys.existing(&cleanup.key) else {
+                budget -= 1;
+                continue;
+            };
+            let postings = &mut entry.get_mut().postings;
+            let count = budget.min(postings.len() - cleanup.visited);
+            budget -= count.max(1);
+            let end = cleanup.visited + count;
+            // Keep the retired ID in the holes so lookup filters them even
+            // while this list is being compacted.
+            for position in cleanup.visited..end {
+                if postings[position].file != retired.id {
+                    if cleanup.kept != position {
+                        postings.swap(cleanup.kept, position);
+                    }
+                    cleanup.kept += 1;
+                }
+            }
+            if end != postings.len() {
+                cleanup.visited = end;
+                retired.current = Some(cleanup);
+                break;
+            }
+            postings.truncate(cleanup.kept);
+            if postings.is_empty() {
+                entry.remove();
+            }
+        }
+    }
+
+    fn install_staged_postings(&mut self, pending: &mut StagedFile, mut budget: usize) {
+        if let Some(indices) = &mut pending.remaining_indices {
+            let key = pending.keys.last().expect("partially installed key");
+            let postings = &mut self
+                .keys
+                .existing(key)
+                .expect("pending posting key")
+                .into_mut()
+                .postings;
+            // Open-buffer updates can add postings between slices. Keep
+            // each file's postings contiguous for replacement and lookup.
+            let end = postings
+                .iter()
+                .rposition(|posting| posting.file == pending.id)
+                .expect("installed posting");
+            let count = budget.min(indices.len());
+            postings.extend(indices.by_ref().take(count).map(|index| Posting {
+                file: pending.id,
+                index,
+            }));
+            postings[end + 1..].rotate_right(count);
+            budget -= count;
+            if indices.len() == 0 {
+                pending.remaining_indices = None;
+            }
+        }
+        while budget > 0 {
+            let Some(PreparedPosting { key, indices }) = pending.entries.next() else {
+                break;
+            };
+            let mut indices = indices.into_iter();
+            let count = budget.min(indices.len());
+            pending.keys.push(self.add_postings_for_key(
+                pending.id,
+                key,
+                indices.by_ref().take(count),
+            ));
+            budget -= count;
+            if indices.len() > 0 {
+                pending.remaining_indices = Some(indices);
+            }
+        }
+    }
+
+    fn allocate_file_id(&mut self) -> u32 {
+        let id = self.next_file_id;
+        self.next_file_id = id.checked_add(1).expect("workspace file index exhausted");
+        id
+    }
+
+    fn add_postings(&mut self, id: u32, posting: PreparedPosting) -> Arc<PostingKey> {
+        let PreparedPosting { key, indices } = posting;
+        self.add_postings_for_key(id, key, indices)
+    }
+
+    fn add_postings_for_key(
+        &mut self,
+        id: u32,
+        key: Arc<PostingKey>,
+        indices: impl IntoIterator<Item = u32>,
+    ) -> Arc<PostingKey> {
+        let entry = self.keys.append(key);
+        entry
+            .postings
+            .extend(indices.into_iter().map(|index| Posting { file: id, index }));
+        Arc::clone(&entry.key)
+    }
+
+    fn replace_postings(&mut self, id: u32, key: &PostingKey, indices: SmallVec<[u32; 1]>) {
+        let compacting = self.rewind_cleanup(key);
+        let Some(entry) = self.keys.existing(key) else {
+            unreachable!("committed file owns a posting for this key");
+        };
+        let postings = &mut entry.into_mut().postings;
+        // A replacement follows other published files for a duplicate key.
+        // If this file already owns the suffix, keep it when its ordinals
+        // still describe the new records, or overwrite it in place.
+        // During retirement, a file's live postings may straddle the holes
+        // between the compacted prefix and the unvisited suffix.
+        if !compacting && postings.last().is_some_and(|posting| posting.file == id) {
+            let start = postings
+                .iter()
+                .rposition(|posting| posting.file != id)
+                .map_or(0, |previous| previous + 1);
+            if postings[start..]
+                .iter()
+                .map(|posting| posting.index)
+                .eq(indices.iter().copied())
+            {
+                return;
+            }
+            postings.truncate(start);
+        } else {
+            postings.retain(|posting| posting.file != id);
+        }
+        postings.extend(indices.into_iter().map(|index| Posting { file: id, index }));
+    }
+
+    fn publish_file(
+        &mut self,
+        id: u32,
+        file: FileIndex,
+        keys: Box<[Arc<PostingKey>]>,
+        posting_count: usize,
+    ) {
+        self.file_ids.insert(file.path.clone(), id);
+        self.files.insert(
+            id,
+            IndexedFile {
+                data: file,
+                keys,
+                posting_count,
+            },
+        );
+        self.epoch += 1;
     }
 
     pub fn remove(&mut self, path: &Path) {
         self.epoch += 1;
-        if let Some(keys) = self.file_keys.remove(path) {
-            for key in keys {
-                if let Some(locations) = self.keys.get_mut(&key) {
-                    locations.retain(|location| location.path != path);
-                    if locations.is_empty() {
-                        self.keys.remove(&key);
-                    }
-                }
+        self.remove_file(path);
+    }
+
+    fn remove_file(&mut self, path: &Path) {
+        if let Some(id) = self.file_ids.remove(path) {
+            let file = self.files.remove(&id).expect("indexed file ID");
+            for key in file.keys {
+                self.remove_postings(id, &key);
             }
         }
-        self.files.remove(path);
+    }
+
+    fn remove_postings(&mut self, id: u32, key: &PostingKey) {
+        self.rewind_cleanup(key);
+        let Some(mut entry) = self.keys.existing(key) else {
+            return;
+        };
+        let postings = &mut entry.get_mut().postings;
+        postings.retain(|location| location.file != id);
+        if !postings.is_empty() {
+            return;
+        }
+        entry.remove();
+    }
+
+    /// A replacement or removal can shift offsets. A plain append preserves
+    /// them, as does a change to another key.
+    fn rewind_cleanup(&mut self, key: &PostingKey) -> bool {
+        if let Some(cleanup) = self
+            .retired
+            .front_mut()
+            .and_then(|file| file.current.as_mut())
+            && std::ptr::eq(cleanup.key.as_ref(), key)
+        {
+            cleanup.visited = 0;
+            cleanup.kept = 0;
+            true
+        } else {
+            false
+        }
     }
 
     /// Indexes pending files until `budget` is spent, returning how many ran.
@@ -252,56 +1911,298 @@ impl WorkspaceIndex {
                 self.pending.push_front((path, vendor));
                 break;
             }
-            if self.files.contains_key(&path) {
+            if self.is_indexed(&path) {
                 continue;
             }
-            if let Some((len, modified, analysis)) = read_analysis(&path, config) {
-                self.index_file(path, vendor, len, modified, analysis);
+            if let Some(file) = PreparedFile::read(path, vendor, config) {
+                self.insert_prepared(file);
                 count += 1;
             }
         }
         count
     }
 
+    fn postings<'a>(&'a self, key: &Key) -> impl Iterator<Item = &'a Posting> + use<'a> {
+        // Usually at most one file is invisible. Closing buffers can queue
+        // multiple removals, in which case only live file IDs are visible.
+        // The checked file ID increment leaves MAX available as a sentinel.
+        let unpublished = self.staged.as_ref().map_or_else(
+            || self.retired.front().map_or(u32::MAX, |file| file.id),
+            |file| file.id,
+        );
+        let several_unpublished = self.retired.len() + usize::from(self.staged.is_some()) > 1;
+        self.keys
+            .get(key)
+            .into_iter()
+            .flatten()
+            .filter(move |posting| {
+                if several_unpublished {
+                    self.files.contains_key(&posting.file)
+                } else {
+                    posting.file != unpublished
+                }
+            })
+    }
+
     fn locations(&self, key: &Key) -> Vec<DeclLocation> {
-        self.keys.get(key).cloned().unwrap_or_default()
+        self.entries(key)
+            .map(|(file, index)| DeclLocation {
+                path: file.path.clone(),
+                index,
+            })
+            .collect()
+    }
+
+    fn entries<'a>(&'a self, key: &Key) -> impl Iterator<Item = (&'a FileIndex, usize)> + use<'a> {
+        self.postings(key)
+            .map(|posting| (&self.files[&posting.file].data, posting.index as usize))
+    }
+
+    pub(crate) fn has_return_overrides(&self) -> bool {
+        self.keys.may_have_return_overrides
+    }
+
+    pub(crate) fn return_override(
+        &self,
+        owner: Option<&str>,
+        name: &str,
+    ) -> Option<&super::metadata::ReturnOverride> {
+        if !self.keys.may_have_return_overrides {
+            return None;
+        }
+        let target = owner.map_or_else(
+            || name.to_lowercase(),
+            |owner| format!("{owner}::{name}").to_lowercase(),
+        );
+        let key = Key::ReturnOverride(target);
+        let mut rules = self.entries(&key).map(|(file, index)| {
+            &file
+                .metadata
+                .as_ref()
+                .expect("metadata posting")
+                .return_overrides[index]
+        });
+        let rule = rules.next()?;
+        rules.all(|other| other == rule).then_some(rule)
+    }
+
+    pub(crate) fn exit_points(
+        &self,
+        target: &str,
+    ) -> impl Iterator<Item = &super::metadata::ExitPoint> {
+        self.keys
+            .may_have_exit_points
+            .then(|| Key::ExitPoint(target.to_lowercase()))
+            .into_iter()
+            .flat_map(|key| self.entries(&key))
+            .map(|(file, ordinal)| {
+                &file
+                    .metadata
+                    .as_ref()
+                    .expect("metadata posting")
+                    .exit_points[ordinal]
+            })
+    }
+
+    pub(crate) fn has_expected_arguments(&self) -> bool {
+        self.keys.may_have_expected_arguments
+    }
+
+    pub(crate) fn has_expected_return_values(&self) -> bool {
+        self.keys.may_have_expected_return_values
+    }
+
+    pub(crate) fn expected_arguments(
+        &self,
+        target: &str,
+        position: usize,
+    ) -> impl Iterator<Item = &super::metadata::ArgumentValue> {
+        self.entries(&Key::ExpectedArguments(target.to_lowercase(), position))
+            .flat_map(|(file, index)| {
+                &file
+                    .metadata
+                    .as_ref()
+                    .expect("metadata posting")
+                    .expected_arguments[index]
+                    .values
+            })
+            .flat_map(|value| self.expand_argument_set(value))
+    }
+
+    pub(crate) fn expected_return_values(
+        &self,
+        target: &str,
+    ) -> impl Iterator<Item = &super::metadata::ArgumentValue> {
+        self.entries(&Key::ExpectedReturnValues(target.to_lowercase()))
+            .flat_map(|(file, index)| {
+                &file
+                    .metadata
+                    .as_ref()
+                    .expect("metadata posting")
+                    .expected_return_values[index]
+                    .values
+            })
+            .flat_map(|value| self.expand_argument_set(value))
+    }
+
+    fn expand_argument_set<'a>(
+        &'a self,
+        value: &'a super::metadata::ArgumentValue,
+    ) -> impl Iterator<Item = &'a super::metadata::ArgumentValue> {
+        use super::metadata::ArgumentValue;
+        let (set, direct) = match value {
+            ArgumentValue::Set(name) => (Some(name.as_ref()), None),
+            value => (None, Some(value)),
+        };
+        direct
+            .into_iter()
+            .chain(set.into_iter().flat_map(|name| self.argument_set(name)))
+    }
+
+    fn argument_set(&self, name: &str) -> impl Iterator<Item = &super::metadata::ArgumentValue> {
+        self.entries(&Key::ArgumentSet(name.to_owned()))
+            .flat_map(|(file, index)| {
+                &file
+                    .metadata
+                    .as_ref()
+                    .expect("metadata posting")
+                    .argument_sets[index]
+                    .values
+            })
     }
 
     pub fn decl(&self, location: &DeclLocation) -> Option<&Decl> {
-        self.files.get(&location.path)?.decls.get(location.index)
+        self.file_for(location)?.decls.get(location.index)
     }
 
     pub fn heritage_at(&self, location: &DeclLocation) -> Option<&Heritage> {
-        self.files.get(&location.path)?.heritage.get(location.index)
+        self.file_for(location)?.heritage.get(location.index)
     }
 
     /// The named reference at a location returned by [`Self::reference_locations`].
     pub fn name_ref_at(&self, location: &DeclLocation) -> Option<&NameRef> {
-        self.files
-            .get(&location.path)?
-            .name_refs
-            .get(location.index)
-    }
-
-    /// The call site at a location returned by [`Self::call_locations`].
-    pub fn call_site_at(&self, location: &DeclLocation) -> Option<&CallSite> {
-        self.files.get(&location.path)?.calls.get(location.index)
+        self.file_for(location)?.name_refs.get(location.index)
     }
 
     /// The member reference at a location into a file's member-reference list.
     pub fn member_ref_at(&self, location: &DeclLocation) -> Option<&MemberRef> {
-        self.files
-            .get(&location.path)?
-            .member_refs
-            .get(location.index)
+        self.file_for(location)?.member_refs.get(location.index)
     }
 
     pub fn file_for(&self, location: &DeclLocation) -> Option<&FileIndex> {
-        self.files.get(&location.path)
+        self.file(&location.path)
+    }
+
+    pub(crate) fn documented_properties(
+        &self,
+        owner: &str,
+    ) -> Option<(&FileIndex, &Decl, &NsContext, &[DocumentedProperty])> {
+        let (file, decl, ctx, members) = self.documented_members(owner)?;
+        (!members.properties.is_empty()).then_some((file, decl, ctx, &members.properties))
+    }
+
+    pub(crate) fn documented_methods(
+        &self,
+        owner: &str,
+    ) -> Option<(&FileIndex, &Decl, &NsContext, &[DocumentedMethod])> {
+        let (file, decl, ctx, members) = self.documented_members(owner)?;
+        (!members.methods.is_empty()).then_some((file, decl, ctx, &members.methods))
+    }
+
+    fn documented_members(
+        &self,
+        owner: &str,
+    ) -> Option<(&FileIndex, &Decl, &NsContext, &DocumentedMembers)> {
+        let locations = self.class_decls(owner);
+        let [location] = locations.as_slice() else {
+            return None;
+        };
+        let file = self.file_for(location)?;
+        let decl = file.decls.get(location.index)?;
+        let member_index = file
+            .documented_members
+            .binary_search_by_key(&location.index, |(index, _)| *index)
+            .ok()?;
+        Some((
+            file,
+            decl,
+            file.contexts.get(decl.ctx as usize)?,
+            &file.documented_members[member_index].1,
+        ))
+    }
+
+    /// Resolve literal aliases against the live index. Conflicting aliases,
+    /// missing targets, shadowed calls and cycles leave the written name intact.
+    pub(crate) fn canonical_class<'a>(&'a self, written: &'a str) -> &'a str {
+        if !self.keys.may_have_aliases {
+            return written;
+        }
+        let mut name = written;
+        for _ in 0..32 {
+            let key = name.to_lowercase();
+            let mut aliases = self.entries(&Key::ClassAlias(key.clone()));
+            let Some((file, ordinal)) = aliases.next() else {
+                if name != written
+                    && (super::builtins::class(name).is_some()
+                        || self.postings(&Key::Class(key)).next().is_some())
+                {
+                    return name;
+                }
+                return written;
+            };
+            // A named declaration already occupies the alias name.
+            if super::builtins::class(name).is_some()
+                || self.postings(&Key::Class(key)).next().is_some()
+            {
+                return name;
+            }
+            let alias = &file.class_aliases[ordinal];
+            if aliases.next().is_some()
+                || alias
+                    .shadow
+                    .as_deref()
+                    .is_some_and(|shadow| self.has_named_declaration(RefKind::Function, shadow))
+            {
+                return written;
+            }
+            name = &alias.target;
+        }
+        written
     }
 
     pub fn class_decls(&self, fqn: &str) -> Vec<DeclLocation> {
-        self.locations(&Key::Class(fqn.to_lowercase()))
+        self.locations(&Key::Class(self.canonical_class(fqn).to_lowercase()))
+    }
+
+    pub(crate) fn class_entries<'a>(
+        &'a self,
+        fqn: &str,
+    ) -> impl Iterator<Item = (&'a FileIndex, usize)> + use<'a> {
+        self.entries(&Key::Class(self.canonical_class(fqn).to_lowercase()))
+    }
+
+    /// Enumerates an owner's members from the files declaring it. Several
+    /// declarations of the same class in one file share a single scan.
+    pub(crate) fn declared_member_entries<'a>(
+        &'a self,
+        owner: &'a str,
+    ) -> impl Iterator<Item = (&'a Path, usize, &'a Decl)> {
+        let owner = self.canonical_class(owner).to_lowercase();
+        self.postings(&Key::Class(owner.clone()))
+            .map(|posting| posting.file)
+            .scan(None, |previous, file| {
+                let duplicate = previous.replace(file) == Some(file);
+                Some((!duplicate).then_some(file))
+            })
+            .flatten()
+            .flat_map(|file| {
+                let file = &self.files[&file].data;
+                file.decls
+                    .iter()
+                    .enumerate()
+                    .map(|(index, decl)| (file.path.as_path(), index, decl))
+            })
+            .filter(move |(_, _, decl)| decl.container.as_deref() == Some(owner.as_str()))
     }
 
     pub fn function_decls(&self, fqn: &str) -> Vec<DeclLocation> {
@@ -312,46 +2213,161 @@ impl WorkspaceIndex {
         self.locations(&Key::Constant(fqn.to_owned()))
     }
 
+    pub(crate) fn has_named_declaration(&self, kind: RefKind, fqn: &str) -> bool {
+        let key = match kind {
+            RefKind::Class => {
+                let canonical = self.canonical_class(fqn);
+                if canonical != fqn && super::builtins::class(canonical).is_some() {
+                    return true;
+                }
+                Key::Class(canonical.to_lowercase())
+            }
+            RefKind::Function => Key::Function(fqn.to_lowercase()),
+            RefKind::Const => Key::Constant(fqn.to_owned()),
+        };
+        self.postings(&key).next().is_some()
+    }
+
     /// Members declared directly on `class` (lowercase FQN).
     pub fn member_decls(&self, class: &str, kind: MemberKind, name: &str) -> Vec<DeclLocation> {
-        let name_key = match kind {
-            MemberKind::Method => name.to_lowercase(),
-            _ => name.to_owned(),
-        };
-        let prefix = match kind {
-            MemberKind::Method => "method",
-            MemberKind::Property => "property",
-            MemberKind::ClassConst => "const",
-        };
-        self.locations(&Key::Member(format!(
-            "{prefix}:{}::{name_key}",
-            class.to_lowercase()
-        )))
+        self.locations(&member_key(self.canonical_class(class), kind, name))
     }
 
-    /// References written with `name` (case according to the reference kind).
+    pub(crate) fn member_entries<'a>(
+        &'a self,
+        class: &str,
+        kind: MemberKind,
+        name: &str,
+    ) -> impl Iterator<Item = (&'a FileIndex, usize)> + use<'a> {
+        self.entries(&member_key(self.canonical_class(class), kind, name))
+    }
+
+    pub(crate) fn global_constant_literal(
+        &self,
+        candidates: &[String],
+    ) -> Option<types::ConstantLiteral> {
+        for candidate in candidates {
+            let declared = self.constant_decls(candidate);
+            let mut defined =
+                self.entries(&Key::DefinedConstant(candidate.clone()))
+                    .map(|(file, index)| &file.defined_constants[index])
+                    .filter(|constant| {
+                        constant.shadow.as_deref().is_none_or(|shadow| {
+                            !self.has_named_declaration(RefKind::Function, shadow)
+                        })
+                    });
+            match (declared.as_slice(), defined.next()) {
+                ([location], None) => return self.constant_literal(location),
+                ([], Some(constant)) if defined.next().is_none() => return constant.value.clone(),
+                ([], None) if super::builtins::constant(candidate).is_none() => {}
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    pub(crate) fn constant_literal(
+        &self,
+        location: &DeclLocation,
+    ) -> Option<types::ConstantLiteral> {
+        let file = self.file_for(location)?;
+        let index = file
+            .literal_constants
+            .binary_search_by_key(&location.index, |(decl, _)| *decl)
+            .ok()?;
+        Some(file.literal_constants[index].1.clone())
+    }
+
+    /// References whose namespace resolution can produce this FQN.
     pub fn reference_locations(&self, kind: RefKind, name: &str) -> Vec<DeclLocation> {
-        self.locations(&Key::Ref(ref_kind_key(kind), ref_name_key(kind, name)))
+        self.locations(&Key::Ref(kind, ref_name_key(kind, name)))
     }
 
-    pub fn call_locations(&self, name: &str) -> Vec<DeclLocation> {
-        self.locations(&Key::Call(name.to_lowercase()))
+    /// Borrow the indexed files so a search only copies paths for actual hits.
+    pub(crate) fn reference_entries(
+        &self,
+        kind: ReferenceKind,
+        name: &str,
+    ) -> impl Iterator<Item = (&FileIndex, usize)> {
+        let key = match kind {
+            ReferenceKind::Named(kind) => Key::Ref(kind, ref_name_key(kind, name)),
+            ReferenceKind::Member(kind) => Key::MemberRef(kind, member_ref_name(kind, name)),
+        };
+        self.postings(&key)
+            .map(|posting| (&self.files[&posting.file].data, posting.index as usize))
+    }
+
+    pub(crate) fn callers(
+        &self,
+        kind: DeclKind,
+        name: &str,
+    ) -> impl Iterator<Item = (&FileIndex, IndexedCall<'_>)> {
+        let key = match kind {
+            DeclKind::Function => Some(Key::FunctionCaller(name.to_ascii_lowercase())),
+            DeclKind::Method => Some(Key::MethodCaller(name.to_ascii_lowercase())),
+            _ => None,
+        };
+        key.into_iter()
+            .flat_map(|key| self.postings(&key))
+            .map(|posting| {
+                let file = &self.files[&posting.file].data;
+                (file, file.calls[posting.index as usize].resolve(file))
+            })
+    }
+
+    pub(crate) fn aliases_of_method_name<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> impl Iterator<Item = &'a str> {
+        // These are candidates only. A caller still needs to resolve to the
+        // requested declaration after trait composition and inheritance.
+        let key = Key::TraitAliasSource(name.to_ascii_lowercase());
+        self.entries(&key).flat_map(move |(file, ordinal)| {
+            let owner = file.decls[ordinal].fqn.to_lowercase();
+            file.trait_method_rules
+                .get(&owner)
+                .into_iter()
+                .flatten()
+                .filter_map(move |rule| match rule {
+                    super::TraitMethodRule::Alias(alias)
+                        if alias.method.eq_ignore_ascii_case(name) =>
+                    {
+                        Some(alias.name.as_str())
+                    }
+                    _ => None,
+                })
+        })
     }
 
     pub fn subclass_locations(&self, parent: &str) -> Vec<DeclLocation> {
-        self.locations(&Key::Subclass(parent.to_lowercase()))
+        let parent = self.canonical_class(parent).to_lowercase();
+        let mut locations = self.locations(&Key::Subclass(parent.clone()));
+        if self.keys.may_have_aliases {
+            let mut seen = HashSet::from([parent.clone()]);
+            let mut pending = VecDeque::from([parent.clone()]);
+            while let Some(name) = pending.pop_front() {
+                for (file, ordinal) in self.entries(&Key::ClassAliasTarget(name)) {
+                    let alias = &file.class_aliases[ordinal].name;
+                    if self.canonical_class(alias).eq_ignore_ascii_case(&parent)
+                        && seen.insert(alias.clone())
+                    {
+                        locations.extend(self.locations(&Key::Subclass(alias.clone())));
+                        pending.push_back(alias.clone());
+                    }
+                }
+            }
+        }
+        locations
     }
 
     /// Direct parents (extends and implements), resolved lowercase FQNs.
     pub fn parents(&self, class_lower: &str) -> Vec<String> {
         let mut parents: Vec<String> = self
-            .locations(&Key::Parent(class_lower.to_lowercase()))
-            .iter()
-            .filter_map(|location| self.heritage_at(location))
+            .direct_heritage(class_lower)
             .filter(|edge| matches!(edge.kind, HeritageKind::Extends | HeritageKind::Implements))
-            .map(|edge| edge.parent.clone())
+            .map(|edge| self.canonical_class(&edge.parent).to_lowercase())
             .collect();
-        if let Some(builtin) = super::builtins::class(class_lower) {
+        if let Some(builtin) = super::builtins::class(self.canonical_class(class_lower)) {
             for parent in builtin.extends.iter().chain(builtin.implements.iter()) {
                 parents.push((*parent).to_owned());
             }
@@ -378,12 +2394,81 @@ impl WorkspaceIndex {
 
     /// Traits used by a class, resolved lowercase FQNs.
     pub fn traits(&self, class_lower: &str) -> Vec<String> {
-        self.locations(&Key::Parent(class_lower.to_lowercase()))
-            .iter()
-            .filter_map(|location| self.heritage_at(location))
+        self.direct_heritage(class_lower)
             .filter(|edge| edge.kind == HeritageKind::UsesTrait)
-            .map(|edge| edge.parent.clone())
+            .map(|edge| self.canonical_class(&edge.parent).to_lowercase())
             .collect()
+    }
+
+    pub(crate) fn trait_method_rules(&self, class: &str) -> &[super::TraitMethodRule] {
+        let class = self.canonical_class(class).to_lowercase();
+        self.class_entries(&class)
+            .next()
+            .and_then(|(file, _)| file.trait_method_rules.get(&class))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn class_parent(&self, class: &str) -> Option<String> {
+        self.direct_heritage(class)
+            .find(|edge| edge.kind == HeritageKind::Extends)
+            .map(|edge| self.canonical_class(&edge.parent).to_lowercase())
+            .or_else(|| {
+                super::builtins::class(self.canonical_class(class))?
+                    .extends
+                    .first()
+                    .map(|parent| (*parent).to_owned())
+            })
+    }
+
+    fn direct_heritage(&self, class: &str) -> impl Iterator<Item = &Heritage> {
+        self.entries(&Key::Parent(self.canonical_class(class).to_lowercase()))
+            .map(|(file, index)| &file.heritage[index])
+    }
+
+    /// Real members take precedence over PHPDoc delegation. Mixins expand
+    /// their own ancestors and traits, with cycle detection across both graphs.
+    pub fn member_hierarchy(&self, class: &str) -> Vec<String> {
+        types::member_sources(self, &TypeRef::Class(class.to_owned()))
+            .into_iter()
+            .map(|(owner, _)| owner)
+            .collect()
+    }
+
+    pub fn declared_member_hierarchy(&self, class: &str) -> Vec<String> {
+        let mut ordered = Vec::new();
+        self.add_member_sources(
+            self.canonical_class(class).to_lowercase(),
+            &mut ordered,
+            &mut HashSet::new(),
+        );
+        ordered
+    }
+
+    fn add_member_sources(
+        &self,
+        class: String,
+        ordered: &mut Vec<String>,
+        seen: &mut HashSet<String>,
+    ) {
+        let mut sources = VecDeque::from([class.clone()]);
+        sources.extend(self.ancestors(&class));
+        let mut interfaces = Vec::new();
+        while let Some(owner) = sources.pop_front() {
+            if seen.insert(owner.clone()) {
+                sources.extend(self.traits(&owner));
+                if self
+                    .class_entries(&owner)
+                    .any(|(file, index)| file.decls[index].kind == DeclKind::Interface)
+                {
+                    interfaces.push(owner);
+                } else {
+                    ordered.push(owner);
+                }
+            }
+        }
+        // Interface signatures are fallbacks when a class or trait provides
+        // the method. The implementation may carry more precise PHPDoc.
+        ordered.extend(interfaces);
     }
 
     /// Class name for hover, preferring the declared spelling.
@@ -393,7 +2478,7 @@ impl WorkspaceIndex {
                 return Some(decl.fqn.clone());
             }
         }
-        super::builtins::class(class_lower).map(|class| class.fqn.to_owned())
+        super::builtins::class(self.canonical_class(class_lower)).map(|class| class.fqn.to_owned())
     }
 }
 
@@ -428,40 +2513,20 @@ fn decl_key(decl: &Decl) -> Key {
     }
 }
 
-fn ref_kind_key(kind: RefKind) -> &'static str {
-    match kind {
-        RefKind::Class => "c",
-        RefKind::Function => "f",
-        RefKind::Const => "k",
-    }
-}
-
 fn ref_name_key(kind: RefKind, name: &str) -> String {
-    let last = split_last(name).1;
     if kind == RefKind::Const {
-        last.to_owned()
+        name.to_owned()
     } else {
-        last.to_lowercase()
+        name.to_ascii_lowercase()
     }
 }
 
-fn call_name(call: &CallSite) -> String {
-    match &call.target {
-        super::CallTarget::Function(name) => name_text(name).to_owned(),
-        super::CallTarget::Method { name, .. } => name.clone(),
-        super::CallTarget::Constructor { class } => split_last(class).1.to_owned(),
+fn member_ref_name(kind: MemberKind, name: &str) -> String {
+    if kind == MemberKind::Method {
+        name.to_ascii_lowercase()
+    } else {
+        name.to_owned()
     }
-}
-
-fn read_analysis(path: &Path, config: &Config) -> Option<(u64, Option<SystemTime>, FileAnalysis)> {
-    let metadata = std::fs::metadata(path).ok()?;
-    let len = metadata.len();
-    if len > config.max_file_size {
-        return None;
-    }
-    let source = std::fs::read(path).ok()?;
-    let analysis = super::analyze(&source, config.short_open_tag);
-    Some((len, metadata.modified().ok(), analysis))
 }
 
 pub fn is_php_file(path: &Path, extensions: &[String]) -> bool {
@@ -472,68 +2537,177 @@ pub fn is_php_file(path: &Path, extensions: &[String]) -> bool {
 
 /// Walks `root` honouring `.gitignore` and the configured exclusions.
 /// Returns `(path, vendor)` pairs and whether the file cap was hit.
-fn collect_files(root: &Path, config: &Config) -> (Vec<(PathBuf, bool)>, bool) {
-    let mut files = Vec::new();
-    let mut truncated = false;
+pub(crate) fn collect_files(root: &Path, config: &Config) -> (Vec<(PathBuf, bool)>, bool) {
+    collect_files_with_workers(root, config, 1)
+}
+
+pub(crate) fn collect_files_with_workers(
+    root: &Path,
+    config: &Config,
+    workers: usize,
+) -> (Vec<(PathBuf, bool)>, bool) {
     let exclude = config.exclude.clone();
-    let extensions = config.extensions.clone();
-    let index_vendor = config.index_vendor;
-    let walker = ignore::WalkBuilder::new(root)
+    let mut walker = ignore::WalkBuilder::new(root);
+    walker
         .hidden(false)
         .follow_links(false)
         .filter_entry(move |entry| {
             let name = entry.file_name().to_string_lossy();
-            if exclude.iter().any(|excluded| name == excluded.as_str()) {
-                return false;
-            }
             // `vendor/` is usually gitignored; it gets its own walk below.
-            if name == "vendor" && entry.file_type().is_some_and(|t| t.is_dir()) {
-                return false;
-            }
-            let _ = index_vendor;
-            true
-        })
-        .build();
-    for entry in walker.flatten() {
-        if files.len() >= config.max_index_files {
-            truncated = true;
-            break;
-        }
-        let path = entry.path();
-        if !entry.file_type().is_some_and(|kind| kind.is_file()) || !is_php_file(path, &extensions)
-        {
-            continue;
-        }
-        files.push((path.to_path_buf(), is_vendor(path)));
-    }
-    if config.index_vendor && !truncated {
-        let vendor_root = root.join("vendor");
-        if vendor_root.is_dir() {
-            let walker = ignore::WalkBuilder::new(&vendor_root)
-                .standard_filters(false)
-                .hidden(false)
-                .follow_links(false)
-                .build();
-            for entry in walker.flatten() {
-                if files.len() >= config.max_index_files {
-                    truncated = true;
-                    break;
-                }
-                let path = entry.path();
-                if entry.file_type().is_some_and(|kind| kind.is_file())
-                    && is_php_file(path, &extensions)
-                {
-                    files.push((path.to_path_buf(), true));
-                }
-            }
-        }
+            !exclude.iter().any(|excluded| name == excluded.as_str())
+                && !(name == "vendor" && entry.file_type().is_some_and(|t| t.is_dir()))
+        });
+    let (mut files, mut truncated) =
+        walk_files(&mut walker, config, config.max_index_files, workers);
+    let vendor = root.join("vendor");
+    if config.index_vendor && !truncated && vendor.is_dir() {
+        let mut walker = ignore::WalkBuilder::new(vendor);
+        walker
+            .standard_filters(false)
+            .hidden(false)
+            .follow_links(false);
+        let (dependencies, overflowed) = walk_files(
+            &mut walker,
+            config,
+            config.max_index_files - files.len(),
+            workers,
+        );
+        files.extend(dependencies);
+        truncated = overflowed;
     }
     (files, truncated)
+}
+
+// A worker contributes its discovered paths once, after visiting its
+// directories. Only the file-limit counter is shared during traversal.
+struct DiscoveredFiles<'a> {
+    paths: Vec<(usize, (PathBuf, bool))>,
+    result: &'a Mutex<Vec<(usize, (PathBuf, bool))>>,
+}
+
+impl Drop for DiscoveredFiles<'_> {
+    fn drop(&mut self) {
+        self.result
+            .lock()
+            .expect("workspace discovery")
+            .append(&mut self.paths);
+    }
+}
+
+fn walk_files(
+    walker: &mut ignore::WalkBuilder,
+    config: &Config,
+    limit: usize,
+    workers: usize,
+) -> (Vec<(PathBuf, bool)>, bool) {
+    let accepts = |entry: &ignore::DirEntry| {
+        entry.file_type().is_some_and(|kind| kind.is_file())
+            && is_php_file(entry.path(), &config.extensions)
+    };
+    let path = |entry: ignore::DirEntry| {
+        let entry = entry.into_path();
+        let vendor = is_vendor(&entry);
+        (entry, vendor)
+    };
+    if workers > 1 && limit > 0 {
+        use ignore::WalkState::{Continue, Quit};
+        let files = Mutex::new(Vec::new());
+        let count = AtomicUsize::new(0);
+        walker.threads(workers).build_parallel().run(|| {
+            let mut discovered = DiscoveredFiles {
+                paths: Vec::new(),
+                result: &files,
+            };
+            let count = &count;
+            let accepts = &accepts;
+            Box::new(move |entry| {
+                if let Ok(entry) = entry
+                    && accepts(&entry)
+                {
+                    let slot = count.fetch_add(1, Ordering::Relaxed);
+                    if slot < limit {
+                        discovered.paths.push((entry.depth(), path(entry)));
+                    }
+                    if slot >= limit - 1 {
+                        return Quit;
+                    }
+                }
+                Continue
+            })
+        });
+        let mut files = files.into_inner().expect("workspace discovery");
+        if files.len() < limit {
+            // Prefer shallow declarations to nested assets and fixtures,
+            // with a stable tie-break independent of walker scheduling.
+            files.sort_unstable_by(|(left_depth, (left, _)), (right_depth, (right, _))| {
+                left_depth
+                    .cmp(right_depth)
+                    .then_with(|| left.as_os_str().cmp(right.as_os_str()))
+            });
+            return (files.into_iter().map(|(_, file)| file).collect(), false);
+        }
+        // When the cap is reached, keep the same subset and warning as the
+        // ordered walk. Parallel visitation has no stable cutoff.
+    }
+    let mut files = Vec::new();
+    for entry in walker.build().flatten() {
+        if files.len() >= limit {
+            return (files, true);
+        }
+        if accepts(&entry) {
+            files.push(path(entry));
+        }
+    }
+    (files, false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn declaration_ranges_round_trip_relative_and_full_positions() {
+        let range = |a, b, c, d| Range::new(Position::new(a, b), Position::new(c, d));
+        let values = [
+            (range(20, 18, 20, 24), Some(range(19, 4, 32, 5))),
+            (range(0, 0, 0, 0), None),
+            (
+                range(70_000, 4, 70_000, 9),
+                Some(range(70_000, 0, 70_002, 1)),
+            ),
+            (range(300, 20, 300, 24), Some(range(45, 1, 555, 2))),
+            (range(100, 0, 100, 1), Some(range(99, 70_000, 101, 70_001))),
+            (range(4, 20, 5, 2), Some(range(4, 5, 600, 1))),
+            (range(25, 300, 25, 5), Some(range(26, 0, 27, 0))),
+        ];
+        let packed = DeclarationRanges::new(values.into_iter());
+        for (index, (selection, body)) in values.into_iter().enumerate() {
+            assert_eq!(packed.selection(index), Some(selection));
+            assert_eq!(packed.body(index), body);
+        }
+        assert!(packed.selection(values.len()).is_none());
+        assert!(packed.body(values.len()).is_none());
+        assert_eq!(packed.wide.len(), 6);
+        assert_eq!(std::mem::size_of::<[PackedRange; 2]>(), 12);
+    }
+
+    #[test]
+    fn reference_ranges_round_trip_wide_and_multiline_positions() {
+        let values = [
+            Range::new(Position::new(4, 9), Position::new(4, 11)),
+            Range::new(Position::new(65535, 1), Position::new(65535, 3)),
+            Range::new(Position::new(2, 65534), Position::new(2, 65536)),
+            Range::new(Position::new(7, 12), Position::new(8, 3)),
+            Range::new(Position::new(65534, 65533), Position::new(65534, 65535)),
+        ];
+        let packed = ReferenceRanges::new(values.into_iter());
+        assert_eq!(packed.wide.len(), 3);
+        for (index, range) in values.into_iter().enumerate() {
+            assert_eq!(packed.get(index), Some(range));
+        }
+        assert_eq!(packed.get(values.len()), None);
+    }
 
     fn index_source(index: &mut WorkspaceIndex, name: &str, source: &str) {
         let analysis = super::super::analyze(source.as_bytes(), true);
@@ -544,6 +2718,87 @@ mod tests {
             None,
             analysis,
         );
+    }
+
+    #[test]
+    fn orders_nested_calls_by_owner_before_building_postings() {
+        let mut index = WorkspaceIndex::new();
+        let source = r"<?php
+namespace App;
+use function Vendor\work as fetch;
+function outer() {
+    fetch();
+    function inner() { fetch(); }
+    fetch();
+    $callable = fetch(...);
+    $callable();
+}";
+        index_source(&mut index, "nested.php", source);
+        let file = index.file(Path::new("nested.php")).unwrap();
+        let ordinal = |name| {
+            file.decls
+                .iter()
+                .position(|decl| decl.name == name)
+                .unwrap()
+        };
+        let outer = ordinal("outer");
+        let inner = ordinal("inner");
+        assert_eq!(
+            file.calls_in(outer)
+                .map(|call| match call.receiver {
+                    CallReceiver::Function(reference) => {
+                        let context = &file.contexts[reference.ctx as usize];
+                        assert_eq!(
+                            context.function_candidates(&reference.name),
+                            ["Vendor\\work"]
+                        );
+                        "fetch"
+                    }
+                    CallReceiver::FunctionCallable(name) => {
+                        assert_eq!(name, "Vendor\\work");
+                        "$callable"
+                    }
+                    _ => panic!("unexpected receiver"),
+                })
+                .collect::<Vec<_>>(),
+            ["fetch", "fetch", "$callable"]
+        );
+        assert_eq!(file.calls_in(inner).count(), 1);
+        assert_eq!(
+            index
+                .callers(DeclKind::Function, "Vendor\\work")
+                .map(|(_, call)| {
+                    (
+                        call.enclosing as usize,
+                        &source[call.span.start as usize..call.span.end as usize],
+                    )
+                })
+                .collect::<Vec<_>>(),
+            [
+                (outer, "fetch"),
+                (outer, "fetch"),
+                (outer, "$callable"),
+                (inner, "fetch")
+            ]
+        );
+    }
+
+    #[test]
+    fn successive_document_versions_share_only_their_own_records() {
+        let mut index = WorkspaceIndex::new();
+        let path = PathBuf::from("editor.php");
+        let initial = super::super::analyze_open(b"<?php function before() {}", false);
+        let updated = super::super::analyze_open(b"<?php function after() {}", false);
+        index.index_file(path.clone(), false, 0, None, &initial);
+        assert!(std::ptr::eq(&*initial, &**index.file(&path).unwrap()));
+        let old_locations = index.function_decls("before");
+        assert_eq!(old_locations.len(), 1);
+
+        index.index_file(path.clone(), false, 0, None, &updated);
+        assert!(std::ptr::eq(&*updated, &**index.file(&path).unwrap()));
+        assert_eq!(initial.decls[0].name, "before");
+        assert!(index.function_decls("before").is_empty());
+        assert_eq!(index.function_decls("after").len(), 1);
     }
 
     #[test]
@@ -565,26 +2820,270 @@ mod tests {
         assert_eq!(index.parents("app\\service"), ["vendor\\lib\\base"]);
         assert_eq!(index.subclass_locations("vendor\\lib\\base").len(), 1);
 
-        let references = index.reference_locations(RefKind::Class, "Service");
+        let references = index.reference_locations(RefKind::Class, "App\\Service");
         assert_eq!(references.len(), 1);
         assert_eq!(index.decl(&references[0]).unwrap().kind, DeclKind::Function);
 
         let methods = index.member_decls("app\\service", MemberKind::Method, "Run");
         assert_eq!(methods.len(), 1);
-        let calls = index.call_locations("run");
-        assert_eq!(calls.len(), 1);
-        let callee = index.file_for(&calls[0]).unwrap().calls[calls[0].index].clone();
-        let _ = callee;
+        let method = index.decl(&methods[0]).unwrap();
+        assert_eq!(
+            index
+                .callers(method.kind, &method.name)
+                .map(|(file, _)| file.path.as_path())
+                .collect::<Vec<_>>(),
+            [Path::new("b.php")]
+        );
+    }
+
+    #[test]
+    fn staged_postings_become_visible_together() {
+        let mut index = WorkspaceIndex::new();
+        index_source(&mut index, "old.php", "<?php class Shared {}");
+        let path = PathBuf::from("staged.php");
+        let source = b"<?php class Shared {} class Fresh {}";
+        let prepared = PreparedFile::new(
+            path.clone(),
+            false,
+            source.len() as u64,
+            None,
+            super::super::analyze(source, false),
+        );
+        let epoch = index.epoch();
+        index.stage_prepared(prepared);
+
+        while !index.advance_staged(1, false) {
+            assert_eq!(index.epoch(), epoch);
+            assert!(index.file(&path).is_none());
+            assert_eq!(index.class_decls("Shared").len(), 1);
+            assert!(!index.has_named_declaration(RefKind::Class, "Fresh"));
+        }
+        assert_eq!(index.epoch(), epoch + 1);
+        assert!(index.file(&path).is_some());
+        assert_eq!(index.class_decls("Shared").len(), 2);
+        assert!(index.has_named_declaration(RefKind::Class, "Fresh"));
+    }
+
+    #[test]
+    fn repeated_references_publish_in_slices_and_keep_file_order() {
+        let mut index = WorkspaceIndex::new();
+        let source = "<?php ".to_owned() + &"new Shared(); ".repeat(9);
+        index.stage_prepared(PreparedFile::new(
+            "staged.php".into(),
+            false,
+            source.len() as u64,
+            None,
+            super::super::analyze(source.as_bytes(), false),
+        ));
+        let key = Key::Ref(RefKind::Class, "shared".into());
+        assert!(!index.advance_staged(4, false));
+        assert_eq!(index.keys.get(&key).unwrap().len(), 4);
+        assert!(
+            index
+                .reference_locations(RefKind::Class, "Shared")
+                .is_empty()
+        );
+
+        index_source(&mut index, "open.php", "<?php new Shared();");
+        assert!(!index.advance_staged(4, false));
+        assert_eq!(index.keys.get(&key).unwrap().len(), 9);
+        assert_eq!(index.reference_locations(RefKind::Class, "Shared").len(), 1);
+        assert!(index.advance_staged(4, false));
+        let references = index.reference_locations(RefKind::Class, "Shared");
+        assert_eq!(references.len(), 10);
+        assert!(
+            references[..9]
+                .iter()
+                .all(|location| location.path == Path::new("staged.php"))
+        );
+        assert_eq!(references[9].path, Path::new("open.php"));
+
+        index_source(&mut index, "staged.php", "<?php new Shared();");
+        let references = index.reference_locations(RefKind::Class, "Shared");
+        assert_eq!(references.len(), 2);
+        assert_eq!(references[0].path, Path::new("open.php"));
+        assert_eq!(references[1].path, Path::new("staged.php"));
+    }
+
+    #[test]
+    fn retirement_slices_one_shared_key_and_survives_an_edit() {
+        let mut index = WorkspaceIndex::new();
+        index_source(
+            &mut index,
+            "retired.php",
+            "<?php new Shared(); new Shared();",
+        );
+        let references = "<?php ".to_owned() + &"new Shared(); ".repeat(5);
+        index_source(&mut index, "open.php", &references);
+        index.stage_removal(Path::new("retired.php"));
+        let expected = index.reference_locations(RefKind::Class, "Shared");
+        assert_eq!(expected.len(), 5);
+        assert!(
+            expected
+                .iter()
+                .all(|reference| reference.path == Path::new("open.php"))
+        );
+
+        assert!(!index.advance_staged(4, false));
+        let cleanup = index.retired.front().unwrap().current.as_ref().unwrap();
+        assert_eq!((cleanup.visited, cleanup.kept), (4, 2));
+        assert_eq!(
+            index.reference_locations(RefKind::Class, "Shared"),
+            expected
+        );
+
+        index_source(&mut index, "open.php", "<?php new Shared(); new Shared();");
+        index_source(&mut index, "later.php", "<?php new Shared();");
+        let expected = index.reference_locations(RefKind::Class, "Shared");
+        assert_eq!(expected.len(), 3);
+        assert_eq!(expected[0].path, Path::new("open.php"));
+        assert_eq!(expected[1].path, Path::new("open.php"));
+        assert_eq!(expected[2].path, Path::new("later.php"));
+        while !index.advance_staged(2, false) {
+            assert_eq!(
+                index.reference_locations(RefKind::Class, "Shared"),
+                expected
+            );
+        }
+        assert_eq!(
+            index.reference_locations(RefKind::Class, "Shared"),
+            expected
+        );
+        let key = Key::Ref(RefKind::Class, "shared".into());
+        assert_eq!(index.keys.get(&key).unwrap().len(), expected.len());
     }
 
     #[test]
     fn reindexing_replaces_old_keys() {
         let mut index = WorkspaceIndex::new();
         index_source(&mut index, "a.php", "<?php class One {}");
-        assert_eq!(index.class_decls("one").len(), 1);
+        index_source(&mut index, "b.php", "<?php class One {}");
+        assert_eq!(index.class_decls("one").len(), 2);
         index_source(&mut index, "a.php", "<?php class Two {}");
+        let remaining = index.class_decls("one");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].path, Path::new("b.php"));
+        index.remove(Path::new("b.php"));
         assert!(index.class_decls("one").is_empty());
         assert_eq!(index.class_decls("two").len(), 1);
+    }
+
+    #[test]
+    fn anonymous_class_identity_is_file_scoped_and_hidden_from_workspace_symbols() {
+        let source = b"<?php $object = new class { function localMethod(): int { return 1; } };";
+        let mut index = WorkspaceIndex::new();
+        let mut classes = Vec::new();
+        let paths = [Path::new("/virtual/A.php"), Path::new("/virtual/a.php")];
+        for path in paths {
+            let analysis = super::super::analyze_at(path, source, true);
+            let declaration = analysis
+                .decls
+                .iter()
+                .find(|decl| super::super::is_anonymous_class(&decl.fqn))
+                .unwrap();
+            classes.push(declaration.fqn.clone());
+            index.index_file(path.to_owned(), false, source.len() as u64, None, analysis);
+        }
+        assert_ne!(classes[0], classes[1]);
+        for (path, class) in paths.into_iter().zip(&classes) {
+            assert_eq!(
+                index.member_decls(class, MemberKind::Method, "localMethod")[0].path,
+                path
+            );
+            assert!(
+                index
+                    .file(path)
+                    .unwrap()
+                    .workspace_symbols()
+                    .next()
+                    .is_none()
+            );
+        }
+        index.remove(paths[0]);
+        assert!(index.class_decls(&classes[0]).is_empty());
+        assert_eq!(index.class_decls(&classes[1])[0].path, paths[1]);
+    }
+
+    #[test]
+    fn reindexing_reuses_postings_and_preserves_publication_order() {
+        let mut index = WorkspaceIndex::new();
+        let path = Path::new("a.php");
+        let source = "<?php class Shared {} function unchanged() { probe(); probe(); }";
+        index_source(&mut index, "a.php", source);
+        index_source(&mut index, "b.php", "<?php class Shared {} probe();");
+        let id = index.file_ids[path];
+        let key = Key::Function("unchanged".into());
+        let shared = Arc::clone(
+            index.files[&id]
+                .keys
+                .iter()
+                .find(|entry| entry.value == key)
+                .unwrap(),
+        );
+        let epoch = index.epoch();
+
+        index_source(
+            &mut index,
+            "a.php",
+            "<?php class First {} class Shared {} function unchanged() { probe(); }",
+        );
+
+        assert_eq!(index.file_ids[path], id);
+        assert_eq!(index.epoch(), epoch + 1);
+        assert!(
+            index.files[&id]
+                .keys
+                .iter()
+                .any(|key| Arc::ptr_eq(key, &shared))
+        );
+        let classes = index.class_decls("Shared");
+        assert_eq!(classes[0].path, Path::new("b.php"));
+        assert_eq!(classes[1].path, path);
+        assert_eq!(classes[1].index, 1);
+        assert_eq!(index.decl(&classes[1]).unwrap().name, "Shared");
+        assert_eq!(index.function_decls("unchanged")[0].index, 2);
+        let references = index.reference_locations(RefKind::Function, "probe");
+        assert_eq!(references.len(), 2);
+        assert_eq!(references[0].path, Path::new("b.php"));
+        assert_eq!(references[1].path, path);
+
+        index.remove(path);
+        assert!(index.function_decls("unchanged").is_empty());
+        assert_eq!(index.class_decls("Shared").len(), 1);
+        assert_eq!(
+            index.reference_locations(RefKind::Function, "probe").len(),
+            1
+        );
+    }
+
+    #[test]
+    fn declared_members_follow_owner_files_and_reindexing() {
+        let mut index = WorkspaceIndex::new();
+        index_source(
+            &mut index,
+            "a.php",
+            "<?php class Service { function old() {} } class Service { function second() {} } class Other { function unrelated() {} }",
+        );
+        index_source(
+            &mut index,
+            "b.php",
+            "<?php class Service { function third() {} }",
+        );
+        let names = |index: &WorkspaceIndex| {
+            index
+                .declared_member_entries("service")
+                .map(|(_, _, decl)| decl.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&index), ["old", "second", "third"]);
+        index_source(
+            &mut index,
+            "a.php",
+            "<?php class Service { function updated() {} }",
+        );
+        assert_eq!(names(&index), ["third", "updated"]);
+        index.remove(Path::new("b.php"));
+        assert_eq!(names(&index), ["updated"]);
     }
 
     #[test]
@@ -612,6 +3111,8 @@ mod tests {
         std::fs::create_dir_all(root.join(".git")).unwrap();
         std::fs::create_dir_all(root.join("vendor/pkg")).unwrap();
         std::fs::create_dir_all(root.join("vend/x")).unwrap();
+        std::fs::write(root.join(".gitignore"), "ignored.php\nvendor/\n").unwrap();
+        std::fs::write(root.join("src/ignored.php"), "<?php").unwrap();
         std::fs::write(root.join("src/a.php"), "<?php").unwrap();
         std::fs::write(root.join("src/b.txt"), "x").unwrap();
         std::fs::write(root.join(".git/c.php"), "<?php").unwrap();
@@ -629,6 +3130,7 @@ mod tests {
             .collect();
         assert!(paths.contains(&"src/a.php".to_owned()));
         assert!(!paths.contains(&"src/b.txt".to_owned()));
+        assert!(!paths.contains(&"src/ignored.php".to_owned()));
         assert!(!paths.iter().any(|path| path.starts_with(".git")));
         assert!(
             files
@@ -637,6 +3139,26 @@ mod tests {
             "collected: {paths:?}"
         );
         assert!(!truncated);
+        let config = Config::default();
+        let (parallel, truncated) = collect_files_with_workers(&root, &config, 4);
+        assert!(!truncated);
+        assert_eq!(
+            files.into_iter().collect::<BTreeSet<_>>(),
+            parallel.into_iter().collect()
+        );
+        for max_index_files in 0..=4 {
+            let limited = Config {
+                max_index_files,
+                ..config.clone()
+            };
+            let (ordered, ordered_truncated) = collect_files(&root, &limited);
+            let (parallel, parallel_truncated) = collect_files_with_workers(&root, &limited, 4);
+            assert_eq!(ordered_truncated, parallel_truncated);
+            assert_eq!(
+                ordered.into_iter().collect::<BTreeSet<_>>(),
+                parallel.into_iter().collect()
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1,12 +1,13 @@
-//! Document links for literal `include` / `require` targets.
+//! Document links for static include paths and local PHPDoc references.
 
+use std::ops::Range as Bytes;
 use std::path::Path;
 
 use lsp_server::{Request, Response};
 use lsp_types::request::Request as _;
 use lsp_types::{DocumentLink, DocumentLinkParams, Range, request as r};
 use php_ast::Span;
-use php_lexer::TokenKind;
+use php_lexer::{Token, TokenKind as K};
 use php_parser::lit;
 
 use crate::analysis::FileAnalysis;
@@ -32,20 +33,50 @@ pub fn handle(server: &mut Server, request: &Request) -> Option<Response> {
     };
     let base = path.parent().unwrap_or(Path::new(""));
     let mut links = Vec::new();
-    for (span, value, from_dir) in include_literals(&document.text, analysis) {
-        if value.is_empty() || value.contains("://") {
-            continue;
-        }
-        let candidate = Path::new(&value);
-        let target = if from_dir {
-            // `__DIR__ . '/x.php'`: the suffix is glued to the directory.
-            base.join(value.trim_start_matches('/'))
-        } else if candidate.is_absolute() {
-            candidate.to_path_buf()
-        } else {
-            base.join(candidate)
-        };
-        if !target.exists() {
+    let root = server
+        .roots
+        .iter()
+        .filter(|root| path.starts_with(root))
+        .max_by_key(|root| root.components().count())
+        .map(|root| root.as_path());
+    let configured_root = server
+        .config
+        .document_root
+        .as_deref()
+        .and_then(|configured| {
+            if configured.is_absolute() {
+                Some(configured.to_owned())
+            } else {
+                root.map(|root| root.join(configured))
+            }
+        });
+    let candidates = include_paths(
+        &document.text,
+        analysis,
+        &path,
+        configured_root.as_deref().or(root),
+    );
+    let local = candidates
+        .into_iter()
+        .chain(see_paths(&document.text, analysis))
+        .filter(|(_, value)| !value.is_empty() && !value.contains("://"))
+        .map(|(span, value)| (span, base.join(&value), value));
+    let html = html_paths(&document.text, analysis)
+        .into_iter()
+        .filter_map(|(span, value)| {
+            let resource = value.split(['?', '#']).next()?;
+            if resource.is_empty() || resource.starts_with("//") || resource.contains([':', '&']) {
+                return None;
+            }
+            let target = if let Some(relative) = resource.strip_prefix('/') {
+                configured_root.as_deref().or(root)?.join(relative)
+            } else {
+                base.join(resource)
+            };
+            Some((span, target, value))
+        });
+    for (span, target, value) in local.chain(html) {
+        if !target.is_file() {
             continue;
         }
         let Some(target) = uri::from_path(&target) else {
@@ -64,60 +95,751 @@ pub fn handle(server: &mut Server, request: &Request) -> Option<Response> {
     Some(ok(request, links))
 }
 
-/// The literal path and the span of its content (quotes excluded) for every
-/// `include`-style statement with a plain string argument. The flag marks a
-/// path glued to `__DIR__` by `.`, whose leading `/` is not a root.
-fn include_literals(text: &str, analysis: &FileAnalysis) -> Vec<(Span, String, bool)> {
-    let mut literals = Vec::new();
-    for (index, token) in analysis.tokens.iter().enumerate() {
-        if !matches!(
-            token.kind,
-            TokenKind::Include
-                | TokenKind::IncludeOnce
-                | TokenKind::Require
-                | TokenKind::RequireOnce
-        ) {
+/// Scan HTML tag attributes in the template projection. PHP is masked so
+/// quotes or delimiters inside PHP cannot change the surrounding HTML state.
+fn html_paths(text: &str, analysis: &FileAnalysis) -> Vec<(Span, String)> {
+    scan_html(text, analysis, text.len(), None, None, None)
+}
+
+pub(super) enum HtmlCompletion {
+    Tag(usize),
+    CloseTag {
+        start: usize,
+        names: Vec<String>,
+    },
+    Style(usize),
+    Script(usize),
+    Value {
+        start: usize,
+        tag: String,
+        attribute: String,
+        quote: Option<u8>,
+    },
+    Attribute {
+        start: usize,
+        tag: String,
+        seen: Vec<String>,
+    },
+}
+
+pub(super) fn html_completion(
+    text: &str,
+    analysis: &FileAnalysis,
+    offset: usize,
+) -> Option<HtmlCompletion> {
+    let mut context = None;
+    scan_html(text, analysis, offset, Some(&mut context), None, None);
+    context
+}
+
+pub(super) fn html_selectors(text: &str, analysis: &FileAnalysis, marker: u8) -> Vec<String> {
+    let mut names: Vec<_> = html_selector_spans(text, analysis, marker)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+pub(super) fn html_selector_spans(
+    text: &str,
+    analysis: &FileAnalysis,
+    marker: u8,
+) -> Vec<(String, Span)> {
+    let mut names = Vec::new();
+    scan_html(
+        text,
+        analysis,
+        text.len(),
+        None,
+        Some((marker, &mut names)),
+        None,
+    );
+    names
+}
+
+pub(super) enum EmbeddedRegion {
+    TagGap(Bytes<usize>, &'static str),
+    Style(Bytes<usize>),
+    StyleAttribute(Bytes<usize>, Option<u8>),
+    Script(Bytes<usize>),
+}
+
+pub(super) fn embedded_regions(text: &str, analysis: &FileAnalysis) -> Vec<EmbeddedRegion> {
+    let mut regions = Vec::new();
+    scan_html(text, analysis, text.len(), None, None, Some(&mut regions));
+    regions
+}
+
+fn is_javascript_type(value: &str) -> bool {
+    // HTML script types match the whole MIME essence string.
+    [
+        "module",
+        "application/ecmascript",
+        "application/javascript",
+        "application/x-ecmascript",
+        "application/x-javascript",
+        "text/ecmascript",
+        "text/javascript",
+        "text/javascript1.0",
+        "text/javascript1.1",
+        "text/javascript1.2",
+        "text/javascript1.3",
+        "text/javascript1.4",
+        "text/javascript1.5",
+        "text/jscript",
+        "text/livescript",
+        "text/x-ecmascript",
+        "text/x-javascript",
+    ]
+    .iter()
+    .any(|kind| value.eq_ignore_ascii_case(kind))
+}
+
+/// Record horizontal gaps only, so existing tag wraps are retained.
+fn tag_gap(
+    source: &[u8],
+    regions: &mut Vec<EmbeddedRegion>,
+    range: Bytes<usize>,
+    space: &'static str,
+) {
+    if !range.is_empty()
+        && source[range.clone()] != *space.as_bytes()
+        && source[range.clone()]
+            .iter()
+            .all(|byte| matches!(byte, b' ' | b'\t'))
+    {
+        regions.push(EmbeddedRegion::TagGap(range, space));
+    }
+}
+
+struct RawTag<'a> {
+    name: &'a [u8],
+    tag_start: usize,
+    body_start: usize,
+    format_body: bool,
+}
+
+fn scan_html(
+    text: &str,
+    analysis: &FileAnalysis,
+    end: usize,
+    mut prefix: Option<&mut Option<HtmlCompletion>>,
+    mut selectors: Option<(u8, &mut Vec<(String, Span)>)>,
+    mut embedded: Option<&mut Vec<EmbeddedRegion>>,
+) -> Vec<(Span, String)> {
+    let regions: Vec<_> = analysis
+        .tokens
+        .iter()
+        .filter(|token| token.kind == K::InlineHtml)
+        .collect();
+    if regions.is_empty() {
+        return Vec::new();
+    }
+    let mut projection = vec![0; end];
+    for token in &regions {
+        if token.start >= end {
+            break;
+        }
+        let stop = token.end.min(end);
+        projection[token.start..stop].copy_from_slice(&text.as_bytes()[token.start..stop]);
+    }
+    let mut cursor = 0;
+    let mut raw_tag: Option<RawTag<'_>> = None;
+    let mut paths = Vec::new();
+    let mut open_tags: Vec<&[u8]> = Vec::new();
+    while let Some(relative) = projection[cursor..].iter().position(|byte| *byte == b'<') {
+        let start = cursor + relative;
+        cursor = start + 1;
+        let closing = projection.get(cursor) == Some(&b'/');
+        if let Some(current_raw) = &raw_tag {
+            let raw = current_raw.name;
+            if !closing {
+                continue;
+            }
+            let tail = &projection[cursor + 1..];
+            let raw_end = tail
+                .get(..raw.len())
+                .is_some_and(|name| name.eq_ignore_ascii_case(raw))
+                && tail
+                    .get(raw.len())
+                    .is_some_and(|byte| matches!(*byte, b'>' | b'/') || byte.is_ascii_whitespace());
+            // A partial raw closing tag can itself be completed at the cursor.
+            if !raw_end
+                && !(prefix.is_some()
+                    && tail.len() <= raw.len()
+                    && raw[..tail.len()].eq_ignore_ascii_case(tail))
+            {
+                continue;
+            }
+            // Legacy script escapes can hide an apparent closing tag from
+            // the browser. Stop collecting edits once the boundary is ambiguous.
+            if embedded.is_some()
+                && raw.eq_ignore_ascii_case(b"script")
+                && projection[current_raw.body_start..start]
+                    .windows(4)
+                    .any(|part| part == b"<!--")
+            {
+                break;
+            }
+            if raw_end
+                && current_raw.format_body
+                && let Some(regions) = &mut embedded
+                && !projection[current_raw.tag_start..current_raw.body_start].contains(&0)
+                && matches!(
+                    tail[raw.len()..].trim_ascii_start(),
+                    [b'>', ..] | [b'/', b'>', ..]
+                )
+            {
+                let body = current_raw.body_start..start;
+                if raw.eq_ignore_ascii_case(b"style") {
+                    regions.push(EmbeddedRegion::Style(body));
+                } else if raw.eq_ignore_ascii_case(b"script") {
+                    regions.push(EmbeddedRegion::Script(body));
+                }
+            }
+            raw_tag = None;
+        }
+        if closing {
+            cursor += 1;
+        }
+        if projection[start..].starts_with(b"<!--") {
+            let Some(end) = projection[cursor + 3..]
+                .windows(3)
+                .position(|part| part == b"-->")
+            else {
+                break;
+            };
+            cursor += 3 + end + 3;
             continue;
         }
-        let mut rest = analysis.tokens[index + 1..]
-            .iter()
-            .filter(|token| !token.is_trivia());
-        let Some(first) = rest.next() else {
+        if projection[start..].starts_with(b"<![CDATA[") {
+            let Some(close) = projection[start + 9..]
+                .windows(3)
+                .position(|part| part == b"]]>")
+            else {
+                break;
+            };
+            cursor = start + 9 + close + 3;
             continue;
-        };
-        let (literal, from_dir) = match first.kind {
-            TokenKind::ConstantEncapsedString => (first, false),
-            // `__DIR__ . '/x.php'` names the same directory as the file.
-            TokenKind::Dir => {
-                if rest.next().map(|token| token.kind) != Some(TokenKind::Char(b'.')) {
-                    continue;
+        }
+        let name_start = cursor;
+        if projection
+            .get(name_start)
+            .is_some_and(|byte| !byte.is_ascii_alphabetic())
+        {
+            continue;
+        }
+        // HTML tag names extend to a delimiter. A name like script_widget
+        // must not enter the script data state. NUL marks projected PHP.
+        while projection
+            .get(cursor)
+            .is_some_and(|byte| !matches!(*byte, 0 | b'/' | b'>') && !byte.is_ascii_whitespace())
+        {
+            cursor += 1;
+        }
+        if cursor == end
+            && let Some(prefix) = prefix.as_deref_mut()
+            && projection
+                .get(name_start)
+                .is_none_or(u8::is_ascii_alphabetic)
+        {
+            *prefix = Some(if closing {
+                let mut names = Vec::new();
+                for tag in open_tags.iter().rev() {
+                    if let Ok(tag) = std::str::from_utf8(tag) {
+                        let tag = tag.to_ascii_lowercase();
+                        if !names.contains(&tag) {
+                            names.push(tag);
+                        }
+                    }
                 }
-                let Some(literal) = rest.next() else {
-                    continue;
-                };
-                if literal.kind != TokenKind::ConstantEncapsedString {
-                    continue;
+                HtmlCompletion::CloseTag {
+                    start: name_start,
+                    names,
                 }
-                (literal, true)
+            } else {
+                HtmlCompletion::Tag(name_start)
+            });
+        }
+        let tag = &projection[name_start..cursor];
+        if !tag.first().is_some_and(u8::is_ascii_alphabetic) {
+            continue;
+        }
+        if closing {
+            while projection.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+                cursor += 1;
             }
-            _ => continue,
-        };
-        let Some(raw) = text.get(literal.start..literal.end) else {
+            if projection.get(cursor) == Some(&b'>') {
+                cursor += 1;
+                if let Some(index) = open_tags
+                    .iter()
+                    .rposition(|open| open.eq_ignore_ascii_case(tag))
+                {
+                    open_tags.truncate(index);
+                }
+            }
             continue;
-        };
-        let Some(decoded) = decode(raw) else {
-            continue;
-        };
-        literals.push((
-            Span {
-                start: (literal.start + decoded.content_start) as u32,
-                end: (literal.start + decoded.content_end) as u32,
-            },
-            decoded.value,
-            from_dir,
-        ));
+        }
+        let mut tag_paths = Vec::new();
+        let mut tag_selectors = Vec::new();
+        let mut javascript = true;
+        let mut raw_type_seen = false;
+        let mut tag_regions = Vec::new();
+        let mut previous_end = cursor;
+        let mut seen = Vec::new();
+        let mut attribute_start = None;
+        while cursor < projection.len() {
+            let byte = projection[cursor];
+            attribute_start = None;
+            if byte == b'>' {
+                if let Some(regions) = &mut embedded
+                    && !projection[start..cursor].contains(&0)
+                {
+                    tag_gap(&projection, &mut tag_regions, previous_end..cursor, "");
+                    regions.append(&mut tag_regions);
+                }
+                cursor += 1;
+                if prefix.is_some() {
+                    close_optional_tags(&mut open_tags, tag);
+                    if !is_void_element(tag) {
+                        open_tags.push(tag);
+                    }
+                }
+                paths.append(&mut tag_paths);
+                if let Some((_, names)) = &mut selectors {
+                    names.append(&mut tag_selectors);
+                }
+                if tag.eq_ignore_ascii_case(b"plaintext") {
+                    return paths;
+                }
+                if [
+                    b"script".as_slice(),
+                    b"style",
+                    b"textarea",
+                    b"title",
+                    b"xmp",
+                    b"iframe",
+                    b"noembed",
+                    b"noframes",
+                    b"noscript",
+                ]
+                .iter()
+                .any(|name| tag.eq_ignore_ascii_case(name))
+                {
+                    raw_tag = Some(RawTag {
+                        name: tag,
+                        tag_start: start,
+                        body_start: cursor,
+                        format_body: javascript,
+                    });
+                }
+                break;
+            }
+            if byte == b'<' {
+                break;
+            }
+            if byte.is_ascii_whitespace() || byte == 0 || matches!(byte, b'/' | b'=') {
+                cursor += 1;
+                if byte.is_ascii_whitespace() && cursor == end {
+                    attribute_start = Some(cursor);
+                }
+                continue;
+            }
+            let key_start = cursor;
+            while projection.get(cursor).is_some_and(|byte| {
+                !byte.is_ascii_whitespace() && !matches!(byte, 0 | b'=' | b'>' | b'<')
+            }) {
+                cursor += 1;
+            }
+            let key = &projection[key_start..cursor];
+            let key_end = cursor;
+            if embedded.is_some() {
+                tag_gap(&projection, &mut tag_regions, previous_end..key_start, " ");
+            }
+            previous_end = key_end;
+            if cursor == end {
+                attribute_start = Some(key_start);
+            } else if prefix.is_some()
+                && let Ok(key) = std::str::from_utf8(key)
+            {
+                seen.push(key.to_ascii_lowercase());
+            }
+            while projection.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+                cursor += 1;
+            }
+            if cursor == end && attribute_start.is_none() {
+                attribute_start = Some(cursor);
+            }
+            let script = tag.eq_ignore_ascii_case(b"script");
+            let style = tag.eq_ignore_ascii_case(b"style");
+            let raw_type = (script || style) && key.eq_ignore_ascii_case(b"type") && !raw_type_seen;
+            raw_type_seen |= raw_type;
+            if projection.get(cursor) != Some(&b'=') {
+                continue;
+            }
+            let equals = cursor;
+            cursor += 1;
+            while projection.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+                cursor += 1;
+            }
+            if embedded.is_some() {
+                tag_gap(&projection, &mut tag_regions, key_end..equals, "");
+                tag_gap(&projection, &mut tag_regions, equals + 1..cursor, "");
+            }
+            let quote = projection
+                .get(cursor)
+                .copied()
+                .filter(|byte| matches!(byte, b'\'' | b'"'));
+            cursor += usize::from(quote.is_some());
+            let value_start = cursor;
+            while let Some(byte) = projection.get(cursor) {
+                if quote.map_or(byte.is_ascii_whitespace() || *byte == b'>', |quote| {
+                    *byte == quote
+                }) {
+                    break;
+                }
+                cursor += 1;
+            }
+            let value_end = cursor;
+            if raw_type {
+                let value = text
+                    .get(value_start..value_end)
+                    .unwrap_or_default()
+                    .trim_ascii();
+                javascript = !projection[value_start..value_end].contains(&0)
+                    && (value.is_empty()
+                        || style && value.eq_ignore_ascii_case("text/css")
+                        || script && is_javascript_type(value));
+            }
+
+            if cursor == end
+                && !projection[value_start..value_end].contains(&0)
+                && let Some(prefix) = prefix.as_deref_mut()
+                && let (Ok(tag), Ok(attribute)) =
+                    (std::str::from_utf8(tag), std::str::from_utf8(key))
+            {
+                *prefix = Some(HtmlCompletion::Value {
+                    start: value_start,
+                    tag: tag.to_ascii_lowercase(),
+                    attribute: attribute.to_ascii_lowercase(),
+                    quote,
+                });
+            }
+            if embedded.is_some()
+                && key.eq_ignore_ascii_case(b"style")
+                && quote.is_none_or(|quote| projection.get(value_end) == Some(&quote))
+                && !projection[value_start..value_end].contains(&0)
+            {
+                tag_regions.push(EmbeddedRegion::StyleAttribute(
+                    value_start..value_end,
+                    quote,
+                ));
+            }
+            cursor += usize::from(quote.is_some() && cursor < projection.len());
+            previous_end = cursor;
+            if let Some((marker, _)) = &selectors
+                && key.eq_ignore_ascii_case(if *marker == b'.' { b"class" } else { b"id" })
+                && !projection[value_start..value_end].contains(&0)
+                && let Some(value) = text.get(value_start..value_end)
+            {
+                for name in value.split_ascii_whitespace() {
+                    if name
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
+                        && name
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+                        && (*marker == b'.' || name == value)
+                    {
+                        let start = value_start + name.as_ptr() as usize - value.as_ptr() as usize;
+                        tag_selectors.push((
+                            name.to_owned(),
+                            Span {
+                                start: start as u32,
+                                end: (start + name.len()) as u32,
+                            },
+                        ));
+                    }
+                }
+            }
+            if (key.eq_ignore_ascii_case(b"href") || key.eq_ignore_ascii_case(b"src"))
+                && value_start < value_end
+                && !projection[value_start..value_end].contains(&0)
+                && let Some(value) = text.get(value_start..value_end)
+            {
+                tag_paths.push((
+                    Span {
+                        start: value_start as u32,
+                        end: value_end as u32,
+                    },
+                    value.to_owned(),
+                ));
+            }
+        }
+        if cursor == end
+            && let Some(start) = attribute_start
+            && let Some(prefix) = prefix.as_deref_mut()
+            && let Ok(tag) = std::str::from_utf8(tag)
+        {
+            *prefix = Some(HtmlCompletion::Attribute {
+                start,
+                tag: tag.to_ascii_lowercase(),
+                seen,
+            });
+        }
     }
-    literals
+    if let Some(raw_tag) = raw_tag
+        && let Some(prefix) = prefix
+    {
+        if raw_tag.name.eq_ignore_ascii_case(b"style") {
+            *prefix = Some(HtmlCompletion::Style(raw_tag.body_start));
+        } else if raw_tag.format_body && raw_tag.name.eq_ignore_ascii_case(b"script") {
+            *prefix = Some(HtmlCompletion::Script(raw_tag.body_start));
+        }
+    }
+    paths
+}
+
+/// Track common omitted end tags within the current container.
+fn close_optional_tags(open: &mut Vec<&[u8]>, incoming: &[u8]) {
+    let incoming = incoming.to_ascii_lowercase();
+    let (targets, boundaries): (&[&[u8]], &[&[u8]]) = match incoming.as_slice() {
+        b"li" => (&[b"li"], &[b"ul", b"ol", b"menu"]),
+        b"dt" | b"dd" => (&[b"dt", b"dd"], &[b"dl"]),
+        b"rt" | b"rp" => (&[b"rt", b"rp"], &[b"ruby"]),
+        b"option" => (&[b"option"], &[b"select", b"datalist", b"optgroup"]),
+        b"optgroup" => (&[b"optgroup", b"option"], &[b"select", b"datalist"]),
+        b"td" | b"th" => (&[b"td", b"th"], &[b"tr", b"table"]),
+        b"tr" => (&[b"tr"], &[b"tbody", b"thead", b"tfoot", b"table"]),
+        b"thead" | b"tbody" | b"tfoot" => (&[b"thead", b"tbody", b"tfoot"], &[b"table"]),
+        _ => (&[], &[]),
+    };
+    let mut close = None;
+    for (index, tag) in open.iter().enumerate().rev() {
+        if boundaries.iter().any(|name| tag.eq_ignore_ascii_case(name)) {
+            break;
+        }
+        if targets.iter().any(|name| tag.eq_ignore_ascii_case(name)) {
+            close = Some(index);
+            if incoming != b"optgroup" {
+                break;
+            }
+        }
+    }
+    if let Some(index) = close {
+        open.truncate(index);
+    }
+    if matches!(
+        incoming.as_slice(),
+        b"address"
+            | b"article"
+            | b"aside"
+            | b"blockquote"
+            | b"div"
+            | b"dl"
+            | b"fieldset"
+            | b"footer"
+            | b"form"
+            | b"h1"
+            | b"h2"
+            | b"h3"
+            | b"h4"
+            | b"h5"
+            | b"h6"
+            | b"header"
+            | b"hr"
+            | b"main"
+            | b"menu"
+            | b"nav"
+            | b"ol"
+            | b"p"
+            | b"pre"
+            | b"section"
+            | b"table"
+            | b"ul"
+    ) {
+        for (index, tag) in open.iter().enumerate().rev() {
+            if [b"button".as_slice(), b"table", b"td", b"th", b"template"]
+                .iter()
+                .any(|boundary| tag.eq_ignore_ascii_case(boundary))
+            {
+                break;
+            }
+            if tag.eq_ignore_ascii_case(b"p") {
+                open.truncate(index);
+                break;
+            }
+        }
+    }
+}
+
+fn is_void_element(tag: &[u8]) -> bool {
+    [
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
+        "source", "track", "wbr",
+    ]
+    .iter()
+    .any(|name| tag.eq_ignore_ascii_case(name.as_bytes()))
+}
+
+fn include_paths(
+    text: &str,
+    analysis: &FileAnalysis,
+    path: &Path,
+    root: Option<&Path>,
+) -> Vec<(Span, String)> {
+    let tokens: Vec<_> = analysis
+        .tokens
+        .iter()
+        .filter(|token| !token.is_trivia())
+        .collect();
+    tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(index, token)| {
+            if !matches!(
+                token.kind,
+                K::Include | K::IncludeOnce | K::Require | K::RequireOnce
+            ) {
+                return None;
+            }
+            let mut rest = &tokens[index + 1..];
+            let (span, value) = path_expression(text, &mut rest, path, root, 0)?;
+            // Reject an otherwise static prefix of a dynamic expression.
+            if rest.first().is_some_and(|token| {
+                !matches!(
+                    token.kind,
+                    K::Char(b';' | b')' | b',' | b']' | b'}') | K::CloseTag
+                )
+            }) {
+                return None;
+            }
+            Some((span, value))
+        })
+        .collect()
+}
+
+fn path_expression(
+    text: &str,
+    rest: &mut &[&Token],
+    path: &Path,
+    root: Option<&Path>,
+    depth: usize,
+) -> Option<(Span, String)> {
+    if depth == 32 {
+        return None;
+    }
+    let (mut span, mut value) = path_atom(text, rest, path, root, depth)?;
+    while rest
+        .first()
+        .is_some_and(|token| token.kind == K::Char(b'.'))
+    {
+        *rest = &rest[1..];
+        let (next, suffix) = path_atom(text, rest, path, root, depth)?;
+        span.end = next.end;
+        value.push_str(&suffix);
+    }
+    Some((span, value))
+}
+
+fn path_atom(
+    text: &str,
+    rest: &mut &[&Token],
+    path: &Path,
+    root: Option<&Path>,
+    depth: usize,
+) -> Option<(Span, String)> {
+    let (token, tail) = rest.split_first()?;
+    *rest = tail;
+    let mut span = Span {
+        start: token.start as u32,
+        end: token.end as u32,
+    };
+    let value = match token.kind {
+        K::ConstantEncapsedString => {
+            let decoded = decode(text.get(token.start..token.end)?)?;
+            span.start += decoded.content_start as u32;
+            span.end = (token.start + decoded.content_end) as u32;
+            decoded.value
+        }
+        K::Dir => path.parent()?.to_str()?.to_owned(),
+        K::File => path.to_str()?.to_owned(),
+        K::Variable if token.text(text.as_bytes()) == b"$_SERVER" => {
+            let [open, key, close, tail @ ..] = *rest else {
+                return None;
+            };
+            if open.kind != K::Char(b'[')
+                || close.kind != K::Char(b']')
+                || key.kind != K::ConstantEncapsedString
+                || decode(text.get(key.start..key.end)?)?.value != "DOCUMENT_ROOT"
+            {
+                return None;
+            }
+            *rest = tail;
+            span.end = close.end as u32;
+            root?.to_str()?.to_owned()
+        }
+        K::Char(b'(') => {
+            let result = path_expression(text, rest, path, root, depth + 1)?;
+            let (close, tail) = rest.split_first()?;
+            if close.kind != K::Char(b')') {
+                return None;
+            }
+            *rest = tail;
+            return Some(result);
+        }
+        _ => return None,
+    };
+    Some((span, value))
+}
+
+fn see_paths(text: &str, analysis: &FileAnalysis) -> Vec<(Span, String)> {
+    let mut paths = Vec::new();
+    for token in analysis
+        .tokens
+        .iter()
+        .filter(|token| token.kind == K::DocComment)
+    {
+        let mut offset = token.start;
+        for line in text[token.start..token.end].split_inclusive('\n') {
+            let body = line
+                .trim_start()
+                .trim_start_matches("/**")
+                .trim_start_matches('*')
+                .trim_start();
+            if let Some(after) = body
+                .strip_prefix("@see")
+                .filter(|rest| rest.starts_with(char::is_whitespace))
+            {
+                let after = after.trim_start();
+                let value = if let Some(quoted) = after.strip_prefix('"') {
+                    quoted.split_once('"').map_or("", |(value, _)| value)
+                } else if let Some(quoted) = after.strip_prefix('\'') {
+                    quoted.split_once('\'').map_or("", |(value, _)| value)
+                } else {
+                    after.split_whitespace().next().unwrap_or("")
+                };
+                if !value.is_empty()
+                    && (value.contains('/') || Path::new(value).extension().is_some())
+                {
+                    let start = offset + line.len() - after.len()
+                        + usize::from(after.starts_with(['"', '\'']));
+                    paths.push((
+                        Span {
+                            start: start as u32,
+                            end: (start + value.len()) as u32,
+                        },
+                        value.to_owned(),
+                    ));
+                }
+            }
+            offset += line.len();
+        }
+    }
+    paths
 }
 
 struct Literal {
@@ -147,11 +869,6 @@ fn decode(raw: &str) -> Option<Literal> {
         return None;
     }
     let inner = &bytes[content_start..content_end];
-    // Interpolated strings are not `T_CONSTANT_ENCAPSED_STRING`, but an escaped
-    // `$` is still an expression the link cannot resolve.
-    if inner.contains(&b'$') {
-        return None;
-    }
     let value = if quote == b'"' {
         lit::unescape_double(inner, b'"')
     } else {
@@ -170,6 +887,28 @@ mod tests {
     use crate::analysis::analyze;
 
     #[test]
+    fn html_assets_skip_dynamic_and_raw_text_content() {
+        let source = r#"<link HREF='styles.css?v=1'>
+<!-- <img src="comment.png"> -->
+<script>const html = '<img src="fake.png">';</script>
+<img src="<?= $asset ?>.png">
+<img alt="<?= $title ?>" src=real.png>
+<a href="/guide.html#section">Guide</a>"#;
+        let analysis = analyze(source.as_bytes(), true);
+        let paths = html_paths(source, &analysis);
+        assert_eq!(
+            paths
+                .iter()
+                .map(|(_, path)| path.as_str())
+                .collect::<Vec<_>>(),
+            ["styles.css?v=1", "real.png", "/guide.html#section"]
+        );
+        for (span, path) in paths {
+            assert_eq!(&source[span.start as usize..span.end as usize], path);
+        }
+    }
+
+    #[test]
     fn extracts_literal_include_targets() {
         let source = r#"<?php
 include 'a.php';
@@ -182,22 +921,19 @@ require __DIR__ . '/dir/c.php';
 require __DIR__ . $suffix;
 "#;
         let analysis = analyze(source.as_bytes(), true);
-        let literals = include_literals(source, &analysis);
-        let values: Vec<&str> = literals
-            .iter()
-            .map(|(_, value, _)| value.as_str())
-            .collect();
+        let literals = include_paths(source, &analysis, Path::new("/project/file.php"), None);
+        let values: Vec<&str> = literals.iter().map(|(_, value)| value.as_str()).collect();
         assert_eq!(
             values,
             [
                 "a.php",
                 "dir/b.php",
                 "https://example.com/x.php",
-                "/dir/c.php"
+                "skip$interpolation.php",
+                "/project/dir/c.php"
             ]
         );
-        assert!(literals[3].2, "the __DIR__ path is relative to the file");
-        let (span, _, _) = &literals[0];
+        let (span, _) = &literals[0];
         assert_eq!(&source[span.start as usize..span.end as usize], "a.php");
         assert_eq!(
             &source[literals[1].0.start as usize..literals[1].0.end as usize],
@@ -212,15 +948,45 @@ require __DIR__ . $suffix;
         assert_eq!(decode(r#"B"a.php""#).unwrap().value, "a.php");
         assert_eq!(decode(r#"b'a.php'"#).unwrap().value, "a.php");
         assert!(decode("not-a-string").is_none());
-        assert!(decode(r#""a$b.php""#).is_none());
+    }
+
+    #[test]
+    fn resolves_static_expressions_and_local_doc_paths() {
+        let source = r#"<?php
+require (__DIR__ . '/lib/' . 'a.php');
+require $_SERVER['DOCUMENT_ROOT'] . '/index.php';
+include 'wrong.php' . $suffix;
+include ('wrong.php') . $suffix;
+/** @see "docs/API Guide.md" more details */
+/**
+ * @see ./notes.md
+ * @see Namespace\Type::method()
+ */
+"#;
+        let analysis = analyze(source.as_bytes(), true);
+        let paths = include_paths(
+            source,
+            &analysis,
+            Path::new("/app/src/x.php"),
+            Some(Path::new("/app/public")),
+        );
+        assert_eq!(
+            paths.into_iter().map(|(_, path)| path).collect::<Vec<_>>(),
+            ["/app/src/lib/a.php", "/app/public/index.php"]
+        );
+        let paths = see_paths(source, &analysis);
+        assert_eq!(paths.len(), 2);
+        for (span, path) in paths {
+            assert_eq!(&source[span.start as usize..span.end as usize], path);
+        }
     }
 
     #[test]
     fn content_span_excludes_quotes() {
         let source = "<?php include 'a.php';";
         let analysis = analyze(source.as_bytes(), true);
-        let literals = include_literals(source, &analysis);
-        let (span, _, _) = &literals[0];
+        let literals = include_paths(source, &analysis, Path::new("/project/file.php"), None);
+        let (span, _) = &literals[0];
         assert_eq!(&source[span.start as usize..span.end as usize], "a.php");
         assert_eq!(source.as_bytes()[span.start as usize - 1], b'\'');
     }

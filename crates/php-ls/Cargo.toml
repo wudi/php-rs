@@ -16,15 +16,23 @@ path = "src/lib.rs"
 [dependencies]
 php-lexer = { path = "../php-lexer" }
 php-parser = { path = "../php-parser" }
-php-ast = { path = "../php-ast" }
+php-ast = { path = "../php-ast", features = ["serde"] }
 lsp-server = "0.10.0"
 lsp-types = "0.97.0"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 url = "2"
 ignore = "0.4"
 clap = { version = "4.6.7", features = ["derive"] }
 crossbeam-channel = "0.5"
+smallvec = { version = "1", features = ["serde"] }
+bincode = { version = "2.0.1", default-features = false, features = ["serde", "std"] }
+tempfile = "3"
+xxhash-rust = { version = "0.8.19", features = ["xxh3"] }
+hashbrown = "0.17"
+malva = "0.16.0"
+dprint-plugin-typescript = "0.100.0"
+similar = { version = "3.2.0", features = ["unicode"] }
 
 [build-dependencies]
 php-parser = { path = "../php-parser" }

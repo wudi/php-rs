@@ -6,7 +6,7 @@ use lsp_types::request::Request as _;
 use lsp_types::{
     DidChangeTextDocumentParams, DidChangeWatchedFilesParams, DidChangeWorkspaceFoldersParams,
     DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
-    InitializeParams, notification as n, request as r,
+    FileChangeType, InitializeParams, notification as n, request as r,
 };
 
 use crate::analysis::index::is_php_file;
@@ -26,11 +26,14 @@ const HANDLERS: &[Handler] = &[
     features::completion::handle,
     features::signature::handle,
     features::folding::handle,
+    features::formatting::handle,
     features::selection::handle,
     features::semantic_tokens::handle,
     features::inlay_hints::handle,
+    features::inline_values::handle,
     features::links::handle,
     features::code_actions::handle,
+    features::code_lens::handle,
     features::hierarchy::handle,
 ];
 
@@ -61,7 +64,7 @@ pub fn handle_notification(server: &mut Server, notification: lsp_server::Notifi
                 params.text_document.text,
             );
             if !server.pull_diagnostics {
-                features::diagnostics::publish(server, &path);
+                server.publish_diagnostics(&path);
             }
         }
         n::DidChangeTextDocument::METHOD => {
@@ -81,7 +84,7 @@ pub fn handle_notification(server: &mut Server, notification: lsp_server::Notifi
             document.apply(&params.content_changes);
             server.analyze_path(&path);
             if !server.pull_diagnostics {
-                features::diagnostics::publish(server, &path);
+                server.publish_diagnostics(&path);
             }
         }
         n::DidCloseTextDocument::METHOD => {
@@ -93,7 +96,7 @@ pub fn handle_notification(server: &mut Server, notification: lsp_server::Notifi
             };
             server.close_document(&path);
             if !server.pull_diagnostics {
-                features::diagnostics::publish(server, &path);
+                server.publish_diagnostics(&path);
             }
         }
         n::DidSaveTextDocument::METHOD => {
@@ -106,7 +109,7 @@ pub fn handle_notification(server: &mut Server, notification: lsp_server::Notifi
             if server.documents.contains_key(&path) {
                 server.analyze_path(&path);
                 if !server.pull_diagnostics {
-                    features::diagnostics::publish(server, &path);
+                    server.publish_diagnostics(&path);
                 }
             }
         }
@@ -118,7 +121,11 @@ pub fn handle_notification(server: &mut Server, notification: lsp_server::Notifi
             if let Some(params) = parse::<Params>(&notification) {
                 let config = crate::config::Config::from_value(&params.settings);
                 let rescan = index_settings_changed(&server.config, &config);
+                let refresh_diagnostics = server.config.diagnostics != config.diagnostics;
                 server.config = config;
+                if refresh_diagnostics {
+                    server.queue_diagnostic_refresh();
+                }
                 if rescan {
                     let roots = server.roots.clone();
                     server.set_roots(roots);
@@ -133,30 +140,43 @@ pub fn handle_notification(server: &mut Server, notification: lsp_server::Notifi
                 let Some(path) = uri::to_path(&change.uri) else {
                     continue;
                 };
-                index_path(server, &path);
+                if change.typ == FileChangeType::DELETED {
+                    if is_php_file(&path, &server.config.extensions)
+                        && !server.documents.contains_key(&path)
+                    {
+                        server.refresh_watched_file(&path, true);
+                    }
+                } else {
+                    index_path(server, &path);
+                }
             }
         }
-        n::Initialized::METHOD => {
-            server.initialized = true;
-            server.register_watchers();
-            server.announce_indexing();
-        }
+        n::Initialized::METHOD => initialized(server),
         n::DidChangeWorkspaceFolders::METHOD => {
             let Some(params) = parse::<DidChangeWorkspaceFoldersParams>(&notification) else {
                 return;
             };
+            let mut roots = server.roots.clone();
             for folder in &params.event.added {
-                if let Some(path) = uri::to_path(&folder.uri) {
-                    server.add_root(path);
+                if let Some(path) = uri::to_path(&folder.uri)
+                    && !roots.contains(&path)
+                {
+                    roots.push(path);
                 }
             }
-            for folder in &params.event.removed {
-                if let Some(path) = uri::to_path(&folder.uri) {
-                    server.remove_root(&path);
-                }
+            for path in params
+                .event
+                .removed
+                .iter()
+                .filter_map(|folder| uri::to_path(&folder.uri))
+            {
+                roots.retain(|root| root != &path);
+            }
+            if roots != server.roots {
+                server.set_roots(roots);
             }
         }
-        // `initialized`, `$/cancelRequest` and `$/setTrace` need no work.
+        // `$/cancelRequest` and `$/setTrace` need no work.
         _ => {}
     }
 }
@@ -176,13 +196,12 @@ fn index_settings_changed(old: &crate::config::Config, new: &crate::config::Conf
         || old.short_open_tag != new.short_open_tag
 }
 
-/// Re-indexes one path after a watched-file event. An open document's buffer
-/// is authoritative, so its disk event is ignored.
+/// Re-indexes a closed PHP file after a disk change.
 pub fn index_path(server: &mut Server, path: &std::path::Path) {
     if !is_php_file(path, &server.config.extensions) || server.documents.contains_key(path) {
         return;
     }
-    server.index_from_disk(path);
+    server.refresh_watched_file(path, false);
 }
 
 /// Root and client capability flags from `initialize`.
@@ -190,13 +209,42 @@ pub fn index_path(server: &mut Server, path: &std::path::Path) {
 pub fn apply_initialize(server: &mut Server, params: &InitializeParams) {
     if let Some(options) = &params.initialization_options {
         server.config = crate::config::Config::from_value(options);
+        server.storage_path = options
+            .get("storagePath")
+            .and_then(serde_json::Value::as_str)
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.is_absolute());
     }
+    server.rename_file_support = params
+        .capabilities
+        .workspace
+        .as_ref()
+        .and_then(|workspace| workspace.workspace_edit.as_ref())
+        .is_some_and(|edit| {
+            edit.document_changes == Some(true)
+                && edit
+                    .resource_operations
+                    .as_ref()
+                    .is_some_and(|ops| ops.contains(&lsp_types::ResourceOperationKind::Rename))
+        });
     server.pull_diagnostics = params
         .capabilities
         .text_document
         .as_ref()
         .and_then(|document| document.diagnostic.as_ref())
         .is_some();
+    server.diagnostic_refresh_support = params
+        .capabilities
+        .workspace
+        .as_ref()
+        .and_then(|workspace| workspace.diagnostic.as_ref())
+        .is_some_and(|diagnostic| diagnostic.refresh_support == Some(true));
+    server.diagnostic_version_support = params
+        .capabilities
+        .text_document
+        .as_ref()
+        .and_then(|document| document.publish_diagnostics.as_ref())
+        .is_some_and(|diagnostics| diagnostics.version_support == Some(true));
     server.work_done_progress = params
         .capabilities
         .window
@@ -252,4 +300,12 @@ fn method_constants() -> (&'static str, &'static str) {
         r::DocumentDiagnosticRequest::METHOD,
         r::SemanticTokensFullRequest::METHOD,
     )
+}
+
+pub(crate) fn initialized(server: &mut Server) {
+    if !server.initialized {
+        server.initialized = true;
+        server.register_watchers();
+        server.announce_indexing();
+    }
 }

@@ -9,6 +9,7 @@ pub use stmt::*;
 
 /// A byte range in the source. `Span::default()` (0, 0) means "synthetic":
 /// every consumer skips it.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Span {
     pub start: u32,
