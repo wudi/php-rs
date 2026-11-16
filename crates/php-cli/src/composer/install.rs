@@ -9,6 +9,7 @@ use std::process::{Command, ExitCode, Stdio};
 use super::{
     Result,
     advisory::Policy,
+    audit,
     auth::Auth,
     autoload, binary,
     cache::{self, Cache, CachePaths},
@@ -35,6 +36,7 @@ pub(super) struct Options {
     pub(super) dry_run: bool,
     pub(super) validated_lock: bool,
     pub(super) lock_path: Option<PathBuf>,
+    pub(super) audit: audit::Installer,
     verbose: bool,
     pub(super) preference: Option<preference::Mode>,
     pub(super) root_version: Option<String>,
@@ -76,7 +78,7 @@ impl Package {
 
 pub(super) fn help() {
     println!(
-        "Usage: php-rs composer install [--working-dir DIR] [--no-dev] [--no-autoloader] [--dry-run]"
+        "Usage: php-rs composer install [--working-dir DIR] [--no-dev] [--no-autoloader] [--dry-run] [--audit] [--audit-format FORMAT]"
     );
 }
 
@@ -142,6 +144,48 @@ impl Options {
             return Err("--strict-psr-autoloader mode only works with optimized autoloader, use --optimize-autoloader or --classmap-authoritative if you want a strict return value.".into());
         }
         Ok(())
+    }
+
+    fn audit_installed<T: std::borrow::Borrow<Value>>(
+        &self,
+        root: &Path,
+        source: &[u8],
+        manifest: &Value,
+        packages: impl IntoIterator<Item = T>,
+    ) -> Result<ExitCode> {
+        self.audit.run(
+            root,
+            source,
+            manifest,
+            packages,
+            "installed",
+            self.no_cache,
+            self.verbose,
+        )
+    }
+
+    pub(super) fn audit_locked(
+        &self,
+        root: &Path,
+        source: &[u8],
+        manifest: &Value,
+        lock: &Value,
+        scripts: &mut Scripts<'_>,
+    ) -> Result<ExitCode> {
+        report_abandoned(lock, self);
+        let status = scripts.dispatch("post-update-cmd")?;
+        if status != ExitCode::SUCCESS {
+            return Ok(status);
+        }
+        self.audit.run(
+            root,
+            source,
+            manifest,
+            audit::locked_entries(lock),
+            "locked",
+            self.no_cache,
+            self.verbose,
+        )
     }
 }
 
@@ -326,7 +370,13 @@ pub(super) fn install_locked(
     }
     if options.dry_run {
         plan.report_operations(&packages, options.verbose);
-        return Ok(ExitCode::SUCCESS);
+        report_abandoned(lock, &options);
+        return options.audit_installed(
+            root,
+            source,
+            manifest,
+            previous.iter().flat_map(audit::installed_entries),
+        );
     }
     if !options.download_only
         && options.reinstall.is_none()
@@ -369,6 +419,7 @@ pub(super) fn install_locked(
         drop(install_lock);
         return finish_install(
             root,
+            source,
             &vendor,
             &vendor_dir,
             manifest,
@@ -421,7 +472,17 @@ pub(super) fn install_locked(
             )?;
         }
         drop(install_lock);
-        return scripts.dispatch(post_event);
+        report_abandoned(lock, &options);
+        let status = scripts.dispatch(post_event)?;
+        if status != ExitCode::SUCCESS {
+            return Ok(status);
+        }
+        return options.audit_installed(
+            root,
+            source,
+            manifest,
+            previous.iter().flat_map(audit::installed_entries),
+        );
     }
     let work = tempfile::tempdir_in(parent)?;
     // A sibling staging path keeps relative path-package symlinks valid before
@@ -541,6 +602,7 @@ pub(super) fn install_locked(
     drop(install_lock);
     finish_install(
         root,
+        source,
         &vendor,
         &vendor_dir,
         manifest,
@@ -554,6 +616,7 @@ pub(super) fn install_locked(
 
 fn finish_install(
     root: &Path,
+    source: &[u8],
     vendor: &Path,
     vendor_dir: &Path,
     manifest: &Value,
@@ -595,7 +658,18 @@ fn finish_install(
     if options.reinstall.is_none() {
         report_funding(packages);
     }
-    scripts.dispatch(post_event)
+    let status = scripts.dispatch(post_event)?;
+    if status != ExitCode::SUCCESS {
+        return Ok(status);
+    }
+    options.audit_installed(
+        root,
+        source,
+        manifest,
+        packages
+            .iter()
+            .map(|package| Value::Object(package.metadata.clone())),
+    )
 }
 
 fn report_autoload(options: &Options) {
@@ -693,6 +767,19 @@ pub(super) fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<
             Some("--strict-psr-autoloader") => options.autoload.strict_psr = true,
             Some("--no-autoloader") => options.no_autoloader = true,
             Some("--no-cache") => options.no_cache = true,
+            Some("--audit") => {
+                options.audit.enabled = true;
+                options.audit.fail_on_findings = true;
+            }
+            Some("--audit-format") => {
+                let value = args.next().ok_or("missing audit format")?;
+                options.audit.format =
+                    audit::Format::parse_installer(value.to_str().ok_or("invalid audit format")?)?;
+            }
+            Some(value) if value.starts_with("--audit-format=") => {
+                options.audit.format =
+                    audit::Format::parse_installer(&value["--audit-format=".len()..])?;
+            }
             Some("-v" | "-vv" | "-vvv" | "--verbose") => options.verbose = true,
             Some("--dry-run") => options.dry_run = true,
             Some("--download-only") => options.download_only = true,
@@ -748,6 +835,8 @@ pub(super) fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<
     } else {
         prefer_install
     };
+    options.no_dev |=
+        env::var_os("COMPOSER_NO_DEV").is_some_and(|value| value != "" && value != "0");
     Ok(Some(options))
 }
 

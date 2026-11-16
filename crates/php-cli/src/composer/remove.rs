@@ -17,6 +17,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
     let mut packages = Vec::new();
     let (mut dev, mut no_update, mut unused, mut listed_only, mut all) =
         (false, false, false, false, false);
+    let mut no_audit = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--help" | "-h") => {
@@ -30,11 +31,18 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
             Some("--no-install") => options.no_install = true,
             Some("--unused") => unused = true,
             Some("--no-blocking" | "--no-security-blocking") => options.no_blocking = true,
-            Some("--no-audit" | "-w" | "--update-with-dependencies") => {}
+            Some("--no-audit") => no_audit = true,
+            Some("-w" | "--update-with-dependencies") => {}
             Some("-W" | "--with-all-dependencies" | "--update-with-all-dependencies") => all = true,
             Some("--no-update-with-dependencies") => listed_only = true,
             Some("--update-no-dev") => install_args.push("--no-dev".into()),
-            Some("--working-dir" | "-d" | "--ignore-platform-req" | "--apcu-autoloader-prefix") => {
+            Some(
+                "--working-dir"
+                | "-d"
+                | "--ignore-platform-req"
+                | "--audit-format"
+                | "--apcu-autoloader-prefix",
+            ) => {
                 install_args.push(arg);
                 install_args.push(args.next().ok_or("missing remove option value")?);
             }
@@ -63,6 +71,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
     let Some(mut install_options) = install::parse_options(install_args.into_iter())? else {
         return Ok(ExitCode::SUCCESS);
     };
+    install_options.audit.for_update(no_audit)?;
     let root = install_options.directory.canonicalize()?;
     let path = root.join("composer.json");
     let source = fs::read(&path)?;

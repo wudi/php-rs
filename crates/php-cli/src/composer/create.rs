@@ -26,6 +26,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
     let mut stability = None;
     let (mut no_install, mut add_repository, mut keep_vcs, mut insecure, mut no_blocking) =
         (false, false, false, false, false);
+    let mut no_audit = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--help" | "-h") => {
@@ -54,7 +55,8 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
             }
             Some("--add-repository") => add_repository = true,
             Some("--keep-vcs") => keep_vcs = true,
-            Some("--remove-vcs" | "--no-audit") => {}
+            Some("--no-audit") => no_audit = true,
+            Some("--remove-vcs") => {}
             Some("--no-install") => no_install = true,
             Some("--no-secure-http") => insecure = true,
             Some("--no-blocking" | "--no-security-blocking") => no_blocking = true,
@@ -64,6 +66,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
                 | "-d"
                 | "--ignore-platform-req"
                 | "--prefer-install"
+                | "--audit-format"
                 | "--apcu-autoloader-prefix",
             ) => {
                 install_args.push(arg);
@@ -82,6 +85,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
     let Some(mut options) = install::parse_options(install_args.into_iter())? else {
         return Ok(ExitCode::SUCCESS);
     };
+    options.audit.for_update(no_audit)?;
     let cwd = options.directory.canonicalize()?;
     let mut root = cwd.clone();
     let mut installed_from_git = false;

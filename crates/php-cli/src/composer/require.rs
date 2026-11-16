@@ -27,6 +27,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
     let mut install_args = Vec::new();
     let mut requirements = IndexMap::new();
     let (mut dev, mut no_update, mut sort, mut fixed) = (false, false, false, false);
+    let mut no_audit = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--help" | "-h") => {
@@ -43,7 +44,8 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
             Some("--prefer-lowest") => update.prefer_lowest = true,
             Some("--prefer-stable") => update.prefer_stable = true,
             Some("--no-blocking" | "--no-security-blocking") => update.no_blocking = true,
-            Some("--no-audit") => {}
+            Some("--no-audit") => no_audit = true,
+
             Some("-w" | "--with-dependencies" | "--update-with-dependencies") => {
                 update.dependencies = update.dependencies.max(Dependencies::Transitive);
             }
@@ -56,6 +58,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
                 | "-d"
                 | "--prefer-install"
                 | "--ignore-platform-req"
+                | "--audit-format"
                 | "--apcu-autoloader-prefix",
             ) => {
                 install_args.push(arg);
@@ -88,6 +91,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
     let Some(mut install_options) = install::parse_options(install_args.into_iter())? else {
         return Ok(ExitCode::SUCCESS);
     };
+    install_options.audit.for_update(no_audit)?;
     let root = install_options.directory.canonicalize()?;
     let path = root.join("composer.json");
     let original = update::read_optional(&path)?;

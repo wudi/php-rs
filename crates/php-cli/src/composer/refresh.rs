@@ -173,7 +173,7 @@ pub(super) fn run(
         eprintln!("Nothing to modify in lock file");
     }
     if flags.no_install {
-        scripts.dispatch("post-update-cmd")
+        install_options.audit_locked(root, source, manifest, &resolved, &mut scripts)
     } else {
         install_options.validated_lock = true;
         install::install_locked(

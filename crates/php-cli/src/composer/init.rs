@@ -231,6 +231,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
                 return Ok(ExitCode::SUCCESS);
             };
             install_options.lock_path = Some(path_for_manifest(&path));
+            install_options.audit.for_update(false)?;
             install_options.enable_config(&decoded)?;
             update::resolve_and_install(&root, &bytes, &decoded, install_options, false)
         })();

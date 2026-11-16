@@ -355,7 +355,7 @@ def serve(root, commands):
                     [advisory_index] = cache.rglob("provider-fixture~app.json")
                     advisory_index.unlink()
                     failure = run(command, project, cache, offline=True, error=True)
-                    assert "repository metadata is absent from cache" in failure
+                    assert "Network disabled, request canceled:" in failure
                     assert (project / "composer.lock").read_bytes() == before
             assert verified[0] == verified[1]
             app_versions = [dict(app, version=version) for version in ("1.2.0", "1.1.0")]
@@ -521,6 +521,7 @@ def serve(root, commands):
                 "sources": [{"name": "fixture", "remoteId": "FIXTURE-123"}],
             }
             post_error = False
+            verify_install_audit(root, commands, address, bodies, encode, post_batches, stats)
             verify_audit(root, commands, address, bodies, encode, advisory, stats)
             verify_cooldown_block(root, commands, address, bodies, encode)
             verify_resolver_filters(root, commands, address, bodies, encode, stats)
@@ -534,6 +535,106 @@ def serve(root, commands):
             server.shutdown()
             thread.join()
     print("HTTP shards, concurrency, 304, bidirectional offline cache, checksums and file repository matched")
+
+
+def verify_install_audit(root, commands, address, bodies, encode, post_batches, stats):
+    base = address.removesuffix("/repo")
+    index_url = "/install-audit/packages.json"
+    bodies[index_url] = encode({
+        "metadata-url": "/install-audit/%package%.json",
+        "security-advisories": {"metadata": False, "api-url": "/advisories"},
+    })
+    app = {"name": "fixture/app", "version": "1.2.0", "type": "metapackage"}
+    tools = {"name": "fixture/tools", "version": "1.0.0", "type": "metapackage", "abandoned": True}
+    manifest = {
+        "name": "fixture/install-audit", "version": "1.0.0",
+        "require": {"fixture/app": "1.2.0"}, "require-dev": {"fixture/tools": "1.0.0"},
+        "config": {"secure-http": False, "policy": {
+            "advisories": {"block": False}, "malware": False, "abandoned": {"audit": "fail"},
+        }},
+        "repositories": [{"packagist.org": False},
+                         {"type": "package", "package": [app, tools]},
+                         {"type": "composer", "url": base + "/install-audit"}],
+        "scripts": {"post-install-cmd": "@php audit-hook.php"},
+    }
+    flags = ["--no-plugins", "--no-ansi", "--no-interaction", "--no-progress"]
+    reports = []
+    for label, command in commands.items():
+        project = root / f"install-audit-{label}"
+        project.mkdir()
+        (project / "composer.json").write_text(json.dumps(manifest))
+        (project / "audit-hook.php").write_text("<?php echo 'post-install hook ran', PHP_EOL;")
+        env = {key: value for key, value in os.environ.items() if not key.startswith("COMPOSER")}
+        env.update(COMPOSER_HOME=str(project / "home"), COMPOSER_CACHE_DIR=str(project / "cache"))
+
+        def execute(*args, expected=0, scripts=False, **overrides):
+            result = subprocess.run([*command, *args, *flags, *([] if scripts else ["--no-scripts"])],
+                                    cwd=project, env=env | overrides, capture_output=True,
+                                    text=True, timeout=30)
+            assert result.returncode == expected, (args, result.stdout, result.stderr)
+            return result
+
+        execute("update", "--no-install", "--no-audit")
+        original = (project / "composer.lock").read_bytes()
+        before = len(post_batches)
+        invalid = execute("install", "--audit-format=unknown", expected=1)
+        assert "--audit-format must be one of table, plain, json, summary." in invalid.stderr
+        for option in ("--dry-run", "--download-only"):
+            result = execute("install", "--audit", "--audit-format=json", option)
+            assert not result.stdout and "No installed packages - skipping audit." in result.stderr
+            assert not (project / "vendor/composer/installed.json").exists()
+        assert len(post_batches) == before
+
+        result = execute("install", "--audit-format", "json", "--no-dev")
+        assert not result.stdout and len(post_batches) == before
+        result = execute("install", "--audit", "--audit-format", "json", expected=5, scripts=True,
+                         COMPOSER_NO_DEV="1", COMPOSER_NO_AUDIT="1")
+        hook, payload = result.stdout.split("\n", 1)
+        assert hook == "post-install hook ran"
+        installed = json.loads(payload)
+        assert list(installed["advisories"]) == ["fixture/app"] and installed["abandoned"] == []
+        assert [item["name"] for item in json.loads(
+            (project / "vendor/composer/installed.json").read_bytes())["packages"]] == ["fixture/app"]
+        index_requests, advisory_requests = stats[index_url], len(post_batches)
+        summary = execute("install", "--audit", "--no-dev", expected=5).stdout
+        assert "Found 1 security vulnerability advisory affecting 1 package." in summary
+        assert stats[index_url] == index_requests and len(post_batches) == advisory_requests + 1
+        [cached_index] = (project / "cache").rglob("packages.json")
+        expired = time.time() - 601
+        os.utime(cached_index, (expired, expired))
+        assert execute("install", "--audit", "--no-dev", expected=5).stdout == summary
+        assert stats[index_url] == index_requests + 1 and len(post_batches) == advisory_requests + 2
+        path = project / "composer.json"
+        ignored = json.loads(path.read_bytes())
+        ignored["config"]["policy"]["advisories"]["ignore-id"] = ["PKSA-fixture-audit"]
+        path.write_text(json.dumps(ignored))
+        clean = json.loads(execute("install", "--audit", "--no-dev", "--audit-format=json", "--no-cache").stdout)
+        assert stats[index_url] == index_requests + 2
+        assert clean["advisories"] == [] and "fixture/app" in clean["ignored-advisories"]
+        path.write_text(json.dumps(manifest))
+        result = execute("install", "--audit", "--dry-run", "--audit-format=json", expected=5)
+        assert json.loads(result.stdout) == installed
+        result = execute("install", "--audit", "--download-only", "--audit-format=json", expected=5)
+        assert json.loads(result.stdout) == installed
+        offline = execute("install", "--audit", "--no-dev", "--no-cache",
+                          COMPOSER_DISABLE_NETWORK="1")
+        assert "Failed to audit installed packages." in offline.stderr
+        assert (project / "composer.lock").read_bytes() == original
+
+        locked = json.loads(execute("update", "--no-install", "--no-dev", "--audit-format=json").stdout)
+        assert locked["advisories"] == installed["advisories"]
+        assert locked["abandoned"] == {"fixture/tools": None}
+        updated = json.loads(execute("update", "--no-dev", "--audit-format=json").stdout)
+        assert updated == installed
+        before = len(post_batches)
+        for args, overrides in [
+            (["--no-audit"], {}), ([], {"COMPOSER_NO_AUDIT": "1"}),
+        ]:
+            result = execute("update", "--no-install", "--audit-format=json", *args, **overrides)
+            assert not result.stdout and len(post_batches) == before
+        reports.append((installed, locked, summary))
+    assert reports[0] == reports[1], reports
+    print("Installer audit lifecycle, scopes, exit codes, skipped downloads and offline failures matched")
 
 
 def verify_audit(root, commands, address, bodies, encode, advisory, stats):

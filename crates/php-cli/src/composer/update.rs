@@ -50,6 +50,7 @@ pub(super) enum Dependencies {
 
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     let mut options = Options::default();
+    let mut no_audit = false;
     let mut positional_constraints = IndexMap::new();
     let mut install_args = Vec::new();
     let mut args = args.peekable();
@@ -82,7 +83,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
             Some("--prefer-lowest") => options.prefer_lowest = true,
             Some("--prefer-stable") => options.prefer_stable = true,
             Some("--no-blocking" | "--no-security-blocking") => options.no_blocking = true,
-            Some("--no-audit") => {}
+            Some("--no-audit") => no_audit = true,
             Some("--bump-after-update") => {
                 let mode =
                     args.next_if(|arg| arg.to_str().is_some_and(|arg| !arg.starts_with('-')));
@@ -99,6 +100,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
                 "--working-dir"
                 | "-d"
                 | "--prefer-install"
+                | "--audit-format"
                 | "--ignore-platform-req"
                 | "--apcu-autoloader-prefix",
             ) => {
@@ -129,6 +131,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     let Some(mut install_options) = install::parse_options(install_args.into_iter())? else {
         return Ok(ExitCode::SUCCESS);
     };
+    install_options.audit.for_update(no_audit)?;
     let root = install_options.directory.canonicalize()?;
     let manifest_path = root.join("composer.json");
     let source = fs::read(&manifest_path)?;
@@ -807,7 +810,7 @@ fn resolve(
         if let Some(committed) = committed {
             committed.set(true);
         }
-        scripts.dispatch("post-update-cmd")
+        install_options.audit_locked(root, source, manifest, &lock, &mut scripts)
     } else {
         install::install_locked(
             root,

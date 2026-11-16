@@ -576,6 +576,43 @@ fn definitions<'a, 'order>(
     ))
 }
 
+#[derive(Debug)]
+struct RequestFailure {
+    message: String,
+    transport: bool,
+}
+
+impl RequestFailure {
+    fn transport(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            transport: true,
+        }
+    }
+
+    fn from_error(error: Box<dyn std::error::Error>) -> Self {
+        Self {
+            message: error.to_string(),
+            transport: is_transport_error(error.as_ref()),
+        }
+    }
+}
+
+impl std::fmt::Display for RequestFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for RequestFailure {}
+
+pub(super) fn is_transport_error(error: &(dyn std::error::Error + 'static)) -> bool {
+    error.is::<curl::Error>()
+        || error
+            .downcast_ref::<RequestFailure>()
+            .is_some_and(|error| error.transport)
+}
+
 #[derive(Default)]
 pub(super) struct AuditReport {
     pub(super) entries: BTreeMap<String, Vec<Value>>,
@@ -710,7 +747,7 @@ pub(super) fn fetch_audit(
                 let response = serde_json::json!({"filter": {source.list: data["filter"]}});
                 collect_filter_records(&mut report.filters, &response, &[source.list], None);
             }
-            Err(error) if ignore_unreachable => report.unreachable.push(error),
+            Err(error) if ignore_unreachable => report.unreachable.push(error.to_string()),
             Err(error) => return Err(error.into()),
         }
     }
@@ -1532,7 +1569,7 @@ impl Client {
         audit_lists: &BTreeMap<&str, bool>,
         report: &mut AuditReport,
     ) -> Result<()> {
-        let (root, cache, metadata) = self.open_root(project, address, false)?;
+        let (root, cache, metadata) = self.open_root(project, address, true)?;
         let config = &metadata["security-advisories"];
         let api = config["api-url"].as_str();
         let use_metadata = config["metadata"] == true && api.is_none();
@@ -1627,14 +1664,17 @@ impl Client {
         &self,
         sources: &[&FilterSource<'_>],
         names: &BTreeSet<&str>,
-    ) -> Result<Vec<std::result::Result<Value, String>>> {
+    ) -> Result<Vec<std::result::Result<Value, RequestFailure>>> {
         if names.is_empty() {
             return Ok(Vec::new());
         }
         self.parallel(sources, |request, source| {
             Ok(self
                 .filter_api_response(request, &source.url, names, &[source.list])
-                .map_err(|error| format!("{}: {error}", publication_source(source.url.as_str()))))
+                .map_err(|error| RequestFailure {
+                    message: format!("{}: {error}", publication_source(source.url.as_str())),
+                    transport: is_transport_error(error.as_ref()),
+                }))
         })
     }
 
@@ -1668,7 +1708,7 @@ impl Client {
                         }
                     }
                 }
-                Err(error) if ignore_unreachable => unreachable.push(error),
+                Err(error) if ignore_unreachable => unreachable.push(error.to_string()),
                 Err(error) => return Err(error.into()),
             }
         }
@@ -1690,8 +1730,14 @@ impl Client {
         names: &BTreeSet<&str>,
         lists: &[&str],
     ) -> Result<Value> {
-        if self.offline || !matches!(url.scheme(), "http" | "https") {
-            return Err("Composer filter API requires an enabled HTTP connection".into());
+        if self.offline {
+            return Err(RequestFailure::transport(
+                "Composer filter API requires an enabled HTTP connection",
+            )
+            .into());
+        }
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err("Composer filter API requires an HTTP URL".into());
         }
         let packages: Vec<_> = names
             .iter()
@@ -1995,14 +2041,14 @@ impl Client {
             let mut workers = Vec::with_capacity(worker_count);
             for _ in 0..worker_count {
                 workers.push(thread::Builder::new().spawn_scoped(scope, || {
-                    let mut request = http().map_err(|error| error.to_string())?;
+                    let mut request = http().map_err(RequestFailure::from_error)?;
                     let mut results = Vec::new();
                     while !failed.load(Relaxed) {
                         let index = next.fetch_add(1, Relaxed);
                         let Some(job) = jobs.get(index) else {
                             break;
                         };
-                        let result = run(&mut request, job).map_err(|error| error.to_string());
+                        let result = run(&mut request, job).map_err(RequestFailure::from_error);
                         let stop = result.is_err();
                         results.push((index, result));
                         if stop {
@@ -2010,7 +2056,7 @@ impl Client {
                             break;
                         }
                     }
-                    Ok::<_, String>(results)
+                    Ok::<_, RequestFailure>(results)
                 })?);
             }
             for worker in workers {
@@ -2062,7 +2108,7 @@ impl Client {
         let batches: Vec<_> = names.chunks(BATCH_SIZE).collect();
         self.parallel(&batches, |request, names| {
             if self.offline {
-                return Err("network disabled".into());
+                return Err(RequestFailure::transport("network disabled").into());
             }
             request.timeout(Duration::from_secs(10))?;
             let mut query = url::form_urlencoded::Serializer::new(String::new());
@@ -2080,7 +2126,9 @@ impl Client {
                 )),
             )? {
                 Response::Data(bytes, _) => Ok(bytes),
-                Response::Missing => Err("Composer advisory API returned HTTP 404".into()),
+                Response::Missing => {
+                    Err(RequestFailure::transport("Composer advisory API returned HTTP 404").into())
+                }
                 Response::NotModified => {
                     Err("unexpected HTTP 304 from Composer advisory API".into())
                 }
@@ -2123,10 +2171,10 @@ impl Client {
             if index.optional && !index.advisory {
                 return Ok(Value::Null);
             }
-            return Err(format!(
+            return Err(RequestFailure::transport(format!(
                 "Network disabled, request canceled: {}",
                 publication_source(index.url.as_str())
-            )
+            ))
             .into());
         }
         let modified = cached
@@ -2148,7 +2196,11 @@ impl Client {
                 }
                 return Ok(Value::Null);
             }
-            Ok(Response::Missing) => return Err("repository metadata returned HTTP 404".into()),
+            Ok(Response::Missing) => {
+                return Err(
+                    RequestFailure::transport("repository metadata returned HTTP 404").into(),
+                );
+            }
             Err(error) => return cached.ok_or(error),
         };
         if !index.valid(&bytes) {
@@ -2246,7 +2298,12 @@ impl Client {
                     retries += 1;
                     thread::sleep(Duration::from_millis(100 * retries));
                 }
-                status => return Err(format!("repository metadata returned HTTP {status}").into()),
+                status => {
+                    return Err(RequestFailure::transport(format!(
+                        "repository metadata returned HTTP {status}"
+                    ))
+                    .into());
+                }
             }
         }
     }

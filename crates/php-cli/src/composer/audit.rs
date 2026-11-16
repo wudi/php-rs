@@ -1,12 +1,13 @@
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use serde::Serialize;
+use serde::{Serialize, Serializer, ser::SerializeMap};
 use serde_json::{Value, json};
 
 use super::{
@@ -15,7 +16,7 @@ use super::{
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Format {
+pub(super) enum Format {
     Json,
     Plain,
     Summary,
@@ -23,7 +24,7 @@ enum Format {
 }
 
 impl Format {
-    fn parse(value: &str) -> Result<Self> {
+    pub(super) fn parse(value: &str) -> Result<Self> {
         match value {
             "json" => Ok(Self::Json),
             "plain" => Ok(Self::Plain),
@@ -32,6 +33,101 @@ impl Format {
             _ => Err(format!("invalid audit format: {value}").into()),
         }
     }
+
+    pub(super) fn parse_installer(value: &str) -> Result<Self> {
+        Self::parse(value)
+            .map_err(|_| "--audit-format must be one of table, plain, json, summary.".into())
+    }
+}
+
+impl Default for Format {
+    fn default() -> Self {
+        Self::Summary
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Installer {
+    pub(super) enabled: bool,
+    pub(super) format: Format,
+    pub(super) fail_on_findings: bool,
+}
+
+impl Installer {
+    pub(super) fn for_update(&mut self, skip: bool) -> Result<()> {
+        if self.fail_on_findings {
+            return Err("The \"--audit\" option does not exist.".into());
+        }
+        self.enabled = !skip
+            && !env::var_os("COMPOSER_NO_AUDIT").is_some_and(|value| value != "" && value != "0");
+        Ok(())
+    }
+
+    pub(super) fn run<T: Borrow<Value>>(
+        &self,
+        root: &Path,
+        source: &[u8],
+        manifest: &Value,
+        packages: impl IntoIterator<Item = T>,
+        target: &'static str,
+        no_cache: bool,
+        verbose: bool,
+    ) -> Result<ExitCode> {
+        if !self.enabled {
+            return Ok(ExitCode::SUCCESS);
+        }
+        let packages: Vec<_> = packages.into_iter().collect();
+        if packages.is_empty() {
+            eprintln!("No {target} packages - skipping audit.");
+            return Ok(ExitCode::SUCCESS);
+        }
+        let result = check(
+            root,
+            source,
+            manifest,
+            packages.iter().map(Borrow::borrow).collect(),
+            &ReportOptions {
+                format: self.format,
+                no_cache,
+                ..Default::default()
+            },
+        );
+        match result {
+            Ok(failed) if self.fail_on_findings && failed => Ok(ExitCode::from(5)),
+            Ok(_) => Ok(ExitCode::SUCCESS),
+            Err(error) if repository::is_transport_error(error.as_ref()) => {
+                eprintln!("Failed to audit {target} packages.");
+                if verbose {
+                    eprintln!("{error}");
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ReportOptions<'a> {
+    format: Format,
+    no_cache: bool,
+    abandoned: Option<&'a str>,
+    ignore_severity: &'a [String],
+    ignore_unreachable: bool,
+}
+
+pub(super) fn installed_entries(snapshot: &Value) -> impl Iterator<Item = &Value> {
+    snapshot
+        .as_array()
+        .or_else(|| snapshot["packages"].as_array())
+        .into_iter()
+        .flatten()
+}
+
+pub(super) fn locked_entries(lock: &Value) -> impl Iterator<Item = &Value> {
+    ["packages", "packages-dev"]
+        .into_iter()
+        .flat_map(|section| lock[section].as_array().into_iter().flatten())
 }
 
 pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
@@ -76,35 +172,11 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
             _ => return Err(format!("unsupported audit option: {}", arg.to_string_lossy()).into()),
         }
     }
+    no_dev |= env::var_os("COMPOSER_NO_DEV").is_some_and(|value| value != "" && value != "0");
     let cwd = directory.canonicalize()?;
     let path = cwd.join("composer.json");
     let source = fs::read(&path)?;
     let manifest = install::json_from_bytes(&path, &source)?;
-    let config = &manifest["config"];
-    let policy = &config["policy"];
-    let legacy = &config["audit"];
-    let configured_abandoned = policy["abandoned"]["audit"]
-        .as_str()
-        .or_else(|| legacy["abandoned"].as_str());
-    let env_abandoned = env::var("COMPOSER_AUDIT_ABANDONED").ok();
-    let abandoned_mode = abandoned
-        .as_deref()
-        .or(env_abandoned.as_deref())
-        .or(configured_abandoned)
-        .unwrap_or(if policy["abandoned"] == false {
-            "ignore"
-        } else {
-            "fail"
-        });
-    if !matches!(abandoned_mode, "ignore" | "report" | "fail") {
-        return Err("--abandoned must be one of ignore, report, fail.".into());
-    }
-    let ignore_unreachable = ignore_unreachable
-        || match &policy["ignore-unreachable"] {
-            Value::Bool(value) => *value,
-            Value::Array(scopes) => scopes.iter().any(|scope| scope == "audit"),
-            _ => legacy["ignore-unreachable"] == true,
-        };
     let snapshot;
     let mut packages: Vec<_> = if locked {
         snapshot = install::read_json(&cwd.join("composer.lock"))
@@ -136,11 +208,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
             .flatten()
             .filter_map(Value::as_str)
             .collect();
-        snapshot
-            .as_array()
-            .or_else(|| snapshot["packages"].as_array())
-            .into_iter()
-            .flatten()
+        installed_entries(&snapshot)
             .filter(|package| {
                 !no_dev
                     || package["name"]
@@ -188,6 +256,59 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
             return Ok(ExitCode::SUCCESS);
         }
     }
+    let failed = check(
+        &cwd,
+        &source,
+        &manifest,
+        packages,
+        &ReportOptions {
+            format,
+            no_cache,
+            abandoned: abandoned.as_deref(),
+            ignore_severity: &ignore_severity,
+            ignore_unreachable,
+        },
+    )?;
+    Ok(if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+fn check(
+    root: &Path,
+    source: &[u8],
+    manifest: &Value,
+    packages: Vec<&Value>,
+    options: &ReportOptions<'_>,
+) -> Result<bool> {
+    let format = options.format;
+    let config = &manifest["config"];
+    let policy = &config["policy"];
+    let legacy = &config["audit"];
+    let configured_abandoned = policy["abandoned"]["audit"]
+        .as_str()
+        .or_else(|| legacy["abandoned"].as_str());
+    let env_abandoned = env::var("COMPOSER_AUDIT_ABANDONED").ok();
+    let abandoned_mode = options
+        .abandoned
+        .or(env_abandoned.as_deref())
+        .or(configured_abandoned)
+        .unwrap_or(if policy["abandoned"] == false {
+            "ignore"
+        } else {
+            "fail"
+        });
+    if !matches!(abandoned_mode, "ignore" | "report" | "fail") {
+        return Err("--abandoned must be one of ignore, report, fail.".into());
+    }
+    let ignore_unreachable = options.ignore_unreachable
+        || match &policy["ignore-unreachable"] {
+            Value::Bool(value) => *value,
+            Value::Array(scopes) => scopes.iter().any(|scope| scope == "audit"),
+            _ => legacy["ignore-unreachable"] == true,
+        };
     let mut versions = BTreeMap::<&str, Vec<Constraint>>::new();
     let mut advisory_names = std::collections::BTreeSet::new();
     for package in &packages {
@@ -225,12 +346,12 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         }
     }
     let report = repository::fetch_audit(
-        &cwd,
-        &source,
-        &manifest,
+        root,
+        source,
+        manifest,
         &versions,
         &advisory_names,
-        no_cache,
+        options.no_cache,
         ignore_unreachable,
         &audit_lists,
     )?;
@@ -266,7 +387,8 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
                 .or_else(|| ignore_rule(ignore_ids, id));
             if let Some(severity) = advisory["severity"].as_str()
                 && let Some(rule) = ignore_rule(configured_severity, severity).or_else(|| {
-                    ignore_severity
+                    options
+                        .ignore_severity
                         .iter()
                         .any(|ignored| ignored == severity)
                         .then_some(None)
@@ -296,7 +418,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
             }
         }
     }
-    let mut abandoned = BTreeMap::new();
+    let mut abandoned = indexmap::IndexMap::new();
     if abandoned_mode != "ignore" {
         for package in packages {
             let name = package["name"].as_str().expect("validated package name");
@@ -340,33 +462,28 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         || failed_filter
         || cooldown.fails();
     if format == Format::Json {
-        let mut data = json!({
-            "advisories": map_or_empty(&active),
-            "abandoned": map_or_empty(&abandoned),
-            "filter": map_or_empty(&filters),
-            "cooldown": cooldown.json(),
-        });
-        if !ignored.is_empty() {
-            data["ignored-advisories"] = json!(ignored);
-        }
-        if !report.unreachable.is_empty() {
-            data["unreachable-repositories"] = json!(report.unreachable);
-        }
         let out = io::stdout().lock();
         let formatter = serde_json::ser::PrettyFormatter::with_indent(b"    ");
         let mut serializer = serde_json::Serializer::with_formatter(out, formatter);
-        data.serialize(&mut serializer)?;
+        let mut data = (&mut serializer).serialize_map(None)?;
+        data.serialize_entry("advisories", &map_or_empty(&active))?;
+        if !ignored.is_empty() {
+            data.serialize_entry("ignored-advisories", &ignored)?;
+        }
+        if !report.unreachable.is_empty() {
+            data.serialize_entry("unreachable-repositories", &report.unreachable)?;
+        }
+        data.serialize_entry("abandoned", &AbandonedOutput(&abandoned))?;
+        data.serialize_entry("filter", &map_or_empty(&filters))?;
+        data.serialize_entry("cooldown", &cooldown.json())?;
+        data.end()?;
         serializer.into_inner().write_all(b"\n")?;
     } else {
         print_report(format, &active, &ignored, &abandoned, &report.unreachable);
         print_filters(format, &filters);
         cooldown.print(format == Format::Summary);
     }
-    Ok(if failed {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    })
+    Ok(failed)
 }
 
 fn argument(args: &mut impl Iterator<Item = OsString>) -> Result<String> {
@@ -414,6 +531,18 @@ fn audit_record(name: &str, advisory: &Value, id: &str, affected: &str) -> Value
     record
 }
 
+struct AbandonedOutput<'a>(&'a indexmap::IndexMap<&'a str, Option<&'a str>>);
+
+impl Serialize for AbandonedOutput<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        if self.0.is_empty() {
+            serializer.collect_seq(std::iter::empty::<()>())
+        } else {
+            serializer.collect_map(self.0)
+        }
+    }
+}
+
 fn map_or_empty<K: Serialize + Ord, V: Serialize>(map: &BTreeMap<K, V>) -> Value {
     if map.is_empty() {
         json!([])
@@ -426,7 +555,7 @@ fn print_report(
     format: Format,
     active: &BTreeMap<String, Vec<Value>>,
     ignored: &BTreeMap<String, Vec<Value>>,
-    abandoned: &BTreeMap<&str, Option<&str>>,
+    abandoned: &indexmap::IndexMap<&str, Option<&str>>,
     unreachable: &[String],
 ) {
     if active.is_empty() && ignored.is_empty() {
