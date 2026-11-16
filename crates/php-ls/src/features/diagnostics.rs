@@ -5,8 +5,10 @@ mod deprecation;
 mod phpdoc;
 pub(crate) mod workspace;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::document::LineIndex;
 
@@ -740,9 +742,9 @@ fn snapshot_diagnostics(
                 let signature = call_signature(server, analysis, call);
                 check_call_arguments(
                     server,
+                    analysis,
                     call,
                     signature.as_ref(),
-                    analysis.strict_types,
                     false,
                     &range,
                     &mut diagnostics,
@@ -767,22 +769,14 @@ fn check_callable_branches(
         let Some(signature) = callable_signature(server, analysis, branch) else {
             // Binding rules such as duplicate written names can still be
             // checked without a signature.
-            check_call_arguments(
-                server,
-                call,
-                None,
-                analysis.strict_types,
-                true,
-                range,
-                diagnostics,
-            );
+            check_call_arguments(server, analysis, call, None, true, range, diagnostics);
             return;
         };
         check_call_arguments(
             server,
+            analysis,
             call,
             Some(&signature),
-            analysis.strict_types,
             true,
             range,
             &mut branch_diagnostics,
@@ -815,13 +809,20 @@ fn check_callable_branches(
 
 fn check_call_arguments(
     server: &Server,
+    analysis: &FileAnalysis,
     call: &CallSite,
     signature: Option<&Signature<'_>>,
-    strict_types: bool,
     definite: bool,
     range: &impl Fn(u32, u32) -> Range,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    let strict_types = analysis.strict_types;
+    // An omitted name in a PHPDoc signature gives no evidence of how
+    // a written name binds to that slot.
+    let signature = signature.filter(|signature| {
+        !signature.params.iter().any(|param| param.name.is_empty())
+            || !call.args.iter().any(|arg| arg.name.is_some() || arg.unpack)
+    });
     if let Some((span, message)) = argument_binding_error(call, signature) {
         diagnostics.push(Diagnostic {
             range: range(span.start, span.end),
@@ -851,6 +852,8 @@ fn check_call_arguments(
             doc.contains("@template")
                 || doc.contains('<')
                 || doc.contains("[]")
+                || doc.contains("callable(")
+                || doc.contains("Closure(")
                 || types::has_doc_projection(doc)
                 || aliases.is_some()
         })
@@ -885,6 +888,30 @@ fn check_call_arguments(
             continue;
         }
         let given = types::resolve_value(&server.index, &arg.ty);
+        if let Some(doc) = &phpdoc
+            && let Some(problem) = callback_contract_error(
+                server,
+                analysis,
+                call,
+                arg,
+                signature,
+                aliases,
+                (doc, &param.name),
+                &given,
+            )
+        {
+            diagnostics.push(Diagnostic {
+                range: range(arg.span.start, arg.span.end),
+                severity: Some(DiagnosticSeverity::WARNING),
+                code: Some(lsp_types::NumberOrString::String(
+                    "phpdoc-callable-argument".into(),
+                )),
+                source: Some("php-ls".into()),
+                message: format!("Argument #{position} (${}): {problem}", param.name),
+                ..Diagnostic::default()
+            });
+            continue;
+        }
         if let Some(doc) = &phpdoc
             && !doc.template_bounds.is_empty()
             && let Some((template, bound, actual)) = types::argument_bound_violation(
@@ -936,21 +963,28 @@ fn check_call_arguments(
             });
             continue;
         }
-        let Some(ty) = param.ty.as_deref() else {
-            continue;
+        let expected = match &param.documented_type {
+            Some(ty) => ty.clone(),
+            None => {
+                let Some(ty) = param.ty.as_deref() else {
+                    continue;
+                };
+                types::parse_type_text(
+                    ty,
+                    &signature.ctx,
+                    signature.class.as_deref(),
+                    signature.parent.as_deref(),
+                )
+            }
         };
-        let expected = types::parse_type_text(
-            ty,
-            &signature.ctx,
-            signature.class.as_deref(),
-            signature.parent.as_deref(),
-        );
         // Unknown on either side means an incomplete index or another
         // autoloader; staying quiet keeps the check usable.
         if expected == TypeRef::Unknown || given == TypeRef::Unknown {
             continue;
         }
-        let mismatch = if definite {
+        let mismatch = if param.documented_type.is_some() {
+            types::documented_callable_argument_mismatch(&server.index, &arg.ty, &expected)
+        } else if definite {
             // A string without a known literal value might be numeric.
             let numeric_string = match &arg.ty {
                 TypeRef::StringLiteral(value) => crate::analysis::symbols::is_numeric_string(value),
@@ -963,13 +997,17 @@ fn check_call_arguments(
         if !mismatch {
             continue;
         }
+        let name = if param.name.is_empty() {
+            String::new()
+        } else {
+            format!(" (${})", param.name)
+        };
         diagnostics.push(Diagnostic {
             range: range(arg.span.start, arg.span.end),
             severity: Some(DiagnosticSeverity::WARNING),
             source: Some("php-ls".to_owned()),
             message: format!(
-                "Argument #{position} (${}) must be of type {}, {} given",
-                param.name,
+                "Argument #{position}{name} must be of type {}, {} given",
                 types::describe(&expected),
                 if matches!(given, TypeRef::ArrayShape(..)) {
                     "array".to_owned()
@@ -980,6 +1018,204 @@ fn check_call_arguments(
             ..Diagnostic::default()
         });
     }
+}
+
+fn callback_contract_error(
+    server: &Server,
+    records: &IndexedRecords,
+    call: &CallSite,
+    arg: &CallArg,
+    signature: &Signature<'_>,
+    aliases: Option<types::ClassTypeAliases<'_>>,
+    (doc, name): (&crate::analysis::docblock::DocBlock, &str),
+    given: &TypeRef,
+) -> Option<String> {
+    let annotation = doc.params.iter().find(|entry| entry.name == name)?;
+    if aliases.is_none() && !annotation.type_text.contains('(') {
+        return None;
+    }
+    let target = if let Some(callback) = call
+        .callback_returns
+        .iter()
+        .find(|item| item.position == arg.index as usize)
+        && callback.result.is_call_target()
+    {
+        Cow::Borrowed(callback.result.as_ref())
+    } else if let TypeRef::LocalDocAlias(alias) = &arg.ty {
+        Cow::Owned(types::CallbackResult::DocumentedCallable(Arc::clone(alias)))
+    } else if matches!(given, TypeRef::Class(_) | TypeRef::Generic(..))
+        && types::class_of(given).is_some_and(|class| !class.eq_ignore_ascii_case("Closure"))
+    {
+        Cow::Owned(types::CallbackResult::MethodCallable {
+            receiver: given.clone(),
+            name: "__invoke".into(),
+            method_static: false,
+            first_class: false,
+            method_scope: None,
+            late_static: false,
+        })
+    } else {
+        return None;
+    };
+    let index = &server.index;
+    let owner = signature
+        .declaration
+        .and_then(|decl| decl.container.as_deref());
+    let receiver = (call.receiver_type != TypeRef::Unknown)
+        .then(|| types::resolve_value(index, &call.receiver_type));
+    let mut bindings = match (&receiver, owner) {
+        (Some(receiver), Some(owner)) => types::template_bindings(index, receiver, owner),
+        _ => Vec::new(),
+    };
+    bindings.retain(|(name, _)| !doc.templates.contains(name));
+    bindings.extend(
+        doc.templates
+            .iter()
+            .map(|name| (name.clone(), TypeRef::Unknown)),
+    );
+    let expected = types::documented_callable_contract(
+        index,
+        &annotation.type_text,
+        aliases,
+        &signature.ctx,
+        receiver.as_ref(),
+        &bindings,
+        owner,
+    )?;
+    known_callback_error(server, records, &expected, &target)
+}
+
+fn known_callback_error(
+    server: &Server,
+    records: &IndexedRecords,
+    expected: &types::CallableContract,
+    target: &types::CallbackResult,
+) -> Option<String> {
+    if let types::CallbackResult::Branches(branches) = target {
+        let problems: Option<Vec<_>> = branches
+            .iter()
+            .map(|branch| known_callback_error(server, records, expected, branch))
+            .collect();
+        return problems.filter(|items| !items.is_empty()).map(|items| {
+            if items.iter().all(|item| item == &items[0]) {
+                items[0].clone()
+            } else {
+                "no possible callback satisfies the documented signature".into()
+            }
+        });
+    }
+    let actual = callable_signature(server, records, target)?;
+    if expected.closure_only
+        && matches!(
+            target,
+            types::CallbackResult::FunctionCallable {
+                first_class: false,
+                ..
+            } | types::CallbackResult::MethodCallable {
+                first_class: false,
+                ..
+            }
+        )
+    {
+        return Some("the documented signature requires a Closure".into());
+    }
+    let allowed = expected
+        .params
+        .iter()
+        .rposition(|param| !param.optional && !param.variadic)
+        .map_or(0, |position| position + 1);
+    let needs = actual
+        .params
+        .iter()
+        .rposition(|param| !param.has_default && !param.variadic)
+        .map_or(0, |position| position + 1);
+    if needs > allowed {
+        return Some(format!(
+            "callback requires {needs} parameters but the signature permits {allowed}"
+        ));
+    }
+    let expected_rest = expected.params.last().filter(|param| param.variadic);
+    let actual_rest = actual.params.last().filter(|param| param.variadic);
+    if actual.builtin
+        && actual_rest.is_none()
+        && (expected_rest.is_some() || expected.params.len() > actual.params.len())
+    {
+        return Some("callback cannot accept all arguments permitted by the signature".into());
+    }
+    for position in 0..expected.params.len().max(actual.params.len()) {
+        let Some(input) = expected.params.get(position).or(expected_rest) else {
+            break;
+        };
+        let Some(param) = actual.params.get(position).or(actual_rest) else {
+            break;
+        };
+        if param.by_ref && !input.by_ref {
+            return Some(format!(
+                "callback parameter #{} requires a reference",
+                position + 1
+            ));
+        }
+        let ty = param.documented_type.clone().or_else(|| {
+            param.ty.as_deref().map(|text| {
+                types::parse_type_text(
+                    text,
+                    &actual.ctx,
+                    actual.class.as_deref(),
+                    actual.parent.as_deref(),
+                )
+            })
+        });
+        if let Some(ty) = ty
+            && input
+                .ty
+                .alternatives()
+                .iter()
+                .any(|input| definitely_incompatible(server, &ty, input, false, true))
+        {
+            return Some(format!(
+                "callback parameter #{} cannot accept {}",
+                position + 1,
+                types::describe(&input.ty)
+            ));
+        }
+    }
+    if matches!(
+        expected.output,
+        TypeRef::Unknown | TypeRef::Scalar("mixed" | "void")
+    ) {
+        return None;
+    }
+    let index = &server.index;
+    let output = if let Some(text) = &actual.return_type {
+        types::parse_type_text(
+            text,
+            &actual.ctx,
+            actual.class.as_deref(),
+            actual.parent.as_deref(),
+        )
+    } else {
+        let args = types::CallArguments {
+            values: expected
+                .params
+                .iter()
+                .take(allowed)
+                .map(|param| (None, param.ty.clone()))
+                .collect(),
+            ..Default::default()
+        };
+        types::callable_return(index, target, &args, None)
+    };
+    output
+        .alternatives()
+        .iter()
+        .any(|ty| types::documented_callable_argument_mismatch(index, ty, &expected.output))
+        .then(|| {
+            format!(
+                "callback returns {}, expected {}",
+                types::describe(&output),
+                types::describe(&expected.output)
+            )
+        })
 }
 
 /// `define()` can create any constant at runtime, so a file that calls it is
@@ -995,6 +1231,7 @@ fn defines_constants(analysis: &FileAnalysis) -> bool {
 struct ParamSig {
     name: String,
     ty: Option<String>,
+    documented_type: Option<TypeRef>,
     by_ref: bool,
     variadic: bool,
     has_default: bool,
@@ -1005,6 +1242,7 @@ struct Signature<'a> {
     declaration: Option<&'a crate::analysis::Decl>,
     doc: Option<String>,
     params: Vec<ParamSig>,
+    return_type: Option<String>,
     /// namespace context the parameter types were written in
     ctx: NsContext,
     /// declaring class, for `self`/`static`
@@ -1188,12 +1426,34 @@ fn callable_signature<'a>(
             declaration: None,
             doc: signature.doc.clone(),
             params: signature.params.iter().map(project_param).collect(),
+            return_type: signature.return_type.clone(),
             ctx: records.contexts.get(signature.ctx as usize)?.clone(),
             class: signature.class.clone(),
             parent: signature
                 .class
                 .as_deref()
                 .and_then(|class| server.index.class_parent(class)),
+        }),
+        types::CallbackResult::DocumentedCallable(alias) => Some(Signature {
+            builtin: false,
+            declaration: None,
+            doc: None,
+            return_type: None,
+            params: alias
+                .callable_parameters(&server.index)?
+                .into_iter()
+                .map(|param| ParamSig {
+                    name: param.name,
+                    ty: None,
+                    documented_type: Some(param.ty),
+                    by_ref: param.by_ref,
+                    variadic: param.variadic,
+                    has_default: param.optional,
+                })
+                .collect(),
+            ctx: NsContext::default(),
+            class: None,
+            parent: None,
         }),
         _ => None,
     }
@@ -1228,6 +1488,7 @@ fn signature_for_function_candidates<'a>(
         declaration: None,
         doc: None,
         params: builtin.params.iter().map(builtin_param).collect(),
+        return_type: builtin.return_type.map(str::to_owned),
         ctx: NsContext::new(String::new()),
         class: None,
         parent: None,
@@ -1264,6 +1525,7 @@ fn signature_for_member<'a>(
                 declaration: None,
                 doc: None,
                 params: member.params.iter().map(builtin_param).collect(),
+                return_type: member.return_type.map(str::to_owned),
                 ctx: NsContext::new(String::new()),
                 class: Some(builtin.map_or_else(|| class.to_owned(), |class| class.fqn.to_owned())),
                 parent: server
@@ -1280,6 +1542,7 @@ fn builtin_param(param: &builtins::BuiltinParam) -> ParamSig {
     ParamSig {
         name: param.name.to_owned(),
         ty: (!param.ty.is_empty()).then(|| param.ty.to_owned()),
+        documented_type: None,
         by_ref: param.by_ref,
         variadic: param.variadic,
         has_default: param.default.is_some(),
@@ -1290,6 +1553,7 @@ fn project_param(param: &crate::analysis::ParamInfo) -> ParamSig {
     ParamSig {
         name: param.name.clone(),
         ty: param.type_text.clone(),
+        documented_type: None,
         by_ref: param.by_ref,
         variadic: param.variadic,
         has_default: param.default.is_some(),
@@ -1333,6 +1597,7 @@ fn declaration_signature<'a>(
         declaration: Some(decl),
         doc: decl.doc.clone(),
         params: decl.params.iter().map(project_param).collect(),
+        return_type: decl.return_type.clone(),
         ctx: ctx.clone(),
         class,
         parent,
@@ -1453,13 +1718,15 @@ fn argument_binding_error(
     let omitted = bindings.supplied[..required]
         .iter()
         .position(|present| !present)?;
+    let name = &params[omitted].name;
+    let name = if name.is_empty() {
+        String::new()
+    } else {
+        format!(" (${name})")
+    };
     Some((
         call.span,
-        format!(
-            "Required argument #{} (${}) is missing",
-            omitted + 1,
-            params[omitted].name
-        ),
+        format!("Required argument #{}{name} is missing", omitted + 1),
     ))
 }
 
@@ -1648,6 +1915,12 @@ fn return_type_error(
         return Some((NATIVE, message));
     }
     let expected = check.contract.documented.as_ref()?;
+    let resolved = if matches!(expected, TypeRef::LocalDocAlias(..)) {
+        types::resolve_value(&server.index, expected)
+    } else {
+        types::resolve_doc_type(&server.index, expected.clone())
+    };
+    let expected = &resolved;
     let given = given.as_ref()?;
     types::documented_return_mismatch(&server.index, value.as_ref()?, given, expected, native).then(
         || {
@@ -1655,8 +1928,8 @@ fn return_type_error(
                 "phpdoc-return-type",
                 format!(
                     "Return value expects {}, {} returned",
-                    types::describe(expected),
-                    types::describe(given),
+                    describe_dependent_type(expected),
+                    describe_dependent_type(given),
                 ),
             )
         },
@@ -1807,9 +2080,11 @@ fn compatible(
         | TypeRef::PropertyRead(..)
         | TypeRef::ArrayElement(..)
         | TypeRef::KeyOf(..)
+        | TypeRef::ValueOf(..)
         | TypeRef::OffsetType(..)
         | TypeRef::Iteration(..)
         | TypeRef::CallbackParameter(..)
+        | TypeRef::LocalDocAlias(..)
         | TypeRef::CallOutput(..)
         | TypeRef::AssertedMember(..)
         | TypeRef::DynamicClass(..) => true,

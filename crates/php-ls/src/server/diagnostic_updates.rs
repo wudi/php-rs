@@ -42,6 +42,7 @@ pub(super) fn declarations_changed(
         || previous.class_aliases != current.class_aliases
         || previous.defined_constants != current.defined_constants
         || previous.literal_constants != current.literal_constants
+        || previous.literal_arrays != current.literal_arrays
         || previous.deprecations != current.deprecations
         || previous.trait_method_rules != current.trait_method_rules
         || previous.hooked_properties != current.hooked_properties

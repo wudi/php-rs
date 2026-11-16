@@ -61,6 +61,116 @@ pub enum TypeRef {
     Narrowed(#[serde(with = "shared_arc")] Arc<TypeNarrowing>),
     Union(Vec<TypeRef>),
     Intersection(Vec<TypeRef>),
+    LocalDocAlias(#[serde(with = "shared_arc")] Arc<LocalDocAlias>),
+    ValueOf(Box<Self>),
+}
+
+/// Resolve body annotations against the current workspace, including imports
+/// whose provider was edited after this file was analyzed.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct LocalDocAlias {
+    #[serde(with = "shared_arc")]
+    pub(super) owner: Arc<str>,
+    pub(super) text: String,
+    pub(super) source: LocalDocSource,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(super) enum LocalDocSource {
+    Parameter { native: TypeRef, variadic: bool },
+    Assignment(TypeRef),
+    Return { templates: Vec<String> },
+}
+
+impl LocalDocAlias {
+    fn callable_annotation<'a>(
+        &'a self,
+        index: &'a WorkspaceIndex,
+    ) -> Option<CallableAnnotation<'a>> {
+        if let LocalDocSource::Parameter { native, variadic } = &self.source
+            && (*variadic
+                || !native.alternatives().iter().any(|ty| {
+                    matches!(
+                        ty,
+                        TypeRef::Unknown | TypeRef::Scalar("mixed" | "object" | "callable")
+                    ) || is_closure(ty)
+                }))
+        {
+            return None;
+        }
+        let aliases = ClassTypeAliases::new(index, &self.owner)?;
+        CallableAnnotation::new(&self.text, Some(aliases))
+    }
+
+    pub(crate) fn callable_parameters(
+        &self,
+        index: &WorkspaceIndex,
+    ) -> Option<Vec<CallableDocParam>> {
+        let annotation = self.callable_annotation(index)?;
+        let scope = annotation.aliases?;
+        let signature = callable_parts(&annotation.text)?;
+        Some(
+            signature
+                .parameters
+                .iter()
+                .map(|param| CallableDocParam {
+                    name: param.name.unwrap_or_default().to_owned(),
+                    ty: annotation.parameter_type(
+                        index,
+                        param.text,
+                        scope.ctx,
+                        None,
+                        &[],
+                        Some(&self.owner),
+                    ),
+                    by_ref: param.by_ref,
+                    variadic: param.variadic,
+                    optional: param.optional,
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn callable_return(&self, index: &WorkspaceIndex) -> TypeRef {
+        let Some(annotation) = self.callable_annotation(index) else {
+            return TypeRef::Unknown;
+        };
+        let Some(scope) = annotation.aliases else {
+            return TypeRef::Unknown;
+        };
+        callable_parts(&annotation.text)
+            .and_then(|signature| signature.output)
+            .map_or(TypeRef::Unknown, |text| {
+                annotation.parameter_type(index, text, scope.ctx, None, &[], Some(&self.owner))
+            })
+    }
+
+    fn resolve(&self, index: &WorkspaceIndex) -> TypeRef {
+        let bindings: Vec<_> = match &self.source {
+            LocalDocSource::Return { templates } => templates
+                .iter()
+                .map(|name| (name.clone(), TypeRef::Unknown))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let annotated = ClassTypeAliases::new(index, &self.owner)
+            .and_then(|aliases| {
+                aliases.substitute(&self.text, aliases.ctx, aliases.owner, &bindings)
+            })
+            .filter(|ty| !matches!(ty, TypeRef::Unknown | TypeRef::Scalar("void" | "never")));
+        match &self.source {
+            LocalDocSource::Parameter { native, variadic } => {
+                let ty = annotated
+                    .filter(|doc| *native == TypeRef::Unknown || within_bound(index, doc, native))
+                    .unwrap_or_else(|| native.clone());
+                if *variadic { variadic_array(ty) } else { ty }
+            }
+            LocalDocSource::Assignment(fallback) => {
+                annotated.unwrap_or_else(|| resolve_value(index, fallback))
+            }
+            LocalDocSource::Return { .. } => annotated.unwrap_or_default(),
+        }
+    }
 }
 
 /// A PHP array offset. Keep value-dependent keys until the workspace (or
@@ -131,7 +241,7 @@ impl ConstantLiteral {
         }
     }
 
-    fn as_type(self) -> TypeRef {
+    pub(super) fn as_type(self) -> TypeRef {
         match self {
             Self::Integer(value) => TypeRef::IntegerArgument(value),
             Self::String(value) => TypeRef::StringLiteral(value),
@@ -169,6 +279,15 @@ fn class_constant(
     name: &str,
     scope: Option<&str>,
 ) -> Option<ConstantLiteral> {
+    index.constant_literal(&class_constant_location(index, class, name, scope)?)
+}
+
+fn class_constant_location(
+    index: &WorkspaceIndex,
+    class: &str,
+    name: &str,
+    scope: Option<&str>,
+) -> Option<DeclLocation> {
     let mut selected: Option<(String, super::index::DeclLocation)> = None;
     for owner in index.declared_member_hierarchy(class) {
         let locations = index.member_decls(&owner, super::MemberKind::ClassConst, name);
@@ -179,6 +298,9 @@ fn class_constant(
             continue;
         };
         let declaration = index.decl(location)?;
+        if declaration.kind == DeclKind::EnumCase {
+            return None;
+        }
         let visibility = declaration
             .detail
             .split_whitespace()
@@ -206,7 +328,7 @@ fn class_constant(
             continue;
         }
         if owner.eq_ignore_ascii_case(class) {
-            return index.constant_literal(location);
+            return Some(location.clone());
         }
         if let Some((current, _)) = &selected {
             if class_is_a(index, current, &owner) {
@@ -218,7 +340,7 @@ fn class_constant(
         }
         selected = Some((owner, location.clone()));
     }
-    index.constant_literal(&selected?.1)
+    Some(selected?.1)
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -607,6 +729,7 @@ pub enum CallbackResult {
     Iteration(#[serde(with = "shared_arc")] Arc<Self>, bool),
     Array(Vec<(String, Self)>),
     Branches(#[serde(with = "shared_arc")] Arc<[Self]>),
+    DocumentedCallable(#[serde(with = "shared_arc")] Arc<LocalDocAlias>),
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -702,7 +825,8 @@ impl CallbackResult {
         match self {
             Self::FunctionCallable { .. }
             | Self::MethodCallable { .. }
-            | Self::ClosureCallable { .. } => true,
+            | Self::ClosureCallable { .. }
+            | Self::DocumentedCallable(..) => true,
             Self::Branches(branches) => {
                 !branches.is_empty() && branches.iter().all(Self::is_call_target)
             }
@@ -979,6 +1103,7 @@ impl CallbackResult {
                     result.resolve_with_budget(index, inputs, remaining)
                 })
             }
+            Self::DocumentedCallable(alias) => returned_value(alias.callable_return(index)),
             Self::Iteration(iterable, key) => resolve_iteration(
                 index,
                 iterable.resolve_with_budget(index, inputs, remaining),
@@ -1066,6 +1191,14 @@ fn callable_return_with_flow(
         }
         CallbackResult::ClosureCallable { .. } => {
             closure_return(index, target, closure_arguments.unwrap_or(arguments))
+        }
+        CallbackResult::DocumentedCallable(alias) => {
+            let ty = alias.callable_return(index);
+            if preserve_never && ty == TypeRef::Scalar("never") {
+                ty
+            } else {
+                returned_value(ty)
+            }
         }
         CallbackResult::Branches(branches) => {
             let mut values = None;
@@ -1215,8 +1348,10 @@ pub fn describe(ty: &TypeRef) -> String {
         | TypeRef::PropertyRead(..)
         | TypeRef::ArrayElement(..)
         | TypeRef::KeyOf(..)
+        | TypeRef::ValueOf(..)
         | TypeRef::OffsetType(..)
         | TypeRef::CallbackParameter(..)
+        | TypeRef::LocalDocAlias(..)
         | TypeRef::CallOutput(..)
         | TypeRef::AssertedMember(..)
         | TypeRef::DynamicClass(..)
@@ -1476,6 +1611,28 @@ impl<F: FnMut(&str) -> Option<TypeRef>> TypeText<'_, F> {
             .and_then(|text| text.strip_suffix('>'))
         {
             return TypeRef::KeyOf(Box::new(self.union(source)));
+        }
+        if let Some(source) = text
+            .strip_prefix("value-of<")
+            .and_then(|text| text.strip_suffix('>'))
+        {
+            let source = source.trim();
+            let operand = if let Some((class, name)) = source.split_once("::")
+                && !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80)
+                && let TypeRef::Class(class) = self.atom(class)
+            {
+                TypeRef::Constant(Arc::new(ConstantReference::Class {
+                    class,
+                    name: name.to_owned(),
+                    scope: self.class.map(str::to_owned),
+                }))
+            } else {
+                self.union(source)
+            };
+            return TypeRef::ValueOf(Box::new(operand));
         }
         if let Some((base, args)) = generic_parts(text) {
             return generic_type(base, self.ctx, self.class, self.parent, || {
@@ -1973,7 +2130,7 @@ fn function_return_with_args(
                 continue;
             }
             let result = call.return_type(ret, &bindings, &|ty, bindings| {
-                ty.substitute(ctx, None, bindings)
+                ty.substitute(index, ctx, None, bindings)
             });
             if result == TypeRef::Unknown {
                 continue;
@@ -2039,12 +2196,18 @@ struct ReturnAnnotation<'a> {
 impl<'a> ReturnAnnotation<'a> {
     fn substitute(
         self,
+        index: &WorkspaceIndex,
         ctx: &NsContext,
         class: Option<&str>,
         bindings: &[(String, TypeRef)],
     ) -> TypeRef {
         let Some(arguments) = self.arguments else {
-            return substitute(self.text, ctx, class, bindings);
+            return substitute_parsed(
+                parse_type_text(self.text, ctx, class, None),
+                ctx,
+                bindings,
+                Some(index),
+            );
         };
         generic_type(self.text, ctx, class, None, || arguments.to_vec())
     }
@@ -2376,7 +2539,7 @@ pub fn argument_bound_violation(
     }
     for (template, bound) in &doc.template_bounds {
         let (_, actual) = bindings.iter().find(|(name, _)| name == template)?;
-        let expected = substitute(bound, ctx, None, &bindings);
+        let expected = resolve_doc_type(index, substitute(bound, ctx, None, &bindings));
         if known(index, actual)
             && known(index, &expected)
             && !within_bound(index, actual, &expected)
@@ -2435,25 +2598,26 @@ fn parse_generic_contract(
     class: Option<&str>,
     parent: Option<&str>,
 ) -> TypeRef {
-    if doc.templates.is_empty() {
-        parse_type_text(text, ctx, class, parent)
+    let ty = parse_type_text(text, ctx, class, parent);
+    if doc.templates.is_empty() && !has_doc_projection(text) {
+        ty
     } else {
         let unbound: Vec<_> = doc
             .templates
             .iter()
             .map(|name| (name.clone(), TypeRef::Unknown))
             .collect();
-        substitute(text, ctx, class, &unbound)
+        substitute_parsed(ty, ctx, &unbound, None)
     }
 }
 
 pub(super) fn documented_generic_return(
+    text: &str,
     doc: &docblock::DocBlock,
     ctx: &NsContext,
     class: Option<&str>,
     parent: Option<&str>,
 ) -> Option<TypeRef> {
-    let (_, text) = doc.return_annotations().next()?;
     let expected = parse_generic_contract(text, doc, ctx, class, parent);
     fn has_generic(ty: &TypeRef) -> bool {
         match ty {
@@ -2462,12 +2626,12 @@ pub(super) fn documented_generic_return(
             _ => false,
         }
     }
-    has_generic(&expected).then_some(expected)
+    (has_generic(&expected) || text.contains("value-of<")).then_some(expected)
 }
 
 pub(crate) fn resolved_return_value(index: &WorkspaceIndex, value: &super::ReturnValue) -> TypeRef {
     match value {
-        super::ReturnValue::Inferred(ty) => resolve_value(index, ty),
+        super::ReturnValue::Inferred(ty) => resolve_literal_value(index, ty),
         super::ReturnValue::LiteralArray(fields) => TypeRef::ArrayShape(
             fields
                 .iter()
@@ -2508,16 +2672,27 @@ fn return_value_mismatch(
     }
     if let (super::ReturnValue::LiteralArray(literal), TypeRef::ArrayShape(fields, false)) =
         (value, given)
-        && let Some((_, key, expected_value)) = container_slots(expected)
     {
-        return literal
-            .iter()
-            .zip(fields)
-            .any(|((name, value), (_, given))| {
+        let mut entries = literal.iter().zip(fields);
+        if let Some((_, key, expected_value)) = container_slots(expected) {
+            return entries.any(|((name, value), (_, given))| {
                 key.is_some_and(|key| {
                     contract_slot_mismatch(index, &shape_key_type(name), key, depth + 1)
                 }) || return_value_mismatch(index, value, given, expected_value, depth + 1)
             });
+        }
+        if let TypeRef::ArrayShape(expected_fields, _) = expected {
+            // Literal fields are present. The parsed annotation also contains
+            // optional keys, so absence alone cannot establish a mismatch.
+            return entries.any(|((name, value), (_, given))| {
+                expected_fields
+                    .iter()
+                    .find(|(field, _)| field == name)
+                    .is_some_and(|(_, expected)| {
+                        return_value_mismatch(index, value, given, expected, depth + 1)
+                    })
+            });
+        }
     }
     contract_slot_mismatch(index, given, expected, depth)
 }
@@ -2695,6 +2870,14 @@ fn contract_slot_mismatch(
                 && !within_bound(index, expected, actual)
         }
     }
+}
+
+pub(crate) fn documented_callable_argument_mismatch(
+    index: &WorkspaceIndex,
+    given: &TypeRef,
+    expected: &TypeRef,
+) -> bool {
+    contract_slot_mismatch(index, &resolve_literal_value(index, given), expected, 0)
 }
 
 fn nominal_domains_disjoint(index: &WorkspaceIndex, first: &str, second: &str) -> bool {
@@ -2909,7 +3092,12 @@ pub(crate) fn dependent_argument_types(
                     (name == written && has_doc_projection(bound)).then_some(bound.as_str())
                 })?
             };
-            let expected = substitute(contract, ctx, class, &bindings);
+            let expected = substitute_parsed(
+                parse_type_text(contract, ctx, class, None),
+                ctx,
+                &bindings,
+                Some(index),
+            );
             let actual = resolve_literal_value(index, value);
             (expected != TypeRef::Unknown && actual != TypeRef::Unknown)
                 .then_some((position, expected, actual))
@@ -3094,6 +3282,7 @@ pub(super) fn array_offset(base: TypeRef, key: ArrayKey<TypeRef>) -> TypeRef {
         | TypeRef::PropertyRead(..)
         | TypeRef::ArrayElement(..)
         | TypeRef::CallbackParameter(..)
+        | TypeRef::LocalDocAlias(..)
         | TypeRef::CallOutput(..)
         | TypeRef::AssertedMember(..)
         | TypeRef::DynamicClass(..)
@@ -3162,6 +3351,13 @@ fn resolve_literal_value(index: &WorkspaceIndex, ty: &TypeRef) -> TypeRef {
             .literal(index)
             .map_or(TypeRef::Unknown, ConstantLiteral::as_type),
         ty if ty.literal_scalar().is_some() => ty.clone(),
+        TypeRef::ArrayShape(fields, open) => TypeRef::ArrayShape(
+            fields
+                .iter()
+                .map(|(key, ty)| (key.clone(), resolve_literal_value(index, ty)))
+                .collect(),
+            *open,
+        ),
         TypeRef::Union(parts) => parts
             .iter()
             .map(|part| resolve_literal_value(index, part))
@@ -3228,6 +3424,104 @@ fn keys_of(source: &TypeRef) -> TypeRef {
     }
 }
 
+fn values_of(source: TypeRef, index: Option<&WorkspaceIndex>) -> TypeRef {
+    match source {
+        TypeRef::ArrayShape(fields, false) => fields
+            .into_iter()
+            .map(|(_, ty)| ty)
+            .filter(|ty| *ty != TypeRef::Scalar("never"))
+            .reduce(super::symbols::union)
+            .unwrap_or(TypeRef::Scalar("never")),
+        TypeRef::Generic(base, args) if matches!(*base, TypeRef::Scalar("array" | "iterable")) => {
+            match args.as_slice() {
+                [value] | [_, value] => value.clone(),
+                _ => TypeRef::Unknown,
+            }
+        }
+        TypeRef::Union(parts) => parts
+            .into_iter()
+            .map(|part| values_of(part, index))
+            .filter(|ty| *ty != TypeRef::Scalar("never"))
+            .reduce(super::symbols::union)
+            .unwrap_or(TypeRef::Scalar("never")),
+        TypeRef::Class(ref class) => index.map_or_else(
+            || TypeRef::ValueOf(Box::new(source.clone())),
+            |index| {
+                backed_enum_values(index, class)
+                    .unwrap_or_else(|| resolve_iteration(index, source.clone(), false, 16))
+            },
+        ),
+        TypeRef::Generic(..) | TypeRef::ValueOf(..) if index.is_none() => {
+            TypeRef::ValueOf(Box::new(source))
+        }
+        TypeRef::Generic(..) => {
+            resolve_iteration(index.expect("live projection"), source, false, 16)
+        }
+        TypeRef::Constant(reference) => {
+            let Some(index) = index else {
+                return TypeRef::ValueOf(Box::new(TypeRef::Constant(reference)));
+            };
+            let ConstantReference::Class { class, name, scope } = reference.as_ref() else {
+                return TypeRef::Unknown;
+            };
+            class_constant_location(index, class, name, scope.as_deref())
+                .and_then(|location| {
+                    let file = index.file_for(&location)?;
+                    let position = file
+                        .literal_arrays
+                        .binary_search_by_key(&location.index, |(decl, _)| *decl)
+                        .ok()?;
+                    Some(values_of(
+                        file.literal_arrays[position].1.clone(),
+                        Some(index),
+                    ))
+                })
+                .unwrap_or_default()
+        }
+        _ => TypeRef::Unknown,
+    }
+}
+
+fn backed_enum_values(index: &WorkspaceIndex, class: &str) -> Option<TypeRef> {
+    let mut entries = index.class_entries(class);
+    let (Some((file, ordinal)), None) = (entries.next(), entries.next()) else {
+        return None;
+    };
+    let decl = &file.decls[ordinal];
+    if decl.kind != DeclKind::Enum {
+        return None;
+    }
+    let backing = decl.type_text.as_deref().and_then(scalar_name);
+    let Some(backing @ ("int" | "string")) = backing else {
+        return Some(TypeRef::Unknown);
+    };
+    let mut values = TypeRef::Scalar("never");
+    for (ordinal, _) in file.decls.iter().enumerate().filter(|(_, case)| {
+        case.kind == DeclKind::EnumCase
+            && case
+                .container
+                .as_deref()
+                .is_some_and(|owner| owner.eq_ignore_ascii_case(&decl.fqn))
+    }) {
+        let Ok(position) = file
+            .literal_constants
+            .binary_search_by_key(&ordinal, |(decl, _)| *decl)
+        else {
+            return Some(TypeRef::Scalar(backing));
+        };
+        let value = file.literal_constants[position].1.clone().as_type();
+        if value.literal_scalar() != Some(backing) {
+            return Some(TypeRef::Scalar(backing));
+        }
+        values = if values == TypeRef::Scalar("never") {
+            value
+        } else {
+            super::symbols::union(values, value)
+        };
+    }
+    Some(values)
+}
+
 fn doc_offset(source: TypeRef, key: TypeRef) -> TypeRef {
     if !doc_key_within(&key, &array_key_type()) {
         return TypeRef::Unknown;
@@ -3257,6 +3551,7 @@ fn doc_key_within(key: &TypeRef, domain: &TypeRef) -> bool {
 
 pub(crate) fn has_doc_projection(text: &str) -> bool {
     text.contains("key-of<")
+        || text.contains("value-of<")
         || text
             .as_bytes()
             .windows(2)
@@ -3306,6 +3601,7 @@ pub fn iteration_type(base: TypeRef, key: bool) -> TypeRef {
         | TypeRef::PropertyRead(..)
         | TypeRef::ArrayElement(..)
         | TypeRef::CallbackParameter(..)
+        | TypeRef::LocalDocAlias(..)
         | TypeRef::CallOutput(..)
         | TypeRef::AssertedMember(..)
         | TypeRef::DynamicClass(..)
@@ -3894,6 +4190,7 @@ pub(crate) fn dynamic_class(ty: TypeRef) -> TypeRef {
         | TypeRef::PropertyRead(..)
         | TypeRef::ArrayElement(..)
         | TypeRef::CallbackParameter(..)
+        | TypeRef::LocalDocAlias(..)
         | TypeRef::CallOutput(..)
         | TypeRef::AssertedMember(..)
         | TypeRef::Constant(..)
@@ -3919,6 +4216,7 @@ pub fn resolve_value(index: &WorkspaceIndex, ty: &TypeRef) -> TypeRef {
             resolve_array_offset(index, resolve_value(index, base), key)
         }
         TypeRef::KeyOf(source) => keys_of(&resolve_value(index, source)),
+        TypeRef::ValueOf(source) => resolve_doc_type(index, TypeRef::ValueOf(source.clone())),
         TypeRef::OffsetType(source, key) => doc_offset(
             resolve_value(index, source),
             resolve_literal_value(index, key),
@@ -3936,6 +4234,7 @@ pub fn resolve_value(index: &WorkspaceIndex, ty: &TypeRef) -> TypeRef {
         TypeRef::CallbackParameter(parameter) => {
             resolve_callback_parameter(index, parameter).unwrap_or_default()
         }
+        TypeRef::LocalDocAlias(annotated) => annotated.resolve(index),
         TypeRef::CallOutput(..) => resolve_call_output(index, ty),
         TypeRef::AssertedMember(member) => resolve_asserted_member(index, member),
         TypeRef::DynamicClass(input) => dynamic_class(resolve_value(index, input)),
@@ -4143,47 +4442,65 @@ pub(crate) fn substitute(
     class: Option<&str>,
     bindings: &[(String, TypeRef)],
 ) -> TypeRef {
+    substitute_parsed(parse_type_text(text, ctx, class, None), ctx, bindings, None)
+}
+
+fn substitute_parsed(
+    ty: TypeRef,
+    ctx: &NsContext,
+    bindings: &[(String, TypeRef)],
+    index: Option<&WorkspaceIndex>,
+) -> TypeRef {
     let names: Vec<_> = bindings
         .iter()
         .filter_map(|(name, ty)| class_from_type_text(name, ctx).map(|name| (name, ty.clone())))
         .collect();
-    substitute_type_names(parse_type_text(text, ctx, class, None), &names)
+    substitute_type_names(ty, &names, index)
 }
 
-fn substitute_type_names(ty: TypeRef, names: &[(String, TypeRef)]) -> TypeRef {
+pub(crate) fn resolve_doc_type(index: &WorkspaceIndex, ty: TypeRef) -> TypeRef {
+    substitute_type_names(ty, &[], Some(index))
+}
+
+fn substitute_type_names(
+    ty: TypeRef,
+    names: &[(String, TypeRef)],
+    index: Option<&WorkspaceIndex>,
+) -> TypeRef {
     match ty {
         TypeRef::Class(ref name) => names
             .iter()
             .find(|(key, _)| key == name)
             .map_or(ty.clone(), |(_, value)| value.clone()),
-        TypeRef::KeyOf(source) => keys_of(&substitute_type_names(*source, names)),
+        TypeRef::ValueOf(source) => values_of(substitute_type_names(*source, names, index), index),
+        TypeRef::KeyOf(source) => keys_of(&substitute_type_names(*source, names, index)),
         TypeRef::OffsetType(source, key) => doc_offset(
-            substitute_type_names(*source, names),
-            substitute_type_names(*key, names),
+            substitute_type_names(*source, names, index),
+            substitute_type_names(*key, names, index),
         ),
         TypeRef::ArrayShape(fields, open) => TypeRef::ArrayShape(
             fields
                 .into_iter()
-                .map(|(key, ty)| (key, substitute_type_names(ty, names)))
+                .map(|(key, ty)| (key, substitute_type_names(ty, names, index)))
                 .collect(),
             open,
         ),
         TypeRef::Generic(base, args) => TypeRef::Generic(
             base,
             args.into_iter()
-                .map(|arg| substitute_type_names(arg, names))
+                .map(|arg| substitute_type_names(arg, names, index))
                 .collect(),
         ),
         TypeRef::Union(parts) => TypeRef::Union(
             parts
                 .into_iter()
-                .map(|part| substitute_type_names(part, names))
+                .map(|part| substitute_type_names(part, names, index))
                 .collect(),
         ),
         TypeRef::Intersection(parts) => TypeRef::Intersection(
             parts
                 .into_iter()
-                .map(|part| substitute_type_names(part, names))
+                .map(|part| substitute_type_names(part, names, index))
                 .collect(),
         ),
         ty => ty,
@@ -4192,6 +4509,7 @@ fn substitute_type_names(ty: TypeRef, names: &[(String, TypeRef)]) -> TypeRef {
 
 /// Class-scoped aliases stay in the indexed declaration's docblock. Imports
 /// query the live index so an edit to the provider updates existing callers.
+#[derive(Clone, Copy)]
 pub(crate) struct ClassTypeAliases<'a> {
     index: &'a WorkspaceIndex,
     doc: &'a str,
@@ -4240,7 +4558,7 @@ impl<'a> ClassTypeAliases<'a> {
             },
         }
         .union(text);
-        (remaining < 64).then(|| substitute_type_names(ty, &[]))
+        (remaining < 64).then(|| resolve_doc_type(self.index, ty))
     }
 
     fn resolve(
@@ -4266,7 +4584,7 @@ impl<'a> ClassTypeAliases<'a> {
                     resolve: |name: &str| self.resolve(name, path, remaining),
                 }
                 .union(&text);
-                substitute_type_names(ty, &[])
+                resolve_doc_type(self.index, ty)
             }
             Some(docblock::TypeAlias::Imported { name, class }) => {
                 class_from_type_text(class, self.ctx)
@@ -4278,6 +4596,133 @@ impl<'a> ClassTypeAliases<'a> {
         };
         path.pop();
         Some(ty)
+    }
+
+    fn callable_alias(self, name: &str) -> Option<CallableAnnotation<'a>> {
+        let mut scope = self;
+        let mut text: Cow<'_, str> = Cow::Borrowed(name);
+        let mut seen = Vec::new();
+        loop {
+            let key = (scope.owner, text.to_string());
+            if seen.len() == 16 || seen.contains(&key) {
+                return None;
+            }
+            seen.push(key);
+            match docblock::type_alias(scope.doc, &text)?? {
+                docblock::TypeAlias::Local(body) => {
+                    if callable_parts(&body).is_some() {
+                        return Some(CallableAnnotation {
+                            text: body,
+                            aliases: Some(scope),
+                            aliased: true,
+                        });
+                    }
+                    text = body;
+                }
+                docblock::TypeAlias::Imported { name, class } => {
+                    let class = class_from_type_text(class, scope.ctx)?;
+                    scope = Self::new(scope.index, &class)?;
+                    text = Cow::Borrowed(name);
+                }
+            }
+        }
+    }
+}
+
+struct CallableAnnotation<'a> {
+    text: Cow<'a, str>,
+    aliases: Option<ClassTypeAliases<'a>>,
+    aliased: bool,
+}
+
+impl<'a> CallableAnnotation<'a> {
+    fn new(text: &'a str, aliases: Option<ClassTypeAliases<'a>>) -> Option<Self> {
+        let direct = |text| Self {
+            text: Cow::Borrowed(text),
+            aliases,
+            aliased: false,
+        };
+        let Some(scope) = aliases else {
+            return Some(direct(text));
+        };
+        let text = text.trim();
+        if callable_signature(text).is_some() {
+            return Some(direct(text));
+        }
+        let alternatives = split_top(text, '|').unwrap_or_else(|| vec![text]);
+        let mut candidates = alternatives.into_iter().filter_map(|part| {
+            let part = part.trim();
+            let part = part
+                .strip_prefix('(')
+                .and_then(|inner| inner.strip_suffix(')'))
+                .unwrap_or(part);
+            if callable_signature(part).is_some() {
+                Some(direct(part))
+            } else {
+                scope.callable_alias(part.strip_prefix('?').unwrap_or(part))
+            }
+        });
+        let first = candidates.next()?;
+        candidates.next().is_none().then_some(first)
+    }
+
+    fn parameter_type(
+        &self,
+        index: &WorkspaceIndex,
+        text: &str,
+        ctx: &NsContext,
+        receiver: Option<&TypeRef>,
+        bindings: &[(String, TypeRef)],
+        owner: Option<&str>,
+    ) -> TypeRef {
+        if let Some(scope) = self.aliases {
+            if text == "$this" {
+                return receiver.cloned().unwrap_or_default();
+            }
+            let class = receiver.and_then(class_of);
+            let (ctx, class, bindings) = if self.aliased {
+                let bindings = if owner.is_some_and(|owner| owner.eq_ignore_ascii_case(scope.owner))
+                {
+                    bindings
+                } else {
+                    &[]
+                };
+                (scope.ctx, scope.owner, bindings)
+            } else {
+                (ctx, class.as_deref().unwrap_or(scope.owner), bindings)
+            };
+            let ty = scope
+                .substitute(text, ctx, class, bindings)
+                .unwrap_or_else(|| substitute(text, ctx, Some(class), bindings));
+            return resolve_literal_value(index, &ty);
+        }
+        callback_parameter_type(index, text, ctx, receiver, bindings)
+    }
+
+    fn output_pattern(
+        &self,
+        text: &str,
+        ctx: &NsContext,
+        class: Option<&str>,
+        owner: Option<&str>,
+    ) -> Option<TypeRef> {
+        if let Some(scope) = self.aliases {
+            // Templates in an imported signature belong to the provider.
+            if self.aliased && !owner.is_some_and(|owner| owner.eq_ignore_ascii_case(scope.owner)) {
+                return None;
+            }
+            let (ctx, class) = if self.aliased {
+                (scope.ctx, scope.owner)
+            } else {
+                (ctx, class.unwrap_or(scope.owner))
+            };
+            return Some(
+                scope
+                    .substitute(text, ctx, class, &[])
+                    .unwrap_or_else(|| parse_type_text(text, ctx, Some(class), None)),
+            );
+        }
+        Some(parse_type_text(text, ctx, class, None))
     }
 }
 
@@ -4314,6 +4759,8 @@ pub(crate) fn bind_callable_templates(
     let supplied = inferred.clone();
     let method_start = bindings.len();
     bindings.extend_from_slice(&inferred);
+    let owner = decl.container.as_deref();
+    let aliases = owner.and_then(|owner| ClassTypeAliases::new(index, owner));
     let mut callbacks: Vec<_> = args
         .values
         .iter()
@@ -4328,15 +4775,27 @@ pub(crate) fn bind_callable_templates(
             };
             let name = &decl.params.get(parameter)?.name;
             let annotation = doc.params.iter().find(|param| &param.name == name)?;
-            let signature = callable_parts(&annotation.type_text)?;
-            let output = signature.output?;
-            Some((parameter, position, value, signature, output))
+            let annotation = CallableAnnotation::new(&annotation.type_text, aliases)?;
+            // Plain parameter types have no callback output to specialize.
+            if !annotation.text.contains('(') {
+                return None;
+            }
+            Some((parameter, position, value, annotation))
         })
         .collect();
     // A callback can supply the input of a following callback, even when
     // the caller writes named arguments in a different order.
     callbacks.sort_by_key(|(parameter, ..)| *parameter);
-    for (_, position, value, signature, output) in callbacks {
+    for (_, position, value, annotation) in callbacks {
+        let Some(signature) = callable_parts(&annotation.text) else {
+            continue;
+        };
+        let Some(output) = signature
+            .output
+            .and_then(|output| annotation.output_pattern(output, ctx, class, owner))
+        else {
+            continue;
+        };
         let value = resolve_value(index, value);
         if signature.closure_only && value != TypeRef::Unknown && !is_closure(&value) {
             continue;
@@ -4344,7 +4803,9 @@ pub(crate) fn bind_callable_templates(
         let inputs = signature.parameters;
         let inputs: Vec<_> = inputs
             .iter()
-            .map(|param| callback_parameter_type(index, param.text, ctx, receiver, bindings))
+            .map(|param| {
+                annotation.parameter_type(index, param.text, ctx, receiver, bindings, owner)
+            })
             .collect();
         let result = match args
             .callbacks
@@ -4355,7 +4816,6 @@ pub(crate) fn bind_callable_templates(
             None => method_return(index, &value, "__invoke", &callback_arguments(&inputs)),
         };
         let ty = returned_value(result);
-        let output = parse_type_text(output, ctx, class, None);
         let mut projected = supplied.clone();
         if bind_pattern(&output, &ty, ctx, &mut projected) {
             for ((_, combined), (_, output)) in inferred.iter_mut().zip(projected) {
@@ -4372,7 +4832,7 @@ pub(crate) fn bind_callable_templates(
         }
     }
     for (name, bound) in &doc.template_bounds {
-        let expected = substitute(bound, ctx, class, bindings);
+        let expected = resolve_doc_type(index, substitute(bound, ctx, class, bindings));
         if let Some((_, actual)) = bindings.iter_mut().find(|(template, _)| template == name)
             && !within_bound(index, actual, &expected)
         {
@@ -4786,6 +5246,7 @@ fn method_call_return(
             | TypeRef::PropertyRead(..)
             | TypeRef::ArrayElement(..)
             | TypeRef::CallbackParameter(..)
+            | TypeRef::LocalDocAlias(..)
             | TypeRef::CallOutput(..)
             | TypeRef::AssertedMember(..)
             | TypeRef::DynamicClass(..)
@@ -5092,7 +5553,7 @@ fn documented_member_return(
                     used_alias.set(true);
                     ty
                 } else {
-                    annotation.substitute(ctx, Some(class), bindings)
+                    annotation.substitute(index, ctx, Some(class), bindings)
                 }
             };
             if annotation.arguments.is_none()
@@ -5121,7 +5582,7 @@ fn documented_member_return(
                 })
             }
         });
-        let documented = returned_value(documented);
+        let documented = returned_value(resolve_doc_type(index, documented));
         if strict || specific || dependent || text.contains(" is ") || used_alias.get() {
             if documented != TypeRef::Unknown
                 && native()
@@ -5498,7 +5959,7 @@ fn declared_call_output(
         );
         let parse = |text: &str| {
             call.return_type(text, &bindings, &|annotation, bindings| {
-                annotation.substitute(call.ctx, owner, bindings)
+                annotation.substitute(call.index, call.ctx, owner, bindings)
             })
         };
         let mut result = written.map(|param| parse(&param.type_text));
@@ -5760,7 +6221,10 @@ fn documented_callback_parameter(
             .map(|param| param.name.as_str())
     })?;
     let annotation = doc.params.iter().find(|param| param.name == name)?;
-    let parameters = callable_parameters(&annotation.type_text)?;
+    let owner = decl.container.as_deref();
+    let aliases = owner.and_then(|owner| ClassTypeAliases::new(index, owner));
+    let annotation = CallableAnnotation::new(&annotation.type_text, aliases)?;
+    let parameters = callable_parts(&annotation.text)?.parameters;
     let Some(tail) = parameters
         .get(parameter.parameter..)
         .filter(|tail| !tail.is_empty())
@@ -5778,24 +6242,8 @@ fn documented_callback_parameter(
         _ => Vec::new(),
     };
     bind_callable_templates(index, decl, ctx, receiver, doc, args, &mut bindings);
-    let aliases = decl
-        .container
-        .as_deref()
-        .and_then(|owner| ClassTypeAliases::new(index, owner));
-    let class = aliases.as_ref().and_then(|_| receiver.and_then(class_of));
     let resolve = |param: &CallableParameter<'_>| {
-        if let Some(ty) = aliases.as_ref().and_then(|aliases| {
-            aliases.substitute(
-                param.text,
-                ctx,
-                class.as_deref().unwrap_or(aliases.owner),
-                &bindings,
-            )
-        }) {
-            resolve_literal_value(index, &ty)
-        } else {
-            callback_parameter_type(index, param.text, ctx, receiver, &bindings)
-        }
+        annotation.parameter_type(index, param.text, ctx, receiver, &bindings, owner)
     };
     Some(if parameter.variadic {
         callback_rest_type(tail.iter().map(resolve))
@@ -5826,20 +6274,76 @@ pub(crate) fn callback_rest_type(items: impl Iterator<Item = TypeRef>) -> TypeRe
     )
 }
 
-pub(crate) struct CallableParameter<'a> {
+struct CallableParameter<'a> {
     pub text: &'a str,
     pub variadic: bool,
+    name: Option<&'a str>,
+    by_ref: bool,
+    optional: bool,
 }
 
-pub(crate) fn callable_parameters(text: &str) -> Option<Vec<CallableParameter<'_>>> {
-    callable_parts(text).map(|signature| signature.parameters)
+pub(crate) struct CallableDocParam {
+    pub name: String,
+    pub ty: TypeRef,
+    pub by_ref: bool,
+    pub variadic: bool,
+    pub optional: bool,
+}
+
+pub(crate) struct CallableContract {
+    pub params: Vec<CallableDocParam>,
+    pub output: TypeRef,
+    pub closure_only: bool,
+}
+
+pub(crate) fn documented_callable_contract<'a>(
+    index: &'a WorkspaceIndex,
+    text: &'a str,
+    aliases: Option<ClassTypeAliases<'a>>,
+    ctx: &NsContext,
+    receiver: Option<&TypeRef>,
+    bindings: &[(String, TypeRef)],
+    owner: Option<&str>,
+) -> Option<CallableContract> {
+    if callable_signature(text).is_none()
+        && let Some(alternatives) = split_top(text, '|')
+        && alternatives
+            .iter()
+            .filter(|part| part.trim() != "null")
+            .count()
+            > 1
+    {
+        // Another annotation branch could accept the same value.
+        return None;
+    }
+    let annotation = CallableAnnotation::new(text, aliases)?;
+    let signature = callable_parts(&annotation.text)?;
+    let resolve = |text| annotation.parameter_type(index, text, ctx, receiver, bindings, owner);
+    Some(CallableContract {
+        params: signature
+            .parameters
+            .iter()
+            .map(|param| CallableDocParam {
+                name: param.name.unwrap_or_default().to_owned(),
+                ty: resolve(param.text),
+                by_ref: param.by_ref,
+                variadic: param.variadic,
+                optional: param.optional,
+            })
+            .collect(),
+        output: signature.output.map_or(TypeRef::Unknown, resolve),
+        closure_only: signature.closure_only,
+    })
 }
 
 fn callable_parameter(text: &str) -> CallableParameter<'_> {
     let text = text.trim();
+    let optional = text.ends_with('=');
     let text = text.strip_suffix('=').unwrap_or(text).trim_end();
     let mut variadic = false;
     let mut ty = text;
+    let mut name = None;
+    let mut by_ref = false;
     // Strip a top-level variable name and its reference marker. Nested
     // callable signatures and array shape fields can contain whitespace.
     if let Some(parts) = split_top(text, ' ')
@@ -5851,6 +6355,8 @@ fn callable_parameter(text: &str) -> CallableParameter<'_> {
     {
         let prefix = text[..text.len() - token.len()].trim_end();
         variadic = token.contains("...") || prefix.ends_with("...");
+        name = token.split_once('$').map(|(_, name)| name);
+        by_ref = token.starts_with('&') || prefix.trim_end_matches("...").trim_end().ends_with('&');
         ty = prefix
             .trim_end_matches("...")
             .trim_end()
@@ -5861,7 +6367,13 @@ fn callable_parameter(text: &str) -> CallableParameter<'_> {
         variadic = true;
         ty = rest.trim();
     }
-    CallableParameter { text: ty, variadic }
+    CallableParameter {
+        text: ty,
+        variadic,
+        name,
+        by_ref,
+        optional,
+    }
 }
 
 struct CallableSignature<'a> {
@@ -5891,43 +6403,33 @@ fn callable_parts(text: &str) -> Option<CallableSignature<'_>> {
 }
 
 fn callable_signature(text: &str) -> Option<CallableSignature<'_>> {
-    let (kind, rest) = text.trim().split_once('(')?;
+    let text = text.trim();
+    let open = text.find('(')?;
+    let kind = &text[..open];
     if !matches!(kind, "callable" | "\\Closure" | "Closure") {
         return None;
     }
-    let mut depth = 1;
-    for (offset, ch) in rest.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    let tail = rest[offset + 1..].trim();
-                    let output = if tail.is_empty() {
-                        None
-                    } else {
-                        Some(tail.strip_prefix(':')?.trim())
-                    };
-                    let params = rest[..offset].trim();
-                    return Some(CallableSignature {
-                        parameters: if params.is_empty() {
-                            Vec::new()
-                        } else {
-                            split_top(params, ',')
-                                .unwrap_or_else(|| vec![params])
-                                .into_iter()
-                                .map(callable_parameter)
-                                .collect()
-                        },
-                        output,
-                        closure_only: kind != "callable",
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-    None
+    let (close, _) = docblock::top_level(text).find(|(_, byte)| *byte == b')')?;
+    let tail = text[close + 1..].trim();
+    let output = if tail.is_empty() {
+        None
+    } else {
+        Some(tail.strip_prefix(':')?.trim())
+    };
+    let params = text[open + 1..close].trim();
+    Some(CallableSignature {
+        parameters: if params.is_empty() {
+            Vec::new()
+        } else {
+            split_top(params, ',')
+                .unwrap_or_else(|| vec![params])
+                .into_iter()
+                .map(callable_parameter)
+                .collect()
+        },
+        output,
+        closure_only: kind != "callable",
+    })
 }
 
 /// The class a type denotes for member lookup: the class itself, or the first
@@ -5947,12 +6449,14 @@ pub fn class_of(ty: &TypeRef) -> Option<String> {
         | TypeRef::PropertyRead(..)
         | TypeRef::ArrayElement(..)
         | TypeRef::CallbackParameter(..)
+        | TypeRef::LocalDocAlias(..)
         | TypeRef::CallOutput(..)
         | TypeRef::AssertedMember(..)
         | TypeRef::DynamicClass(..)
         | TypeRef::Iteration(..)
         | TypeRef::ArrayShape(..)
         | TypeRef::KeyOf(..)
+        | TypeRef::ValueOf(..)
         | TypeRef::OffsetType(..)
         | TypeRef::ClassString(_)
         | TypeRef::Scalar(_)

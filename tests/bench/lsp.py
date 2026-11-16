@@ -19,6 +19,8 @@ import time
 from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 
+from lsp_frameworks import locations_match, position_at
+
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = ROOT / "crates/php-ls/tests/fixtures/project"
 DEFAULT_COMMAND = shlex.join([str(ROOT / "target/release/php-ls"), "--stdio"])
@@ -290,7 +292,7 @@ async def run(command, root, workload, timeout, queries, target_check="file", al
     document = {"uri": path.as_uri()}
     cases = [
         ({"textDocument": document, "position": {"line": line, "character": column}},
-         target.as_uri(), declaration_line(text, line, column, target) if target_check != "file" else None)
+         target.as_uri(), declaration_span(text, line, column, target) if target_check != "file" else None)
         for line, column, target in probes
     ]
 
@@ -309,11 +311,11 @@ async def run(command, root, workload, timeout, queries, target_check="file", al
             final_round = session.index_done_at is not None
             remaining = []
             for index in pending:
-                params, target, target_line = cases[index]
+                params, target, declaration = cases[index]
                 started = time.perf_counter()
                 locations = await session.request("textDocument/definition", params)
                 during_index.append(elapsed(started))
-                if target_found(locations, target, target_line, target_check):
+                if target_found(locations, target, declaration, target_check):
                     first[index] = elapsed(launched)
                 else:
                     remaining.append(index)
@@ -329,57 +331,57 @@ async def run(command, root, workload, timeout, queries, target_check="file", al
         index_ms = (session.index_done_at - launched) * 1000
         covered = []
         missed = []
-        for params, target, target_line in cases:
+        for params, target, declaration in cases:
             locations = await session.request("textDocument/definition", params)
-            if target_found(locations, target, target_line, target_check):
-                covered.append((params, target, target_line))
+            if target_found(locations, target, declaration, target_check):
+                covered.append((params, target, declaration))
             else:
+                target_line = declaration[0]["line"] if declaration else None
                 missed.append((target, target_line, params["position"]["line"]))
         durations = []
         for index in range(queries):
             if not covered:
                 break
-            params, target, target_line = covered[index % len(covered)]
+            params, target, declaration = covered[index % len(covered)]
             started = time.perf_counter()
             locations = await session.request("textDocument/definition", params)
             durations.append(elapsed(started))
-            if not target_found(locations, target, target_line, target_check):
+            if not target_found(locations, target, declaration, target_check):
                 raise RuntimeError(f"Warm definition did not resolve to {target}: {locations}")
     return (info.get("serverInfo"), initialize, first, index_ms, durations, missed,
             session.peak_rss_mib, session.index_counts, during_index, session.startup_ms)
 
 
-def declaration_line(probe, line, column, target):
+def declaration_span(probe, line, column, target):
     expression = probe.splitlines()[line]
     constructor = re.search(r"\bnew\s+([\w\\]+)\(", expression)
     if constructor:
         name = constructor[1].rsplit("\\", 1)[-1]
-        pattern = r"^\s*(?:(?:final|abstract|readonly)\s+)*class\s+" + re.escape(name) + r"\b"
+        prefix = r"^\s*(?:(?:final|abstract|readonly)\s+)*class\s+"
+        suffix = r"\b"
     else:
         name = expression[column:].split("(", 1)[0]
-        pattern = r"^\s*(?:(?:public|protected|private|static|final|abstract)\s+)*function\s+&?" + re.escape(name) + r"\s*\("
-    matches = [index for index, candidate in enumerate(target.read_text().splitlines())
-               if re.match(pattern, candidate)]
+        prefix = r"^\s*(?:(?:public|protected|private|static|final|abstract)\s+)*function\s+&?"
+        suffix = r"\s*\("
+    pattern = re.compile(prefix + "(" + re.escape(name) + ")" + suffix)
+    matches = [(index, candidate, match) for index, candidate in enumerate(target.read_text().splitlines())
+               if (match := pattern.match(candidate))]
     if len(matches) != 1:
         raise RuntimeError(f"Expected one declaration for probe {expression!r} in {target}, found {matches}")
-    return matches[0]
+    target_line, text, match = matches[0]
+    return tuple({**position_at(text, offset), "line": target_line} for offset in match.span(1))
 
 
-def target_found(locations, uri, line=None, target_check="file"):
+def target_found(locations, uri, declaration=None, target_check="file"):
+    if target_check == "declaration-range" and declaration is not None:
+        return locations_match(locations, [(uri, *declaration)])
     if isinstance(locations, dict):
         locations = [locations]
     for location in locations or []:
         if location.get("uri", location.get("targetUri")) != uri:
             continue
         selection = location.get("targetSelectionRange", location.get("range"))
-        if line is None or selection and selection["start"]["line"] == line:
-            return True
-        if target_check == "declaration-range" and selection and (
-            selection["start"]["line"] < line < selection["end"]["line"]
-            or selection["end"]["line"] == line
-            and selection["start"]["line"] < line
-            and selection["end"]["character"] > 0
-        ):
+        if declaration is None or selection and selection["start"]["line"] == declaration[0]["line"]:
             return True
     return False
 

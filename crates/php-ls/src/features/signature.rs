@@ -453,6 +453,53 @@ fn signatures_for_call(
                 types::CallbackResult::ClosureCallable { signature, .. } => {
                     signatures.push(Signature::from_closure(signature));
                 }
+                types::CallbackResult::DocumentedCallable(alias) => {
+                    if let Some(params) = alias.callable_parameters(&server.index) {
+                        let labels: Vec<_> = params
+                            .iter()
+                            .map(|param| {
+                                let mut label = types::describe(&param.ty);
+                                if param.by_ref || param.variadic || !param.name.is_empty() {
+                                    label.push(' ');
+                                }
+                                if param.by_ref {
+                                    label.push('&');
+                                }
+                                if param.variadic {
+                                    label.push_str("...");
+                                }
+                                if !param.name.is_empty() {
+                                    label.push('$');
+                                    label.push_str(&param.name);
+                                }
+                                if param.optional {
+                                    label.push('=');
+                                }
+                                (label, None)
+                            })
+                            .collect();
+                        let mut label = format!(
+                            "callable({})",
+                            labels
+                                .iter()
+                                .map(|(label, _)| label.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        );
+                        let output = alias.callable_return(&server.index);
+                        if output != types::TypeRef::Unknown {
+                            label.push_str(": ");
+                            label.push_str(&types::describe(&output));
+                        }
+                        signatures.push(Signature {
+                            label,
+                            parameters: labels,
+                            names: params.into_iter().map(|param| param.name).collect(),
+                            metadata_targets: Vec::new(),
+                            doc: None,
+                        });
+                    }
+                }
                 types::CallbackResult::FunctionCallable { candidates, .. } => {
                     signatures.extend(function_signature(server, candidates.clone()));
                 }

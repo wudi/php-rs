@@ -123,7 +123,7 @@ Deprecation diagnostics recognize `@deprecated` and PHP's `#[Deprecated]`
 attribute. Completions carry the LSP deprecation tag even when this
 diagnostic is disabled.
 
-For PHPDoc `key-of<T>` and `T[K]` parameter contracts, argument diagnostics
+For PHPDoc `key-of<T>`, `value-of<T>`, and `T[K]` parameter contracts, argument diagnostics
 use the caller's array and key together. A known invalid key is reported at
 the key argument. A value with no compatible type for the selected field is
 reported at the value argument. Unknown keys and partially compatible unions
@@ -174,10 +174,12 @@ exception handlers are handled conservatively. Generator returns are outside
 this check.
 
 With `diagnostics.returnTypes` enabled, explicit return values are also
-checked against compatible generic PHPDoc return contracts. This includes
-documented iterator and array types and known fields of literal arrays,
-including nested literals. PHPDoc-only contracts check explicit values.
-Document and workspace diagnostics apply the same checks to closed files.
+checked against compatible generic and alias-based PHPDoc contracts. This
+includes documented iterator and array types and known fields of literal
+arrays, including nested literals. Array shape checks compare the values of
+fields present in a literal. PHPDoc-only contracts check explicit values.
+Document and workspace diagnostics apply the same checks to closed files and
+resolve imported aliases against the current index.
 
 PHPDoc diagnostics check `@param` and `@return` on named functions and methods,
 and `@var` on typed properties. They also read the PHPStan and Psalm forms
@@ -690,11 +692,49 @@ types and array shapes, including shapes written across several lines.
 the importing class's namespace and accept an optional `as` name. Classes
 and aliases inside the imported type resolve in the source class's context.
 
-The server expands aliases in method returns, property reads, parameter
-types inside documented callback signatures, and generic argument checks.
-It reads the current indexed declaration, including unsaved changes to open
-providers. Missing import targets, conflicting definitions and cycles leave
-the affected type unknown.
+The server expands aliases in method returns and return-value diagnostics,
+property reads, parameter types inside documented callback signatures, and
+generic argument checks.
+Within a method body, aliases can refine `@param` and assignment-local
+`@var` types. This includes nullable parameters, variadics and alias
+projections into array shapes. Parameter refinements must fit any native
+type. If the annotation resolves to an unknown type, the server uses the
+native parameter type or the inferred assignment type where available.
+The server reads the current indexed declaration, including unsaved changes
+to open providers, for open and closed consumers.
+
+A callback parameter can name an entire signature alias, such as a local
+`@phpstan-type Mapper callable(Item): Output` referenced by `@param Mapper
+$callback`. The method's `@template Output` can bind to the callback result.
+Imported signatures use the provider's namespace, imports and local alias
+types. An annotation may include a nullable alternative, and inference
+requires one unambiguous callable signature.
+
+Calling a parameter or assignment-local variable typed with a callable
+alias propagates its documented return type. Signature help displays declared
+names, optional parameters and variadics. With `diagnostics.typeErrors`
+enabled, argument checking uses the documented signature to identify
+binding errors and proven type mismatches. Name-based binding checks require
+the parameter names to be present in the annotation.
+
+With `diagnostics.typeErrors` enabled, passing a known callable to a
+documented signature also checks whether it requires too many arguments,
+requires references the contract does not provide, rejects a documented
+input type, or returns an incompatible type. The check can resolve closures,
+function names, method references and invokable objects. It reports a
+mismatch for alternative callback targets only when each target is known to
+violate the signature.
+
+### PHPDoc value projections
+
+`value-of<T>` projects the union of value types from a closed array shape
+or the value slot from a generic array or iterable. The operand can be a
+template bound by a call. `value-of<Class::ARRAY_CONST>` reads indexed literal
+class-constant arrays, and `value-of<BackedEnum>` uses known integer or string
+backing values. If a backing expression cannot be evaluated, the declared
+backing type provides a conservative bound. Dynamic constant arrays and
+unknown value types leave diagnostics conservative. The projection participates
+in return inference and opted-in argument and explicit return checks.
 
 ### PhpStorm metadata
 
@@ -821,8 +861,10 @@ the entry point is a launcher, pin the server it loads as well.
 The JSON also records server-reported queue and indexed counts, five sampled
 cross-file class definitions per framework, startup and warm request percentiles,
 and per-run peak RSS measured with the platform's `/usr/bin/time`. File counts
-follow each server's indexing rules. Definition coverage requires the expected
-target file for every probe, and warm latency includes successful probes only.
+follow each server's indexing rules. The mixed workloads check the target URI
+and require the returned UTF-16 range to contain the entire expected
+identifier. References and probes marked exact require the identifier's
+range. Warm latency includes successful probes only.
 Add `--workload calls` to exercise direct and inherited method calls and
 WordPress's global function lookup. Add `--workload chains` to check
 declaration jumps through fluent APIs, generic collections and a nullable
@@ -843,9 +885,10 @@ with the probe.
 For the mixed workloads, successive runs rotate the command order and
 reverse its direction after a complete rotation.
 The JSON includes each command's positions and per-probe startup percentiles.
-`common_warm` also reports latency over the
-probes that match on every run of every command, using the same number of
-samples per probe in each run.
+`common_warm` reports latency over the probes that match on every run of every
+command, using the same number of samples per probe in each run. Use it for
+cross-command warm latency comparisons. Each command's `warm_ms` includes its
+own set of successful probes.
 Add `--restart` to the `framework` or `composer` workload to measure two process launches
 per command and run. The cold launch starts with an empty storage directory.
 After a clean shutdown, the restart uses the same directory, workspace and
@@ -863,7 +906,7 @@ Nette Utils, Symfony String and Symfony Deprecation Contracts. This workload
 checks four classmap entries and two functions from Composer autoload files.
 The result records a SHA-256 digest of `composer.lock`.
 For the classes, calls and chains workloads, use `--target-check declaration-range`
-to require the returned range to cover the declaration line, or
+to require the returned range to cover the declaration's identifier, or
 `--target-check declaration-start` to require the jump to start on that line.
 Use `--workload edits` with the same framework checkouts to measure changes
 after the initial indexing and warm queries. Each process runs
@@ -956,43 +999,74 @@ callback return inference drive `Collection::map()` through ordinary PHPDoc
 contracts. Use Laravel, Symfony and WordPress as regression corpora and
 derive new behavior from PHP, PHPDoc, Composer and LSP rules.
 
-The November 2026 macOS arm64 run below used
-`--workload framework --all-startup-probes --restart --runs 4 --queries 104
---timeout 45 --require-coverage` on the pinned checkouts above. Each row is
-for the build with class-scoped PHPDoc aliases. The build immediately before
-aliases also hit every probe in both phases. Coverage counts probe hits across
-runs. First jump is the median from process launch, request percentiles are
-in milliseconds, and peak RSS is the highest observed run in MiB.
+The November 2026 macOS arm64 run compared php-ls `d4424713` with
+Intelephense `1.18.5` on clean copies of the pinned checkouts. The run used
+`--workload framework --all-startup-probes --restart --runs 8 --queries 104
+--timeout 60` and validated identifier ranges. Cells show php-ls first and
+Intelephense second. First jump is the median from process launch. Request
+percentiles are in milliseconds. The warm columns use `common_warm`, and
+peak RSS is the highest observed run in MiB.
 
-| Corpus | Storage | Hits | First jump | Startup P95 / P99 | Warm P95 / P99 | Peak RSS |
+| Corpus | Storage | Hits | First jump | Startup P95, P99 | Warm P95, P99 | Peak RSS |
 |---|---|---:|---:|---:|---:|---:|
-| Laravel | Cold | 52/52 | 33.129 | 0.793 / 2.167 | 1.443 / 1.510 | 175.828 |
-| Laravel | Restart | 52/52 | 32.985 | 0.787 / 1.661 | 1.456 / 1.612 | 116.156 |
-| Symfony | Cold | 28/28 | 7.134 | 2.588 / 4.203 | 0.415 / 0.507 | 282.844 |
-| Symfony | Restart | 28/28 | 7.026 | 0.756 / 1.713 | 0.418 / 0.474 | 216.812 |
-| WordPress | Cold | 24/24 | 31.563 | 0.343 / 0.526 | 0.163 / 0.216 | 106.219 |
-| WordPress | Restart | 24/24 | 30.263 | 0.537 / 0.594 | 0.151 / 0.189 | 62.141 |
+| Laravel | Cold | 104 vs 48 of 104 | 31.482 / 401.943 | 0.785, 2.039 / 2.866, 7.495 | 0.121, 0.130 / 0.211, 0.240 | 175.219 / 578.906 |
+| Laravel | Restart | 104 vs 48 of 104 | 31.159 / 259.525 | 0.787, 1.585 / 12.238, 12.325 | 0.120, 0.129 / 0.265, 0.323 | 116.734 / 314.688 |
+| Symfony | Cold | 56 vs 48 of 56 | 6.266 / 193.649 | 0.211, 0.699 / 2.864, 5.389 | 0.386, 0.414 / 1.959, 2.305 | 273.578 / 777.656 |
+| Symfony | Restart | 56 vs 48 of 56 | 6.015 / 300.471 | 0.505, 0.696 / 68.551, 70.870 | 0.384, 0.408 / 2.145, 2.565 | 219.625 / 408.422 |
+| WordPress | Cold | 48 vs 40 of 48 | 30.264 / 545.955 | 0.157, 0.472 / 4.940, 9.589 | 0.139, 0.151 / 5.118, 6.041 | 105.547 / 511.078 |
+| WordPress | Restart | 48 vs 40 of 48 | 30.653 / 227.468 | 0.452, 0.542 / 109.435, 110.424 | 0.139, 0.150 / 5.097, 5.660 | 61.828 / 355.938 |
 
-The release binary passed 116 core checks and 84 editing checks. Both suites
-run in CI. On the seven alias checks added to the core suite, php-ls passed
+Both servers reported that they handled all the files they queued on cold
+start. php-ls queued 2,480 Laravel files, 9,894 Symfony files and 1,651
+WordPress files. Intelephense queued 2,629, 10,033 and 1,791 respectively.
+The queue counts reflect each server's file selection rules. The hit column
+counts correct responses to the common probe suite.
+
+The compared release binary passed 116 core checks and 84 editing checks.
+Both suites run in CI. On the seven alias checks added to the core suite, php-ls passed
 seven, the previous build passed one and Intelephense 1.18.5 passed zero in
 this stdio configuration. The Intelephense run has no verified Premium license
 state. These counts refer to the checked responses and source ranges.
 
+The recovery and Composer runs also checked the full expected identifier
+range. The sustained edit run checked exact
+method declarations for edits and used the earlier line-based control
+probe for unrelated framework class navigation.
+
+| Workload | php-ls | Intelephense |
+|---|---:|---:|
+| Unfinished member or call | 28/28 | 12/28 |
+| Recovery after an earlier syntax error | 64/64 | 28/64 |
+| Composer autoload, cold | 24/24 | 24/24 |
+| Composer autoload, cached restart | 24/24 | 24/24 |
+| Edit phases converged within two seconds | 480/480 | 384/480 |
+| Final edit verification | 300/300 | 300/300 |
+
+The edit workload ran eight cycles per process, four times per server and
+framework. php-ls returned no obsolete definitions during polling.
+Intelephense timed out on all 96 attempts to restore the saved definition
+immediately after closing an unsaved buffer. Both servers advertised
+incremental document sync. The Composer fixture used the lockfile SHA-256
+`9d7a36d1d849f2af9900026fd80fd5885cdca3c202fa55517969b727460f71cb`.
+
+The next stage added method-body alias inference, callable signature
+aliases, direct invocation and argument checks, and `value-of` projections.
+After integrating upstream `af36aec2`, the release binary passed 147 core
+checks and 84 editing checks. The same three framework checkouts hit
+104/104 in each of the cold and cached-restart phases using four runs.
+
 Resume in this order.
 
-1. Run the current release and pinned Intelephense together on cold and
-   cached starts, incomplete buffers, Composer autoload and sustained edits.
-   Expand the probes to cover exact declaration ranges and track misses and
-   obsolete answers. Compare matched-probe latency separately from coverage,
-   and record binary hashes, corpus revisions and licensed capabilities.
-   Run performance gates on a fixed machine and keep the correctness checks
-   in CI.
-2. Extend aliases to method-body `@param` and local `@var` inference,
-   callable aliases and PHPDoc return-value diagnostics. Add type operations
-   such as `value-of`. Verify exact targets and diagnostics before and
-   after changing an alias provider, including closed buffers and cached
-   restarts.
+1. Broaden the same-machine comparison to additional repositories and
+   longer edit sessions. Add performance regression thresholds on a fixed
+   machine. Preserve the separate coverage and matched-probe latency
+   metrics, the binary hashes and corpus revisions, and a verified license
+   state for Premium features.
+2. Extend callable compatibility checks to nested signatures and overlapping
+   input and return types. Expand value projections to class constants built
+   through spread, references to other constants and computed expressions.
+   Verify exact targets and diagnostics after editing a provider, including
+   closed buffers and cached restarts.
 3. Extend completions, navigation and formatting across PHP holes in HTML,
    CSS and JavaScript. Start with a script and a style declaration containing
    PHP interpolation. Check cursor mapping on either side of the hole,
@@ -1147,7 +1221,7 @@ method. Diagnostics and formatting use the original buffer.
   parameters used as array keys. Callback results can carry those field
   types into a generic return. Shape annotations can refine matching native
   array returns on methods.
-  PHPDoc `key-of<T>` and `T[K]` specialize generic function and method
+  PHPDoc `key-of<T>`, `value-of<T>`, and `T[K]` specialize generic function and method
   returns from the actual array and key, including inherited templates
   and nested offsets. A sealed shape supplies its known keys. An open
   shape allows additional keys, so reads of unlisted fields stay unknown.

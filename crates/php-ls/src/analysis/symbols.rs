@@ -46,6 +46,7 @@ pub struct Symbols {
     pub(crate) trait_method_rules: HashMap<String, Vec<super::TraitMethodRule>>,
     pub(crate) deprecations: Vec<(usize, super::deprecation::Deprecation)>,
     pub(crate) literal_constants: Vec<(usize, types::ConstantLiteral)>,
+    pub(crate) literal_arrays: Vec<(usize, TypeRef)>,
     pub(crate) defined_constants: Vec<super::DefinedConstant>,
     pub strict_types: bool,
     pub(crate) doc_returns: Vec<(usize, types::TypeRef)>,
@@ -168,6 +169,7 @@ pub fn build(
         trait_method_rules: HashMap::new(),
         deprecations: Vec::new(),
         literal_constants: Vec::new(),
+        literal_arrays: Vec::new(),
         defined_constants: Vec::new(),
         strict_types: false,
         callable_returns: Vec::new(),
@@ -192,6 +194,7 @@ pub fn build(
         silenced_scope: None,
         protected_this_read: None,
         class: None,
+        doc_alias_class: None,
         function: None,
     };
     walker.file(program);
@@ -233,6 +236,7 @@ pub fn build(
         trait_method_rules: walker.trait_method_rules,
         deprecations: walker.deprecations,
         literal_constants: walker.literal_constants,
+        literal_arrays: walker.literal_arrays,
         defined_constants: walker.defined_constants,
         strict_types: walker.strict_types,
         doc_returns: walker.doc_returns,
@@ -355,6 +359,7 @@ struct Walker<'a> {
     trait_method_rules: HashMap<String, Vec<super::TraitMethodRule>>,
     deprecations: Vec<(usize, super::deprecation::Deprecation)>,
     literal_constants: Vec<(usize, types::ConstantLiteral)>,
+    literal_arrays: Vec<(usize, TypeRef)>,
     defined_constants: Vec<super::DefinedConstant>,
     strict_types: bool,
     callable_returns: Vec<CallableAssign>,
@@ -381,6 +386,8 @@ struct Walker<'a> {
     protected_this_read: Option<Span>,
     /// current class FQN, case preserved
     class: Option<Arc<str>>,
+    /// declaration of the current class when it defines or imports aliases
+    doc_alias_class: Option<usize>,
     /// index into `decls` of the enclosing function-like
     function: Option<usize>,
 }
@@ -466,15 +473,42 @@ impl Walker<'_> {
         });
     }
 
-    /// An untyped parameter's `@param` type from the enclosing declaration.
-    fn doc_param_type(&self, name: &str) -> Option<TypeRef> {
+    /// The parameter type as seen within its enclosing body.
+    fn doc_param_type(
+        &self,
+        name: &str,
+        native: Option<&TypeRef>,
+        variadic: bool,
+    ) -> Option<TypeRef> {
         let decl = self.decls.get(self.function?)?;
         let doc = decl.doc.as_deref()?;
         let param = docblock::parse(doc)
             .params
             .into_iter()
             .find(|param| param.name == name)?;
-        self.doc_type(&param.type_text, self.contexts.get(decl.ctx as usize)?)
+        if let Some(owner) = self.doc_alias_owner(&param.type_text) {
+            return Some(TypeRef::LocalDocAlias(Arc::new(types::LocalDocAlias {
+                owner,
+                text: param.type_text,
+                source: types::LocalDocSource::Parameter {
+                    native: native.cloned().unwrap_or_default(),
+                    variadic,
+                },
+            })));
+        }
+        let documented = self.doc_type(&param.type_text, self.contexts.get(decl.ctx as usize)?)?;
+        let ty = types::refine_with_generic(native.cloned(), Some(documented));
+        Some(if variadic {
+            types::variadic_array(ty)
+        } else {
+            ty
+        })
+    }
+
+    fn doc_alias_owner(&self, text: &str) -> Option<Arc<str>> {
+        let decl = self.decls.get(self.doc_alias_class?)?;
+        docblock::mentions_type_alias(decl.doc.as_deref()?, text)
+            .then(|| Arc::clone(self.class.as_ref().expect("class alias scope")))
     }
 
     /// A docblock type parsed in the namespace where it was written.
@@ -897,10 +931,22 @@ impl Walker<'_> {
         }
         let native = native.map(|ty| self.param_type(ty));
         let documented = doc
-            .filter(|doc| doc.contains('<') || doc.contains("[]"))
+            .filter(|doc| self.doc_alias_class.is_some() || doc.contains('<') || doc.contains("[]"))
             .and_then(|doc| {
+                let doc = docblock::parse(doc);
+                let (_, text) = doc.return_annotations().next()?;
+                if let Some(owner) = self.doc_alias_owner(text) {
+                    return Some(TypeRef::LocalDocAlias(Arc::new(types::LocalDocAlias {
+                        owner,
+                        text: text.to_owned(),
+                        source: types::LocalDocSource::Return {
+                            templates: doc.templates.clone(),
+                        },
+                    })));
+                }
                 types::documented_generic_return(
-                    &docblock::parse(doc),
+                    text,
+                    &doc,
                     &self.contexts[self.ctx],
                     self.self_class(),
                     self.parent_class().as_deref(),
@@ -1483,11 +1529,13 @@ impl Walker<'_> {
 
         let saved_function = self.function;
         let saved_class = self.class.take();
+        let saved_alias_class = self.doc_alias_class.take();
         self.function = Some(index);
         self.params(&decl.params);
         self.function_body(index, &decl.body, decl.return_type.as_ref());
         self.function = saved_function;
         self.class = saved_class;
+        self.doc_alias_class = saved_alias_class;
         self.pop_scope(saved_scope);
     }
 
@@ -1734,8 +1782,16 @@ impl Walker<'_> {
         }
 
         let saved_class = self.class.replace(Arc::from(fqn.as_str()));
+        let class_index = self.decls.len() - 1;
+        let alias_class = self.decls[class_index]
+            .doc
+            .as_deref()
+            .filter(|doc| docblock::has_type_aliases(doc))
+            .map(|_| class_index);
+        let saved_alias_class = std::mem::replace(&mut self.doc_alias_class, alias_class);
         let constructor = self.class_members(decl, Some(&fqn));
         self.class = saved_class;
+        self.doc_alias_class = saved_alias_class;
         constructor
     }
 
@@ -1771,6 +1827,10 @@ impl Walker<'_> {
                     let name = bytes_str(&constant.name);
                     if let Some(value) = indexed_constant_literal(&constant.value) {
                         self.literal_constants.push((self.decls.len(), value));
+                    } else if let ExprKind::Array(_, items) = &constant.value.kind
+                        && let Some(array) = indexed_array_type(items, &Cell::new(256), 0)
+                    {
+                        self.literal_arrays.push((self.decls.len(), array));
                     }
                     self.record_deprecation(self.decls.len(), attrs);
                     self.decls.push(Decl {
@@ -1864,6 +1924,9 @@ impl Walker<'_> {
                 }
                 if let Some(class) = class {
                     let name = bytes_str(name);
+                    if let Some(value) = value.as_ref().and_then(indexed_constant_literal) {
+                        self.literal_constants.push((self.decls.len(), value));
+                    }
                     self.record_deprecation(self.decls.len(), attrs);
                     self.decls.push(Decl {
                         kind: DeclKind::EnumCase,
@@ -2023,8 +2086,10 @@ impl Walker<'_> {
             self.class_ref(name);
         }
         let saved_class = self.class.take();
+        let saved_alias_class = self.doc_alias_class.take();
         let constructor = self.class_members(decl, None);
         self.class = saved_class;
+        self.doc_alias_class = saved_alias_class;
         constructor
     }
 
@@ -2111,13 +2176,15 @@ impl Walker<'_> {
                     ty
                 }
             };
-            if let Some(ty) = &param.ty {
+            let native = param.ty.as_ref().map(|ty| {
                 self.ty(ty);
-                let ty = self.param_type(ty);
-                let documented = self.doc_param_type(&bytes_str(&param.name));
-                let ty = types::refine_with_generic(Some(ty), documented);
-                self.push_value(&param.name, body_type(ty), param.name_span.start);
-            } else if let Some(ty) = self.doc_param_type(&bytes_str(&param.name)) {
+                self.param_type(ty)
+            });
+            if let Some(ty) =
+                self.doc_param_type(&bytes_str(&param.name), native.as_ref(), param.variadic)
+            {
+                self.push_value(&param.name, ty, param.name_span.start);
+            } else if let Some(ty) = native {
                 self.push_value(&param.name, body_type(ty), param.name_span.start);
             } else if let Some((argument, call)) = context {
                 let ty = TypeRef::CallbackParameter(Arc::new(types::CallbackParameter {
@@ -2611,6 +2678,13 @@ impl Walker<'_> {
                     // A preceding `/** @var T */` refines the inferred type.
                     let documented = self.doc_before(left.span.start).and_then(|doc| {
                         let text = docblock::parse(&doc).var?;
+                        if let Some(owner) = self.doc_alias_owner(&text) {
+                            return Some(TypeRef::LocalDocAlias(Arc::new(types::LocalDocAlias {
+                                owner,
+                                text,
+                                source: types::LocalDocSource::Assignment(self.value_type(right)),
+                            })));
+                        }
                         self.doc_type(&text, &self.contexts[self.ctx])
                     });
                     let ty = documented.unwrap_or_else(|| self.value_type(right));
@@ -3071,7 +3145,7 @@ impl Walker<'_> {
             .take_while(|arg| !arg.unpack)
             .enumerate()
             .filter_map(|(position, arg)| {
-                let result = self.callback_value_in(&arg.value, &[], &[])?;
+                let result = self.callback_value(&arg.value)?;
                 Some(types::CallbackReturn { position, result })
             })
             .collect()
@@ -3242,6 +3316,9 @@ impl Walker<'_> {
             .alternatives()
             .iter()
             .map(|alternative| {
+                if let TypeRef::LocalDocAlias(alias) = alternative {
+                    return Some(CallbackResult::DocumentedCallable(Arc::clone(alias)));
+                }
                 if let TypeRef::StringLiteral(name) = alternative {
                     if let Some((class, method)) = name.split_once("::") {
                         return Some(CallbackResult::MethodCallable {
@@ -4853,7 +4930,8 @@ impl Walker<'_> {
                                 }))
                             }
                         }
-                        types::CallbackResult::Branches(_) => {
+                        types::CallbackResult::Branches(_)
+                        | types::CallbackResult::DocumentedCallable(_) => {
                             let arguments = self.deferred_arguments(args, false);
                             let closure_arguments = (arguments.has_unpack
                                 && callback.has_closure_target())
@@ -4913,6 +4991,7 @@ impl Walker<'_> {
                             | TypeRef::Iteration(..)
                             | TypeRef::Narrowed(..)
                             | TypeRef::CallbackParameter(..)
+                            | TypeRef::LocalDocAlias(..)
                             | TypeRef::CallOutput(..)
                             | TypeRef::AssertedMember(..)
                             | TypeRef::DynamicClass(..)
@@ -5323,7 +5402,7 @@ impl Walker<'_> {
             argument_strings: None,
             receiver_type: TypeRef::Unknown,
             is_nullsafe: false,
-            callback_returns: Vec::new(),
+            callback_returns: self.callback_returns(args),
             enclosing_class: self.class.clone(),
             ctx: self.ctx as u32,
         });
@@ -5711,6 +5790,24 @@ fn indexed_constant_literal(expr: &Expr) -> Option<types::ConstantLiteral> {
     metadata::literal_string(expr)
         .map(types::ConstantLiteral::String)
         .or_else(|| constant_literal(expr))
+}
+
+fn indexed_array_type(
+    items: &[Option<ArrayItem>],
+    remaining: &Cell<usize>,
+    depth: usize,
+) -> Option<TypeRef> {
+    if depth == 16 || items.len() > remaining.get() {
+        return None;
+    }
+    remaining.set(remaining.get() - items.len());
+    let fields = array_fields(items, |value| match &value.kind {
+        ExprKind::Array(_, items) => {
+            indexed_array_type(items, remaining, depth + 1).unwrap_or_default()
+        }
+        _ => indexed_constant_literal(value).map_or(TypeRef::Unknown, |literal| literal.as_type()),
+    })?;
+    Some(TypeRef::ArrayShape(fields, false))
 }
 
 fn array_key<T>(expr: &Expr, value: &mut impl FnMut(&Expr) -> T) -> types::ArrayKey<T> {

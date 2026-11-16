@@ -45,7 +45,7 @@ pub(super) fn return_depends_on_call(doc: &str) -> bool {
         || doc.contains("@psalm-template")
         || doc.contains("@phpstan-return")
         || doc.contains("@psalm-return")
-        || ((doc.contains("key-of<") || doc.contains('['))
+        || ((doc.contains("key-of<") || doc.contains("value-of<") || doc.contains('['))
             && doc.lines().any(|line| {
                 line.trim_start()
                     .strip_prefix("@return ")
@@ -121,6 +121,17 @@ pub(super) fn has_type_aliases(doc: &str) -> bool {
     .any(|tag| doc.contains(tag))
 }
 
+pub(super) fn mentions_type_alias(doc: &str, text: &str) -> bool {
+    let found = std::cell::Cell::new(false);
+    replace_type_names(text, |name| {
+        if !found.get() && type_alias(doc, name).is_some() {
+            found.set(true);
+        }
+        None
+    });
+    found.get()
+}
+
 /// Looks up a class-scoped alias. PHPStan annotations take precedence, as
 /// they do for parameter and return annotations. Conflicts at the same
 /// priority remain unresolved.
@@ -176,7 +187,20 @@ pub(super) fn type_alias<'a>(doc: &'a str, target: &str) -> Option<Option<TypeAl
                 body.push(' ');
                 body.push_str(lines.next().expect("peeked alias continuation"));
             }
-            let (end, depth) = type_extent(&body);
+            let (mut end, mut depth) = type_extent(&body);
+            // A callable alias can include a space between the return
+            // separator and its type, as in @param callable(): T.
+            if depth == 0
+                && body[..end].ends_with("):")
+                && body[..end]
+                    .split_once('(')
+                    .is_some_and(|(head, _)| matches!(head, "callable" | "Closure" | "\\Closure"))
+            {
+                let output = body[end..].trim_start();
+                let (length, output_depth) = type_extent(output);
+                end = body.len() - output.len() + length;
+                depth = output_depth;
+            }
             if depth != 0 || end == 0 {
                 continue;
             }

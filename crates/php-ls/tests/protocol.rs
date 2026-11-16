@@ -2115,15 +2115,19 @@ fn workspace_diagnostics_cover_closed_files_and_track_previous_results() {
 #[test]
 fn closed_document_and_workspace_reports_check_documented_returns() {
     let root = tempfile::tempdir().unwrap();
+    let provider = root.path().join("schema.php");
+    let schema = "<?php\n/** @phpstan-type Items array<int> */\nclass ReturnSchema {}\n";
+    std::fs::write(&provider, schema).unwrap();
     let path = root.path().join("returns.php");
     std::fs::write(
         &path,
-        "<?php\n/** @return array<int> */\nfunction values(): array {\n    return ['bad'];\n}\n",
+        "<?php\n/** @phpstan-import-type Items from ReturnSchema */\nclass Consumer {\n    /** @return Items */\n    function values(): array {\n        return ['bad'];\n    }\n}\n",
     )
     .unwrap();
     let uri = php_ls::uri::from_path(&path).unwrap();
     let (connection, _client) = Connection::memory();
     let mut server = php_ls::server::Server::new(connection, Default::default());
+    server.index_from_disk(&provider);
     server.index_from_disk(&path);
 
     let request = |server: &mut php_ls::server::Server, method: &str, params| {
@@ -2147,8 +2151,8 @@ fn closed_document_and_workspace_reports_check_documented_returns() {
     assert_eq!(
         items[0]["range"],
         json!({
-            "start": {"line": 3, "character": 11},
-            "end": {"line": 3, "character": 18},
+            "start": {"line": 5, "character": 15},
+            "end": {"line": 5, "character": 22},
         })
     );
     let workspace = request(
@@ -2163,6 +2167,22 @@ fn closed_document_and_workspace_reports_check_documented_returns() {
         .find(|item| item["uri"] == uri.as_str())
         .expect("closed file report");
     assert_eq!(report["items"], items);
+
+    std::fs::write(&provider, schema.replace("array<int>", "array<string>")).unwrap();
+    server.index_from_disk(&provider);
+    assert_eq!(document(&mut server)["items"], json!([]));
+    let workspace = request(
+        &mut server,
+        "workspace/diagnostic",
+        json!({"previousResultIds": []}),
+    );
+    let report = workspace["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["uri"] == uri.as_str())
+        .expect("updated closed file report");
+    assert_eq!(report["items"], json!([]));
 }
 
 #[test]

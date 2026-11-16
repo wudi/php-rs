@@ -23,7 +23,10 @@ def position(source, needle, within=0):
 
 
 def location(path, source, needle, symbol):
-    start = position(source, needle, needle.index(symbol))
+    match = re.search(r"(?<!\w)" + re.escape(symbol) + r"(?!\w)", needle)
+    if match is None:
+        raise ValueError(f"Missing symbol {symbol!r} in target anchor {needle!r}")
+    start = position(source, needle, match.start())
     size = len(symbol.encode("utf-16-le")) // 2
     return path.as_uri(), start, {**start, "character": start["character"] + size}
 
@@ -38,11 +41,15 @@ def locations_match(result, targets, exact=False, single=False):
         return False
     results = [(item.get("uri", item.get("targetUri")),
                 item.get("targetSelectionRange", item.get("range"))) for item in items]
+
+    def point(pos):
+        return pos["line"], pos["character"]
+
     for uri, start, end in targets:
         if not any(
             candidate == uri and selected and (
                 selected["start"] == start and selected["end"] == end if exact else
-                selected["start"]["line"] <= start["line"] <= selected["end"]["line"]
+                point(selected["start"]) <= point(start) and point(end) <= point(selected["end"])
             ) for candidate, selected in results
         ):
             return False

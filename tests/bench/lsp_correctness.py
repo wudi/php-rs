@@ -27,6 +27,47 @@ class Child extends Base {
 function uniqueProbe(): void {}
 """
 
+VALUE_PROJECTION = r"""<?php
+namespace ValueProjection;
+class Item { function probeItem(): void {} }
+class Codes {
+    public const MAP = ['one' => 1, 'two' => 2];
+}
+enum State: string {
+    case Ready = 'ready';
+    case Done = 'done';
+}
+/** @param value-of<Codes::MAP> $code */
+function code(int $code): void {}
+/** @param value-of<State> $state */
+function state(string $state): void {}
+code(1);
+code(3); // error
+state('done');
+state('invalid'); // error
+/** @return value-of<Codes::MAP> */
+function invalidCode(): int { return 3; } // return error
+/** @return value-of<State> */
+function invalidState(): string { return 'invalid'; } // return error
+
+/** @return value-of<array{item: Item}> */
+function shape(): object { return new Item(); }
+/** @return value-of<iterable<int, Item>> */
+function elements(): object { return new Item(); }
+/**
+ * @template T
+ * @param T $items
+ * @return value-of<T>
+ */
+function first($items): object { return $items[0]; }
+$fromShape = shape();
+$fromShape->probeItem();
+$fromIterable = elements();
+$fromIterable->probeItem();
+$fromTemplate = first([new Item()]);
+$fromTemplate->probeItem();
+"""
+
 ALIAS_TYPES = r"""<?php
 namespace AliasValues;
 class Initial { function probeInitial(): void {} }
@@ -39,6 +80,11 @@ use AliasValues\Initial as SelectedValue;
  *   code: int,
  * }
  * @psalm-type Values = list<Value>
+ * @psalm-type Visitor = callable(
+ *   SelectedValue $value
+ * ): void
+ * @phpstan-type Rewriter callable(SelectedValue $item, int $depth=): SelectedValue
+ * @phpstan-type Unnamed callable(SelectedValue): SelectedValue
  */
 class Schema {}
 """
@@ -49,17 +95,143 @@ use AliasValues\Schema as Source;
 /**
  * @phpstan-import-type Payload from Source as Record
  * @psalm-import-type Values from Source
+ * @psalm-import-type Visitor from Source as Reader
+ * @phpstan-import-type Rewriter from Source
+ * @phpstan-import-type Unnamed from Source
  */
 class Aliases {}
+"""
+
+ALIAS_CALLABLE_INVOCATION = r"""<?php
+namespace AliasInvocation;
+use AliasBridge\Aliases as Source;
+use AliasValues\Changed as SelectedValue;
+/**
+ * @phpstan-import-type Rewriter from Source
+ * @phpstan-import-type Unnamed from Source
+ */
+class Caller {
+    /** @param Rewriter $callback */
+    function invoke(callable $callback, $value): void {
+        $result = $callback($value);
+        $result->probeInitial();
+        $callback(new \stdClass()); // error
+        $callback(); // error
+        $callback(other: $value); // error
+        $callback(item: $value);
+        $callback(item: $value, depth: 'bad'); // error
+    }
+
+    function local(callable $input, $value): void {
+        /** @var Rewriter $local */
+        $local = $input;
+        $localResult = $local(item: $value, depth: 2);
+        $localResult->probeInitial();
+    }
+
+    /** @param Unnamed $callback */
+    function acceptsName(callable $callback, $value): void {
+        $callback(undocumented: $value);
+    }
+}
+"""
+
+CALLBACK_COMPATIBILITY = r"""<?php
+namespace CallbackContract;
+use AliasValues\Changed;
+use AliasBridge\Aliases as Source;
+/** @phpstan-import-type Rewriter from Source */
+class Consumer {
+    /** @param Rewriter $callback */
+    public function map(callable $callback): void {}
+}
+class Callbacks {
+    public function wrong(Changed $item): \stdClass { return new \stdClass(); }
+    public function __invoke(Changed $item): \stdClass { return new \stdClass(); }
+}
+function wrong(Changed $item): \stdClass { return new \stdClass(); }
+
+function test(Consumer $consumer, bool $choice, callable $opaque): void {
+    $consumer->map(fn (\stdClass $item): Changed => new Changed()); // error
+    $consumer->map(fn (Changed $item, int $depth): Changed => $item); // error
+    $consumer->map(fn (Changed &$item): Changed => $item); // error
+    $consumer->map(fn (Changed $item): \stdClass => new \stdClass()); // error
+    $consumer->map(fn ($item) => new \stdClass()); // error
+    $consumer->map(wrong(...)); // error
+    $consumer->map('CallbackContract\wrong'); // error
+    $callbacks = new Callbacks();
+    $consumer->map([$callbacks, 'wrong']); // error
+    $consumer->map($callbacks); // error
+    $consumer->map(fn (object $item, int $depth = 1): Changed => new Changed());
+    $consumer->map($choice ? wrong(...) : fn (Changed $item): Changed => $item);
+    $consumer->map($opaque);
+}
+
+/** @param callable(Changed): Changed $callback */
+function direct(callable $callback): void {}
+direct(fn (Changed $item): int => 1); // error
+
+class Installer {
+    /** @param callable(Changed): Changed $callback */
+    function __construct(callable $callback) {}
+}
+new Installer(fn (Changed $item): int => 1); // error
+
+/** @param (callable(Changed): Changed)|array $callback */
+function optionalShape(callable|array $callback): void {}
+optionalShape([new Callbacks(), 'wrong']);
+"""
+
+ALIAS_RETURN_DIAGNOSTICS = r"""<?php
+namespace AliasReturnClient;
+use AliasBridge\Aliases as Source;
+use AliasValues\Changed;
+use AliasValues\Initial;
+/**
+ * @phpstan-import-type Record from Source
+ * @psalm-import-type Values from Source as Items
+ * @phpstan-type Item Record['entry']
+ * @phpstan-type MaybeItem array{item?: Item}
+ * @phpstan-type Cycle Cycle
+ */
+class Factory {
+    /** @return Record */
+    function row(): array { return ['entry' => new Initial(), 'code' => 1]; } // error
+    /** @psalm-return Items */
+    function items(): array { return [new Initial()]; } // error
+    /** @return Item */
+    function item(): object { return new Initial(); } // error
+    /** @return Item */
+    function dynamic($value) { return $value; }
+    /** @return Record */
+    function valid(): array { return ['entry' => new Changed(), 'code' => 1]; }
+    /** @return MaybeItem */
+    function optional(): array { return []; }
+    /** @return MaybeItem */
+    function presentOptional(): array { return ['item' => new Initial()]; } // error
+    /** @return Cycle */
+    function unresolved(): array { return ['unknown']; }
+    /** @return Record */
+    function incompatibleAnnotation(): int { return 1; }
+    /** @return Record */
+    function nativeError(): array { return 1; } // error
+    function closure() {
+        return fn /** @return Record */ (): array => ['entry' => new Initial(), 'code' => 1]; // error
+    }
+}
 """
 
 ALIAS_CONSUMER = r"""<?php
 namespace AliasClient;
 use AliasBridge\Aliases as Source;
+use AliasValues\Changed as SelectedValue;
 /**
  * @phpstan-import-type Record from Source as Entry
  * @psalm-import-type Values from Source as Entries
  * @phpstan-type ListOfEntries array<int, Entry>
+ * @phpstan-type Active Entry['entry']
+ * @psalm-import-type Reader from Source
+ * @phpstan-type Mapper callable(Active): Output
  * @phpstan-type CycleA CycleB
  * @phpstan-type CycleB CycleA
  */
@@ -76,6 +248,38 @@ class Repository {
     public function consume(array $values): void {}
     /** @param callable(Entry): void $callback */
     public function visit(callable $callback): void {}
+    /** @param Reader|null $callback */
+    public function read(?callable $callback): void {}
+    /**
+     * @template Output
+     * @param Mapper $callback
+     * @return list<Output>
+     */
+    public function map(callable $callback): array { return []; }
+
+    /** @phpstan-param ?Entry $row */
+    public function inspect(?array $row): void {
+        if ($row === null) { return; }
+        $paramItem = $row['entry'];
+        $paramItem->probeInitial();
+        /** @var Active $localItem */
+        $localItem = null;
+        $localItem->probeInitial();
+        /** @var CycleA $fallbackItem */
+        $fallbackItem = new \AliasValues\Initial();
+        $fallbackItem->probeInitial();
+    }
+
+    /** @param Active ...$items */
+    public function many(...$items): void {
+        $variadicItem = $items[0];
+        $variadicItem->probeInitial();
+    }
+
+    /** @param Active $nativeItem */
+    public function retainsNative(\AliasValues\Changed $nativeItem): void {
+        $nativeItem->probeChanged();
+    }
 }
 /** @return string[] */
 function stringValues(): array { return ['wrong']; }
@@ -92,6 +296,11 @@ $repo->visit(function ($row) {
     $callbackItem = $row['entry'];
     $callbackItem->probeInitial();
 });
+$repo->read(callback: function ($readItem) {
+    $readItem->probeInitial();
+});
+$aliasMapped = $repo->map(fn ($value) => $value)[0];
+$aliasMapped->probeInitial();
 $editedItem = $repo->rows()[0]['entry'];
 $editedItem->probeInitial();
 """
@@ -696,7 +905,10 @@ async def run(command, root, version=None):
                "container-declarations.php": CONTAINER_DECLARATIONS,
                "container-diagnostics.php": CONTAINER_DIAGNOSTICS,
                "alias-types.php": ALIAS_TYPES, "alias-forwarder.php": ALIAS_FORWARDER,
-               "alias-consumer.php": ALIAS_CONSUMER,
+               "alias-consumer.php": ALIAS_CONSUMER, "alias-return-diagnostics.php": ALIAS_RETURN_DIAGNOSTICS,
+               "alias-callable-invocation.php": ALIAS_CALLABLE_INVOCATION,
+               "value-projection.php": VALUE_PROJECTION,
+               "callback-compatibility.php": CALLBACK_COMPATIBILITY,
                "return-contract-diagnostics.php": RETURN_CONTRACT_DIAGNOSTICS,
                "callable-diagnostics.php": CALLABLE_DIAGNOSTICS, "middle-recovery.php": MIDDLE_RECOVERY,
                "closure-returns.php": CLOSURE_RETURNS,
@@ -813,6 +1025,12 @@ async def run(command, root, version=None):
                 {"probeOpened", "probeFamily", "probeFamilyCopy", "probePublicCopy"}),
         }
         alias_consumer = "alias-consumer.php"
+        projection = "value-projection.php"
+        await open_file(projection)
+        for name in ("fromShape", "fromIterable", "fromTemplate"):
+            needle = f"${name}->probeItem"
+            checks[f"value_projection_{name}"] = await completion(
+                projection, needle, needle.index("probe") + len("probe"), {"probeItem"})
         alias_call = "$repo->rows()[0]['entry']->probeInitial"
         raw = await session.request("textDocument/definition", request(
             paths[alias_consumer], ALIAS_CONSUMER, alias_call, alias_call.index("probeInitial")))
@@ -820,15 +1038,46 @@ async def run(command, root, version=None):
         found = {(item.get("targetUri", item.get("uri")), selected_token(item)) for item in locations}
         checks["closed_phpdoc_alias_definition"] = compare(
             found, {(paths["alias-types.php"].as_uri(), "probeInitial")}, raw)
+        for binding in ("paramItem", "localItem", "variadicItem", "readItem", "aliasMapped"):
+            needle = f"${binding}->probeInitial"
+            raw = await session.request("textDocument/definition", request(
+                paths[alias_consumer], ALIAS_CONSUMER, needle, needle.index("probeInitial")))
+            locations = raw if isinstance(raw, list) else [raw] if raw else []
+            found = {(item.get("targetUri", item.get("uri")), selected_token(item)) for item in locations}
+            checks[f"closed_phpdoc_alias_{binding}"] = compare(
+                found, {(paths["alias-types.php"].as_uri(), "probeInitial")}, raw)
+        alias_invocation = "alias-callable-invocation.php"
+        for binding in ("result", "localResult"):
+            needle = f"${binding}->probeInitial"
+            raw = await session.request("textDocument/definition", request(
+                paths[alias_invocation], ALIAS_CALLABLE_INVOCATION, needle, needle.index("probeInitial")))
+            locations = raw if isinstance(raw, list) else [raw] if raw else []
+            found = {(item.get("targetUri", item.get("uri")), selected_token(item)) for item in locations}
+            checks[f"closed_documented_callable_{binding}"] = compare(
+                found, {(paths["alias-types.php"].as_uri(), "probeInitial")}, raw)
+        await open_file(alias_invocation)
+        signature = await session.request("textDocument/signatureHelp", request(
+            paths[alias_invocation], ALIAS_CALLABLE_INVOCATION, "$callback($value)", len("$callback(")))
+        labels = {item["label"] for item in (signature or {}).get("signatures", [])}
+        checks["documented_callable_signature"] = compare(
+            labels, {r"callable(AliasValues\Initial $item, int $depth=): AliasValues\Initial"}, signature)
         await open_file(alias_consumer)
         for label, needle in (
             ("imported_property", "$propertyItem->probeInitial"),
             ("psalm_renamed_alias", "$psalmItem->probeInitial"),
             ("cyclic_alias_native_fallback", "$repo->cyclic()->probeInitial"),
             ("phpdoc_alias_callback_parameter", "$callbackItem->probeInitial"),
+            ("phpdoc_callable_alias_parameter", "$readItem->probeInitial"),
+            ("phpdoc_callable_alias_output_template", "$aliasMapped->probeInitial"),
+            ("phpdoc_alias_method_parameter", "$paramItem->probeInitial"),
+            ("phpdoc_alias_local_assignment", "$localItem->probeInitial"),
+            ("phpdoc_alias_variadic_parameter", "$variadicItem->probeInitial"),
+            ("phpdoc_alias_cyclic_assignment_fallback", "$fallbackItem->probeInitial"),
         ):
             checks[label] = await completion(
                 alias_consumer, needle, needle.index("probe") + len("probe"), {"probeInitial"})
+        checks["phpdoc_alias_retains_incompatible_native_parameter"] = await completion(
+            alias_consumer, "$nativeItem->probeChanged", len("$nativeItem->probe"), {"probeChanged"})
         await open_file("alias-types.php")
         await session.notify("textDocument/didChange", {
             "textDocument": {"uri": paths["alias-types.php"].as_uri(), "version": 2},
@@ -837,6 +1086,22 @@ async def run(command, root, version=None):
         })
         checks["phpdoc_import_after_unsaved_edit"] = await completion(
             alias_consumer, "$editedItem->probeInitial", len("$editedItem->probe"), {"probeChanged"})
+        for binding in ("result", "localResult"):
+            needle = f"${binding}->probeInitial"
+            checks[f"documented_callable_after_edit_{binding}"] = await completion(
+                alias_invocation, needle, needle.index("probe") + len("probe"), {"probeChanged"})
+        for binding in ("paramItem", "localItem", "variadicItem", "readItem", "aliasMapped"):
+            needle = f"${binding}->probeInitial"
+            checks[f"phpdoc_body_alias_after_edit_{binding}"] = await completion(
+                alias_consumer, needle, needle.index("probe") + len("probe"), {"probeChanged"})
+        needle = "$localItem->probeInitial"
+        raw = await session.request("textDocument/hover", request(
+            paths[alias_consumer], ALIAS_CONSUMER, needle, 1))
+        contents = (raw or {}).get("contents") or {}
+        text = contents.get("value", "") if isinstance(contents, dict) else str(contents)
+        expected = r"AliasValues\Changed $localItem"
+        checks["phpdoc_body_alias_hover_after_edit"] = compare(
+            {expected} if expected in text else set(), {expected}, raw)
         for state in ("closed", "open"):
             if state == "open":
                 await open_file("builtin-calls.php")
@@ -980,11 +1245,22 @@ async def run(command, root, version=None):
         checks["container_argument_diagnostics"] = await check_diagnostics("container-diagnostics.php", expected)
         expected = {line for line, line_text in enumerate(ALIAS_CONSUMER.splitlines()) if line_text.endswith("// error")}
         checks["phpdoc_alias_generic_argument"] = await check_diagnostics(alias_consumer, expected)
+        expected = {line for line, text in enumerate(ALIAS_CALLABLE_INVOCATION.splitlines()) if text.endswith("// error")}
+        checks["documented_callable_arguments"] = await check_diagnostics(alias_invocation, expected)
+        expected = {line for line, text in enumerate(VALUE_PROJECTION.splitlines()) if text.endswith("// error")}
+        checks["phpdoc_value_projection_domains"] = await check_diagnostics(projection, expected)
+        expected = {line for line, text in enumerate(CALLBACK_COMPATIBILITY.splitlines()) if text.endswith("// error")}
+        checks["phpdoc_callable_compatibility"] = await check_diagnostics("callback-compatibility.php", expected)
         await session.notify("workspace/didChangeConfiguration", {
             "settings": {**options, "diagnostics": {**options["diagnostics"], "returnTypes": True}},
         })
         expected = {line for line, text in enumerate(RETURN_CONTRACT_DIAGNOSTICS.splitlines()) if text.endswith("// error")}
         checks["documented_return_diagnostics"] = await check_diagnostics("return-contract-diagnostics.php", expected)
+        expected = {line for line, text in enumerate(ALIAS_RETURN_DIAGNOSTICS.splitlines()) if text.endswith("// error")}
+        checks["phpdoc_alias_return_diagnostics"] = await check_diagnostics("alias-return-diagnostics.php", expected)
+        expected = {line for line, text in enumerate(VALUE_PROJECTION.splitlines())
+                    if text.endswith(("// error", "// return error"))}
+        checks["phpdoc_value_projection_returns"] = await check_diagnostics(projection, expected)
         await session.notify("workspace/didChangeConfiguration", {"settings": options})
         expected = {line for line, text in enumerate(CALLABLE_DIAGNOSTICS.splitlines()) if text.endswith("// error")}
         checks["callable_argument_diagnostics"] = await check_diagnostics("callable-diagnostics.php", expected)
