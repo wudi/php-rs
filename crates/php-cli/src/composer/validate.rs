@@ -121,7 +121,9 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
             if !lockfile::is_fresh(&bytes, &lock)? {
                 report.lock.push("- The lock file is not up to date with the latest changes in composer.json, it is recommended that you run `composer update` or `composer update <package name>`.".into());
             }
-            let missing = lockfile::index(&manifest, &lock, true).missing;
+            let resolved_root =
+                super::root_package::enrich(path.parent().unwrap_or(&root), &manifest, None);
+            let missing = lockfile::index(&resolved_root, &lock, true).missing;
             if !missing.is_empty() {
                 report.lock.extend(missing);
                 report

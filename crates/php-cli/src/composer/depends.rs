@@ -1,6 +1,5 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::env;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -12,7 +11,7 @@ use super::{
     version,
 };
 
-const DEFAULT_ROOT_VERSION: &str = "1.0.0+no-version-set";
+use super::root_package::DEFAULT_VERSION as DEFAULT_ROOT_VERSION;
 
 pub(super) fn run(mut args: impl Iterator<Item = OsString>, inverted: bool) -> Result<ExitCode> {
     let command = if inverted { "prohibits" } else { "depends" };
@@ -78,14 +77,10 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>, inverted: bool) -> R
     let directory = directory.canonicalize()?;
     let manifest_path = directory.join("composer.json");
     let source = std::fs::read(&manifest_path)?;
-    let mut root = install::json_from_bytes(&manifest_path, &source)?;
+    let root = install::json_from_bytes(&manifest_path, &source)?;
+    let mut root = super::root_package::enrich(&directory, &root, None).into_owned();
     if root["name"].is_null() {
         root["name"] = json!("__root__");
-    }
-    if root["version"].is_null() {
-        root["version"] = json!(
-            env::var("COMPOSER_ROOT_VERSION").unwrap_or_else(|_| DEFAULT_ROOT_VERSION.to_owned())
-        );
     }
     let snapshot = if locked {
         let invalid = "A valid composer.lock file is required to run this command with --locked";

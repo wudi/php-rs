@@ -156,7 +156,7 @@ pub(super) fn write_versions(
         ("name", json!(root_name)),
         ("pretty_version", json!(root_version)),
         ("version", json!(normalized)),
-        ("reference", Value::Null),
+        ("reference", manifest["source"]["reference"].clone()),
         (
             "type",
             json!(manifest["type"].as_str().unwrap_or("library")),

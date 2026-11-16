@@ -142,6 +142,7 @@ def verify(root, official, native):
     verify_prohibits(root, official, native, env, flags, run)
     verify_fund(root, official, native, env, flags)
     verify_licenses(root, official, native, env, flags, run)
+    verify_root_git_version(root, official, native, env, flags)
     verify_bump(root, official, native, env, flags)
     verify_bump_after_update(root, official, native, env, flags)
     print("Local package resolution, platform backtracking, virtual links, dev locks, policy and official install matched")
@@ -1802,6 +1803,109 @@ def verify_licenses(root, official, native, env, flags, run):
     installed.write_text(json.dumps(json.loads(before[2])["packages"]))
     compare("--format=json", "--no-dev")
     print("Installed and locked licenses, aliases, production filtering and report formats matched")
+
+
+def verify_root_git_version(root, official, native, env, flags):
+    project = root / "root-git-version"
+    project.mkdir()
+    git_env = {key: value for key, value in env.items()
+               if key not in ("COMPOSER_ROOT_VERSION", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
+    manifest = {
+        "name": "fixture/git-root", "type": "project",
+        "provide": {"fixture/git-virtual": "self.version"},
+        "repositories": [{"packagist.org": False}],
+    }
+    config = project / "composer.json"
+    config.write_text(json.dumps(manifest))
+
+    def git(*args):
+        return subprocess.run([
+            "git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", *args,
+        ], cwd=project, env=git_env, capture_output=True, text=True, check=True).stdout.strip()
+
+    def execute(command, *args, environment=git_env, cwd=project):
+        options = [flag for flag in flags if args[0] != "show" or flag != "--no-scripts"]
+        result = subprocess.run([*command, *args, *options], cwd=cwd, env=environment,
+                                capture_output=True, text=True)
+        assert result.returncode == 0, (command, args, result.stdout, result.stderr)
+        return result.stdout
+
+    git("init", "-q", "-b", "main")
+    git("add", "composer.json")
+    git("commit", "-qm", "Root fixture")
+    execute(official, "update", "--no-install", "--no-audit")
+    lock = project / "composer.lock"
+    baseline = (config.read_bytes(), lock.read_bytes())
+
+    def compare(pretty, normalized, expected_reference=None, environment=git_env):
+        reference = git("rev-parse", "HEAD") if expected_reference is True else expected_reference
+        installed_results = []
+        reports = []
+        for command in (official, native):
+            execute(command, "install", environment=environment)
+            result = subprocess.run([official[0], "-r", """
+                $data = require 'vendor/composer/installed.php';
+                $pkg = $data['root'];
+                echo json_encode([
+                    $pkg['pretty_version'], $pkg['version'], $pkg['reference'],
+                    $data['versions']['fixture/git-virtual']['provided']
+                ]);
+            """], cwd=project, env=environment, capture_output=True, text=True, check=True)
+            installed_results.append(json.loads(result.stdout))
+            reports.append(execute(command, "licenses", "--format=json", environment=environment))
+        assert installed_results == [[pretty, normalized, reference, [pretty]]] * 2, installed_results
+        assert reports[0] == reports[1], reports
+
+    compare("dev-main", "dev-main", True)
+    git("checkout", "-qb", "1.2.x")
+    git("commit", "-qm", "Numeric branch", "--allow-empty")
+    compare("1.2.x-dev", "1.2.9999999.9999999-dev", True)
+    git("checkout", "-qb", "v2.5.x", "main")
+    git("commit", "-qm", "Prefixed numeric branch", "--allow-empty")
+    compare("2.5.x-dev", "2.5.9999999.9999999-dev", True)
+    git("checkout", "-qb", "feature/example", "main")
+    git("commit", "-qm", "Feature branch", "--allow-empty")
+    compare("1.2.x-dev", "1.2.9999999.9999999-dev", True)
+    git("tag", "v3.4.5")
+    git("checkout", "-q", "--detach", "HEAD")
+    compare("v3.4.5", "3.4.5.0", True)
+    compare("4.5.x-dev", "4.5.9999999.9999999-dev",
+            environment=git_env | {"COMPOSER_ROOT_VERSION": "4.5-DeV"})
+    assert (config.read_bytes(), lock.read_bytes()) == baseline
+
+    config.write_text(json.dumps(dict(manifest, version="2.1.0")))
+    compare("2.1.0", "2.1.0.0", environment=git_env | {"COMPOSER_ROOT_VERSION": "4.5-dev"})
+    config.write_bytes(baseline[0])
+    git("checkout", "-q", "main")
+    nested = project / "nested"
+    nested.mkdir()
+    (nested / "composer.json").write_bytes(baseline[0])
+    reports = [execute(command, "licenses", "--format=json", cwd=nested) for command in (official, native)]
+    assert reports[0] == reports[1]
+    assert json.loads(reports[1])["version"] == f"dev-main {git('rev-parse', 'HEAD')[:7]}"
+
+    consumer = {
+        "name": "fixture/consumer", "version": "1.0.0", "type": "metapackage",
+        "require": {"fixture/git-virtual": "dev-main"},
+    }
+    config.write_text(json.dumps(dict(manifest, require={"fixture/consumer": "*"}, repositories=[
+        {"packagist.org": False}, {"type": "package", "package": consumer},
+    ])))
+    results = []
+    for command in (official, native):
+        lock.unlink(missing_ok=True)
+        execute(command, "update", "--no-install", "--no-audit")
+        execute(command, "install")
+        results.append(json.loads(lock.read_bytes()))
+    assert results[0] == results[1]
+    reference = git("rev-parse", "HEAD")
+    summaries = [json.loads(execute(command, "show", "--self", "--format=json"))
+                 for command in (official, native)]
+    assert summaries[0]["versions"] == summaries[1]["versions"] == ["dev-main"], summaries
+    assert summaries[0]["source"]["reference"] == summaries[1]["source"]["reference"] == reference
+    why = [execute(command, "why", "--locked", "fixture/consumer") for command in (official, native)]
+    assert why[0] == why[1] and "dev-main" in why[1], why
+    print("Git root versions, commit references, explicit overrides and self.version graph checks matched")
 
 
 def verify_show_platform(root, official, native, env):

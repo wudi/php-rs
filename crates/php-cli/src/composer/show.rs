@@ -98,14 +98,13 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
     };
     let vendor = root.join(install::configured_vendor_directory(&manifest));
     let root_only = options.root && !options.locked && !options.installed;
-    let mut root_package = manifest.clone();
+    let mut root_package = if options.root {
+        super::root_package::enrich(&root, &manifest, None).into_owned()
+    } else {
+        manifest.clone()
+    };
     if root_package["name"].is_null() {
         root_package["name"] = json!("__root__");
-    }
-    if root_package["version"].is_null() {
-        root_package["version"] = json!(
-            env::var("COMPOSER_ROOT_VERSION").unwrap_or_else(|_| "1.0.0+no-version-set".into())
-        );
     }
     if root_only {
         if options.names {

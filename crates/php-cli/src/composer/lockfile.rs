@@ -408,9 +408,9 @@ pub(super) fn validate_graph(index: LockIndex, manifest: &Value, lock: &Value, d
     let mut version_mismatch = false;
     let root_name = manifest["name"].as_str().unwrap_or("__root__");
     let root_version = std::env::var("COMPOSER_ROOT_VERSION").ok();
-    let root_version = root_version
-        .as_deref()
-        .or_else(|| manifest["version"].as_str())
+    let root_version = manifest["version"]
+        .as_str()
+        .or(root_version.as_deref())
         .unwrap_or("1.0.0");
 
     for package in packages.iter().copied().chain([manifest]) {

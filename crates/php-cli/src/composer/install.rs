@@ -173,6 +173,9 @@ pub(super) fn install_locked(
     post_event: &str,
     committed: Option<&Cell<bool>>,
 ) -> Result<ExitCode> {
+    let resolved_root =
+        super::root_package::enrich(root, manifest, options.root_version.as_deref());
+    let manifest = resolved_root.as_ref();
     let vendor_dir = vendor_directory(manifest)?;
     let bin_dir = binary::directory(manifest, root, &vendor_dir)?;
     let full_bins = binary::full_compatibility(manifest)?;

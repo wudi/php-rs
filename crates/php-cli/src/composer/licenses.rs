@@ -1,6 +1,5 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
-use std::env;
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -81,19 +80,21 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
     if !locked && no_dev {
         packages = show::production_packages(&root, &packages);
     }
+    let root = super::root_package::enrich(&directory, &root, None);
     let root_name = root["name"].as_str().unwrap_or("__root__");
-    let root_pretty = root["version"].as_str().map(str::to_owned)
-        .or_else(|| env::var("COMPOSER_ROOT_VERSION").ok().filter(|version| !version.is_empty()))
-        .unwrap_or_else(|| {
-            if root_name != "__root__" {
-                eprintln!("Composer could not detect the root package ({root_name}) version, defaulting to '1.0.0'. See https://getcomposer.org/root-version");
-            }
-            "1.0.0+no-version-set".into()
-        });
-    let root_alias = branch_alias(&root, &root_pretty);
+    let root_pretty = root["version"].as_str().ok_or("invalid root version")?;
+    if root_pretty == super::root_package::DEFAULT_VERSION
+        && root_name != "__root__"
+        && root["type"] != "project"
+    {
+        eprintln!(
+            "Composer could not detect the root package ({root_name}) version, defaulting to '1.0.0'. See https://getcomposer.org/root-version"
+        );
+    }
+    let root_alias = branch_alias(&root, root_pretty);
     let root_row = Row::new(
         root_name,
-        root_alias.as_deref().unwrap_or(&root_pretty),
+        root_alias.as_deref().unwrap_or(root_pretty),
         &root,
     );
     let rows = package_rows(&packages, &snapshot, locked);

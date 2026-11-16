@@ -538,12 +538,10 @@ fn resolve(
     mut options: Options,
     committed: Option<&Cell<bool>>,
 ) -> Result<ExitCode> {
-    let root_version = std::env::var("COMPOSER_ROOT_VERSION").ok();
-    let root_version = manifest["version"]
-        .as_str()
-        .or(install_options.root_version.as_deref())
-        .or(root_version.as_deref())
-        .unwrap_or("1.0.0");
+    let resolved_root =
+        super::root_package::enrich(root, manifest, install_options.root_version.as_deref());
+    let manifest = resolved_root.as_ref();
+    let root_version = manifest["version"].as_str().ok_or("invalid root version")?;
     let root_package = Candidate::load(
         manifest,
         manifest["name"].as_str().unwrap_or("__root__"),

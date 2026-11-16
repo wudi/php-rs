@@ -28,6 +28,7 @@ mod refresh;
 mod remove;
 mod repository;
 mod require;
+mod root_package;
 mod scripts;
 mod show;
 mod transaction;

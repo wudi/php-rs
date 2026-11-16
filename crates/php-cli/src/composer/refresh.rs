@@ -130,6 +130,9 @@ pub(super) fn run(
             .remove("platform-overrides");
     }
     eprintln!("Updating dependencies");
+    let resolved_root =
+        super::root_package::enrich(root, manifest, install_options.root_version.as_deref());
+    let manifest = resolved_root.as_ref();
     let index = lockfile::index(manifest, &resolved, true);
     if !lockfile::validate_graph(index, manifest, &resolved, true)
         || !validate_platform(manifest, &resolved, &install_options)
