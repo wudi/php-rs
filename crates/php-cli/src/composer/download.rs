@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::ffi::CString;
 use std::fs::File;
@@ -10,6 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use curl::easy::Easy;
+use md5::Md5;
+use serde_json::Value;
 use sha1::{Digest, Sha1};
 use url::{Origin, Url};
 
@@ -224,11 +226,11 @@ pub(super) fn install(
                 let result = (|| -> Result<Vec<String>> {
                     let mut dist_fallbacks = Vec::new();
                     let mut request = None;
-                    while let Some(mut job) = queue.take(packages.len()) {
+                    'jobs: while let Some(mut job) = queue.take(packages.len()) {
                         let index = job.index;
                         let package = packages[index];
                         let archive = work.join(format!("{index}.zip"));
-                        let transfer = if let Some(delayed) = job.delayed.take() {
+                        let mut transfer = if let Some(delayed) = job.delayed.take() {
                             delayed.transfer
                         } else {
                             if let Some(source) = &package.git {
@@ -268,67 +270,94 @@ pub(super) fn install(
                                     }
                                 }
                             }
-                            if let (Some(cache), Some(trees), Some(vendor)) =
-                                (cache, &trees, vendor)
-                                && cache.restore_tree(
-                                    package,
-                                    trees,
-                                    &vendor.join(&package.name),
-                                    work,
-                                )
-                            {
-                                super::install::report_tree_restore(package);
-                                continue;
-                            }
-                            if let Some(cache) = cache
-                                && cache.restore(package, &archive)?
-                            {
-                                let extracted = vendor.map_or(Ok(()), |vendor| {
-                                    extract_package(
+                            Transfer::new(package)
+                        };
+                        loop {
+                            if !transfer.checked_cache {
+                                let url = &transfer.base_url;
+                                if let (Some(cache), Some(trees), Some(vendor)) =
+                                    (cache, &trees, vendor)
+                                    && cache.restore_tree(
                                         package,
-                                        &archive,
+                                        url,
+                                        trees,
+                                        &vendor.join(&package.name),
                                         work,
-                                        vendor,
-                                        trees.as_ref(),
-                                        &slots,
                                     )
-                                });
-                                std::fs::remove_file(&archive)?;
-                                if extracted.is_ok() {
+                                {
+                                    super::install::report_tree_restore(package);
+                                    continue 'jobs;
+                                }
+                                if let Some(cache) = cache
+                                    && cache.restore(package, url, &archive)?
+                                {
+                                    let extracted = vendor.map_or(Ok(()), |vendor| {
+                                        extract_package(
+                                            package,
+                                            &archive,
+                                            work,
+                                            vendor,
+                                            trees.as_ref(),
+                                            &slots,
+                                        )
+                                    });
+                                    std::fs::remove_file(&archive)?;
+                                    if extracted.is_ok() {
+                                        continue 'jobs;
+                                    }
+                                    if transport.offline && !url.starts_with("file://") {
+                                        extracted?;
+                                    }
+                                }
+                                transfer.checked_cache = true;
+                                if vendor.is_none() {
+                                    eprintln!(
+                                        "  - Downloading {} ({})",
+                                        package.name, package.version
+                                    );
+                                }
+                            }
+                            let request = match &mut request {
+                                Some(request) => request,
+                                slot @ None => slot.insert(http_request()?),
+                            };
+                            let url = match fetch(
+                                request, &archive, package, &transport, &queue, transfer,
+                            )
+                            .map_err(|error| format!("{}: {error}", package.name))?
+                            {
+                                Fetch::Complete(url) => url,
+                                Fetch::Delayed(delayed) => {
+                                    job.delayed = Some(delayed);
+                                    continue 'jobs;
+                                }
+                                Fetch::Failed(mut failed, error) => {
+                                    if !failed.advance() {
+                                        return Err(format!("{}: {error}", package.name).into());
+                                    }
+                                    std::fs::remove_file(&archive)?;
+                                    eprintln!(
+                                        "    Failed downloading {}, trying the next URL ({error})",
+                                        package.name
+                                    );
+                                    transfer = failed;
                                     continue;
                                 }
-                                if transport.offline && !package.url.starts_with("file://") {
-                                    extracted?;
-                                }
+                            };
+                            if let Some(vendor) = vendor {
+                                extract_package(
+                                    package,
+                                    &archive,
+                                    work,
+                                    vendor,
+                                    trees.as_ref(),
+                                    &slots,
+                                )?;
                             }
-                            if vendor.is_none() {
-                                eprintln!("  - Downloading {} ({})", package.name, package.version);
+                            if !cache.is_some_and(|cache| cache.store(package, &url, &archive)) {
+                                std::fs::remove_file(archive)?;
                             }
-                            Transfer::new(package.url.clone())
-                        };
-                        let request = match &mut request {
-                            Some(request) => request,
-                            slot @ None => slot.insert(http_request()?),
-                        };
-                        if let Some(delayed) =
-                            fetch(request, &archive, package, &transport, &queue, transfer)
-                                .map_err(|error| format!("{}: {error}", package.name))?
-                        {
-                            job.delayed = Some(delayed);
-                            continue;
-                        }
-                        if let Some(vendor) = vendor {
-                            extract_package(
-                                package,
-                                &archive,
-                                work,
-                                vendor,
-                                trees.as_ref(),
-                                &slots,
-                            )?;
-                        }
-                        if !cache.is_some_and(|cache| cache.store(package, &archive)) {
-                            std::fs::remove_file(archive)?;
+                            break;
                         }
                     }
                     Ok(dist_fallbacks)
@@ -375,22 +404,45 @@ fn http_request() -> Result<Easy> {
 }
 
 struct Transfer {
-    url: String,
+    base_url: String,
+    mirrors: VecDeque<String>,
+    redirected_url: Option<String>,
+    checked_cache: bool,
     redirects: u8,
     retries: u8,
 }
 
 impl Transfer {
-    fn new(url: String) -> Self {
+    fn new(package: &Package) -> Self {
+        let (base_url, mirrors) = dist_urls(package);
         Self {
-            url,
+            base_url,
+            mirrors,
+            redirected_url: None,
+            checked_cache: false,
             redirects: 0,
             retries: 0,
         }
     }
 
+    fn url(&self) -> &str {
+        self.redirected_url.as_deref().unwrap_or(&self.base_url)
+    }
+
+    fn advance(&mut self) -> bool {
+        let Some(url) = self.mirrors.pop_front() else {
+            return false;
+        };
+        self.base_url = url;
+        self.redirected_url = None;
+        self.checked_cache = false;
+        self.redirects = 0;
+        self.retries = 0;
+        true
+    }
+
     fn defer(self, queue: &Queue, delay: Duration, whole_origin: bool) -> DelayedTransfer {
-        let origin = Url::parse(&self.url).ok().map(|url| url.origin());
+        let origin = Url::parse(self.url()).ok().map(|url| url.origin());
         let until = Instant::now() + delay;
         if whole_origin && let Some(origin) = &origin {
             queue.delay_origin(origin.clone(), until);
@@ -403,6 +455,66 @@ impl Transfer {
     }
 }
 
+fn dist_urls(package: &Package) -> (String, VecDeque<String>) {
+    let dist = package.metadata.get("dist").unwrap_or(&Value::Null);
+    let primary = expand_dist_url(&package.url, package, dist);
+    let mut mirrors = VecDeque::new();
+    let Some(entries) = dist["mirrors"]
+        .as_array()
+        .filter(|entries| !entries.is_empty())
+    else {
+        return (primary, mirrors);
+    };
+    mirrors.push_back(primary);
+    for entry in entries {
+        let Some(url) = entry["url"].as_str() else {
+            continue;
+        };
+        let url = expand_dist_url(url, package, dist);
+        if url.is_empty() || mirrors.contains(&url) {
+            continue;
+        }
+        if entry["preferred"].as_bool().unwrap_or(false) {
+            mirrors.push_front(url);
+        } else {
+            mirrors.push_back(url);
+        }
+    }
+    (mirrors.pop_front().expect("canonical dist URL"), mirrors)
+}
+
+fn expand_dist_url(url: &str, package: &Package, dist: &Value) -> String {
+    if !url.contains('%') {
+        return url.to_owned();
+    }
+    let reference = dist["reference"].as_str().unwrap_or_default();
+    let version = if package.normalized.contains('/') {
+        std::borrow::Cow::Owned(hex::encode(Md5::digest(&package.normalized)))
+    } else {
+        std::borrow::Cow::Borrowed(package.normalized.as_str())
+    };
+    let reference = if reference == "%reference%"
+        || reference
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        std::borrow::Cow::Borrowed(reference)
+    } else {
+        std::borrow::Cow::Owned(hex::encode(Md5::digest(reference)))
+    };
+    url.replace("%package%", &package.name)
+        .replace("%version%", &version)
+        .replace("%reference%", &reference)
+        .replace("%type%", dist["type"].as_str().unwrap_or_default())
+        .replace("%prettyVersion%", &package.version)
+}
+
+enum Fetch {
+    Complete(String),
+    Delayed(DelayedTransfer),
+    Failed(Transfer, Box<dyn std::error::Error>),
+}
+
 fn fetch(
     request: &mut Easy,
     path: &Path,
@@ -410,9 +522,9 @@ fn fetch(
     transport: &Transport<'_>,
     queue: &Queue,
     mut transfer: Transfer,
-) -> Result<Option<DelayedTransfer>> {
+) -> Result<Fetch> {
     loop {
-        let url = &transfer.url;
+        let url = transfer.url();
         if !(url.starts_with("https://")
             || (!transport.secure_http && url.starts_with("http://"))
             || (transfer.redirects == 0 && url.starts_with("file://")))
@@ -423,7 +535,7 @@ fn fetch(
             return Err("network disabled".into());
         }
         if let Some((origin, until)) = queue.cooldown(url) {
-            return Ok(Some(DelayedTransfer {
+            return Ok(Fetch::Delayed(DelayedTransfer {
                 transfer,
                 origin: Some(origin),
                 until,
@@ -432,6 +544,7 @@ fn fetch(
         let mut archive = File::create(path)?;
         let mut digest = (!package.checksum.is_empty()).then(Sha1::new);
         let mut retry_after = None;
+        let mut write_error = None;
         if !transport.auth.is_empty() {
             let mut headers = curl::easy::List::new();
             transport.auth.append(&Url::parse(url)?, &mut headers)?;
@@ -452,7 +565,8 @@ fn fetch(
                 true
             })?;
             transfer.write_function(|data| {
-                if archive.write_all(data).is_err() {
+                if let Err(error) = archive.write_all(data) {
+                    write_error = Some(error);
                     return Ok(0);
                 }
                 if let Some(digest) = &mut digest {
@@ -462,6 +576,9 @@ fn fetch(
             })?;
             transfer.perform()
         };
+        if let Some(error) = write_error {
+            return Err(error.into());
+        }
         if let Err(error) = result {
             if (error.is_ssl_connect_error()
                 || error.is_couldnt_connect()
@@ -472,9 +589,9 @@ fn fetch(
             {
                 transfer.retries += 1;
                 let delay = Duration::from_millis(100 * u64::from(transfer.retries));
-                return Ok(Some(transfer.defer(queue, delay, false)));
+                return Ok(Fetch::Delayed(transfer.defer(queue, delay, false)));
             }
-            return Err(error.into());
+            return Ok(Fetch::Failed(transfer, error.into()));
         }
         match request.response_code()? {
             0 | 200..=299 => {
@@ -483,33 +600,44 @@ fn fetch(
                 {
                     return Err("ZIP checksum mismatch".into());
                 }
-                return Ok(None);
+                return Ok(Fetch::Complete(transfer.base_url));
             }
             300..=399 if transfer.redirects < 10 => {
-                transfer.url = request
-                    .redirect_url()?
-                    .ok_or("ZIP redirect is missing a location")?
-                    .to_owned();
+                let Some(url) = request.redirect_url()? else {
+                    return Ok(Fetch::Failed(
+                        transfer,
+                        "ZIP redirect is missing a location".into(),
+                    ));
+                };
+                transfer.redirected_url = Some(url.to_owned());
                 transfer.redirects += 1;
             }
-            300..=399 => return Err("too many redirects downloading a locked ZIP".into()),
+            300..=399 => {
+                return Ok(Fetch::Failed(
+                    transfer,
+                    "too many redirects downloading a locked ZIP".into(),
+                ));
+            }
             status => {
                 let delay = retry_after.filter(|delay| *delay <= Duration::from_secs(60));
                 let retryable = matches!(status, 423 | 425 | 500 | 502 | 503 | 504 | 507 | 510)
                     || (status == 429 && delay.is_some());
                 if !retryable || transfer.retries >= 3 {
-                    return Err(format!("ZIP download returned HTTP {status}").into());
+                    return Ok(Fetch::Failed(
+                        transfer,
+                        format!("ZIP download returned HTTP {status}").into(),
+                    ));
                 }
                 transfer.retries += 1;
                 if let Some(delay) = delay.filter(|delay| !delay.is_zero()) {
-                    return Ok(Some(transfer.defer(queue, delay, true)));
+                    return Ok(Fetch::Delayed(transfer.defer(queue, delay, true)));
                 }
                 let delay = match transfer.retries {
                     2 => Duration::from_millis(100),
                     3 => Duration::from_millis(500),
                     _ => continue,
                 };
-                return Ok(Some(transfer.defer(queue, delay, false)));
+                return Ok(Fetch::Delayed(transfer.defer(queue, delay, false)));
             }
         }
     }

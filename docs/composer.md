@@ -59,9 +59,10 @@ before extraction. New archives are published atomically after extraction.
 `install --download-only` populates the ZIP cache after download and checksum
 validation, without creating or changing vendor. Linux uses file reflinks for
 cache snapshots when the filesystem supports them.
-The current cache key uses the URL from the lock file. Cache keys rewritten
-by repository adapters or plugins remain to be implemented. Set
-`COMPOSER_DISABLE_NETWORK=1` to exercise offline reinstallation.
+Locked ZIP distributions can list preferred and fallback mirrors. The
+downloader expands URL templates and uses the selected URL before redirects
+as the cache key. Set `COMPOSER_DISABLE_NETWORK=1` to exercise offline
+reinstallation from the first URL's cache.
 
 On macOS filesystems that support copy-on-write directory clones, Rust also
 stores extracted ZIP trees next to the dist cache. The cache key covers the

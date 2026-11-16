@@ -41,8 +41,8 @@ impl Cache {
         (tree_path(&self.root), self.read_only, self.ttl)
     }
 
-    fn path(&self, package: &Package) -> PathBuf {
-        let key = hex::encode(Sha1::digest(package.url.as_bytes()));
+    fn path(&self, package: &Package, url: &str) -> PathBuf {
+        let key = hex::encode(Sha1::digest(url.as_bytes()));
         self.root.join(&package.name).join(format!("{key}.zip"))
     }
 
@@ -50,6 +50,7 @@ impl Cache {
     pub(super) fn restore_tree(
         &self,
         package: &Package,
+        url: &str,
         trees: &TreeCache,
         destination: &Path,
         work: &Path,
@@ -60,7 +61,7 @@ impl Cache {
         let Ok(file) = File::options()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(self.path(package))
+            .open(self.path(package, url))
         else {
             return false;
         };
@@ -83,6 +84,7 @@ impl Cache {
     pub(super) fn restore_tree(
         &self,
         _package: &Package,
+        _url: &str,
         _trees: &TreeCache,
         _destination: &Path,
         _work: &Path,
@@ -96,8 +98,8 @@ impl Cache {
         }
     }
 
-    pub(super) fn restore(&self, package: &Package, archive: &Path) -> io::Result<bool> {
-        let path = self.path(package);
+    pub(super) fn restore(&self, package: &Package, url: &str, archive: &Path) -> io::Result<bool> {
+        let path = self.path(package, url);
         if !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
             return Ok(false);
         }
@@ -121,11 +123,11 @@ impl Cache {
     }
 
     /// Returns true when the staged archive was moved into the cache.
-    pub(super) fn store(&self, package: &Package, archive: &Path) -> bool {
+    pub(super) fn store(&self, package: &Package, url: &str, archive: &Path) -> bool {
         if self.read_only {
             return false;
         }
-        let path = self.path(package);
+        let path = self.path(package, url);
         let result = (|| -> io::Result<bool> {
             let parent = path.parent().expect("cache archive has a parent");
             fs::create_dir_all(parent)?;
