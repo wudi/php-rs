@@ -146,6 +146,7 @@ def verify(root, official, native):
     verify_suggests(root, official, native, env, flags, run)
     verify_global(root, official, native, env, flags)
     verify_config(root, official, native, env, flags)
+    verify_global_repositories(root, official, native, env, flags)
     verify_root_git_version(root, official, native, env, flags)
     verify_non_git_root_versions(root, official, native, env, flags)
     verify_bump(root, official, native, env, flags)
@@ -2184,6 +2185,93 @@ def verify_config(root, official, native, env, flags):
     assert (handoff / "deps/composer/installed.json").is_file()
     assert json.loads((handoff / "composer.lock").read_bytes())["packages"][0]["name"] == "fixture/meta"
     print("Project and global config, sources, paths, repositories, JSON and private auth matched")
+
+
+def verify_global_repositories(root, official, native, env, flags):
+    root = root / "global-repositories"
+    root.mkdir()
+    archive = root / "template.zip"
+    with zipfile.ZipFile(archive, "w") as output:
+        output.writestr("project/composer.json", '{"name":"fixture/template","version":"1.0.0"}')
+
+    def repo(name, version, **fields):
+        return {"type": "package", "package": {
+            "name": name, "version": version, "type": "metapackage", **fields,
+        }}
+
+    shared = repo("fixture/priority", "1.0.0")
+    global_only = repo("fixture/global-only", "1.2.0")
+    repositories = {
+        "shared": shared,
+        "extra": global_only,
+        "blocked": {"type": "composer", "url": (root / "absent-index").as_uri()},
+        "local": {"type": "path", "url": "local",
+                  "options": {"reference": "config", "symlink": False}},
+        "template": repo("fixture/template", "1.0.0", type="project",
+                         dist={"type": "zip", "url": archive.as_uri()}),
+        "packagist.org": False,
+    }
+    common = {
+        "name": "fixture/global-repos", "version": "1.0.0",
+        "require": {"fixture/priority": "*", "fixture/global-only": "*", "fixture/path-global": "*"},
+    }
+    reports = []
+    for label, command in (("official", official), ("rust", native)):
+        project = root / label
+        home = project / "home"
+        home.mkdir(parents=True)
+        for directory in (project, home):
+            local = directory / "local"
+            local.mkdir()
+            (local / "composer.json").write_text('{"name":"fixture/path-global","version":"1.0.0"}\n')
+        home_config = home / "config.json"
+        environment = env | {"COMPOSER_HOME": str(home), "COMPOSER_ROOT_VERSION": "1.0.0",
+                             "COMPOSER_DISABLE_NETWORK": "0"}
+
+        def execute(*args, expected=0):
+            result = subprocess.run([*command, *args, *flags], cwd=project, env=environment,
+                                    capture_output=True, timeout=30)
+            assert result.returncode == expected, (args, result)
+            return result
+
+        def lock(path):
+            return json.loads(path.read_bytes())
+
+        home_config.write_text(json.dumps({"repositories": repositories}))
+        manifest = project / "composer.json"
+        original = json.dumps(common | {"repositories": {
+            "shared": repo("fixture/priority", "2.0.0"), "blocked": False,
+        }})
+        manifest.write_text(original)
+        execute("update", "--no-install", "--no-audit")
+        named = lock(project / "composer.lock")
+        assert {package["name"]: package["version"] for package in named["packages"]} == {
+            "fixture/global-only": "1.2.0", "fixture/path-global": "1.0.0", "fixture/priority": "2.0.0",
+        }
+        assert manifest.read_text() == original
+
+        home_config.write_text(json.dumps({"repositories": [
+            shared, global_only, repositories["local"], repositories["template"], {"packagist.org": False},
+        ]}))
+        original = json.dumps(common | {"repositories": [repo("fixture/priority", "3.0.0")]})
+        manifest.write_text(original)
+        execute("update", "--no-install", "--no-audit")
+        numbered = lock(project / "composer.lock")
+        assert numbered["packages"][-1]["version"] == "3.0.0"
+        assert named["content-hash"] != numbered["content-hash"]
+        assert manifest.read_text() == original
+
+        execute("global", "require", "fixture/global-only:1.2.0", "--no-install", "--no-audit")
+        global_lock = lock(home / "composer.lock")
+        assert [package["name"] for package in global_lock["packages"]] == ["fixture/global-only"]
+        execute("create-project", "fixture/template", "created", "--no-install", "--no-audit")
+        assert (project / "created/composer.json").read_text() == '{"name":"fixture/template","version":"1.0.0"}'
+        execute("create-project", "fixture/template", "explicit", "--no-install", "--no-audit",
+                "--repository", json.dumps(repo("fixture/unrelated", "1.0.0")), expected=1)
+        assert not (project / "explicit").exists()
+        reports.append((named, numbered, global_lock))
+    assert reports[0] == reports[1], reports
+    print("Global repository fallback, project priority, lock hashes, global require and create-project matched")
 
 
 def verify_root_git_version(root, official, native, env, flags):

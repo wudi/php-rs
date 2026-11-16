@@ -30,6 +30,7 @@ mod refresh;
 mod reinstall;
 mod remove;
 mod repository;
+mod repository_config;
 mod require;
 mod root_package;
 mod scripts;

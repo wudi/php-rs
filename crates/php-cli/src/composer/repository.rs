@@ -23,7 +23,7 @@ use super::{
     constraint::Constraint,
     install::valid_package_name,
     lockfile::{Json, is_platform},
-    path_repository,
+    path_repository, repository_config,
     update::version_stability,
     version,
 };
@@ -158,7 +158,7 @@ impl Repository<'_> {
 #[derive(Clone, Copy)]
 pub(super) enum Selection<'a> {
     Resolve,
-    Project,
+    Project { only_explicit_repositories: bool },
     Partial(&'a Value),
     Refresh(&'a Value),
 }
@@ -226,14 +226,22 @@ pub(super) fn load<'a>(
 ) -> Result<(Vec<Repository<'a>>, Advisories)> {
     let sources = filter_sources(manifest)?;
     let ordered: Json = serde_json::from_slice(source)?;
-    let (definitions, packagist_overridden) = definitions(&ordered, manifest);
+    let global = if matches!(
+        selection,
+        Selection::Project {
+            only_explicit_repositories: true
+        }
+    ) {
+        None
+    } else {
+        repository_config::global(root)?
+    };
+    let (definitions, packagist_overridden) = definitions(global.as_ref(), &ordered, manifest)?;
 
     let mut result = Vec::new();
     let client = Client::new(root, manifest, no_cache)?;
     for (definition, ordered) in definitions {
-        if let Some(repository) = load_repository(root, definition, ordered, &client, policy)? {
-            result.push(repository);
-        }
+        result.push(load_repository(root, definition, ordered, &client, policy)?);
     }
     if !packagist_overridden
         && (selection.is_refresh()
@@ -271,35 +279,15 @@ pub(super) fn load<'a>(
 
 fn load_repository<'a>(
     root: &Path,
-    definition: &'a Value,
+    definition: Cow<'a, Value>,
     ordered: Option<&Json>,
     client: &Client,
     policy: &Policy,
-) -> Result<Option<Repository<'a>>> {
-    if definition == &Value::Bool(false)
-        || definition["packagist.org"] == false
-        || definition["packagist"] == false
-    {
-        return Ok(None);
-    }
+) -> Result<Repository<'a>> {
     let (packages, lazy, advisory_api, filter) = match definition["type"].as_str() {
-        Some("package") => match &definition["package"] {
-            Value::Object(_) => (
-                vec![Cow::Borrowed(&definition["package"])],
-                None,
-                None,
-                None,
-            ),
-            Value::Array(entries) => (
-                entries.iter().map(Cow::Borrowed).collect(),
-                None,
-                None,
-                None,
-            ),
-            _ => return Err("invalid inline package repository".into()),
-        },
+        Some("package") => (Vec::new(), None, None, None),
         Some("path") => (
-            path_repository::packages(root, definition, ordered)?
+            path_repository::packages(root, &definition, ordered)?
                 .into_iter()
                 .map(Cow::Owned)
                 .collect(),
@@ -338,7 +326,7 @@ fn load_repository<'a>(
             })
             .collect()
     };
-    Ok(Some(Repository {
+    let mut repository = Repository {
         packages,
         canonical: definition["canonical"] != false,
         required_publication_source: (definition["type"] == "composer"
@@ -349,7 +337,22 @@ fn load_repository<'a>(
         lazy,
         advisory_api,
         filter,
-    }))
+    };
+    if definition["type"] == "package" {
+        repository.packages = match definition {
+            Cow::Borrowed(definition) => match &definition["package"] {
+                value @ Value::Object(_) => vec![Cow::Borrowed(value)],
+                Value::Array(entries) => entries.iter().map(Cow::Borrowed).collect(),
+                _ => return Err("invalid inline package repository".into()),
+            },
+            Cow::Owned(mut definition) => match definition["package"].take() {
+                value @ Value::Object(_) => vec![Cow::Owned(value)],
+                Value::Array(entries) => entries.into_iter().map(Cow::Owned).collect(),
+                _ => return Err("invalid inline package repository".into()),
+            },
+        };
+    }
+    Ok(repository)
 }
 
 fn packagist_repository<'a>(
@@ -357,7 +360,7 @@ fn packagist_repository<'a>(
     client: &Client,
     policy: &Policy,
 ) -> Result<Repository<'a>> {
-    let index = client.packages(root, "https://repo.packagist.org", policy, &Value::Null)?;
+    let index = client.packages(root, repository_config::PACKAGIST_URL, policy, &Value::Null)?;
     Ok(Repository {
         packages: index.packages.into_iter().map(Cow::Owned).collect(),
         canonical: true,
@@ -382,13 +385,13 @@ pub(super) fn find_version(
         return Ok(None);
     }
     let ordered: Json = serde_json::from_slice(source)?;
-    let (definitions, packagist_overridden) = definitions(&ordered, manifest);
+    let global = repository_config::global(root)?;
+    let (definitions, packagist_overridden) = definitions(global.as_ref(), &ordered, manifest)?;
     let client = Client::new(root, manifest, no_cache)?;
     let policy = Policy::new(manifest, true);
     for (definition, ordered) in definitions {
-        if let Some(repo) = load_repository(root, definition, ordered, &client, &policy)?
-            && let Some(candidate) = repo.find_version(&client, name, requirement)?
-        {
+        let repo = load_repository(root, definition, ordered, &client, &policy)?;
+        if let Some(candidate) = repo.find_version(&client, name, requirement)? {
             return Ok(Some(candidate));
         }
     }
@@ -421,13 +424,16 @@ pub(super) fn load_default_branch_funding(
         return Ok(funding);
     }
     let ordered = serde_json::from_slice(source)?;
-    let (definitions, packagist_overridden) = definitions(&ordered, manifest);
+    let global = repository_config::global(root)?;
+    let (definitions, packagist_overridden) = definitions(global.as_ref(), &ordered, manifest)?;
     let client = Client::new(root, manifest, no_cache)?;
     let policy = Policy::new(manifest, true);
     for (definition, ordered) in definitions {
-        if let Some(repository) = load_repository(root, definition, ordered, &client, &policy)? {
-            repository.default_branch_funding(&client, names, &mut funding)?;
-        }
+        load_repository(root, definition, ordered, &client, &policy)?.default_branch_funding(
+            &client,
+            names,
+            &mut funding,
+        )?;
     }
     if !packagist_overridden {
         packagist_repository(root, &client, &policy)?.default_branch_funding(
@@ -439,38 +445,42 @@ pub(super) fn load_default_branch_funding(
     Ok(funding)
 }
 
+type Definition<'a, 'order> = (Cow<'a, Value>, Option<&'order Json>);
+
 fn definitions<'a, 'order>(
+    global: Option<&'order Json>,
     ordered: &'order Json,
     manifest: &'a Value,
-) -> (Vec<(&'a Value, Option<&'order Json>)>, bool) {
-    let repositories = &manifest["repositories"];
-    let definitions = match (ordered.get("repositories"), repositories) {
-        (Some(Json::Object(entries)), Value::Object(values)) => entries
-            .iter()
-            .map(|(name, entry)| (&values[name], Some(entry)))
-            .collect(),
-        (Some(Json::List(entries)), Value::Array(values)) => {
-            values.iter().zip(entries.iter().map(Some)).collect()
-        }
-        _ => Vec::new(),
-    };
-    let packagist_overridden = repositories.get("packagist.org").is_some()
-        || repositories.get("packagist") == Some(&Value::Bool(false))
-        || definitions.iter().any(|(repo, _)| {
-            repo["packagist.org"] == false
-                || repo["packagist"] == false
-                || (repo["type"] == "composer"
-                    && repo["url"]
-                        .as_str()
-                        .and_then(|url| Url::parse(url).ok())
-                        .filter(|url| matches!(url.scheme(), "http" | "https"))
-                        .and_then(|url| url.host_str().map(str::to_owned))
-                        .is_some_and(|host| {
-                            host == "packagist.org" || host.ends_with(".packagist.org")
-                        }))
-        });
-
-    (definitions, packagist_overridden)
+) -> Result<(Vec<Definition<'a, 'order>>, bool)> {
+    let project = &manifest["repositories"];
+    let mut configured = repository_config::defaults();
+    repository_config::merge(
+        &mut configured,
+        global.and_then(|config| config.get("repositories")),
+        |_, entry| Ok((Cow::Owned(serde_json::to_value(entry)?), Some(entry))),
+    )?;
+    repository_config::merge(
+        &mut configured,
+        ordered.get("repositories"),
+        |key, entry| {
+            let value = match project {
+                Value::Array(entries) => key
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|index| entries.get(index)),
+                _ => project.get(key),
+            }
+            .ok_or("repository declarations do not match the manifest")?;
+            Ok((Cow::Borrowed(value), Some(entry)))
+        },
+    )?;
+    let implicit_packagist = configured
+        .get(repository_config::PACKAGIST_NAME)
+        .is_some_and(Option::is_none);
+    Ok((
+        configured.into_values().flatten().collect(),
+        !implicit_packagist,
+    ))
 }
 
 #[derive(Default)]
@@ -490,7 +500,8 @@ pub(super) fn locked_filters(
 ) -> Result<Advisories> {
     let mut advisories = Advisories::default();
     let ordered: Json = serde_json::from_slice(source)?;
-    let (definitions, packagist_overridden) = definitions(&ordered, manifest);
+    let global = repository_config::global(root)?;
+    let (definitions, packagist_overridden) = definitions(global.as_ref(), &ordered, manifest)?;
     let client = Client::new(root, manifest, no_cache)?;
     let sources = filter_sources(manifest)?;
     let active_sources: Vec<_> = sources
@@ -549,24 +560,18 @@ pub(super) fn locked_filters(
     Ok(advisories)
 }
 
-fn composer_indexes<'a, 'definitions>(
-    definitions: &'definitions [(&'a Value, Option<&'definitions Json>)],
+fn composer_indexes<'a>(
+    definitions: &'a [Definition<'_, '_>],
     packagist_overridden: bool,
-) -> impl Iterator<Item = (&'a str, &'a Value)> + 'definitions
-where
-    'a: 'definitions,
-{
+) -> impl Iterator<Item = (&'a str, &'a Value)> {
     definitions
         .iter()
-        .copied()
         .filter_map(|(repo, _)| {
             (repo["type"] == "composer")
                 .then(|| repo["url"].as_str().map(|url| (url, &repo["filter"])))
                 .flatten()
         })
-        .collect::<Vec<_>>()
-        .into_iter()
-        .chain((!packagist_overridden).then_some(("https://repo.packagist.org", &Value::Null)))
+        .chain((!packagist_overridden).then_some((repository_config::PACKAGIST_URL, &Value::Null)))
 }
 
 pub(super) fn fetch_audit(
@@ -584,7 +589,8 @@ pub(super) fn fetch_audit(
         return Ok(report);
     }
     let ordered: Json = serde_json::from_slice(source)?;
-    let (definitions, packagist_overridden) = definitions(&ordered, manifest);
+    let global = repository_config::global(root)?;
+    let (definitions, packagist_overridden) = definitions(global.as_ref(), &ordered, manifest)?;
     let client = Client::new(root, manifest, no_cache)?;
     let sources = filter_sources(manifest)?;
     let active_sources: Vec<_> = sources

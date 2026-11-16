@@ -14,7 +14,7 @@ use serde_json::json;
 
 use super::{
     Result, cache::CachePaths, clear_cache, composer_home, lockfile::Json, manifest_override,
-    update,
+    repository_config, update,
 };
 
 type Map = IndexMap<String, Json>;
@@ -322,10 +322,7 @@ impl Effective {
         let mut config = Self {
             base: if global { home } else { cwd }.to_owned(),
             config: DEFAULT_CONFIG.clone(),
-            repositories: Map::from([(
-                "packagist.org".into(),
-                serde_json::from_str(r#"{"type":"composer","url":"https://repo.packagist.org"}"#)?,
-            )]),
+            repositories: Map::new(),
             properties: Map::new(),
             sources: HashMap::new(),
             property_source: file.display().to_string(),
@@ -342,13 +339,40 @@ impl Effective {
                 .config
                 .insert("cache-dir".into(), Json::Text(cache.display().to_string()));
         }
+        let mut repositories = repository_config::defaults();
         if !global {
             let global_file = home.join("config.json");
-            config.merge(&read(&global_file)?, &global_file.display().to_string());
+            config.merge_layer(
+                &mut repositories,
+                &read(&global_file)?,
+                &global_file.display().to_string(),
+            )?;
             let global_auth = home.join("auth.json");
             config.merge_config(&read(&global_auth)?, &global_auth.display().to_string());
         }
-        config.merge(&root, &file.display().to_string());
+        config.merge_layer(&mut repositories, &root, &file.display().to_string())?;
+        for (name, definition) in repositories {
+            let (value, source) = match definition {
+                Some(definition) => definition,
+                None => (
+                    Json::Object(Map::from([
+                        ("type".into(), Json::Text("composer".into())),
+                        (
+                            "url".into(),
+                            Json::Text(repository_config::PACKAGIST_URL.into()),
+                        ),
+                    ])),
+                    "default".into(),
+                ),
+            };
+            record_source(
+                &mut config.sources,
+                &format!("repositories.{name}"),
+                &value,
+                &source,
+            );
+            config.repositories.insert(name, value);
+        }
         config.merge_config(&read(auth)?, &auth.display().to_string());
         if let Ok(extra) = env::var("COMPOSER_AUTH")
             && !extra.is_empty()
@@ -359,46 +383,18 @@ impl Effective {
         Ok(config)
     }
 
-    fn merge(&mut self, values: &Map, source: &str) {
-        if let Some(config) = values.get("config").and_then(object) {
-            self.merge_config(config, source);
+    fn merge_layer(
+        &mut self,
+        repositories: &mut IndexMap<String, Option<(Json, String)>>,
+        document: &Map,
+        source: &str,
+    ) -> Result<()> {
+        if let Some(values) = document.get("config").and_then(object) {
+            self.merge_config(values, source);
         }
-        if let Some(repositories) = values.get("repositories") {
-            let mut merged: Map = std::mem::take(&mut self.repositories)
-                .into_iter()
-                .rev()
-                .collect();
-            let mut next_index = merged
-                .keys()
-                .filter_map(|key| key.parse::<usize>().ok())
-                .max()
-                .map_or(0, |index| index.saturating_add(1));
-            for (mut name, value) in repository_map(repositories).into_iter().rev() {
-                if name == "packagist" {
-                    name = "packagist.org".into();
-                }
-                if matches!(value, Json::Bool(false)) {
-                    merged.shift_remove(&name);
-                    continue;
-                }
-                if let Ok(index) = name.parse::<usize>() {
-                    if merged.contains_key(&name) {
-                        name = next_index.to_string();
-                        next_index += 1;
-                    } else {
-                        next_index = next_index.max(index.saturating_add(1));
-                    }
-                }
-                record_source(
-                    &mut self.sources,
-                    &format!("repositories.{name}"),
-                    &value,
-                    source,
-                );
-                merged.insert(name, value);
-            }
-            self.repositories = merged.into_iter().rev().collect();
-        }
+        repository_config::merge(repositories, document.get("repositories"), |_, entry| {
+            Ok((entry.clone(), source.to_owned()))
+        })
     }
 
     fn merge_config(&mut self, values: &Map, source: &str) {

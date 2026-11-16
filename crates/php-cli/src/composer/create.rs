@@ -119,6 +119,9 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
                 .unwrap_or_else(|| json!({})),
             None => json!({}),
         };
+        if let Some(fields) = selector.as_object_mut() {
+            fields.remove("repositories");
+        }
         selector["require"] = json!({&name: requirement});
         if !repositories.is_empty() {
             selector["repositories"] = json!(repositories);

@@ -315,7 +315,9 @@ pub(super) fn select_project(
         install_options.no_cache,
         stability,
         &BTreeMap::new(),
-        repository::Selection::Project,
+        repository::Selection::Project {
+            only_explicit_repositories: manifest.get("repositories").is_some(),
+        },
         &policy,
     )?;
     let mut pool = load_pool(
