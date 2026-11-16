@@ -73,12 +73,12 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
     };
     install_options.audit.for_update(no_audit)?;
     let root = install_options.directory.canonicalize()?;
-    let path = root.join("composer.json");
+    let path = install_options.project_manifest(&root);
     let source = fs::read(&path)?;
     let manifest = install::json_from_bytes(&path, &source)?;
     install_options.enable_config(&manifest)?;
     if unused {
-        let lock_path = root.join("composer.lock");
+        let lock_path = super::lockfile::path_for_manifest(&path);
         if manifest["config"]["lock"] == false || !lock_path.try_exists()? {
             return Err(
                 "A valid composer.lock file is required to run this command with --unused".into(),

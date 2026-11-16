@@ -49,7 +49,8 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         }
     }
     let root = directory.canonicalize()?;
-    let manifest = install::read_json(&root.join("composer.json"))?;
+    let manifest_path = super::manifest_path(&root);
+    let manifest = install::read_json(&manifest_path)?;
     let installed = if lock {
         Value::Null
     } else {
@@ -85,7 +86,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
                 "No vendor dir present, checking {scope}platform requirements from the lock file"
             );
         }
-        locked = read_optional_json(&root.join("composer.lock"))?
+        locked = read_optional_json(&super::lockfile::path_for_manifest(&manifest_path))?
             .ok_or("No lockfile found. Unable to read locked packages")?;
         let mut packages: Vec<_> = locked["packages"]
             .as_array()

@@ -79,7 +79,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
     } else {
         options.directory.canonicalize()?
     };
-    let path = root.join("composer.json");
+    let path = super::manifest_path(&root);
     let bytes = fs::read(&path)?;
     let manifest = install::json_from_bytes(&path, &bytes)?;
     if list {
@@ -133,7 +133,7 @@ pub(super) fn exec(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode>
         }
     }
     let root = directory.canonicalize()?;
-    let manifest = install::read_json(&root.join("composer.json"))?;
+    let manifest = install::read_json(&super::manifest_path(&root))?;
     let vendor = install::configured_vendor_directory(&manifest);
     let bin = root.join(
         binary::configured_directory(&manifest, &vendor).unwrap_or_else(|| vendor.join("bin")),
@@ -324,6 +324,13 @@ impl<'a> Scripts<'a> {
     pub(super) fn set_root_version(&mut self, version: &str) {
         self.environment
             .insert("COMPOSER_ROOT_VERSION".into(), Some(version.into()));
+    }
+
+    pub(super) fn set_manifest_path(&mut self, path: &Path) {
+        self.environment.insert(
+            "COMPOSER".into(),
+            (path != self.root.join("composer.json")).then(|| path.as_os_str().to_owned()),
+        );
     }
 
     pub(super) fn has_listener(&self, name: &str) -> bool {

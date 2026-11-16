@@ -96,7 +96,7 @@ enum Inventory {
 }
 
 fn report(directory: PathBuf, options: Options) -> Result<ExitCode> {
-    let manifest_path = directory.join("composer.json");
+    let manifest_path = super::manifest_path(&directory);
     let manifest_bytes = fs::read(&manifest_path)?;
     let manifest = install::json_from_bytes(&manifest_path, &manifest_bytes)?;
     let root = root_package::enrich(&directory, &manifest, None);
@@ -117,7 +117,7 @@ fn report(directory: PathBuf, options: Options) -> Result<ExitCode> {
         Some(version) => version.into(),
         None => return Err("invalid root version".into()),
     };
-    let lock_path = directory.join("composer.lock");
+    let lock_path = super::lockfile::path_for_manifest(&manifest_path);
     let lock: Snapshot = if root["config"]["lock"] != false {
         read_optional_json(&lock_path)?.unwrap_or_default()
     } else {

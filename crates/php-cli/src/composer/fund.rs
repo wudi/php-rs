@@ -46,7 +46,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         return Ok(ExitCode::FAILURE);
     }
     let root = directory.canonicalize()?;
-    let path = root.join("composer.json");
+    let path = super::manifest_path(&root);
     let source = std::fs::read(&path)?;
     let manifest = install::json_from_bytes(&path, &source)?;
     let installed_path = root

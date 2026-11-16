@@ -84,8 +84,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
 }
 
 fn archive(root: &Path, options: Options) -> Result<ExitCode> {
-    let manifest_path =
-        root.join(super::manifest_override().unwrap_or_else(|| "composer.json".into()));
+    let manifest_path = super::manifest_path(&root);
     let bytes = update::read_optional(&manifest_path)?;
     if bytes.is_none() && options.parameters.is_empty() {
         return Err("archive requires a composer.json file or a package name".into());

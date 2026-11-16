@@ -32,7 +32,7 @@ pub(super) fn run(
     if status != ExitCode::SUCCESS {
         return Ok(status);
     }
-    let path = root.join("composer.lock");
+    let path = lockfile::path_for_manifest(&install_options.project_manifest(root));
     if manifest["config"]["lock"] == false || !path.try_exists()? {
         eprintln!(
             "Cannot update lock file information without a lock file present. Run `composer update` to generate a lock file."
@@ -168,7 +168,7 @@ pub(super) fn run(
     resolved["plugin-api-version"] = json!("2.11.0");
     if !install_options.dry_run && lock != resolved {
         eprintln!("Writing lock file");
-        update::write_lock(root, &resolved)?;
+        update::write_lock(&path, &resolved)?;
     } else {
         eprintln!("Nothing to modify in lock file");
     }

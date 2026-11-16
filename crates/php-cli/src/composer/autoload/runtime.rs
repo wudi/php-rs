@@ -36,7 +36,7 @@ pub(super) fn write(
         &suffix,
         manifest,
         options,
-        &target_dir_loader(root, manifest, depth)?,
+        &target_dir_loader(root, manifest, options, depth)?,
         check_platform,
         include_path,
         !files.is_empty(),
@@ -254,7 +254,12 @@ class {class}
     Ok(source)
 }
 
-fn target_dir_loader(root: &Path, manifest: &Value, depth: usize) -> Result<String> {
+fn target_dir_loader(
+    root: &Path,
+    manifest: &Value,
+    options: &Options,
+    depth: usize,
+) -> Result<String> {
     let Some(target) = manifest["target-dir"]
         .as_str()
         .filter(|target| !target.is_empty())
@@ -264,7 +269,14 @@ fn target_dir_loader(root: &Path, manifest: &Value, depth: usize) -> Result<Stri
     if !manifest["autoload"]["psr-0"].is_object() {
         return Ok(String::new());
     }
-    let ordered: Json = serde_json::from_slice(&fs::read(root.join("composer.json"))?)?;
+    let default;
+    let path = if let Some(path) = &options.manifest_path {
+        path
+    } else {
+        default = crate::composer::manifest_path(root);
+        &default
+    };
+    let ordered: Json = serde_json::from_slice(&fs::read(path)?)?;
     let Some(Json::Object(prefixes)) = ordered
         .get("autoload")
         .and_then(|autoload| autoload.get("psr-0"))

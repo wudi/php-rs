@@ -68,7 +68,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         return Ok(ExitCode::SUCCESS);
     };
     let root = options.directory.canonicalize()?;
-    let path = root.join("composer.json");
+    let path = options.project_manifest(&root);
     let source = fs::read(&path)?;
     let manifest = install::json_from_bytes(&path, &source)?;
     options.enable_config(&manifest)?;
@@ -118,7 +118,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
             .as_str()
             .is_some_and(|name| dev_names.contains(name))
     });
-    let lock_path = root.join("composer.lock");
+    let lock_path = super::lockfile::path_for_manifest(&path);
     let aliases = if manifest["config"]["lock"] != false
         && let Ok(lock) = install::read_json(&lock_path)
     {

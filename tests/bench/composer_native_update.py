@@ -125,6 +125,7 @@ def verify(root, official, native):
 
     verify_install_update(root, official, native, run, flags, base)
     verify_init(root, official, native, env, flags)
+    verify_project_file_override(root, official, native, env, flags)
     verify_reinstall(root, official, native, env, flags, run)
     verify_installed_versions_refresh(root, official, native, env, flags)
     verify_repeat_install_output(root, official, native, env, flags)
@@ -261,6 +262,143 @@ def verify_init(root, official, native, env, flags):
     assert results[0] == results[1], [index for index in range(len(results[0]))
                                      if results[0][index] != results[1][index]]
     print("Project init bytes, repositories, dependency discovery, autoload, cancellation and Git prompts matched")
+
+
+def verify_project_file_override(root, official, native, env, flags):
+    archive = root / "alternate-file.zip"
+    with zipfile.ZipFile(archive, "w") as stream:
+        stream.writestr("package/payload.txt", "locked payload\n")
+    template = root / "alternate-template.zip"
+    with zipfile.ZipFile(template, "w") as stream:
+        stream.writestr("template/composer.json", json.dumps({
+            "name": "fixture/template", "version": "1.0.0", "type": "project",
+            "repositories": [{"packagist.org": False}],
+            "scripts": {"post-root-package-install": "@php probe.php",
+                        "post-update-cmd": "@php probe.php", "post-create-project-cmd": "@php probe.php"},
+        }))
+        stream.writestr("template/probe.php", "<?php file_put_contents('manifest-env', "
+                        "(getenv('COMPOSER') === false ? 'standard' : getenv('COMPOSER')).PHP_EOL, FILE_APPEND);")
+    template_repo = json.dumps({"type": "package", "package": {
+        "name": "fixture/template", "version": "1.0.0", "type": "project",
+        "dist": {"type": "zip", "url": template.as_uri()},
+    }})
+    packages = [
+        {"name": "fixture/runtime", "version": "1.1.0", "type": "library",
+         "license": ["MIT"], "dist": {"type": "zip", "url": archive.as_uri()}},
+        {"name": "fixture/tools", "version": "1.2.0", "type": "metapackage"},
+        {"name": "fixture/new", "version": "2.3.0", "type": "metapackage"},
+    ]
+    baseline = {
+        "name": "fixture/selected-file", "version": "1.0.0", "type": "project",
+        "description": "Selected project files", "license": "MIT",
+        "require": {"fixture/runtime": "1.1.0"}, "require-dev": {"fixture/tools": "^1.0"},
+        "config": {"vendor-dir": "deps"},
+        "repositories": [{"packagist.org": False}, {"type": "package", "package": packages}],
+        "scripts": {"mark": "@php mark.php"},
+        "target-dir": "Legacy/Dir",
+        "autoload": {"psr-0": {"Legacy\\Dir\\": ""}},
+    }
+    results = []
+    for label, command in (("official", official), ("native", native)):
+        project = root / f"alternate-project-{label}"
+        project.mkdir()
+        (project / "profiles").mkdir()
+        selected = project / "profiles/project.json"
+        selected.write_text(json.dumps(baseline))
+        decoy = {
+            project / "composer.json": b'{"name":"fixture/decoy","version":"1.0.0","type":"project"}\n',
+            project / "composer.lock": b'{"packages":[],"packages-dev":[]}\n',
+        }
+        for file, contents in decoy.items():
+            file.write_bytes(contents)
+        (project / "mark.php").write_text("<?php file_put_contents('ran-marker', 'selected manifest');")
+        (project / "Target.php").write_text("<?php namespace Legacy\\Dir; class Target {}")
+
+        def execute(*args, filename=" profiles/project.json ", expected=0, scripts=False):
+            used_flags = [flag for flag in flags
+                          if flag != "--no-scripts" or not (scripts or args[0] in ("show", "run-script"))]
+            result = subprocess.run([*command, *args, *used_flags], cwd=project,
+                                    env=env | {"COMPOSER": str(filename)},
+                                    capture_output=True, text=True, timeout=30)
+            assert result.returncode == expected, (args, result.stdout, result.stderr)
+            for file, contents in decoy.items():
+                assert file.read_bytes() == contents, (args, file)
+            return result
+
+        lock = selected.with_suffix(".lock")
+        execute("update", "--no-install", "--no-audit")
+        assert lock.is_file() and not (project / "profiles/deps").exists()
+        indexed = json.loads(lock.read_bytes())
+        assert [item["name"] for item in indexed["packages"]] == ["fixture/runtime"]
+        assert [item["name"] for item in indexed["packages-dev"]] == ["fixture/tools"]
+        original_bytes = (selected.read_bytes(), lock.read_bytes())
+        execute("install", filename=selected)
+        assert (selected.read_bytes(), lock.read_bytes()) == original_bytes
+        vendor = project / "deps"
+        payload = vendor / "fixture/runtime/payload.txt"
+        assert payload.read_text() == "locked payload\n"
+        assert (vendor / "autoload.php").is_file()
+        assert not (project / "vendor").exists()
+        for php in (official[0], native[0]):
+            subprocess.run([php, "-r", r"require 'deps/autoload.php'; exit(class_exists('Legacy\\Dir\\Target') ? 0 : 1);"],
+                           cwd=project, check=True, capture_output=True, timeout=20)
+        payload.write_text("damaged")
+        execute("reinstall", "fixture/runtime")
+        assert payload.read_text() == "locked payload\n"
+        assert (selected.read_bytes(), lock.read_bytes()) == original_bytes
+        report = json.loads(execute("show", "--locked", "--format=json").stdout)
+        assert [item["name"] for item in report["locked"]] == ["fixture/runtime", "fixture/tools"]
+        audited = json.loads(execute("audit", "--locked", "--format=json").stdout)
+        assert audited["advisories"] == []
+        execute("validate", "--check-lock")
+        execute("run-script", "mark")
+        assert (project / "ran-marker").read_text() == "selected manifest"
+
+        execute("require", "fixture/new", "--no-audit")
+        assert json.loads(selected.read_bytes())["require"]["fixture/new"] == "^2.3"
+        assert "fixture/new" in {item["name"] for item in json.loads(lock.read_bytes())["packages"]}
+        execute("remove", "fixture/new", "--no-audit")
+        assert "fixture/new" not in json.loads(selected.read_bytes())["require"]
+        before_failure = (selected.read_bytes(), lock.read_bytes())
+        execute("require", "fixture/runtime:99.0.0", "--no-audit", expected=2)
+        assert (selected.read_bytes(), lock.read_bytes()) == before_failure
+
+        execute("bump", "--dev-only")
+        bumped = json.loads(selected.read_bytes())
+        assert bumped["require-dev"]["fixture/tools"] == "^1.2"
+        bumped["extra"] = {"updated": True}
+        selected.write_text(json.dumps(bumped))
+        old_hash = json.loads(lock.read_bytes())["content-hash"]
+        execute("update", "--lock", "--no-install", "--no-audit")
+        refreshed = json.loads(lock.read_bytes())
+        assert refreshed["content-hash"] != old_hash
+        assert refreshed["packages"] == indexed["packages"]
+        assert refreshed["packages-dev"] == indexed["packages-dev"]
+        bumped["repositories"][1]["package"][1]["version"] = "1.3.0"
+        selected.write_text(json.dumps(bumped))
+        execute("update", "--no-install", "--no-audit", "--bump-after-update=dev")
+        assert json.loads(selected.read_bytes())["require-dev"]["fixture/tools"] == "^1.3"
+        assert json.loads(lock.read_bytes())["packages-dev"][0]["version"] == "1.3.0"
+
+        extensionless = project / "profiles/standalone"
+        extensionless.write_text(json.dumps({
+            "name": "fixture/standalone", "type": "project",
+            "repositories": [{"packagist.org": False}],
+            "config": {"vendor-dir": "standalone-deps"},
+        }))
+        execute("install", filename=extensionless)
+        assert extensionless.with_name("standalone.lock").is_file()
+        assert (project / "standalone-deps/autoload.php").is_file()
+        execute("create-project", "--no-audit", filename=extensionless)
+        execute("create-project", "fixture/template", "created", "1.0.0",
+                "--repository", template_repo, "--no-audit", filename=extensionless, scripts=True)
+        assert (project / "created/composer.lock").is_file()
+        assert (project / "created/vendor/autoload.php").is_file()
+        assert (project / "created/manifest-env").read_text().splitlines() == ["standard"] * 3
+        results.append((indexed, json.loads(selected.read_bytes()), refreshed, report, audited))
+    assert results[0] == results[1], [index for index, (left, right) in
+                                     enumerate(zip(*results)) if left != right]
+    print("COMPOSER path selection, lockless and locked install, readers, mutations and rollback matched")
 
 
 def verify_reinstall(root, official, native, env, flags, run):

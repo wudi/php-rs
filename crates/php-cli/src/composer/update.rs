@@ -133,7 +133,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     };
     install_options.audit.for_update(no_audit)?;
     let root = install_options.directory.canonicalize()?;
-    let manifest_path = root.join("composer.json");
+    let manifest_path = install_options.project_manifest(&root);
     let source = fs::read(&manifest_path)?;
     let manifest = json_from_bytes(&manifest_path, &source)?;
     install_options.enable_config(&manifest)?;
@@ -374,9 +374,9 @@ pub(super) fn run_mutation(
     install_options: install::Options,
     mut mutation: Mutation,
 ) -> Result<ExitCode> {
-    let path = root.join("composer.json");
+    let path = install_options.project_manifest(root);
     let manifest = json_from_bytes(&path, source)?;
-    let lock_path = root.join("composer.lock");
+    let lock_path = lockfile::path_for_manifest(&path);
     let dry_run = install_options.dry_run;
     let original_lock = if mutation.no_update || dry_run {
         None
@@ -573,11 +573,8 @@ fn resolve(
                 .retain(|name| direct.contains(name.as_str()));
         }
     }
-    let default_lock = root.join("composer.lock");
-    let lock_path = install_options
-        .lock_path
-        .as_deref()
-        .unwrap_or(&default_lock);
+    let project_manifest = install_options.project_manifest(root);
+    let lock_path = lockfile::path_for_manifest(&project_manifest);
     let read_previous = || -> Result<Option<Value>> {
         if manifest["config"]["lock"].as_bool() == Some(false) || !lock_path.try_exists()? {
             return Ok(None);
@@ -784,15 +781,14 @@ fn resolve(
         .flatten();
     let finalized_manifest;
     let (source, manifest) = if let Some(finalized) = &finalized {
-        let path = root.join("composer.json");
-        finalized_manifest = json_from_bytes(&path, finalized)?;
+        finalized_manifest = json_from_bytes(&project_manifest, finalized)?;
         lock["content-hash"] = json!(lockfile::content_hash(finalized)?);
         lock["stability-flags"] = json!(stability_flags(&finalized_manifest, stability)?);
         for (section, field) in [("require", "platform"), ("require-dev", "platform-dev")] {
             lock[field] = json!(manifest_platform_links(&finalized_manifest, section));
         }
         if !install_options.dry_run {
-            write_file(&path, finalized)?;
+            write_file(&project_manifest, finalized)?;
         }
         (finalized.as_slice(), &finalized_manifest)
     } else {
@@ -800,10 +796,10 @@ fn resolve(
     };
     if !install_options.dry_run
         && manifest["config"]["lock"].as_bool() != Some(false)
-        && !read_json(lock_path).is_ok_and(|current| current == lock)
+        && !read_json(&lock_path).is_ok_and(|current| current == lock)
     {
         eprintln!("Writing lock file");
-        write_lock_file(lock_path, &lock)?;
+        write_lock(&lock_path, &lock)?;
     }
     let dry_run = install_options.dry_run;
     let status = if options.no_install {
@@ -841,11 +837,7 @@ pub(super) fn manifest_platform_links(manifest: &Value, section: &str) -> Map<St
         .collect()
 }
 
-pub(super) fn write_lock(root: &Path, lock: &Value) -> Result<()> {
-    write_lock_file(&root.join("composer.lock"), lock)
-}
-
-fn write_lock_file(destination: &Path, lock: &Value) -> Result<()> {
+pub(super) fn write_lock(destination: &Path, lock: &Value) -> Result<()> {
     let parent = destination.parent().ok_or("missing lock directory")?;
     let mode = fs::metadata(destination).map_or(0o666, |metadata| metadata.permissions().mode());
     let mut file = tempfile::Builder::new()

@@ -63,12 +63,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         }
     }
     let root = directory.canonicalize()?;
-    let file = file.unwrap_or_else(|| {
-        super::manifest_override()
-            .map(|file| file.trim().to_owned())
-            .filter(|file| !file.is_empty())
-            .map_or_else(|| PathBuf::from("./composer.json"), PathBuf::from)
-    });
+    let file = file.unwrap_or_else(|| PathBuf::from(super::manifest_filename()));
     let path = root.join(&file);
     let name = file.to_string_lossy();
     let bytes = match fs::read(&path) {
@@ -93,16 +88,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         )
         .into());
     }
-    let lock_file = if file
-        .extension()
-        .is_some_and(|extension| extension == "json")
-    {
-        file.with_extension("lock")
-    } else {
-        let mut lock = file.as_os_str().to_owned();
-        lock.push(".lock");
-        PathBuf::from(lock)
-    };
+    let lock_file = lockfile::path_for_manifest(&file);
     let lock_path = root.join(&lock_file);
     let lock_enabled = manifest["config"]["lock"] != false;
     if lock_path.try_exists()? && !lock_enabled {

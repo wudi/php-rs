@@ -41,7 +41,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         }
     }
     let project = directory.canonicalize()?;
-    let manifest = match fs::read(project.join("composer.json")) {
+    let manifest = match fs::read(super::manifest_path(&project)) {
         Ok(source) => serde_json::from_slice(&source)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => Value::Null,
         Err(error) => return Err(error.into()),

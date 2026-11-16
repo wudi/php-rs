@@ -93,7 +93,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
     };
     install_options.audit.for_update(no_audit)?;
     let root = install_options.directory.canonicalize()?;
-    let path = root.join("composer.json");
+    let path = install_options.project_manifest(&root);
     let original = update::read_optional(&path)?;
     let source = original
         .as_deref()

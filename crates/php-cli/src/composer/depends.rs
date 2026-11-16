@@ -75,7 +75,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>, inverted: bool) -> R
     };
     let name = target.to_ascii_lowercase();
     let directory = directory.canonicalize()?;
-    let manifest_path = directory.join("composer.json");
+    let manifest_path = super::manifest_path(&directory);
     let source = std::fs::read(&manifest_path)?;
     let root = install::json_from_bytes(&manifest_path, &source)?;
     let mut root = super::root_package::enrich(&directory, &root, None).into_owned();
@@ -87,7 +87,8 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>, inverted: bool) -> R
         if root["config"]["lock"] == false {
             return Err(invalid.into());
         }
-        let lock = install::read_json(&directory.join("composer.lock")).map_err(|_| invalid)?;
+        let lock = install::read_json(&super::lockfile::path_for_manifest(&manifest_path))
+            .map_err(|_| invalid)?;
         if !lock["packages"].is_array() {
             return Err(invalid.into());
         }

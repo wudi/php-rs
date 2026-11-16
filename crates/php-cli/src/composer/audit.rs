@@ -174,12 +174,12 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
     }
     no_dev |= env::var_os("COMPOSER_NO_DEV").is_some_and(|value| value != "" && value != "0");
     let cwd = directory.canonicalize()?;
-    let path = cwd.join("composer.json");
+    let path = super::manifest_path(&cwd);
     let source = fs::read(&path)?;
     let manifest = install::json_from_bytes(&path, &source)?;
     let snapshot;
     let mut packages: Vec<_> = if locked {
-        snapshot = install::read_json(&cwd.join("composer.lock"))
+        snapshot = install::read_json(&super::lockfile::path_for_manifest(&path))
             .map_err(|error| format!("Valid composer.json and composer.lock files are required to run this command with --locked ({error})"))?;
         let mut packages = snapshot["packages"]
             .as_array()

@@ -198,26 +198,29 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         }
         install::read_json(&payload.join("composer.json"))?;
         update_manifest(
-            &payload,
+            &payload.join("composer.json"),
             add_repository.then_some(repositories.as_slice()),
             &required,
         )?;
         fs::rename(payload, &root)?;
+        // A freshly created template uses its own standard composer.json.
+        options.manifest_path = Some(root.join("composer.json"));
         eprintln!("Created project in {}", root.display());
     } else {
         update_manifest(
-            &root,
+            &options.project_manifest(&root),
             add_repository.then_some(repositories.as_slice()),
             &required,
         )?;
     }
 
-    let manifest_path = root.join("composer.json");
+    let manifest_path = options.project_manifest(&root);
     let manifest = install::read_json(&manifest_path)?;
     let mut script_options = install::Options::default();
     script_options.no_dev = options.no_dev;
     script_options.no_scripts = options.no_scripts;
     script_options.root_version = options.root_version.clone();
+    script_options.manifest_path = options.manifest_path.clone();
     let mut scripts = install::scripts(&root, &manifest, &script_options)?;
     let status = scripts.dispatch("post-root-package-install")?;
     if status != ExitCode::SUCCESS {
@@ -305,7 +308,7 @@ fn check_destination(path: &Path) -> Result<()> {
 }
 
 fn update_manifest(
-    root: &Path,
+    path: &Path,
     repositories: Option<&[Value]>,
     required: &IndexMap<String, String>,
 ) -> Result<()> {
@@ -313,8 +316,7 @@ fn update_manifest(
     if repositories.is_empty() && required.is_empty() {
         return Ok(());
     }
-    let path = root.join("composer.json");
-    let Json::Object(mut manifest) = serde_json::from_slice(&fs::read(&path)?)? else {
+    let Json::Object(mut manifest) = serde_json::from_slice(&fs::read(path)?)? else {
         return Err("composer.json must be a JSON object".into());
     };
     if !required.is_empty() {
@@ -347,8 +349,8 @@ fn update_manifest(
             }
         }
     }
-    update::write_file(&path, &Json::Object(manifest).to_pretty_bytes()?)?;
-    let lock_path = root.join("composer.lock");
+    update::write_file(path, &Json::Object(manifest).to_pretty_bytes()?)?;
+    let lock_path = super::lockfile::path_for_manifest(path);
     if lock_path.try_exists()? {
         fs::remove_file(lock_path)?;
     }

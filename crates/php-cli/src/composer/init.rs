@@ -15,8 +15,8 @@ use super::{
     Result,
     constraint::Constraint,
     dump_autoload, install, license,
-    lockfile::{Json, is_platform, path_for_manifest},
-    manifest_override, platform_install, repository,
+    lockfile::{Json, is_platform},
+    manifest_filename, platform_install, repository,
     require::Edit,
     search::{self, Mode, Query},
     update, validate,
@@ -149,10 +149,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         }
     }
     let root = cwd.canonicalize()?;
-    let file = manifest_override()
-        .map(|file| file.trim().to_owned())
-        .filter(|file| !file.is_empty())
-        .unwrap_or_else(|| "./composer.json".into());
+    let file = manifest_filename();
     let path = root.join(&file);
     if path.is_dir() {
         return Err(format!("The COMPOSER environment variable is set to {file} which is a directory, this variable should point to a composer.json or be left unset.").into());
@@ -230,7 +227,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
             else {
                 return Ok(ExitCode::SUCCESS);
             };
-            install_options.lock_path = Some(path_for_manifest(&path));
+            install_options.manifest_path = Some(path.clone());
             install_options.audit.for_update(false)?;
             install_options.enable_config(&decoded)?;
             update::resolve_and_install(&root, &bytes, &decoded, install_options, false)

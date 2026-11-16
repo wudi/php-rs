@@ -52,7 +52,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
     }
 
     let root = directory.canonicalize()?;
-    let manifest_path = root.join("composer.json");
+    let manifest_path = super::manifest_path(&root);
     let source = fs::read(&manifest_path)?;
     let manifest = install::json_from_bytes(&manifest_path, &source)?;
     let manifest = root_package::enrich(&root, &manifest, None);

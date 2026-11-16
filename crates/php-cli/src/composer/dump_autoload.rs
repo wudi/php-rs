@@ -30,13 +30,10 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     };
     let root = options.directory.canonicalize()?;
-    let file = super::manifest_override()
-        .map(|file| file.trim().to_owned())
-        .filter(|file| !file.is_empty())
-        .unwrap_or_else(|| "composer.json".into());
-    let manifest_file = root.join(file);
+    let manifest_file = super::manifest_path(&root);
     let manifest = read_json(&manifest_file)?;
     options.autoload.enable_config(&manifest);
+    options.autoload.manifest_path = Some(manifest_file.clone());
     if !options.autoload.dry_run && manifest["config"]["lock"] != false {
         let path = super::lockfile::path_for_manifest(&manifest_file);
         if let Some(bytes) = super::update::read_optional(&path)? {

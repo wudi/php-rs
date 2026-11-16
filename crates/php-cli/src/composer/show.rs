@@ -98,7 +98,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         return Err("The --direct (-D) option is not usable in combination with --all, --platform (-p) or --available (-a)".into());
     }
     let root = directory.canonicalize()?;
-    let manifest_path = root.join("composer.json");
+    let manifest_path = super::manifest_path(&root);
     let has_manifest = manifest_path.try_exists()?;
     let manifest = if options.platform && !has_manifest && !options.root {
         json!({})
@@ -146,7 +146,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         if manifest["config"]["lock"] == false {
             return Err("A valid composer.json and composer.lock files is required to run this command with --locked".into());
         }
-        install::read_json(&root.join("composer.lock")).map_err(|_| {
+        install::read_json(&super::lockfile::path_for_manifest(&manifest_path)).map_err(|_| {
             "A valid composer.json and composer.lock files is required to run this command with --locked"
         })?
     } else {

@@ -25,6 +25,7 @@ pub(super) struct Options {
     pub(super) strict_ambiguous: bool,
     pub(super) dry_run: bool,
     pub(super) lock_hash: Option<String>,
+    pub(super) manifest_path: Option<PathBuf>,
 }
 
 impl Options {

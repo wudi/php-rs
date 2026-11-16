@@ -35,7 +35,7 @@ pub(super) struct Options {
     download_only: bool,
     pub(super) dry_run: bool,
     pub(super) validated_lock: bool,
-    pub(super) lock_path: Option<PathBuf>,
+    pub(super) manifest_path: Option<PathBuf>,
     pub(super) audit: audit::Installer,
     verbose: bool,
     pub(super) preference: Option<preference::Mode>,
@@ -96,7 +96,7 @@ pub(super) fn run_in_project(
     mut options: Options,
     no_blocking: bool,
 ) -> Result<ExitCode> {
-    let manifest_path = root.join("composer.json");
+    let manifest_path = options.project_manifest(root);
     let source = fs::read(&manifest_path)?;
     let mut manifest = json_from_bytes(&manifest_path, &source)?;
     if manifest["version"].is_null()
@@ -105,7 +105,7 @@ pub(super) fn run_in_project(
         manifest["version"] = Value::String(version.clone());
     }
     options.enable_config(&manifest)?;
-    let lock_path = root.join("composer.lock");
+    let lock_path = lockfile::path_for_manifest(&manifest_path);
     if manifest["config"]["lock"].as_bool() == Some(false) || !lock_path.try_exists()? {
         let reason = if manifest["config"]["lock"].as_bool() == Some(false) {
             "Lockfile creation is disabled in config."
@@ -138,6 +138,12 @@ pub(super) fn run_in_project(
 }
 
 impl Options {
+    pub(super) fn project_manifest(&self, root: &Path) -> PathBuf {
+        self.manifest_path
+            .clone()
+            .unwrap_or_else(|| super::manifest_path(root))
+    }
+
     pub(super) fn enable_config(&mut self, manifest: &Value) -> Result<()> {
         self.autoload.enable_config(manifest);
         if self.autoload.strict_psr && !self.autoload.optimize {
@@ -206,6 +212,9 @@ pub(super) fn scripts<'a>(
     if let Some(version) = &options.root_version {
         scripts.set_root_version(version);
     }
+    if let Some(path) = &options.manifest_path {
+        scripts.set_manifest_path(path);
+    }
     Ok(scripts)
 }
 
@@ -219,6 +228,8 @@ pub(super) fn install_locked(
     post_event: &str,
     committed: Option<&Cell<bool>>,
 ) -> Result<ExitCode> {
+    let project_manifest = options.project_manifest(root);
+    options.autoload.manifest_path = Some(project_manifest.clone());
     let resolved_root =
         super::root_package::enrich(root, manifest, options.root_version.as_deref());
     let manifest = resolved_root.as_ref();
@@ -535,12 +546,11 @@ pub(super) fn install_locked(
             .is_none_or(|selection| selection.names.contains(&package.name))
     });
     binary::install(&staging, &bin_dir, bins, previous.is_none(), full_bins)?;
-    let default_lock = root.join("composer.lock");
+    let lock_path = lockfile::path_for_manifest(&project_manifest);
     let layout = if options.reinstall.is_some() {
         Some(installed_path.as_path())
     } else {
-        (manifest["config"]["lock"] != false)
-            .then_some(options.lock_path.as_deref().unwrap_or(&default_lock))
+        (manifest["config"]["lock"] != false).then_some(lock_path.as_path())
     };
     metadata::write_inventory(
         &staging.join("composer"),

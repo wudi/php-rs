@@ -70,12 +70,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         }
     }
     let directory = directory.canonicalize()?;
-    let filename = super::manifest_override()
-        .filter(|name| !name.trim().is_empty())
-        .map_or_else(
-            || "./composer.json".to_owned(),
-            |name| name.trim().to_owned(),
-        );
+    let filename = super::manifest_filename();
     let scope = match (dev_only, no_dev_only) {
         (true, true) => Scope::Neither,
         (true, false) => Scope::Dev,
@@ -122,7 +117,7 @@ pub(super) fn after_update(
     eprintln!("Bumping dependencies");
     run_in(
         directory,
-        "./composer.json",
+        &super::manifest_filename(),
         scope,
         dry_run,
         &changed,
@@ -157,16 +152,7 @@ fn run_in(
     resolved: Option<&Value>,
 ) -> Result<ExitCode> {
     let path = directory.join(filename);
-    let lock_path = if path
-        .extension()
-        .is_some_and(|extension| extension == "json")
-    {
-        path.with_extension("lock")
-    } else {
-        let mut lock_name = path.as_os_str().to_owned();
-        lock_name.push(".lock");
-        PathBuf::from(lock_name)
-    };
+    let lock_path = lockfile::path_for_manifest(&path);
     let source = fs::read(&path).map_err(|error| format!("{filename} is not readable: {error}"))?;
     let root = install::json_from_bytes(&path, &source)?;
     let lock_disabled = root["config"]["lock"] == false;

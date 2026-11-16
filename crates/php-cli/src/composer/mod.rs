@@ -188,6 +188,17 @@ fn manifest_override() -> Option<String> {
     if global::home().is_some() {
         None
     } else {
-        env::var("COMPOSER").ok()
+        env::var("COMPOSER")
+            .ok()
+            .map(|file| file.trim().to_owned())
+            .filter(|file| !file.is_empty())
     }
+}
+
+fn manifest_filename() -> String {
+    manifest_override().unwrap_or_else(|| "./composer.json".into())
+}
+
+fn manifest_path(root: &Path) -> PathBuf {
+    root.join(manifest_filename())
 }

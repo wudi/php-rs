@@ -9,9 +9,7 @@ use indexmap::IndexMap;
 use regex::{Regex, RegexBuilder};
 use serde_json::Value;
 
-use super::{
-    Result, install, lockfile::Json, manifest_override, platform_install, repository, update,
-};
+use super::{Result, install, lockfile::Json, platform_install, repository, update};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -100,7 +98,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         pattern: RegexBuilder::new(&pattern).case_insensitive(true).build()?,
     };
     let root = directory.canonicalize()?;
-    let file = root.join(manifest_override().unwrap_or_else(|| "composer.json".into()));
+    let file = super::manifest_path(&root);
     let source = update::read_optional(&file)?.unwrap_or_else(|| b"{}".to_vec());
     let manifest = install::json_from_bytes(&file, &source)?;
     let vendor = root.join(install::configured_vendor_directory(&manifest));

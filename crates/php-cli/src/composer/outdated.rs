@@ -124,8 +124,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>, as_show: bool) -> Re
 }
 
 fn report(root: &Path, filter: Option<&str>, options: Options) -> Result<ExitCode> {
-    let manifest_path =
-        root.join(super::manifest_override().unwrap_or_else(|| "composer.json".into()));
+    let manifest_path = super::manifest_path(&root);
     let bytes = std::fs::read(&manifest_path)?;
     let manifest = install::json_from_bytes(&manifest_path, &bytes)?;
     let manifest = super::root_package::enrich(root, &manifest, None);
@@ -143,7 +142,7 @@ fn report(root: &Path, filter: Option<&str>, options: Options) -> Result<ExitCod
         if manifest["config"]["lock"] == false {
             return Err("A valid composer.json and composer.lock files is required to run this command with --locked".into());
         }
-        install::read_json(&root.join("composer.lock"))?
+        install::read_json(&super::lockfile::path_for_manifest(&manifest_path))?
     } else {
         update::read_optional(&vendor.join("composer/installed.json"))?
             .map(|data| serde_json::from_slice::<Value>(&data))

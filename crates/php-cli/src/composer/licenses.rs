@@ -47,13 +47,15 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         }
     }
     let directory = directory.canonicalize()?;
-    let root = install::read_json(&directory.join("composer.json"))?;
+    let manifest_path = super::manifest_path(&directory);
+    let root = install::read_json(&manifest_path)?;
     let snapshot = if locked {
         let invalid = "Valid composer.json and composer.lock files are required to run this command with --locked";
         if root["config"]["lock"] == false {
             return Err(invalid.into());
         }
-        let lock = install::read_json(&directory.join("composer.lock")).map_err(|_| invalid)?;
+        let lock = install::read_json(&super::lockfile::path_for_manifest(&manifest_path))
+            .map_err(|_| invalid)?;
         if !lock["packages"].is_array() {
             return Err(invalid.into());
         }
