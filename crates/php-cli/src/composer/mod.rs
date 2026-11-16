@@ -18,6 +18,7 @@ mod dump_autoload;
 mod fund;
 mod git_source;
 mod global;
+mod init;
 mod install;
 mod license;
 mod licenses;
@@ -111,6 +112,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
 fn run_command(command: Option<&str>, args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     match command {
         Some("audit") => audit::run(args),
+        Some("init") => init::run(args),
         Some("archive") => archive::run(args),
         Some("config") => config::run(args),
         Some("repository" | "repo") => {

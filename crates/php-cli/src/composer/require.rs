@@ -158,6 +158,44 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
 }
 
 impl Edit {
+    pub(super) fn recommend_one(
+        root: &std::path::Path,
+        source: &[u8],
+        manifest: &Value,
+        name: &str,
+        no_cache: bool,
+    ) -> Result<String> {
+        let mut edit = Self {
+            section: "require",
+            opposite: "require-dev",
+            requirements: IndexMap::from([(name.into(), None)]),
+            sort: false,
+            fixed: false,
+        };
+        let mut install_options = install::Options::default();
+        install_options.no_cache = no_cache;
+        if is_platform(name)
+            && let Some(pretty) =
+                Platform::load(manifest, &Value::Null, &[]).effective_version(name)
+            && let Some(normalized) = version::normalize(pretty)
+        {
+            edit.set_recommendation(name, pretty, &normalized);
+        } else {
+            update::recommend(
+                root,
+                source,
+                manifest,
+                &install_options,
+                &MutationOptions::default(),
+                &mut edit,
+            )?;
+        }
+        edit.requirements
+            .shift_remove(name)
+            .flatten()
+            .ok_or_else(|| format!("no compatible version found for {name}").into())
+    }
+
     pub(super) fn unresolved(&self) -> impl Iterator<Item = &str> {
         self.requirements
             .iter()

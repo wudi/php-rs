@@ -135,7 +135,7 @@ fn quote_json(text: &str) -> String {
     result
 }
 
-fn valid_expression(text: &str) -> Result<bool> {
+pub(super) fn valid_expression(text: &str) -> Result<bool> {
     if LICENSES.contains_key(&text.to_ascii_lowercase()) {
         return Ok(true);
     }

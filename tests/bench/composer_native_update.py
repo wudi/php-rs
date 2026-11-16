@@ -124,6 +124,7 @@ def verify(root, official, native):
         assert results[1]["packages"][0]["version"] == ("1.0.0" if canonical else "1.1.0")
 
     verify_install_update(root, official, native, run, flags, base)
+    verify_init(root, official, native, env, flags)
     verify_reinstall(root, official, native, env, flags, run)
     verify_installed_versions_refresh(root, official, native, env, flags)
     verify_repeat_install_output(root, official, native, env, flags)
@@ -160,6 +161,106 @@ def verify(root, official, native):
     verify_bump(root, official, native, env, flags)
     verify_bump_after_update(root, official, native, env, flags)
     print("Local package resolution, platform backtracking, virtual links, dev locks, policy and official install matched")
+
+
+def verify_init(root, official, native, env, flags):
+    package = {"name": "fixture/dependency", "version": "1.2.3", "type": "metapackage"}
+    package_repo = json.dumps({"type": "package", "package": package}, separators=(",", ":"))
+    local_index = root / "init-packages.json"
+    local_index.write_text(json.dumps({"packages": {"fixture/dependency": {"1.2.3": package}}}))
+    results = []
+    for label, command in (("official", official), ("native", native)):
+        parent = root / f"init-{label}"
+        project = parent / "HTTPClient"
+        project.mkdir(parents=True)
+        environment = env | {
+            "COMPOSER_ROOT_VERSION": "1.0.0",
+            "COMPOSER_DEFAULT_VENDOR": "AcmeSDK",
+            "COMPOSER_DEFAULT_AUTHOR": "Jean Bélanger",
+            "COMPOSER_DEFAULT_EMAIL": "jean@example.org",
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+        ui_flags = [flag for flag in flags if flag != "--no-interaction"]
+
+        def execute(*args, answers=None, error=None, cwd=project, overrides=None):
+            result = subprocess.run([*command, *args, *flags] if answers is None
+                                    else [*command, *args, *ui_flags],
+                                    cwd=cwd, env=environment | (overrides or {}) | (
+                                        {"COMPOSER_TESTS_ARE_RUNNING": "1"} if answers is not None else {}),
+                                    input=answers, capture_output=True, text=True, timeout=20)
+            assert result.returncode == (1 if error else 0), (args, result)
+            if error:
+                assert error in " ".join(result.stderr.split()), result.stderr
+            return result
+
+        generated = execute("init", "--description=Métadonnées", "--homepage=https://example.org",
+                            "--require=fixture/dependency:^1", "--require=php", "--require=>=8.0",
+                            "--require-dev=ext-json:*", "--type=project",
+                            "--stability=beta", "--license=MIT", "--autoload=src/",
+                            '--repository={"packagist.org":false}', "--repository", package_repo)
+        manifest = project / "composer.json"
+        contents = manifest.read_bytes()
+        data = json.loads(contents)
+        assert data["name"] == "acme-sdk/http-client"
+        assert data["require"] == {"fixture/dependency": "^1", "php": ">=8.0"}
+        assert data["autoload"] == {"psr-4": {"AcmeSdk\\HttpClient\\": "src/"}}
+        assert data["authors"] == [{"name": "Jean Bélanger", "email": "jean@example.org"}]
+        assert (project / "src").is_dir() and not (project / "vendor").exists()
+        execute("update", "--no-install", "--no-audit")
+        lock = json.loads((project / "composer.lock").read_bytes())
+        assert [item["name"] for item in lock["packages"]] == ["fixture/dependency"]
+        execute("init", "--name=Bad/Name", error="The package name Bad/Name is invalid")
+        execute("init", "--name=fixture/valid", "--require=fixture/dep",
+                error="is missing a version constraint")
+        execute("init", "--name=fixture/valid", "--author=Person <bad>",
+                error='Invalid email "bad"')
+        assert manifest.read_bytes() == contents
+
+        standalone = parent / "standalone"
+        standalone.mkdir()
+        execute("init", "--name=fixture/standalone", "--autoload=lib/", "--no-cache",
+                "--repository", str(local_index), cwd=standalone,
+                overrides={"COMPOSER": "project.json"})
+        alternate = (standalone / "project.json").read_bytes()
+        assert json.loads(alternate)["repositories"] == [
+            {"type": "composer", "url": local_index.as_uri()}
+        ]
+        assert (standalone / "lib").is_dir()
+        assert (standalone / "vendor/autoload.php").is_file()
+
+        interactive = parent / "interactive"
+        interactive.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=interactive, env=environment, check=True)
+        (interactive / ".gitignore").write_text("/existing")
+        (interactive / ".gitattributes").write_text("/fixture.php export-ignore")
+        answers = "\n".join(["fixture/interactive", "Description", "n", "stable", "library",
+                             "MIT", "y", "fixture/dependency", "", "", "n", "n", "y", "y", "y", "n", ""])
+        response = execute("init", '--repository={"packagist.org":false}', "--repository", package_repo,
+                           answers=answers, cwd=interactive)
+        interactive_json = (interactive / "composer.json").read_bytes()
+        assert json.loads(interactive_json)["require"] == {"fixture/dependency": "^1.2"}
+        assert (interactive / ".gitignore").read_text() == "/existing\n/vendor/\n"
+        assert (interactive / ".gitattributes").read_text() == "/fixture.php export-ignore\ncomposer.lock export-ignore\n"
+        cancel = "\n".join(["fixture/cancelled", "", "n", "", "", "", "n", "n", "n", "n", ""])
+        execute("init", answers=cancel, cwd=interactive, error="Command aborted")
+        assert (interactive / "composer.json").read_bytes() == interactive_json
+
+        auto_install = parent / "interactive-install"
+        auto_install.mkdir()
+        install_answers = "\n".join(["fixture/installed", "", "n", "", "project", "",
+                                     "n", "n", "y", "y", ""])
+        execute("init", "--require=fixture/dependency:1.2.3",
+                '--repository={"packagist.org":false}', "--repository", package_repo,
+                answers=install_answers, cwd=auto_install, overrides={"COMPOSER": "project.json"})
+        installed = json.loads((auto_install / "vendor/composer/installed.json").read_bytes())
+        assert [package["name"] for package in installed["packages"]] == ["fixture/dependency"]
+        assert (auto_install / "project.lock").is_file()
+        assert not (auto_install / "composer.lock").exists()
+        results.append((contents, generated.stdout, generated.stderr, lock, alternate,
+                        interactive_json, response.stdout, response.stderr))
+    assert results[0] == results[1], [index for index in range(len(results[0]))
+                                     if results[0][index] != results[1][index]]
+    print("Project init bytes, repositories, dependency discovery, autoload, cancellation and Git prompts matched")
 
 
 def verify_reinstall(root, official, native, env, flags, run):

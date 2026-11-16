@@ -570,7 +570,11 @@ fn resolve(
                 .retain(|name| direct.contains(name.as_str()));
         }
     }
-    let lock_path = root.join("composer.lock");
+    let default_lock = root.join("composer.lock");
+    let lock_path = install_options
+        .lock_path
+        .as_deref()
+        .unwrap_or(&default_lock);
     let read_previous = || -> Result<Option<Value>> {
         if manifest["config"]["lock"].as_bool() == Some(false) || !lock_path.try_exists()? {
             return Ok(None);
@@ -793,10 +797,10 @@ fn resolve(
     };
     if !install_options.dry_run
         && manifest["config"]["lock"].as_bool() != Some(false)
-        && !read_json(&root.join("composer.lock")).is_ok_and(|current| current == lock)
+        && !read_json(lock_path).is_ok_and(|current| current == lock)
     {
         eprintln!("Writing lock file");
-        write_lock(root, &lock)?;
+        write_lock_file(lock_path, &lock)?;
     }
     let dry_run = install_options.dry_run;
     let status = if options.no_install {
@@ -835,11 +839,15 @@ pub(super) fn manifest_platform_links(manifest: &Value, section: &str) -> Map<St
 }
 
 pub(super) fn write_lock(root: &Path, lock: &Value) -> Result<()> {
-    let destination = root.join("composer.lock");
-    let mode = fs::metadata(&destination).map_or(0o666, |metadata| metadata.permissions().mode());
+    write_lock_file(&root.join("composer.lock"), lock)
+}
+
+fn write_lock_file(destination: &Path, lock: &Value) -> Result<()> {
+    let parent = destination.parent().ok_or("missing lock directory")?;
+    let mode = fs::metadata(destination).map_or(0o666, |metadata| metadata.permissions().mode());
     let mut file = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(mode))
-        .tempfile_in(root)?;
+        .tempfile_in(parent)?;
     serde_json::to_writer_pretty(&mut file, lock)?;
     file.write_all(b"\n")?;
     file.persist(destination)?;

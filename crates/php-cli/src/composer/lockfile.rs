@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use indexmap::IndexMap;
@@ -24,6 +25,16 @@ const CONTENT_FIELDS: &[&str] = &[
     "repositories",
     "extra",
 ];
+
+pub(super) fn path_for_manifest(manifest: &Path) -> PathBuf {
+    if manifest.extension().is_some_and(|ext| ext == "json") {
+        manifest.with_extension("lock")
+    } else {
+        let mut path = manifest.as_os_str().to_owned();
+        path.push(".lock");
+        path.into()
+    }
+}
 
 #[derive(Clone)]
 pub(super) enum Json {

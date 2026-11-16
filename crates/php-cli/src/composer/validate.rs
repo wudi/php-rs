@@ -224,6 +224,39 @@ fn keys(value: Option<&Json>) -> impl Iterator<Item = &str> {
         .flat_map(|entries| entries.keys().map(String::as_str))
 }
 
+// The unmodified Composer 2.11.2 schema is distributed under runtime/LICENSE.
+static SCHEMA: LazyLock<Value> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("runtime/composer-schema.json"))
+        .expect("bundled Composer schema")
+});
+
+pub(super) fn schema_errors(manifest: &Value) -> Vec<String> {
+    static VALIDATOR: LazyLock<jsonschema::Validator> = LazyLock::new(|| {
+        jsonschema::draft4::options()
+            .should_validate_formats(true)
+            .build(&SCHEMA)
+            .expect("valid bundled schema")
+    });
+    VALIDATOR
+        .iter_errors(manifest)
+        .map(|error| {
+            let path = error.instance_path().to_string();
+            let path = path.trim_start_matches('/').replace('/', ".");
+            let message = match error.kind() {
+                ValidationErrorKind::Pattern { pattern } => {
+                    format!("Does not match the regex pattern {pattern}")
+                }
+                _ => error.to_string(),
+            };
+            if path.is_empty() {
+                message
+            } else {
+                format!("{path} : {message}")
+            }
+        })
+        .collect()
+}
+
 fn validate_manifest(
     manifest: &Value,
     ordered: &Json,
@@ -231,33 +264,10 @@ fn validate_manifest(
     path: &Path,
     options: &Options,
 ) -> Report {
-    // The unmodified Composer 2.11.2 schema is distributed under runtime/LICENSE.
-    static SCHEMA: LazyLock<Value> = LazyLock::new(|| {
-        serde_json::from_str(include_str!("runtime/composer-schema.json"))
-            .expect("bundled Composer schema")
-    });
-    static VALIDATOR: LazyLock<jsonschema::Validator> = LazyLock::new(|| {
-        jsonschema::draft4::options()
-            .should_validate_formats(true)
-            .build(&SCHEMA)
-            .expect("valid bundled schema")
-    });
-    let mut report = Report::default();
-    for error in VALIDATOR.iter_errors(manifest) {
-        let path = error.instance_path().to_string();
-        let path = path.trim_start_matches('/').replace('/', ".");
-        let message = match error.kind() {
-            ValidationErrorKind::Pattern { pattern } => {
-                format!("Does not match the regex pattern {pattern}")
-            }
-            _ => error.to_string(),
-        };
-        report.errors.push(if path.is_empty() {
-            message
-        } else {
-            format!("{path} : {message}")
-        });
-    }
+    let mut report = Report {
+        errors: schema_errors(manifest),
+        ..Report::default()
+    };
     let Some(fields) = manifest.as_object().filter(|_| report.errors.is_empty()) else {
         return report;
     };

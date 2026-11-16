@@ -34,6 +34,7 @@ pub(super) struct Options {
     download_only: bool,
     pub(super) dry_run: bool,
     pub(super) validated_lock: bool,
+    pub(super) lock_path: Option<PathBuf>,
     verbose: bool,
     pub(super) preference: Option<preference::Mode>,
     pub(super) root_version: Option<String>,
@@ -473,11 +474,12 @@ pub(super) fn install_locked(
             .is_none_or(|selection| selection.names.contains(&package.name))
     });
     binary::install(&staging, &bin_dir, bins, previous.is_none(), full_bins)?;
-    let lock_path = root.join("composer.lock");
+    let default_lock = root.join("composer.lock");
     let layout = if options.reinstall.is_some() {
         Some(installed_path.as_path())
     } else {
-        (manifest["config"]["lock"] != false).then_some(lock_path.as_path())
+        (manifest["config"]["lock"] != false)
+            .then_some(options.lock_path.as_deref().unwrap_or(&default_lock))
     };
     metadata::write_inventory(
         &staging.join("composer"),

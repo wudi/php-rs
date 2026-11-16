@@ -30,10 +30,15 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     };
     let root = options.directory.canonicalize()?;
-    let manifest = read_json(&root.join("composer.json"))?;
+    let file = super::manifest_override()
+        .map(|file| file.trim().to_owned())
+        .filter(|file| !file.is_empty())
+        .unwrap_or_else(|| "composer.json".into());
+    let manifest_file = root.join(file);
+    let manifest = read_json(&manifest_file)?;
     options.autoload.enable_config(&manifest);
     if !options.autoload.dry_run && manifest["config"]["lock"] != false {
-        let path = root.join("composer.lock");
+        let path = super::lockfile::path_for_manifest(&manifest_file);
         if let Some(bytes) = super::update::read_optional(&path)? {
             let lock = super::install::json_from_bytes(&path, &bytes)?;
             options.autoload.lock_hash = lock["content-hash"].as_str().map(str::to_owned);
@@ -262,7 +267,7 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Opti
             Some(arg) if arg.starts_with("--working-dir=") => {
                 options.directory = arg["--working-dir=".len()..].into();
             }
-            Some("--no-interaction" | "-n" | "--no-ansi" | "--no-progress") => {}
+            Some("--no-interaction" | "-n" | "--no-ansi" | "--no-progress" | "--no-cache") => {}
             _ => {
                 return Err(format!(
                     "unsupported dump-autoload option: {}",
