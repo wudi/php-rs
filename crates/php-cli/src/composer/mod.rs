@@ -32,6 +32,7 @@ mod require;
 mod root_package;
 mod scripts;
 mod show;
+mod suggests;
 mod transaction;
 mod tree_cache;
 mod update;
@@ -93,6 +94,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         Some("audit") => audit::run(args),
         Some("fund") => fund::run(args),
         Some("licenses") => licenses::run(args),
+        Some("suggests" | "suggest") => suggests::run(args),
         Some("bump") => bump::run(args),
         Some("run-script" | "run") => scripts::run(args),
         Some("exec") => scripts::exec(args),

@@ -143,6 +143,7 @@ def verify(root, official, native):
     verify_prohibits(root, official, native, env, flags, run)
     verify_fund(root, official, native, env, flags)
     verify_licenses(root, official, native, env, flags, run)
+    verify_suggests(root, official, native, env, flags, run)
     verify_root_git_version(root, official, native, env, flags)
     verify_non_git_root_versions(root, official, native, env, flags)
     verify_bump(root, official, native, env, flags)
@@ -1954,6 +1955,73 @@ def verify_licenses(root, official, native, env, flags, run):
     installed.write_text(json.dumps(json.loads(before[2])["packages"]))
     compare("--format=json", "--no-dev")
     print("Installed and locked licenses, aliases, production filtering and report formats matched")
+
+
+def verify_suggests(root, official, native, env, flags, run):
+    project = root / "suggests"
+    project.mkdir()
+    manifest = {
+        "name": "fixture/suggests", "version": "2.0.0",
+        "config": {"vendor-dir": "deps", "platform": {"ext-fixture": "1.0.0"}},
+        "require": {"fixture/main": "*"},
+        "require-dev": {"fixture/dev": "*"},
+        "suggest": {
+            "fixture/zeta": "<info>root</info>\nsecond\tline",
+            "fixture/alpha": "",
+            "fixture/version": " self.version ",
+            "fixture/virtual": "already provided",
+            "fixture/substitute": "already replaced",
+            "ext-fixture": "configured platform package",
+        },
+        "minimum-stability": "dev",
+        "repositories": [{"packagist.org": False}, {"type": "package", "package": [
+            {"name": "fixture/main", "version": "1.0.0", "type": "metapackage",
+             "provide": {"fixture/virtual": "1.0"},
+             "replace": {"fixture/substitute": "1.0"},
+             "require": {"fixture/transitive": "dev-main"},
+             "suggest": {"fixture/zeta": "shared", "fixture/virtual": "own capability"}},
+            {"name": "fixture/transitive", "version": "dev-main", "type": "metapackage",
+             "extra": {"branch-alias": {"dev-main": "1.0.x-dev"}},
+             "suggest": {"fixture/transitive-extra": " self.version "}},
+            {"name": "fixture/dev", "version": "1.0.0", "type": "metapackage",
+             "suggest": {"fixture/dev-extra": "0"}},
+        ]}],
+    }
+    config = project / "composer.json"
+    config.write_text(json.dumps(manifest))
+    lock = project / "composer.lock"
+
+    def compare(*args, status=0, command="suggests"):
+        results = []
+        for implementation in (official, native):
+            result = subprocess.run([*implementation, command, *args, *flags], cwd=project,
+                                    env=env, capture_output=True, timeout=15)
+            results.append((result.returncode, result.stdout, result.stderr))
+        assert results[0] == results[1] and results[0][0] == status, (args, results)
+        return results[1][1]
+
+    compare("--by-package", "--by-suggestion")
+    run([*official, "update", "--no-audit", *flags], project)
+    installed = project / "deps/composer/installed.json"
+    before = (config.read_bytes(), lock.read_bytes(), installed.read_bytes())
+    output = compare()
+    assert b"2 additional suggestions" in output and b"fixture/dev-extra" in output
+    assert b"already provided" not in output and b"own capability" in output
+    assert b"already replaced" not in output and b"ext-fixture" not in output
+    compare("--by-package", "--by-suggestion", "--all")
+    compare("--by-suggestion", "--no-dev")
+    compare("--list", "-a", command="suggest")
+    compare("--list", "FIXTURE/TRANSITIVE", "fixture/main")
+    compare("fixture/missing", "fixture/other", "fixture/dev", "--no-dev", status=1)
+    compare("fixture/virtual", status=1)
+    compare("ext-fixture", "composer-plugin-api")
+    assert (config.read_bytes(), lock.read_bytes(), installed.read_bytes()) == before
+
+    lock.unlink()
+    compare("--all", "--no-dev", "fixture/dev")
+    installed.write_text(json.dumps(json.loads(before[2])["packages"]))
+    compare("--list", "--all")
+    print("Locked and installed suggestions, group order, providers, aliases and dev filtering matched")
 
 
 def verify_root_git_version(root, official, native, env, flags):

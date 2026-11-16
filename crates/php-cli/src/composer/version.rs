@@ -1,6 +1,7 @@
 use std::sync::LazyLock;
 
 use regex::Regex;
+use serde_json::Value;
 
 pub(super) fn is_dev(normalized: &str) -> bool {
     normalized.starts_with("dev-") || normalized.ends_with("-dev")
@@ -95,4 +96,76 @@ pub(super) fn normalize(input: &str) -> Option<String> {
         normalized.push_str("-dev");
     }
     Some(normalized)
+}
+
+pub(super) fn branch_alias(extra: &Value, default_branch: bool, pretty: &str) -> Option<String> {
+    if !(pretty.starts_with("dev-") || pretty.ends_with("-dev")) {
+        return None;
+    }
+    if let Some(aliases) = extra["branch-alias"].as_object() {
+        for (source, target) in aliases {
+            if !source.eq_ignore_ascii_case(pretty) {
+                continue;
+            }
+            let Some(target) = target
+                .as_str()
+                .and_then(|target| target.strip_suffix("-dev"))
+            else {
+                continue;
+            };
+            if target == "9999999" {
+                return Some("9999999-dev".into());
+            }
+            let target = target.strip_prefix(['v', 'V']).unwrap_or(target);
+            let parts: Vec<_> = target.split('.').collect();
+            if parts.len() > 4
+                || parts[0].is_empty()
+                || !parts[0].bytes().all(|part| part.is_ascii_digit())
+                || parts.iter().any(|part| {
+                    part.is_empty()
+                        || (!matches!(*part, "x" | "X" | "*")
+                            && !part.bytes().all(|byte| byte.is_ascii_digit()))
+                })
+            {
+                continue;
+            }
+            if let (Some(source), Some(target)) = (
+                numeric_alias_prefix(source),
+                numeric_alias_prefix(&format!("{target}-dev")),
+            ) && target != source
+                && !target
+                    .strip_prefix(source)
+                    .is_some_and(|suffix| suffix.starts_with('.'))
+            {
+                continue;
+            }
+            let mut version = Vec::new();
+            for part in parts.into_iter().chain(std::iter::repeat("x")).take(4) {
+                if matches!(part, "x" | "X" | "*" | "9999999") {
+                    if version.last() != Some(&"x") {
+                        version.push("x");
+                    }
+                } else {
+                    version.push(part);
+                }
+            }
+            return Some(format!("{}-dev", version.join(".")));
+        }
+    }
+    if default_branch && normalize(pretty).is_some_and(|version| version.starts_with("dev-")) {
+        return Some("9999999-dev".into());
+    }
+    None
+}
+
+fn numeric_alias_prefix(branch: &str) -> Option<&str> {
+    let branch = branch.strip_suffix("-dev")?;
+    let numeric = branch
+        .strip_suffix(".x")
+        .or_else(|| branch.strip_suffix(".X"))
+        .unwrap_or(branch);
+    numeric
+        .split('.')
+        .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        .then_some(numeric)
 }
