@@ -131,9 +131,44 @@ pub(super) struct Report {
     pub(super) classes: usize,
 }
 
+pub(super) const OUTPUT_FILES: &[&str] = &[
+    "autoload.php",
+    "composer/autoload_namespaces.php",
+    "composer/autoload_psr4.php",
+    "composer/autoload_classmap.php",
+    "composer/autoload_files.php",
+    "composer/platform_check.php",
+    "composer/ClassLoader.php",
+    "composer/LICENSE",
+];
+
 pub(super) fn write(
     root: &Path,
     vendor: &Path,
+    vendor_dir: &Path,
+    manifest: &Value,
+    packages: &[Package],
+    dev: bool,
+    platform_filter: &Filter,
+    options: &Options,
+) -> Result<Report> {
+    write_to(
+        root,
+        vendor,
+        vendor,
+        vendor_dir,
+        manifest,
+        packages,
+        dev,
+        platform_filter,
+        options,
+    )
+}
+
+pub(super) fn write_to(
+    root: &Path,
+    vendor: &Path,
+    output: &Path,
     vendor_dir: &Path,
     manifest: &Value,
     packages: &[Package],
@@ -249,7 +284,7 @@ pub(super) fn write(
     if options.dry_run {
         return Ok(report);
     }
-    let directory = vendor.join("composer");
+    let directory = output.join("composer");
     fs::create_dir_all(&directory)?;
     let depth = vendor_dir.components().count();
     for (file, mappings) in [
@@ -311,7 +346,7 @@ pub(super) fn write(
         concat!(include_str!("runtime/LICENSE"), "\n").as_bytes(),
     )?;
     let runtime = include_str!("runtime/autoload.php");
-    let path = vendor.join("autoload.php");
+    let path = output.join("autoload.php");
     if options.authoritative || options.apcu || options.apcu_prefix.is_some() {
         let mut setup = String::new();
         if options.authoritative {

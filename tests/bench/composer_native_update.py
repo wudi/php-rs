@@ -245,6 +245,18 @@ def verify_reinstall(root, official, native, env, flags, run):
 
         if implementation == "native":
             app.write_text("before failed reinstall")
+            # Fail publication after the selected package has already moved.
+            installed_php = vendor / "composer" / "installed.php"
+            versions = installed_php.read_bytes()
+            installed_php.unlink()
+            installed_php.mkdir()
+            before = vendor_snapshot(vendor, True)
+            result = reinstall("fixture/app")
+            assert result.returncode != 0 and "refusing to overwrite directory" in result.stderr
+            assert vendor_snapshot(vendor, True) == before
+            installed_php.rmdir()
+            installed_php.write_bytes(versions)
+
             archives["app"].unlink()
             before = vendor_snapshot(vendor, True)
             result = reinstall("fixture/app", "--no-cache")
@@ -256,6 +268,26 @@ def verify_reinstall(root, official, native, env, flags, run):
         key for key in projects[0].keys() | projects[1].keys()
         if projects[0].get(key) != projects[1].get(key)
     )
+    path_project = root / "reinstall-path"
+    source = path_project / "local"
+    source.mkdir(parents=True)
+    (source / "composer.json").write_text(json.dumps({
+        "name": "fixture/path", "version": "1.0.0",
+        "autoload": {"classmap": ["Example.php"]},
+    }))
+    (source / "Example.php").write_text("<?php class Example {}")
+    (path_project / "composer.json").write_text(json.dumps({
+        "name": "fixture/reinstall-path", "version": "1.0.0",
+        "require": {"fixture/path": "1.0.0"},
+        "repositories": [{"packagist.org": False}, {"type": "path", "url": "local"}],
+    }))
+    run([*native, "update", "--no-audit", *flags], path_project)
+    link = path_project / "vendor/fixture/path"
+    target = os.readlink(link)
+    link.unlink()
+    run([*native, "reinstall", "fixture/path", *flags], path_project)
+    assert os.readlink(link) == target and link.resolve() == source.resolve()
+    assert b"'Example'" in (path_project / "vendor/composer/autoload_classmap.php").read_bytes()
     print("Selected reinstall, type filters, hooks, binaries and failure rollback matched")
 
 

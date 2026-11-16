@@ -1,9 +1,9 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::CString;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::Value;
@@ -148,6 +148,22 @@ impl<'a> Plan<'a> {
                 plural(self.removals)
             );
         }
+    }
+
+    pub(super) fn reinstall_proxies(&self, bin_dir: &Path) -> BTreeSet<PathBuf> {
+        self.previous
+            .iter()
+            .filter(|package| package["type"] != "metapackage")
+            .flat_map(|package| package["bin"].as_array().into_iter().flatten())
+            .filter_map(Value::as_str)
+            .filter_map(|bin| Path::new(bin).file_name())
+            .flat_map(|name| {
+                [
+                    bin_dir.join(name),
+                    bin_dir.join(super::binary::batch_name(name)),
+                ]
+            })
+            .collect()
     }
 
     pub(super) fn report_reinstall(&self) {
@@ -544,6 +560,154 @@ fn remove_empty(path: &Path) -> io::Result<()> {
             Ok(())
         }
         result => result,
+    }
+}
+
+pub(super) struct Reinstall<'a> {
+    vendor: &'a Path,
+    staging: &'a Path,
+    backup: tempfile::TempDir,
+    previous: Vec<Replacement>,
+    directories: Vec<PathBuf>,
+}
+
+struct Replacement {
+    destination: PathBuf,
+    previous: Option<PathBuf>,
+    installed: bool,
+}
+
+pub(super) fn publish_reinstall<T>(
+    vendor: &Path,
+    staging: &Path,
+    run: impl FnOnce(&mut Reinstall<'_>) -> Result<T>,
+) -> Result<T> {
+    let mut transaction = Reinstall {
+        vendor,
+        staging,
+        backup: tempfile::tempdir_in(vendor.parent().expect("vendor parent"))?,
+        previous: Vec::new(),
+        directories: Vec::new(),
+    };
+    let result = run(&mut transaction);
+    if let Err(error) = &result
+        && let Err(rollback) = transaction.rollback()
+    {
+        let path = transaction.backup.keep();
+        return Err(format!(
+            "{error}; reinstall rollback failed: {rollback}; backups kept at {}",
+            path.display()
+        )
+        .into());
+    }
+    result
+}
+
+impl Reinstall<'_> {
+    pub(super) fn replace_proxy(&mut self, relative: &Path) -> Result<()> {
+        check_parents(self.vendor, relative)?;
+        if entry_metadata(&self.vendor.join(relative))?.is_some_and(|metadata| metadata.is_dir()) {
+            return Ok(());
+        }
+        self.replace(relative, false)
+    }
+
+    pub(super) fn replace_metadata(&mut self, relative: &Path) -> Result<()> {
+        check_parents(self.vendor, relative)?;
+        if entry_metadata(&self.vendor.join(relative))?
+            .is_some_and(|metadata| metadata.file_type().is_symlink())
+        {
+            return Err(
+                format!("refusing to overwrite a symlink at {}", relative.display()).into(),
+            );
+        }
+        self.replace(relative, false)
+    }
+
+    pub(super) fn replace(&mut self, relative: &Path, package: bool) -> Result<()> {
+        check_parents(self.vendor, relative)?;
+        let source = self.staging.join(relative);
+        let destination = self.vendor.join(relative);
+        let new = entry_metadata(&source)?;
+        let old = entry_metadata(&destination)?;
+        if package && new.is_none() {
+            return Err(format!("staged package is missing at {}", source.display()).into());
+        }
+        if !package && old.as_ref().is_some_and(fs::Metadata::is_dir) {
+            if new.is_none() {
+                return Ok(());
+            }
+            return Err(
+                format!("refusing to overwrite directory {}", destination.display()).into(),
+            );
+        }
+        if new.is_none() && old.is_none() {
+            return Ok(());
+        }
+        if new.is_some() {
+            let mut parent = self.vendor.to_owned();
+            for component in relative
+                .parent()
+                .expect("installed path parent")
+                .components()
+            {
+                parent.push(component);
+                if entry_metadata(&parent)?.is_none() {
+                    fs::create_dir(&parent)?;
+                    self.directories.push(parent.clone());
+                }
+            }
+        }
+        let previous = if old.is_some() {
+            let previous = self.backup.path().join(self.previous.len().to_string());
+            fs::rename(&destination, &previous)?;
+            Some(previous)
+        } else {
+            None
+        };
+        self.previous.push(Replacement {
+            destination,
+            previous,
+            installed: false,
+        });
+        if new.is_some() {
+            let replacement = self.previous.last_mut().expect("tracked replacement");
+            fs::rename(&source, &replacement.destination)?;
+            replacement.installed = true;
+        }
+        Ok(())
+    }
+
+    fn rollback(&mut self) -> io::Result<()> {
+        let mut result = Ok(());
+        for replacement in self.previous.iter().rev() {
+            let restore = || -> io::Result<()> {
+                if replacement.installed {
+                    remove_entry(&replacement.destination)?;
+                }
+                if let Some(previous) = &replacement.previous {
+                    fs::rename(previous, &replacement.destination)?;
+                }
+                Ok(())
+            };
+            if let Err(error) = restore() {
+                result = Err(error);
+            }
+        }
+        for directory in self.directories.iter().rev() {
+            if let Err(error) = remove_empty(directory) {
+                result = Err(error);
+            }
+        }
+        result
+    }
+}
+
+fn entry_metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
 }
 

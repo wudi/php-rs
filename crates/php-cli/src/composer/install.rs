@@ -431,7 +431,18 @@ pub(super) fn install_locked(
     } else {
         work.path().join("vendor")
     };
-    plan.prepare(&vendor, &staging, &bin_dir)?;
+    let reinstall_paths = if options.reinstall.is_some() {
+        fs::create_dir(&staging)?;
+        let packages: Vec<_> = plan
+            .downloads
+            .iter()
+            .map(|package| PathBuf::from(&package.name))
+            .collect();
+        Some((packages, plan.reinstall_proxies(&bin_dir)))
+    } else {
+        plan.prepare(&vendor, &staging, &bin_dir)?;
+        None
+    };
     for package in local {
         path_repository::install(root, &vendor, Some(&staging), package)?;
     }
@@ -465,24 +476,49 @@ pub(super) fn install_locked(
         &packages,
         !options.no_dev,
     )?;
-    let violations = if !options.no_autoloader && !scripts.has_listener("pre-autoload-dump") {
-        Some(
-            autoload::write(
-                root,
-                &staging,
-                &vendor_dir,
-                manifest,
-                &packages,
-                !options.no_dev,
-                &options.platform_filter,
-                &options.autoload,
-            )?
-            .psr_violations,
-        )
-    } else {
-        None
+    let generate_autoload = !options.no_autoloader && !scripts.has_listener("pre-autoload-dump");
+    let write_autoload = |location| -> Result<bool> {
+        Ok(autoload::write_to(
+            root,
+            location,
+            &staging,
+            &vendor_dir,
+            manifest,
+            &packages,
+            !options.no_dev,
+            &options.platform_filter,
+            &options.autoload,
+        )?
+        .psr_violations)
     };
-    transaction::publish(&staging, &vendor)?;
+    let violations = if let Some((changed, proxies)) = reinstall_paths {
+        transaction::publish_reinstall(&vendor, &staging, |transaction| {
+            for path in changed {
+                transaction.replace(&path, true)?;
+            }
+            let violations = generate_autoload
+                .then(|| write_autoload(&vendor))
+                .transpose()?;
+            for path in &proxies {
+                transaction.replace_proxy(path)?;
+            }
+            for file in ["installed.json", "installed.php", "InstalledVersions.php"] {
+                transaction.replace_metadata(&Path::new("composer").join(file))?;
+            }
+            if generate_autoload {
+                for file in autoload::OUTPUT_FILES {
+                    transaction.replace(Path::new(file), false)?;
+                }
+            }
+            Ok(violations)
+        })?
+    } else {
+        let violations = generate_autoload
+            .then(|| write_autoload(&staging))
+            .transpose()?;
+        transaction::publish(&staging, &vendor)?;
+        violations
+    };
     if let Some(committed) = committed {
         committed.set(true);
     }
