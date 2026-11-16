@@ -1991,6 +1991,8 @@ dependencies = [
  "clap",
  "curl",
  "curl-sys",
+ "fancy-regex",
+ "flate2",
  "getrandom 0.4.3",
  "hex",
  "ignore",
@@ -2009,6 +2011,7 @@ dependencies = [
  "sha1 0.11.0",
  "sha2 0.11.1",
  "shlex 2.0.1",
+ "tar",
  "tempfile",
  "unicode-width 0.2.2",
  "url",
@@ -2909,6 +2912,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.6",
+]
+
+[[package]]
+name = "tar"
+version = "0.4.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
+dependencies = [
+ "filetime",
+ "libc",
 ]
 
 [[package]]

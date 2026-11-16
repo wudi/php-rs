@@ -401,28 +401,53 @@ pub(super) fn install(
 
 pub(super) fn mirror_package(source: &Path, destination: &Path) -> Result<()> {
     let mut builder = GitignoreBuilder::new(source);
-    match fs::read_to_string(source.join(".gitattributes")) {
-        Ok(attributes) => {
-            for line in attributes.lines() {
-                let parts: Vec<_> = line.split_whitespace().collect();
-                match parts.as_slice() {
-                    [pattern, "export-ignore"] => {
-                        let _ = builder.add_line(None, pattern);
-                    }
-                    [pattern, "-export-ignore"] => {
-                        let _ = builder.add_line(None, &format!("!{pattern}"));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+    for pattern in export_ignores(source)? {
+        let _ = builder.add_line(None, &pattern);
     }
     let exclusions = builder.build()?;
     fs::create_dir(destination)?;
     mirror_tree(source, source, destination, &exclusions)?;
     Ok(())
+}
+
+pub(super) fn export_ignores(source: &Path) -> Result<Vec<String>> {
+    let attributes = match fs::read_to_string(source.join(".gitattributes")) {
+        Ok(attributes) => attributes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(attributes
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pattern = fields.next()?;
+            let action = fields.next()?;
+            if fields.next().is_some() {
+                return None;
+            }
+            match action {
+                "export-ignore" => Some(pattern.into()),
+                "-export-ignore" => Some(format!("!{pattern}")),
+                _ => None,
+            }
+        })
+        .collect())
+}
+
+pub(super) fn vcs_metadata(name: &OsStr) -> bool {
+    [
+        ".svn",
+        "_svn",
+        "CVS",
+        "_darcs",
+        ".arch-params",
+        ".monotone",
+        ".bzr",
+        ".git",
+        ".hg",
+    ]
+    .iter()
+    .any(|item| name == OsStr::new(item))
 }
 
 fn mirror_tree(
@@ -442,20 +467,7 @@ fn mirror_tree(
     for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
-        if [
-            ".svn",
-            "_svn",
-            "CVS",
-            "_darcs",
-            ".arch-params",
-            ".monotone",
-            ".bzr",
-            ".git",
-            ".hg",
-        ]
-        .iter()
-        .any(|item| name == OsStr::new(item))
-        {
+        if vcs_metadata(&name) {
             continue;
         }
         let source = entry.path();

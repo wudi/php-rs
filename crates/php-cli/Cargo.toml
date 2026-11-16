@@ -34,6 +34,8 @@ clap = { version = "4.6.7", features = ["derive"] }
 libc = "0.2"
 curl = "=0.4.51"
 curl-sys = "0.4"
+flate2 = { version = "1.1.10", default-features = false, features = ["zlib"] }
+tar = { version = "0.4.46", default-features = false }
 base64 = "0.23"
 url = "2"
 sha1 = "0.11"
@@ -41,6 +43,7 @@ sha1 = "0.11"
 serde_json = { version = "1", features = ["raw_value"] }
 jsonschema = { version = "=0.58.3", default-features = false }
 regex = "1"
+fancy-regex = "0.19.2"
 pcre2-sys = "0.2"
 shlex = "2"
 getrandom = "0.4"

@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import stat
 import subprocess
+import tarfile
 import tempfile
 import zipfile
 
@@ -149,6 +150,7 @@ def verify(root, official, native):
     verify_config(root, official, native, env, flags)
     verify_global_repositories(root, official, native, env, flags)
     verify_outdated(root, official, native, env, flags, run)
+    verify_archive(root, official, native, env, flags)
     verify_root_git_version(root, official, native, env, flags)
     verify_non_git_root_versions(root, official, native, env, flags)
     verify_bump(root, official, native, env, flags)
@@ -2348,6 +2350,96 @@ def verify_outdated(root, official, native, env, flags, run):
     compare("--sort-by-age", "--cooldown-period", "14 days")
     assert [path.read_bytes() for path in (config, lock, inventory)] == before
     print("Outdated/latest output, SemVer filters, platform, cooldown and strict status matched")
+
+
+def verify_archive(root, official, native, env, flags):
+    parent = root / "archive"
+    project = parent / "project"
+    project.mkdir(parents=True)
+    archive = parent / "template.zip"
+    with zipfile.ZipFile(archive, "w") as output:
+        output.writestr("package/composer.json", json.dumps({
+            "name": "fixture/template", "version": "2.0.0",
+            "archive": {"name": "download", "exclude": ["hidden"]},
+        }))
+        output.writestr("package/file.txt", "published")
+        output.writestr("package/hidden", "not in archive")
+    manifest = project / "composer.json"
+    manifest.write_text(json.dumps({
+        "name": "fixture/archive", "version": "1.2.3",
+        "archive": {"name": "fixture-project", "exclude": ["/skip", "docs/**", "!docs/readme"]},
+        "repositories": [{"packagist.org": False}, {"type": "package", "package": {
+            "name": "fixture/template", "version": "2.0.0", "type": "library",
+            "dist": {"type": "zip", "url": archive.as_uri(), "reference": "a" * 40},
+        }}],
+    }))
+    original = manifest.read_bytes()
+    (project / ".gitattributes").write_text("notes export-ignore\n")
+    (project / ".gitignore").write_text("content/\n")
+    for directory in (".git", "docs", "content", "empty"):
+        (project / directory).mkdir()
+    for name in (".git/HEAD", "docs/readme", "docs/omit", "content/main", "notes", "skip",
+                 "fixture-project-0.9.0.zip"):
+        (project / name).write_text(f"content of {name}\n")
+    (project / "content/main").chmod(0o755)
+    (project / "link").symlink_to("content/main")
+    outside = parent / "outside"
+    outside.write_text("outside content")
+    (project / "vendor/composer").mkdir(parents=True)
+    (project / "outside").symlink_to(outside)
+    (project / "broken").symlink_to("missing")
+    (project / "directory-link").symlink_to("content")
+    env = env | {"COMPOSER_DISABLE_NETWORK": "0"}
+
+    def snapshot(path, fmt):
+        if fmt == "zip":
+            with zipfile.ZipFile(path) as stream:
+                return {entry.filename.rstrip("/"): (entry.is_dir(), None if entry.is_dir()
+                        else stream.read(entry.filename), (entry.external_attr >> 16) & 0o7777)
+                        for entry in stream.infolist()}
+        with tarfile.open(path) as stream:
+            return {entry.name.rstrip("/"): (entry.isdir(),
+                    stream.extractfile(entry).read() if entry.isfile() else None, entry.mode)
+                    for entry in stream.getmembers()}
+
+    outputs = []
+    for label, command in (("official", official), ("rust", native)):
+        target = parent / label
+
+        def execute(fmt, filename, *args):
+            result = subprocess.run([*command, "archive", "--format", fmt, "--dir", str(target), *args, *flags],
+                                    cwd=project, env=env, capture_output=True, timeout=30)
+            assert result.returncode == 0, (fmt, args, result)
+            path = target / (filename + "." + fmt)
+            assert (project / result.stdout.decode().strip()).resolve() == path.resolve(), result
+            return snapshot(path, fmt)
+
+        formats = {fmt: execute(fmt, "fixture-project-1.2.3") for fmt in ("zip", "tar", "tar.gz", "tar.bz2")}
+        for fmt, tree in formats.items():
+            expected = {".gitattributes", ".gitignore", "composer.json", "content/main", "docs/readme", "empty",
+                        "vendor/composer"}
+            if fmt == "zip":
+                expected.add("link")
+            assert set(tree) == expected, (fmt, tree)
+            assert tree["content/main"][2] == 0o755 and tree["empty"][0]
+        all_files = execute("zip", "custom", "--file", "custom", "--ignore-filters")
+        assert {"docs/omit", "notes", "skip", "fixture-project-0.9.0.zip"} <= all_files.keys()
+        assert {".git/HEAD", "outside", "broken", "directory-link"}.isdisjoint(all_files)
+        remote = execute("zip", "download-" + "a" * 40 + "-zip", "fixture/template", "2.0.0")
+        assert set(remote) == {"composer.json", "file.txt"}
+        assert manifest.read_bytes() == original
+        empty_config = json.loads(original)
+        empty_config["archive"]["exclude"] = ["*"]
+        manifest.write_text(json.dumps(empty_config))
+        assert set(execute("zip", "hidden-only", "--file", "hidden-only")) == {".gitattributes", ".gitignore"}
+        empty_config["archive"]["exclude"] += [".gitattributes", ".gitignore"]
+        manifest.write_text(json.dumps(empty_config))
+        for fmt in ("zip", "tar"):
+            assert execute(fmt, "empty", "--file", "empty") == {}
+        manifest.write_bytes(original)
+        outputs.append((formats, all_files, remote))
+    assert outputs[0] == outputs[1]
+    print("Archive ZIP/TAR formats, file modes, filters, symlinks and remote naming matched")
 
 
 def verify_root_git_version(root, official, native, env, flags):

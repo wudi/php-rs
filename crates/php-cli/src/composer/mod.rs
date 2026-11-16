@@ -1,4 +1,5 @@
 mod advisory;
+mod archive;
 mod audit;
 mod auth;
 mod autoload;
@@ -110,6 +111,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
 fn run_command(command: Option<&str>, args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     match command {
         Some("audit") => audit::run(args),
+        Some("archive") => archive::run(args),
         Some("config") => config::run(args),
         Some("fund") => fund::run(args),
         Some("licenses") => licenses::run(args),
