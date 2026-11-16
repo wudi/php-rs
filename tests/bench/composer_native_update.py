@@ -142,6 +142,7 @@ def verify(root, official, native):
     verify_prohibits(root, official, native, env, flags, run)
     verify_fund(root, official, native, env, flags)
     verify_bump(root, official, native, env, flags)
+    verify_bump_after_update(root, official, native, env, flags)
     print("Local package resolution, platform backtracking, virtual links, dev locks, policy and official install matched")
 
 
@@ -1641,6 +1642,98 @@ def verify_bump(root, official, native, env, flags):
     first, second = [execute(command, "bump", "--dry-run") for command in (official, native)]
     assert first == second and first[0] == 1, (first, second)
     print("Constraint bumps, filters, installed fallback, lock hash and dry-run results matched")
+
+
+def verify_bump_after_update(root, official, native, env, flags):
+    repo = root / "bump-update-repository"
+    repo.mkdir()
+    project = root / "bump-update"
+    project.mkdir()
+    config = project / "composer.json"
+    lock = project / "composer.lock"
+    manifest = {
+        "name": "fixture/bump-update", "version": "1.0.0", "type": "project",
+        "require": {"fixture/prod": "^1.0", "fixture/unchanged": "^1.0"},
+        "require-dev": {"fixture/dev": "^1.0"},
+        "repositories": [{"packagist.org": False}, {"type": "composer", "url": repo.as_uri()}],
+    }
+
+    def publish(latest, broken=False):
+        entries = {}
+        for name in ("fixture/prod", "fixture/dev", "fixture/unchanged"):
+            versions = ["1.1.0"]
+            if latest and name != "fixture/unchanged":
+                versions.append("1.2.0")
+            entries[name] = {}
+            for version in versions:
+                package = {"name": name, "version": version, "type": "metapackage"}
+                if broken and name == "fixture/prod" and version == "1.2.0":
+                    package.update(type="library", dist={
+                        "type": "zip", "url": (repo / "missing.zip").as_uri(),
+                    })
+                entries[name][version] = package
+        (repo / "packages.json").write_text(json.dumps({"packages": entries}))
+
+    def execute(command, *args):
+        return subprocess.run([*command, "update", "--no-audit", *args, *flags],
+                              cwd=project, env=env, capture_output=True, text=True)
+
+    publish(False)
+    config.write_text(json.dumps(manifest, indent=4) + "\n")
+    initial = execute(official, "--no-install")
+    assert initial.returncode == 0, initial.stderr
+    baseline = lock.read_bytes()
+    publish(True)
+    for mode, args, expected, bumps in [
+        ("dev", [], 0, ("^1.0", "^1.2")),
+        (True, ["--bump-after-update", "no-dev"], 0, ("^1.2", "^1.0")),
+        (False, ["--bump-after-update"], 0, ("^1.2", "^1.2")),
+        (False, ["--bump-after-update=dev"], 0, ("^1.0", "^1.2")),
+        (False, [], 0, ("^1.0", "^1.0")),
+        (True, ["--dry-run"], 1, ("^1.0", "^1.0")),
+        (True, ["--lock"], 0, ("^1.0", "^1.0")),
+    ]:
+        results = []
+        for command in (official, native):
+            lock.write_bytes(baseline)
+            config.write_text(json.dumps(dict(manifest, config={"bump-after-update": mode}), indent=4) + "\n")
+            source = config.read_bytes()
+            result = execute(command, "--no-install", *args)
+            assert result.returncode == expected, (command, mode, args, result.stdout, result.stderr)
+            after = json.loads(config.read_bytes())
+            assert (after["require"]["fixture/prod"], after["require-dev"]["fixture/dev"]) == bumps
+            assert after["require"]["fixture/unchanged"] == "^1.0"
+            if "--dry-run" in args:
+                assert "require.fixture/prod: ^1.2" in result.stdout
+                assert "require-dev.fixture/dev: ^1.2" in result.stdout
+                assert (config.read_bytes(), lock.read_bytes()) == (source, baseline)
+            results.append((result.stdout, "Bumping dependencies" in result.stderr,
+                            config.read_bytes(), json.loads(lock.read_bytes())))
+            if "--dry-run" not in args and "--lock" not in args:
+                follow_up = execute(command, "--no-install", *args)
+                assert follow_up.returncode == 0 and "Bumping dependencies" not in follow_up.stderr
+        assert results[0] == results[1], (mode, args, results)
+
+    for command in (official, native):
+        for args, status in [(["--dry-run"], 1), ([], 0)]:
+            lock.unlink(missing_ok=True)
+            disabled = dict(manifest, config={"lock": False, "bump-after-update": "dev"})
+            config.write_text(json.dumps(disabled, indent=4) + "\n")
+            result = execute(command, "--no-install", *args)
+            assert result.returncode == status and "Bumping dependencies" in result.stderr, result
+            assert not lock.exists()
+            expect = "^1.0" if args else "^1.2"
+            assert json.loads(config.read_bytes())["require-dev"]["fixture/dev"] == expect
+
+    publish(True, broken=True)
+    for command in (official, native):
+        lock.write_bytes(baseline)
+        config.write_text(json.dumps(dict(manifest, config={"bump-after-update": True}), indent=4) + "\n")
+        source = config.read_bytes()
+        result = execute(command)
+        assert result.returncode and "Bumping dependencies" not in result.stderr, result
+        assert config.read_bytes() == source
+    print("Update bumps matched config and CLI scope, changed packages, dry runs, disabled locks and failed installs")
 
 
 def verify_show_platform(root, official, native, env):

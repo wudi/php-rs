@@ -15,6 +15,7 @@ use serde_json::{Map, Value, json};
 use super::{
     Result,
     advisory::{Advisories, Policy},
+    bump,
     constraint::Constraint,
     cooldown::Blocking,
     install::{self, json_from_bytes, read_json, valid_package_name},
@@ -32,6 +33,7 @@ struct Options {
     patch_only: bool,
     root_reqs: bool,
     refresh: bool,
+    bump_scope: Option<bump::Scope>,
     packages: Vec<String>,
     temporary: IndexMap<String, String>,
     dependencies: Dependencies,
@@ -50,12 +52,12 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     let mut options = Options::default();
     let mut positional_constraints = IndexMap::new();
     let mut install_args = Vec::new();
-    let mut args = args;
+    let mut args = args.peekable();
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--help" | "-h") => {
                 println!(
-                    "Usage: php-rs composer update [package[:version] ...] [--with package:version] [--patch-only] [--root-reqs] [--lock] [--with-dependencies | --with-all-dependencies] [--no-install] [--dry-run]"
+                    "Usage: php-rs composer update [package[:version] ...] [--with package:version] [--patch-only] [--root-reqs] [--lock] [--with-dependencies | --with-all-dependencies] [--no-install] [--dry-run] [--bump-after-update[=dev|no-dev|all]]"
                 );
                 return Ok(ExitCode::SUCCESS);
             }
@@ -81,6 +83,18 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
             Some("--prefer-stable") => options.prefer_stable = true,
             Some("--no-blocking" | "--no-security-blocking") => options.no_blocking = true,
             Some("--no-audit") => {}
+            Some("--bump-after-update") => {
+                let mode =
+                    args.next_if(|arg| arg.to_str().is_some_and(|arg| !arg.starts_with('-')));
+                options.bump_scope = Some(bump::Scope::from_mode(
+                    mode.as_deref().and_then(|arg| arg.to_str()),
+                ));
+            }
+            Some(value) if value.starts_with("--bump-after-update=") => {
+                options.bump_scope = Some(bump::Scope::from_mode(
+                    value.split_once('=').map(|(_, mode)| mode),
+                ));
+            }
             Some(
                 "--working-dir"
                 | "-d"
@@ -142,6 +156,13 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
                 ..MutationOptions::default()
             },
         );
+    }
+    if options.bump_scope.is_none()
+        && let Some(mode) = manifest["config"]
+            .get("bump-after-update")
+            .filter(|mode| *mode != false)
+    {
+        options.bump_scope = Some(bump::Scope::from_mode(mode.as_str()));
     }
     resolve(&root, &source, &manifest, install_options, options, None)
 }
@@ -777,7 +798,8 @@ fn resolve(
         eprintln!("Writing lock file");
         write_lock(root, &lock)?;
     }
-    if options.no_install {
+    let dry_run = install_options.dry_run;
+    let status = if options.no_install {
         if let Some(committed) = committed {
             committed.set(true);
         }
@@ -793,7 +815,13 @@ fn resolve(
             "post-update-cmd",
             committed,
         )
+    }?;
+    if status == ExitCode::SUCCESS
+        && let Some(scope) = options.bump_scope
+    {
+        return bump::after_update(root, previous.as_ref(), &lock, scope, dry_run);
     }
+    Ok(status)
 }
 
 pub(super) fn manifest_platform_links(manifest: &Value, section: &str) -> Map<String, Value> {

@@ -3,7 +3,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File, FileTimes};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::LazyLock;
 
@@ -17,6 +17,24 @@ use super::{
     lockfile::{self, Json},
     update, version,
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Scope {
+    All,
+    Dev,
+    Production,
+    Neither,
+}
+
+impl Scope {
+    pub(super) fn from_mode(mode: Option<&str>) -> Self {
+        match mode {
+            Some("dev") => Self::Dev,
+            Some("no-dev") => Self::Production,
+            _ => Self::All,
+        }
+    }
+}
 
 pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     let mut directory = PathBuf::from(".");
@@ -60,7 +78,87 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
             || "./composer.json".to_owned(),
             |name| name.trim().to_owned(),
         );
-    let path = directory.join(&filename);
+    let scope = match (dev_only, no_dev_only) {
+        (true, true) => Scope::Neither,
+        (true, false) => Scope::Dev,
+        (false, true) => Scope::Production,
+        (false, false) => Scope::All,
+    };
+    run_in(
+        &directory,
+        &filename,
+        scope,
+        dry_run,
+        &patterns,
+        "--dev-only",
+        None,
+    )
+}
+
+pub(super) fn after_update(
+    directory: &Path,
+    previous: Option<&Value>,
+    resolved: &Value,
+    scope: Scope,
+    dry_run: bool,
+) -> Result<ExitCode> {
+    let old: BTreeMap<_, _> = previous
+        .into_iter()
+        .flat_map(locked_packages)
+        .filter_map(|package| Some((package["name"].as_str()?, package)))
+        .collect();
+    let changed = locked_packages(resolved)
+        .filter_map(|package| {
+            let name = package["name"].as_str()?;
+            if let Some(previous) = old.get(name)
+                && same_lock_package(previous, package)
+            {
+                return None;
+            }
+            Some(name.to_owned())
+        })
+        .collect::<Vec<_>>();
+    if changed.is_empty() {
+        return Ok(ExitCode::SUCCESS);
+    }
+    eprintln!("Bumping dependencies");
+    run_in(
+        directory,
+        "./composer.json",
+        scope,
+        dry_run,
+        &changed,
+        "--bump-after-update=dev",
+        Some(resolved),
+    )
+}
+
+fn locked_packages(lock: &Value) -> impl Iterator<Item = &Value> {
+    ["packages", "packages-dev"]
+        .into_iter()
+        .flat_map(|section| lock[section].as_array().into_iter().flatten())
+}
+
+fn same_lock_package(old: &Value, new: &Value) -> bool {
+    let normalized = |package: &Value| package["version"].as_str().and_then(version::normalize);
+    let abandoned = |value: &Value| value == true || value.is_string();
+    (old["version"] == new["version"] || normalized(old) == normalized(new))
+        && old["source"]["reference"] == new["source"]["reference"]
+        && old["dist"]["reference"] == new["dist"]["reference"]
+        && abandoned(&old["abandoned"]) == abandoned(&new["abandoned"])
+        && old["abandoned"].as_str() == new["abandoned"].as_str()
+}
+
+fn run_in(
+    directory: &Path,
+    filename: &str,
+    scope: Scope,
+    dry_run: bool,
+    patterns: &[String],
+    hint: &str,
+    resolved: Option<&Value>,
+) -> Result<ExitCode> {
+    let path = directory.join(filename);
     let lock_path = if path
         .extension()
         .is_some_and(|extension| extension == "json")
@@ -73,16 +171,24 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
     };
     let source = fs::read(&path).map_err(|error| format!("{filename} is not readable: {error}"))?;
     let root = install::json_from_bytes(&path, &source)?;
-    if root["config"]["lock"] == false {
+    let lock_disabled = root["config"]["lock"] == false;
+    let virtual_lock = resolved.filter(|_| dry_run || lock_disabled);
+    if lock_disabled && virtual_lock.is_none() {
         return Err("No lockfile found. Unable to read locked packages".into());
     }
     let lock_source = update::read_optional(&lock_path)?;
-    let lock = lock_source
-        .as_deref()
-        .map(|source| install::json_from_bytes(&lock_path, source))
-        .transpose()?
-        .filter(|lock| lock["packages"].is_array());
-    if let Some(lock) = &lock
+    let disk_lock = if virtual_lock.is_none() {
+        lock_source
+            .as_deref()
+            .map(|source| install::json_from_bytes(&lock_path, source))
+            .transpose()?
+            .filter(|lock| lock["packages"].is_array())
+    } else {
+        None
+    };
+    let lock = virtual_lock.or(disk_lock.as_ref());
+    if let Some(lock) = lock
+        && !lock_disabled
         && !lockfile::is_fresh(&source, lock)?
     {
         eprintln!(
@@ -91,11 +197,8 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         return Ok(ExitCode::from(2));
     }
     let installed;
-    let entries: Vec<_> = if let Some(lock) = &lock {
-        ["packages", "packages-dev"]
-            .into_iter()
-            .flat_map(|section| lock[section].as_array().into_iter().flatten())
-            .collect()
+    let entries: Vec<_> = if let Some(lock) = lock {
+        locked_packages(lock).collect()
     } else {
         let installed_path = directory
             .join(install::configured_vendor_directory(&root))
@@ -111,7 +214,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
             .flatten()
             .collect()
     };
-    if !dev_only && root["type"] != "project" {
+    if matches!(scope, Scope::All | Scope::Production) && root["type"] != "project" {
         eprintln!(
             "Warning: Bumping dependency constraints is not recommended for libraries as it will narrow down your dependencies and may cause problems for your users."
         );
@@ -121,7 +224,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
             );
         }
         eprintln!(
-            "Alternatively you can use --dev-only to only bump dependencies within \"require-dev\"."
+            "Alternatively you can use {hint} to only bump dependencies within \"require-dev\"."
         );
     }
     let packages: BTreeMap<_, _> = entries
@@ -136,7 +239,13 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         return Err("composer.json must be a JSON object".into());
     };
     let mut updates = Vec::new();
-    for (section, skip) in [("require", dev_only), ("require-dev", no_dev_only)] {
+    for (section, skip) in [
+        ("require", matches!(scope, Scope::Dev | Scope::Neither)),
+        (
+            "require-dev",
+            matches!(scope, Scope::Production | Scope::Neither),
+        ),
+    ] {
         if skip {
             continue;
         }
@@ -169,13 +278,13 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         return Ok(ExitCode::FAILURE);
     }
     let modified = edit_manifest(&source, &updates)?;
-    let lock_update = if lock.is_some() {
+    let lock_update = if disk_lock.is_some() {
         let original = lock_source.as_deref().expect("lock was parsed from disk");
         Some(edit_lock(original, &lockfile::content_hash(&modified)?)?)
     } else {
         None
     };
-    let project_lock = File::open(&directory)?;
+    let project_lock = File::open(directory)?;
     project_lock.lock()?;
     if fs::read(&path)? != source || update::read_optional(&lock_path)? != lock_source {
         return Err("Composer files changed while calculating dependency bumps".into());
