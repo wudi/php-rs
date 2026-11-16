@@ -143,6 +143,7 @@ def verify(root, official, native):
     verify_fund(root, official, native, env, flags)
     verify_licenses(root, official, native, env, flags, run)
     verify_root_git_version(root, official, native, env, flags)
+    verify_non_git_root_versions(root, official, native, env, flags)
     verify_bump(root, official, native, env, flags)
     verify_bump_after_update(root, official, native, env, flags)
     print("Local package resolution, platform backtracking, virtual links, dev locks, policy and official install matched")
@@ -1906,6 +1907,100 @@ def verify_root_git_version(root, official, native, env, flags):
     why = [execute(command, "why", "--locked", "fixture/consumer") for command in (official, native)]
     assert why[0] == why[1] and "dev-main" in why[1], why
     print("Git root versions, commit references, explicit overrides and self.version graph checks matched")
+
+
+def verify_non_git_root_versions(root, official, native, env, flags):
+    checked = []
+    vcs_env = {key: value for key, value in env.items() if key != "COMPOSER_ROOT_VERSION"}
+    fixtures = root / "non-git"
+    fixtures.mkdir()
+
+    def vcs(directory, *args):
+        result = subprocess.run(args, cwd=directory, env=vcs_env, capture_output=True, text=True)
+        assert result.returncode == 0, (args, result.stderr)
+        return result.stdout
+
+    def manifest(project, name, **fields):
+        data = {"name": f"fixture/{name}", "type": "project",
+                "repositories": [{"packagist.org": False}], **fields}
+        (project / "composer.json").write_text(json.dumps(data))
+
+    def compare(project, expected=None, install=False):
+        results = []
+        for command in (official, native):
+            result = subprocess.run([*command, "licenses", "--format=json", *flags],
+                                    cwd=project, env=vcs_env, capture_output=True, text=True)
+            assert result.returncode == 0, (command, result.stderr)
+            results.append((result.stdout, result.stderr))
+        assert results[0] == results[1], (project.name, results)
+        version = json.loads(results[1][0])["version"]
+        assert version != "1.0.0+no-version-set"
+        if expected is not None:
+            assert version == expected, (project.name, version, expected)
+
+        if install:
+            installed = []
+            for command in (official, native):
+                vcs(project, *command, "update", "--no-audit", "--no-install", *flags)
+                vcs(project, *command, "install", *flags)
+                installed.append(json.loads(vcs(project, official[0], "-r", """
+                    $data = require 'vendor/composer/installed.php';
+                    echo json_encode(array_intersect_key($data['root'], array_flip([
+                        'pretty_version', 'version', 'reference'
+                    ])));
+                """)))
+            assert installed[0] == installed[1], installed
+            assert installed[1]["pretty_version"] == version
+
+    if shutil.which("hg", path=vcs_env.get("PATH")):
+        project = fixtures / "mercurial"
+        project.mkdir()
+        vcs(project, "hg", "init")
+        manifest(project, "hg-root")
+        vcs(project, "hg", "add", "composer.json")
+        vcs(project, "hg", "commit", "-u", "Fixture", "-m", "Fixture")
+        compare(project, "dev-default", install=True)
+        vcs(project, "hg", "branch", "2.4.x")
+        vcs(project, "hg", "commit", "-u", "Fixture", "-m", "Numeric branch")
+        compare(project, "2.4.x-dev")
+        vcs(project, "hg", "branch", "feature")
+        vcs(project, "hg", "commit", "-u", "Fixture", "-m", "Feature branch")
+        compare(project)
+        checked.append("Mercurial")
+
+    if shutil.which("fossil", path=vcs_env.get("PATH")):
+        repo = fixtures / "fixture.fossil"
+        project = fixtures / "fossil"
+        project.mkdir()
+        vcs(project, "fossil", "init", str(repo), "--admin-user", "fixture")
+        vcs(project, "fossil", "open", str(repo))
+        manifest(project, "fossil-root")
+        compare(project, install=True)
+        vcs(project, "fossil", "user", "default", "fixture")
+        vcs(project, "fossil", "add", "composer.json")
+        vcs(project, "fossil", "commit", "-m", "Fixture", "--tag", "v2.3.4", "--no-warnings", "--no-prompt")
+        compare(project)
+        checked.append("Fossil")
+
+    if all(shutil.which(tool, path=vcs_env.get("PATH")) for tool in ("svn", "svnadmin")):
+        repo = fixtures / "svn-repository"
+        vcs(fixtures, "svnadmin", "create", str(repo))
+        base = repo.as_uri()
+        vcs(fixtures, "svn", "mkdir", f"{base}/trunk", f"{base}/releases", f"{base}/branches", "-m", "Layout")
+        vcs(fixtures, "svn", "copy", f"{base}/trunk", f"{base}/releases/1.5.x", "-m", "Tag")
+        vcs(fixtures, "svn", "copy", f"{base}/trunk", f"{base}/branches/develop", "-m", "Branch")
+        for label, path, expected in [
+            ("trunk", "trunk", "trunk"), ("branch", "branches/develop", "dev-develop"),
+            ("tag", "releases/1.5.x", "1.5.x-dev"),
+        ]:
+            project = fixtures / f"svn-{label}"
+            vcs(fixtures, "svn", "checkout", f"{base}/{path}", str(project))
+            manifest(project, f"svn-{label}", **{"tags-path": "releases"})
+            compare(project, expected, install=label == "trunk")
+        checked.append("SVN")
+
+    if checked:
+        print("Root version reports matched for", ", ".join(checked))
 
 
 def verify_show_platform(root, official, native, env):
