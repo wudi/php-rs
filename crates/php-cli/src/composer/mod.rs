@@ -113,6 +113,10 @@ fn run_command(command: Option<&str>, args: impl Iterator<Item = OsString>) -> R
         Some("audit") => audit::run(args),
         Some("archive") => archive::run(args),
         Some("config") => config::run(args),
+        Some("repository" | "repo") => {
+            config::actions::run(args, config::actions::Command::Repository)
+        }
+        Some("policy") => config::actions::run(args, config::actions::Command::Policy),
         Some("fund") => fund::run(args),
         Some("licenses") => licenses::run(args),
         Some("suggests" | "suggest") => suggests::run(args),

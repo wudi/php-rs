@@ -17,6 +17,8 @@ use super::{
     repository_config, update,
 };
 
+pub(super) mod actions;
+
 type Map = IndexMap<String, Json>;
 
 const DEFAULTS: &str = r#"{
@@ -668,6 +670,15 @@ fn repository_map(repositories: &Json) -> Map {
 
 fn edit(file: &Path, auth: &Path, key: &str, options: &Options) -> Result<()> {
     let values = &options.arguments[1..];
+    let policy_source = key
+        .strip_prefix("policy.")
+        .and_then(|key| key.strip_suffix(".sources"))
+        .filter(|name| !name.is_empty() && !name.contains('.'));
+    if let Some(name) = policy_source
+        && !options.unset
+    {
+        return Err(format!("Setting dependency policy sources is not supported by `composer config`. Use `composer policy add-source {name} url <https-url>` instead.").into());
+    }
     if let Some(Some(name)) = repo_key(key) {
         let mut document = read(file)?;
         edit_repository(&mut document, name, values, options)?;
@@ -705,6 +716,13 @@ fn edit(file: &Path, auth: &Path, key: &str, options: &Options) -> Result<()> {
     }
     if options.unset {
         if remove(&mut document, &path) {
+            if let Some(name) = policy_source
+                && nested(&document, &format!("config.policy.{name}"))
+                    .and_then(object)
+                    .is_some_and(Map::is_empty)
+            {
+                remove(&mut document, &["config", "policy", name]);
+            }
             write(file, document, options.global)?;
         }
     } else {

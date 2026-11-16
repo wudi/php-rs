@@ -148,6 +148,7 @@ def verify(root, official, native):
     verify_suggests(root, official, native, env, flags, run)
     verify_global(root, official, native, env, flags)
     verify_config(root, official, native, env, flags)
+    verify_config_actions(root, official, native, env, flags)
     verify_global_repositories(root, official, native, env, flags)
     verify_outdated(root, official, native, env, flags, run)
     verify_archive(root, official, native, env, flags)
@@ -2189,6 +2190,117 @@ def verify_config(root, official, native, env, flags):
     assert (handoff / "deps/composer/installed.json").is_file()
     assert json.loads((handoff / "composer.lock").read_bytes())["packages"][0]["name"] == "fixture/meta"
     print("Project and global config, sources, paths, repositories, JSON and private auth matched")
+
+
+def verify_config_actions(root, official, native, env, flags):
+    reports = []
+    for label, command in (("official", official), ("native", native)):
+        project = root / f"config-actions-{label}"
+        project.mkdir()
+        home = project / "home"
+        manifest = project / "composer.json"
+        alt = project / "alt.json"
+        manifest.write_text(json.dumps({
+            "name": "fixture/actions", "version": "1.0.0",
+            "repositories": {"legacy": {"type": "composer", "url": "https://legacy.invalid"}},
+            "config": {"policy": False},
+        }))
+        alt.write_text("{}\n")
+
+        def execute(*args, error=None):
+            result = subprocess.run([*command, *args, *flags], cwd=project,
+                                    env=env | {"COMPOSER_HOME": str(home)},
+                                    capture_output=True, text=True, timeout=20)
+            assert result.returncode == (1 if error else 0), (args, result)
+            if error:
+                message = " ".join(result.stderr.split())
+                assert error in message, (args, result.stderr)
+            return result.stdout
+
+        def repositories(path=manifest):
+            return json.loads(path.read_bytes()).get("repositories")
+
+        outputs = [execute("repo", "list")]
+        execute("repo", "add", "first", "vcs", "https://first.invalid")
+        execute("repository", "add", "last", "path", "packages/*", "--append")
+        execute("repo", "add", "mid", '{"type":"composer","url":"https://mid.invalid"}', "--before=legacy")
+        execute("repo", "add", "next", "vcs", "https://next.invalid", "--after", "legacy")
+        assert [item["name"] for item in repositories()] == ["first", "mid", "legacy", "next", "last"]
+        execute("repo", "add", "mid", "vcs", "https://replacement.invalid", "--after", "next")
+        outputs.append(execute("repo", "ls"))
+        execute("repo", "seturl", "legacy", "https://updated.invalid")
+        outputs.append(execute("repo", "get-url", "legacy"))
+        execute("repo", "rm", "first")
+        execute("repo", "disable", "packagist")
+        outputs.append(execute("repo", "list"))
+        execute("repo", "enable", "packagist.org")
+        outputs.append(execute("repo", "geturl", "packagist.org"))
+        execute("repo", "remove", "packagist")
+        outputs.append(execute("repo", "show"))
+        execute("repo", "add", "inline", '{"type":"package","package":{"name":"fixture/sample","version":"1.0.0"}}')
+        outputs.append(execute("repo", "list"))
+        execute("repo", "get-url", "inline", error="The inline repository does not have a URL")
+        execute("repo", "get-url", "missing", error="There is no missing repository defined")
+        unchanged = manifest.read_bytes()
+        execute("repo", "add", "fail", "vcs", "https://fail.invalid", "--before", "missing",
+                error='The referenced repository "missing" does not exist.')
+        execute("repo", "add", "fail", "vcs", "https://fail.invalid", "--before", "mid",
+                "--after", "next", error="You can not combine --before and --after")
+        execute("repo", "disable", "mid", error="Only packagist.org can be enabled/disabled")
+        assert manifest.read_bytes() == unchanged
+        execute("repo", "--global", "add", "global", "vcs", "https://global.invalid")
+        outputs.append(execute("repo", "get-url", "global"))
+        outputs.append(execute("repo", "--global", "list"))
+        execute("repo", "--file=alt.json", "add", "alternate", "vcs", "https://alt.invalid")
+        execute("repo", "--file", "alt.json", "--global", "list", error="--file and --global can not be combined")
+        execute("repo", "--file", "missing.json", "list", error='File "missing.json" cannot be found')
+
+        execute("policy", "add-source", "custom", "url", "https://policy.invalid/first")
+        execute("policy", "add-source", "custom", ' {"type":"url","url":"https://policy.invalid/second"}')
+        unchanged = manifest.read_bytes()
+        outputs.append(execute("policy", "ADD-SOURCE", "custom", "url", "https://policy.invalid/first"))
+        execute("policy", "add-source", "cooldown", "url", "https://policy.invalid/",
+                error='Built-in dependency policy "cooldown" does not support sources.')
+        execute("policy", "add-source", "ignore-custom", "url", "https://policy.invalid/",
+                error='starts with reserved prefix "ignore"')
+        execute("policy", "add-source", "security", "url", "https://policy.invalid/",
+                error='"security" is reserved for future use.')
+        execute("policy", "add-source", "custom", "url", "http://policy.invalid/",
+                error='must start with "https://"')
+        execute("policy", "add-source", "custom", '{"url":"https://policy.invalid/"}',
+                error='Source configuration is missing the "type" field.')
+        execute("policy", "add-source", "custom", "path", "https://policy.invalid/",
+                error='Unsupported source type "path".')
+        execute("config", "policy.custom.sources", "--json", "[]",
+                error="Setting dependency policy sources is not supported")
+        assert manifest.read_bytes() == unchanged
+        execute("policy", "--global", "add-source", "global", "url", "https://policy.invalid/global")
+        execute("policy", "--file=alt.json", "add-source", "alternate", "url", "https://policy.invalid/alt")
+        execute("policy", "add-source", "removed", "url", "https://policy.invalid/removed")
+        execute("config", "--unset", "policy.removed.sources")
+        assert "removed" not in json.loads(manifest.read_bytes())["config"]["policy"]
+        global_config = home / "config.json"
+        assert global_config.stat().st_mode & 0o777 == 0o600
+        reports.append((outputs, repositories(), json.loads(manifest.read_bytes()),
+                        json.loads(alt.read_bytes()), json.loads(global_config.read_bytes())))
+    assert reports[0] == reports[1], [(left, right) for left, right in zip(*reports) if left != right]
+    handoff = root / "repo-handoff"
+    handoff.mkdir()
+    (handoff / "composer.json").write_text(json.dumps({
+        "name": "fixture/repo-handoff", "version": "1.0.0",
+        "require": {"fixture/dependency": "1.0.0"},
+    }))
+    dependency = {"name": "fixture/dependency", "version": "1.0.0", "type": "metapackage"}
+    for args in (("add", "inline", json.dumps({"type": "package", "package": dependency})),
+                 ("disable", "packagist.org")):
+        subprocess.run([*native, "repo", *args, *flags], cwd=handoff, env=env,
+                       check=True, capture_output=True, timeout=20)
+    for command in (native, official):
+        subprocess.run([*command, "update", "--no-install", "--no-audit", *flags],
+                       cwd=handoff, env=env, check=True, capture_output=True, timeout=20)
+        packages = json.loads((handoff / "composer.lock").read_bytes())["packages"]
+        assert [package["name"] for package in packages] == [dependency["name"]]
+    print("Repository ordering, Packagist toggles, resolution and custom policy source edits matched")
 
 
 def verify_global_repositories(root, official, native, env, flags):
