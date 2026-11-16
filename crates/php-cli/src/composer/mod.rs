@@ -34,6 +34,7 @@ mod repository_config;
 mod require;
 mod root_package;
 mod scripts;
+mod search;
 mod show;
 mod status;
 mod suggests;
@@ -118,6 +119,7 @@ fn run_command(command: Option<&str>, args: impl Iterator<Item = OsString>) -> R
         Some("exec") => scripts::exec(args),
         Some("validate") => validate::run(args),
         Some("show" | "info") => show::run(args),
+        Some("search") => search::run(args),
         Some("depends" | "why") => depends::run(args, false),
         Some("prohibits" | "why-not") => depends::run(args, true),
         Some("check-platform-reqs") => check_platform::run(args),

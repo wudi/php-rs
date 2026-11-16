@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check native Composer HTTP auth, redirects and archive mirrors."""
+"""Check native Composer HTTP auth, redirects, archive mirrors and search."""
 
 import argparse
 import base64
@@ -14,6 +14,8 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
+from statistics import median
 import zipfile
 
 from composer_locked import vendor_snapshot
@@ -50,6 +52,7 @@ def main():
         root = Path(temporary)
         verify(root, official, native)
         verify_dist_mirrors(root, official, native)
+        verify_search(root, official, native)
 
 
 def verify(root, official, native):
@@ -251,6 +254,145 @@ def verify_dist_mirrors(root, official, native):
             install(reader, cache, True, [])
 
     print("ZIP mirror order, URL templates, redirects and two-way cache handoff matched")
+
+
+def verify_search(root, official, native):
+    project = root / "search"
+    project.mkdir()
+    requests = []
+    active = peak = 0
+    guard = threading.Lock()
+
+    def endpoint(label):
+        def respond(request):
+            nonlocal active, peak
+            token = request.headers.get("Authorization")
+            path = request.path
+            with guard:
+                requests.append((label, path, token))
+            if token != f"Bearer {label}":
+                request.send_error(403)
+                return
+            if path == "/packages.json":
+                payload = {"packages": [], "metadata-url": "/p2/%package%.json",
+                           "search": "/search?q=%query%&type=%type%"}
+                if label == "primary":
+                    payload["list"] = "/list.json"
+                else:
+                    payload["available-packages"] = ["fixture/global", "tools/hidden"]
+            elif path == "/list.json" and label == "primary":
+                payload = {"packageNames": ["fixture/remote", "other/fixture-tools"]}
+            elif path.startswith("/search?"):
+                with guard:
+                    active += 1
+                    peak = max(peak, active)
+                time.sleep(0.15)
+                with guard:
+                    active -= 1
+                if label == "primary":
+                    payload = {"results": [
+                        {"name": "fixture/remote", "description": "A remote fixture", "url": "https://example.invalid/remote"},
+                        {"name": "fixture/virtual", "description": "A virtual result", "virtual": True},
+                    ]}
+                else:
+                    payload = {"results": [
+                        {"name": "fixture/global", "description": "Global repository fixture", "abandoned": True},
+                        {"name": "tools/hidden", "description": "Filtered out"},
+                    ]}
+            else:
+                request.send_error(404)
+                return
+            body = json.dumps(payload).encode()
+            request.send_response(200)
+            request.send_header("Content-Length", str(len(body)))
+            request.end_headers()
+            request.wfile.write(body)
+        return respond
+
+    with server(endpoint("primary")) as primary, server(endpoint("secondary")) as secondary:
+        static = project / "static"
+        static.mkdir()
+        (static / "packages.json").write_text(json.dumps({"packages": {
+            "fixture/static": {"1.0.0": {
+                "name": "fixture/static", "version": "1.0.0", "type": "metapackage",
+                "description": "Local metadata with a long description " * 5,
+            }},
+        }}))
+        local = project / "local"
+        local.mkdir()
+        (local / "composer.json").write_text(json.dumps({
+            "name": "fixture/path", "version": "1.0.0", "description": "Path repository fixture",
+        }))
+        manifest = {
+            "name": "fixture/search", "version": "1.0.0", "config": {"secure-http": False},
+            "repositories": [{"type": "package", "package": [
+                {"name": "fixture/inline", "version": "1.0.0", "description": "First version"},
+                {"name": "fixture/inline", "version": "2.0.0", "description": "Second version"},
+                {"name": "tools/old", "version": "1.0.0", "keywords": ["fixture"], "abandoned": "tools/new"},
+                {"name": "fixture/meta", "version": "1.0.0", "type": "metapackage"},
+            ]}, {"type": "path", "url": "local"},
+                {"type": "composer", "url": static.as_uri()},
+                {"type": "composer", "url": f"http://{primary}"}],
+        }
+        config = project / "composer.json"
+        config.write_text(json.dumps(manifest))
+        original = config.read_bytes()
+        inventory = project / "vendor/composer/installed.json"
+        inventory.parent.mkdir(parents=True)
+        (project / "vendor/fixture/installed").mkdir(parents=True)
+        inventory.write_text(json.dumps({"packages": [
+            {"name": "fixture/installed", "version": "1.0.0", "type": "library", "description": "Local fixture"},
+            {"name": "fixture/missing", "version": "1.0.0", "type": "library", "description": "Removed package"},
+        ]}))
+        auth = json.dumps({"bearer": {primary: "primary", secondary: "secondary"}})
+        env = {key: value for key, value in os.environ.items() if not key.startswith("COMPOSER")}
+        env.update(COMPOSER_AUTH=auth, COLUMNS="100", COMPOSER_MAX_PARALLEL_HTTP="4")
+        modes = [
+            ("fixture", "C++*", "--type=library", "--format=json"),
+            ("fixture", "--format=text"),
+            ("fixture", "--only-name", "--format=json"),
+            ("fixture", "--only-vendor", "--format=json"),
+            ("fixture", "--only-name", "--format=json"),
+        ]
+        reports, timings = [], []
+        for label, command in (("official", official), ("rust", native)):
+            home = project / f"home-{label}"
+            home.mkdir()
+            (home / "config.json").write_text(json.dumps({"repositories": [
+                {"type": "composer", "url": f"http://{secondary}", "only": ["fixture/*"]},
+                {"packagist.org": False},
+            ]}))
+            environment = env | {"COMPOSER_HOME": str(home)}
+            requests.clear()
+            peak = 0
+
+            def run(options):
+                result = subprocess.run([*command, "search", *options, "--no-plugins", "--no-ansi", "--no-interaction"],
+                                        cwd=project, env=environment, capture_output=True, timeout=20)
+                assert result.returncode == 0, result
+                return result.stdout
+
+            output = [run(options) for options in modes]
+            assert json.loads(output[0])[0]["name"] == "fixture/installed", output[0]
+            assert b"fixture/missing" not in output[0]
+            assert json.loads(output[0])[-1]["name"] == "fixture/global", output[0]
+            assert requests.count(("primary", "/search?q=fixture+C%2B%2B%2A&type=library", "Bearer primary")) == 1, requests
+            assert sum(path == "/list.json" for _, path, _ in requests) == 1, requests
+            assert all(path == "/packages.json" or path == "/list.json" or path.startswith("/search?")
+                       for _, path, _ in requests)
+            assert all(label == token.removeprefix("Bearer ") for label, _, token in requests)
+            assert peak == (2 if label == "rust" else 1), peak
+            reports.append(output)
+            samples = []
+            for _ in range(5):
+                begin = time.perf_counter()
+                assert run(modes[0]) == output[0]
+                samples.append(time.perf_counter() - begin)
+            timings.append(median(samples))
+        assert reports[0] == reports[1], reports
+        assert config.read_bytes() == original
+    a, b = timings
+    print(f"Search text, JSON, filters, endpoint encoding and list cache matched; two origins {a:.3f}s official, {b:.3f}s Rust ({a/b:.2f}x)")
 
 
 if __name__ == "__main__":

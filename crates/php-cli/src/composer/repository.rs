@@ -23,7 +23,7 @@ use super::{
     constraint::Constraint,
     install::valid_package_name,
     lockfile::{Json, is_platform},
-    path_repository, repository_config,
+    path_repository, repository_config, search,
     update::version_stability,
     version,
 };
@@ -314,26 +314,14 @@ fn load_repository<'a>(
             );
         }
     };
-    let filters = |field: &str| -> Result<Vec<_>> {
-        definition[field]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|entry| {
-                let pattern = entry.as_str().ok_or("invalid package name filter")?;
-                let pattern = regex::escape(pattern).replace(r"\*", ".*");
-                Ok(Regex::new(&format!("(?i)^{pattern}$"))?)
-            })
-            .collect()
-    };
     let mut repository = Repository {
         packages,
         canonical: definition["canonical"] != false,
         required_publication_source: (definition["type"] == "composer"
             && definition["require-published-time"] != false)
             .then(|| publication_source(definition["url"].as_str().expect("validated URL"))),
-        only: filters("only")?,
-        exclude: filters("exclude")?,
+        only: package_patterns(&definition, "only")?,
+        exclude: package_patterns(&definition, "exclude")?,
         lazy,
         advisory_api,
         filter,
@@ -353,6 +341,19 @@ fn load_repository<'a>(
         };
     }
     Ok(repository)
+}
+
+fn package_patterns(definition: &Value, field: &str) -> Result<Vec<Regex>> {
+    definition[field]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|entry| {
+            let pattern = entry.as_str().ok_or("invalid package name filter")?;
+            let pattern = regex::escape(pattern).replace(r"\*", ".*");
+            Ok(Regex::new(&format!("(?i)^{pattern}$"))?)
+        })
+        .collect()
 }
 
 fn packagist_repository<'a>(
@@ -399,6 +400,96 @@ pub(super) fn find_version(
         return Ok(None);
     }
     packagist_repository(root, &client, &policy)?.find_version(&client, name, requirement)
+}
+
+pub(super) fn search(
+    root: &Path,
+    source: &[u8],
+    manifest: &Value,
+    query: &search::Query,
+    no_cache: bool,
+) -> Result<Vec<Json>> {
+    let ordered = serde_json::from_slice(source)?;
+    let global = repository_config::global(root)?;
+    let (mut repos, overridden) = definitions(global.as_ref(), &ordered, manifest)?;
+    if !overridden {
+        repos.push((
+            Cow::Owned(serde_json::json!({
+                "type": "composer", "url": repository_config::PACKAGIST_URL
+            })),
+            None,
+        ));
+    }
+    let client = Client::new(root, manifest, no_cache)?;
+    let search_all = |definitions: &[Definition<'_, '_>]| -> Result<Vec<Json>> {
+        let mut results = Vec::new();
+        for (definition, ordered) in definitions {
+            results.extend(search_one(root, definition, *ordered, &client, query)?);
+        }
+        Ok(results)
+    };
+    if repos.len() <= 1 || client.concurrency == 1 {
+        return search_all(&repos);
+    }
+    // Keep repository priority in the output while independent servers respond.
+    thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for chunk in repos.chunks(repos.len().div_ceil(client.concurrency)) {
+            let search_all = &search_all;
+            workers.push(scope.spawn(move || search_all(chunk).map_err(|error| error.to_string())));
+        }
+        let mut results = Vec::new();
+        for worker in workers {
+            results.extend(
+                worker
+                    .join()
+                    .map_err(|_| "repository search worker panicked")??,
+            );
+        }
+        Ok(results)
+    })
+}
+
+fn search_one(
+    root: &Path,
+    definition: &Value,
+    ordered: Option<&Json>,
+    client: &Client,
+    query: &search::Query,
+) -> Result<Vec<Json>> {
+    let mut results = match definition["type"].as_str() {
+        Some("package") => match &definition["package"] {
+            package @ Value::Object(_) => search::packages([package], query),
+            Value::Array(packages) => search::packages(packages, query),
+            _ => return Err("invalid inline package repository".into()),
+        },
+        Some("path") => search::packages(
+            &path_repository::packages(root, definition, ordered)?,
+            query,
+        ),
+        Some("composer") => {
+            let address = definition["url"]
+                .as_str()
+                .ok_or("Composer repository has no URL")?;
+            client.search_index(root, address, query)?
+        }
+        _ => {
+            return Err(
+                "native search supports package, path and Composer index repositories".into(),
+            );
+        }
+    };
+    let only = package_patterns(definition, "only")?;
+    let exclude = package_patterns(definition, "exclude")?;
+    if !only.is_empty() || !exclude.is_empty() {
+        results.retain(|row| {
+            search::field(row, "name").is_some_and(|name| {
+                (only.is_empty() || only.iter().any(|pattern| pattern.is_match(name)))
+                    && !exclude.iter().any(|pattern| pattern.is_match(name))
+            })
+        });
+    }
+    Ok(results)
 }
 
 fn has_default_branch_funding(package: &Value) -> bool {
@@ -1282,6 +1373,139 @@ impl Client {
         Ok((root, cache, metadata))
     }
 
+    fn search_index(
+        &self,
+        project: &Path,
+        address: &str,
+        query: &search::Query,
+    ) -> Result<Vec<Json>> {
+        use search::Mode;
+        let (root, cache, metadata) = self.open_root(project, address, true)?;
+        if query.mode == Mode::FullText
+            && let Some(template) = metadata["search"].as_str()
+        {
+            let query_text: String =
+                url::form_urlencoded::byte_serialize(query.text.as_bytes()).collect();
+            let query_text = query_text.replace('*', "%2A");
+            let url = template
+                .replace("%query%", &query_text)
+                .replace("%type%", query.kind.as_deref().unwrap_or_default());
+            let data = self.search_response(&root, &url)?;
+            return match data.get("results") {
+                Some(Json::List(results)) => Ok(results
+                    .iter()
+                    .filter(|entry| !search::truthy(entry.get("virtual")))
+                    .cloned()
+                    .collect()),
+                _ => Ok(Vec::new()),
+            };
+        }
+        let lazy = ["metadata-url", "providers-url", "providers-lazy-url"]
+            .into_iter()
+            .any(|name| metadata[name].is_string())
+            || metadata["provider-includes"].is_object();
+        let available = metadata["available-packages"].as_array();
+        if query.mode == Mode::Vendor || lazy || available.is_some() {
+            let names = if let Some(available) = available {
+                available
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            } else if let Some(template) = metadata["list"].as_str() {
+                self.search_package_list(&root, template, cache.as_deref())?
+            } else if lazy {
+                metadata["packages"]
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|map| map.keys().cloned())
+                    .collect()
+            } else {
+                self.collect_packages(&root, cache.as_deref(), metadata)?
+                    .into_iter()
+                    .filter_map(|package| package["name"].as_str().map(str::to_owned))
+                    .collect()
+            };
+            let mut seen = HashSet::new();
+            return Ok(names
+                .iter()
+                .filter_map(|name| {
+                    let name = if query.mode == Mode::Vendor {
+                        search::vendor(name)
+                    } else {
+                        name
+                    };
+                    (query.pattern.is_match(name) && seen.insert(name))
+                        .then(|| search::row(name, Some("")))
+                })
+                .collect());
+        }
+        let packages = self.collect_packages(&root, cache.as_deref(), metadata)?;
+        let mut query = query.clone();
+        // Static Composer indexes use the array repository fallback without a package type.
+        query.kind = None;
+        Ok(search::packages(&packages, &query))
+    }
+
+    fn search_response(&self, root: &Url, address: &str) -> Result<Json> {
+        let url = root.join(address)?;
+        if root.scheme() != "file" && url.scheme() == "file" {
+            return Err("remote Composer search cannot read a local file".into());
+        }
+        self.check_url(&url)?;
+        if self.offline && url.scheme() != "file" {
+            return Err("network disabled for Composer search".into());
+        }
+        let Response::Data(body, _) = self.fetch(&mut http()?, &url, None, None)? else {
+            return Err("Composer search returned no response data".into());
+        };
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    fn search_package_list(
+        &self,
+        root: &Url,
+        address: &str,
+        cache: Option<&Path>,
+    ) -> Result<Vec<String>> {
+        let path = cache.map(|dir| dir.join("package-list.txt"));
+        if let Some(path) = &path
+            && fs::metadata(path)
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age < Duration::from_secs(600))
+            && let Ok(text) = fs::read_to_string(path)
+        {
+            return Ok(text.lines().map(str::to_owned).collect());
+        }
+        let result = self.search_response(root, address)?;
+        let Some(Json::List(names)) = result.get("packageNames") else {
+            return Err("invalid Composer package list".into());
+        };
+        let names: Vec<_> = names
+            .iter()
+            .filter_map(|name| match name {
+                Json::Text(name) => Some(name.to_owned()),
+                _ => None,
+            })
+            .collect();
+        if !self.read_only
+            && let Some(path) = path
+        {
+            let _ = store(
+                &path,
+                names
+                    .join(
+                        "
+",
+                    )
+                    .as_bytes(),
+            );
+        }
+        Ok(names)
+    }
+
     fn audit_repository(
         &self,
         project: &Path,
@@ -1657,6 +1881,21 @@ impl Client {
             advisories,
             filter.is_some(),
         )?;
+        let packages = self.collect_packages(&root, cache.as_deref(), metadata)?;
+        Ok(RepositoryIndex {
+            packages,
+            lazy,
+            advisory_api,
+            filter,
+        })
+    }
+
+    fn collect_packages(
+        &self,
+        root: &Url,
+        cache: Option<&Path>,
+        metadata: Value,
+    ) -> Result<Vec<Value>> {
         let mut data = vec![metadata];
         let mut packages = Vec::new();
         let mut seen = HashMap::from([(root.clone(), None)]);
@@ -1709,14 +1948,9 @@ impl Client {
                 }
             }
             if pending.is_empty() {
-                return Ok(RepositoryIndex {
-                    packages,
-                    lazy,
-                    advisory_api,
-                    filter,
-                });
+                return Ok(packages);
             }
-            data = self.includes(&pending, cache.as_deref())?;
+            data = self.includes(&pending, cache)?;
             pending.clear();
         }
     }
