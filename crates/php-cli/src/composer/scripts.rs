@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use regex::Regex;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::{Result, binary, install, lockfile::Json, plugin, script_callbacks};
 
@@ -26,6 +26,7 @@ pub(super) struct Scripts<'a> {
     stack: Vec<ScriptFrame>,
     callback_session: Option<Box<script_callbacks::Session>>,
     active_plugins: BTreeSet<String>,
+    listener_events: bool,
     next_event: i64,
     dev: bool,
     named: bool,
@@ -37,6 +38,7 @@ struct ScriptFrame {
     id: i64,
     name: String,
     arguments: Vec<String>,
+    optimize: Option<bool>,
 }
 
 enum ScriptOutcome {
@@ -46,6 +48,22 @@ enum ScriptOutcome {
 }
 
 impl ScriptOutcome {
+    fn record(&mut self, result: script_callbacks::Outcome) -> Option<Self> {
+        match result {
+            script_callbacks::Outcome::Exit(status) => Some(Self::Exit(status)),
+            script_callbacks::Outcome::Continue { failed, stopped } => {
+                if failed {
+                    *self = Self::CallbackFailed;
+                }
+                if stopped {
+                    Some(std::mem::replace(self, Self::Success))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
     fn status(self) -> ExitCode {
         match self {
             Self::Success => ExitCode::SUCCESS,
@@ -120,14 +138,14 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
     }
     let name = script.ok_or("Missing required argument \"script\"")?;
     let mut scripts = install::scripts(&root, &manifest, &options)?;
-    if !scripts.has_listener(&name) {
+    scripts.activate_installed_plugins(&bytes, options.no_plugins)?;
+    if !scripts.has_listener(&name)? {
         return Err(format!("Script \"{name}\" is not defined in this package").into());
     }
     scripts.timeout = match timeout {
         Some(timeout) => timeout,
         None => configured_timeout(&manifest)?,
     };
-    scripts.activate_installed_plugins(&bytes, options.no_plugins)?;
     scripts.dispatch_with(&name, &arguments)
 }
 
@@ -491,6 +509,7 @@ impl<'a> Scripts<'a> {
             stack: Vec::new(),
             callback_session: None,
             active_plugins: BTreeSet::new(),
+            listener_events: enabled,
             next_event: 0,
             dev,
             named: false,
@@ -512,63 +531,107 @@ impl<'a> Scripts<'a> {
         );
     }
 
-    pub(super) fn has_listener(&self, name: &str) -> bool {
-        self.scripts
-            .is_some_and(|scripts| scripts.contains_key(name))
-            && !env::var("COMPOSER_SKIP_SCRIPTS")
-                .is_ok_and(|names| names.split(',').any(|event| event.trim() == name))
+    fn root_script(&self, name: &str) -> Option<&'a Value> {
+        if env::var("COMPOSER_SKIP_SCRIPTS")
+            .is_ok_and(|names| names.split(',').any(|event| event.trim() == name))
+        {
+            return None;
+        }
+        self.scripts?.get(name)
+    }
+
+    fn has_php_listener(&mut self, name: &str) -> Result<bool> {
+        if self.listener_events
+            && let Some(session) = self.callback_session.as_deref_mut()
+        {
+            return session.has_listeners(name);
+        }
+        Ok(false)
+    }
+
+    pub(super) fn has_listener(&mut self, name: &str) -> Result<bool> {
+        if self.root_script(name).is_some() {
+            Ok(true)
+        } else {
+            self.has_php_listener(name)
+        }
+    }
+
+    pub(super) fn enable_plugin_events(&mut self) {
+        self.listener_events = true;
+        self.environment.insert(
+            "COMPOSER_DEV_MODE".into(),
+            Some(if self.dev { "1" } else { "0" }.into()),
+        );
     }
 
     pub(super) fn dispatch(&mut self, name: &str) -> Result<ExitCode> {
-        // Composer ignores the callback return value when dispatching lifecycle hooks.
-        match self.dispatch_event(name, &[])? {
+        self.dispatch_hook(name, None)
+    }
+
+    pub(super) fn dispatch_autoload(&mut self, name: &str, optimize: bool) -> Result<ExitCode> {
+        self.dispatch_hook(name, Some(optimize))
+    }
+
+    fn dispatch_hook(&mut self, name: &str, optimize: Option<bool>) -> Result<ExitCode> {
+        // Composer ignores listener return values when dispatching lifecycle hooks.
+        match self.dispatch_event(name, &[], optimize)? {
             ScriptOutcome::Exit(status) => Ok(status),
             ScriptOutcome::Success | ScriptOutcome::CallbackFailed => Ok(ExitCode::SUCCESS),
         }
     }
 
     fn dispatch_with(&mut self, name: &str, arguments: &[String]) -> Result<ExitCode> {
-        self.dispatch_event(name, arguments)
+        self.dispatch_event(name, arguments, None)
             .map(ScriptOutcome::status)
     }
 
-    fn dispatch_event(&mut self, name: &str, arguments: &[String]) -> Result<ScriptOutcome> {
-        if !self.has_listener(name) {
+    fn dispatch_event(
+        &mut self,
+        name: &str,
+        arguments: &[String],
+        optimize: Option<bool>,
+    ) -> Result<ScriptOutcome> {
+        let root_script = self.root_script(name);
+        let listeners = self.has_php_listener(name)?;
+        if root_script.is_none() && !listeners {
             return Ok(ScriptOutcome::Success);
         }
         if self.stack.iter().any(|frame| frame.name == name) {
             return Err(format!("Circular call to script handler '{name}' detected").into());
         }
-        let value = &self.scripts.expect("has listener")[name];
-        let lines = value
-            .as_array()
-            .map_or_else(|| std::slice::from_ref(value), Vec::as_slice);
+        let lines = root_script.map_or(&[][..], |value| {
+            value
+                .as_array()
+                .map_or_else(|| std::slice::from_ref(value), Vec::as_slice)
+        });
         let id = self.next_event;
         self.next_event += 1;
         self.stack.push(ScriptFrame {
             id,
             name: name.into(),
             arguments: arguments.to_vec(),
+            optimize,
         });
         let result = (|| {
             let mut outcome = ScriptOutcome::Success;
+            if listeners {
+                let context = self.callback_context();
+                let session = self
+                    .callback_session
+                    .as_deref_mut()
+                    .expect("listener session");
+                if let Some(exit) = outcome.record(session.begin_listeners(&context)?) {
+                    return Ok(exit);
+                }
+            }
             for line in lines {
                 let line = line
                     .as_str()
                     .ok_or("Composer script handler must be a string")?;
                 if let Some(callback) = php_callback(line) {
-                    match self.run_callback(&callback)? {
-                        script_callbacks::Outcome::Exit(status) => {
-                            return Ok(ScriptOutcome::Exit(status));
-                        }
-                        script_callbacks::Outcome::Continue { failed, stopped } => {
-                            if failed {
-                                outcome = ScriptOutcome::CallbackFailed;
-                            }
-                            if stopped {
-                                break;
-                            }
-                        }
+                    if let Some(exit) = outcome.record(self.run_callback(&callback)?) {
+                        return Ok(exit);
                     }
                 } else {
                     match self.run_handler(name, line, arguments, !self.named)? {
@@ -576,6 +639,15 @@ impl<'a> Scripts<'a> {
                         ScriptOutcome::CallbackFailed => outcome = ScriptOutcome::CallbackFailed,
                         exit @ ScriptOutcome::Exit(_) => return Ok(exit),
                     }
+                }
+            }
+            if listeners {
+                let session = self
+                    .callback_session
+                    .as_deref_mut()
+                    .expect("listener session");
+                if let Some(exit) = outcome.record(session.end_listeners(id)?) {
+                    return Ok(exit);
                 }
             }
             Ok(outcome)
@@ -655,6 +727,12 @@ impl<'a> Scripts<'a> {
         self.activate_installed_plugins(source, disabled)
     }
 
+    pub(super) fn will_activate_plugins(&self, plugins: &[plugin::Plugin]) -> bool {
+        plugins
+            .iter()
+            .any(|plugin| !self.active_plugins.contains(&plugin.name))
+    }
+
     pub(super) fn activate_plugins(
         &mut self,
         vendor: &Path,
@@ -718,10 +796,24 @@ impl<'a> Scripts<'a> {
         Ok(())
     }
 
-    fn run_callback(&mut self, callback: &str) -> Result<script_callbacks::Outcome> {
-        use serde_json::json;
+    fn callback_context(&self) -> Value {
+        let frames: Vec<_> = self.stack.iter().enumerate().map(|(index, frame)| {
+            let flags = if let Some(optimize) = frame.optimize {
+                json!({"optimize": optimize})
+            } else if self.named && index == 0 {
+                let arguments = frame.arguments.iter().map(|argument| shell_quote(argument)).collect::<Vec<_>>();
+                json!({"script-alias-input": arguments.join(" ")})
+            } else {
+                json!([])
+            };
+            json!({"id": frame.id, "name": frame.name, "arguments": frame.arguments, "flags": flags})
+        }).collect();
+        json!({"events": frames, "dev": self.dev, "quiet": self.quiet, "echo": !self.named})
+    }
 
+    fn run_callback(&mut self, callback: &str) -> Result<script_callbacks::Outcome> {
         self.prepare_session()?;
+        let context = self.callback_context();
         let session = self
             .callback_session
             .as_deref_mut()
@@ -730,21 +822,7 @@ impl<'a> Scripts<'a> {
             .root
             .join(install::configured_vendor_directory(self.manifest));
         session.prepare(self.root, &vendor, self.manifest, self.dev)?;
-        let frames: Vec<_> = self.stack.iter().enumerate().map(|(index, frame)| {
-            let flags = if self.named && index == 0 {
-                let arguments = frame.arguments.iter().map(|argument| shell_quote(argument)).collect::<Vec<_>>();
-                json!({"script-alias-input": arguments.join(" ")})
-            } else {
-                json!([])
-            };
-            json!({"id": frame.id, "name": frame.name, "arguments": frame.arguments, "flags": flags})
-        }).collect();
-        session.run(
-            callback,
-            &json!({
-                "events": frames, "dev": self.dev, "quiet": self.quiet, "echo": !self.named,
-            }),
-        )
+        session.run(callback, &context)
     }
 
     fn run_handler(
@@ -797,6 +875,7 @@ impl<'a> Scripts<'a> {
             if !self
                 .scripts
                 .is_some_and(|scripts| scripts.contains_key(&name))
+                && !self.has_php_listener(&name)?
             {
                 if !self.quiet {
                     eprintln!("You made a reference to a non-existent script {handler}");
@@ -816,7 +895,7 @@ impl<'a> Scripts<'a> {
             if !inserted {
                 forwarded.extend_from_slice(arguments);
             }
-            let status = self.dispatch_event(&name, &forwarded)?;
+            let status = self.dispatch_event(&name, &forwarded, None)?;
             if matches!(status, ScriptOutcome::Exit(_)) && !self.quiet {
                 eprintln!("Script {handler} was called via {event}");
             }

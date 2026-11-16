@@ -210,6 +210,9 @@ pub(super) fn scripts<'a>(
         !options.no_scripts && !options.dry_run,
         !options.no_dev,
     );
+    if !options.dry_run {
+        scripts.enable_plugin_events();
+    }
     if let Some(version) = &options.root_version {
         scripts.set_root_version(version);
     }
@@ -422,7 +425,7 @@ pub(super) fn install_locked(
         })
     {
         report_abandoned(lock, &options);
-        let violations = if !options.no_autoloader && !scripts.has_listener("pre-autoload-dump") {
+        let violations = if !options.no_autoloader && !scripts.has_listener("pre-autoload-dump")? {
             report_autoload(&options);
             Some(
                 autoload::write(
@@ -592,7 +595,18 @@ pub(super) fn install_locked(
         !options.no_dev,
         layout,
     )?;
-    let generate_autoload = !options.no_autoloader && !scripts.has_listener("pre-autoload-dump");
+    if !options.no_plugins {
+        scripts.retire_plugins(
+            &packages,
+            &changed_plugins,
+            &incoming_plugins,
+            options.reinstall.is_some(),
+        )?;
+    }
+    // Newly activated plugins may register a pre-autoload listener.
+    let generate_autoload = !options.no_autoloader
+        && !scripts.will_activate_plugins(&incoming_plugins)
+        && !scripts.has_listener("pre-autoload-dump")?;
     report_abandoned(lock, &options);
     let write_autoload = |location| -> Result<bool> {
         report_autoload(&options);
@@ -609,14 +623,6 @@ pub(super) fn install_locked(
         )?
         .psr_violations)
     };
-    if !options.no_plugins {
-        scripts.retire_plugins(
-            &packages,
-            &changed_plugins,
-            &incoming_plugins,
-            options.reinstall.is_some(),
-        )?;
-    }
     let violations = if let Some((changed, proxies)) = reinstall_paths {
         transaction::publish_reinstall(&vendor, &staging, |transaction| {
             for path in changed {
@@ -687,7 +693,8 @@ fn finish_install(
             violations
         } else {
             report_autoload(options);
-            let status = scripts.dispatch("pre-autoload-dump")?;
+            let status =
+                scripts.dispatch_autoload("pre-autoload-dump", options.autoload.optimize)?;
             if status != ExitCode::SUCCESS {
                 return Ok(status);
             }
@@ -703,7 +710,7 @@ fn finish_install(
             )?
             .psr_violations
         };
-        let status = scripts.dispatch("post-autoload-dump")?;
+        let status = scripts.dispatch_autoload("post-autoload-dump", options.autoload.optimize)?;
         if status != ExitCode::SUCCESS {
             return Ok(status);
         }

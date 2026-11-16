@@ -7,6 +7,12 @@ namespace Composer {
         private ?Config $config = null;
         private ?\Composer\Package\RootPackage $package = null;
         private ?\Composer\Package\Locker $locker = null;
+        private ?\Composer\EventDispatcher\EventDispatcher $dispatcher = null;
+
+        public function getEventDispatcher(): \Composer\EventDispatcher\EventDispatcher
+        {
+            return $this->dispatcher ??= new \Composer\EventDispatcher\EventDispatcher();
+        }
 
         public static function getVersion(): string { return self::VERSION; }
 

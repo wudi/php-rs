@@ -28,6 +28,75 @@ namespace Composer\Plugin {
     }
 }
 
+namespace Composer\EventDispatcher {
+    interface EventSubscriberInterface
+    {
+        public static function getSubscribedEvents();
+    }
+
+    class EventDispatcher
+    {
+        private array $listeners = [];
+
+        public function addListener(string $eventName, $listener, int $priority = 0): void
+        {
+            $this->listeners[$eventName][$priority][] = $listener;
+        }
+
+        public function addSubscriber(EventSubscriberInterface $subscriber): void
+        {
+            foreach ($subscriber->getSubscribedEvents() as $event => $listeners) {
+                if (is_string($listeners)) {
+                    $this->addListener($event, [$subscriber, $listeners]);
+                } elseif (isset($listeners[0]) && is_string($listeners[0])) {
+                    $this->addListener($event, [$subscriber, $listeners[0]], $listeners[1] ?? 0);
+                } else {
+                    foreach ($listeners as $listener) {
+                        $this->addListener($event, [$subscriber, $listener[0]], $listener[1] ?? 0);
+                    }
+                }
+            }
+        }
+
+        public function removeListener($listener): void
+        {
+            foreach ($this->listeners as $event => $priorities) {
+                foreach ($priorities as $priority => $callbacks) {
+                    $remaining = array_filter($callbacks, static function ($callback) use ($listener) {
+                        return $callback !== $listener
+                            && !(is_object($listener) && is_array($callback) && $callback[0] === $listener);
+                    });
+                    if ($remaining) {
+                        $this->listeners[$event][$priority] = $remaining;
+                    } else {
+                        unset($this->listeners[$event][$priority]);
+                    }
+                }
+            }
+        }
+
+        public function hasListeners(string $name): bool
+        {
+            return !empty($this->listeners[$name]);
+        }
+
+        public function splitListeners(string $name): array
+        {
+            $priorities = $this->listeners[$name] ?? [];
+            krsort($priorities, SORT_NUMERIC);
+            $before = $after = [];
+            foreach ($priorities as $priority => $callbacks) {
+                if ($priority >= 0) {
+                    $before = array_merge($before, $callbacks);
+                } else {
+                    $after = array_merge($after, $callbacks);
+                }
+            }
+            return [$before, $after];
+        }
+    }
+}
+
 namespace PhpRs\Composer {
     final class ScriptPlugins
     {
@@ -54,6 +123,9 @@ namespace PhpRs\Composer {
                         throw new \RuntimeException("Could not activate plugin \"$name\" as \"$class\" does not implement Composer\\Plugin\\PluginInterface");
                     }
                     $plugin->activate($composer, $io);
+                    if ($plugin instanceof \Composer\EventDispatcher\EventSubscriberInterface) {
+                        $composer->getEventDispatcher()->addSubscriber($plugin);
+                    }
                     $plugins[] = $plugin;
                 }
                 self::$active[$name] = $plugins;
@@ -93,6 +165,7 @@ namespace PhpRs\Composer {
             $io = new ScriptIO($quiet);
             foreach (self::$active[$name] ?? [] as $plugin) {
                 $plugin->deactivate($composer, $io);
+                $composer->getEventDispatcher()->removeListener($plugin);
                 if ($uninstall) {
                     $plugin->uninstall($composer, $io);
                 }

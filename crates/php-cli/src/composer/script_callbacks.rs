@@ -138,6 +138,32 @@ impl Session {
                 Zval::from(serde_json::to_string(context)?),
             ],
         );
+        self.callback_outcome(outcome)
+    }
+
+    pub(super) fn has_listeners(&mut self, name: &str) -> Result<bool> {
+        match self.call("hasListeners", vec![Zval::from(name)]) {
+            Some(Zval::Bool(has)) => Ok(has),
+            _ => Err("Composer listener lookup did not return a result".into()),
+        }
+    }
+
+    pub(super) fn begin_listeners(&mut self, context: &Value) -> Result<Outcome> {
+        self.services.begin_callback();
+        let outcome = self.call(
+            "beginListeners",
+            vec![Zval::from(serde_json::to_string(context)?)],
+        );
+        self.callback_outcome(outcome)
+    }
+
+    pub(super) fn end_listeners(&mut self, id: i64) -> Result<Outcome> {
+        self.services.begin_callback();
+        let outcome = self.call("endListeners", vec![Zval::Long(id)]);
+        self.callback_outcome(outcome)
+    }
+
+    fn callback_outcome(&self, outcome: Option<Zval>) -> Result<Outcome> {
         if self.vm.exiting || self.vm.bailout {
             return Err(
                 RequestExit(ExitCode::from(self.vm.exit_status.clamp(0, 255) as u8)).into(),

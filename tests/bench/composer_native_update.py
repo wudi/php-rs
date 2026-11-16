@@ -147,6 +147,7 @@ def verify(root, official, native):
     verify_php_callback_services(root, official, native, env, flags)
     verify_plugin_permissions(root, official, native, env, flags)
     verify_plugin_lifecycle(root, official, native, env, flags)
+    verify_plugin_subscribers(root, official, native, env, flags)
     verify_exec(root, official, native, env)
     verify_validate(root, official, native, env)
     verify_diagnose(root, official, native, env, flags)
@@ -2290,6 +2291,149 @@ final class Plugin implements PluginInterface
         ])
         assert not (project / "vendor" / name).exists()
     print("Authorized plugin activation, replacement, removal and failed activation matched")
+
+
+def verify_plugin_subscribers(root, official, native, env, flags):
+    name = "fixture/subscriber"
+    archive = root / "subscriber.zip"
+    with zipfile.ZipFile(archive, "w") as stream:
+        stream.writestr("payload/src/Plugin.php", r"""<?php
+namespace FixtureSubscriber;
+use Composer\Composer;
+use Composer\EventDispatcher\EventSubscriberInterface;
+use Composer\IO\IOInterface;
+use Composer\Plugin\PluginInterface;
+use Composer\Script\Event;
+use Composer\Script\ScriptEvents;
+
+final class Plugin implements PluginInterface, EventSubscriberInterface
+{
+    private Composer $composer;
+    private static ?Event $installEvent = null;
+
+    public function activate(Composer $composer, IOInterface $io): void
+    {
+        $this->composer = $composer;
+        $composer->getEventDispatcher()->addListener('post-install-cmd', [$this, 'manual']);
+    }
+
+    public function deactivate(Composer $composer, IOInterface $io): void {}
+    public function uninstall(Composer $composer, IOInterface $io): void {}
+
+    public static function getSubscribedEvents(): array
+    {
+        return [
+            ScriptEvents::PRE_AUTOLOAD_DUMP => 'prepare',
+            ScriptEvents::POST_INSTALL_CMD => [['first', 10], ['samePriority'], ['last', -5]],
+            'post-update-cmd' => 'unexpected',
+            'listener-only' => [['fail'], ['continued', -10]],
+            'stopped' => ['stop', 10],
+            'child' => 'child',
+        ];
+    }
+
+    public function prepare(Event $event): void
+    {
+        self::note($event->getFlags()['optimize'] ? 'pre-autoload optimized' : 'pre-autoload regular');
+        file_put_contents('generated/Generated.php', '<?php class Generated {}');
+    }
+
+    public function first(Event $event): void
+    {
+        self::$installEvent = $event;
+        self::note('first');
+        $this->composer->getEventDispatcher()->removeListener([$this, 'last']);
+    }
+
+    public function manual(Event $event): void { self::note('manual'); }
+    public function samePriority(Event $event): void { self::note('same priority'); }
+    public function last(Event $event): void { self::note('last'); }
+    public function unexpected(Event $event): void { self::note('removed plugin still listening'); }
+
+    public static function rootScript(Event $event): void
+    {
+        self::note($event === self::$installEvent ? 'root same event' : 'root different event');
+    }
+
+    public function fail(Event $event): bool
+    {
+        self::note(json_encode($event->getArguments()));
+        return false;
+    }
+
+    public function continued(Event $event): void { self::note('continued'); }
+
+    public function stop(Event $event): void
+    {
+        self::note('stop');
+        $event->stopPropagation();
+    }
+
+    public function child(Event $event): void
+    {
+        self::note($event->getOriginatingEvent()->getName());
+    }
+
+    private static function note(string $message): void
+    {
+        file_put_contents('subscriber.log', $message . "\n", FILE_APPEND);
+    }
+}
+""")
+    manifest = {
+        "license": "MIT",
+        "require": {name: "1.0.0"},
+        "config": {"allow-plugins": {name: True}},
+        "autoload": {"classmap": ["generated/"]},
+        "scripts": {
+            "post-install-cmd": "FixtureSubscriber\\Plugin::rootScript",
+            "stopped": "touch unexpected",
+            "parent": "@child",
+        },
+        "repositories": [
+            {"packagist.org": False},
+            {"type": "package", "package": {
+                "name": name, "version": "1.0.0", "type": "composer-plugin",
+                "require": {"composer-plugin-api": "^2.0"},
+                "autoload": {"psr-4": {"FixtureSubscriber\\": "src/"}},
+                "extra": {"class": "FixtureSubscriber\\Plugin"},
+                "dist": {"type": "zip", "url": archive.as_uri()},
+            }},
+        ],
+    }
+    options = [flag for flag in flags if flag not in ("--no-plugins", "--no-scripts")]
+    for label, command in (("official", official), ("native", native)):
+        project = root / f"subscriber-{label}"
+        project.mkdir()
+        generated = project / "generated"
+        generated.mkdir()
+        (project / "composer.json").write_text(json.dumps(manifest))
+        log = project / "subscriber.log"
+        settings = dict(env, COMPOSER_HOME=str(project / "home"))
+
+        def run(args, expected, status=0, extra_env=None):
+            log.unlink(missing_ok=True)
+            result = subprocess.run([*command, args[0], *options, *args[1:]], cwd=project,
+                                    env=settings | (extra_env or {}), capture_output=True, text=True, timeout=15)
+            assert result.returncode == status, (label, args, result)
+            observed = log.read_text().splitlines() if log.exists() else []
+            assert observed == expected, (label, args, observed, result)
+
+        run(["update", "--no-install", "--no-audit"], [])
+        run(["install", "-o"], [
+            "pre-autoload optimized", "first", "manual", "same priority", "root same event", "last",
+        ])
+        assert "Generated.php" in (project / "vendor/composer/autoload_classmap.php").read_text()
+        run(["install"], ["pre-autoload regular", "first", "manual", "same priority", "last"],
+            extra_env={"COMPOSER_SKIP_SCRIPTS": "post-install-cmd"})
+        run(["install", "--no-scripts"], ["pre-autoload regular", "first", "manual", "same priority", "last"])
+        run(["dump-autoload", "--no-scripts"], ["pre-autoload regular"])
+        run(["run-script", "listener-only", "--", "two words"], ['["two words"]', "continued"], status=1)
+        run(["run-script", "stopped"], ["stop"])
+        assert not (project / "unexpected").exists()
+        run(["run-script", "parent"], ["parent"])
+        run(["remove", name, "--no-audit"], [])
+    print("Plugin subscribers, root hook priority, propagation, flags and removal matched")
 
 
 def verify_exec(root, official, native, env):

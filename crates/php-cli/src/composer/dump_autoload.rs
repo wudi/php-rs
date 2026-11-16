@@ -109,6 +109,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         !options.no_scripts,
         dev,
     );
+    scripts.enable_plugin_events();
     if !options.no_plugins {
         let plugins = super::plugin::allowed(
             &root,
@@ -119,10 +120,10 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         scripts.activate_plugins(&vendor, &plugins)?;
     }
     // User hooks may invoke Composer themselves.
-    if scripts.has_listener("pre-autoload-dump") {
+    if scripts.has_listener("pre-autoload-dump")? {
         drop(lock.take());
     }
-    let status = scripts.dispatch("pre-autoload-dump")?;
+    let status = scripts.dispatch_autoload("pre-autoload-dump", options.autoload.optimize)?;
     if status != ExitCode::SUCCESS {
         return Ok(status);
     }
@@ -138,7 +139,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     )?;
     drop(lock);
     if !options.autoload.dry_run {
-        let status = scripts.dispatch("post-autoload-dump")?;
+        let status = scripts.dispatch_autoload("post-autoload-dump", options.autoload.optimize)?;
         if status != ExitCode::SUCCESS {
             return Ok(status);
         }

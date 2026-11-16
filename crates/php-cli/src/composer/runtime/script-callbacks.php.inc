@@ -18,6 +18,22 @@ namespace Composer\EventDispatcher {
 }
 
 namespace Composer\Script {
+    final class ScriptEvents
+    {
+        public const PRE_INSTALL_CMD = 'pre-install-cmd';
+        public const POST_INSTALL_CMD = 'post-install-cmd';
+        public const PRE_UPDATE_CMD = 'pre-update-cmd';
+        public const POST_UPDATE_CMD = 'post-update-cmd';
+        public const PRE_STATUS_CMD = 'pre-status-cmd';
+        public const POST_STATUS_CMD = 'post-status-cmd';
+        public const PRE_AUTOLOAD_DUMP = 'pre-autoload-dump';
+        public const POST_AUTOLOAD_DUMP = 'post-autoload-dump';
+        public const POST_ROOT_PACKAGE_INSTALL = 'post-root-package-install';
+        public const POST_CREATE_PROJECT_CMD = 'post-create-project-cmd';
+        public const PRE_ARCHIVE_CMD = 'pre-archive-cmd';
+        public const POST_ARCHIVE_CMD = 'post-archive-cmd';
+    }
+
     class Event extends \Composer\EventDispatcher\Event
     {
         public function __construct(
@@ -77,6 +93,7 @@ namespace PhpRs\Composer {
     {
         private static ?\Composer\Autoload\ClassLoader $loader = null;
         private static array $events = [];
+        private static array $afterScripts = [];
         private static ?\Composer\Composer $composer = null;
 
         public static function composer(): \Composer\Composer
@@ -126,13 +143,49 @@ namespace PhpRs\Composer {
 
         public static function finish(int $id): void
         {
-            unset(self::$events[$id]);
+            unset(self::$events[$id], self::$afterScripts[$id]);
         }
 
-        public static function run(string $handler, string $json): int
+        public static function hasListeners(string $name): bool
+        {
+            return self::composer()->getEventDispatcher()->hasListeners($name);
+        }
+
+        public static function beginListeners(string $json): int
         {
             $context = json_decode($json, true, 512, JSON_THROW_ON_ERROR);
-            $io = new ScriptIO($context['quiet']);
+            [$id, $event] = self::event($context);
+            [$before, $after] = self::composer()->getEventDispatcher()->splitListeners($event->getName());
+            self::$afterScripts[$id] = $after;
+            return self::listeners($event, $before);
+        }
+
+        public static function endListeners(int $id): int
+        {
+            return self::listeners(self::$events[$id], self::$afterScripts[$id]);
+        }
+
+        private static function listeners(\Composer\Script\Event $event, array $listeners): int
+        {
+            $failed = false;
+            foreach ($listeners as $listener) {
+                try {
+                    if ($listener($event) === false) {
+                        $failed = true;
+                    }
+                } catch (\Throwable $exception) {
+                    $event->getIO()->writeError($exception->getMessage());
+                    return 4;
+                }
+                if ($event->isPropagationStopped()) {
+                    break;
+                }
+            }
+            return ($failed ? 1 : 0) | ($event->isPropagationStopped() ? 2 : 0);
+        }
+
+        private static function event(array $context): array
+        {
             $origin = null;
             foreach ($context['events'] as $item) {
                 $id = $item['id'];
@@ -141,11 +194,19 @@ namespace PhpRs\Composer {
                     $item['arguments'],
                     $item['flags'],
                     $context['dev'],
-                    $io,
+                    new ScriptIO($context['quiet']),
                     $origin,
                 );
                 $origin ??= $event;
             }
+            return [$id, $event];
+        }
+
+        public static function run(string $handler, string $json): int
+        {
+            $context = json_decode($json, true, 512, JSON_THROW_ON_ERROR);
+            [, $event] = self::event($context);
+            $io = $event->getIO();
             $name = $event->getName();
             [$class] = explode('::', $handler, 2);
             if (!class_exists($class)) {
