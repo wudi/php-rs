@@ -13,6 +13,8 @@ use serde_json::Value;
 
 use super::{Result, install::Package, metadata::php_string, platform, platform_install::Filter};
 
+mod runtime;
+
 #[derive(Default)]
 pub(super) struct Options {
     pub(super) optimize: bool,
@@ -22,6 +24,7 @@ pub(super) struct Options {
     pub(super) strict_psr: bool,
     pub(super) strict_ambiguous: bool,
     pub(super) dry_run: bool,
+    pub(super) lock_hash: Option<String>,
 }
 
 impl Options {
@@ -70,11 +73,18 @@ impl Located {
         };
         let path = self.relative.to_string_lossy();
         let path = path.trim_end_matches('/');
-        if path.is_empty() || path == "." {
-            base.to_owned()
+        let path = if path == "." { "" } else { path };
+        let suffix = if path.is_empty() && self.base == Base::Vendor {
+            String::new()
         } else {
-            format!("{base} . {}", php_string(&format!("/{path}")))
-        }
+            format!("/{path}")
+        };
+        let phar = if path.split('/').any(|part| part.ends_with(".phar")) {
+            "'phar://' . "
+        } else {
+            ""
+        };
+        format!("{phar}{base} . {}", php_string(&suffix))
     }
 }
 
@@ -132,14 +142,17 @@ pub(super) struct Report {
 }
 
 pub(super) const OUTPUT_FILES: &[&str] = &[
-    "autoload.php",
     "composer/autoload_namespaces.php",
     "composer/autoload_psr4.php",
     "composer/autoload_classmap.php",
     "composer/autoload_files.php",
+    "composer/autoload_real.php",
+    "composer/autoload_static.php",
+    "composer/include_paths.php",
     "composer/platform_check.php",
     "composer/ClassLoader.php",
     "composer/LICENSE",
+    "autoload.php",
 ];
 
 pub(super) fn write(
@@ -284,18 +297,24 @@ pub(super) fn write_to(
     if options.dry_run {
         return Ok(report);
     }
+    if psr4
+        .keys()
+        .any(|prefix| !prefix.is_empty() && !prefix.ends_with('\\'))
+    {
+        return Err("A non-empty PSR-4 prefix must end with a namespace separator.".into());
+    }
     let directory = output.join("composer");
     fs::create_dir_all(&directory)?;
     let depth = vendor_dir.components().count();
     for (file, mappings) in [
-        ("autoload_namespaces.php", psr0),
-        ("autoload_psr4.php", psr4),
+        ("autoload_namespaces.php", &psr0),
+        ("autoload_psr4.php", &psr4),
     ] {
         write_map(
             &directory,
             file,
             depth,
-            mappings.into_iter().rev().map(|(prefix, paths)| {
+            mappings.iter().rev().map(|(prefix, paths)| {
                 let values = paths
                     .iter()
                     .map(Located::php)
@@ -310,7 +329,7 @@ pub(super) fn write_to(
         "autoload_classmap.php",
         depth,
         scan.classes
-            .into_iter()
+            .iter()
             .map(|(class, location)| (class, location.php())),
     )?;
     let files_path = directory.join("autoload_files.php");
@@ -325,11 +344,12 @@ pub(super) fn write_to(
             &directory,
             "autoload_files.php",
             depth,
-            files.into_iter().map(|(id, location)| (id, location.php())),
+            files.iter().map(|(id, location)| (id, location.php())),
         )?;
     }
     let platform_path = directory.join("platform_check.php");
-    match platform::check_file(manifest, packages, platform_filter)? {
+    let platform_check = platform::check_file(manifest, packages, platform_filter)?;
+    match &platform_check {
         Some(source) => write_changed(&platform_path, source.as_bytes())?,
         None => match fs::remove_file(platform_path) {
             Ok(()) => {}
@@ -345,36 +365,19 @@ pub(super) fn write_to(
         &directory.join("LICENSE"),
         concat!(include_str!("runtime/LICENSE"), "\n").as_bytes(),
     )?;
-    let runtime = include_str!("runtime/autoload.php");
-    let path = output.join("autoload.php");
-    if options.authoritative || options.apcu || options.apcu_prefix.is_some() {
-        let mut setup = String::new();
-        if options.authoritative {
-            setup.push_str("    $loader->setClassMapAuthoritative(true);\n");
-        }
-        if options.apcu || options.apcu_prefix.is_some() {
-            let generated;
-            let prefix = match &options.apcu_prefix {
-                Some(prefix) => prefix,
-                None => {
-                    let mut bytes = [0; 10];
-                    getrandom::fill(&mut bytes)
-                        .map_err(|error| format!("could not generate an APCu prefix: {error}"))?;
-                    generated = hex::encode(bytes);
-                    &generated
-                }
-            };
-            setup.push_str(&format!(
-                "    $loader->setApcuPrefix({});\n",
-                php_string(prefix)
-            ));
-        }
-        setup.push_str("    $loader->register(true);");
-        let runtime = runtime.replacen("    $loader->register(true);", &setup, 1);
-        write_changed(&path, runtime.as_bytes())?;
-    } else {
-        write_changed(&path, runtime.as_bytes())?;
-    }
+    runtime::write(
+        root,
+        vendor_dir,
+        output,
+        manifest,
+        packages,
+        options,
+        &psr0,
+        &psr4,
+        &scan.classes,
+        &files,
+        platform_check.is_some(),
+    )?;
     Ok(report)
 }
 
@@ -384,11 +387,7 @@ fn write_map<K: AsRef<[u8]>>(
     depth: usize,
     entries: impl Iterator<Item = (K, String)>,
 ) -> Result<()> {
-    let base = if depth == 1 {
-        "dirname($vendorDir)".into()
-    } else {
-        format!("dirname($vendorDir, {depth})")
-    };
+    let base = runtime::dirname("$vendorDir", depth);
     let mut source = format!(
         "<?php\n\n// {file} @generated by Composer\n\n$vendorDir = dirname(__DIR__);\n$baseDir = {base};\n\nreturn array(\n"
     ).into_bytes();

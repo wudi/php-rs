@@ -169,7 +169,7 @@ pub(super) fn install_locked(
     source: &[u8],
     manifest: &Value,
     lock: &Value,
-    options: Options,
+    mut options: Options,
     scripts: &mut Scripts<'_>,
     post_event: &str,
     committed: Option<&Cell<bool>>,
@@ -177,6 +177,9 @@ pub(super) fn install_locked(
     let resolved_root =
         super::root_package::enrich(root, manifest, options.root_version.as_deref());
     let manifest = resolved_root.as_ref();
+    if manifest["config"]["lock"] != false {
+        options.autoload.lock_hash = lock["content-hash"].as_str().map(str::to_owned);
+    }
     let vendor_dir = vendor_directory(manifest)?;
     let bin_dir = binary::directory(manifest, root, &vendor_dir)?;
     let full_bins = binary::full_compatibility(manifest)?;

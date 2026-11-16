@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -126,6 +127,7 @@ def verify(root, official, native):
     verify_reinstall(root, official, native, env, flags, run)
     verify_installed_versions_refresh(root, official, native, env, flags)
     verify_repeat_install_output(root, official, native, env, flags)
+    verify_autoload_bootstrap(root, official, native, env, flags)
     verify_partial_update(root, official, native, run, flags)
     verify_temporary_constraints(root, official, native, run, flags)
     verify_update_scope(root, official, native, run, flags)
@@ -222,11 +224,15 @@ def verify_reinstall(root, official, native, env, flags, run):
         app.write_text("damaged")
         other.write_text("edited elsewhere")
         proxy.unlink()
+        static_map = vendor / "composer/autoload_static.php"
+        previous_map = static_map.read_bytes()
+        static_map.unlink()
         result = reinstall("fixture/a*", scripts=True)
         assert result.returncode == 0, result.stderr
         assert app.read_text() == "original app\n"
         assert other.read_text() == "edited elsewhere"
         assert proxy.is_file()
+        assert static_map.read_bytes() == previous_map
         assert (project / "events").read_text().splitlines() == ["pre:1", "post:1"]
         inventory = json.loads((vendor / "composer/installed.json").read_bytes())
         assert inventory["packages"][0]["version"] == "1.0.0"
@@ -343,6 +349,87 @@ def verify_repeat_install_output(root, official, native, env, flags):
     assert b"Generating optimized autoload files" in optimized
     assert b"Generating" not in suppressed and b"looking for funding" not in no_funding
     print("Unchanged install diagnostics, optimized autoload and funding controls matched")
+
+
+def verify_autoload_bootstrap(root, official, native, env, flags):
+    artifacts = ("autoload.php", "composer/autoload_real.php", "composer/autoload_static.php",
+                 "composer/autoload_files.php", "composer/autoload_psr4.php",
+                 "composer/autoload_namespaces.php", "composer/autoload_classmap.php",
+                 "composer/include_paths.php", "composer/platform_check.php")
+    snapshots = []
+    probe = r"""
+        $loader = require 'build/deps/autoload.php';
+        $again = require 'build/deps/autoload.php';
+        echo json_encode([
+            $loader === $again, class_exists('Fixture\\Example'),
+            class_exists('Legacy_Example'), class_exists('Legacy\\Dir\\Target'),
+            $loader->getUseIncludePath(), $GLOBALS['fixture_bootstrap_count'],
+        ]), PHP_EOL;
+    """
+    for label, command in (("official", official), ("native", native)):
+        project = root / f"autoload-bootstrap-{label}"
+        project.mkdir()
+        config_path = project / "composer.json"
+        manifest = {
+            "name": "fixture/autoload-bootstrap", "version": "1.0.0",
+            "repositories": [{"packagist.org": False}],
+            "config": {"vendor-dir": "build/deps", "prepend-autoloader": False,
+                       "autoloader-suffix": "FixtureSuffix", "use-include-path": True},
+            "require": {"php": ">=8.0"},
+            "autoload": {"psr-4": {"Fixture\\": ["src", "lib"], "": "fallback"},
+                         "psr-0": {"Legacy_": "src", "Legacy\\Dir\\": "", "": "fallback"},
+                         "files": ["startup.php"]},
+            "include-path": ["src"],
+            "target-dir": "Legacy/Dir",
+        }
+        config_path.write_text(json.dumps(manifest))
+        (project / "src/Legacy").mkdir(parents=True)
+        (project / "fallback").mkdir()
+        (project / "src/Example.php").write_text("<?php namespace Fixture; class Example {}\n")
+        (project / "src/Legacy/Example.php").write_text("<?php class Legacy_Example {}\n")
+        (project / "Target.php").write_text("<?php namespace Legacy\\Dir; class Target {}\n")
+        (project / "startup.php").write_text("<?php $GLOBALS['fixture_bootstrap_count'] = "
+                                             "($GLOBALS['fixture_bootstrap_count'] ?? 0) + 1;\n")
+
+        def execute(command, *args):
+            return subprocess.run([*command, *args], cwd=project, env=env,
+                                  capture_output=True, check=True, timeout=20).stdout
+
+        def read_artifacts():
+            return {name: (project / "build/deps" / name).read_bytes() for name in artifacts}
+
+        execute(official, "update", "--no-install", "--no-audit", *flags)
+        execute(command, "install", *flags)
+        first = read_artifacts()
+        assert b"ComposerAutoloaderInitFixtureSuffix" in first["autoload.php"]
+        for php in (official[0], native[0]):
+            assert json.loads(execute([php], "-r", probe)) == [True, True, True, True, True, 1]
+        del manifest["config"]["autoloader-suffix"]
+        config_path.write_text(json.dumps(manifest))
+        (project / "composer.lock").unlink()
+        execute(command, "dump-autoload", *flags)
+        assert not (project / "composer.lock").exists()
+        assert read_artifacts() == first
+        (project / "build/deps/autoload.php").unlink()
+        execute(command, "dump-autoload", *flags)
+        random = read_artifacts()
+        assert re.search(rb"ComposerAutoloaderInit[a-f0-9]{32}::", random["autoload.php"])
+        execute(command, "dump-autoload", *flags)
+        assert read_artifacts() == random
+        execute(official, "update", "--no-install", "--no-audit", *flags)
+        lock_hash = json.loads((project / "composer.lock").read_bytes())["content-hash"]
+        (project / "build/deps/autoload.php").unlink()
+        execute(command, "dump-autoload", "--classmap-authoritative", "--apcu-prefix=fixture", *flags)
+        from_lock = read_artifacts()
+        assert f"ComposerAutoloaderInit{lock_hash}::".encode() in from_lock["autoload.php"]
+        assert b"$loader->setApcuPrefix('fixture');" in from_lock["composer/autoload_real.php"]
+        assert b"$loader->setClassMapAuthoritative(true);" in from_lock["composer/autoload_real.php"]
+        snapshots.append((first, from_lock))
+    for official_output, native_output in zip(*snapshots):
+        assert official_output == native_output, [
+            name for name in artifacts if official_output[name] != native_output[name]
+        ]
+    print("Autoload bootstrap bytes, loader behavior, custom vendor paths and suffix reuse matched")
 
 
 def verify_installed_versions_refresh(root, official, native, env, flags):

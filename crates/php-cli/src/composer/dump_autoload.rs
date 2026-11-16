@@ -32,6 +32,13 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     let root = options.directory.canonicalize()?;
     let manifest = read_json(&root.join("composer.json"))?;
     options.autoload.enable_config(&manifest);
+    if !options.autoload.dry_run && manifest["config"]["lock"] != false {
+        let path = root.join("composer.lock");
+        if let Some(bytes) = super::update::read_optional(&path)? {
+            let lock = super::install::json_from_bytes(&path, &bytes)?;
+            options.autoload.lock_hash = lock["content-hash"].as_str().map(str::to_owned);
+        }
+    }
     if options.autoload.strict_psr && !options.autoload.optimize {
         return Err("--strict-psr mode only works with optimized autoloader, use --optimize or --classmap-authoritative if you want a strict return value.".into());
     }
