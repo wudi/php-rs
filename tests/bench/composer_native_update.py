@@ -227,12 +227,15 @@ def verify_reinstall(root, official, native, env, flags, run):
         static_map = vendor / "composer/autoload_static.php"
         previous_map = static_map.read_bytes()
         static_map.unlink()
+        inventory_file = vendor / "composer/installed.json"
+        previous_inventory = inventory_file.read_bytes()
         result = reinstall("fixture/a*", scripts=True)
         assert result.returncode == 0, result.stderr
         assert app.read_text() == "original app\n"
         assert other.read_text() == "edited elsewhere"
         assert proxy.is_file()
         assert static_map.read_bytes() == previous_map
+        assert inventory_file.read_bytes() == previous_inventory
         assert (project / "events").read_text().splitlines() == ["pre:1", "post:1"]
         inventory = json.loads((vendor / "composer/installed.json").read_bytes())
         assert inventory["packages"][0]["version"] == "1.0.0"
@@ -317,6 +320,7 @@ def verify_reinstall(root, official, native, env, flags, run):
 
 def verify_repeat_install_output(root, official, native, env, flags):
     reports = []
+    inventories = []
     for label, command in (("official", official), ("native", native)):
         project = root / f"repeat-install-output-{label}"
         project.mkdir()
@@ -326,7 +330,9 @@ def verify_repeat_install_output(root, official, native, env, flags):
             "repositories": [{"packagist.org": False}, {"type": "package", "package": {
                 "name": "fixture/dependency", "version": "1.0.0", "type": "metapackage",
                 "abandoned": "fixture/replacement",
-                "funding": [{"type": "custom", "url": "https://funding.invalid"}],
+                "funding": [{"url": "https://funding.invalid", "type": "custom"}],
+                "description": "Métadonnées",
+                "extra": {"zulu": {"two": 2, "one": 1}, "alpha": "https://metadata.invalid"},
             }}],
         }))
 
@@ -339,16 +345,26 @@ def verify_repeat_install_output(root, official, native, env, flags):
 
         execute(official, "update", "--no-install", "--no-audit")
         execute(command, "install")
+        inventory = project / "vendor/composer/installed.json"
+        original = inventory.read_bytes()
+        inventories.append(original)
         reports.append([execute(command, "install"), execute(command, "install", "--optimize-autoloader"),
                         execute(command, "install", "--no-autoloader"),
                         execute(command, "install", funding="0")])
+        assert inventory.read_bytes() == original
+        if label == "native":
+            legacy = (json.dumps(json.loads(original), sort_keys=True, indent=2) + "\n").encode()
+            inventory.write_bytes(legacy)
+            assert execute(command, "install") == reports[-1][0]
+            assert inventory.read_bytes() == legacy
+    assert inventories[0] == inventories[1]
     assert reports[0] == reports[1], reports
     normal, optimized, suppressed, no_funding = reports[0]
     assert b"1 package you are using is looking for funding." in normal
     assert b"Package fixture/dependency is abandoned" in normal
     assert b"Generating optimized autoload files" in optimized
     assert b"Generating" not in suppressed and b"looking for funding" not in no_funding
-    print("Unchanged install diagnostics, optimized autoload and funding controls matched")
+    print("Ordered installed inventory, unchanged install diagnostics, optimized autoload and funding matched")
 
 
 def verify_autoload_bootstrap(root, official, native, env, flags):

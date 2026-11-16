@@ -267,6 +267,7 @@ fn serialize_php(output: &mut String, value: &Json) {
         Json::Null => output.push_str("N;"),
         Json::Bool(value) => write!(output, "b:{};", u8::from(*value)).unwrap(),
         Json::Integer(value) => write!(output, "i:{value};").unwrap(),
+        Json::Unsigned(value) => serialize_php(output, &Json::Float(*value as f64)),
         Json::Float(value) => {
             write!(output, "d:{};", php_engine::vm::fmt::gcvt(*value, -1, 'E')).unwrap()
         }

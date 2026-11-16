@@ -473,6 +473,12 @@ pub(super) fn install_locked(
             .is_none_or(|selection| selection.names.contains(&package.name))
     });
     binary::install(&staging, &bin_dir, bins, previous.is_none(), full_bins)?;
+    let lock_path = root.join("composer.lock");
+    let layout = if options.reinstall.is_some() {
+        Some(installed_path.as_path())
+    } else {
+        (manifest["config"]["lock"] != false).then_some(lock_path.as_path())
+    };
     metadata::write_inventory(
         &staging.join("composer"),
         &vendor_dir,
@@ -480,6 +486,7 @@ pub(super) fn install_locked(
         lock,
         &packages,
         !options.no_dev,
+        layout,
     )?;
     let generate_autoload = !options.no_autoloader && !scripts.has_listener("pre-autoload-dump");
     report_abandoned(lock, &options);

@@ -1,11 +1,16 @@
+use indexmap::IndexMap;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
-use std::fs::{self, File};
-use std::io::{BufWriter, Write as _};
+use std::fs;
 use std::path::Path;
 
-use super::{Result, install::Package, lockfile::is_platform, relative_path, update, version};
+use super::{
+    Result,
+    install::Package,
+    lockfile::{Json, is_platform},
+    relative_path, update, version,
+};
 
 type Fields = Vec<(&'static str, Value)>;
 
@@ -51,34 +56,169 @@ fn inventory_fields(package: &Package) -> [(&'static str, Option<Value>); 4] {
     ]
 }
 
-fn inventory(packages: &[Package], dev: bool) -> Value {
-    let entries = packages
-        .iter()
-        .map(|package| {
-            let mut metadata = package.metadata.clone();
-            for (key, value) in inventory_fields(package) {
-                match value {
-                    Some(value) => {
-                        metadata.insert(key.into(), value);
-                    }
-                    None => {
-                        metadata.remove(key);
-                    }
-                }
-            }
-            Value::Object(metadata)
+// ArrayDumper emits package fields in this order. The filesystem repository
+// appends install-path after dumping the package.
+const PACKAGE_FIELDS: &[&str] = &[
+    "name",
+    "version",
+    "version_normalized",
+    "target-dir",
+    "source",
+    "dist",
+    "require",
+    "conflict",
+    "provide",
+    "replace",
+    "require-dev",
+    "suggest",
+    "time",
+    "published-time",
+    "default-branch",
+    "bin",
+    "type",
+    "extra",
+    "installation-source",
+    "autoload",
+    "autoload-dev",
+    "notification-url",
+    "include-path",
+    "php-ext",
+    "archive",
+    "scripts",
+    "license",
+    "authors",
+    "description",
+    "homepage",
+    "keywords",
+    "repositories",
+    "support",
+    "funding",
+    "abandoned",
+    "minimum-stability",
+    "transport-options",
+];
+
+fn inventory(packages: &[Package], dev: bool, layout: Option<&Json>) -> Json {
+    let ordered: HashMap<_, _> = ["packages", "packages-dev"]
+        .into_iter()
+        .filter_map(|key| match layout?.get(key)? {
+            Json::List(packages) => Some(packages),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|package| match package.get("name")? {
+            Json::Text(name) => Some((name.as_str(), package)),
+            _ => None,
         })
         .collect();
+    let entries = packages.iter().map(|package| {
+        let name = package.metadata.get("name").and_then(Value::as_str);
+        let layout = name.and_then(|name| ordered.get(name).copied()).filter(|layout| {
+            matches!(layout.get("version"), Some(Json::Text(version)) if version == &package.version)
+        });
+        let managed = inventory_fields(package);
+        let mut fields = IndexMap::new();
+        for &key in PACKAGE_FIELDS {
+            let value = match managed.iter().find(|(field, _)| *field == key) {
+                Some((_, value)) => value.as_ref(),
+                None => package.metadata.get(key),
+            };
+            if let Some(value) = value {
+                fields.insert(key.into(), inventory_value(key, value, layout.and_then(|item| item.get(key))));
+            }
+        }
+        for (key, value) in &package.metadata {
+            if key != "install-path" && !PACKAGE_FIELDS.contains(&key.as_str()) {
+                fields.insert(key.clone(), ordered_value(value, layout.and_then(|item| item.get(key))));
+            }
+        }
+        fields.insert("install-path".into(), ordered_value(
+            managed[3].1.as_ref().expect("installed package has an install-path field"), None
+        ));
+        Json::Object(fields)
+    }).collect();
     let dev_packages = packages
         .iter()
         .filter(|package| package.dev)
-        .map(|package| Value::String(package.name.clone()))
+        .map(|package| Json::Text(package.name.clone()))
         .collect();
-    Value::Object(Map::from_iter([
-        ("packages".into(), Value::Array(entries)),
-        ("dev".into(), Value::Bool(dev)),
-        ("dev-package-names".into(), Value::Array(dev_packages)),
+    Json::Object(IndexMap::from([
+        ("packages".into(), Json::List(entries)),
+        ("dev".into(), Json::Bool(dev)),
+        ("dev-package-names".into(), Json::List(dev_packages)),
     ]))
+}
+
+fn inventory_value(key: &str, value: &Value, layout: Option<&Json>) -> Json {
+    let first: &[&str] = match key {
+        "source" => &["type", "url", "reference", "mirrors"],
+        "dist" => &["type", "url", "reference", "shasum", "mirrors"],
+        "archive" => &["name", "exclude"],
+        "require" | "conflict" | "provide" | "replace" | "require-dev" | "suggest" => {
+            return ordered_value(value, None);
+        }
+        _ => return ordered_value(value, layout),
+    };
+    let value = ordered_value(value, layout);
+    let Json::Object(mut fields) = value else {
+        return value;
+    };
+    let mut canonical = IndexMap::with_capacity(fields.len());
+    for &key in first {
+        if let Some((name, value)) = fields.shift_remove_entry(key) {
+            canonical.insert(name, value);
+        }
+    }
+    canonical.extend(fields);
+    Json::Object(canonical)
+}
+
+// Use the original JSON only as an ordering hint. Package data comes from the
+// validated installation plan and includes the actual installation source.
+fn ordered_value(value: &Value, layout: Option<&Json>) -> Json {
+    match value {
+        Value::Null => Json::Null,
+        Value::Bool(value) => Json::Bool(*value),
+        Value::Number(value) => {
+            if let Some(number) = value.as_i64() {
+                Json::Integer(number)
+            } else if let Some(number) = value.as_u64() {
+                Json::Unsigned(number)
+            } else {
+                Json::Float(value.as_f64().expect("JSON number"))
+            }
+        }
+        Value::String(value) => Json::Text(value.clone()),
+        Value::Array(values) => Json::List(
+            values
+                .iter()
+                .enumerate()
+                .map(|(index, value)| {
+                    let entry = match layout {
+                        Some(Json::List(values)) => values.get(index),
+                        _ => None,
+                    };
+                    ordered_value(value, entry)
+                })
+                .collect(),
+        ),
+        Value::Object(values) => {
+            let mut ordered = IndexMap::with_capacity(values.len());
+            if let Some(Json::Object(layout)) = layout {
+                for (key, hint) in layout {
+                    if let Some(value) = values.get(key) {
+                        ordered.insert(key.clone(), ordered_value(value, Some(hint)));
+                    }
+                }
+            }
+            for (key, value) in values {
+                if !ordered.contains_key(key) {
+                    ordered.insert(key.clone(), ordered_value(value, None));
+                }
+            }
+            Json::Object(ordered)
+        }
+    }
 }
 
 pub(super) fn inventory_matches(previous: &Value, packages: &[Package], dev: bool) -> bool {
@@ -123,12 +263,14 @@ pub(super) fn write_inventory(
     lock: &Value,
     packages: &[Package],
     dev: bool,
+    layout_path: Option<&Path>,
 ) -> Result<()> {
     fs::create_dir_all(directory)?;
-    let mut output = BufWriter::new(File::create(directory.join("installed.json"))?);
-    serde_json::to_writer_pretty(&mut output, &inventory(packages, dev))?;
-    output.write_all(b"\n")?;
-    output.flush()?;
+    let layout = layout_path
+        .and_then(|path| fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice::<Json>(&bytes).ok());
+    let output = inventory(packages, dev, layout.as_ref()).to_pretty_bytes()?;
+    fs::write(directory.join("installed.json"), output)?;
 
     write_versions(directory, vendor_dir, manifest, lock, packages, dev)
 }
