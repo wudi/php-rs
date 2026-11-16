@@ -321,6 +321,25 @@ pub(super) fn install_locked(
     {
         return Err("Installed packages changed while preparing reinstall".into());
     }
+    if !options.no_plugins {
+        let installed = previous
+            .iter()
+            .flat_map(audit::installed_entries)
+            .filter_map(Value::as_object)
+            .filter(|metadata| super::plugin::is_plugin(metadata))
+            .filter_map(|metadata| {
+                let name = metadata
+                    .get("name")?
+                    .as_str()
+                    .filter(|name| valid_package_name(name))?;
+                vendor.join(name).is_dir().then_some((name, metadata))
+            });
+        let incoming = packages
+            .iter()
+            .filter(|_| !options.dry_run && !options.download_only)
+            .map(|package| (package.name.as_str(), &package.metadata));
+        super::plugin::ensure_inactive(root, source, Some(lock), installed.chain(incoming))?;
+    }
     if let Some(entries) = previous
         .as_ref()
         .and_then(|value| value["packages"].as_array())
@@ -388,6 +407,9 @@ pub(super) fn install_locked(
             manifest,
             previous.iter().flat_map(audit::installed_entries),
         );
+    }
+    for package in &plan.downloads {
+        super::plugin::validate_download(package)?;
     }
     if !options.download_only
         && options.reinstall.is_none()
@@ -996,12 +1018,6 @@ pub(super) fn locked_packages(
                 return Err(format!("invalid locked package name: {name}").into());
             }
             let kind = entry["type"].as_str().unwrap_or("library");
-            if !options.dry_run
-                && !options.no_plugins
-                && matches!(kind, "composer-plugin" | "composer-installer")
-            {
-                return Err(format!("{name} requires --no-plugins for native installation").into());
-            }
             if !options.dry_run && entry.get("target-dir").is_some() {
                 return Err(
                     format!("{name}: custom target directories are not yet supported").into(),

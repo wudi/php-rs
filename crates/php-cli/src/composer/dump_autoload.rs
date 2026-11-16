@@ -31,15 +31,24 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     };
     let root = options.directory.canonicalize()?;
     let manifest_file = super::manifest_path(&root);
-    let manifest = read_json(&manifest_file)?;
+    let source = fs::read(&manifest_file)?;
+    let manifest = super::install::json_from_bytes(&manifest_file, &source)?;
     options.autoload.enable_config(&manifest);
     options.autoload.manifest_path = Some(manifest_file.clone());
-    if !options.autoload.dry_run && manifest["config"]["lock"] != false {
+    let project_lock = if manifest["config"]["lock"] != false
+        && (!options.autoload.dry_run || !options.no_plugins)
+    {
         let path = super::lockfile::path_for_manifest(&manifest_file);
-        if let Some(bytes) = super::update::read_optional(&path)? {
-            let lock = super::install::json_from_bytes(&path, &bytes)?;
-            options.autoload.lock_hash = lock["content-hash"].as_str().map(str::to_owned);
-        }
+        super::update::read_optional(&path)?
+            .map(|bytes| super::install::json_from_bytes(&path, &bytes))
+            .transpose()?
+    } else {
+        None
+    };
+    if !options.autoload.dry_run
+        && let Some(lock) = &project_lock
+    {
+        options.autoload.lock_hash = lock["content-hash"].as_str().map(str::to_owned);
     }
     if options.autoload.strict_psr && !options.autoload.optimize {
         return Err("--strict-psr mode only works with optimized autoloader, use --optimize or --classmap-authoritative if you want a strict return value.".into());
@@ -81,18 +90,14 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     packages
         .retain(|package| package.is_metapackage() || vendor.join(&package.autoload_path).exists());
     if !options.no_plugins {
-        if let Some(package) = packages.iter().find(|package| {
-            matches!(
-                package.metadata.get("type").and_then(Value::as_str),
-                Some("composer-plugin" | "composer-installer")
-            )
-        }) {
-            return Err(format!(
-                "{} requires --no-plugins for native autoload generation",
-                package.name
-            )
-            .into());
-        }
+        super::plugin::ensure_inactive(
+            &root,
+            &source,
+            project_lock.as_ref(),
+            packages
+                .iter()
+                .map(|package| (package.name.as_str(), &package.metadata)),
+        )?;
     }
     if !dev {
         packages.retain(|package| !package.dev);

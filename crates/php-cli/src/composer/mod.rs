@@ -29,6 +29,7 @@ mod outdated;
 mod path_repository;
 mod platform;
 mod platform_install;
+mod plugin;
 mod preference;
 mod refresh;
 mod reinstall;

@@ -143,6 +143,7 @@ def verify(root, official, native):
     verify_library_requirements(root, official, native, run, flags)
     verify_run_script(root, official, native, env)
     verify_named_scripts(root, official, native, env, flags)
+    verify_plugin_permissions(root, official, native, env, flags)
     verify_exec(root, official, native, env)
     verify_validate(root, official, native, env)
     verify_diagnose(root, official, native, env, flags)
@@ -1795,6 +1796,111 @@ def verify_named_scripts(root, official, native, env, flags):
         assert "is not defined" in execute("run-script", "report", status=1).stderr
         assert not (project / "unexpected").exists()
     print("Named project scripts, aliases, argument handling, reserved names and exit codes matched")
+
+
+def verify_plugin_permissions(root, official, native, env, flags):
+    name = "fixture/sample-plugin"
+    archive = root / "sample-plugin.zip"
+    package = {
+        "name": name,
+        "version": "1.0.0",
+        "type": "composer-plugin",
+        "require": {"composer-plugin-api": "^2.0"},
+        "autoload": {"psr-4": {"FixturePlugin\\": "src/"}},
+        "extra": {"class": "FixturePlugin\\Plugin"},
+        "dist": {"type": "zip", "url": archive.as_uri()},
+    }
+    with zipfile.ZipFile(archive, "w") as stream:
+        stream.writestr("payload/composer.json", json.dumps(package))
+        stream.writestr("payload/src/Plugin.php", '''<?php
+namespace FixturePlugin;
+use Composer\\Composer;
+use Composer\\IO\\IOInterface;
+use Composer\\Plugin\\PluginInterface;
+final class Plugin implements PluginInterface {
+    public function activate(Composer $composer, IOInterface $io): void { touch('plugin-activated'); }
+    public function deactivate(Composer $composer, IOInterface $io): void {}
+    public function uninstall(Composer $composer, IOInterface $io): void {}
+}
+''')
+    base = {
+        "license": "MIT",
+        "require": {name: "^1"},
+        "repositories": [{"packagist.org": False}, {"type": "package", "package": package}],
+    }
+    options = [flag for flag in flags if flag != "--no-plugins"]
+    seed = root / "plugin-lock"
+    seed.mkdir()
+    (seed / "composer.json").write_text(json.dumps(base))
+    subprocess.run([*official, "update", "--no-install", "--no-audit", *flags], cwd=seed,
+                   env=env, check=True, capture_output=True, timeout=15)
+    locked = json.loads((seed / "composer.lock").read_bytes())
+
+    for case in ("disabled", "ordered", "inherited", "local-first", "optional", "unknown", "legacy", "enabled"):
+        for label, command in (("official", official), ("native", native)):
+            project = root / f"plugin-{case}-{label}"
+            project.mkdir()
+            home = project / "home"
+            home.mkdir()
+            data = dict(base)
+            lock = json.loads(json.dumps(locked))
+            if case == "disabled":
+                data["config"] = {"allow-plugins": False}
+            elif case == "ordered":
+                data["config"] = {"allow-plugins": {"FIXTURE/*": False, name: True}}
+            elif case == "inherited":
+                (home / "config.json").write_text(json.dumps({"config": {"allow-plugins": {"*": False}}}))
+            elif case == "local-first":
+                data["config"] = {"allow-plugins": {name: False}}
+                (home / "config.json").write_text(json.dumps({"config": {"allow-plugins": {"*": True}}}))
+            elif case == "optional":
+                lock["packages"][0]["extra"]["plugin-optional"] = True
+            elif case == "legacy":
+                lock.pop("plugin-api-version")
+            elif case == "enabled":
+                data["config"] = {"allow-plugins": {name: True}}
+            (project / "composer.json").write_text(json.dumps(data))
+            lock_path = project / "composer.lock"
+            lock_path.write_text(json.dumps(lock))
+            before = lock_path.read_bytes()
+
+            def run(subcommand, *args, status=0):
+                result = subprocess.run(
+                    [*command, subcommand, *options, *args], cwd=project,
+                    env=dict(env, COMPOSER_HOME=str(home), COMPOSER_CACHE_DIR=str(project / "cache"), COLUMNS="200"),
+                    capture_output=True, text=True, timeout=15,
+                )
+                assert result.returncode == status, (case, label, subcommand, args, result)
+                assert lock_path.read_bytes() == before
+                return result.stdout + result.stderr
+
+            inventory = project / "vendor/composer/installed.json"
+            marker = project / "plugin-activated"
+            if case == "unknown":
+                run("install", "--dry-run")
+                run("install", "--download-only")
+                assert not inventory.exists() and not marker.exists()
+                assert "blocked by your allow-plugins config" in run("install", status=1)
+            elif case == "legacy":
+                assert "generated before the allow-plugins security feature" in run("install", status=1)
+            elif case == "enabled" and label == "native":
+                assert "does not execute PHP plugins" in run("install", status=1)
+            else:
+                run("install")
+                assert inventory.is_file()
+                run("dump-autoload")
+                assert (project / "vendor/fixture/sample-plugin/src/Plugin.php").is_file()
+                assert marker.exists() == (case == "enabled")
+                if case == "disabled" and label == "native":
+                    vendor = project / "vendor"
+                    snapshot = vendor_snapshot(vendor, True)
+                    data["config"] = {"allow-plugins": True}
+                    (project / "composer.json").write_text(json.dumps(data))
+                    for subcommand in ("install", "dump-autoload"):
+                        assert "does not execute PHP plugins" in run(subcommand, status=1)
+                    assert not marker.exists()
+                    assert vendor_snapshot(vendor, True) == snapshot
+    print("Plugin permissions, inactive installs and autoload, and dry-run/download-only matched")
 
 
 def verify_exec(root, official, native, env):
