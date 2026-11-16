@@ -167,6 +167,64 @@ impl Constraint {
         Self(vec![interval])
     }
 
+    pub(super) fn has_explicit_branches(&self) -> bool {
+        self.0.iter().any(|interval| {
+            interval.branch.is_some()
+                || interval
+                    .excluded
+                    .iter()
+                    .any(|name| name.starts_with("dev-"))
+        })
+    }
+
+    // The bump command skips constraints with explicit branch names before
+    // comparing the numeric ranges and whether they accept arbitrary branches.
+    pub(super) fn equivalent_ranges(&self, other: &Self) -> bool {
+        let accepts_branches = |constraint: &Self| {
+            constraint
+                .0
+                .iter()
+                .any(|range| !range.empty && range.lower.is_none() && range.upper.is_none())
+        };
+        if accepts_branches(self) != accepts_branches(other) {
+            return false;
+        }
+        let mut boundaries: Vec<_> = self
+            .0
+            .iter()
+            .chain(&other.0)
+            .flat_map(|range| {
+                range
+                    .lower
+                    .iter()
+                    .chain(&range.upper)
+                    .map(|bound| &bound.version)
+                    .chain(&range.excluded)
+            })
+            .map(String::as_str)
+            .collect();
+        boundaries.sort_unstable_by(|left, right| compare(left, right));
+        boundaries.dedup_by(|left, right| compare(left, right) == Ordering::Equal);
+        // Membership is constant inside each gap between consecutive bounds.
+        let covers_after = |constraint: &Self, point: Option<&str>| {
+            constraint.0.iter().any(|range| {
+                !range.empty
+                    && range.lower.as_ref().is_none_or(|lower| {
+                        point.is_some_and(|point| compare(point, &lower.version) != Ordering::Less)
+                    })
+                    && range.upper.as_ref().is_none_or(|upper| {
+                        point.is_none_or(|point| compare(point, &upper.version) == Ordering::Less)
+                    })
+            })
+        };
+        covers_after(self, None) == covers_after(other, None)
+            && boundaries.into_iter().all(|point| {
+                let exact = Self::exact(point.to_owned());
+                self.intersects(&exact) == other.intersects(&exact)
+                    && covers_after(self, Some(point)) == covers_after(other, Some(point))
+            })
+    }
+
     pub(super) fn lower_version(&self) -> Option<&str> {
         self.0
             .iter()

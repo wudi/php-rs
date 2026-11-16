@@ -3,6 +3,7 @@ mod audit;
 mod auth;
 mod autoload;
 mod binary;
+mod bump;
 mod cache;
 mod check_platform;
 mod clear_cache;
@@ -88,6 +89,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     match command.as_deref().and_then(|arg| arg.to_str()) {
         Some("audit") => audit::run(args),
         Some("fund") => fund::run(args),
+        Some("bump") => bump::run(args),
         Some("run-script" | "run") => scripts::run(args),
         Some("exec") => scripts::exec(args),
         Some("validate") => validate::run(args),

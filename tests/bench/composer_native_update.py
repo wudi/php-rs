@@ -141,6 +141,7 @@ def verify(root, official, native):
     verify_depends(root, official, native, env, flags, run)
     verify_prohibits(root, official, native, env, flags, run)
     verify_fund(root, official, native, env, flags)
+    verify_bump(root, official, native, env, flags)
     print("Local package resolution, platform backtracking, virtual links, dev locks, policy and official install matched")
 
 
@@ -1553,6 +1554,93 @@ def verify_fund(root, official, native, env, flags):
     compare()
     assert (config.read_bytes(), installed.read_bytes()) == before
     print("Funding groups, default-branch lookup, installed fallback and output formats matched")
+
+
+def verify_bump(root, official, native, env, flags):
+    cases = [
+        ("caret", "^1.2", "1.3.2", "^1.3.2"),
+        ("tilde", "~1.2", "1.3.0", "^1.3"),
+        ("tilde-patch", "~1.2.0", "1.2.4", "~1.2.4"),
+        ("zero", "^0.2", "0.2.5", "^0.2.5"),
+        ("zero-tilde", "~0.2", "0.2.5", "~0.2"),
+        ("wildcard", "1.*", "1.3.2", "^1.3.2"),
+        ("wildcard-patch", "1.2.*", "1.2.4", "1.2.*"),
+        ("any", "*", "3.4.2", ">=3.4.2"),
+        ("equivalent", "~1.3", "1.3.0", "~1.3"),
+        ("bounds", ">=1.2 <2.0", "1.3.2", ">=1.3.2 <2.0"),
+        ("union", "^1.2 || ^2.0", "1.3.2", "^1.3.2 || ^2.0"),
+        ("covered", "^1.2 || <2.0", "1.3.2", "^1.2 || <2.0"),
+        ("stable", "^1.2-stable", "1.3.2", "^1.2-stable"),
+        ("branch", "^1.2@dev", "dev-main", "^1.4@dev"),
+    ]
+    available = [
+        {"name": f"fixture/{name}", "version": version, "type": "metapackage",
+         **({"extra": {"branch-alias": {"dev-main": "1.4.x-dev"}}} if name == "branch" else {})}
+        for name, _, version, _ in cases
+    ]
+    manifest = {
+        "name": "fixture/bump", "version": "1.0.0", "type": "project",
+        "require": {**{f"fixture/{name}": old for name, old, _, _ in cases[:-1]}, "php": ">=8"},
+        "require-dev": {"fixture/branch": "^1.2@dev"},
+        "repositories": [{"packagist.org": False}, {"type": "package", "package": available}],
+    }
+    project = root / "bump"
+    project.mkdir()
+    config = project / "composer.json"
+    lock = project / "composer.lock"
+    config.write_text(json.dumps(manifest, indent=4) + "\n")
+
+    def execute(command, *args):
+        proc = subprocess.run([*command, *args, *flags], cwd=project, env=env,
+                              capture_output=True, text=True)
+        return proc.returncode, proc.stdout, proc.stderr
+
+    initial = execute(official, "update", "--no-install", "--no-audit")
+    assert initial[0] == 0, initial
+    before = (config.read_bytes(), lock.read_bytes())
+    original_age = 1_700_000_000
+    for options, expected in [
+        ([], 1), (["--dev-only"], 1), (["--no-dev-only"], 1),
+        (["FIXTURE/CAR*:^1"], 1), (["fixture/wildcard-patch"], 0),
+    ]:
+        first, second = [execute(command, "bump", "--dry-run", *options) for command in (official, native)]
+        assert first == second and first[0] == expected, (options, first, second)
+        assert (config.read_bytes(), lock.read_bytes()) == before
+    outputs = []
+    for command in (official, native):
+        config.write_bytes(before[0])
+        lock.write_bytes(before[1])
+        os.utime(lock, (original_age, original_age))
+        status, stdout, stderr = execute(command, "bump")
+        assert status == 0 and not stderr, (command, stdout, stderr)
+        outputs.append((stdout, config.read_bytes(), json.loads(lock.read_bytes())))
+        assert lock.stat().st_mtime == original_age
+        assert execute(command, "install", "--dry-run")[0] == 0
+        assert execute(command, "bump", "--dry-run")[0] == 0
+    assert outputs[0] == outputs[1], (outputs[0][0], outputs[1][0])
+    bumped = json.loads(config.read_bytes())
+    requirements = bumped["require"] | bumped["require-dev"]
+    assert {name: requirements[f"fixture/{name}"] for name, *_ in cases} == {
+        name: version for name, _, _, version in cases
+    }
+    old = json.loads(before[1])
+    new = outputs[1][2]
+    assert {key: value for key, value in new.items() if key != "content-hash"} == {
+        key: value for key, value in old.items() if key != "content-hash"
+    }
+    assert old["content-hash"] != new["content-hash"]
+    bumped["require"]["php"] = "^8.5"
+    config.write_text(json.dumps(bumped))
+    first, second = [execute(command, "bump") for command in (official, native)]
+    assert first == second and first[0] == 2, (first, second)
+    lock.unlink()
+    config.write_bytes(before[0])
+    installed = project / "vendor" / "composer" / "installed.json"
+    installed.parent.mkdir(parents=True)
+    installed.write_text(json.dumps({"packages": available, "dev": True}))
+    first, second = [execute(command, "bump", "--dry-run") for command in (official, native)]
+    assert first == second and first[0] == 1, (first, second)
+    print("Constraint bumps, filters, installed fallback, lock hash and dry-run results matched")
 
 
 def verify_show_platform(root, official, native, env):
