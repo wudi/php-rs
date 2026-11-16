@@ -727,6 +727,52 @@ impl<'a> Scripts<'a> {
         self.activate_installed_plugins(source, disabled)
     }
 
+    pub(super) fn has_package_listeners(&mut self) -> Result<bool> {
+        match self.callback_session.as_deref_mut() {
+            Some(session) => session.has_package_listeners(),
+            None => Ok(false),
+        }
+    }
+
+    pub(super) fn begin_package_operations(&mut self, data: &Value) -> Result<()> {
+        self.prepare_session()?;
+        self.callback_session
+            .as_deref_mut()
+            .expect("package callback session")
+            .begin_package_operations(data)
+    }
+
+    pub(super) fn package_operation(
+        &mut self,
+        index: usize,
+        phase: &str,
+        kind: &str,
+    ) -> Result<()> {
+        let session = self
+            .callback_session
+            .as_deref_mut()
+            .expect("package callback session");
+        let name = format!("{phase}-package-{kind}");
+        if session.has_listeners(&name)? {
+            session.package_event(index, &name, self.dev)?;
+        }
+        if phase == "pre" {
+            session.apply_package_operation(index)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn retire_plugin(&mut self, name: &str, uninstall: bool) -> Result<()> {
+        if self.active_plugins.contains(name) {
+            self.callback_session
+                .as_deref_mut()
+                .expect("plugin session")
+                .plugins("remove", &[(name, uninstall)])?;
+            self.active_plugins.remove(name);
+        }
+        Ok(())
+    }
+
     pub(super) fn will_activate_plugins(&self, plugins: &[plugin::Plugin]) -> bool {
         plugins
             .iter()

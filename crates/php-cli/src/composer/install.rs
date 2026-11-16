@@ -392,11 +392,16 @@ pub(super) fn install_locked(
             }
         }
     }
+    let track_package_events = !options.no_plugins
+        && !options.dry_run
+        && !options.download_only
+        && (!incoming_plugins.is_empty() || scripts.has_package_listeners()?);
     let plan = transaction::Plan::build(
         &vendor,
         previous.as_ref(),
         &packages,
         options.dry_run,
+        track_package_events,
         options.reinstall.as_ref().map(|selection| &selection.names),
     )?;
     if options.reinstall.is_some() {
@@ -561,12 +566,22 @@ pub(super) fn install_locked(
         cache.as_ref(),
         git_cache.as_ref(),
     )?;
-    let changed_plugins = plan
+    let changed_plugins: std::collections::BTreeSet<_> = plan
         .downloads
         .iter()
         .filter(|package| super::plugin::is_plugin(&package.metadata))
         .map(|package| package.name.clone())
         .collect();
+    let reinstall = options.reinstall.is_some();
+    let package_events = if track_package_events
+        && (scripts.has_package_listeners()? || !changed_plugins.is_empty())
+    {
+        let operations = plan.package_operations(&packages, reinstall);
+        (!operations.is_empty())
+            .then(|| super::package_events::Transaction::new(operations, reinstall))
+    } else {
+        None
+    };
     for name in dist_fallbacks {
         let index = packages
             .binary_search_by(|package| package.name.cmp(&name))
@@ -595,7 +610,9 @@ pub(super) fn install_locked(
         !options.no_dev,
         layout,
     )?;
-    if !options.no_plugins {
+    if let Some(events) = &package_events {
+        events.prepare(scripts, previous.as_ref())?;
+    } else if !options.no_plugins {
         scripts.retire_plugins(
             &packages,
             &changed_plugins,
@@ -605,6 +622,7 @@ pub(super) fn install_locked(
     }
     // Newly activated plugins may register a pre-autoload listener.
     let generate_autoload = !options.no_autoloader
+        && package_events.is_none()
         && !scripts.will_activate_plugins(&incoming_plugins)
         && !scripts.has_listener("pre-autoload-dump")?;
     report_abandoned(lock, &options);
@@ -622,6 +640,12 @@ pub(super) fn install_locked(
             &options.autoload,
         )?
         .psr_violations)
+    };
+    let mut finish_package_operations = || {
+        if let Some(events) = &package_events {
+            events.complete(scripts, &vendor, &incoming_plugins)?;
+        }
+        scripts.activate_plugins(&vendor, &incoming_plugins)
     };
     let violations = if let Some((changed, proxies)) = reinstall_paths {
         transaction::publish_reinstall(&vendor, &staging, |transaction| {
@@ -642,19 +666,17 @@ pub(super) fn install_locked(
                     transaction.replace(Path::new(file), false)?;
                 }
             }
-            scripts.activate_plugins(&vendor, &incoming_plugins)?;
+            finish_package_operations()?;
             Ok(violations)
         })?
     } else {
         let violations = generate_autoload
             .then(|| write_autoload(&staging))
             .transpose()?;
-        if incoming_plugins.is_empty() {
+        if incoming_plugins.is_empty() && package_events.is_none() {
             transaction::publish(&staging, &vendor)?;
         } else {
-            transaction::publish_with(&staging, &vendor, || {
-                scripts.activate_plugins(&vendor, &incoming_plugins)
-            })?;
+            transaction::publish_with(&staging, &vendor, finish_package_operations)?;
         }
         violations
     };

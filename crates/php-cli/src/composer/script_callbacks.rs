@@ -67,6 +67,10 @@ impl Session {
             include_bytes!("runtime/script-callbacks.php.inc"),
             b"Composer script callbacks",
         );
+        vm.repl_eval_named(
+            include_bytes!("runtime/script-package-events.php.inc"),
+            b"Composer package events",
+        );
         if vm.exception.is_some() || vm.bailout {
             vm.uncaught_exception();
             return Err("could not start the Composer script callback runtime".into());
@@ -176,6 +180,45 @@ impl Session {
                 stopped: flags & 2 != 0,
             }),
             _ => Err("Composer script callback did not return a dispatch result".into()),
+        }
+    }
+
+    pub(super) fn has_package_listeners(&mut self) -> Result<bool> {
+        match self.call("hasPackageListeners", Vec::new()) {
+            Some(Zval::Bool(has)) => Ok(has),
+            _ => Err("Composer package listener lookup did not return a result".into()),
+        }
+    }
+
+    pub(super) fn begin_package_operations(&mut self, data: &Value) -> Result<()> {
+        self.call(
+            "beginPackageOperations",
+            vec![Zval::from(serde_json::to_string(data)?)],
+        )
+        .ok_or("could not initialize Composer package operations")?;
+        Ok(())
+    }
+
+    pub(super) fn apply_package_operation(&mut self, index: usize) -> Result<()> {
+        self.call("applyPackageOperation", vec![Zval::Long(index as i64)])
+            .ok_or("could not apply Composer package operation")?;
+        Ok(())
+    }
+
+    pub(super) fn package_event(&mut self, index: usize, name: &str, dev: bool) -> Result<()> {
+        self.services.begin_callback();
+        let result = self.call(
+            "packageEvent",
+            vec![
+                Zval::Long(index as i64),
+                Zval::from(name),
+                Zval::Bool(dev),
+                Zval::Bool(self.quiet),
+            ],
+        );
+        match self.callback_outcome(result)? {
+            Outcome::Continue { .. } => Ok(()),
+            Outcome::Exit(_) => Err(format!("Composer listener failed for {name}").into()),
         }
     }
 

@@ -26,6 +26,7 @@ mod licenses;
 mod lockfile;
 mod metadata;
 mod outdated;
+mod package_events;
 mod path_repository;
 mod platform;
 mod platform_install;

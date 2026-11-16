@@ -146,6 +146,33 @@ namespace PhpRs\Composer {
             unset(self::$events[$id], self::$afterScripts[$id]);
         }
 
+        public static function hasPackageListeners(): bool
+        {
+            $dispatcher = self::composer()->getEventDispatcher();
+            foreach (['install', 'update', 'uninstall'] as $operation) {
+                if ($dispatcher->hasListeners('pre-package-' . $operation)
+                    || $dispatcher->hasListeners('post-package-' . $operation)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public static function beginPackageOperations(string $json): void
+        {
+            PackageCallbacks::begin($json);
+        }
+
+        public static function applyPackageOperation(int $index): void
+        {
+            PackageCallbacks::apply($index);
+        }
+
+        public static function packageEvent(int $index, string $name, bool $dev, bool $quiet): int
+        {
+            return PackageCallbacks::dispatch($index, $name, $dev, $quiet);
+        }
+
         public static function hasListeners(string $name): bool
         {
             return self::composer()->getEventDispatcher()->hasListeners($name);
@@ -165,7 +192,7 @@ namespace PhpRs\Composer {
             return self::listeners(self::$events[$id], self::$afterScripts[$id]);
         }
 
-        private static function listeners(\Composer\Script\Event $event, array $listeners): int
+        public static function listeners(\Composer\EventDispatcher\Event $event, array $listeners): int
         {
             $failed = false;
             foreach ($listeners as $listener) {

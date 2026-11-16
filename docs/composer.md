@@ -52,8 +52,11 @@ arguments, development mode, propagation control, and basic console IO.
 `getComposer()` provides read-only project package metadata, effective
 configuration, and lock data. Authorized Composer plugins can activate,
 deactivate, uninstall, and subscribe to script events. Listeners use Composer
-priority order and share the script event with root handlers. Package events,
-custom installers, download and installation path hooks, mutable Composer services, Symfony command
+priority order and share the script event with root handlers. Plugins can
+observe package install, update, and uninstall events. Package callbacks receive
+the operation and a repository view for that phase of the transaction.
+Root package-event scripts, custom installers, download and installation path
+hooks, mutable Composer services, Symfony command
 classes, Windows binary proxies,
 non-ZIP distributions and source checkouts
 remain to be implemented. The installer downloads and extracts packages in

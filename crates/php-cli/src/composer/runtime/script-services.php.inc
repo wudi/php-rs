@@ -249,7 +249,12 @@ namespace Composer\Package {
 }
 
 namespace Composer\Repository {
-    class LockArrayRepository implements \Countable
+    interface RepositoryInterface extends \Countable
+    {
+        public function getPackages(): array;
+    }
+
+    class LockArrayRepository implements RepositoryInterface
     {
         public function __construct(private array $packages = []) {}
         public function getPackages(): array { return $this->packages; }

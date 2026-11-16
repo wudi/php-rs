@@ -148,6 +148,7 @@ def verify(root, official, native):
     verify_plugin_permissions(root, official, native, env, flags)
     verify_plugin_lifecycle(root, official, native, env, flags)
     verify_plugin_subscribers(root, official, native, env, flags)
+    verify_plugin_package_events(root, official, native, env, flags)
     verify_exec(root, official, native, env)
     verify_validate(root, official, native, env)
     verify_diagnose(root, official, native, env, flags)
@@ -2434,6 +2435,132 @@ final class Plugin implements PluginInterface, EventSubscriberInterface
         run(["run-script", "parent"], ["parent"])
         run(["remove", name, "--no-audit"], [])
     print("Plugin subscribers, root hook priority, propagation, flags and removal matched")
+
+
+def verify_plugin_package_events(root, official, native, env, flags):
+    archive = root / "package-observer.zip"
+    with zipfile.ZipFile(archive, "w") as stream:
+        stream.writestr("payload/src/Plugin.php", r"""<?php
+namespace PackageObserver;
+use Composer\Composer;
+use Composer\EventDispatcher\EventSubscriberInterface;
+use Composer\Installer\PackageEvent;
+use Composer\Installer\PackageEvents;
+use Composer\IO\IOInterface;
+use Composer\Plugin\PluginInterface;
+
+final class Plugin implements PluginInterface, EventSubscriberInterface
+{
+    public function activate(Composer $composer, IOInterface $io): void {}
+    public function deactivate(Composer $composer, IOInterface $io): void {}
+    public function uninstall(Composer $composer, IOInterface $io): void {}
+
+    public static function getSubscribedEvents(): array
+    {
+        return [
+            PackageEvents::PRE_PACKAGE_INSTALL => 'observe',
+            PackageEvents::POST_PACKAGE_INSTALL => 'observe',
+            PackageEvents::PRE_PACKAGE_UPDATE => 'observe',
+            PackageEvents::POST_PACKAGE_UPDATE => 'observe',
+            PackageEvents::PRE_PACKAGE_UNINSTALL => 'observe',
+            PackageEvents::POST_PACKAGE_UNINSTALL => 'observe',
+        ];
+    }
+
+    public function observe(PackageEvent $event): void
+    {
+        $op = $event->getOperation();
+        $type = $op->getOperationType();
+        $package = $type === 'update' ? $op->getTargetPackage() : $op->getPackage();
+        $local = [];
+        foreach ($event->getLocalRepo()->getPackages() as $installed) {
+            $local[$installed->getName()] = $installed->getPrettyVersion();
+        }
+        ksort($local);
+        $data = [
+            'event' => $event->getName(),
+            'type' => $type,
+            'name' => $package->getName(),
+            'initial' => $type === 'update' ? $op->getInitialPackage()->getPrettyVersion() : null,
+            'version' => $package->getPrettyVersion(),
+            'local' => $local,
+            'operations' => array_map(static fn ($op) => $op->getOperationType(), $event->getOperations()),
+            'same-operation' => in_array($op, $event->getOperations(), true),
+            'dev' => $event->isDevMode(),
+        ];
+        file_put_contents('package-events.log', json_encode($data) . "\n", FILE_APPEND);
+        if (getenv('REJECT_EVENT') === $event->getName()) {
+            throw new \RuntimeException('fixture package event failed');
+        }
+    }
+}
+""")
+    name = "fixture/observer"
+    package = {
+        "name": name, "version": "1.0.0", "type": "composer-plugin",
+        "require": {"composer-plugin-api": "^2.0"},
+        "dist": {"type": "zip", "url": archive.as_uri()},
+        "autoload": {"psr-4": {"PackageObserver\\": "src/"}},
+        "extra": {"class": "PackageObserver\\Plugin"},
+    }
+    packages = [
+        package,
+        {"name": "fixture/alpha", "version": "1.0.0", "type": "metapackage"},
+        {"name": "fixture/alpha", "version": "2.0.0", "type": "metapackage"},
+        {"name": "fixture/zeta", "version": "1.0.0", "type": "metapackage"},
+    ]
+    options = [flag for flag in flags if flag != "--no-plugins"]
+    results = []
+    for label, command in (("official", official), ("native", native)):
+        project = root / f"package-event-{label}"
+        project.mkdir()
+        manifest = {
+            "license": "MIT",
+            "require": {name: "1.0.0", "fixture/alpha": "1.0.0", "fixture/zeta": "1.0.0"},
+            "config": {"allow-plugins": {name: True}},
+            "repositories": [{"packagist.org": False}, {"type": "package", "package": packages}],
+        }
+        path = project / "composer.json"
+        path.write_text(json.dumps(manifest))
+        log = project / "package-events.log"
+        settings = dict(env, COMPOSER_HOME=str(project / "home"))
+
+        def run(*args, status=0, extra_env=None):
+            log.unlink(missing_ok=True)
+            result = subprocess.run([*command, args[0], *options, *args[1:]], cwd=project,
+                                    env=settings | (extra_env or {}), capture_output=True, text=True, timeout=15)
+            assert result.returncode == status, (label, args, result)
+            records = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+            assert all(entry["same-operation"] for entry in records)
+            return records, result
+
+        assert run("update", "--no-install", "--no-audit")[0] == []
+        initial, _ = run("install")
+        assert run("install")[0] == []
+        manifest["require"]["fixture/alpha"] = "2.0.0"
+        path.write_text(json.dumps(manifest))
+        assert run("update", "--no-install", "--no-audit")[0] == []
+        assert run("install", "--dry-run")[0] == []
+        assert run("install", "--download-only")[0] == []
+        assert run("install", "--no-plugins", "--dry-run")[0] == []
+        if label == "native":
+            snapshot = vendor_snapshot(project / "vendor", True)
+            _, failure = run("install", status=1, extra_env={"REJECT_EVENT": "post-package-update"})
+            assert "fixture package event failed" in failure.stderr, failure
+            assert vendor_snapshot(project / "vendor", True) == snapshot
+        updated, _ = run("install", "--no-dev")
+        reinstalled, _ = run("reinstall", "fixture/alpha")
+        removed, _ = run("remove", "fixture/zeta", "--no-audit")
+        results.append((initial, updated, removed, reinstalled))
+    assert results[0] == results[1], results
+    assert [entry["event"] for entry in results[0][1]] == ["pre-package-update", "post-package-update"]
+    assert [entry["event"] for entry in results[0][2]] == ["pre-package-uninstall", "post-package-uninstall"]
+    assert any(entry["event"] == "post-package-install" and entry["name"] == name for entry in results[0][0])
+    assert [event["operations"] for event in results[0][3]] == [
+        ["uninstall"], ["uninstall"], ["install"], ["install"],
+    ]
+    assert not any(event["dev"] for event in results[0][1])
+    print("Plugin package event batches, operation identity, repository state and rollback matched")
 
 
 def verify_exec(root, official, native, env):

@@ -38,6 +38,7 @@ impl<'a> Plan<'a> {
         previous: Option<&'a Value>,
         packages: &'a [Package],
         dry_run: bool,
+        track_events: bool,
         reinstall: Option<&HashSet<String>>,
     ) -> Result<Self> {
         let mut old = BTreeMap::new();
@@ -76,7 +77,7 @@ impl<'a> Plan<'a> {
             installs: 0,
             updates: 0,
             removals: 0,
-            changes: if dry_run {
+            changes: if dry_run || track_events {
                 Vec::with_capacity(packages.len())
             } else {
                 Vec::new()
@@ -110,7 +111,7 @@ impl<'a> Plan<'a> {
                     Some(Change::Install)
                 }
             };
-            if dry_run {
+            if dry_run || track_events {
                 plan.changes.push(change);
             }
         }
@@ -176,6 +177,40 @@ impl<'a> Plan<'a> {
             let full = full_version(pretty, dev, |key| entry.get(key));
             eprintln!("  - Removing {name} ({full})");
         }
+    }
+
+    pub(super) fn package_operations(
+        &self,
+        packages: &[Package],
+        reinstall: bool,
+    ) -> Vec<super::package_events::Operation> {
+        use super::package_events::Operation;
+        let mut operations: Vec<_> = self.previous[self.previous.len() - self.removals..]
+            .iter()
+            .rev()
+            .map(|entry| Operation::uninstall(entry))
+            .collect();
+        let order = prioritize_plugins(packages, operation_order(packages));
+        let mut replacements = Vec::new();
+        let mut reinstalls = Vec::new();
+        for index in order {
+            let Some(change) = &self.changes[index] else {
+                continue;
+            };
+            let package = &packages[index];
+            let operation = match change {
+                Change::Install => Operation::install(package),
+                Change::Update(old) if reinstall => {
+                    reinstalls.push(Operation::uninstall(old));
+                    Operation::install(package)
+                }
+                Change::Update(old) => Operation::update(old, package),
+            };
+            replacements.push(operation);
+        }
+        operations.extend(reinstalls.into_iter().rev());
+        operations.extend(replacements);
+        operations
     }
 
     pub(super) fn report_operations(&self, packages: &[Package], verbose: bool) {
