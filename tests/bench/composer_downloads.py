@@ -40,7 +40,7 @@ def origin(handler):
 
 
 def run_benchmark(project, urls, php, binary, phar, runs, package_count, operation, retry_status, counters, lock,
-                  slow_origin_port, retry_first_origin, include_vm):
+                  slow_origin_port, retry_first_origin, include_vm, concurrency):
     packages = [
         {"name": f"fixture/package-{i:02}", "version": "1.0.0",
          "dist": {"type": "zip", "url": f"{urls[i % len(urls)]}/{i}.zip"}}
@@ -90,11 +90,12 @@ def run_benchmark(project, urls, php, binary, phar, runs, package_count, operati
         }}
         create_options = [manifest["name"], str(target), "1.0.0", "--repository", json.dumps(repository)]
         probe_output = target / "parallel.json"
-    cases = [("official", official, None, php), ("php-rs", native, None, php), ("override", native, "4", php)]
+    override = str(concurrency)
+    cases = [("official", official, None, php), ("php-rs", native, None, php), ("override", native, override, php)]
     if include_vm:
-        cases.extend([("php-rs-vm", native, None, str(binary)), ("vm-override", native, "4", str(binary))])
+        cases.extend([("php-rs-vm", native, None, str(binary)), ("vm-override", native, override, str(binary))])
     if retry_status == 429:
-        cases.append(("official-override", official, "4", php))
+        cases.append(("official-override", official, override, php))
     expected_requests = {
         f"/{i}.zip": 2 if retry_status and (not retry_first_origin or i % 2 == 0) else 1
         for i in range(package_count)
@@ -111,7 +112,8 @@ def run_benchmark(project, urls, php, binary, phar, runs, package_count, operati
                 case_env["COMPOSER_MAX_PARALLEL_HTTP"] = parallel
             with lock:
                 counters.update(active=0, peak=0, requests=Counter(), per_origin=Counter(),
-                                origin_peak=0, retry_at={}, retry_delays=[], last_response={})
+                                origin_peak=0, retry_at={}, retry_delays=[], last_response={},
+                                request_order=[])
             probe_output.unlink(missing_ok=True)
             operation_flags = create_options.copy()
             if operation in ("update", "require"):
@@ -130,6 +132,9 @@ def run_benchmark(project, urls, php, binary, phar, runs, package_count, operati
             if retry_status == 429:
                 delays = counters["retry_delays"]
                 assert len(delays) == retry_count and min(delays) >= 0.99, (label, delays)
+                if label == "override" and parallel == "1" and retry_first_origin:
+                    # The healthy origin must get the only worker before the first retry.
+                    assert counters["request_order"][:2] == ["/0.zip", "/1.zip"], counters
             request_count = sum(counters["requests"].values())
             if parallel is not None and (retry_status != 429 or command == native):
                 assert counters["peak"] <= int(parallel), counters
@@ -173,6 +178,8 @@ def main():
                         help="also run the downloader on the php-rs VM")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--packages", type=int, default=32, help="number of locked ZIP packages")
+    parser.add_argument("--concurrency", type=int, choices=range(1, 51), default=4, metavar="1-50",
+                        help="worker limit for the explicit concurrency cases")
     failures = parser.add_mutually_exclusive_group()
     failures.add_argument("--retry-once", dest="retry_status", action="store_const", const=503,
                           help="return HTTP 503 once for each archive")
@@ -217,6 +224,7 @@ def main():
                 counters["active"] += 1
                 counters["peak"] = max(counters["peak"], counters["active"])
                 counters["requests"][self.path] += 1
+                counters["request_order"].append(self.path)
                 retry = (args.retry_status and counters["requests"][self.path] == 1
                          and (retry_origin_port is None or retry_origin_port == port))
                 if self.path in counters["retry_at"]:
@@ -255,7 +263,8 @@ def main():
             retry_origin_port = int(urls[0].rsplit(":", 1)[1])
         run_benchmark(Path(tmp), urls, args.php, args.php_rs.resolve(strict=True),
                       args.phar.resolve(strict=True), args.runs, args.packages, args.operation,
-                      args.retry_status, counters, lock, slow_origin_port, args.retry_first_origin, args.include_vm)
+                      args.retry_status, counters, lock, slow_origin_port, args.retry_first_origin,
+                      args.include_vm, args.concurrency)
 
 
 if __name__ == "__main__":
