@@ -396,7 +396,11 @@ pub(super) fn install(
         "  - Installing {} ({}): Mirroring from {}",
         package.name, package.version, package.url
     );
-    let mut builder = GitignoreBuilder::new(&source);
+    mirror_package(&source, &destination)
+}
+
+pub(super) fn mirror_package(source: &Path, destination: &Path) -> Result<()> {
+    let mut builder = GitignoreBuilder::new(source);
     match fs::read_to_string(source.join(".gitattributes")) {
         Ok(attributes) => {
             for line in attributes.lines() {
@@ -416,8 +420,8 @@ pub(super) fn install(
         Err(error) => return Err(error.into()),
     }
     let exclusions = builder.build()?;
-    fs::create_dir(&destination)?;
-    mirror_tree(&source, &source, &destination, &exclusions)?;
+    fs::create_dir(destination)?;
+    mirror_tree(source, source, destination, &exclusions)?;
     Ok(())
 }
 

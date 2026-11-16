@@ -289,7 +289,7 @@ pub(super) fn check_clean(path: &Path, reference: &str) -> Result<()> {
     Ok(())
 }
 
-fn git(offline: bool, secure_http: bool) -> Command {
+pub(super) fn git(offline: bool, secure_http: bool) -> Command {
     let mut git = Command::new("git");
     for key in [
         "GIT_DIR",

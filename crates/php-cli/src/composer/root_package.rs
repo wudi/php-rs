@@ -61,7 +61,7 @@ fn has_metadata(root: &Path, names: &[&str]) -> bool {
         .any(|directory| names.iter().any(|name| directory.join(name).exists()))
 }
 
-fn guess_git(root: &Path, manifest: &Value) -> Option<(String, String)> {
+pub(super) fn guess_git(root: &Path, manifest: &Value) -> Option<(String, String)> {
     if !has_metadata(root, &[".git"]) {
         return None;
     }

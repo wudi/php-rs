@@ -32,7 +32,89 @@ def main():
     revision = subprocess.check_output([*official, "--version"], text=True, stderr=subprocess.PIPE)
     assert "Composer version 2.11.2 " in revision, revision
     with tempfile.TemporaryDirectory(prefix="composer-git-") as tmp:
-        verify(Path(tmp).resolve(), official, native, flags)
+        root = Path(tmp).resolve()
+        verify(root, official, native, flags)
+        verify_status(root, official, native, flags)
+
+
+def verify_status(root, official, native, flags):
+    project = root / "status"
+    project.mkdir()
+    remote = root / "status-source"
+    remote.mkdir()
+    env = {key: value for key, value in os.environ.items() if not key.startswith("COMPOSER")}
+    env.update(COMPOSER_HOME=str(root / "status-home"), COMPOSER_ROOT_VERSION="1.0.0")
+
+    def git(path, *args):
+        return run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "-c", "commit.gpgsign=false", *args], path, env)
+
+    git(remote, "init", "-q", "-b", "main")
+    (remote / "tracked.txt").write_text("original\n")
+    git(remote, "add", "tracked.txt")
+    git(remote, "commit", "-qm", "Original")
+    reference = git(remote, "rev-parse", "HEAD")
+    archive = project / "package.zip"
+    with zipfile.ZipFile(archive, "w") as output:
+        output.writestr("package/edit.txt", "original\n")
+        output.writestr("package/remove.txt", "remove me\n")
+    local = project / "local"
+    local.mkdir()
+    (local / "composer.json").write_text(json.dumps({"name": "fixture/path-status", "version": "1.0"}))
+    (local / "file.txt").write_text("local\n")
+    manifest = {
+        "name": "fixture/status", "version": "1.0.0",
+        "config": {"vendor-dir": "deps"},
+        "require": {"fixture/archive": "1.0.0", "fixture/git-status": "1.0.0",
+                    "fixture/path-status": "1.0"},
+        "repositories": [
+            {"packagist.org": False},
+            {"type": "path", "url": "local", "options": {"symlink": False}},
+            {"type": "package", "package": [
+                {"name": "fixture/archive", "version": "1.0.0",
+                 "dist": {"type": "zip", "url": archive.as_uri()}},
+                {"name": "fixture/git-status", "version": "1.0.0",
+                 "source": {"type": "git", "url": remote.as_uri(), "reference": reference}},
+            ]},
+        ],
+    }
+    config = project / "composer.json"
+    config.write_text(json.dumps(manifest))
+    run([*official, "update", "--prefer-source", "--no-audit", *flags], project, env)
+    vendor = project / "deps"
+    checkout = vendor / "fixture/git-status"
+    dist = vendor / "fixture/archive"
+    path = vendor / "fixture/path-status"
+    lock = project / "composer.lock"
+    installed = vendor / "composer/installed.json"
+    before = [file.read_bytes() for file in (config, lock, installed)]
+
+    def compare(expected, *args):
+        results = [subprocess.run([*command, "status", *args, "--no-ansi", *flags],
+                                  cwd=project, env=env, capture_output=True, timeout=30)
+                   for command in (official, native)]
+        actual = [(result.returncode, result.stdout, result.stderr) for result in results]
+        assert actual[0] == actual[1] and actual[0][0] == expected, (args, actual)
+
+    compare(0)
+    (checkout / "untracked.txt").write_text("ignored by status\n")
+    (dist / ".empty").touch()
+    compare(0, "-v")
+    (checkout / "tracked.txt").write_text("edited\n")
+    (dist / "edit.txt").write_text("changed!\n")
+    (dist / "remove.txt").unlink()
+    (dist / "added.txt").write_text("added\n")
+    compare(1)
+    compare(1, "--verbose")
+    git(checkout, "checkout", "-q", "-B", "main")
+    git(checkout, "commit", "-qam", "Unpushed change")
+    shutil.rmtree(path)
+    path.symlink_to(local, target_is_directory=True)
+    compare(7)
+    compare(7, "-v")
+    compare(7, "-vv")
+    assert [file.read_bytes() for file in (config, lock, installed)] == before
+    print("Local status for Git, ZIP and path packages, verbose output and exit flags matched")
 
 
 def verify(root, official, native, flags):

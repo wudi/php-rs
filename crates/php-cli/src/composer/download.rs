@@ -204,6 +204,49 @@ pub(super) fn install(
     cache: Option<&Cache>,
     git_cache: Option<&git_source::Cache>,
 ) -> Result<Vec<String>> {
+    install_packages(
+        packages,
+        work,
+        vendor,
+        secure_http,
+        auth,
+        cache,
+        git_cache,
+        true,
+    )
+}
+
+pub(super) fn prepare_comparison(
+    packages: &[&Package],
+    work: &Path,
+    vendor: &Path,
+    secure_http: bool,
+    auth: &Auth,
+    cache: Option<&Cache>,
+) -> Result<()> {
+    install_packages(
+        packages,
+        work,
+        Some(vendor),
+        secure_http,
+        auth,
+        cache,
+        None,
+        false,
+    )?;
+    Ok(())
+}
+
+fn install_packages(
+    packages: &[&Package],
+    work: &Path,
+    vendor: Option<&Path>,
+    secure_http: bool,
+    auth: &Auth,
+    cache: Option<&Cache>,
+    git_cache: Option<&git_source::Cache>,
+    report: bool,
+) -> Result<Vec<String>> {
     let limit = env::var("COMPOSER_MAX_PARALLEL_HTTP")
         .ok()
         .and_then(|value| value.trim().parse::<i32>().ok())
@@ -285,7 +328,9 @@ pub(super) fn install(
                                         work,
                                     )
                                 {
-                                    super::install::report_tree_restore(package);
+                                    if report {
+                                        super::install::report_tree_restore(package);
+                                    }
                                     continue 'jobs;
                                 }
                                 if let Some(cache) = cache
@@ -299,6 +344,7 @@ pub(super) fn install(
                                             vendor,
                                             trees.as_ref(),
                                             &slots,
+                                            report,
                                         )
                                     });
                                     std::fs::remove_file(&archive)?;
@@ -336,10 +382,12 @@ pub(super) fn install(
                                         return Err(format!("{}: {error}", package.name).into());
                                     }
                                     std::fs::remove_file(&archive)?;
-                                    eprintln!(
-                                        "    Failed downloading {}, trying the next URL ({error})",
-                                        package.name
-                                    );
+                                    if report {
+                                        eprintln!(
+                                            "    Failed downloading {}, trying the next URL ({error})",
+                                            package.name
+                                        );
+                                    }
                                     transfer = failed;
                                     continue;
                                 }
@@ -352,6 +400,7 @@ pub(super) fn install(
                                     vendor,
                                     trees.as_ref(),
                                     &slots,
+                                    report,
                                 )?;
                             }
                             if !cache.is_some_and(|cache| cache.store(package, &url, &archive)) {
