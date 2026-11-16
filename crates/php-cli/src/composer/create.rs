@@ -165,7 +165,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         let work = tempfile::tempdir_in(parent)?;
         let staging = work.path().join("payload");
         fs::create_dir(&staging)?;
-        let payload = staging.join(&package.name);
+        let payload = staging.join(&package.install_path);
         if package.is_path_dist() {
             let mut package = package;
             // A project has independent files, including its vendor tree.

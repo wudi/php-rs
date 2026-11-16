@@ -286,7 +286,7 @@ fn install_packages(
                                         if let Some(vendor) = vendor {
                                             source
                                                 .install(
-                                                    &package.name,
+                                                    &package.install_path,
                                                     work,
                                                     vendor,
                                                     transport.secure_http,
@@ -324,7 +324,7 @@ fn install_packages(
                                         package,
                                         url,
                                         trees,
-                                        &vendor.join(&package.name),
+                                        &vendor.join(&package.install_path),
                                         work,
                                     )
                                 {

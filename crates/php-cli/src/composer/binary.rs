@@ -77,7 +77,7 @@ pub(super) fn install<'a>(
         let Some(bins) = package.metadata.get("bin").and_then(Value::as_array) else {
             continue;
         };
-        let install_path = vendor.join(&package.name).canonicalize()?;
+        let install_path = vendor.join(&package.install_path).canonicalize()?;
         for bin in bins.iter().filter_map(Value::as_str) {
             let warn = |reason| {
                 eprintln!(
@@ -119,7 +119,7 @@ pub(super) fn install<'a>(
             } else {
                 declared
             };
-            let path = Path::new(&package.name).join(entry);
+            let path = package.install_path.join(entry);
             let relative = relative_path(bin_dir, &path);
             let autoload = relative_path(bin_dir, Path::new("autoload.php"));
             if full_compatibility

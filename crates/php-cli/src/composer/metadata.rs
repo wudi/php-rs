@@ -14,8 +14,8 @@ use super::{
 
 type Fields = Vec<(&'static str, Value)>;
 
-pub(super) fn install_path(name: &str) -> String {
-    let relative = relative_path(Path::new("composer"), Path::new(name));
+pub(super) fn install_path(path: &Path) -> String {
+    let relative = relative_path(Path::new("composer"), path);
     if relative.starts_with("..") {
         relative.to_string_lossy().into_owned()
     } else {
@@ -24,7 +24,7 @@ pub(super) fn install_path(name: &str) -> String {
 }
 
 fn package_path(package: &Package) -> Option<String> {
-    (!package.is_metapackage()).then(|| install_path(&package.name))
+    (!package.is_metapackage()).then(|| install_path(&package.install_path))
 }
 
 fn inventory_fields(package: &Package) -> [(&'static str, Option<Value>); 4] {

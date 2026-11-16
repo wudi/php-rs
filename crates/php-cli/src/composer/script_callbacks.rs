@@ -114,7 +114,7 @@ impl Session {
             packages.retain(|package| {
                 !package.is_metapackage()
                     && (dev || !package.dev)
-                    && vendor.join(&package.autoload_path).is_dir()
+                    && vendor.join(&package.install_path).is_dir()
             });
             packages
         } else {

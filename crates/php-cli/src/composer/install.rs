@@ -48,7 +48,7 @@ pub(super) struct Package {
     pub(super) name: String,
     pub(super) version: String,
     pub(super) normalized: String,
-    pub(super) autoload_path: PathBuf,
+    pub(super) install_path: PathBuf,
     pub(super) url: String,
     pub(super) checksum: String,
     pub(super) git: Option<git_source::Source>,
@@ -57,6 +57,23 @@ pub(super) struct Package {
 }
 
 impl Package {
+    pub(super) fn base_path(&self) -> &Path {
+        let Some(target) = self.metadata.get("target-dir").and_then(Value::as_str) else {
+            return &self.install_path;
+        };
+        let parts = Path::new(target)
+            .components()
+            .rev()
+            .filter(|part| matches!(part, Component::Normal(_)));
+        let mut install = self.install_path.components();
+        for suffix in parts {
+            if install.next_back() != Some(suffix) {
+                return &self.install_path;
+            }
+        }
+        install.as_path()
+    }
+
     pub(super) fn is_metapackage(&self) -> bool {
         self.metadata.get("type").and_then(Value::as_str) == Some("metapackage")
     }
@@ -364,7 +381,7 @@ pub(super) fn install_locked(
                     .reinstall
                     .as_ref()
                     .is_some_and(|selection| selection.names.contains(&package.name))
-                || (options.reinstall.is_none() && !vendor.join(&package.name).is_dir())
+                || (options.reinstall.is_none() && !vendor.join(&package.install_path).is_dir())
             {
                 continue;
             }
@@ -549,7 +566,7 @@ pub(super) fn install_locked(
         let packages: Vec<_> = plan
             .downloads
             .iter()
-            .map(|package| PathBuf::from(&package.name))
+            .map(|package| package.base_path().to_owned())
             .collect();
         Some((packages, plan.reinstall_proxies(&bin_dir)))
     } else {
@@ -1051,6 +1068,30 @@ fn blocked_locked_packages(
     Ok(blocked)
 }
 
+pub(super) fn package_install_path(name: &str, target: &Value) -> Result<PathBuf> {
+    let mut path = PathBuf::from(name);
+    if target.is_null() {
+        return Ok(path);
+    }
+    let target = target
+        .as_str()
+        .ok_or_else(|| format!("{name}: target-dir must be a string"))?;
+    let target_path = Path::new(target.trim_start_matches('/'));
+    for component in target_path.components() {
+        match component {
+            Component::Normal(part)
+                if !part.as_encoded_bytes().contains(&0)
+                    && !part.as_encoded_bytes().contains(&b'\\') =>
+            {
+                path.push(part)
+            }
+            Component::CurDir => {}
+            _ => return Err(format!("{name}: invalid target-dir {target:?}").into()),
+        }
+    }
+    Ok(path)
+}
+
 pub(super) fn locked_packages(
     lock: &Value,
     options: &Options,
@@ -1073,11 +1114,6 @@ pub(super) fn locked_packages(
                 return Err(format!("invalid locked package name: {name}").into());
             }
             let kind = entry["type"].as_str().unwrap_or("library");
-            if !options.dry_run && entry.get("target-dir").is_some() {
-                return Err(
-                    format!("{name}: custom target directories are not yet supported").into(),
-                );
-            }
             let url = entry
                 .pointer("/dist/url")
                 .and_then(Value::as_str)
@@ -1107,7 +1143,10 @@ pub(super) fn locked_packages(
                 name: name.to_ascii_lowercase(),
                 version: version.into(),
                 normalized,
-                autoload_path: PathBuf::from(name.to_ascii_lowercase()),
+                install_path: package_install_path(
+                    &name.to_ascii_lowercase(),
+                    &entry["target-dir"],
+                )?,
                 url: url.into(),
                 git,
                 checksum: entry
@@ -1146,7 +1185,7 @@ pub(super) fn extract_package(
     slots: &download::ExtractionSlots,
     report: bool,
 ) -> Result<()> {
-    let destination = vendor.join(&package.name);
+    let destination = vendor.join(&package.install_path);
     let key = trees.and_then(|cache| cache.key(archive));
     if let (Some(cache), Some(key)) = (trees, &key)
         && cache.restore(key, &destination, work)

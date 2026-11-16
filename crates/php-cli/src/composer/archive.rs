@@ -470,7 +470,7 @@ fn materialize(
         return Err("metapackages have no archive contents".into());
     }
     let stage = workspace.join("files");
-    let path = stage.join(&package.name);
+    let path = stage.join(&package.install_path);
     fs::create_dir_all(path.parent().expect("package name with vendor"))?;
     if package.is_path_dist() {
         path_repository::mirror_package(&root.join(&package.url).canonicalize()?, &path)?;

@@ -145,7 +145,12 @@ pub(super) fn installed_entries<'a>(
                 .get("name")?
                 .as_str()
                 .filter(|name| super::install::valid_package_name(name))?;
-            vendor.join(name).is_dir().then_some((name, metadata))
+            let path = super::install::package_install_path(
+                name,
+                metadata.get("target-dir").unwrap_or(&Value::Null),
+            )
+            .ok()?;
+            vendor.join(path).is_dir().then_some((name, metadata))
         })
 }
 

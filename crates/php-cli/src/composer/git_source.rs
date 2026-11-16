@@ -74,7 +74,7 @@ impl Source {
 
     pub(super) fn install(
         &self,
-        name: &str,
+        path: &Path,
         work: &Path,
         vendor: &Path,
         secure_http: bool,
@@ -108,23 +108,9 @@ impl Source {
             .arg("-C")
             .arg(&checkout)
             .args(["remote", "add", "composer", "--", &origin]))?;
-        let target = vendor.join(name);
-        let parent = target
-            .parent()
-            .expect("validated package name has a vendor");
-        match fs::symlink_metadata(parent) {
-            Ok(info) if info.is_dir() => {}
-            Ok(_) => return Err("package parent must be a real directory".into()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if let Err(error) = fs::create_dir(parent)
-                    && !(error.kind() == std::io::ErrorKind::AlreadyExists
-                        && fs::symlink_metadata(parent)?.is_dir())
-                {
-                    return Err(error.into());
-                }
-            }
-            Err(error) => return Err(error.into()),
-        }
+        super::transaction::check_parents(vendor, path)?;
+        let target = vendor.join(path);
+        fs::create_dir_all(target.parent().expect("package target parent"))?;
         fs::rename(checkout, target)?;
         Ok(())
     }

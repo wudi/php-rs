@@ -57,7 +57,10 @@ impl<'a> Plan<'a> {
                 let valid_path = if entry["type"].as_str() == Some("metapackage") {
                     entry.get("install-path") == Some(&Value::Null)
                 } else {
-                    entry["install-path"].as_str() == Some(&metadata::install_path(&name))
+                    entry["install-path"].as_str()
+                        == Some(&metadata::install_path(
+                            &super::install::package_install_path(&name, &entry["target-dir"])?,
+                        ))
                 };
                 if !dry_run && !valid_path {
                     return Err(format!(
@@ -89,7 +92,7 @@ impl<'a> Plan<'a> {
             let change = match old.remove(&package.name) {
                 Some(_) if reinstall.is_some() && !forced => None,
                 Some(entry)
-                    if (!needs_files || vendor.join(&package.name).is_dir())
+                    if (!needs_files || vendor.join(&package.install_path).is_dir())
                         && same_package(entry, package)
                         && !forced =>
                 {
@@ -126,11 +129,12 @@ impl<'a> Plan<'a> {
                     .as_str()
                     .expect("validated name")
                     .to_ascii_lowercase();
-                check_parents(vendor, Path::new(&name))?;
+                let path = super::install::package_install_path(&name, &entry["target-dir"])?;
+                check_parents(vendor, &path)?;
                 let reference = entry["source"]["reference"]
                     .as_str()
                     .ok_or("installed source has no reference")?;
-                git_source::check_clean(&vendor.join(&name), reference)
+                git_source::check_clean(&vendor.join(path), reference)
                     .map_err(|error| format!("{name}: {error}"))?;
             }
         }
@@ -365,8 +369,8 @@ impl<'a> Plan<'a> {
             }
         }
         for package in &self.downloads {
-            check_parents(staging, Path::new(&package.name))?;
-            if fs::symlink_metadata(staging.join(&package.name)).is_ok() {
+            check_parents(staging, &package.install_path)?;
+            if fs::symlink_metadata(staging.join(package.base_path())).is_ok() {
                 return Err(format!(
                     "{}: package destination is occupied by an unmanaged entry",
                     package.name
@@ -547,7 +551,13 @@ fn prioritize_plugins(packages: &[Package], order: Vec<usize>) -> impl Iterator<
 }
 
 fn same_package(entry: &Value, package: &Package) -> bool {
-    if entry["version"].as_str() != Some(&package.version) {
+    if entry["version"].as_str() != Some(&package.version)
+        || entry.get("target-dir").filter(|value| !value.is_null())
+            != package
+                .metadata
+                .get("target-dir")
+                .filter(|value| !value.is_null())
+    {
         return false;
     }
     match package.installation_source() {
@@ -559,7 +569,7 @@ fn same_package(entry: &Value, package: &Package) -> bool {
     }
 }
 
-fn check_parents(root: &Path, path: &Path) -> Result<()> {
+pub(super) fn check_parents(root: &Path, path: &Path) -> Result<()> {
     let mut current = root.to_owned();
     if let Some(parent) = path.parent() {
         for component in parent.components() {

@@ -122,14 +122,15 @@ fn inspect(
         if !install::valid_package_name(&name) || !names.insert(name.clone()) {
             return Err(format!("invalid or duplicate installed package name: {name}").into());
         }
+        let relative = install::package_install_path(&name, &data["target-dir"])?;
         if let Some(path) = data["install-path"].as_str()
-            && path != metadata::install_path(&name)
+            && path != metadata::install_path(&relative)
         {
             return Err(
-                format!("{name}: status requires the standard package install path").into(),
+                format!("{name}: status cannot use the recorded package install path").into(),
             );
         }
-        let path = root.join(vendor).join(&name);
+        let path = root.join(vendor).join(relative);
         entries.push(Entry { data, name, path });
     }
 
@@ -214,7 +215,7 @@ fn inspect(
                 if let Some(error) = failed.get(&entry.name) {
                     changes = Some(format!("Failed to detect changes: {error}"));
                 } else {
-                    compare_from = Some(baseline.join(&entry.name));
+                    compare_from = Some(baseline.join(entry.path.strip_prefix(root.join(vendor))?));
                 }
             }
             (Some("dist"), _, Some("path")) => {
@@ -224,7 +225,7 @@ fn inspect(
                         .as_str()
                         .ok_or("path package has no URL")?;
                     let source = root.join(path).canonicalize()?;
-                    let mirror = baseline.join(&entry.name);
+                    let mirror = baseline.join(entry.path.strip_prefix(root.join(vendor))?);
                     fs::create_dir_all(mirror.parent().expect("package vendor directory"))?;
                     path_repository::mirror_package(&source, &mirror)?;
                     compare_from = Some(mirror);
@@ -314,7 +315,7 @@ fn prepare_zips(
             // Keep completed packages from the parallel batch. Isolate failures
             // so the status command can report each affected dependency.
             for package in packages {
-                if vendor.join(&package.name).is_dir() {
+                if vendor.join(&package.install_path).is_dir() {
                     continue;
                 }
                 let retry = tempfile::tempdir_in(work)?;

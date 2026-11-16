@@ -88,7 +88,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     // Composer purges inventory entries whose package directories disappeared
     // when it opens the local repository. The installed.json file stays intact.
     packages
-        .retain(|package| package.is_metapackage() || vendor.join(&package.autoload_path).exists());
+        .retain(|package| package.is_metapackage() || vendor.join(&package.install_path).exists());
     if !dev {
         packages.retain(|package| !package.dev);
     }
@@ -207,7 +207,7 @@ pub(super) fn installed_packages(inventory: &Value, vendor: &Path) -> Result<Vec
                 .map(str::to_owned)
                 .or_else(|| version::normalize(pretty))
                 .ok_or("invalid installed package version")?,
-            autoload_path: path,
+            install_path: path,
             url: String::new(),
             checksum: String::new(),
             git: None,

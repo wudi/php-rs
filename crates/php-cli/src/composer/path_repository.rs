@@ -361,7 +361,7 @@ pub(super) fn install(
     let Some(staging) = staging else {
         return Ok(());
     };
-    let destination = staging.join(&package.name);
+    let destination = staging.join(&package.install_path);
     let parent = destination
         .parent()
         .expect("package has a vendor directory");

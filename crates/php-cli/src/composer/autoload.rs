@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write as _;
@@ -92,6 +93,7 @@ impl Located {
 struct Rules<'a> {
     name: &'a str,
     directory: Located,
+    target_dir: Option<&'a Path>,
     entries: Vec<&'a Value>,
 }
 
@@ -109,6 +111,15 @@ impl Rules<'_> {
             base: self.directory.base,
             relative: self.directory.relative.join(path.trim_start_matches('/')),
         }
+    }
+
+    fn with_target<'a>(&self, path: &'a str, root: &Path, vendor: &Path) -> Cow<'a, str> {
+        if let Some(target) = self.target_dir
+            && !self.locate(path).physical(root, vendor).exists()
+        {
+            return Cow::Owned(format!("{}/{path}", target.display()));
+        }
+        Cow::Borrowed(path)
     }
 
     fn prefixes(&self, key: &str, out: &mut BTreeMap<String, Vec<Located>>) {
@@ -156,7 +167,21 @@ pub(super) const OUTPUT_FILES: &[&str] = &[
     "autoload.php",
 ];
 
-fn rules<'a>(manifest: &'a Value, packages: &'a [Package], dev: bool) -> Vec<Rules<'a>> {
+fn rules<'a>(manifest: &'a Value, packages: &'a [Package], dev: bool) -> Result<Vec<Rules<'a>>> {
+    for package in packages {
+        if package
+            .metadata
+            .get("target-dir")
+            .is_some_and(|value| !value.is_null())
+            && package
+                .metadata
+                .get("autoload")
+                .and_then(|autoload| autoload["psr-4"].as_object())
+                .is_some_and(|prefixes| !prefixes.is_empty())
+        {
+            return Err(format!("PSR-4 autoloading is incompatible with the target-dir property, remove the target-dir in package '{}'.", package.name).into());
+        }
+    }
     let mut entries = vec![&manifest["autoload"]];
     if dev {
         entries.push(&manifest["autoload-dev"]);
@@ -167,6 +192,7 @@ fn rules<'a>(manifest: &'a Value, packages: &'a [Package], dev: bool) -> Vec<Rul
             base: Base::Root,
             relative: PathBuf::new(),
         },
+        target_dir: None,
         entries,
     };
     let mut rules: Vec<_> = sort_packages(packages)
@@ -176,13 +202,18 @@ fn rules<'a>(manifest: &'a Value, packages: &'a [Package], dev: bool) -> Vec<Rul
             name: &package.name,
             directory: Located {
                 base: Base::Vendor,
-                relative: package.autoload_path.clone(),
+                relative: package.base_path().to_owned(),
             },
+            target_dir: package
+                .install_path
+                .strip_prefix(package.base_path())
+                .ok()
+                .filter(|path| !path.as_os_str().is_empty()),
             entries: package.metadata.get("autoload").into_iter().collect(),
         })
         .collect();
     rules.push(root_rules);
-    rules
+    Ok(rules)
 }
 
 type Prefixes = BTreeMap<String, Vec<Located>>;
@@ -198,9 +229,9 @@ fn collect_class_maps(
     for rule in rules.iter().rev() {
         rule.prefixes("psr-0", &mut psr0);
         rule.prefixes("psr-4", &mut psr4);
-        let exclude = exclusions(rule)?;
+        let exclude = exclusions(rule, root, vendor)?;
         for path in rule.paths("classmap") {
-            let location = rule.locate(path);
+            let location = rule.locate(&rule.with_target(path, root, vendor));
             let physical = location.physical(root, vendor);
             scan_classes(
                 &physical,
@@ -224,7 +255,7 @@ pub(super) fn script_loader(
     dev: bool,
 ) -> Result<String> {
     use serde_json::json;
-    let rules = rules(manifest, packages, dev);
+    let rules = rules(manifest, packages, dev)?;
     let (psr0, psr4, mut scan) = collect_class_maps(root, vendor, &rules)?;
     let installed = vendor.join("composer/InstalledVersions.php");
     if installed.is_file() {
@@ -299,12 +330,17 @@ pub(super) fn write_to(
     platform_filter: &Filter,
     options: &Options,
 ) -> Result<Report> {
-    let rules = rules(manifest, packages, dev);
+    let rules = rules(manifest, packages, dev)?;
     let (psr0, psr4, mut scan) = collect_class_maps(root, vendor, &rules)?;
     if options.optimize {
         let exclusions = rules
             .iter()
-            .map(|rule| Ok((rule.directory.physical(root, vendor), exclusions(rule)?)))
+            .map(|rule| {
+                Ok((
+                    rule.directory.physical(root, vendor),
+                    exclusions(rule, root, vendor)?,
+                ))
+            })
             .collect::<Result<Vec<_>>>()?;
         let exclusions: Vec<_> = exclusions
             .into_iter()
@@ -346,11 +382,12 @@ pub(super) fn write_to(
     let mut identifiers = HashSet::new();
     for rule in &rules {
         for path in rule.paths("files") {
+            let path = rule.with_target(path, root, vendor);
             let id = hex::encode(Md5::digest(
                 format!("{}:{path}", rule.name.to_ascii_lowercase()).as_bytes(),
             ));
             if identifiers.insert(id.clone()) {
-                files.push((id, rule.locate(path)));
+                files.push((id, rule.locate(&path)));
             }
         }
     }
@@ -482,9 +519,10 @@ fn write_changed(path: &Path, content: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn exclusions(rule: &Rules<'_>) -> Result<Vec<Regex>> {
+fn exclusions(rule: &Rules<'_>, root: &Path, vendor: &Path) -> Result<Vec<Regex>> {
     rule.paths("exclude-from-classmap")
         .map(|pattern| {
+            let pattern = rule.with_target(pattern, root, vendor);
             let pattern = regex::escape(pattern.trim_matches('/'))
                 .replace(r"\*\*", ".+?")
                 .replace(r"\*", "[^/]+?");

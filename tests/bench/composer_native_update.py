@@ -134,6 +134,7 @@ def verify(root, official, native):
     verify_temporary_constraints(root, official, native, run, flags)
     verify_update_scope(root, official, native, run, flags)
     verify_path_repository(root, official, native, run, flags)
+    verify_target_directories(root, official, native, env, flags)
     verify_require(root, official, native, run, flags)
     verify_remove(root, official, native, run, flags)
     verify_refresh(root, official, native, run, flags)
@@ -2626,6 +2627,157 @@ class RootPackageHook
     ]
     assert not any(event["dev"] for event in results[0][1])
     print("Package event batches, root scripts, plugin priorities, repository state and rollback matched")
+
+
+def verify_target_directories(root, official, native, env, flags):
+    name = "fixture/legacy"
+    packages = []
+    for version, target, namespace_dir in (
+        ("1.0.0", "Legacy/Lib", ""),
+        ("2.0.0", "Legacy", "Lib/"),
+    ):
+        archive = root / f"legacy-{version}.zip"
+        with zipfile.ZipFile(archive, "w") as stream:
+            stream.writestr(f"payload/{namespace_dir}Widget.php",
+                            f"<?php class Legacy_Lib_Widget {{ const VERSION = '{version}'; }}")
+            stream.writestr("payload/Mapped.php", "<?php class LegacyMapped {}")
+            stream.writestr("payload/bootstrap.php", "<?php function legacy_bootstrap() { return 'loaded'; }")
+            stream.writestr("payload/bin/widget", "#!/usr/bin/env php\n<?php echo 'legacy-bin';")
+        packages.append({
+            "name": name, "version": version, "type": "library", "target-dir": target,
+            "dist": {"type": "zip", "url": archive.as_uri()},
+            "autoload": {"psr-0": {"Legacy_": ""}, "classmap": ["Mapped.php"], "files": ["bootstrap.php"]},
+            "include-path": [""], "bin": ["bin/widget"],
+        })
+    manifest = {
+        "license": "MIT", "require": {name: "1.0.0"},
+        "config": {"bin-compat": "proxy"},
+        "repositories": [{"packagist.org": False}, {"type": "package", "package": packages}],
+    }
+    seed = root / "legacy-target-lock"
+    seed.mkdir()
+    (seed / "composer.json").write_text(json.dumps(manifest))
+    subprocess.run([*official, "update", "--no-audit", "--no-install", *flags], cwd=seed,
+                   env=env, check=True, capture_output=True, timeout=15)
+    original_lock = (seed / "composer.lock").read_bytes()
+    snapshots = []
+    for label, command in (("official", official), ("native", native)):
+        project = root / f"legacy-target-{label}"
+        project.mkdir()
+        manifest_path = project / "composer.json"
+        manifest_path.write_text(json.dumps(manifest))
+        vendor = project / "vendor"
+        lock = project / "composer.lock"
+        lock.write_bytes(original_lock)
+        settings = dict(env, COMPOSER_HOME=str(project / "home"), COMPOSER_CACHE_DIR=str(project / "cache"))
+        implementation = []
+        php = official[0]
+
+        def run(*args, status=0):
+            result = subprocess.run([*command, args[0], *flags, *args[1:]], cwd=project,
+                                    env=settings, capture_output=True, text=True, timeout=15)
+            assert result.returncode == status, (label, args, result)
+            return result
+
+        def check(version, target):
+            binary = subprocess.run([php, str(vendor / "bin/widget")], cwd=project, env=settings,
+                                    capture_output=True, text=True, timeout=15)
+            assert (binary.returncode, binary.stdout) == (0, "legacy-bin"), binary
+            script = ('require "vendor/autoload.php"; echo Legacy_Lib_Widget::VERSION, "|"'
+                      ', legacy_bootstrap(), "|", (int) class_exists("LegacyMapped");')
+            result = subprocess.run([php, "-n", "-r", script], cwd=project,
+                                    capture_output=True, text=True, timeout=15)
+            assert (result.returncode, result.stdout) == (0, f"{version}|loaded|1"), result
+            entry = json.loads((vendor / "composer/installed.json").read_text())["packages"][0]
+            assert entry["install-path"] == f"../fixture/legacy/{target}", entry
+            assert (vendor / "fixture/legacy" / target / "bootstrap.php").is_file()
+            implementation.append((json.loads(lock.read_bytes()), vendor_snapshot(vendor, True)))
+
+        run("install", "-o")
+        check("1.0.0", "Legacy/Lib")
+        run("install", "-o")
+        check("1.0.0", "Legacy/Lib")
+        shutil.rmtree(vendor)
+        archive = root / "legacy-1.0.0.zip"
+        unavailable = archive.with_suffix(".offline")
+        archive.rename(unavailable)
+        try:
+            run("install", "-o")
+        finally:
+            unavailable.rename(archive)
+        check("1.0.0", "Legacy/Lib")
+        run("reinstall", name, "-o")
+        check("1.0.0", "Legacy/Lib")
+        run("status")
+        assert lock.read_bytes() == original_lock
+        updated = dict(manifest, require={name: "2.0.0"})
+        manifest_path.write_text(json.dumps(updated))
+        run("update", "--no-audit", "-o")
+        check("2.0.0", "Legacy")
+        assert not (vendor / "fixture/legacy/Legacy/Lib/bootstrap.php").exists()
+        run("remove", name, "--no-audit", "-o")
+        assert not (vendor / "fixture/legacy").exists() and not (vendor / "bin/widget").exists()
+        snapshots.append(implementation)
+    for (official_lock, official_tree), (native_lock, native_tree) in zip(*snapshots):
+        assert official_lock == native_lock
+        assert official_tree == native_tree, sorted(
+            key for key in official_tree.keys() | native_tree.keys()
+            if official_tree.get(key) != native_tree.get(key)
+        )
+
+    source = root / "legacy-path-source"
+    source.mkdir()
+    path_package = {
+        "name": "fixture/legacy-path", "version": "1.0.0",
+        "target-dir": "Legacy/Lib", "autoload": {"psr-0": {"Legacy_": ""}},
+    }
+    (source / "composer.json").write_text(json.dumps(path_package))
+    (source / "Widget.php").write_text("<?php class Legacy_Lib_Widget {}")
+    for label, command in (("official", official), ("native", native)):
+        project = root / f"legacy-path-{label}"
+        project.mkdir()
+        (project / "composer.json").write_text(json.dumps({
+            "license": "MIT",
+            "require": {"fixture/legacy-path": "1.0.0"},
+            "repositories": [{"packagist.org": False}, {
+                "type": "path", "url": "../legacy-path-source", "options": {"symlink": True},
+            }],
+        }))
+        settings = dict(env, COMPOSER_HOME=str(project / "home"))
+        result = subprocess.run([*command, "update", "--no-audit", *flags], cwd=project,
+                                env=settings, capture_output=True, text=True, timeout=15)
+        assert result.returncode == 0, result
+        link = project / "vendor/fixture/legacy-path/Legacy/Lib"
+        assert link.is_symlink() and link.resolve() == source
+        result = subprocess.run([official[0], "-n", "-r",
+                                 'require "vendor/autoload.php"; echo (int) class_exists("Legacy_Lib_Widget");'],
+                                cwd=project, capture_output=True, text=True, timeout=15)
+        assert (result.returncode, result.stdout) == (0, "1"), result
+    subprocess.run(["git", "init", "-q", str(source)], check=True, capture_output=True, timeout=15)
+    subprocess.run(["git", "-C", str(source), "add", "."], check=True, capture_output=True, timeout=15)
+    subprocess.run(["git", "-C", str(source), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "-c", "commit.gpgsign=false", "commit", "-qm", "fixture"], check=True, capture_output=True, timeout=15)
+    revision = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True, timeout=15).strip()
+    source_package = dict(path_package, source={"type": "git", "url": str(source), "reference": revision})
+    for label, command in (("official", official), ("native", native)):
+        project = root / f"legacy-git-{label}"
+        project.mkdir()
+        (project / "composer.json").write_text(json.dumps({
+            "license": "MIT", "require": {"fixture/legacy-path": "1.0.0"},
+            "repositories": [{"packagist.org": False}, {"type": "package", "package": source_package}],
+        }))
+        settings = dict(env, COMPOSER_HOME=str(project / "home"), COMPOSER_DISABLE_NETWORK="0")
+        result = subprocess.run([*command, "update", "--no-audit", "--prefer-source", *flags], cwd=project,
+                                env=settings, capture_output=True, text=True, timeout=15)
+        assert result.returncode == 0, result
+        checkout = project / "vendor/fixture/legacy-path/Legacy/Lib"
+        assert (checkout / ".git").is_dir()
+        assert subprocess.check_output(["git", "-C", str(checkout), "rev-parse", "HEAD"],
+                                       text=True, timeout=15).strip() == revision
+        result = subprocess.run([*command, "remove", "fixture/legacy-path", "--no-audit", *flags], cwd=project,
+                                env=settings, capture_output=True, text=True, timeout=15)
+        assert result.returncode == 0 and not checkout.exists(), result
+    print("Target-dir install, offline cache, path and Git sources, PSR-0, binaries, update and removal matched")
 
 
 def verify_exec(root, official, native, env):

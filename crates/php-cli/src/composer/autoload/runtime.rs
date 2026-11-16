@@ -115,7 +115,7 @@ fn include_paths(
     let mut paths = include_paths(&manifest["include-path"], Base::Root, Path::new(""));
     for package in packages.iter().filter(|package| !package.is_metapackage()) {
         if let Some(entries) = package.metadata.get("include-path") {
-            paths.extend(include_paths(entries, Base::Vendor, &package.autoload_path));
+            paths.extend(include_paths(entries, Base::Vendor, package.base_path()));
         }
     }
     let file = directory.join("include_paths.php");
