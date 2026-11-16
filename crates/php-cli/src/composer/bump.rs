@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File, FileTimes};
 use std::ops::Range;
@@ -71,8 +70,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         }
     }
     let directory = directory.canonicalize()?;
-    let filename = env::var("COMPOSER")
-        .ok()
+    let filename = super::manifest_override()
         .filter(|name| !name.trim().is_empty())
         .map_or_else(
             || "./composer.json".to_owned(),

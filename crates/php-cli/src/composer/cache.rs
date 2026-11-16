@@ -207,7 +207,8 @@ pub(super) struct CachePaths {
 impl CachePaths {
     pub(super) fn from_config(project: &Path, manifest: &Value) -> Self {
         let home = env_path("HOME");
-        let composer_home = env_path("COMPOSER_HOME");
+        let composer_home = env_path("COMPOSER_HOME")
+            .map(|path| super::global::home().map_or(path, Path::to_owned));
         let default_cache = || {
             if let Some(home) = &composer_home {
                 return Some(home.join("cache"));

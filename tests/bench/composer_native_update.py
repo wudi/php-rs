@@ -144,6 +144,7 @@ def verify(root, official, native):
     verify_fund(root, official, native, env, flags)
     verify_licenses(root, official, native, env, flags, run)
     verify_suggests(root, official, native, env, flags, run)
+    verify_global(root, official, native, env, flags)
     verify_root_git_version(root, official, native, env, flags)
     verify_non_git_root_versions(root, official, native, env, flags)
     verify_bump(root, official, native, env, flags)
@@ -2022,6 +2023,80 @@ def verify_suggests(root, official, native, env, flags, run):
     installed.write_text(json.dumps(json.loads(before[2])["packages"]))
     compare("--list", "--all")
     print("Locked and installed suggestions, group order, providers, aliases and dev filtering matched")
+
+
+def verify_global(root, official, native, env, flags):
+    caller = root / "global-caller"
+    caller.mkdir()
+    local = caller / "composer.json"
+    local.write_text(json.dumps({"name": "fixture/caller", "version": "1.0.0"}))
+    alternate = caller / "alternate.json"
+    alternate.write_text('{"name":"fixture/alternate","version":"1.0.0"}')
+    untouched = (local.read_bytes(), alternate.read_bytes())
+    archive = root / "global-command.zip"
+    with zipfile.ZipFile(archive, "w") as output:
+        output.writestr(
+            "package/fixture-command",
+            '#!/bin/sh\nprintf "argument=[%s] composer=[%s]\\n" "$1" "${COMPOSER-unset}"\nexit 7\n',
+        )
+    manifest = {
+        "name": "fixture/global", "version": "1.0.0", "description": "Fixture global home",
+        "license": "MIT", "config": {"vendor-dir": "global-deps"},
+        "repositories": [{"packagist.org": False}, {"type": "package", "package": [
+            {"name": "fixture/global-command", "version": "1.0.0", "bin": ["fixture-command"],
+             "dist": {"type": "zip", "url": archive.as_uri()}},
+        ]}],
+    }
+    reports = []
+    for label, command in (("official", official), ("rust", native)):
+        home = caller / f"global home {label}"
+        environment = env | {"COMPOSER_HOME": str(home), "COMPOSER": str(alternate),
+                             "COMPOSER_DISABLE_NETWORK": "0"}
+        path = home / "composer.json"
+
+        def execute(*args, status=0, global_command="global", overrides=None):
+            result = subprocess.run([*command, global_command, *args], cwd=caller,
+                                    env=environment | (overrides or {}),
+                                    capture_output=True, timeout=30)
+            assert result.returncode == status, (args, result)
+            announcement = (overrides or {}).get("COMPOSER_HOME", str(home))
+            banner = f"Changed current directory to {announcement}\n".encode()
+            assert result.stderr.startswith(banner), result
+            return result.stdout, result.stderr[len(banner):]
+
+        execute("require", "fixture/global-command:1.0.0", "--no-update", *flags)
+        assert path.is_file() and json.loads(path.read_bytes())["require"] == {
+            "fixture/global-command": "1.0.0",
+        }
+        path.write_text(json.dumps(manifest | {"require": {"fixture/global-command": "1.0.0"}}))
+        execute("update", "--no-audit", *flags)
+        assert (home / "composer.lock").is_file()
+        vendor = home / "global-deps"
+        assert (vendor / "fixture/global-command/fixture-command").is_file()
+        assert (vendor / "bin/fixture-command").is_file()
+        snapshot = vendor_snapshot(vendor, True)
+        lock = (home / "composer.lock").read_bytes()
+        shutil.rmtree(vendor)
+        execute("install", *flags)
+        assert vendor_snapshot(vendor, True) == snapshot
+        assert (home / "composer.lock").read_bytes() == lock
+        query_flags = [flag for flag in flags if flag != "--no-scripts"]
+        show = execute("show", "fixture/global-command", "--format=json", *query_flags)
+        assert show == execute("show", "fixture/global-command", "--format=json", *query_flags,
+                               global_command="g", overrides={"COMPOSER_HOME": home.name})
+        child = execute("exec", *query_flags, "fixture-command", "--", "two words", status=7)
+        assert child[0] == b"argument=[two words] composer=[unset]\n"
+        config = execute("validate", "--no-check-lock", *flags)
+        package = json.loads(show[0])
+        package["path"] = str(Path(package["path"]).relative_to(home))
+        assert package["path"] == "global-deps/fixture/global-command"
+        reports.append((snapshot, package, show[1], child, config))
+        execute("remove", "fixture/global-command", "--no-audit", *flags)
+        assert not (vendor / "fixture/global-command").exists()
+        assert (local.read_bytes(), alternate.read_bytes()) == untouched
+        assert not (caller / "composer.lock").exists() and not (caller / "vendor").exists()
+    assert reports[0] == reports[1], reports
+    print("Global home creation, require/update, query, binary arguments and exit code, and removal matched")
 
 
 def verify_root_git_version(root, official, native, env, flags):

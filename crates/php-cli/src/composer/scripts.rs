@@ -299,6 +299,12 @@ impl<'a> Scripts<'a> {
     ) -> Self {
         let scripts = enabled.then(|| manifest["scripts"].as_object()).flatten();
         let mut environment = BTreeMap::new();
+        if let Some(home) = super::global::home() {
+            environment.insert("COMPOSER".into(), None);
+            if env::var_os("COMPOSER_HOME").is_some_and(|path| Path::new(&path).is_relative()) {
+                environment.insert("COMPOSER_HOME".into(), Some(home.as_os_str().to_owned()));
+            }
+        }
         if scripts.is_some() {
             environment.insert(
                 "COMPOSER_DEV_MODE".into(),

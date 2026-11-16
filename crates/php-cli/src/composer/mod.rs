@@ -15,6 +15,7 @@ mod download;
 mod dump_autoload;
 mod fund;
 mod git_source;
+mod global;
 mod install;
 mod license;
 mod licenses;
@@ -90,8 +91,20 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
             _ => break next,
         }
     };
-    let args = global.into_iter().chain(args);
-    match command.as_deref().and_then(|arg| arg.to_str()) {
+    if matches!(
+        command.as_deref().and_then(|arg| arg.to_str()),
+        Some("global" | "g")
+    ) {
+        return global::run(global, args);
+    }
+    run_command(
+        command.as_deref().and_then(|arg| arg.to_str()),
+        global.into_iter().chain(args),
+    )
+}
+
+fn run_command(command: Option<&str>, args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
+    match command {
         Some("audit") => audit::run(args),
         Some("fund") => fund::run(args),
         Some("licenses") => licenses::run(args),
@@ -126,6 +139,9 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
 }
 
 fn composer_home() -> Option<PathBuf> {
+    if let Some(home) = global::home() {
+        return Some(home.to_owned());
+    }
     let env_path = |name| {
         env::var_os(name)
             .filter(|value| !value.is_empty())
@@ -151,4 +167,12 @@ fn composer_home() -> Option<PathBuf> {
         }
     }
     Some(legacy)
+}
+
+fn manifest_override() -> Option<String> {
+    if global::home().is_some() {
+        None
+    } else {
+        env::var("COMPOSER").ok()
+    }
 }

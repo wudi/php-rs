@@ -1,6 +1,5 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
-use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -65,8 +64,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
     }
     let root = directory.canonicalize()?;
     let file = file.unwrap_or_else(|| {
-        env::var("COMPOSER")
-            .ok()
+        super::manifest_override()
             .map(|file| file.trim().to_owned())
             .filter(|file| !file.is_empty())
             .map_or_else(|| PathBuf::from("./composer.json"), PathBuf::from)
