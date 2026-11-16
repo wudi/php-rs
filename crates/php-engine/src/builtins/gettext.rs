@@ -13,24 +13,32 @@ use crate::zval::{ZStr, Zval};
 
 // libintl.h redirects these names to the `libintl_`-prefixed symbols, which is
 // what the reference PHP imports too.
-#[link(name = "intl")]
+#[cfg_attr(not(target_os = "linux"), link(name = "intl"))]
 unsafe extern "C" {
+    #[cfg_attr(target_os = "linux", link_name = "textdomain")]
     fn libintl_textdomain(domain: *const c_char) -> *mut c_char;
+    #[cfg_attr(target_os = "linux", link_name = "gettext")]
     fn libintl_gettext(msgid: *const c_char) -> *mut c_char;
+    #[cfg_attr(target_os = "linux", link_name = "dgettext")]
     fn libintl_dgettext(domain: *const c_char, msgid: *const c_char) -> *mut c_char;
+    #[cfg_attr(target_os = "linux", link_name = "dcgettext")]
     fn libintl_dcgettext(
         domain: *const c_char,
         msgid: *const c_char,
         category: c_int,
     ) -> *mut c_char;
+    #[cfg_attr(target_os = "linux", link_name = "bindtextdomain")]
     fn libintl_bindtextdomain(domain: *const c_char, dir: *const c_char) -> *mut c_char;
+    #[cfg_attr(target_os = "linux", link_name = "ngettext")]
     fn libintl_ngettext(m1: *const c_char, m2: *const c_char, n: c_ulong) -> *mut c_char;
+    #[cfg_attr(target_os = "linux", link_name = "dngettext")]
     fn libintl_dngettext(
         domain: *const c_char,
         m1: *const c_char,
         m2: *const c_char,
         n: c_ulong,
     ) -> *mut c_char;
+    #[cfg_attr(target_os = "linux", link_name = "dcngettext")]
     fn libintl_dcngettext(
         domain: *const c_char,
         m1: *const c_char,
@@ -38,6 +46,7 @@ unsafe extern "C" {
         n: c_ulong,
         category: c_int,
     ) -> *mut c_char;
+    #[cfg_attr(target_os = "linux", link_name = "bind_textdomain_codeset")]
     fn libintl_bind_textdomain_codeset(
         domain: *const c_char,
         codeset: *const c_char,

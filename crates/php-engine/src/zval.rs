@@ -70,6 +70,16 @@ impl ZStr {
         self.2 = false;
         Rc::make_mut(&mut self.0)
     }
+    /// String concatenation carries UTF-8 validity when both operands have it.
+    pub(crate) fn append(&mut self, suffix: &Self) {
+        if self.is_empty() {
+            *self = suffix.clone();
+        } else if !suffix.is_empty() {
+            let valid = self.is_valid_utf8() && suffix.is_valid_utf8();
+            self.make_mut().extend_from_slice(suffix);
+            self.1 = valid;
+        }
+    }
     pub fn into_vec(self) -> Vec<u8> {
         Rc::try_unwrap(self.0).unwrap_or_else(|rc| (*rc).clone())
     }

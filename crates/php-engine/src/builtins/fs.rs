@@ -1,6 +1,7 @@
 //! ext/standard/file.c, filestat.c, string.c (path functions), dir.c.
 
-use std::os::unix::ffi::OsStrExt;
+use std::borrow::Cow;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 
 use super::{arg, has_arg};
@@ -77,18 +78,14 @@ pub(crate) fn check_open_basedir(vm: &mut Vm, path: &[u8]) -> bool {
 
 /// The warning `check_open_basedir` would emit, without emitting it (PDO
 /// chains it as the previous exception of the driver's own error).
-pub(crate) fn open_basedir_violation(vm: &mut Vm, path: &[u8]) -> Option<String> {
-    // `PG(open_basedir)`: a runtime ini_set() leaves the expanded form behind
-    // (fopen_wrappers.c:74), the ini entry only holds what was written
-    let expanded = vm.open_basedir_expanded.clone();
-    let bd = match expanded {
-        Some(v) if !v.is_empty() => v.to_vec(),
-        _ => vm
-            .ini
-            .get(ZStr::from("open_basedir").as_bytes())
-            .map(|s| s.as_bytes().to_vec())
-            .filter(|v| !v.is_empty())?,
-    };
+pub(crate) fn open_basedir_violation(vm: &Vm, path: &[u8]) -> Option<String> {
+    // Prefer the expanded form left behind by ini_set().
+    let bd = vm
+        .open_basedir_expanded
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .or_else(|| vm.ini.get(b"open_basedir".as_slice()).map(ZStr::as_bytes))
+        .filter(|value| !value.is_empty())?;
     const MAXPATHLEN: usize = 1024;
     let f = vm.current_function_name();
     if path.len() > MAXPATHLEN - 1 {
@@ -121,7 +118,7 @@ pub(crate) fn open_basedir_violation(vm: &mut Vm, path: &[u8]) -> Option<String>
     Some(format!(
         "{f}(): open_basedir restriction in effect. File({}) is not within the allowed path(s): ({})",
         String::from_utf8_lossy(path),
-        String::from_utf8_lossy(&bd)
+        String::from_utf8_lossy(bd)
     ))
 }
 
@@ -133,6 +130,10 @@ pub(crate) fn abs_path(vm: &Vm, p: &[u8]) -> Vec<u8> {
 /// `abs_path` against an explicit cwd (the phar cache is consulted without a
 /// `&Vm`).
 pub(crate) fn abs_path_from(cwd: &[u8], p: &[u8]) -> Vec<u8> {
+    absolute_path(cwd, p).into_owned()
+}
+
+fn absolute_path<'a>(cwd: &[u8], p: &'a [u8]) -> Cow<'a, [u8]> {
     // the plain-files wrapper drops a file:// prefix before syscalls
     let p = match p.len() >= 7 && p[..7].eq_ignore_ascii_case(b"file://") {
         true => &p[7..],
@@ -141,17 +142,17 @@ pub(crate) fn abs_path_from(cwd: &[u8], p: &[u8]) -> Vec<u8> {
     // "" reaches the kernel as "" (ENOENT) for every syscall caller; only
     // realpath() gives it cwd meaning (VCWD_REALPATH), so it does that itself
     if p.is_empty() {
-        return Vec::new();
+        return Cow::Borrowed(p);
     }
     if p.starts_with(b"/") {
-        p.to_vec()
+        Cow::Borrowed(p)
     } else {
         let mut out = cwd.to_vec();
         if !out.ends_with(b"/") {
             out.push(b'/');
         }
         out.extend_from_slice(p);
-        out
+        Cow::Owned(out)
     }
 }
 
@@ -159,15 +160,19 @@ pub(crate) fn abs_path_from(cwd: &[u8], p: &[u8]) -> Vec<u8> {
 
 /// php_basename (string.c:1368), ASCII-compatible locale path only.
 pub(crate) fn php_basename(s: &[u8], suffix: &[u8]) -> Vec<u8> {
+    basename_slice(s, suffix).to_vec()
+}
+
+fn basename_slice<'a>(s: &'a [u8], suffix: &[u8]) -> &'a [u8] {
     if s.is_empty() {
-        return Vec::new();
+        return b"";
     }
     let mut end = s.len() - 1;
     while end > 0 && s[end] == b'/' {
         end -= 1;
     }
     if s[end] == b'/' {
-        return Vec::new();
+        return b"";
     }
     end += 1;
     let mut start = end;
@@ -177,7 +182,7 @@ pub(crate) fn php_basename(s: &[u8], suffix: &[u8]) -> Vec<u8> {
     if !suffix.is_empty() && suffix.len() < end - start && s[start..end].ends_with(suffix) {
         end -= suffix.len();
     }
-    s[start..end].to_vec()
+    &s[start..end]
 }
 
 /// zend_dirname (zend_compile.c:2177): mutates `path` in place and returns the
@@ -249,17 +254,25 @@ fn dirname(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn pathinfo(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let path = path_bytes(vm, &arg(args, 0));
+    let path = stat_path(vm, args);
     let opt = if has_arg(args, 1) {
         crate::vm::ops::to_long(&arg(args, 1))
     } else {
         15
     };
+    let base = basename_slice(&path, b"");
+    if matches!(opt, 2 | 4 | 8) {
+        let part = match opt {
+            2 => Some(base),
+            4 => memchr::memrchr(b'.', base).map(|dot| &base[dot + 1..]),
+            _ => Some(&base[..memchr::memrchr(b'.', base).unwrap_or(base.len())]),
+        };
+        return part.map_or_else(Zval::empty_str, |part| Zval::Str(ZStr::from_slice(part)));
+    }
     let mut a = ZArray::new();
-    let base = php_basename(&path, b"");
     if opt & 1 != 0 {
         // string.c:1606: an empty dirname (the path itself is empty) is omitted
-        let mut d = path.clone();
+        let mut d = path.to_vec();
         zend_dirname(&mut d);
         if !d.is_empty() {
             a.set(Key::from_bytes(b"dirname"), Zval::Str(ZStr::new(d)));
@@ -268,7 +281,7 @@ fn pathinfo(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if opt & 2 != 0 {
         a.set(
             Key::from_bytes(b"basename"),
-            Zval::Str(ZStr::new(base.clone())),
+            Zval::Str(ZStr::from_slice(base)),
         );
     }
     if opt & 4 != 0
@@ -296,44 +309,61 @@ fn pathinfo(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         .unwrap_or_else(Zval::empty_str)
 }
 
+pub(crate) struct RealpathCacheEntry {
+    resolved: Vec<u8>,
+    is_dir: bool,
+    expires: i64,
+}
+
 /// `realpath_cache_add` (zend_virtual_cwd.c:389): a resolved absolute path,
 /// with `expires = t + ttl`. The realpath walk adds every existing path
 /// component, which is what `realpath_cache_get()` lists.
 pub(crate) fn realpath_cache_add(vm: &mut Vm, path: &[u8], resolved: &[u8], is_dir: bool) {
-    let now = crate::builtins::datetime::now_secs();
+    let expires = realpath_cache_expiry(vm, crate::builtins::datetime::now_secs());
+    realpath_cache_store(vm, path, resolved, is_dir, expires);
+}
+
+fn realpath_cache_expiry(vm: &Vm, now: i64) -> i64 {
     let ttl = match vm.ini.get(b"realpath_cache_ttl".as_slice()) {
         Some(v) => crate::vm::ops::to_long(&Zval::Str(v.clone())),
         None => 120,
     };
-    if let Some(e) = vm.realpath_cache.iter_mut().find(|e| e.0 == path) {
-        e.1 = resolved.to_vec();
-        e.2 = is_dir;
-        e.3 = now + ttl;
+    now + ttl
+}
+
+fn realpath_cache_store(vm: &mut Vm, path: &[u8], resolved: &[u8], is_dir: bool, expires: i64) {
+    if let Some(entry) = vm.realpath_cache.get_mut(path) {
+        if entry.resolved != resolved {
+            entry.resolved.clear();
+            entry.resolved.extend_from_slice(resolved);
+        }
+        entry.is_dir = is_dir;
+        entry.expires = expires;
         return;
     }
-    vm.realpath_cache
-        .push((path.to_vec(), resolved.to_vec(), is_dir, now + ttl));
+    vm.realpath_cache.insert(
+        path.to_vec(),
+        RealpathCacheEntry {
+            resolved: resolved.to_vec(),
+            is_dir,
+            expires,
+        },
+    );
 }
 
 /// Every existing prefix of the resolved path, deepest first: the walk in
 /// `tsrm_realpath_r` caches each component as it recurses (`save && start`).
-pub(crate) fn realpath_prefixes(resolved: &[u8]) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut end = resolved.len();
-    while let Some(i) = resolved[..end].iter().rposition(|&c| c == b'/') {
-        if i == 0 {
-            break;
-        }
-        out.push(resolved[..i].to_vec());
-        end = i;
-    }
-    out
+pub(crate) fn realpath_prefixes(resolved: &[u8]) -> impl Iterator<Item = &[u8]> {
+    memchr::memchr_iter(b'/', resolved)
+        .rev()
+        .take_while(|&i| i != 0)
+        .map(|i| &resolved[..i])
 }
 
 /// `realpath_cache_get()` (filestat.c:1109).
 fn realpath_cache_get(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     let mut out = ZArray::new();
-    for (path, resolved, is_dir, expires) in &vm.realpath_cache {
+    for (path, entry) in &vm.realpath_cache {
         let mut e = ZArray::new();
         // the bucket key is FNV-1a over the requested path
         let key = realpath_cache_key(path);
@@ -344,12 +374,12 @@ fn realpath_cache_get(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
         } else {
             e.set(Key::from("key"), Zval::Double(key as f64));
         }
-        e.set(Key::from("is_dir"), Zval::Bool(*is_dir));
+        e.set(Key::from("is_dir"), Zval::Bool(entry.is_dir));
         e.set(
             Key::from("realpath"),
-            Zval::Str(ZStr::new(resolved.clone())),
+            Zval::Str(ZStr::new(entry.resolved.clone())),
         );
-        e.set(Key::from("expires"), Zval::Long(*expires));
+        e.set(Key::from("expires"), Zval::Long(entry.expires));
         out.set(Key::from_bytes(path), Zval::arr(e));
     }
     Zval::arr(out)
@@ -371,10 +401,10 @@ fn realpath_cache_size(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     let n: usize = vm
         .realpath_cache
         .iter()
-        .map(|(p, r, _, _)| {
+        .map(|(p, entry)| {
             let mut size = 48 + p.len() + 1;
-            if r.as_slice() != p.as_slice() {
-                size += r.len() + 1;
+            if entry.resolved != *p {
+                size += entry.resolved.len() + 1;
             }
             size
         })
@@ -383,106 +413,110 @@ fn realpath_cache_size(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 }
 
 fn realpath(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let path = path_bytes(vm, &arg(args, 0));
+    let path = stat_path(vm, args);
     // VCWD_REALPATH resolves "" as the cwd (zend_virtual_cwd.c:virtual_realpath)
     let full = match path.is_empty() {
-        true => vm.cwd.as_bytes().to_vec(),
-        false => abs_path(vm, &path),
+        true => Cow::Owned(vm.cwd.as_bytes().to_vec()),
+        false => absolute_path(&vm.cwd, &path),
     };
     // zend_virtual_cwd.c:592: the walk consults BG(realpath_cache) first, so a
     // path resolved earlier keeps its answer until the bucket expires or
     // clearstatcache(true, ...) drops it
     let now = crate::builtins::datetime::now_secs();
-    if let Some(pos) = vm.realpath_cache.iter().position(|e| e.0 == full) {
-        let expired = vm.realpath_cache[pos].3 < now;
-        if expired {
-            vm.realpath_cache.remove(pos);
-        } else {
-            return Zval::Str(ZStr::new(vm.realpath_cache[pos].1.clone()));
+    if let Some(entry) = vm.realpath_cache.get(full.as_ref()) {
+        if entry.expires >= now {
+            return Zval::Str(ZStr::new(entry.resolved.clone()));
         }
+        vm.realpath_cache.shift_remove(full.as_ref());
+    }
+    if let Some(is_dir) = realpath_cached_parent(vm, &full, now) {
+        realpath_cache_store(vm, &full, &full, is_dir, realpath_cache_expiry(vm, now));
+        return Zval::Str(ZStr::from_slice(&full));
     }
     // zend_virtual_cwd.c:tsrm_realpath_r with CWD_REALPATH: every component is
     // lstat'd, symlinks are read and re-resolved, and a trailing slash or a
     // non-existent final component fails even when the target exists.
-    match tsrm_realpath(&full) {
-        Some(p) => {
-            // tsrm_realpath_r caches every existing component as it walks
+    match tsrm_realpath_with_kind(&full) {
+        Some((p, is_dir)) => {
+            // Zend passes the same timestamp through the recursive walk.
+            let expires = realpath_cache_expiry(vm, now);
             for prefix in realpath_prefixes(&p) {
-                realpath_cache_add(vm, &prefix, &prefix, true);
+                realpath_cache_store(vm, prefix, prefix, true, expires);
             }
-            realpath_cache_add(
-                vm,
-                &full,
-                &p,
-                std::fs::metadata(os_path(&p))
-                    .map(|m| m.is_dir())
-                    .unwrap_or(false),
-            );
+            realpath_cache_store(vm, &full, &p, is_dir, expires);
             Zval::Str(ZStr::new(p))
         }
         // with the cwd deleted, "." keeps its literal meaning (bug #77484)
-        None if path == b"." || path == b"./" => Zval::Str(ZStr::from(".")),
+        None if matches!(path.as_ref(), b"." | b"./") => Zval::Str(ZStr::from(".")),
         None => Zval::Bool(false),
     }
 }
 
+// Zend lstat's the final component before recursively resolving its parent.
+// A cached canonical parent makes that recursion unnecessary. Symlinks still
+// go through the resolver, which reads and resolves their targets.
+fn realpath_cached_parent(vm: &Vm, full: &[u8], now: i64) -> Option<bool> {
+    let slash = memchr::memrchr(b'/', full)?;
+    let (parent, leaf) = (&full[..slash], &full[slash + 1..]);
+    if matches!(leaf, b"" | b"." | b"..") {
+        return None;
+    }
+    let entry = vm.realpath_cache.get(parent)?;
+    if !entry.is_dir || entry.expires < now || entry.resolved != parent {
+        return None;
+    }
+    let metadata = std::fs::symlink_metadata(os_path(full)).ok()?;
+    (!metadata.file_type().is_symlink()).then(|| metadata.is_dir())
+}
+
 /// `tsrm_realpath_r` (zend_virtual_cwd.c:489) for absolute paths, `CWD_REALPATH`.
 pub fn tsrm_realpath(path: &[u8]) -> Option<Vec<u8>> {
-    fn resolve(comps: &[&[u8]], depth: u32) -> Option<Vec<u8>> {
+    tsrm_realpath_with_kind(path).map(|(resolved, _)| resolved)
+}
+
+fn tsrm_realpath_with_kind(path: &[u8]) -> Option<(Vec<u8>, bool)> {
+    fn resolve(comps: &[&[u8]], depth: u32) -> Option<(Vec<u8>, bool)> {
         if depth > 40 {
             return None; // LINK_MAX
         }
-        let mut out: Vec<Vec<u8>> = Vec::new();
+        let mut current = b"/".to_vec();
+        let mut is_dir = true;
         for (n, comp) in comps.iter().enumerate() {
             if comp.is_empty() || *comp == b"." {
                 continue;
             }
             if *comp == b".." {
-                out.pop();
+                let slash = memchr::memrchr(b'/', &current).unwrap_or(0);
+                current.truncate(slash.max(1));
                 continue;
             }
-            let mut cur = b"/".to_vec();
-            for c in &out {
-                cur.extend_from_slice(c);
-                cur.push(b'/');
+            let parent_len = current.len();
+            if parent_len > 1 {
+                current.push(b'/');
             }
-            cur.extend_from_slice(comp);
-            let md = std::fs::symlink_metadata(os_path(&cur)).ok()?;
+            current.extend_from_slice(comp);
+            let md = std::fs::symlink_metadata(os_path(&current)).ok()?;
             if md.file_type().is_symlink() {
-                let target = std::fs::read_link(os_path(&cur)).ok()?;
+                let target = std::fs::read_link(os_path(&current)).ok()?;
                 let tb = target.as_os_str().as_bytes();
                 let joined = if tb.starts_with(b"/") {
-                    tb.to_vec()
+                    target.into_os_string().into_vec()
                 } else {
-                    let mut j = b"/".to_vec();
-                    for c in &out {
-                        j.extend_from_slice(c);
-                        j.push(b'/');
-                    }
-                    j.extend_from_slice(tb);
-                    j
+                    current.truncate(parent_len + usize::from(parent_len > 1));
+                    current.extend_from_slice(tb);
+                    current
                 };
                 let mut rest = split_comps(&joined);
                 rest.extend_from_slice(&comps[n + 1..]);
                 return resolve(&rest, depth + 1);
             }
+            is_dir = md.is_dir();
             // a non-final component must be a directory (cwd.c:940)
-            if n + 1 != comps.len() && !md.is_dir() {
+            if n + 1 != comps.len() && !is_dir {
                 return None;
             }
-            out.push(comp.to_vec());
         }
-        let mut res = b"/".to_vec();
-        for (i, c) in out.iter().enumerate() {
-            if i > 0 {
-                res.push(b'/');
-            }
-            res.extend_from_slice(c);
-        }
-        if res.is_empty() {
-            res.push(b'/');
-        }
-        Some(res)
+        Some((current, is_dir))
     }
     let comps = split_comps(path);
     resolve(&comps, 0)
@@ -582,26 +616,39 @@ fn read_body(vm: &mut Vm, s: &mut Stream, offset: i64, length: Option<u64>) -> R
     // `file_get_contents` disables the read buffer on a stdio stream
     // (file.c:416), so each php_stream_read goes straight to the ops
     s.chunk_size = 1;
+    const CHUNK_SIZE: u64 = 8192;
     let max = length.unwrap_or(u64::MAX);
-    let mut buf = Vec::new();
-    // `_php_stream_copy_to_mem`: the first read asks for the stream's size
-    // plus CHUNK_SIZE, and that count is what a read error quotes
-    let mut chunk = stream_stat(s)
-        .map(|b| {
-            (b.size as u64)
-                .saturating_sub(offset.max(0) as u64)
-                .saturating_add(8192)
-        })
-        .unwrap_or(8192);
-    if max != u64::MAX && chunk > max {
-        chunk = max;
+    if max == 0 {
+        return Ok(Vec::new());
     }
-    while (buf.len() as u64) < max {
-        let n = (max - buf.len() as u64).min(chunk) as usize;
-        match s.read_some(n, vm) {
+    // _php_stream_copy_to_mem fills the available space before growing it.
+    // In particular, a short read leaves only the remaining room for the
+    // next read, even if the original buffer was sized for a large file.
+    let small_limit = max < 4 * CHUNK_SIZE;
+    let mut capacity = if small_limit {
+        max
+    } else {
+        stream_stat(s)
+            .filter(|stat| stat.size > 0)
+            .map_or(CHUNK_SIZE, |stat| {
+                (stat.size as u64)
+                    .saturating_sub(s.position.max(0) as u64)
+                    .saturating_add(CHUNK_SIZE)
+            })
+            .min(max)
+    };
+    let mut buf = Vec::new();
+    while (buf.len() as u64) < max && (!small_limit || !s.eof(vm)) {
+        let used = buf.len() as u64;
+        let room = (capacity - used).min(usize::MAX as u64) as usize;
+        match s.read_some(room, vm) {
             Some(b) if b.is_empty() => break,
+            Some(b) if buf.is_empty() => buf = b,
             Some(b) => buf.extend_from_slice(&b),
             None => break, // copy_to_mem treats a failed read as end of data
+        }
+        if !small_limit && capacity.saturating_sub(buf.len() as u64) <= CHUNK_SIZE / 4 {
+            capacity = capacity.saturating_add(CHUNK_SIZE).min(max);
         }
     }
     Ok(buf)
@@ -1210,6 +1257,28 @@ pub(crate) fn stat_of(md: &std::fs::Metadata) -> StatBuf {
     }
 }
 
+/// The last successful lstat and stat queries (BG(CurrentLStatFile) and
+/// BG(CurrentStatFile)).
+#[derive(Default)]
+pub struct StatCache([Option<(Vec<u8>, StatBuf)>; 2]);
+
+impl StatCache {
+    pub fn clear(&mut self) {
+        self.0 = [None, None];
+    }
+
+    fn store(&mut self, follow: bool, path: &[u8], stat: StatBuf) {
+        let slot = &mut self.0[usize::from(follow)];
+        if let Some((name, cached)) = slot {
+            name.clear();
+            name.extend_from_slice(path);
+            *cached = stat;
+        } else {
+            *slot = Some((path.to_vec(), stat));
+        }
+    }
+}
+
 /// `PHP_STREAM_URL_STAT_*` (php_streams.h:452).
 const URL_STAT_LINK: i64 = 1;
 const URL_STAT_QUIET: i64 = 2;
@@ -1225,50 +1294,41 @@ pub(crate) fn do_stat(vm: &mut Vm, path: &[u8], flags: i64) -> Option<StatBuf> {
     let follow = flags & URL_STAT_LINK == 0;
     // filestat.c:1274: the cache is consulted before the wrapper runs;
     // php_stat keeps the stat and lstat results apart (BG(CurrentStatFile)
-    // vs BG(CurrentLStatFile)), so the key carries `follow`
-    let key = (path.to_vec(), follow);
-    if let Some(hit) = vm.ext.stat_cache.get(&key) {
-        return Some(*hit);
+    // vs BG(CurrentLStatFile)), so look in its corresponding cache.
+    let cache_index = usize::from(follow);
+    if let Some((cached_path, stat)) = &vm.ext.stat_cache.0[cache_index]
+        && cached_path == path
+    {
+        return Some(*stat);
     }
     // the phar wrapper answers its own stat (phar_wrapper_stat)
-    if path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"phar://") {
-        return super::phar::stream::stat_buf(vm, path);
-    }
-    // the ftp wrapper answers its own url_stat; stat() passes no context
-    if let Some(scheme) = crate::builtins::streams::path_scheme(path) {
-        if scheme.eq_ignore_ascii_case(b"ftp") || scheme.eq_ignore_ascii_case(b"ftps") {
-            let b = super::ftp_wrapper::url_stat(vm, path, &None)?;
-            if follow {
-                vm.ext.stat_cache.insert(key, b);
-            }
-            return Some(b);
-        }
-    }
-    // php_stat locates a wrapper first: a user wrapper's url_stat answers,
-    // and only the plain-files wrapper reaches the filesystem
-    if let Some(class) = crate::builtins::streams::user_wrapper_class(vm, path) {
+    let stat = if path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"phar://") {
+        super::phar::stream::stat_buf(vm, path)?
+    } else if crate::builtins::streams::path_scheme(path).is_some_and(|scheme| {
+        scheme.eq_ignore_ascii_case(b"ftp") || scheme.eq_ignore_ascii_case(b"ftps")
+    }) {
+        super::ftp_wrapper::url_stat(vm, path, &None)?
+    } else if let Some(class) = crate::builtins::streams::user_wrapper_class(vm, path) {
         let mut us = super::userstream::new_wrapper(vm, &class, &None)?;
         let fields = us.url_stat(vm, path, flags)?;
-        let b = fields_to_stat(&fields);
-        if follow {
-            vm.ext.stat_cache.insert(key, b);
-        }
-        return Some(b);
-    }
-    let full = abs_path(vm, path);
-    let md = if follow {
-        std::fs::metadata(os_path(&full))
+        fields_to_stat(&fields)
     } else {
-        std::fs::symlink_metadata(os_path(&full))
+        let full = absolute_path(&vm.cwd, path);
+        let metadata = if follow {
+            std::fs::metadata(os_path(&full))
+        } else {
+            std::fs::symlink_metadata(os_path(&full))
+        };
+        stat_of(&metadata.ok()?)
     };
-    match md {
-        Ok(md) => {
-            let buf = stat_of(&md);
-            vm.ext.stat_cache.insert(key, buf);
-            Some(buf)
-        }
-        Err(_) => None,
+    if !follow {
+        vm.ext.stat_cache.store(false, path, stat);
     }
+    // lstat on a non-link also supplies the follow result.
+    if follow || stat.mode & 0o170000 != 0o120000 {
+        vm.ext.stat_cache.store(true, path, stat);
+    }
+    Some(stat)
 }
 
 /// The flag set php_stat uses: `stat()`/`lstat()` pass IGNORE_OPEN_BASEDIR,
@@ -1504,7 +1564,7 @@ fn bad_stat_path(vm: &mut Vm, name: &str, path: &[u8]) -> bool {
 }
 
 fn stat_field(vm: &mut Vm, args: &mut [Zval], name: &str, pick: fn(&StatBuf) -> i64) -> Zval {
-    let path = path_bytes(vm, &arg(args, 0));
+    let path = stat_path(vm, args);
     if bad_stat_path(vm, name, &path) {
         return Zval::Bool(false);
     }
@@ -1549,8 +1609,15 @@ fn fileinode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     stat_field(vm, args, "fileinode", |b| b.ino)
 }
 
+fn stat_path<'a>(vm: &Vm, args: &'a [Zval]) -> Cow<'a, [u8]> {
+    match args.first() {
+        Some(Zval::Str(path)) => Cow::Borrowed(path.as_bytes()),
+        _ => Cow::Owned(path_bytes(vm, &arg(args, 0))),
+    }
+}
+
 fn file_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let path = path_bytes(vm, &arg(args, 0));
+    let path = stat_path(vm, args);
     // filestat.c:764: empty and NUL-byte paths never exist
     if path.is_empty() || path.contains(&0) {
         return Zval::Bool(false);
@@ -1572,7 +1639,7 @@ fn file_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn type_check(vm: &mut Vm, args: &mut [Zval], want: fn(&StatBuf) -> bool) -> Zval {
-    let path = path_bytes(vm, &arg(args, 0));
+    let path = stat_path(vm, args);
     // same access-check rule as file_exists (filestat.c:759)
     if check_open_basedir(vm, &path) {
         return Zval::Bool(false);
@@ -1592,7 +1659,7 @@ fn is_dir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     type_check(vm, args, |b| b.mode & S_IFMT == S_IFDIR)
 }
 fn is_link(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let path = path_bytes(vm, &arg(args, 0));
+    let path = stat_path(vm, args);
     if check_open_basedir(vm, &path) {
         return Zval::Bool(false);
     }
@@ -1642,7 +1709,7 @@ pub(crate) fn able_check(vm: &mut Vm, path: &[u8], which: i32) -> bool {
 /// filestat.c:764: an empty or NUL-byte path is never accessible, silently
 /// (the R/W/X types are existence checks, so the NUL warning is skipped).
 fn able(vm: &mut Vm, args: &mut [Zval], which: i32) -> Zval {
-    let path = path_bytes(vm, &arg(args, 0));
+    let path = stat_path(vm, args);
     if path.is_empty() || path.contains(&0) {
         return Zval::Bool(false);
     }
@@ -1663,7 +1730,7 @@ fn cstring(b: &[u8]) -> std::ffi::CString {
 }
 
 fn filetype(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let path = path_bytes(vm, &arg(args, 0));
+    let path = stat_path(vm, args);
     if bad_stat_path(vm, "filetype", &path) {
         return Zval::Bool(false);
     }
@@ -1701,17 +1768,13 @@ fn clearstatcache(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     // buckets go too; the first argument defaults to false
     let clear_realpath = has_arg(args, 0) && crate::vm::ops::truthy(&arg(args, 0));
     let path = arg(args, 1);
-    if has_arg(args, 1) && !path.is_null() && !matches!(&path, Zval::Str(st) if st.is_empty()) {
-        let path = path_bytes(vm, &path);
-        vm.ext.stat_cache.remove(&(path.clone(), true));
-        vm.ext.stat_cache.remove(&(path.clone(), false));
-        if clear_realpath {
+    vm.ext.stat_cache.clear();
+    if clear_realpath {
+        if has_arg(args, 1) && !path.is_null() && !matches!(&path, Zval::Str(st) if st.is_empty()) {
+            let path = path_bytes(vm, &path);
             // realpath_cache_del: only that one bucket
-            vm.realpath_cache.retain(|e| e.0 != path);
-        }
-    } else {
-        vm.ext.stat_cache.clear();
-        if clear_realpath {
+            vm.realpath_cache.shift_remove(path.as_slice());
+        } else {
             vm.realpath_cache.clear();
         }
     }
@@ -2108,16 +2171,6 @@ pub(crate) fn is_stream_path(path: &[u8]) -> bool {
 /// `path_for_open` keeps the whole URL (streams.c:2046), and both `php_stat`
 /// (filestat.c:768) and `_php_stream_fopen` (plain_wrapper.c:1168) then expand
 /// it against the cwd, so `..` can climb out of it (bug76857).
-/// The path the plain-files opener sees: `file://` dropped, everything else
-/// as written (`php_stream_locate_url_wrapper`).
-pub(crate) fn strip_file_scheme(path: &[u8]) -> Vec<u8> {
-    if path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"file://") {
-        path[7..].to_vec()
-    } else {
-        path.to_vec()
-    }
-}
-
 pub(crate) fn unknown_wrapper_path(vm: &Vm, path: &[u8]) -> Vec<u8> {
     if !is_stream_path(path) {
         return abs_path(vm, path);
@@ -2836,11 +2889,11 @@ pub(crate) fn dir_entries(vm: &mut Vm, path: &[u8]) -> Result<Vec<Vec<u8>>, std:
         return super::phar::stream::read_dir(vm, path)
             .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT));
     }
-    let full = abs_path(vm, path);
+    let full = absolute_path(&vm.cwd, path);
     let rd = std::fs::read_dir(os_path(&full))?;
     let mut names = vec![b".".to_vec(), b"..".to_vec()];
     for e in rd.flatten() {
-        names.push(e.file_name().as_bytes().to_vec());
+        names.push(e.file_name().into_vec());
     }
     Ok(names)
 }

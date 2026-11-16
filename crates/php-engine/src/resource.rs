@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
 use std::rc::Rc;
 
 use crate::vm::Vm;
@@ -288,14 +289,39 @@ impl Stream {
                 }
             }
         }
-        let mut buf = vec![0u8; n];
-        let mut plain = false;
-        let got = match &mut self.data {
-            StreamData::File(f) => {
-                // plain_wrapper.c:502: a plain-file read clears the stat cache
-                plain = true;
-                f.read(&mut buf)
+        if let StreamData::File(file) = &mut self.data {
+            let mut bytes = Vec::<u8>::with_capacity(n);
+            // Match File::read's limit on platforms that reject larger reads.
+            let limit = if cfg!(target_vendor = "apple") {
+                libc::c_int::MAX as usize
+            } else {
+                libc::ssize_t::MAX as usize
+            };
+            // SAFETY: the buffer owns n writable bytes. read(2) initializes only the
+            // returned byte count, which we expose after checking for errors.
+            let count =
+                unsafe { libc::read(file.as_raw_fd(), bytes.as_mut_ptr().cast(), n.min(limit)) };
+            if count < 0 {
+                return Err(std::io::Error::last_os_error());
             }
+            // plain_wrapper.c:502: a plain-file read clears the stat cache
+            vm.ext.stat_cache.clear();
+            let count = count as usize;
+            if count == 0 {
+                self.eof = true;
+            } else {
+                // SAFETY: a successful read initialized these bytes.
+                unsafe { bytes.set_len(count) };
+                self.pending_read = Some(if count == n {
+                    bytes
+                } else {
+                    bytes.as_slice().to_vec()
+                });
+            }
+            return Ok(count);
+        }
+        let mut buf = vec![0u8; n];
+        let got = match &mut self.data {
             StreamData::Stdin => std::io::stdin().read(&mut buf),
             StreamData::PipeRead(p) => p.read(&mut buf),
             StreamData::Duplex(f) => f.read(&mut buf),
@@ -393,22 +419,14 @@ impl Stream {
             },
             // phar_stream_read: stop at the entry's end and set eof there
             StreamData::Phar(p) => {
-                let bytes = p.read(n);
-                let k = bytes.len();
-                buf[..k].copy_from_slice(&bytes);
-                let len = p.len();
-                if k == 0 || p.pos >= len {
-                    self.eof = true;
-                }
+                let (k, at_end) = p.read_into(&mut buf);
+                self.eof |= k == 0 || at_end;
                 Ok(k)
             }
             // the stdio ops read through a real read(2): a plain file opened
             // "w" gives EBADF
             _ => Err(std::io::Error::from_raw_os_error(libc::EBADF)),
         }?;
-        if plain {
-            vm.ext.stat_cache.clear();
-        }
         match got {
             // a userspace read reports EOF through stream_eof only (userspace.c:664),
             // never through a zero-length stream_read
@@ -470,7 +488,12 @@ impl Stream {
                     }
                 };
                 self.position = self.position.saturating_add(got as i64);
-                out.extend_from_slice(&self.take_pending());
+                let bytes = self.take_pending();
+                if out.is_empty() {
+                    out = bytes;
+                } else {
+                    out.extend_from_slice(&bytes);
+                }
                 if got == 0 || out.len() >= n || !matches!(self.stream_type, "MEMORY" | "TEMP") {
                     break;
                 }

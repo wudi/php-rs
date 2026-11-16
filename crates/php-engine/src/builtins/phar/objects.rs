@@ -2154,6 +2154,22 @@ fn extract_to(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             );
             return Zval::Null;
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = ent.flags & super::PHAR_ENT_PERM_MASK;
+            if std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode)).is_err() {
+                vm.throw_error(
+                    "PharException",
+                    format!(
+                        "Cannot extract \"{}\" to \"{}\", setting file permissions failed",
+                        e(&ent.filename),
+                        target.display()
+                    ),
+                );
+                return Zval::Null;
+            }
+        }
     }
     Zval::Bool(true)
 }

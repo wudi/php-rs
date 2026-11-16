@@ -97,11 +97,11 @@ pub fn is_serializable_impl(ce: &ClassEntry) -> bool {
 /// `C:<len>:"<name>":<datalen>:{<payload>}` for a `ce->serialize` handler.
 fn ser_c_payload(buf: &mut Vec<u8>, name: &[u8], payload: &[u8]) {
     buf.extend_from_slice(b"C:");
-    buf.extend_from_slice(name.len().to_string().as_bytes());
+    buf.extend_from_slice(itoa::Buffer::new().format(name.len()).as_bytes());
     buf.extend_from_slice(b":\"");
     buf.extend_from_slice(name);
     buf.extend_from_slice(b"\":");
-    buf.extend_from_slice(payload.len().to_string().as_bytes());
+    buf.extend_from_slice(itoa::Buffer::new().format(payload.len()).as_bytes());
     buf.extend_from_slice(b":{");
     buf.extend_from_slice(payload);
     buf.push(b'}');
@@ -169,13 +169,13 @@ fn add_var_hash(st: &RefCell<SerState>, v: &Zval) -> i64 {
 
 fn ser_long(buf: &mut Vec<u8>, l: i64) {
     buf.extend_from_slice(b"i:");
-    buf.extend_from_slice(l.to_string().as_bytes());
+    buf.extend_from_slice(itoa::Buffer::new().format(l).as_bytes());
     buf.push(b';');
 }
 
 fn ser_string(buf: &mut Vec<u8>, s: &[u8]) {
     buf.extend_from_slice(b"s:");
-    buf.extend_from_slice(s.len().to_string().as_bytes());
+    buf.extend_from_slice(itoa::Buffer::new().format(s.len()).as_bytes());
     buf.extend_from_slice(b":\"");
     buf.extend_from_slice(s);
     buf.extend_from_slice(b"\";");
@@ -199,7 +199,7 @@ fn ser_class_name(buf: &mut Vec<u8>, o: &ZObj) -> bool {
         (o.ce().name.clone(), false)
     };
     buf.extend_from_slice(b"O:");
-    buf.extend_from_slice(name.len().to_string().as_bytes());
+    buf.extend_from_slice(itoa::Buffer::new().format(name.len()).as_bytes());
     buf.extend_from_slice(b":\"");
     buf.extend_from_slice(&name);
     buf.extend_from_slice(b"\":");
@@ -228,7 +228,7 @@ fn ser_nested(
     st: &RefCell<SerState>,
     parent_arr: Option<&Rc<ZArray>>,
 ) {
-    buf.extend_from_slice(count.to_string().as_bytes());
+    buf.extend_from_slice(itoa::Buffer::new().format(count).as_bytes());
     buf.extend_from_slice(b":{");
     if count > 0 {
         for (k, v) in entries {
@@ -268,10 +268,14 @@ fn ser_intern(vm: &mut Vm, buf: &mut Vec<u8>, v: &Zval, st: &RefCell<SerState>) 
             buf.extend_from_slice(b"N;");
             return;
         } else if v.is_ref() {
-            buf.extend_from_slice(format!("R:{already};").as_bytes());
+            buf.extend_from_slice(b"R:");
+            buf.extend_from_slice(itoa::Buffer::new().format(already).as_bytes());
+            buf.push(b';');
             return;
         } else if matches!(v, Zval::Obj(_)) {
-            buf.extend_from_slice(format!("r:{already};").as_bytes());
+            buf.extend_from_slice(b"r:");
+            buf.extend_from_slice(itoa::Buffer::new().format(already).as_bytes());
+            buf.push(b';');
             return;
         }
     }
@@ -314,7 +318,11 @@ fn ser_object(vm: &mut Vm, buf: &mut Vec<u8>, o: &ZObj, st: &RefCell<SerState>) 
     if ce.is_enum() {
         let case = super::enums::case_name(o);
         buf.extend_from_slice(b"E:");
-        buf.extend_from_slice((ce.name.len() + 1 + case.len()).to_string().as_bytes());
+        buf.extend_from_slice(
+            itoa::Buffer::new()
+                .format(ce.name.len() + 1 + case.len())
+                .as_bytes(),
+        );
         buf.extend_from_slice(b":\"");
         buf.extend_from_slice(&ce.name);
         buf.push(b':');

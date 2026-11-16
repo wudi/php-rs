@@ -61,18 +61,25 @@ pub(crate) struct TypeCtx {
 
 impl Vm {
     fn class_matches(&mut self, o: &crate::object::ZObj, n: &ZStr, ctx: &TypeCtx) -> bool {
-        let lc = n.to_ascii_lowercase();
-        let ce = match lc.as_bytes() {
-            b"self" => ctx.scope.clone(),
-            b"parent" => ctx.scope.as_ref().and_then(|s| s.parent.clone()),
-            _ => {
-                if o.ce().lcname == lc {
-                    return true;
-                }
-                self.find_class_noload(n)
-            }
-        };
-        ce.is_some_and(|c| o.ce().instance_of(&c))
+        let name = n.as_bytes();
+        let actual = o.ce();
+        if name.eq_ignore_ascii_case(b"self") {
+            return ctx
+                .scope
+                .as_ref()
+                .is_some_and(|class| actual.instance_of(class));
+        }
+        if name.eq_ignore_ascii_case(b"parent") {
+            return ctx
+                .scope
+                .as_ref()
+                .and_then(|scope| scope.parent.as_ref())
+                .is_some_and(|class| actual.instance_of(class));
+        }
+        actual.lcname.eq_ignore_ascii_case(name)
+            || self
+                .find_class_noload(name)
+                .is_some_and(|class| actual.instance_of(&class))
     }
 
     /// Does `v` satisfy `t` without coercion?
@@ -94,8 +101,7 @@ impl Vm {
                             }
                         }
                         TypeClass::Inter(ns) => {
-                            let o2 = o.clone();
-                            if ns.iter().all(|n| self.class_matches(&o2, n, ctx)) {
+                            if ns.iter().all(|n| self.class_matches(o, n, ctx)) {
                                 return true;
                             }
                         }

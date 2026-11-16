@@ -1,5 +1,6 @@
 //! ext/json: `json_encoder.c`, `json_scanner.re`, `json_parser.y`, `json.c`.
 
+use std::borrow::Cow;
 use std::rc::Rc;
 
 use super::{arg, has_arg};
@@ -204,8 +205,26 @@ fn escape_string(vm: &Vm, buf: &mut Vec<u8>, s: &[u8], options: i64, enc: &mut E
     let checkpoint = buf.len();
     buf.reserve(s.len() + 2);
     buf.push(b'"');
+    let copy_ascii_runs = options & (HEX_TAG | HEX_AMP | HEX_APOS) == 0;
+    let escape_slashes = options & UNESCAPED_SLASHES == 0;
     let mut i = 0;
     while i < s.len() {
+        if copy_ascii_runs {
+            let tail = &s[i..];
+            let ordinary = tail
+                .iter()
+                .position(|&c| {
+                    !(0x20..0x80).contains(&c)
+                        || matches!(c, b'"' | b'\\')
+                        || (escape_slashes && c == b'/')
+                })
+                .unwrap_or(tail.len());
+            buf.extend_from_slice(&tail[..ordinary]);
+            i += ordinary;
+            if i == s.len() {
+                break;
+            }
+        }
         let c = s[i];
         if c >= 0x80 {
             let (us, pos, ok) = next_utf8_char(&s[i..]);
@@ -622,7 +641,7 @@ fn json_encode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 // ---- scanner (json_scanner.re) ------------------------------------------------------------------
 
-enum Tok {
+enum Tok<'a> {
     LBrace,
     RBrace,
     LBracket,
@@ -631,9 +650,47 @@ enum Tok {
     Comma,
     Value(Zval),
     /// T_STRING / T_ESTRING (usable as a key)
-    Str(Vec<u8>),
+    Str(Cow<'a, [u8]>),
     Eoi,
     Error,
+}
+
+// Test whole words for control bytes, high bytes, quotes and backslashes.
+// If a word has any of them, the scalar loop locates the first one.
+fn plain_ascii_prefix(bytes: &[u8]) -> usize {
+    const HIGH_BITS: u64 = u64::from_ne_bytes([0x80; 8]);
+
+    fn contains_zero(word: u64) -> bool {
+        const LOW_BITS: u64 = u64::from_ne_bytes([1; 8]);
+        word.wrapping_sub(LOW_BITS) & !word & HIGH_BITS != 0
+    }
+
+    let mut remaining = bytes;
+    while let Some((chunk, tail)) = remaining.split_first_chunk::<8>() {
+        let word = u64::from_ne_bytes(*chunk);
+        // If every input byte is ASCII, the first byte below 0x20
+        // sets a high bit on subtraction. Later borrows cannot clear it.
+        let controls = word.wrapping_sub(u64::from_ne_bytes([0x20; 8]));
+        if (word | controls) & HIGH_BITS != 0
+            || contains_zero(word ^ u64::from_ne_bytes([b'"'; 8]))
+            || contains_zero(word ^ u64::from_ne_bytes([b'\\'; 8]))
+        {
+            break;
+        }
+        remaining = tail;
+    }
+    bytes.len() - remaining.len()
+        + remaining
+            .iter()
+            .position(|&c| !(0x20..0x80).contains(&c) || matches!(c, b'"' | b'\\'))
+            .unwrap_or(remaining.len())
+}
+
+fn decoded_string(bytes: Cow<'_, [u8]>) -> ZStr {
+    match bytes {
+        Cow::Borrowed(bytes) => ZStr::from_slice(bytes),
+        Cow::Owned(bytes) => ZStr::new(bytes),
+    }
 }
 
 struct Parser<'a> {
@@ -694,7 +751,7 @@ impl<'a> Parser<'a> {
         self.s.get(i).copied().unwrap_or(0)
     }
 
-    fn err(&mut self, code: i64) -> Tok {
+    fn err(&mut self, code: i64) -> Tok<'a> {
         self.errcode = code;
         Tok::Error
     }
@@ -710,7 +767,7 @@ impl<'a> Parser<'a> {
         Some(v)
     }
 
-    fn scan(&mut self) -> Tok {
+    fn scan(&mut self) -> Tok<'a> {
         loop {
             let c = self.at(self.pos);
             match c {
@@ -807,7 +864,7 @@ impl<'a> Parser<'a> {
                 if !bigint {
                     return Tok::Value(Zval::Long(txt.parse::<i64>().unwrap_or(0)));
                 } else if self.options & BIGINT_AS_STRING != 0 {
-                    return Tok::Str(text.to_vec());
+                    return Tok::Str(Cow::Borrowed(text));
                 } else {
                     return Tok::Value(Zval::Double(txt.parse::<f64>().unwrap_or(0.0)));
                 }
@@ -828,11 +885,21 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn scan_string(&mut self) -> Tok {
+    fn scan_string(&mut self) -> Tok<'a> {
         let s = self.s;
         let mut out = Vec::new();
         let mut p = self.pos;
         loop {
+            // Copy ordinary ASCII in one span. Composer manifests mostly
+            // contain unescaped keys, version constraints and URLs.
+            let tail = &s[p..];
+            let ascii = plain_ascii_prefix(tail);
+            if p == self.pos && tail.get(ascii) == Some(&b'"') {
+                self.pos = p + ascii + 1;
+                return Tok::Str(Cow::Borrowed(&tail[..ascii]));
+            }
+            out.extend_from_slice(&tail[..ascii]);
+            p += ascii;
             if p >= s.len() {
                 return self.err(ERROR_CTRL_CHAR);
             }
@@ -842,7 +909,7 @@ impl<'a> Parser<'a> {
             }
             if c == b'"' {
                 self.pos = p + 1;
-                return Tok::Str(out);
+                return Tok::Str(Cow::Owned(out));
             }
             if c == b'\\' {
                 let e = self.at(p + 1);
@@ -898,11 +965,6 @@ impl<'a> Parser<'a> {
                 }
                 continue;
             }
-            if c < 0x80 {
-                out.push(c);
-                p += 1;
-                continue;
-            }
             match utf8_seq(s, p) {
                 Some(n) => {
                     out.extend_from_slice(&s[p..p + n]);
@@ -949,12 +1011,12 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn value(&mut self, t: Tok) -> Option<Zval> {
+    fn value(&mut self, t: Tok<'a>) -> Option<Zval> {
         match t {
             Tok::LBrace => self.object(),
             Tok::LBracket => self.array(),
             Tok::Value(v) => Some(v),
-            Tok::Str(s) => Some(Zval::Str(ZStr::new(s))),
+            Tok::Str(s) => Some(Zval::Str(decoded_string(s))),
             _ => self.fail(),
         }
     }
@@ -1012,7 +1074,7 @@ impl<'a> Parser<'a> {
                                 }
                                 let mut d = o.dyn_props.borrow_mut();
                                 d.get_or_insert_with(|| Box::new(ZArray::new()))
-                                    .set(Key::Str(ZStr::new(key)), v);
+                                    .set(Key::Str(decoded_string(key)), v);
                             }
                             _ => {}
                         }

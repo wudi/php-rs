@@ -123,8 +123,8 @@ pub struct ClassEntry {
     pub pending_parent: Option<ZStr>,
     /// all implemented interfaces (inherited first, then own)
     pub interfaces: Vec<Rc<ClassEntry>>,
-    /// interfaces named in the declaration (for reflection order)
-    pub direct_interfaces: Vec<ZStr>,
+    /// Unresolved interface names while linking, or declared aliases after linking.
+    pub extra_interface_names: Vec<ZStr>,
     pub traits: Vec<Rc<ClassEntry>>,
     /// `as` aliases: alias => "Trait::method" (declaration order)
     pub trait_aliases: Vec<(ZStr, ZStr)>,
@@ -150,6 +150,8 @@ pub struct ClassEntry {
     pub line_start: u32,
     pub line_end: u32,
     pub builtin: Option<&'static crate::builtins::BuiltinClass>,
+    /// The class or an ancestor may provide internal object handlers.
+    pub(crate) has_internal_handlers: bool,
     /// enum case objects (by case name), created lazily
     pub enum_cases: RefCell<IndexMap<ZStr, Zval>>,
     /// `zend_enum_build_backed_enum_table` succeeded for this class
@@ -172,7 +174,7 @@ impl ClassEntry {
             parent: None,
             pending_parent: None,
             interfaces: Vec::new(),
-            direct_interfaces: Vec::new(),
+            extra_interface_names: Vec::new(),
             traits: Vec::new(),
             trait_aliases: Vec::new(),
             consts: IndexMap::new(),
@@ -191,6 +193,7 @@ impl ClassEntry {
             line_start: 0,
             line_end: 0,
             builtin: None,
+            has_internal_handlers: false,
             enum_cases: RefCell::new(IndexMap::new()),
             backed_ok: Cell::new(false),
         }
@@ -237,6 +240,7 @@ impl ClassEntry {
         self.instance_of(&class_by_id(id))
     }
 
+    /// Compare against an ASCII-lowercased class or interface name.
     pub fn is_subclass_of_name(&self, lcname: &[u8]) -> bool {
         if self.lcname.as_bytes() == lcname {
             return true;
@@ -256,10 +260,10 @@ impl ClassEntry {
         {
             return true;
         }
-        // mid-link: `interface_names` are known before the interface CEs are
-        // fetched (parent fetch may still be in progress)
+        // Names that are still unlinked, or alias spellings not represented
+        // by the canonical interface entries.
         if self
-            .direct_interfaces
+            .extra_interface_names
             .iter()
             .any(|i| i.eq_ignore_ascii_case(lcname))
         {
@@ -277,7 +281,7 @@ impl ClassEntry {
                     return true;
                 }
             }
-            if c.direct_interfaces
+            if c.extra_interface_names
                 .iter()
                 .any(|i| i.eq_ignore_ascii_case(lcname))
             {
@@ -354,7 +358,7 @@ pub fn register_unlinked_pending(
 ) {
     let mut ce = ClassEntry::placeholder(id, name.clone());
     ce.pending_parent = parent_name.cloned();
-    ce.direct_interfaces = interface_names.to_vec();
+    ce.extra_interface_names = interface_names.to_vec();
     CLASSES.with(|c| c.borrow_mut()[id as usize] = Rc::new(ce));
 }
 

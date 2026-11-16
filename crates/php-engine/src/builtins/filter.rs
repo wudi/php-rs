@@ -811,9 +811,8 @@ fn php_filter_validate_url(vm: &mut Vm, ctx: &Ctx, value: &mut Zval) -> FilterRe
         return validation_failed(vm, ctx, value);
     };
 
-    let ci_eq =
-        |a: &Option<Vec<u8>>, b: &[u8]| a.as_deref().is_some_and(|v| v.eq_ignore_ascii_case(b));
-    if ci_eq(&u.scheme, b"http") || ci_eq(&u.scheme, b"https") {
+    let ci_eq = |a: Option<&[u8]>, b: &[u8]| a.is_some_and(|v| v.eq_ignore_ascii_case(b));
+    if ci_eq(u.scheme.as_deref(), b"http") || ci_eq(u.scheme.as_deref(), b"https") {
         let Some(host) = &u.host else {
             return validation_failed(vm, ctx, value);
         };

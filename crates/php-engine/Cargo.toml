@@ -10,15 +10,22 @@ php-ast = { path = "../php-ast" }
 php-lexer = { path = "../php-lexer" }
 php-parser = { path = "../php-parser" }
 hashbrown = "0.17"
+smallvec = "1"
 libc = "0.2"
+errno = "0.3"
 glob = "0.3.4"
 fluent-uri = "0.4.1"
 encoding_rs = "0.8"
 xmloxide = { version = "=0.5.0", default-features = false }
 xmlparser = "0.13.6"
 indexmap = "2"
+itoa = "1"
+memchr = "2"
 corosensei = "0.3"
 pcre2-sys = "0.2"
+jsonschema = { version = "=0.58.3", default-features = false }
+regex = "1"
+serde_json = "1"
 curl = "=0.4.51"
 curl-sys = "=0.4.91"
 md-5 = "0.11.0"

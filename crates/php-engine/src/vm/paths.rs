@@ -229,15 +229,12 @@ impl Vm {
                 Loc::Ptr(unsafe { follow(p, &mut keep) })
             }
         };
-        let segs = path.segs;
-        let n = segs.len();
-        // `ZEND_FETCH_DIM_OBJ`: a dim whose result is fetched as a property
-        let next_is_obj: Vec<bool> = (0..n)
-            .map(|i| matches!(segs.get(i + 1), Some(Seg::Obj(_))))
-            .collect();
-        for (i, seg) in segs.into_iter().enumerate() {
-            let last = i + 1 == n;
-            let as_object = next_is_obj[i] || (last && container_is_object);
+        let mut segs = path.segs.into_iter();
+        while let Some(seg) = segs.next() {
+            let last = segs.as_slice().is_empty();
+            // `ZEND_FETCH_DIM_OBJ`: a dim whose result is fetched as a property
+            let as_object = matches!(segs.as_slice().first(), Some(Seg::Obj(_)))
+                || (last && container_is_object);
             // Zend frees an IS_VAR temporary as soon as the next fetch consumed
             // it (FREE_OP1), not at the end of the whole chain. The difference
             // is visible in SimpleXML's object handles: a view kept alive until
@@ -770,6 +767,15 @@ impl Vm {
     pub(crate) fn op_assign_op(&mut self, fi: usize, op: &Op) {
         let v = self.rd(fi, op.op2);
         let code = opcode_from_ext(op.ext);
+        if code == Opcode::Concat
+            && op.result.is_unused()
+            && let Operand::Cv(i) = op.op1
+            && let Zval::Str(suffix) = &v
+            && let Zval::Str(current) = &mut self.frames[fi].slots[i as usize]
+        {
+            current.append(suffix);
+            return;
+        }
         let (p, _keep) = match op.op1 {
             Operand::Cv(i) => {
                 let mut keep = Vec::new();
@@ -830,7 +836,7 @@ impl Vm {
                 if let Zval::Str(s) = &v {
                     let z = unsafe { &mut *p };
                     if let Zval::Str(cur) = z {
-                        cur.make_mut().extend_from_slice(s);
+                        cur.append(s);
                         return Some(z.clone());
                     }
                 } else {
@@ -847,7 +853,7 @@ impl Vm {
                         && ZStr::ptr_eq(cur, &left)
                     {
                         drop(left);
-                        cur.make_mut().extend_from_slice(&right);
+                        cur.append(&right);
                         return Some(z.clone());
                     }
                     let mut bytes = left.as_bytes().to_vec();

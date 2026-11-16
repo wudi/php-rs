@@ -160,6 +160,8 @@ unsafe extern "C" {
     icu!(u_getPropertyName(property: c_int, nameChoice: c_int) -> *const c_char);
     icu!(u_getPropertyValueEnum(property: c_int, alias: *const c_char) -> c_int);
     icu!(u_getPropertyValueName(property: c_int, value: c_int, nameChoice: c_int) -> *const c_char);
+    icu_v!(u_getVersion(versionInfo: *mut u8));
+    icu_v!(ulocdata_getCLDRVersion(versionInfo: *mut u8, status: *mut UErrorCode));
     icu_v!(u_getUnicodeVersion(versionInfo: *mut u8));
     icu!(u_getFC_NFKC_Closure(c: UChar32, dest: *mut UChar, destCapacity: i32, pErrorCode: *mut UErrorCode) -> i32);
     icu!(u_isalnum(c: UChar32) -> UBool);

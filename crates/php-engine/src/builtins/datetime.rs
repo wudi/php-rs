@@ -3966,6 +3966,32 @@ pub fn format_gmt(fmt: &[u8], ts: i64) -> Vec<u8> {
     date_format(fmt, t.t(), false)
 }
 
+/// Parse a date with UTC as its default timezone and retain any explicit zone
+/// when formatting it. Relative expressions use the supplied reference time.
+pub fn parse_and_format_utc(
+    input: &[u8],
+    fmt: &[u8],
+    reference: i64,
+) -> Option<(i64, i64, Vec<u8>)> {
+    let (time, errors) = strtotime(input)?;
+    let invalid = errors.is_null() || unsafe { (*errors).error_count } > 0;
+    free_errors(errors);
+    if invalid {
+        return None;
+    }
+    let mut now = TimeBox::new();
+    let zone = parse_tzfile(b"UTC", None);
+    now.m().tz_info = zone;
+    now.m().zone_type = tl::TIMELIB_ZONETYPE_ID as u32;
+    unsafe {
+        tl::timelib_unixtime2local(now.0, reference);
+        tl::timelib_fill_holes(time.0, now.0, tl::TIMELIB_NO_CLONE);
+        tl::timelib_update_ts(time.0, zone);
+        tl::timelib_update_from_sse(time.0);
+    }
+    Some((time.t().sse, time.t().us, date_format(fmt, time.t(), true)))
+}
+
 /// `php_format_date(fmt, ts, 1)` in the process timezone: the FPM log needs
 /// local time and cannot pass its own `tz` before a `Vm` exists.
 /// `format_local_public` with the zone chosen by the caller: the FPM master

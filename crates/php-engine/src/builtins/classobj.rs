@@ -239,17 +239,13 @@ pub fn notify_freed(o: &crate::object::ZObject) {
             with_map(&map, |d| {
                 let mut i = 0;
                 while i < d.entries.len() {
-                    let hit = d.entries[i]
-                        .0
-                        .upgrade()
-                        .is_some_and(|k| Rc::as_ptr(&k) == p);
-                    if hit {
+                    let key = &d.entries[i].0;
+                    if key.as_ptr() == p || key.strong_count() == 0 {
                         dropped.push(d.entries.remove(i).1);
                     } else {
                         i += 1;
                     }
                 }
-                purge(d);
             });
         }
         drop(dropped);
@@ -382,12 +378,11 @@ fn weakmap_offset_unset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     // a key that is not in the map is not an error
-    with_map(&map, |d| {
+    let removed = with_map(&map, |d| {
         purge(d);
-        if let Some(i) = find(d, &key) {
-            d.entries.remove(i);
-        }
+        find(d, &key).map(|i| d.entries.remove(i).1)
     });
+    drop(removed);
     Zval::Null
 }
 
@@ -413,15 +408,17 @@ pub fn set_dim(vm: &mut Vm, map: &ZObj, key: Option<Zval>, v: Zval) {
     let Some(key) = key_arg(vm, &key) else {
         return;
     };
-    with_map(map, |d| {
+    let replaced = with_map(map, |d| {
         purge(d);
         match find(d, &key) {
-            Some(i) => d.entries[i].1 = v,
+            Some(i) => Some(std::mem::replace(&mut d.entries[i].1, v)),
             None => {
                 d.entries.push((key.downgrade(), v));
+                None
             }
         }
     });
+    drop(replaced);
 }
 
 /// `zend_weakmap_read_dimension`: `None`-mode is a read; `want_ref` makes the
@@ -503,12 +500,11 @@ pub fn unset_dim(vm: &mut Vm, map: &ZObj, key: &Zval) {
     let Some(key) = key_arg(vm, key) else {
         return;
     };
-    with_map(map, |d| {
+    let removed = with_map(map, |d| {
         purge(d);
-        if let Some(i) = find(d, &key) {
-            d.entries.remove(i);
-        }
+        find(d, &key).map(|i| d.entries.remove(i).1)
     });
+    drop(removed);
 }
 
 /// One `foreach` step: `(key object, value)`. `pos` skips freed keys.
@@ -877,6 +873,30 @@ fn get_object_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Zval::Obj(o) = arg(args, 0) else {
         return Zval::Null;
     };
+    if crate::vm::objects::plain_stdclass(&o) {
+        let props = o.dyn_props.borrow();
+        let Some(props) = props.as_ref() else {
+            return Zval::arr(ZArray::new());
+        };
+        // Plain stdClass has no declared slots or scope-dependent visibility.
+        // Convert property names to array keys and unwrap unshared references
+        // the same way as the standard object-vars walk.
+        let mut out = ZArray::with_capacity(props.len());
+        for (key, value) in props.iter() {
+            let key = match key {
+                Key::Str(name) => Key::from_zstr(name),
+                key => key.clone(),
+            };
+            if out.get(&key).is_none() {
+                let value = match value {
+                    Zval::Ref(reference) if reference.refcount() == 1 => reference.get(),
+                    value => value.clone(),
+                };
+                out.set(key, value);
+            }
+        }
+        return Zval::arr(out);
+    }
     let scope = caller_scope(vm);
     // an object with its own `get_properties` handler (SimpleXMLElement) hands
     // its table back as is, without the scope filtering
@@ -1149,6 +1169,20 @@ fn method_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn property_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+    if let [Zval::Obj(object), Zval::Str(name), ..] = args
+        && crate::vm::objects::plain_stdclass(object)
+    {
+        // Match the standard dynamic property lookup, including null values
+        // and the rejection of mangled names.
+        return Zval::Bool(
+            name.first() != Some(&0)
+                && object
+                    .dyn_props
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|props| props.get_str(name).is_some()),
+        );
+    }
     let p = vm.zval_to_bytes_silent(&arg(args, 1));
     let (ce, obj) = match arg(args, 0) {
         Zval::Obj(o) => (o.ce().clone(), Some(o)),

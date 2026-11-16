@@ -72,7 +72,7 @@ unsafe extern "C" {
     fn XML_GetCurrentColumnNumber(parser: XML_Parser) -> c_int;
     fn XML_GetCurrentByteIndex(parser: XML_Parser) -> c_long;
     fn php_xml_shim_set_parse_huge(parser: XML_Parser, huge: c_int);
-    fn php_xml_shim_libxml_dotted_version() -> *const c_char;
+    pub(super) fn php_xml_shim_libxml_dotted_version() -> *const c_char;
     fn php_xml_shim_libxml_version() -> c_int;
     fn php_xml_shim_libxml_loaded_version() -> *const c_char;
 }

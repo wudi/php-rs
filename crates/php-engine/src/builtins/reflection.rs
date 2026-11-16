@@ -5841,8 +5841,11 @@ fn rex_construct_module(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 /// Known extension module names (`zend_module_entry.name`).
 fn module_by_name(name: &[u8]) -> Option<&'static str> {
+    // These modules have no declarations in the stub set.
+    const WITHOUT_STUBS: &[&str] = &["lexbor", "mysqlnd", "pdo_mysql", "Zend OPcache"];
     super::stubs::module_names()
         .iter()
+        .chain(WITHOUT_STUBS)
         .find(|m| m.as_bytes().eq_ignore_ascii_case(name))
         .copied()
 }
@@ -5878,6 +5881,8 @@ fn module_version(m: &str) -> Option<&'static str> {
         | "libxml" | "SimpleXML" | "Phar" | "xmlreader" | "xmlwriter" | "xsl" | "ftp" | "ldap" => {
             Some(super::constants::PHP_VERSION)
         }
+        "mysqlnd" => Some(super::mysqli::mysqlnd_version()),
+        "lexbor" | "pdo_mysql" | "Zend OPcache" => Some(super::constants::PHP_VERSION),
         "zip" => Some(super::zip::VERSION),
         _ => None,
     }
@@ -6055,6 +6060,14 @@ fn rex_info(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     };
     // `php_info_print_module`: the module name, then its MINFO table
     let text = match m {
+        "mysqlnd" => {
+            let mut text = String::from("\nmysqlnd\n\n");
+            for cells in super::phpinfo::mysqlnd_rows() {
+                text.push_str(&cells.join(" => "));
+                text.push('\n');
+            }
+            text
+        }
         "Reflection" => format!("\n{m}\n\nReflection => enabled\n"),
         "gettext" => format!("\n{m}\n\nGetText Support => enabled\n"),
         "ldap" => format!(
@@ -6261,6 +6274,10 @@ fn module_number(m: &str) -> i64 {
         "Reflection" => 47,
         "gettext" => 22,
         "pgsql" => 42,
+        "lexbor" => 13,
+        "mysqlnd" => 31,
+        "Zend OPcache" => 34,
+        "pdo_mysql" => 38,
         _ => 0,
     }
 }
@@ -6317,6 +6334,9 @@ static DEP_RELS: &[(&str, &str, &str)] = &[
     ("pdo", "spl", "Required"),
     ("mysqli", "spl", "Required"),
     ("mysqli", "mysqlnd", "Required"),
+    ("mysqlnd", "standard", "Required"),
+    ("pdo_mysql", "pdo", "Required"),
+    ("pdo_mysql", "mysqlnd", "Required"),
     ("zip", "pcre", "Required"),
     ("phar", "apc", "Optional"),
     ("phar", "bz2", "Optional"),

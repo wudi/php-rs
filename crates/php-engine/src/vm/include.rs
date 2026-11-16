@@ -1105,6 +1105,8 @@ impl Vm {
     }
 
     pub(crate) fn op_include_or_eval(&mut self, fi: usize, op: &Op) {
+        use crate::builtins::streams::StreamContents;
+
         let v = self.rd(fi, op.op1);
         let Some(arg) = self.to_zstr(&v) else { return };
         let kind = op.ext;
@@ -1125,7 +1127,7 @@ impl Vm {
             let name = format!("{}({}) : eval()'d code", file.to_string_lossy(), line);
             let mut s = b"<?php ".to_vec();
             s.extend_from_slice(&arg);
-            (s, ZStr::from(name), true)
+            (StreamContents::Owned(s), ZStr::from(name), true)
         } else {
             let fname_str = match kind {
                 1 => "include",
@@ -1222,10 +1224,11 @@ impl Vm {
                 // needs allow_url_include (streams.c:2161)
                 crate::builtins::streams::open_for_read_include(self, path_bytes, fname_str)
             } else {
-                std::fs::read(&path).ok().inspect(|_| {
+                std::fs::read(&path).ok().map(|bytes| {
                     // zend_stream_open registers a stream the include then
                     // drops: its id stays spent (zend_list.c:36)
                     crate::resource::burn_resource_id(self);
+                    StreamContents::Owned(bytes)
                 })
             } {
                 Some(s) => s,
@@ -1253,7 +1256,7 @@ impl Vm {
             // expand_filepath: the reported name is the realpath of the found file
             (src, canon_z.clone(), false)
         };
-        let Some(r) = self.exec_include(fi, &src, &fname, is_eval) else {
+        let Some(r) = self.exec_include(fi, src.as_ref(), &fname, is_eval) else {
             if self.exception.is_none() && !self.bailout {
                 self.set(fi, op.result, Zval::Bool(false));
             }

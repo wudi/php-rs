@@ -7,8 +7,8 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use lrlex::{DefaultLexeme, DefaultLexerTypes, LRNonStreamingLexer};
-use lrpar::Lexeme;
+use lrlex::{DefaultLexeme, DefaultLexerTypes, LRLexError};
+use lrpar::{Lexeme, Lexer, NonStreamingLexer};
 use php_lexer::TokenKind as K;
 
 lrpar::lrpar_mod!("zend.y");
@@ -215,14 +215,60 @@ static TERMINAL_IDS: LazyLock<HashMap<&'static str, u32>> =
     LazyLock::new(|| TOKENS.iter().copied().collect());
 
 /// Grammar terminal name for a lexer token kind (None: dropped before the parser).
-fn terminal(k: K, char_buffer: &mut [u8; 4]) -> Option<Cow<'_, str>> {
+fn terminal(k: K) -> Option<Cow<'static, str>> {
     Some(match k {
         K::Whitespace | K::Comment | K::DocComment | K::OpenTag => return None,
-        K::CloseTag => Cow::Borrowed(";"),
-        K::OpenTagWithEcho => Cow::Borrowed("T_ECHO"),
-        K::Char(c) => Cow::Borrowed((c as char).encode_utf8(char_buffer)),
+        K::CloseTag => ";".into(),
+        K::OpenTagWithEcho => "T_ECHO".into(),
         other => other.name(),
     })
+}
+
+// The grammar gives tokens different IDs than the scanner. Translate them
+// once so the parser can index the table directly for every subsequent token.
+static TERMINALS: LazyLock<[Option<u32>; K::TABLE_SIZE]> = LazyLock::new(|| {
+    let ids: HashMap<_, _> = TOKENS.iter().copied().collect();
+    let mut terminals = [None; K::TABLE_SIZE];
+    for &kind in K::NAMED {
+        if let Some(name) = terminal(kind) {
+            terminals[kind.table_index()] = ids.get(name.as_ref()).copied();
+        }
+    }
+    for &(name, id) in TOKENS {
+        let mut chars = name.chars();
+        if let Some(c) = chars.next()
+            && chars.next().is_none()
+            && let Ok(byte) = u8::try_from(c)
+        {
+            terminals[K::Char(byte).table_index()] = Some(id);
+        }
+    }
+    terminals
+});
+
+// The generated parser uses RecoveryKind::None and its tree actions only
+// capture lexemes. We build Zend diagnostics from source bytes below, so lrpar
+// never needs UTF-8 text or its own newline index.
+struct ParserLexer(Vec<DefaultLexeme<u32>>);
+
+impl Lexer<LT> for ParserLexer {
+    fn iter(&self) -> Box<dyn Iterator<Item = Result<DefaultLexeme<u32>, LRLexError>> + '_> {
+        Box::new(self.0.iter().copied().map(Ok))
+    }
+}
+
+impl<'input> NonStreamingLexer<'input, LT> for ParserLexer {
+    fn span_str(&self, _: lrpar::Span) -> &'input str {
+        unreachable!("the Zend parser uses byte spans")
+    }
+
+    fn span_lines_str(&self, _: lrpar::Span) -> &'input str {
+        unreachable!("the Zend parser formats its own diagnostics")
+    }
+
+    fn line_col(&self, _: lrpar::Span) -> ((usize, usize), (usize, usize)) {
+        unreachable!("the Zend parser computes its own line numbers")
+    }
 }
 
 /// Turn the scanned token stream into lrpar lexemes. Returns Err on a grammar
@@ -231,9 +277,9 @@ fn lexemes(
     src: &[u8],
     tokens: &[php_lexer::Token],
     mut errors: Vec<php_lexer::LexError>,
-) -> Result<(Vec<DefaultLexeme<u32>>, Vec<php_lexer::LexError>), String> {
+) -> Result<(ParserLexer, Vec<php_lexer::LexError>), String> {
     let mut out = Vec::new();
-    let mut char_buffer = [0; 4];
+    let terminals = &*TERMINALS;
     for t in tokens {
         if t.kind == K::BadCharacter {
             // Zend returns T_BAD_CHARACTER, which appears in no rule, so the
@@ -248,17 +294,18 @@ fn lexemes(
             });
             continue;
         }
-        let Some(name) = terminal(t.kind, &mut char_buffer) else {
-            continue;
-        };
-        let Some(&id) = TERMINAL_IDS.get(name.as_ref()) else {
-            return Err(name.into_owned());
+        let id = match terminals[t.kind.table_index()] {
+            Some(id) => id,
+            None => match terminal(t.kind) {
+                None => continue,
+                Some(name) => return Err(name.into_owned()),
+            },
         };
         out.push(DefaultLexeme::new(id, t.start, t.end - t.start));
     }
     // the first error in source order is the one Zend reports
     errors.sort_by_key(|e| e.offset);
-    Ok((out, errors))
+    Ok((ParserLexer(out), errors))
 }
 
 fn lexeme_span(l: &DefaultLexeme<u32>) -> lrpar::Span {
@@ -283,18 +330,12 @@ fn parse_lexed_tree(
     tokens: &[php_lexer::Token],
     lex_errors: Vec<php_lexer::LexError>,
 ) -> Result<ParseNode, ParseError> {
-    let ids = &*TERMINAL_IDS;
-    let (lexemes, lex_errors) = lexemes(src, tokens, lex_errors).map_err(|name| ParseError {
+    let (lexer, lex_errors) = lexemes(src, tokens, lex_errors).map_err(|name| ParseError {
         line: 0,
         message: format!("no grammar terminal for {name}"),
         offset: 0,
         scanner: false,
     })?;
-    let text = String::from_utf8_lossy(src);
-    let mut nl = cfgrammar::NewlineCache::new();
-    nl.feed(&text);
-    let lexer: LRNonStreamingLexer<LT> =
-        LRNonStreamingLexer::new(&text, lexemes.iter().copied().map(Ok).collect(), nl);
     let (tree, errs) = zend_y::parse(&lexer);
     // a scanner error raised before the token the parser gave up on is the
     // error Zend reports (the scanner's T_ERROR token fails the parse there).
@@ -305,7 +346,7 @@ fn parse_lexed_tree(
         Some(lrpar::LexParseError::ParseError(p)) => {
             let l = p.lexeme();
             let tok = l.tok_id();
-            let at_eof = l.span().start() >= src.len() || !ids.values().any(|v| *v == tok);
+            let at_eof = l.span().start() >= src.len() || !TOKENS.iter().any(|&(_, id)| id == tok);
             Some((l.span().start(), at_eof))
         }
         Some(lrpar::LexParseError::LexError(_)) => Some((0, false)),
@@ -361,6 +402,7 @@ fn parse_lexed_tree(
             scanner: false,
         }),
         Some(e) => {
+            let ids = &*TERMINAL_IDS;
             let (start, len, tok) = match e {
                 lrpar::LexParseError::ParseError(p) => {
                     let l = p.lexeme();
@@ -390,9 +432,10 @@ fn parse_lexed_tree(
             // The clause needs the whole token stream bison saw: it replays the
             // parse to the failing state because default reductions move the
             // error to a later state than lrpar reports.
-            let stream: Vec<u32> = lexemes
+            let stream: Vec<u32> = lexer
+                .0
                 .iter()
-                .map(|l| l.tok_id() as u32)
+                .map(|l| l.tok_id())
                 .chain(std::iter::once(ERR_EOF))
                 .collect();
             let mut names: Vec<&str> = vec![""; TOKENS.len()];
@@ -668,7 +711,9 @@ fn build_ast(
     tokens: &[php_lexer::Token],
 ) -> Result<php_ast::Program, ParseError> {
     let ctx = tree::Ctx::new(src, tokens);
-    if let Some((line, offset)) = tree::invalid_open_echo_identifier(&ctx, tree) {
+    if tokens.iter().any(|token| token.kind == K::OpenTagWithEcho)
+        && let Some((line, offset)) = tree::invalid_open_echo_identifier(&ctx, tree)
+    {
         return Err(ParseError {
             line,
             message: r#"Cannot use "<?=" as an identifier"#.to_string(),

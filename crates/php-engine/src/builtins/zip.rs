@@ -3139,3 +3139,76 @@ impl crate::object::NativeData for ZipObj {
         }
     }
 }
+
+/// Write regular files and explicitly listed empty directories using the same
+/// libzip backend as ZipArchive. The caller chooses archive-relative names.
+pub fn write_archive<'a>(
+    path: &std::path::Path,
+    entries: impl IntoIterator<Item = (&'a std::path::Path, Option<(&'a std::path::Path, u32)>)>,
+) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    use std::ptr::NonNull;
+
+    struct Archive(NonNull<ffi::zip_t>);
+
+    impl Archive {
+        fn error(&self) -> Error {
+            // libzip owns the message while this handle is open.
+            Error::other(
+                unsafe { CStr::from_ptr(ffi::zip_strerror(self.0.as_ptr())) }
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        }
+    }
+
+    impl Drop for Archive {
+        fn drop(&mut self) {
+            unsafe { ffi::zip_discard(self.0.as_ptr()) };
+        }
+    }
+
+    let filename = CString::new(path.as_os_str().as_encoded_bytes())?;
+    let mut entries = entries.into_iter().peekable();
+    if entries.peek().is_none() {
+        return std::fs::write(path, b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
+    }
+    let handle = ffi::zip_open(
+        filename.as_ptr(),
+        ZIP_CREATE | ZIP_TRUNCATE,
+        std::ptr::null_mut(),
+    );
+    let archive = Archive(
+        NonNull::new(handle)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "could not open the ZIP output"))?,
+    );
+    for (name, file) in entries {
+        let name = CString::new(name.as_os_str().as_encoded_bytes())?;
+        if let Some((source, mode)) = file {
+            let source = CString::new(source.as_os_str().as_encoded_bytes())?;
+            let data = unsafe { ffi::zip_source_file(handle, source.as_ptr(), 0, -1) };
+            if data.is_null() {
+                return Err(archive.error());
+            }
+            let index = unsafe { ffi::zip_file_add(handle, name.as_ptr(), data, 0) };
+            if index < 0 {
+                unsafe { ffi::zip_source_free(data) };
+                return Err(archive.error());
+            }
+            if unsafe {
+                ffi::zip_file_set_external_attributes(handle, index as u64, 0, 3, mode << 16)
+            } != 0
+            {
+                return Err(archive.error());
+            }
+        } else if unsafe { ffi::zip_dir_add(handle, name.as_ptr(), 0) } < 0 {
+            return Err(archive.error());
+        }
+    }
+    if unsafe { ffi::zip_close(handle) } != 0 {
+        return Err(archive.error());
+    }
+    // zip_close freed the handle.
+    std::mem::forget(archive);
+    Ok(())
+}

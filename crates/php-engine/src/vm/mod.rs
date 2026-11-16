@@ -11,6 +11,7 @@ pub mod gc;
 pub mod generator;
 pub mod include;
 pub mod iter;
+mod native_stack;
 pub mod objects;
 pub mod ops;
 pub mod output;
@@ -150,7 +151,18 @@ pub enum PathBase {
 #[derive(Default, Clone)]
 pub struct Path {
     pub base: PathBase,
-    pub segs: Vec<Seg>,
+    pub segs: smallvec::SmallVec<[Seg; 1]>,
+}
+
+fn lowercase_lookup_name<'a>(name: &[u8], buffer: &'a mut [u8]) -> std::borrow::Cow<'a, [u8]> {
+    match buffer.get_mut(..name.len()) {
+        Some(buffer) => {
+            buffer.copy_from_slice(name);
+            buffer.make_ascii_lowercase();
+            std::borrow::Cow::Borrowed(buffer)
+        }
+        None => std::borrow::Cow::Owned(name.to_ascii_lowercase()),
+    }
 }
 
 /// A cloned frame is a backtrace snapshot (fiber/reflection), never resumed:
@@ -509,9 +521,8 @@ pub struct Vm {
     pub assertions: i64,
     /// `BG(page_*)`: the main script's stat, computed once by php_statpage
     pub page_stat: Option<crate::builtins::fs::PageStat>,
-    /// `BG(realpath_cache)`: the requested paths realpath() resolved, with the
-    /// resolved name, whether it is a directory, and its expiry
-    pub realpath_cache: Vec<(Vec<u8>, Vec<u8>, bool, i64)>,
+    /// `BG(realpath_cache)`: resolved entries keyed by the requested path.
+    pub(crate) realpath_cache: indexmap::IndexMap<Vec<u8>, crate::builtins::fs::RealpathCacheEntry>,
     /// cached closures for first-class callables of builtin functions
     pub rand: crate::builtins::random::RandState,
     pub ext: crate::builtins::ExtState,
@@ -754,7 +765,7 @@ impl Vm {
             stack_limit: 0,
             assertions: 1,
             page_stat: None,
-            realpath_cache: Vec::new(),
+            realpath_cache: indexmap::IndexMap::new(),
             rand: Default::default(),
             ext: Default::default(),
             halt_offsets: HashMap::new(),
@@ -829,16 +840,21 @@ impl Vm {
     /// Find a declared class (no autoload).
     pub fn find_class_noload(&mut self, name: &[u8]) -> Option<Rc<ClassEntry>> {
         let name = name.strip_prefix(b"\\").unwrap_or(name);
-        let lc = name.to_ascii_lowercase();
-        if self.linking.contains_key(lc.as_slice()) {
+        let mut buffer = [0; 128];
+        let lc = lowercase_lookup_name(name, &mut buffer);
+        if self.linking.contains_key(lc.as_ref()) {
             // `zend_lookup_class_ex` returns NULL for an entry that is not
             // LINKED; only `zend_lookup_class_allow_unlinked` sees it
             return None;
         }
-        if let Some(c) = self.classes.get(lc.as_slice()) {
+        self.find_linked_class(&lc)
+    }
+
+    fn find_linked_class(&mut self, key: &[u8]) -> Option<Rc<ClassEntry>> {
+        if let Some(c) = self.classes.get(key) {
             return Some(c.clone());
         }
-        crate::builtins::classes::load_builtin_class(self, &lc)
+        crate::builtins::classes::load_builtin_class(self, key)
     }
 
     /// `zend_lookup_class_ex(..., ZEND_FETCH_CLASS_ALLOW_UNLINKED |
@@ -864,21 +880,19 @@ impl Vm {
         // `zend_lookup_class_ex` finds the entry in the class table but, since
         // this fetch did not ask for an unlinked class, returns NULL right
         // there -- before the autoload section.
-        let lookup = name.strip_prefix(b"\\").unwrap_or(name);
-        if self
-            .linking
-            .contains_key(lookup.to_ascii_lowercase().as_slice())
-        {
+        let name = name.strip_prefix(b"\\").unwrap_or(name);
+        let mut buffer = [0; 128];
+        let key = lowercase_lookup_name(name, &mut buffer);
+        if self.linking.contains_key(key.as_ref()) {
             return None;
         }
-        if let Some(c) = self.find_class_noload(name) {
+        if let Some(c) = self.find_linked_class(&key) {
             return Some(c);
         }
-        let name = name.strip_prefix(b"\\").unwrap_or(name);
         if self.autoloaders.is_empty() || !crate::vm::classes::valid_class_name(name) {
             return None;
         }
-        let lc = ZStr::new(name.to_ascii_lowercase());
+        let lc = ZStr::new(key.into_owned());
         // `zend_lookup_class_ex`'s `EG(in_autoload)` guard: a name whose
         // autoloader already runs still reaches the other loaders. When that
         // outer autoload was the one linking a class that failed, the nested
@@ -1264,13 +1278,17 @@ impl Vm {
 
     /// Look up a variable of frame `fi` by name (no creation).
     pub fn var_get(&self, fi: usize, name: &[u8]) -> Option<Zval> {
+        self.var_lookup(fi, name).cloned()
+    }
+
+    fn var_lookup(&self, fi: usize, name: &[u8]) -> Option<&Zval> {
         let (fi, slot) = self.var_owner(fi, name);
         let f = &self.frames[fi];
         if let Some(i) = slot {
             let v = &f.slots[i as usize];
-            return if v.is_undef() { None } else { Some(v.clone()) };
+            return (!v.is_undef()).then_some(v);
         }
-        f.sym.as_ref().and_then(|s| s.get_str(name)).cloned()
+        f.sym.as_ref().and_then(|s| s.get_str(name))
     }
 
     /// Pointer to a variable slot of frame `fi`, creating it if needed.
@@ -1484,11 +1502,11 @@ impl Vm {
         // the main script is opened through VCWD_REALPATH, so its absolute
         // name and every directory above it enter BG(realpath_cache)
         if !direct {
-            let absb = abs.as_bytes().to_vec();
-            for prefix in crate::builtins::fs::realpath_prefixes(&absb) {
-                crate::builtins::fs::realpath_cache_add(self, &prefix, &prefix, true);
+            let absb = abs.as_bytes();
+            for prefix in crate::builtins::fs::realpath_prefixes(absb) {
+                crate::builtins::fs::realpath_cache_add(self, prefix, prefix, true);
             }
-            crate::builtins::fs::realpath_cache_add(self, &absb, &absb, false);
+            crate::builtins::fs::realpath_cache_add(self, absb, absb, false);
         }
         // main.c:1946: request startup arms `max_execution_time` before the
         // script runs, so a slow compile counts against it too
@@ -2526,8 +2544,8 @@ thread_local! {
     static MAX_ALLOWED: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
     /// `EG(reserved_stack_size)`; 0 means the 32K default is in effect
     static RESERVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// `EG(call_stack).base`: the main thread's stack base
-    static STACK_BASE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// `EG(call_stack)`: the current native thread's stack top and usable size.
+    static STACK_BOUNDS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 pub fn set_reserved_stack(size: usize) {
@@ -2560,14 +2578,21 @@ pub fn stack_limit(size: i64) -> usize {
     }
     // `zend_call_stack_get`: the real stack top, so the reserved size is a
     // full reserve and not partly spent by the init frame
-    let base = STACK_BASE.with(|b| {
-        if b.get() == 0 {
-            b.set(stack_top());
+    let (base, native_size) = STACK_BOUNDS.with(|bounds| {
+        if bounds.get().0 == 0 {
+            bounds.set(native_stack::bounds().unwrap_or_else(|| {
+                const DEFAULT_SIZE: usize = 8 * 1024 * 1024;
+                if cfg!(target_os = "linux") {
+                    (stack_position(), DEFAULT_SIZE - 32 * 1024)
+                } else {
+                    (stack_position().saturating_add(DEFAULT_SIZE), DEFAULT_SIZE)
+                }
+            }));
         }
-        b.get()
+        bounds.get()
     });
     let size = if size == 0 {
-        stack_size()
+        native_size
     } else {
         size as usize
     };
@@ -2590,30 +2615,6 @@ pub fn fiber_stack_limit(size: usize) -> usize {
     });
     // the caller sits at the top of the fiber stack
     stack_position().saturating_sub(size) + reserved
-}
-
-/// `zend_call_stack_get`: the main thread's stack bounds.
-fn stack_size() -> usize {
-    unsafe {
-        let top = libc::pthread_get_stackaddr_np(libc::pthread_self()) as usize;
-        let len = libc::pthread_get_stacksize_np(libc::pthread_self());
-        if top != 0 && len > 0 {
-            return len;
-        }
-    }
-    8 * 1024 * 1024
-}
-
-/// The stack top (`EG(call_stack).base`): the address the stack grows down
-/// from, so a `size` below it is the whole usable stack.
-fn stack_top() -> usize {
-    unsafe {
-        let top = libc::pthread_get_stackaddr_np(libc::pthread_self()) as usize;
-        if top != 0 {
-            return top;
-        }
-    }
-    stack_position() + stack_size()
 }
 
 impl Vm {
@@ -2660,7 +2661,7 @@ impl Vm {
 /// `zend_call_stack_size_error`: throws the "Maximum call stack size" Error.
 pub fn stack_size_error(vm: &mut Vm) {
     let limit = vm.stack_limit;
-    let base = STACK_BASE.with(|b| b.get());
+    let base = STACK_BOUNDS.with(|bounds| bounds.get().0);
     let max = base.saturating_sub(limit);
     vm.plain_error(format!(
         "Maximum call stack size of {max} bytes (zend.max_allowed_stack_size - zend.reserved_stack_size) reached. Infinite recursion?"

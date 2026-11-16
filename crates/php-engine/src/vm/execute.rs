@@ -115,6 +115,19 @@ impl Vm {
     }
 
     #[inline(always)]
+    fn borrowed_string(&self, fi: usize, operand: Operand) -> Option<&ZStr> {
+        let value = match operand {
+            Operand::Cv(_) => self.slot(fi, operand),
+            Operand::Const(i) => &self.frames[fi].oa.as_ref().unwrap().literals[i as usize],
+            _ => return None,
+        };
+        match value {
+            Zval::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
     pub(crate) fn set(&mut self, fi: usize, o: Operand, v: Zval) {
         match o {
             Operand::Tmp(i) | Operand::Cv(i) => self.frames[fi].slots[i as usize] = v,
@@ -300,9 +313,10 @@ impl Vm {
             // `ZEND_VM_SET_OPCODE`: every taken jump checks the interrupt,
             // so a queued OOM is reported before the jump's target runs. A
             // `JMP` to the very next opcode still goes through SET_OPCODE.
-            let jumped = self.frames[fi].ip != ip as u32 + 1
-                || matches!(op.code, Opcode::Jmp | Opcode::FastCall);
-            if jumped && self.delayed_oom.is_some() {
+            if self.delayed_oom.is_some()
+                && (self.frames[fi].ip != ip as u32 + 1
+                    || matches!(op.code, Opcode::Jmp | Opcode::FastCall))
+            {
                 self.handle_delayed_oom();
                 return;
             }
@@ -654,14 +668,29 @@ impl Vm {
                         BwAnd => Some(Zval::Long(x & y)),
                         BwOr => Some(Zval::Long(x | y)),
                         BwXor => Some(Zval::Long(x ^ y)),
+                        IsIdentical | IsEqual => Some(Zval::Bool(x == y)),
+                        IsNotIdentical | IsNotEqual => Some(Zval::Bool(x != y)),
                         IsSmaller => Some(Zval::Bool(x < y)),
                         IsSmallerOrEqual => Some(Zval::Bool(x <= y)),
+                        Spaceship => Some(Zval::Long(x.cmp(&y) as i64)),
                         _ => None,
                     };
                     if let Some(r) = r {
                         self.set(fi, op.result, r);
                         return;
                     }
+                }
+                // A strict comparison needs only the bytes of plain CVs and
+                // literals. Temporary operands still use rd() to consume them.
+                if matches!(op.code, IsIdentical | IsNotIdentical)
+                    && let (Some(x), Some(y)) = (
+                        self.borrowed_string(fi, op.op1),
+                        self.borrowed_string(fi, op.op2),
+                    )
+                {
+                    let same = x == y;
+                    self.set(fi, op.result, Zval::Bool(same == (op.code == IsIdentical)));
+                    return;
                 }
                 let a = self.rd(fi, op.op1);
                 let b = self.rd(fi, op.op2);
@@ -952,9 +981,8 @@ impl Vm {
             }
             FetchObjR | FetchObjIs | FetchObjFuncArg => {
                 let is = op.code == FetchObjIs;
-                // `$cv->prop` where the property name is a literal: borrow the
-                // object and the frame scope instead of cloning both per read
-                // (Zend's SPEC_CV/SPEC_CONST FETCH_OBJ_R).
+                // Zend's SPEC_CV/SPEC_CONST FETCH_OBJ_R borrows the receiver.
+                // A Rust handle pins it across hooks that can replace the CV.
                 if !is {
                     if let (Operand::Cv(i), Operand::Const(li)) = (op.op1, op.op2) {
                         let scope = self.frames[fi].scope.clone();
@@ -965,8 +993,8 @@ impl Vm {
                                 let r = self.read_property(&o, &name, scope.as_ref(), false);
                                 if self.exception.is_none() {
                                     self.set(fi, op.result, r);
-                                    return;
                                 }
+                                o.drop_borrow();
                                 return;
                             }
                         }
@@ -986,12 +1014,18 @@ impl Vm {
                     }
                 };
                 let n = self.rd(fi, op.op2);
-                let Some(name) = self.to_zstr(&n) else { return };
-                let r = self.fetch_obj_read(fi, &obj, &name, is);
-                if self.exception.is_none() {
-                    // ZEND_FETCH_OBJ_R always dereferences its result: only
-                    // the `MakeRef` path needs the `&get` reference itself
-                    self.set(fi, op.result, r.deref());
+                if let Some(name) = self.to_zstr(&n) {
+                    let r = self.fetch_obj_read(fi, &obj, &name, is);
+                    if self.exception.is_none() {
+                        // ZEND_FETCH_OBJ_R always dereferences its result: only
+                        // the `MakeRef` path needs the `&get` reference itself
+                        self.set(fi, op.result, r.unref());
+                    }
+                }
+                if matches!(op.op1, Operand::Cv(_) | Operand::Unused)
+                    && let Zval::Obj(o) = obj
+                {
+                    o.drop_borrow();
                 }
             }
             FetchStaticPropR | FetchStaticPropIs | FetchStaticPropFuncArg => {
@@ -1949,7 +1983,7 @@ impl Vm {
                 return Zval::Obj(t.clone());
             }
         }
-        match self.var_get(target, name) {
+        match self.var_lookup(target, name) {
             Some(v) => v.deref(),
             None => {
                 if !is {
@@ -2170,6 +2204,26 @@ impl Vm {
     pub fn fetch_dim_read(&mut self, c: &Zval, d: &Zval, is: bool) -> Zval {
         match c {
             Zval::Arr(a) => {
+                // Plain string offsets cannot call an error handler during
+                // key conversion. Borrow the string for the successful lookup.
+                if let Zval::Str(name) = d {
+                    let index = crate::array::numeric_key(name);
+                    let hit = match index {
+                        Some(index) => a.get_int(index),
+                        None => a.get_str(name),
+                    };
+                    if let Some(value) = hit {
+                        return value.deref();
+                    }
+                    if !is {
+                        let key = match index {
+                            Some(index) => crate::array::Key::Int(index),
+                            None => crate::array::Key::Str(name.clone()),
+                        };
+                        self.undefined_key(&key);
+                    }
+                    return Zval::Null;
+                }
                 let k = match self.dim_key_guarded(
                     a,
                     d,

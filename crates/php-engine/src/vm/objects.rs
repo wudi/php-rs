@@ -113,6 +113,11 @@ fn method_root_class(f: &Func) -> Option<Rc<ClassEntry>> {
     }
 }
 
+pub(crate) fn plain_stdclass(o: &ZObj) -> bool {
+    o.ce().lcname.as_bytes() == b"stdclass"
+        && o.flags() & (crate::object::oflags::LAZY_PROXY | crate::object::oflags::LAZY_GHOST) == 0
+}
+
 impl Vm {
     pub(crate) fn frame_strict(&self, fi: usize) -> bool {
         match self.frames.get(fi).and_then(|f| f.oa.as_ref()) {
@@ -443,11 +448,10 @@ impl Vm {
     pub(crate) fn fetch_obj_read(&mut self, fi: usize, v: &Zval, name: &ZStr, is: bool) -> Zval {
         match v {
             Zval::Obj(o) => {
-                let o = o.clone();
                 let scope = self.scope_of(fi);
                 // a `&get` hook returns a reference, and ZEND_FETCH_OBJ_R
                 // leaves it in place (the reference is the fetched zval)
-                self.read_property(&o, name, scope.as_ref(), is)
+                self.read_property(o, name, scope.as_ref(), is)
             }
             Zval::Ref(r) => {
                 let v = r.get();
@@ -477,6 +481,17 @@ impl Vm {
         scope: Option<&Rc<ClassEntry>>,
         is: bool,
     ) -> Zval {
+        if plain_stdclass(o) && name.first() != Some(&0) {
+            if let Some(value) = o
+                .dyn_props
+                .borrow()
+                .as_ref()
+                .and_then(|props| props.get_str(name).map(Zval::deref))
+            {
+                return value;
+            }
+            return self.read_property_magic(o, name, is, false, None);
+        }
         if let Some(r) = crate::builtins::classes::read_property_hook(self, o, name, is) {
             return r;
         }
@@ -498,9 +513,13 @@ impl Vm {
         let silent = is || ce.magic.get.is_some();
         match self.prop_lookup_inner(&ce, name, scope, silent) {
             PropLookup::Slot(i, info) => {
-                let v = o.props.borrow()[i].clone();
-                if !v.is_undef() {
-                    return v.deref();
+                let value = {
+                    let props = o.props.borrow();
+                    let slot = &props[i];
+                    (!slot.is_undef()).then(|| slot.deref())
+                };
+                if let Some(value) = value {
+                    return value;
                 }
                 let was_unset = o.slot_flags.borrow()[i] & SLOT_UNSET != 0;
                 // a lazily-initialized slot initializes the object before
@@ -1929,6 +1948,21 @@ impl Vm {
         scope: Option<&Rc<ClassEntry>>,
         check_empty: bool,
     ) -> bool {
+        if plain_stdclass(o) {
+            let value = if name.first() == Some(&0) {
+                None
+            } else {
+                o.dyn_props
+                    .borrow()
+                    .as_ref()
+                    .and_then(|props| props.get_str(name).cloned())
+            };
+            return if check_empty {
+                !value.is_some_and(|value| super::ops::truthy(&value.deref()))
+            } else {
+                value.is_some_and(|value| !value.deref().is_null())
+            };
+        }
         if let Some(r) = crate::builtins::classes::isset_property_hook(self, o, name, check_empty) {
             return r;
         }
@@ -2600,22 +2634,55 @@ impl Vm {
         scope: Option<&Rc<ClassEntry>>,
         late_static: bool,
     ) -> MethodLookup {
-        let lc = name.to_ascii_lowercase();
-        let Some(f) = obj_ce.methods.get(lc.as_slice()).cloned() else {
+        let mut buffer = [0; 64];
+        let lc = super::lowercase_lookup_name(name, &mut buffer);
+        self.find_method_lowercase(obj_ce, &lc, scope, late_static)
+    }
+
+    pub(super) fn find_method_lowercase(
+        &mut self,
+        obj_ce: &Rc<ClassEntry>,
+        lc: &[u8],
+        scope: Option<&Rc<ClassEntry>>,
+        late_static: bool,
+    ) -> MethodLookup {
+        self.find_method_with_scope(obj_ce, lc, late_static, |_| scope.cloned())
+    }
+
+    pub(super) fn find_instance_method_in_frame(
+        &mut self,
+        obj_ce: &Rc<ClassEntry>,
+        name: &[u8],
+        fi: usize,
+    ) -> MethodLookup {
+        let mut buffer = [0; 64];
+        let lc = super::lowercase_lookup_name(name, &mut buffer);
+        self.find_method_with_scope(obj_ce, &lc, false, |vm| vm.scope_of(fi))
+    }
+
+    fn find_method_with_scope(
+        &mut self,
+        obj_ce: &Rc<ClassEntry>,
+        lc: &[u8],
+        late_static: bool,
+        scope: impl FnOnce(&Self) -> Option<Rc<ClassEntry>>,
+    ) -> MethodLookup {
+        let Some(f) = obj_ce.methods.get(lc).cloned() else {
             if let Some(c) = obj_ce.magic.call.clone() {
                 return MethodLookup::Magic(c);
             }
             return MethodLookup::NotFound;
         };
-        let f = f;
         if f.flags & (acc::PRIVATE | acc::PROTECTED | acc::CHANGED) != 0 {
+            let scope = scope(self);
+            let scope = scope.as_ref();
             if f.scope != scope.map(|s| s.id) {
                 if f.flags & acc::CHANGED != 0 && !late_static {
                     // the calling scope's own private method wins over the
                     // inherited prototype (`zend_get_parent_private_method`)
                     if let Some(s) = scope {
                         if obj_ce.instance_of(s) {
-                            if let Some(pf) = s.methods.get(lc.as_slice()) {
+                            if let Some(pf) = s.methods.get(lc) {
                                 if pf.flags & acc::PRIVATE != 0 && pf.scope == Some(s.id) {
                                     return self.check_abstract(pf.clone());
                                 }
@@ -2635,7 +2702,7 @@ impl Vm {
                 if f.flags & acc::PROTECTED != 0 {
                     let root = root_class(&f);
                     let ok = match &root {
-                        Some(r) => check_protected(&self.method_prototype_class(r, &lc), scope),
+                        Some(r) => check_protected(&self.method_prototype_class(r, lc), scope),
                         None => true,
                     };
                     if !ok {
@@ -2829,9 +2896,10 @@ impl Vm {
         scope: Option<&Rc<ClassEntry>>,
     ) -> Option<ZObj> {
         let ce = o.ce().clone();
+        let plain = !ce.has_internal_handlers && matches!(*o.extra.borrow(), Extra::None);
         if ce.is_enum()
             || ce.builtin.is_some_and(|b| b.no_clone)
-            || crate::builtins::spl_directory::uncloneable(&ce)
+            || (!plain && crate::builtins::spl_directory::uncloneable(&ce))
         {
             self.plain_error(format!(
                 "Trying to clone an uncloneable object of class {}",
@@ -2840,9 +2908,9 @@ impl Vm {
             return None;
         }
         // the native state is not cloneable (a `CurlHandle` duphandles)
-        if let Some(e) = crate::builtins::curl::clone_data(self, o) {
+        if !plain && let Some(e) = crate::builtins::curl::clone_data(self, o) {
             let n = ZObj::new(ce.clone(), o.props.borrow().clone(), e);
-            *n.slot_flags.borrow_mut() = o.slot_flags.borrow().clone();
+            n.slot_flags.borrow_mut().clone_from(&o.slot_flags.borrow());
             *n.dyn_props.borrow_mut() = o.dyn_props.borrow().clone();
             return Some(n);
         }
@@ -2878,7 +2946,11 @@ impl Vm {
             return crate::builtins::lazy::clone_object(self, o);
         }
         // Native clone handlers can run user callbacks on the original.
-        let extra = crate::builtins::classes::clone_extra(self, o)?;
+        let extra = if plain {
+            Extra::None
+        } else {
+            crate::builtins::classes::clone_extra(self, o)?
+        };
         let props: Vec<Zval> = o
             .props
             .borrow()
@@ -2886,13 +2958,13 @@ impl Vm {
             .map(Self::separate_clone_prop)
             .collect();
         let n = ZObj::new(ce.clone(), props, extra);
-        if crate::builtins::intl::uconverter::is_callback_object(&n) {
+        if !plain && crate::builtins::intl::uconverter::is_callback_object(&n) {
             n.set_flag(crate::object::oflags::NATIVE_DTOR);
         }
-        if crate::builtins::classobj::is_weakmap(&n) {
+        if !plain && crate::builtins::classobj::is_weakmap(&n) {
             crate::builtins::classobj::register_map(&n);
         }
-        *n.slot_flags.borrow_mut() = o.slot_flags.borrow().clone();
+        n.slot_flags.borrow_mut().clone_from(&o.slot_flags.borrow());
         *n.dyn_props.borrow_mut() = o.dyn_props.borrow().as_ref().map(|a| {
             let mut out = ZArray::new();
             for (k, v) in a.iter() {

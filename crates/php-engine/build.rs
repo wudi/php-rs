@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn class_name(trimmed: &str) -> Option<String> {
     let mut words = trimmed.split_whitespace();
@@ -284,9 +284,35 @@ fn xml_include_dir() -> String {
 /// server status words) and hands the wire formats back to Rust.
 fn build_pdo_mysql() {
     let dir = Path::new("third_party/pdo_mysql");
-    let inc = Path::new("/opt/homebrew/opt/mysql-client/include/mysql");
-    let lib = Path::new("/opt/homebrew/opt/mysql-client/lib");
-    if !inc.join("mysql.h").exists() || !lib.join("libmysqlclient.dylib").exists() {
+    println!("cargo:rerun-if-env-changed=MYSQL_INCLUDE_DIR");
+    println!("cargo:rerun-if-env-changed=MYSQL_LIB_DIR");
+    let linux = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux");
+    let inc = std::env::var_os("MYSQL_INCLUDE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(if linux {
+                "/usr/include/mysql"
+            } else {
+                "/opt/homebrew/opt/mysql-client/include/mysql"
+            })
+        });
+    let lib = std::env::var_os("MYSQL_LIB_DIR")
+        .map(PathBuf::from)
+        .or_else(|| (!linux).then(|| PathBuf::from("/opt/homebrew/opt/mysql-client/lib")));
+    if !inc.join("mysql.h").exists() {
+        if linux {
+            panic!(
+                "MySQL client headers not found in {}; set MYSQL_INCLUDE_DIR",
+                inc.display()
+            );
+        }
+        return;
+    }
+    if !linux
+        && lib
+            .as_ref()
+            .is_some_and(|path| !path.join("libmysqlclient.dylib").exists())
+    {
         return;
     }
     let mut b = cc::Build::new();
@@ -301,7 +327,9 @@ fn build_pdo_mysql() {
         dir.join("mysql_shim.h").display()
     );
     b.warnings(false).opt_level(2).compile("pdo_mysql_shim");
-    println!("cargo:rustc-link-search=native={}", lib.display());
+    if let Some(lib) = lib {
+        println!("cargo:rustc-link-search=native={}", lib.display());
+    }
     println!("cargo:rustc-link-lib=mysqlclient");
 }
 
@@ -319,16 +347,25 @@ fn main() {
     // ext/gettext is libintl itself, the same dylib the reference PHP links
     // (`otool -L /opt/homebrew/bin/php | grep intl`). macOS has no system
     // libintl, so Homebrew's copy is the only one that can match.
-    println!("cargo:rustc-link-search=native=/opt/homebrew/opt/gettext/lib");
-    println!("cargo:rustc-link-lib=intl");
-    // Use the same ICU release as the pinned PHP compatibility reference.
+    let linux = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux");
+    if !linux {
+        println!("cargo:rustc-link-search=native=/opt/homebrew/opt/gettext/lib");
+        println!("cargo:rustc-link-lib=intl");
+    }
+    // Use the reference's ICU release on macOS and the distro ICU on Linux.
     // ICU renames every symbol with a `_<major>` suffix; builtins/intl/icu.rs
     // builds its `link_name`s from this.
-    let icu_dir = "/opt/homebrew/opt/icu4c@79";
-    println!("cargo:rustc-link-search=native={icu_dir}/lib");
+    let icu_include = if linux {
+        "/usr/include"
+    } else {
+        "/opt/homebrew/opt/icu4c@79/include"
+    };
+    if !linux {
+        println!("cargo:rustc-link-search=native=/opt/homebrew/opt/icu4c@79/lib");
+    }
     println!("cargo:rustc-link-lib=icui18n");
     println!("cargo:rustc-link-lib=icuuc");
-    let icu_major = fs::read_to_string(format!("{icu_dir}/include/unicode/uvernum.h"))
+    let icu_major = fs::read_to_string(format!("{icu_include}/unicode/uvernum.h"))
         .ok()
         .and_then(|s| {
             s.lines()
@@ -337,12 +374,12 @@ fn main() {
         })
         .unwrap_or_else(|| "79".into());
     println!("cargo:rustc-env=PHPRS_ICU_SYMSUFFIX=_{icu_major}");
-    println!("cargo:rerun-if-changed={icu_dir}/include/unicode/uvernum.h");
+    println!("cargo:rerun-if-changed={icu_include}/unicode/uvernum.h");
     // TimeZone/MessageFormat have no C entry points; shim/intl_shim.cpp calls
     // the same C++ classes php-src does.
     let mut b = cc::Build::new();
     b.cpp(true)
-        .include(format!("{icu_dir}/include"))
+        .include(icu_include)
         .flag_if_supported("-std=c++17")
         .file("shim/intl_shim.cpp")
         .warnings(false)
@@ -674,12 +711,19 @@ fn main() {
         println!("cargo:rustc-link-search=native={dir}");
     }
 
-    // libsodium is not a system library on macOS; the reference PHP links
-    // Homebrew's. shortcut: only /opt/homebrew is checked; set SODIUM_LIB_DIR
-    // for any other install.
+    // Prefer Homebrew's libsodium on macOS. On Linux the linker uses the
+    // distro version unless SODIUM_LIB_DIR points to a newer installation.
+    println!("cargo:rerun-if-env-changed=SODIUM_LIB_DIR");
     let sodium_lib = std::env::var("SODIUM_LIB_DIR")
         .ok()
-        .filter(|p| Path::new(p).join("libsodium.dylib").exists())
+        .filter(|p| {
+            let name = if linux {
+                "libsodium.so"
+            } else {
+                "libsodium.dylib"
+            };
+            Path::new(p).join(name).exists()
+        })
         .or_else(|| {
             let brew = "/opt/homebrew/opt/libsodium/lib";
             Path::new(brew)
@@ -687,10 +731,30 @@ fn main() {
                 .exists()
                 .then(|| brew.to_string())
         });
-    if let Some(dir) = sodium_lib {
-        println!("cargo:rustc-link-search=native={dir}");
+    match sodium_lib {
+        Some(dir) if linux => {
+            // Other native libraries can add the system library directory
+            // earlier in the linker search path. Give this override a
+            // distinct link name while retaining the library's ELF SONAME.
+            let lib = Path::new(&dir).join("libsodium.so");
+            let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            let alias = out.join("libphprs_sodium.so");
+            match fs::remove_file(&alias) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("cannot remove {}: {error}", alias.display()),
+            }
+            std::os::unix::fs::symlink(fs::canonicalize(&lib).unwrap(), &alias).unwrap();
+            println!("cargo:rerun-if-changed={}", lib.display());
+            println!("cargo:rustc-link-search=native={}", out.display());
+            println!("cargo:rustc-link-lib=phprs_sodium");
+        }
+        Some(dir) => {
+            println!("cargo:rustc-link-search=native={dir}");
+            println!("cargo:rustc-link-lib=sodium");
+        }
+        None => println!("cargo:rustc-link-lib=sodium"),
     }
-    println!("cargo:rustc-link-lib=sodium");
 
     // libargon2 backs password_hash()'s Argon2i/Argon2id, the same dylib the
     // reference PHP links (`otool -L /opt/homebrew/bin/php | grep argon2`).

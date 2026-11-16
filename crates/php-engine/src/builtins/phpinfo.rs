@@ -562,29 +562,10 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
             ["Active Links", mlinks.to_string()]
         ]
     );
-    section!(
-        "mysqlnd",
-        [
-            ["mysqlnd", "enabled"],
-            ["Version", format!("mysqlnd {PHP_VERSION}")],
-            ["Compression", "supported"],
-            ["core SSL", "supported"],
-            ["extended SSL", "supported"],
-            ["Command buffer size", "4096"],
-            ["Read buffer size", "32768"],
-            ["Read timeout", "86400"],
-            ["Collecting statistics", "Yes"],
-            ["Collecting memory statistics", "No"],
-            ["Tracing", "n/a"],
-            [
-                "Loaded plugins",
-                "mysqlnd,debug_trace,auth_plugin_mysql_native_password,\
-auth_plugin_mysql_clear_password,auth_plugin_caching_sha2_password,\
-auth_plugin_sha256_password"
-            ],
-            ["API Extensions", "mysqli,pdo_mysql"]
-        ]
-    );
+    v.push(Section {
+        module: "mysqlnd",
+        tables: vec![Table::Rows(mysqlnd_rows())],
+    });
     // PHP_MINFO_FUNCTION(phar): the rows, then the credit box, then its INI
     // entries. The reference build has zlib, bz2 and native OpenSSL, so the
     // "disabled (install ...)" arms are not reachable here.
@@ -738,6 +719,151 @@ const URIPARSER_VERSION: &str = "1.0.2";
 
 // ---- rows that need library calls ----------------------------------------------------------
 
+pub(super) fn mysqlnd_rows() -> Vec<Vec<String>> {
+    vec![
+        row(&["mysqlnd", "enabled"]),
+        row(&["Version", super::mysqli::mysqlnd_version()]),
+        row(&["Compression", "supported"]),
+        row(&["core SSL", "supported"]),
+        row(&["extended SSL", "supported"]),
+        row(&["Command buffer size", "4096"]),
+        row(&["Read buffer size", "32768"]),
+        row(&["Read timeout", "86400"]),
+        row(&["Collecting statistics", "Yes"]),
+        row(&["Collecting memory statistics", "No"]),
+        row(&["Tracing", "n/a"]),
+        row(&[
+            "Loaded plugins",
+            "mysqlnd,debug_trace,auth_plugin_mysql_native_password,\
+auth_plugin_mysql_clear_password,auth_plugin_caching_sha2_password,\
+auth_plugin_sha256_password",
+        ]),
+        row(&["API Extensions", "mysqli,pdo_mysql"]),
+    ]
+}
+
+/// Linked versions used by tools that check the runtime platform.
+pub fn platform_library_versions() -> Vec<(&'static str, String)> {
+    let pcre = pcre2_config_string(pcre2_sys::PCRE2_CONFIG_VERSION);
+    let bz2 = bzlib_version();
+    let mut libraries = vec![
+        ("lib-date-zoneinfo", timezone_database_version()),
+        ("lib-fileinfo-libmagic", magic_version()),
+        ("lib-gd", gd_version()),
+        ("lib-gmp", stub_string("GMP_VERSION")),
+        ("lib-iconv", stub_string("ICONV_VERSION")),
+        ("lib-libxml", unsafe {
+            CStr::from_ptr(crate::builtins::xml::php_xml_shim_libxml_dotted_version())
+                .to_string_lossy()
+                .into_owned()
+        }),
+        (
+            "lib-libxslt",
+            numeric_library_version(unsafe {
+                crate::builtins::xsl::ffi::php_xsl_shim_libxslt_version()
+            }),
+        ),
+        (
+            "lib-libxslt-libxml",
+            numeric_library_version(unsafe {
+                crate::builtins::xsl::ffi::php_xsl_shim_libxml_version()
+            }),
+        ),
+        ("lib-mbstring-libmbfl", MBFL_VERSION.into()),
+        (
+            "lib-bz2",
+            bz2.split(',').next().unwrap_or_default().to_owned(),
+        ),
+        ("lib-date-timelib", TIMELIB_ASCII_VERSION.to_owned()),
+        ("lib-libsodium", sodium_version()),
+        ("lib-mbstring-oniguruma", oniguruma_version()),
+        (
+            "lib-pcre",
+            pcre.split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_owned(),
+        ),
+        (
+            "lib-pcre-unicode",
+            pcre2_config_string(pcre2_sys::PCRE2_CONFIG_UNICODE_VERSION),
+        ),
+        ("lib-pdo-pgsql-libpq", libpq_version()),
+        ("lib-pdo-sqlite-sqlite", sqlite3_version()),
+        ("lib-pgsql-libpq", libpq_version()),
+        ("lib-sqlite3-sqlite", sqlite3_version()),
+        (
+            "lib-zip-libzip",
+            unsafe { CStr::from_ptr(zip_libzip_version()) }
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        ("lib-zlib", zlib_version()),
+    ];
+    libraries.extend(icu_platform_versions());
+    if let Some(version) = crate::builtins::ldap::openldap_version() {
+        libraries.push(("lib-ldap-openldap", version));
+    }
+    libraries
+}
+
+fn stub_string(name: &str) -> String {
+    use crate::builtins::stub_consts::{ConstVal, GLOBAL_CONSTANTS};
+    GLOBAL_CONSTANTS
+        .iter()
+        .find_map(|(key, value)| {
+            if *key == name
+                && let ConstVal::Str(value) = value
+            {
+                Some((*value).to_owned())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default()
+}
+
+fn icu_platform_versions() -> Vec<(&'static str, String)> {
+    use crate::builtins::intl::icu;
+    let dotted = |parts: &[u8], min: usize| {
+        let len = parts
+            .iter()
+            .rposition(|&part| part != 0)
+            .map_or(min, |last| (last + 1).max(min));
+        parts[..len]
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(".")
+    };
+    let mut library = [0u8; 4];
+    let mut unicode = [0u8; 4];
+    let mut cldr = [0u8; 4];
+    let mut cldr_status = 0;
+    let mut zone_status = 0;
+    // ICU stores versions in its four-byte UVersionInfo arrays.
+    let zone = unsafe {
+        icu::u_getVersion(library.as_mut_ptr());
+        icu::u_getUnicodeVersion(unicode.as_mut_ptr());
+        icu::ulocdata_getCLDRVersion(cldr.as_mut_ptr(), &mut cldr_status);
+        icu::ucal_getTZDataVersion(&mut zone_status)
+    };
+    let mut versions = vec![
+        ("lib-icu", dotted(&library, 2)),
+        ("lib-icu-unicode", dotted(&unicode[..3], 3)),
+    ];
+    if cldr_status <= 0 {
+        versions.push(("lib-icu-cldr", dotted(&cldr, 1)));
+    }
+    if zone_status <= 0 && !zone.is_null() {
+        let zone = unsafe { CStr::from_ptr(zone) }
+            .to_string_lossy()
+            .into_owned();
+        versions.push(("lib-icu-zoneinfo", zone));
+    }
+    versions
+}
+
 fn bzlib_version() -> String {
     unsafe { CStr::from_ptr(BZ2_bzlibVersion()) }
         .to_string_lossy()
@@ -801,7 +927,7 @@ fn oniguruma_version() -> String {
 
 /// `OpenSSL_version(OPENSSL_VERSION)`; the header text comes from the
 /// `OPENSSL_VERSION_TEXT` constant instead.
-fn openssl_library_version() -> String {
+pub fn openssl_library_version() -> String {
     let p = unsafe { openssl_sys::OpenSSL_version(openssl_sys::OPENSSL_VERSION) };
     if p.is_null() {
         String::new()
@@ -919,13 +1045,15 @@ static CURL_FEATURES: &[(&str, c_int)] = &[
     ("GSASL", curl_sys::CURL_VERSION_GSASL),
 ];
 
+fn timezone_database_version() -> String {
+    let db = unsafe { &*crate::builtins::timelib_ffi::timelib_builtin_db() };
+    unsafe { CStr::from_ptr(db.version) }
+        .to_string_lossy()
+        .into_owned()
+}
+
 fn date_rows(vm: &Vm) -> Vec<Vec<String>> {
-    let tzdb = {
-        let db = unsafe { &*crate::builtins::timelib_ffi::timelib_builtin_db() };
-        unsafe { CStr::from_ptr(db.version) }
-            .to_string_lossy()
-            .into_owned()
-    };
+    let tzdb = timezone_database_version();
     let tz = String::from_utf8_lossy(&vm.ext.date_timezone).into_owned();
     vec![
         row(&["date/time support", "enabled"]),
@@ -983,14 +1111,25 @@ fn pcre2_config_string(what: u32) -> String {
 
 /// `PHP_MINFO_FUNCTION(xsl)` (ext/xsl/php_xsl.c): libxslt reports its own and
 /// the libxml2 it was built against as `MMmmpp`.
+fn numeric_library_version(version: i32) -> String {
+    format!(
+        "{}.{}.{}",
+        version / 10000,
+        version % 10000 / 100,
+        version % 100
+    )
+}
+
 fn xsl_rows() -> Vec<Vec<String>> {
-    let dotted = |v: i32| format!("{}.{}.{}", v / 10000, v % 10000 / 100, v % 100);
     let libxslt = unsafe { crate::builtins::xsl::ffi::php_xsl_shim_libxslt_version() };
     let libxml = unsafe { crate::builtins::xsl::ffi::php_xsl_shim_libxml_version() };
     vec![
         row(&["XSL", "enabled"]),
-        row(&["libxslt Version", &dotted(libxslt)]),
-        row(&["libxslt compiled against libxml Version", &dotted(libxml)]),
+        row(&["libxslt Version", &numeric_library_version(libxslt)]),
+        row(&[
+            "libxslt compiled against libxml Version",
+            &numeric_library_version(libxml),
+        ]),
         row(&["EXSLT", "enabled"]),
         // HAVE_XSL_EXSLT: LIBEXSLT_DOTTED_VERSION from the headers
         row(&["libexslt Version", "0.8.20"]),

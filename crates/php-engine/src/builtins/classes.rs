@@ -474,6 +474,9 @@ pub fn get_method_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<Rc<crate::f
 }
 
 pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Option<Zval> {
+    if !o.ce().has_internal_handlers {
+        return None;
+    }
     // sxe_property_read
     if let Some(v) = super::simplexml::properties::read_property(vm, o, _name, _is) {
         return Some(v);
@@ -521,6 +524,9 @@ pub(crate) fn property_location_hook(
     name: &ZStr,
     mode: crate::vm::paths::FetchMode,
 ) -> Option<crate::vm::paths::Loc> {
+    if !o.ce().has_internal_handlers {
+        return None;
+    }
     if let Some(l) = super::simplexml::properties::property_location(vm, o, name, mode) {
         return Some(l);
     }
@@ -538,6 +544,9 @@ pub(crate) fn property_location_hook(
 
 /// `get_property_ptr_ptr`: `None` = the default slot/dynamic location.
 pub fn property_ptr_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
+    if !o.ce().has_internal_handlers {
+        return None;
+    }
     // sxe_property_get_adr is handled by `property_location_hook`
     if super::simplexml::is_sxe(o) {
         let _ = (vm, name);
@@ -556,6 +565,9 @@ pub fn property_ptr_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
 }
 
 pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Option<Option<Zval>> {
+    if !o.ce().has_internal_handlers {
+        return None;
+    }
     // sxe_property_write
     if let Some(r) = super::simplexml::properties::write_property(vm, o, _name, _v) {
         return Some(r);
@@ -611,6 +623,9 @@ pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Op
 
 /// `spl_array_unset_property`: true when the store handled the unset.
 pub fn unset_property_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> bool {
+    if !o.ce().has_internal_handlers {
+        return false;
+    }
     // sxe_property_delete
     if super::simplexml::properties::unset_property(vm, o, name) {
         return true;
@@ -640,6 +655,9 @@ pub fn unset_property_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> bool {
 /// `has_property` with `ZEND_PROPERTY_EXISTS` (property_exists): true even for
 /// a null value.
 pub fn property_exists_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<bool> {
+    if !o.ce().has_internal_handlers {
+        return None;
+    }
     if let Some(r) = super::dom::registry::property_exists(o, name) {
         return Some(r);
     }
@@ -668,6 +686,9 @@ pub fn property_exists_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<bool> 
 }
 
 pub fn isset_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _empty: bool) -> Option<bool> {
+    if !o.ce().has_internal_handlers {
+        return None;
+    }
     // sxe_property_exists
     if let Some(r) = super::simplexml::properties::has_property(vm, o, _name, _empty) {
         return Some(r);

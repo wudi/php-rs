@@ -21,3 +21,11 @@ foreach ([
 }
 // The explicit environment replaces inheritance without changing the parent.
 var_dump(getenv('PHP_RS_ENV_INHERITED'));
+
+// Symfony Process passes complete environment entries as a list.
+$command = [PHP_BINARY, '-n', '-r', 'var_dump(getenv("PHP_RS_ENV_TEXT"), getenv("PHP_RS_ENV_EMPTY"), getenv("PHP_RS_ENV_ZERO"));'];
+$env = ['PHP_RS_ENV_TEXT=value=with=equals', 'PHP_RS_ENV_EMPTY=', '' => 'PHP_RS_ENV_ZERO=0'];
+$process = proc_open($command, [1 => ['pipe', 'w']], $pipes, null, $env);
+echo stream_get_contents($pipes[1]);
+fclose($pipes[1]);
+var_dump(proc_close($process));

@@ -1,5 +1,7 @@
 //! ext/standard/string.c and friends.
 
+use std::borrow::Cow;
+
 use super::{arg, has_arg};
 use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
@@ -112,21 +114,27 @@ fn rawurldecode(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 /// ext/standard/url.c:php_url_parse_ex2, goto targets turned into a mode.
 #[derive(Default)]
-pub(crate) struct UrlParts {
-    pub(crate) scheme: Option<Vec<u8>>,
-    pub(crate) host: Option<Vec<u8>>,
+pub(crate) struct UrlParts<'a> {
+    pub(crate) scheme: Option<Cow<'a, [u8]>>,
+    pub(crate) host: Option<Cow<'a, [u8]>>,
     pub(crate) port: Option<u16>,
-    pub(crate) user: Option<Vec<u8>>,
-    pub(crate) pass: Option<Vec<u8>>,
-    pub(crate) path: Option<Vec<u8>>,
-    pub(crate) query: Option<Vec<u8>>,
-    pub(crate) fragment: Option<Vec<u8>>,
+    pub(crate) user: Option<Cow<'a, [u8]>>,
+    pub(crate) pass: Option<Cow<'a, [u8]>>,
+    pub(crate) path: Option<Cow<'a, [u8]>>,
+    pub(crate) query: Option<Cow<'a, [u8]>>,
+    pub(crate) fragment: Option<Cow<'a, [u8]>>,
 }
 
-fn ctrl_strip(v: &[u8]) -> Vec<u8> {
-    v.iter()
-        .map(|&c| if c < 0x20 || c == 0x7f { b'_' } else { c })
-        .collect()
+fn ctrl_strip(v: &[u8]) -> Cow<'_, [u8]> {
+    let mut value = Cow::Borrowed(v);
+    if let Some(first) = v.iter().position(|&c| c.is_ascii_control()) {
+        for c in &mut value.to_mut()[first..] {
+            if c.is_ascii_control() {
+                *c = b'_';
+            }
+        }
+    }
+    value
 }
 
 /// strtol prefix: at least one digit, like `end != port_buf`.
@@ -157,11 +165,11 @@ enum Flow {
     Path(usize),
 }
 
-pub(crate) fn url_parse(s: &[u8]) -> Option<UrlParts> {
+pub(crate) fn url_parse(s: &[u8]) -> Option<UrlParts<'_>> {
     let ue = s.len();
     let mut ret = UrlParts::default();
     let mut has_port = false;
-    let colon = s.iter().position(|&c| c == b':');
+    let colon = memchr::memchr(b':', s);
     let mut sp;
     let flow;
     if let Some(e) = colon.filter(|&e| e != 0) {
@@ -174,7 +182,7 @@ pub(crate) fn url_parse(s: &[u8]) -> Option<UrlParts> {
             }
         }
         if bad.is_some() {
-            let qmark = s.iter().position(|&c| c == b'?' || c == b'#');
+            let qmark = memchr::memchr2(b'?', b'#', s);
             if e + 1 < ue && qmark.is_none_or(|q| e < q) {
                 flow = Flow::Port;
             } else if 1 < ue && s[0] == b'/' && s[1] == b'/' {
@@ -265,11 +273,9 @@ pub(crate) fn url_parse(s: &[u8]) -> Option<UrlParts> {
     };
 
     // parse_host
-    let e = (sp..ue)
-        .find(|&i| matches!(s[i], b'/' | b'?' | b'#'))
-        .unwrap_or(ue);
-    if let Some(p) = (sp..e).rfind(|&i| s[i] == b'@') {
-        if let Some(pp) = (sp..p).find(|&i| s[i] == b':') {
+    let e = memchr::memchr3(b'/', b'?', b'#', &s[sp..]).map_or(ue, |i| sp + i);
+    if let Some(p) = memchr::memrchr(b'@', &s[sp..e]).map(|i| sp + i) {
+        if let Some(pp) = memchr::memchr(b':', &s[sp..p]).map(|i| sp + i) {
             ret.user = Some(ctrl_strip(&s[sp..pp]));
             ret.pass = Some(ctrl_strip(&s[pp + 1..p]));
         } else {
@@ -282,7 +288,7 @@ pub(crate) fn url_parse(s: &[u8]) -> Option<UrlParts> {
     let colon_p = if ipv6 {
         None
     } else {
-        (sp..e).rfind(|&i| s[i] == b':')
+        memchr::memrchr(b':', &s[sp..e]).map(|i| sp + i)
     };
     let host_end = match colon_p {
         Some(mut p) => {
@@ -315,23 +321,15 @@ pub(crate) fn url_parse(s: &[u8]) -> Option<UrlParts> {
     Some(ret)
 }
 
-fn just_path(ret: &mut UrlParts, s: &[u8], sp: usize) {
+fn just_path<'a>(ret: &mut UrlParts<'a>, s: &'a [u8], sp: usize) {
     let ue = s.len();
     let mut e = ue;
-    if let Some(p) = (sp..e).find(|&i| s[i] == b'#') {
-        ret.fragment = Some(if p + 1 < e {
-            ctrl_strip(&s[p + 1..e])
-        } else {
-            Vec::new()
-        });
+    if let Some(p) = memchr::memchr(b'#', &s[sp..e]).map(|i| sp + i) {
+        ret.fragment = Some(ctrl_strip(&s[p + 1..e]));
         e = p;
     }
-    if let Some(p) = (sp..e).find(|&i| s[i] == b'?') {
-        ret.query = Some(if p + 1 < e {
-            ctrl_strip(&s[p + 1..e])
-        } else {
-            Vec::new()
-        });
+    if let Some(p) = memchr::memchr(b'?', &s[sp..e]).map(|i| sp + i) {
+        ret.query = Some(ctrl_strip(&s[p + 1..e]));
         e = p;
     }
     if sp < e || sp == ue {
@@ -340,7 +338,11 @@ fn just_path(ret: &mut UrlParts, s: &[u8], sp: usize) {
 }
 
 fn parse_url(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let url = vm.zval_to_bytes_silent(&arg(args, 0));
+    let input = arg(args, 0);
+    let url = match &input {
+        Zval::Str(s) => Cow::Borrowed(s.as_bytes()),
+        value => Cow::Owned(vm.zval_to_bytes_silent(value)),
+    };
     let key = if has_arg(args, 1) {
         to_long(&arg(args, 1))
     } else {
@@ -349,17 +351,17 @@ fn parse_url(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(r) = url_parse(&url) else {
         return Zval::Bool(false);
     };
-    let comp = |v: &Option<Vec<u8>>| v.clone().map_or(Zval::Null, |b| zs(b));
+    let comp = |v: Option<Cow<'_, [u8]>>| v.map_or(Zval::Null, |b| zs(b.into_owned()));
     if key > -1 {
         return match key {
-            0 => comp(&r.scheme),
-            1 => comp(&r.host),
+            0 => comp(r.scheme),
+            1 => comp(r.host),
             2 => r.port.map_or(Zval::Null, |p| Zval::Long(p as i64)),
-            3 => comp(&r.user),
-            4 => comp(&r.pass),
-            5 => comp(&r.path),
-            6 => comp(&r.query),
-            7 => comp(&r.fragment),
+            3 => comp(r.user),
+            4 => comp(r.pass),
+            5 => comp(r.path),
+            6 => comp(r.query),
+            7 => comp(r.fragment),
             _ => {
                 vm.arg_value_error(
                     2,
@@ -371,28 +373,28 @@ fn parse_url(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     let mut a = ZArray::new();
     if r.scheme.is_some() {
-        a.set(Key::from_bytes(b"scheme"), comp(&r.scheme));
+        a.set(Key::from_bytes(b"scheme"), comp(r.scheme));
     }
     if r.host.is_some() {
-        a.set(Key::from_bytes(b"host"), comp(&r.host));
+        a.set(Key::from_bytes(b"host"), comp(r.host));
     }
     if let Some(p) = r.port {
         a.set(Key::from_bytes(b"port"), Zval::Long(p as i64));
     }
     if r.user.is_some() {
-        a.set(Key::from_bytes(b"user"), comp(&r.user));
+        a.set(Key::from_bytes(b"user"), comp(r.user));
     }
     if r.pass.is_some() {
-        a.set(Key::from_bytes(b"pass"), comp(&r.pass));
+        a.set(Key::from_bytes(b"pass"), comp(r.pass));
     }
     if r.path.is_some() {
-        a.set(Key::from_bytes(b"path"), comp(&r.path));
+        a.set(Key::from_bytes(b"path"), comp(r.path));
     }
     if r.query.is_some() {
-        a.set(Key::from_bytes(b"query"), comp(&r.query));
+        a.set(Key::from_bytes(b"query"), comp(r.query));
     }
     if r.fragment.is_some() {
-        a.set(Key::from_bytes(b"fragment"), comp(&r.fragment));
+        a.set(Key::from_bytes(b"fragment"), comp(r.fragment));
     }
     Zval::Arr(std::rc::Rc::new(a))
 }
@@ -516,10 +518,7 @@ fn find(h: &[u8], n: &[u8], from: usize) -> Option<usize> {
     if from > h.len() || n.len() > h.len() - from {
         return None;
     }
-    h[from..]
-        .windows(n.len())
-        .position(|w| w == n)
-        .map(|p| p + from)
+    memchr::memmem::find(&h[from..], n).map(|p| p + from)
 }
 
 fn rfind(h: &[u8], n: &[u8], until: usize) -> Option<usize> {
@@ -528,7 +527,7 @@ fn rfind(h: &[u8], n: &[u8], until: usize) -> Option<usize> {
         return None;
     }
     let max = (h.len() - n.len()).min(until);
-    (0..=max).rev().find(|&i| &h[i..i + n.len()] == n)
+    memchr::memmem::rfind(&h[..max + n.len()], n)
 }
 
 fn offset_arg(vm: &mut Vm, len: usize, off: i64, argno: usize) -> Option<usize> {
@@ -542,16 +541,17 @@ fn offset_arg(vm: &mut Vm, len: usize, off: i64, argno: usize) -> Option<usize> 
 }
 
 fn strpos_impl(vm: &mut Vm, args: &[Zval], ci: bool) -> Zval {
-    let mut h = s(args, 0).to_vec();
-    let mut n = s(args, 1).to_vec();
+    let h = s(args, 0);
+    let n = s(args, 1);
     let Some(off) = offset_arg(vm, h.len(), l(args, 2, 0), 3) else {
         return Zval::Null;
     };
-    if ci {
-        h.make_ascii_lowercase();
-        n.make_ascii_lowercase();
-    }
-    match find(&h, &n, off) {
+    let found = if ci {
+        find(&h.to_ascii_lowercase(), &n.to_ascii_lowercase(), off)
+    } else {
+        find(&h, &n, off)
+    };
+    match found {
         Some(p) => Zval::Long(p as i64),
         None => Zval::Bool(false),
     }
@@ -565,12 +565,15 @@ fn stripos(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn strrpos_impl(vm: &mut Vm, args: &[Zval], ci: bool) -> Zval {
-    let mut h = s(args, 0).to_vec();
-    let mut n = s(args, 1).to_vec();
-    if ci {
-        h.make_ascii_lowercase();
-        n.make_ascii_lowercase();
-    }
+    let h = s(args, 0);
+    let n = s(args, 1);
+    let search = |until| {
+        if ci {
+            rfind(&h.to_ascii_lowercase(), &n.to_ascii_lowercase(), until)
+        } else {
+            rfind(&h, &n, until)
+        }
+    };
     let off = l(args, 2, 0);
     let len = h.len() as i64;
     let r = if off >= 0 {
@@ -578,7 +581,7 @@ fn strrpos_impl(vm: &mut Vm, args: &[Zval], ci: bool) -> Zval {
             vm.arg_value_error(3, "must be contained in argument #1 ($haystack)");
             return Zval::Null;
         }
-        rfind(&h, &n, h.len()).filter(|&p| p as i64 >= off)
+        search(h.len()).filter(|&p| p as i64 >= off)
     } else {
         // -ZEND_LONG_MAX is the smallest accepted offset
         if off == i64::MIN || -off > len {
@@ -594,7 +597,7 @@ fn strrpos_impl(vm: &mut Vm, args: &[Zval], ci: bool) -> Zval {
         if n.len() as i64 > len {
             None
         } else {
-            rfind(&h, &n, until.max(0) as usize)
+            search(until.max(0) as usize)
         }
     };
     match r {
@@ -741,33 +744,31 @@ fn str_replace_one(
     replace: &[u8],
     ci: bool,
     count: &mut i64,
-) -> Vec<u8> {
-    if search.is_empty() {
-        return subject.to_vec();
+) -> Option<Vec<u8>> {
+    if search.is_empty() || search.len() > subject.len() {
+        return None;
     }
-    let hay: Vec<u8> = if ci {
-        subject.to_ascii_lowercase()
-    } else {
-        subject.to_vec()
-    };
-    let needle: Vec<u8> = if ci {
-        search.to_ascii_lowercase()
-    } else {
-        search.to_vec()
-    };
-    let mut out = Vec::with_capacity(subject.len());
-    let mut i = 0;
-    while i < subject.len() {
-        if i + needle.len() <= hay.len() && hay[i..i + needle.len()] == needle[..] {
-            out.extend_from_slice(replace);
-            i += needle.len();
-            *count += 1;
+    fn normalized(value: &[u8], ci: bool) -> Cow<'_, [u8]> {
+        if ci {
+            Cow::Owned(value.to_ascii_lowercase())
         } else {
-            out.push(subject[i]);
-            i += 1;
+            Cow::Borrowed(value)
         }
     }
-    out
+    let hay = normalized(subject, ci);
+    let needle = normalized(search, ci);
+    let mut matches = memchr::memmem::find_iter(hay.as_ref(), needle.as_ref());
+    let first = matches.next()?;
+    let mut out = Vec::with_capacity(subject.len());
+    let mut end = 0;
+    for start in std::iter::once(first).chain(matches) {
+        out.extend_from_slice(&subject[end..start]);
+        out.extend_from_slice(replace);
+        end = start + needle.len();
+        *count += 1;
+    }
+    out.extend_from_slice(&subject[end..]);
+    Some(out)
 }
 
 fn str_replace_impl(vm: &mut Vm, args: &mut [Zval], ci: bool) -> Zval {
@@ -775,10 +776,10 @@ fn str_replace_impl(vm: &mut Vm, args: &mut [Zval], ci: bool) -> Zval {
     let replace = arg(args, 1);
     let subject = arg(args, 2);
     let mut count = 0i64;
-    let do_subject = |vm: &mut Vm, subj: &[u8], count: &mut i64| -> Vec<u8> {
+    let do_subject = |vm: &mut Vm, subj: Vec<u8>, count: &mut i64| -> Vec<u8> {
         match &search {
             Zval::Arr(sa) => {
-                let mut cur = subj.to_vec();
+                let mut cur = subj;
                 let reps: Option<Vec<Zval>> = match &replace {
                     Zval::Arr(ra) => Some(ra.values().cloned().collect()),
                     _ => None,
@@ -799,7 +800,9 @@ fn str_replace_impl(vm: &mut Vm, args: &mut [Zval], ci: bool) -> Zval {
                             .map(|s| s.to_vec())
                             .unwrap_or_default(),
                     };
-                    cur = str_replace_one(&cur, &sb, &rb, ci, count);
+                    if let Some(next) = str_replace_one(&cur, &sb, &rb, ci, count) {
+                        cur = next;
+                    }
                 }
                 cur
             }
@@ -812,7 +815,7 @@ fn str_replace_impl(vm: &mut Vm, args: &mut [Zval], ci: bool) -> Zval {
                     .to_zstr(&replace.deref())
                     .map(|s| s.to_vec())
                     .unwrap_or_default();
-                str_replace_one(subj, &sb, &rb, ci, count)
+                str_replace_one(&subj, &sb, &rb, ci, count).unwrap_or(subj)
             }
         }
     };
@@ -832,7 +835,7 @@ fn str_replace_impl(vm: &mut Vm, args: &mut [Zval], ci: bool) -> Zval {
                     Some(s) => s.to_vec(),
                     None => Vec::new(),
                 };
-                let r = do_subject(vm, &sb, &mut count);
+                let r = do_subject(vm, sb, &mut count);
                 out.set(k.clone(), zs(r));
             }
             Zval::arr(out)
@@ -842,7 +845,7 @@ fn str_replace_impl(vm: &mut Vm, args: &mut [Zval], ci: bool) -> Zval {
                 .to_zstr(&v.deref())
                 .map(|s| s.to_vec())
                 .unwrap_or_default();
-            zs(do_subject(vm, &sb, &mut count))
+            zs(do_subject(vm, sb, &mut count))
         }
     };
     if args.len() > 3 {
@@ -2200,6 +2203,21 @@ fn strtr(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let from = s(args, 1);
     let to = s(args, 2);
     let n = from.len().min(to.len());
+    if n == 0 {
+        return Zval::Str(st);
+    }
+    if n == 1 {
+        let mut matches = memchr::memchr_iter(from[0], &st);
+        let Some(first) = matches.next() else {
+            return Zval::Str(st);
+        };
+        let mut out = st.to_vec();
+        out[first] = to[0];
+        for index in matches {
+            out[index] = to[0];
+        }
+        return zs(out);
+    }
     let mut map: [u8; 256] = [0; 256];
     for (i, m) in map.iter_mut().enumerate() {
         *m = i as u8;
@@ -3361,13 +3379,33 @@ fn spn_impl(args: &[Zval], accept: bool) -> Zval {
         if ln < 0 {
             ((len + ln).max(start as i64)) as usize
         } else {
-            (start as i64 + ln).min(len) as usize
+            start + ln.min(len - start as i64) as usize
         }
     } else {
         len as usize
     };
     let seg = &st[start..end.max(start)];
-    let n = seg.iter().take_while(|c| m.contains(c) == accept).count();
+    let n = match (&m[..], accept) {
+        ([], false) => seg.len(),
+        ([], true) => 0,
+        ([a], false) => memchr::memchr(*a, seg).unwrap_or(seg.len()),
+        ([a, b], false) => memchr::memchr2(*a, *b, seg).unwrap_or(seg.len()),
+        ([a, b, c], false) => memchr::memchr3(*a, *b, *c, seg).unwrap_or(seg.len()),
+        ([a], true) => seg.iter().take_while(|c| *c == a).count(),
+        (mask, _) if seg.len() >= 16 && mask.len() >= 4 => {
+            let mut contains = [false; 256];
+            for &byte in mask {
+                contains[byte as usize] = true;
+            }
+            seg.iter()
+                .take_while(|&&byte| contains[byte as usize] == accept)
+                .count()
+        }
+        (mask, _) => seg
+            .iter()
+            .take_while(|c| mask.contains(c) == accept)
+            .count(),
+    };
     Zval::Long(n as i64)
 }
 

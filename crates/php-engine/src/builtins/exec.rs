@@ -24,7 +24,6 @@ fn strip_trailing_ws(b: &[u8]) -> &[u8] {
 // libc 0.2 does not expose mblen on apple; declare it like php-src uses it.
 unsafe extern "C" {
     fn mblen(s: *const libc::c_char, n: libc::size_t) -> libc::c_int;
-    fn __error() -> *mut libc::c_int;
 }
 
 /// exec.c:293 php_mblen — length of the MB char at str[x..], per LC_CTYPE
@@ -333,9 +332,9 @@ pub(crate) fn php_escapeshellcmd(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn php_proc_nice(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let pri = crate::vm::ops::to_long(&arg(args, 0)) as libc::c_int;
     unsafe {
-        *__error() = 0;
+        errno::set_errno(errno::Errno(0));
         let r = libc::nice(pri);
-        if r == -1 && *__error() != 0 {
+        if r == -1 && errno::errno().0 != 0 {
             vm.warn(
                 "proc_nice(): Only a super user may attempt to increase the priority of a process",
             );
@@ -678,22 +677,29 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         // php_array_to_envp replaces the entire environment
         c.env_clear();
         for (k, v) in env.iter() {
-            let key = match k {
-                Key::Int(i) => i.to_string().into_bytes(),
-                Key::Str(s) => s.to_vec(),
-            };
-            // proc_open.c:189 zval_get_string: an array value warns
+            // Numeric and empty keys supply a complete NAME=value entry.
+            // Convert first, as Zend omits values that stringify to empty.
             let Some(val) = vm.to_zstr(&v.deref()) else {
                 return Zval::Bool(false);
             };
-            // php_array_to_envp omits values that stringify to an empty string;
-            // they are absent in the child, rather than present with value "".
             if val.is_empty() {
                 continue;
             }
+            let (key, value) = match k {
+                Key::Str(key) if !key.is_empty() => (key.as_bytes(), val.as_bytes()),
+                _ => {
+                    let Some(separator) = val.as_bytes().iter().position(|&b| b == b'=') else {
+                        continue;
+                    };
+                    (
+                        &val.as_bytes()[..separator],
+                        &val.as_bytes()[separator + 1..],
+                    )
+                }
+            };
             c.env(
-                std::ffi::OsStr::from_bytes(&key),
-                std::ffi::OsStr::from_bytes(val.as_bytes()),
+                std::ffi::OsStr::from_bytes(key),
+                std::ffi::OsStr::from_bytes(value),
             );
         }
     }

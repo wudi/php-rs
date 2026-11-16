@@ -114,7 +114,6 @@ const RISTRETTO_NONREDUCEDSCALARBYTES: usize = 64;
 const RISTRETTO_SCALARMULT_BYTES: usize = 32;
 const RISTRETTO_SCALARMULT_SCALARBYTES: usize = 32;
 
-#[link(name = "sodium")]
 unsafe extern "C" {
     fn sodium_init() -> i32;
     // `c_`-prefixed to leave the PHP-facing wrapper names free

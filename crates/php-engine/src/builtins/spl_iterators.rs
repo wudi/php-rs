@@ -1751,7 +1751,7 @@ pub(crate) fn rii_uninit(o: &ZObj) -> bool {
 /// `spl_recursive_it_get_method` rejects every call on an uninitialized object
 /// before the standard lookup, so even existing methods fail.
 pub(crate) fn precheck(vm: &mut Vm, o: &ZObj) -> bool {
-    if is_rii(o) && rii_uninit(o) {
+    if with_rii(o, |r| r.iterators.is_none()) == Some(true) {
         vm.plain_error(format!(
             "The {} instance wasn't initialized properly",
             o.class_name().c_str()

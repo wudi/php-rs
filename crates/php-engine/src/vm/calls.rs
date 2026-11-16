@@ -50,6 +50,25 @@ fn pass_func() -> Rc<Func> {
     })
 }
 
+// Only accept types that can be resolved without coercion, class lookup, or
+// consulting the current scope. References use the full verification path.
+fn accepts_plain_value(ty: &crate::types::TypeDecl, value: &Zval) -> bool {
+    match value {
+        Zval::Obj(object) => {
+            ty.mask & crate::types::mask::OBJECT != 0
+                || matches!(ty.classes.as_slice(),
+                    [crate::types::TypeClass::Name(name)]
+                        if object.ce().lcname.eq_ignore_ascii_case(name)
+                            && !name.eq_ignore_ascii_case(b"self")
+                            && !name.eq_ignore_ascii_case(b"parent"))
+        }
+        Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_) => {
+            ty.accepts_scalar(value.ty())
+        }
+        _ => false,
+    }
+}
+
 impl Vm {
     // ---- class operands ------------------------------------------------------------------------
 
@@ -409,17 +428,16 @@ impl Vm {
         {
             return None;
         }
-        let scope = self.scope_of(fi);
         let ce = o.ce().clone();
-        match self.find_method(&ce, name, scope.as_ref()) {
+        match self.find_instance_method_in_frame(&ce, name, fi) {
             MethodLookup::Found(f) => {
-                let mut c = Call::new(f.clone());
                 // XMLReader::open()/XML() get a non-static override
                 // (`xmlreader_get_method`), so `$reader->open()` reloads in place
-                if !f.is_static()
+                let wants_this = !f.is_static()
                     || crate::builtins::xmlreader::wants_this(&f)
-                    || crate::builtins::ffi::wants_this(&f)
-                {
+                    || crate::builtins::ffi::wants_this(&f);
+                let mut c = Call::new(f);
+                if wants_this {
                     c.this = Some(o.clone());
                 }
                 c.called_scope = Some(ce);
@@ -464,6 +482,7 @@ impl Vm {
                 None
             }
             MethodLookup::Inaccessible(f) => {
+                let scope = self.scope_of(fi);
                 self.method_access_error(&f, scope.as_ref());
                 None
             }
@@ -491,13 +510,14 @@ impl Vm {
     ) -> Option<Call> {
         let scope = self.scope_of(fi);
         let this = obj.or_else(|| self.frames[fi].this.clone());
-        let lc = name.to_ascii_lowercase();
-        let f = ce.methods.get(lc.as_slice()).cloned();
+        let mut buffer = [0; 64];
+        let lc = super::lowercase_lookup_name(name, &mut buffer);
+        let f = ce.methods.get(lc.as_ref()).cloned();
         let f = match f {
             Some(f) => {
                 // visibility
                 let lookup = if f.flags & (acc::PRIVATE | acc::PROTECTED) != 0 {
-                    self.find_method_ex(ce, name, scope.as_ref(), true)
+                    self.find_method_lowercase(ce, &lc, scope.as_ref(), true)
                 } else if f.is_abstract() {
                     MethodLookup::Abstract(f.clone())
                 } else {
@@ -1028,12 +1048,7 @@ impl Vm {
                     }
                 } else {
                     match op.op1 {
-                        // a `&get` hooked property hands its reference straight
-                        // through (`FETCH_OBJ_R` leaves the reference zval)
-                        Operand::Path => match self.path_read(fi) {
-                            Zval::Ref(r) => Zval::Ref(r),
-                            v => v,
-                        },
+                        Operand::Path => self.path_read(fi),
                         o => self.rd(fi, o),
                     }
                 }
@@ -1099,9 +1114,10 @@ impl Vm {
     /// Read the pending path with BP_VAR_R semantics (FUNC_ARG by value).
     pub(crate) fn path_read(&mut self, fi: usize) -> Zval {
         let path = std::mem::take(&mut self.frames[fi].path);
+        let mut borrowed = matches!(path.base, super::PathBase::Slot(_) | super::PathBase::This);
         let mut cur = match path.base {
             super::PathBase::Slot(i) => {
-                let v = self.frames[fi].slots[i as usize].clone();
+                let v = &self.frames[fi].slots[i as usize];
                 if v.is_undef() {
                     self.undefined_cv(fi, i);
                     Zval::Null
@@ -1129,37 +1145,38 @@ impl Vm {
             super::PathBase::None => return Zval::Null,
         };
         for seg in path.segs {
-            cur = match seg {
-                super::Seg::Dim(Some(k)) => self.fetch_dim_read(&cur, &k, false),
+            let next = match seg {
+                super::Seg::Dim(Some(k)) => Some(self.fetch_dim_read(&cur, &k, false)),
                 super::Seg::Dim(None) => {
                     self.plain_error("Cannot use [] for reading");
-                    return Zval::Null;
+                    None
                 }
                 super::Seg::DimCv(i) => {
                     // container `cur` is already a copy; the undefined-offset
                     // warning runs against that copy, not the live variable
                     let k = self.rd(fi, Operand::Cv(i));
-                    if self.exception.is_some() {
-                        return Zval::Null;
-                    }
-                    self.fetch_dim_read(&cur, &k, false)
+                    self.exception
+                        .is_none()
+                        .then(|| self.fetch_dim_read(&cur, &k, false))
                 }
-                super::Seg::Obj(n) => {
-                    let Some(name) = self.to_zstr(&n) else {
-                        return Zval::Null;
-                    };
-                    self.fetch_obj_read(fi, &cur, &name, false)
-                }
+                super::Seg::Obj(n) => self
+                    .to_zstr(&n)
+                    .map(|name| self.fetch_obj_read(fi, &cur, &name, false)),
             };
+            // The variable or $this only pins its receiver across the first
+            // fetch. Subsequent path values are owned Zend temporaries.
+            if borrowed && let Zval::Obj(o) = cur {
+                o.drop_borrow();
+            }
+            borrowed = false;
+            let Some(next) = next else { return Zval::Null };
+            cur = next;
             if self.exception.is_some() {
                 return Zval::Null;
             }
         }
-        // a `&get` hooked property yields its reference; keep it so a
-        // by-reference parameter binds to the backing slot
-        match cur {
-            v => v.deref(),
-        }
+        // The by-value send takes ownership of the dereferenced result.
+        cur.unref()
     }
 
     /// `ZEND_SEND_ARRAY`: spread a call_user_func_array() argument array.
@@ -1980,45 +1997,43 @@ impl Vm {
         // beyond args.len() must be filled too (zend_vm callers of
         // ZEND_INIT_FUNC with defaults; addFromString's FL_OVERWRITE hid this
         // as ER_EXISTS before). invoke/invokeArgs parse their own args.
-        for i in 0..(if own_zpp { 0 } else { nparams }) {
-            if i >= self.frames[idx].args.len() {
-                let p = &func.params[i];
-                match &p.default {
-                    // the `= UNKNOWN` cvalue sentinel is not a real default:
-                    // the arg stays absent and the body reads it as not passed
-                    // (array_keys' $filter_value, mt_rand()). Later positional
-                    // params must not be filled either — a pushed default would
-                    // shift the vec and turn has_arg(args, i) true for the
-                    // sentinel slot.
-                    Some(d) if matches!(d, crate::constexpr::CExpr::Const { name, .. } if name.as_bytes() == b"UNKNOWN") =>
-                    {
-                        break;
-                    }
-                    Some(d) => {
-                        let d = d.clone();
-                        // a builtin's default is baked into its arginfo at
-                        // compile time in C, so evaluating it warns nothing
-                        // (date_sunrise's SUNFUNCS_RET_STRING default)
-                        let saved = std::mem::replace(&mut self.const_eval_silent, true);
-                        let v = self.eval_const_expr(&d, None, None);
-                        self.const_eval_silent = saved;
-                        let Some(v) = v else {
-                            return false;
-                        };
-                        self.frames[idx].args.push(v);
-                    }
-                    None => {
-                        self.throw_error(
-                            "ArgumentCountError",
-                            format!(
-                                "{}(): Argument #{} (${}) not passed",
-                                fname(),
-                                i + 1,
-                                p.name.to_string_lossy()
-                            ),
-                        );
+        for i in n..(if own_zpp { n } else { nparams }) {
+            let p = &func.params[i];
+            match &p.default {
+                // the `= UNKNOWN` cvalue sentinel is not a real default:
+                // the arg stays absent and the body reads it as not passed
+                // (array_keys' $filter_value, mt_rand()). Later positional
+                // params must not be filled either — a pushed default would
+                // shift the vec and turn has_arg(args, i) true for the
+                // sentinel slot.
+                Some(d) if matches!(d, crate::constexpr::CExpr::Const { name, .. } if name.as_bytes() == b"UNKNOWN") =>
+                {
+                    break;
+                }
+                Some(d) => {
+                    let d = d.clone();
+                    // a builtin's default is baked into its arginfo at
+                    // compile time in C, so evaluating it warns nothing
+                    // (date_sunrise's SUNFUNCS_RET_STRING default)
+                    let saved = std::mem::replace(&mut self.const_eval_silent, true);
+                    let v = self.eval_const_expr(&d, None, None);
+                    self.const_eval_silent = saved;
+                    let Some(v) = v else {
                         return false;
-                    }
+                    };
+                    self.frames[idx].args.push(v);
+                }
+                None => {
+                    self.throw_error(
+                        "ArgumentCountError",
+                        format!(
+                            "{}(): Argument #{} (${}) not passed",
+                            fname(),
+                            i + 1,
+                            p.name.to_string_lossy()
+                        ),
+                    );
+                    return false;
                 }
             }
         }
@@ -2166,8 +2181,20 @@ impl Vm {
             _ => return,
         };
         let i = argno - 1;
-        let func = self.frames[fi].func.clone();
-        let num_args = self.frames[fi].num_args as usize;
+        let frame = &self.frames[fi];
+        let num_args = frame.num_args as usize;
+        if op.code != Opcode::RecvVariadic && i < num_args {
+            let value = &frame.slots[i];
+            if !value.is_undef()
+                && frame.func.params[i]
+                    .ty
+                    .as_ref()
+                    .is_none_or(|ty| accepts_plain_value(ty, value))
+            {
+                return;
+            }
+        }
+        let func = frame.func.clone();
         let strict_caller = fi > 0
             && self.frames[fi - 1]
                 .oa
@@ -2278,15 +2305,33 @@ impl Vm {
         strict: bool,
     ) {
         let v = self.frames[fi].slots[i].clone();
-        if let Zval::Ref(r) = &v {
+        if let Zval::Ref(r) = v {
             let inner = r.get();
             if let Some(nv) = self.coerce_user_arg(fi, func, i, t, inner, strict) {
-                r.set(nv);
+                let replacement = Self::recv_replacement(&r.borrow(), nv);
+                if let Some(replacement) = replacement {
+                    r.set(replacement);
+                }
             }
+            r.drop_borrow();
             return;
         }
-        if let Some(nv) = self.coerce_user_arg(fi, func, i, t, v, strict) {
+        if let Some(nv) = self.coerce_user_arg(fi, func, i, t, v, strict)
+            && let Some(nv) = Self::recv_replacement(&self.frames[fi].slots[i], nv)
+        {
             self.frames[fi].slots[i] = nv;
+        }
+    }
+
+    fn recv_replacement(current: &Zval, checked: Zval) -> Option<Zval> {
+        match checked {
+            Zval::Obj(object) if matches!(current, Zval::Obj(old) if ZObj::ptr_eq(old, &object)) => {
+                // Type checking only borrowed this object. Keep the actual
+                // argument slot and release our temporary handle without GC.
+                object.drop_borrow();
+                None
+            }
+            value => Some(value),
         }
     }
 
@@ -2387,13 +2432,14 @@ impl Vm {
     }
 
     pub(crate) fn op_verify_return_type(&mut self, fi: usize, op: &Op) {
-        let func = self.frames[fi].func.clone();
-        let Some(t) = func.ret_type.clone() else {
+        if self.frames[fi].func.ret_type.is_none() {
             let v = self.rd_raw(fi, op.op1);
             self.set(fi, op.result, v);
             return;
-        };
+        }
         if op.op1.is_unused() {
+            let func = self.frames[fi].func.clone();
+            let t = func.ret_type.as_ref().unwrap();
             // implicit return
             if t.is_never() {
                 self.type_error(format!(
@@ -2412,7 +2458,7 @@ impl Vm {
                 self.type_error(format!(
                     "{}(): Return value must be of type {}, none returned",
                     super::errors::func_display_name(&func),
-                    self.type_display(&t, &func, fi)
+                    self.type_display(t, &func, fi)
                 ));
             }
             return;
@@ -2430,11 +2476,19 @@ impl Vm {
             }
             o => self.rd_raw(fi, o),
         };
+        let frame = &self.frames[fi];
+        let t = frame.func.ret_type.as_ref().unwrap();
+        if accepts_plain_value(t, &raw) {
+            self.set(fi, op.result, raw);
+            return;
+        }
+        let func = frame.func.clone();
+        let t = func.ret_type.as_ref().unwrap();
         let (is_ref, v) = match &raw {
             Zval::Ref(r) => (Some(r.clone()), r.get()),
             v => (None, v.clone()),
         };
-        if let Some(nv) = self.coerce_return(fi, &func, &t, v, strict) {
+        if let Some(nv) = self.coerce_return(fi, &func, t, v, strict) {
             match is_ref {
                 Some(r) if func.returns_ref() => {
                     r.set(nv);

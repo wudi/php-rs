@@ -45,8 +45,14 @@ use crate::zval::{ZStr, Zval};
 // ---- mysqlnd-visible identity -------------------------------------------------
 
 /// `PHP_MYSQLND_VERSION` (ext/mysqlnd/mysqlnd.h) is `"mysqlnd " PHP_VERSION`.
+pub(super) fn mysqlnd_version() -> &'static str {
+    static VERSION: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| format!("mysqlnd {}", crate::builtins::constants::PHP_VERSION));
+    VERSION.as_str()
+}
+
 pub fn client_info() -> Vec<u8> {
-    format!("mysqlnd {}", crate::builtins::constants::PHP_VERSION).into_bytes()
+    mysqlnd_version().as_bytes().to_vec()
 }
 
 /// `MYSQLND_VERSION_ID` is `PHP_VERSION_ID`.

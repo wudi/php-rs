@@ -28,8 +28,6 @@ unsafe extern "C" {
         size: libc::socklen_t,
     ) -> *const libc::c_char;
     fn gethostbyname(name: *const libc::c_char) -> *mut libc::hostent;
-    /// macOS's `h_errno` global
-    static h_errno: libc::c_int;
     fn sockatmark(fd: libc::c_int) -> libc::c_int;
 }
 
@@ -99,7 +97,7 @@ fn last_error(vm: &mut Vm) -> &mut i32 {
 }
 
 /// `gethostbyname` returns a pointer to static storage, `hstrerror` to a
-/// static message, and this binding reads `h_errno` as a plain global:
+/// static message, and macOS exposes `h_errno` as a plain global:
 /// serialize them so two workers cannot read each other's result.
 static HOST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -262,7 +260,7 @@ fn set_inet_addr(vm: &mut Vm, st: &mut SockState, s: &[u8]) -> Option<[u8; 4]> {
         let _guard = HOST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let he = unsafe { gethostbyname(c.as_ptr()) };
         if he.is_null() {
-            Lookup::Failed(unsafe { h_errno })
+            Lookup::Failed(super::netfuncs::resolver_error())
         } else if unsafe { (*he).h_addrtype } != libc::AF_INET {
             Lookup::WrongFamily
         } else {
@@ -310,7 +308,7 @@ fn set_inet6_addr(vm: &mut Vm, st: &mut SockState, s: &[u8]) -> Option<([u8; 16]
         if res.is_null() {
             let h = {
                 let _guard = HOST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                unsafe { h_errno }
+                super::netfuncs::resolver_error()
             };
             socket_error(vm, st, "Host lookup failed", -10000 - h);
             return None;
@@ -1382,6 +1380,13 @@ fn mcast_req(
             let sin6 = unsafe { &*(&group as *const _ as *const libc::sockaddr_in6) };
             mreq.ipv6mr_multiaddr = sin6.sin6_addr;
             mreq.ipv6mr_interface = if_index;
+            #[cfg(target_os = "linux")]
+            let op = if join {
+                libc::IPV6_ADD_MEMBERSHIP
+            } else {
+                libc::IPV6_DROP_MEMBERSHIP
+            };
+            #[cfg(not(target_os = "linux"))]
             let op = if join {
                 libc::IPV6_JOIN_GROUP
             } else {
@@ -2499,15 +2504,24 @@ fn anc_entry(level: libc::c_int, ty: libc::c_int) -> Option<AncEntry> {
     Some(e)
 }
 
+fn cmsg_align(len: usize) -> usize {
+    // Darwin's CMSG macros align to 32 bits. Linux uses sizeof(size_t).
+    let align = if cfg!(target_os = "linux") {
+        std::mem::size_of::<libc::size_t>()
+    } else {
+        4
+    };
+    (len + align - 1) & !(align - 1)
+}
+
 /// `CMSG_SPACE` as a size_t (the C macro does not truncate to `c_uint`).
 fn cmsg_space(len: usize) -> usize {
-    let hdr = (std::mem::size_of::<libc::cmsghdr>() + 3) & !3;
-    hdr + ((len + 3) & !3)
+    cmsg_len(0) + cmsg_align(len)
 }
 
 /// `CMSG_LEN`.
 fn cmsg_len(len: usize) -> usize {
-    ((std::mem::size_of::<libc::cmsghdr>() + 3) & !3) + len
+    cmsg_align(std::mem::size_of::<libc::cmsghdr>()) + len
 }
 
 /// `socket_cmsg_space`: `CMSG_SPACE`, 0 for an unknown level/type.
@@ -2904,7 +2918,10 @@ fn conv_sockaddr(
                 }
                 sun.sun_family = libc::AF_UNIX as libc::sa_family_t;
                 // BSD kernels read sun_len
-                sun.sun_len = (base + path.len()) as u8;
+                #[cfg(target_os = "macos")]
+                {
+                    sun.sun_len = (base + path.len()) as u8;
+                }
                 for (i, &b) in path.iter().enumerate() {
                     sun.sun_path[i] = b as libc::c_char;
                 }
@@ -3060,7 +3077,7 @@ fn conv_control(
         buf.resize(*off + req, 0);
     }
     let hdr = libc::cmsghdr {
-        cmsg_len: cmsg_len(payload.len()) as libc::socklen_t,
+        cmsg_len: cmsg_len(payload.len()) as _,
         cmsg_level: level,
         cmsg_type: ty,
     };
@@ -3231,13 +3248,13 @@ fn socket_sendmsg(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         },
         msg_namelen: m.namelen,
         msg_iov: iov.as_mut_ptr(),
-        msg_iovlen: iov.len() as libc::c_int,
+        msg_iovlen: iov.len() as _,
         msg_control: if ctrl.is_empty() {
             std::ptr::null_mut()
         } else {
             ctrl.as_mut_ptr() as *mut libc::c_void
         },
-        msg_controllen: ctrllen as libc::socklen_t,
+        msg_controllen: ctrllen as _,
         msg_flags: 0,
     };
     let r = unsafe { libc::sendmsg(fd, &hdr, flags) };
@@ -3348,7 +3365,7 @@ fn socket_recvmsg(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         msg_iov: iov.as_mut_ptr(),
         msg_iovlen: 1,
         msg_control: ctrl.as_mut_ptr() as *mut libc::c_void,
-        msg_controllen: controllen as libc::socklen_t,
+        msg_controllen: controllen as _,
         msg_flags: 0,
     };
     let fd = with_sock(&o, |st| st.fd).unwrap_or(-1);

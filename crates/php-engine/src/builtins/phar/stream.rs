@@ -5,14 +5,15 @@
 //! `phar://` URL to `open`, and `fs.rs` asks `stat_url`/`read_dir` before it
 //! falls back to the filesystem. Nothing else knows the archive layout.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::{
-    Archive, PHAR_ENT_PERM_MASK, archive_image, entry_content, flush, path_check,
+    Archive, Entry, PHAR_ENT_PERM_MASK, entry_bytes, entry_content, flush, path_check,
     path_is_magic_phar, readonly,
 };
-use crate::builtins::streams::Opened;
+use crate::builtins::streams::{Opened, StreamContents};
 use crate::builtins::{fs, this_obj};
 use crate::resource::StreamData;
 use crate::vm::Vm;
@@ -183,7 +184,7 @@ pub fn open(
                 return None;
             }
         };
-        let raw = archive_image(&a.borrow().fname, a.borrow().compression);
+        let raw = vm.ext.phar.stream_image(&a.borrow());
         let halt = a.borrow().halt_offset as usize;
         let stub = raw[..halt.min(raw.len())].to_vec();
         let mut o = Opened::new(
@@ -220,48 +221,44 @@ pub fn open(
         ));
         return None;
     }
+    if !is_write {
+        a.borrow_mut().open_backing_stream(vm, None);
+    }
     // read the entry up front: the whole archive image is the source
-    let raw = archive_image(&a.borrow().fname, a.borrow().compression);
-    let data = if is_write {
-        let existing = a.borrow().find(&name).cloned();
-        match existing {
-            Some(e) => {
-                let content = entry_content(&raw, &e, &a.borrow().fname).unwrap_or_default();
-                if mode.first() == Some(&b'w') {
-                    Vec::new()
-                } else {
-                    content
-                }
-            }
-            None => Vec::new(),
+    let raw = vm.ext.phar.stream_image(&a.borrow());
+    let validation = {
+        let archive = a.borrow();
+        archive.find(&name).map(|entry| {
+            entry_bytes(&raw, entry, &archive.fname).map(|bytes| match bytes {
+                Cow::Owned(bytes) if !is_write => Some((EntryImage::new(entry), bytes)),
+                _ => None,
+            })
+        })
+    };
+    let decoded = match validation {
+        Some(Ok(decoded)) => decoded,
+        Some(Err(msg)) if !is_write => {
+            vm.warn(format!(
+                "{fname}({}): Failed to open stream: {msg}",
+                String::from_utf8_lossy(url)
+            ));
+            return None;
         }
-    } else {
-        let e = a.borrow().find(&name).cloned();
-        match e {
-            Some(e) => match entry_content(&raw, &e, &a.borrow().fname) {
-                Ok(c) => c,
-                Err(msg) => {
-                    vm.warn(format!(
-                        "{fname}({}): Failed to open stream: {msg}",
-                        String::from_utf8_lossy(url)
-                    ));
-                    return None;
-                }
-            },
-            None => {
-                vm.warn(format!(
-                    "{fname}({}): Failed to open stream: phar error: \"{}\" is not a file in phar \"{}\"",
-                    String::from_utf8_lossy(url),
-                    String::from_utf8_lossy(&name),
-                    String::from_utf8_lossy(&parsed.arch)
-                ));
-                return None;
-            }
+        None if !is_write => {
+            vm.warn(format!(
+                "{fname}({}): Failed to open stream: phar error: \"{}\" is not a file in phar \"{}\"",
+                String::from_utf8_lossy(url),
+                String::from_utf8_lossy(&name),
+                String::from_utf8_lossy(&parsed.arch)
+            ));
+            return None;
         }
+        _ => None,
     };
     let stream = super::stream::PharStream {
         archive: a.clone(),
         raw,
+        decoded,
         name,
         pos: 0,
         dirty: false,
@@ -274,39 +271,98 @@ pub fn open(
         mode,
     );
     o.read_only = !writable;
-    let _ = data;
     Some(o)
+}
+
+/// The metadata used to validate and decompress an entry in an archive image.
+#[derive(PartialEq, Eq)]
+struct EntryImage {
+    offset: u64,
+    compressed_size: u32,
+    uncompressed_size: u32,
+    compression: u32,
+    crc32: u32,
+}
+
+impl EntryImage {
+    fn new(entry: &Entry) -> Self {
+        Self {
+            offset: entry.offset,
+            compressed_size: entry.compressed_filesize,
+            uncompressed_size: entry.uncompressed_filesize,
+            compression: entry.compression(),
+            crc32: entry.crc32,
+        }
+    }
 }
 
 /// A stream over one phar entry (`php_stream_ops phar_ops`).
 pub struct PharStream {
     pub archive: Rc<RefCell<Archive>>,
     /// the archive image the entry was read from
-    pub raw: Vec<u8>,
+    pub raw: Rc<Vec<u8>>,
+    decoded: Option<(EntryImage, Vec<u8>)>,
     pub name: Vec<u8>,
     pub pos: usize,
     pub dirty: bool,
     pub writable: bool,
 }
 
+impl Drop for PharStream {
+    fn drop(&mut self) {
+        super::release_backing_stream(&self.archive);
+    }
+}
+
 impl PharStream {
-    fn bytes(&self) -> Vec<u8> {
-        let ar = self.archive.borrow();
-        match ar.find(&self.name) {
-            Some(e) => match &e.content {
-                Some(c) => c.clone(),
-                None => entry_content(&self.raw, e, &ar.fname).unwrap_or_default(),
-            },
-            None => Vec::new(),
+    fn bytes<'a>(&'a self, archive: &'a Archive) -> Cow<'a, [u8]> {
+        let Some(entry) = archive.find(&self.name) else {
+            return Cow::Borrowed(&[]);
+        };
+        // A modified or deleted entry must still be resolved through the
+        // current manifest. Only reuse data decoded from this raw image.
+        if entry.content.is_none()
+            && !entry.is_dir
+            && let Some((image, bytes)) = &self.decoded
+            && *image == EntryImage::new(entry)
+        {
+            return Cow::Borrowed(bytes);
         }
+        entry_bytes(&self.raw, entry, &archive.fname).unwrap_or_default()
     }
 
-    pub fn read(&mut self, n: usize) -> Vec<u8> {
-        let all = self.bytes();
-        let end = (self.pos + n).min(all.len());
-        let out = all[self.pos.min(all.len())..end].to_vec();
+    /// Take the contents of a freshly opened, unfiltered stream. The caller
+    /// has already validated the entry and will immediately drop the stream.
+    pub(crate) fn take_contents(&mut self) -> StreamContents {
+        if let Some((_, bytes)) = self.decoded.take() {
+            return StreamContents::Owned(bytes);
+        }
+        let archive = self.archive.borrow();
+        if let Some(entry) = archive.find(&self.name)
+            && entry.content.is_none()
+            && !entry.is_dir
+            && entry.compression() == 0
+        {
+            let start = entry.offset as usize;
+            let end = start + entry.uncompressed_filesize as usize;
+            if end <= self.raw.len() {
+                return StreamContents::Archive(self.raw.clone(), start..end);
+            }
+        }
+        StreamContents::Owned(self.bytes(&archive).into_owned())
+    }
+
+    pub fn read_into(&mut self, out: &mut [u8]) -> (usize, bool) {
+        let archive = self.archive.borrow();
+        let all = self.bytes(&archive);
+        let start = self.pos.min(all.len());
+        let count = out.len().min(all.len() - start);
+        let end = start + count;
+        out[..count].copy_from_slice(&all[start..end]);
+        let at_end = end == all.len();
+        drop(all);
         self.pos = end;
-        out
+        (count, at_end)
     }
 
     pub fn write(&mut self, data: &[u8]) -> Option<usize> {
@@ -360,7 +416,7 @@ impl PharStream {
     }
 
     pub fn len(&self) -> usize {
-        self.bytes().len()
+        self.bytes(&self.archive.borrow()).len()
     }
 
     pub fn seek(&mut self, offset: i64, whence: i64) -> Option<i64> {
@@ -391,10 +447,8 @@ impl PharStream {
             vm.warn(e);
         }
         self.dirty = false;
-        self.raw = archive_image(
-            &self.archive.borrow().fname,
-            self.archive.borrow().compression,
-        );
+        self.raw = vm.ext.phar.stream_image(&self.archive.borrow());
+        self.decoded = None;
     }
 }
 

@@ -781,6 +781,50 @@ fn warn(vm: &mut Vm, msg: &str) {
     vm.docref_warning(&f, msg.as_bytes());
 }
 
+pub(super) fn openldap_version() -> Option<String> {
+    #[repr(C)]
+    struct ApiInfo {
+        info_version: c_int,
+        api_version: c_int,
+        protocol_version: c_int,
+        extensions: *mut *mut c_void,
+        vendor: *mut c_char,
+        vendor_version: c_int,
+    }
+    let mut info = ApiInfo {
+        info_version: 1,
+        api_version: 0,
+        protocol_version: 0,
+        extensions: std::ptr::null_mut(),
+        vendor: std::ptr::null_mut(),
+        vendor_version: 0,
+    };
+    // LDAP_OPT_API_INFO returns library details without an LDAP connection.
+    unsafe {
+        let status = ldapc_get_option(std::ptr::null_mut(), 0, (&mut info as *mut ApiInfo).cast());
+        if status != 0 {
+            return None;
+        }
+        let openldap =
+            !info.vendor.is_null() && CStr::from_ptr(info.vendor).to_bytes() == b"OpenLDAP";
+        if !info.extensions.is_null() {
+            ldapc_memvfree(info.extensions);
+        }
+        if !info.vendor.is_null() {
+            ldapc_memfree(info.vendor.cast());
+        }
+        openldap.then(|| {
+            let version = info.vendor_version;
+            format!(
+                "{}.{}.{}",
+                version / 10000,
+                version / 100 % 100,
+                version % 100
+            )
+        })
+    }
+}
+
 /// Copy a library-allocated `char *`, then free it with `ldap_memfree`.
 unsafe fn take_string(p: *mut c_char) -> Option<ZStr> {
     if p.is_null() {

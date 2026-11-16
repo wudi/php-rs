@@ -161,6 +161,32 @@ fn array_merge(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         ));
         return Zval::Null;
     }
+    // zend_array_merge_wrapper can return the nonempty operand unchanged when
+    // two arguments need no numeric-key renumbering. Preserve its references,
+    // internal cursor and next-free index, just as Zend's ZVAL_COPY does.
+    if let [left, right] = args {
+        let left = left.deref();
+        let right = right.deref();
+        if let (Zval::Arr(left), Zval::Arr(right)) = (left, right) {
+            let candidate = if left.is_empty() {
+                Some(right)
+            } else if right.is_empty() {
+                Some(left)
+            } else {
+                None
+            };
+            if let Some(a) = candidate {
+                let unchanged = if a.is_packed() {
+                    a.is_list()
+                } else {
+                    a.keys().all(|key| matches!(key, Key::Str(_)))
+                };
+                if unchanged {
+                    return Zval::Arr(a);
+                }
+            }
+        }
+    }
     let mut out = ZArray::new();
     for a in args.iter() {
         if let Zval::Arr(a) = a.deref() {
@@ -927,11 +953,10 @@ fn in_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let a = arr(args, 1);
     let strict = has_arg(args, 2) && truthy(&arg(args, 2));
     for v in a.values() {
-        let v = v.deref();
         if if strict {
-            crate::vm::ops::is_identical(vm, &v, &needle)
+            crate::vm::ops::is_identical(vm, v, &needle)
         } else {
-            vm.is_equal(&v, &needle)
+            vm.is_equal(&v.deref(), &needle)
         } {
             return Zval::Bool(true);
         }
@@ -944,11 +969,10 @@ fn array_search(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let a = arr(args, 1);
     let strict = has_arg(args, 2) && truthy(&arg(args, 2));
     for (k, v) in a.iter() {
-        let v = v.deref();
         if if strict {
-            crate::vm::ops::is_identical(vm, &v, &needle)
+            crate::vm::ops::is_identical(vm, v, &needle)
         } else {
-            vm.is_equal(&v, &needle)
+            vm.is_equal(&v.deref(), &needle)
         } {
             return key_zval(k);
         }
