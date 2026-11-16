@@ -38,7 +38,13 @@ struct ScriptFrame {
     id: i64,
     name: String,
     arguments: Vec<String>,
-    optimize: Option<bool>,
+    event: CallbackEvent,
+}
+
+#[derive(Clone, Copy)]
+enum CallbackEvent {
+    Script { optimize: Option<bool> },
+    Package { operation: usize },
 }
 
 enum ScriptOutcome {
@@ -575,14 +581,14 @@ impl<'a> Scripts<'a> {
 
     fn dispatch_hook(&mut self, name: &str, optimize: Option<bool>) -> Result<ExitCode> {
         // Composer ignores listener return values when dispatching lifecycle hooks.
-        match self.dispatch_event(name, &[], optimize)? {
+        match self.dispatch_event(name, &[], CallbackEvent::Script { optimize })? {
             ScriptOutcome::Exit(status) => Ok(status),
             ScriptOutcome::Success | ScriptOutcome::CallbackFailed => Ok(ExitCode::SUCCESS),
         }
     }
 
     fn dispatch_with(&mut self, name: &str, arguments: &[String]) -> Result<ExitCode> {
-        self.dispatch_event(name, arguments, None)
+        self.dispatch_event(name, arguments, CallbackEvent::Script { optimize: None })
             .map(ScriptOutcome::status)
     }
 
@@ -590,7 +596,7 @@ impl<'a> Scripts<'a> {
         &mut self,
         name: &str,
         arguments: &[String],
-        optimize: Option<bool>,
+        event: CallbackEvent,
     ) -> Result<ScriptOutcome> {
         let root_script = self.root_script(name);
         let listeners = self.has_php_listener(name)?;
@@ -611,7 +617,7 @@ impl<'a> Scripts<'a> {
             id,
             name: name.into(),
             arguments: arguments.to_vec(),
-            optimize,
+            event,
         });
         let result = (|| {
             let mut outcome = ScriptOutcome::Success;
@@ -727,6 +733,19 @@ impl<'a> Scripts<'a> {
         self.activate_installed_plugins(source, disabled)
     }
 
+    pub(super) fn has_package_scripts(&self) -> bool {
+        [
+            "pre-package-install",
+            "post-package-install",
+            "pre-package-update",
+            "post-package-update",
+            "pre-package-uninstall",
+            "post-package-uninstall",
+        ]
+        .into_iter()
+        .any(|name| self.root_script(name).is_some())
+    }
+
     pub(super) fn has_package_listeners(&mut self) -> Result<bool> {
         match self.callback_session.as_deref_mut() {
             Some(session) => session.has_package_listeners(),
@@ -748,16 +767,17 @@ impl<'a> Scripts<'a> {
         phase: &str,
         kind: &str,
     ) -> Result<()> {
-        let session = self
-            .callback_session
-            .as_deref_mut()
-            .expect("package callback session");
         let name = format!("{phase}-package-{kind}");
-        if session.has_listeners(&name)? {
-            session.package_event(index, &name, self.dev)?;
+        let result =
+            self.dispatch_event(&name, &[], CallbackEvent::Package { operation: index })?;
+        if let ScriptOutcome::Exit(status) = result {
+            return Err(script_callbacks::RequestExit(status).into());
         }
         if phase == "pre" {
-            session.apply_package_operation(index)?;
+            self.callback_session
+                .as_deref_mut()
+                .expect("package callback session")
+                .apply_package_operation(index)?;
         }
         Ok(())
     }
@@ -844,7 +864,7 @@ impl<'a> Scripts<'a> {
 
     fn callback_context(&self) -> Value {
         let frames: Vec<_> = self.stack.iter().enumerate().map(|(index, frame)| {
-            let flags = if let Some(optimize) = frame.optimize {
+            let flags = if let CallbackEvent::Script { optimize: Some(optimize) } = frame.event {
                 json!({"optimize": optimize})
             } else if self.named && index == 0 {
                 let arguments = frame.arguments.iter().map(|argument| shell_quote(argument)).collect::<Vec<_>>();
@@ -852,7 +872,11 @@ impl<'a> Scripts<'a> {
             } else {
                 json!([])
             };
-            json!({"id": frame.id, "name": frame.name, "arguments": frame.arguments, "flags": flags})
+            let mut item = json!({"id": frame.id, "name": frame.name, "arguments": frame.arguments, "flags": flags});
+            if let CallbackEvent::Package { operation } = frame.event {
+                item["operation"] = json!(operation);
+            }
+            item
         }).collect();
         json!({"events": frames, "dev": self.dev, "quiet": self.quiet, "echo": !self.named})
     }
@@ -941,7 +965,8 @@ impl<'a> Scripts<'a> {
             if !inserted {
                 forwarded.extend_from_slice(arguments);
             }
-            let status = self.dispatch_event(&name, &forwarded, None)?;
+            let status =
+                self.dispatch_event(&name, &forwarded, CallbackEvent::Script { optimize: None })?;
             if matches!(status, ScriptOutcome::Exit(_)) && !self.quiet {
                 eprintln!("Script {handler} was called via {event}");
             }

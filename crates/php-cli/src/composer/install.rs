@@ -392,10 +392,12 @@ pub(super) fn install_locked(
             }
         }
     }
-    let track_package_events = !options.no_plugins
-        && !options.dry_run
+    let package_scripts = scripts.has_package_scripts();
+    let track_package_events = !options.dry_run
         && !options.download_only
-        && (!incoming_plugins.is_empty() || scripts.has_package_listeners()?);
+        && (package_scripts
+            || (!options.no_plugins
+                && (!incoming_plugins.is_empty() || scripts.has_package_listeners()?)));
     let plan = transaction::Plan::build(
         &vendor,
         previous.as_ref(),
@@ -574,7 +576,7 @@ pub(super) fn install_locked(
         .collect();
     let reinstall = options.reinstall.is_some();
     let package_events = if track_package_events
-        && (scripts.has_package_listeners()? || !changed_plugins.is_empty())
+        && (package_scripts || scripts.has_package_listeners()? || !changed_plugins.is_empty())
     {
         let operations = plan.package_operations(&packages, reinstall);
         (!operations.is_empty())

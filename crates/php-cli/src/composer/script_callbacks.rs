@@ -205,23 +205,6 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn package_event(&mut self, index: usize, name: &str, dev: bool) -> Result<()> {
-        self.services.begin_callback();
-        let result = self.call(
-            "packageEvent",
-            vec![
-                Zval::Long(index as i64),
-                Zval::from(name),
-                Zval::Bool(dev),
-                Zval::Bool(self.quiet),
-            ],
-        );
-        match self.callback_outcome(result)? {
-            Outcome::Continue { .. } => Ok(()),
-            Outcome::Exit(_) => Err(format!("Composer listener failed for {name}").into()),
-        }
-    }
-
     pub(super) fn plugins(&mut self, operation: &str, data: &impl serde::Serialize) -> Result<()> {
         self.services.begin_callback();
         let result = self.call(

@@ -55,8 +55,9 @@ deactivate, uninstall, and subscribe to script events. Listeners use Composer
 priority order and share the script event with root handlers. Plugins can
 observe package install, update, and uninstall events. Package callbacks receive
 the operation and a repository view for that phase of the transaction.
-Root package-event scripts, custom installers, download and installation path
-hooks, mutable Composer services, Symfony command
+Root package-event scripts share the event and run after priority-zero listeners.
+Custom installers, download and installation path hooks, mutable Composer
+services, Symfony command
 classes, Windows binary proxies,
 non-ZIP distributions and source checkouts
 remain to be implemented. The installer downloads and extracts packages in

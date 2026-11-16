@@ -42,14 +42,14 @@ namespace Composer\Script {
             array $flags,
             private bool $dev,
             private \PhpRs\Composer\ScriptIO $io,
-            private ?self $origin = null,
+            private ?\Composer\EventDispatcher\Event $origin = null,
         ) {
             parent::__construct($name, $args, $flags);
         }
 
         public function isDevMode(): bool { return $this->dev; }
         public function getIO(): \PhpRs\Composer\ScriptIO { return $this->io; }
-        public function getOriginatingEvent(): ?self { return $this->origin; }
+        public function getOriginatingEvent(): ?\Composer\EventDispatcher\Event { return $this->origin; }
 
         public function getComposer(): \Composer\Composer
         {
@@ -168,11 +168,6 @@ namespace PhpRs\Composer {
             PackageCallbacks::apply($index);
         }
 
-        public static function packageEvent(int $index, string $name, bool $dev, bool $quiet): int
-        {
-            return PackageCallbacks::dispatch($index, $name, $dev, $quiet);
-        }
-
         public static function hasListeners(string $name): bool
         {
             return self::composer()->getEventDispatcher()->hasListeners($name);
@@ -216,14 +211,16 @@ namespace PhpRs\Composer {
             $origin = null;
             foreach ($context['events'] as $item) {
                 $id = $item['id'];
-                $event = self::$events[$id] ??= new \Composer\Script\Event(
-                    $item['name'],
-                    $item['arguments'],
-                    $item['flags'],
-                    $context['dev'],
-                    new ScriptIO($context['quiet']),
-                    $origin,
-                );
+                $event = self::$events[$id] ??= isset($item['operation'])
+                    ? PackageCallbacks::event($item['operation'], $item['name'], $context['dev'], $context['quiet'])
+                    : new \Composer\Script\Event(
+                        $item['name'],
+                        $item['arguments'],
+                        $item['flags'],
+                        $context['dev'],
+                        new ScriptIO($context['quiet']),
+                        $origin,
+                    );
                 $origin ??= $event;
             }
             return [$id, $event];

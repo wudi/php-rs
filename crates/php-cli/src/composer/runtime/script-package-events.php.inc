@@ -166,19 +166,17 @@ namespace PhpRs\Composer {
             }
         }
 
-        public static function dispatch(int $index, string $name, bool $dev, bool $quiet): int
+        public static function event(int $index, string $name, bool $dev, bool $quiet): PackageEvent
         {
             $composer = ScriptCallbacks::composer();
-            [$before, $after] = $composer->getEventDispatcher()->splitListeners($name);
             $operations = self::$operations;
             if (self::$reinstallBoundary !== null) {
                 $operations = $index < self::$reinstallBoundary
                     ? array_slice($operations, 0, self::$reinstallBoundary)
                     : array_slice($operations, self::$reinstallBoundary);
             }
-            $event = new PackageEvent($name, $composer, new ScriptIO($quiet), $dev,
+            return new PackageEvent($name, $composer, new ScriptIO($quiet), $dev,
                 self::$repository, $operations, self::$operations[$index]);
-            return ScriptCallbacks::listeners($event, array_merge($before, $after));
         }
     }
 }

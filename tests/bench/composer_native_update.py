@@ -2459,7 +2459,7 @@ final class Plugin implements PluginInterface, EventSubscriberInterface
     {
         return [
             PackageEvents::PRE_PACKAGE_INSTALL => 'observe',
-            PackageEvents::POST_PACKAGE_INSTALL => 'observe',
+            PackageEvents::POST_PACKAGE_INSTALL => [['observe', 10], ['after', -10]],
             PackageEvents::PRE_PACKAGE_UPDATE => 'observe',
             PackageEvents::POST_PACKAGE_UPDATE => 'observe',
             PackageEvents::PRE_PACKAGE_UNINSTALL => 'observe',
@@ -2467,8 +2467,19 @@ final class Plugin implements PluginInterface, EventSubscriberInterface
         ];
     }
 
+    public function after(PackageEvent $event): void
+    {
+        if (getenv('ROOT_PACKAGE_HOOKS')) {
+            file_put_contents('hooks.log', "plugin-after\n", FILE_APPEND);
+        }
+    }
+
     public function observe(PackageEvent $event): void
     {
+        if (getenv('ROOT_PACKAGE_HOOKS') && $event->getName() === PackageEvents::POST_PACKAGE_INSTALL) {
+            $GLOBALS['fixture_package_event'] = $event;
+            file_put_contents('hooks.log', "plugin-before\n", FILE_APPEND);
+        }
         $op = $event->getOperation();
         $type = $op->getOperationType();
         $package = $type === 'update' ? $op->getTargetPackage() : $op->getPackage();
@@ -2518,16 +2529,48 @@ final class Plugin implements PluginInterface, EventSubscriberInterface
             "license": "MIT",
             "require": {name: "1.0.0", "fixture/alpha": "1.0.0", "fixture/zeta": "1.0.0"},
             "config": {"allow-plugins": {name: True}},
+            "autoload": {"classmap": ["RootPackageHook.php"]},
+            "scripts": {
+                "post-package-install": [
+                    "RootPackageHook::record", "@nested from-package",
+                    "printf 'shell\\n' >> hooks.log",
+                ],
+                "nested": "RootPackageHook::nested",
+            },
             "repositories": [{"packagist.org": False}, {"type": "package", "package": packages}],
         }
         path = project / "composer.json"
         path.write_text(json.dumps(manifest))
+        (project / "RootPackageHook.php").write_text(r"""<?php
+use Composer\Installer\PackageEvent;
+use Composer\Script\Event;
+
+class RootPackageHook
+{
+    public static function record(PackageEvent $event): void
+    {
+        $shared = $event === ($GLOBALS['fixture_package_event'] ?? null) ? 'shared' : 'standalone';
+        file_put_contents('hooks.log', $shared . ':' . $event->getOperation()->getPackage()->getName() . "\n", FILE_APPEND);
+        if (getenv('STOP_PACKAGE_ROOT')) {
+            $event->stopPropagation();
+        }
+    }
+
+    public static function nested(Event $event): void
+    {
+        $origin = $event->getOriginatingEvent();
+        $text = $origin instanceof PackageEvent ? $origin->getName() : 'invalid-origin';
+        file_put_contents('hooks.log', $text . ':' . implode(' ', $event->getArguments()) . "\n", FILE_APPEND);
+    }
+}
+""")
         log = project / "package-events.log"
         settings = dict(env, COMPOSER_HOME=str(project / "home"))
 
-        def run(*args, status=0, extra_env=None):
+        def run(*args, status=0, extra_env=None, scripts=False):
             log.unlink(missing_ok=True)
-            result = subprocess.run([*command, args[0], *options, *args[1:]], cwd=project,
+            command_flags = [flag for flag in options if not scripts or flag != "--no-scripts"]
+            result = subprocess.run([*command, args[0], *command_flags, *args[1:]], cwd=project,
                                     env=settings | (extra_env or {}), capture_output=True, text=True, timeout=15)
             assert result.returncode == status, (label, args, result)
             records = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
@@ -2552,6 +2595,28 @@ final class Plugin implements PluginInterface, EventSubscriberInterface
         reinstalled, _ = run("reinstall", "fixture/alpha")
         removed, _ = run("remove", "fixture/zeta", "--no-audit")
         results.append((initial, updated, removed, reinstalled))
+        hooks = project / "hooks.log"
+        run("reinstall", "fixture/alpha", scripts=True, extra_env={"ROOT_PACKAGE_HOOKS": "1"})
+        assert hooks.read_text().splitlines() == [
+            "plugin-before", "shared:fixture/alpha", "post-package-install:from-package", "shell", "plugin-after",
+        ]
+        hooks.unlink()
+        run("reinstall", "fixture/alpha", "--no-plugins", scripts=True)
+        assert hooks.read_text().splitlines() == [
+            "standalone:fixture/alpha", "post-package-install:from-package", "shell",
+        ]
+        hooks.unlink()
+        run("reinstall", "fixture/alpha", scripts=True,
+            extra_env={"ROOT_PACKAGE_HOOKS": "1", "STOP_PACKAGE_ROOT": "1"})
+        assert hooks.read_text().splitlines() == ["plugin-before", "shared:fixture/alpha"]
+
+        manifest["scripts"]["post-package-install"] = ["exit 17"]
+        path.write_text(json.dumps(manifest))
+        snapshot = vendor_snapshot(project / "vendor", True)
+        _, failure = run("reinstall", "fixture/alpha", scripts=True, status=17)
+        assert "returned with error code 17" in failure.stderr, failure
+        if label == "native":
+            assert vendor_snapshot(project / "vendor", True) == snapshot
     assert results[0] == results[1], results
     assert [entry["event"] for entry in results[0][1]] == ["pre-package-update", "post-package-update"]
     assert [entry["event"] for entry in results[0][2]] == ["pre-package-uninstall", "post-package-uninstall"]
@@ -2560,7 +2625,7 @@ final class Plugin implements PluginInterface, EventSubscriberInterface
         ["uninstall"], ["uninstall"], ["install"], ["install"],
     ]
     assert not any(event["dev"] for event in results[0][1])
-    print("Plugin package event batches, operation identity, repository state and rollback matched")
+    print("Package event batches, root scripts, plugin priorities, repository state and rollback matched")
 
 
 def verify_exec(root, official, native, env):
