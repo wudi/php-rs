@@ -121,6 +121,7 @@ def verify(root, official, native):
         assert results[1]["packages"][0]["version"] == ("1.0.0" if canonical else "1.1.0")
 
     verify_install_update(root, official, native, run, flags, base)
+    verify_reinstall(root, official, native, env, flags, run)
     verify_installed_versions_refresh(root, official, native, env, flags)
     verify_partial_update(root, official, native, run, flags)
     verify_temporary_constraints(root, official, native, run, flags)
@@ -147,6 +148,115 @@ def verify(root, official, native):
     verify_bump(root, official, native, env, flags)
     verify_bump_after_update(root, official, native, env, flags)
     print("Local package resolution, platform backtracking, virtual links, dev locks, policy and official install matched")
+
+
+def verify_reinstall(root, official, native, env, flags, run):
+    projects = []
+    for implementation, command in (("official", official), ("native", native)):
+        project = root / f"reinstall-{implementation}"
+        project.mkdir()
+        archives = {}
+        packages = []
+        for name in ("app", "other"):
+            archive = project / f"{name}.zip"
+            with zipfile.ZipFile(archive, "w") as stream:
+                stream.writestr("package/payload.txt", f"original {name}\n")
+                stream.writestr(f"package/{name}.php", "<?php echo 'binary';")
+            archives[name] = archive
+            packages.append({
+                "name": f"fixture/{name}", "version": "1.0.0", "type": "library",
+                "dist": {"type": "zip", "url": archive.as_uri()}, "bin": [f"{name}.php"],
+            })
+        manifest = {
+            "name": "fixture/reinstall", "version": "1.0.0", "type": "project",
+            "require": {"fixture/app": "*", "fixture/other": "*"},
+            "require-dev": {"fixture/meta": "*"},
+            "config": {"vendor-dir": "deps"},
+            "scripts": {
+                "pre-install-cmd": "@php script.php pre",
+                "post-install-cmd": "@php script.php post",
+            },
+            "repositories": [{"packagist.org": False}, {"type": "package", "package": [
+                *packages, {"name": "fixture/meta", "version": "1.0.0", "type": "metapackage"}
+            ]}],
+        }
+        config = project / "composer.json"
+        config.write_text(json.dumps(manifest))
+        (project / "script.php").write_text(
+            "<?php file_put_contents('events', $argv[1].':'.getenv('COMPOSER_DEV_MODE').PHP_EOL, FILE_APPEND);"
+        )
+        run([*official, "update", "--no-install", "--no-audit", *flags], project)
+        run([*command, "install", *flags], project)
+        vendor = project / "deps"
+        lock_path = project / "composer.lock"
+        lock = json.loads(lock_path.read_bytes())
+        lock["packages"][0]["version"] = "99.0.0"
+        lock_path.write_text(json.dumps(lock))
+        inputs = (config.read_bytes(), lock_path.read_bytes())
+
+        def reinstall(*args, scripts=False):
+            selected = [flag for flag in flags if not (scripts and flag == "--no-scripts")]
+            return subprocess.run([*command, "reinstall", *args, *selected], cwd=project,
+                                  env=env, capture_output=True, text=True)
+
+        missing = reinstall("fixture/not-installed*")
+        assert missing.returncode == 1
+        assert missing.stderr.splitlines() == [
+            'Pattern "fixture/not-installed*" does not match any currently installed packages.',
+            'Found no packages to reinstall, aborting.',
+        ]
+        assert not (project / "events").exists()
+        app = vendor / "fixture" / "app" / "payload.txt"
+        other = vendor / "fixture" / "other" / "payload.txt"
+        proxy = vendor / "bin" / "app.php"
+        app.write_text("damaged")
+        other.write_text("edited elsewhere")
+        proxy.unlink()
+        result = reinstall("fixture/a*", scripts=True)
+        assert result.returncode == 0, result.stderr
+        assert app.read_text() == "original app\n"
+        assert other.read_text() == "edited elsewhere"
+        assert proxy.is_file()
+        assert (project / "events").read_text().splitlines() == ["pre:1", "post:1"]
+        inventory = json.loads((vendor / "composer/installed.json").read_bytes())
+        assert inventory["packages"][0]["version"] == "1.0.0"
+
+        result = reinstall("--type", "library", "--no-autoloader")
+        assert result.returncode == 0, result.stderr
+        assert other.read_text() == "original other\n"
+        result = reinstall("--type=metapackage")
+        assert result.returncode == 0, result.stderr
+        assert (config.read_bytes(), lock_path.read_bytes()) == inputs
+
+        # Package archives use different file URLs for each project.
+        snapshot = vendor_snapshot(vendor, True)
+        for package in snapshot["composer/installed.json"][0]["packages"]:
+            if "dist" in package:
+                package["dist"]["url"] = Path(package["dist"]["url"]).name
+        projects.append(snapshot)
+
+        shutil.rmtree(other.parent)
+        lock_path.unlink()
+        result = reinstall("fixture/app", "--no-autoloader")
+        assert result.returncode == 0, result.stderr
+        assert not lock_path.exists() and not other.exists()
+        assert app.read_text() == "original app\n"
+        lock_path.write_bytes(inputs[1])
+
+        if implementation == "native":
+            app.write_text("before failed reinstall")
+            archives["app"].unlink()
+            before = vendor_snapshot(vendor, True)
+            result = reinstall("fixture/app", "--no-cache")
+            assert result.returncode != 0
+            assert vendor_snapshot(vendor, True) == before
+            assert (config.read_bytes(), lock_path.read_bytes()) == inputs
+
+    assert projects[0] == projects[1], sorted(
+        key for key in projects[0].keys() | projects[1].keys()
+        if projects[0].get(key) != projects[1].get(key)
+    )
+    print("Selected reinstall, type filters, hooks, binaries and failure rollback matched")
 
 
 def verify_installed_versions_refresh(root, official, native, env, flags):

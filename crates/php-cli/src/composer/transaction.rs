@@ -36,6 +36,7 @@ impl<'a> Plan<'a> {
         previous: Option<&'a Value>,
         packages: &'a [Package],
         dry_run: bool,
+        reinstall: Option<&HashSet<String>>,
     ) -> Result<Self> {
         let mut old = BTreeMap::new();
         if let Some(previous) = previous {
@@ -81,10 +82,13 @@ impl<'a> Plan<'a> {
         };
         for package in packages {
             let needs_files = !package.is_metapackage();
+            let forced = reinstall.is_some_and(|selected| selected.contains(&package.name));
             let change = match old.remove(&package.name) {
+                Some(_) if reinstall.is_some() && !forced => None,
                 Some(entry)
                     if (!needs_files || vendor.join(&package.name).is_dir())
-                        && same_package(entry, package) =>
+                        && same_package(entry, package)
+                        && !forced =>
                 {
                     None
                 }
@@ -143,6 +147,16 @@ impl<'a> Plan<'a> {
                 self.removals,
                 plural(self.removals)
             );
+        }
+    }
+
+    pub(super) fn report_reinstall(&self) {
+        for entry in self.previous.iter().rev() {
+            let name = entry["name"].as_str().expect("validated installed name");
+            let pretty = entry["version"].as_str().unwrap_or_default();
+            let dev = version::normalize(pretty).is_some_and(|value| version::is_dev(&value));
+            let full = full_version(pretty, dev, |key| entry.get(key));
+            eprintln!("  - Removing {name} ({full})");
         }
     }
 

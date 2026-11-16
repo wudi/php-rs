@@ -37,6 +37,7 @@ pub(super) struct Options {
     verbose: bool,
     pub(super) preference: Option<preference::Mode>,
     pub(super) root_version: Option<String>,
+    pub(super) reinstall: Option<super::reinstall::Selection>,
     pub(super) platform_filter: platform_install::Filter,
 }
 
@@ -186,7 +187,9 @@ pub(super) fn install_locked(
     } else {
         " (including require-dev)"
     };
-    eprintln!("Installing dependencies from lock file{development}");
+    if options.reinstall.is_none() {
+        eprintln!("Installing dependencies from lock file{development}");
+    }
     if options.dry_run && !options.validated_lock {
         eprintln!("Verifying lock file contents can be installed on current platform.");
     }
@@ -254,6 +257,11 @@ pub(super) fn install_locked(
     } else {
         None
     };
+    if let Some(selection) = &options.reinstall
+        && previous.as_ref() != Some(&selection.original)
+    {
+        return Err("Installed packages changed while preparing reinstall".into());
+    }
     if let Some(entries) = previous
         .as_ref()
         .and_then(|value| value["packages"].as_array())
@@ -267,7 +275,13 @@ pub(super) fn install_locked(
                 continue;
             };
             let package = &mut packages[index];
-            if package.is_metapackage() || !vendor.join(&package.name).is_dir() {
+            if package.is_metapackage()
+                || options
+                    .reinstall
+                    .as_ref()
+                    .is_some_and(|selection| selection.names.contains(&package.name))
+                || (options.reinstall.is_none() && !vendor.join(&package.name).is_dir())
+            {
                 continue;
             }
             match entry["installation-source"].as_str() {
@@ -294,13 +308,24 @@ pub(super) fn install_locked(
             }
         }
     }
-    let plan = transaction::Plan::build(&vendor, previous.as_ref(), &packages, options.dry_run)?;
-    plan.report();
+    let plan = transaction::Plan::build(
+        &vendor,
+        previous.as_ref(),
+        &packages,
+        options.dry_run,
+        options.reinstall.as_ref().map(|selection| &selection.names),
+    )?;
+    if options.reinstall.is_some() {
+        plan.report_reinstall();
+    } else {
+        plan.report();
+    }
     if options.dry_run {
         plan.report_operations(&packages, options.verbose);
         return Ok(ExitCode::SUCCESS);
     }
     if !options.download_only
+        && options.reinstall.is_none()
         && plan.downloads.is_empty()
         && previous.as_ref().is_some_and(|previous| {
             metadata::inventory_matches(previous, &packages, !options.no_dev)
@@ -425,7 +450,13 @@ pub(super) fn install_locked(
             .expect("fallback package is in the installation plan");
         packages[index].git = None;
     }
-    binary::install(&staging, &bin_dir, &packages, previous.is_none(), full_bins)?;
+    let bins = packages.iter().filter(|package| {
+        options
+            .reinstall
+            .as_ref()
+            .is_none_or(|selection| selection.names.contains(&package.name))
+    });
+    binary::install(&staging, &bin_dir, bins, previous.is_none(), full_bins)?;
     metadata::write_inventory(
         &staging.join("composer"),
         &vendor_dir,

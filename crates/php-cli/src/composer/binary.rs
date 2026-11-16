@@ -62,10 +62,10 @@ pub(super) fn directory(manifest: &Value, root: &Path, vendor: &Path) -> Result<
     }
 }
 
-pub(super) fn install(
+pub(super) fn install<'a>(
     vendor: &Path,
     bin_dir: &Path,
-    packages: &[Package],
+    packages: impl IntoIterator<Item = &'a Package>,
     warn_on_overwrite: bool,
     full_compatibility: bool,
 ) -> Result<()> {

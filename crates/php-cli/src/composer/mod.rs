@@ -25,6 +25,7 @@ mod platform;
 mod platform_install;
 mod preference;
 mod refresh;
+mod reinstall;
 mod remove;
 mod repository;
 mod require;
@@ -105,6 +106,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         Some("require" | "r") => require::run(args),
         Some("update" | "u" | "upgrade") => update::run(args),
         Some("install" | "i") => install::run(args),
+        Some("reinstall") => reinstall::run(args),
         Some("dump-autoload" | "dumpautoload") => dump_autoload::run(args),
         Some("clear-cache" | "clearcache" | "cc") => clear_cache::run(args),
         None | Some("--help" | "-h") => {
