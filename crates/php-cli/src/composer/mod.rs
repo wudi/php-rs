@@ -17,6 +17,7 @@ mod fund;
 mod git_source;
 mod install;
 mod license;
+mod licenses;
 mod lockfile;
 mod metadata;
 mod path_repository;
@@ -89,6 +90,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     match command.as_deref().and_then(|arg| arg.to_str()) {
         Some("audit") => audit::run(args),
         Some("fund") => fund::run(args),
+        Some("licenses") => licenses::run(args),
         Some("bump") => bump::run(args),
         Some("run-script" | "run") => scripts::run(args),
         Some("exec") => scripts::exec(args),

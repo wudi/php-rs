@@ -538,7 +538,7 @@ fn print_branches(requirements: &[TreeRequirement<'_>], prefix: &mut String, dep
     }
 }
 
-fn production_packages<'a>(manifest: &Value, packages: &[&'a Value]) -> Vec<&'a Value> {
+pub(super) fn production_packages<'a>(manifest: &Value, packages: &[&'a Value]) -> Vec<&'a Value> {
     let mut providers = HashMap::<String, Vec<usize>>::new();
     for (index, package) in packages.iter().enumerate() {
         for name in package_names(package) {
@@ -624,7 +624,10 @@ fn field<'a>(value: &'a Value, key: &str) -> &'a str {
 }
 
 fn full_version(package: &Value) -> String {
-    let version = field(package, "version");
+    full_version_for(package, field(package, "version"))
+}
+
+pub(super) fn full_version_for(package: &Value, version: &str) -> String {
     let source = field(&package["source"], "type");
     let dist = field(&package["dist"], "reference");
     if !(version::normalize(version).is_some_and(|version| version::is_dev(&version))

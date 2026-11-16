@@ -141,6 +141,7 @@ def verify(root, official, native):
     verify_depends(root, official, native, env, flags, run)
     verify_prohibits(root, official, native, env, flags, run)
     verify_fund(root, official, native, env, flags)
+    verify_licenses(root, official, native, env, flags, run)
     verify_bump(root, official, native, env, flags)
     verify_bump_after_update(root, official, native, env, flags)
     print("Local package resolution, platform backtracking, virtual links, dev locks, policy and official install matched")
@@ -1734,6 +1735,73 @@ def verify_bump_after_update(root, official, native, env, flags):
         assert result.returncode and "Bumping dependencies" not in result.stderr, result
         assert config.read_bytes() == source
     print("Update bumps matched config and CLI scope, changed packages, dry runs, disabled locks and failed installs")
+
+
+def verify_licenses(root, official, native, env, flags, run):
+    project = root / "licenses"
+    project.mkdir()
+    manifest = {
+        "name": "fixture/licenses", "version": "dev-main", "license": "MIT",
+        "extra": {"branch-alias": {"dev-main": "1.0.x-dev"}},
+        "config": {"vendor-dir": "deps"},
+        "repositories": [{"packagist.org": False}],
+    }
+    config = project / "composer.json"
+    config.write_text(json.dumps(manifest))
+
+    def compare(*args):
+        results = []
+        for command in (official, native):
+            result = subprocess.run([*command, "licenses", *args, *flags], cwd=project,
+                                    env=env, capture_output=True)
+            results.append((result.returncode, result.stdout, result.stderr))
+        assert results[0] == results[1] and results[0][0] == 0, (args, results)
+        return results[1][1]
+
+    for format in ("text", "json", "summary"):
+        compare(f"--format={format}")
+    packages = [
+        {"name": "fixture/main", "license": ["BSD-3-Clause", "MIT"],
+         "require": {"fixture/virtual": "*"}},
+        {"name": "fixture/provider", "license": "自定义", "provide": {"fixture/virtual": "1.0"}},
+        {"name": "fixture/unknown"},
+        {"name": "fixture/branch", "version": "dev-main", "license": "MIT",
+         "extra": {"branch-alias": {"dev-main": "1.4.x-dev"}},
+         "source": {"type": "git", "url": "https://example.com/repo", "reference": "a" * 40}},
+        {"name": "fixture/default", "version": "dev-main", "default-branch": True, "license": "ISC"},
+        {"name": "fixture/dev", "license": "GPL-3.0-only"},
+    ]
+    manifest["repositories"].append({"type": "package", "package": [
+        {"version": "1.0.0", "type": "metapackage", **package} for package in packages
+    ]})
+    manifest["require"] = {
+        "fixture/main": "*", "fixture/branch": "dev-main as 2.0.x-dev",
+        "fixture/default": "dev-main", "fixture/unknown": "*",
+    }
+    manifest["require-dev"] = {"fixture/dev": "*", "fixture/provider": "*"}
+    config.write_text(json.dumps(manifest))
+    run([*official, "update", "--no-audit", *flags], project)
+    lock_path = project / "composer.lock"
+    installed = project / "deps" / "composer" / "installed.json"
+    before = (config.read_bytes(), lock_path.read_bytes(), installed.read_bytes())
+    for source in ([], ["--locked"]):
+        for scope in ([], ["--no-dev"]):
+            for format in ("text", "json", "summary"):
+                output = compare("-f", format, *source, *scope)
+                if format == "json":
+                    licenses = json.loads(output)
+                    assert licenses["version"] == "1.0.x-dev"
+                    dependencies = licenses["dependencies"]
+                    assert ("fixture/dev" in dependencies) == (not scope)
+                    assert dependencies["fixture/provider"]["license"] == ["自定义"]
+                    assert dependencies["fixture/unknown"]["license"] == []
+                    assert dependencies["fixture/branch"]["version"] == (
+                        "2.0.x-dev aaaaaaa" if source else "dev-main aaaaaaa"
+                    )
+    assert (config.read_bytes(), lock_path.read_bytes(), installed.read_bytes()) == before
+    installed.write_text(json.dumps(json.loads(before[2])["packages"]))
+    compare("--format=json", "--no-dev")
+    print("Installed and locked licenses, aliases, production filtering and report formats matched")
 
 
 def verify_show_platform(root, official, native, env):
