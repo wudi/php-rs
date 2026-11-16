@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::ffi::CString;
 use std::fs;
 use std::io;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -573,8 +575,13 @@ pub(super) struct Reinstall<'a> {
 
 struct Replacement {
     destination: PathBuf,
-    previous: Option<PathBuf>,
-    installed: bool,
+    change: PublishedChange,
+}
+
+enum PublishedChange {
+    Added,
+    Removed(PathBuf),
+    Exchanged(PathBuf),
 }
 
 pub(super) fn publish_reinstall<T>(
@@ -585,7 +592,9 @@ pub(super) fn publish_reinstall<T>(
     let mut transaction = Reinstall {
         vendor,
         staging,
-        backup: tempfile::tempdir_in(vendor.parent().expect("vendor parent"))?,
+        backup: tempfile::Builder::new()
+            .prefix(".composer-reinstall-")
+            .tempdir_in(vendor.parent().expect("vendor parent"))?,
         previous: Vec::new(),
         directories: Vec::new(),
     };
@@ -658,39 +667,50 @@ impl Reinstall<'_> {
                 }
             }
         }
-        let previous = if old.is_some() {
-            let previous = self.backup.path().join(self.previous.len().to_string());
-            fs::rename(&destination, &previous)?;
-            Some(previous)
+        let change = if old.is_some() {
+            // Separate slots also cover a configured bin directory under a package.
+            let previous = self
+                .backup
+                .path()
+                .join(self.previous.len().to_string())
+                .join(relative);
+            fs::create_dir_all(previous.parent().expect("backup parent"))?;
+            if new.is_some() {
+                // Prepare the exchange at the backup path so the old entry lands
+                // there in the same operation that publishes the new entry.
+                fs::rename(&source, &previous)?;
+                exchange(&previous, &destination).map_err(|error| {
+                    format!("could not replace {}: {error}", destination.display())
+                })?;
+                PublishedChange::Exchanged(previous)
+            } else {
+                fs::rename(&destination, &previous)?;
+                PublishedChange::Removed(previous)
+            }
         } else {
-            None
+            fs::rename(&source, &destination)?;
+            PublishedChange::Added
         };
         self.previous.push(Replacement {
             destination,
-            previous,
-            installed: false,
+            change,
         });
-        if new.is_some() {
-            let replacement = self.previous.last_mut().expect("tracked replacement");
-            fs::rename(&source, &replacement.destination)?;
-            replacement.installed = true;
-        }
         Ok(())
     }
 
     fn rollback(&mut self) -> io::Result<()> {
         let mut result = Ok(());
         for replacement in self.previous.iter().rev() {
-            let restore = || -> io::Result<()> {
-                if replacement.installed {
-                    remove_entry(&replacement.destination)?;
+            let restore = match &replacement.change {
+                PublishedChange::Added => remove_entry(&replacement.destination),
+                PublishedChange::Removed(previous) => {
+                    fs::rename(previous, &replacement.destination)
                 }
-                if let Some(previous) = &replacement.previous {
-                    fs::rename(previous, &replacement.destination)?;
+                PublishedChange::Exchanged(previous) => {
+                    exchange(previous, &replacement.destination)
                 }
-                Ok(())
             };
-            if let Err(error) = restore() {
+            if let Err(error) = restore {
                 result = Err(error);
             }
         }
@@ -717,10 +737,17 @@ pub(super) fn publish(staging: &Path, vendor: &Path) -> Result<()> {
         return Ok(());
     }
 
-    let source = CString::new(staging.as_os_str().as_bytes())?;
-    let destination = CString::new(vendor.as_os_str().as_bytes())?;
     // Exchange both directory entries in one operation. The previous vendor
     // tree is now inside the staging TempDir and is removed with it.
+    exchange(staging, vendor)
+        .map_err(|error| format!("could not exchange existing vendor directory: {error}"))?;
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn exchange(source: &Path, destination: &Path) -> io::Result<()> {
+    let source = CString::new(source.as_os_str().as_bytes())?;
+    let destination = CString::new(destination.as_os_str().as_bytes())?;
     #[cfg(target_os = "macos")]
     let status =
         unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_SWAP) };
@@ -735,14 +762,13 @@ pub(super) fn publish(staging: &Path, vendor: &Path) -> Result<()> {
             libc::RENAME_EXCHANGE,
         )
     };
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let status = -1;
     if status != 0 {
-        return Err(format!(
-            "could not exchange existing vendor directory: {}",
-            io::Error::last_os_error()
-        )
-        .into());
+        return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn exchange(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }

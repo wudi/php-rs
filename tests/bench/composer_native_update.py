@@ -250,10 +250,16 @@ def verify_reinstall(root, official, native, env, flags, run):
             versions = installed_php.read_bytes()
             installed_php.unlink()
             installed_php.mkdir()
+            proxy.unlink()
+            exchanged = (app.parent, vendor / "composer/installed.json")
+            inodes = [path.stat().st_ino for path in exchanged]
             before = vendor_snapshot(vendor, True)
             result = reinstall("fixture/app")
             assert result.returncode != 0 and "refusing to overwrite directory" in result.stderr
             assert vendor_snapshot(vendor, True) == before
+            assert [path.stat().st_ino for path in exchanged] == inodes
+            assert not proxy.exists()
+            assert not list(project.glob(".composer-reinstall-*"))
             installed_php.rmdir()
             installed_php.write_bytes(versions)
 
@@ -285,6 +291,8 @@ def verify_reinstall(root, official, native, env, flags, run):
     link = path_project / "vendor/fixture/path"
     target = os.readlink(link)
     link.unlink()
+    run([*native, "reinstall", "fixture/path", *flags], path_project)
+    assert os.readlink(link) == target and link.resolve() == source.resolve()
     run([*native, "reinstall", "fixture/path", *flags], path_project)
     assert os.readlink(link) == target and link.resolve() == source.resolve()
     assert b"'Example'" in (path_project / "vendor/composer/autoload_classmap.php").read_bytes()
