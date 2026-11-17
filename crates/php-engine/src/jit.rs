@@ -35,8 +35,9 @@
 //! A loop back edge polls the interpreter's safepoint, so a long compiled loop
 //! still answers a queued signal or the execution timer.
 
-use std::collections::VecDeque;
-use std::rc::Rc;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
+use std::rc::{Rc, Weak};
 
 use cranelift::codegen::ir::UserFuncName;
 use cranelift::jit::{JITBuilder, JITModule};
@@ -45,10 +46,10 @@ use cranelift::prelude::*;
 
 use crate::array::{Key, ZArray};
 use crate::func::Func;
-use crate::opcode::{JitSite, OpArray, Opcode, Operand};
+use crate::opcode::{OpArray, Opcode, Operand};
 use crate::zval::{ZStr, Zval};
 
-/// `OpArray::jit` sentinels. A code address is at least 4-byte aligned, so it
+/// Native entry sentinels. A code address is at least 4-byte aligned, so it
 /// never collides with either; 0 means no variant has been compiled yet.
 pub(crate) const INELIGIBLE: usize = 1;
 
@@ -991,11 +992,53 @@ fn tags_of(sig: u64) -> Vec<u16> {
         .collect()
 }
 
-impl OpArray {
+/// Callee name, argument mask, argument signature and assumed return tag.
+type JitSite = (Box<[u8]>, u64, u64, u16);
+
+/// Native metadata is request-local and allocated on demand. Keeping it
+/// outside OpArray preserves the interpreter's PHP heap accounting.
+#[derive(Default)]
+pub(crate) struct CodeCache {
+    bodies: HashMap<*const OpArray, (Weak<OpArray>, Rc<CodeState>)>,
+}
+
+impl CodeCache {
+    pub(crate) fn state(&mut self, oa: &Rc<OpArray>) -> Rc<CodeState> {
+        let key = Rc::as_ptr(oa);
+        if let Some((_, state)) = self.bodies.get(&key) {
+            return state.clone();
+        }
+        // The weak pointer reserves the allocation address until this entry
+        // is retired, so eval/re-include cannot reuse a stale native body.
+        let _allocations = crate::mem::pause();
+        if self.bodies.len() == self.bodies.capacity() {
+            self.bodies.retain(|_, (oa, _)| oa.strong_count() != 0);
+        }
+        let state = Rc::new(CodeState::default());
+        self.bodies.insert(key, (Rc::downgrade(oa), state.clone()));
+        state
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct CodeState {
+    jit: Cell<usize>,
+    jit_sig: Cell<u64>,
+    jit_variants: RefCell<Vec<(u64, JitEntry)>>,
+    pub(crate) jit_deopts: Cell<u32>,
+    jit_ret: Cell<u16>,
+    jit_table: Cell<usize>,
+    jit_names: RefCell<Vec<JitSite>>,
+    jit_resolved: Cell<bool>,
+    jit_busy: Cell<bool>,
+}
+
+impl CodeState {
     /// The compiled entry point, if this op array is (or can be) JITed.
     /// Resolving callees needs the function table, so this takes the VM.
     pub(crate) fn jit_entry(
         &self,
+        oa: &OpArray,
         func: &Func,
         vm: &mut crate::vm::Vm,
         sig: u64,
@@ -1016,7 +1059,7 @@ impl OpArray {
         } else if let Some(&(_, entry)) = self.jit_variants.borrow().iter().find(|v| v.0 == sig) {
             entry
         } else {
-            if !eligible(func, self) {
+            if !eligible(func, oa) {
                 self.jit.set(INELIGIBLE);
                 return None;
             }
@@ -1025,8 +1068,9 @@ impl OpArray {
             if self.jit_busy.get() {
                 return None;
             }
+            let _allocations = crate::mem::pause();
             self.jit_busy.set(true);
-            let e = match compile(func, self, sig, vm) {
+            let e = match compile(func, oa, self, sig, vm) {
                 Some((entry, table, ret)) => JitEntry { entry, table, ret },
                 None => JitEntry {
                     entry: INELIGIBLE,
@@ -1057,22 +1101,11 @@ impl OpArray {
         (entry.entry > INELIGIBLE).then_some(entry)
     }
 
-    /// The static return tag of the signature's variant, once compiled.
-    fn variant_ret(&self, sig: u64) -> u16 {
-        if self.jit_sig.get() == sig {
-            return self.jit_ret.get();
-        }
-        self.jit_variants
-            .borrow()
-            .iter()
-            .find(|v| v.0 == sig)
-            .map_or(0, |v| v.1.ret)
-    }
-
     /// Fill the callee table by name. Entries that cannot be resolved stay
     /// empty (their call sites deoptimise); `jit_resolved` is set unless a
     /// callee is merely not declared yet, in which case the next call retries.
     fn resolve(&self, vm: &mut crate::vm::Vm) {
+        let _allocations = crate::mem::pause();
         let names = self.jit_names.borrow().clone();
         if names.is_empty() {
             self.jit_resolved.set(true);
@@ -1177,15 +1210,21 @@ fn resolve_callee(
     }
     // the caller's tag analysis was built for this return tag; a variant that
     // returns anything else would hand back a value it would misread
-    let Some(JitEntry { entry, .. }) = oa.jit_entry(&f, vm, sig) else {
+    let state = vm.jit_cache.state(oa);
+    let Some(JitEntry {
+        entry,
+        table,
+        ret: actual_ret,
+    }) = state.jit_entry(oa, &f, vm, sig)
+    else {
         return Some(JitDesc::EMPTY);
     };
-    if ret != RET_ANY && oa.variant_ret(sig) != ret {
+    if ret != RET_ANY && actual_ret != ret {
         return Some(JitDesc::EMPTY);
     }
     Some(JitDesc {
         entry,
-        table: oa.jit_table.get() as *const JitDesc,
+        table: table as *const JitDesc,
     })
 }
 
@@ -2009,8 +2048,8 @@ fn infer_props(
 /// if the body can be compiled. `false` leaves the interpreted path in charge:
 /// everything a native run does is arena-local and its output is buffered, so
 /// a caller that gets `false` can simply execute the frame again.
-pub(crate) fn run_main(vm: &mut crate::vm::Vm, func: &Func, oa: &OpArray) -> bool {
-    if oa.jit_deopts.get() >= DEOPT_LIMIT || !eligible(func, oa) {
+pub(crate) fn run_main(vm: &mut crate::vm::Vm, func: &Func, oa: &Rc<OpArray>) -> bool {
+    if !eligible(func, oa) {
         return false;
     }
     let (argc_slot, argv_slot) = detect_globals(oa);
@@ -2075,9 +2114,12 @@ pub(crate) fn run_main(vm: &mut crate::vm::Vm, func: &Func, oa: &OpArray) -> boo
         let Some((_, f, o)) = bodies.get(i - 1) else {
             continue;
         };
-        let _ = o.jit_entry(f, vm, INT_SIG | PROG_BIT);
+        vm.jit_cache
+            .state(o)
+            .jit_entry(o, f, vm, INT_SIG | PROG_BIT);
     }
-    let entry = oa.jit_entry(func, vm, INT_SIG | PROG_BIT);
+    let state = vm.jit_cache.state(oa);
+    let entry = state.jit_entry(oa, func, vm, INT_SIG | PROG_BIT);
     PROG.with(|p| *p.borrow_mut() = None);
     // the script's `return` value is handed back as a `Zval`, which a node
     // cannot become; such a body stays in the interpreter
@@ -2104,10 +2146,10 @@ pub(crate) fn run_main(vm: &mut crate::vm::Vm, func: &Func, oa: &OpArray) -> boo
         )
     };
     if status == ST_DEOPT || !arena.out.is_empty() && !vm.ob.is_empty() {
-        oa.jit_deopts.set(oa.jit_deopts.get() + 1);
+        state.jit_deopts.set(state.jit_deopts.get() + 1);
         return false;
     }
-    oa.jit_deopts.set(0);
+    state.jit_deopts.set(0);
     if !arena.out.is_empty() {
         vm.echo_bytes(&arena.out);
     }
@@ -3747,7 +3789,8 @@ fn analyze(func: &Func, oa: &OpArray, sig: u64, vm: &mut crate::vm::Vm) -> Optio
                 .and_then(|p| p.method(&c.0[i + 2..]).cloned())
         }) {
             if let crate::func::FuncBody::User(o) = &f.body {
-                if let Some(e) = o.jit_variants.borrow().iter().find(|v| v.0 == c.2) {
+                let state = vm.jit_cache.state(o);
+                if let Some(e) = state.jit_variants.borrow().iter().find(|v| v.0 == c.2) {
                     rets[k] = e.1.ret;
                 }
             }
@@ -3904,10 +3947,11 @@ fn site_ret(vm: &mut crate::vm::Vm, site: &JitSite) -> u16 {
     if f.params.len() > MAX_ARGS || *mask != (1u64 << f.params.len()) - 1 {
         return M_INT;
     }
-    if oa.jit_entry(&f, vm, *sig).is_none() {
+    let state = vm.jit_cache.state(oa);
+    let Some(entry) = state.jit_entry(oa, &f, vm, *sig) else {
         return M_INT;
-    }
-    let t = oa.variant_ret(*sig);
+    };
+    let t = entry.ret;
     match t {
         t @ (M_INT | M_BOOL | M_FLOAT | M_STR | M_NULL | M_OBJ) => t,
         _ => M_INT,
@@ -3950,6 +3994,7 @@ fn make_module() -> Option<JITModule> {
 fn compile(
     func: &Func,
     oa: &OpArray,
+    state: &CodeState,
     sig: u64,
     vm: &mut crate::vm::Vm,
 ) -> Option<(usize, usize, u16)> {
@@ -3957,15 +4002,19 @@ fn compile(
     // the table lives as long as the code, which is never freed either; it is
     // allocated before lowering so a callee may already point at it. Every
     // variant of a body names the same call sites, so they share one table.
-    if oa.jit_table.get() == 0 && !c.callees.is_empty() {
+    if state.jit_table.get() == 0 && !c.callees.is_empty() {
         let table = vec![JitDesc::EMPTY; c.callees.len()].into_boxed_slice();
-        oa.jit_table
+        state
+            .jit_table
             .set(Box::into_raw(table).cast::<JitDesc>() as usize);
-        oa.jit_names.borrow_mut().extend(c.callees.iter().cloned());
+        state
+            .jit_names
+            .borrow_mut()
+            .extend(c.callees.iter().cloned());
     } else if !c.callees.is_empty() {
         // the table is per op array, so a second variant can use it only
         // while its sites send the same tags as the variant that built it
-        if *oa.jit_names.borrow() != c.callees {
+        if *state.jit_names.borrow() != c.callees {
             return None;
         }
     }
@@ -3976,7 +4025,7 @@ fn compile(
         }
         lower(engine.as_mut()?, &c)
     })?;
-    Some((entry, oa.jit_table.get(), c.ret))
+    Some((entry, state.jit_table.get(), c.ret))
 }
 
 /// One block per op that can be reached. Blocks created for jump targets are

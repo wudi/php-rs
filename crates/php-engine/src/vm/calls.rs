@@ -1543,7 +1543,8 @@ impl Vm {
                     && let Some(full) = crate::jit::full_args(&func, &call.args)
                     && let Some(sig) = crate::jit::sig_for(full.as_ref())
                     && crate::jit::sig_ok(&func, sig)
-                    && let Some(entry) = oa.jit_entry(&func, self, sig)
+                    && let code = self.jit_cache.state(oa)
+                    && let Some(entry) = code.jit_entry(oa, &func, self, sig)
                 {
                     let mut arena = crate::jit::Arena::default();
                     let mut args = [0i64; crate::jit::MAX_ARGS];
@@ -1567,7 +1568,7 @@ impl Vm {
                     if status != crate::jit::ST_DEOPT
                         && (arena.out.is_empty() || self.headers_sent && self.ob.is_empty())
                     {
-                        oa.jit_deopts.set(0);
+                        code.jit_deopts.set(0);
                         // the body's `echo`s were buffered so a deopt would
                         // not repeat them; a real return sends them now
                         if !arena.out.is_empty() {
@@ -1597,7 +1598,7 @@ impl Vm {
                         }
                         return None;
                     }
-                    oa.jit_deopts.set(oa.jit_deopts.get() + 1);
+                    code.jit_deopts.set(code.jit_deopts.get() + 1);
                 }
                 let oa = oa.clone();
                 let nparams = func.num_params();

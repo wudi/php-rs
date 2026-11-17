@@ -354,11 +354,6 @@ pub struct StaticVarDecl {
     pub bound: bool,
 }
 
-/// One compiled call site: the callee's name, the mask of parameters the site
-/// passes, the signature (tags) of the arguments it sends, and the return tag
-/// the compiled caller assumes there.
-pub type JitSite = (Box<[u8]>, u64, u64, u16);
-
 /// Compiled code for a function, method, closure or file.
 #[derive(Debug, Default)]
 pub struct OpArray {
@@ -387,30 +382,6 @@ pub struct OpArray {
     pub auto_globals: Vec<u32>,
     /// `ZEND_INIT_FCALL` runtime cache, per op index
     pub fn_cache: Vec<std::cell::RefCell<Option<Rc<crate::func::Func>>>>,
-    /// JIT entry point: 0 = not analysed, 1 = ineligible, else a code address
-    pub jit: std::cell::Cell<usize>,
-    /// Parameter-tag signature of the entry above (0 = none yet): a body is
-    /// compiled once per parameter signature, since `Recv` slots have one tag.
-    pub jit_sig: std::cell::Cell<u64>,
-    /// Other compiled parameter signatures, as (signature, entry).
-    pub jit_variants: std::cell::RefCell<Vec<(u64, crate::jit::JitEntry)>>,
-    /// Consecutive deopts: a function that keeps bailing out of its compiled
-    /// body is run interpreted instead of paying for both.
-    pub jit_deopts: std::cell::Cell<u32>,
-    /// The compiled body's static return tag (0 = it can return null).
-    pub jit_ret: std::cell::Cell<u16>,
-    /// Callee descriptors (`crate::jit::JitDesc`) indexed by call site, or 0
-    /// when the compiled body calls nothing but itself.
-    pub jit_table: std::cell::Cell<usize>,
-    /// Callee name, argument mask, argument signature and assumed return tag
-    /// per call site (see `JitSite`).
-    pub jit_names: std::cell::RefCell<Vec<JitSite>>,
-    /// Whether every `jit_table` entry is filled; a callee declared later
-    /// leaves it false so the next call retries.
-    pub jit_resolved: std::cell::Cell<bool>,
-    /// Set while this body is being compiled, so a mutually recursive callee
-    /// leaves its call site unresolved instead of compiling this body twice.
-    pub jit_busy: std::cell::Cell<bool>,
     /// The op that last writes each TMP slot. Zend's `live_range` is derived
     /// from the last write the same way.
     pub tmp_def: std::collections::HashMap<u32, usize>,

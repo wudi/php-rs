@@ -332,6 +332,7 @@ pub struct ServerRequest {
 }
 
 pub struct Vm {
+    pub(crate) jit_cache: crate::jit::CodeCache,
     pub frames: Vec<Frame>,
     pub functions: HashMap<ZStr, Rc<Func>>,
     /// user functions in declaration order (get_defined_functions)
@@ -671,6 +672,7 @@ impl Vm {
         // still overrides the reset's default.
         crate::vm::gc::reset();
         let mut vm = Vm {
+            jit_cache: Default::default(),
             frames: Vec::new(),
             functions: HashMap::new(),
             user_function_order: Vec::new(),
