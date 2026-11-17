@@ -44,6 +44,8 @@ function estr($s) { echo "s=", $s, ";"; return strlen($s); }
 function efloat($x) { echo $x, "|", $x / 3, "\n"; return 0.0; }
 
 e1(4);
+headers_sent($file, $line);
+var_dump(basename($file), $line);
 eloop(5);
 try { edeopt(3); } catch (DivisionByZeroError $e) { echo "caught\n"; }
 ecallee(7);
@@ -58,4 +60,8 @@ echo $got;
 estr("hello");
 echo "\n";
 efloat(1.25);
+ob_start(static fn ($data) => "[$data]", 1);
+eloop(2);
+ob_end_flush();
+echo "\n";
 earr();
