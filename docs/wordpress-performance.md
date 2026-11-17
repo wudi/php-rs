@@ -153,12 +153,13 @@ request-local instantiation. A proper immutable bytecode template plus a binding
 phase is the next architectural step; bypassing those dependencies would hide
 semantic regressions.
 
-JIT compilation is not implemented here. Initial microbenchmarks showed even an
+The initial WordPress benchmarks used the interpreter. They showed an
 empty interpreted loop about 17 times slower than PHP, and a user function call
 about 18 times slower. A JIT would need guards, exception/OOM safepoints and
 fallback/deoptimization semantics; it would not remove repeated frontend work
 by itself. The next measurements should use a cached bytecode representation
-before deciding between further interpreter changes and a baseline JIT.
+before deciding between further interpreter changes and a baseline JIT. The
+[JIT roadmap](jit-roadmap.md) records the opt-in native tier and its benchmarks.
 
 ## Verification
 
