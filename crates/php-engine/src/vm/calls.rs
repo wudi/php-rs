@@ -1558,7 +1558,7 @@ impl Vm {
                             entry.entry,
                             args.as_ptr(),
                             &mut out,
-                            self as *const _,
+                            self as *mut _,
                             table,
                             &mut arena,
                         )

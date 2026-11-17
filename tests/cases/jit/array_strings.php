@@ -126,3 +126,10 @@ function fe_str($n) {
     return $t;
 }
 var_dump(fe_str(3));
+
+// Compile attempts must leave PHP's literal string refcounts intact.
+function literal_string_array() {
+    return ["different string"];
+}
+$literal = literal_string_array();
+debug_zval_dump($literal);

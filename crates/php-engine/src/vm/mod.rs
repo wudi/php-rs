@@ -152,6 +152,9 @@ pub enum PathBase {
 pub struct Path {
     pub base: PathBase,
     pub segs: smallvec::SmallVec<[Seg; 1]>,
+    // Cranelift enables smallvec's union feature workspace-wide. Keep the
+    // interpreter's previous frame size for the PHP heap model.
+    _heap_layout_padding: usize,
 }
 
 fn lowercase_lookup_name<'a>(name: &[u8], buffer: &'a mut [u8]) -> std::borrow::Cow<'a, [u8]> {

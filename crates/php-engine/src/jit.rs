@@ -35,7 +35,7 @@
 //! A loop back edge polls the interpreter's safepoint, so a long compiled loop
 //! still answers a queued signal or the execution timer.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::{Rc, Weak};
 
@@ -248,7 +248,7 @@ type JitFn = unsafe extern "C" fn(
     *const i64,
     *mut i64,
     u32,
-    *const crate::vm::Vm,
+    *mut crate::vm::Vm,
     *mut u32,
     *const JitDesc,
     *mut Arena,
@@ -352,14 +352,6 @@ impl Arena {
         self.node_count += 1;
         Some(p)
     }
-}
-
-thread_local! {
-    /// Array literals stay alive here: a slot's copy raises the refcount, so
-    /// the first write separates and the literal itself is never mutated.
-    static ARRAY_LITERALS: std::cell::RefCell<Vec<Box<Rc<ZArray>>>> = const {
-        std::cell::RefCell::new(Vec::new())
-    };
 }
 
 /// An empty array for a literal or an `INIT_ARRAY`.
@@ -476,8 +468,7 @@ unsafe extern "C" fn rt_arr_next(
 }
 
 /// `FETCH_CONSTANT`: read the VM's *current* value of a scalar constant. A
-/// compiled variant outlives one request, so the value cannot be baked into the
-/// code; `0` writes the word to `out`, `1` deopts when the constant is gone or
+/// constant can be defined in PHP, so its value is read at runtime; `0` writes the word to `out`, `1` deopts when the constant is gone or
 /// its type changed (the interpreter then replays the lookup with the exact
 /// warning/error for that state). Strings live in the arena so their pointer
 /// stays valid for the whole compiled call.
@@ -513,8 +504,8 @@ unsafe extern "C" fn rt_fetch_const(
 /// value, not the `ZRef` alias the interpreter creates, so this is only sound
 /// for a body that neither writes that CV nor calls anything that could change
 /// the global; `build()` enforces both. Like `rt_fetch_const`, the value is
-/// re-read from the VM's current globals on every call (variants persist
-/// across requests) and a tag mismatch deopts so the interpreter replays with
+/// re-read from the VM's current globals on every call. A tag mismatch deopts
+/// so the interpreter replays with
 /// the exact current state.
 unsafe extern "C" fn rt_bind_global(
     vm: *const crate::vm::Vm,
@@ -810,12 +801,6 @@ struct Rt {
     arena: Value,
 }
 
-thread_local! {
-    static ENGINE: std::cell::RefCell<Option<JITModule>> = const {
-        std::cell::RefCell::new(None)
-    };
-}
-
 /// One compiled variant of a body: where to call it and what it returns.
 #[derive(Clone, Copy, Debug)]
 pub struct JitEntry {
@@ -1000,6 +985,7 @@ type JitSite = (Box<[u8]>, u64, u64, u16);
 #[derive(Default)]
 pub(crate) struct CodeCache {
     bodies: HashMap<*const OpArray, (Weak<OpArray>, Rc<CodeState>)>,
+    module: Option<JITModule>,
 }
 
 impl CodeCache {
@@ -1020,14 +1006,27 @@ impl CodeCache {
     }
 }
 
+impl Drop for CodeCache {
+    fn drop(&mut self) {
+        if let Some(module) = self.module.take() {
+            // Native entry pointers stay inside this VM. The synchronous
+            // invocation has returned before the VM can be dropped.
+            unsafe { module.free_memory() };
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct CodeState {
+    // Native code can point at inline literals in this op array. Hold the
+    // body alive without cloning individual PHP values or their buffers.
+    owner: OnceCell<Rc<OpArray>>,
     jit: Cell<usize>,
     jit_sig: Cell<u64>,
     jit_variants: RefCell<Vec<(u64, JitEntry)>>,
     pub(crate) jit_deopts: Cell<u32>,
     jit_ret: Cell<u16>,
-    jit_table: Cell<usize>,
+    jit_table: OnceCell<Box<[Cell<JitDesc>]>>,
     jit_names: RefCell<Vec<JitSite>>,
     jit_resolved: Cell<bool>,
     jit_busy: Cell<bool>,
@@ -1038,7 +1037,7 @@ impl CodeState {
     /// Resolving callees needs the function table, so this takes the VM.
     pub(crate) fn jit_entry(
         &self,
-        oa: &OpArray,
+        oa: &Rc<OpArray>,
         func: &Func,
         vm: &mut crate::vm::Vm,
         sig: u64,
@@ -1053,7 +1052,7 @@ impl CodeState {
         let entry = if self.jit.get() > INELIGIBLE && self.jit_sig.get() == sig {
             JitEntry {
                 entry: self.jit.get(),
-                table: self.jit_table.get(),
+                table: self.table_address(),
                 ret: self.jit_ret.get(),
             }
         } else if let Some(&(_, entry)) = self.jit_variants.borrow().iter().find(|v| v.0 == sig) {
@@ -1084,7 +1083,7 @@ impl CodeState {
             if e.entry > INELIGIBLE && self.jit.get() <= INELIGIBLE {
                 self.jit.set(e.entry);
                 self.jit_sig.set(sig);
-                self.jit_table.set(e.table);
+                self.owner.get_or_init(|| oa.clone());
                 self.jit_ret.set(e.ret);
             }
             if e.entry > INELIGIBLE && !self.jit_resolved.get() {
@@ -1101,6 +1100,12 @@ impl CodeState {
         (entry.entry > INELIGIBLE).then_some(entry)
     }
 
+    fn table_address(&self) -> usize {
+        self.jit_table
+            .get()
+            .map_or(0, |table| table.as_ptr() as usize)
+    }
+
     /// Fill the callee table by name. Entries that cannot be resolved stay
     /// empty (their call sites deoptimise); `jit_resolved` is set unless a
     /// callee is merely not declared yet, in which case the next call retries.
@@ -1111,7 +1116,7 @@ impl CodeState {
             self.jit_resolved.set(true);
             return;
         }
-        let table = self.jit_table.get() as *mut JitDesc;
+        let table = self.jit_table.get().expect("table for native call sites");
         let mut pending = false;
         for (k, (name, mask, sig, ret)) in names.iter().enumerate() {
             let desc = match resolve_callee(vm, name, *mask, *sig, *ret) {
@@ -1121,8 +1126,7 @@ impl CodeState {
                     JitDesc::EMPTY
                 }
             };
-            // the table was allocated with this length and is not shared
-            unsafe { *table.add(k) = desc };
+            table[k].set(desc);
         }
         self.jit_resolved.set(!pending);
     }
@@ -1237,7 +1241,7 @@ pub(crate) unsafe fn invoke(
     entry: usize,
     args: *const i64,
     out: &mut i64,
-    vm: *const crate::vm::Vm,
+    vm: *mut crate::vm::Vm,
     table: *const JitDesc,
     arena: &mut Arena,
 ) -> u32 {
@@ -1552,16 +1556,14 @@ fn const_fetch(
         Zval::Null => M_NULL,
         _ => return None,
     };
-    // The name must outlive the op array (which eval/re-include can drop while
-    // the code lives as long as the process), so leak a private copy.
-    let p = Box::into_raw(Box::new(name.clone())) as i64;
+    let p = name as *const ZStr as i64;
     Some((p, tag))
 }
 
 /// A `BIND_GLOBAL` op whose current value is a scalar or a homogeneous array.
 /// Like `const_fetch`, only the name and static tag are baked in: the runtime
-/// helper re-reads the VM's globals on every call (a JIT variant outlives one
-/// request) and deopts on a tag change, so diagnostics stay exact.
+/// helper re-reads the VM's globals on every call and deopts on a tag change,
+/// so diagnostics stay exact.
 fn global_fetch(
     oa: &OpArray,
     op: &crate::opcode::Op,
@@ -1594,8 +1596,7 @@ fn global_fetch(
         }
         _ => return None,
     };
-    // see const_fetch: the leaked name outlives the op array
-    let p = Box::into_raw(Box::new(name.clone())) as i64;
+    let p = name as *const ZStr as i64;
     Some((p, tag))
 }
 
@@ -1628,9 +1629,7 @@ fn src(oa: &OpArray, o: Operand) -> Option<Src> {
             Zval::Long(v) => Some(Src::Const(*v, M_INT)),
             Zval::Bool(b) => Some(Src::Const(*b as i64, M_BOOL)),
             Zval::Double(f) => Some(Src::Const(f.to_bits() as i64, M_FLOAT)),
-            // the code outlives every op array (the module never frees it), so
-            // a leaked box keeps the literal alive for the code that reads it
-            Zval::Str(s) => Some(Src::Const(Box::into_raw(Box::new(s.clone())) as i64, M_STR)),
+            Zval::Str(s) => Some(Src::Const(s as *const ZStr as i64, M_STR)),
             Zval::Null => Some(Src::Const(0, M_NULL)),
             // an array literal is only usable while every element has one tag
             Zval::Arr(a) => {
@@ -1643,15 +1642,9 @@ fn src(oa: &OpArray, o: Operand) -> Option<Src> {
                 } else {
                     return None;
                 };
-                // an independent snapshot: holding a clone of the op array's
-                // own `Rc` would leave its refcount raised for good, which
-                // `debug_zval_dump` shows even when the code never runs
-                ARRAY_LITERALS.with(|l| {
-                    let mut l = l.borrow_mut();
-                    l.push(Box::new(Rc::new((**a).clone())));
-                    let p = &*l[l.len() - 1] as *const Rc<ZArray>;
-                    Some(Src::Const(p as i64, tag))
-                })
+                // Assignment/argument lowering copies the reference into
+                // the arena before any mutation, preserving literal COW.
+                Some(Src::Const(a as *const Rc<ZArray> as i64, tag))
             }
             _ => None,
         },
@@ -2052,6 +2045,7 @@ pub(crate) fn run_main(vm: &mut crate::vm::Vm, func: &Func, oa: &Rc<OpArray>) ->
     if !eligible(func, oa) {
         return false;
     }
+    let analysis_allocations = crate::mem::pause();
     let (argc_slot, argv_slot) = detect_globals(oa);
     let Some(class) = detect_class(oa, vm) else {
         return false;
@@ -2121,6 +2115,7 @@ pub(crate) fn run_main(vm: &mut crate::vm::Vm, func: &Func, oa: &Rc<OpArray>) ->
     let state = vm.jit_cache.state(oa);
     let entry = state.jit_entry(oa, func, vm, INT_SIG | PROG_BIT);
     PROG.with(|p| *p.borrow_mut() = None);
+    drop(analysis_allocations);
     // the script's `return` value is handed back as a `Zval`, which a node
     // cannot become; such a body stays in the interpreter
     let Some(entry) = entry.filter(|e| e.ret & M_OBJ == 0) else {
@@ -2140,7 +2135,7 @@ pub(crate) fn run_main(vm: &mut crate::vm::Vm, func: &Func, oa: &Rc<OpArray>) ->
             entry.entry,
             args.as_ptr(),
             &mut out,
-            vm as *const _,
+            vm as *mut _,
             table,
             &mut arena,
         )
@@ -3999,33 +3994,27 @@ fn compile(
     vm: &mut crate::vm::Vm,
 ) -> Option<(usize, usize, u16)> {
     let c = analyze(func, oa, sig, vm)?;
-    // the table lives as long as the code, which is never freed either; it is
-    // allocated before lowering so a callee may already point at it. Every
-    // variant of a body names the same call sites, so they share one table.
-    if state.jit_table.get() == 0 && !c.callees.is_empty() {
-        let table = vec![JitDesc::EMPTY; c.callees.len()].into_boxed_slice();
-        state
-            .jit_table
-            .set(Box::into_raw(table).cast::<JitDesc>() as usize);
+    // A table has a stable address for the lifetime of the native code.
+    // Variants can share it when their call sites send the same tags.
+    if state.jit_table.get().is_none() && !c.callees.is_empty() {
+        state.jit_table.get_or_init(|| {
+            (0..c.callees.len())
+                .map(|_| Cell::new(JitDesc::EMPTY))
+                .collect()
+        });
         state
             .jit_names
             .borrow_mut()
             .extend(c.callees.iter().cloned());
-    } else if !c.callees.is_empty() {
-        // the table is per op array, so a second variant can use it only
-        // while its sites send the same tags as the variant that built it
-        if *state.jit_names.borrow() != c.callees {
-            return None;
-        }
+    } else if !c.callees.is_empty() && *state.jit_names.borrow() != c.callees {
+        return None;
     }
-    let entry = ENGINE.with(|engine| {
-        let mut engine = engine.borrow_mut();
-        if engine.is_none() {
-            *engine = make_module();
-        }
-        lower(engine.as_mut()?, &c)
-    })?;
-    Some((entry, state.jit_table.get(), c.ret))
+    let module = &mut vm.jit_cache.module;
+    if module.is_none() {
+        *module = make_module();
+    }
+    let entry = lower(module.as_mut()?, &c)?;
+    Some((entry, state.table_address(), c.ret))
 }
 
 /// One block per op that can be reached. Blocks created for jump targets are
@@ -4938,6 +4927,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     };
                     if let Some(s) = value {
                         let v = read(&mut bcx, s);
+                        let v = copy_val(&mut bcx, &rt, v, tag_at(i, s));
                         bcx.ins().store(flags, v, out_ptr, 0);
                     }
                     let r = bcx.ins().iconst(types::I32, status as i64);
@@ -4946,6 +4936,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                 }
                 Inst::Send { argno, src, buf } => {
                     let v = read(&mut bcx, src);
+                    let v = copy_val(&mut bcx, &rt, v, tag_at(i, src));
                     let base = args_bases[buf as usize];
                     bcx.ins().store(flags, v, base, ((argno - 1) * 8) as i32);
                 }
