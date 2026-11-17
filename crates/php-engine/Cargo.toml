@@ -58,6 +58,8 @@ openssl-sys = "0.9.117"
 # library itself is the system one — build.rs points the linker at Homebrew's
 # so SQLite3::version() reports what the reference PHP links
 libsqlite3-sys = { version = "0.28", features = ["bundled_bindings"] }
+# baseline JIT for pure integer functions (see src/jit.rs)
+cranelift = { version = "=0.138.0-rc.1", features = ["jit", "native", "module"] }
 
 [dev-dependencies]
 # cross-checks the in-repo Mt19937 against a reference implementation

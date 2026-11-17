@@ -1524,6 +1524,81 @@ impl Vm {
                     self.plain_error(format!("Cannot call abstract method {disp}()"));
                     return None;
                 }
+                // a pure scalar function can run as native code; anything it
+                // cannot take deoptimises to the frame path below. A call that
+                // omitted trailing optional parameters is compiled with their
+                // literal defaults supplied here, so Recv sees one word per
+                // parameter; a default needing runtime evaluation declines.
+                if crate::jit::enabled()
+                    && !nested
+                    && !call.is_ctor
+                    && !self.exc_handler_call
+                    && !self.error_handler_call
+                    && call.named.is_none()
+                    && call.closure.is_none()
+                    // A method may carry `this`/`called_scope`, but `eligible()`
+                    // rejects every op that reads that context, so a compiled
+                    // body only ever sees its arguments. Whole-program variants
+                    // keep their own receiver handling and never reach here.
+                    && let Some(full) = crate::jit::full_args(&func, &call.args)
+                    && let Some(sig) = crate::jit::sig_for(full.as_ref())
+                    && crate::jit::sig_ok(&func, sig)
+                    && let Some(entry) = oa.jit_entry(&func, self, sig)
+                {
+                    let mut arena = crate::jit::Arena::default();
+                    let mut args = [0i64; crate::jit::MAX_ARGS];
+                    for (slot, a) in args.iter_mut().zip(full.as_ref()) {
+                        *slot = crate::jit::arg_word(&mut arena, a);
+                    }
+                    let mut out = 0;
+                    let table = entry.table as *const crate::jit::JitDesc;
+                    let status = unsafe {
+                        crate::jit::invoke(
+                            entry.entry,
+                            args.as_ptr(),
+                            &mut out,
+                            self as *const _,
+                            table,
+                            &mut arena,
+                        )
+                    };
+                    // Echo batching changes callback invocations and would
+                    // attribute the first output to the caller's line.
+                    if status != crate::jit::ST_DEOPT
+                        && (arena.out.is_empty() || self.headers_sent && self.ob.is_empty())
+                    {
+                        oa.jit_deopts.set(0);
+                        // the body's `echo`s were buffered so a deopt would
+                        // not repeat them; a real return sends them now
+                        if !arena.out.is_empty() {
+                            self.echo_bytes(&arena.out);
+                        }
+                        let v = match status {
+                            crate::jit::ST_BOOL => Zval::Bool(out != 0),
+                            crate::jit::ST_NULL => Zval::Null,
+                            crate::jit::ST_FLOAT => Zval::Double(f64::from_bits(out as u64)),
+                            // the arena is still alive, so this is a refcount
+                            // bump of the returned string, not a copy
+                            crate::jit::ST_STR => {
+                                Zval::Str(unsafe { (*(out as *const crate::zval::ZStr)).clone() })
+                            }
+                            // likewise for an array: cloning the arena's Rc
+                            // keeps it alive after the arena is dropped
+                            crate::jit::ST_ARR => {
+                                Zval::Arr(unsafe { (*(out as *const Rc<ZArray>)).clone() })
+                            }
+                            _ => Zval::Long(out),
+                        };
+                        drop(arena);
+                        if unused {
+                            drop(v);
+                        } else if fi < self.frames.len() {
+                            self.set(fi, ret, v);
+                        }
+                        return None;
+                    }
+                    oa.jit_deopts.set(oa.jit_deopts.get() + 1);
+                }
                 let oa = oa.clone();
                 let nparams = func.num_params();
                 let n = call.args.len();

@@ -1012,7 +1012,7 @@ impl Vm {
 
     /// The constant table entry for `name`, without triggering a lazy
     /// registration (compile-time substitution only sees defined constants).
-    fn find_constant_entry(&self, name: &[u8]) -> Option<&Constant> {
+    pub(crate) fn find_constant_entry(&self, name: &[u8]) -> Option<&Constant> {
         let name = name.strip_prefix(b"\\").unwrap_or(name);
         if let Some(c) = self.constants.get(name) {
             return Some(c);
@@ -1497,6 +1497,7 @@ impl Vm {
             }
             _ => None,
         };
+        let has_carried_symbols = carried.is_some();
         self.main_finished = false;
         self.main_file = ZStr::from(abs.to_string());
         // the main script is opened through VCWD_REALPATH, so its absolute
@@ -1542,7 +1543,7 @@ impl Vm {
                     hook: None,
                     statics: Default::default(),
                 });
-                let mut f = Frame::new(main, Some(oa.clone()));
+                let mut f = Frame::new(main.clone(), Some(oa.clone()));
                 f.flags = fflags::MAIN | fflags::NESTED;
                 self.frames.push(f);
                 match carried {
@@ -1575,7 +1576,18 @@ impl Vm {
                     self.run_ini_script(p);
                 }
                 if self.exception.is_none() && !self.bailout && !self.exiting {
-                    self.execute(0);
+                    // The native main frame keeps its variables in the arena.
+                    // Other scripts in this request can observe those variables.
+                    let isolated_main = !has_carried_symbols
+                        && prepend.is_none()
+                        && append.is_none()
+                        && preload.is_none();
+                    if !isolated_main
+                        || !crate::jit::enabled()
+                        || !crate::jit::run_main(self, &main, &oa)
+                    {
+                        self.execute(0);
+                    }
                     // zend_execute_script (files) reports an OOM left pending
                     // by the script; zend_eval_string (`php -r`) does not
                     if !self.direct_mode {

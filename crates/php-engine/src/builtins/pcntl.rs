@@ -151,11 +151,19 @@ unsafe extern "C" fn signal_handler(
 }
 
 /// Is there an asynchronous signal to deliver? Clears `EG(vm_interrupt)`.
+#[inline]
 pub fn interrupt_pending() -> bool {
     if !INTERRUPT.load(Ordering::Relaxed) {
         return false;
     }
     INTERRUPT.swap(false, Ordering::AcqRel)
+}
+
+/// A peek at `EG(vm_interrupt)` that leaves it for the interpreter to
+/// deliver; the JIT polls this from a loop back edge and deoptimises.
+#[inline]
+pub fn interrupt_queued() -> bool {
+    INTERRUPT.load(Ordering::Relaxed)
 }
 
 fn ring_empty() -> bool {

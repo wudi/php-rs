@@ -12,6 +12,7 @@ mod compiled_cache;
 pub mod constexpr;
 pub mod func;
 mod glob;
+mod jit;
 pub mod mem;
 pub mod net;
 pub mod object;
