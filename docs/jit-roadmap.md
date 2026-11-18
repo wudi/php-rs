@@ -218,6 +218,71 @@ Against master `71063d6f`, Zend reported 5,263 pass / 38 fail / 130 skip /
 Serial rechecks and deterministic random-input probes found no reproducible
 new compatibility differences. All 29 JIT cases passed.
 
+## FPM profile and admission experiment
+
+The same WordPress fixture, one static worker and a local FastCGI socket
+were used for all variants. Every run compared the homepage bytes with
+PHP 8.5.14-dev. Timing runs disabled telemetry and alternated the order of
+the variants. CPU sampling ran separately for six seconds per mode at a
+nominal 1 ms interval, after four warm requests.
+
+With JIT enabled, the before profile included 110 stack hits in JIT entry
+handling and 83 in lowering, counted inclusively. Lowering is part of JIT
+entry, so those counts overlap. The interpreter user-call stack also
+appeared more often with JIT enabled, and the JIT admission work is partly
+inlined there. The JIT-off sample had 20 matched requests and the JIT-on
+sample had 21. The stack counts locate work in compilation and admission
+without assigning exact wall-time differences to either.
+
+The first candidate moved signature preparation past the web warmup for
+already observed, arity-compatible calls. Full checks still run before any
+native entry. It also reused the Cranelift frontend and backend contexts
+within one VM. The backend code context is cleared on successful and failed
+compilation, and each request keeps ownership of its own executable code.
+On the homepage, this candidate bypassed about 17,000 warmup preparations.
+Its first paired FPM run measured 267.88 ms before and 267.23 ms after,
+alongside 259.55 ms for JIT off. This leaves the latency effect of that
+candidate small on this fixture.
+
+A second run compared four configurations with 40 warm samples per
+configuration, split across two opposite-order passes.
+
+| Configuration | Median | p95 |
+| --- | ---: | ---: |
+| Previous build, JIT on | 270.91 ms | 278.86 ms |
+| Reused contexts and early warmup, threshold 64 | 273.48 ms | 283.28 ms |
+| Reused contexts and early warmup, threshold 512 | 261.35 ms | 282.07 ms |
+| Updated build, JIT off | 254.89 ms | 259.88 ms |
+
+The 512-call variant improved the median in both passes. It reduced the
+same-session JIT-on gap over JIT off from 6.3% to 2.5%. Its p95 was
+3.21 ms higher than the previous JIT-on build in this run. The threshold
+selection targets median request latency for this workload.
+
+Separate runs with telemetry enabled measured a median 5.03 to 1.05 ms in
+compilation per request. User compile attempts dropped from 96 to 20,
+emitted variants from 21 to 6, and native completions from 3,325 to 2,051.
+The follow-up six-second worker sample covered 22 matched requests and
+counted 23 inclusive JIT entry hits and 15 lowering hits. A five-request
+HTTP probe confirmed that the standalone arithmetic loop still compiled on
+its first call and the leaf compiled on call 512 in every new request VM.
+
+The production policy counts arity-compatible calls during an established
+warmup and validates the actual argument types before invoking or compiling
+native code. CLI admission, immediate standalone loops and the request-local
+ownership of native code keep the earlier paths.
+
+### Evidence for further admission changes
+
+Treat eligibility and profitability as separate decisions. For profitability,
+measure compilation time and interpreted versus native execution time for the
+same body and argument shape. Estimate payback from those observations and
+the amount of execution remaining in the request. Compare any resulting
+policy with the fixed thresholds and JIT off under the same request stream,
+checking tail latency and long-loop results alongside median latency. These
+measurements support the current threshold on the default WordPress fixture.
+They leave the per-body payback and cross-workload threshold unresolved.
+
 ## Optimization order
 
 1. **Reduce the cost of low-coverage requests.** Use the WordPress profile to
