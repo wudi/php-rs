@@ -149,6 +149,41 @@ The two CLI PHPT suites were rerun against master `71063d6f`. Zend reported
 existing diagnostic or fixture variability and randomized output.
 All 29 JIT differential cases passed.
 
+## Request-local compilation threshold
+
+CLI-server and FPM now wait until the 64th eligible direct call to compile
+ordinary bodies. A backward branch in a body without a call opcode still
+allows immediate compilation. The threshold resets with the request VM.
+CLI call admission and native callee resolution keep their existing paths.
+
+On the WordPress homepage, sampled ordinary compile attempts fell from 582
+to 96 per request, and emitted variants from 104 to 21. Profiled compile time
+fell from 20.36 to 4.15 ms. The new tier completed 3,325 calls natively per
+request, down from 3,517, and callee replays fell from 239 to 58.
+
+| Same-session WordPress HTTP, JIT enabled | Previous policy | 64-call policy |
+| --- | ---: | ---: |
+| Warm median, 60 samples per build | 290.83 ms | 276.76 ms |
+| Warm p95 | 309.96 ms | 292.10 ms |
+
+Both versions returned the PHP reference body on every measured request.
+For FPM with statistics disabled, two alternating runs gave 40 warm samples
+per mode. Median latency went from 298.73 to 273.32 ms with JIT enabled.
+The updated build with JIT disabled measured 254.00 ms. Corresponding p95
+values were 305.49, 299.59, and 264.63 ms. Every FPM response body matched
+the PHP reference.
+
+A five-request HTTP check verified that a standalone arithmetic loop compiled
+on its first call and a short leaf compiled on call 64 in each request.
+The paired CLI medians were 0.93 ns per iteration on both builds for the
+arithmetic loop and 169.76 versus 169.65 ms end to end for the million-call
+benchmark.
+
+Against master `71063d6f`, Zend reported 5,265 pass / 36 fail / 130 skip /
+1 stale and standard reported 3,273 pass / 114 fail / 520 skip / 5 stale.
+Serial rechecks of changed verdicts found the same existing differences,
+fixture variability, or randomized output. All 29 JIT cases passed.
+
 ## Optimization order
 
 1. **Reduce the cost of low-coverage requests.** Use the WordPress profile to
