@@ -1103,6 +1103,7 @@ struct Stats {
     entry_cache_hits: u64,
     structural_cache_hits: u64,
     early_rejections: u64,
+    early_warmups: u64,
     main: BoundaryStats,
     user: BoundaryStats,
 }
@@ -1130,9 +1131,16 @@ impl Stats {
             "entry_cache_hits": self.entry_cache_hits,
             "structural_cache_hits": self.structural_cache_hits,
             "early_rejections": self.early_rejections,
+            "early_warmups": self.early_warmups,
         });
         let _ = writeln!(std::io::stderr().lock(), "PHPRS_JIT_STATS {report}");
     }
+}
+
+struct Backend {
+    module: JITModule,
+    context: cranelift::codegen::Context,
+    frontend: FunctionBuilderContext,
 }
 
 /// Native metadata is request-local and allocated on demand. Keeping it
@@ -1140,7 +1148,7 @@ impl Stats {
 #[derive(Default)]
 pub(crate) struct CodeCache {
     bodies: HashMap<*const OpArray, (Weak<OpArray>, Rc<CodeState>)>,
-    module: Option<JITModule>,
+    backend: Option<Backend>,
     stats: Option<Box<Stats>>,
 }
 
@@ -1193,7 +1201,7 @@ impl Drop for CodeCache {
             let _allocations = crate::mem::pause();
             stats.report();
         }
-        if let Some(module) = self.module.take() {
+        if let Some(Backend { module, .. }) = self.backend.take() {
             // Native entry pointers stay inside this VM. The synchronous
             // invocation has returned before the VM can be dropped.
             unsafe { module.free_memory() };
@@ -1215,7 +1223,7 @@ struct CodeState {
     jit_names: RefCell<Vec<JitSite>>,
     jit_resolved: Cell<bool>,
     jit_busy: Cell<bool>,
-    warmup_remaining: Cell<Option<u8>>,
+    warmup_remaining: Cell<Option<u16>>,
     unsupported_user_opcode: Cell<bool>,
 }
 
@@ -1229,7 +1237,7 @@ impl CodeState {
         }
         let remaining = self.warmup_remaining.get().unwrap_or_else(|| {
             if web_request {
-                const WEB_INTERPRETED_CALLS: u8 = 63;
+                const WEB_INTERPRETED_CALLS: u16 = 511;
                 let standalone_loop = !oa.ops.iter().any(|op| op.code == Opcode::DoFcall)
                     && oa.ops.iter().enumerate().any(|(i, op)| {
                         matches!(
@@ -1250,7 +1258,7 @@ impl CodeState {
                 };
             }
             const MAX_LEAF_OPS: usize = 12;
-            const INTERPRETED_CALLS: u8 = 7;
+            const INTERPRETED_CALLS: u16 = 7;
             if oa.ops.len() <= MAX_LEAF_OPS
                 && oa.ops.iter().all(|op| {
                     matches!(
@@ -1274,6 +1282,16 @@ impl CodeState {
         });
         self.warmup_remaining.set(Some(remaining.saturating_sub(1)));
         remaining == 0
+    }
+
+    fn consume_web_warmup(&self) -> bool {
+        if self.jit.get() == 0
+            && let Some(remaining @ 1..) = self.warmup_remaining.get()
+        {
+            self.warmup_remaining.set(Some(remaining - 1));
+            return true;
+        }
+        false
     }
 
     fn entry_rejection(&self, whole_program: bool) -> Option<Fallback> {
@@ -2484,6 +2502,7 @@ fn try_user(
     {
         return Err(Fallback::CallContext);
     }
+    let func = &call.func;
     let web_request = matches!(vm.sapi_name, "cli-server" | "fpm-fcgi");
     // A previously established rejection of the body applies before we
     // allocate default arguments or inspect array contents to build a tag.
@@ -2498,11 +2517,21 @@ fn try_user(
             }
             return Err(reason);
         }
+        // The first eligible call already established that this body needs
+        // warmup. Count later arity-compatible calls cheaply and validate
+        // the complete signature once native entry becomes possible.
+        if (func.required as usize..=func.params.len()).contains(&call.args.len())
+            && state.is_some_and(|state| state.consume_web_warmup())
+        {
+            if let Some(stats) = &mut vm.jit_cache.stats {
+                stats.early_warmups += 1;
+            }
+            return Err(Fallback::WarmingUp);
+        }
         state.cloned()
     } else {
         None
     };
-    let func = &call.func;
     let full = full_args(func, &call.args).ok_or(Fallback::Arguments)?;
     let sig = sig_for(&full)
         .filter(|sig| sig_ok(func, *sig))
@@ -4434,12 +4463,22 @@ fn compile(
     } else if !c.callees.is_empty() && *state.jit_names.borrow() != c.callees {
         return Err(CompileFailure::CallTable);
     }
-    let module = &mut vm.jit_cache.module;
-    if module.is_none() {
-        *module = make_module();
+    let slot = &mut vm.jit_cache.backend;
+    if slot.is_none() {
+        let module = make_module().ok_or(CompileFailure::Backend)?;
+        let context = module.make_context();
+        *slot = Some(Backend {
+            module,
+            context,
+            frontend: FunctionBuilderContext::new(),
+        });
     }
-    let entry = lower(module.as_mut().ok_or(CompileFailure::Backend)?, &c)
-        .ok_or(CompileFailure::Backend)?;
+    let backend = slot.as_mut().ok_or(CompileFailure::Backend)?;
+    let entry = lower(backend, &c);
+    // Configuration or code generation can fail before finalization. Start
+    // the next variant with a cleared context on both paths.
+    backend.module.clear_context(&mut backend.context);
+    let entry = entry.ok_or(CompileFailure::Backend)?;
     Ok((entry, state.table_address(), c.ret))
 }
 
@@ -4456,10 +4495,14 @@ fn block_at(blocks: &mut [Option<Block>], bcx: &mut FunctionBuilder, i: usize) -
     }
 }
 
-fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
+fn lower(backend: &mut Backend, c: &Compiled) -> Option<usize> {
+    let Backend {
+        module,
+        context: ctx,
+        frontend,
+    } = backend;
     let n = c.insts.len();
     let ptr_ty = module.target_config().pointer_type();
-    let mut ctx = module.make_context();
     let mut sig = module.make_signature();
     sig.params.push(AbiParam::new(ptr_ty));
     sig.params.push(AbiParam::new(ptr_ty));
@@ -4675,8 +4718,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
     ctx.func.name = UserFuncName::user(0, fid.as_u32());
 
     {
-        let mut fctx = FunctionBuilderContext::new();
-        let mut bcx = FunctionBuilder::new(&mut ctx.func, &mut fctx);
+        let mut bcx = FunctionBuilder::new(&mut ctx.func, frontend);
         let exits = DEOPT_CODES.map(|_| bcx.create_block());
         let [
             deopt,
@@ -5464,8 +5506,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
         bcx.finalize(module.target_config());
     }
 
-    module.define_function(fid, &mut ctx).ok()?;
-    module.clear_context(&mut ctx);
+    module.define_function(fid, ctx).ok()?;
     module.finalize_definitions().ok()?;
     Some(module.get_finalized_function(fid) as usize)
 }
