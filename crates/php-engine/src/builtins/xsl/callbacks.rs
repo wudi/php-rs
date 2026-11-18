@@ -549,10 +549,11 @@ fn node_object(vm: &mut Vm, t: &Transform, node: *mut domffi::xmlNode) -> Zval {
         return xpath_node(vm, t, node);
     }
     if dom::node_type(node) == dom::XML_NAMESPACE_DECL {
-        let parent = unsafe { ffi::php_xsl_shim_ns_private(node) };
-        let fake =
-            unsafe { domffi::php_dom_shim_fake_ns_decl_owner(node as *mut domffi::xmlNs, parent) };
-        return dom::node::create_object_in(vm, fake, t.doc.clone());
+        let parent = unsafe { domffi::php_dom_shim_ns_next(node.cast()).cast() };
+        // Namespace declarations in an XPath result borrow their owner.
+        // Use the regular proxy path to copy an owner from a temporary document.
+        let owner = node_object(vm, t, parent);
+        return dom::node::create_namespace_node(vm, node.cast(), owner, t.doc.clone());
     }
     let mut node = node;
     if unsafe { domffi::php_dom_shim_node_doc(node) } != t.doc.ptr() {

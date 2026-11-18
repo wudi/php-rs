@@ -222,12 +222,35 @@ pub fn create_xpath_namespace(
     doc: Rc<DocRef>,
 ) -> Zval {
     let owner_object = create_object_in(vm, owner, doc.clone());
-    let node = unsafe { ffi::php_dom_shim_fake_ns_decl_owner(declaration, owner) };
+    create_namespace_node(vm, declaration, owner_object, doc)
+}
+
+pub(crate) fn create_namespace_node(
+    vm: &mut Vm,
+    declaration: ffi::xmlNsPtr,
+    owner: Zval,
+    doc: Rc<DocRef>,
+) -> Zval {
+    let node = unsafe { ffi::php_dom_shim_fake_ns_decl(declaration, doc.ptr()) };
+    if node.is_null() {
+        return Zval::Null;
+    }
     let result = create_object_in(vm, node, doc);
     if let Zval::Obj(object) = &result {
-        object.native(|data: &mut NodeData| data.namespace_owner = Some(owner_object));
+        object.native(|data: &mut NodeData| data.namespace_owner = Some(owner));
+    } else {
+        unsafe { ffi::php_dom_shim_free_fake_ns_decl(node) };
     }
     result
+}
+
+pub(super) fn namespace_parent(o: &ZObj) -> Option<ZObj> {
+    o.native(|data: &mut NodeData| data.namespace_owner.clone())
+        .flatten()
+        .and_then(|owner| match owner {
+            Zval::Obj(owner) if node_of(&owner).is_some() => Some(owner),
+            _ => None,
+        })
 }
 
 /// The wrapper for any node reachable from `owner`'s document.
@@ -629,6 +652,22 @@ fn read_handler(vm: &mut Vm, o: &ZObj, kind: NodeKind, h: Handler, _name: &[u8])
     let Some(nodep) = node_of(o) else {
         return Zval::Null;
     };
+    if kind == NodeKind::Legacy(LegacyKind::NamespaceNode)
+        && matches!(h, ParentNode | ParentElement | IsConnected)
+    {
+        // A namespace wrapper owns a copy of the declaration. Its element
+        // wrapper can be invalidated by XInclude while the copy stays alive.
+        let parent =
+            namespace_parent(o).and_then(|owner| node_of(&owner).map(|node| (owner, node)));
+        return match (h, parent) {
+            (IsConnected, parent) => Zval::Bool(parent.is_some_and(|(_, node)| is_connected(node))),
+            (ParentNode, Some((owner, _))) => Zval::Obj(owner),
+            (ParentElement, Some((owner, node))) if node_type(node) == XML_ELEMENT_NODE => {
+                Zval::Obj(owner)
+            }
+            _ => Zval::Null,
+        };
+    }
     match h {
         NodeName => node_name_value(vm, o, nodep, kind),
         NodeType => Zval::Long(i64::from(match node_type(nodep) {

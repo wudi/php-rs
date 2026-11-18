@@ -161,7 +161,13 @@ pub fn m_contains(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if doc_of(&o) != doc_of(&other) {
         return Zval::Bool(false);
     }
-    let mut cur = on;
+    let mut cur = if node_type(on) == XML_NAMESPACE_DECL {
+        super::node::namespace_parent(&other)
+            .and_then(|owner| node_of(&owner))
+            .unwrap_or(std::ptr::null_mut())
+    } else {
+        on
+    };
     while !cur.is_null() {
         if cur == n {
             return Zval::Bool(true);
@@ -2853,9 +2859,9 @@ pub fn element_get_attribute_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             let Some(d) = docref_of(&o) else {
                 return Zval::Null;
             };
-            let fake = unsafe { ffi::php_dom_shim_fake_ns_decl_owner(ns, n) };
-            if !fake.is_null() {
-                return create_object_in(vm, fake, d);
+            let namespace = super::node::create_namespace_node(vm, ns, Zval::Obj(o.clone()), d);
+            if !matches!(namespace, Zval::Null) {
+                return namespace;
             }
         }
     }

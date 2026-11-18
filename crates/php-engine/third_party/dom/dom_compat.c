@@ -182,14 +182,7 @@ int php_dom_shim_ns_is_implicit(const xmlNs *ns) { return ns->_private == &php_d
 /* `php_dom_create_fake_namespace_decl`: a namespace declaration that libxml2
  * does not keep on the element (an `xmlns:*` created via setAttributeNS) is
  * materialised as a stand-alone XML_NAMESPACE_DECL node whose `ns` is a copy. */
-xmlNodePtr php_dom_shim_fake_ns_decl_owner(xmlNsPtr orig, xmlNodePtr owner);
-
-xmlNodePtr php_dom_shim_fake_ns_decl(xmlNsPtr orig)
-{
-	return php_dom_shim_fake_ns_decl_owner(orig, NULL);
-}
-
-xmlNodePtr php_dom_shim_fake_ns_decl_owner(xmlNsPtr orig, xmlNodePtr owner)
+xmlNodePtr php_dom_shim_fake_ns_decl(xmlNsPtr orig, xmlDocPtr doc)
 {
 	xmlNodePtr node = xmlNewNode(NULL, orig->prefix != NULL ? orig->prefix : BAD_CAST "xmlns");
 	if (node == NULL) {
@@ -217,10 +210,7 @@ xmlNodePtr php_dom_shim_fake_ns_decl_owner(xmlNsPtr orig, xmlNodePtr owner)
 	}
 	node->type = XML_NAMESPACE_DECL;
 	node->ns = ns;
-	node->doc = owner != NULL ? owner->doc : orig->context;
-	/* the declaration stands in for a child of the element that owns it, so
-	 * `parentNode` and `isConnected` answer from that element */
-	node->parent = owner;
+	node->doc = doc;
 	return node;
 }
 
@@ -233,10 +223,6 @@ void php_dom_shim_free_fake_ns_decl(xmlNodePtr node)
 	xmlFreeNode(node);
 }
 
-xmlNodePtr php_dom_shim_ns_decl_node(xmlNsPtr ns)
-{
-	return ns ? (xmlNodePtr) ns : NULL;
-}
 
 /* ---- attributes ------------------------------------------------------------------------ */
 

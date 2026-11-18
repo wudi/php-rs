@@ -182,7 +182,7 @@ impl NodeData {
 impl Drop for NodeData {
     fn drop(&mut self) {
         let n = self.node.get();
-        if !n.is_null() && node_type(n) == XML_NAMESPACE_DECL {
+        if !n.is_null() && self.kind == NodeKind::Legacy(LegacyKind::NamespaceNode) {
             forget_object(n);
             unsafe { ffi::php_dom_shim_free_fake_ns_decl(n) };
             return;

@@ -341,11 +341,17 @@ pub fn clone_data(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
     let kind = kind_for_ce(o.ce())?;
     let doc = docref_of(o)?;
     let t = node_type(nodep);
+    let mut namespace_owner = None;
     if matches!(t, XML_ELEMENT_DECL | XML_ATTRIBUTE_DECL | XML_ENTITY_DECL) {
         return Some(create(vm, o.ce()));
     }
     let is_doc = t == XML_DOCUMENT_NODE || t == XML_HTML_DOCUMENT_NODE;
-    let cloned: *mut ffi::xmlNode = if is_doc {
+    let cloned: *mut ffi::xmlNode = if kind == NodeKind::Legacy(LegacyKind::NamespaceNode) {
+        namespace_owner = o
+            .native(|data: &mut NodeData| data.namespace_owner.clone())
+            .flatten();
+        unsafe { ffi::php_dom_shim_fake_ns_decl(node_ns(nodep), doc.ptr()) }
+    } else if is_doc {
         super::copy_document(nodep.cast(), doc.modern.get()).cast()
     } else if doc.modern.get() && !doc.ptr().is_null() {
         super::copy_modern_node(nodep, doc.ptr(), true)
@@ -365,7 +371,7 @@ pub fn clone_data(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
         doc: newdoc,
         kind,
         class_list: None,
-        namespace_owner: None,
+        namespace_owner,
     })))
 }
 

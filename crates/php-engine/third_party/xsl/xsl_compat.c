@@ -108,13 +108,6 @@ const xmlChar *php_xsl_shim_context_function_uri(xmlXPathParserContextPtr ctxt)
 	return (ctxt && ctxt->context) ? ctxt->context->functionURI : NULL;
 }
 
-/* `node->_private` of a namespace node in an XPath nodeset: libxml2 stores the
- * element that owns the declaration there. */
-xmlNodePtr php_xsl_shim_ns_private(xmlNodePtr n)
-{
-	return n ? (xmlNodePtr) ((xmlNsPtr) n)->_private : NULL;
-}
-
 /* ---- the XPath extension-function trampolines --------------------------------------- */
 
 /* mode: 0 = php:functionString (nodesets become strings),

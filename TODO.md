@@ -172,6 +172,25 @@ to 424 pass / 17 fail / 9 skip / 0 stale. Only the stack overflow reproducer
 changed verdict. The local regression also checks that both functions accept
 shallow input after the exception is caught.
 
+### Post-baseline DOM namespace verification (2026-11-18)
+
+Namespace wrappers own a copy of the declaration and retain their element
+wrapper. Cloning duplicates the declaration through the namespace constructor.
+Parent, connectivity and containment queries resolve the retained element's
+current node, so XInclude invalidation cannot leave a dangling parent pointer.
+XSL callback namespaces use the same construction path and retain their owner.
+
+Against PHP 8.5.14-dev (`50207d1f5ad`), both `clone_nodes.phpt` and
+`dom_namespacenode_clone_xinclude.phpt` passed with identical merged output
+and exit status. The complete `ext/dom` suite went from 606 pass / 264 fail /
+39 skip / 1 stale to 608 pass / 262 fail / 39 skip / 1 stale. Only those two
+cases changed verdict. The complete `ext/xsl` suite remained at 81 pass /
+1 fail / 2 skip / 1 stale, with the same failing case (`xsl-phpinfo.phpt`).
+Local regression cases cover cloning before and after XInclude, containment
+and an XSL callback namespace clone. Both matched output and exit status.
+The final release build reported zero warnings and formatting checks passed.
+The remaining entity and DTD crashes still need separate fixes.
+
 ## P0 — infrastructure, do before the next wave
 
 These are cheaper than the extensions they unblock, and several are prerequisites

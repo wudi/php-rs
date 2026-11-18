@@ -91,7 +91,6 @@ unsafe extern "C" {
     pub fn php_xsl_shim_set_secpref(prefs: xsltSecurityPrefsPtr, option: c_int) -> c_int;
     pub fn php_xsl_shim_context_function(ctxt: *mut c_void) -> *const xmlChar;
     pub fn php_xsl_shim_context_function_uri(ctxt: *mut c_void) -> *const xmlChar;
-    pub fn php_xsl_shim_ns_private(n: xmlNodePtr) -> xmlNodePtr;
     pub fn php_xsl_shim_set_func_handler(cb: Option<FuncCb>);
     pub fn php_xsl_shim_register_php_ns();
     pub fn php_xsl_shim_register_ctxt_function(
