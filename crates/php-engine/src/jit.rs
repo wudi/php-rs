@@ -1216,13 +1216,35 @@ struct CodeState {
 }
 
 impl CodeState {
-    /// Defer compiling a small leaf until its eighth direct VM call.
-    /// Loops and callees of native code can pay back compilation immediately.
-    fn ready_for_direct_call(&self, oa: &OpArray) -> bool {
+    /// In a web request a compiled body must repay compilation before the VM
+    /// is destroyed. Give standalone loops an immediate entry, and require
+    /// repeated calls for other bodies.
+    fn ready_for_direct_call(&self, oa: &OpArray, web_request: bool) -> bool {
         if self.jit.get() != 0 {
             return true;
         }
         let remaining = self.warmup_remaining.get().unwrap_or_else(|| {
+            if web_request {
+                const WEB_INTERPRETED_CALLS: u8 = 63;
+                let standalone_loop = !oa.ops.iter().any(|op| op.code == Opcode::DoFcall)
+                    && oa.ops.iter().enumerate().any(|(i, op)| {
+                        matches!(
+                            op.code,
+                            Opcode::Jmp
+                                | Opcode::JmpZ
+                                | Opcode::JmpNz
+                                | Opcode::JmpZEx
+                                | Opcode::JmpNzEx
+                                | Opcode::JmpSet
+                                | Opcode::Coalesce
+                        ) && (op.jmp as usize) <= i
+                    });
+                return if standalone_loop {
+                    0
+                } else {
+                    WEB_INTERPRETED_CALLS
+                };
+            }
             const MAX_LEAF_OPS: usize = 12;
             const INTERPRETED_CALLS: u8 = 7;
             if oa.ops.len() <= MAX_LEAF_OPS
@@ -2456,7 +2478,8 @@ fn try_user(
         .filter(|sig| sig_ok(func, *sig))
         .ok_or(Fallback::Arguments)?;
     let state = vm.jit_cache.state(oa);
-    if !state.ready_for_direct_call(oa) {
+    let web_request = matches!(vm.sapi_name, "cli-server" | "fpm-fcgi");
+    if !state.ready_for_direct_call(oa, web_request) {
         return Err(Fallback::WarmingUp);
     }
     let entry = state.jit_entry(oa, func, vm, sig)?;
