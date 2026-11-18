@@ -60,14 +60,32 @@ pub(crate) const MAX_ARGS: usize = 8;
 /// Result of a compiled call: an int in `out`, "run this call in the
 /// interpreter", "returned null", a bool (0/1) in `out`, the bits of an `f64`
 /// in `out`, or a `*const ZStr` in `out`.
-pub(crate) const ST_INT: u32 = 0;
-pub(crate) const ST_DEOPT: u32 = 1;
-pub(crate) const ST_NULL: u32 = 2;
-pub(crate) const ST_BOOL: u32 = 3;
-pub(crate) const ST_FLOAT: u32 = 4;
-pub(crate) const ST_STR: u32 = 5;
+const ST_INT: u32 = 0;
+// Native return statuses at or above this value trigger interpreter replay.
+const ST_DEOPT: u32 = 7;
+const DEOPT_DEPTH: u32 = 8;
+const DEOPT_SAFEPOINT: u32 = 9;
+const DEOPT_OPERAND: u32 = 10;
+const DEOPT_ARITHMETIC: u32 = 11;
+const DEOPT_ACCESS: u32 = 12;
+const DEOPT_CALLEE: u32 = 13;
+const DEOPT_CONVERSION: u32 = 14;
+const DEOPT_CODES: [u32; 8] = [
+    ST_DEOPT,
+    DEOPT_DEPTH,
+    DEOPT_SAFEPOINT,
+    DEOPT_OPERAND,
+    DEOPT_ARITHMETIC,
+    DEOPT_ACCESS,
+    DEOPT_CALLEE,
+    DEOPT_CONVERSION,
+];
+const ST_NULL: u32 = 2;
+const ST_BOOL: u32 = 3;
+const ST_FLOAT: u32 = 4;
+const ST_STR: u32 = 5;
 /// a `*const Rc<ZArray>` in `out`, cloned before the arena is dropped
-pub(crate) const ST_ARR: u32 = 6;
+const ST_ARR: u32 = 6;
 
 /// A call site whose result the body discards accepts any return tag.
 const RET_ANY: u16 = u16::MAX;
@@ -279,7 +297,7 @@ unsafe extern "C" fn safepoint(vm: *const crate::vm::Vm, arena: *const Arena) ->
 /// exactly once - on return, and equally on a deopt, whose replay in the
 /// interpreter must not see any lasting effect of the abandoned native run.
 #[derive(Default)]
-pub(crate) struct Arena {
+struct Arena {
     strings: Vec<Box<ZStr>>,
     arrays: Vec<Box<Rc<ZArray>>>,
     /// Node storage for whole-program mode: fixed-size zeroed chunks. These
@@ -839,7 +857,7 @@ pub(crate) fn sig_of(tags: &[u16]) -> u64 {
 /// The parameter signature of a call, when every argument is a scalar the
 /// compiled body can hold in a slot. Arrays and objects are heap references
 /// whose operations are not lowered; null has its own static tag (`M_NULL`).
-pub(crate) fn sig_for(args: &[Zval]) -> Option<u64> {
+fn sig_for(args: &[Zval]) -> Option<u64> {
     if args.len() > MAX_ARGS {
         return None;
     }
@@ -880,7 +898,7 @@ pub(crate) fn sig_for(args: &[Zval]) -> Option<u64> {
 /// literal defaults are supported; a default needing runtime evaluation (a
 /// constant lookup, a class constant, an array expression) or a non-scalar
 /// value declines, so `RecvInit` evaluates it in the interpreter instead.
-pub(crate) fn full_args<'a>(func: &Func, args: &'a [Zval]) -> Option<std::borrow::Cow<'a, [Zval]>> {
+fn full_args<'a>(func: &Func, args: &'a [Zval]) -> Option<std::borrow::Cow<'a, [Zval]>> {
     use std::borrow::Cow;
     if args.len() == func.params.len() {
         return Some(Cow::Borrowed(args));
@@ -928,7 +946,7 @@ fn type_takes(ty: &crate::types::TypeDecl, tag: u16) -> bool {
 /// Whether every declared parameter type takes the signature's tags as they
 /// are (no coercion or widening that would make the compiled body see another
 /// value than the interpreter frame would).
-pub(crate) fn sig_ok(func: &Func, sig: u64) -> bool {
+fn sig_ok(func: &Func, sig: u64) -> bool {
     let tags = tags_of(sig);
     func.params
         .iter()
@@ -938,7 +956,7 @@ pub(crate) fn sig_ok(func: &Func, sig: u64) -> bool {
 
 /// One argument's slot word. A string is copied into the arena: the body owns
 /// the value it was given, so an append in place cannot reach the caller's.
-pub(crate) fn arg_word(arena: &mut Arena, v: &Zval) -> i64 {
+fn arg_word(arena: &mut Arena, v: &Zval) -> i64 {
     match v {
         Zval::Long(n) => *n,
         Zval::Bool(b) => *b as i64,
@@ -980,16 +998,168 @@ fn tags_of(sig: u64) -> Vec<u16> {
 /// Callee name, argument mask, argument signature and assumed return tag.
 type JitSite = (Box<[u8]>, u64, u64, u16);
 
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum Fallback {
+    CallContext,
+    Arguments,
+    MainContext,
+    Ineligible,
+    Busy,
+    CompileRejected,
+    DeoptLimit,
+    Output,
+    ControlFlow,
+    Depth,
+    Safepoint,
+    Operand,
+    Arithmetic,
+    Access,
+    Callee,
+    Conversion,
+}
+
+impl Fallback {
+    const NAMES: [&'static str; 16] = [
+        "call_context",
+        "arguments",
+        "main_context",
+        "ineligible",
+        "busy",
+        "compile_rejected",
+        "deopt_limit",
+        "output",
+        "control_flow",
+        "depth",
+        "safepoint",
+        "operand",
+        "arithmetic",
+        "access",
+        "callee",
+        "conversion",
+    ];
+
+    fn native(status: u32) -> Self {
+        match status {
+            DEOPT_DEPTH => Self::Depth,
+            DEOPT_SAFEPOINT => Self::Safepoint,
+            DEOPT_OPERAND => Self::Operand,
+            DEOPT_ARITHMETIC => Self::Arithmetic,
+            DEOPT_ACCESS => Self::Access,
+            DEOPT_CALLEE => Self::Callee,
+            DEOPT_CONVERSION => Self::Conversion,
+            _ => Self::ControlFlow,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CompileFailure {
+    Analysis,
+    CallTable,
+    Backend,
+}
+
+#[derive(Default)]
+struct CompileStats {
+    attempts: u64,
+    emitted: u64,
+    analysis_rejected: u64,
+    call_table_rejected: u64,
+    backend_failed: u64,
+    ns: u64,
+}
+
+#[derive(Default)]
+struct BoundaryStats {
+    entered: u64,
+    completed: u64,
+    fallbacks: [u64; Fallback::NAMES.len()],
+}
+
+impl BoundaryStats {
+    fn json(&self) -> serde_json::Value {
+        let fallbacks: serde_json::Map<_, _> = Fallback::NAMES
+            .into_iter()
+            .zip(self.fallbacks)
+            .filter(|(_, count)| *count != 0)
+            .map(|(name, count)| (name.to_owned(), count.into()))
+            .collect();
+        serde_json::json!({
+            "attempts": self.completed + self.fallbacks.iter().sum::<u64>(),
+            "native_entries": self.entered,
+            "native_completed": self.completed,
+            "fallbacks": fallbacks,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Stats {
+    compile: [CompileStats; 2],
+    entry_lookups: u64,
+    entry_cache_hits: u64,
+    main: BoundaryStats,
+    user: BoundaryStats,
+}
+
+impl Stats {
+    fn report(&self) {
+        use std::io::Write;
+        let compile: Vec<_> = self
+            .compile
+            .iter()
+            .map(|c| {
+                serde_json::json!({
+                    "attempts": c.attempts, "emitted": c.emitted, "ns": c.ns,
+                    "analysis_rejected": c.analysis_rejected,
+                    "call_table_rejected": c.call_table_rejected,
+                    "backend_failed": c.backend_failed,
+                })
+            })
+            .collect();
+        let report = serde_json::json!({
+            "main": self.main.json(), "user": self.user.json(),
+            "compile_user": compile[0], "compile_program": compile[1],
+            "entry_lookups": self.entry_lookups,
+            "entry_cache_hits": self.entry_cache_hits,
+        });
+        let _ = writeln!(std::io::stderr().lock(), "PHPRS_JIT_STATS {report}");
+    }
+}
+
 /// Native metadata is request-local and allocated on demand. Keeping it
 /// outside OpArray preserves the interpreter's PHP heap accounting.
 #[derive(Default)]
 pub(crate) struct CodeCache {
     bodies: HashMap<*const OpArray, (Weak<OpArray>, Rc<CodeState>)>,
     module: Option<JITModule>,
+    stats: Option<Box<Stats>>,
 }
 
 impl CodeCache {
-    pub(crate) fn state(&mut self, oa: &Rc<OpArray>) -> Rc<CodeState> {
+    fn start_stats(&mut self) {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if self.stats.is_none()
+            && *ENABLED
+                .get_or_init(|| std::env::var_os("PHPRS_JIT_STATS").is_some_and(|v| v == "1"))
+        {
+            let _allocations = crate::mem::pause();
+            self.stats = Some(Box::default());
+        }
+    }
+
+    fn boundary(&mut self, main: bool) -> Option<&mut BoundaryStats> {
+        self.stats.as_mut().map(|stats| {
+            if main {
+                &mut stats.main
+            } else {
+                &mut stats.user
+            }
+        })
+    }
+
+    fn state(&mut self, oa: &Rc<OpArray>) -> Rc<CodeState> {
         let key = Rc::as_ptr(oa);
         if let Some((_, state)) = self.bodies.get(&key) {
             return state.clone();
@@ -1008,6 +1178,10 @@ impl CodeCache {
 
 impl Drop for CodeCache {
     fn drop(&mut self) {
+        if let Some(stats) = &self.stats {
+            let _allocations = crate::mem::pause();
+            stats.report();
+        }
         if let Some(module) = self.module.take() {
             // Native entry pointers stay inside this VM. The synchronous
             // invocation has returned before the VM can be dropped.
@@ -1017,7 +1191,7 @@ impl Drop for CodeCache {
 }
 
 #[derive(Default)]
-pub(crate) struct CodeState {
+struct CodeState {
     // Native code can point at inline literals in this op array. Hold the
     // body alive without cloning individual PHP values or their buffers.
     owner: OnceCell<Rc<OpArray>>,
@@ -1035,19 +1209,23 @@ pub(crate) struct CodeState {
 impl CodeState {
     /// The compiled entry point, if this op array is (or can be) JITed.
     /// Resolving callees needs the function table, so this takes the VM.
-    pub(crate) fn jit_entry(
+    fn jit_entry(
         &self,
         oa: &Rc<OpArray>,
         func: &Func,
         vm: &mut crate::vm::Vm,
         sig: u64,
-    ) -> Option<JitEntry> {
+    ) -> Result<JitEntry, Fallback> {
+        if let Some(stats) = &mut vm.jit_cache.stats {
+            stats.entry_lookups += 1;
+        }
         if self.jit_deopts.get() >= DEOPT_LIMIT {
-            return None;
+            return Err(Fallback::DeoptLimit);
         }
         if self.jit.get() == INELIGIBLE {
-            return None;
+            return Err(Fallback::Ineligible);
         }
+        let mut cached = true;
         // the common case: the signature compiled last time
         let entry = if self.jit.get() > INELIGIBLE && self.jit_sig.get() == sig {
             JitEntry {
@@ -1060,18 +1238,42 @@ impl CodeState {
         } else {
             if !eligible(func, oa) {
                 self.jit.set(INELIGIBLE);
-                return None;
+                return Err(Fallback::Ineligible);
             }
             // a callee being compiled may name this function: it cannot
             // use it yet, so leave the site empty and retry the next call
             if self.jit_busy.get() {
-                return None;
+                return Err(Fallback::Busy);
             }
             let _allocations = crate::mem::pause();
             self.jit_busy.set(true);
-            let e = match compile(func, oa, self, sig, vm) {
-                Some((entry, table, ret)) => JitEntry { entry, table, ret },
-                None => JitEntry {
+            cached = false;
+            let timing = vm.jit_cache.stats.as_ref().map(|stats| {
+                (
+                    std::time::Instant::now(),
+                    stats.compile.iter().map(|c| c.ns).sum::<u64>(),
+                )
+            });
+            let result = compile(func, oa, self, sig, vm);
+            if let Some((start, previous_ns)) = timing
+                && let Some(stats) = &mut vm.jit_cache.stats
+            {
+                // Type analysis can recursively compile a callee. Charge its
+                // time once, to that callee's own attempt.
+                let child_ns = stats.compile.iter().map(|c| c.ns).sum::<u64>() - previous_ns;
+                let c = &mut stats.compile[usize::from(sig & PROG_BIT != 0)];
+                c.ns += (start.elapsed().as_nanos() as u64).saturating_sub(child_ns);
+                c.attempts += 1;
+                match result {
+                    Ok(_) => c.emitted += 1,
+                    Err(CompileFailure::Analysis) => c.analysis_rejected += 1,
+                    Err(CompileFailure::CallTable) => c.call_table_rejected += 1,
+                    Err(CompileFailure::Backend) => c.backend_failed += 1,
+                }
+            }
+            let e = match result {
+                Ok((entry, table, ret)) => JitEntry { entry, table, ret },
+                Err(_) => JitEntry {
                     entry: INELIGIBLE,
                     table: 0,
                     ret: 0,
@@ -1097,7 +1299,13 @@ impl CodeState {
             self.resolve(vm);
             self.jit_busy.set(false);
         }
-        (entry.entry > INELIGIBLE).then_some(entry)
+        if entry.entry <= INELIGIBLE {
+            return Err(Fallback::CompileRejected);
+        }
+        if cached && let Some(stats) = &mut vm.jit_cache.stats {
+            stats.entry_cache_hits += 1;
+        }
+        Ok(entry)
     }
 
     fn table_address(&self) -> usize {
@@ -1215,7 +1423,7 @@ fn resolve_callee(
     // the caller's tag analysis was built for this return tag; a variant that
     // returns anything else would hand back a value it would misread
     let state = vm.jit_cache.state(oa);
-    let Some(JitEntry {
+    let Ok(JitEntry {
         entry,
         table,
         ret: actual_ret,
@@ -1237,7 +1445,7 @@ fn resolve_callee(
 /// (`ST_INT`, `ST_BOOL`, `ST_NULL`, `ST_FLOAT`, `ST_STR`, `ST_ARR`); the
 /// pointer statuses must be cloned before the arena is dropped.
 #[inline]
-pub(crate) unsafe fn invoke(
+unsafe fn invoke(
     entry: usize,
     args: *const i64,
     out: &mut i64,
@@ -2041,30 +2249,46 @@ fn infer_props(
 /// if the body can be compiled. `false` leaves the interpreted path in charge:
 /// everything a native run does is arena-local and its output is buffered, so
 /// a caller that gets `false` can simply execute the frame again.
-pub(crate) fn run_main(vm: &mut crate::vm::Vm, func: &Func, oa: &Rc<OpArray>) -> bool {
+pub(crate) fn run_main(
+    vm: &mut crate::vm::Vm,
+    func: &Func,
+    oa: &Rc<OpArray>,
+    isolated: bool,
+) -> bool {
+    vm.jit_cache.start_stats();
+    let result = if isolated {
+        try_main(vm, func, oa)
+    } else {
+        Err(Fallback::MainContext)
+    };
+    record_boundary(vm, true, &result);
+    result.is_ok()
+}
+
+fn try_main(vm: &mut crate::vm::Vm, func: &Func, oa: &Rc<OpArray>) -> Result<(), Fallback> {
     if !eligible(func, oa) {
-        return false;
+        return Err(Fallback::Ineligible);
     }
     let analysis_allocations = crate::mem::pause();
     let (argc_slot, argv_slot) = detect_globals(oa);
     let Some(class) = detect_class(oa, vm) else {
-        return false;
+        return Err(Fallback::MainContext);
     };
     // the values the entry point reads, as the request left them
     let Some(frame) = vm.frames.last() else {
-        return false;
+        return Err(Fallback::MainContext);
     };
     let argc = match argc_slot {
         Some(k) => match frame.slots.get(k as usize).map(|v| v.deref()) {
             Some(Zval::Long(n)) => n,
-            _ => return false,
+            _ => return Err(Fallback::MainContext),
         },
         None => 0,
     };
     let argv = match argv_slot {
         Some(k) => {
             let Some(Zval::Arr(a)) = frame.slots.get(k as usize).map(|v| v.deref()) else {
-                return false;
+                return Err(Fallback::MainContext);
             };
             a.values()
                 .map(|v| match v.deref() {
@@ -2108,7 +2332,8 @@ pub(crate) fn run_main(vm: &mut crate::vm::Vm, func: &Func, oa: &Rc<OpArray>) ->
         let Some((_, f, o)) = bodies.get(i - 1) else {
             continue;
         };
-        vm.jit_cache
+        let _ = vm
+            .jit_cache
             .state(o)
             .jit_entry(o, f, vm, INT_SIG | PROG_BIT);
     }
@@ -2118,51 +2343,119 @@ pub(crate) fn run_main(vm: &mut crate::vm::Vm, func: &Func, oa: &Rc<OpArray>) ->
     drop(analysis_allocations);
     // the script's `return` value is handed back as a `Zval`, which a node
     // cannot become; such a body stays in the interpreter
-    let Some(entry) = entry.filter(|e| e.ret & M_OBJ == 0) else {
-        return false;
-    };
-    let mut arena = Arena {
+    let entry = entry?;
+    if entry.ret & M_OBJ != 0 {
+        return Err(Fallback::MainContext);
+    }
+    let arena = Arena {
         node_words,
         argc,
         argv,
         ..Arena::default()
     };
+    let v = run_entry(vm, &state, entry, &[0; MAX_ARGS], arena, true)?;
+    // The main frame remains in place after execution.
+    vm.main_finished = true;
+    vm.nested_ret = v;
+    Ok(())
+}
+
+pub(crate) fn run_user(
+    vm: &mut crate::vm::Vm,
+    call: &crate::vm::Call,
+    oa: &Rc<OpArray>,
+    nested: bool,
+) -> Option<Zval> {
+    vm.jit_cache.start_stats();
+    let result = try_user(vm, call, oa, nested);
+    record_boundary(vm, false, &result);
+    result.ok()
+}
+
+fn try_user(
+    vm: &mut crate::vm::Vm,
+    call: &crate::vm::Call,
+    oa: &Rc<OpArray>,
+    nested: bool,
+) -> Result<Zval, Fallback> {
+    if nested
+        || call.is_ctor
+        || vm.exc_handler_call
+        || vm.error_handler_call
+        || call.named.is_some()
+        || call.closure.is_some()
+    {
+        return Err(Fallback::CallContext);
+    }
+    let func = &call.func;
+    let full = full_args(func, &call.args).ok_or(Fallback::Arguments)?;
+    let sig = sig_for(&full)
+        .filter(|sig| sig_ok(func, *sig))
+        .ok_or(Fallback::Arguments)?;
+    let state = vm.jit_cache.state(oa);
+    let entry = state.jit_entry(oa, func, vm, sig)?;
+    let mut arena = Arena::default();
+    let mut args = [0; MAX_ARGS];
+    for (slot, arg) in args.iter_mut().zip(full.as_ref()) {
+        *slot = arg_word(&mut arena, arg);
+    }
+    run_entry(vm, &state, entry, &args, arena, false)
+}
+
+fn record_boundary<T>(vm: &mut crate::vm::Vm, main: bool, result: &Result<T, Fallback>) {
+    if let Some(stats) = vm.jit_cache.boundary(main) {
+        match result {
+            Ok(_) => stats.completed += 1,
+            Err(reason) => stats.fallbacks[*reason as usize] += 1,
+        }
+    }
+}
+
+fn run_entry(
+    vm: &mut crate::vm::Vm,
+    state: &CodeState,
+    entry: JitEntry,
+    args: &[i64; MAX_ARGS],
+    mut arena: Arena,
+    main: bool,
+) -> Result<Zval, Fallback> {
+    if let Some(stats) = vm.jit_cache.boundary(main) {
+        stats.entered += 1;
+    }
     let mut out = 0;
-    let args = [0i64; MAX_ARGS];
-    let table = entry.table as *const JitDesc;
     let status = unsafe {
         invoke(
             entry.entry,
             args.as_ptr(),
             &mut out,
-            vm as *mut _,
-            table,
+            vm,
+            entry.table as *const JitDesc,
             &mut arena,
         )
     };
-    if status == ST_DEOPT || !arena.out.is_empty() && !vm.ob.is_empty() {
+    if status >= ST_DEOPT {
         state.jit_deopts.set(state.jit_deopts.get() + 1);
-        return false;
+        return Err(Fallback::native(status));
+    }
+    // Batched output would change callback boundaries and can attribute the
+    // first output in a function to the caller's line.
+    if !arena.out.is_empty() && (!vm.ob.is_empty() || !main && !vm.headers_sent) {
+        state.jit_deopts.set(state.jit_deopts.get() + 1);
+        return Err(Fallback::Output);
     }
     state.jit_deopts.set(0);
     if !arena.out.is_empty() {
         vm.echo_bytes(&arena.out);
     }
-    let v = match status {
+    // Clone pointer results while the invocation's arena is still alive.
+    Ok(match status {
         ST_BOOL => Zval::Bool(out != 0),
         ST_NULL => Zval::Null,
         ST_FLOAT => Zval::Double(f64::from_bits(out as u64)),
-        // the arena is still alive: this is a refcount bump, not a copy
         ST_STR => Zval::Str(unsafe { (*(out as *const ZStr)).clone() }),
         ST_ARR => Zval::Arr(unsafe { (*(out as *const Rc<ZArray>)).clone() }),
         _ => Zval::Long(out),
-    };
-    drop(arena);
-    // `leave_frame` for the main frame does exactly this and leaves the frame
-    // in place, so the state after the hook is the state after `execute(0)`
-    vm.main_finished = true;
-    vm.nested_ret = v;
-    true
+    })
 }
 
 /// Cheap checks done before the body scan.
@@ -3943,7 +4236,7 @@ fn site_ret(vm: &mut crate::vm::Vm, site: &JitSite) -> u16 {
         return M_INT;
     }
     let state = vm.jit_cache.state(oa);
-    let Some(entry) = state.jit_entry(oa, &f, vm, *sig) else {
+    let Ok(entry) = state.jit_entry(oa, &f, vm, *sig) else {
         return M_INT;
     };
     let t = entry.ret;
@@ -3992,8 +4285,8 @@ fn compile(
     state: &CodeState,
     sig: u64,
     vm: &mut crate::vm::Vm,
-) -> Option<(usize, usize, u16)> {
-    let c = analyze(func, oa, sig, vm)?;
+) -> Result<(usize, usize, u16), CompileFailure> {
+    let c = analyze(func, oa, sig, vm).ok_or(CompileFailure::Analysis)?;
     // A table has a stable address for the lifetime of the native code.
     // Variants can share it when their call sites send the same tags.
     if state.jit_table.get().is_none() && !c.callees.is_empty() {
@@ -4007,14 +4300,15 @@ fn compile(
             .borrow_mut()
             .extend(c.callees.iter().cloned());
     } else if !c.callees.is_empty() && *state.jit_names.borrow() != c.callees {
-        return None;
+        return Err(CompileFailure::CallTable);
     }
     let module = &mut vm.jit_cache.module;
     if module.is_none() {
         *module = make_module();
     }
-    let entry = lower(module.as_mut()?, &c)?;
-    Some((entry, state.table_address(), c.ret))
+    let entry = lower(module.as_mut().ok_or(CompileFailure::Backend)?, &c)
+        .ok_or(CompileFailure::Backend)?;
+    Ok((entry, state.table_address(), c.ret))
 }
 
 /// One block per op that can be reached. Blocks created for jump targets are
@@ -4251,7 +4545,19 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
     {
         let mut fctx = FunctionBuilderContext::new();
         let mut bcx = FunctionBuilder::new(&mut ctx.func, &mut fctx);
-        let deopt = bcx.create_block();
+        let exits = DEOPT_CODES.map(|_| bcx.create_block());
+        let [
+            deopt,
+            depth_exit,
+            safepoint_exit,
+            operand_exit,
+            arithmetic_exit,
+            access_exit,
+            callee_exit,
+            conversion_exit,
+        ] = exits;
+        let propagate = bcx.create_block();
+        bcx.append_block_param(propagate, types::I32);
         let entry = bcx.create_block();
         bcx.switch_to_block(entry);
         bcx.append_block_params_for_function_params(entry);
@@ -4332,7 +4638,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
         let too_deep = bcx
             .ins()
             .icmp_imm_u(IntCC::UnsignedGreaterThan, depth, MAX_DEPTH);
-        bcx.ins().brif(too_deep, deopt, &[], start, &[]);
+        bcx.ins().brif(too_deep, depth_exit, &[], start, &[]);
 
         let read = |bcx: &mut FunctionBuilder, s: Src| -> Value {
             match s {
@@ -4394,7 +4700,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
             let b = block_at(&mut blocks, &mut bcx, i);
             bcx.switch_to_block(b);
             if loop_head[i] {
-                poll_point(&mut bcx, deopt, poll, safep, vm_ptr, arena);
+                poll_point(&mut bcx, safepoint_exit, poll, safep, vm_ptr, arena);
             }
             let inst = c.insts[i];
             // A read of a slot that may still be unset deoptimises here, so the
@@ -4409,7 +4715,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                 let w = bcx.use_var(vars[r as usize]);
                 let unset = bcx.ins().icmp_imm_s(IntCC::Equal, w, 0);
                 let ok = bcx.create_block();
-                bcx.ins().brif(unset, deopt, &[], ok, &[]);
+                bcx.ins().brif(unset, operand_exit, &[], ok, &[]);
                 bcx.switch_to_block(ok);
             }
             let next = i + 1;
@@ -4438,7 +4744,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     // the interpreter still raises the undefined warning.
                     let yes = if empty {
                         let v = read(&mut bcx, a);
-                        let truthy = truthy(&mut bcx, deopt, &rt, v, t);
+                        let truthy = truthy(&mut bcx, conversion_exit, &rt, v, t);
                         let is_empty = bcx.ins().icmp_imm_s(IntCC::Equal, truthy, 0);
                         bcx.ins().uextend(types::I64, is_empty)
                     } else {
@@ -4469,7 +4775,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     let z = read(&mut bcx, rhs);
                     let (ta, tb) = (mask_at(i, lhs), tag_at(i, rhs));
                     if op == Opcode::Concat && ta == M_STR {
-                        let v = str_append(&mut bcx, &rt, deopt, a, z, tb);
+                        let v = str_append(&mut bcx, &rt, conversion_exit, a, z, tb);
                         bcx.def_var(vars[lhs as usize], v);
                         if let Some(r) = res {
                             let w = if r != lhs {
@@ -4480,7 +4786,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                             bcx.def_var(vars[r as usize], w);
                         }
                     } else {
-                        let v = binop(&mut bcx, deopt, &rt, op, a, z, ta, tb);
+                        let v = binop(&mut bcx, arithmetic_exit, &rt, op, a, z, ta, tb);
                         bcx.def_var(vars[lhs as usize], v);
                         if let Some(r) = res {
                             bcx.def_var(vars[r as usize], v);
@@ -4524,9 +4830,9 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     // an empty or still unset array takes the value's own kind;
                     // a missing key deoptimises so the interpreter warns
                     let et = elem_tag(at).unwrap_or(vt);
-                    let cur = arr_get(&mut bcx, &rt, deopt, p, k, tag_at(i, key));
+                    let cur = arr_get(&mut bcx, &rt, access_exit, p, k, tag_at(i, key));
                     let z = read(&mut bcx, val);
-                    let v = binop(&mut bcx, deopt, &rt, op, cur, z, et, vt);
+                    let v = binop(&mut bcx, arithmetic_exit, &rt, op, cur, z, et, vt);
                     let key = Some((k, tag_at(i, key)));
                     arr_set(&mut bcx, &rt, p, key, v, et);
                     if let Some(r) = res {
@@ -4537,9 +4843,9 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     let p = bcx.use_var(vars[arr as usize]);
                     let k = read(&mut bcx, key);
                     let v = if mask_at(i, arr) == M_STR {
-                        str_get(&mut bcx, &rt, deopt, p, k)
+                        str_get(&mut bcx, &rt, access_exit, p, k)
                     } else {
-                        arr_get(&mut bcx, &rt, deopt, p, k, tag_at(i, key))
+                        arr_get(&mut bcx, &rt, access_exit, p, k, tag_at(i, key))
                     };
                     bcx.def_var(vars[dst as usize], v);
                 }
@@ -4550,7 +4856,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     let bad = bcx.inst_results(call)[0];
                     let fail = bcx.ins().icmp_imm_s(IntCC::NotEqual, bad, 0);
                     let ok = bcx.create_block();
-                    bcx.ins().brif(fail, deopt, &[], ok, &[]);
+                    bcx.ins().brif(fail, conversion_exit, &[], ok, &[]);
                     bcx.switch_to_block(ok);
                 }
                 Inst::RopeInit { src, dst } => {
@@ -4560,14 +4866,14 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     let p = bcx.inst_results(call)[0];
                     let bad = bcx.ins().icmp_imm_s(IntCC::Equal, p, 0);
                     let ok = bcx.create_block();
-                    bcx.ins().brif(bad, deopt, &[], ok, &[]);
+                    bcx.ins().brif(bad, conversion_exit, &[], ok, &[]);
                     bcx.switch_to_block(ok);
                     bcx.def_var(vars[dst as usize], p);
                 }
                 Inst::RopeAdd { acc, src, dst } => {
                     let a = bcx.use_var(vars[acc as usize]);
                     let z = read(&mut bcx, src);
-                    let v = str_append(&mut bcx, &rt, deopt, a, z, tag_at(i, src));
+                    let v = str_append(&mut bcx, &rt, conversion_exit, a, z, tag_at(i, src));
                     bcx.def_var(vars[dst as usize], v);
                 }
                 Inst::FeReset { it, .. } => {
@@ -4609,7 +4915,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     // 2 is an element (or key) the subset cannot hold
                     let bad = bcx.ins().icmp_imm_s(IntCC::Equal, status, 2);
                     let done = block_at(&mut blocks, &mut bcx, end as usize);
-                    bcx.ins().brif(bad, deopt, &[], done, &[]);
+                    bcx.ins().brif(bad, access_exit, &[], done, &[]);
                     bcx.switch_to_block(cont);
                     let next_pos = bcx.ins().stack_load(ptr_ty, types::I64, st, 0);
                     bcx.def_var(vars[it as usize], next_pos);
@@ -4627,7 +4933,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     let p = bcx.inst_results(call)[0];
                     let bad = bcx.ins().icmp_imm_s(IntCC::Equal, p, 0);
                     let ok = bcx.create_block();
-                    bcx.ins().brif(bad, deopt, &[], ok, &[]);
+                    bcx.ins().brif(bad, access_exit, &[], ok, &[]);
                     bcx.switch_to_block(ok);
                     bcx.def_var(vars[dst as usize], p);
                 }
@@ -4636,7 +4942,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     // a read through null warns in the interpreter
                     let null = bcx.ins().icmp_imm_s(IntCC::Equal, p, 0);
                     let ok = bcx.create_block();
-                    bcx.ins().brif(null, deopt, &[], ok, &[]);
+                    bcx.ins().brif(null, access_exit, &[], ok, &[]);
                     bcx.switch_to_block(ok);
                     let v = bcx.ins().load(types::I64, flags, p, (slot * 8) as i32);
                     bcx.def_var(vars[dst as usize], v);
@@ -4651,7 +4957,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     let v = read(&mut bcx, val);
                     let null = bcx.ins().icmp_imm_s(IntCC::Equal, p, 0);
                     let ok = bcx.create_block();
-                    bcx.ins().brif(null, deopt, &[], ok, &[]);
+                    bcx.ins().brif(null, access_exit, &[], ok, &[]);
                     bcx.switch_to_block(ok);
                     bcx.ins().store(flags, v, p, (slot * 8) as i32);
                     if let Some(r) = res {
@@ -4665,7 +4971,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     let status = bcx.inst_results(call)[0];
                     let bad = bcx.ins().icmp_imm_s(IntCC::NotEqual, status, 0);
                     let ok = bcx.create_block();
-                    bcx.ins().brif(bad, deopt, &[], ok, &[]);
+                    bcx.ins().brif(bad, access_exit, &[], ok, &[]);
                     bcx.switch_to_block(ok);
                     let v = bcx.ins().stack_load(ptr_ty, types::I64, out_slot, 0);
                     bcx.def_var(vars[dst as usize], v);
@@ -4678,7 +4984,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     let status = bcx.inst_results(call)[0];
                     let bad = bcx.ins().icmp_imm_s(IntCC::NotEqual, status, 0);
                     let ok = bcx.create_block();
-                    bcx.ins().brif(bad, deopt, &[], ok, &[]);
+                    bcx.ins().brif(bad, access_exit, &[], ok, &[]);
                     bcx.switch_to_block(ok);
                     let v = bcx.ins().stack_load(ptr_ty, types::I64, out_slot, 0);
                     bcx.def_var(vars[dst as usize], v);
@@ -4691,7 +4997,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     let status = bcx.inst_results(call)[0];
                     let bad = bcx.ins().icmp_imm_s(IntCC::NotEqual, status, 0);
                     let ok = bcx.create_block();
-                    bcx.ins().brif(bad, deopt, &[], ok, &[]);
+                    bcx.ins().brif(bad, access_exit, &[], ok, &[]);
                     bcx.switch_to_block(ok);
                     let v = bcx.ins().stack_load(ptr_ty, types::I64, out_slot, 0);
                     bcx.def_var(vars[dst as usize], v);
@@ -4711,7 +5017,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     let status = bcx.inst_results(call)[0];
                     let bad = bcx.ins().icmp_imm_s(IntCC::NotEqual, status, 0);
                     let ok = bcx.create_block();
-                    bcx.ins().brif(bad, deopt, &[], ok, &[]);
+                    bcx.ins().brif(bad, access_exit, &[], ok, &[]);
                     bcx.switch_to_block(ok);
                     let v = bcx.ins().stack_load(ptr_ty, types::I64, out_slot, 0);
                     if let Some(d) = dst {
@@ -4745,7 +5051,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                             eq
                         }
                     } else {
-                        binop(&mut bcx, deopt, &rt, op, x, z, ta, tb)
+                        binop(&mut bcx, arithmetic_exit, &rt, op, x, z, ta, tb)
                     };
                     if let Some(d) = dst {
                         bcx.def_var(vars[d as usize], v);
@@ -4756,7 +5062,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     let v = if op == Opcode::BwNot {
                         bcx.ins().bnot(x)
                     } else {
-                        let t = truthy(&mut bcx, deopt, &rt, x, tag_at(i, a));
+                        let t = truthy(&mut bcx, conversion_exit, &rt, x, tag_at(i, a));
                         if op == Opcode::BoolNot {
                             let one = bcx.ins().iconst(types::I64, 1);
                             bcx.ins().bxor(t, one)
@@ -4801,7 +5107,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                             bcx.ins().sadd_overflow(old, one)
                         };
                         let cont = bcx.create_block();
-                        bcx.ins().brif(of, deopt, &[], cont, &[]);
+                        bcx.ins().brif(of, arithmetic_exit, &[], cont, &[]);
                         bcx.switch_to_block(cont);
                         bcx.def_var(vars[slot as usize], new);
                         if let Some(r) = res {
@@ -4813,10 +5119,10 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     let x = read(&mut bcx, a);
                     let t = tag_at(i, a);
                     let v = match kind {
-                        1 => truthy(&mut bcx, deopt, &rt, x, t),
+                        1 => truthy(&mut bcx, conversion_exit, &rt, x, t),
                         2 if t == M_FLOAT => {
                             let f = bcx.ins().bitcast(types::F64, flags, x);
-                            float_to_int(&mut bcx, deopt, &rt, ptr_ty, f)
+                            float_to_int(&mut bcx, conversion_exit, &rt, ptr_ty, f)
                         }
                         3 if t == M_INT || t == M_BOOL => {
                             let f = to_f64(&mut bcx, x, t);
@@ -4829,7 +5135,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                             let p = bcx.inst_results(call)[0];
                             let bad = bcx.ins().icmp_imm_s(IntCC::Equal, p, 0);
                             let ok = bcx.create_block();
-                            bcx.ins().brif(bad, deopt, &[], ok, &[]);
+                            bcx.ins().brif(bad, conversion_exit, &[], ok, &[]);
                             bcx.switch_to_block(ok);
                             p
                         }
@@ -4846,7 +5152,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                 }
                 Inst::JmpIf { nz, a, target } => {
                     let v = read(&mut bcx, a);
-                    let v = truthy(&mut bcx, deopt, &rt, v, tag_at(i, a));
+                    let v = truthy(&mut bcx, conversion_exit, &rt, v, tag_at(i, a));
                     let cc = if nz { IntCC::NotEqual } else { IntCC::Equal };
                     let t = bcx.ins().icmp_imm_s(cc, v, 0);
                     let taken = block_at(&mut blocks, &mut bcx, target as usize);
@@ -4860,7 +5166,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                 }
                 Inst::JmpEx { nz, a, target, res } => {
                     let v = read(&mut bcx, a);
-                    let v = truthy(&mut bcx, deopt, &rt, v, tag_at(i, a));
+                    let v = truthy(&mut bcx, conversion_exit, &rt, v, tag_at(i, a));
                     if let Some(r) = res {
                         bcx.def_var(vars[r as usize], v);
                     }
@@ -4877,7 +5183,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                 }
                 Inst::JmpSet { a, target, res } => {
                     let v = read(&mut bcx, a);
-                    let c = truthy(&mut bcx, deopt, &rt, v, tag_at(i, a));
+                    let c = truthy(&mut bcx, conversion_exit, &rt, v, tag_at(i, a));
                     let t = bcx.ins().icmp_imm_s(IntCC::NotEqual, c, 0);
                     let then_block = bcx.create_block();
                     let fall = if next < n {
@@ -4945,7 +5251,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     // calling a method on null throws before the body runs
                     let null = bcx.ins().icmp_imm_s(IntCC::Equal, v, 0);
                     let ok = bcx.create_block();
-                    bcx.ins().brif(null, deopt, &[], ok, &[]);
+                    bcx.ins().brif(null, callee_exit, &[], ok, &[]);
                     bcx.switch_to_block(ok);
                     let base = args_bases[buf as usize];
                     bcx.ins().store(flags, v, base, ((MAX_ARGS - 1) * 8) as i32);
@@ -4954,7 +5260,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                     let args_base = args_bases[buf as usize];
                     // a compiled call never returns to the dispatch loop, so
                     // it polls here as well as at a loop back edge
-                    poll_call(&mut bcx, deopt, counter, safep, vm_ptr, arena);
+                    poll_call(&mut bcx, safepoint_exit, counter, safep, vm_ptr, arena);
                     let o = bcx.ins().stack_addr(ptr_ty, out_slot, 0);
                     let deeper = bcx.ins().iadd_imm_s(depth, 1);
                     let call = match callee {
@@ -4975,7 +5281,7 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                                 INELIGIBLE as i64,
                             );
                             let ok = bcx.create_block();
-                            bcx.ins().brif(empty, deopt, &[], ok, &[]);
+                            bcx.ins().brif(empty, callee_exit, &[], ok, &[]);
                             bcx.switch_to_block(ok);
                             bcx.ins().call_indirect(
                                 call_sig,
@@ -4985,9 +5291,13 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
                         }
                     };
                     let status = bcx.inst_results(call)[0];
-                    let bad = bcx.ins().icmp_imm_s(IntCC::Equal, status, ST_DEOPT as i64);
+                    let bad = bcx.ins().icmp_imm_u(
+                        IntCC::UnsignedGreaterThanOrEqual,
+                        status,
+                        ST_DEOPT as i64,
+                    );
                     let cont = bcx.create_block();
-                    bcx.ins().brif(bad, deopt, &[], cont, &[]);
+                    bcx.ins().brif(bad, propagate, &[status.into()], cont, &[]);
                     bcx.switch_to_block(cont);
                     if let Some(d) = dst {
                         let v = bcx.ins().stack_load(ptr_ty, types::I64, out_slot, 0);
@@ -5007,9 +5317,16 @@ fn lower(module: &mut JITModule, c: &Compiled) -> Option<usize> {
             i = next;
         }
 
-        bcx.switch_to_block(deopt);
-        let bad = bcx.ins().iconst(types::I32, ST_DEOPT as i64);
-        bcx.ins().return_(&[bad]);
+        for (exit, reason) in exits.into_iter().zip(DEOPT_CODES) {
+            bcx.switch_to_block(exit);
+            bcx.set_cold_block(exit);
+            let reason = bcx.ins().iconst(types::I32, reason as i64);
+            bcx.ins().return_(&[reason]);
+        }
+        bcx.switch_to_block(propagate);
+        bcx.set_cold_block(propagate);
+        let reason = bcx.block_params(propagate)[0];
+        bcx.ins().return_(&[reason]);
 
         bcx.seal_all_blocks();
         bcx.finalize(module.target_config());

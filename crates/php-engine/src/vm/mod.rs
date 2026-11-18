@@ -1587,9 +1587,8 @@ impl Vm {
                         && prepend.is_none()
                         && append.is_none()
                         && preload.is_none();
-                    if !isolated_main
-                        || !crate::jit::enabled()
-                        || !crate::jit::run_main(self, &main, &oa)
+                    if !crate::jit::enabled()
+                        || !crate::jit::run_main(self, &main, &oa, isolated_main)
                     {
                         self.execute(0);
                     }
