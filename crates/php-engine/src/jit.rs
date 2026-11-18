@@ -979,20 +979,18 @@ fn arg_word(arena: &mut Arena, v: &Zval) -> i64 {
     }
 }
 
-fn tags_of(sig: u64) -> Vec<u16> {
-    (0..MAX_ARGS)
-        .map(|i| match (sig >> (4 * i)) & 0xf {
-            1 => M_BOOL,
-            2 => M_FLOAT,
-            3 => M_STR,
-            4 => M_OBJ,
-            5 => M_NULL,
-            6 => M_ARR,
-            7 => M_ARR_STR,
-            8 => M_ARR_ANY,
-            _ => M_INT,
-        })
-        .collect()
+fn tags_of(sig: u64) -> [u16; MAX_ARGS] {
+    std::array::from_fn(|i| match (sig >> (4 * i)) & 0xf {
+        1 => M_BOOL,
+        2 => M_FLOAT,
+        3 => M_STR,
+        4 => M_OBJ,
+        5 => M_NULL,
+        6 => M_ARR,
+        7 => M_ARR_STR,
+        8 => M_ARR_ANY,
+        _ => M_INT,
+    })
 }
 
 /// Callee name, argument mask, argument signature and assumed return tag.
@@ -1104,6 +1102,7 @@ struct Stats {
     entry_lookups: u64,
     entry_cache_hits: u64,
     structural_cache_hits: u64,
+    early_rejections: u64,
     main: BoundaryStats,
     user: BoundaryStats,
 }
@@ -1130,6 +1129,7 @@ impl Stats {
             "entry_lookups": self.entry_lookups,
             "entry_cache_hits": self.entry_cache_hits,
             "structural_cache_hits": self.structural_cache_hits,
+            "early_rejections": self.early_rejections,
         });
         let _ = writeln!(std::io::stderr().lock(), "PHPRS_JIT_STATS {report}");
     }
@@ -1164,6 +1164,10 @@ impl CodeCache {
                 &mut stats.user
             }
         })
+    }
+
+    fn existing_state(&self, oa: &Rc<OpArray>) -> Option<&Rc<CodeState>> {
+        self.bodies.get(&Rc::as_ptr(oa)).map(|(_, state)| state)
     }
 
     fn state(&mut self, oa: &Rc<OpArray>) -> Rc<CodeState> {
@@ -1272,6 +1276,18 @@ impl CodeState {
         remaining == 0
     }
 
+    fn entry_rejection(&self, whole_program: bool) -> Option<Fallback> {
+        if self.jit_deopts.get() >= DEOPT_LIMIT {
+            Some(Fallback::DeoptLimit)
+        } else if self.jit.get() == INELIGIBLE {
+            Some(Fallback::Ineligible)
+        } else if !whole_program && self.unsupported_user_opcode.get() {
+            Some(Fallback::CompileRejected)
+        } else {
+            None
+        }
+    }
+
     /// The compiled entry point, if this op array is (or can be) JITed.
     /// Resolving callees needs the function table, so this takes the VM.
     fn jit_entry(
@@ -1284,18 +1300,14 @@ impl CodeState {
         if let Some(stats) = &mut vm.jit_cache.stats {
             stats.entry_lookups += 1;
         }
-        if self.jit_deopts.get() >= DEOPT_LIMIT {
-            return Err(Fallback::DeoptLimit);
-        }
-        if self.jit.get() == INELIGIBLE {
-            return Err(Fallback::Ineligible);
-        }
         let whole_program = sig & PROG_BIT != 0;
-        if !whole_program && self.unsupported_user_opcode.get() {
-            if let Some(stats) = &mut vm.jit_cache.stats {
+        if let Some(reason) = self.entry_rejection(whole_program) {
+            if matches!(reason, Fallback::CompileRejected)
+                && let Some(stats) = &mut vm.jit_cache.stats
+            {
                 stats.structural_cache_hits += 1;
             }
-            return Err(Fallback::CompileRejected);
+            return Err(reason);
         }
         let mut cached = true;
         // the common case: the signature compiled last time
@@ -2472,13 +2484,30 @@ fn try_user(
     {
         return Err(Fallback::CallContext);
     }
+    let web_request = matches!(vm.sapi_name, "cli-server" | "fpm-fcgi");
+    // A previously established rejection of the body applies before we
+    // allocate default arguments or inspect array contents to build a tag.
+    let existing = if web_request {
+        let state = vm.jit_cache.existing_state(oa);
+        if let Some(reason) = state.and_then(|state| state.entry_rejection(false)) {
+            if let Some(stats) = &mut vm.jit_cache.stats {
+                stats.early_rejections += 1;
+                if matches!(reason, Fallback::CompileRejected) {
+                    stats.structural_cache_hits += 1;
+                }
+            }
+            return Err(reason);
+        }
+        state.cloned()
+    } else {
+        None
+    };
     let func = &call.func;
     let full = full_args(func, &call.args).ok_or(Fallback::Arguments)?;
     let sig = sig_for(&full)
         .filter(|sig| sig_ok(func, *sig))
         .ok_or(Fallback::Arguments)?;
-    let state = vm.jit_cache.state(oa);
-    let web_request = matches!(vm.sapi_name, "cli-server" | "fpm-fcgi");
+    let state = existing.unwrap_or_else(|| vm.jit_cache.state(oa));
     if !state.ready_for_direct_call(oa, web_request) {
         return Err(Fallback::WarmingUp);
     }
