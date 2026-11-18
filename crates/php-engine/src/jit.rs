@@ -1058,6 +1058,7 @@ impl Fallback {
 #[derive(Debug, Clone, Copy)]
 enum CompileFailure {
     Analysis,
+    UnsupportedOpcode(Opcode),
     CallTable,
     Backend,
 }
@@ -1067,6 +1068,7 @@ struct CompileStats {
     attempts: u64,
     emitted: u64,
     analysis_rejected: u64,
+    unsupported_opcodes: std::collections::BTreeMap<String, u64>,
     call_table_rejected: u64,
     backend_failed: u64,
     ns: u64,
@@ -1101,6 +1103,7 @@ struct Stats {
     compile: [CompileStats; 2],
     entry_lookups: u64,
     entry_cache_hits: u64,
+    structural_cache_hits: u64,
     main: BoundaryStats,
     user: BoundaryStats,
 }
@@ -1115,6 +1118,7 @@ impl Stats {
                 serde_json::json!({
                     "attempts": c.attempts, "emitted": c.emitted, "ns": c.ns,
                     "analysis_rejected": c.analysis_rejected,
+                    "unsupported_opcodes": c.unsupported_opcodes,
                     "call_table_rejected": c.call_table_rejected,
                     "backend_failed": c.backend_failed,
                 })
@@ -1125,6 +1129,7 @@ impl Stats {
             "compile_user": compile[0], "compile_program": compile[1],
             "entry_lookups": self.entry_lookups,
             "entry_cache_hits": self.entry_cache_hits,
+            "structural_cache_hits": self.structural_cache_hits,
         });
         let _ = writeln!(std::io::stderr().lock(), "PHPRS_JIT_STATS {report}");
     }
@@ -1207,6 +1212,7 @@ struct CodeState {
     jit_resolved: Cell<bool>,
     jit_busy: Cell<bool>,
     warmup_remaining: Cell<Option<u8>>,
+    unsupported_user_opcode: Cell<bool>,
 }
 
 impl CodeState {
@@ -1262,6 +1268,13 @@ impl CodeState {
         if self.jit.get() == INELIGIBLE {
             return Err(Fallback::Ineligible);
         }
+        let whole_program = sig & PROG_BIT != 0;
+        if !whole_program && self.unsupported_user_opcode.get() {
+            if let Some(stats) = &mut vm.jit_cache.stats {
+                stats.structural_cache_hits += 1;
+            }
+            return Err(Fallback::CompileRejected);
+        }
         let mut cached = true;
         // the common case: the signature compiled last time
         let entry = if self.jit.get() > INELIGIBLE && self.jit_sig.get() == sig {
@@ -1298,15 +1311,28 @@ impl CodeState {
                 // Type analysis can recursively compile a callee. Charge its
                 // time once, to that callee's own attempt.
                 let child_ns = stats.compile.iter().map(|c| c.ns).sum::<u64>() - previous_ns;
-                let c = &mut stats.compile[usize::from(sig & PROG_BIT != 0)];
+                let c = &mut stats.compile[usize::from(whole_program)];
                 c.ns += (start.elapsed().as_nanos() as u64).saturating_sub(child_ns);
                 c.attempts += 1;
                 match result {
                     Ok(_) => c.emitted += 1,
                     Err(CompileFailure::Analysis) => c.analysis_rejected += 1,
+                    Err(CompileFailure::UnsupportedOpcode(opcode)) => {
+                        c.analysis_rejected += 1;
+                        *c.unsupported_opcodes
+                            .entry(format!("{opcode:?}"))
+                            .or_default() += 1;
+                    }
                     Err(CompileFailure::CallTable) => c.call_table_rejected += 1,
                     Err(CompileFailure::Backend) => c.backend_failed += 1,
                 }
+            }
+            if !whole_program && matches!(result, Err(CompileFailure::UnsupportedOpcode(_))) {
+                // In ordinary mode these lowering decisions depend on the
+                // opcode/immutable operands, never on the argument tags.
+                self.unsupported_user_opcode.set(true);
+                self.jit_busy.set(false);
+                return Err(Fallback::CompileRejected);
             }
             let e = match result {
                 Ok((entry, table, ret)) => JitEntry { entry, table, ret },
@@ -2210,7 +2236,7 @@ fn infer_props(
             let (f, body) = all[bi];
             let tags = [M_INT; MAX_ARGS];
             let Some((insts, callees, extra, _, _, this_slot)) =
-                build(f, body, &tags, Some(&prog), None)
+                build(f, body, &tags, Some(&prog), None, &mut None)
             else {
                 continue;
             };
@@ -2595,6 +2621,7 @@ fn build(
     tags: &[u16],
     prog: Option<&Prog>,
     vm: Option<&crate::vm::Vm>,
+    unsupported: &mut Option<Opcode>,
 ) -> Option<(
     Vec<Inst>,
     Vec<JitSite>,
@@ -2603,6 +2630,10 @@ fn build(
     u32,
     Option<u32>,
 )> {
+    let mut reject_opcode = |opcode| {
+        *unsupported = Some(opcode);
+        None
+    };
     let ops = &oa.ops;
     let n = ops.len();
     let nparams = func.params.len();
@@ -2783,7 +2814,7 @@ fn build(
             // no value: `function f(): mixed {}` has an implicit null return
             // that `mixed` rejects. A compiled body has no path to raise it,
             // so any function carrying this op stays in the interpreter.
-            Opcode::VerifyReturnType => return None,
+            Opcode::VerifyReturnType => return reject_opcode(op.code),
             // RecvInit's literal default is supplied by fill_defaults at the
             // call site, so the compiled body always finds every parameter's
             // word in the argument buffer and both RECV forms are one copy.
@@ -3251,7 +3282,7 @@ fn build(
                     dst,
                 }
             }
-            _ => return None,
+            _ => return reject_opcode(op.code),
         };
         insts.push(inst);
     }
@@ -4055,7 +4086,13 @@ fn run(
     Some((masks, ret))
 }
 
-fn analyze(func: &Func, oa: &OpArray, sig: u64, vm: &mut crate::vm::Vm) -> Option<Compiled> {
+fn analyze(
+    func: &Func,
+    oa: &OpArray,
+    sig: u64,
+    vm: &mut crate::vm::Vm,
+    unsupported: &mut Option<Opcode>,
+) -> Option<Compiled> {
     let prog_on = sig & PROG_BIT != 0;
     let prog = prog().filter(|_| prog_on);
     if prog_on && prog.is_none() {
@@ -4063,7 +4100,7 @@ fn analyze(func: &Func, oa: &OpArray, sig: u64, vm: &mut crate::vm::Vm) -> Optio
     }
     let bit = if prog_on { PROG_BIT } else { 0 };
     let tags = tags_of(sig);
-    let built = build(func, oa, &tags, prog.as_ref(), Some(vm));
+    let built = build(func, oa, &tags, prog.as_ref(), Some(vm), unsupported);
     let (insts, mut callees, extra, site_args, bufs, this_slot) = built?;
     let n = insts.len();
     let nslots = oa.num_slots as usize + extra;
@@ -4326,7 +4363,10 @@ fn compile(
     sig: u64,
     vm: &mut crate::vm::Vm,
 ) -> Result<(usize, usize, u16), CompileFailure> {
-    let c = analyze(func, oa, sig, vm).ok_or(CompileFailure::Analysis)?;
+    let mut unsupported = None;
+    let c = analyze(func, oa, sig, vm, &mut unsupported).ok_or_else(|| {
+        unsupported.map_or(CompileFailure::Analysis, CompileFailure::UnsupportedOpcode)
+    })?;
     // A table has a stable address for the lifetime of the native code.
     // Variants can share it when their call sites send the same tags.
     if state.jit_table.get().is_none() && !c.callees.is_empty() {
