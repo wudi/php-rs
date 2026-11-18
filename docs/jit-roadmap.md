@@ -107,12 +107,54 @@ Serial rechecks reproduced the same existing diagnostic difference on both
 binaries for `gh18572.phpt`, and both passed `filesize_basic.phpt`.
 All 29 JIT differential cases passed.
 
+## Warm WordPress requests
+
+The local WordPress 7.1.4 fixture used the default theme and its existing
+loopback MySQL database. PHP 8.5.14-dev supplied the reference homepage with
+OPcache disabled. Three HTTP warmups preceded each set of twenty sampled
+requests. All sampled response bodies matched the reference.
+
+The previous JIT attempted 652 ordinary variants per warm request. Analysis
+rejected 541 and emitted 104. It completed 3,517 of 102,560 user-call
+attempts natively, or 3.43%. Of 3,756 native entries, 239 replayed for a
+callee guard. The largest interpreter fallback buckets were arguments
+(41,342), compilation rejection (24,894), and ineligibility (21,151).
+
+An opcode rejected during ordinary lowering is shared across argument
+signatures for that body. Type-dependent analysis failures keep their
+per-signature behavior, and the whole-program tier has independent
+eligibility. Per request, the change removed 70 compilation attempts and
+recorded 19,288 hits on the new rejection cache. Emitted variants and native
+completions matched the prior build. The optional profile now includes
+`unsupported_opcodes` within each compile report and
+`structural_cache_hits` per VM. The most frequent opcode rejections were
+`BindGlobal` (102), `TypeCheck` (56), and `InitMethodCall` (48).
+
+Across 60 warm samples per build with statistics disabled, HTTP median
+latency was 267.17 ms before and 266.81 ms after, with p95 of 275.00 ms and
+272.96 ms. The highest post-request RSS sample was about 384 MiB in both
+builds. Profiled compilation time was around 19 ms per warm request in both
+runs.
+
+A single static FPM worker served the same homepage over a local FastCGI
+socket. With statistics disabled and twenty samples after three warmups,
+median latency was 235.85 ms with JIT disabled and 266.75 ms with JIT
+enabled. The corresponding p95 values were 241.09 ms and 278.02 ms, and
+the highest sampled RSS was 383 MiB and 386 MiB. Both modes matched the PHP
+HTTP reference body for every request.
+
+The two CLI PHPT suites were rerun against master `71063d6f`. Zend reported
+5,265 pass / 36 fail / 130 skip / 1 stale and standard reported 3,274 pass /
+113 fail / 520 skip / 5 stale. Serial rechecks of changed verdicts found
+existing diagnostic or fixture variability and randomized output.
+All 29 JIT differential cases passed.
+
 ## Optimization order
 
-1. **Profile longer-lived workloads.** Gather the same counters, latency
-   distributions, and peak RSS for WordPress and warm HTTP/FPM requests.
-   Measure repeated ineligible method lookups and whole-program callee
-   fallbacks before choosing where to cut runtime overhead.
+1. **Reduce the cost of low-coverage requests.** Use the WordPress profile to
+   measure which compiled functions repay their compile cost within one
+   request. Compare request-level admission and hotness policies with JIT
+   disabled, using both the default site and workloads with long native loops.
 2. **Make fallback boundaries explicit.** Audit the generated-call ABI and
    specialize PHP signatures only where the interpreter's coercions and
    diagnostics agree. Expand focused coverage for overflow, array COW, short
