@@ -941,6 +941,15 @@ pub fn unsplice_frames(vm: &mut Vm, lens: Vec<usize>) {
 }
 
 impl crate::object::NativeData for FiberData {
+    fn destructor(&self) -> Option<crate::object::NativeDestructor> {
+        Some(|vm, o| {
+            destroy(vm, o);
+            if vm.exception.is_some() && vm.frames.len() <= 1 && vm.in_shutdown {
+                vm.uncaught_exception();
+            }
+        })
+    }
+
     fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
         gc_values(self, &mut |v, o| {
             if let Some(o) = o {

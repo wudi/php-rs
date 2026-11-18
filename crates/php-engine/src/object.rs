@@ -12,7 +12,10 @@ use std::rc::{Rc, Weak};
 
 use crate::array::{Key, ZArray};
 use crate::class::ClassEntry;
+use crate::vm::Vm;
 use crate::zval::{ZRef, ZStr, Zval};
+
+pub type NativeDestructor = fn(&mut Vm, &ZObj);
 
 pub mod oflags {
     pub const DESTRUCTOR_CALLED: u32 = 1 << 0;
@@ -66,6 +69,12 @@ pub const SLOT_LAZY: u8 = 8;
 /// ```
 pub trait NativeData: Any {
     fn trace(&self, visit: &mut dyn FnMut(&Zval));
+
+    /// Return a VM teardown hook. The object releases the payload borrow
+    /// before invoking it, since the hook can borrow the object and run PHP.
+    fn destructor(&self) -> Option<NativeDestructor> {
+        None
+    }
 
     /// Zend's visible collection policy. A few upstream handlers deliberately
     /// expose fewer edges than they own. Such compatibility exceptions must be
@@ -476,6 +485,14 @@ impl ZObj {
         let mut e = self.0.extra.borrow_mut();
         match &mut *e {
             Extra::Native(b) => b.downcast_mut::<T>().map(f),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn native_destructor(&self) -> Option<NativeDestructor> {
+        match &*self.0.extra.borrow() {
+            Extra::Generator(_) => Some(Vm::generator_dtor),
+            Extra::Native(data) => data.destructor(),
             _ => None,
         }
     }

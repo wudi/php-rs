@@ -720,7 +720,7 @@ pub(crate) fn is_callback_object(o: &ZObj) -> bool {
         && !o.ce().name.as_bytes().eq_ignore_ascii_case(b"uconverter")
 }
 
-pub(crate) fn close_callbacks(vm: &mut Vm, o: &ZObj) {
+fn close_callbacks(vm: &mut Vm, o: &ZObj) {
     if let Some((source, dest)) =
         o.native(|data: &mut ConvData| (data.src.take(), data.dest.take()))
     {
@@ -751,12 +751,17 @@ pub fn clone_data(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
     })))
 }
 
-// Owns native handles/scalars only; no collectable PHP references.
-crate::native_leaf!(
-    ConvData,
-    ConvData {
-        src: _,
-        dest: _,
-        error: _
+impl crate::object::NativeData for ConvData {
+    fn destructor(&self) -> Option<crate::object::NativeDestructor> {
+        Some(close_callbacks)
     }
-);
+
+    fn trace(&self, _: &mut dyn FnMut(&Zval)) {
+        // Owns native handles and scalars only.
+        let Self {
+            src: _,
+            dest: _,
+            error: _,
+        } = self;
+    }
+}

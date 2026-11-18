@@ -302,7 +302,7 @@ fn bytes_at(p: *const c_char, len: usize) -> Vec<u8> {
 /// hands out, so a stream keeps the `zip_t` alive past the object.
 pub struct Archive {
     za: *mut zip_t,
-    /// the archive's `close` flag (php_zip.h): close()/open() reentry guard
+    /// The archive is inside libzip close or is reporting its close error.
     closing: bool,
     /// payloads `addFromString` handed to libzip; never moved while the archive
     /// lives (a `Box<[u8]>` keeps its address)
@@ -399,6 +399,7 @@ impl Archive {
 impl Drop for Archive {
     fn drop(&mut self) {
         if !self.za.is_null() {
+            self.closing = true;
             // php_zip_archive_release: a failing close discards the archive
             if unsafe { zip_close(self.za) } != 0 {
                 unsafe { zip_discard(self.za) };
@@ -446,6 +447,23 @@ fn with_za<R>(vm: &mut Vm, o: &ZObj, f: impl FnOnce(&mut Vm, *mut zip_t) -> R) -
         Some(r)
     })
     .flatten()
+}
+
+fn archive_for_mutation(vm: &mut Vm, o: &ZObj) -> Option<Rc<RefCell<Archive>>> {
+    let archive = with_obj(o, |d| d.archive.clone()).flatten();
+    let Some(archive) = archive.filter(|a| !a.borrow().za().is_null()) else {
+        vm.value_error("Invalid or uninitialized Zip object");
+        return None;
+    };
+    if archive.borrow().closing {
+        vm.throw_error("Error", "Already being closed");
+        return None;
+    }
+    Some(archive)
+}
+
+fn za_for_mutation(vm: &mut Vm, o: &ZObj) -> Option<*mut zip_t> {
+    archive_for_mutation(vm, o).map(|archive| archive.borrow().za())
 }
 
 /// The `ZIP_FROM_OBJECT` macro: missing archive means this ValueError.
@@ -1204,6 +1222,7 @@ fn z_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         d.filename = Some(resolved.clone());
         d.archive = Some(Rc::new(RefCell::new(Archive::new(za))));
     });
+    o.set_flag(crate::object::oflags::NATIVE_DTOR);
     Zval::Bool(true)
 }
 
@@ -1212,7 +1231,7 @@ fn z_set_password(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let pw = vm.zval_to_bytes_silent(&arg(args, 0));
-    let Some(za) = za_or_err(vm, &o) else {
+    let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
     if pw.is_empty() {
@@ -1225,60 +1244,69 @@ fn z_close(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    let Some(za) = za_or_err(vm, &o) else {
+    let Some(archive) = archive_for_mutation(vm, &o) else {
         return Zval::Null;
     };
-    let Some(a) = with_obj(&o, |d| d.archive.clone()).flatten() else {
-        return Zval::Null;
-    };
-    if a.borrow().closing {
-        vm.throw_error("Error", "Already being closed");
-        return Zval::Null;
-    }
-    // The borrow must not span zip_close: a progress/cancel callback can call
-    // back into the object (gh23747) and needs to read the same RefCell.
-    {
-        let mut a = a.borrow_mut();
+    Zval::Bool(close_archive(vm, &o, &archive, false))
+}
+
+fn close_archive(vm: &mut Vm, o: &ZObj, archive: &RefCell<Archive>, destroying: bool) -> bool {
+    // Keep the guard set while reporting a close failure. The error handler
+    // can also call into this object, before libzip's handle is discarded.
+    let za = {
+        let mut a = archive.borrow_mut();
         a.closing = true;
         a.cb.vm = vm as *mut Vm;
-    }
+        a.za()
+    };
     let err = unsafe { zip_close(za) };
-    a.borrow_mut().cb.vm = std::ptr::null_mut();
-    a.borrow_mut().closing = false;
-    let strerror = if err != 0 {
+    let (err_zip, err_sys) = if err != 0 {
         let msg = to_str(unsafe { zip_strerror(za) });
-        // saved for status/statusSys/getStatusString
-        let (ze, se) = unsafe {
+        if destroying {
+            vm.warn(format!("Cannot destroy the zip context: {msg}"));
+        } else {
+            vm.warn(format!("ZipArchive::close(): {msg}"));
+        }
+        let codes = unsafe {
             let e = zip_get_error(za);
             (zip_error_code_zip(e), zip_error_code_system(e))
         };
-        (msg, ze, se)
-    } else {
-        (String::new(), 0, 0)
-    };
-    let (msg, ze, se) = strerror;
-    if err != 0 {
-        vm.warn(format!("ZipArchive::close(): {msg}"));
         unsafe { zip_discard(za) };
+        codes
+    } else {
+        (0, 0)
+    };
+    {
+        let mut a = archive.borrow_mut();
+        a.za = std::ptr::null_mut();
+        a.cb.vm = std::ptr::null_mut();
+        a.closing = false;
     }
-    with_obj(&o, |d| {
-        if err != 0 {
-            d.err_zip = ze;
-            d.err_sys = se;
-        } else {
-            d.err_zip = 0;
-            d.err_sys = 0;
-        }
-        if let Some(a) = &d.archive {
-            a.borrow_mut().za = std::ptr::null_mut();
-        }
+    with_obj(o, |d| {
+        d.err_zip = err_zip;
+        d.err_sys = err_sys;
         d.archive = None;
         d.filename = None;
     });
-    // php_zip.c:1668: close clears the stat cache — an empty zip is deleted,
-    // not created, so a cached stat would outlive the file
-    vm.ext.stat_cache.clear();
-    Zval::Bool(err == 0)
+    if !destroying {
+        // An empty ZIP can be removed during close, invalidating cached stat data.
+        vm.ext.stat_cache.clear();
+    }
+    err == 0
+}
+
+fn destroy_object(vm: &mut Vm, o: &ZObj) {
+    // Keep the object upgradeable through WeakReference while freeing its
+    // archive. At request shutdown, other live objects can still use it.
+    if o.refcount() != 1 {
+        return;
+    }
+    if let Some(archive) = with_obj(o, |d| d.archive.clone()).flatten()
+        && Rc::strong_count(&archive) == 2
+        && !archive.borrow().za().is_null()
+    {
+        close_archive(vm, o, &archive, true);
+    }
 }
 
 fn z_count(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
@@ -1351,7 +1379,7 @@ fn z_add_empty_dir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let dirname = vm.zval_to_bytes_silent(&arg(args, 0));
     let flags = crate::vm::ops::to_long(&arg(args, 1)) as zip_flags_t;
-    let Some(za) = za_or_err(vm, &o) else {
+    let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
     if dirname.is_empty() {
@@ -1378,7 +1406,7 @@ fn z_add_from_string(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let name = vm.zval_to_bytes_silent(&arg(args, 0));
     let content = vm.zval_to_bytes_silent(&arg(args, 1));
     let flags = crate::vm::ops::to_long(&arg(args, 2)) as zip_flags_t;
-    let Some(za) = za_or_err(vm, &o) else {
+    let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
     let Some(a) = with_obj(&o, |d| d.archive.clone()).flatten() else {
@@ -1424,7 +1452,7 @@ fn z_add_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         entry
     };
-    let Some(za) = za_or_err(vm, &o) else {
+    let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
     let id = add_file(za, vm, &filename, Some(&entry), start, len, -1, flags);
@@ -1449,7 +1477,7 @@ fn z_replace_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_value_error(2, "must be greater than or equal to 0");
         return Zval::Null;
     }
-    let Some(za) = za_or_err(vm, &o) else {
+    let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
     Zval::Bool(add_file(za, vm, &filename, None, start, len, index, flags) >= 0)
@@ -1592,7 +1620,7 @@ fn add_from_pattern(vm: &mut Vm, args: &mut [Zval], pcre: bool) -> Zval {
             ..Default::default()
         }
     };
-    let Some(za) = za_or_err(vm, &o) else {
+    let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
 
@@ -1780,7 +1808,7 @@ fn z_set_archive_comment(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let comment = vm.zval_to_bytes_silent(&arg(args, 0));
-    let Some(za) = za_or_err(vm, &o) else {
+    let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
     if comment.len() > 0xffff {
@@ -1815,7 +1843,7 @@ fn z_set_archive_flag(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let flag = crate::vm::ops::to_long(&arg(args, 0)) as zip_flags_t;
     let value = crate::vm::ops::to_long(&arg(args, 1)) as c_int;
-    let Some(za) = za_or_err(vm, &o) else {
+    let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
     Zval::Bool(unsafe { zip_set_archive_flag(za, flag, value) } == 0)
@@ -1862,7 +1890,7 @@ fn z_set_comment_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_value_error(1, "must not be empty");
         return Zval::Null;
     }
-    let Some(za) = za_or_err(vm, &o) else {
+    let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
     if comment.len() > 0xffff {
@@ -1882,7 +1910,7 @@ fn z_set_comment_index(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let index = crate::vm::ops::to_long(&arg(args, 0));
     let comment = vm.zval_to_bytes_silent(&arg(args, 1));
-    let Some(za) = za_or_err(vm, &o) else {
+    let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
     if comment.len() > 0xffff {
@@ -1907,7 +1935,7 @@ fn z_set_external_attributes_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_value_error(1, "must not be empty");
         return Zval::Null;
     }
-    let Some(za) = za_or_err(vm, &o) else {
+    let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
     let idx = unsafe { zip_name_locate(za, cstr(&name).as_ptr(), 0) };
@@ -1929,7 +1957,7 @@ fn z_set_external_attributes_index(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let opsys = crate::vm::ops::to_long(&arg(args, 1));
     let attr = crate::vm::ops::to_long(&arg(args, 2));
     let flags = crate::vm::ops::to_long(&arg(args, 3)) as zip_flags_t;
-    let Some(za) = za_or_err(vm, &o) else {
+    let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
     if stat_index_or_none(za, index, 0).is_none() {
@@ -2015,7 +2043,7 @@ fn z_set_encryption_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_value_error(1, "must not be empty");
         return Zval::Null;
     }
-    let Some(za) = za_or_err(vm, &o) else {
+    let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
     let idx = unsafe { zip_name_locate(za, cstr(&name).as_ptr(), 0) };
@@ -2041,7 +2069,7 @@ fn z_set_encryption_index(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         Zval::Str(s) => Some(s.as_bytes().to_vec()),
         _ => None,
     };
-    let Some(za) = za_or_err(vm, &o) else {
+    let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
     if unsafe { zip_file_set_encryption(za, index as u64, ZIP_EM_NONE, std::ptr::null()) } < 0 {
@@ -2103,7 +2131,7 @@ fn z_set_compression_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_value_error(1, "must not be empty");
         return Zval::Null;
     }
-    let Some(za) = za_or_err(vm, &o) else {
+    let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
     let idx = unsafe { zip_name_locate(za, cstr(&name).as_ptr(), 0) };
@@ -2120,7 +2148,7 @@ fn z_set_compression_index(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let index = crate::vm::ops::to_long(&arg(args, 0));
     let method = crate::vm::ops::to_long(&arg(args, 1)) as i32;
     let compflags = crate::vm::ops::to_long(&arg(args, 2)) as u32;
-    let Some(za) = za_or_err(vm, &o) else {
+    let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
     Zval::Bool(unsafe { zip_set_file_compression(za, index as u64, method, compflags) } == 0)
@@ -2137,7 +2165,7 @@ fn z_set_mtime_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_value_error(1, "must not be empty");
         return Zval::Null;
     }
-    let Some(za) = za_or_err(vm, &o) else {
+    let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
     let idx = unsafe { zip_name_locate(za, cstr(&name).as_ptr(), 0) };
@@ -2154,7 +2182,7 @@ fn z_set_mtime_index(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let index = crate::vm::ops::to_long(&arg(args, 0));
     let mtime = crate::vm::ops::to_long(&arg(args, 1));
     let flags = crate::vm::ops::to_long(&arg(args, 2)) as zip_flags_t;
-    let Some(za) = za_or_err(vm, &o) else {
+    let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
     Zval::Bool(unsafe { zip_file_set_mtime(za, index as u64, mtime, flags) } == 0)
@@ -2165,7 +2193,7 @@ fn z_delete_index(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let index = crate::vm::ops::to_long(&arg(args, 0));
-    let Some(za) = za_or_err(vm, &o) else {
+    let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
     if index < 0 {
@@ -2179,7 +2207,7 @@ fn z_delete_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let name = vm.zval_to_bytes_silent(&arg(args, 0));
-    let Some(za) = za_or_err(vm, &o) else {
+    let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
     if name.is_empty() {
@@ -2204,7 +2232,7 @@ fn z_rename_index(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_value_error(2, "must not be empty");
         return Zval::Null;
     }
-    let Some(za) = za_or_err(vm, &o) else {
+    let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
     Zval::Bool(unsafe { zip_file_rename(za, index as u64, cstr(&new_name).as_ptr(), 0) } == 0)
@@ -2220,7 +2248,7 @@ fn z_rename_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_value_error(2, "must not be empty");
         return Zval::Null;
     }
-    let Some(za) = za_or_err(vm, &o) else {
+    let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
     let Some(sb) = stat_or_none(za, &name, 0) else {
@@ -2237,7 +2265,7 @@ fn z_unchange_index(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if index < 0 {
         return Zval::Bool(false);
     }
-    let Some(za) = za_or_err(vm, &o) else {
+    let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
     Zval::Bool(unsafe { zip_unchange(za, index as u64) } == 0)
@@ -2248,7 +2276,7 @@ fn z_unchange_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let name = vm.zval_to_bytes_silent(&arg(args, 0));
-    let Some(za) = za_or_err(vm, &o) else {
+    let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
     if name.is_empty() {
@@ -2264,7 +2292,7 @@ fn z_unchange_all(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    let Some(za) = za_or_err(vm, &o) else {
+    let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
     Zval::Bool(unsafe { zip_unchange_all(za) } == 0)
@@ -2274,7 +2302,7 @@ fn z_unchange_archive(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    let Some(za) = za_or_err(vm, &o) else {
+    let Some(za) = za_for_mutation(vm, &o) else {
         return Zval::Null;
     };
     Zval::Bool(unsafe { zip_unchange_archive(za) } == 0)
@@ -2460,7 +2488,7 @@ fn get_stream(vm: &mut Vm, args: &mut [Zval], by_name: bool) -> Zval {
     };
     let (filename, za_opt) = (
         with_obj(&o, |d| d.filename.clone()).flatten(),
-        za_or_err(vm, &o),
+        za_for_mutation(vm, &o),
     );
     let Some(za) = za_opt else {
         return Zval::Null;
@@ -2515,15 +2543,10 @@ fn z_register_progress_callback(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let rate = vm.to_double_cast(&arg(args, 0));
-    let Some(cb) = with_obj(&o, |d| d.archive.clone()).flatten() else {
-        vm.value_error("Invalid or uninitialized Zip object");
+    let Some(cb) = archive_for_mutation(vm, &o) else {
         return Zval::Null;
     };
     let za = cb.borrow().za();
-    if za.is_null() {
-        vm.value_error("Invalid or uninitialized Zip object");
-        return Zval::Null;
-    }
     let f = arg(args, 1);
     let ret = {
         let mut a = cb.borrow_mut();
@@ -2552,15 +2575,10 @@ fn z_register_cancel_callback(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    let Some(cb) = with_obj(&o, |d| d.archive.clone()).flatten() else {
-        vm.value_error("Invalid or uninitialized Zip object");
+    let Some(cb) = archive_for_mutation(vm, &o) else {
         return Zval::Null;
     };
     let za = cb.borrow().za();
-    if za.is_null() {
-        vm.value_error("Invalid or uninitialized Zip object");
-        return Zval::Null;
-    }
     let f = arg(args, 0);
     let ret = {
         let mut a = cb.borrow_mut();
@@ -3123,6 +3141,10 @@ pub const FUNCS: &[(&str, BuiltinFn)] = &[
 pub const VERSION: &str = "1.22.8";
 
 impl crate::object::NativeData for ZipObj {
+    fn destructor(&self) -> Option<crate::object::NativeDestructor> {
+        Some(destroy_object)
+    }
+
     // ext/zip/php_zip.c: php_zip_get_gc exposes properties only.
     fn gc_trace(&self, _: &mut dyn FnMut(&crate::zval::Zval)) {}
 

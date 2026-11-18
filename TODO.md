@@ -126,6 +126,39 @@ it. Two shapes recur and are worth fixing once:
   the stream), which is a resource-table accounting gap, not an HTTP bug
   (`http/bug38802.phpt`).
 
+### Post-baseline Zip verification
+
+Native payloads supply their teardown hooks through `NativeData`. The VM releases
+the payload borrow before invoking a hook, which lets Zip callbacks safely
+enter the VM while the archive's closing guard is active.
+
+On 2026-11-18, the final release build passed all three crash reproducers
+against the same PHP 8.5.14-dev reference with the serial PHPT runner.
+The complete `ext/zip` suite went from
+121 pass / 6 fail / 3 skip to 126 pass / 1 fail / 3 skip. The two other fixed
+tests cover cancellation callbacks and destructor callbacks. The one remaining
+failure is `bug64342_0.phpt`, which uses `md5(uniqid())` as a filename in its
+output.
+
+The same PHPT cases ran before and after moving teardown to the generic hook.
+Each case kept its verdict.
+
+| Suite | Pass | Fail | Skip | Stale |
+|---|---:|---:|---:|---:|
+| `Zend/tests/fibers` | 117 | 3 | 0 | 0 |
+| `Zend/tests/generators` | 186 | 1 | 0 | 0 |
+| `ext/intl/tests/uconverter*.phpt` | 17 | 0 | 1 | 0 |
+
+The three OOM cases (`out-of-memory-in-fiber.phpt`,
+`out-of-memory-in-nested-fiber.phpt` and `generators/gh9801.phpt`) differ in
+reported allocation sizes. `fibers/signal-async.phpt` prints a process-specific
+PID. `uconverter_oop_callback.phpt` was gated by its ICU version check.
+The UConverter clone and subclass shutdown callback cases passed.
+
+The repository's differential suite reported the same four baseline failures
+and one intermittent `streams/cast_buffered_warning.php` failure. That case
+matched the reference in four standalone reruns with both release binaries.
+
 ### Post-baseline mbstring verification (2026-11-18)
 
 The recursive array walkers in `mb_check_encoding()` and
