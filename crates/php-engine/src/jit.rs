@@ -1017,10 +1017,11 @@ enum Fallback {
     Access,
     Callee,
     Conversion,
+    WarmingUp,
 }
 
 impl Fallback {
-    const NAMES: [&'static str; 16] = [
+    const NAMES: [&'static str; 17] = [
         "call_context",
         "arguments",
         "main_context",
@@ -1037,6 +1038,7 @@ impl Fallback {
         "access",
         "callee",
         "conversion",
+        "warming_up",
     ];
 
     fn native(status: u32) -> Self {
@@ -1204,9 +1206,44 @@ struct CodeState {
     jit_names: RefCell<Vec<JitSite>>,
     jit_resolved: Cell<bool>,
     jit_busy: Cell<bool>,
+    warmup_remaining: Cell<Option<u8>>,
 }
 
 impl CodeState {
+    /// Defer compiling a small leaf until its eighth direct VM call.
+    /// Loops and callees of native code can pay back compilation immediately.
+    fn ready_for_direct_call(&self, oa: &OpArray) -> bool {
+        if self.jit.get() != 0 {
+            return true;
+        }
+        let remaining = self.warmup_remaining.get().unwrap_or_else(|| {
+            const MAX_LEAF_OPS: usize = 12;
+            const INTERPRETED_CALLS: u8 = 7;
+            if oa.ops.len() <= MAX_LEAF_OPS
+                && oa.ops.iter().all(|op| {
+                    matches!(
+                        op.code,
+                        Opcode::Nop
+                            | Opcode::Recv
+                            | Opcode::RecvInit
+                            | Opcode::Return
+                            | Opcode::QmAssign
+                            | Opcode::Assign
+                            | Opcode::Add
+                            | Opcode::Sub
+                            | Opcode::Mul
+                    )
+                })
+            {
+                INTERPRETED_CALLS
+            } else {
+                0
+            }
+        });
+        self.warmup_remaining.set(Some(remaining.saturating_sub(1)));
+        remaining == 0
+    }
+
     /// The compiled entry point, if this op array is (or can be) JITed.
     /// Resolving callees needs the function table, so this takes the VM.
     fn jit_entry(
@@ -2393,6 +2430,9 @@ fn try_user(
         .filter(|sig| sig_ok(func, *sig))
         .ok_or(Fallback::Arguments)?;
     let state = vm.jit_cache.state(oa);
+    if !state.ready_for_direct_call(oa) {
+        return Err(Fallback::WarmingUp);
+    }
     let entry = state.jit_entry(oa, func, vm, sig)?;
     let mut arena = Arena::default();
     let mut args = [0; MAX_ARGS];
