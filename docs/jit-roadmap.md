@@ -221,7 +221,8 @@ new compatibility differences. All 29 JIT cases passed.
 ## FPM profile and admission experiment
 
 The same WordPress fixture, one static worker and a local FastCGI socket
-were used for all variants. Every run compared the homepage bytes with
+were used for all variants. Performance runs used the branch based on
+master `71063d6f`. Every run compared the homepage bytes with
 PHP 8.5.14-dev. Timing runs disabled telemetry and alternated the order of
 the variants. CPU sampling ran separately for six seconds per mode at a
 nominal 1 ms interval, after four warm requests.
@@ -259,6 +260,21 @@ same-session JIT-on gap over JIT off from 6.3% to 2.5%. Its p95 was
 3.21 ms higher than the previous JIT-on build in this run. The threshold
 selection targets median request latency for this workload.
 
+A separate, fully crossed run measured both builds with JIT on and off
+(40 warm samples per cell).
+
+| Build | JIT on median | JIT off median | JIT on p95 | JIT off p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Previous | 256.36 ms | 253.63 ms | 263.30 ms | 269.30 ms |
+| Updated | 252.76 ms | 248.27 ms | 266.42 ms | 256.31 ms |
+
+The JIT-on median fell in both sessions, by 3.5% and 1.4%. The updated
+build's measured JIT-on overhead ranged from 1.8% to 2.5%. The off control
+also moved between builds and sessions, so the data support an improvement
+in measured JIT-on median latency on this fixture. The relative on/off
+overhead varied by session. The paired CLI
+million-call median was 133.43 versus 133.45 ms.
+
 Separate runs with telemetry enabled measured a median 5.03 to 1.05 ms in
 compilation per request. User compile attempts dropped from 96 to 20,
 emitted variants from 21 to 6, and native completions from 3,325 to 2,051.
@@ -267,21 +283,38 @@ counted 23 inclusive JIT entry hits and 15 lowering hits. A five-request
 HTTP probe confirmed that the standalone arithmetic loop still compiled on
 its first call and the leaf compiled on call 512 in every new request VM.
 
-The production policy counts arity-compatible calls during an established
+The updated web policy counts arity-compatible calls during an established
 warmup and validates the actual argument types before invoking or compiling
 native code. CLI admission, immediate standalone loops and the request-local
 ownership of native code keep the earlier paths.
 
+After rebasing onto local master `25d8633d`, both release binaries were
+built from clean source and compared against the pinned PHP reference.
+Zend passed 5,262 on master and 5,264 on the JIT branch, with 39 and 37
+failures. Standard passed 3,272 and 3,273, with 115 and 114 failures.
+Serial rechecks found no reproducible new regression. All 29 JIT cases
+passed, and the rebased FPM build matched the reference homepage in both
+JIT modes.
+
 ### Evidence for further admission changes
 
-Treat eligibility and profitability as separate decisions. For profitability,
-measure compilation time and interpreted versus native execution time for the
-same body and argument shape. Estimate payback from those observations and
-the amount of execution remaining in the request. Compare any resulting
-policy with the fixed thresholds and JIT off under the same request stream,
-checking tail latency and long-loop results alongside median latency. These
-measurements support the current threshold on the default WordPress fixture.
-They leave the per-body payback and cross-workload threshold unresolved.
+Treat eligibility and profitability as separate decisions. Profile by
+bytecode body and parameter signature, with ordinary and whole-program
+variants measured separately. Reuse the actual compilation timer and
+measure the complete interpreted and native call paths, including argument
+preparation and replay. Compare compile cost with the observed saving per
+call and the number of calls remaining in a replayed request. Compare any
+resulting policy with the fixed thresholds and JIT off under the same
+request stream, checking tail latency and long-loop results alongside median
+latency.
+
+Inside one VM the bytecode identity can use the existing op-array owner.
+Request-to-request profiles would need validated immutable compiled-template
+identity and dependency versions. Generated code currently holds pointers
+to request-owned literals and callee tables, so executable sharing would
+also require a design for rebinding and lifetime. The current results support
+the chosen median-latency policy on this fixture. Per-body payback and
+cross-workload thresholds still need measurement.
 
 ## Optimization order
 
