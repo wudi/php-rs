@@ -184,6 +184,40 @@ Against master `71063d6f`, Zend reported 5,265 pass / 36 fail / 130 skip /
 Serial rechecks of changed verdicts found the same existing differences,
 fixture variability, or randomized output. All 29 JIT cases passed.
 
+## Argument preparation and cached rejection
+
+Signature decoding uses a fixed-size array. In CLI-server and FPM, calls to
+bodies with an existing structural rejection, ineligibility marker, or
+deopt limit go directly to the interpreter before argument preparation.
+Signature-specific compilation failures still require a signature lookup.
+
+The new `early_rejections` counter recorded 47,618 skips per warm WordPress
+request. Native completions stayed at 3,325. Fallback classification records
+the first reason encountered, so some calls previously counted under
+arguments now appear under their cached body rejection.
+
+| Workload | Previous median | Updated median |
+| --- | ---: | ---: |
+| WordPress HTTP, 60 warm samples | 268.35 ms | 267.18 ms |
+| WordPress FPM, 40 warm samples | 271.53 ms | 271.79 ms |
+| CLI million-call benchmark, 9 paired samples | 166.08 ms | 138.98 ms |
+| CLI arithmetic loop, per iteration | 0.893 ns | 0.896 ns |
+
+These timing comparisons disabled statistics and enabled JIT on both
+builds. The updated FPM build with JIT disabled measured 256.19 ms in the
+same session. All measured HTTP and FPM bodies matched PHP.
+
+In a separate HTTP stress case with statistics enabled on both builds,
+2,000 calls passed a 10,000-element array into a function whose bytecode
+cannot compile. Each warm request skipped 1,936 redundant argument checks,
+and median latency went from 8.36 to 2.52 ms. Both versions returned the
+same body as PHP.
+
+Against master `71063d6f`, Zend reported 5,263 pass / 38 fail / 130 skip /
+1 stale and standard reported 3,273 pass / 114 fail / 520 skip / 5 stale.
+Serial rechecks and deterministic random-input probes found no reproducible
+new compatibility differences. All 29 JIT cases passed.
+
 ## Optimization order
 
 1. **Reduce the cost of low-coverage requests.** Use the WordPress profile to
