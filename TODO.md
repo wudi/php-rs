@@ -126,6 +126,19 @@ it. Two shapes recur and are worth fixing once:
   the stream), which is a resource-table accounting gap, not an HTTP bug
   (`http/bug38802.phpt`).
 
+### Post-baseline mbstring verification (2026-11-18)
+
+The recursive array walkers in `mb_check_encoding()` and
+`mb_convert_encoding()` use the VM stack guard. Conversion stops on the first
+pending exception and drops partial output. The original
+`mb_encoding_recursive_stack_limit.phpt` now matches PHP 8.5.14-dev
+(`50207d1f5ad`) byte for byte, including exit status.
+
+The full `ext/mbstring` suite went from 423 pass / 18 fail / 9 skip / 0 stale
+to 424 pass / 17 fail / 9 skip / 0 stale. Only the stack overflow reproducer
+changed verdict. The local regression also checks that both functions accept
+shallow input after the exception is caught.
+
 ## P0 — infrastructure, do before the next wave
 
 These are cheaper than the extensions they unblock, and several are prerequisites

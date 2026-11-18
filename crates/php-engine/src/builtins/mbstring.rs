@@ -11000,8 +11000,7 @@ fn mb_convert_encoding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             // the warning is emitted for a self-referencing array, but the
             // converted array is still returned
             let mut seen = Vec::new();
-            let out = convert_recursive(vm, &arr, to, &list, &mut seen);
-            Zval::arr(out.unwrap_or_default())
+            convert_recursive(vm, &arr, to, &list, &mut seen).map_or(Zval::Null, Zval::arr)
         }
         _ => match convert_one(vm, to, &list, &input) {
             Some(s) => Zval::Str(out_zstr(to, s)),
@@ -11034,6 +11033,9 @@ fn convert_recursive(
     list: &[Enc],
     seen: &mut Vec<usize>,
 ) -> Option<ZArray> {
+    if vm.stack_overflow() {
+        return None;
+    }
     let id = std::rc::Rc::as_ptr(arr) as usize;
     if seen.contains(&id) {
         vm.warn("mb_convert_encoding(): Cannot convert recursively referenced values");
@@ -11060,6 +11062,10 @@ fn convert_recursive(
             },
             Zval::Arr(inner) => match convert_recursive(vm, inner, to, list, seen) {
                 Some(a) => Zval::arr(a),
+                None if vm.exception.is_some() => {
+                    seen.pop();
+                    return None;
+                }
                 None => Zval::new_arr(),
             },
             Zval::Long(_) | Zval::Double(_) | Zval::Null | Zval::Bool(_) => v.clone(),
@@ -11507,6 +11513,9 @@ fn mb_check_encoding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     };
     deprecate_codec(vm, enc);
     fn walk(vm: &mut Vm, arr: &std::rc::Rc<ZArray>, enc: Enc, seen: &mut Vec<usize>) -> bool {
+        if vm.stack_overflow() {
+            return false;
+        }
         let id = std::rc::Rc::as_ptr(arr) as usize;
         if seen.contains(&id) {
             vm.warn("mb_check_encoding(): Cannot not handle circular references");
