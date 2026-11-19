@@ -992,9 +992,6 @@ fn node_local_name(nodep: *mut ffi::xmlNode) -> Zval {
     match node_type(nodep) {
         XML_ELEMENT_NODE | XML_ATTRIBUTE_NODE => bstr(&node_name_bytes(nodep)),
         XML_NAMESPACE_DECL => bstr(&node_name_bytes(nodep)),
-        XML_ENTITY_DECL | XML_ENTITY_REF_NODE | XML_NOTATION_NODE | XML_PI_NODE => {
-            bstr(&node_name_bytes(nodep))
-        }
         _ => Zval::Null,
     }
 }

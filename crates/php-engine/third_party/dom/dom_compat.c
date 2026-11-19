@@ -41,6 +41,11 @@
 /* ---- node field accessors ---------------------------------------------------------------- */
 
 int php_dom_shim_node_type(const xmlNode *n) { return n ? (int) n->type : 0; }
+int php_dom_shim_is_predefined_entity(const xmlNode *n)
+{
+	return n && n->type == XML_ENTITY_DECL
+		&& ((const xmlEntity *) n)->etype == XML_INTERNAL_PREDEFINED_ENTITY;
+}
 void php_dom_shim_set_node_type(xmlNodePtr n, int t) { if (n) n->type = (xmlElementType) t; }
 const xmlChar *php_dom_shim_node_name(const xmlNode *n) { return n ? n->name : NULL; }
 xmlNodePtr php_dom_shim_node_children(const xmlNode *n) { return n ? n->children : NULL; }

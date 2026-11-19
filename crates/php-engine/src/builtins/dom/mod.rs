@@ -195,9 +195,19 @@ impl Drop for NodeData {
             return;
         }
         unsafe {
+            if ffi::php_dom_shim_is_predefined_entity(n) != 0 {
+                // libxml owns predefined declarations even without a document.
+                forget_object(n);
+                return;
+            }
             if ffi::php_dom_shim_node_parent(n).is_null() {
-                free_docless_list(ffi::php_dom_shim_node_children(n));
-                if ffi::php_dom_shim_node_type(n) == XML_ELEMENT_NODE {
+                let kind = ffi::php_dom_shim_node_type(n);
+                // Entity reference children point to shared declarations,
+                // including libxml's static predefined entities.
+                if kind != XML_ENTITY_REF_NODE {
+                    free_docless_list(ffi::php_dom_shim_node_children(n));
+                }
+                if kind == XML_ELEMENT_NODE {
                     free_docless_list(ffi::php_dom_shim_node_properties(n));
                 }
                 forget_object(n);

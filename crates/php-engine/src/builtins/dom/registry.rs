@@ -300,6 +300,17 @@ pub fn debug_props(
         let names = node::handler_names(kind);
         let mut out = Vec::new();
         for n in names {
+            // The legacy ownerDocument reader fails for document-less nodes,
+            // so dom_get_debug_info omits that virtual property.
+            if !kind.is_modern()
+                && n == b"ownerDocument"
+                && node_of(o).is_some_and(|node| {
+                    !matches!(node_type(node), XML_DOCUMENT_NODE | XML_HTML_DOCUMENT_NODE)
+                        && unsafe { ffi::php_dom_shim_node_doc(node) }.is_null()
+                })
+            {
+                continue;
+            }
             let v = node::read_property(vm, o, n).unwrap_or(Zval::Null);
             if vm.exception.is_some() {
                 vm.exception = None;

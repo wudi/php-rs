@@ -191,6 +191,23 @@ and an XSL callback namespace clone. Both matched output and exit status.
 The final release build reported zero warnings and formatting checks passed.
 The remaining entity and DTD crashes still need separate fixes.
 
+### Post-baseline predefined DOM entity verification (2026-11-18)
+
+Document-less entity references borrow their declaration children.
+Their release now skips those children. Wrappers around libxml's predefined
+entity declarations also leave the library-owned declarations alive.
+Legacy debug output omits ownerDocument when its reader has no document,
+and localName is null for entity references and other non-element nodes.
+
+`DOMEntityReference_predefined_free.phpt` now matches PHP 8.5.14-dev
+(`50207d1f5ad`), including merged output and exit status. The full DOM
+suite went from 608 pass / 262 fail / 39 skip / 1 stale to
+609 pass / 261 fail / 39 skip / 1 stale. Only that case changed verdict.
+The local regression covers repeated creation, debug output and release of
+all five predefined references, plus multiple references to a shared entity.
+Release built with zero warnings, and formatting checks passed.
+DTD and other native-node crashes remain open.
+
 ## P0 — infrastructure, do before the next wave
 
 These are cheaper than the extensions they unblock, and several are prerequisites
