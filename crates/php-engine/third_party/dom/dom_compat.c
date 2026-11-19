@@ -128,8 +128,28 @@ xmlNodePtr php_dom_shim_node_parent(const xmlNode *n) { return n ? n->parent : N
 xmlNodePtr php_dom_shim_node_next(const xmlNode *n) { return n ? n->next : NULL; }
 xmlNodePtr php_dom_shim_node_prev(const xmlNode *n) { return n ? n->prev : NULL; }
 xmlDocPtr php_dom_shim_node_doc(const xmlNode *n) { return n ? n->doc : NULL; }
-xmlChar *php_dom_shim_node_content(const xmlNode *n) { return n ? n->content : NULL; }
-xmlNodePtr php_dom_shim_node_properties(const xmlNode *n) { return n ? (xmlNodePtr) n->properties : NULL; }
+/* Only the common prefix through `doc` is shared by all node structures.
+ * In particular, a DTD's hash tables overlap these xmlNode-only fields. */
+xmlChar *php_dom_shim_node_content(const xmlNode *n)
+{
+	if (n == NULL) return NULL;
+	switch (n->type) {
+		case XML_TEXT_NODE:
+		case XML_CDATA_SECTION_NODE:
+		case XML_COMMENT_NODE:
+		case XML_PI_NODE:
+		case XML_ENTITY_REF_NODE:
+			return n->content;
+		case XML_ENTITY_DECL:
+			return ((const xmlEntity *) n)->content;
+		default:
+			return NULL;
+	}
+}
+xmlNodePtr php_dom_shim_node_properties(const xmlNode *n)
+{
+	return n && n->type == XML_ELEMENT_NODE ? (xmlNodePtr) n->properties : NULL;
+}
 void php_dom_shim_restore_property(xmlNodePtr node, xmlAttrPtr attr, xmlAttrPtr previous)
 {
 	xmlAttrPtr next = previous ? previous->next : node->properties;
@@ -145,8 +165,15 @@ void php_dom_shim_restore_property(xmlNodePtr node, xmlAttrPtr attr, xmlAttrPtr 
 int php_dom_shim_node_line(const xmlNode *n) { return n ? (int) xmlGetLineNo(n) : 0; }
 void php_dom_shim_node_set_first_line(xmlNodePtr n) { n->line = 1; }
 void php_dom_shim_node_set_line(xmlNodePtr n, unsigned short line) { n->line = line; }
-xmlNsPtr php_dom_shim_node_ns(const xmlNode *n) { return n ? n->ns : NULL; }
-xmlNsPtr php_dom_shim_node_ns_def(const xmlNode *n) { return n ? n->nsDef : NULL; }
+xmlNsPtr php_dom_shim_node_ns(const xmlNode *n)
+{
+	return n && (n->type == XML_ELEMENT_NODE || n->type == XML_ATTRIBUTE_NODE
+		|| n->type == XML_NAMESPACE_DECL) ? n->ns : NULL;
+}
+xmlNsPtr php_dom_shim_node_ns_def(const xmlNode *n)
+{
+	return n && n->type == XML_ELEMENT_NODE ? n->nsDef : NULL;
+}
 void php_dom_shim_node_set_ns_def(xmlNodePtr n, xmlNsPtr ns) { if (n) n->nsDef = ns; }
 void php_dom_shim_node_set_ns(xmlNodePtr n, xmlNsPtr ns) { if (n) n->ns = ns; }
 void php_dom_shim_node_set_name(xmlNodePtr n, const xmlChar *name) { if (n) n->name = name; }

@@ -208,6 +208,52 @@ all five predefined references, plus multiple references to a shared entity.
 Release built with zero warnings, and formatting checks passed.
 DTD and other native-node crashes remain open.
 
+### Post-baseline DOM native DTD verification (2026-11-18)
+
+The native accessors now distinguish the common node header from type-specific
+fields. DTD declaration tables, document metadata and declaration structures
+must not be interpreted as an ordinary node's namespace, content or attribute
+list. DTD equality reads the DTD name and public/system identifiers directly.
+
+`createDocumentType()` now creates a genuinely document-less DTD in the
+requested legacy/modern API family. Its wrapper owns it and releases it with
+`xmlFreeDtd()`; lists/maps retain that wrapper and trace the reference for GC.
+Synthetic notation nodes use their matching destructor. Document-associated
+nodes continue to retain `DocRef`. Document-less baseURI/textContent reads
+follow the pinned reference's fallback behavior.
+
+Against PHP 8.5.14-dev (`50207d1f5ad`), `modern/common/gh21097.phpt` and the
+new `php_src_lang/dom_dtd_native_nodes.php` regression match merged output and
+exit status byte for byte. The regression covers repeated standalone DTD
+release, lists/maps outliving their DTD variable, nonempty declaration tables,
+DTD equality, declaration wrappers outliving their document variable, and
+GH-25268 declaration clone rejection. The original
+`modern/xml/gh25268_declarations.phpt` also passes.
+
+The complete 910-case `ext/dom` suite went from 609 pass / 261 fail / 39 skip /
+1 stale to 610 pass / 260 fail / 39 skip / 1 stale. Only `gh21097.phpt` changed
+verdict; no new failures appeared. All four baseline SIGSEGVs are gone:
+`gh21097.phpt`, `domobject_debug_handler.phpt`,
+`modern/spec/Document_implementation_createDocument.phpt`, and
+`DOMNode_isEqualNode.phpt`. The latter three still have pre-existing output
+or semantic differences (the equality test remains stale).
+
+DTD clone/import behavior remains unfinished. In particular, adding
+`xmlCopyDtd()` with the source document pointer would create a detached root
+which neither the wrapper nor `xmlFreeDoc()` owns under the current model.
+A future implementation must explicitly own detached DTD roots and preserve
+live declaration wrappers during transfer/release; no such leaking clone path
+is added here. A modern cloned-notation probe also crashes the pinned reference
+itself, so it is not used as a byte-parity acceptance case.
+
+`cargo test` passed (630 tests, 2 ignored), and `cargo fmt --all --check`
+was clean. `tests/run.sh` reported 1,030 pass / 4 fail / 0 skip; all four
+failures (`datetime/timezone_dst.php`, `memory/native_gc_opaque.php`,
+`network/tcp.php`, `reflection/declared_registry.php`) were reproduced with
+the saved pre-fix binary, with identical output and exit status before/after.
+Release builds reported zero warnings. Run artifacts are under
+`target/dom-dtd-fix/`.
+
 ## P0 — infrastructure, do before the next wave
 
 These are cheaper than the extensions they unblock, and several are prerequisites

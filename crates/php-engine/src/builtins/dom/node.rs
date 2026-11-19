@@ -945,7 +945,7 @@ pub fn node_content_bytes(n: *mut ffi::xmlNode) -> Vec<u8> {
 /// `dom_node_text_content_read`.
 fn text_content(_vm: &mut Vm, o: &ZObj, nodep: *mut ffi::xmlNode) -> Zval {
     let kind = node_type(nodep);
-    if kind == XML_NOTATION_NODE {
+    if kind == XML_NOTATION_NODE || (kind == XML_DTD_NODE && doc_of(o).is_null()) {
         return Zval::Str(ZStr::empty());
     }
     if matches!(
@@ -1009,9 +1009,6 @@ fn base_uri(vm: &mut Vm, o: &ZObj, nodep: *mut ffi::xmlNode) -> Zval {
     let d = docref_of(o)
         .map(|d| d.ptr())
         .unwrap_or(std::ptr::null_mut());
-    if d.is_null() {
-        return Zval::Null;
-    }
     let base = unsafe { ffi::xmlNodeGetBase(d, nodep) };
     if !base.is_null() {
         let v = xmlbytes(base);

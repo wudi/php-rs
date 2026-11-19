@@ -42,6 +42,8 @@ pub enum ListKind {
 pub struct ListData {
     pub base: Cell<*mut ffi::xmlNode>,
     pub doc: Rc<DocRef>,
+    /// A document-less DTD is owned by its wrapper, not by DocRef.
+    owner: Option<Zval>,
     pub kind: ListKind,
     /// `dom_nnodemap_object::cached_length`, only for the debug dump
     pub cached_length: Cell<i64>,
@@ -359,6 +361,7 @@ fn list_create(_vm: &mut Vm, _ce: &Rc<crate::class::ClassEntry>) -> Extra {
     Extra::Native(Box::new(ListData {
         base: Cell::new(std::ptr::null_mut()),
         doc: DocRef::new(std::ptr::null_mut(), false),
+        owner: None,
         kind: ListKind::Children,
         cached_length: Cell::new(-1),
     }))
@@ -383,6 +386,9 @@ fn new_list_object(
         d.base.set(base);
         d.doc = doc.clone();
         d.kind = kind.clone();
+        if doc.ptr().is_null() && node_of(owner).is_some_and(|n| node_type(n) == XML_DTD_NODE) {
+            d.owner = Some(Zval::Obj(owner.clone()));
+        }
     });
     Zval::Obj(o)
 }
@@ -511,6 +517,7 @@ pub fn list_create_extra() -> crate::object::Extra {
     crate::object::Extra::Native(Box::new(ListData {
         base: Cell::new(std::ptr::null_mut()),
         doc: DocRef::new(std::ptr::null_mut(), false),
+        owner: None,
         kind: ListKind::Children,
         cached_length: Cell::new(-1),
     }))
@@ -635,6 +642,7 @@ impl ListProbe {
         let data = ListData {
             base: Cell::new(self.base),
             doc: self.doc.clone(),
+            owner: None,
             kind: self.kind.clone(),
             cached_length: Cell::new(-1),
         };
@@ -978,6 +986,9 @@ pub fn html_title(vm: &mut Vm, owner: &ZObj, doc_node: *mut ffi::xmlNode) -> Zva
 
 impl crate::object::NativeData for ListData {
     fn trace(&self, visit: &mut dyn FnMut(&Zval)) {
+        if let Some(owner) = &self.owner {
+            visit(owner);
+        }
         if let ListKind::Nodes(nodes) = &self.kind {
             for node in nodes {
                 visit(node);

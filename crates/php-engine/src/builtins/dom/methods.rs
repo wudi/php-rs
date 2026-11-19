@@ -923,6 +923,13 @@ fn nodes_equal(a: *mut ffi::xmlNode, b: *mut ffi::xmlNode) -> bool {
         return false;
     }
     match node_type(a) {
+        XML_DTD_NODE => unsafe {
+            return node_name_bytes(a) == node_name_bytes(b)
+                && xmlbytes(ffi::php_dom_shim_dtd_external_id(a.cast()))
+                    == xmlbytes(ffi::php_dom_shim_dtd_external_id(b.cast()))
+                && xmlbytes(ffi::php_dom_shim_dtd_system_id(a.cast()))
+                    == xmlbytes(ffi::php_dom_shim_dtd_system_id(b.cast()));
+        },
         XML_ELEMENT_NODE => {
             if qualified_name(a, false) != qualified_name(b, false) {
                 return false;

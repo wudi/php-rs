@@ -504,17 +504,13 @@ pub fn create_document_type(
     public_id: &[u8],
     system_id: &[u8],
 ) -> Zval {
-    let _ = impl_obj;
-    let docp = unsafe { ffi::xmlNewDoc(std::ptr::null()) };
-    if docp.is_null() {
-        return Zval::Null;
-    }
+    let modern = impl_obj.ce().lcname.as_bytes() == b"dom\\implementation";
     let name = cstr(qname);
     let pid = cstr(public_id);
     let sid = cstr(system_id);
     let dtd = unsafe {
-        ffi::xmlCreateIntSubset(
-            docp,
+        ffi::xmlNewDtd(
+            std::ptr::null_mut(),
             name.as_ptr(),
             if public_id.is_empty() {
                 std::ptr::null()
@@ -529,13 +525,13 @@ pub fn create_document_type(
         )
     };
     if dtd.is_null() {
-        unsafe { ffi::xmlFreeDoc(docp) };
         return Zval::Null;
     }
-    let docref = DocRef::new(docp, false);
-    // the DTD is wrapped on its own (the document it lives in is dropped when
-    // the wrapper's DocRef dies, which is the reference's lifetime)
+    // A new DocumentType has no owner document. Its wrapper owns the DTD
+    // until insertion transfers it to a document; do not invent a hidden doc.
+    let docref = DocRef::new(std::ptr::null_mut(), modern);
     let Some((kind, ce)) = class_for_node_in_doc(vm, dtd as *mut ffi::xmlNode, &docref) else {
+        unsafe { ffi::xmlFreeDtd(dtd) };
         return Zval::Null;
     };
     match wrap_node(vm, dtd as *mut ffi::xmlNode, docref, kind, &ce) {

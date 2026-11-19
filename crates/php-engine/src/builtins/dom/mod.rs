@@ -189,8 +189,8 @@ impl Drop for NodeData {
         }
         // A document owns its tree (`DocRef::drop`), and a document node's
         // `doc` is itself, so both shapes must be left alone here. Only a
-        // document-less copy (XMLReader::expand() without a base node) is
-        // owned by its wrapper.
+        // document-less node (a standalone DTD or XMLReader::expand() without
+        // a base node) is owned by its wrapper.
         if n.is_null() || !unsafe { ffi::php_dom_shim_node_doc(n) }.is_null() {
             return;
         }
@@ -202,6 +202,18 @@ impl Drop for NodeData {
             }
             if ffi::php_dom_shim_node_parent(n).is_null() {
                 let kind = ffi::php_dom_shim_node_type(n);
+                if kind == XML_DTD_NODE {
+                    // Declaration lists and hash tables share entries. The
+                    // DTD destructor alone owns their traversal and release.
+                    forget_object(n);
+                    ffi::xmlFreeDtd(n.cast());
+                    return;
+                }
+                if kind == XML_NOTATION_NODE {
+                    forget_object(n);
+                    ffi::php_dom_shim_free_notation(n);
+                    return;
+                }
                 // Entity reference children point to shared declarations,
                 // including libxml's static predefined entities.
                 if kind != XML_ENTITY_REF_NODE {
