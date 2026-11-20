@@ -39,7 +39,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::{Rc, Weak};
 
-use cranelift::codegen::ir::UserFuncName;
+use cranelift::codegen::ir::{StackSlot, UserFuncName};
 use cranelift::jit::{JITBuilder, JITModule};
 use cranelift::module::{Linkage, Module, default_libcall_names};
 use cranelift::prelude::*;
@@ -142,6 +142,14 @@ const M_OBJ: u16 = 512;
 /// read it as the scalar.
 const M_NULLISH: u16 = 1024;
 
+/// A number whose kind is only known at run time: PHP's `int / int` is an int
+/// when the quotient is exact and a float otherwise. The word is the int, or
+/// the bits of the double, exactly like the single-tag forms; the kind travels
+/// in a companion slot, so the ops that accept `M_NUM` pass it to their helper
+/// at run time. Everything else (arithmetic, calls, returns, keys) needs one
+/// static tag and rejects the body, which then retries without this tag.
+const M_NUM: u16 = 2048;
+
 /// Marks a signature as belonging to whole-program mode (the entry point and
 /// every function it calls). It sits past the last 4-bit parameter field, so
 /// `tags_of` ignores it while the variant cache keeps it separate: an
@@ -180,7 +188,7 @@ fn array_tag(t: u16) -> Option<u16> {
 fn is_single(t: u16) -> bool {
     matches!(
         t,
-        M_INT | M_BOOL | M_FLOAT | M_STR | M_ARR | M_ARR_STR | M_ARR_ANY | M_OBJ
+        M_INT | M_BOOL | M_FLOAT | M_STR | M_ARR | M_ARR_STR | M_ARR_ANY | M_OBJ | M_NUM
     )
 }
 
@@ -200,6 +208,7 @@ fn null_ok(inst: &Inst) -> bool {
         | Inst::RopeAdd { .. }
         | Inst::IssetEmpty { .. }
         | Inst::IssetDim { .. }
+        | Inst::TypeCheck { .. }
         | Inst::Send { .. } => true,
         // arithmetic, concat and `<=>` use null as 0 / the empty string;
         // every other binary op and every unary op deopts to the interpreter
@@ -286,7 +295,7 @@ const ARENA_BUDGET: usize = 8 << 20;
 /// it there. The same poll bounds the arena.
 unsafe extern "C" fn safepoint(vm: *const crate::vm::Vm, arena: *const Arena) -> i32 {
     let vm = unsafe { &*vm };
-    let over = unsafe { &*arena }.bytes > ARENA_BUDGET;
+    let over = unsafe { &*arena }.over;
     (over | crate::builtins::pcntl::interrupt_queued() | (vm.timer.armed() && vm.timer.expired()))
         as i32
 }
@@ -298,8 +307,16 @@ unsafe extern "C" fn safepoint(vm: *const crate::vm::Vm, arena: *const Arena) ->
 /// interpreter must not see any lasting effect of the abandoned native run.
 #[derive(Default)]
 struct Arena {
-    strings: Vec<Box<ZStr>>,
+    /// Strings live in fixed-size chunks, so one allocation serves many; a
+    /// slot's pointer stays valid because a chunk never moves.
+    strings: Vec<Box<[ZStr; STR_CHUNK]>>,
+    /// how many of their entries are in use
+    str_used: usize,
     arrays: Vec<Box<Rc<ZArray>>>,
+    /// buffers of strings this arena freed, for the next concatenation to
+    /// build in: a loop that makes and drops a string per iteration then pays
+    /// one allocation per string, not two
+    spare: Vec<Vec<u8>>,
     /// Node storage for whole-program mode: fixed-size zeroed chunks. These
     /// bytes are deliberately not counted in `bytes` (the 8 MB budget would
     /// deopt every real tree) nor in the interpreter's heap model; the arena
@@ -314,6 +331,9 @@ struct Arena {
     argv: Vec<Option<i64>>,
     /// bytes allocated in this arena, checked at each safepoint poll
     bytes: usize,
+    /// the peak passed the budget: a rewind restores `bytes`, so the poll
+    /// reads this flag instead of the current total
+    over: bool,
     /// what compiled `echo`s produced, handed to the output on return.
     /// shortcut: an output handler sees one flush per compiled call, not one
     /// per `echo`; nothing user-visible can run between them, so only a
@@ -321,14 +341,87 @@ struct Arena {
     pub(crate) out: Vec<u8>,
 }
 
+/// Strings per arena chunk.
+const STR_CHUNK: usize = 32;
+
 impl Arena {
+    /// Charge an allocation against the budget. A loop's back edge may hand
+    /// the same bytes back, so the peak is what the safepoint answers.
+    fn charge(&mut self, n: usize) {
+        self.bytes += n;
+        self.over |= self.bytes > ARENA_BUDGET;
+    }
+
     fn alloc(&mut self, s: ZStr) -> *const ZStr {
-        let b = Box::new(s);
-        self.bytes += std::mem::size_of::<ZStr>() + b.len();
-        // the box's contents do not move when the vector reallocates
-        let p = &*b as *const ZStr;
-        self.strings.push(b);
-        p
+        let n = std::mem::size_of::<ZStr>() + s.len();
+        self.charge(n);
+        if self.str_used == self.strings.len() * STR_CHUNK {
+            self.strings
+                .push(Box::new(std::array::from_fn(|_| ZStr::empty())));
+        }
+        let at = self.str_used;
+        self.str_used += 1;
+        let chunk = &mut self.strings[at / STR_CHUNK];
+        chunk[at % STR_CHUNK] = s;
+        &chunk[at % STR_CHUNK]
+    }
+
+    /// A buffer to build a string in: one freed since the last rewind when
+    /// there is one, else a fresh allocation.
+    fn buf(&mut self, need: usize) -> Vec<u8> {
+        match self.spare.pop() {
+            Some(mut v) => {
+                v.clear();
+                v
+            }
+            None => Vec::with_capacity(need),
+        }
+    }
+
+    /// A buffer whose size is not known yet, from the same pool.
+    fn spare_buf(&mut self) -> Vec<u8> {
+        match self.spare.pop() {
+            Some(mut v) => {
+                v.clear();
+                v
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Keep a freed string's buffer for the next one. Only a buffer nothing
+    /// else holds and of modest size is kept: a shared `Rc` has other owners,
+    /// and a big buffer would pin its bytes in the arena.
+    fn recycle(&mut self, s: ZStr) {
+        /// buffers the arena keeps for reuse
+        const SPARE: usize = 16;
+        /// largest buffer kept, in bytes
+        const MAX: usize = 1 << 12;
+        if self.spare.len() < SPARE
+            && s.len() <= MAX
+            && let Some(v) = s.try_into_vec()
+            && v.capacity() <= MAX
+        {
+            self.spare.push(v);
+        }
+    }
+
+    /// Free the strings from `n` on: their boxes are reused by the next
+    /// iteration, and their `Rc`s drop here.
+    fn truncate_strings(&mut self, n: usize) {
+        if n >= self.str_used {
+            return;
+        }
+        for i in n..self.str_used {
+            let s = std::mem::replace(
+                &mut self.strings[i / STR_CHUNK][i % STR_CHUNK],
+                ZStr::empty(),
+            );
+            self.recycle(s);
+        }
+        // the chunks stay for the next iteration: at most one iteration's
+        // worth, and `over` bounds the peak either way
+        self.str_used = n;
     }
 
     /// One slot's reference to an array: the `Rc` lives in a box the arena
@@ -337,8 +430,9 @@ impl Arena {
     fn alloc_arr(&mut self, a: Rc<ZArray>) -> *const Rc<ZArray> {
         // the array's own header counts as well: a loop that makes a small
         // array per iteration must reach the budget, not just its box
-        self.bytes +=
+        let n =
             std::mem::size_of::<Rc<ZArray>>() + std::mem::size_of::<ZArray>() + a.memory_usage();
+        self.charge(n);
         let b = Box::new(a);
         let p = &*b as *const Rc<ZArray>;
         self.arrays.push(b);
@@ -372,6 +466,31 @@ impl Arena {
     }
 }
 
+/// Record the arena's position at a loop entry (strings, arrays, bytes), so
+/// the loop's back edge can free what one iteration allocated.
+unsafe extern "C" fn rt_arena_mark(arena: *const Arena, out: *mut usize) {
+    let a = unsafe { &*arena };
+    unsafe {
+        out.write(a.str_used);
+        out.add(1).write(a.arrays.len());
+        out.add(2).write(a.bytes);
+    }
+}
+
+/// Free everything the loop allocated since its entry. The ownership analysis
+/// (`rewind_sites`) proved that no slot which survives the back edge or leaves
+/// the loop refers to one of these values; strings and arrays an interpreter
+/// value already holds keep their bytes through their own `Rc`.
+unsafe extern "C" fn rt_arena_rewind(arena: *mut Arena, mark: *const usize) {
+    let a = unsafe { &mut *arena };
+    let (s, r, b) = unsafe { (*mark, *mark.add(1), *mark.add(2)) };
+    a.truncate_strings(s);
+    a.arrays.truncate(r);
+    // a mark recorded before an enclosing loop rewound is behind the arena's
+    // accounting, which must not grow
+    a.bytes = a.bytes.min(b);
+}
+
 /// An empty array for a literal or an `INIT_ARRAY`.
 unsafe extern "C" fn rt_arr_new(arena: *mut Arena) -> *const Rc<ZArray> {
     unsafe { &mut *arena }.alloc_arr(Rc::new(ZArray::new()))
@@ -397,7 +516,7 @@ unsafe extern "C" fn rt_arr_set(
     let shared = Rc::strong_count(unsafe { &*p }) > 1;
     let a = Rc::make_mut(unsafe { &mut *p });
     if shared {
-        unsafe { &mut *arena }.bytes += a.memory_usage();
+        unsafe { &mut *arena }.charge(a.memory_usage());
     }
     // a string element is the arena's own allocation: the array is kept in
     // that same arena, so it cannot outlive the value it points at
@@ -520,11 +639,12 @@ unsafe extern "C" fn rt_fetch_const(
 
 /// `global $name` bound into a compiled CV. The JIT slot holds a copy of the
 /// value, not the `ZRef` alias the interpreter creates, so this is only sound
-/// for a body that neither writes that CV nor calls anything that could change
-/// the global; `build()` enforces both. Like `rt_fetch_const`, the value is
-/// re-read from the VM's current globals on every call. A tag mismatch deopts
-/// so the interpreter replays with
-/// the exact current state.
+/// for a body that never writes that CV; `build()` enforces that. Like
+/// `rt_fetch_const`, the value is re-read from the VM's current globals on
+/// every call, so a call inside the body cannot leave it stale: no lowered op
+/// writes the global table, and a call that could deopts and replays the whole
+/// body. A tag mismatch deopts so the interpreter replays with the exact
+/// current state.
 unsafe extern "C" fn rt_bind_global(
     vm: *const crate::vm::Vm,
     arena: *mut Arena,
@@ -617,11 +737,12 @@ unsafe extern "C" fn rt_dtoi(f: f64, out: *mut i64) -> i32 {
     0
 }
 
-/// `$slot .= rhs`: always a fresh string, exactly like [`rt_concat`]. Compiled
-/// slots share a string by holding the same pointer, so its refcount cannot
-/// say whether another slot or an array element still holds it; appending in
-/// place would be seen through that alias. Null deoptimises for the same
-/// reason as [`rt_concat`].
+/// `$slot .= rhs`: always a fresh string, exactly like [`rt_concat`]. A slot
+/// that may share its string with another slot (a copy, an argument buffer, a
+/// cast that returns the same pointer) cannot be grown in place, because the
+/// refcount would not show that alias; `grow_sites()` rejects those slots and
+/// they take this helper. Null deoptimises for the same reason as
+/// [`rt_concat`].
 unsafe extern "C" fn rt_append(
     vm: *mut crate::vm::Vm,
     arena: *mut Arena,
@@ -640,7 +761,8 @@ unsafe extern "C" fn rt_append(
         return std::ptr::null();
     };
     let z = unsafe { &*p };
-    let mut v = Vec::with_capacity(z.len() + y.len());
+    let arena = unsafe { &mut *arena };
+    let mut v = arena.buf(z.len() + y.len());
     v.extend_from_slice(z);
     v.extend_from_slice(&y);
     let s = if z.is_valid_utf8() && y.is_valid_utf8() {
@@ -648,7 +770,76 @@ unsafe extern "C" fn rt_append(
     } else {
         ZStr::new(v)
     };
-    unsafe { &mut *arena }.alloc(s)
+    arena.alloc(s)
+}
+
+/// A literal string's bytes belong to the op array, so the slot takes its own
+/// copy (`zend_string_dup`) and a later `.=` may grow it in place.
+unsafe extern "C" fn rt_str_copy(arena: *mut Arena, p: *const ZStr) -> *const ZStr {
+    let z = unsafe { &*p };
+    let arena = unsafe { &mut *arena };
+    let mut v = arena.buf(z.len());
+    v.extend_from_slice(z);
+    let s = if z.is_valid_utf8() {
+        ZStr::new_valid_utf8(v)
+    } else {
+        ZStr::new(v)
+    };
+    arena.alloc(s)
+}
+
+/// `$slot .= rhs` for a slot whose string nothing else holds: Zend's own
+/// fast path, `!ZSTR_IS_INTERNED && Z_REFCOUNT == 1`, then
+/// `zend_string_extend`. The refcount still sees every holder the compiled
+/// subset shares with the interpreter (an array element, a return value), so
+/// a shared buffer separates into a copy instead of being mutated under them.
+unsafe extern "C" fn rt_append_grow(
+    vm: *mut crate::vm::Vm,
+    arena: *mut Arena,
+    p: *mut ZStr,
+    b: i64,
+    tb: i32,
+) -> *const ZStr {
+    let vm = unsafe { &mut *vm };
+    if tb as u16 == M_FLOAT && f64::from_bits(b as u64).is_nan() {
+        return std::ptr::null();
+    }
+    // a string operand is its own text, and it is a different value than the
+    // slot's own box (`$s .= $s` excludes itself): append its bytes without a
+    // refcount round trip
+    let scratch;
+    let y: &ZStr = if tb as u16 == M_STR && b != p as i64 {
+        unsafe { &*(b as *const ZStr) }
+    } else {
+        let Some(v) = (unsafe { zval_word(b, tb) }) else {
+            return std::ptr::null();
+        };
+        match vm.to_zstr(&v) {
+            Some(s) => {
+                scratch = s;
+                &scratch
+            }
+            None => return std::ptr::null(),
+        }
+    };
+    let z = unsafe { &mut *p };
+    if !z.is_interned() && z.rc_count() == 1 {
+        let before = z.len();
+        z.append(y);
+        let grew = z.len() - before;
+        unsafe { &mut *arena }.charge(grew);
+        return p;
+    }
+    let arena = unsafe { &mut *arena };
+    let mut v = arena.buf(z.len() + y.len());
+    v.extend_from_slice(z);
+    v.extend_from_slice(y);
+    let s = if z.is_valid_utf8() && y.is_valid_utf8() {
+        ZStr::new_valid_utf8(v)
+    } else {
+        ZStr::new(v)
+    };
+    arena.alloc(s)
 }
 
 /// `echo $v`: the value's text, appended to the invocation's output. Compiled
@@ -660,7 +851,7 @@ unsafe extern "C" fn rt_echo(vm: *mut crate::vm::Vm, arena: *mut Arena, v: i64, 
     let Some(s) = (unsafe { word_text(&mut *vm, v, tag) }) else {
         return 1;
     };
-    arena.bytes += s.len();
+    arena.charge(s.len());
     arena.out.extend_from_slice(&s);
     0
 }
@@ -704,6 +895,100 @@ unsafe extern "C" fn rt_argv(arena: *mut Arena, i: i64, out: *mut i64) -> i32 {
     }
 }
 
+/// A pure internal call. The word layout is the one the accepted tags give the
+/// argument buffer; `INTRINSIC_DEOPT` sends the call back to the interpreter,
+/// which performs the conversion or throw this helper does not.
+unsafe extern "C" fn rt_intrinsic(
+    vm: *mut crate::vm::Vm,
+    arena: *mut Arena,
+    id: i32,
+    args: *const i64,
+    out: *mut i64,
+) -> i32 {
+    let a = unsafe { std::slice::from_raw_parts(args, 2) };
+    let v = match id {
+        x if x == Intrinsic::Strlen as i32 => unsafe { (&*(a[0] as *const ZStr)).len() as i64 },
+        x if x == Intrinsic::Count as i32 => unsafe { (*(a[0] as *const Rc<ZArray>)).len() as i64 },
+        x if x == Intrinsic::Hrtime as i32 => {
+            let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+            ts.tv_sec * 1_000_000_000 + ts.tv_nsec
+        }
+        x if x == Intrinsic::Intdiv as i32 => {
+            let (n, d) = (a[0], a[1]);
+            if d == 0 || (n == i64::MIN && d == -1) {
+                return INTRINSIC_DEOPT as i32;
+            }
+            n / d
+        }
+        x if x == Intrinsic::Abs as i32 => {
+            // abs(PHP_INT_MIN) is the float 9.22e18
+            if a[0] == i64::MIN {
+                return INTRINSIC_DEOPT as i32;
+            }
+            a[0].abs()
+        }
+        x if x == Intrinsic::Range as i32 => {
+            // Long/Long with step 1 cannot warn or throw, so the builtin's own
+            // implementation is safe to call; a range long enough to need the
+            // memory limit is the interpreter's to build
+            let (start, end) = (a[0], a[1]);
+            let span = (end as i128 - start as i128).unsigned_abs();
+            if span > RANGE_CAP {
+                return INTRINSIC_DEOPT as i32;
+            }
+            let mut argv = [Zval::Long(start), Zval::Long(end)];
+            let Zval::Arr(arr) = crate::builtins::array::range(unsafe { &mut *vm }, &mut argv)
+            else {
+                return INTRINSIC_DEOPT as i32;
+            };
+            unsafe { &mut *arena }.alloc_arr(arr) as *const Rc<ZArray> as i64
+        }
+        _ => return INTRINSIC_DEOPT as i32,
+    };
+    unsafe { *out = v };
+    0
+}
+
+/// The longest `range()` a native body builds before the interpreter takes
+/// over: the native arena is not counted against the PHP memory limit.
+const RANGE_CAP: u128 = 1 << 20;
+
+/// `int / int`: PHP's result kind depends on the values, so the helper writes
+/// the value word and its tag (`M_INT` or `M_FLOAT`) into a pair. The
+/// interpreter still throws on a zero divisor, so that case replays.
+unsafe extern "C" fn rt_num_div(a: i64, b: i64, out: *mut i64) -> i32 {
+    if b == 0 {
+        return 1;
+    }
+    let (word, t) = if a == i64::MIN && b == -1 {
+        // a quotient that does not fit an int is the double PHP returns
+        ((-(a as f64)).to_bits() as i64, M_FLOAT)
+    } else if a % b == 0 {
+        (a / b, M_INT)
+    } else {
+        ((a as f64 / b as f64).to_bits() as i64, M_FLOAT)
+    };
+    unsafe {
+        *out = word;
+        *out.add(1) = t as i64;
+    }
+    0
+}
+
+/// The text `(string)$v` renders without work - an int's digits, a bool's
+/// "1", nothing for false or null - appended to `buf`. Any other tag is
+/// `None`: the general conversion needs the `Vm`.
+fn word_into(buf: &mut Vec<u8>, v: i64, tag: u16) -> Option<()> {
+    match tag {
+        M_INT => buf.extend_from_slice(itoa::Buffer::new().format(v).as_bytes()),
+        M_BOOL if v != 0 => buf.push(b'1'),
+        M_BOOL | M_NULL => {}
+        _ => return None,
+    }
+    Some(())
+}
+
 /// `ROPE_INIT`: the operand's text, for the rope the following `ROPE_ADD`s
 /// extend. A string operand already is its own text, and compiled code never
 /// rewrites one in place, so it is shared rather than copied.
@@ -713,13 +998,21 @@ unsafe extern "C" fn rt_rope(
     v: i64,
     tag: i32,
 ) -> *const ZStr {
-    if tag as u16 == M_STR {
+    let t = tag as u16;
+    if t == M_STR {
         return v as *const ZStr;
     }
-    match unsafe { word_text(&mut *vm, v, tag) } {
-        Some(s) => unsafe { &mut *arena }.alloc(s),
-        None => std::ptr::null(),
+    // Formatting straight into a pooled buffer skips the `String` the
+    // general path allocates per conversion.
+    let mut buf = unsafe { &mut *arena }.spare_buf();
+    if word_into(&mut buf, v, t).is_none() {
+        return match unsafe { word_text(&mut *vm, v, tag) } {
+            Some(s) => unsafe { &mut *arena }.alloc(s),
+            None => std::ptr::null(),
+        };
     }
+    let s = ZStr::new(buf);
+    unsafe { &mut *arena }.alloc(s)
 }
 
 /// The scalar a slot word holds, for a runtime helper. `None` is a tag a slot
@@ -735,9 +1028,62 @@ unsafe fn zval_word(word: i64, tag: i32) -> Option<Zval> {
     })
 }
 
-/// `.`: convert both operands the way `zval_get_string` does and join them.
-/// Null deoptimises, so a warning (a NaN conversion) stays with the
+/// Join both operands' text the way `zval_get_string` and `.` do, writing it
+/// to `v`. `None` deoptimises: a warning (a NaN conversion) stays with the
 /// interpreter that replays the call.
+unsafe fn concat_into(
+    vm: &mut crate::vm::Vm,
+    v: &mut Vec<u8>,
+    a: i64,
+    ta: i32,
+    b: i64,
+    tb: i32,
+) -> Option<bool> {
+    if (ta as u16 == M_FLOAT && f64::from_bits(a as u64).is_nan())
+        || (tb as u16 == M_FLOAT && f64::from_bits(b as u64).is_nan())
+    {
+        return None;
+    }
+    // the operand kinds `zval_get_string` turns into text without work: a
+    // string's own bytes, an int's digits on the stack, a bool's "1". Joining
+    // them here avoids a temporary `ZVal` and `ZStr` per operand.
+    let text = |t: u16| matches!(t, M_STR | M_INT | M_BOOL | M_NULL);
+    let (ta, tb) = (ta as u16, tb as u16);
+    if text(ta) && text(tb) {
+        let (mut ab, mut bb) = (itoa::Buffer::new(), itoa::Buffer::new());
+        let x: &[u8] = match ta {
+            M_INT => ab.format(a).as_bytes(),
+            M_STR => unsafe { (*(a as *const ZStr)).as_bytes() },
+            M_BOOL if a != 0 => &b"1"[..],
+            _ => &b""[..],
+        };
+        let y: &[u8] = match tb {
+            M_INT => bb.format(b).as_bytes(),
+            M_STR => unsafe { (*(b as *const ZStr)).as_bytes() },
+            M_BOOL if b != 0 => &b"1"[..],
+            _ => &b""[..],
+        };
+        let valid = (ta != M_STR || unsafe { (*(a as *const ZStr)).is_valid_utf8() })
+            && (tb != M_STR || unsafe { (*(b as *const ZStr)).is_valid_utf8() });
+        v.extend_from_slice(x);
+        v.extend_from_slice(y);
+        return Some(valid);
+    }
+    let (Some(x), Some(y)) = (unsafe { zval_word(a, ta as i32) }, unsafe {
+        zval_word(b, tb as i32)
+    }) else {
+        return None;
+    };
+    let (Some(x), Some(y)) = (vm.to_zstr(&x), vm.to_zstr(&y)) else {
+        return None;
+    };
+    v.extend_from_slice(&x);
+    v.extend_from_slice(&y);
+    // ZSTR_COPY_CONCAT_PROPERTIES_BOTH
+    Some(x.is_valid_utf8() && y.is_valid_utf8())
+}
+
+/// `.` into a fresh string.
 unsafe extern "C" fn rt_concat(
     vm: *mut crate::vm::Vm,
     arena: *mut Arena,
@@ -748,26 +1094,95 @@ unsafe extern "C" fn rt_concat(
 ) -> *const ZStr {
     let vm = unsafe { &mut *vm };
     let arena = unsafe { &mut *arena };
-    if (ta as u16 == M_FLOAT && f64::from_bits(a as u64).is_nan())
-        || (tb as u16 == M_FLOAT && f64::from_bits(b as u64).is_nan())
-    {
-        return std::ptr::null();
-    }
-    let (Some(x), Some(y)) = (unsafe { zval_word(a, ta) }, unsafe { zval_word(b, tb) }) else {
+    let mut v = arena.spare_buf();
+    let Some(valid) = (unsafe { concat_into(vm, &mut v, a, ta, b, tb) }) else {
         return std::ptr::null();
     };
-    let (Some(x), Some(y)) = (vm.to_zstr(&x), vm.to_zstr(&y)) else {
-        return std::ptr::null();
-    };
-    let mut v = Vec::with_capacity(x.len() + y.len());
-    v.extend_from_slice(&x);
-    v.extend_from_slice(&y);
-    // ZSTR_COPY_CONCAT_PROPERTIES_BOTH
-    let s = if x.is_valid_utf8() && y.is_valid_utf8() {
+    let s = if valid {
         ZStr::new_valid_utf8(v)
     } else {
         ZStr::new(v)
     };
+    arena.alloc(s)
+}
+
+/// `$slot = a . b`: the slot's own string, when nothing else holds it, is the
+/// result's buffer. Its old bytes are dead - the assignment overwrites them -
+/// and the ownership dataflow proved no other slot holds the pointer, so the
+/// loop `$s = "x" . $i;` rewrites one string instead of allocating one per
+/// iteration. `null` deoptimises, like [`concat_into`].
+unsafe extern "C" fn rt_concat_into(
+    vm: *mut crate::vm::Vm,
+    arena: *mut Arena,
+    old: *const ZStr,
+    a: i64,
+    ta: i32,
+    b: i64,
+    tb: i32,
+) -> *const ZStr {
+    let vm = unsafe { &mut *vm };
+    if !old.is_null() {
+        let z = unsafe { &mut *(old as *mut ZStr) };
+        let before = z.len();
+        if !z.is_interned()
+            && z.rc_count() == 1
+            && let Some(v) = z.rewrite()
+        {
+            let Some(valid) = (unsafe { concat_into(vm, v, a, ta, b, tb) }) else {
+                return std::ptr::null();
+            };
+            let len = v.len();
+            z.set_valid(valid);
+            // only the growth is new: the buffer is reused, so charging the
+            // whole string every iteration would reach the budget needlessly
+            unsafe { &mut *arena }.charge(len.saturating_sub(before));
+            return old;
+        }
+    }
+    let arena = unsafe { &mut *arena };
+    let mut v = arena.spare_buf();
+    let Some(valid) = (unsafe { concat_into(vm, &mut v, a, ta, b, tb) }) else {
+        return std::ptr::null();
+    };
+    let s = if valid {
+        ZStr::new_valid_utf8(v)
+    } else {
+        ZStr::new(v)
+    };
+    arena.alloc(s)
+}
+
+/// `$slot = (string)$v`: the same takeover as [`rt_concat_into`], so a loop
+/// converting a scalar rewrites one string instead of allocating one per
+/// iteration. `null` deoptimises.
+unsafe extern "C" fn rt_text_into(
+    arena: *mut Arena,
+    old: *const ZStr,
+    v: i64,
+    tag: i32,
+) -> *const ZStr {
+    if !old.is_null() {
+        let z = unsafe { &mut *(old as *mut ZStr) };
+        let before = z.len();
+        if !z.is_interned()
+            && z.rc_count() == 1
+            && let Some(buf) = z.rewrite()
+        {
+            if word_into(buf, v, tag as u16).is_none() {
+                return std::ptr::null();
+            }
+            let (len, valid) = (buf.len(), buf.is_empty());
+            z.set_valid(valid);
+            unsafe { &mut *arena }.charge(len.saturating_sub(before));
+            return old;
+        }
+    }
+    let arena = unsafe { &mut *arena };
+    let mut buf = arena.spare_buf();
+    if word_into(&mut buf, v, tag as u16).is_none() {
+        return std::ptr::null();
+    }
+    let s = ZStr::new(buf);
     arena.alloc(s)
 }
 
@@ -796,10 +1211,16 @@ unsafe extern "C" fn rt_str_truthy(a: *const ZStr) -> i32 {
 #[derive(Clone, Copy)]
 struct Rt {
     concat: cranelift::codegen::ir::FuncRef,
+    concat_into: cranelift::codegen::ir::FuncRef,
+    text_into: cranelift::codegen::ir::FuncRef,
+    mark: cranelift::codegen::ir::FuncRef,
+    rewind: cranelift::codegen::ir::FuncRef,
     compare: cranelift::codegen::ir::FuncRef,
     ident: cranelift::codegen::ir::FuncRef,
     truthy: cranelift::codegen::ir::FuncRef,
     append: cranelift::codegen::ir::FuncRef,
+    append_grow: cranelift::codegen::ir::FuncRef,
+    str_copy: cranelift::codegen::ir::FuncRef,
     echo: cranelift::codegen::ir::FuncRef,
     rope: cranelift::codegen::ir::FuncRef,
     arr_new: cranelift::codegen::ir::FuncRef,
@@ -812,6 +1233,8 @@ struct Rt {
     bind_global: cranelift::codegen::ir::FuncRef,
     isset_dim: cranelift::codegen::ir::FuncRef,
     dtoi: cranelift::codegen::ir::FuncRef,
+    intrinsic: cranelift::codegen::ir::FuncRef,
+    num_div: cranelift::codegen::ir::FuncRef,
     obj_new: cranelift::codegen::ir::FuncRef,
     argc: cranelift::codegen::ir::FuncRef,
     argv: cranelift::codegen::ir::FuncRef,
@@ -1589,6 +2012,77 @@ impl Src {
     }
 }
 
+/// A pure internal function the compiled subset calls directly. A call lowers
+/// to one runtime helper instead of the interpreter's frame setup and
+/// dispatch. Only functions that cannot warn, throw, or touch observable state
+/// for the accepted tags belong here: native execution may be replayed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Intrinsic {
+    Strlen,
+    Count,
+    Hrtime,
+    Intdiv,
+    Abs,
+    /// `range(int, int)`: the array lives in the arena like every other one
+    /// the native body builds. Accepted only when its build cannot error, so a
+    /// range that would is the interpreter's to produce.
+    Range,
+}
+
+impl Intrinsic {
+    /// The intrinsic a literal call-site name names. The caller has already
+    /// confirmed the name resolves to the internal function, not a user one.
+    fn from_name(name: &[u8]) -> Option<Self> {
+        let name = name.strip_prefix(b"\\").unwrap_or(name);
+        Some(match name.to_ascii_lowercase().as_slice() {
+            b"strlen" => Self::Strlen,
+            b"count" => Self::Count,
+            b"hrtime" => Self::Hrtime,
+            b"intdiv" => Self::Intdiv,
+            b"abs" => Self::Abs,
+            b"range" => Self::Range,
+            _ => return None,
+        })
+    }
+
+    fn arity(self) -> usize {
+        match self {
+            Self::Intdiv | Self::Range => 2,
+            _ => 1,
+        }
+    }
+
+    /// The tag of the value the helper writes.
+    fn ret_tag(self) -> u16 {
+        match self {
+            Self::Range => M_ARR,
+            _ => M_INT,
+        }
+    }
+
+    /// Whether the tags at a site are the ones the helper is written for.
+    /// Anything else stays in the interpreter, which does PHP's coercions and
+    /// diagnostics.
+    fn accepts(self, tags: &[u16]) -> bool {
+        match self {
+            Self::Strlen => tags == [M_STR],
+            Self::Count => tags.len() == 1 && is_array(tags[0]),
+            Self::Hrtime => tags == [M_BOOL],
+            Self::Intdiv | Self::Abs => tags.iter().all(|t| *t == M_INT),
+            Self::Range => tags == [M_INT, M_INT],
+        }
+    }
+
+    /// The helper id the runtime dispatches on.
+    fn id(self) -> i64 {
+        self as i64
+    }
+}
+
+/// `intdiv` and `abs` report a value the helper does not produce (a throw, or
+/// a float result) so the interpreter replays the call.
+const INTRINSIC_DEOPT: u32 = DEOPT_ARITHMETIC;
+
 /// A lowered op. Building these is also the eligibility check: any shape the
 /// interpreter supports but this enum does not makes `build` return `None`.
 #[derive(Clone, Copy)]
@@ -1731,6 +2225,15 @@ enum Inst {
         key: Src,
         dst: Option<u32>,
     },
+    /// `TYPE_CHECK`: the dedicated `is_int()`, `is_string()`, ... opcode. The
+    /// answer follows from the slot's static tag, so codegen folds it. A
+    /// number of run-time kind rejects the body; the interpreter answers.
+    TypeCheck {
+        src: Src,
+        /// the `types::mask` bits of the type being asked about
+        mask: u32,
+        dst: Option<u32>,
+    },
     /// `ECHO`: the value's text joins the invocation's buffered output
     Echo {
         src: Src,
@@ -1779,6 +2282,14 @@ enum Inst {
         callee: Option<u32>,
         buf: u32,
     },
+    /// A pure internal call: `id`'s helper reads its arguments from the
+    /// lowering's scratch buffer and writes an int (or reports a deopt).
+    Intrinsic {
+        id: Intrinsic,
+        /// the sources sent, in argument order; `None` past the arity
+        args: [Option<Src>; 2],
+        dst: Option<u32>,
+    },
     /// `NEW` of the program's node class: a zeroed run of `nprops` words in
     /// the arena. No constructor, no handle, no destructor.
     ObjNew {
@@ -1825,6 +2336,23 @@ struct Compiled {
     argc: Option<u32>,
     /// a method body's `$this`, loaded from the last argument slot
     this_slot: Option<u32>,
+    /// the words a fresh node starts with (the class's property defaults)
+    defaults: Vec<i64>,
+    /// the analysis used `M_NUM` for an int division's result
+    num: bool,
+    /// instructions whose `.=` may grow the string in place
+    grow: Vec<bool>,
+    /// slots a `.=` or a rope may grow: a literal assigned to one is copied
+    /// into the arena first, and any other slot keeps the literal's pointer
+    own: Vec<bool>,
+    /// per concat, the slot whose own string takes the result instead of a
+    /// fresh allocation
+    reuse: Vec<Option<u32>>,
+    /// loop heads whose back edge may free the iteration's allocations
+    rewind: Vec<bool>,
+    /// per instruction, the (successor, loop head) pairs whose edge enters a
+    /// rewindable loop and must record the head's arena mark first
+    marks: Vec<Vec<(u32, u32)>>,
 }
 
 fn lit_long(oa: &OpArray, i: u32) -> Option<i64> {
@@ -2001,6 +2529,10 @@ struct NodeClass {
     props: Vec<(ZStr, u32)>,
     /// the public, non-static methods a call site may name
     methods: Vec<(ZStr, Rc<Func>)>,
+    /// each property's declared default, as the word a fresh node starts with
+    defaults: Vec<i64>,
+    /// the tag those words have, the seed of the property tag inference
+    default_tags: Vec<u16>,
 }
 
 /// What the entry point needs to be compiled as native code: the arena node
@@ -2096,21 +2628,16 @@ fn detect_class(oa: &OpArray, vm: &mut crate::vm::Vm) -> Option<NodeClass> {
     {
         return None;
     }
-    // a node word is 8 bytes and zero means null, so only plain untyped
-    // public properties with a null default can live there
+    // a node word is 8 bytes and the arena allocates a fixed run of them
     if ce.slots.len() > 8 {
         return None;
     }
     // the default table is the authority once it exists (`PropInfo::default`
     // is consumed when it is built); before that, an absent expression means
     // the null default an untyped property gets
-    if ce.defaults_ready.get() {
-        let defaults = ce.defaults.borrow();
-        if (0..ce.slots.len()).any(|i| !matches!(defaults.get(i), Some(Zval::Null))) {
-            return None;
-        }
-    }
     let mut props = Vec::with_capacity(ce.slots.len());
+    let mut defaults = Vec::with_capacity(ce.slots.len());
+    let mut default_tags = Vec::with_capacity(ce.slots.len());
     for (i, p) in ce.slots.iter().enumerate() {
         use crate::func::acc;
         if p.is_static()
@@ -2123,14 +2650,24 @@ fn detect_class(oa: &OpArray, vm: &mut crate::vm::Vm) -> Option<NodeClass> {
         {
             return None;
         }
-        if !ce.defaults_ready.get() {
+        // A fresh node starts with the declared default. A default that is
+        // not a scalar literal (a constant lookup, an array, an object) needs
+        // code the arena never runs, so such a class stays interpreted.
+        let (word, tag) = if ce.defaults_ready.get() {
+            match ce.defaults.borrow().get(i) {
+                Some(v) => default_word(v)?,
+                None => (0, M_NULL),
+            }
+        } else {
             match &*p.default.borrow() {
-                None => {}
-                Some(crate::constexpr::CExpr::Lit(Zval::Null)) => {}
+                None => (0, M_NULL),
+                Some(crate::constexpr::CExpr::Lit(v)) => default_word(v)?,
                 Some(_) => return None,
             }
-        }
+        };
         props.push((p.name.clone(), i as u32));
+        defaults.push(word);
+        default_tags.push(tag);
     }
     // a method call site names the method statically, so it must resolve in
     // this class; anything the compiled call could not represent (a non-public
@@ -2147,6 +2684,21 @@ fn detect_class(oa: &OpArray, vm: &mut crate::vm::Vm) -> Option<NodeClass> {
         name: lc,
         props,
         methods,
+        defaults,
+        default_tags,
+    })
+}
+
+/// A property default's node word and tag. Strings share the class's interned
+/// literal, which outlives every request-local native body.
+fn default_word(v: &Zval) -> Option<(i64, u16)> {
+    Some(match v {
+        Zval::Null => (0, M_NULL),
+        Zval::Long(n) => (*n, M_INT),
+        Zval::Bool(b) => (*b as i64, M_BOOL),
+        Zval::Double(f) => (f.to_bits() as i64, M_FLOAT),
+        Zval::Str(s) => (s as *const ZStr as i64, M_STR),
+        _ => return None,
     })
 }
 
@@ -2182,12 +2734,20 @@ fn decimal(s: &[u8]) -> Option<i64> {
     std::str::from_utf8(s).ok()?.parse().ok()
 }
 
-/// One mask bit per kind a body stores into a property.
+/// The tag a property's word has, from the kinds its default and every store
+/// put there. Scalars smaller than a word share the null word, so they keep
+/// the null-ish marker that makes the ambiguous uses (text, keys, arguments)
+/// deopt; a string is a pointer and null is the zero word, so it needs none.
 fn prop_from_kinds(m: u16) -> Option<u16> {
+    let nullish = if m & M_NULL != 0 { M_NULLISH } else { 0 };
     match m & !M_NULL {
-        0 => Some(M_NULL),
+        0 if nullish != 0 => Some(M_NULL),
+        0 => None,
         M_OBJ => Some(M_OBJ),
-        M_INT => Some(M_INT | M_NULLISH),
+        M_INT => Some(M_INT | nullish),
+        M_BOOL => Some(M_BOOL | nullish),
+        M_FLOAT => Some(M_FLOAT | nullish),
+        M_STR => Some(M_STR),
         _ => None,
     }
 }
@@ -2261,7 +2821,10 @@ fn infer_props(
         }
     }
 
-    let mut kinds = vec![0u16; nprops];
+    // the declared defaults seed the kinds: a word no body stores into keeps
+    // its default, and the tag has to say so
+    let mut kinds = class.default_tags.clone();
+    kinds.resize(nprops, 0);
     // the tag each body returns, by the name a call site uses for it
     // the tag a void or unused call result may actually carry: inference
     // starts at M_NULL, the tag a body with no value-returning path has
@@ -2318,12 +2881,14 @@ fn infer_props(
                 [M_INT, M_BOOL, M_FLOAT, M_STR, M_NULL, M_OBJ]
                     .into_iter()
                     .find_map(|t| {
-                        run(&insts, &succs, &init, t, &site_rets, true, &props, false)
-                            .filter(|(_, r)| r.is_none() || *r == Some(t))
+                        run(
+                            &insts, &succs, &init, t, &site_rets, true, &props, false, false,
+                        )
+                        .filter(|(_, r)| r.is_none() || *r == Some(t))
                     })
             } else {
                 run(
-                    &insts, &succs, &init, M_INT, &site_rets, true, &props, false,
+                    &insts, &succs, &init, M_INT, &site_rets, true, &props, false, false,
                 )
             };
             // a body this subset cannot compile never runs compiled, so what
@@ -2381,12 +2946,15 @@ pub(crate) fn run_main(
 }
 
 fn try_main(vm: &mut crate::vm::Vm, func: &Func, oa: &Rc<OpArray>) -> Result<(), Fallback> {
-    if !eligible(func, oa) {
-        return Err(Fallback::Ineligible);
-    }
     let analysis_allocations = crate::mem::pause();
     let (argc_slot, argv_slot) = detect_globals(oa);
-    let Some(class) = detect_class(oa, vm) else {
+    // the entry point of a node-class program may read and write nodes; the
+    // class-context gate only applies when no such class was detected
+    let class = detect_class(oa, vm);
+    if !eligible_in(func, oa, class.is_some()) {
+        return Err(Fallback::Ineligible);
+    }
+    let Some(class) = class else {
         return Err(Fallback::MainContext);
     };
     // the values the entry point reads, as the request left them
@@ -2609,7 +3177,10 @@ fn run_entry(
 fn eligible(func: &Func, oa: &OpArray) -> bool {
     // whole-program variants carry a receiver slot and lower object ops via
     // the detected node class, so the class-context scan below does not apply
-    let whole_program = PROG.with(|p| p.borrow().is_some());
+    eligible_in(func, oa, PROG.with(|p| p.borrow().is_some()))
+}
+
+fn eligible_in(func: &Func, oa: &OpArray, whole_program: bool) -> bool {
     // `#[\Deprecated]`/`#[\NoDiscard]` report on every call in `do_call`;
     // compiling the body itself would skip that frame path (including a
     // recursive self-call, which needs no callee table entry).
@@ -2674,6 +3245,61 @@ fn eligible(func: &Func, oa: &OpArray) -> bool {
         && !oa.ops.is_empty()
 }
 
+/// The intrinsic a named call site may lower to. The VM must have the internal
+/// function and no user function may shadow the name, the same precedence
+/// `find_function` applies.
+fn intrinsic_for(vm: Option<&crate::vm::Vm>, name: &[u8]) -> Option<Intrinsic> {
+    let vm = vm?;
+    let id = Intrinsic::from_name(name)?;
+    let lc = name
+        .strip_prefix(b"\\")
+        .unwrap_or(name)
+        .to_ascii_lowercase();
+    if !vm.builtin_fns.contains_key(lc.as_slice()) {
+        return None;
+    }
+    match vm.functions.get(lc.as_slice()) {
+        Some(f) if matches!(f.body, crate::func::FuncBody::User(_)) => None,
+        _ => Some(id),
+    }
+}
+
+/// The value of an intrinsic whose arguments are all literals, so the whole
+/// call folds at compile time. `hrtime` is never folded, and a division or
+/// `abs` that would throw or widen stays for the interpreter.
+fn fold_intrinsic(id: Intrinsic, args: &[Option<Src>; 2]) -> Option<i64> {
+    let arg = |n: usize| match args[n] {
+        Some(Src::Const(v, t)) => Some((v, t)),
+        _ => None,
+    };
+    match id {
+        Intrinsic::Strlen => {
+            let (p, t) = arg(0)?;
+            if t != M_STR {
+                return None;
+            }
+            Some(unsafe { (&*(p as *const ZStr)).len() as i64 })
+        }
+        Intrinsic::Count => {
+            let (p, t) = arg(0)?;
+            if !is_array(t) {
+                return None;
+            }
+            Some(unsafe { (*(p as *const Rc<ZArray>)).len() as i64 })
+        }
+        Intrinsic::Intdiv => {
+            let ((n, tn), (d, td)) = (arg(0)?, arg(1)?);
+            (tn == M_INT && td == M_INT && d != 0 && !(n == i64::MIN && d == -1)).then(|| n / d)
+        }
+        Intrinsic::Abs => {
+            let (v, t) = arg(0)?;
+            (t == M_INT && v != i64::MIN).then(|| v.abs())
+        }
+        // an array literal is not in the arena the body allocates from
+        Intrinsic::Hrtime | Intrinsic::Range => None,
+    }
+}
+
 /// The call being set up between its `INIT` and `DO`: what it is, the
 /// arguments sent so far, and the op index of its `INIT`. Calls nest, so the
 /// outermost is first and a `DO_FCALL` closes the innermost.
@@ -2683,12 +3309,37 @@ struct OpenCall {
     init: usize,
     /// nesting depth, which picks the call's argument buffer
     depth: u32,
+    /// the sources sent so far, by argument number
+    args: [Option<Src>; MAX_ARGS],
+    /// the literal name of a named call, resolved at `DO_FCALL` once the
+    /// arguments are known (an internal call may lower to an intrinsic)
+    name: Option<Box<[u8]>>,
+    /// the intrinsic this name names, when the VM's internal table has one
+    intrinsic: Option<Intrinsic>,
+}
+
+impl OpenCall {
+    fn new(open: Open, init: usize, depth: u32) -> Self {
+        Self {
+            open,
+            seen: 0,
+            init,
+            depth,
+            args: [None; MAX_ARGS],
+            name: None,
+            intrinsic: None,
+        }
+    }
 }
 
 /// The call being set up between its `INIT` and `DO`.
 enum Open {
     SelfCall,
-    User(u32),
+    /// a free function call: its callee site is added at `DO_FCALL`, since an
+    /// internal callee may become an intrinsic instead
+    User,
+    /// a site already registered in the callee table (a literal static call)
+    Callee(u32),
     /// a method site (index into the callee table) and its argument count
     Method(u32, u8),
     /// a call to this same method: the receiver is sent, but the call goes
@@ -2719,8 +3370,11 @@ fn build(
     let n = ops.len();
     let nparams = func.params.len();
     // `BindGlobal` is lowered as a value copy, not the interpreter's ZRef
-    // alias. That is only sound when the body neither writes the bound CV nor
-    // calls anything that could mutate the global during the native call.
+    // alias. That is sound for a body that never writes the bound CV: no
+    // compiled op touches the global table (`$GLOBALS`/`$_SESSION` read
+    // through FETCH_R, which this subset does not lower), and a call that
+    // could reach such an op leaves native code and replays the whole body in
+    // the interpreter before any observable effect.
     let bound: Vec<u32> = ops
         .iter()
         .filter(|o| o.code == Opcode::BindGlobal)
@@ -2730,18 +3384,7 @@ fn build(
         })
         .collect();
     let globals_ok = bound.is_empty()
-        || (!ops.iter().any(|o| {
-            // any call could change the global through $GLOBALS or a hook
-            matches!(
-                o.code,
-                Opcode::DoFcall
-                    | Opcode::InitMethodCall
-                    | Opcode::InitStaticMethodCall
-                    | Opcode::InitUserCall
-                    | Opcode::New
-                    | Opcode::IncludeOrEval
-            )
-        }) && !ops.iter().any(|o| {
+        || !ops.iter().any(|o| {
             // a write to a CV that `global` bound would be lost: the JIT slot
             // is a copy, so the interpreter's alias semantics would diverge
             matches!(
@@ -2757,7 +3400,7 @@ fn build(
                     | Opcode::PostDec
                     | Opcode::UnsetCv
             ) && matches!(o.op1, Operand::Cv(c) if bound.contains(&c))
-        }));
+        });
     let mut middle = vec![false; n];
     let mut insts = Vec::with_capacity(n);
     let mut callees: Vec<JitSite> = Vec::new();
@@ -3041,6 +3684,11 @@ fn build(
                 a: src(oa, op.op1)?,
                 dst: opt_slot(oa, op.result)?,
             },
+            Opcode::TypeCheck => Inst::TypeCheck {
+                src: src(oa, op.op1)?,
+                mask: op.ext,
+                dst: opt_slot(oa, op.result)?,
+            },
             Opcode::FetchConstant => {
                 let (name, tag) = const_fetch(oa, op, vm)?;
                 Inst::FetchConst {
@@ -3062,6 +3710,12 @@ fn build(
                 arr: slot(oa, op.op1)?,
                 key: src(oa, op.op2)?,
                 dst: opt_slot(oa, op.result)?,
+            },
+            // the dedicated `count($a)` / `sizeof($a)` opcode
+            Opcode::Count => Inst::Intrinsic {
+                id: Intrinsic::Count,
+                args: [Some(src(oa, op.op1)?), None],
+                dst: Some(slot(oa, op.result)?),
             },
             Opcode::PreInc | Opcode::PreDec | Opcode::PostInc | Opcode::PostDec => Inst::Inc {
                 dec: matches!(op.code, Opcode::PreDec | Opcode::PostDec),
@@ -3133,21 +3787,16 @@ fn build(
                 if func.scope.is_some()
                     && name.as_bytes().eq_ignore_ascii_case(func.name.as_bytes())
                 {
-                    opens.push(OpenCall {
-                        open: Open::MethodSelf(nparams),
-                        seen: 1 << (MAX_ARGS - 1),
-                        init: i,
-                        depth,
-                    });
+                    let mut call = OpenCall::new(Open::MethodSelf(nparams), i, depth);
+                    call.seen = 1 << (MAX_ARGS - 1);
+                    opens.push(call);
                 } else {
                     callees.push((full.into_boxed_slice(), 0, 0, 0));
                     site_args.push([None; MAX_ARGS]);
-                    opens.push(OpenCall {
-                        open: Open::Method(callees.len() as u32 - 1, nparams),
-                        seen: 1 << (MAX_ARGS - 1),
-                        init: i,
-                        depth,
-                    });
+                    let mut call =
+                        OpenCall::new(Open::Method(callees.len() as u32 - 1, nparams), i, depth);
+                    call.seen = 1 << (MAX_ARGS - 1);
+                    opens.push(call);
                 }
                 Inst::SendThis {
                     src: this_src(op.op1)?,
@@ -3164,19 +3813,16 @@ fn build(
                 let Some(Zval::Str(name)) = oa.literals.get(c as usize) else {
                     return None;
                 };
-                let open = if name.as_bytes().eq_ignore_ascii_case(func.name.as_bytes()) {
-                    Open::SelfCall
+                let depth = opens.len() as u32;
+                let call = if name.as_bytes().eq_ignore_ascii_case(func.name.as_bytes()) {
+                    OpenCall::new(Open::SelfCall, i, depth)
                 } else {
-                    callees.push((name.as_bytes().to_vec().into_boxed_slice(), 0, 0, 0));
-                    site_args.push([None; MAX_ARGS]);
-                    Open::User(callees.len() as u32 - 1)
+                    let mut call = OpenCall::new(Open::User, i, depth);
+                    call.intrinsic = intrinsic_for(vm, name.as_bytes());
+                    call.name = Some(name.as_bytes().to_vec().into_boxed_slice());
+                    call
                 };
-                opens.push(OpenCall {
-                    open,
-                    seen: 0,
-                    init: i,
-                    depth: opens.len() as u32,
-                });
+                opens.push(call);
                 Inst::Nop
             }
             // `Foo::bar()` with a literal class and method name: no receiver is
@@ -3212,12 +3858,12 @@ fn build(
                 full.extend_from_slice(&method.as_bytes().to_ascii_lowercase());
                 callees.push((full.into_boxed_slice(), 0, 0, 0));
                 site_args.push([None; MAX_ARGS]);
-                opens.push(OpenCall {
-                    open: Open::User(callees.len() as u32 - 1),
-                    seen: 0,
-                    init: i,
-                    depth: opens.len() as u32,
-                });
+                let depth = opens.len() as u32;
+                opens.push(OpenCall::new(
+                    Open::Callee(callees.len() as u32 - 1),
+                    i,
+                    depth,
+                ));
                 Inst::Nop
             }
             Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx => {
@@ -3235,22 +3881,16 @@ fn build(
                     Operand::Path => Src::Slot(path.take()?),
                     o => src(oa, o)?,
                 };
-                match call.open {
-                    Open::User(k) => {
-                        if let Some(at) = site_args[k as usize].get_mut(argno as usize - 1) {
-                            *at = Some(s);
-                        }
-                        Inst::Send {
-                            argno,
-                            src: s,
-                            buf: call.depth,
-                        }
-                    }
-                    Open::SelfCall | Open::Method(..) | Open::MethodSelf(..) => Inst::Send {
-                        argno,
-                        src: s,
-                        buf: call.depth,
-                    },
+                call.args[argno as usize - 1] = Some(s);
+                if let Open::Callee(k) = call.open
+                    && let Some(at) = site_args[k as usize].get_mut(argno as usize - 1)
+                {
+                    *at = Some(s);
+                }
+                Inst::Send {
+                    argno,
+                    src: s,
+                    buf: call.depth,
                 }
             }
             Opcode::DoFcall => {
@@ -3272,7 +3912,42 @@ fn build(
                             buf: call.depth,
                         }
                     }
-                    Open::User(k) => {
+                    Open::User => {
+                        bufs = bufs.max(call.depth + 1);
+                        // an internal call the tags and arity fit stays in
+                        // native code; anything else is a named site as before
+                        let intrinsic = call.intrinsic.filter(|id| {
+                            call.seen == (1u64 << id.arity()) - 1
+                                && (0..id.arity()).all(|n| call.args[n].is_some())
+                                // `hrtime(false)` returns an array, so only a
+                                // literal `true` may take the int path
+                                && (*id != Intrinsic::Hrtime
+                                    || matches!(call.args[0], Some(Src::Const(1, M_BOOL))))
+                        });
+                        match intrinsic {
+                            Some(id) => {
+                                let args = [call.args[0], call.args[1]];
+                                match fold_intrinsic(id, &args) {
+                                    Some(v) => Inst::Copy {
+                                        src: Src::Const(v, M_INT),
+                                        dst,
+                                    },
+                                    None => Inst::Intrinsic { id, args, dst },
+                                }
+                            }
+                            None => {
+                                let name = call.name?;
+                                callees.push((name, call.seen, 0, 0));
+                                site_args.push(call.args);
+                                Inst::Call {
+                                    dst,
+                                    callee: Some(callees.len() as u32 - 1),
+                                    buf: call.depth,
+                                }
+                            }
+                        }
+                    }
+                    Open::Callee(k) => {
                         callees[k as usize].1 = call.seen;
                         bufs = bufs.max(call.depth + 1);
                         Inst::Call {
@@ -3472,6 +4147,30 @@ fn nullish_ok(inst: &Inst) -> bool {
     }
 }
 
+/// The ops that accept an `M_NUM` operand: they pass its companion kind word
+/// to a helper instead of a fixed tag. A copy keeps the pair together.
+fn num_ok(inst: &Inst) -> bool {
+    matches!(
+        inst,
+        Inst::Copy { .. }
+            | Inst::Assign { .. }
+            | Inst::Echo { .. }
+            | Inst::RopeInit { .. }
+            | Inst::RopeAdd { .. }
+    )
+}
+
+/// The tag a binary op writes. `num` enables `M_NUM` for an int division,
+/// whose exactness is only known at run time.
+fn bin_result(op: Opcode, ta: u16, tb: u16, num: bool) -> u16 {
+    let intish = |t: u16| matches!(t, M_INT | M_BOOL);
+    if num && op == Opcode::Div && intish(ta) && intish(tb) {
+        M_NUM
+    } else {
+        bin_tag(op, ta, tb)
+    }
+}
+
 /// The single definite tag of an operand, if it has one. `M_UNDEF` may still
 /// be part of the set; it is checked at run time, and the kind it names is
 /// definite. An empty array literal that holds elements of one kind is that
@@ -3542,10 +4241,11 @@ fn write_tags(
     call_tag: u16,
     site_rets: &[u16],
     props: &[u16],
+    num: bool,
 ) {
     match *inst {
         Inst::Recv { dst, tag, .. } => out[dst as usize] = tag,
-        Inst::IssetEmpty { dst, .. } | Inst::IssetDim { dst, .. } => {
+        Inst::IssetEmpty { dst, .. } | Inst::IssetDim { dst, .. } | Inst::TypeCheck { dst, .. } => {
             if let Some(d) = dst {
                 out[d as usize] = M_BOOL;
             }
@@ -3566,7 +4266,7 @@ fn write_tags(
             }
         }
         Inst::AssignOp { op, lhs, rhs, res } => {
-            let t = bin_tag(op, tag_def(m, Src::Slot(lhs)), tag_def(m, rhs));
+            let t = bin_result(op, tag_def(m, Src::Slot(lhs)), tag_def(m, rhs), num);
             out[lhs as usize] = t;
             if let Some(r) = res {
                 out[r as usize] = t;
@@ -3574,7 +4274,7 @@ fn write_tags(
         }
         Inst::Bin { op, a, b, dst } => {
             if let Some(d) = dst {
-                out[d as usize] = bin_tag(op, tag_def(m, a), tag_def(m, b));
+                out[d as usize] = bin_result(op, tag_def(m, a), tag_def(m, b), num);
             }
         }
         Inst::Un { op, dst, .. } => {
@@ -3628,6 +4328,11 @@ fn write_tags(
                     None => call_tag,
                     Some(k) => site_rets.get(k as usize).copied().unwrap_or(M_INT),
                 };
+            }
+        }
+        Inst::Intrinsic { id, dst, .. } => {
+            if let Some(d) = dst {
+                out[d as usize] = id.ret_tag();
             }
         }
         // a node stays a node; a property read is whatever the stores left
@@ -3713,6 +4418,7 @@ fn srcs(inst: &Inst) -> Vec<Src> {
         | Inst::JmpEx { a, .. }
         | Inst::JmpSet { a, .. }
         | Inst::Coalesce { a, .. } => v.push(a),
+        Inst::TypeCheck { src, .. } => v.push(src),
         Inst::RopeInit { src, .. } => v.push(src),
         Inst::RopeAdd { src, .. } => v.push(src),
         Inst::NewArr { key, val, .. } => {
@@ -3729,6 +4435,7 @@ fn srcs(inst: &Inst) -> Vec<Src> {
         Inst::FeFetch { arr, .. } => v.push(arr),
         Inst::Return { src } => v.extend(src),
         Inst::Send { src, .. } | Inst::SendThis { src, .. } => v.push(src),
+        Inst::Intrinsic { args, .. } => v.extend(args.iter().flatten().copied()),
         Inst::Echo { src } => v.push(src),
         Inst::ObjGet { obj, .. } => v.push(obj),
         Inst::ObjSet { obj, val, .. } => v.extend([obj, val]),
@@ -3757,6 +4464,7 @@ fn reads(inst: &Inst) -> Vec<u32> {
         | Inst::JmpSet { a, .. }
         | Inst::Coalesce { a, .. } => v.extend(a.slot()),
         Inst::Inc { slot, .. } => v.push(slot),
+        Inst::TypeCheck { src, .. } => v.extend(src.slot()),
         Inst::RopeInit { src, .. } => v.extend(src.slot()),
         Inst::RopeAdd { acc, src, .. } => {
             v.push(acc);
@@ -3791,6 +4499,8 @@ fn reads(inst: &Inst) -> Vec<u32> {
         }
         Inst::Return { src: Some(s) } => v.extend(s.slot()),
         Inst::Send { src, .. } | Inst::SendThis { src, .. } => v.extend(src.slot()),
+        Inst::Intrinsic { args, .. } => v.extend(args.iter().flatten().filter_map(|s| s.slot())),
+        Inst::Echo { src } => v.extend(src.slot()),
         Inst::ObjGet { obj, .. } => v.extend(obj.slot()),
         Inst::ObjSet { obj, val, .. } => {
             v.extend(obj.slot());
@@ -3822,7 +4532,9 @@ fn write_slots(inst: &Inst) -> Vec<u32> {
         | Inst::IssetEmpty { dst, .. }
         | Inst::IssetDim { dst, .. }
         | Inst::Cast { dst, .. }
-        | Inst::Call { dst, .. } => v.extend(dst),
+        | Inst::Call { dst, .. }
+        | Inst::TypeCheck { dst, .. }
+        | Inst::Intrinsic { dst, .. } => v.extend(dst),
         Inst::RopeInit { dst, .. } | Inst::RopeAdd { dst, .. } => v.push(dst),
         Inst::Assign { dst, res, .. } | Inst::AssignOp { lhs: dst, res, .. } => {
             v.push(dst);
@@ -3859,6 +4571,7 @@ fn run(
     prog: bool,
     props: &[u16],
     strict: bool,
+    num: bool,
 ) -> Option<(Vec<Option<Vec<u16>>>, Option<u16>)> {
     let n = insts.len();
     let nslots = init.len();
@@ -3868,7 +4581,7 @@ fn run(
     while let Some(i) = work.pop_front() {
         let cur = masks[i].clone()?;
         let mut out = cur.clone();
-        write_tags(&insts[i], &cur, &mut out, call_tag, site_rets, props);
+        write_tags(&insts[i], &cur, &mut out, call_tag, site_rets, props, num);
         // JmpSet's result is only written on the branch that jumps
         let taken_only = matches!(insts[i], Inst::JmpSet { .. });
         for &s in &succs[i] {
@@ -3918,6 +4631,10 @@ fn run(
                 | Inst::Copy { .. }
                 | Inst::Assign { .. }
                 | Inst::Return { .. }
+                // the tag alone answers `is_array($a)` / `is_object($o)`
+                | Inst::TypeCheck { .. }
+                // `count($a)` reads the array's length
+                | Inst::Intrinsic { .. }
         );
         // a node pointer only reaches the ops that carry one opaquely
         let obj_op = matches!(
@@ -3929,6 +4646,7 @@ fn run(
                 | Inst::Return { .. }
                 | Inst::Copy { .. }
                 | Inst::Assign { .. }
+                | Inst::TypeCheck { .. }
                 | Inst::Bin {
                     op: Opcode::IsIdentical | Opcode::IsNotIdentical,
                     ..
@@ -3942,7 +4660,13 @@ fn run(
             if m[r as usize] & M_NULLISH != 0 && !nullish_ok(inst) {
                 return None;
             }
-            let t = tag_single(m, Src::Slot(r))?;
+            let Some(t) = tag_single(m, Src::Slot(r)) else {
+                return None;
+            };
+            // a run-time-kind number reaches only the ops that carry its kind
+            if t == M_NUM && !num_ok(inst) {
+                return None;
+            }
             if t == M_NULL && !null_ok(inst) {
                 return None;
             }
@@ -3973,6 +4697,16 @@ fn run(
                     // so `[]` and `[1, 2]` can share one return variant
                     Some(p) if is_array(p) && is_array(t) => ret = Some(M_ARR_ANY),
                     _ => return None,
+                }
+            }
+            // the helper is written for exactly these argument kinds
+            Inst::Intrinsic { id, args, .. } => {
+                let mut tags = Vec::new();
+                for a in args.iter().flatten() {
+                    tags.push(tag_single(m, *a)?);
+                }
+                if tags.len() != id.arity() || !id.accepts(&tags) {
+                    return None;
                 }
             }
             // the array is what these ops address; the key is an int (a bool
@@ -4167,12 +4901,15 @@ fn run(
     Some((masks, ret))
 }
 
-fn analyze(
+/// Analyze the body with `M_NUM` available. The caller retries without it
+/// when a run-time-kind number reaches an op that needs one static tag.
+fn analyze_with(
     func: &Func,
     oa: &OpArray,
     sig: u64,
     vm: &mut crate::vm::Vm,
     unsupported: &mut Option<Opcode>,
+    num: bool,
 ) -> Option<Compiled> {
     let prog_on = sig & PROG_BIT != 0;
     let prog = prog().filter(|_| prog_on);
@@ -4200,7 +4937,10 @@ fn analyze(
         }
     }
     // the entry point's `$argc` is the int the command line passed
-    let argc = prog.filter(|_| func.name.is_empty()).and_then(|p| p.argc);
+    let argc = prog
+        .as_ref()
+        .filter(|_| func.name.is_empty())
+        .and_then(|p| p.argc);
     if let Some(k) = argc {
         init[k as usize] = M_INT;
     }
@@ -4263,7 +5003,9 @@ fn analyze(
             [M_INT, M_BOOL, M_FLOAT, M_STR, M_NULL, M_OBJ]
                 .iter()
                 .find_map(|&tag| {
-                    match run(&insts, &succs, &init, tag, &rets, prog_on, &prop_tags, true) {
+                    match run(
+                        &insts, &succs, &init, tag, &rets, prog_on, &prop_tags, true, num,
+                    ) {
                         // a body that can fall off the end returns null on that path
                         // and deopts, so the tag of a self-call result is free there
                         Some((m, r)) if r.is_none() || r == Some(tag) => Some((m, r)),
@@ -4272,7 +5014,7 @@ fn analyze(
                 })?
         } else {
             run(
-                &insts, &succs, &init, M_INT, &rets, prog_on, &prop_tags, true,
+                &insts, &succs, &init, M_INT, &rets, prog_on, &prop_tags, true, num,
             )?
         };
         // a call site passes its arguments with the tags they carry there; a
@@ -4361,6 +5103,85 @@ fn analyze(
             return None;
         }
     }
+    // node mode stores property words unshared, which the ownership dataflow
+    // does not model
+    let node = prog.as_ref().is_some_and(|p| !p.class.name.is_empty());
+    // the slots a `.=` or a rope may grow: a literal assigned to one is copied
+    // into the arena, so the growth path owns its bytes
+    let mut own = vec![false; nslots];
+    for inst in &insts {
+        match *inst {
+            Inst::AssignOp {
+                op: Opcode::Concat,
+                lhs,
+                res: None,
+                ..
+            } => own[lhs as usize] = true,
+            Inst::RopeAdd { acc, dst, .. } if acc == dst => own[acc as usize] = true,
+            _ => {}
+        }
+    }
+    // `$s = a . b` compiles to a concat into a temporary and an assignment, so
+    // the string the slot already holds is free to take the result. The pair
+    // is taken when nothing else reads the temporary and the slot's value is a
+    // string: `grow_sites()` then decides whether that value is the slot's own
+    // and passes the destination back in `reuse`. `$s = (string)$v` has the
+    // same shape and the same takeover, when the operand's text is the one the
+    // runtime formats by itself.
+    let mut uses = vec![0u32; nslots];
+    for inst in &insts {
+        for r in reads(inst) {
+            uses[r as usize] += 1;
+        }
+    }
+    let mut pair: Vec<Option<u32>> = vec![None; n];
+    for (i, inst) in insts.iter().enumerate() {
+        let t = match *inst {
+            Inst::Bin {
+                op: Opcode::Concat,
+                dst: Some(t),
+                ..
+            } => t,
+            Inst::Cast {
+                kind: 4,
+                a,
+                dst: Some(t),
+            } if masks[i].as_ref().is_some_and(|m| {
+                matches!(
+                    tag_of(m, a) & !(M_UNDEF | M_NULLISH),
+                    M_INT | M_BOOL | M_NULL
+                )
+            }) =>
+            {
+                t
+            }
+            _ => continue,
+        };
+        if uses[t as usize] != 1 || i + 1 >= n {
+            continue;
+        }
+        let Inst::Assign {
+            src: Src::Slot(src),
+            dst,
+            res: None,
+        } = insts[i + 1]
+        else {
+            continue;
+        };
+        if src != t || dst == t || reads(inst).contains(&dst) {
+            continue;
+        }
+        let (Some(m), Some(a)) = (masks[i].as_ref(), masks[i + 1].as_ref()) else {
+            continue;
+        };
+        if tag_def(m, Src::Slot(dst)) != M_STR || tag_def(a, Src::Slot(t)) != M_STR {
+            continue;
+        }
+        own[dst as usize] = true;
+        pair[i] = Some(dst);
+    }
+    let (grow, mut reuse) = grow_sites(&insts, &masks, &succs, nslots, node, &own, &pair);
+    let (rewind, marks) = rewind_sites(&insts, &masks, &succs, nslots, node, &mut reuse);
     Some(Compiled {
         insts,
         masks,
@@ -4370,7 +5191,534 @@ fn analyze(
         bufs,
         argc,
         this_slot,
+        defaults: prog
+            .as_ref()
+            .map_or_else(Vec::new, |p| p.class.defaults.clone()),
+        num,
+        grow,
+        own,
+        reuse,
+        rewind,
+        marks,
     })
+}
+
+/// The sites where `.=` may grow its buffer in place (Zend's
+/// `zend_string_extend` fast path), by instruction. A slot holds a string
+/// only it refers to when every write on the path to this point produced a
+/// fresh arena string -- a concatenation, a rope append, a dimension read, or
+/// its own copy of a literal -- and no op since then handed its word to
+/// another holder: a slot, a cast or rope that returns the same string, an
+/// argument buffer or a node property. The dataflow meets with "and", so a
+/// slot the paths disagree on is not grown. Node mode stores property words
+/// unshared, which this does not model, so it keeps the copying helper.
+fn grow_sites(
+    insts: &[Inst],
+    masks: &[Option<Vec<u16>>],
+    succs: &[Vec<usize>],
+    nslots: usize,
+    prog: bool,
+    own: &[bool],
+    pair: &[Option<u32>],
+) -> (Vec<bool>, Vec<Option<u32>>) {
+    let mut sites = vec![false; insts.len()];
+    let mut reuse: Vec<Option<u32>> = vec![None; insts.len()];
+    if prog || insts.is_empty() {
+        return (sites, reuse);
+    }
+    let mut states: Vec<Option<Vec<bool>>> = vec![None; insts.len()];
+    states[0] = Some(vec![false; nslots]);
+    let mut work = VecDeque::from([0usize]);
+    while let Some(i) = work.pop_front() {
+        let Some(cur) = states[i].clone() else {
+            continue;
+        };
+        let inst = &insts[i];
+        // the slots this op fills with a string only they hold
+        let mut fresh: [Option<u32>; 2] = [None, None];
+        match *inst {
+            Inst::Bin {
+                op: Opcode::Concat,
+                dst,
+                ..
+            } => fresh[0] = dst,
+            Inst::DimGet { dst, .. } => fresh[0] = Some(dst),
+            // the grow path returns the accumulator's own box, so the two
+            // slots must be the same one
+            Inst::RopeAdd { acc, dst, .. } if acc == dst => fresh[0] = Some(dst),
+            // an expression result would share the word
+            Inst::AssignOp {
+                op: Opcode::Concat,
+                lhs,
+                res: None,
+                ..
+            } => fresh[0] = Some(lhs),
+            // only a grow target takes a copy of the literal; any other slot
+            // keeps the pointer, so it is not fresh
+            Inst::Assign {
+                src: Src::Const(_, M_STR),
+                dst,
+                res,
+                ..
+            } => {
+                if own[dst as usize] {
+                    fresh[0] = Some(dst);
+                }
+                fresh[1] = res.filter(|r| *r != dst && own[*r as usize]);
+            }
+            // the temporary of a fused `$slot = a . b` or `$slot = (string)$v`
+            // dies here, so the fresh string is the slot's own
+            Inst::Assign {
+                src: Src::Slot(src),
+                dst,
+                res: None,
+                ..
+            } if i > 0
+                && pair[i - 1].is_some()
+                && matches!(insts[i - 1], Inst::Bin { op: Opcode::Concat, dst: Some(t), .. } | Inst::Cast { kind: 4, dst: Some(t), .. } if t == src) =>
+            {
+                fresh[0] = Some(dst);
+            }
+            // `$slot = (string)$scalar` writes the slot's own string too. The
+            // operand must render without the general conversion, and a string
+            // operand would hand its word back rather than make one, so only
+            // int, bool and null qualify.
+            Inst::Cast {
+                kind: 4,
+                a,
+                dst: Some(d),
+            } if !reads(inst).contains(&d)
+                && masks[i].as_ref().is_some_and(|m| {
+                    matches!(
+                        tag_of(m, a) & !(M_UNDEF | M_NULLISH),
+                        M_INT | M_BOOL | M_NULL
+                    )
+                }) =>
+            {
+                if cur[d as usize] {
+                    reuse[i] = Some(d);
+                }
+                fresh[0] = Some(d);
+            }
+            _ => {}
+        }
+        // a concat may build into the string the destination slot holds, when
+        // that string is the slot's own: no other slot holds the pointer, and
+        // the assignment overwrites its old bytes
+        if let Some(s) = pair[i]
+            && cur[s as usize]
+        {
+            reuse[i] = Some(s);
+        }
+        let mut next = cur.clone();
+        for w in write_slots(inst) {
+            next[w as usize] = fresh[0] == Some(w) || fresh[1] == Some(w);
+        }
+        let mut fall = cur.clone();
+        // these hand the slot's pointer to another holder
+        if matches!(
+            inst,
+            Inst::Copy { .. }
+                | Inst::Assign { .. }
+                | Inst::Cast { .. }
+                | Inst::RopeInit { .. }
+                | Inst::JmpSet { .. }
+                | Inst::Coalesce { .. }
+                | Inst::Send { .. }
+                | Inst::ObjSet { .. }
+        ) {
+            for r in reads(inst) {
+                next[r as usize] = false;
+                fall[r as usize] = false;
+            }
+        }
+        sites[i] = match *inst {
+            Inst::AssignOp {
+                op: Opcode::Concat,
+                lhs,
+                res: None,
+                ..
+            } => cur[lhs as usize],
+            Inst::RopeAdd { acc, dst, .. } if acc == dst => cur[acc as usize],
+            _ => false,
+        };
+        // `??` and `?:` copy their operand only on the branch that jumps
+        let taken_only = matches!(inst, Inst::JmpSet { .. } | Inst::Coalesce { .. });
+        for &s in &succs[i] {
+            let flow = if taken_only && s == i + 1 {
+                &fall
+            } else {
+                &next
+            };
+            match &mut states[s] {
+                None => {
+                    states[s] = Some(flow.clone());
+                    work.push_back(s);
+                }
+                Some(m) => {
+                    let mut changed = false;
+                    for (c, o) in m.iter_mut().zip(flow) {
+                        if *c && !*o {
+                            *c = false;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        work.push_back(s);
+                    }
+                }
+            }
+        }
+    }
+    (sites, reuse)
+}
+
+/// Whether the op may add a string or array to the arena: the values a loop's
+/// back edge can free. Reads that point into an array do not.
+fn inst_allocates(inst: &Inst, m: &[u16]) -> bool {
+    let tag = |s: Src| match s {
+        Src::Const(_, t) => t,
+        Src::Slot(k) => m[k as usize],
+    };
+    match *inst {
+        Inst::Bin {
+            op: Opcode::Concat, ..
+        }
+        | Inst::RopeInit { .. }
+        | Inst::RopeAdd { .. }
+        | Inst::AssignOp {
+            op: Opcode::Concat, ..
+        }
+        | Inst::NewArr { .. }
+        | Inst::Call { .. }
+        | Inst::ObjNew { .. } => true,
+        // only `range()` builds an array; the rest return a word
+        Inst::Intrinsic { id, .. } => id == Intrinsic::Range,
+        // `$a[$k] .= ...` returns a fresh string
+        Inst::ArrSetOp { op, .. } => op == Opcode::Concat,
+        // the numeric casts write a bare word
+        Inst::Cast { kind, .. } => kind >= 4,
+        // a literal's bytes are copied, and an array gets its own box; a
+        // string from a slot shares its word
+        Inst::Assign { src, .. } => match src {
+            Src::Const(_, t) => !scalar_tag(t),
+            Src::Slot(_) => is_array(tag(src)),
+        },
+        Inst::FetchConst { tag: t, .. } | Inst::BindGlobal { tag: t, .. } => !scalar_tag(t),
+        // `$s[$k]` allocates its one-byte string; an array read points at
+        // the element
+        Inst::DimGet { arr, .. } => m[arr as usize] == M_STR,
+        _ => false,
+    }
+}
+
+/// Whether every value with this tag is a bare word: no pointer into the
+/// arena, so freeing the arena's recent allocations cannot invalidate it.
+fn scalar_tag(t: u16) -> bool {
+    t & (M_STR | M_ARR | M_ARR_STR | M_ARR_ANY | M_OBJ | M_NULLISH) == 0
+}
+
+/// The loop heads whose back edge may free what the iteration allocated, and
+/// the edges that must record a loop's arena mark when they enter it.
+///
+/// A head may rewind when no value the loop allocated is live there. "Value"
+/// means a slot word: every op that can leave a pointer to a fresh string or
+/// array taints its destination, and liveness says whether that slot is read
+/// before it is overwritten on some path from the head - into the next
+/// iteration, or out of the loop. Anything an interpreter value already holds
+/// (an array element, a return value, a variable) keeps its bytes through its
+/// own `Rc`; only the native slots decide.
+///
+/// Node mode stores property words unshared and its nodes never rewind, so it
+/// keeps the arena whole.
+fn rewind_sites(
+    insts: &[Inst],
+    masks: &[Option<Vec<u16>>],
+    succs: &[Vec<usize>],
+    nslots: usize,
+    prog: bool,
+    reuse: &mut [Option<u32>],
+) -> (Vec<bool>, Vec<Vec<(u32, u32)>>) {
+    let n = insts.len();
+    let mut rewind = vec![false; n];
+    // per instruction, the (successor, loop head) pairs whose edge enters a
+    // rewindable loop and so records that loop's mark
+    let mut marks: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n];
+    if prog || n == 0 {
+        return (rewind, marks);
+    }
+    // a backward jump target heads a loop (a cycle must contain one)
+    let mut heads = vec![false; n];
+    for (i, ss) in succs.iter().enumerate() {
+        for &j in ss {
+            if j <= i {
+                heads[j] = true;
+            }
+        }
+    }
+    if !heads.iter().any(|&h| h) {
+        return (rewind, marks);
+    }
+    let mut preds = vec![Vec::new(); n];
+    for (i, ss) in succs.iter().enumerate() {
+        for &j in ss {
+            preds[j].push(i);
+        }
+    }
+    let live = live_slots(insts, succs, nslots);
+    for h in 0..n {
+        if !heads[h] {
+            continue;
+        }
+        // the instructions on a cycle through this head
+        let fwd = reach(h, succs);
+        let back = reach(h, &preds);
+        let body: Vec<bool> = (0..n).map(|i| fwd[i] && back[i]).collect();
+        // A slot a concat builds into holds the string across the back edge
+        // even when nothing reads it, so the next iteration can rewrite it:
+        // a rewind here would leave it pointing into freed storage. Keep the
+        // reuse and the loop whole when nothing else needs reclaiming; when
+        // the body allocates elsewhere, drop the reuse so the rest can rewind.
+        let sites: Vec<usize> = (0..n).filter(|&i| body[i] && reuse[i].is_some()).collect();
+        if !sites.is_empty() {
+            let others = (0..n).any(|i| {
+                body[i]
+                    && reuse[i].is_none()
+                    && masks[i]
+                        .as_ref()
+                        .is_some_and(|m| inst_allocates(&insts[i], m))
+            });
+            if !others {
+                continue;
+            }
+            for i in sites {
+                reuse[i] = None;
+            }
+        }
+        // a body that never allocates has nothing to free, and the mark call
+        // costs more than the loop spends
+        let allocates = (0..n).any(|i| {
+            body[i]
+                && masks[i]
+                    .as_ref()
+                    .is_some_and(|m| inst_allocates(&insts[i], m))
+        });
+        if !allocates {
+            continue;
+        }
+        // The loop is entered wherever an edge from outside the body lands,
+        // which for a bottom-tested loop is the test, not the head: the head
+        // alone does not name the entry. Head 0 is entered at the function's
+        // start, which is no edge at all.
+        let mut enters = Vec::new();
+        for (i, ss) in succs.iter().enumerate() {
+            for &j in ss {
+                if body[j] && !body[i] {
+                    enters.push((i, j));
+                }
+            }
+        }
+        if h != 0 && enters.is_empty() {
+            continue;
+        }
+        // an arena value the entry path makes before the head is freed by the
+        // head's first rewind, so the taint starts at the entry, not the head
+        let mut starts: Vec<usize> = enters.iter().map(|&(_, j)| j).collect();
+        starts.push(h);
+        let Some(taint) = loop_taint(insts, masks, succs, nslots, &starts, h) else {
+            continue;
+        };
+        if (0..nslots).any(|s| live[h][s] && taint[s]) {
+            continue;
+        }
+        rewind[h] = true;
+        for (i, j) in enters {
+            marks[i].push((j as u32, h as u32));
+        }
+    }
+    (rewind, marks)
+}
+
+/// The instructions reachable from `start` along `edges`.
+fn reach(start: usize, edges: &[Vec<usize>]) -> Vec<bool> {
+    let mut seen = vec![false; edges.len()];
+    seen[start] = true;
+    let mut stack = vec![start];
+    while let Some(i) = stack.pop() {
+        for &j in &edges[i] {
+            if !seen[j] {
+                seen[j] = true;
+                stack.push(j);
+            }
+        }
+    }
+    seen
+}
+
+/// The slots a read can reach before they are written, by instruction: the
+/// union over every path from here to a return, before the slot is
+/// overwritten.
+fn live_slots(insts: &[Inst], succs: &[Vec<usize>], nslots: usize) -> Vec<Vec<bool>> {
+    let n = insts.len();
+    let mut live = vec![vec![false; nslots]; n];
+    let mut preds = vec![Vec::new(); n];
+    for (i, ss) in succs.iter().enumerate() {
+        for &j in ss {
+            preds[j].push(i);
+        }
+    }
+    let mut work: VecDeque<usize> = (0..n).collect();
+    while let Some(i) = work.pop_front() {
+        let mut out = vec![false; nslots];
+        for &s in &succs[i] {
+            for (o, l) in out.iter_mut().zip(&live[s]) {
+                *o |= *l;
+            }
+        }
+        for w in write_slots(&insts[i]) {
+            out[w as usize] = false;
+        }
+        for r in reads(&insts[i]) {
+            out[r as usize] = true;
+        }
+        if out != live[i] {
+            live[i] = out;
+            for &p in &preds[i] {
+                work.push_back(p);
+            }
+        }
+    }
+    live
+}
+
+/// The slots that may hold an arena pointer allocated on a path from the loop
+/// entry back to its head, starting at the instructions `starts` (the entry
+/// edges' targets and the head). `None` when the head is not reachable from
+/// itself.
+fn loop_taint(
+    insts: &[Inst],
+    masks: &[Option<Vec<u16>>],
+    succs: &[Vec<usize>],
+    nslots: usize,
+    starts: &[usize],
+    head: usize,
+) -> Option<Vec<bool>> {
+    let n = insts.len();
+    let mut st: Vec<Option<Vec<bool>>> = vec![None; n];
+    for &s in starts {
+        st[s] = Some(vec![false; nslots]);
+    }
+    let mut work = VecDeque::from_iter(starts.iter().copied());
+    while let Some(i) = work.pop_front() {
+        let Some(cur) = st[i].clone() else {
+            continue;
+        };
+        let mut next = cur.clone();
+        for w in write_slots(&insts[i]) {
+            next[w as usize] = true;
+        }
+        if let Some(m) = masks[i].as_ref() {
+            refine_taint(&insts[i], m, &cur, &mut next);
+        }
+        for &s in &succs[i] {
+            match &mut st[s] {
+                None => {
+                    st[s] = Some(next.clone());
+                    work.push_back(s);
+                }
+                Some(o) => {
+                    let mut changed = false;
+                    for (a, b) in o.iter_mut().zip(&next) {
+                        if *b && !*a {
+                            *a = true;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        work.push_back(s);
+                    }
+                }
+            }
+        }
+    }
+    st[head].clone()
+}
+
+/// The writes of one op that are provably bare words: a scalar result, a
+/// literal's own word, a copy of a value that was not itself fresh, or a
+/// write through a slot that keeps pointing at the same array.
+fn refine_taint(inst: &Inst, m: &[u16], cur: &[bool], next: &mut [bool]) {
+    // a copy shares a string's word but gives an array its own box
+    let copy = |s: Src| match s {
+        Src::Const(_, t) => is_array(t),
+        Src::Slot(k) => is_array(m[k as usize]) || cur[k as usize],
+    };
+    match *inst {
+        Inst::Copy { src, dst: Some(d) } => next[d as usize] = copy(src),
+        Inst::Assign { src, dst, res } => {
+            // a literal string's bytes are copied into the arena
+            let t = copy(src) || matches!(src, Src::Const(_, M_STR));
+            next[dst as usize] = t;
+            if let Some(r) = res {
+                next[r as usize] = t;
+            }
+        }
+        Inst::JmpEx {
+            res: Some(r), a, ..
+        }
+        | Inst::JmpSet {
+            res: Some(r), a, ..
+        }
+        | Inst::Coalesce {
+            res: Some(r), a, ..
+        } => next[r as usize] = copy(a),
+        Inst::Bin {
+            op, dst: Some(d), ..
+        } if op != Opcode::Concat => next[d as usize] = false,
+        Inst::Un { dst: Some(d), .. }
+        | Inst::TypeCheck { dst: Some(d), .. }
+        | Inst::IssetEmpty { dst: Some(d), .. }
+        | Inst::IssetDim { dst: Some(d), .. } => next[d as usize] = false,
+        Inst::Inc { slot, res, .. } => {
+            next[slot as usize] = false;
+            if let Some(r) = res {
+                next[r as usize] = false;
+            }
+        }
+        Inst::AssignOp { op, lhs, res, .. } if op != Opcode::Concat => {
+            next[lhs as usize] = false;
+            if let Some(r) = res {
+                next[r as usize] = false;
+            }
+        }
+        // the slot keeps pointing at the same array; only its elements change
+        Inst::ArrSet { arr, .. } | Inst::ArrSetOp { arr, .. } | Inst::ArrPush { arr, .. } => {
+            next[arr as usize] = cur[arr as usize];
+        }
+        Inst::Intrinsic { dst: Some(d), .. } => next[d as usize] = false,
+        Inst::ArgvN { dst, .. } => next[dst as usize] = false,
+        Inst::FeReset { it, .. } => next[it as usize] = false,
+        Inst::Unset { slot } => next[slot as usize] = false,
+        Inst::FetchConst { tag: t, dst, .. } | Inst::BindGlobal { tag: t, dst, .. } => {
+            next[dst as usize] = !scalar_tag(t);
+        }
+        _ => {}
+    }
+}
+
+/// Compile the body, preferring the analysis that keeps an inexact int
+/// division native (`M_NUM`). A body whose number reaches an op with no
+/// run-time-kind path is re-analyzed with the int-only rule, which deopts at
+/// the division instead.
+fn analyze(
+    func: &Func,
+    oa: &OpArray,
+    sig: u64,
+    vm: &mut crate::vm::Vm,
+    unsupported: &mut Option<Opcode>,
+) -> Option<Compiled> {
+    analyze_with(func, oa, sig, vm, unsupported, true)
+        .or_else(|| analyze_with(func, oa, sig, vm, unsupported, false))
 }
 
 /// The tag the callee's compiled variant returns for this site's signature;
@@ -4414,11 +5762,17 @@ fn make_module() -> Option<JITModule> {
         .ok()?;
     let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
     builder.symbol("php_jit_safepoint", safepoint as *const u8);
+    builder.symbol("php_jit_arena_mark", rt_arena_mark as *const u8);
+    builder.symbol("php_jit_arena_rewind", rt_arena_rewind as *const u8);
     builder.symbol("php_jit_concat", rt_concat as *const u8);
+    builder.symbol("php_jit_concat_into", rt_concat_into as *const u8);
+    builder.symbol("php_jit_text_into", rt_text_into as *const u8);
     builder.symbol("php_jit_compare", rt_compare as *const u8);
     builder.symbol("php_jit_ident", rt_str_ident as *const u8);
     builder.symbol("php_jit_truthy", rt_str_truthy as *const u8);
     builder.symbol("php_jit_append", rt_append as *const u8);
+    builder.symbol("php_jit_append_grow", rt_append_grow as *const u8);
+    builder.symbol("php_jit_str_copy", rt_str_copy as *const u8);
     builder.symbol("php_jit_echo", rt_echo as *const u8);
     builder.symbol("php_jit_rope", rt_rope as *const u8);
     builder.symbol("php_jit_arr_new", rt_arr_new as *const u8);
@@ -4431,6 +5785,8 @@ fn make_module() -> Option<JITModule> {
     builder.symbol("php_jit_bind_global", rt_bind_global as *const u8);
     builder.symbol("php_jit_isset_dim", rt_isset_dim as *const u8);
     builder.symbol("php_jit_dtoi", rt_dtoi as *const u8);
+    builder.symbol("php_jit_intrinsic", rt_intrinsic as *const u8);
+    builder.symbol("php_jit_num_div", rt_num_div as *const u8);
     builder.symbol("php_jit_obj_new", rt_obj_new as *const u8);
     builder.symbol("php_jit_argc", rt_argc as *const u8);
     builder.symbol("php_jit_argv", rt_argv as *const u8);
@@ -4535,6 +5891,16 @@ fn lower(backend: &mut Backend, c: &Compiled) -> Option<usize> {
     let sfid = module
         .declare_function("php_jit_safepoint", Linkage::Import, &ssig)
         .ok()?;
+    // php_jit_arena_mark / php_jit_arena_rewind(arena, words)
+    let mut rwsig = module.make_signature();
+    rwsig.params.push(AbiParam::new(ptr_ty));
+    rwsig.params.push(AbiParam::new(ptr_ty));
+    let mkfid = module
+        .declare_function("php_jit_arena_mark", Linkage::Import, &rwsig)
+        .ok()?;
+    let rwfid = module
+        .declare_function("php_jit_arena_rewind", Linkage::Import, &rwsig)
+        .ok()?;
     // php_jit_concat(vm, arena, a, ta, b, tb) -> *const ZStr
     let mut ksig = module.make_signature();
     for t in [
@@ -4550,6 +5916,32 @@ fn lower(backend: &mut Backend, c: &Compiled) -> Option<usize> {
     ksig.returns.push(AbiParam::new(ptr_ty));
     let kfid = module
         .declare_function("php_jit_concat", Linkage::Import, &ksig)
+        .ok()?;
+    // php_jit_concat_into(vm, arena, old, a, ta, b, tb) -> *const ZStr
+    let mut kisig = module.make_signature();
+    for t in [
+        ptr_ty,
+        ptr_ty,
+        ptr_ty,
+        types::I64,
+        types::I32,
+        types::I64,
+        types::I32,
+    ] {
+        kisig.params.push(AbiParam::new(t));
+    }
+    kisig.returns.push(AbiParam::new(ptr_ty));
+    let kifid = module
+        .declare_function("php_jit_concat_into", Linkage::Import, &kisig)
+        .ok()?;
+    // php_jit_text_into(arena, old, v, tv) -> *const ZStr
+    let mut tisig = module.make_signature();
+    for t in [ptr_ty, ptr_ty, types::I64, types::I32] {
+        tisig.params.push(AbiParam::new(t));
+    }
+    tisig.returns.push(AbiParam::new(ptr_ty));
+    let tifid = module
+        .declare_function("php_jit_text_into", Linkage::Import, &tisig)
         .ok()?;
     // php_jit_compare(vm, a, ta, b, tb) -> i32
     let mut msig = module.make_signature();
@@ -4584,6 +5976,18 @@ fn lower(backend: &mut Backend, c: &Compiled) -> Option<usize> {
     asig.returns.push(AbiParam::new(ptr_ty));
     let afid = module
         .declare_function("php_jit_append", Linkage::Import, &asig)
+        .ok()?;
+    let agfid = module
+        .declare_function("php_jit_append_grow", Linkage::Import, &asig)
+        .ok()?;
+    // php_jit_str_copy(arena, s) -> *const ZStr
+    let mut csig = module.make_signature();
+    for t in [ptr_ty, ptr_ty] {
+        csig.params.push(AbiParam::new(t));
+    }
+    csig.returns.push(AbiParam::new(ptr_ty));
+    let cfid = module
+        .declare_function("php_jit_str_copy", Linkage::Import, &csig)
         .ok()?;
     // php_jit_echo(vm, arena, v, tv) -> i32
     let mut esig = module.make_signature();
@@ -4715,6 +6119,24 @@ fn lower(backend: &mut Backend, c: &Compiled) -> Option<usize> {
     let avfid = module
         .declare_function("php_jit_argv", Linkage::Import, &avsig)
         .ok()?;
+    // php_jit_intrinsic(vm, arena, id, args, out) -> i32
+    let mut insig = module.make_signature();
+    for t in [ptr_ty, ptr_ty, types::I32, ptr_ty, ptr_ty] {
+        insig.params.push(AbiParam::new(t));
+    }
+    insig.returns.push(AbiParam::new(types::I32));
+    let infid = module
+        .declare_function("php_jit_intrinsic", Linkage::Import, &insig)
+        .ok()?;
+    // php_jit_num_div(a, b, out) -> i32
+    let mut ndsig = module.make_signature();
+    for t in [types::I64, types::I64, ptr_ty] {
+        ndsig.params.push(AbiParam::new(t));
+    }
+    ndsig.returns.push(AbiParam::new(types::I32));
+    let ndfid = module
+        .declare_function("php_jit_num_div", Linkage::Import, &ndsig)
+        .ok()?;
     ctx.func.name = UserFuncName::user(0, fid.as_u32());
 
     {
@@ -4745,6 +6167,8 @@ fn lower(backend: &mut Backend, c: &Compiled) -> Option<usize> {
         for &v in &vars {
             bcx.def_var(v, zero);
         }
+        // the run-time tag of an `M_NUM` slot, written beside its word
+        let kinds: Vec<Variable> = (0..c.nslots).map(|_| bcx.declare_var(types::I32)).collect();
 
         // one outgoing buffer per call nesting depth: a nested call's SENDs
         // must not overwrite the arguments of the call it sits inside
@@ -4761,14 +6185,48 @@ fn lower(backend: &mut Backend, c: &Compiled) -> Option<usize> {
             .collect();
         let out_slot =
             bcx.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+        // a word pair for the intrinsic and numeric-division helpers
+        let pair_slot =
+            bcx.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 3));
+        // the arena's position at each rewindable loop's entry: strings,
+        // arrays, bytes
+        let mark_slots: Vec<Option<StackSlot>> = (0..n)
+            .map(|i| {
+                c.rewind[i].then(|| {
+                    bcx.create_sized_stack_slot(StackSlotData::new(
+                        StackSlotKind::ExplicitSlot,
+                        24,
+                        3,
+                    ))
+                })
+            })
+            .collect();
+        // the edge (instruction, successor) enters a rewindable loop and must
+        // record its mark first
+        let mark_for = |i: usize, succ: usize| -> Option<StackSlot> {
+            if succ >= n {
+                return None;
+            }
+            c.marks[i]
+                .iter()
+                .find(|&&(j, _)| j as usize == succ)
+                .map(|&(_, h)| mark_slots[h as usize])
+                .unwrap_or(None)
+        };
         let self_ref = module.declare_func_in_func(fid, &mut bcx.func);
         let safep = module.declare_func_in_func(sfid, &mut bcx.func);
         let rt = Rt {
             concat: module.declare_func_in_func(kfid, &mut bcx.func),
+            concat_into: module.declare_func_in_func(kifid, &mut bcx.func),
+            text_into: module.declare_func_in_func(tifid, &mut bcx.func),
+            mark: module.declare_func_in_func(mkfid, &mut bcx.func),
+            rewind: module.declare_func_in_func(rwfid, &mut bcx.func),
             compare: module.declare_func_in_func(mfid, &mut bcx.func),
             ident: module.declare_func_in_func(ifid, &mut bcx.func),
             truthy: module.declare_func_in_func(tfid, &mut bcx.func),
             append: module.declare_func_in_func(afid, &mut bcx.func),
+            append_grow: module.declare_func_in_func(agfid, &mut bcx.func),
+            str_copy: module.declare_func_in_func(cfid, &mut bcx.func),
             echo: module.declare_func_in_func(efid, &mut bcx.func),
             rope: module.declare_func_in_func(rope_fid, &mut bcx.func),
             arr_new: module.declare_func_in_func(nfid, &mut bcx.func),
@@ -4781,6 +6239,8 @@ fn lower(backend: &mut Backend, c: &Compiled) -> Option<usize> {
             bind_global: module.declare_func_in_func(bgfid, &mut bcx.func),
             isset_dim: module.declare_func_in_func(idfid, &mut bcx.func),
             dtoi: module.declare_func_in_func(dfid, &mut bcx.func),
+            intrinsic: module.declare_func_in_func(infid, &mut bcx.func),
+            num_div: module.declare_func_in_func(ndfid, &mut bcx.func),
             obj_new: module.declare_func_in_func(onfid, &mut bcx.func),
             argc: module.declare_func_in_func(acfid, &mut bcx.func),
             argv: module.declare_func_in_func(avfid, &mut bcx.func),
@@ -4806,6 +6266,13 @@ fn lower(backend: &mut Backend, c: &Compiled) -> Option<usize> {
                 .ins()
                 .load(types::I64, flags, args_ptr, ((MAX_ARGS - 1) * 8) as i32);
             bcx.def_var(vars[k as usize], v);
+        }
+
+        // head 0 is entered at the function's start, which is no edge, so its
+        // loop's mark is recorded here - once per call, not at the back edge
+        if let Some(st) = mark_slots[0] {
+            let addr = bcx.ins().stack_addr(ptr_ty, st, 0);
+            bcx.ins().call(rt.mark, &[arena, addr]);
         }
 
         let start = bcx.create_block();
@@ -4874,6 +6341,13 @@ fn lower(backend: &mut Backend, c: &Compiled) -> Option<usize> {
             let b = block_at(&mut blocks, &mut bcx, i);
             bcx.switch_to_block(b);
             if loop_head[i] {
+                // free what the previous iteration allocated before the
+                // safepoint charges the arena for it; the first iteration
+                // rewinds to the mark its entry edge just recorded
+                if let Some(st) = mark_slots[i] {
+                    let addr = bcx.ins().stack_addr(ptr_ty, st, 0);
+                    bcx.ins().call(rt.rewind, &[arena, addr]);
+                }
                 poll_point(&mut bcx, safepoint_exit, poll, safep, vm_ptr, arena);
             }
             let inst = c.insts[i];
@@ -4907,6 +6381,12 @@ fn lower(backend: &mut Backend, c: &Compiled) -> Option<usize> {
                         let v = read(&mut bcx, src);
                         let v = copy_val(&mut bcx, &rt, v, tag_at(i, src));
                         bcx.def_var(vars[d as usize], v);
+                        if tag_at(i, src) == M_NUM
+                            && let Some(k) = src.slot()
+                        {
+                            let k = bcx.use_var(kinds[k as usize]);
+                            bcx.def_var(kinds[d as usize], k);
+                        }
                     }
                 }
                 Inst::IssetEmpty { empty, a, dst } => {
@@ -4928,20 +6408,68 @@ fn lower(backend: &mut Backend, c: &Compiled) -> Option<usize> {
                         bcx.def_var(vars[d as usize], yes);
                     }
                 }
+                Inst::TypeCheck { src, mask, dst } => {
+                    // The slot's static tag is the answer, so the op becomes a
+                    // constant. Analysis rejected a number of run-time kind
+                    // and a nullable scalar, whose answer would vary. A node
+                    // word is the exception: it is null when it is 0, so
+                    // `is_object` / `is_null` test the word.
+                    use crate::types::mask::{ARRAY, BOOL, DOUBLE, LONG, NULL, OBJECT, STRING};
+                    if let Some(d) = dst {
+                        let t = tag_at(i, src);
+                        let v = if t == M_OBJ {
+                            let w = read(&mut bcx, src);
+                            let isnull = bcx.ins().icmp_imm_s(IntCC::Equal, w, 0);
+                            let null_bit = bcx.ins().iconst(types::I64, (NULL & mask != 0) as i64);
+                            let obj_bit = bcx.ins().iconst(types::I64, (OBJECT & mask != 0) as i64);
+                            bcx.ins().select(isnull, null_bit, obj_bit)
+                        } else {
+                            let bit = match t {
+                                M_INT => LONG,
+                                M_BOOL => BOOL,
+                                M_FLOAT => DOUBLE,
+                                M_STR => STRING,
+                                M_NULL => NULL,
+                                _ => ARRAY,
+                            };
+                            bcx.ins().iconst(types::I64, (bit & mask != 0) as i64)
+                        };
+                        bcx.def_var(vars[d as usize], v);
+                    }
+                }
                 Inst::Assign { src, dst, res } => {
                     let v = read(&mut bcx, src);
-                    // two slots must not share one array: a write through
-                    // either would be seen by both
+                    // two slots must not share one array, nor one string a
+                    // later `.=` grows in place: the first takes a copy
                     let t = tag_at(i, src);
-                    let w = copy_val(&mut bcx, &rt, v, t);
+                    let literal = matches!(src, Src::Const(_, M_STR))
+                        && (c.own[dst as usize] || res.is_some_and(|r| c.own[r as usize]));
+                    let w = if literal {
+                        let call = bcx.ins().call(rt.str_copy, &[rt.arena, v]);
+                        bcx.inst_results(call)[0]
+                    } else {
+                        copy_val(&mut bcx, &rt, v, t)
+                    };
                     bcx.def_var(vars[dst as usize], w);
                     if let Some(r) = res {
-                        let x = if r != dst {
+                        let x = if r != dst && literal {
+                            let call = bcx.ins().call(rt.str_copy, &[rt.arena, w]);
+                            bcx.inst_results(call)[0]
+                        } else if r != dst {
                             copy_val(&mut bcx, &rt, w, t)
                         } else {
                             w
                         };
                         bcx.def_var(vars[r as usize], x);
+                    }
+                    if t == M_NUM
+                        && let Some(k) = src.slot()
+                    {
+                        let k = bcx.use_var(kinds[k as usize]);
+                        bcx.def_var(kinds[dst as usize], k);
+                        if let Some(r) = res {
+                            bcx.def_var(kinds[r as usize], k);
+                        }
                     }
                 }
                 Inst::AssignOp { op, lhs, rhs, res } => {
@@ -4949,7 +6477,9 @@ fn lower(backend: &mut Backend, c: &Compiled) -> Option<usize> {
                     let z = read(&mut bcx, rhs);
                     let (ta, tb) = (mask_at(i, lhs), tag_at(i, rhs));
                     if op == Opcode::Concat && ta == M_STR {
-                        let v = str_append(&mut bcx, &rt, conversion_exit, a, z, tb);
+                        let t = bcx.ins().iconst(types::I32, tb as i64);
+                        let grow = c.grow[i];
+                        let v = str_append(&mut bcx, &rt, conversion_exit, a, z, t, grow);
                         bcx.def_var(vars[lhs as usize], v);
                         if let Some(r) = res {
                             let w = if r != lhs {
@@ -4958,6 +6488,16 @@ fn lower(backend: &mut Backend, c: &Compiled) -> Option<usize> {
                                 v
                             };
                             bcx.def_var(vars[r as usize], w);
+                        }
+                    } else if bin_result(op, ta, tb, c.num) == M_NUM {
+                        let (v, k) = num_div(&mut bcx, &rt, arithmetic_exit, ptr_ty, a, z);
+                        bcx.def_var(kinds[lhs as usize], k);
+                        if let Some(r) = res {
+                            bcx.def_var(kinds[r as usize], k);
+                        }
+                        bcx.def_var(vars[lhs as usize], v);
+                        if let Some(r) = res {
+                            bcx.def_var(vars[r as usize], v);
                         }
                     } else {
                         let v = binop(&mut bcx, arithmetic_exit, &rt, op, a, z, ta, tb);
@@ -5025,7 +6565,7 @@ fn lower(backend: &mut Backend, c: &Compiled) -> Option<usize> {
                 }
                 Inst::Echo { src } => {
                     let v = read(&mut bcx, src);
-                    let t = bcx.ins().iconst(types::I32, tag_at(i, src) as i64);
+                    let t = value_tag(&mut bcx, &kinds, i, src, tag_at);
                     let call = bcx.ins().call(rt.echo, &[rt.vm, rt.arena, v, t]);
                     let bad = bcx.inst_results(call)[0];
                     let fail = bcx.ins().icmp_imm_s(IntCC::NotEqual, bad, 0);
@@ -5035,7 +6575,7 @@ fn lower(backend: &mut Backend, c: &Compiled) -> Option<usize> {
                 }
                 Inst::RopeInit { src, dst } => {
                     let v = read(&mut bcx, src);
-                    let t = bcx.ins().iconst(types::I32, tag_at(i, src) as i64);
+                    let t = value_tag(&mut bcx, &kinds, i, src, tag_at);
                     let call = bcx.ins().call(rt.rope, &[rt.vm, rt.arena, v, t]);
                     let p = bcx.inst_results(call)[0];
                     let bad = bcx.ins().icmp_imm_s(IntCC::Equal, p, 0);
@@ -5047,7 +6587,9 @@ fn lower(backend: &mut Backend, c: &Compiled) -> Option<usize> {
                 Inst::RopeAdd { acc, src, dst } => {
                     let a = bcx.use_var(vars[acc as usize]);
                     let z = read(&mut bcx, src);
-                    let v = str_append(&mut bcx, &rt, conversion_exit, a, z, tag_at(i, src));
+                    let t = value_tag(&mut bcx, &kinds, i, src, tag_at);
+                    let grow = c.grow[i];
+                    let v = str_append(&mut bcx, &rt, conversion_exit, a, z, t, grow);
                     bcx.def_var(vars[dst as usize], v);
                 }
                 Inst::FeReset { it, .. } => {
@@ -5089,8 +6631,15 @@ fn lower(backend: &mut Backend, c: &Compiled) -> Option<usize> {
                     // 2 is an element (or key) the subset cannot hold
                     let bad = bcx.ins().icmp_imm_s(IntCC::Equal, status, 2);
                     let done = block_at(&mut blocks, &mut bcx, end as usize);
+                    let mut pending = Vec::new();
+                    let done = mark_edge(&mut bcx, done, mark_for(i, end as usize), &mut pending);
                     bcx.ins().brif(bad, access_exit, &[], done, &[]);
+                    fill_edges(&mut bcx, &rt, ptr_ty, &mut pending);
                     bcx.switch_to_block(cont);
+                    if let Some(st) = mark_for(i, next) {
+                        let addr = bcx.ins().stack_addr(ptr_ty, st, 0);
+                        bcx.ins().call(rt.mark, &[arena, addr]);
+                    }
                     let next_pos = bcx.ins().stack_load(ptr_ty, types::I64, st, 0);
                     bcx.def_var(vars[it as usize], next_pos);
                     // a string element is shared, not copied: a body that
@@ -5109,6 +6658,11 @@ fn lower(backend: &mut Backend, c: &Compiled) -> Option<usize> {
                     let ok = bcx.create_block();
                     bcx.ins().brif(bad, access_exit, &[], ok, &[]);
                     bcx.switch_to_block(ok);
+                    // the declared property defaults, in slot order
+                    for (k, w) in c.defaults.iter().enumerate() {
+                        let v = bcx.ins().iconst(types::I64, *w);
+                        bcx.ins().store(flags, v, p, (k * 8) as i32);
+                    }
                     bcx.def_var(vars[dst as usize], p);
                 }
                 Inst::ObjGet { obj, slot, dst } => {
@@ -5224,6 +6778,29 @@ fn lower(backend: &mut Backend, c: &Compiled) -> Option<usize> {
                         } else {
                             eq
                         }
+                    } else if let Some(s) = c.reuse[i] {
+                        // the concatenation builds into the string the target
+                        // slot already holds, when that one is the slot's own
+                        let old = bcx.use_var(vars[s as usize]);
+                        let (ta, tb) = (
+                            value_tag(&mut bcx, &kinds, i, a, tag_at),
+                            value_tag(&mut bcx, &kinds, i, b, tag_at),
+                        );
+                        let call = bcx
+                            .ins()
+                            .call(rt.concat_into, &[rt.vm, rt.arena, old, x, ta, z, tb]);
+                        let w = bcx.inst_results(call)[0];
+                        let bad = bcx.ins().icmp_imm_s(IntCC::Equal, w, 0);
+                        let ok = bcx.create_block();
+                        bcx.ins().brif(bad, arithmetic_exit, &[], ok, &[]);
+                        bcx.switch_to_block(ok);
+                        w
+                    } else if bin_result(op, ta, tb, c.num) == M_NUM && dst.is_some() {
+                        // the kind of an int quotient is only known at run time
+                        let d = dst.unwrap();
+                        let (w, k) = num_div(&mut bcx, &rt, arithmetic_exit, ptr_ty, x, z);
+                        bcx.def_var(kinds[d as usize], k);
+                        w
                     } else {
                         binop(&mut bcx, arithmetic_exit, &rt, op, x, z, ta, tb)
                     };
@@ -5305,7 +6882,14 @@ fn lower(backend: &mut Backend, c: &Compiled) -> Option<usize> {
                         4 if t == M_STR => x,
                         4 => {
                             let tg = bcx.ins().iconst(types::I32, t as i64);
-                            let call = bcx.ins().call(rt.rope, &[rt.vm, rt.arena, x, tg]);
+                            // the slot's own string takes the text in place
+                            let call = match c.reuse[i] {
+                                Some(s) => {
+                                    let old = bcx.use_var(vars[s as usize]);
+                                    bcx.ins().call(rt.text_into, &[rt.arena, old, x, tg])
+                                }
+                                None => bcx.ins().call(rt.rope, &[rt.vm, rt.arena, x, tg]),
+                            };
                             let p = bcx.inst_results(call)[0];
                             let bad = bcx.ins().icmp_imm_s(IntCC::Equal, p, 0);
                             let ok = bcx.create_block();
@@ -5321,6 +6905,10 @@ fn lower(backend: &mut Backend, c: &Compiled) -> Option<usize> {
                 }
                 Inst::Jmp { target } => {
                     let t = block_at(&mut blocks, &mut bcx, target as usize);
+                    if let Some(st) = mark_for(i, target as usize) {
+                        let addr = bcx.ins().stack_addr(ptr_ty, st, 0);
+                        bcx.ins().call(rt.mark, &[arena, addr]);
+                    }
                     bcx.ins().jump(t, &[]);
                     terminated = true;
                 }
@@ -5335,7 +6923,12 @@ fn lower(backend: &mut Backend, c: &Compiled) -> Option<usize> {
                     } else {
                         deopt
                     };
+                    let mut pending = Vec::new();
+                    let taken =
+                        mark_edge(&mut bcx, taken, mark_for(i, target as usize), &mut pending);
+                    let fall = mark_edge(&mut bcx, fall, mark_for(i, next), &mut pending);
                     bcx.ins().brif(t, taken, &[], fall, &[]);
+                    fill_edges(&mut bcx, &rt, ptr_ty, &mut pending);
                     terminated = true;
                 }
                 Inst::JmpEx { nz, a, target, res } => {
@@ -5352,7 +6945,12 @@ fn lower(backend: &mut Backend, c: &Compiled) -> Option<usize> {
                     } else {
                         deopt
                     };
+                    let mut pending = Vec::new();
+                    let taken =
+                        mark_edge(&mut bcx, taken, mark_for(i, target as usize), &mut pending);
+                    let fall = mark_edge(&mut bcx, fall, mark_for(i, next), &mut pending);
                     bcx.ins().brif(t, taken, &[], fall, &[]);
+                    fill_edges(&mut bcx, &rt, ptr_ty, &mut pending);
                     terminated = true;
                 }
                 Inst::JmpSet { a, target, res } => {
@@ -5365,13 +6963,20 @@ fn lower(backend: &mut Backend, c: &Compiled) -> Option<usize> {
                     } else {
                         deopt
                     };
+                    let mut pending = Vec::new();
+                    let fall = mark_edge(&mut bcx, fall, mark_for(i, next), &mut pending);
                     bcx.ins().brif(t, then_block, &[], fall, &[]);
+                    fill_edges(&mut bcx, &rt, ptr_ty, &mut pending);
                     bcx.switch_to_block(then_block);
                     if let Some(r) = res {
                         let w = copy_val(&mut bcx, &rt, v, tag_at(i, a));
                         bcx.def_var(vars[r as usize], w);
                     }
                     let to = block_at(&mut blocks, &mut bcx, target as usize);
+                    if let Some(st) = mark_for(i, target as usize) {
+                        let addr = bcx.ins().stack_addr(ptr_ty, st, 0);
+                        bcx.ins().call(rt.mark, &[arena, addr]);
+                    }
                     bcx.ins().jump(to, &[]);
                     terminated = true;
                 }
@@ -5383,6 +6988,10 @@ fn lower(backend: &mut Backend, c: &Compiled) -> Option<usize> {
                         bcx.def_var(vars[r as usize], w);
                     }
                     let to = block_at(&mut blocks, &mut bcx, target as usize);
+                    if let Some(st) = mark_for(i, target as usize) {
+                        let addr = bcx.ins().stack_addr(ptr_ty, st, 0);
+                        bcx.ins().call(rt.mark, &[arena, addr]);
+                    }
                     bcx.ins().jump(to, &[]);
                     terminated = true;
                 }
@@ -5478,10 +7087,44 @@ fn lower(backend: &mut Backend, c: &Compiled) -> Option<usize> {
                         bcx.def_var(vars[d as usize], v);
                     }
                 }
+                Inst::Intrinsic { id, args, dst } => {
+                    // no frame and no dispatch: one helper call per pure
+                    // internal op. The arguments are re-read here rather than
+                    // taken from the call's SEND buffer, so the dedicated
+                    // COUNT opcode (which has no SENDs) lowers the same way.
+                    // A deopt is replayed from the call's start, which is
+                    // sound because intrinsics are pure.
+                    let base = bcx.ins().stack_addr(ptr_ty, pair_slot, 0);
+                    for (n, a) in args.iter().enumerate() {
+                        let Some(s) = *a else { continue };
+                        // the helpers only read their arguments, so an array
+                        // is not copied into the arena here
+                        let v = read(&mut bcx, s);
+                        bcx.ins().store(flags, v, base, (n * 8) as i32);
+                    }
+                    let idv = bcx.ins().iconst(types::I32, id.id());
+                    let o = bcx.ins().stack_addr(ptr_ty, out_slot, 0);
+                    let call = bcx
+                        .ins()
+                        .call(rt.intrinsic, &[rt.vm, rt.arena, idv, base, o]);
+                    let status = bcx.inst_results(call)[0];
+                    let bad = bcx.ins().icmp_imm_s(IntCC::NotEqual, status, 0);
+                    let ok = bcx.create_block();
+                    bcx.ins().brif(bad, arithmetic_exit, &[], ok, &[]);
+                    bcx.switch_to_block(ok);
+                    if let Some(d) = dst {
+                        let v = bcx.ins().stack_load(ptr_ty, types::I64, out_slot, 0);
+                        bcx.def_var(vars[d as usize], v);
+                    }
+                }
             }
             if !terminated {
                 if next < n {
                     let t = block_at(&mut blocks, &mut bcx, next);
+                    if let Some(st) = mark_for(i, next) {
+                        let addr = bcx.ins().stack_addr(ptr_ty, st, 0);
+                        bcx.ins().call(rt.mark, &[arena, addr]);
+                    }
                     bcx.ins().jump(t, &[]);
                 } else {
                     // falling off the end returns null, as in the interpreter
@@ -5509,6 +7152,39 @@ fn lower(backend: &mut Backend, c: &Compiled) -> Option<usize> {
     module.define_function(fid, ctx).ok()?;
     module.finalize_definitions().ok()?;
     Some(module.get_finalized_function(fid) as usize)
+}
+
+/// A branch target for an edge that enters a rewindable loop: the edge gets
+/// its own block so it can record the loop's arena mark before jumping.
+fn mark_edge(
+    bcx: &mut FunctionBuilder,
+    target: Block,
+    slot: Option<StackSlot>,
+    pending: &mut Vec<(Block, Block, StackSlot)>,
+) -> Block {
+    match slot {
+        None => target,
+        Some(st) => {
+            let e = bcx.create_block();
+            pending.push((e, target, st));
+            e
+        }
+    }
+}
+
+/// Emit the mark calls of the edge blocks [`mark_edge`] created.
+fn fill_edges(
+    bcx: &mut FunctionBuilder,
+    rt: &Rt,
+    ptr_ty: Type,
+    pending: &mut Vec<(Block, Block, StackSlot)>,
+) {
+    for (e, target, st) in pending.drain(..) {
+        bcx.switch_to_block(e);
+        let addr = bcx.ins().stack_addr(ptr_ty, st, 0);
+        bcx.ins().call(rt.mark, &[rt.arena, addr]);
+        bcx.ins().jump(target, &[]);
+    }
 }
 
 /// Poll the interpreter safepoint every `POLL_INTERVAL` calls or loop
@@ -5598,6 +7274,30 @@ fn float_to_int(bcx: &mut FunctionBuilder, deopt: Block, rt: &Rt, ptr_ty: Type, 
     bcx.ins().brif(bad, deopt, &[], ok, &[]);
     bcx.switch_to_block(ok);
     bcx.ins().stack_load(ptr_ty, types::I64, out, 0)
+}
+
+/// `int / int` with its result kind: the value word and the tag word
+/// `M_INT`/`M_FLOAT` PHP gives the quotient. A zero divisor deopts, because
+/// the interpreter is the one that throws.
+fn num_div(
+    bcx: &mut FunctionBuilder,
+    rt: &Rt,
+    deopt: Block,
+    ptr_ty: Type,
+    a: Value,
+    b: Value,
+) -> (Value, Value) {
+    let out = bcx.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 3));
+    let o = bcx.ins().stack_addr(ptr_ty, out, 0);
+    let call = bcx.ins().call(rt.num_div, &[a, b, o]);
+    let bad = bcx.inst_results(call)[0];
+    let bad = bcx.ins().icmp_imm_s(IntCC::NotEqual, bad, 0);
+    let ok = bcx.create_block();
+    bcx.ins().brif(bad, deopt, &[], ok, &[]);
+    bcx.switch_to_block(ok);
+    let w = bcx.ins().stack_load(ptr_ty, types::I64, out, 0);
+    let k = bcx.ins().stack_load(ptr_ty, types::I32, out, 8);
+    (w, k)
 }
 
 /// The operand's truthiness as a 0/1 word. Casting a NaN to bool warns in
@@ -5752,6 +7452,21 @@ fn copy_val(bcx: &mut FunctionBuilder, rt: &Rt, v: Value, tag: u16) -> Value {
     }
 }
 
+/// The tag word for an operand that a helper takes at run time: an `M_NUM`
+/// slot's companion kind, or the static tag the analysis gave the operand.
+fn value_tag(
+    bcx: &mut FunctionBuilder,
+    kinds: &[Variable],
+    i: usize,
+    s: Src,
+    tag_at: impl Fn(usize, Src) -> u16,
+) -> Value {
+    match s.slot() {
+        Some(k) if tag_at(i, s) == M_NUM => bcx.use_var(kinds[k as usize]),
+        _ => bcx.ins().iconst(types::I32, tag_at(i, s) as i64),
+    }
+}
+
 /// `slot .= rhs`, appending in place when this slot owns the only reference.
 fn str_append(
     bcx: &mut FunctionBuilder,
@@ -5759,10 +7474,11 @@ fn str_append(
     deopt: Block,
     p: Value,
     b: Value,
-    tb: u16,
+    t: Value,
+    grow: bool,
 ) -> Value {
-    let t = bcx.ins().iconst(types::I32, tb as i64);
-    let call = bcx.ins().call(rt.append, &[rt.vm, rt.arena, p, b, t]);
+    let f = if grow { rt.append_grow } else { rt.append };
+    let call = bcx.ins().call(f, &[rt.vm, rt.arena, p, b, t]);
     let v = bcx.inst_results(call)[0];
     let fail = bcx.ins().icmp_imm_s(IntCC::Equal, v, 0);
     let ok = bcx.create_block();

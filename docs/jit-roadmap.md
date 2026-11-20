@@ -316,6 +316,207 @@ also require a design for rebinding and lifetime. The current results support
 the chosen median-latency policy on this fixture. Per-body payback and
 cross-workload thresholds still need measurement.
 
+## Numeric division, internal calls and type checks
+
+### Numeric division
+
+PHP's `int / int` is an int when the quotient is exact and a float otherwise.
+The first lowering treated every int quotient as an int and deoptimised when
+the remainder was nonzero, which replayed the whole body in the interpreter.
+Every per-opcode benchmark ends with `(hrtime(true) - $t) / $n`, so that
+deoptimisation discarded all of the loop's native work.
+
+Division now carries a run-time kind. The analysis marks an `int/int`
+quotient `M_NUM`, a tag bit outside the single-value set; a companion I32 slot
+per value carries the tag the quotient actually has. The runtime helper
+`php_jit_num_div` writes both words: the int when the remainder is zero, the
+double's bits otherwise, and the `PHP_INT_MIN / -1` double. Only the ops that
+pass a value through without inspecting its kind accept `M_NUM` -- copy,
+assign, echo and the rope ops. When a quotient reaches anything else, the
+analysis retries the body with the tag disabled, which restores the previous
+static-tag analysis for those bodies. `numeric_division.php` covers the exact,
+inexact, copied, `/=` and rope cases, and `division_by_zero.php` checks that a
+zero divisor still deopts into PHP's fatal error.
+
+### Internal calls and node defaults
+
+`range(int, int)` joins the internal-call intrinsics: the helper builds the
+array through the interpreter's own `range`, allocates it in the call's arena,
+and deopts when the span exceeds a bound, so the element bytes and the memory
+behaviour stay the interpreter's. `foreach_loop` fell from 70.05 to 4.67
+ns/op. A whole-program method body may now read `$this` properties: a fresh
+node stores the class's scalar literal defaults, and a property is marked
+null-capable only when a store can put null there, so `return $this->v;` no
+longer rejects the body. Eligibility is decided after class detection, which
+lets the entry body of a node program compile.
+
+### Type checks
+
+`is_int()` and the other dedicated predicates compile to `TYPE_CHECK`. The
+answer follows from the operand's static tag, so the op becomes a constant.
+A number of run-time kind and a null-capable scalar reject the body, since
+their answer varies; an undefined read keeps its interpreter warning through
+the existing deopt. A whole-program node tests its word instead, because a
+node word is null when it is 0. `type_check.php` covers the folded predicates,
+a discarded result and the undefined-variable warning, and
+`node_type_check.php` covers `is_object`/`is_null` on node words.
+
+### Growing a string in place
+
+`$s .= $x` allocated a fresh arena string on every execution, so a loop that
+builds one string cost a copy of its whole prefix per iteration and doubled
+the arena, and a large one deoptimised at the arena poll and replayed the
+whole body interpreted. It now takes Zend's own fast path,
+`!ZSTR_IS_INTERNED && Z_REFCOUNT == 1` then `zend_string_extend`: the bytes
+grow inside the existing buffer, and the arena is charged only the growth.
+
+Whether a slot may be grown is a must-dataflow over the lowered body,
+`grow_sites()`. A slot holds a string only it refers to when every write on
+the path produced a fresh arena string -- a concatenation, a rope append, a
+dimension read, or its own copy of a literal -- and no op since then handed
+its word to another holder: a slot copy, a cast or rope start that returns the
+same string, an argument buffer, or a node property. Paths meet with "and", so
+an alias taken on one branch, or a loop-carried value the header cannot prove,
+keeps the copying helper. A literal's bytes belong to the op array, so a
+literal assigned to a slot that may be grown is copied into the arena
+(`php_jit_str_copy`) once and the growth proceeds from there; that copy is what
+makes the classic `$s = ""; while (...) { $s .= $piece; }` grow at all. The
+copy is not paid elsewhere: `own[]` names exactly the slots with a growth site,
+and every other slot keeps the literal's pointer, so `$s = "x";` in a loop is a
+pointer store rather than an allocation. That is safe because no other compiled
+path mutates a string in place, and the interpreter's own mutation paths
+(`ZEND_FAST_CONCAT`, `zend_string_extend`) copy when the refcount shows the op
+array's own reference. The refcount test still covers every holder the compiled
+subset does not see: an array element, a return value, an interpreter variable.
+`string_assign.php` covers a literal-initiated growth, a shared literal, an
+expression result, a parameter and an array element.
+
+`string_append.php` measures the accumulating idiom, and `string_grow.php`
+covers the aliasing cases: a copy taken before the append, an array element, a
+parameter and its caller, a rope's first operand, a cast, a self-append, a
+loop-carried alias, and two calls that build their own strings.
+
+### A concat result that takes over its destination
+
+`$s = $a . $b` lowers to a concat into a temporary and a copy of that temporary
+into the slot, so `$s = "x" . $i;` in a loop built a fresh string every
+iteration even though the string `$s` already owned was about to be dropped.
+The analysis now pairs a concat whose temporary has exactly one reader with the
+assignment that immediately follows it, when that assignment targets a different
+slot and both sides are provably strings (`pair[]`). `grow_sites()` treats such
+a destination like a `.=` target: the ordinary freshness dataflow decides
+whether the string in the slot is the slot's own, and the site records a `reuse`
+destination. The lowering then calls `php_jit_concat_into` instead of the
+pooled constructor: it clears the existing bytes, refills them, and charges only
+the growth. The temporary dies at the assignment, so no other compiled path can
+observe the old bytes; a string that is interned, shared with a slot, an array
+element or an argument falls through to the ordinary allocation, because the
+runtime guard is the same `!ZSTR_IS_INTERNED && Z_REFCOUNT == 1` test as `.=`.
+
+A bare `$s = a . b` where the concatenation itself reads `$s` (`$s = $s . $i;`)
+is not a reuse: the destination is an operand.
+
+A rewind and a reuse site in the same loop are mutually exclusive, and
+`rewind_sites()` decides which. The slot a concat builds into does not read its
+old value opcode-level, so liveness does not protect it: the reuse makes the
+slot live across the back edge even when nothing else reads it. A body with no
+other allocation has nothing to reclaim, so it keeps the reuse and stays whole.
+A body that does allocate elsewhere keeps its rewind and drops the reuse, since
+each iteration's reclaimed storage is worth more than the one string.
+`concat_reuse.php` covers the rewritten destination, a pre-loop alias, an array
+escape, a loop that also allocates, a self-concat, every scalar operand type, a
+value that outlives the loop, nested loops and a parameter.
+
+A scalar cast has the same shape -- `$s = (string)$i` is a cast into a temporary
+and an assignment -- and the same takeover. `pair[]` now also pairs a
+`CAST` with string result whose operand is statically an int, bool or null (the
+kinds `php_jit_text_into` formats itself: itoa digits, `"1"`, nothing) with the
+assignment that follows it. The helper mirrors `php_jit_concat_into`: it
+rewrites the destination's own bytes under the same interned/refcount guard,
+sets the UTF-8 flag the way a fresh `ZStr::new` would, and charges only the
+growth. A float, array or object operand keeps the general conversion, which
+needs the `Vm`, and a string operand hands its own word back rather than making
+one -- neither is a reuse. `string_cast` went from 42.7 to 11.4 ns/op against
+PHP's 18.2; `cast_reuse.php` covers the rewritten destination, a pre-loop alias,
+bool and null operands, an array escape, a loop that also allocates, a value
+that outlives the loop, a parameter and a float operand.
+
+### Freeing an iteration's arena
+
+Compiled values live in a per-call arena that the interpreter boundary would
+otherwise own, so a loop that discards a value each iteration - `$s = "x" . $i;`
+- accumulated every one of them. The 8 MB budget then deoptimised the call and
+replayed it interpreted, which made such a loop *slower* with the JIT on than
+off (201 vs 166 ns). A rewindable loop now reclaims its storage at the back
+edge: `php_jit_arena_rewind` truncates the arena's string and array lists to a
+mark recorded when the loop was entered, and drops their references there.
+
+The mark cannot simply be recorded at the loop head. The compiler lays a loop
+out bottom-tested, so the head is the body's first instruction and the only
+edge *into* it is the back edge; the entry passes through the test instead. The
+analysis therefore marks the edges that enter the loop's natural region
+(`fwd ∩ bwd` around the head) from outside it. Head 0 is the exception: its
+entry is the function's start, which is no edge, so its mark is recorded once in
+the prologue - never at the back edge, where it would record the position the
+rewind is about to free to.
+
+Whether the rewind is sound is a may-taint fixpoint over the region that starts
+at the entry points and asks, at the head, which slots may hold a pointer into
+the arena allocated *since the mark*. It is intersected with must-liveness:
+a slot that survives the head must not be tainted. A value that was already in
+the arena before the loop sits behind the mark and is never freed; an array
+holds its strings through `Rc` clones, so truncating the arena's own list
+cannot free bytes the array still refers to; node words are raw and node mode
+does not rewind at all. A body whose region never allocates is skipped, because
+the two calls cost more than the loop spends - so an intrinsic counts as
+allocating only when it builds something (`range`), not when it returns a word
+(`count`, `strlen`, `intdiv`, `abs`, `hrtime`). The loop
+`$s = $s + count($a);` had been paying a rewind per iteration for a body that
+allocates nothing; `count_call` went from 4.3 to 2.5 ns/op (PHP: 5.0).
+`arena_rewind.php` covers the
+discarded operand, a pre-loop value read in the loop, an alias taken inside it,
+a dimension read feeding a concatenation, nested loops, output written inside a
+rewindable loop, and a non-allocating loop.
+
+The arena budget is polled at the safepoint from the same bytes counter. A
+rewind restores that counter, which would hide the peak, so the arena keeps a
+sticky `over` flag that `charge()` sets and the poll reads: a loop may pass the
+budget for one iteration and still deoptimise, even though the next rewind
+brings the counter back down. Strings live in fixed-size chunks whose entries
+a rewind empties rather than frees, so the chunk allocations - not the dropped
+string refs - are what the arena keeps between iterations.
+
+The rewind also recycles the buffers of the strings it frees. `ZStr` is an
+`Rc<Vec<u8>>`, so building one asks the allocator twice - once for the bytes,
+once for the `Rc` header - and freeing it asks twice more. `truncate_strings`
+now unwraps a string whose `Rc` nothing else holds and keeps up to 16 buffers
+of at most 4 KiB in the arena; the concat, append and literal-copy helpers
+build in one of those, so the per-iteration sequence is a single `Rc`
+allocation and a single free. A shared `Rc` (an array element, an argument)
+and a large buffer just drop.
+
+`string_concat.php` goes from 166 ns interpreted to 46 ns compiled (reference
+php: 30 ns): the bytes are reused across iterations and only the string header
+is allocated, instead of 20 MB accumulating before a deopt; the remainder is
+the `Rc` allocation, which the value representation fixes. A loop that
+discards 39 MB of strings stays native for its whole run.
+
+### Read-only `global` in a calling body
+
+`global $x` binds the CV to a copy of the value, not the interpreter's `ZRef`
+alias. The old gate required a body to contain no call at all, because a call
+could change the global through `$GLOBALS` or an extension hook. That was
+stronger than necessary: no lowered op writes the global table (`$GLOBALS` and
+`$_SESSION` read through `FETCH_R`, which this subset does not lower), a
+compiled callee cannot either, and a call that could reach such a body leaves
+native code and replays the entire body in the interpreter before anything is
+observable. The gate now keeps only the write scan over the bound CV, which is
+the case the interpreter's alias actually requires. The runtime helper still
+re-reads the VM's current global on every native entry and deopts on a tag or
+element-kind change. `bind_global_isset.php` now covers a read-only `global`
+body that calls a user function and an intrinsic: it completes natively, a
+later native entry sees the updated global, and a tag change deopts.
+
 ## Optimization order
 
 1. **Reduce the cost of low-coverage requests.** Use the WordPress profile to

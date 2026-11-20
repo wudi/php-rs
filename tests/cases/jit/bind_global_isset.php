@@ -2,7 +2,7 @@
 // A read-only `global` array plus isset/empty on a dimension compiles: the
 // JIT re-reads the VM's current global on every call (the variant survives
 // across requests) and deopts if the tag no longer matches. A body that
-// writes the bound CV, or calls out, keeps the interpreter's ZRef alias.
+// writes the bound CV keeps the interpreter's ZRef alias.
 
 $wp_actions = ['init' => 3, 'wp_loaded' => 1, 'zero' => 0];
 
@@ -73,12 +73,22 @@ var_dump(bump('a'));
 var_dump(bump('a'));
 var_dump($wp_actions);
 
-// a body that CALLS out must not lower BindGlobal either
-$hook = function ($v) { return $v; };
+// a read-only body that CALLS out still lowers `BindGlobal`: no lowered op
+// writes the global table, and a call that could reach one deopts and replays
+// the whole body, so the per-entry re-read stays accurate
+function plus($a, $b) { return $a + $b; }
 function via_call($k) {
-    global $wp_actions, $hook;
-    return isset($wp_actions[$k]) ? $hook($wp_actions[$k]) : null;
+    global $wp_actions;
+    return isset($wp_actions[$k]) ? plus($wp_actions[$k], count($wp_actions)) : -1;
 }
+var_dump(via_call('a'));
+$n = 0;
+for ($i = 0; $i < 30000; $i++) { $n += via_call('a'); }
+var_dump($n);
+// a later native entry picks up the new value, and a tag change deopts
+$wp_actions = ['a' => 10, 'b' => 20];
+var_dump(via_call('b'));
+$wp_actions = 5;
 var_dump(via_call('a'));
 
 // a global of strings exercises the M_ARR_STR shape: element reads are

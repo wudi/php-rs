@@ -20,46 +20,30 @@ use std::sync::atomic::{Ordering, Ordering::Relaxed};
 struct Counter(usize);
 
 thread_local! {
-    static COUNTERS: Cell<[usize; N]> = const {
-        let mut v = [0usize; N];
-        v[LIMIT_I] = usize::MAX;
-        v[BASE_I] = REF_BASE;
-        v[BASE_REAL_I] = CHUNK;
-        Cell::new(v)
+    /// One `Cell` per counter: each access is an eight-byte load or store, not
+    /// a copy of the whole array. The allocator touches several on every
+    /// allocation, so the difference is on the engine's hottest path.
+    static COUNTERS: [Cell<usize>; N] = const {
+        let mut c = [const { Cell::new(0) }; N];
+        c[LIMIT_I] = Cell::new(usize::MAX);
+        c[BASE_I] = Cell::new(REF_BASE);
+        c[BASE_REAL_I] = Cell::new(CHUNK);
+        c
     };
 }
 
 impl Counter {
     #[inline]
     fn load(&self, _: Ordering) -> usize {
-        COUNTERS.with(|c| c.get()[self.0])
+        COUNTERS.with(|c| c[self.0].get())
     }
     #[inline]
     fn store(&self, n: usize, _: Ordering) {
-        COUNTERS.with(|c| {
-            let mut v = c.get();
-            v[self.0] = n;
-            c.set(v);
-        })
-    }
-    #[inline]
-    fn fetch_add(&self, n: usize, _: Ordering) -> usize {
-        COUNTERS.with(|c| {
-            let mut v = c.get();
-            let old = v[self.0];
-            v[self.0] = old.wrapping_add(n);
-            c.set(v);
-            old
-        })
+        COUNTERS.with(|c| c[self.0].set(n))
     }
     #[inline]
     fn swap(&self, n: usize, _: Ordering) -> usize {
-        COUNTERS.with(|c| {
-            let mut v = c.get();
-            let old = std::mem::replace(&mut v[self.0], n);
-            c.set(v);
-            old
-        })
+        COUNTERS.with(|c| c[self.0].replace(n))
     }
 }
 
@@ -175,70 +159,102 @@ const REF_BASE: usize = 489_000;
 /// run can still grow, so it is modelled separately.
 const REF_BASE_PAGES: usize = 164;
 
-/// The interpreter holds far more live memory than a started PHP process; the
-/// counters are rebased on this at startup so the reported figures and the
-/// limit share the reference's units. See `calibrate`.
-static BASE: Counter = Counter(BASE_I);
-static BASE_REAL: Counter = Counter(BASE_REAL_I);
+/// This thread's counters, borrowed once per allocator call so that every
+/// counter operation is a plain load or store instead of another trip through
+/// the thread-local lookup.
+type Ct<'a> = &'a [Cell<usize>; N];
 
 #[inline]
-fn usage_raw() -> usize {
-    SMALL_BYTES.load(Relaxed) + LARGE_PAGES.load(Relaxed) * PAGE + HUGE_BYTES.load(Relaxed)
+fn cget(c: Ct<'_>, i: usize) -> usize {
+    c[i].get()
 }
 
 #[inline]
-fn real_raw() -> usize {
-    CHUNKS.load(Relaxed).max(1) * CHUNK + HUGE_BYTES.load(Relaxed)
+fn cset(c: Ct<'_>, i: usize, n: usize) {
+    c[i].set(n);
+}
+
+#[inline]
+fn cadd(c: Ct<'_>, i: usize, n: usize) {
+    cset(c, i, cget(c, i).wrapping_add(n));
+}
+
+#[inline]
+fn csub(c: Ct<'_>, i: usize, n: usize) {
+    cset(c, i, cget(c, i).saturating_sub(n));
+}
+
+#[inline]
+fn usage_raw(c: Ct<'_>) -> usize {
+    cget(c, SMALL_BYTES_I) + cget(c, LARGE_PAGES_I) * PAGE + cget(c, HUGE_BYTES_I)
+}
+
+#[inline]
+fn real_raw(c: Ct<'_>) -> usize {
+    cget(c, CHUNKS_I).max(1) * CHUNK + cget(c, HUGE_BYTES_I)
 }
 
 /// `memory_get_usage()`: bytes held, rebased onto the reference's heap.
 #[inline]
-fn usage() -> usize {
-    usage_raw().saturating_sub(BASE.load(Relaxed)) + REF_BASE
+fn usage_c(c: Ct<'_>) -> usize {
+    usage_raw(c).saturating_sub(cget(c, BASE_I)) + REF_BASE
 }
 
 /// `memory_get_usage(true)`.
 #[inline]
+fn real_usage_c(c: Ct<'_>) -> usize {
+    real_raw(c).saturating_sub(cget(c, BASE_REAL_I)) + CHUNK
+}
+
+#[inline]
+fn usage() -> usize {
+    COUNTERS.with(|c| usage_c(c))
+}
+
+#[inline]
 fn real_usage() -> usize {
-    real_raw().saturating_sub(BASE_REAL.load(Relaxed)) + CHUNK
+    COUNTERS.with(|c| real_usage_c(c))
 }
 
 /// Rebase the counters on the interpreter's own startup footprint so the limit
 /// and `memory_get_usage()` are comparable with the reference. Called once the
 /// engine is initialized.
 pub fn calibrate() {
-    BASE.store(usage_raw(), Relaxed);
-    BASE_REAL.store(real_raw(), Relaxed);
-    FREE_PAGES.store(CHUNK_PAGES.saturating_sub(REF_BASE_PAGES), Relaxed);
-    TAIL_FREE.store(CHUNK_PAGES.saturating_sub(REF_BASE_PAGES), Relaxed);
-    PEAK.store(usage(), Relaxed);
-    REAL_PEAK.store(real_usage(), Relaxed);
+    COUNTERS.with(|c| {
+        cset(c, BASE_I, usage_raw(c));
+        cset(c, BASE_REAL_I, real_raw(c));
+        let free = CHUNK_PAGES.saturating_sub(REF_BASE_PAGES);
+        cset(c, FREE_PAGES_I, free);
+        cset(c, TAIL_FREE_I, free);
+        cset(c, PEAK_I, usage_c(c));
+        cset(c, REAL_PEAK_I, real_usage_c(c));
+    });
 }
 
-fn raise_peaks() {
-    let u = usage();
-    if u > PEAK.load(Relaxed) {
-        PEAK.store(u, Relaxed);
+fn raise_peaks(c: Ct<'_>) {
+    let u = usage_c(c);
+    if u > cget(c, PEAK_I) {
+        cset(c, PEAK_I, u);
     }
-    let r = real_usage();
-    if r > REAL_PEAK.load(Relaxed) {
-        REAL_PEAK.store(r, Relaxed);
+    let r = real_usage_c(c);
+    if r > cget(c, REAL_PEAK_I) {
+        cset(c, REAL_PEAK_I, r);
     }
 }
 
-fn record_overflow(tried: usize) {
+fn record_overflow(c: Ct<'_>, tried: usize) {
     if INFALLIBLE.with(|depth| depth.get() != 0) {
-        record_hard(tried);
+        record_hard(c, tried);
     }
     // the first failing request is the one Zend reports
-    if OVERFLOW.load(Relaxed) == 0 {
-        OVERFLOW.store(tried, Relaxed);
+    if cget(c, OVERFLOW_I) == 0 {
+        cset(c, OVERFLOW_I, tried);
     }
 }
 
 /// `zend_mm_update_hard_limit`: twice the limit, or limit + 1G above 1G.
-fn hard_limit() -> usize {
-    let lim = LIMIT.load(Relaxed);
+fn hard_limit(c: Ct<'_>) -> usize {
+    let lim = cget(c, LIMIT_I);
     let g = 1024 * 1024 * 1024;
     if lim > g {
         lim.saturating_add(g)
@@ -251,90 +267,84 @@ fn hard_limit() -> usize {
 /// `zend_mm_check_limit`: only a non-fallible allocation past the remaining
 /// hard budget aborts, and fallible allocations (strings, arrays, streams)
 /// get the delayed soft error instead.
-fn record_hard(request: usize) {
-    if request > hard_limit().saturating_sub(real_usage()) {
-        HARD_TRIED.store(request, Relaxed);
+fn record_hard(c: Ct<'_>, request: usize) {
+    if request > hard_limit(c).saturating_sub(real_usage_c(c)) {
+        cset(c, HARD_TRIED_I, request);
     }
 }
 
 /// Take `pages` from the newest chunk, mapping a new one when it has no room —
 /// which is exactly where Zend checks the limit (zend_alloc.c:1038).
-fn take_pages(pages: usize) {
-    let free = FREE_PAGES.load(Relaxed);
+fn take_pages(c: Ct<'_>, pages: usize) {
+    let free = cget(c, FREE_PAGES_I);
     if pages <= free {
-        FREE_PAGES.store(free - pages, Relaxed);
+        cset(c, FREE_PAGES_I, free - pages);
     } else {
         // Zend needs a whole new chunk: the limit check, which is against the
         // chunk size (zend_mm_chunk_alloc_int), whatever the request was
-        if CHUNK > LIMIT.load(Relaxed).saturating_sub(real_usage()) {
-            record_overflow(CHUNK);
+        if CHUNK > cget(c, LIMIT_I).saturating_sub(real_usage_c(c)) {
+            record_overflow(c, CHUNK);
         }
-        CHUNKS.fetch_add(1, Relaxed);
-        FREE_PAGES.store(CHUNK_PAGES.saturating_sub(pages), Relaxed);
+        cadd(c, CHUNKS_I, 1);
+        cset(c, FREE_PAGES_I, CHUNK_PAGES.saturating_sub(pages));
     }
-}
-
-/// Saturating `sub` on a counter: frees never wrap it negative. Counters are
-/// thread-local, so no CAS is needed.
-fn sub(counter: &Counter, bytes: usize) {
-    counter.store(counter.load(Relaxed).saturating_sub(bytes), Relaxed);
 }
 
 /// Account a live allocation of `n` bytes.
 pub fn note_alloc(n: usize) {
-    note_alloc_kind(n, false, 0);
+    COUNTERS.with(|c| note_alloc_kind(c, n, false, 0));
 }
 
-fn note_alloc_kind(n: usize, raw: bool, ptr: usize) {
+fn note_alloc_kind(c: Ct<'_>, n: usize, raw: bool, ptr: usize) {
     let req = zend_size_kind(n, raw);
     if req > MAX_LARGE {
         // huge: a page-aligned mapping, checked against the whole limit
         let mapped = align(req, REAL_PAGE);
-        if mapped > LIMIT.load(Relaxed).saturating_sub(real_usage()) {
+        if mapped > cget(c, LIMIT_I).saturating_sub(real_usage_c(c)) {
             // an exactly power-of-two request is a growing raw buffer (the
             // object/hash store); Zend hands that size to emalloc unchanged,
             // so only string payloads carry the zend_string overhead
-            record_overflow(if n.is_power_of_two() { n } else { mapped });
+            record_overflow(c, if n.is_power_of_two() { n } else { mapped });
         }
-        HUGE_BYTES.fetch_add(mapped, Relaxed);
-        TAIL_PTR.store(0, Relaxed);
+        cadd(c, HUGE_BYTES_I, mapped);
+        cset(c, TAIL_PTR_I, 0);
     } else if req > MAX_SMALL {
         // large run: whole pages from the chunk, Zend's check on a new chunk
         let pages = pages_for(req);
-        LARGE_PAGES.fetch_add(pages, Relaxed);
-        let free = FREE_PAGES.load(Relaxed);
+        cadd(c, LARGE_PAGES_I, pages);
+        let free = cget(c, FREE_PAGES_I);
         let rest = if pages <= free {
-            FREE_PAGES.store(free - pages, Relaxed);
+            cset(c, FREE_PAGES_I, free - pages);
             free - pages
         } else {
-            if CHUNK > LIMIT.load(Relaxed).saturating_sub(real_usage()) {
-                record_overflow(CHUNK);
+            if CHUNK > cget(c, LIMIT_I).saturating_sub(real_usage_c(c)) {
+                record_overflow(c, CHUNK);
             }
-            CHUNKS.fetch_add(1, Relaxed);
+            cadd(c, CHUNKS_I, 1);
             let rest = CHUNK_PAGES.saturating_sub(pages);
-            FREE_PAGES.store(rest, Relaxed);
+            cset(c, FREE_PAGES_I, rest);
             rest
         };
         // The first large run sits at the end of the used pages, with all the
         // free pages after it: `zend_mm_realloc_heap` extends into exactly
         // those. Later runs first reuse freed gaps below it.
-        if TAIL_PTR.load(Relaxed) == 0 {
-            TAIL_FREE.store(rest, Relaxed);
-            TAIL_PTR.store(ptr, Relaxed);
+        if cget(c, TAIL_PTR_I) == 0 {
+            cset(c, TAIL_FREE_I, rest);
+            cset(c, TAIL_PTR_I, ptr);
         }
     } else {
         // bin-sized blocks share pages: Zend grabs a new page run whenever the
         // bins run out, and that is where the limit is checked
         let ch = charged(n, raw);
-        let before = SMALL_BYTES.load(Relaxed);
+        let before = cget(c, SMALL_BYTES_I);
         let pages_before = pages_for(before);
-        SMALL_BYTES.fetch_add(ch, Relaxed);
+        cadd(c, SMALL_BYTES_I, ch);
         let pages = pages_for(before + ch) - pages_before;
         if pages > 0 {
-            take_pages(pages);
+            take_pages(c, pages);
         }
     }
-    raise_peaks();
+    raise_peaks(c);
 }
 
 /// `safe_emalloc(nmemb, size, offset)`: a request the Rust side never makes, so
@@ -351,6 +361,10 @@ pub fn demand_infallible(request: usize) -> bool {
 }
 
 fn demand_impl(request: usize, infallible: bool) -> bool {
+    COUNTERS.with(|c| demand_c(c, request, infallible))
+}
+
+fn demand_c(c: Ct<'_>, request: usize, infallible: bool) -> bool {
     // Zend checks the page-aligned mapping for a huge request and the whole
     // chunk for a large one (zend_mm_alloc_huge / zend_mm_chunk_alloc)
     if request > MAX_LARGE {
@@ -358,25 +372,25 @@ fn demand_impl(request: usize, infallible: bool) -> bool {
             // zend_mm_alloc_huge: size_t overflow is a delayed fatal with
             // the unrounded request, not a mapping attempt
             if infallible {
-                HARD_TRIED.store(request, Relaxed);
+                cset(c, HARD_TRIED_I, request);
             }
-            record_overflow(request);
+            record_overflow(c, request);
             return true;
         };
-        if tried > LIMIT.load(Relaxed).saturating_sub(real_usage()) {
+        if tried > cget(c, LIMIT_I).saturating_sub(real_usage_c(c)) {
             if infallible {
-                record_hard(tried);
+                record_hard(c, tried);
             }
-            record_overflow(tried);
+            record_overflow(c, tried);
             return true;
         }
         return false;
     }
-    if request > MAX_SMALL && CHUNK > LIMIT.load(Relaxed).saturating_sub(real_usage()) {
+    if request > MAX_SMALL && CHUNK > cget(c, LIMIT_I).saturating_sub(real_usage_c(c)) {
         if infallible {
-            record_hard(CHUNK);
+            record_hard(c, CHUNK);
         }
-        record_overflow(CHUNK);
+        record_overflow(c, CHUNK);
         return true;
     }
     false
@@ -386,24 +400,26 @@ fn demand_impl(request: usize, infallible: bool) -> bool {
 /// request is a plain `emalloc` size (`ZEND_MM_ALIGNED_SIZE` is applied by the
 /// allocator), so the limit error quotes the rounded mapping for huge blocks.
 pub fn demand_raw(request: usize) -> bool {
-    if request > MAX_LARGE {
-        return match align_checked(align(request, 8), REAL_PAGE) {
-            Some(mapped) if mapped <= LIMIT.load(Relaxed).saturating_sub(real_usage()) => false,
-            Some(mapped) => {
-                record_overflow(mapped);
-                true
-            }
-            None => {
-                record_overflow(request);
-                true
-            }
-        };
-    }
-    if request > MAX_SMALL && CHUNK > LIMIT.load(Relaxed).saturating_sub(real_usage()) {
-        record_overflow(CHUNK);
-        return true;
-    }
-    false
+    COUNTERS.with(|c| {
+        if request > MAX_LARGE {
+            return match align_checked(align(request, 8), REAL_PAGE) {
+                Some(mapped) if mapped <= cget(c, LIMIT_I).saturating_sub(real_usage_c(c)) => false,
+                Some(mapped) => {
+                    record_overflow(c, mapped);
+                    true
+                }
+                None => {
+                    record_overflow(c, request);
+                    true
+                }
+            };
+        }
+        if request > MAX_SMALL && CHUNK > cget(c, LIMIT_I).saturating_sub(real_usage_c(c)) {
+            record_overflow(c, CHUNK);
+            return true;
+        }
+        false
+    })
 }
 
 /// `safe_emalloc` for a string payload: only a *huge* request (mapped outside
@@ -419,39 +435,46 @@ pub fn demand_string(request: usize) -> bool {
 /// Account a freed allocation of `n` bytes. Pages return to the newest chunk,
 /// so fragmentation across chunks is not modelled.
 pub fn note_free(n: usize) {
-    note_free_kind(n, false, 0);
+    COUNTERS.with(|c| note_free_kind(c, n, false, 0));
 }
 
-fn note_free_kind(n: usize, raw: bool, ptr: usize) {
+fn note_free_kind(c: Ct<'_>, n: usize, raw: bool, ptr: usize) {
     let req = zend_size_kind(n, raw);
     if req > MAX_LARGE {
-        sub(&HUGE_BYTES, align(req, REAL_PAGE));
+        csub(c, HUGE_BYTES_I, align(req, REAL_PAGE));
     } else if req > MAX_SMALL {
         let pages = pages_for(req);
-        sub(&LARGE_PAGES, pages);
-        FREE_PAGES.fetch_add(pages, Relaxed);
+        csub(c, LARGE_PAGES_I, pages);
+        cadd(c, FREE_PAGES_I, pages);
     } else {
         let ch = charged(n, raw);
-        let before = SMALL_BYTES.load(Relaxed);
+        let before = cget(c, SMALL_BYTES_I);
         if ch > before {
-            SMALL_BYTES.store(0, Relaxed);
+            cset(c, SMALL_BYTES_I, 0);
         } else {
-            sub(&SMALL_BYTES, ch);
-            FREE_PAGES.fetch_add(pages_for(before) - pages_for(before - ch), Relaxed);
+            csub(c, SMALL_BYTES_I, ch);
+            cadd(c, FREE_PAGES_I, pages_for(before) - pages_for(before - ch));
         }
     }
-    if ptr != 0 && TAIL_PTR.load(Relaxed) == ptr {
-        TAIL_PTR.store(0, Relaxed);
+    if ptr != 0 && cget(c, TAIL_PTR_I) == ptr {
+        cset(c, TAIL_PTR_I, 0);
     }
 }
 
 /// Account a realloc that grew: Zend first tries to extend a large run into
 /// the free pages after it (`zend_mm_realloc_heap`), and a huge block grows by
 /// its delta only (`zend_mm_realloc_huge`). Returns true when it stayed put.
-fn note_grow(old_ptr: usize, old_n: usize, new_n: usize, raw: bool, new_ptr: usize) -> bool {
+fn note_grow(
+    c: Ct<'_>,
+    old_ptr: usize,
+    old_n: usize,
+    new_n: usize,
+    raw: bool,
+    new_ptr: usize,
+) -> bool {
     let old_req = zend_size_kind(old_n, raw);
     let new_req = zend_size_kind(new_n, raw);
-    let free_budget = || LIMIT.load(Relaxed).saturating_sub(real_usage());
+    let free_budget = || cget(c, LIMIT_I).saturating_sub(real_usage_c(c));
     if old_req > MAX_LARGE {
         // huge -> huge: the delta is what the limit is checked against
         let old_mapped = align(old_req, REAL_PAGE);
@@ -462,11 +485,11 @@ fn note_grow(old_ptr: usize, old_n: usize, new_n: usize, raw: bool, new_ptr: usi
             return true;
         }
         if new_mapped - old_mapped > free_budget() {
-            record_overflow(new_mapped - old_mapped);
+            record_overflow(c, new_mapped - old_mapped);
         } else {
-            HUGE_BYTES.fetch_add(new_mapped - old_mapped, Relaxed);
+            cadd(c, HUGE_BYTES_I, new_mapped - old_mapped);
         }
-        raise_peaks();
+        raise_peaks(c);
         return true;
     }
     if new_req > MAX_LARGE {
@@ -475,33 +498,28 @@ fn note_grow(old_ptr: usize, old_n: usize, new_n: usize, raw: bool, new_ptr: usi
         let old_pages = pages_for(old_req);
         let new_mapped = align(new_req, REAL_PAGE);
         if new_mapped > free_budget() {
-            record_overflow(new_mapped);
+            record_overflow(c, new_mapped);
         } else {
-            HUGE_BYTES.fetch_add(new_mapped, Relaxed);
-            sub(&LARGE_PAGES, old_pages);
-            FREE_PAGES.fetch_add(old_pages, Relaxed);
+            cadd(c, HUGE_BYTES_I, new_mapped);
+            csub(c, LARGE_PAGES_I, old_pages);
+            cadd(c, FREE_PAGES_I, old_pages);
         }
-        TAIL_PTR.store(0, Relaxed);
-        raise_peaks();
+        cset(c, TAIL_PTR_I, 0);
+        raise_peaks(c);
         return true;
     }
-    if old_req > MAX_SMALL
-        && new_req > MAX_SMALL
-        && old_ptr != 0
-        && old_ptr == TAIL_PTR.load(Relaxed)
+    if old_req > MAX_SMALL && new_req > MAX_SMALL && old_ptr != 0 && old_ptr == cget(c, TAIL_PTR_I)
     {
         let old_pages = pages_for(old_req);
         let new_pages = pages_for(new_req);
         let delta = new_pages.saturating_sub(old_pages);
-        if new_pages > old_pages
-            && delta <= TAIL_FREE.load(Relaxed)
-            && delta <= FREE_PAGES.load(Relaxed)
+        if new_pages > old_pages && delta <= cget(c, TAIL_FREE_I) && delta <= cget(c, FREE_PAGES_I)
         {
-            LARGE_PAGES.fetch_add(delta, Relaxed);
-            sub(&FREE_PAGES, delta);
-            sub(&TAIL_FREE, delta);
-            TAIL_PTR.store(new_ptr, Relaxed);
-            raise_peaks();
+            cadd(c, LARGE_PAGES_I, delta);
+            csub(c, FREE_PAGES_I, delta);
+            csub(c, TAIL_FREE_I, delta);
+            cset(c, TAIL_PTR_I, new_ptr);
+            raise_peaks(c);
             return true;
         }
     }
@@ -600,7 +618,7 @@ impl crate::vm::Vm {
         let _ = std::io::Write::flush(&mut self.out);
         eprintln!(
             "Hard memory limit of {} bytes exhausted (tried to allocate {tried} bytes) in {} on line {line}",
-            hard_limit(),
+            COUNTERS.with(|c| hard_limit(c)),
             String::from_utf8_lossy(file.as_bytes())
         );
         std::process::exit(137);
@@ -803,7 +821,7 @@ unsafe impl GlobalAlloc for Counting {
         };
         unsafe { (p as *mut usize).write(tag) };
         if tag != TAG_NONE {
-            note_alloc_kind(l.size(), tag == TAG_RAW, p as usize + h);
+            COUNTERS.with(|c| note_alloc_kind(c, l.size(), tag == TAG_RAW, p as usize + h));
         } else {
             measure_untracked_delta(layout.size() as isize);
         }
@@ -826,7 +844,7 @@ unsafe impl GlobalAlloc for Counting {
         };
         unsafe { (p as *mut usize).write(tag) };
         if tag != TAG_NONE {
-            note_alloc_kind(l.size(), tag == TAG_RAW, p as usize + h);
+            COUNTERS.with(|c| note_alloc_kind(c, l.size(), tag == TAG_RAW, p as usize + h));
         } else {
             measure_untracked_delta(layout.size() as isize);
         }
@@ -840,7 +858,7 @@ unsafe impl GlobalAlloc for Counting {
         let layout = unsafe { Layout::from_size_align_unchecked(l.size().max(1) + h, h) };
         unsafe { System.dealloc(base, layout) };
         if tag != TAG_NONE {
-            note_free_kind(l.size(), tag == TAG_RAW, p as usize);
+            COUNTERS.with(|c| note_free_kind(c, l.size(), tag == TAG_RAW, p as usize));
         } else {
             measure_untracked_delta(-(layout.size() as isize));
         }
@@ -861,22 +879,24 @@ unsafe impl GlobalAlloc for Counting {
         if tag != TAG_NONE {
             let raw = tag == TAG_RAW;
             let qu = q as usize + h;
-            if new_size == l.size() {
-                note_free_kind(l.size(), raw, p as usize);
-                note_alloc_kind(new_size, raw, qu);
-            } else if new_size > l.size() {
-                if !note_grow(p as usize, l.size(), new_size, raw, qu) {
-                    // the old block stays live while the new one is placed
-                    note_alloc_kind(new_size, raw, qu);
-                    note_free_kind(l.size(), raw, p as usize);
-                    // the moved block becomes the top of the used pages
-                    TAIL_PTR.store(qu, Relaxed);
-                    TAIL_FREE.store(FREE_PAGES.load(Relaxed), Relaxed);
+            COUNTERS.with(|c| {
+                if new_size == l.size() {
+                    note_free_kind(c, l.size(), raw, p as usize);
+                    note_alloc_kind(c, new_size, raw, qu);
+                } else if new_size > l.size() {
+                    if !note_grow(c, p as usize, l.size(), new_size, raw, qu) {
+                        // the old block stays live while the new one is placed
+                        note_alloc_kind(c, new_size, raw, qu);
+                        note_free_kind(c, l.size(), raw, p as usize);
+                        // the moved block becomes the top of the used pages
+                        cset(c, TAIL_PTR_I, qu);
+                        cset(c, TAIL_FREE_I, cget(c, FREE_PAGES_I));
+                    }
+                } else {
+                    note_free_kind(c, l.size(), raw, p as usize);
+                    note_alloc_kind(c, new_size, raw, q as usize + h);
                 }
-            } else {
-                note_free_kind(l.size(), raw, p as usize);
-                note_alloc_kind(new_size, raw, q as usize + h);
-            }
+            });
         }
         if tag == TAG_NONE {
             measure_untracked_delta(layout.size() as isize - old.size() as isize);

@@ -70,6 +70,21 @@ impl ZStr {
         self.2 = false;
         Rc::make_mut(&mut self.0)
     }
+    /// Empty the value for a caller that writes its replacement, keeping the
+    /// buffer when this is the only holder. `None` leaves the value unchanged:
+    /// a shared or interned string must not be rewritten under its holders.
+    pub fn rewrite(&mut self) -> Option<&mut Vec<u8>> {
+        if self.is_interned() || self.rc_count() != 1 {
+            return None;
+        }
+        let v = self.make_mut();
+        v.clear();
+        Some(v)
+    }
+    /// Set the UTF-8 validity of bytes the caller wrote after [`ZStr::rewrite`].
+    pub fn set_valid(&mut self, valid: bool) {
+        self.1 = valid;
+    }
     /// String concatenation carries UTF-8 validity when both operands have it.
     pub(crate) fn append(&mut self, suffix: &Self) {
         if self.is_empty() {
@@ -82,6 +97,11 @@ impl ZStr {
     }
     pub fn into_vec(self) -> Vec<u8> {
         Rc::try_unwrap(self.0).unwrap_or_else(|rc| (*rc).clone())
+    }
+    /// The bytes as a mutable buffer without copying, when this is the only
+    /// holder; a shared string has to be cloned by the caller instead.
+    pub fn try_into_vec(self) -> Option<Vec<u8>> {
+        Rc::try_unwrap(self.0).ok()
     }
     pub fn ptr_eq(a: &ZStr, b: &ZStr) -> bool {
         Rc::ptr_eq(&a.0, &b.0)

@@ -2902,7 +2902,7 @@ fn range_input(vm: &mut Vm, v: &Zval, argno: usize, lval: &mut i64, dval: &mut f
     }
 }
 
-fn range(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn range(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let start_v = arg(args, 0);
     let end_v = arg(args, 1);
 
